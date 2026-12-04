@@ -278,6 +278,11 @@ pub async fn msearch_template(ctx: &Ctx<'_>) -> EsResult<Reply> {
                 Some(Value::Arr(a)) => a.iter().map(|v| v.to_es_string()).collect(),
                 _ => default_index.as_deref().map(crate::meta::resolve::split_expressions).unwrap_or_default(),
             };
+            // OpenSearch Dashboards' tenants: a search of `.kibana` reads its tenant's index, or is
+            // refused on its own, as in a multi-search.
+            if ctx.tenant.get().is_some() {
+                req.indices = crate::xpack::security::opensearch::tenants::item_names(ctx, &req.indices, "indices:data/read/search")?;
+            }
             if let Some(n) = crate::xpack::security::authorize_search(ctx, &req.indices, &req.opts)? {
                 req.indices = n;
             }

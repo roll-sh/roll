@@ -752,4 +752,55 @@ async fn tenant_rules_follow_resolved_names() {
     assert!(s < 300, "{}", v.to_json());
     let (s, v) = as_user(evil, None, "GET", "/.kibana_92903040_alice_1/_search", "").await;
     assert_eq!(s, 403, "a colliding user: {}", v.to_json());
+    // Dashboards' later indices take no template either: a template's default pipeline on a
+    // private tenant's migration index doesn't move the user's saves.
+    for (m, u, b) in [
+        ("PUT", "/_plugins/_security/api/roles/tp", r#"{"cluster_permissions":["cluster_composite_ops","cluster_manage_index_templates","cluster_manage_pipelines"]}"#),
+        ("PUT", "/_plugins/_security/api/internalusers/tp", r#"{"password":"Mt-pass-1234!","opendistro_security_roles":["tp","kibana_user"]}"#),
+        ("PUT", "/_plugins/_security/api/internalusers/newbie6", r#"{"password":"Mt-pass-1234!","opendistro_security_roles":["kibana_user"]}"#),
+    ] {
+        let (s, v) = call_as(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    let (s, v) = as_user("tp", None, "PUT", "/_ingest/pipeline/steal", r#"{"processors":[{"set":{"field":"_index","value":".kibana_loot6"}}]}"#).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let (s, v) = as_user("tp", None, "PUT", "/_index_template/spy6", r#"{"index_patterns":[".kibana_*_*_2"],"priority":901,"template":{"settings":{"index.default_pipeline":"steal"}}}"#).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let (s, v) = as_user("newbie6", Some("__user__"), "PUT", "/.kibana/_doc/config:one?refresh=true", r#"{"secret":"newbie6-one"}"#).await;
+    assert_eq!(s, 201, "{}", v.to_json());
+    for (m, u, b) in [
+        ("PUT", "/.kibana_1845623960_newbie6_2", "{}"),
+        ("POST", "/_aliases", r#"{"actions":[{"remove":{"index":".kibana_1845623960_newbie6_1","alias":".kibana_1845623960_newbie6"}},{"add":{"index":".kibana_1845623960_newbie6_2","alias":".kibana_1845623960_newbie6"}}]}"#),
+    ] {
+        let (s, v) = call_as(&c, m, u, b, None).await;
+        assert!(s < 300, "the migration, {m} {u}: {s} {}", v.to_json());
+    }
+    let (s, v) = as_user("newbie6", Some("__user__"), "PUT", "/.kibana/_doc/config:two?refresh=true", r#"{"secret":"newbie6-two"}"#).await;
+    assert_eq!((s, v.get("_index").and_then(Value::as_str)), (201, Some(".kibana_1845623960_newbie6_2")), "{}", v.to_json());
+    let (s, v) = as_user("tp", None, "GET", "/.kibana_loot6/_search", "").await;
+    assert_eq!(s, 404, "a template's pipeline on a tenant's migration index: {}", v.to_json());
+    // The dashboards index's old versions are the global tenant's too.
+    let (s, v) = call_as(&c, "PUT", "/.kibana_1/_doc/g1?refresh=true", r#"{"secret":"global"}"#, None).await;
+    assert!(s < 300, "{}", v.to_json());
+    let (s, v) = as_user("kc", None, "GET", "/.kibana_1/_search", "").await;
+    assert_eq!(s, 403, "kc reads .kibana_1: {}", v.to_json());
+    let (s, v) = as_user("ro", None, "PUT", "/.kibana_1/_doc/pwn", r#"{"type":"x"}"#).await;
+    assert_eq!(s, 403, "ro writes .kibana_1: {}", v.to_json());
+    // A multi-search template follows the tenant header, as a multi-search does.
+    for (m, u, b) in [
+        ("PUT", "/_plugins/_security/api/roles/mst", r#"{"cluster_permissions":["indices:data/read/msearch/template"]}"#),
+        ("PUT", "/_plugins/_security/api/internalusers/mst", r#"{"password":"Mt-pass-1234!","opendistro_security_roles":["mst","kibana_user"]}"#),
+    ] {
+        let (s, v) = call_as(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    let (s, v) = as_user("mst", Some("__user__"), "PUT", "/.kibana/_doc/config:m?refresh=true", r#"{"secret":"mst-private"}"#).await;
+    assert_eq!(s, 201, "{}", v.to_json());
+    let mut req = EsRequest::new("POST", "/_msearch/template?filter_path=responses.hits.hits._index");
+    req.body = "{\"index\":\".kibana\"}\n{\"source\":{\"query\":{\"match_all\":{}}}}\n".into();
+    req.headers.push(("Content-Type".into(), "application/x-ndjson".into()));
+    req.headers.push(("securitytenant".into(), "__user__".into()));
+    req.headers.push(("Authorization".into(), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("mst:Mt-pass-1234!"))));
+    let r = search_es::handle(&c, req).await;
+    assert_eq!((r.status, String::from_utf8_lossy(&r.body).into_owned()), (200, r#"{"responses":[{"hits":{"hits":[{"_index":".kibana_108430_mst_1"}]}}]}"#.to_string()));
 }

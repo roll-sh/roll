@@ -172,6 +172,20 @@ fn tenant_shaped<'a>(index: &str, name: &'a str) -> Option<&'a str> {
     Some(&name[..index.len() + 1 + hash.len() + 1 + clean.len()])
 }
 
+/// Whether `name` is a version of the dashboards index `index` (`.kibana_1`, as Dashboards'
+/// migrations name them): the dashboards index too, whether it carries the alias or not.
+fn dashboards_version(index: &str, name: &str) -> bool {
+    name.strip_prefix(index).and_then(|r| r.strip_prefix('_')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `name` is the dashboards index, one of its versions, or a tenant's index (or a version
+/// of one): made without any index template, whoever makes it, so no template's aliases,
+/// settings or pipelines reach the saved objects in it.
+pub fn dashboards_family(name: &str) -> bool {
+    let cfg = Config::get();
+    cfg.enabled && (name == cfg.index || dashboards_version(&cfg.index, name) || tenant_shaped(&cfg.index, name).is_some())
+}
+
 /// The cluster state family that records each private tenant index's user (by the index's
 /// alias), set when the index is made or first used through its user's private tenant.
 pub const OWNERS: &str = "roll.tenant_owner";
@@ -218,7 +232,7 @@ impl Guard {
             global: access(st, p, "global_tenant"),
         };
         for (name, idx) in &st.metadata.indices {
-            let dashboards = *name == cfg.index || idx.aliases.contains_key(&cfg.index);
+            let dashboards = *name == cfg.index || idx.aliases.contains_key(&cfg.index) || dashboards_version(&cfg.index, name);
             let hidden = g.shaped_hidden(name);
             if dashboards || hidden {
                 let to = if dashboards { &mut g.dashboards } else { &mut g.hidden_aliases };
@@ -242,7 +256,8 @@ impl Guard {
     /// Whether `action` on `name` (the dashboards index, or an alias over it) needs more of the
     /// global tenant than the principal has.
     pub fn gates(&self, action: &str, name: &str) -> bool {
-        self.dashboards.contains(name.strip_suffix("::data").unwrap_or(name)) && !allows(self.global, action)
+        let name = name.strip_suffix("::data").unwrap_or(name);
+        (self.dashboards.contains(name) || dashboards_version(&self.index, name)) && !allows(self.global, action)
     }
 }
 
@@ -297,7 +312,7 @@ pub async fn intercept(ctx: &mut Ctx<'_>) -> EsResult<()> {
     }
     let cfg = Config::get();
     let api = ctx.api.name();
-    let composite = matches!(api, "bulk" | "mget" | "msearch" | "reindex");
+    let composite = matches!(api, "bulk" | "mget" | "msearch" | "msearch_template" | "reindex");
     let path = !composite && ctx.path_param("index").and_then(|n| named(n, ctx.now_ms)).as_deref() == Some(cfg.index.as_str());
     if !cfg.enabled || !(composite || path) {
         return Ok(());
@@ -409,12 +424,6 @@ async fn make(ctx: &Ctx<'_>, alias: &str) -> EsResult<()> {
             crate::api::indices::create_index(st, &first, &first, req, now).map(|_| ())
         })
         .await
-}
-
-/// Whether the index `name` created by this request is its tenant's first, which no index
-/// template applies to ([`make`]).
-pub fn creates_tenant_index(ctx: &Ctx<'_>, name: &str) -> bool {
-    matches!(ctx.tenant.get(), Some(Tenant::Named { alias, .. }) if name.strip_prefix(alias.as_str()) == Some("_1"))
 }
 
 /// Where a `.kibana` item of a bulk, multi-get, multi-search or reindex goes, as the plugin

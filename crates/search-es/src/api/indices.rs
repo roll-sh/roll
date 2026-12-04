@@ -339,6 +339,11 @@ fn create_index_unhooked(st: &mut ClusterState, provided_name: &str, name: &str,
     if names::is_system_index(name) && !dashboards && !req.settings.contains("index.hidden") {
         req.settings.set("index.hidden", "true");
     }
+    // Dashboards' own indices (its index, a tenant's, and their versions) take no index template:
+    // a template's aliases, settings or pipelines are anyone's who may put a template.
+    if dashboards && crate::xpack::security::opensearch::tenants::dashboards_family(name) {
+        req.no_templates = true;
+    }
     let hidden = req.settings.get("index.hidden") == Some("true");
     if backing.is_none()
         && !req.no_templates
@@ -597,8 +602,6 @@ pub async fn create(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let name = resolve::resolve_date_math(&provided, ctx.now_ms)?;
     let body = ctx.body_map()?;
     let mut req = parse_create_body(body)?;
-    // A Dashboards tenant's first index takes no index template (`tenants::make`).
-    req.no_templates |= crate::xpack::security::opensearch::tenants::creates_tenant_index(ctx, &name);
     let hidden = req.settings.get("index.hidden") == Some("true");
     let now = ctx.now_ms;
     let n2 = name.clone();

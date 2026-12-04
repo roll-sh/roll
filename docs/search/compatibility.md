@@ -1263,8 +1263,11 @@ The Security plugin's tenants on an opensearch-flavor cluster, as OpenSearch 3.9
     [a-z0-9]>`, used without index privileges of its own.
   - A write to a tenant without an index first makes `<index>_1` with the alias `<index>`: one
     shard, `auto_expand_replicas: 0-1`, and no index template applied (a template's aliases,
-    settings or pipelines are anyone's who may put a template). `PUT .kibana` makes it with
-    the request's body, also without templates.
+    settings or pipelines are anyone's who may put a template). No index template applies to
+    any name of the dashboards index's family either: `.kibana`, its versions (`.kibana_<n>`),
+    and any tenant-shaped name with its versions (Dashboards' migrations make `<index>_2`).
+  - The dashboards index's versions (`.kibana_<n>`, which a migration leaves behind) are the
+    global tenant's like `.kibana` itself.
   - The dashboards server user (`kibanaserver`) is never moved.
 - A request whose path names `.kibana` (date math too) is decided as a whole, before
   authorization. A single document's write also needs `indices:data/write/bulk`. A
@@ -1330,6 +1333,12 @@ The Security plugin's tenants on an opensearch-flavor cluster, as OpenSearch 3.9
     `cluster_composite_ops_ro` grants, and clearing it needs `indices:data/read/scroll/clear`.
   - Another user's continuation is refused as a missing context (404, as Elasticsearch does),
     where OpenSearch answers 403 `Wrong user in reader context`.
+- `.kibana` and its tenants' indices aren't hidden on an opensearch-flavor cluster, as on
+  OpenSearch (Dashboards' migration reads them through `GET _alias`, which skips hidden
+  indices). Before #1659 roll hid them when it made them, and it can't tell that setting from an
+  `index.hidden` a request or a template set, so it leaves it. If Dashboards' migration stalls
+  with its alias on two indices, un-hide them once:
+  `PUT /.kibana*/_settings {"index.hidden": false}`.
 
 ## Performance
 
