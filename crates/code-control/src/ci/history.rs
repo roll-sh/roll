@@ -17,6 +17,10 @@ const MAX_FAIL_KEYS: usize = 16;
 const FLAKY_MIN: u32 = 2;
 /// ...in at least this share of its failures (as a fraction: flakes * 4 >= failures).
 const FLAKY_SHARE_DIV: u32 = 4;
+/// A check whose retries hid this many failures within [`HIDE_WINDOW_S`] isn't retried again
+/// until they age out: it shows as failing instead.
+pub const HIDE_MAX: usize = 3;
+pub const HIDE_WINDOW_S: i64 = 24 * 3600;
 /// Deferring needs this much history...
 pub const DEFER_MIN_RUNS: u32 = 50;
 /// ...a failure rate at most this (per mille), overall and for every prefix the change touches...
@@ -35,6 +39,9 @@ pub struct Flakes {
     /// Inputs of recent failures (a pass on one of them is a flake).
     #[serde(default)]
     pub fail_keys: Vec<String>,
+    /// When a retry passed where the first run failed (the newest few).
+    #[serde(default)]
+    pub hid: Vec<i64>,
 }
 
 /// One check's running statistics in one repo.
@@ -155,6 +162,23 @@ impl Stats {
         })
     }
 
+    /// A retry passed where its first run failed, at `at`.
+    pub fn record_hidden(&mut self, landing: bool, at: i64) {
+        let f = if landing { &mut self.landing } else { &mut self.change };
+        f.hid.push(at);
+        let n = f.hid.len();
+        if n > HIDE_MAX * 2 {
+            f.hid.drain(..n - HIDE_MAX * 2);
+        }
+    }
+
+    /// When retries have hidden [`HIDE_MAX`] failures within the window before `now`: since when.
+    pub fn hid_too_often(&self, landing: bool, now: i64) -> Option<i64> {
+        let f = if landing { &self.landing } else { &self.change };
+        let recent: Vec<i64> = f.hid.iter().copied().filter(|t| now - t < HIDE_WINDOW_S).collect();
+        (recent.len() >= HIDE_MAX).then(|| recent.iter().copied().min().unwrap_or(now))
+    }
+
     /// Failures found per second of running it: what runs first. A check with no history ranks
     /// as one that fails half the time and takes a minute, so it isn't left last.
     pub fn rank(&self) -> f64 {
@@ -246,6 +270,14 @@ mod tests {
             s.record(true, 1000, &["docs".into()], None, false);
         }
         assert!(s.runs <= HALVE_AT && s.landing.flakes == 1 && s.prefixes["docs"][0] < 400, "{s:?}");
+        for t in [100, 200] {
+            s.record_hidden(true, t);
+        }
+        assert_eq!(s.hid_too_often(true, 300), None);
+        s.record_hidden(true, 250);
+        assert_eq!(s.hid_too_often(true, 300), Some(100), "three hidden in a day stop the retries");
+        assert_eq!(s.hid_too_often(true, 100 + HIDE_WINDOW_S + 1), None, "until they age out");
+        assert_eq!(s.hid_too_often(false, 300), None);
     }
 
     #[test]

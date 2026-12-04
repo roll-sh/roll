@@ -323,7 +323,9 @@ impl Service {
             return Ok(());
         }
         let open = self.code.open_broken_main(r, Source::Runner)?;
-        let failed: Vec<&Check> = results.iter().filter(|k| k.status == CheckStatus::Failure).collect();
+        // Anything that didn't pass counts against main (a cancelled or unfinished run too): only
+        // passes and skips the rules prove safe make it green.
+        let failed: Vec<&Check> = results.iter().filter(|k| !k.satisfied()).collect();
         if failed.is_empty() {
             if results.is_empty() {
                 return Ok(());

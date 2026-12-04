@@ -94,7 +94,7 @@ async fn app(start: bool, toml: &str) -> App {
     }
     let a = App { code, runner, repo, _dir: dir };
     if !toml.is_empty() {
-        a.land(json!({ "roll.toml": { "content": toml }, "status": { "content": "pass" } })).await;
+        a.land(json!({ "roll.toml": { "content": toml }, "status": { "content": "pass" }, "src/main": { "content": "main" } })).await;
     }
     a
 }

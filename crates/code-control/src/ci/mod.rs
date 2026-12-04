@@ -96,7 +96,8 @@ struct Decided {
 
 /// What a head's decisions read once.
 struct Ctx {
-    tree: String,
+    /// The root tree's git id; `None` when it couldn't be derived (then nothing is reused or kept).
+    tree: Option<String>,
     specs: BTreeMap<String, String>,
     /// Paths changed (change: since its merge base; queue: since the batch's base).
     touched: Option<Vec<String>>,
@@ -182,6 +183,12 @@ fn finished(name: &str, status: CheckStatus, decision: Decision) -> Check {
 fn queued(name: &str, decision: Decision) -> Check {
     Check { name: name.into(), status: CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: Some(decision), diagnosis: None }
 }
+
+/// Passes kept since this process started: every [`PRUNE_EVERY`]th prunes its check's.
+static KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const PRUNE_EVERY: u64 = 32;
+/// Passes a check keeps of each class (landing, change).
+const KEEP_PASSES: usize = 256;
 
 /// The largest `roll.toml` read (as the runner's parser).
 const ROLL_TOML_BYTES: u64 = 64 << 10;
@@ -294,9 +301,12 @@ impl Code {
                 let name = d.check.name.clone();
                 let needs: Vec<String> = job.settings.ci.checks.get(&name).map(|r| r.needs.iter().filter(|n| names.contains(*n)).cloned().collect()).unwrap_or_default();
                 let done = rx.wait_for(|m| needs.iter().all(|n| m.contains_key(n))).await.map(|m| m.clone()).unwrap_or_default();
-                let result = match needs.iter().find(|n| done.get(*n) == Some(&false)) {
+                // Only a change's head blocks on a failed need: where a landing is decided, `needs`
+                // orders the checks and the dependent one still runs.
+                let blocked = if job.stage == Stage::Change { needs.iter().find(|n| done.get(*n) == Some(&false)) } else { None };
+                let result = match blocked {
                     Some(n) => {
-                        let k = finished(&name, CheckStatus::Skipped, decision(DecisionKind::Skipped, format!("skipped: it needs {n}, which didn't pass")));
+                        let k = finished(&name, CheckStatus::Skipped, decision(DecisionKind::Blocked, format!("not run: it needs {n}, which didn't pass")));
                         report(&k);
                         shared.counters.lock().skipped += 1;
                         k
@@ -341,30 +351,49 @@ impl Code {
         let (mut done, ms) = run_once(k.clone()).await;
         counters.lock().ran += 1;
         self.ci_learn(job, &done, ms, prefixes, d.key.as_deref());
+        let landing = job.stage != Stage::Change;
         if done.status == CheckStatus::Failure
             && live()
-            && let Some(why) = stats.and_then(|s| s.flaky(job.stage != Stage::Change))
+            && let Some(s) = stats
+            && let Some(why) = s.flaky(landing)
         {
-            let (again, ms) = run_once(k.clone()).await;
-            {
-                let mut n = counters.lock();
-                n.ran += 1;
-                n.retried += 1;
-            }
-            self.ci_learn(job, &again, ms, prefixes, d.key.as_deref());
-            let line = if again.status == CheckStatus::Success {
-                format!("flaky: it failed, then passed on a retry ({why})")
+            if let Some(since) = s.hid_too_often(landing, now()) {
+                // Retries have hidden too many failures lately: it fails, and says so.
+                let line = format!("flaky: {} retries hid failures since {}, so it isn't retried any more: fix it", history::HIDE_MAX, ago(since));
+                done.summary = Some(match done.summary.as_deref() {
+                    Some(t) if !t.is_empty() => format!("{line}\n\n{t}"),
+                    _ => line,
+                });
             } else {
-                format!("failed twice: retried once because {why}")
-            };
-            let mut dec = again.decision.clone().unwrap_or_else(|| decision(DecisionKind::Run, String::new()));
-            dec.retried = true;
-            dec.reason = format!("{}; {line}", dec.reason);
-            let summary = match again.summary.as_deref() {
-                Some(s) if !s.is_empty() => format!("{line}\n\n{s}"),
-                _ => line,
-            };
-            done = Check { summary: Some(summary), decision: Some(dec), ..again };
+                let (again, ms) = run_once(k.clone()).await;
+                {
+                    let mut n = counters.lock();
+                    n.ran += 1;
+                    n.retried += 1;
+                }
+                // The retry's own pass isn't evidence of flakiness (no inputs given), or a check
+                // would turn flaky on its own retries; a retry that hid a failure is counted.
+                self.ci_learn(job, &again, ms, prefixes, None);
+                if again.status == CheckStatus::Success {
+                    self.ci_hid(job, &again.name);
+                }
+                let line = if again.status == CheckStatus::Success {
+                    format!("flaky: it failed, then passed on a retry ({why})")
+                } else {
+                    format!("failed twice: retried once because {why}")
+                };
+                let mut dec = again.decision.clone().unwrap_or_else(|| decision(DecisionKind::Run, String::new()));
+                dec.retried = true;
+                dec.reason = format!("{}; {line}", dec.reason);
+                // Both runs' output, the retry's first, each tail bounded to fit the summary.
+                let tail = |t: Option<&str>| -> String {
+                    let t = t.unwrap_or("");
+                    let n = t.chars().count();
+                    t.chars().skip(n.saturating_sub(1700)).collect()
+                };
+                let summary = format!("{line}\n\nThe retry:\n{}\n\nThe first run:\n{}", tail(again.summary.as_deref()), tail(done.summary.as_deref()));
+                done = Check { summary: Some(summary), decision: Some(dec), ..again };
+            }
         }
         report(&done);
         // A failure of a trusted change's head: a model's read of it, when the owner wants one.
@@ -379,11 +408,14 @@ impl Code {
             && let Some(key) = d.key.as_deref()
             && let Some(rule) = job.settings.ci.checks.get(&done.name)
         {
+            // A pass that needed a retry stands for nothing: not reused, not main's last pass.
             let retried = done.decision.as_ref().is_some_and(|d| d.retried);
-            if rule.reuse && !retried {
-                self.ci_keep_pass(job, &done.name, key);
+            if !retried {
+                if rule.reuse {
+                    self.ci_keep_pass(job, &done.name, key);
+                }
+                self.ci_main_pass(job, &done.name, key);
             }
-            self.ci_main_pass(job, &done.name, key);
         }
         done
     }
@@ -396,7 +428,7 @@ impl Code {
         let avoided = stats.get(&k.name).map_or(0, |s| s.mean_ms);
         match d.kind {
             DecisionKind::Run => return,
-            DecisionKind::Skipped => n.skipped += 1,
+            DecisionKind::Skipped | DecisionKind::Blocked => n.skipped += 1,
             DecisionKind::Reused => n.reused += 1,
             DecisionKind::TestedTree => n.tested_tree += 1,
             DecisionKind::Deferred => n.deferred += 1,
@@ -418,7 +450,8 @@ impl Code {
     /// Count a run in the check's history (trusted heads only: a fork's runs can't make a check
     /// look safe to leave for later).
     fn ci_learn(&self, job: &Job<'_>, k: &Check, ms: u64, prefixes: &[String], key: Option<&str>) {
-        if !job.trusted || !matches!(k.status, CheckStatus::Success | CheckStatus::Failure) {
+        // Only checks the default branch declares get a history row.
+        if !job.trusted || !matches!(k.status, CheckStatus::Success | CheckStatus::Failure) || !job.settings.ci.checks.contains_key(&k.name) {
             return;
         }
         let passed = k.status == CheckStatus::Success;
@@ -427,18 +460,38 @@ impl Code {
         }
     }
 
+    /// A retry passed where the first run failed: one more failure hidden as flaky.
+    fn ci_hid(&self, job: &Job<'_>, name: &str) {
+        let landing = job.stage != Stage::Change;
+        if let Err(e) = self.db.update_ci_stats(&job.repo.id, name, |s| s.record_hidden(landing, now())) {
+            warn!(repo = %job.repo.id, check = %name, error = %e, "recording a hidden failure");
+        }
+    }
+
     fn ci_keep_pass(&self, job: &Job<'_>, name: &str, key: &str) {
         let Ok((_, tree)) = self.store.derive_git(&job.repo.id, &job.cs) else { return };
-        let pass = store::Pass { tree: tree.hex(), changeset: cs_id(&job.cs), stage: job.stage.as_str().into(), at: now(), landing: job.stage != Stage::Change };
-        // Nothing reuses a pass older than the longest `reuse_hours`.
-        let oldest = now() - i64::from(crate::settings::MAX_REUSE_HOURS) * 3600;
-        if let Err(e) = self.db.put_ci_pass(&job.repo.id, name, key, &pass, oldest) {
+        let landing = job.stage != Stage::Change;
+        let pass = store::Pass { tree: tree.hex(), changeset: cs_id(&job.cs), stage: job.stage.as_str().into(), at: now(), landing };
+        if let Err(e) = self.db.put_ci_pass(&job.repo.id, name, key, &pass) {
             warn!(repo = %job.repo.id, check = %name, error = %e, "keeping a pass");
+        }
+        // Now and then, off the run's path: nothing reuses a pass older than the longest
+        // `reuse_hours`, and a check keeps its newest few hundred of each class.
+        if KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % PRUNE_EVERY == 0
+            && let Some(code) = self.me.upgrade()
+        {
+            let (repo, name) = (job.repo.id.clone(), name.to_string());
+            tokio::task::spawn_blocking(move || {
+                let oldest = now() - i64::from(crate::settings::MAX_REUSE_HOURS) * 3600;
+                if let Err(e) = code.db.prune_ci_passes(&repo, &name, landing, KEEP_PASSES, oldest) {
+                    warn!(repo = %repo, check = %name, error = %e, "pruning kept passes");
+                }
+            });
         }
     }
 
     fn ci_main_pass(&self, job: &Job<'_>, name: &str, key: &str) {
-        if job.stage != Stage::Main {
+        if job.stage != Stage::Main || !job.settings.ci.checks.contains_key(name) {
             return;
         }
         let cs = cs_id(&job.cs);
@@ -453,7 +506,13 @@ impl Code {
 
     fn ci_context(&self, job: &Job<'_>, specs: BTreeMap<String, String>) -> Ctx {
         let repo = &job.repo.id;
-        let tree = self.store.derive_git(repo, &job.cs).map(|(_, t)| t.hex()).unwrap_or_default();
+        let tree = match self.store.derive_git(repo, &job.cs) {
+            Ok((_, t)) => Some(t.hex()),
+            Err(e) => {
+                warn!(repo = %repo, error = %format!("{e:#}"), "deriving a head's tree for CI decisions: its checks run");
+                None
+            }
+        };
         let (touched, since) = match job.stage {
             Stage::Change => match self.merge_base(job.repo, &job.cs) {
                 Ok(mb) => (
@@ -479,34 +538,15 @@ impl Code {
     /// `paths` rule, and the git ids of the fixed directories or files those patterns lie under
     /// (the root tree when one can match anywhere, or there's no rule).
     fn ci_inputs(&self, job: &Job<'_>, ctx: &Ctx, name: &str, rule: &CheckRule) -> anyhow::Result<String> {
-        let mut h = Sha256::new();
-        h.update(b"roll-ci-inputs-1\0");
-        h.update(name.as_bytes());
-        h.update(b"\0");
-        h.update(ctx.specs.get(name).map(String::as_str).unwrap_or("").as_bytes());
-        h.update(b"\0");
-        let mut paths = rule.paths.clone();
-        paths.sort();
-        if paths.is_empty() || paths.iter().any(|p| literal_prefix(p).is_none()) {
-            h.update(b"tree ");
-            h.update(ctx.tree.as_bytes());
-        }
-        for p in &paths {
-            h.update(p.as_bytes());
-            h.update(b"\0");
+        let spec = ctx.specs.get(name).ok_or_else(|| anyhow::anyhow!("no [checks.{name}] table in the tree"))?;
+        let mut ids = Vec::new();
+        for p in &rule.paths {
             if let Some(at) = literal_prefix(p) {
-                match self.store.entry(&job.repo.id, &job.cs, &at)? {
-                    Some(e) => {
-                        h.update(&e.mode);
-                        h.update(b" ");
-                        h.update(e.oid.hex().as_bytes());
-                    }
-                    None => h.update(b"-"),
-                }
-                h.update(b"\0");
+                let id = self.store.entry(&job.repo.id, &job.cs, &at)?.map(|e| format!("{} {}", String::from_utf8_lossy(&e.mode), e.oid.hex()));
+                ids.push((p.clone(), id));
             }
         }
-        Ok(hex::encode(h.finalize()))
+        inputs_key(name, spec, &rule.paths, ctx.tree.as_deref(), &ids).ok_or_else(|| anyhow::anyhow!("the tree's id couldn't be derived"))
     }
 
     fn decide(&self, job: &Job<'_>, ctx: &Ctx, name: &str) -> Decided {
@@ -529,6 +569,17 @@ impl Code {
             None
         };
         let patterns: Vec<Pattern> = rule.paths.iter().filter_map(|p| Pattern::new(p)).collect();
+        // A pattern whose fixed part isn't in this tree can never match (a typo, the wrong case):
+        // the check counts as affected, and says why, rather than being skipped for ever.
+        let dead: Vec<String> = rule
+            .paths
+            .iter()
+            .filter(|p| literal_prefix(p).is_some_and(|at| !matches!(self.store.entry(&job.repo.id, &job.cs, &at), Ok(Some(_)))))
+            .cloned()
+            .collect();
+        if !dead.is_empty() {
+            return run(format!("runs: paths {} names nothing in this tree (check the spelling), so it counts as affected", listed(&dead)), key);
+        }
         // Affected only: what changed since the change left the default branch, or since the
         // batch's base (every member's paths).
         let mut why = match (job.stage, &ctx.touched) {
@@ -562,7 +613,7 @@ impl Code {
             if rule.reuse
                 && let Ok(Some(p)) = self.db.ci_pass(&job.repo.id, name, k, fresh, landing_only)
             {
-                let (kind, reason) = if p.tree == ctx.tree {
+                let (kind, reason) = if ctx.tree.as_deref() == Some(p.tree.as_str()) {
                     (DecisionKind::TestedTree, format!("passed on this exact tree at {} ({}), {}", short(&p.changeset), stage_said(&p.stage), ago(p.at)))
                 } else {
                     (DecisionKind::Reused, format!("reused: passed on the same inputs ({} and its spec) at {} ({}), {}", listed(&rule.paths), short(&p.changeset), stage_said(&p.stage), ago(p.at)))
@@ -600,6 +651,19 @@ impl Code {
     /// `GET …/ci`: what the repo's decisions saved, each check's history and the rules in force.
     pub fn ci_view(&self, r: &RepoRow, settings: &Settings) -> crate::Result<Value> {
         let counters = self.db.ci_counters(&r.id)?;
+        // `paths` patterns whose fixed part isn't on the default branch: a typo makes its check
+        // run every time instead of never.
+        let head = self.head(r)?;
+        let mut problems = Vec::new();
+        for (name, rule) in &settings.ci.checks {
+            for p in &rule.paths {
+                if let (Some(at), Some(h)) = (literal_prefix(p), &head)
+                    && !matches!(self.store.entry(&r.id, h, &at), Ok(Some(_)))
+                {
+                    problems.push(format!("[checks.{name}] paths {p:?}: {at} isn't on {}, so the check counts as affected every time", r.default_branch));
+                }
+            }
+        }
         let checks: Vec<Value> = self
             .db
             .ci_stats(&r.id)?
@@ -635,6 +699,7 @@ impl Code {
                 "checks": rules,
             },
             "error": settings.error,
+            "problems": problems,
         }))
     }
 }
@@ -653,5 +718,53 @@ mod tests {
         assert_eq!(literal_prefix("*.md"), None);
         assert_eq!(literal_prefix("**/x"), None);
         assert_eq!(canonical(&json!({ "b": [1, { "d": 1, "c": 2 }], "a": "x" })), r#"{"a":"x","b":[1,{"c":2,"d":1}]}"#);
+    }
+}
+
+/// The identity of a check's inputs: its name, its own `roll.toml` table, its `paths`, and the
+/// ids (`mode oid`, `None` when absent) of the fixed directories or files its patterns sit under;
+/// the root tree's id too when it has no `paths` or one can match anywhere. `None` when that tree
+/// id is needed and couldn't be derived: no identity, so nothing is reused or kept for it.
+pub fn inputs_key(name: &str, spec: &str, paths: &[String], tree: Option<&str>, ids: &[(String, Option<String>)]) -> Option<String> {
+    let mut h = Sha256::new();
+    h.update(b"roll-ci-inputs-1\0");
+    h.update(name.as_bytes());
+    h.update(b"\0");
+    h.update(spec.as_bytes());
+    h.update(b"\0");
+    let mut paths = paths.to_vec();
+    paths.sort();
+    if paths.is_empty() || paths.iter().any(|p| literal_prefix(p).is_none()) {
+        h.update(b"tree ");
+        h.update(tree.filter(|t| !t.is_empty())?.as_bytes());
+    }
+    for p in &paths {
+        h.update(p.as_bytes());
+        h.update(b"\0");
+        if literal_prefix(p).is_some() {
+            match ids.iter().find(|(q, _)| q == p).map(|(_, id)| id) {
+                Some(Some(id)) => h.update(id.as_bytes()),
+                Some(None) => h.update(b"-"),
+                // Not looked up: no identity.
+                None => return None,
+            }
+            h.update(b"\0");
+        }
+    }
+    Some(hex::encode(h.finalize()))
+}
+
+#[cfg(test)]
+mod key_tests {
+    #[test]
+    fn a_tree_id_that_couldnt_be_derived_gives_no_key() {
+        assert_eq!(super::inputs_key("test", "{}", &[], None, &[]), None);
+        assert_eq!(super::inputs_key("test", "{}", &[], Some(""), &[]), None);
+        assert!(super::inputs_key("test", "{}", &[], Some("abc"), &[]).is_some());
+        let paths = ["src/**".to_string()];
+        assert_eq!(super::inputs_key("test", "{}", &paths, None, &[]), None, "an id not looked up is no identity");
+        let a = super::inputs_key("test", "{}", &paths, None, &[("src/**".into(), Some("040000 aa".into()))]);
+        let b = super::inputs_key("test", "{}", &paths, Some("other"), &[("src/**".into(), Some("040000 aa".into()))]);
+        assert!(a.is_some() && a == b, "fixed paths don't need the root tree");
     }
 }

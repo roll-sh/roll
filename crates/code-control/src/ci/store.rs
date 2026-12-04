@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS ci_results (
     at INTEGER NOT NULL,
     PRIMARY KEY (repo_id, check_name, landing, inputs)
 );
-CREATE INDEX IF NOT EXISTS ci_results_at ON ci_results (repo_id, at);
+CREATE INDEX IF NOT EXISTS ci_results_newest ON ci_results (repo_id, check_name, landing, at);
 CREATE TABLE IF NOT EXISTS ci_history (
     repo_id TEXT NOT NULL,
     check_name TEXT NOT NULL,
@@ -89,17 +89,27 @@ impl Db {
             .optional()?)
     }
 
-    /// Keep a pass, and drop the repo's passes older than `older_than`.
-    pub(crate) fn put_ci_pass(&self, repo: &str, check: &str, inputs: &str, p: &Pass, older_than: i64) -> Result<()> {
+    /// Keep a pass.
+    pub(crate) fn put_ci_pass(&self, repo: &str, check: &str, inputs: &str, p: &Pass) -> Result<()> {
         Ok(self.write(|c| {
             c.execute(
                 "INSERT INTO ci_results (repo_id, check_name, landing, inputs, tree, changeset, stage, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (repo_id, check_name, landing, inputs) DO UPDATE SET tree = excluded.tree, changeset = excluded.changeset, stage = excluded.stage, at = excluded.at",
                 params![repo, check, p.landing as i64, inputs, p.tree, p.changeset, p.stage, p.at],
             )?;
-            c.execute("DELETE FROM ci_results WHERE repo_id = ? AND at < ?", params![repo, older_than])?;
             Ok(())
         })?)
+    }
+
+    /// Drop a check's passes of one class older than `older_than`, and all but its newest `keep`.
+    pub(crate) fn prune_ci_passes(&self, repo: &str, check: &str, landing: bool, keep: usize, older_than: i64) -> Result<()> {
+        let landing = landing as i64;
+        self.sql().execute(
+            "DELETE FROM ci_results WHERE repo_id = ?1 AND check_name = ?2 AND landing = ?3 AND (at < ?4 OR inputs NOT IN \
+             (SELECT inputs FROM ci_results WHERE repo_id = ?1 AND check_name = ?2 AND landing = ?3 ORDER BY at DESC LIMIT ?5))",
+            params![repo, check, landing, older_than, keep as i64],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn ci_stats(&self, repo: &str) -> Result<BTreeMap<String, Stats>> {

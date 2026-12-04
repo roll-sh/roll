@@ -8,7 +8,7 @@ mod common;
 
 use async_trait::async_trait;
 use axum::http::StatusCode;
-use code_control::model::{Change, Check, CheckStatus, RepoRow};
+use code_control::model::{Change, Check, CheckStatus, DecisionKind, RepoRow};
 use code_control::{Caller, Ran, Runner, Tree};
 use common::{App, app, git, git_raw, open_in, write};
 use serde_json::{Value, json};
@@ -35,6 +35,8 @@ struct QueueRunner {
     fail_plans: AtomicUsize,
     /// Runs that fail whatever the tree (a flaky check) before runs go by the tree again.
     flaky: AtomicUsize,
+    /// Milliseconds each plan takes.
+    plan_delay_ms: AtomicUsize,
 }
 
 impl QueueRunner {
@@ -48,6 +50,10 @@ impl QueueRunner {
 impl Runner for QueueRunner {
     async fn plan(&self, _repo: &RepoRow, tree: &Tree<'_>) -> anyhow::Result<Vec<Check>> {
         self.plans.fetch_add(1, Ordering::SeqCst);
+        let delay = self.plan_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+        }
         if self.fail_plans.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
             anyhow::bail!("the runner is down");
         }
@@ -76,7 +82,10 @@ impl Runner for QueueRunner {
         self.runs.fetch_add(1, Ordering::SeqCst);
         let store = &tree.code.store;
         let flake = self.flaky.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
-        let bad = flake || store.entry(tree.repo, &tree.cs, "bad")?.is_some_and(|e| e.is_tree()) || store.entry(tree.repo, &tree.cs, &format!("bad-{}", check.name))?.is_some();
+        let bad = flake
+            || store.entry(tree.repo, &tree.cs, "bad")?.is_some_and(|e| e.is_tree())
+            || store.entry(tree.repo, &tree.cs, &format!("bad-{}", check.name))?.is_some()
+            || store.entry(tree.repo, &tree.cs, &format!("src/bad-{}", check.name))?.is_some();
         Ok(Check {
             status: if bad { CheckStatus::Failure } else { CheckStatus::Success },
             summary: Some(if bad { format!("{}: 1 test failed", check.name) } else { "ok".into() }),
@@ -1189,8 +1198,8 @@ async fn find_culprit_bisects_from_the_last_green_head() {
 async fn throughput_with_culprits() {
     let n: usize = std::env::var("CODE_QUEUE_N").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
     let runner = Arc::new(QueueRunner::default());
-    // `docs` reads only docs/, which no change here touches: roll CI skips it in every batch.
-    let a = queue_app("[checks.docs]\nimage = \"busybox\"\nrun = \"true\"\npaths = [\"docs/**\"]\n", runner.clone()).await;
+    // `docs` reads only README.md, which no change here touches: roll CI skips it in every batch.
+    let a = queue_app("[checks.docs]\nimage = \"busybox\"\nrun = \"true\"\npaths = [\"/README.md\"]\n", runner.clone()).await;
     let r = a.code.find_repo("acme", "api").unwrap();
     // Deterministic culprits: ~2%.
     let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
@@ -1655,4 +1664,166 @@ async fn a_flaky_failure_is_retried_once() {
     let ci = a.ok("GET", &format!("{P}/ci"), None).await;
     assert_eq!((ci["counters"]["ran"].as_u64(), ci["counters"]["retried"].as_u64()), (Some(4), Some(2)), "{ci}");
     assert_eq!(ci["rules"]["checks"]["ci"]["reuse"], true);
+}
+
+/// acme/api (post_merge) with these files landed and `runner` plugged in: the app, the repo and
+/// its head.
+async fn plain(runner: Arc<QueueRunner>, files: Value) -> (App, RepoRow, code_store::ChangesetId) {
+    let a = app(None);
+    a.repo("acme", "api").await;
+    a.code.set_runner(runner);
+    let v = a.ok("POST", &format!("{P}/land"), Some(json!({ "message": "init", "files": files }))).await;
+    let r = a.code.find_repo("acme", "api").unwrap();
+    let cs = a.code.store.resolve(&r.id, v["changeset"].as_str().unwrap()).unwrap().unwrap();
+    (a, r, cs)
+}
+
+async fn land_files(a: &App, r: &RepoRow, files: Value) -> code_store::ChangesetId {
+    let v = a.ok("POST", &format!("{P}/land"), Some(json!({ "message": "m", "files": files }))).await;
+    a.code.store.resolve(&r.id, v["changeset"].as_str().unwrap()).unwrap().unwrap()
+}
+
+/// Run a change's head's checks as roll CI does (the change stage), recording them on it.
+async fn check_change_head(a: &App, r: &RepoRow, runner: &QueueRunner, c: &Change) {
+    let settings = a.code.settings(r).await;
+    let cs = a.code.store.resolve(&r.id, &c.head).unwrap().unwrap();
+    let job = code_control::ci::Job { repo: r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: c.trusted, change: Some(c), base: None, only: None };
+    let report = |k: &Check| {
+        a.code.put_check(c, Some(&c.head), k).unwrap();
+    };
+    a.code.ci_check(&job, runner, &|| true, &report).await.unwrap();
+}
+
+fn queue_stage(base: code_store::ChangesetId, trusted: bool) -> code_control::queue::Under {
+    code_control::queue::Under { stage: code_control::ci::Stage::Queue, base: Some(base), trusted }
+}
+
+/// roll CI: a check skipped because what it `needs` failed never passes. On a change's head it
+/// stays unsatisfied (a required `test` keeps the change out of the queue); where a landing is
+/// decided `needs` only orders the checks, so `test` runs even while `build` is red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_needs_skip_never_lets_a_change_or_a_batch_through() {
+    let runner = Arc::new(QueueRunner::default());
+    let text = "[checks.build]\nimage = \"busybox\"\nrun = \"true\"\n[checks.test]\nimage = \"busybox\"\nrun = \"true\"\nneeds = [\"build\"]\n";
+    let (a, _, main) = plain(runner.clone(), json!({ "roll.toml": { "content": text }, "bad-build": { "content": "red\n" } })).await;
+    a.ok("PATCH", P, Some(json!({ "land_policy": "queue", "required_checks": ["test"] }))).await;
+    let r = a.code.find_repo("acme", "api").unwrap();
+    let c = a.code.change_or_404(&id(&change(&a, "breaks test", json!({ "bad-test": { "content": "x\n" } })).await)).unwrap();
+    check_change_head(&a, &r, &runner, &c).await;
+    let test = a.code.change_or_404(&c.id).unwrap().checks.into_iter().find(|k| k.name == "test").unwrap();
+    assert_eq!((test.status, test.decision.as_ref().map(|d| d.kind)), (CheckStatus::Skipped, Some(DecisionKind::Blocked)));
+    assert!(!test.satisfied());
+    let (s, v) = a.req("POST", &format!("/v1/code/changes/{}/enqueue", c.id), Some(json!({ "lane": "normal" })), None).await;
+    assert_ne!(s, StatusCode::ACCEPTED, "{v}");
+    assert!(v.to_string().contains("test (skipped)"), "{v}");
+
+    let settings = a.code.settings(&r).await;
+    let cs = a.code.store.resolve(&r.id, &c.head).unwrap().unwrap();
+    let res = a.code.test_at(&r, &settings, &cs, None, None, queue_stage(main, true)).await.unwrap();
+    let test = res.checks.iter().find(|k| k.name == "test").unwrap();
+    assert_eq!((test.status, test.decision.as_ref().map(|d| d.kind)), (CheckStatus::Failure, Some(DecisionKind::Run)), "it ran");
+    assert!(res.failed().contains("test"));
+}
+
+/// roll CI: a merge queue timeout that comes before any check was planned fails the batch: an
+/// empty result is never a pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queue_timeout_before_any_check_fails_the_batch() {
+    let runner = Arc::new(QueueRunner::default());
+    runner.plan_delay_ms.store(3000, Ordering::SeqCst);
+    let a = queue_app("[queue]\ntimeout = 1\n", runner).await;
+    let head = a.ok("GET", P, None).await["head"].as_str().unwrap().to_string();
+    let r = a.code.find_repo("acme", "api").unwrap();
+    a.code.db.set_last_green(&r.id, &head).unwrap();
+    let x = change(&a, "slow to plan", json!({ "x": { "content": "x\n" } })).await;
+    enqueue(&a, &x, "normal").await;
+    a.code.start_queues().unwrap();
+    let x = a.wait_change(&id(&x), "open").await;
+    assert_eq!(x["queue"]["state"], "ejected");
+    assert_eq!(x["queue"]["error"], "failed the queue's checks: timeout", "{x}");
+    assert!(x["queue"]["output"].as_str().unwrap().contains("ran out before its checks finished"), "{x}");
+    assert_eq!(a.code.head(&r).unwrap().map(|h| code_control::cs_id(&h)).as_deref(), Some(head.as_str()), "nothing landed");
+}
+
+/// roll CI: a `paths` pattern whose fixed part isn't in the tree (a typo) can never match, so
+/// its check counts as affected and runs, saying why; `GET …/ci` lists it as a problem.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paths_pattern_that_names_nothing_runs_its_check_and_says_so() {
+    let runner = Arc::new(QueueRunner::default());
+    let (a, r, main) = plain(runner.clone(), json!({ "roll.toml": { "content": toml("paths = [\"scr/**\"]\n") }, "src/a.rs": { "content": "a\n" } })).await;
+    let tip = land_files(&a, &r, json!({ "docs/a.md": { "content": "docs\n" } })).await;
+    let settings = a.code.settings(&r).await;
+    let res = a.code.test_at(&r, &settings, &tip, None, None, queue_stage(main, true)).await.unwrap();
+    let k = &res.checks[0];
+    assert_eq!(k.status, CheckStatus::Success);
+    let reason = &k.decision.as_ref().unwrap().reason;
+    assert!(reason.starts_with("runs: paths scr/** names nothing in this tree"), "{reason}");
+    let ci = a.ok("GET", &format!("{P}/ci"), None).await;
+    assert!(ci["problems"][0].as_str().unwrap().contains("[checks.ci] paths \"scr/**\""), "{ci}");
+}
+
+/// roll CI: what decides a landing never takes a change head's pass, even for the identical
+/// tree: the merge queue's tip and the default branch's head run the check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_landing_never_takes_a_change_heads_pass() {
+    let runner = Arc::new(QueueRunner::default());
+    let (a, r, main) = plain(runner.clone(), json!({ "roll.toml": { "content": toml("") } })).await;
+    let settings = a.code.settings(&r).await;
+    for (i, under) in [queue_stage(main, true), code_control::queue::Under::main()].into_iter().enumerate() {
+        let c = a.code.change_or_404(&id(&change(&a, "c", json!({ format!("x{i}"): { "content": "x\n" } })).await)).unwrap();
+        check_change_head(&a, &r, &runner, &c).await;
+        let before = runner.runs.load(Ordering::SeqCst);
+        let cs = a.code.store.resolve(&r.id, &c.head).unwrap().unwrap();
+        let k = a.code.test_at(&r, &settings, &cs, None, None, under).await.unwrap().checks.remove(0);
+        assert_eq!((k.status, k.decision.as_ref().map(|d| d.kind)), (CheckStatus::Success, Some(DecisionKind::Run)), "{:?}", under.stage);
+        assert_eq!(runner.runs.load(Ordering::SeqCst), before + 1);
+    }
+}
+
+/// roll CI: a batch holding a fork's change (approved to run) neither reads nor keeps a pass or
+/// history: a landing pass for the very same tree doesn't stand for its run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_holding_a_forks_change_reads_and_writes_no_pass_or_history() {
+    let runner = Arc::new(QueueRunner::default());
+    let a = queue_app("", runner.clone()).await;
+    let r = a.code.find_repo("acme", "api").unwrap();
+    let input = json!({ "title": "from a fork", "message": "fork", "files": { "f.txt": { "content": "f\n" } } });
+    let fork = a.code.create_change_as(&r, &Caller::Admin, &input, None, false).await.unwrap();
+    a.ok("POST", &format!("/v1/code/changes/{}/approve-run", fork.id), None).await;
+    let ours = change(&a, "ours", json!({ "o.txt": { "content": "o\n" } })).await;
+    a.ok("POST", &format!("/v1/code/changes/{}/enqueue", fork.id), Some(json!({ "lane": "normal" }))).await;
+    enqueue(&a, &ours, "normal").await;
+    a.code.start_queues().unwrap();
+    a.wait_change(&fork.id, "landed").await;
+    a.wait_change(&id(&ours), "landed").await;
+    let rows: i64 = a.code.db.sql().query_row("SELECT COUNT(*) FROM ci_results", [], |r| r.get(0)).unwrap();
+    let ci = a.ok("GET", &format!("{P}/ci"), None).await;
+    assert_eq!((rows, ci["checks"].as_array().unwrap().len()), (0, 0), "no pass, no history: {ci}");
+
+    // A landing pass of the head stands for a trusted run of it, never an untrusted one.
+    let head = a.code.head(&r).unwrap().unwrap();
+    let settings = a.code.settings(&r).await;
+    a.code.test_at(&r, &settings, &head, None, None, code_control::queue::Under::main()).await.unwrap();
+    let before = runner.runs.load(Ordering::SeqCst);
+    let k = a.code.test_at(&r, &settings, &head, None, None, queue_stage(head, false)).await.unwrap().checks.remove(0);
+    assert_eq!((k.decision.as_ref().map(|d| d.kind), runner.runs.load(Ordering::SeqCst)), (Some(DecisionKind::Run), before + 1));
+}
+
+/// roll CI: the default branch skips a check only when its inputs are those of its last pass
+/// there, never those of a run that failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_main_skip_never_skips_a_check_that_last_failed_on_main() {
+    let runner = Arc::new(QueueRunner::default());
+    let (a, r, m1) = plain(runner.clone(), json!({ "roll.toml": { "content": toml("paths = [\"src/**\"]\n") }, "src/a.rs": { "content": "a\n" } })).await;
+    let settings = a.code.settings(&r).await;
+    let main = code_control::queue::Under::main();
+    assert_eq!(a.code.test_at(&r, &settings, &m1, None, None, main).await.unwrap().checks[0].status, CheckStatus::Success);
+    let m2 = land_files(&a, &r, json!({ "src/bad-ci": { "content": "x\n" } })).await;
+    assert_eq!(a.code.test_at(&r, &settings, &m2, None, None, main).await.unwrap().checks[0].status, CheckStatus::Failure);
+    // Nothing under src/ changed since the failure: it still runs (and still fails).
+    let m3 = land_files(&a, &r, json!({ "docs/a.md": { "content": "docs\n" } })).await;
+    let before = runner.runs.load(Ordering::SeqCst);
+    let k = a.code.test_at(&r, &settings, &m3, None, None, main).await.unwrap().checks.remove(0);
+    assert_eq!((k.status, k.decision.as_ref().map(|d| d.kind)), (CheckStatus::Failure, Some(DecisionKind::Run)));
+    assert_eq!(runner.runs.load(Ordering::SeqCst), before + 1);
 }

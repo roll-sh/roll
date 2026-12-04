@@ -202,6 +202,7 @@ pub(super) async fn check_run(code: &Code, hub: &Hub, c: &Change, check: &Check)
             DecisionKind::Run if d.retried => format!("{}: retried once (flaky)", check.name),
             DecisionKind::Run => check.name.clone(),
             DecisionKind::Skipped => format!("{}: skipped", check.name),
+            DecisionKind::Blocked => format!("{}: not run (a check it needs didn't pass)", check.name),
             DecisionKind::Reused => format!("{}: reused a pass on the same inputs", check.name),
             DecisionKind::TestedTree => format!("{}: this tree already passed", check.name),
             DecisionKind::Deferred => format!("{}: deferred to {}", check.name, if d.stage.as_deref() == Some("queue") { "the merge queue" } else { "the post-merge run" }),
@@ -210,8 +211,13 @@ pub(super) async fn check_run(code: &Code, hub: &Hub, c: &Change, check: &Check)
     };
     let mut text: Vec<String> = check.decision.iter().filter(|d| d.kind == DecisionKind::Run).map(|d| d.reason.clone()).collect();
     if let Some(d) = &check.diagnosis {
-        let look: Vec<String> = d.look_at.iter().map(|l| format!("- `{}`: {}", l.path, l.why)).collect();
-        text.push(format!("**A model's read ({}), not a verdict:** {} {}\n\n{}", d.model, d.what, d.cause, look.join("\n")));
+        // Model output: in a fenced block, where nothing in it can make a link or an image.
+        let mut body = format!("{}\n{}", d.what, d.cause);
+        for l in &d.look_at {
+            body.push_str(&format!("\n- {}: {}", l.path, l.why));
+        }
+        let body = body.replace('`', "'");
+        text.push(format!("A model's read, not a verdict:\n\n```text\n{body}\n```"));
     }
     let text = (!text.is_empty()).then(|| text.join("\n\n"));
     let output = check.summary.as_ref().map(|s| CheckOutput { title, summary: s.clone(), text });

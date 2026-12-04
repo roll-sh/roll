@@ -208,7 +208,10 @@ pub fn parse(text: &str) -> Result<Settings, String> {
 /// Whether `p` is a `paths` pattern roll keeps: 1 to 200 characters, no control characters, and
 /// no negation (narrow the list instead).
 pub fn path_pattern_ok(p: &str) -> bool {
-    (1..=200).contains(&p.len()) && !p.starts_with('!') && !p.chars().any(char::is_control) && crate::review::pattern::Pattern::new(p).is_some()
+    // `.` and `..` name nothing a tree holds: such a pattern would never match, and its check
+    // would be skipped for ever.
+    let dots = p.split('/').any(|s| s == "." || s == "..");
+    (1..=200).contains(&p.len()) && !p.starts_with('!') && !dots && !p.chars().any(char::is_control) && crate::review::pattern::Pattern::new(p).is_some()
 }
 
 /// Validate the CI keys of every `[checks.*]` table (`paths`, `needs`, `reuse`; the rest are
@@ -226,7 +229,7 @@ pub fn ci(checks: &toml::Table, raw: Option<RawCi>) -> Result<CiSettings, String
         };
         let paths = strings("paths")?;
         if paths.len() > MAX_PATHS || !paths.iter().all(|p| path_pattern_ok(p)) {
-            return Err(format!("{FILE} {at}: paths is at most {MAX_PATHS} path patterns (gitignore-style, no !negation)"));
+            return Err(format!("{FILE} {at}: paths is at most {MAX_PATHS} path patterns (gitignore-style, no !negation, no . or .. segments)"));
         }
         let needs = strings("needs")?;
         if let Some(bad) = needs.iter().find(|n| *n == name || !checks.contains_key(n.as_str())) {
@@ -360,6 +363,8 @@ mod tests {
             ("[queue]\nchecks = [\"\"]\n", "check name"),
             ("[checks.a]\npaths = \"src\"\n", "paths"),
             ("[checks.a]\npaths = [\"!src/**\"]\n", "paths"),
+            ("[checks.a]\npaths = [\"./src/**\"]\n", "no . or .."),
+            ("[checks.a]\npaths = [\"src/../x\"]\n", "no . or .."),
             ("[checks.a]\nneeds = [\"b\"]\n", "needs"),
             ("[checks.a]\nneeds = [\"b\"]\n[checks.b]\nneeds = [\"a\"]\n", "circle"),
             ("[checks.a]\nreuse = 1\n", "reuse"),

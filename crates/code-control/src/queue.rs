@@ -101,8 +101,10 @@ impl Under {
 }
 
 impl TestResult {
+    /// Every check that didn't pass: failed, cancelled, left unfinished, or skipped for any
+    /// reason but untouched inputs. An empty or partial result is never a pass.
     pub fn failed(&self) -> BTreeSet<String> {
-        self.checks.iter().filter(|k| k.status == CheckStatus::Failure).map(|k| k.name.clone()).collect()
+        self.checks.iter().filter(|k| !k.satisfied()).map(|k| k.name.clone()).collect()
     }
 }
 
@@ -1000,14 +1002,31 @@ impl Code {
         };
         let job = Job { repo: r, settings, stage: under.stage, cs: *cs, trusted: under.trusted, change: None, base: under.base, only: required.as_ref() };
         let timeout = Duration::from_secs(settings.queue.timeout_s);
+        let ran_out = format!("the merge queue's timeout ({}s) ran out", settings.queue.timeout_s);
+        let failure = |name: String, summary: String| Check {
+            name,
+            status: CheckStatus::Failure,
+            source: "runner".into(),
+            url: None,
+            summary: Some(summary),
+            started_at: None,
+            finished_at: Some(now()),
+            decision: None,
+            diagnosis: None,
+        };
         let mut checks = match tokio::time::timeout(timeout, self.ci_check(&job, &*runner, &|| true, &report)).await {
             Ok(checks) => checks?,
+            // An empty or partial result is never a pass: what didn't finish fails, and so does
+            // a timeout that came before any check was even planned.
             Err(_) => {
                 let mut all = running.lock().clone();
                 for k in all.iter_mut().filter(|k| !k.status.finished()) {
                     k.status = CheckStatus::Failure;
-                    k.summary = Some(format!("the merge queue's timeout ({}s) ran out", settings.queue.timeout_s));
+                    k.summary = Some(ran_out.clone());
                     k.finished_at = Some(now());
+                }
+                if !all.iter().any(|k| k.status == CheckStatus::Failure) {
+                    all.push(failure("timeout".into(), format!("{ran_out} before its checks finished")));
                 }
                 all
             }
@@ -1015,17 +1034,7 @@ impl Code {
         if let Some(required) = &required {
             let missing: Vec<String> = required.iter().filter(|n| !checks.iter().any(|k| &k.name == *n)).cloned().collect();
             for name in missing {
-                checks.push(Check {
-                    name,
-                    status: CheckStatus::Failure,
-                    source: "runner".into(),
-                    url: None,
-                    summary: Some(format!("required by the merge queue, but {FILE} doesn't declare it")),
-                    started_at: None,
-                    finished_at: Some(now()),
-                    decision: None,
-                    diagnosis: None,
-                });
+                checks.push(failure(name, format!("required by the merge queue, but {FILE} doesn't declare it")));
             }
         }
         set_view(&checks);

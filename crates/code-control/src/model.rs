@@ -274,12 +274,13 @@ pub struct LookAt {
 }
 
 impl Check {
-    /// Whether it counts for a rule that requires it: passed, or skipped because the paths it
-    /// reads didn't change. A check left to a later stage hasn't passed anything yet.
+    /// Whether it counts for a rule that requires it: passed, or skipped because the rule proves
+    /// the paths it reads are untouched. A check left to a later stage, or not run because a
+    /// check it needs failed, hasn't passed anything.
     pub fn satisfied(&self) -> bool {
         match self.status {
             CheckStatus::Success => true,
-            CheckStatus::Skipped => !self.decision.as_ref().is_some_and(|d| d.kind == DecisionKind::Deferred),
+            CheckStatus::Skipped => self.decision.as_ref().is_none_or(|d| d.kind == DecisionKind::Skipped),
             _ => false,
         }
     }
@@ -308,8 +309,11 @@ pub struct Decision {
 pub enum DecisionKind {
     /// It runs (the reason says what made it).
     Run,
-    /// Nothing it reads changed, or a check it needs failed.
+    /// Nothing it reads changed: the only skip that counts as passed.
     Skipped,
+    /// Not run on a change's head because a check it needs didn't pass. Never passed: where a
+    /// landing is decided (the queue, the default branch) it runs anyway.
+    Blocked,
     /// A pass on the same inputs stands for it.
     Reused,
     /// This exact tree already passed it (the merge queue's batch, or a change's head).
@@ -324,6 +328,7 @@ impl DecisionKind {
         match self {
             DecisionKind::Run => "run",
             DecisionKind::Skipped => "skipped",
+            DecisionKind::Blocked => "blocked",
             DecisionKind::Reused => "reused",
             DecisionKind::TestedTree => "tested_tree",
             DecisionKind::Deferred => "deferred",

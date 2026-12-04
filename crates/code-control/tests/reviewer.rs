@@ -2364,6 +2364,10 @@ async fn a_failed_check_gets_a_models_diagnosis() {
 async fn paths_rules_are_suggested_as_a_roll_toml_to_open() {
     let t = setup(|_, _| {}).await;
     ok(&t.a, "POST", "/v1/code/repos/acme/api/land", Some(json!({ "message": "ci", "files": { "roll.toml": { "content": CI_TOML } } }))).await;
+    // Off until the owner turns roll's model features on: nothing is spent.
+    let (s, _) = call(&t.a, "POST", "/v1/code/repos/acme/api/ci/suggest", None, Some(ROOT)).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    ok(&t.a, "PATCH", "/v1/code/repos/acme/api/reviewer", Some(json!({ "enabled": true, "auto_review": false }))).await;
     t.m.set(|s, _| {
         s.system().starts_with("You help a repository run each CI check").then(|| {
             let paths = json!(["src/**", "/Cargo.lock", "!src/gen/**", "nowhere/**"]);

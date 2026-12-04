@@ -6,7 +6,8 @@ recorded on the check:
 | Decision | Status | When |
 | --- | --- | --- |
 | `run` | the run's own | Something the check reads changed, or nothing settled it. |
-| `skipped` | `skipped` | Nothing under its `paths` changed, or a check it `needs` didn't pass. |
+| `skipped` | `skipped` | Nothing under its `paths` changed. The only skip that counts as passed. |
+| `blocked` | `skipped` | On a change's head, a check it `needs` didn't pass, so it didn't run. Never counts as passed. |
 | `reused` | `success` | A pass on the same inputs stands for it. |
 | `tested_tree` | `success` | This exact tree already passed it: the merge queue's batch, or a change's head. |
 | `deferred` | `skipped` | History says it won't fail here, and a later stage runs it before (or right after) the tree lands. |
@@ -46,9 +47,14 @@ reuse_hours = 24     # how long a pass may stand for another run (1-168)
 - `paths`: what the check reads, as gitignore-style patterns (like `[preview] watch`). The check
   runs only when one of them changed. With no `paths`, the check always runs. A pattern without a
   `/` matches at any depth: `Cargo.lock` means every `Cargo.lock`, and `/Cargo.lock` means only the
-  root one.
-- `needs`: checks that run first. If one of them fails, this check is skipped. `needs` must not
-  form a cycle.
+  root one. `.` and `..` segments are refused (they name nothing a tree holds). A pattern whose fixed
+  part isn't in the tree under test (a typo like `scr/**`, or the wrong case) can never match, so
+  its check counts as affected and runs, and its reason names the pattern. `GET …/ci` lists such
+  patterns under `problems`.
+- `needs`: checks that run first. On a change's head, if one of them doesn't pass, this check
+  doesn't run (`blocked`), and that never counts as passed. Where a landing is decided (the merge
+  queue, the default branch), `needs` only orders the checks: the dependent check still runs. A red
+  `build` on main can't let a batch land with `test` never run. `needs` must not form a cycle.
 - `reuse`: whether a pass on the same inputs may stand for a run. Default: `true`.
 
 The rules are always read from `roll.toml` at the head of the default branch, never from the
@@ -110,9 +116,17 @@ head's tree passed them, because a change head's pass is the wrong class.
 Checks the queue doesn't run (`[queue] checks` names fewer than every check) still run after
 landing, unless something else settles them.
 
-A head whose checks are all settled is never checked out. roll reads `roll.toml` from the store,
-the tree ids of a few directories, and a handful of rows. On a queue repo, the post-merge run of a
-landed batch costs no work tree at all.
+A head whose checks are all settled never reaches the runner. roll reads `roll.toml` from the
+store, the tree ids of a few directories, and a handful of rows. On a queue repo, the post-merge
+run of a landed batch costs no plan, sync or sandbox at all.
+
+An error while deciding always means "run it", never "skip" or "reuse". A tree id that can't be
+derived gives no identity, so there is no reuse, nothing is stored, and the tested-tree rule
+doesn't apply. The same goes for paths that can't be read, or a pass lookup that fails. Likewise,
+an empty or partial result is never a pass. A merge queue run that times out fails every check
+that hadn't finished. If it timed out before any check was planned, it fails with a `timeout`
+check. On the default branch, anything that didn't pass, including a cancelled run, counts against
+it.
 
 ## Reusing a result
 
@@ -137,7 +151,8 @@ What the identity doesn't cover is the `paths` contract itself. A check that rea
 its `paths`, the network, or a moving image tag (`rust:1`) can pass on inputs that later fail.
 Three things limit this:
 
-- Passes expire after `[ci] reuse_hours` (default 24).
+- Passes expire after `[ci] reuse_hours` (default 24). Each check keeps its newest 256 passes of
+  each class; older ones are pruned in the background, away from the run's path.
 - Only passes are reused. Failures always run again.
 - `reuse = false` opts a check out of reuse entirely. That includes the tested-tree rule, so the
   check runs after landing too.
@@ -191,8 +206,16 @@ branch), and a retry while landing reads only the landing counts. A flaky change
 earn a retry that lets a batch through.
 
 A retry that passes makes the check `success` with `retried: true`. Its summary begins "flaky: it
-failed, then passed on a retry", followed by the reason. A retry that fails leaves the failure,
-marked as retried. A check is never retried twice.
+failed, then passed on a retry", followed by the reason, the retry's output tail and the first
+run's. A retry that fails leaves the failure, marked as retried. A check is never retried twice.
+
+A retry can't feed itself:
+
+- Its own pass isn't counted as a flake.
+- A pass that needed a retry is never reused and never recorded as the default branch's last pass.
+- Retries are bounded. Once retries have hidden 3 failures of a check within 24 hours, it isn't
+  retried any more until they age out. It shows as failing, with "flaky: 3 retries hid failures
+  since …" in its summary.
 
 ### Deferring
 
@@ -243,10 +266,11 @@ people, and it never decides what runs or lands.
   don't fit are named, not cut silently. The answer is clipped to a sentence, a short cause and
   five places. It's kept only while the change is still at that head and the check still failed,
   and a new run of the check clears it. On GitHub it appears under the check run's text, marked as
-  a model's read. A fork's change gets none, because its output is its author's text and its cost
+  a model's read and set in a fenced block, so nothing in it can make a link or an image. A fork's change gets none, because its output is its author's text and its cost
   would be the owner's.
-- **Suggesting rules.** `POST /v1/code/repos/{owner}/{repo}/ci/suggest` (writers) asks for `paths`
-  for the default branch's checks that have none. The model gets each check's image and command,
+- **Suggesting rules.** `POST /v1/code/repos/{owner}/{repo}/ci/suggest` (writers; 422 while the
+  repo's reviewer is off, the same switch as diagnoses) asks for `paths` for the default branch's
+  checks that have none. The model gets each check's image and command,
   the path prefixes whose changes failed it (from its history), and an outline of the tree: the
   root and each top-level directory, 300 entries at most. roll keeps only patterns it accepts whose
   fixed part exists at the head. It writes them into `roll.toml` and returns the file as a change's

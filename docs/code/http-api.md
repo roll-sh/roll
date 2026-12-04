@@ -172,7 +172,7 @@ POST /land  {base, message, files…, ref?, bypass?} | {changeset, ref?, bypass?
 Check   = {name, status: "queued" | "running" | "success" | "failure" | "cancelled" | "skipped",
            source: "runner" | "external" | "github", url: string | null, summary: string | null,
            started_at: number | null, finished_at: number | null,
-           decision?: {kind: "run" | "skipped" | "reused" | "tested_tree" | "deferred", reason: string,
+           decision?: {kind: "run" | "skipped" | "blocked" | "reused" | "tested_tree" | "deferred", reason: string,
                        from?: string /* reused, tested_tree: the changeset whose pass stands (cs_…) */,
                        stage?: "change" | "queue" | "main" /* deferred: who runs it instead; reused: where the pass came from */,
                        retried?: true /* failed, flaky by its history, ran once more */}
@@ -301,7 +301,7 @@ GET  /v1/code/repos/{owner}/{repo}/audit → AuditEntry[]   writers; newest firs
 GET  /v1/code/repos/{owner}/{repo}/ci → Ci                readable by whoever can read the repo
 POST /v1/code/repos/{owner}/{repo}/ci/suggest → {suggestions: [{check, paths, why}], files: {"roll.toml": {content}} | null, model, note}
                                                           writers; a model's paths rules for checks without one, as a change's
-                                                          `files`; nothing applied. 422: no roll.toml, no model, past the cap
+                                                          `files`; nothing applied. 422: the reviewer is off, no roll.toml, no model, past the cap
 
 Queue = {repo /* full name */, policy: "post_merge" | "queue",
          state: "idle" | "paused" | "testing" | "bisecting" | "landing", paused: bool,
@@ -322,7 +322,8 @@ Ci    = {repo, counters: {ran, skipped, reused, tested_tree, deferred, retried,
          checks: [{name, runs, failures, flakes, mean_ms, flaky: bool, last_main_pass: string | null,
                    prefixes: [{prefix, runs, failures}] /* most failures first, 20 at most */}],
          rules: {select: "all" | "auto", reuse_hours, checks: {[name]: {paths: string[], needs: string[], reuse: bool}}},
-         error: string | null}    /* docs/code/ci-decisions.md */
+         error: string | null,
+         problems: string[] /* paths patterns whose fixed part isn't on the default branch: their checks always run */}    /* docs/code/ci-decisions.md */
 Entry = {id, change, number, title, author, position: number | null, lane, state: EntryState, error: string | null,
          output: string | null, batch: string | null, enqueued_at, enqueued_by: string | null, finished_at: number | null}
 AuditEntry = {id, at, actor, action: "queue_bypass" | "queue_pause" | "queue_resume" | "queue_lane" | "approve_run"

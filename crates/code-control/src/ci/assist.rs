@@ -128,6 +128,10 @@ impl Code {
     /// its outline and the checks' history, as the `roll.toml` they'd make. Nothing is applied:
     /// the answer's `files` is a change's input for a person or an agent to open.
     pub async fn ci_suggest(&self, r: &RepoRow) -> Result<Value> {
+        // The owner's switch for roll's model features, as for a diagnosis: off, nothing is spent.
+        if !self.reviewer_settings(r).await.0.enabled {
+            return Err(Error::Unprocessable(format!("roll's model features are off for {}: turn its reviewer on (PATCH …/reviewer {{\"enabled\": true}})", r.full_name())));
+        }
         let head = self.head(r)?.ok_or_else(|| Error::Unprocessable(format!("{} has no commits", r.default_branch)))?;
         let text = match self.roll_toml_at(&r.id, &head).await? {
             super::RollTomlAt::Text(t) => t,
