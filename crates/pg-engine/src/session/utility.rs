@@ -837,7 +837,14 @@ impl Session {
         let mut ctas_types = Vec::new();
         // EXPLAIN DECLARE: the cursor's plan (`bound_as`).
         let mut declare = false;
-        match inner(&q).cloned() {
+        // (Which statement it explains, asked of the tree where it is: only one read as
+        // another statement below is copied to take it apart.)
+        let rewritten = match inner(&q) {
+            Some(NodeEnum::ExecuteStmt(_) | NodeEnum::CreateTableAsStmt(_) | NodeEnum::DeclareCursorStmt(_)) => true,
+            Some(NodeEnum::SelectStmt(sel)) => crate::sql::binder::ast::select_into(sel).is_some(),
+            _ => false,
+        };
+        match rewritten.then(|| inner(&q).cloned()).flatten() {
             Some(NodeEnum::ExecuteStmt(e)) => {
                 let (p, v) = self.prepared_args(&e)?;
                 q = p
@@ -893,12 +900,13 @@ impl Session {
             }
             _ => {}
         }
+        // (The statement's tree goes into its Prepared: read from there after, not copied.)
         let p = match &prepared {
             Some(p) => p.clone(),
             None => Arc::new(Prepared {
                 sql: String::new(),
                 offset: 0,
-                stmt: Some(q.clone()).into(),
+                stmt: Some(std::mem::take(&mut q)).into(),
                 // (Bound parameters make a custom plan below, as BuildCachedPlan's
                 // boundParams do: partitions pruned and NULL comparisons folded at planning.)
                 param_types: param_types.to_vec(),
@@ -906,6 +914,10 @@ impl Session {
                 plans: Default::default(),
                 lit: None,
             }),
+        };
+        let q = match &*p.stmt {
+            Some(tree) if prepared.is_none() => tree,
+            _ => &q,
         };
         if !p.is_query() {
             // ExplainOneUtility: EXPLAIN EXECUTE of a prepared utility statement (a CALL
