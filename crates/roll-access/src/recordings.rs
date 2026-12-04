@@ -7,6 +7,10 @@
 //!   and what it answered are one value, sealed by roll-mcp's gateway with `ROLL_SECRET_KEY`,
 //!   bound to the upstream and the record ([`bound`]): it opens as no other record's, nor as an
 //!   upstream's credential. Nothing here opens it.
+//! - **Sensitive data, by kind.** A record keeps what the call's sensitive-data detectors found in
+//!   what it sent and what it answered as kinds and counts ([`Recording::sensitive`]), in the
+//!   clear beside the rest of what a list shows: never a value or where it was. A record written
+//!   before they were kept, or of a call made with a person's own sign-in, has none.
 //! - **Bounded.** A record's content is cut by the gateway to [`CONTENT_MAX`]; an upstream's
 //!   records together stay under [`TOTAL_MAX`], the oldest going first, in the write that adds one.
 //! - **Retention.** Each record expires [`Recording::expires_at`] (its time and the upstream's
@@ -19,6 +23,7 @@
 use crate::{Access, Error, Result, new_id};
 use code_sql::{OptionalExtension, params};
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS mcp_upstream_recordings (
@@ -45,6 +50,13 @@ CREATE TABLE IF NOT EXISTS mcp_upstream_recordings (
 CREATE INDEX IF NOT EXISTS mcp_upstream_recordings_at ON mcp_upstream_recordings (upstream_id, at);
 CREATE INDEX IF NOT EXISTS mcp_upstream_recordings_expires ON mcp_upstream_recordings (expires_at);
 ";
+
+/// Columns that came after the table: added where it's older.
+pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
+    // What the call's detectors found, `{kind: count}` as JSON ([`Recording::sensitive`]): NULL
+    // for a record kept before it was, or of a person's own call.
+    db.add_column("mcp_upstream_recordings", "sensitive", "TEXT")
+}
 
 /// What a record holds of a call's arguments and answer, at most (the gateway cuts to it).
 pub const CONTENT_MAX: usize = 256 << 10;
@@ -99,6 +111,11 @@ pub struct Recording {
     pub bytes: i64,
     /// Bytes of the content cut to fit [`CONTENT_MAX`].
     pub cut_bytes: i64,
+    /// What the call's sensitive-data detectors found in what it sent and what it answered
+    /// together, `{kind: count}` (`{}`: nothing): kinds and counts, never a value. Left out for a
+    /// record kept before they were, and for a call made with a person's own sign-in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sensitive: Option<BTreeMap<String, u64>>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -123,6 +140,7 @@ pub struct NewRecording<'a> {
     pub duration_ms: i64,
     pub audit: Option<&'a str>,
     pub cut_bytes: i64,
+    pub sensitive: Option<&'a BTreeMap<String, u64>>,
     pub sealed: &'a str,
 }
 
@@ -133,7 +151,7 @@ pub enum Whose<'a> {
     Own { grant: Option<&'a str>, person: Option<&'a str> },
 }
 
-const COLUMNS: &str = "id, upstream_id, at, expires_at, kind, name, method, grant_id, user_id, by_operator, outcome, status, duration_ms, audit_id, bytes, cut_bytes";
+const COLUMNS: &str = "id, upstream_id, at, expires_at, kind, name, method, grant_id, user_id, by_operator, outcome, status, duration_ms, audit_id, bytes, cut_bytes, sensitive";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Recording> {
     Ok(Recording {
@@ -151,6 +169,7 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Recording> {
         audit: r.get(13)?,
         bytes: r.get(14)?,
         cut_bytes: r.get(15)?,
+        sensitive: r.get::<_, Option<String>>(16)?.and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
@@ -193,11 +212,12 @@ impl Access {
     /// records go until they hold at most [`TOTAL_MAX`]. Whether it was kept.
     pub fn keep_recording(&self, r: &NewRecording<'_>) -> Result<bool> {
         let bytes = r.sealed.len() as i64;
+        let sensitive = r.sensitive.map(|s| serde_json::json!(s).to_string());
         self.store.db.write(|c| {
             let days: Option<Option<i64>> = c.query_row("SELECT rec_days FROM mcp_upstreams WHERE id = ?", [r.upstream], |x| x.get(0)).optional()?;
             let Some(Some(days)) = days else { return Ok::<_, Error>(false) };
             c.execute(
-                &format!("INSERT INTO mcp_upstream_recordings ({COLUMNS}, sealed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+                &format!("INSERT INTO mcp_upstream_recordings ({COLUMNS}, sealed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
                 params![
                     r.id,
                     r.upstream,
@@ -215,6 +235,7 @@ impl Access {
                     r.audit,
                     bytes,
                     r.cut_bytes,
+                    sensitive,
                     r.sealed
                 ],
             )?;
@@ -257,7 +278,7 @@ impl Access {
     pub fn recording(&self, upstream: &str, id: &str) -> Result<Option<(Recording, String)>> {
         let now = self.store.db.now_ms()?;
         Ok(self.store.db.read(|c| {
-            c.query_row(&format!("SELECT {COLUMNS}, sealed FROM mcp_upstream_recordings WHERE upstream_id = ? AND id = ? AND expires_at > ?"), params![upstream, id, now], |r| Ok((row(r)?, r.get(16)?))).optional()
+            c.query_row(&format!("SELECT {COLUMNS}, sealed FROM mcp_upstream_recordings WHERE upstream_id = ? AND id = ? AND expires_at > ?"), params![upstream, id, now], |r| Ok((row(r)?, r.get(17)?))).optional()
         })?)
     }
 

@@ -88,9 +88,10 @@ Repo = {
           queue_batch: number /* changes in the merge queue's batch being tested now; 0 when none */}
 }
 GET    /v1/code/repos?owner= → Repo[]
-POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken; a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub)
+POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken, or the old name of a renamed repo a project's required previews rules hold (the error names it); a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub)
 GET    /v1/code/repos/{owner}/{repo} → Repo     an old name answers 301 with Location and {redirect: "owner/new"} (404 to callers who can't read the repo)
 PATCH  /v1/code/repos/{owner}/{repo} {name?, description?, visibility?, land_policy?, required_checks?, default_branch?} → Repo
+       409 when `name` is taken, as for POST
 DELETE /v1/code/repos/{owner}/{repo} → 204
 GET    /v1/code/search?q=&kinds=&limit= → {results: [{id /* chg_… | wi_… */, title, url, kind: "change" | "work_item", repo, number, state,
                                                text /* a snippet */, outside, updated_at}

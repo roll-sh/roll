@@ -151,3 +151,52 @@ it("plays a shadow root with its styles inside it", () => {
   expect(styles()).toEqual([".card { padding: 4px; }", ".card { border: 1px solid; }"]);
   expect(doc.querySelector("body > div")?.shadowRoot).toBeNull();
 });
+
+/** A sheet many shadow roots adopt (Lit's, Shoelace's: one a component class) comes once: one
+ * root's `<style>` has its text and the others name it. Each root plays with the text, and a
+ * change to the sheet, sent once, reaches every root from its moment on. */
+it("plays a sheet shared by shadow roots from one copy, and its changes in each", () => {
+  const doc = new DOMParser().parseFromString(shell(ORIGIN), "text/html");
+  const before = "button { color: red; }";
+  const after = "button { color: red; }\n.late { color: blue; }";
+  const recording: Recording = {
+    v: 1,
+    path: "/",
+    at: 2000,
+    events: [
+      {
+        k: "snap",
+        t: 0,
+        w: 1280,
+        h: 800,
+        x: 0,
+        y: 0,
+        nodes: [
+          { i: 1, p: 0, n: "html" },
+          { i: 2, p: 1, n: "body" },
+          { i: 3, p: 2, n: "sl-button" },
+          { i: 4, p: 3, r: 1 },
+          { i: 5, p: 4, n: "button" },
+          { i: 6, p: 4, n: "style", a: { "data-roll-adopted": "" } },
+          { i: 7, p: 6, x: before },
+          // Text under an element in a `<style>` isn't its sheet, and never reaches a copy.
+          { i: 12, p: 6, n: "b" },
+          { i: 13, p: 12, x: "@import url(https://evil.example/x.css);" },
+          { i: 8, p: 2, n: "sl-button" },
+          { i: 9, p: 8, r: 1 },
+          { i: 10, p: 9, n: "button" },
+          { i: 11, p: 9, n: "style", a: { "data-roll-adopted": "", "data-roll-same": "6" } },
+        ],
+      },
+      { k: "mut", t: 1000, text: [[7, after]] },
+    ],
+  };
+  const stage = new Stage(doc, recording, ORIGIN);
+  const sheets = () => [...doc.querySelectorAll("sl-button")].map((b) => b.shadowRoot?.querySelector("style")?.firstChild?.textContent);
+  stage.seek(500);
+  expect(sheets()).toEqual([before, before]);
+  stage.seek(1500);
+  expect(sheets()).toEqual([after, after]);
+  stage.seek(200);
+  expect(sheets()).toEqual([before, before]);
+});

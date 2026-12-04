@@ -1003,6 +1003,10 @@ pub enum AuditCmd {
         /// Also write the rows checked to this file: an export `--file` checks later.
         #[arg(long, conflicts_with = "file")]
         save: Option<std::path::PathBuf>,
+        /// With `--file`: exit 0 even when the last rows aren't signed by a digest yet. They're
+        /// still reported as unsigned: the file alone can't vouch for them (compare a sink's copy).
+        #[arg(long, requires = "file")]
+        allow_unsigned_tail: bool,
     },
     /// The chain's head, roll's digest keys and the newest digests. Save it (`--json`) to check an
     /// export with later (`verify --jwks`).
@@ -1022,7 +1026,7 @@ fn audit_keys(doc: &Value) -> roll_secrets_chain::Keys {
 }
 
 /// `roll mcp audit verify`: an export (or the server's rows, page by page) walked here.
-async fn verify_audit(api: &Api, json_out: bool, since: Option<String>, file: Option<std::path::PathBuf>, jwks: Option<std::path::PathBuf>, save: Option<std::path::PathBuf>) -> anyhow::Result<()> {
+async fn verify_audit(api: &Api, json_out: bool, since: Option<String>, file: Option<std::path::PathBuf>, jwks: Option<std::path::PathBuf>, save: Option<std::path::PathBuf>, allow_unsigned_tail: bool) -> anyhow::Result<()> {
     use roll_secrets_chain::access::{CHAIN, ExportRow, check_head};
     let saved = match &jwks {
         Some(f) => Some(serde_json::from_str::<Value>(&std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?).with_context(|| format!("{} isn't JSON", f.display()))?),
@@ -1103,12 +1107,35 @@ async fn verify_audit(api: &Api, json_out: bool, since: Option<String>, file: Op
     }
     let skipped = walk.skipped;
     let v = walk.finish();
+    // An export's rows after its last signed digest are chained but unsigned: whoever holds the
+    // file could rewrite them and their hashes (or add some), so the file alone can't vouch for
+    // them. As `roll secrets audit verify --file` (#1855). The server's own log is checked
+    // against its head instead.
+    let unsigned = match (file.is_some(), v.through, v.head) {
+        (true, Some(through), Some(head)) if head > through => Some((through + 1, head)),
+        (true, None, Some(head)) => Some((v.from.unwrap_or(1), head)),
+        _ => None,
+    };
+    let mut out = serde_json::to_value(&v)?;
+    if let Some((first, last)) = unsigned {
+        out["unsigned"] = serde_json::json!({ "from": first, "to": last });
+    }
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&v)?);
+        println!("{}", serde_json::to_string_pretty(&out)?);
     } else if skipped > 0 {
         println!("{skipped} rows before the first digest weren't checked");
     }
-    crate::secrets::report_verification(&serde_json::to_value(&v)?, json_out)
+    crate::secrets::report_verification(&out, json_out)?;
+    if let Some((first, last)) = unsigned {
+        let what = format!("rows #{first}–#{last} aren't signed by a digest yet: the file alone can't vouch for them, so compare them with a sink's copy of the log");
+        if !allow_unsigned_tail {
+            bail!("{what} (--allow-unsigned-tail accepts them unchecked)");
+        }
+        if !json_out {
+            println!("{what}");
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -2120,7 +2147,7 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
                 println!("approvals are also posted to {} in {}; decided there by {}", s(&v["chat"]["channel"]), s(&v["chat"]["install"]), who.join(", "));
             }
         }
-        Mcp::Audit { what: Some(AuditCmd::Verify { since, file, jwks, save }), .. } => return verify_audit(api, json_out, since, file, jwks, save).await,
+        Mcp::Audit { what: Some(AuditCmd::Verify { since, file, jwks, save, allow_unsigned_tail }), .. } => return verify_audit(api, json_out, since, file, jwks, save, allow_unsigned_tail).await,
         Mcp::Audit { what: Some(AuditCmd::Digests { limit }), .. } => {
             let d = api.get(&format!("/v1/access/audit/digests?limit={limit}")).await?;
             if json_out {

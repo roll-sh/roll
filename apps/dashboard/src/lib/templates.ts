@@ -20,6 +20,8 @@ export interface Template {
   blurb: string;
   /** What it makes beside the service. */
   with: string;
+  /** A database run as a service (MySQL): the Add list offers it among the databases, not as an app. */
+  database?: boolean;
   rollToml: string;
 }
 
@@ -31,7 +33,7 @@ export const TEMPLATES: Template[] = [
   { id: "metabase", name: "Metabase", blurb: "Dashboards over your data", with: "Postgres", rollToml: metabase },
   { id: "mattermost", name: "Mattermost", blurb: "Team chat", with: "Postgres and a volume", rollToml: mattermost },
   { id: "listmonk", name: "Listmonk", blurb: "Newsletters and mailing lists", with: "Postgres", rollToml: listmonk },
-  { id: "mysql", name: "MySQL", blurb: "MySQL 8.4, private to the project", with: "a volume, backed up daily", rollToml: mysql },
+  { id: "mysql", name: "MySQL", blurb: "MySQL 8.4, private to the project", with: "a volume, backed up daily", rollToml: mysql, database: true },
 ];
 
 export const template = (id: string | undefined): Template | undefined => TEMPLATES.find((t) => t.id === id);

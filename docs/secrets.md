@@ -232,7 +232,9 @@ tarballs, and checks the x86_64 build on every pull request that touches `crates
   still set by name (never on its command line), and roll exits with its exit code. Ctrl-C and
   Ctrl-Break reach the command from the console themselves, so roll doesn't pass them on; closing
   the console, logging off or shutting down ends the command (Windows has no SIGTERM to pass).
-  `--watch` restarts the command by ending it at once rather than after a SIGTERM.
+  `--watch` restarts the command by ending it at once rather than after a SIGTERM: the command
+  runs in a job object (kill on close), so ending it ends what it started too (`npm.cmd`'s node),
+  and so does roll exiting.
 - **What refuses, and says so**: `roll secrets mount` (a named pipe on Windows can't be opened as a
   file: run the tool with `roll run` instead), `roll agent login` and `roll agent up` (roll code
   agents' daemon runs on Linux and macOS, or in WSL; `roll agent automation` works), and `roll
@@ -1168,7 +1170,8 @@ roll previews (docs/previews.md) makes one environment per change or pull reques
 environment is a first-class kind, built to be cheap:
 
 - It has a **base** (a standard environment, e.g. `staging`). It stores only its overrides: a key it
-  doesn't set is read from the base, at the same path, at read time. Creating one copies nothing, so
+  doesn't set is read from the base, at the same path, at read time, except one tagged `no-inherit`
+  ("Keys kept to their environment"). Creating one copies nothing, so
   creating or deleting hundreds is a few rows each.
 - It carries **labels** (`{"change": "chg_42", "pr": "117"}`, keys and values of `[a-z0-9_.-]`, up
   to 16) and an optional **expiry**. It is deleted when it expires (its leases are revoked first),
@@ -1873,7 +1876,12 @@ A link is `{kind, ref, field, mode, options}`:
   credential, stores it as the secret's value (encrypted, versioned), and can **rotate** it, on
   demand or every `rotate_days`. Rotation issues a new credential, makes it the current version, and
   revokes the previous one after `grace_minutes` (default 60), so running services have time to
-  pick up the new value. With `rotate_window` (as AWS Secrets Manager's schedule window: `"sun
+  pick up the new value. A product that knows every consumer runs on the new one (roll apps, once
+  its instances have restarted) ends the previous version sooner, in process
+  (`Secrets::retire_previous_now`, no route): as the maker of what asks, with a rotation's `write`,
+  it makes that version's retirement due now and revokes it after its transaction. Any key holding
+  the credential names it (a pair's either key), the current version is refused (400), asking again
+  changes nothing, and the audit row (`secrets.rotate`) names the key only. With `rotate_window` (as AWS Secrets Manager's schedule window: `"sun
   02:00-04:00"`, `"mon,thu 22:00-01:00"`, `"daily 03:00-05:00"`; UTC, at least an hour, ending past
   midnight on the next day), a due rotation waits for the window to open and runs inside it, so a
   credential changes only when you expect it to; `next_due` says when that is. A window goes with
@@ -4205,6 +4213,23 @@ it.
   read it.
 - A key is `plain` or `sensitive`, never both (400). Sensitive is for good, so a sensitive key never
   becomes plain, and a promote that carries `plain` onto a sensitive key drops it.
+
+### Keys kept to their environment (no-inherit)
+
+A key tagged `no-inherit` (`roll secrets set DB_URL … --tag no-inherit`) stays in its environment:
+an environment based on this one (an ephemeral environment's base, "Ephemeral environments") doesn't
+inherit it, as if the base didn't have it. roll apps keeps a service's links (`/services/<id>`) this
+way, so a preview based on production never gets production's credentials through the base.
+- It's left out where a read follows the base, before anything is read, issued or decrypted for it,
+  so values, resolves, reveals, digests, listings, syncs and exports of the based environment all
+  agree. A person's own value over the key is kept to the environment too.
+- It only narrows who reads the key, so any writer may set it.
+- It's for good, like `sensitive`: only deleting the key takes it off. A write or a batch that
+  drops the tag is refused (400), and a promote or a product's chosen tags carry it over.
+- **Imports keep their own rules:** a folder that imports this one still gets the key. An import
+  is a choice made where both folders are readable (a reader never gets a key through an import
+  of a folder it couldn't read), and another project's share carries only stored values, never a
+  link or a reference. To keep a key out of an import, keep it out of the imported folder.
 ### Encryption keys
 Encryption as a service, as Vault's Transit engine and Infisical's KMS give: an app sends data and
 gets ciphertext back under a named key that never leaves roll, so it can keep encrypted fields (card
@@ -4441,8 +4466,21 @@ roll completions bash|zsh|fish|powershell
   being read (or re-read, or newly referenced) is still a change, never folded into what it
   compares against. After a change it reads only what changed (`…/values/delta`, "Delta reads"),
   merged into what it holds. The message names the folders that moved (`production:/ changed`). A change
-  that doesn't resolve keeps the running command. A live link's resource rotated through roll
+  that doesn't resolve, or whose read fails (no answer, a 5xx), keeps the running command and is
+  read again: 1 s, doubling up to `--interval`, each wait with jitter, until it arrives (what it
+  compares against moves only once a read worked). A live link's resource rotated through roll
   moves the digest of every folder that links it (a password changed outside roll can't).
+  - **A restart stops the whole command.** On Linux and macOS the command runs in a process group
+    of its own, and the SIGTERM (then SIGKILL after 10 s, to whatever is left) goes to the group,
+    so a server behind `sh -c`, `npm` or a Procfile runner stops and frees its port before the new
+    one starts. Run from a terminal, the group gets the terminal's foreground, as a shell's job
+    does: it reads the terminal (a dev server's shortcuts), Ctrl-C reaches it, and Ctrl-Z stops it
+    and roll together (`fg` resumes both).
+  - **A refused token ends it.** A 401 (the token revoked, suspended or unknown), or a 403 saying
+    it was revoked or expired, from a poll, a read or a lease's renewal stops the command (its
+    group) and roll exits non-zero, saying the token was refused: the process it fed doesn't
+    outlive it. Anything else (no answer, a 5xx, a refusal of one read) keeps it running and
+    trying. `roll secrets render --watch` does the same, its file left as it was.
 - `roll secrets edit` opens the folder's own keys as a `.env` in `$EDITOR` (a 0600 file under
   `$XDG_RUNTIME_DIR` when there is one, removed after) and applies what changed as one change
   (`import` with `replace`: a removed line deletes its key; linked and personal keys aren't in the
@@ -6190,8 +6228,9 @@ written, so shell snippets in the file survive. The values are read through the 
 With `--watch` it keeps running, like `roll run --watch`: it checks the environment's digest every
 `--interval` seconds (default 5), renders again when it changes, and replaces the file whole (a
 file beside it, then a rename, so a reader never sees half of one) only when the text changed;
-then `--exec "systemctl reload nginx"` runs through `sh -c`. A render that fails (a key deleted)
-leaves the last good file in place and says why. Dynamic credentials' leases are renewed every 10
+then `--exec "systemctl reload nginx"` runs through `sh -c`. A render that fails (a key deleted, a
+read with no answer) leaves the last good file in place, says why, and is tried again as `roll run
+--watch`'s reads are (1 s doubling up to `--interval`); a refused token (401) ends it non-zero. Dynamic credentials' leases are renewed every 10
 minutes.
 
 ### Finding a key

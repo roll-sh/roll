@@ -6903,67 +6903,76 @@ async fn render_watch(c: &Client<'_>, env: &str, file: &str, tpl: &str, out: &st
     // gave them (a second render would read and issue everything again).
     let mut last = digests_since(c, &Digests::new(), &follow).await;
     let mut follow: Vec<String> = follow.into_keys().collect();
+    let every = std::time::Duration::from_secs(interval.max(1));
     let mut renew = tokio::time::interval_at(tokio::time::Instant::now() + RENEW_EVERY, RENEW_EVERY);
+    // A change whose read failed: read again at the deadline, backing off.
+    let mut retry: Option<(Digests, tokio::time::Instant)> = None;
+    let mut backoff = Backoff::new(every);
     loop {
-        tokio::select! {
+        let at = retry.as_ref().map_or_else(tokio::time::Instant::now, |r| r.1);
+        let now = tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
             _ = renew.tick(), if !leases.is_empty() => {
                 // Each lease at its own project (a reference may read another one's).
                 for l in &leases {
                     if let Err(e) = c.call(Method::POST, &format!("{l}/renew"), None).await {
+                        refused_ends_watch(&e)?;
                         eprintln!("roll secrets render: couldn't renew lease {l} ({e})");
                     }
                 }
+                continue;
             }
-            now = next_digests(c, &follow, &last, std::time::Duration::from_secs(interval.max(1))) => {
-                let now = match now {
-                    Ok(d) => d,
-                    Err(e) => {
-                        eprintln!("roll secrets render: couldn't check {} ({e}); {out} stays as it is", c.at.env);
-                        continue;
-                    }
-                };
-                if now == last {
+            _ = tokio::time::sleep_until(at), if retry.is_some() => retry.take().map(|r| r.0).unwrap_or_default(),
+            now = next_digests(c, &follow, &last, every), if retry.is_none() => match now {
+                Ok(d) if d != last => d,
+                Ok(_) => continue,
+                Err(e) => {
+                    refused_ends_watch(&e)?;
+                    eprintln!("roll secrets render: couldn't check {} ({e}); {out} stays as it is", c.at.env);
                     continue;
                 }
-                let which = moved(c, &last, &now);
-                last = now.clone();
-                let (next, next_leases, next_follow) = match render_env(c, env, file, tpl, true).await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        eprintln!("roll secrets render: {which} changed, but {e}; {out} stays as it is");
-                        continue;
-                    }
-                };
-                leases = next_leases;
-                // As this read's answers gave them; references may have changed.
-                last = digests_since(c, &now, &next_follow).await;
-                follow = next_follow.into_keys().collect();
-                if next == text {
-                    continue;
-                }
-                replace_private(out, &next)?;
-                text = next;
-                eprintln!("roll secrets render: {which} changed, wrote {out}");
-                if let Some(cmd) = exec {
-                    #[cfg(windows)]
-                    let mut c = tokio::process::Command::from(crate::sys::shell(cmd));
-                    #[cfg(not(windows))]
-                    let mut c = {
-                        let mut c = tokio::process::Command::new("sh");
-                        c.arg("-c").arg(cmd);
-                        c
-                    };
-                    for k in crate::sys::roll_credentials(&|_| false) {
-                        c.env_remove(k);
-                    }
-                    let ran = c.status().await;
-                    match ran {
-                        Ok(st) if st.success() => {}
-                        Ok(st) => eprintln!("roll secrets render: {cmd} exited with {st}"),
-                        Err(e) => eprintln!("roll secrets render: running {cmd}: {e}"),
-                    }
-                }
+            },
+        };
+        let which = moved(c, &last, &now);
+        // `last` moves only once the read worked: a failed one is tried again.
+        let (next, next_leases, next_follow) = match render_env(c, env, file, tpl, true).await {
+            Ok(r) => r,
+            Err(e) => {
+                refused_ends_watch(&e)?;
+                let wait = backoff.next();
+                eprintln!("roll secrets render: {which} changed, but {e}; {out} stays as it is, trying again in {}", secs(wait));
+                retry = Some((now, tokio::time::Instant::now() + wait));
+                continue;
+            }
+        };
+        backoff.reset();
+        leases = next_leases;
+        // As this read's answers gave them; references may have changed.
+        last = digests_since(c, &now, &next_follow).await;
+        follow = next_follow.into_keys().collect();
+        if next == text {
+            continue;
+        }
+        replace_private(out, &next)?;
+        text = next;
+        eprintln!("roll secrets render: {which} changed, wrote {out}");
+        if let Some(cmd) = exec {
+            #[cfg(windows)]
+            let mut c = tokio::process::Command::from(crate::sys::shell(cmd));
+            #[cfg(not(windows))]
+            let mut c = {
+                let mut c = tokio::process::Command::new("sh");
+                c.arg("-c").arg(cmd);
+                c
+            };
+            for k in crate::sys::roll_credentials(&|_| false) {
+                c.env_remove(k);
+            }
+            let ran = c.status().await;
+            match ran {
+                Ok(st) if st.success() => {}
+                Ok(st) => eprintln!("roll secrets render: {cmd} exited with {st}"),
+                Err(e) => eprintln!("roll secrets render: running {cmd}: {e}"),
             }
         }
     }
@@ -7665,8 +7674,9 @@ async fn run_env(c: &Client<'_>, at: &At, r: &Run, held: &mut Option<Value>) -> 
     let v = match (read, &r.fallback) {
         (Ok(Ok(v)), _) => v,
         // Refused (a revoked token, no such environment): never the fallback.
-        (Ok(Err((status, message))), _) if !status.is_server_error() => bail!("{message}"),
-        (Ok(Err((_, message))), None) => bail!("{message}"),
+        // As the status it was, so a watch can tell its token refused (`refused_ends_watch`).
+        (Ok(Err((status, message))), _) if !status.is_server_error() => return Err(crate::ApiStatus { status, message, code: None }.into()),
+        (Ok(Err((status, message))), None) => return Err(crate::ApiStatus { status, message, code: None }.into()),
         (Err(e), None) => return Err(e),
         (Err(e), Some(_)) if !no_answer(&e) => return Err(e),
         // No answer, or rolld failing: start from the last values fetched, saying so.
@@ -8052,7 +8062,7 @@ async fn run_masked(r: &Run, env: &[Var], streams: crate::mask::Streams) -> anyh
                 run.drain().await;
                 crate::mask::exit_as(status);
             }
-            sig = signals.next() => crate::mask::Signals::pass(&mut run.child, sig),
+            sig = signals.next() => run.signal(sig),
         }
     }
 }
@@ -8088,51 +8098,74 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
     // Dynamic credentials outlive their first lease: renewed every 10 minutes while it runs.
     let mut renew = tokio::time::interval_at(tokio::time::Instant::now() + RENEW_EVERY, RENEW_EVERY);
     let mut signals = crate::mask::Signals::new()?;
+    // A change whose read failed: read again at the deadline, backing off.
+    let mut retry: Option<(Digests, tokio::time::Instant)> = None;
+    let mut backoff = Backoff::new(every);
     loop {
         let mut run = spawn_masked(r, &env, streams)?;
+        // A refusal of roll's token (revoked, suspended, expired) ends the command and roll.
+        macro_rules! refused {
+            ($e:expr) => {
+                if let Err(why) = refused_ends_watch($e) {
+                    run.stop().await;
+                    run.drain().await;
+                    return Err(anyhow::anyhow!("{why}; stopped {}", r.command[0]));
+                }
+            };
+        }
         loop {
-            tokio::select! {
+            let deadline = retry.as_ref().map_or_else(tokio::time::Instant::now, |r| r.1);
+            let now = tokio::select! {
                 status = run.child.wait() => {
                     let status = status?;
                     run.drain().await;
                     crate::mask::exit_as(status);
                 }
-                // Passed on: the command's exit ends roll.
-                sig = signals.next() => crate::mask::Signals::pass(&mut run.child, sig),
+                // Passed on to its group: the command's exit ends roll.
+                sig = signals.next() => {
+                    run.signal(sig);
+                    continue;
+                }
                 _ = renew.tick(), if !leases.is_empty() => {
                     for l in &leases {
                         if let Err(e) = c.call(Method::POST, &format!("{l}/renew"), None).await {
+                            refused!(&e);
                             eprintln!("roll run: couldn't renew lease {l} ({e})");
                         }
                     }
+                    continue;
                 }
-                now = next_digests(c, &follow, &last, every) => {
-                    let now = match now {
-                        Ok(d) => d,
-                        Err(e) => {
-                            eprintln!("roll run: couldn't check {} ({e}); still running", at.env);
-                            continue;
-                        }
-                    };
-                    if now == last {
+                _ = tokio::time::sleep_until(deadline), if retry.is_some() => retry.take().map(|r| r.0).unwrap_or_default(),
+                now = next_digests(c, &follow, &last, every), if retry.is_none() => match now {
+                    Ok(d) if d != last => d,
+                    Ok(_) => continue,
+                    Err(e) => {
+                        refused!(&e);
+                        eprintln!("roll run: couldn't check {} ({e}); still running", at.env);
                         continue;
                     }
-                    let which = moved(c, &last, &now);
-                    last = now.clone();
-                    match run_env(c, at, r, &mut held).await {
-                        Ok((next, next_leases, next_follow)) => {
-                            eprintln!("roll run: {which} changed, restarting {}", r.command[0]);
-                            env = next;
-                            leases = next_leases;
-                            // As this read's answers gave them; references may have changed.
-                            last = digests_since(c, &now, &next_follow).await;
-                            follow = next_follow.into_keys().collect();
-                            stop(&mut run.child).await;
-                            run.drain().await;
-                            break;
-                        }
-                        Err(e) => eprintln!("roll run: {which} changed, but {e}; keeping the running command"),
-                    }
+                },
+            };
+            let which = moved(c, &last, &now);
+            // `last` moves only once the read worked: a failed one is tried again.
+            match run_env(c, at, r, &mut held).await {
+                Ok((next, next_leases, next_follow)) => {
+                    eprintln!("roll run: {which} changed, restarting {}", r.command[0]);
+                    backoff.reset();
+                    env = next;
+                    leases = next_leases;
+                    // As this read's answers gave them; references may have changed.
+                    last = digests_since(c, &now, &next_follow).await;
+                    follow = next_follow.into_keys().collect();
+                    run.stop().await;
+                    run.drain().await;
+                    break;
+                }
+                Err(e) => {
+                    refused!(&e);
+                    let wait = backoff.next();
+                    eprintln!("roll run: {which} changed, but {e}; keeping the running command, trying again in {}", secs(wait));
+                    retry = Some((now, tokio::time::Instant::now() + wait));
                 }
             }
         }
@@ -8142,17 +8175,50 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
 /// How often `roll run --watch` renews its dynamic credentials' leases.
 const RENEW_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// SIGTERM, and SIGKILL if it hasn't exited after 10 seconds (on Windows, TerminateProcess at once).
-async fn stop(child: &mut tokio::process::Child) {
-    #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        // SAFETY: kill(2) on our own child's pid.
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-        if tokio::time::timeout(std::time::Duration::from_secs(10), child.wait()).await.is_ok() {
-            return;
-        }
+/// A watch's waits after failed reads: 1 s doubling up to its interval, each with jitter (between
+/// half and all of it), as the runtime clients' watches back off.
+struct Backoff {
+    next: std::time::Duration,
+    cap: std::time::Duration,
+}
+
+impl Backoff {
+    const FIRST: std::time::Duration = std::time::Duration::from_secs(1);
+
+    fn new(cap: std::time::Duration) -> Backoff {
+        Backoff { next: Self::FIRST, cap: cap.max(Self::FIRST) }
     }
-    let _ = child.kill().await;
+
+    fn next(&mut self) -> std::time::Duration {
+        use std::hash::{BuildHasher, Hasher};
+        let base = self.next.min(self.cap);
+        self.next = (base * 2).min(self.cap);
+        let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
+        base / 2 + base.mul_f64((random % 1000) as f64 / 2000.0)
+    }
+
+    fn reset(&mut self) {
+        self.next = Self::FIRST;
+    }
+}
+
+/// A wait as people read it: `1.4 s`.
+fn secs(d: std::time::Duration) -> String {
+    format!("{:.1} s", d.as_secs_f64())
+}
+
+/// A watch ends when rolld refuses roll's token itself: a 401 (revoked, suspended, unknown), or a
+/// 403 that says it was revoked or has expired. Anything else (no answer, a 5xx, a refusal of one
+/// read) keeps it running and trying. The error says what happened, for roll to exit with.
+fn refused_ends_watch(e: &anyhow::Error) -> anyhow::Result<()> {
+    let refusal = e.chain().filter_map(|c| c.downcast_ref::<crate::ApiStatus>()).find(|s| {
+        let said = format!("{} {}", s.code.as_deref().unwrap_or_default(), s.message).to_lowercase();
+        s.status == reqwest::StatusCode::UNAUTHORIZED || (s.status == reqwest::StatusCode::FORBIDDEN && (said.contains("revoked") || said.contains("expired")))
+    });
+    match refusal {
+        Some(s) => Err(anyhow::anyhow!("roll's token was refused ({}: {}): it can't follow changes any more", s.status.as_u16(), s.message)),
+        None => Ok(()),
+    }
 }
 
 /// `roll secrets cas acme …`: a CA's ACME directory, bindings and pre-authorization.

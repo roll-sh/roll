@@ -26,7 +26,8 @@
 // else under `<html>`.
 //
 // An open shadow root is a node of its own under its host (`r: 1`), with its DOM, its `<style>`s
-// and its adopted sheets (`<style>`s last in it), heard by the same observer; one attached later
+// and its adopted sheets (`<style>`s last in it; a sheet many roots adopt has its text once, the
+// others name that copy), heard by the same observer; one attached later
 // (`attachShadow`, wrapped) is sent at the next flush. Masking crosses into it: a region's host
 // masks what's in its shadow root, and a node slotted into a masked region is masked. A closed
 // shadow root isn't recorded: keeping it would hand it to whatever the page put on the builtins
@@ -62,9 +63,11 @@
   // A node's parent, a shadow root's being its host.
   const parentOf = (n) => n.parentNode || (n.nodeType === 11 && n.host) || null;
   // Whether text in `n` is masked: by an element it's in, across shadow roots, or by the slot it
-  // shows in. Whether `node` is left out, by its ancestors.
+  // shows in. One walk up the composed tree (a slotted node's slot, not its parent: the host is
+  // above the slot anyway), so slots nested in slots cost their depth, not twice that each level.
+  // Whether `node` is left out, by its ancestors.
   const hidden = (n) => {
-    for (let e = n; e; e = parentOf(e)) if ((e.nodeType === 1 && region(e)) || (e.assignedSlot && hidden(e.assignedSlot))) return true;
+    for (let e = n; e; e = e.assignedSlot || parentOf(e)) if (e.nodeType === 1 && region(e)) return true;
     return false;
   };
   const slotted = (n) => !!n.assignedSlot && hidden(n.assignedSlot);
@@ -311,13 +314,19 @@
   // import's): sent again as their `<style>`'s text at the next flush.
   const dirty = new Set();
   // Each recorded root's adopted sheets (the document's, a shadow root's) as they were last sent,
-  // `[sheet, id, text id]` each: `<style>`s last under `<html>` or in the shadow root (they cascade
-  // after its other sheets), made again when the list changes. A sheet adopted by many roots is a
-  // copy in each, each counted against the CSS budget.
+  // `{sheet, id, tid, root, from}` each: `<style>`s last under `<html>` or in the shadow root (they
+  // cascade after its other sheets), made again when the list changes. A sheet many roots adopt
+  // (Lit's and Shoelace's: one a component class, in every instance) has its text once, in the
+  // first root that's sent it (`shared`: the sheet's entry there); every other root's `<style>` is
+  // empty and names it (`data-roll-same`, `from`), and the player copies the text. When that root
+  // is gone, the next root sent has the text; one whose `from` is gone keeps the text it was
+  // played with, and is made again (with whichever has the text now) when the sheet changes.
   const adopted = new Map();
+  let shared = new WeakMap();
+  const alive = (h) => (h.root === document || h.root.host.isConnected) && !!adopted.get(h.root)?.includes(h);
   const moved = (root) => {
     const now = root.adoptedStyleSheets || [], was = adopted.get(root);
-    return now.length !== was.length || was.some(([sheet], i) => sheet !== now[i]);
+    return now.length !== was.length || was.some(({ sheet }, i) => sheet !== now[i]);
   };
   const adoptedMoved = () => {
     for (const root of [...adopted.keys()]) {
@@ -333,32 +342,49 @@
     if (!parent) return;
     const list = [];
     for (const sheet of root.adoptedStyleSheets || []) {
-      const s = cssOf(sheet), id = next++, tid = next++;
+      const h = shared.get(sheet), id = next++;
+      if (h && alive(h)) {
+        into.push({ i: id, p: parent, n: "style", a: { "data-roll-adopted": "", "data-roll-same": String(h.id) } });
+        list.push({ sheet, id, tid: 0, root, from: h });
+        continue;
+      }
+      const s = cssOf(sheet), tid = next++, me = { sheet, id, tid, root, from: null };
       into.push({ i: id, p: parent, n: "style", a: said(s, { "data-roll-adopted": "" }) });
       into.push({ i: tid, p: id, x: s.text ?? "" });
-      list.push([sheet, id, tid]);
+      list.push(me);
+      shared.set(sheet, me);
     }
     adopted.set(root, list);
   };
+  const adoptedAgain = (root, e) => {
+    for (const { id } of adopted.get(root)) e.rm.push(id);
+    adoptedNodes(root, e.add);
+  };
   // What changed through the CSSOM, into mutation `e`: each changed sheet's rules again (a sheet
-  // now past its budget keeps the text it had, and says so), and a root's adopted sheets made
-  // again when they're other ones.
+  // now past its budget keeps the text it had, and says so), once for an adopted one however many
+  // roots have it, and a root's adopted sheets made again when they're other ones (or name a copy
+  // that's gone, of a sheet that changed).
   const restyle = (e) => {
     const again = (id, tid, s) => {
       e.attr.push([id, "data-roll-skipped", s.why ?? null]);
       if (s.text !== undefined) e.text.push([tid, s.text]);
     };
+    // A shadow root taken out with its host is forgotten (put back, it's walked again).
+    for (const root of [...adopted.keys()]) if (root !== document && !root.host.isConnected) adopted.delete(root);
+    const orphans = new Set();
     for (const sheet of dirty) {
       const el = sheet.ownerNode;
       if (el) { if (el.isConnected && styles.has(el) && !out(el)) again(ids.get(el), styles.get(el), sheetText(el)); }
-      else for (const list of adopted.values()) for (const [s, id, tid] of list) if (s === sheet) again(id, tid, cssOf(sheet));
+      else
+        for (const [root, list] of adopted)
+          for (const a of list) {
+            if (a.sheet !== sheet) continue;
+            if (!a.from) again(a.id, a.tid, cssOf(sheet));
+            else if (!alive(a.from)) orphans.add(root);
+          }
     }
     dirty.clear();
-    for (const root of [...adopted.keys()]) {
-      if (!moved(root)) continue;
-      for (const [, id] of adopted.get(root)) e.rm.push(id);
-      adoptedNodes(root, e.add);
-    }
+    for (const root of [...adopted.keys()]) if (orphans.has(root) || moved(root)) adoptedAgain(root, e);
   };
   // Shadow roots heard (observed, their events listened to), and hosts that attached one since
   // the last flush.
@@ -416,6 +442,7 @@
     const nodes = [];
     cssLeft = CSS_ALL;
     adopted.clear();
+    shared = new WeakMap();
     attached.clear();
     walk(document.documentElement, 0, 0, false, nodes);
     adoptedNodes(document, nodes);
