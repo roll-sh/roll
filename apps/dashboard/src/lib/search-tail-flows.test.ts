@@ -17,8 +17,8 @@ function cluster(shards = 1) {
   let bytes = 0;
   // Newest first, as the searches read them (sorted again only after an add).
   let sorted: Doc[] | null = null;
-  const add = (id: string, t: number, at: number, shard = 0) => {
-    docs.push({ _index: "logs-a", _id: id, t, doc: next[shard]++, shard, at, fields: { [TF]: [String(t)] } });
+  const add = (id: string, t: number, at: number, shard = 0, index = "logs-a") => {
+    docs.push({ _index: index, _id: id, t, doc: next[shard]++, shard, at, fields: { [TF]: [String(t)] } });
     sorted = null;
   };
   /** The body's bounds, read once a request: numeric `gte`/`lte`, the ahead bound, the view's now-15m. */
@@ -35,12 +35,13 @@ function cluster(shards = 1) {
     searches++;
     const text = typeof body === "string" ? body : JSON.stringify(body);
     bytes = Math.max(bytes, text.length);
-    const ids = /"ids":\{"values":(\[[^\]]*\])\}/.exec(text);
-    const out = new Set<string>(ids ? (JSON.parse(ids[1]) as string[]) : []);
+    // `must_not`: per index, its `_index` and `ids`; an `ids` clause of its own matches every index.
+    const out = new Set<string>([...text.matchAll(/\{"term":\{"_index":"([^"]+)"\}\},\{"ids":\{"values":(\[[^\]]*\])\}\}/g)].flatMap((m) => (JSON.parse(m[2]) as string[]).map((id) => `${m[1]}/${id}`)));
+    const anyIndex = new Set<string>([...text.matchAll(/"must_not":\[\{"ids":\{"values":(\[[^\]]*\])\}\}\]/g)].flatMap((m) => JSON.parse(m[1]) as string[]));
     const ok = bounds(text);
     sorted ??= [...docs].sort((a, b) => b.t - a.t || b.doc - a.doc || a.shard - b.shard);
     const hs: Doc[] = [];
-    for (const d of sorted) if (ok(d) && !out.has(d._id) && hs.push(d) >= LIVE_BATCH) break;
+    for (const d of sorted) if (ok(d) && !out.has(hitKey(d)) && !anyIndex.has(d._id) && hs.push(d) >= LIVE_BATCH) break;
     return hs;
   };
   const count = async (body: Record<string, unknown>) => {
@@ -169,6 +170,17 @@ it("a drain's traffic, 4 instances × 50 lines/s batched each second: every line
   const r = await follow(c, polls(40));
   expect({ showableLost: r.showableLost, gaps: r.gapsMade }).toEqual({ showableLost: 0, gaps: 0 });
   expect(r.reqPerPoll).toBeLessThanOrEqual(4);
-  // 500 shown ids and up to 300 read in the poll: well under the cluster's 10 MB, and 65,536 terms.
+  // 500 shown ids and up to 300 read in the poll: about 20 KB with real ids, well under the
+  // node's 100 MB body limit and the 10,000 ids an index's `max_result_window` allows by default.
   expect(r.maxBody).toBeLessThan(20_000);
+}, 20_000);
+
+it("an id that repeats in another of the view's indices is another line: both show", async () => {
+  const c = cluster();
+  for (let i = 0; i < 200; i++) {
+    c.add(String(i), 1_000 + i * 50, 1_000 + i * 50 + 100, 0, "orders-a");
+    c.add(String(i), 1_000 + i * 50 + 25, 1_000 + i * 50 + 125, 0, "orders-b");
+  }
+  const r = await follow(c, polls(8));
+  expect({ lost: r.lost.length, gaps: r.gapsMade }).toEqual({ lost: 0, gaps: 0 });
 });

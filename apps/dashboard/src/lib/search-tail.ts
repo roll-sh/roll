@@ -7,8 +7,10 @@
  * cluster's clock. The ahead bound stays under the overlap, so a host whose clock runs fast can't
  * lift the cursor past everyone else's lines.
  *
- * Every page leaves out the rows already shown by id (`must_not: ids`, at most 500 plus the ones
- * read earlier in the poll, about 20 KB), so each page is simply "the newest lines not shown yet":
+ * Every page leaves out the rows already shown, by index and id (a `must_not` clause per index:
+ * `_index` and `ids`, so another index's document of the same id still shows; at most 500 ids
+ * plus the 300 read earlier in the poll, about 20 KB), so each page is simply "the newest lines
+ * not shown yet":
  * new lines above the cursor and late ones below it alike, with no cursor to page by (no
  * `search_after`, no `_doc`, whose numbers are per shard and change when segments merge). A drain's
  * batch lands after its lines' own times, and nothing a search can sort by follows arrival, so
@@ -72,16 +74,20 @@ const ms = (t: number) => Math.floor(t);
 
 /**
  * The body of one page of a poll: the view's own query and range, up to [`LIVE_AHEAD`], from
- * `floor` on when something was shown (the first poll reads the range's newest), the documents
- * `exclude` names (ids) left out, newest first. `nanos`: the time field is `date_nanos` in some of
- * the view's indices.
+ * `floor` on when something was shown (the first poll reads the range's newest), the documents in
+ * `exclude` left out (one clause per index: an id repeated in another of the view's indices is
+ * another document), newest first. `nanos`: the time field is `date_nanos` in some of the view's
+ * indices. roll bounds an `ids` query's values by the index's `max_result_window` (10,000 unless
+ * lowered): Live sends at most 800.
  */
-export function tailBody(s: Filters, tf: string, floor: number | null, nanos = false, exclude: string[] = []): Record<string, unknown> {
+export function tailBody(s: Filters, tf: string, floor: number | null, nanos = false, exclude: Pick<TailHit, "_index" | "_id">[] = []): Record<string, unknown> {
   const from = floor !== null && Number.isFinite(floor) ? [{ range: { [tf]: { gte: ms(floor), format: "epoch_millis" } } }] : [];
   const view = viewQuery({ ...s, timeField: tf }, [{ range: { [tf]: { lte: LIVE_AHEAD } } }, ...from]);
+  const byIndex = new Map<string, string[]>();
+  for (const h of exclude) byIndex.set(h._index, [...(byIndex.get(h._index) ?? []), h._id]);
+  const notShown = [...byIndex].map(([index, ids]) => ({ bool: { filter: [{ term: { _index: index } }, { ids: { values: ids } }] } }));
   return {
-    // A copy: the poll goes on adding to its list.
-    query: exclude.length ? { bool: { filter: [view], must_not: [{ ids: { values: [...exclude] } }] } } : view,
+    query: notShown.length ? { bool: { filter: [view], must_not: notShown } } : view,
     size: LIVE_BATCH,
     sort: [{ [tf]: { order: "desc", unmapped_type: "date", ...(nanos ? { numeric_type: "date_nanos" } : {}) } }],
     fields: timeValue(tf),
@@ -132,7 +138,7 @@ export async function pollTail<H extends TailHit>(
   const oldestKept = shown.reduce((n, h) => Math.min(n, hitTime(h, tf)), Infinity);
   const floor = shown.length >= LIVE_ROWS ? Math.max(newest - LIVE_OVERLAP_MS, oldestKept + 1) : newest - LIVE_OVERLAP_MS;
   const known = new Set(shown.map(hitKey));
-  const exclude = shown.filter((h) => hitTime(h, tf) >= floor).map((h) => h._id);
+  const exclude: Pick<TailHit, "_index" | "_id">[] = shown.filter((h) => hitTime(h, tf) >= floor);
   const hits: H[] = [];
   for (let pages = 1; pages <= LIVE_PAGES; pages++) {
     const page = await search(tailBody(s, tf, floor, nanos, exclude));
@@ -141,7 +147,7 @@ export async function pollTail<H extends TailHit>(
       if (known.has(k)) continue;
       known.add(k);
       hits.push(h);
-      exclude.push(h._id);
+      exclude.push(h);
     }
     if (page.length < LIVE_BATCH) return { hits, gap: null };
   }
@@ -221,11 +227,12 @@ export function addGap(gaps: ShownGap[], gap: TailGap, id: string): ShownGap[] {
   return [...gaps.filter((g) => !near.includes(g)), merged];
 }
 
-/** The gaps worth a row: those with a row kept below them (one with nothing older kept has gone
- * with the 500 cap). */
+/** The gaps worth a row: those whose whole range is still among the rows kept (the oldest kept
+ * row is no newer than the gap's start). Once the 500 cap cuts into a gap, it goes: rows it
+ * counted as shown would have left, and its count with them. */
 export const keepGaps = <H extends TailHit>(gaps: ShownGap[], rows: H[], tf: string) => {
   const oldest = rows.reduce((n, h) => Math.min(n, hitTime(h, tf)), Infinity);
-  return gaps.filter((g) => oldest < g.to);
+  return gaps.filter((g) => oldest <= g.from);
 };
 
 /**

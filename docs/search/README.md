@@ -2987,15 +2987,19 @@ deterministic (#396).
      time, from 10 s before the newest row shown (once 500 rows are kept, nothing older than the
      oldest of them) up to `now+5s` on the cluster's clock. The ahead bound stays under the
      overlap, so a host whose clock runs fast can't lift the cursor past everyone else's lines.
-     - Every page leaves out the rows already shown by id (`must_not: ids`: at most 500 plus the
-       ones the poll has read, under 20 KB), so each page is "the newest lines not shown yet",
-       new and late alike. There's no cursor to page by: no `search_after`, and no `_doc`, whose
-       numbers are per shard and change when segments merge.
+     - Every page leaves out the rows already shown, by index and id (a `must_not` clause per
+       index, `_index` and `ids`, so another index's document of the same id still shows: at most
+       500 ids plus the 300 the poll has read, about 20 KB), so each page is "the newest lines not
+       shown yet", new and late alike. There's no cursor to page by: no `search_after`, and no
+       `_doc`, whose numbers are per shard and change when segments merge. roll bounds an `ids`
+       query by the index's `max_result_window` (10,000 by default): Live needs it at 1,000 or
+       more on the view's indices.
      - A poll reads at most 4 pages. One whose last page is still full has left lines unread: a
        gap, shown as a row where the lines are missing ("Lines not shown (1,234 in that range)
        between …", both ends included), counted with one `size: 0` search less the rows kept,
-       with Open in Discover for that range. A gap that touches an earlier one joins it, and one
-       whose lines later polls show is counted again, so it shrinks and goes. 4 pages stay under
+       with Open in Discover for that range. A gap that touches an earlier one joins it, one whose
+       lines later polls show is counted again, so it shrinks and goes, and one the 500 cap starts
+       cutting into goes with the rows. 4 pages stay under
        the 500 rows kept, so a gap always has the rows from before it underneath.
      - A late line shows when it lands within 10 s of the newest row, and is newer than the
        oldest row kept (at R lines/s the 500 rows hold 500/R s: 5 s at 100 lines/s); older ones

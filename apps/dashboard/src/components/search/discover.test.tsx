@@ -210,8 +210,8 @@ it("follows a view live from the URL: new documents arrive at the top, read with
   // newest row, leaving the rows shown out by id.
   const bodies = esRaw.mock.calls.map((c) => JSON.stringify(c[3]));
   expect(bodies.every((b) => !b.includes('"aggs"'))).toBe(true);
-  expect(bodies.some((b) => b.includes(`{"range":{"@timestamp":{"gte":${T - 10_000},"format":"epoch_millis"}}}`) && b.includes('"must_not":[{"ids":{"values":["1"]}}]'))).toBe(true);
-  expect(bodies.at(-1)).toContain('"must_not":[{"ids":{"values":["2","1"]}}]');
+  expect(bodies.some((b) => b.includes(`{"range":{"@timestamp":{"gte":${T - 10_000},"format":"epoch_millis"}}}`) && b.includes('{"term":{"_index":"logs-web"}},{"ids":{"values":["1"]}}'))).toBe(true);
+  expect(bodies.at(-1)).toContain('{"term":{"_index":"logs-web"}},{"ids":{"values":["2","1"]}}');
   expect(window.location.hash).toContain("live=1");
 });
 
@@ -230,7 +230,7 @@ it("marks a burst Live couldn't read in full with a gap row that opens the range
     else if (!text.includes(`"gte":${T - 10_000}`)) hits = [doc("1", T, "web-1")];
     else {
       // The newest 100 not left out by id.
-      const out = new Set(JSON.parse(/"ids":\{"values":(\[[^\]]*\])\}/.exec(text)?.[1] ?? "[]") as string[]);
+      const out = new Set([...text.matchAll(/"ids":\{"values":(\[[^\]]*\])\}/g)].flatMap((m) => JSON.parse(m[1]) as string[]));
       hits = [];
       if (burstPages++ < 4) for (let at = T + 60_000; hits.length < 100; at--) if (!out.has(String(at))) hits.push(doc(String(at), at, "burst"));
     }

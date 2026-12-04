@@ -16,7 +16,10 @@ it("follows a view: reads from its floor up to now+5s on the cluster's clock wit
   expect(later).toContain('"kql":{"query":"status >= 500"}');
   expect(later).toContain('"match_phrase":{"host":"web-1"}');
   // The rows shown are left out by id: each page is the newest lines not shown yet.
-  expect(JSON.stringify(tailBody(view, "@timestamp", 990_000, false, ["a1", "a2"]))).toContain('"must_not":[{"ids":{"values":["a1","a2"]}}]');
+  // One clause per index: `b/a1` isn't `a/a1`.
+  expect(JSON.stringify(tailBody(view, "@timestamp", 990_000, false, [hit("a1", 1), hit("a2", 2), { _index: "logs-b", _id: "a1" }]))).toContain(
+    '"must_not":[{"bool":{"filter":[{"term":{"_index":"logs-a"}},{"ids":{"values":["a1","a2"]}}]}},{"bool":{"filter":[{"term":{"_index":"logs-b"}},{"ids":{"values":["a1"]}}]}}]',
+  );
 
   let rows = mergeTail([], [hit("3", 3000), hit("2", 2000), hit("1", 1000)], "@timestamp").rows;
   // The overlap reads 2 and 3 again, and a late line (2.5 s) lands where its time puts it.

@@ -262,7 +262,7 @@ What README's item 33 (slice 3) built, and why it's shaped so:
   the last 500 kept, like Vercel's live logs and Kibana's Logs stream. A poll reads the view's
   query from 10 s before the newest row shown to `now+5s` on the cluster's clock (under the
   overlap, so one fast host can't hide the others), 100 at a time, each page leaving out the
-  rows already shown by id: the newest lines not shown yet, new and late alike. A drain or a
+  rows already shown by index and id: the newest lines not shown yet, new and late alike. A drain or a
   shipper (roll apps, Filebeat, Vector) writes a batch after its lines' own times, so a strict
   `search_after` cursor past the newest time would skip late lines; reading the overlap again,
   minus what's shown, catches them. A poll reads at most 4 pages; what it can't reach (a burst,
