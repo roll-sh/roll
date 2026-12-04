@@ -529,15 +529,13 @@ means a different structure, not a label.
 Ranked by what a person notices first. The top item is in progress.
 
 1. **What blocks the main thread while a page starts.** At rest it's done; Home and the project
-   canvas render less while they load, and the agents popup's canvas stops a frame loop (below).
-   The popup's first open is one long task (about 120 ms unthrottled), most of it the first
-   layout of what it mounts, which the browser does before painting anyway. Next: a product page's
-   long tasks (`review-1204/longtask.mjs`), and whether the popup can mount less on its first
-   frame (its sheet and dock after the canvas). `review-1204/commits.mjs` counts React's commits
-   (an unminified build; `WHY=<component>` names the hooks that changed): its totals count a
-   component whose store subscription changed without rendering (TanStack's `HeadContent` ran
-   once, at hydration, though it's counted on every commit), so trust its commits and per-component
-   diagnosis, not its totals.
+   canvas render less while they load, the agents popup's canvas stops a frame loop, and no page
+   builds a date or number formatter to start (below). What's left on a product page is React's
+   own work (about 400 ms at 4× slowdown, 15-20 commits) and the first layout. Next: whether the
+   popup and a product page can mount less on their first frame (the popup's sheet and dock after
+   its canvas). `review-1204/longtask.mjs` profiles a page's start, `commits.mjs` counts React's
+   commits on an unminified build (`WHY=<component>` names the hooks that changed; trust its
+   commits and per-component diagnosis, not its totals).
 2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
    `workspace-resources` lists clusters through `searchApi` (7 KiB) and brings its relevance
    tooling (`search-analytics` → `search-relevance`, 5). Same split as `storage-buckets.ts`; add the
@@ -759,6 +757,12 @@ Looked at and fixed on 2026-12-02:
   once a machine is connected: with none (everyone before `roll agent up`), an open popup ran a
   frame loop for as long as it was open, 578 callbacks and 838 ms of main-thread time every 10 s.
   It looks four times a second now: 21 ms, and the demo's canvas still keeps clear of its bar.
+- Every page's start built two Intl formatters it didn't need: the month's name (`monthOf`, asked
+  on every render of the sidebar, Home and the canvas, `toLocaleString` with options each time)
+  and search's counts and the spend lines (`toLocaleString("en-US")`). The first one loads the
+  locale's data: 89-139 ms of one long task at 4× CPU slowdown on storage, a search cluster and a
+  service. The month comes from a list once a day now, and the numbers through `groupDigits`
+  (`lib/digits.ts`, the same output); neither shows in those pages' profiles.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
