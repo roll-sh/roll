@@ -202,6 +202,42 @@ pub(crate) fn client_changed(access: &Access, g: &crate::store::Grant, approval:
     r
 }
 
+/// 401 `suspended` (docs/permissions.md, "Suspending a grant"). No `invalid_token` challenge:
+/// signing in again wouldn't help, a person resumes it.
+fn suspended(g: &crate::store::Grant) -> Response {
+    let s = g.suspended.as_ref();
+    deny(StatusCode::UNAUTHORIZED, "suspended", "this token is suspended: it's refused until someone resumes it (its page, or roll token resume)".into(), json!({ "suspended_at": s.map(|s| s.at), "why": s.map(|s| s.why.as_str()) }))
+}
+
+/// A held request's grant read again once its approval is decided: the gate's refusal when the
+/// grant, or an ancestor it was exchanged from, is no longer honoured (suspended, revoked, expired
+/// while the request waited). An approval never lets through what the gate would refuse now. A
+/// person's session isn't a stored grant: its standing is its person's, read on the next request.
+async fn still_honoured(ctx: &Ctx) -> Result<(), Box<Response>> {
+    if ctx.grant.kind == "session" {
+        return Ok(());
+    }
+    let (a, id) = (ctx.access.clone(), ctx.grant.id.clone());
+    let now = code_sql::now_ms();
+    let found = blocking(move || {
+        let g = a.store.get(&id)?;
+        let lineage = a.store.lineage_holds(&g, now)?;
+        Ok::<_, crate::Error>((g, lineage))
+    })
+    .await;
+    let refused = match found {
+        Err(crate::Error::NotFound(_)) => Some(invalid_token(&ctx.access)),
+        Err(e) => return Err(Box::new(e.into_response())),
+        Ok((g, lineage)) => match ctx.access.standing(&g, now) {
+            crate::Standing::Honoured | crate::Standing::ClientChanged if lineage => None,
+            crate::Standing::Suspended => Some(suspended(&g)),
+            crate::Standing::ClientNotAllowed => Some(invalid_token_because(&ctx.access, CLIENT_NOT_ALLOWED)),
+            _ => Some(invalid_token(&ctx.access)),
+        },
+    };
+    refused.map_or(Ok(()), |r| Err(Box::new(r)))
+}
+
 fn invalid_token_because(access: &Access, why: &str) -> Response {
     let mut r = deny(StatusCode::UNAUTHORIZED, "invalid_token", why.into(), json!({}));
     let meta = format!("Bearer error=\"invalid_token\", resource_metadata=\"{}/.well-known/oauth-protected-resource/v1/mcp\"", access.config.api_url.trim_end_matches('/'));
@@ -536,10 +572,7 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
             crate::Standing::ClientNotAllowed => return invalid_token_because(&access, CLIENT_NOT_ALLOWED),
             // Kept whole and refused (docs/permissions.md, "Suspending a grant"), before any rule.
             // No `invalid_token` challenge: signing in again wouldn't help, a person resumes it.
-            crate::Standing::Suspended => {
-                let s = g.suspended.as_ref();
-                return deny(StatusCode::UNAUTHORIZED, "suspended", "this token is suspended: it's refused until someone resumes it (its page, or roll token resume)".into(), json!({ "suspended_at": s.map(|s| s.at), "why": s.map(|s| s.why.as_str()) }));
-            }
+            crate::Standing::Suspended => return suspended(&g),
             // Held for its person (docs/permissions.md, "When a client changes"): answered once a
             // bound token's proof has passed, below.
             crate::Standing::ClientChanged => g,
@@ -2116,6 +2149,9 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     };
     let max = if ctx.mcp.as_ref().is_some_and(|m| m.elicits) { std::time::Duration::ZERO } else { access.config.approval_wait };
     let decided = wait(access, &approval.id, max).await.map_err(|e| Box::new(e.into_response()))?;
+    // Suspended or revoked while it waited (an incident's cut-off): refused as the gate would
+    // refuse it now, whatever a person decided.
+    still_honoured(ctx).await?;
     let url = format!("{}/dashboard/access/approvals?id={}", access.config.web_url.trim_end_matches('/'), decided.id);
     match decided.state.as_str() {
         "approved" => {

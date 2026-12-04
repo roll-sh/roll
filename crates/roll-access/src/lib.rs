@@ -1625,6 +1625,26 @@ impl Access {
         });
     }
 
+    /// The approval cards a suspend or revoke of `g` ended ([`store::end_approvals`]: its pending
+    /// approvals and its exchanged children's, decided by roll at the moment it stopped), brought
+    /// up to date in chat, in the background.
+    pub fn ended_cards(self: &Arc<Self>, g: &store::Grant) {
+        let Some(at) = g.suspended.as_ref().map(|s| s.at).or(g.revoked_at) else { return };
+        if self.chat.get().is_none() {
+            return;
+        }
+        let (me, id) = (self.clone(), g.id.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut family = me.store.descendants(&id).unwrap_or_default();
+            family.push(id);
+            for a in me.store.approvals(Some("expired"), Some(&family), 500).unwrap_or_default() {
+                if a.decided_by.as_deref() == Some("roll") && a.decided_at == Some(at) {
+                    me.changed(&a);
+                }
+            }
+        });
+    }
+
     /// Whether the policy names `user` as an approver of this pending approval (they see and
     /// decide it though it isn't their token's).
     pub fn names_approver(&self, a: &store::Approval, user: &str) -> bool {

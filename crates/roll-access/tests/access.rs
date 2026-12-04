@@ -5328,3 +5328,39 @@ async fn a_sponsors_offboarding_suspends_what_they_sponsor() {
     assert!(s == StatusCode::OK && g["suspended"].is_null(), "{g}");
     assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
 }
+
+/// docs/permissions.md, "Suspending a grant": a request held for an approval is refused once its
+/// token is suspended or revoked while it waits, whoever approves it then; the approval ends with
+/// the token, and its card says why.
+#[tokio::test]
+async fn a_held_request_is_refused_once_its_token_is_suspended_or_revoked() {
+    for stop in ["suspend", "revoke"] {
+        let d = Daemon::new(5000);
+        let (token, id) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }]), json!({})).await;
+        let pending = || async {
+            for _ in 0..200 {
+                let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/approvals?state=pending", None).await;
+                if let Some(a) = list.as_array().and_then(|l| l.first()) {
+                    return a["id"].as_str().unwrap().to_string();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("no approval appeared");
+        };
+        let req = d.call(&token, Method::DELETE, "/v1/projects/pa", None);
+        let decide = async {
+            let approval = pending().await;
+            assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/tokens/{id}/{stop}"), None).await.0, StatusCode::OK);
+            // An approver clicks afterwards: nothing runs.
+            let approved = d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{approval}/approve"), None).await;
+            (approval, approved)
+        };
+        let ((s, out), (approval, (approved, _))) = tokio::join!(req, decide);
+        let code = if stop == "suspend" { "suspended" } else { "invalid_token" };
+        assert_eq!((s, out["code"].as_str()), (StatusCode::UNAUTHORIZED, Some(code)), "{stop}: {out}");
+        assert_eq!(approved, StatusCode::CONFLICT, "{stop}: the approval ended with its token");
+        let (_, a) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{approval}"), None).await;
+        assert_eq!(a["state"], "expired", "{a}");
+        assert!(a["reason"].as_str().is_some_and(|r| r.contains(if stop == "suspend" { "suspended" } else { "revoked" })), "{a}");
+    }
+}
