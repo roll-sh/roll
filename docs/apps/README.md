@@ -6707,7 +6707,9 @@ one, the most costly first, and this month's total projected to its end at the p
   keeps a known instance's sandbox and waker.
 
 On ai-server (36 cores, Docker 29, overlayfs, load around 25–30 from other work), 2026-11-12.
-`crates/apps-control/tests/docker.rs` (`pnpm test:apps --docker`) prints the first three; the Node
+`crates/apps-control/tests/docker.rs` (`pnpm test:apps --docker`) prints the first three and fails
+past about three times the cold starts and the resume (800, 1,100 and 45 ms;
+`ROLL_APPS_COLD_START_SLACK=2` doubles those on a host too loaded to measure); the Node
 row is `roll up` of a two-file Node app against a real rolld, timed with curl over Tailscale.
 
 | path | what | median |
@@ -6929,14 +6931,17 @@ so the next step (a Dockerfile, the root directory) is plain.
   balancer of its own (`ROLL_APPS_SSH_PUBLIC` names it).
 - The Fargate runtime and the CodeBuild builder are built and tested against fake AWS APIs
   (`crates/apps-control/tests/fargate.rs`: a web service built, health-checked as a task, woken
-  and put to sleep; a failed build; a cron run's exit code; no variable in any `RunTask` or
-  `StartBuild` request), not against AWS. The stack (`deploy/cloud/aws/roll-cloud.yaml`) doesn't
+  and put to sleep; a failed build; a failed health check leaving the old task serving; a
+  rollback running the old image; a deleted service leaving no image, repository, task
+  definition or secret; a cron run's exit code; no variable in any `RunTask` or `StartBuild`
+  request), not against AWS. The stack (`deploy/cloud/aws/roll-cloud.yaml`) doesn't
   have them yet: the CodeBuild project (privileged, no VPC configuration: "A CodeBuild build";
   its role may push to `apps/*`, read
   `<prefix>builds/*` and the `roll-apps/builds/*` secrets), the execution role (pull `apps/*`,
   read `<prefix>env/*`, write the log group), the fleet role's rights (`RunTask` of `roll-apps-*` families, register task
-  definitions, pass the execution role, `StartBuild`/`StopBuild`/`BatchGetBuilds` on the project,
-  ECR `CreateRepository`/`BatchDeleteImage` under `apps/`, Secrets Manager under
+  definitions, and list, deregister and delete them when a service is deleted for good, pass the
+  execution role, `StartBuild`/`StopBuild`/`BatchGetBuilds` on the project,
+  ECR `CreateRepository`/`BatchDeleteImage`/`DeleteRepository` under `apps/`, Secrets Manager under
   `roll-apps/builds/`), a bucket lifecycle rule expiring `<prefix>env/` and `<prefix>builds/`
   after a day, current and noncurrent versions alike (the data bucket is versioned: a deleted
   environment file, its secrets in it, is otherwise a noncurrent version for 35 days; the

@@ -200,6 +200,10 @@ static REWOUND: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// While set, a rewind waits (10 s at most) once it has said it began (`REWINDING`).
 static REWIND_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static REWINDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// While set, a held rewind never returns (rolld died in it: whether the product rewound is
+/// unknown); `REWIND_DIED` says one did.
+static REWIND_DIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REWIND_DIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[async_trait]
 impl apps_control::integrations::Resources for FakeResources {
@@ -219,6 +223,10 @@ impl apps_control::integrations::Resources for FakeResources {
     async fn rewind(&self, who: &apps_control::integrations::Acting, p: &apps_control::model::RestorePoint, backup: &str) -> anyhow::Result<String> {
         REWINDING.store(true, Ordering::SeqCst);
         for _ in 0..1000 {
+            if REWIND_DIES.load(Ordering::SeqCst) {
+                REWIND_DIED.store(true, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
             if !REWIND_HOLD.load(Ordering::SeqCst) {
                 break;
             }
@@ -423,7 +431,21 @@ struct World {
     tls: Arc<FakeTls>,
     project: String,
     ws: Arc<roll_workspace::Workspace>,
+    db: code_sql::Db,
     _dir: tempfile::TempDir,
+}
+
+impl World {
+    /// rolld again, a new process on the same store with the default settings: the old one's
+    /// loops stop, and whatever it was doing midway is left as a crash leaves it.
+    async fn restart(&mut self) {
+        self.apps.shutdown().await;
+        let store = Store::new(self.db.clone(), Sealer::new("0123456789abcdef0123456789abcdef").unwrap()).unwrap();
+        let deps = test_deps(&self.fake, &self.code, &self.dns, &self.tls, &self.ws, None);
+        let apps = Apps::new(test_config(self._dir.path()), store, deps);
+        apps.start();
+        (self.api, self.public, self.apps) = (apps_control::api::router(apps.clone()), apps_control::public::router(apps.clone()), apps);
+    }
 }
 
 /// A route's raw answer (not JSON): its status and bytes.
@@ -446,14 +468,24 @@ async fn world_full(setup: impl FnOnce(&mut AppsConfig), objects: bool, deps_set
     let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
     let project = ws.create("", "acme", "", None).unwrap().id;
     let db = code_sql::Db::open_sqlite(&dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
-    let store = Store::new(db, Sealer::new("0123456789abcdef0123456789abcdef").unwrap()).unwrap();
-    let cluster = roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::solo()), roll_cluster::ClusterConfig::new("n1", "http://127.0.0.1:1", b"0123456789abcdef".to_vec())).unwrap();
+    let store = Store::new(db.clone(), Sealer::new("0123456789abcdef0123456789abcdef").unwrap()).unwrap();
     let fake = Fake::new();
     let code = Arc::new(FakeCode::default());
     code.push("a1a1a1a1a1a1", "first", &[("package.json", r#"{"name":"site","scripts":{"start":"node server.js"}}"#), ("server.js", "require('http')")]);
     let dns = Arc::new(StaticDns::default());
     let tls = Arc::new(FakeTls::default());
-    let mut cfg = AppsConfig::new(dir.path().to_path_buf());
+    let mut cfg = test_config(dir.path());
+    setup(&mut cfg);
+    let objects = objects.then(|| pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap());
+    let mut deps = test_deps(&fake, &code, &dns, &tls, &ws, objects);
+    deps_setup(&mut deps);
+    let apps = Apps::new(cfg, store, deps);
+    apps.start();
+    World { api: apps_control::api::router(apps.clone()), public: apps_control::public::router(apps.clone()), apps, fake, code, dns, tls, project, ws, db, _dir: dir }
+}
+
+fn test_config(dir: &std::path::Path) -> AppsConfig {
+    let mut cfg = AppsConfig::new(dir.to_path_buf());
     cfg.live.worker_grace = Duration::from_millis(20);
     cfg.live.probe_every = Duration::from_millis(2);
     cfg.live.drain = Duration::from_millis(50);
@@ -465,8 +497,13 @@ async fn world_full(setup: impl FnOnce(&mut AppsConfig), objects: bool, deps_set
     cfg.drain_key_grace = Duration::from_millis(50);
     cfg.otlp_base = Some("http://127.0.0.1:7070".into());
     cfg.allow_private = true;
-    setup(&mut cfg);
-    let mut deps = Deps {
+    cfg
+}
+
+/// One process's dependencies on the fakes (a new cluster of one each time).
+fn test_deps(fake: &Arc<Fake>, code: &Arc<FakeCode>, dns: &Arc<StaticDns>, tls: &Arc<FakeTls>, ws: &Arc<roll_workspace::Workspace>, objects: Option<pg_storage::Objects>) -> Deps {
+    let cluster = roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::solo()), roll_cluster::ClusterConfig::new("n1", "http://127.0.0.1:1", b"0123456789abcdef".to_vec())).unwrap();
+    Deps {
         runtime: fake.clone(),
         builder: fake.clone(),
         sources: Some(code.clone()),
@@ -474,14 +511,10 @@ async fn world_full(setup: impl FnOnce(&mut AppsConfig), objects: bool, deps_set
         resources: Arc::new(FakeResources),
         resolver: dns.clone(),
         tls: tls.clone(),
-        objects: objects.then(|| pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap()),
+        objects,
         cluster,
         workspace: Some(ws.clone()),
-    };
-    deps_setup(&mut deps);
-    let apps = Apps::new(cfg, store, deps);
-    apps.start();
-    World { api: apps_control::api::router(apps.clone()), public: apps_control::public::router(apps.clone()), apps, fake, code, dns, tls, project, ws, _dir: dir }
+    }
 }
 
 async fn call(r: &axum::Router, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
@@ -7531,10 +7564,12 @@ fn lsn_timeline(kind: apps_control::model::LinkKind) -> Option<u32> {
 /// run), is refused before anything changes when the caller lacks the right on one or another
 /// service uses one too, and otherwise stops what writes (maintenance, paused, schedules off; deploys and a resume refused
 /// meanwhile), rewinds each database as the caller, rolls the image back and starts again what
-/// it stopped, each step in the audit log.
+/// it stopped, each step in the audit log. rolld dying midway through a rewind, the next process
+/// drives it on from its last kept step: that rewind asked again under the backup name it kept,
+/// one image rollback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rollback_with_its_data_rewinds_each_database_as_the_caller() {
-    let w = world().await;
+    let mut w = world().await;
     let (svc, d1) = image_service(&w, "rewinds", json!({"port": 80})).await;
     let id = svc["id"].as_str().unwrap().to_string();
     let base = format!("/v1/apps/services/{id}/environments/production");
@@ -7594,7 +7629,21 @@ async fn a_rollback_with_its_data_rewinds_each_database_as_the_caller() {
         let (st, e) = call(&w.api, method, &path, Some(body.clone())).await;
         assert!(st == StatusCode::CONFLICT && e["error"].as_str().unwrap().contains("rollback with its data"), "{method} {path} {body}: {st} {e}");
     }
+    // rolld dies in the first rewind, its backup's name kept, the database still pending; a new
+    // process on the same store takes it from there.
+    REWIND_DIES.store(true, Ordering::SeqCst);
+    for _ in 0..1000 {
+        if REWIND_DIED.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(REWIND_DIED.load(Ordering::SeqCst));
+    let (left, _) = w.apps.store.data_rollback(r["id"].as_str().unwrap()).unwrap().unwrap();
+    assert_eq!((left.databases[0].state.as_str(), left.databases[0].backup.clone()), ("pending", Some(format!("before-{}", r["id"].as_str().unwrap()))));
+    REWIND_DIES.store(false, Ordering::SeqCst);
     REWIND_HOLD.store(false, Ordering::SeqCst);
+    w.restart().await;
     let mut done = Value::Null;
     for _ in 0..1000 {
         done = call(&w.api, "GET", &format!("{base}/data-rollback"), None).await.1;
@@ -7613,6 +7662,8 @@ async fn a_rollback_with_its_data_rewinds_each_database_as_the_caller() {
     let live = w.apps.store.deployment(env.active.as_deref().unwrap()).unwrap();
     assert_eq!((env.maintenance, live.rollback_of.as_deref(), Some(live.id.as_str())), (None, d1["id"].as_str(), done["deployment"].as_str()));
     assert!(!env.paused && w.apps.store.scheduled(&id, "production").unwrap(), "what it stopped runs again");
+    let rollbacks = w.apps.store.deployments(&id, "production", 100, None).unwrap().into_iter().filter(|x| x.rollback_of.as_deref() == d1["id"].as_str()).count();
+    assert_eq!(rollbacks, 1, "one image rollback");
     let (_, act) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
     let steps: Vec<&str> = act.as_array().unwrap().iter().rev().filter_map(|e| e["kind"].as_str()).filter(|k| k.starts_with("audit.data_rollback.")).collect();
     assert_eq!(steps, ["audit.data_rollback.started", "audit.data_rollback.maintenance", "audit.data_rollback.rewound", "audit.data_rollback.rewound", "audit.data_rollback.deploying", "audit.data_rollback.done"], "{act}");

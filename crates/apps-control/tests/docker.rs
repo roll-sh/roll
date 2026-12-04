@@ -118,6 +118,15 @@ fn median(mut v: Vec<Duration>) -> Duration {
     v[v.len() / 2]
 }
 
+/// A measured median held to its ceiling, about 3× docs/apps/README.md's "Measured", so a slide
+/// fails rather than only prints. `ROLL_APPS_COLD_START_SLACK` multiplies every ceiling on a host
+/// too loaded to measure (`2` doubles them).
+fn within_ceiling(what: &str, measured: Duration, ceiling_ms: u64) {
+    let slack: f64 = std::env::var("ROLL_APPS_COLD_START_SLACK").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    let ceiling = Duration::from_secs_f64(ceiling_ms as f64 * slack / 1000.0);
+    assert!(measured <= ceiling, "{what}: median {} ms, over its ceiling of {} ms (README \"Measured\" ×3; ROLL_APPS_COLD_START_SLACK={slack})", measured.as_millis(), ceiling.as_millis());
+}
+
 struct World {
     _dir: tempfile::TempDir,
     apps: Arc<Apps>,
@@ -406,14 +415,17 @@ async fn a_static_site_builds_and_its_cold_starts_are_measured() {
     assert_eq!(delete_for_good(&api, &files).await.0, StatusCode::NO_CONTENT);
     // Idle: stopped, and nothing metered meanwhile.
     live.sleep().await;
+    let (cold_median, thaw_median) = (median(cold.clone()), median(thaw));
     eprintln!(
         "MEASURED first deploy (build + health check): {:.1} s; cold start from stopped: median {} ms (all {:?}); resume from suspended: median {} ms; warm: median {} ms",
         first_deploy.as_secs_f64(),
-        median(cold.clone()).as_millis(),
+        cold_median.as_millis(),
         cold.iter().map(|d| d.as_millis()).collect::<Vec<_>>(),
-        median(thaw).as_millis(),
+        thaw_median.as_millis(),
         median(warm).as_millis(),
     );
+    within_ceiling("a cold start from stopped", cold_median, 800);
+    within_ceiling("a resume from suspended", thaw_median, 45);
     // Its environment's network is a /24 of roll apps' own range, never one of Docker's pools.
     let net = apps_control::network_name(&project, "production");
     let subnet = apps_control::runtime::docker::docker(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}}{{end}}", &net]).await.unwrap();
@@ -576,6 +588,7 @@ async fn generated_node_python_and_go_images_build_and_answer() {
         cold.push(t);
     }
     eprintln!("MEASURED Node 22 cold start from stopped (node server.js, no npm): median {} ms (all {:?})", median(cold.clone()).as_millis(), cold.iter().map(|d| d.as_millis()).collect::<Vec<_>>());
+    within_ceiling("a Node 22 cold start from stopped", median(cold), 1100);
     // The last stage would exit at once: `build.target` builds the one that serves.
     let staged = "FROM busybox:1.37 AS web\nRUN mkdir /site && echo '<h1>the web stage</h1>' > /site/index.html\nCMD [\"sh\", \"-c\", \"httpd -f -p $PORT -h /site\"]\n\nFROM busybox:1.37\nCMD [\"false\"]\n";
     builds_and_answers(&w, "staged", &[("Dockerfile", staged)], "the web stage", json!({"builder": "dockerfile", "target": "web"})).await;

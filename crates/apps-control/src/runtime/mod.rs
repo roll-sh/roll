@@ -744,6 +744,9 @@ pub trait Builder: Send + Sync {
     async fn build(&self, job: &BuildJob, log: &LogSink, cancel: tokio_util::sync::CancellationToken) -> anyhow::Result<String>;
     /// Remove an image no deployment needs any more.
     async fn remove_image(&self, image: &str);
+    /// A service deleted for good: whatever its builds keep of their own (a registry repository
+    /// and its build cache).
+    async fn forget_service(&self, _service: &str) {}
     /// An image built elsewhere, its archive's names already taken out
     /// ([`crate::image_upload::untagged`]), loaded and tagged `tag`: the image reference.
     async fn load(&self, _archive: &std::path::Path, _tag: &str, _log: &LogSink) -> anyhow::Result<String> {
