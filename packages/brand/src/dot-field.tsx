@@ -32,10 +32,13 @@ export function DotField({
 }: DotFieldProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const modeRef = useRef(mode);
+  // Starts the frames again once they've stopped (at rest, or offscreen): set by the drawing effect.
+  const wakeRef = useRef<() => void>(() => {});
   const reducedMotion = useReducedMotion();
 
   useEffect(() => {
     modeRef.current = mode;
+    wakeRef.current();
   }, [mode]);
 
   useEffect(() => {
@@ -53,6 +56,7 @@ export function DotField({
     const pointer = { x: -9999, y: -9999, s: 0, active: false };
     const ripples: { x: number; y: number; t0: number }[] = [];
     let modeMix = 0;
+    let visible = true;
 
     const resize = () => {
       const rect = canvas.getBoundingClientRect();
@@ -117,24 +121,64 @@ export function DotField({
           ctx.fill();
         }
       }
-      if (!reducedMotion) raf = requestAnimationFrame(draw);
+      raf = 0;
+      if (reducedMotion || !visible) return;
+      // Still (no pointer over it, no ripple, not thinking, everything eased out): this frame is
+      // the field until something changes, so the frames stop rather than redraw it.
+      if (!pointer.active && pointer.s < 0.002 && modeRef.current !== "thinking" && modeMix < 0.002 && ripples.length === 0) {
+        if (pointer.s !== 0 || modeMix !== 0) {
+          pointer.s = modeMix = 0;
+          raf = requestAnimationFrame(draw);
+        }
+        return;
+      }
+      raf = requestAnimationFrame(draw);
     };
+    const wake = () => {
+      if (raf || !visible || reducedMotion) return;
+      ink = resolveColor(getComputedStyle(canvas).color);
+      raf = requestAnimationFrame(draw);
+    };
+    wakeRef.current = wake;
 
     const onMove = (e: PointerEvent) => {
       const rect = canvas.getBoundingClientRect();
       pointer.x = e.clientX - rect.left;
       pointer.y = e.clientY - rect.top;
       pointer.active = pointer.x >= 0 && pointer.y >= 0 && pointer.x <= rect.width && pointer.y <= rect.height;
+      if (pointer.active) wake();
     };
     const onLeave = () => (pointer.active = false);
     const onDown = (e: PointerEvent) => {
       const rect = canvas.getBoundingClientRect();
       ripples.push({ x: e.clientX - rect.left, y: e.clientY - rect.top, t0: performance.now() / 1000 });
+      wake();
     };
 
-    const ro = new ResizeObserver(resize);
+    const ro = new ResizeObserver(() => {
+      resize();
+      wake();
+    });
     ro.observe(canvas);
     resize();
+    // A theme switch changes the ink: a still field draws once in the new one.
+    const theme = new MutationObserver(() => wake());
+    theme.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme", "style"] });
+    const scheme = window.matchMedia?.("(prefers-color-scheme: dark)");
+    scheme?.addEventListener?.("change", wake);
+    // Offscreen, it waits.
+    const io =
+      typeof IntersectionObserver === "undefined"
+        ? null
+        : new IntersectionObserver(([e]) => {
+            visible = e.isIntersecting;
+            if (visible) wake();
+            else {
+              cancelAnimationFrame(raf);
+              raf = 0;
+            }
+          });
+    io?.observe(canvas);
     if (!reducedMotion) {
       raf = requestAnimationFrame(draw);
       window.addEventListener("pointermove", onMove, { passive: true });
@@ -143,6 +187,10 @@ export function DotField({
     }
     return () => {
       cancelAnimationFrame(raf);
+      wakeRef.current = () => {};
+      theme.disconnect();
+      scheme?.removeEventListener?.("change", wake);
+      io?.disconnect();
       ro.disconnect();
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerdown", onDown);
