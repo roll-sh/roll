@@ -30,7 +30,7 @@ token, through the same gate as any other request. So:
 - **Every call is in the audit log**, with the tool name and its arguments redacted
   ([permissions.md](permissions.md#audit)). The gate writes the row for a grant's calls; the MCP
   server writes it for the operator's. The log is a hash chain roll signs hourly, as CloudTrail's
-  log validation is: `roll mcp audit verify [--file export.jsonl --jwks keys.json] [--since TIME]`
+  log validation is: `roll mcp audit verify [--file export.jsonl --jwks keys.json [--allow-unsigned-tail]] [--since TIME]`
   says where it breaks, if it does ([Tamper evidence](permissions.md#tamper-evidence);
   `GET /v1/access/audit/digests` has no tool, see `no-tool.txt`). The same rows add up to how agents use the server
   (`GET /v1/access/activity`, `access_activity`, the access page's Agent activity): per tool its
