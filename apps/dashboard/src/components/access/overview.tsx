@@ -45,6 +45,7 @@ import {
   type Grant,
   type Policy,
   type FlowGuard,
+  type Unusual,
   type McpClient,
   type Rule,
 } from "@/lib/access-api";
@@ -988,6 +989,12 @@ function PolicyPanel() {
             <option value="ask">ask a person</option>
             <option value="refuse">refuse</option>
             <option value="off">let it through</option>
+          </select>
+        </PolicyRow>
+        <PolicyRow title="Unusual behaviour" note="A token's first use in 30 days of a product, an action or an upstream tool, or a spike against its own month (after its first week). Always an alert.">
+          <select value={p.unusual ?? "alert"} onChange={(e) => void save({ ...p, unusual: e.target.value as Unusual })} aria-label="Unusual behaviour" className={input}>
+            <option value="alert">alert only</option>
+            <option value="ask">alert and ask a person</option>
           </select>
         </PolicyRow>
         <div className="space-y-2 px-5 py-3">

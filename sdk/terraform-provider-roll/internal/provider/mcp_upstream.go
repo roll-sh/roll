@@ -24,7 +24,7 @@ import (
 // roll_mcp_upstream: another MCP server roll's gateway fronts (docs/mcp.md, "Upstreams"),
 // /v1/mcp/upstreams, or a stdio server roll runs on roll apps. roll changes only an upstream's
 // limits and what a stdio server runs after it's registered, so everything else replaces it (its
-// pins go with it). Its pins, curation, hook and recording are mcp_gateway.go's resources.
+// pins go with it). Its pins, curation, hook, recording and mask are mcp_gateway.go's resources.
 type mcpUpstreamResource struct{ c *client }
 
 type mcpUpstreamModel struct {
@@ -232,6 +232,7 @@ type upstreamJSON struct {
 	Recording *struct {
 		RetentionDays int64 `json:"retention_days"`
 	} `json:"recording"`
+	Mask []string `json:"mask"`
 }
 
 func (m *mcpUpstreamModel) fill(u *upstreamJSON) {

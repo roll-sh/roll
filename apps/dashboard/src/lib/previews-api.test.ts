@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { GITHUB_ACTIONS_ISSUER, issuerForm, issuerRules, parseSse, parseSubset, previewsApi, subsetEstimateLine, subsetLines, type SubsetEstimate } from "./previews-api";
+import { GITHUB_ACTIONS_ISSUER, issuerForm, issuerRules, parseRelations, parseSse, parseSubset, previewsApi, relationLines, subsetEstimateLine, subsetLines, type SubsetEstimate } from "./previews-api";
 import { ROLL_API } from "./roll-api";
 
 /** A fetch that answers from a table (`METHOD /path?query`) and records what it was asked. */
@@ -88,6 +88,13 @@ describe("previews api", () => {
     expect(bad).toEqual(["public.users all", "* = ten"]);
     expect(parseSubset(subsetLines(rule!))).toEqual({ rule, bad: [] });
     expect(parseSubset("")).toEqual({ rule: null, bad: [] });
+  });
+
+  it("reads relations from lines and writes them back", () => {
+    const { relations, bad } = parseRelations("public.orders(user_id) -> public.users(id)\n\napp.lines(order_id, n) → app.orders(id, n)\npublic.orders.user_id -> public.users.id");
+    expect(relations).toEqual([{ from: "public.orders(user_id)", to: "public.users(id)" }, { from: "app.lines(order_id, n)", to: "app.orders(id, n)" }]);
+    expect(bad).toEqual(["public.orders.user_id -> public.users.id"]);
+    expect(parseRelations(relationLines(relations))).toEqual({ relations, bad: [] });
   });
 });
 
