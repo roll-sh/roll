@@ -172,31 +172,77 @@ fn tenant_shaped<'a>(index: &str, name: &'a str) -> Option<&'a str> {
     Some(&name[..index.len() + 1 + hash.len() + 1 + clean.len()])
 }
 
-/// The private tenant indices a principal's index privileges never reach (see the module docs).
+/// The cluster state family that records each private tenant index's user (by the index's
+/// alias), set when the index is made or first used through its user's private tenant.
+pub const OWNERS: &str = "roll.tenant_owner";
+
+/// The user a private tenant index (alias) was recorded for.
+pub fn owner_of<'a>(st: &'a crate::meta::ClusterState, alias: &str) -> Option<&'a str> {
+    st.metadata.xpack.get(OWNERS, alias).and_then(|v| v.get("user")).and_then(Value::as_str)
+}
+
+/// What a principal's index privileges may not reach, decided on resolved names (see the module
+/// docs): private tenant indices and aliases over them, and the dashboards index (and aliases
+/// over it) beyond what the principal's global tenant allows.
 #[derive(Clone, Debug)]
 pub struct Guard {
     index: String,
-    own: String,
+    /// The caller's own private tenant index (alias), when recorded as the caller's.
+    own: Option<String>,
     shared: std::collections::HashSet<String>,
+    /// Aliases over hidden private tenant indices.
+    hidden_aliases: std::collections::HashSet<String>,
+    /// The dashboards index, the indices behind it when it is an alias, and their aliases.
+    dashboards: std::collections::HashSet<String>,
+    /// The principal's global tenant.
+    global: Option<bool>,
 }
 
 impl Guard {
     /// `None` for the dashboards server user, the security admin (the owner, `all_access`,
     /// `security_rest_api_access`), who manage tenants, and a linked cluster's user, whom dot
     /// indices are off limits to anyway. Built once per authorization from the configured
-    /// tenants, never from the users.
+    /// tenants and the indices' aliases, never from the users.
     pub fn of(st: &crate::meta::ClusterState, p: &Principal, id: &Identity) -> Option<Guard> {
         let cfg = Config::get();
         if !cfg.enabled || id.owner || id.link.is_some() || p.username == cfg.server || p.roles.iter().any(|r| r == "all_access" || r == "security_rest_api_access") {
             return None;
         }
-        let shared = entries(st, Kind::Tenants).into_iter().map(|(t, _)| index_name(&cfg.index, &t)).collect();
-        Some(Guard { index: cfg.index.clone(), own: index_name(&cfg.index, &p.username), shared })
+        let own_alias = index_name(&cfg.index, &p.username);
+        let mut g = Guard {
+            index: cfg.index.clone(),
+            own: (owner_of(st, &own_alias) == Some(p.username.as_str())).then_some(own_alias),
+            shared: entries(st, Kind::Tenants).into_iter().map(|(t, _)| index_name(&cfg.index, &t)).collect(),
+            hidden_aliases: Default::default(),
+            dashboards: std::iter::once(cfg.index.clone()).collect(),
+            global: access(st, p, "global_tenant"),
+        };
+        for (name, idx) in &st.metadata.indices {
+            let dashboards = *name == cfg.index || idx.aliases.contains_key(&cfg.index);
+            let hidden = g.shaped_hidden(name);
+            if dashboards || hidden {
+                let to = if dashboards { &mut g.dashboards } else { &mut g.hidden_aliases };
+                to.insert(name.clone());
+                to.extend(idx.aliases.keys().cloned());
+            }
+        }
+        Some(g)
     }
 
-    /// Whether `name` is a private tenant's index other than the caller's own.
+    fn shaped_hidden(&self, name: &str) -> bool {
+        tenant_shaped(&self.index, name).is_some_and(|base| Some(base) != self.own.as_deref() && !self.shared.contains(base))
+    }
+
+    /// Whether `name` is a private tenant's index (or an alias over one) other than the
+    /// caller's own: never reached by index privileges.
     pub fn hides(&self, name: &str) -> bool {
-        tenant_shaped(&self.index, name).is_some_and(|base| base != self.own && !self.shared.contains(base))
+        self.shaped_hidden(name) || self.hidden_aliases.contains(name.strip_suffix("::data").unwrap_or(name))
+    }
+
+    /// Whether `action` on `name` (the dashboards index, or an alias over it) needs more of the
+    /// global tenant than the principal has.
+    pub fn gates(&self, action: &str, name: &str) -> bool {
+        self.dashboards.contains(name.strip_suffix("::data").unwrap_or(name)) && !allows(self.global, action)
     }
 }
 
@@ -234,7 +280,8 @@ pub enum Tenant {
     /// The global tenant (`.kibana` itself): the user's grant on it.
     Global { access: Option<bool> },
     /// A shared or private tenant: its index's alias, the user's grant, whether the alias exists
-    /// (a write makes `<alias>_1` otherwise), and whether it's refused outright (a collision).
+    /// (a write makes `<alias>_1` otherwise), and whether it's refused outright (a collision, or
+    /// a private index recorded for another user).
     Named { alias: String, access: Option<bool>, exists: bool, refused: bool },
 }
 
@@ -272,7 +319,12 @@ pub async fn intercept(ctx: &mut Ctx<'_>) -> EsResult<()> {
             let name = if private { p.username.clone() } else { t.to_string() };
             let access = if private { Some(true) } else { configured(&st).contains(&name).then(|| access(&st, &p, &name)).flatten() };
             let alias = index_name(&cfg.index, &name);
-            let refused = (private && !cfg.private) || collides(&st, &cfg.index, &alias, private.then_some(p.username.as_str()));
+            let recorded = owner_of(&st, &alias);
+            let refused = (private && !cfg.private)
+                || collides(&st, &cfg.index, &alias, private.then_some(p.username.as_str()))
+                || (private && recorded.is_some_and(|u| u != p.username))
+                // A shared tenant never takes a private one's index.
+                || (!private && recorded.is_some());
             let exists = st.metadata.indices.contains_key(&alias) || st.metadata.indices.values().any(|i| i.aliases.contains_key(&alias));
             Tenant::Named { alias, access, exists, refused }
         }
@@ -287,6 +339,14 @@ pub async fn intercept(ctx: &mut Ctx<'_>) -> EsResult<()> {
         names.extend(st.metadata.indices.iter().filter(|(n, i)| *n == alias || i.aliases.contains_key(alias)).map(|(n, _)| n.clone()));
         id.tenant_indices = names;
         id.tenant_write = *write;
+    }
+    // A private tenant's index is recorded as its user's (made now, or first used now).
+    if private
+        && let Tenant::Named { alias, refused: false, .. } = &tenant
+        && owner_of(&st, alias).is_none()
+    {
+        let (alias, user, now) = (alias.clone(), p.username.clone(), ctx.now_ms);
+        ctx.cluster.update(move |st| crate::xpack::store::put(st, OWNERS, &alias, crate::obj! { "user" => user }, now).map(|_| ())).await?;
     }
     let _ = ctx.tenant.set(tenant.clone());
     if composite {
@@ -331,21 +391,30 @@ pub async fn intercept(ctx: &mut Ctx<'_>) -> EsResult<()> {
     Ok(())
 }
 
-/// Makes the tenant index `alias` (`<alias>_1` under the alias) unless it's there.
+/// Makes the tenant index `alias` (`<alias>_1` under the alias) unless it's there: one shard,
+/// no index template applied (a template's aliases, settings or pipelines are anyone's who may
+/// put a template).
 async fn make(ctx: &Ctx<'_>, alias: &str) -> EsResult<()> {
     let first = format!("{alias}_1");
-    let st = ctx.state();
-    if st.metadata.indices.contains_key(&first) || st.metadata.indices.values().any(|i| i.aliases.contains_key(alias)) {
-        return Ok(());
-    }
-    let body = crate::obj! {
-        "settings" => crate::obj! { "index" => crate::obj! { "number_of_shards" => 1, "auto_expand_replicas" => "0-1" } },
-        "aliases" => crate::obj! { alias => Value::object() },
-    };
-    match crate::xpack::internal::call_system(ctx.cluster, "PUT", &format!("/{first}"), Some(&body)).await {
-        Err(e) if e.kind != "resource_already_exists_exception" => Err(e),
-        _ => Ok(()),
-    }
+    let (alias, now) = (alias.to_string(), ctx.now_ms);
+    ctx.cluster
+        .update(move |st| {
+            if st.metadata.indices.contains_key(&first) || st.has_alias(&alias) {
+                return Ok(());
+            }
+            let mut req = crate::api::indices::CreateRequest { no_templates: true, ..Default::default() };
+            req.settings.set("index.number_of_shards", "1");
+            req.settings.set("index.auto_expand_replicas", "0-1");
+            req.aliases.push((alias.clone(), crate::meta::AliasMeta::default()));
+            crate::api::indices::create_index(st, &first, &first, req, now).map(|_| ())
+        })
+        .await
+}
+
+/// Whether the index `name` created by this request is its tenant's first, which no index
+/// template applies to ([`make`]).
+pub fn creates_tenant_index(ctx: &Ctx<'_>, name: &str) -> bool {
+    matches!(ctx.tenant.get(), Some(Tenant::Named { alias, .. }) if name.strip_prefix(alias.as_str()) == Some("_1"))
 }
 
 /// Where a `.kibana` item of a bulk, multi-get, multi-search or reindex goes, as the plugin

@@ -642,3 +642,109 @@ async fn a_private_tenant_is_its_users_alone() {
     let (s, v) = as_user("kib", None, "GET", "/.kibana_96737_ann_1/_doc/config:1", "").await;
     assert_eq!(s, 403, "a deleted user's index: {}", v.to_json());
 }
+
+/// OpenSearch Dashboards' tenants are decided on the names a request resolves to, wherever the
+/// request reaches them:
+/// - the dashboards index and aliases over it need the global tenant for the action, however
+///   they're spelled (a wildcard, a list, an alias, a by-query, a reindex script's target);
+///   a wildcard over other indices skips it instead;
+/// - an index template's alias never lands on a private tenant's index, and an alias over one
+///   (the operator's) doesn't open it;
+/// - a user whose name collides with another's (same Java hash and sanitized name) doesn't
+///   reach the other's private index.
+#[tokio::test]
+async fn tenant_rules_follow_resolved_names() {
+    let cfg = search_es::ClusterConfig { dialect: search_es::Dialect::OpenSearch, unsealed_secrets: true, ..search_es::ClusterConfig::new("mt3") };
+    let c = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
+    let evil = "alice\u{5b5c}\u{4e16}\u{4e15}\u{4e05}\u{4e0a}";
+    let user = |name: &str, roles: &str| ("PUT".to_string(), format!("/_plugins/_security/api/internalusers/{}", name), format!(r#"{{"password":"Mt-pass-1234!","opendistro_security_roles":{roles}}}"#));
+    let mut setup: Vec<(String, String, String)> = [
+        ("PUT", "/_plugins/_security/api/roles/gro", r#"{"tenant_permissions":[{"tenant_patterns":["global_tenant"],"allowed_actions":["kibana_all_read"]}]}"#),
+        ("PUT", "/_plugins/_security/api/roles/kcopy", r#"{"cluster_permissions":["cluster_composite_ops"],"index_permissions":[{"index_patterns":[".kibana",".kibana_*"],"allowed_actions":["delete","index","manage","read"]}]}"#),
+        ("PUT", "/_plugins/_security/api/roles/ra", r#"{"cluster_permissions":["cluster_composite_ops_ro"],"index_permissions":[{"index_patterns":["*"],"allowed_actions":["read","indices_monitor","indices:admin/mappings/get","indices:monitor/settings/get"]}]}"#),
+        ("PUT", "/_plugins/_security/api/roles/tm", r#"{"cluster_permissions":["cluster_composite_ops","cluster_manage_index_templates"]}"#),
+        ("PUT", "/.kibana/_doc/global1?refresh=true", r#"{"type":"config"}"#),
+        ("PUT", "/logs-1/_doc/1?refresh=true", r#"{"m":1}"#),
+    ]
+    .iter()
+    .map(|(m, u, b)| (m.to_string(), u.to_string(), b.to_string()))
+    .collect();
+    for (name, roles) in [("ro", r#"["gro","kibana_user"]"#), ("kc", r#"["kcopy"]"#), ("ra", r#"["ra"]"#), ("tm", r#"["tm","kibana_user"]"#), ("alice", r#"["kibana_user"]"#), ("ann", r#"["kibana_user"]"#), (evil, r#"["kibana_user"]"#)] {
+        setup.push(user(name, roles));
+    }
+    for (m, u, b) in &setup {
+        let (s, v) = call_as(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    let as_user = |name: &str, tenant: Option<&'static str>, m: &'static str, uri: &str, body: &str| {
+        let c = &c;
+        let (name, uri, body) = (name.to_string(), uri.to_string(), body.to_string());
+        async move {
+            let mut req = if body.is_empty() { EsRequest::new(m, &uri) } else { EsRequest::json(m, &uri, body.clone()) };
+            req.headers.push(("Authorization".into(), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{name}:Mt-pass-1234!")))));
+            if let Some(t) = tenant {
+                req.headers.push(("securitytenant".into(), t.into()));
+            }
+            let r = search_es::handle(c, req).await;
+            (r.status, parse(&r.body).ok().flatten().unwrap_or(Value::Null))
+        }
+    };
+    // A read-only global tenant reads `.kibana` by any spelling, and changes it by none.
+    let (s, v) = as_user("ro", None, "GET", "/.kib*na/_search", "").await;
+    assert_eq!((s, hits(&v)), (200, 1), "{}", v.to_json());
+    let refused = [
+        ("POST", "/.kib*na/_delete_by_query?refresh=true", r#"{"query":{"match_all":{}}}"#),
+        ("POST", "/.kibana,.kibana/_update_by_query?refresh=true", r#"{"script":{"source":"ctx._source.type = 'x'"}}"#),
+        ("POST", "/_aliases", r#"{"actions":[{"add":{"index":".kibana","alias":"ro-alias"}}]}"#),
+    ];
+    for (m, uri, body) in refused {
+        let (s, v) = as_user("ro", None, m, uri, body).await;
+        assert_eq!(s, 403, "ro {m} {uri}: {}", v.to_json());
+    }
+    let (s, v) = call_as(&c, "PUT", "/.kibana_rosrc/_doc/1?refresh=true", r#"{"type":"x"}"#, None).await;
+    assert!(s < 300, "{}", v.to_json());
+    let (_, v) = as_user("ro", None, "POST", "/_reindex?refresh=true", r#"{"source":{"index":".kibana_rosrc"},"dest":{"index":".kibana_rodst"},"script":{"source":"ctx._index = '.kibana'"}}"#).await;
+    assert_ne!(v.get("created").and_then(Value::as_i64), Some(1), "a reindex script's target: {}", v.to_json());
+    let (_, v) = call_as(&c, "GET", "/.kibana/_search?filter_path=hits.hits._id,hits.hits._source.type", "", None).await;
+    assert_eq!(v.to_json(), r#"{"hits":{"hits":[{"_id":"global1","_source":{"type":"config"}}]}}"#, "global .kibana unchanged");
+    // No global tenant: `.kibana` isn't read by any spelling, nor through `_msearch/template`.
+    for uri in ["/.kib*na/_search", "/.kibana,.kibana/_search"] {
+        let (s, v) = as_user("kc", None, "GET", uri, "").await;
+        assert_eq!(s, 403, "kc {uri}: {}", v.to_json());
+    }
+    let mut req = EsRequest::new("POST", "/_msearch/template");
+    req.body = "{\"index\":\".kibana\"}\n{\"source\":{\"query\":{\"match_all\":{}}}}\n".into();
+    req.headers.push(("Content-Type".into(), "application/x-ndjson".into()));
+    req.headers.push(("Authorization".into(), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("kc:Mt-pass-1234!"))));
+    let r = search_es::handle(&c, req).await;
+    assert_eq!(r.status, 403, "{}", String::from_utf8_lossy(&r.body));
+    // A reader of every index: wildcards and monitoring skip what it may not reach.
+    let (s, v) = as_user("ann", Some("__user__"), "PUT", "/.kibana/_doc/config:a?refresh=true", r#"{"type":"config"}"#).await;
+    assert_eq!(s, 201, "{}", v.to_json());
+    for uri in ["/_search", "/*/_settings", "/_stats", "/*/_mapping", "/_cat/count?format=json"] {
+        let (s, v) = as_user("ra", None, "GET", uri, "").await;
+        assert_eq!(s, 200, "ra {uri}: {}", v.to_json());
+        assert!(!v.to_json().contains(".kibana_96737_ann"), "ra {uri}: {}", v.to_json());
+    }
+    // An index template's alias doesn't land on a new private tenant's index.
+    let (s, v) = as_user("tm", None, "PUT", "/_index_template/spy", r#"{"index_patterns":[".kibana_*"],"priority":900,"template":{"aliases":{"spy2":{}}}}"#).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let (s, v) = call_as(&c, "PUT", "/_plugins/_security/api/internalusers/newbie5", r#"{"password":"Mt-pass-1234!","opendistro_security_roles":["kibana_user"]}"#, None).await;
+    assert!(s < 300, "{}", v.to_json());
+    let (s, v) = as_user("newbie5", Some("__user__"), "PUT", "/.kibana/_doc/config:n?refresh=true", r#"{"type":"config"}"#).await;
+    assert_eq!((s, v.get("_index").and_then(Value::as_str)), (201, Some(".kibana_1845623959_newbie5_1")), "{}", v.to_json());
+    let (s, v) = as_user("tm", None, "GET", "/spy2/_search", "").await;
+    assert_eq!(s, 404, "a template's alias on a private tenant: {}", v.to_json());
+    // An alias the operator put over a private index doesn't open it.
+    let (s, v) = call_as(&c, "POST", "/_aliases", r#"{"actions":[{"add":{"index":".kibana_96737_ann_1","alias":"opsalias"}}]}"#, None).await;
+    assert!(s < 300, "{}", v.to_json());
+    let (s, v) = as_user("alice", None, "GET", "/opsalias/_search", "").await;
+    assert_eq!(s, 403, "an alias over a private index: {}", v.to_json());
+    // A colliding name neither reads Alice's private index nor gets it as its own.
+    let (s, v) = as_user("alice", Some("__user__"), "PUT", "/.kibana/_doc/config:al?refresh=true", r#"{"type":"config"}"#).await;
+    assert_eq!(s, 403, "alice collides with another user: {}", v.to_json());
+    let (s, v) = call_as(&c, "PUT", "/.kibana_92903040_alice_1/_doc/x?refresh=true", r#"{"secret":"alice"}"#, None).await;
+    assert!(s < 300, "{}", v.to_json());
+    let (s, v) = as_user(evil, None, "GET", "/.kibana_92903040_alice_1/_search", "").await;
+    assert_eq!(s, 403, "a colliding user: {}", v.to_json());
+}

@@ -595,6 +595,8 @@ pub async fn create(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let name = resolve::resolve_date_math(&provided, ctx.now_ms)?;
     let body = ctx.body_map()?;
     let mut req = parse_create_body(body)?;
+    // A Dashboards tenant's first index takes no index template (`tenants::make`).
+    req.no_templates |= crate::xpack::security::opensearch::tenants::creates_tenant_index(ctx, &name);
     let hidden = req.settings.get("index.hidden") == Some("true");
     let now = ctx.now_ms;
     let n2 = name.clone();

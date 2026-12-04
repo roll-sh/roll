@@ -1253,14 +1253,23 @@ The Security plugin's tenants on an opensearch-flavor cluster, as OpenSearch 3.9
   - A holder of the `kibana_user` role has the global tenant, writable, unless one of its roles
     names `global_tenant` (a copy of `kibana_user`'s permissions under another name doesn't
     get it).
-  - The global tenant is `.kibana` itself, under the usual index privileges.
+  - The global tenant is `.kibana` itself. Reaching `.kibana`, or an alias over it, needs the
+    global tenant for the action as well as the index privileges. This is decided on the names
+    a request resolves to, wherever it resolves them: a wildcard (`.kib*na`), a list, an alias,
+    a by-query, `_aliases`, a scroll or point in time, a multi-search template, multi term
+    vectors, a reindex's destination or its script's `ctx._index`, and a pipeline's `_index`.
+    A wildcard that also reaches other indices skips `.kibana` instead.
   - Any other tenant is its index, `.kibana_<Java hashCode of the name>_<name lowercased, only
     [a-z0-9]>`, used without index privileges of its own.
   - A write to a tenant without an index first makes `<index>_1` with the alias `<index>`: one
-    shard, `auto_expand_replicas: 0-1`. `PUT .kibana` makes it with the request's body.
+    shard, `auto_expand_replicas: 0-1`, and no index template applied (a template's aliases,
+    settings or pipelines are anyone's who may put a template). `PUT .kibana` makes it with
+    the request's body, also without templates.
   - The dashboards server user (`kibanaserver`) is never moved.
 - A request whose path names `.kibana` (date math too) is decided as a whole, before
-  authorization. A single document's write also needs `indices:data/write/bulk`.
+  authorization. A single document's write also needs `indices:data/write/bulk`. A
+  multi-search template needs `indices:data/read/msearch/template`, as on OpenSearch
+  (`cluster_composite_ops` doesn't grant it).
 - Some requests' `.kibana` items are each decided where the request's own handler has read
   them, as the plugin decides each shard request. These are:
   - each item of a bulk or multi-get;
@@ -1295,9 +1304,14 @@ The Security plugin's tenants on an opensearch-flavor cluster, as OpenSearch 3.9
     versions (`_<n>`), that isn't a shared tenant's or the caller's own.
     - A name given outright is a 403: a read, a write, making the index, or putting an alias
       named like one.
-    - A wildcard or an empty expression (`*`, `_cat/indices`, `_field_caps`, `_search` with no
-      index) skips these indices, as Elasticsearch narrows wildcards to what the caller may
-      use.
+    - An alias over such an index, however it was made, is refused the same way.
+    - A wildcard or an empty expression skips these indices, as Elasticsearch narrows
+      wildcards to what the caller may use: searches, `_count`, `_field_caps`,
+      `_cat/indices`, `_cat/count`, `_settings`, `_stats`, `_mapping`, `_alias`, `_refresh`
+      and `_flush`.
+    - A private tenant's index is recorded as its user's when it's made, or when its user
+      first uses it, so a user whose name collides with another's (the same Java hash and
+      sanitized name) never reaches the other's index.
 
     On OpenSearch the static `kibana_user` role (`.kibana_*`, given to every Dashboards user)
     reads and writes every user's private tenant. A user can also make the private index of a
