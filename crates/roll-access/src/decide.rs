@@ -64,13 +64,32 @@ pub struct Decision {
     pub quota: Option<Value>,
     /// What's unusual about it for the token now ([`crate::unusual::Finding`]s), asking or not.
     pub unusual: Option<Value>,
+    /// What the route also writes as the caller in another product ([`catalog::Row::writes_too`]),
+    /// as that product would decide it: reported, never part of `outcome`. Empty for a denial.
+    pub also: Vec<Also>,
     /// The rules decided it: the answer names its resource and rule (null when none).
     full: bool,
 }
 
+/// A write a route makes as the caller in another product ([`catalog::Row::writes_too`]), as
+/// that product decides it with the caller's grant inside the request: `allow`, or `deny`. Never
+/// `ask`: nothing holds a request for a write another product makes inside it, so a rule that
+/// asks is a refusal there (`why` says so, and what the route does then).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Also {
+    pub product: &'static str,
+    pub action: Action,
+    /// `<project>:<environment>:<folder>` for a roll secrets folder, as a lend names one;
+    /// `<project>:<folder>` when the environment isn't known (an audit row's replay).
+    pub resource: String,
+    pub outcome: Outcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
 impl Decision {
     fn said(outcome: Outcome, why: impl Into<String>) -> Decision {
-        Decision { outcome, why: Some(why.into()), code: None, product: None, action: None, resource: None, route: None, rule: None, guardrail: None, quota: None, unusual: None, full: false }
+        Decision { outcome, why: Some(why.into()), code: None, product: None, action: None, resource: None, route: None, rule: None, guardrail: None, quota: None, unusual: None, also: Vec::new(), full: false }
     }
 
     pub(crate) fn deny(why: impl Into<String>) -> Decision {
@@ -109,6 +128,9 @@ impl Decision {
         }
         if let Some(u) = &self.unusual {
             out["unusual"] = u.clone();
+        }
+        if !self.also.is_empty() {
+            out["also"] = json!(self.also);
         }
         out
     }
@@ -388,16 +410,7 @@ impl Access {
             && let Some(u) = held.user.clone()
             && roll_auth::roles::MEMBER_PRODUCTS.contains(&row.product)
         {
-            let product = row.product;
-            // D19: with their elevations only for `roll login`'s connection.
-            let reach = named.as_ref().is_some_and(|(g, _)| crate::elevation::reaches(g));
-            let within = blocking(self, move |a| {
-                let s = a.session(&u, None)?;
-                let mut scope = (*if reach { s.grant } else { s.standing_grant() }.scope).clone();
-                scope.0.extend(a.own_rule(product, &u));
-                Ok(scope)
-            })
-            .await?;
+            let within = self.within_session(&named, u, row.product).await?;
             let own_create = matches!(target, Target::Create { project: None, .. }) && catalog::PERSON_OWN_UNPLACED.iter().any(|(m, r)| *m == loc.method && *r == row.route);
             let reaches = matches!(row.target, Tgt::AnyGrant | Tgt::List { .. } | Tgt::Product) || own_create || within.outcome(target, asked) == Outcome::Allow;
             let lends = !loc.whole || crate::evaluate::lend_outcome(self, row, &loc.params, loc.body, target, &within, true, None).await.is_none_or(|l| l.outcome == Outcome::Allow);
@@ -514,6 +527,7 @@ impl Access {
         // token reaches. A link that decided is reported as itself: the linked resource's product
         // and id.
         let resource = if outcome == Outcome::Deny { None } else { about.1.or_else(|| crate::evaluate::describe(target)) };
+        let also = if outcome == Outcome::Deny { Vec::new() } else { self.writes_too(row, target, &scope, held, &named).await? };
         if !unmet.is_empty() && outcome != Outcome::Allow && why.is_none() {
             why = Some(format!("within the token's rules but for the call's arguments: {}", unmet.iter().map(roll_auth::scope::Unmet::words).collect::<Vec<_>>().join("; ")));
         }
@@ -532,8 +546,64 @@ impl Access {
             guardrail: None,
             quota,
             unusual,
+            also,
             full: true,
         })
+    }
+
+    /// The rules a person's token is held within, for `product`: their session's (with their
+    /// elevations only for `roll login`'s connection, D19) and what they own of it.
+    async fn within_session(self: &Arc<Self>, named: &Option<(crate::store::Grant, Vec<Option<String>>)>, user: String, product: &'static str) -> Result<Scope> {
+        let reach = named.as_ref().is_some_and(|(g, _)| crate::elevation::reaches(g));
+        blocking(self, move |a| {
+            let s = a.session(&user, None)?;
+            let mut scope = (*if reach { s.grant } else { s.standing_grant() }.scope).clone();
+            scope.0.extend(a.own_rule(product, &user));
+            Ok(scope)
+        })
+        .await
+    }
+
+    /// [`catalog::Row::writes_too`] decided as the product decides it inside the request: the
+    /// rules (and a person's token held within their session, as roll secrets holds it) must allow
+    /// it outright.
+    async fn writes_too(self: &Arc<Self>, row: &Row, target: &Target, scope: &Scope, held: &Held, named: &Option<(crate::store::Grant, Vec<Option<String>>)>) -> Result<Vec<Also>> {
+        let Some(catalog::WritesToo::ServiceFolder) = row.writes_too else { return Ok(Vec::new()) };
+        // A service in no project has no folder: roll apps keeps its variables, writing nothing.
+        let Target::One(svc) = target else { return Ok(Vec::new()) };
+        let (Some(service), Some(project)) = (svc.id.clone(), svc.project.clone()) else { return Ok(Vec::new()) };
+        // apps_control::model::service_folder.
+        let path = format!("/services/{service}");
+        let (env, person, p2) = (svc.environment.clone(), held.person, path.clone());
+        let res = blocking(self, move |a| {
+            let mut r = a.resource_as(person, "secrets", "project", &project);
+            let id = r.id.clone().unwrap_or(project);
+            if let Some(e) = &env {
+                r.protected = a.resolvers.protected("secrets", &id, e);
+                r.environment = Some(a.resolvers.environment("secrets", &id, e));
+            }
+            r.path = Some(p2);
+            Ok(r)
+        })
+        .await?;
+        let named_as = match &res.environment {
+            Some(e) => format!("{}:{e}:{path}", res.id.clone().unwrap_or_default()),
+            None => format!("{}:{path}", res.id.clone().unwrap_or_default()),
+        };
+        let t = Target::One(res);
+        let rules = scope.outcome(&t, Action::Write);
+        let within = match (&held.user, held.person && held.session.is_none()) {
+            (Some(u), true) => self.within_session(named, u.clone(), "secrets").await?.outcome(&t, Action::Write),
+            _ => Outcome::Allow,
+        };
+        let otherwise = "roll apps keeps the variables, untouched, and the deploy goes on";
+        let (outcome, why) = match (rules, within) {
+            (Outcome::Allow, Outcome::Allow) => (Outcome::Allow, None),
+            (Outcome::Allow, _) => (Outcome::Deny, Some(format!("the token's person can't write it themselves: {otherwise}"))),
+            (Outcome::Ask, _) => (Outcome::Deny, Some(format!("the rules ask for it, and nothing holds a deploy for a write roll secrets decides inside it: refused there, so {otherwise}"))),
+            _ => (Outcome::Deny, Some(format!("the rules don't allow it: {otherwise}"))),
+        };
+        Ok(vec![Also { product: "secrets", action: Action::Write, resource: named_as, outcome, why }])
     }
 }
 

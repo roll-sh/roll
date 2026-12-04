@@ -148,6 +148,20 @@ pub struct Row {
     /// A JSON body field whose presence makes it `admin` (apps' `freeze`: setting or lifting a
     /// freeze is the same call as going past one).
     pub admin_if_field: Option<&'static [&'static str]>,
+    /// Another product's resource the route also writes, as the caller, beside its own (apps'
+    /// deploys move a service's variables into its roll secrets folder). That product decides the
+    /// write itself with the caller's grant where it happens, never the gate: `/check` and the
+    /// what-if name it (`also`, [`crate::decide::Also`]) and decide nothing by it.
+    pub writes_too: Option<WritesToo>,
+}
+
+/// What a route writes as the caller in another product ([`Row::writes_too`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WritesToo {
+    /// roll apps' env store (docs/apps/README.md, "roll secrets as the env store"): `write` on the
+    /// route's service's own roll secrets folder (`/services/<id>`) in the route's environment, on
+    /// the service's project. Refused there, the variables stay roll apps' own and the route goes on.
+    ServiceFolder,
 }
 
 /// A row only a person's session decides ([`Row::session_only`]).
@@ -412,7 +426,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -511,6 +525,10 @@ impl Row {
     /// See [`Row::filters_keys`].
     const fn filters_keys(mut self) -> Row {
         self.filters_keys = true;
+        self
+    }
+    const fn writes_too(mut self, w: WritesToo) -> Row {
+        self.writes_too = Some(w);
         self
     }
     const fn lends(mut self, l: Lend) -> Row {
@@ -2268,8 +2286,8 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/apps/services/{id}/environments/{env}", "apps", D, one(PG, "service")).env(EnvFrom::Param("env")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     // A person's deploy past a freeze (`X-Roll-Override: 1`) is admin; otherwise as any deploy.
-    row("POST", "/v1/apps/services/{id}/environments/{env}/deploys", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override"),
-    row("POST", "/v1/apps/services/{id}/environments/{env}/redeploy", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override"),
+    row("POST", "/v1/apps/services/{id}/environments/{env}/deploys", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override").writes_too(WritesToo::ServiceFolder),
+    row("POST", "/v1/apps/services/{id}/environments/{env}/redeploy", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override").writes_too(WritesToo::ServiceFolder),
     row("POST", "/v1/apps/services/{id}/environments/{env}/promote", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override"),
     // "Why did it fail?": reads a deploy's logs and keeps the repo owner's model's answer (metered
     // on their usage), in any environment: write, never production's deploy.
