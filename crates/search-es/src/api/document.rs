@@ -917,6 +917,25 @@ pub fn mget(ctx: &Ctx) -> EsResult<Reply> {
     }
     // A browser key pays for every document, as parsed here, before any is read.
     crate::xpack::security::browser::charge_items(ctx, items.len())?;
+    // OpenSearch Dashboards' tenants: each `.kibana` document is read from its tenant's index,
+    // or refused on its own (`indices:data/read/mget[shard]`), as the plugin decides each shard
+    // request.
+    let mut tenant_denied: Vec<Option<EsError>> = Vec::new();
+    if ctx.tenant.get().is_some() {
+        tenant_denied = items
+            .iter_mut()
+            .map(|(index, _, _)| {
+                let name = index.clone()?;
+                match crate::xpack::security::opensearch::tenants::item_name(ctx, &name, "indices:data/read/mget[shard]") {
+                    Ok(to) => {
+                        *index = Some(to);
+                        None
+                    }
+                    Err(e) => Some(e),
+                }
+            })
+            .collect();
+    }
     // Documents are read per shard, each shard request authorized on the names its documents
     // were asked by; one that doesn't resolve fails on its own first.
     let denied = if crate::xpack::security::checks_items(ctx) {
@@ -939,6 +958,10 @@ pub fn mget(ctx: &Ctx) -> EsResult<Reply> {
         let index = index.as_deref().unwrap_or_default();
         let id = id.as_deref().unwrap_or_default().to_string();
         let id = &id;
+        if let Some(e) = tenant_denied.get(n).cloned().flatten() {
+            docs.push(obj! { "_index" => index, "_id" => id.as_str(), "error" => crate::opensearch::item_error(ctx, &e, true) });
+            continue;
+        }
         // Failures after the index resolved name the concrete index.
         let mut shown = index.to_string();
         let r = single_index(ctx, index).and_then(|idx| {

@@ -6,6 +6,7 @@ import { Dialog } from "../agents/ui/dialog";
 import { Select } from "../agents/ui/select";
 import { useSecrets } from "./secrets-page";
 import { button, ErrorNote, errorText, field, ghost, label, primary, until } from "./ui";
+import { copySecret } from "@/lib/clipboard";
 
 /** Where the values go: a folder of an environment. */
 export type RequestTarget = { env: string; path: string; needsApproval: boolean };
@@ -85,7 +86,7 @@ function Form({ target, onClose, onCreated }: { target: RequestTarget; onClose: 
           <button
             className={button}
             onClick={() => {
-              void navigator.clipboard?.writeText(made.link);
+              void copySecret(made.link).catch(() => {});
               setCopied(true);
               setTimeout(() => setCopied(false), 1200);
             }}

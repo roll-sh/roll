@@ -43,6 +43,12 @@ const MAX_WRITE_FILE: usize = 32 << 20;
 const MAX_WRITE_FILES: usize = 10_000;
 const DEFAULT_LEASE_S: i64 = 900;
 
+/// The 409 for taking `name`, an old name of `held` that a project's required previews rules hold
+/// (a canvas follows the old name to `held`; [`crate::db::NameClaim::Held`]).
+fn old_name_held(name: &str, held: &str) -> String {
+    format!("{name} is {held}'s old name, and a project's required previews rules hold {held}: a canvas may still name it {name}, so the name can't be taken while those rules stand")
+}
+
 pub(crate) fn short_ref(name: &str) -> String {
     name.strip_prefix("refs/heads/").unwrap_or(name).to_string()
 }
@@ -219,6 +225,19 @@ impl Code {
         Err(not_found())
     }
 
+    /// A repo by a full name roll kept itself (a project's canvas, roll previews' records),
+    /// following a rename to the repo the name went to: the repo is the same one, whatever it's
+    /// called now. Never for a name a caller asked for (that answers [`Error::Moved`]).
+    pub fn find_repo_following(&self, owner: &str, name: &str) -> Result<RepoRow> {
+        match self.find_repo(owner, name) {
+            Err(Error::Moved(to)) => {
+                let (o, n) = to.split_once('/').unwrap_or((&to, ""));
+                self.find_repo(o, n)
+            }
+            r => r,
+        }
+    }
+
     pub fn can_read(caller: &Caller, r: &RepoRow) -> bool {
         match caller {
             // A review app reads the repos it's installed on (private ones too).
@@ -332,9 +351,15 @@ impl Code {
             preview_rules: Default::default(),
         };
         self.store.create_repo(&row.id)?;
-        if !self.db.insert_repo(&row)? {
-            self.store.delete_repo(&row.id).await?;
-            return Err(Error::Conflict(format!("{} already exists", row.full_name())));
+        match self.db.insert_repo(&row)? {
+            crate::db::NameClaim::Claimed => {}
+            claim => {
+                self.store.delete_repo(&row.id).await?;
+                return Err(Error::Conflict(match claim {
+                    crate::db::NameClaim::Held(held) => old_name_held(&row.full_name(), &held),
+                    _ => format!("{} already exists", row.full_name()),
+                }));
+            }
         }
         if github.is_some() {
             crate::github::connected(self, &row.id);
@@ -350,8 +375,10 @@ impl Code {
         if let Some(n) = s("name") {
             let n = names::repo(n).map_err(Error::Unprocessable)?;
             if n != r.name {
-                if !self.db.rename_repo(&r, &n)? {
-                    return Err(Error::Conflict(format!("{}/{n} already exists", r.owner)));
+                match self.db.rename_repo(&r, &n)? {
+                    crate::db::NameClaim::Claimed => {}
+                    crate::db::NameClaim::Taken => return Err(Error::Conflict(format!("{}/{n} already exists", r.owner))),
+                    crate::db::NameClaim::Held(held) => return Err(Error::Conflict(old_name_held(&format!("{}/{n}", r.owner), &held))),
                 }
                 r.name = n;
                 if r.github.is_some() {
@@ -1106,14 +1133,39 @@ impl Code {
     /// and whether it has a preview or not; any other repo it held is let go. Each project says
     /// only its own, and a change is held by every project's ([`RepoRow::required_preview_rules`]).
     /// Cheap to repeat: nothing is written or emitted unless it changes something.
+    /// A repo renamed since the project put it on its canvas is still held (the canvas keeps the
+    /// name it was given). Only a repo gone from roll code is let go: a lookup that fails otherwise
+    /// fails the report, to be told again, rather than freeing the repo's changes.
     pub fn report_preview_rules(&self, project: &str, repos: &[String], rules: &[String]) -> Result<()> {
-        let ids: Vec<String> = repos.iter().filter_map(|full| full.split_once('/')).filter_map(|(o, n)| self.find_repo(o, n).ok()).map(|r| r.id).collect();
+        let mut ids = Vec::new();
+        for (o, n) in repos.iter().filter_map(|full| full.split_once('/')) {
+            match self.find_repo_following(o, n) {
+                Ok(r) => ids.push(r.id),
+                Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
         for repo in self.db.set_preview_rules(project, &ids, rules)? {
             for c in self.db.changes(&repo, Some(ChangeState::Open), 1000)? {
                 if let Ok(c) = self.change_view(c) {
                     self.emit_change(&c);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// roll previews: project `project`'s own filters (`ignore_paths`, `paths`, `skip_authors`)
+    /// left change `change_id` out at `head` (`left`: the head and why), so no preview of it is
+    /// coming and the project's rules don't hold it at that head; `None`: they don't (any more).
+    /// Never for what its author chose (`[skip preview]`, the `no-preview` label, its branch).
+    /// Cheap to repeat: nothing is written or emitted unless it changes something.
+    pub fn report_left_out(&self, change_id: &str, project: &str, left: Option<(&str, &str)>) -> Result<()> {
+        let left = left.map(|(head, why)| crate::model::PreviewLeftOut { head: head.to_string(), why: why.to_string() });
+        if self.db.set_preview_left_out(change_id, project, left.as_ref())?
+            && let Ok(c) = self.change_or_404(change_id)
+        {
+            self.emit_change(&c);
         }
         Ok(())
     }

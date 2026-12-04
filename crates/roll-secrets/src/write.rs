@@ -643,7 +643,8 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
     // depends on another's write.
     let (mut ended, mut gone, mut folders, mut writes): (Vec<String>, Vec<String>, BTreeSet<String>, Vec<Write<'_>>) = (vec![], vec![], BTreeSet::new(), vec![]);
     let mut diffs: Vec<ItemDiff> = vec![];
-    let mut dropped_credentials: BTreeMap<String, (Link, Json)> = BTreeMap::new();
+    // By credential: its link, its state, and the key versions that held it.
+    let mut dropped_credentials: BTreeMap<String, (Link, Json, Vec<Held>)> = BTreeMap::new();
     // Keys opted in for one of roll's uses, or no longer: named in the audit row.
     let mut opted: Vec<String> = vec![];
     for item in items {
@@ -674,7 +675,8 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                 // A decoy ends with its key (its token is revoked after the write: `end_decoys`).
                 ended.push(cur.id.clone());
                 if let (Some(l), Some(id)) = (&cur.link, credential_id(&cur.link_state)) {
-                    dropped_credentials.insert(id, (l.clone(), cur.link_state.clone().unwrap_or_default()));
+                    let d = dropped_credentials.entry(id).or_insert_with(|| (l.clone(), cur.link_state.clone().unwrap_or_default(), vec![]));
+                    d.2.push((item.path.clone(), item.key.clone(), cur.version));
                 }
                 // A sensitive key's fingerprint is in no diff: nothing tests a guess against it.
                 let from_fp = (!names::sensitive(&cur.tags)).then_some(cur.fp);
@@ -758,7 +760,8 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                     && credential_id(&state).as_deref() != Some(old.as_str())
                     && let Some(l) = &cur.link
                 {
-                    dropped_credentials.insert(old, (l.clone(), cur.link_state.clone().unwrap_or_default()));
+                    let d = dropped_credentials.entry(old).or_insert_with(|| (l.clone(), cur.link_state.clone().unwrap_or_default(), vec![]));
+                    d.2.push((item.path.clone(), item.key.clone(), cur.version));
                 }
                 let (id, version) = match &cur {
                     Some(cur) => (cur.id.clone(), cur.version + 1),
@@ -851,10 +854,10 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
     }
     // A managed credential no secret uses any more keeps working for its grace period, then
     // the sweeper revokes it.
-    for (cred, (link, state)) in dropped_credentials {
+    for (cred, (link, state, held)) in dropped_credentials {
         let still: i64 = c.query_row("SELECT COUNT(*) FROM secrets WHERE env_id = ? AND link_state LIKE ?", [env.id.as_str(), &format!("%\"credential\":\"{cred}\"%")], |r| r.get(0))?;
         if still == 0 && let Some(handle) = state.get("handle") {
-            retire(c, env, &link, handle, &caller.principal, now + link.grace_minutes() as i64 * 60_000, now)?;
+            retire(c, env, &link, handle, &held, &caller.principal, now + link.grace_minutes() as i64 * 60_000, now)?;
         }
     }
     let paths = items.iter().map(|i| i.path.as_str()).collect::<BTreeSet<_>>();
@@ -903,6 +906,9 @@ fn tag_change(at: &Scope<'_>, key: &str, cur: Option<&[String]>, new: &[String],
     if cur.is_some_and(names::sensitive) && !names::sensitive(new) {
         return Err(Error::BadRequest(format!("{key} is sensitive for good: delete it and set it again to have a value people can read")));
     }
+    if cur.is_some_and(names::no_inherit) && !names::no_inherit(new) {
+        return Err(Error::BadRequest(format!("{key} is {} for good: delete it and set it again for environments based on this one to inherit it", names::NO_INHERIT)));
+    }
     let (before, after) = (names::uses(cur.unwrap_or_default()), names::uses(new));
     if before == after {
         return Ok(vec![]);
@@ -916,11 +922,17 @@ fn tag_change(at: &Scope<'_>, key: &str, cur: Option<&[String]>, new: &[String],
     Ok(added.chain(before.difference(&after).map(|t| format!("{key} no longer opted in for {t}{by}"))).collect())
 }
 
-/// A credential no secret holds any more: revoked by the sweeper at `at`.
-pub(crate) fn retire(c: &Conn<'_>, env: &EnvRow, link: &Link, handle: &Json, by: &str, at: i64, now: i64) -> Result<()> {
+/// A folder, key and version that held a credential.
+pub(crate) type Held = (String, String, i64);
+
+/// A credential no secret holds any more: revoked by the sweeper at `at`. `held`: the key versions
+/// that held it (`leases.held`), so it can be retired sooner ([`Secrets::retire_previous_now`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn retire(c: &Conn<'_>, env: &EnvRow, link: &Link, handle: &Json, held: &[Held], by: &str, at: i64, now: i64) -> Result<()> {
+    let held = (!held.is_empty()).then(|| json(&held));
     c.execute(
-        "INSERT INTO leases (id, project_id, env_id, key, kind, link, handle, consumer, issued_at, expires_at, revoked_at) VALUES (?, ?, ?, '', 'retired', ?, ?, ?, ?, ?, NULL)",
-        params![names::new_id("lse", 16), env.project_id, env.id, json(link), json(handle), by, now, at],
+        "INSERT INTO leases (id, project_id, env_id, key, kind, link, handle, consumer, issued_at, expires_at, revoked_at, held) VALUES (?, ?, ?, '', 'retired', ?, ?, ?, ?, ?, NULL, ?)",
+        params![names::new_id("lse", 16), env.project_id, env.id, json(link), json(handle), by, now, at, held],
     )?;
     Ok(())
 }

@@ -388,9 +388,13 @@ fn view_in(c: &Conn<'_>, env: &EnvRow, path: &str, owner: Option<&str>, through:
         Some(k) => c.query(&format!("SELECT {cols} FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND (owner = '' OR owner = ?) ORDER BY key, owner"), [env.id.as_str(), path, k, personal], row)?,
     };
     let mut out: Vec<Entry> = vec![];
-    for r in rows {
+    for mut r in rows {
         if !r.owner.is_empty() {
             if let Some(shared) = out.iter_mut().find(|e| e.row.key == r.key) {
+                // The shared key's `no-inherit` holds for a person's value over it too.
+                if names::no_inherit(&shared.row.tags) && !names::no_inherit(&r.tags) {
+                    r.tags.push(names::NO_INHERIT.to_string());
+                }
                 *shared = Entry { row: r, env: env.slug.clone(), source: Source::Own, overridden: true };
                 continue;
             }
@@ -441,7 +445,9 @@ fn view_in(c: &Conn<'_>, env: &EnvRow, path: &str, owner: Option<&str>, through:
     if let Some(base) = &env.base_id {
         let base = envs::by_id(c, base)?;
         let inherited = if through(&base.slug, path) { view_in(c, &base, path, owner, through, pass, untrusted, cols, only, depth + 1, seen, dead)? } else { vec![] };
-        for mut e in inherited {
+        // A `no-inherit` key stays in the base: left out here, before anything reads, issues or
+        // decrypts it, so values, resolves, digests, listings, syncs and exports agree.
+        for mut e in inherited.into_iter().filter(|e| !names::no_inherit(&e.row.tags)) {
             if have.insert(e.row.key.clone()) {
                 if e.source == Source::Own {
                     e.source = Source::Base { environment: base.slug.clone() };

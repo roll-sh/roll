@@ -1,4 +1,3 @@
-import { RollLogo } from "@roll/brand";
 import { Bot, House, Plus, Search } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
 import type { ReactNode } from "react";
@@ -6,9 +5,10 @@ import { Link } from "@/components/link";
 import { requestSignIn } from "@/lib/code-token";
 import { hideAgents, showAgents, useAgentsSurface } from "@/lib/agents-surface";
 import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
+import type { WorkspaceProject } from "@/lib/workspace-api";
 import { loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
 import { Skeleton } from "../loading";
-import { useMarkState } from "../mark-state";
+import { MarkLogo } from "../mark-state";
 import { AccountMenu } from "./account";
 import { ActiveElevations, ElevationOfferNote } from "./elevation-notes";
 import { liveThreads, SidebarAgents, threadsOf, useAgents } from "./agents";
@@ -27,7 +27,6 @@ const row =
  */
 export function Sidebar({ onSearch }: { onSearch: () => void }) {
   const ws = useWorkspace();
-  const { state } = useMarkState();
   const pathname = useLocation({ select: (l) => l.pathname });
   const { open: agentsOpen } = useAgentsSurface();
   const month = monthOf(new Date());
@@ -38,7 +37,7 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
     <div className="flex h-full flex-col px-2.5 pt-3 pb-2.5">
       <div className="flex items-center gap-2 px-1.5 pb-2.5">
         <Link href="/dashboard" aria-label="roll home" className="py-0.5">
-          <RollLogo state={state} size={17} />
+          <MarkLogo size={17} />
         </Link>
       </div>
 
@@ -147,7 +146,6 @@ function AgentsLink({ open }: { open: boolean }) {
 /** `covered`: the agents are open over the page, so no project's row is the current one. */
 function Projects({ pathname, covered }: { pathname: string; covered: boolean }) {
   const ws = useWorkspace();
-  const agents = useAgents();
 
   return (
     <>
@@ -185,8 +183,6 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
           const active = !covered && pathname === base;
           const spend = spendOf(ws, p.resources);
           const staged = ws.staged[p.id] ?? [];
-          const repos = new Set(p.resources.filter((r) => r.kind === "repo").map((r) => r.ref));
-          const working = agents && repos.size ? threadsOf(agents, repos).filter((t) => t.status !== "idle").length : 0;
           return (
             <Link
               key={p.id}
@@ -198,20 +194,7 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
               <span className="min-w-0 flex-1 leading-tight">
                 <span title={p.name} className="block truncate text-[12.5px] font-medium">{p.name}</span>
                 <span className={`flex items-center gap-1 truncate text-[10.5px] ${inside ? "text-muted" : "text-subtle group-hover/proj:text-muted"}`}>
-                  {working > 0 ? (
-                    <>
-                      <i className="pulse-dot size-1.5 rounded-full bg-accent" />
-                      <span className="text-muted">
-                        {working} {working === 1 ? "agent" : "agents"} working
-                      </span>
-                    </>
-                  ) : staged.length ? (
-                    <span className="text-accent">{staged.length} staged</span>
-                  ) : p.resources.length ? (
-                    `${p.resources.length} ${p.resources.length === 1 ? "resource" : "resources"}`
-                  ) : (
-                    "empty"
-                  )}
+                  <ProjectRowLine project={p} staged={staged.length} />
                 </span>
               </span>
               <span className={`font-mono text-[10.5px] ${inside ? "text-muted" : "text-subtle group-hover/proj:text-muted"}`}>{p.resources.length ? usd(spend.usd) : ""}</span>
@@ -246,4 +229,27 @@ function ProjectRowsSkeleton() {
       ))}
     </div>
   );
+}
+
+/**
+ * A project row's second line: how many of its agents work, else what's staged, else what it
+ * holds. Its own component: the agents' state changes with every event they send, and only this
+ * line shows it, not the whole list.
+ */
+function ProjectRowLine({ project, staged }: { project: WorkspaceProject; staged: number }) {
+  const agents = useAgents();
+  const repos = new Set(project.resources.filter((r) => r.kind === "repo").map((r) => r.ref));
+  const working = agents && repos.size ? threadsOf(agents, repos).filter((t) => t.status !== "idle").length : 0;
+  if (working > 0)
+    return (
+      <>
+        <i className="pulse-dot size-1.5 rounded-full bg-accent" />
+        <span className="text-muted">
+          {working} {working === 1 ? "agent" : "agents"} working
+        </span>
+      </>
+    );
+  if (staged) return <span className="text-accent">{staged} staged</span>;
+  const n = project.resources.length;
+  return <>{n ? `${n} ${n === 1 ? "resource" : "resources"}` : "empty"}</>;
 }

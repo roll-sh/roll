@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { appsApi, deployChange, isPending, type DeployWatch, type Service } from "@/lib/apps-api";
+import { appsApi, deployChange, isPending, type DeployWatch, type ProjectTraffic, type Service } from "@/lib/apps-api";
 import { service as serviceView } from "@/lib/workspace-resources";
 import { workspace } from "@/lib/workspace-store";
-import { useMarkState } from "../mark-state";
+import { useMarkActions } from "../mark-state";
 
 /** How often services are looked at: quickly while a deploy is on its way, calmly otherwise. */
 export const POLL_BUSY_MS = 3000;
@@ -31,7 +31,7 @@ export const anyPending = (list: Pick<Service, "environments">[]) => list.some((
  * `success` or `error` when it ends. The first look only records what's there.
  */
 export function useDeployMark(services: Pick<Service, "id" | "environments">[] | null) {
-  const { play, setState } = useMarkState();
+  const { play, setState } = useMarkActions();
   const seen = useRef<DeployWatch["seen"] | null>(null);
   const busy = useRef(false);
   useEffect(() => {
@@ -60,6 +60,41 @@ export function useDeployMark(services: Pick<Service, "id" | "environments">[] |
 }
 
 /** A project's services, polled while the canvas shows them; their cards follow. */
+/** How far back the canvas's traffic looks: whole minutes, as they're written. */
+export const TRAFFIC_WINDOW_MIN = 5;
+
+/**
+ * The calls between a project's services over its last [`TRAFFIC_WINDOW_MIN`] whole minutes
+ * (`…/traffic`), read again every half minute while the page is in view, and how many seconds
+ * they cover. Null until read, where apps are off, or where the runtime doesn't count them.
+ */
+export function useProjectTraffic(project: string, on: boolean) {
+  const [traffic, setTraffic] = useState<{ edges: ProjectTraffic["edges"]; seconds: number } | null>(null);
+  const visible = usePageVisible();
+  useEffect(() => {
+    if (!on || !visible) return;
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const loop = async () => {
+      const minute = Math.floor(Date.now() / 60_000) * 60_000;
+      const since = minute - TRAFFIC_WINDOW_MIN * 60_000;
+      try {
+        const t = await appsApi.traffic(project, since);
+        if (alive) setTraffic(t.counted ? { edges: t.edges, seconds: (minute - since) / 1000 } : null);
+      } catch {
+        // rolld away or apps off: the lines keep what they had.
+      }
+      if (alive) timer = setTimeout(loop, 30_000);
+    };
+    void loop();
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [project, on, visible]);
+  return traffic;
+}
+
 export function useProjectServices(project: string, on: boolean) {
   const [services, setServices] = useState<Service[] | null>(null);
   const [poke, setPoke] = useState(0);

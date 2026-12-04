@@ -314,6 +314,10 @@ pub struct ChangeInfo {
     pub approved: bool,
     /// Who opened it (roll code's `author`): not the one to accept its visual change.
     pub author: String,
+    /// Who opened it as its host checked: a GitHub pull request's `user.login` (roll code's
+    /// `github_author`; never roll's own App). `author` is the change's own word (an API body, a
+    /// pushed commit's author name), so only this one lets `skip_authors` release `required` rules.
+    pub verified_author: Option<String>,
     pub github_pr: Option<i64>,
     /// Its repo's roll code owner (`own_…`): who may write to it (roll code's bar for a landing
     /// decision, as accepting regressions is).
@@ -724,6 +728,13 @@ pub trait Source: Send + Sync {
     ///
     /// [`Settings::required_rules`]: crate::Settings::required_rules
     async fn hold(&self, _project: &str, _repos: &[String], _rules: &[String]) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// Project `project`'s own filters (`skip_authors`, `paths`, `ignore_paths`) leave change
+    /// `change` out at a head (`left`: the head and why), or (`None`) they don't: no preview of it
+    /// is coming, so the project's `required` rules don't hold it at that head. Never for what
+    /// its author chose (`[skip preview]`, the `no-preview` label, its branch). Cheap to repeat.
+    async fn left_out(&self, _project: &str, _change: &str, _left: Option<(&str, &str)>) -> anyhow::Result<()> {
         Ok(())
     }
     /// The projects whose rules [`Source::hold`] holds some repo's changes by: the sweep lets go
@@ -1474,7 +1485,8 @@ pub trait Visitors: Send + Sync {
     /// own role in the project opens its previews (the check [`Visitors::mentionable`] makes;
     /// being roll's admin isn't a role in it): `false` when there's nobody to tell (no address, no
     /// longer on the project, mail not set up). `unsubscribe`: their one-click link (RFC 8058),
-    /// sent as `List-Unsubscribe` with `List-Unsubscribe-Post`. An error is worth trying again.
+    /// sent as `List-Unsubscribe`, with `List-Unsubscribe-Post` when it's `https:`. An error is
+    /// worth trying again.
     /// Called off the async workers.
     fn mail(&self, _user: &str, _project: &str, _subject: &str, _text: &str, _unsubscribe: Option<&str>) -> anyhow::Result<bool> {
         Ok(false)

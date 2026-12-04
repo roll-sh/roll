@@ -34,7 +34,9 @@ export function ApprovalOffer({ env, pending, onOpened, onCancel }: { env: Envir
       <div className="flex items-start gap-2">
         <Lock className="mt-0.5 size-3.5 shrink-0 text-accent" />
         <div className="min-w-0 flex-1 text-[12.5px]">
-          <b className="font-medium">{env.name} is protected.</b> <span className="text-muted">{pending.why}.</span>
+          <b className="font-medium">{env.name} is protected.</b>
+          {/* The server's reason, unless it only says that again ("production is protected: open a change request"); a folder's gate names who approves. */}
+          {!/ is protected: open a change request\.?$/i.test(pending.why) && <span className="text-muted"> {pending.why.replace(/\.$/, "")}.</span>}
           <div className="mt-0.5 text-[11.5px] text-muted">
             Open a change request for {keys.length ? <span className="font-mono text-soft">{keys.join(", ")}</span> : "this change"}: it applies once it has {Math.max(1, env.approvals)}{" "}
             {env.approvals > 1 ? "approvals" : "approval"} from someone other than you.
@@ -42,7 +44,7 @@ export function ApprovalOffer({ env, pending, onOpened, onCancel }: { env: Envir
         </div>
       </div>
       <div className="mt-2.5 flex flex-wrap items-center gap-2 pl-5.5">
-        <input value={message} onChange={(e) => setMessage(e.target.value)} placeholder="Why (for the reviewers)" className={`${field} max-w-sm flex-1`} />
+        <input value={message} onChange={(e) => setMessage(e.target.value)} placeholder="Why (for the reviewers)" className={`${field} max-w-sm flex-1 max-sm:max-w-none max-sm:basis-full`} />
         <button className={primary} onClick={openIt} disabled={busy}>
           <GitPullRequestArrow className="size-3.5" /> {busy ? "Opening…" : "Open a change request"}
         </button>
@@ -234,6 +236,12 @@ function RequestCard({ env, request: r, name, onChanged }: { env: Environment; r
         <Who who={r.by} name={name} you={r.yours} /> · {ago(r.at)}
         {r.path !== "/" && <span className="font-mono">· {r.path}</span>}
         {r.applied_seq !== null && <span>· applied as change #{r.applied_seq}</span>}
+        {/* Applied short of its approvals: an admin's bypass, whose reason is in the audit log (the request keeps none). */}
+        {r.state === "applied" && r.approvals < r.approvals_needed && (
+          <span className="font-medium text-fg" title="An admin applied it without the approvals it needed; the reason they gave is in the audit log">
+            · without approval
+          </span>
+        )}
         {r.outcome && <span>· {r.outcome}</span>}
       </p>
       {r.gates.length > 1 || r.gates.some((g) => g.path) ? (
@@ -249,7 +257,7 @@ function RequestCard({ env, request: r, name, onChanged }: { env: Environment; r
         {r.items.map((i) => (
           <li key={`${i.path}:${i.key}:${i.type}`} className="py-1.5">
             <ItemWhat item={i} />
-            {live && (i.from_fp || i.to_fp) && <MaskedCompare key={`${r.id}:${i.path}:${i.key}`} load={reveal(i)} labels={["now", "after"]} />}
+            {live && (i.from_fp || i.to_fp) && <MaskedCompare key={`${r.id}:${i.path}:${i.key}`} load={reveal(i)} labels={["now", "after"]} held={[!!i.from_fp, !!i.to_fp]} />}
           </li>
         ))}
       </ul>

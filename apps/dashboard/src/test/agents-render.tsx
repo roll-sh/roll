@@ -3,12 +3,12 @@ import { memoryLookup } from "@/lib/lookup-api";
 import { render } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { vi, type Mock } from "vitest";
-import type { Command, EndpointProfile, Machine, MachineId, Mirrored, Reply } from "@/lib/agents-api";
+import type { Command, EndpointProfile, Machine, MachineId, Mirrored, Reply, SandboxPrice } from "@/lib/agents-api";
 import { AgentsClient, type AgentsTransport } from "@/lib/agents-client";
 import { memoryCanvas, memoryEndpoints, memorySettings, type AgentsServices } from "@/lib/agents-services";
 import { NO_INTEGRATIONS } from "@/lib/integrations-api";
 import { DISCONNECTED, memoryLinear } from "@/lib/linear-api";
-import type { SandboxSize } from "@/lib/sandboxes-api";
+import type { SandboxCharges, SandboxOffer } from "@/lib/sandboxes-api";
 import { AgentsContext, type AgentsCtx } from "@/components/agents/use-agents";
 import { machine as machineFixture, M1, mirrored, thread as threadFixture } from "./agents";
 
@@ -90,12 +90,12 @@ export function fakeServices(
   const profiles = memoryEndpoints(seed);
   return {
     sandboxes: {
-      list: vi.fn(async () => ({ sandboxes: [], sizes: [SIZE], max: 5, backend: "docker" })),
+      list: vi.fn(async () => ({ sandboxes: [], sizes: [SIZE], markup_percent: 20, max: 5, backend: "docker" })),
       create: vi.fn(),
       start: vi.fn(),
       stop: vi.fn(),
       remove: vi.fn(async () => null),
-      usage: vi.fn(async () => ({ owner: "acme", month: "2026-11", sandboxes: [], totals: { running_ms: 0, running_hours: 0, price_usd: 0 } })),
+      usage: vi.fn(async () => ({ owner: "acme", month: "2026-11", markup_percent: 20, sandboxes: [], totals: NO_CHARGES })),
       ...sandboxes,
     },
     repos: vi.fn(async () => []),
@@ -124,6 +124,9 @@ export function fakeServices(
   };
 }
 
-export const SIZE: SandboxSize = { name: "standard", cpu: 2, memory_gb: 4, disk_gb: 20, hourly_cents: 3 };
+/** 2.5¢ an hour from the provider, 3¢ with roll's 20%; nothing asleep. */
+export const PRICE: SandboxPrice = { markup_percent: 20, running: { cost_usd: 0.025, price_usd: 0.03 }, stopped: { cost_usd: 0, price_usd: 0 } };
+export const SIZE: SandboxOffer = { name: "standard", cpu: 2, memory_gb: 4, disk_gb: 20, hourly: PRICE };
+export const NO_CHARGES: SandboxCharges = { running_ms: 0, running_hours: 0, stopped_ms: 0, stopped_hours: 0, cost_usd: 0, markup_usd: 0, price_usd: 0 };
 
 export { M1 };

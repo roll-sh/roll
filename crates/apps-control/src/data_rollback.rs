@@ -387,13 +387,15 @@ impl Apps {
                     let rid = id.to_string();
                     let stopped = self.db(move |s| s.data_rollback_stopped(&rid)).await?.unwrap_or_default();
                     self.start_again(&service, &env, stopped).await;
+                    // Its `done` entry before its state: whoever sees `done` finds the entry too (a
+                    // crash in between writes it again on the next pass, a repeat rather than a gap).
+                    sys.line(format!("rollback with its data ({id}): {dep} is live; what it stopped runs again"));
+                    self.audit("data_rollback.done", &service, &env, d.actor.clone(), json!({ "data_rollback": id, "deployment": dep, "started_again": stopped })).await;
                     self.advance(id, |r| {
                         r.state = DataRollbackState::Done;
                         r.finished_at = Some(code_sql::now_ms());
                     })
                     .await?;
-                    sys.line(format!("rollback with its data ({id}): {dep} is live; what it stopped runs again"));
-                    self.audit("data_rollback.done", &service, &env, d.actor.clone(), json!({ "data_rollback": id, "deployment": dep, "started_again": stopped })).await;
                     return Ok(());
                 }
                 DataRollbackState::Done | DataRollbackState::Failed => return Ok(()),
@@ -489,6 +491,8 @@ impl Apps {
                 }
             }
         }
+        // Its `failed` entry before its state, as `done`'s is.
+        self.audit("data_rollback.failed", &service, &env, d.actor.clone(), json!({ "data_rollback": id, "error": why, "rewound": rewound, "left_stopped": if rewound.is_empty() { Stopped::default() } else { stopped } })).await;
         let w = why.clone();
         self.advance(&id, move |r| {
             r.state = DataRollbackState::Failed;
@@ -505,7 +509,6 @@ impl Apps {
                 stopped_says(stopped)
             )),
         }
-        self.audit("data_rollback.failed", &service, &env, d.actor.clone(), json!({ "data_rollback": id, "error": why, "rewound": rewound, "left_stopped": if rewound.is_empty() { Stopped::default() } else { stopped } })).await;
         Ok(())
     }
 }

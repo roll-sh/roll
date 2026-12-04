@@ -1800,6 +1800,11 @@ impl roll_mcp::gateway::stdio::Apps for ForMcp {
     fn serve(&self, service: String, env: String, req: axum::extract::Request) -> roll_mcp::gateway::stdio::BoxFuture<axum::response::Response> {
         Box::pin(apps_control::public::serve(self.apps.clone(), service, env, None, req))
     }
+
+    fn service_project(&self, service: String) -> roll_mcp::gateway::stdio::BoxFuture<Option<String>> {
+        let apps = self.apps.clone();
+        Box::pin(async move { tokio::task::spawn_blocking(move || apps.store.service(&service).ok().map(|s| s.project)).await.ok().flatten() })
+    }
 }
 
 /// roll apps' email to a project's people: roll-accounts' mailer, to each account's own address.

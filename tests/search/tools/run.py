@@ -8,7 +8,8 @@ It builds search-dev (SEARCH_DEV=<binary> skips that) and starts two in-memory i
 127.0.0.1: the elasticsearch dialect on $ROLL_PORT (default 19760) and the opensearch dialect on
 $ROLL_PORT+1. Both have users, as a team sets them up on a roll cluster: the elasticsearch one
 native users `kibana-server` (role `kibana_system`) and `tools` (a superuser), the opensearch
-one internal users `kibanaserver` and `tools` (all_access). Containers use --network host; the dashboards
+one internal users `kibanaserver`, `tools` (all_access) and `tools-other` (`kibana_user` and the
+global tenant), and the Dashboards tenant `tools-team`. Containers use --network host; the dashboards
 listen on 127.0.0.1 ($ROLL_PORT+2 and up). Each step is bounded, its container named
 roll-tools-<ROLL_TOOLS_ID or pid>-<tool>, memory-limited and removed by that name afterwards.
 
@@ -150,6 +151,9 @@ def expect(cond, detail):
 
 
 ROLL_ES = ("tools", PASSWORD)
+# The opensearch dialect's Dashboards tenant, and a user it isn't granted to.
+TENANT = "tools-team"
+OTHER = ("tools-other", PASSWORD)
 SEARCH_RANGE = {"range": {"@timestamp": {"gte": "2026-11-21T00:00:00Z", "lte": "2026-11-22T00:00:00Z"}}}
 # Discover's query, and a visualization's date_histogram, as the dashboards send them.
 DISCOVER = {"size": 5, "sort": [{"@timestamp": "desc"}], "query": SEARCH_RANGE,
@@ -251,11 +255,25 @@ def kibana(s):
     s.check("restarts on its own indices; the data view is kept", restart)
 
 
+def java_hash(s):
+    h = 0
+    for i in range(0, len(s.encode("utf-16-be")), 2):
+        h = (31 * h + int.from_bytes(s.encode("utf-16-be")[i:i + 2], "big")) & 0xFFFFFFFF
+    return h - (1 << 32) if h >= 1 << 31 else h
+
+
+def tenant_index(tenant):
+    """The Security plugin's index of a Dashboards tenant."""
+    return f".kibana_{java_hash(tenant)}_" + "".join(c for c in tenant.lower() if c.isascii() and c.isalnum())
+
+
 def osd(s):
     url = f"http://127.0.0.1:{OSD_PORT}"
     s.run("osd", ["-e", "SERVER_HOST=127.0.0.1", "-e", f"SERVER_PORT={OSD_PORT}", "-e", f"OPENSEARCH_HOSTS={OS}",
                   "-e", "OPENSEARCH_USERNAME=kibanaserver", "-e", f"OPENSEARCH_PASSWORD={PASSWORD}", s.image], "3g")
-    xsrf = {"osd-xsrf": "true"}
+    # Dashboards' tenant of a request: `global`, `private` or a tenant's name (multitenancy is
+    # on: without one, a request is the user's private tenant's).
+    xsrf = {"osd-xsrf": "true", "securitytenant": "global"}
 
     def green():
         st, r = http("GET", f"{url}/api/status", auth=ROLL_ES)
@@ -280,6 +298,24 @@ def osd(s):
 
     s.check("an index pattern is saved (.kibana) and lists its fields", pattern)
 
+    team = {"osd-xsrf": "true", "securitytenant": TENANT}
+    obj = f"{url}/api/saved_objects/index-pattern/tools-tenant"
+
+    def tenants():
+        st, r = http("POST", obj, {"attributes": {"title": "tools-*", "timeFieldName": "@timestamp"}}, auth=ROLL_ES, headers=team)
+        expect(st == 200, f"saved in {TENANT}: {st} {str(r)[:200]}")
+        st, _ = http("GET", obj, auth=ROLL_ES, headers=team)
+        expect(st == 200, f"read back in {TENANT}: {st}")
+        seen = {t: http("GET", obj, auth=ROLL_ES, headers={"osd-xsrf": "true", "securitytenant": t})[0] for t in ("global", "private")}
+        other = http("GET", obj, auth=OTHER, headers=team)[0]
+        expect(set(seen.values()) == {404} and other != 200, f"from the global and private tenants {seen}, as a user without the tenant {other}")
+        index = tenant_index(TENANT)
+        st, doc = http("GET", f"{OS}/{index}/_doc/index-pattern:tools-tenant", auth=ROLL_ES)
+        expect(st == 200 and doc.get("found"), f"{index}: {st} {str(doc)[:200]}")
+        return f"in {doc['_index']}; 404 from global and private, {other} for a user without {TENANT}"
+
+    s.check("a saved object in a custom tenant is invisible from other tenants and users", tenants)
+
     def discover():
         st, r = http("POST", f"{url}/internal/search/opensearch-with-long-numerals", {"params": {"index": "tools-web", "body": DISCOVER}},
                      auth=ROLL_ES, headers=xsrf)
@@ -292,9 +328,10 @@ def osd(s):
         docker("restart", s.containers[0])
         wait_for("osd after a restart", green, 420)
         st, r = http("GET", f"{url}/api/saved_objects/index-pattern/tools-web", auth=ROLL_ES, headers=xsrf)
-        return expect(st == 200, f"the index pattern after a restart: {st}")
+        st2, _ = http("GET", obj, auth=ROLL_ES, headers=team)
+        return expect(st == 200 and st2 == 200, f"the index pattern after a restart: {st}; the tenant's object: {st2}")
 
-    s.check("restarts on its own index; the index pattern is kept", restart)
+    s.check("restarts on its own indices; the index pattern and the tenant's object are kept", restart)
 
 
 def grafana(s):
@@ -444,7 +481,12 @@ def start_nodes(procs):
     for user, roles in (("kibana-server", ["kibana_system"]), ("tools", ["superuser"])):
         st, r = http("PUT", f"{ES}/_security/user/{user}", {"password": PASSWORD, "roles": roles})
         expect(st == 200, f"native user {user}: {st} {r}")
-    for user, roles in (("kibanaserver", ["kibana_server"]), ("tools", ["all_access"])):
+    st, r = http("PUT", f"{OS}/_plugins/_security/api/tenants/{TENANT}", {"description": "the tools matrix's team"})
+    expect(st in (200, 201), f"tenant {TENANT}: {st} {r}")
+    # A Dashboards user of the global tenant only (`kibana_user`'s index privileges).
+    st, r = http("PUT", f"{OS}/_plugins/_security/api/roles/tools-global", {"tenant_permissions": [{"tenant_patterns": ["global_tenant"], "allowed_actions": ["kibana_all_write"]}]})
+    expect(st in (200, 201), f"role tools-global: {st} {r}")
+    for user, roles in (("kibanaserver", ["kibana_server"]), ("tools", ["all_access"]), ("tools-other", ["kibana_user", "tools-global"])):
         st, r = http("PUT", f"{OS}/_plugins/_security/api/internalusers/{user}", {"password": PASSWORD, "opendistro_security_roles": roles})
         expect(st in (200, 201), f"internal user {user}: {st} {r}")
     seed(ES)

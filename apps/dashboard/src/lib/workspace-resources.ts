@@ -7,7 +7,7 @@
 
 import type { Upstream } from "./mcp-gateway-api";
 import { upstreamsApi } from "./mcp-upstreams";
-import type { Service } from "./apps-api";
+import type { Service, TrafficEdge } from "./apps-api";
 import { deployStatus, hostOf, instanceStateLabel, instanceTone, mainEnvironment, PRODUCTION, servicesApi, sourceLabel } from "./apps-services";
 import { codeApi, type Repo } from "./code-api";
 import type { NosqlDb } from "./nosql-api";
@@ -18,6 +18,7 @@ import { formatCount, searchApi, type SearchCluster } from "./search-api";
 import { api, call, formatBytes, maskUri, streams, type Product, type Project as PgProject, type StreamInfo } from "./roll-api";
 import { qapi, type VHost } from "./queues-api";
 import type { Bucket } from "./storage-api";
+import { groupDigits } from "./digits";
 import { bucketsApi } from "./storage-buckets";
 import { RESOURCE_KINDS, type PlacedResource, type ResourceKind } from "./workspace-api";
 
@@ -189,7 +190,7 @@ function bucket(b: Bucket): ResourceView {
     href: `/dashboard/storage/${encodeURIComponent(b.name)}`,
     facts: [
       ["region", b.region],
-      ["objects", b.objects.toLocaleString("en-US")],
+      ["objects", groupDigits(b.objects)],
       ["size", formatBytes(b.bytes)],
       // S3 reports a bucket that never had versioning as no status at all: that's "off", not "null".
       ["versioning", b.versioning ? String(b.versioning).toLowerCase() : "off"],
@@ -510,7 +511,7 @@ export async function createResource(kind: ResourceKind, name: string, projectId
 // ── this month's spend ──
 
 /** Dollars as a bill shows them: cents, and whole dollars from $1,000. */
-export const usd = (n: number) => (n >= 1000 ? `$${Math.round(n).toLocaleString("en-US")}` : `$${n.toFixed(2)}`);
+export const usd = (n: number) => (n >= 1000 ? `$${groupDigits(Math.round(n))}` : `$${n.toFixed(2)}`);
 
 export interface Month {
   /** Days of the month so far, today included. */
@@ -520,10 +521,20 @@ export interface Month {
   end: string;
 }
 
+// The month is asked for on every render of the sidebar, Home and the canvas: one answer a day, and
+// its name from a list (it was `toLocaleString` with options: a date formatter built every call,
+// and the first one loads the locale's data, about 30 ms of every page's start).
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+let lastMonth: { day: string; month: Month } | null = null;
+
 export function monthOf(now: Date): Month {
+  const day = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
+  if (lastMonth?.day === day) return lastMonth.month;
   const days = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-  const label = now.toLocaleString("en-US", { month: "long" });
-  return { elapsed: now.getDate(), days, label, end: `${label.slice(0, 3)} ${days}` };
+  const label = MONTHS[now.getMonth()];
+  const month = { elapsed: now.getDate(), days, label, end: `${label.slice(0, 3)} ${days}` };
+  lastMonth = { day, month };
+  return month;
 }
 
 /** The month's total at the rate so far. */
@@ -621,3 +632,53 @@ export function spotNear(taken: Spot[], at: Spot): Spot {
 
 /** Where a placed resource's card is, as the canvas and the sidebar's map draw it. */
 export const cardBox = (r: Pick<PlacedResource, "x" | "y">) => ({ x: r.x, y: r.y, w: CARD_W, h: CARD_H });
+
+/** A line the canvas draws for the calls between two services (`…/projects/{project}/traffic`). */
+export interface TrafficLine {
+  /** Cards' keys (`service:<id>`): the one called most, and its callers' side. */
+  from: string;
+  to: string;
+  /** A link joins them too: the link's line carries it. Without one it's drawn dashed. */
+  declared: boolean;
+  conns: number;
+  /** Bytes the caller sent, and got back. */
+  bytesIn: number;
+  bytesOut: number;
+  resets: number;
+  /** Bytes both ways a second over the window. */
+  rate: number;
+}
+
+/**
+ * The traffic between the services on a canvas, one line a pair of cards: calls each way between
+ * two services add up, a service calling itself has no line, and a pair either of whose cards
+ * isn't placed is left out. Each service's calls are its main environment's (`envOf`, the one its
+ * card shows): only edges in the environment of the service called count. `declared`: the
+ * canvas's linked pairs (either way round).
+ */
+export function trafficLines(edges: TrafficEdge[], declared: [string, string][], placed: ReadonlySet<string>, envOf: (service: string) => string | undefined, seconds: number): TrafficLine[] {
+  const pair = (a: string, b: string) => (a < b ? `${a}\n${b}` : `${b}\n${a}`);
+  const linked = new Set(declared.map(([a, b]) => pair(a, b)));
+  const lines = new Map<string, TrafficLine & { most: number }>();
+  for (const e of edges) {
+    if (e.from === e.to || envOf(e.to) !== e.environment) continue;
+    const from = key("service", e.from);
+    const to = key("service", e.to);
+    if (!placed.has(from) || !placed.has(to)) continue;
+    const k = pair(from, to);
+    const bytes = e.bytes_in + e.bytes_out;
+    const l = lines.get(k) ?? { from, to, declared: linked.has(k), conns: 0, bytesIn: 0, bytesOut: 0, resets: 0, rate: 0, most: -1 };
+    // Drawn from the caller of the busier direction.
+    if (bytes > l.most) Object.assign(l, { from, to, most: bytes });
+    l.conns += e.conns;
+    l.bytesIn += e.bytes_in;
+    l.bytesOut += e.bytes_out;
+    l.resets += e.resets;
+    l.rate = (l.bytesIn + l.bytesOut) / Math.max(1, seconds);
+    lines.set(k, l);
+  }
+  return [...lines.values()].map(({ most: _, ...l }) => l);
+}
+
+/** A traffic line's stroke: 1.25 px idle, up to 3.5 px past a megabyte a second. */
+export const trafficWidth = (rate: number) => 1.25 + Math.min(2.25, Math.log10(1 + rate) * 0.375);

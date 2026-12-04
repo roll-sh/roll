@@ -315,7 +315,12 @@ endpoint for an hour's access token, rather than holding a long-lived token in a
   and subject, such as `repo:acme/web:ref:refs/heads/main`), whether it was read-only, and the
   address it came from. It never holds a secret or a token.
 - **In the checkup:** a client that signs in with a secret is `secret_client`, with the fix to
-  rotate to a key or to CI's own identity, as GitHub nudges secrets toward OIDC. Its sign-ins count
+  rotate to a key or to CI's own identity, as GitHub nudges secrets toward OIDC. One whose CI
+  identity the shared-issuer rule refuses now (an issuer that became shared, CircleCI's or
+  Bitbucket Pipelines', since 2026-12-04, with a subject that names no one project or repository)
+  is `refused_identity`: its next sign-in fails. It's decided by `roll_oidc`'s
+  `check_identity`, the same call a sign-in makes, and fixed by rotating to a narrower identity.
+  Decided 2026-12-04 (safest): refused at sign-in and reported, never grandfathered. Its sign-ins count
   as use, so one that only holds its token for later steps isn't `unused`.
 - **Rotating one:** `POST /v1/access/clients/{id}/rotate {public_jwk? | oidc?, keep_old_for_s?}` (or
   `roll token client rotate <id> [--public-key f | --github owner/repo … | --gitlab … |
@@ -780,6 +785,20 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   - **The grant the product gets** carries one exact rule (that folder: `write` or `reveal`) for this request, plus `read` on that folder whenever the action passes, allowed outright or approved, since the product reads the version back. roll secrets checks the caller again inside, and nothing else in the project opens.
   - **A remembered approval** keeps to what it named. When the route's own action asked too (admin on the cluster), the card names both ("write secrets prj_… in production:/ai, and admin search cl_…"), and remembering keeps both. What the approval covers is recorded when the gate asks (the approval's `also`), never worked out again from the token at approval time, so a later approval never remembers more than it asked. That route's own rule is skipped when the token's rules, temporary ones included, allow it already, and remembering is refused when roll's policy asks again for it. A route whose action its body decides records none.
   - **A secret a product keeps following needs `reveal` allowed outright.** That covers an inference endpoint keyed by a secret (its sync) and a bound `roll://` reference: either is checked again as its maker at every use, so an approval can't stand in for it.
+- **A deploy writes roll secrets as its caller** (roll apps' env store, docs/apps/README.md, "roll
+  secrets as the env store"). A deploy or redeploy a token or a person starts moves the
+  environment's plain variables into the service's own folder (`/services/<service id>`) as one
+  write of theirs. That write isn't lent: the gate decides the route as apps' `deploy` (`write`
+  outside production), and roll secrets decides the write inside it with the caller's grant (a
+  person's token within their session), which must allow `write` on that folder outright. A rule
+  that asks, one that only reads, or none: refused there, never held for an approval. The deploy
+  goes on, writes nothing in roll secrets, and its answer's `variables_move` says why (names
+  only, never a value); every variable stays roll apps' own and the deploy runs with it. Decided
+  2026-12-04 (safest): a refusal, not a lend, since the move is optional (the deploy runs the same
+  without it), and an approval of a deploy would otherwise hand over writing the folder too.
+  `/v1/access/check` and the what-if name that second write (the route's `also`,
+  `Row::writes_too`); it changes no decision. Tested by
+  `crates/rolld/tests/secrets.rs::a_deploy_writes_roll_secrets_only_where_its_caller_may`.
 - Comparing a local copy with a secrets folder (`POST …/environments/{env}/diff`, by fingerprint,
   names only) tests a guess at a value: `reveal` there, as reading the values is.
 - A secrets project's backup (every value, sealed to a key the caller chooses) and restore are
@@ -2110,7 +2129,10 @@ their own there (`access.rs`). It's on with `ROLL_SECRET_KEY`; without the key n
   it signed, gaps, and the head (`truncated`, `rewritten`, `head` when the server says its MAC
   fails). `--since TIME` walks from the digest before then; `--save FILE` keeps what it read;
   `--file FILE --jwks keys.json` checks a saved export offline against keys saved earlier, with no
-  server. Without `--jwks` the server's own keys are used and the answer says so: keys fetched
+  server. An export's rows after its last signed digest are chained but unsigned (whoever holds the
+  file could rewrite them and their hashes, or add some), so `--file` names them (`unsigned:
+  {from, to}`) and exits non-zero unless `--allow-unsigned-tail`, as `roll secrets audit verify
+  --file` does (compare them with a sink's copy). Decided 2026-12-04. Without `--jwks` the server's own keys are used and the answer says so: keys fetched
   from the server being checked vouch for themselves. A break is `{seq, reason, detail}` with
   roll secrets' reasons (`edited`, `missing`, `rewritten`, `signature`, `truncated`, `cut`, `gap`,
   `head`, `stale`) and the command exits non-zero. An admin's export is the one that verifies: a
@@ -2173,9 +2195,14 @@ A sink's `kind` is `webhook` (the default) or `otlp`.
   (`Content-Type`, `Host`…); a webhook takes none. `roll mcp sinks add --otlp URL --header NAME`
   reads the value from stdin (`NAME=VALUE` takes it from the argument).
 - A collector that answers 2xx with `partialSuccess.rejectedLogRecords` above 0 took the batch only
-  in part: the delivery counts as failed (`<host> rejected N of M log records`), and the whole
-  batch is sent again on the retry below, so records it took the first time arrive twice (their
-  `id` attribute tells them apart).
+  in part. OTLP says a client must never send such a batch again (it would duplicate what was taken
+  and still not take the rest), so the cursor moves past it: the sink's status is `partial` and its
+  `error` says `<host> rejected N of M log records: <the collector's errorMessage>`, and the
+  operator's feed gets `sink_partial` (at most once an hour a sink). The rejected rows stay in
+  roll's own audit log and its chain. Decided 2026-12-04 (OTLP's rule; the 2026-12-04 review found
+  the first version re-sending such a batch forever, holding every later row back). Any other
+  failure, a 4xx or a 5xx, holds the batch and tries again below: for an audit log, holding beats
+  skipping, and fixing the collector resumes it.
 - Each sink keeps a cursor (the last row's time and id). Every node sweeps every 10 seconds, sending batches until a
   sink has no full one waiting (up to 5,000 rows a sink a sweep); a claim in the store keeps a
   batch to one node, and only rows 30 seconds old go (a row is written
@@ -2569,7 +2596,12 @@ a proposed change, as GCP's Policy Simulator replays recent access. The change i
 5,000), newest first. Each row is decided twice, as the rules and policy are now and with the change,
 at the row's own time (rules' windows, `agents_ask`'s hours), and each row whose decision differs is
 listed: `{audit_id, at, grant, user?, route, product, resource, action, was, would_be, rule_was,
-rule_would_be}` (`user`: a person's session's row). Then `totals: {replayed, changed, gained, lost,
+rule_would_be, also?}` (`user`: a person's session's row). A route that also writes another
+product's resource as the caller (apps' deploys writing roll secrets, "A deploy writes roll secrets
+as its caller") lists that write as `also: [{product, action, resource, was, would_be}]`, and a row
+whose only change is there is listed too (its `was` and `would_be` the same, counted in `gained`,
+`lost` or `may` by the write). Its row keeps no environment, so `resource` is
+`<project>:<folder>`, and a change to rules about that product's environments makes it `may`. Then `totals: {replayed, changed, gained, lost,
 may, skipped}` and `capped` (more rows than `max` in the window). `skipped`: rows with nothing to
 decide them by any more (a deleted token, a route no row classifies).
 
@@ -2580,7 +2612,8 @@ its temporary rules (those the policy's approval rules now ask again), a person'
 session (D19), the guardrails (admins too unless `exempt_admins`), `agents_ask` for an MCP call, a
 session's "never asks", "ask for anything else", argument constraints from a tool call's
 `arguments`, and unusual behaviour (`/check` only, from the token's month as it is now; a replay
-leaves it out). A request's own row is replayed as that one check: a copy's or a link's reveal is a row
+leaves it out), and what the route also writes as the caller in another product (`also`, decided as
+that product decides it inside the request: `allow` or `deny`, never `ask`). A request's own row is replayed as that one check: a copy's or a link's reveal is a row
 of its own. The gate (`evaluate::judge`) keeps what only a request that runs has: audit rows,
 approvals asked, quotas charged, the flow guard's marks.
 
@@ -3066,7 +3099,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | --- | --- | --- |
 | `GET /v1/access` | any grant | the caller: the operator, or its own grant (rules, expiry) |
 | `GET /v1/access/catalog` | any grant | products, actions, presets, every classified route, and `lifetime_caps` (`[{product, days, why}]`: products whose own policy caps the grants that reach them) |
-| `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?, agent?, at?}` → `{decision, product, action, resource, route, rule, why?, code?, guardrail?, unusual?}` (a guardrail's refusal: `code: policy_never`, `guardrail: {index, text, entry, unmet?}`; a call of an upstream's tool is checked against its argument constraints from `body.arguments`, and one that missed a rule's set names it in `rule` (`kind: "unmet"`) and `why`, never the value; `agent`: decided as an MCP call; `at`: rules' time windows decided for that RFC 3339 time, "Time windows", and quotas counted for its day, "Quotas", answered as `quota: {action, quota, used, resets_at}`): what the evaluator would decide, without running it, and the rule that would allow or ask (`rule`, "Which rule decided"; `null` for a denial, but for the constraint sets a call missed). A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
+| `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?, agent?, at?}` → `{decision, product, action, resource, route, rule, why?, code?, guardrail?, unusual?, also?}` (`also: [{product, action, resource, outcome, why?}]`: what the route also writes as the caller in another product, as that product decides it inside the request, `allow` or `deny`, never part of `decision`; apps' deploys and redeploys writing roll secrets, "A deploy writes roll secrets as its caller"; a guardrail's refusal: `code: policy_never`, `guardrail: {index, text, entry, unmet?}`; a call of an upstream's tool is checked against its argument constraints from `body.arguments`, and one that missed a rule's set names it in `rule` (`kind: "unmet"`) and `why`, never the value; `agent`: decided as an MCP call; `at`: rules' time windows decided for that RFC 3339 time, "Time windows", and quotas counted for its day, "Quotas", answered as `quota: {action, quota, used, resets_at}`): what the evaluator would decide, without running it, and the rule that would allow or ask (`rule`, "Which rule decided"; `null` for a denial, but for the constraint sets a call missed). A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
 | `GET /v1/access/tokens` | access read | grants, newest first (no secrets), each with `activity`: its last day's requests `{allowed, denied, asked}`; `?product=` (and `&resource=`) only those with a rule on that product by name (naming that `{id}` or `{project}`), as a product's page lists its own tokens; `?kind=workload` the workload tokens instead |
 | `POST /v1/access/tokens` | access admin | `{name, rules, expires_at?, ip_allow?, rate_per_minute?, decoy?}` → 201 `{grant, token}`; `token` is shown this once; `decoy`: a honeytoken ("Decoy tokens"); 403 `reauth_required` from a session without a recent proof |
 | `GET /v1/access/tokens/{id}` | access read | a grant, and `quota_use: {today: [{rule, action, quota, used}], resets_at}` when its rules have quotas ("Quotas"); a held OAuth connection's `client_changed: {fields, was, now}` ("When a client changes") |

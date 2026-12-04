@@ -151,6 +151,8 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
         // The audit log's hash chain and digests (docs/permissions.md, "Tamper evidence"): with
         // the deployment key only.
         audit_key: args.secret_key().and_then(|k| roll_access::audit_chain::AuditKey::new(&k)),
+        // MCP Events' webhook signing key (`v1a,`), sealed the same way; its own key.
+        events_key: args.secret_key().and_then(|k| roll_access::events_key::EventsKey::new(&k)),
         ..Default::default()
     };
     if config.audit_key.is_none() {
@@ -216,7 +218,9 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
     });
     // The audit chain's hourly digest, retention's cut at a digest, and the digest key's rotation
     // on roll secrets' schedule (`ROLL_SECRETS_AUDIT_KEY_ROTATE_DAYS`). Every node looks every
-    // five minutes; the digest's write is the claim, so one signs.
+    // five minutes; the digest's write is the claim, so one signs. MCP Events' signing key keeps
+    // the same schedule (made at the first tick, before any delivery; the next one published two
+    // days before it signs; the write is the claim).
     let a = access.clone();
     let rotate_days = std::env::var("ROLL_SECRETS_AUDIT_KEY_ROTATE_DAYS").ok().and_then(|d| d.parse::<i64>().ok()).unwrap_or(roll_access::audit_chain::ROTATE_DAYS).max(1);
     tokio::spawn(async move {
@@ -224,8 +228,12 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
         loop {
             tick.tick().await;
             let a = a.clone();
+            let b = a.clone();
             if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a.store.sweep_audit_chain(a.config.audit_days, rotate_days)).await {
                 tracing::warn!(error = %e, "signing the access audit log");
+            }
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || b.sweep_events_key(rotate_days)).await {
+                tracing::warn!(error = %e, "MCP Events' signing key schedule");
             }
         }
     });

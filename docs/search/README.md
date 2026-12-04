@@ -1994,7 +1994,7 @@ on the watchdog's machine, are folded in). Work in review or fixing first:
   reads coalesced, rolld's in-process calls attributed, a failed forward recorded), on
   `fix/search-h2-limits-audit`;
 - ES|QL's `JSON_EXTRACT` (Kibana's alerting v2 preview needs it, #1576) and OpenSearch Dashboards'
-  multitenancy.
+  multitenancy (#1659).
 
 Then:
 - the size ceiling's follow-ups (gap 5; measured in docs/benchmarks/search.md, "Size ceiling":
@@ -2018,7 +2018,8 @@ Then:
   search with every keyword Elasticsearch checks, a wildcard highlight skipping non-text fields as
   Elasticsearch's does);
 - the review's other gaps, in its order: a live tail
-  and export in Discover, and an app's logs one click from the app (9); dashboard component tests
+  and export in Discover, and an app's logs one click from the app (9; in review, #1821, item
+  33's slice 3); dashboard component tests
   and a search coverage map (10); a path from roll streams into search (11); region, uptime and a
   status page (12); a version policy, with Elasticsearch 9.6 out (13); a cluster's metrics, slow
   logs and audit to the outside (14); the cluster page's sixteen tabs (15);
@@ -2978,8 +2979,86 @@ deterministic (#396).
    - The chart's and the surrounding documents' requests are shown and open in the console, one
      at a time, like the view's.
 
+   Slice 3, in review (#1821, the product review's gap 9):
+   - Live (the bar's Live, or `live=1` in the hash): a KQL or DQL view with a time field and a
+     range up to now, followed as documents arrive, new ones rising in at the top
+     (`components/search/discover-live.tsx`, its polls in `lib/search-tail.ts`). A poll searches
+     through the table's own route: the view's query, pills and range, newest first, 100 at a
+     time, from 10 s before the newest row shown (once 500 rows are kept, nothing older than the
+     oldest of them) up to `now+5s` on the cluster's clock. The ahead bound stays under the
+     overlap, so a host whose clock runs fast can't lift the cursor past everyone else's lines.
+     - Every page leaves out the rows already shown, by index and id (a `must_not` clause per
+       index, `_index` and `ids`, so another index's document of the same id still shows: at most
+       500 ids plus the 300 the poll has read, about 20 KB), so each page is "the newest lines not
+       shown yet", new and late alike. There's no cursor to page by: no `search_after`, and no
+       `_doc`, whose numbers are per shard and change when segments merge. roll bounds an `ids`
+       query by the index's `max_result_window` (10,000 by default): Live needs it at 1,000 or
+       more on the view's indices.
+     - A poll reads at most 4 pages. One whose last page is still full has left lines unread: a
+       gap, shown as a row where the lines are missing ("Lines not shown (1,234 in that range)
+       between …", both ends included), counted with one `size: 0` search less the rows kept,
+       with Open in Discover for that range. A gap that touches an earlier one joins it, one whose
+       lines later polls show is counted again, so it shrinks and goes, and one the 500 cap starts
+       cutting into goes with the rows. 4 pages stay under
+       the 500 rows kept, so a gap always has the rows from before it underneath.
+     - A late line shows when it lands within 10 s of the newest row, and is newer than the
+       oldest row kept (at R lines/s the 500 rows hold 500/R s: 5 s at 100 lines/s); older ones
+       would go with the 500 cap at once.
+
+     It isn't a strict `search_after` cursor on purpose: a log drain's batch lands after its lines'
+     own times, and nothing a search can sort by follows arrival, so reading the overlap again,
+     minus what's shown, is what catches late lines. `lib/search-tail-flows.test.ts` runs the cases
+     against a simulated cluster (arrival times, per-shard `_doc`, counts): a busy stream, a pause,
+     a burst of one millisecond, late lines, a fast host, and a drain's traffic (4 instances × 50
+     lines/s, batched each second): every line shown, no gap, 4 searches a poll.
+
+     Every 1.5 s while documents arrive, half again slower each quiet poll to 10 s, to 30 s after
+     errors. Nothing polls while the tab is hidden or Live is paused (Pause stops reading, and
+     stays available while polls fail; Resume catches up from the newest row). The bar's Live
+     button pulses only while Live is following. Live stops after 15 minutes with nothing new,
+     and pauses after an hour of following ("Still watching?"), busy or not; its bar says once
+     that it keeps the cluster awake. An hour of polls is 2,400 at most, each one search a page
+     of new lines: 1 up to about 60 lines/s, 2 at 100, 3 at 150, 4 at 200, plus a count when a
+     gap is made or shown lines land in one. So up to about 10,000 small searches an hour on a
+     busy stream, metered as any search. The rows hold still (polling
+     goes on, new ones counted, "4 new") while the pointer or the keyboard's focus is on them,
+     the newest are scrolled out of sight or a document is open. The bar's live region speaks
+     only when Live's state changes. Under reduced motion rows appear without rising.
+   - Export (the bar's Export): the view's documents as CSV (with a UTF-8 byte order mark, for
+     Excel) or NDJSON, the time field (UTC, ISO 8601) and the visible columns (the whole document
+     when none is chosen), at most 100,000 rows (`components/search/discover-export.tsx`,
+     `lib/search-export.ts`). Pages of 500 go through the same per-index search route as the
+     table, so the caller's read access to the view decides (the console's point in time is the
+     cluster admin's). The range is pinned on the cluster's clock: the first page reads the view's
+     own range up to `now` and resolves the same date math in a `date_range` aggregation; later
+     pages read between those numbers. Pages follow with `search_after` on the table's order, the
+     time field and `_doc`, sort values sent back as the cluster's text, each from its edge
+     inclusively (`_doc` -1) with the ties already written dropped, and past them (from one below
+     the last `_doc`, so another shard's document of that number isn't skipped) when a page is
+     nothing but those: without a point in time `_doc` is per shard and a merge renumbers
+     it, so a strict edge could skip or repeat ties. A view without a time field pages by `from`
+     (then `_doc`), to 10,000. The file is written page by page where the browser has a save
+     picker (Chromium); elsewhere it's put together in the browser, at most 200 MB (said in the
+     panel and when it stops). An export runs outside the panel: closing it, switching to ES|QL,
+     clearing the view or leaving the tab doesn't stop it (only Cancel does), and the panel shows
+     it again on return; the browser asks before the tab itself closes or reloads while one runs.
+     Its panel and Cancel are on its own cluster's Discover, with "Export running on <cluster>"
+     on the others. A CSV text cell that
+     would start a formula (`=`, `+`, `-`, `@`, a tab or a carriage return) gets a leading `'`, as
+     does a header that starts with `@` and reads as a call.
+   - An app's logs: a roll apps service's Logs tab links to roll search when the project drains
+     its output into a search cluster ([../apps/README.md](../apps/README.md), "Log drains"). It
+     opens Discover on the drain's `logs-roll.apps-<namespace>`, filtered to the service
+     (`roll.service_id`), the environment and the deployment picked there, the last 15 minutes,
+     live (`components/apps/search-logs.tsx`, `appLogsHref`). A drain's answer doesn't name its
+     cluster yet, so it's the project's search cluster whose address has the drain's host; nothing
+     is asked of a cluster (a search would wake a sleeping one). With no such cluster, or several
+     sharing the node's address, the link goes to the search page instead. roll apps is adding the
+     drain's `cluster` and `stream` to its answer; the link will read those.
+
    Left for later: `roll search` commands for saved searches, Kibana's disabled and pinned pills,
-   and Discover on several clusters at once. Smaller items from review round 2:
+   Discover on several clusters at once, the drains' answer naming their cluster and stream (roll
+   apps'), and a histogram that follows Live. Smaller items from review round 2:
    - Saved search names still accept a few invisible characters (soft hyphen, Hangul fillers,
      U+180E, U+2800, variation selectors, the tag block): widen `saved.rs`'s `invisible`.
    - The number chart is one tab stop per bar, marked only by its fill. Make it one focusable

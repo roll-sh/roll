@@ -148,10 +148,15 @@ impl Daemon {
     }
 
     fn with_inspector(on: Vec<String>, inspector: Option<Arc<dyn roll_mcp::Inspector>>) -> Daemon {
+        Daemon::with_config(on, inspector, |_| {})
+    }
+
+    fn with_config(on: Vec<String>, inspector: Option<Arc<dyn roll_mcp::Inspector>>, set: impl FnOnce(&mut Config)) -> Daemon {
         let dir = tempfile::tempdir().unwrap();
         let ws = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
         let workspace = Arc::new(roll_workspace::Workspace::new(ws).unwrap());
-        let config = Config { locked: true, approval_wait: std::time::Duration::from_millis(50), ..Config::default() };
+        let mut config = Config { locked: true, approval_wait: std::time::Duration::from_millis(50), ..Config::default() };
+        set(&mut config);
         let access = Access::with_db(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("access.db")), "access").unwrap(), config, Resolvers::default()).unwrap();
         let gate = roll_auth::Gate::new(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), vec![roll_auth::Rule { route: "/v1/mcp", access: roll_auth::Access::Product("MCP: answers 401 itself") }]);
         gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));
@@ -756,7 +761,7 @@ async fn a_2026_client_is_served_without_initialize() {
     let get = |path: &str| {
         let req = Request::builder().uri(path).header("accept", "application/mcp-server-card+json").body(Body::empty()).unwrap();
         async move {
-            let res = roll_mcp::card::routes("https://api.example.com", "https://roll.example.com").oneshot(req).await.unwrap();
+            let res = roll_mcp::card::routes("https://api.example.com", "https://roll.example.com", None).oneshot(req).await.unwrap();
             let kind = res.headers()["content-type"].to_str().unwrap().to_string();
             (kind, serde_json::from_slice::<Value>(&res.into_body().collect().await.unwrap().to_bytes()).unwrap())
         }
@@ -768,6 +773,15 @@ async fn a_2026_client_is_served_without_initialize() {
     assert_eq!(card["version"], r["_meta"]["io.modelcontextprotocol/serverInfo"]["version"], "{card}");
     let (_, catalog) = get("/.well-known/ai-catalog.json").await;
     assert_eq!(catalog["entries"][0]["url"], "https://api.example.com/v1/mcp/server-card", "{catalog}");
+    // Any origin reads it (the card's discovery rules), with an ETag a client sends back for a 304.
+    let routes = || roll_mcp::card::routes("https://api.example.com", "https://roll.example.com", None);
+    let res = routes().oneshot(Request::builder().uri("/v1/mcp/server-card").body(Body::empty()).unwrap()).await.unwrap();
+    let (h, tag) = (res.headers().clone(), res.headers()["etag"].clone());
+    assert_eq!((h["access-control-allow-origin"].to_str().unwrap(), h["access-control-expose-headers"].to_str().unwrap()), ("*", "ETag"));
+    let again = routes().oneshot(Request::builder().uri("/v1/mcp/server-card").header("if-none-match", tag.clone()).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!((again.status(), &again.headers()["etag"]), (axum::http::StatusCode::NOT_MODIFIED, &tag));
+    let pre = routes().oneshot(Request::builder().method("OPTIONS").uri("/.well-known/ai-catalog.json").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!((pre.status(), pre.headers()["access-control-allow-headers"].to_str().unwrap()), (axum::http::StatusCode::NO_CONTENT, "Content-Type, If-None-Match"));
 
     let (s, h, out) = send(OPERATOR, 2, "tools/list", json!({}), std_headers("tools/list", None)).await;
     assert_eq!((s, out["result"]["cacheScope"].as_str(), out["result"]["ttlMs"].as_u64()), (StatusCode::OK, Some("private"), Some(60_000)), "{out}");
@@ -1622,6 +1636,81 @@ async fn an_agent_subscribes_a_webhook() {
     // the feed once as the agent, and that asks, so nothing is kept.
     assert_eq!(d.http(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "agents_ask": [{ "product": "apps" }] }))).await.0, StatusCode::OK);
     assert_eq!(sub(&token, "https://hooks.example.com/good", secret).await["error"]["code"], -32024);
+}
+
+/// MCP Events' server identity (SEP-3415's `v1a,`): with the deployment key, every webhook POST
+/// (the challenge and each delivery) carries an Ed25519 signature beside the HMAC that verifies
+/// against a key on the server card; the key's scheduled rotation puts the next key on the card
+/// and it signs the next delivery while the old key stays listed, until its grace ends.
+#[tokio::test]
+async fn webhook_deliveries_prove_roll_sent_them() {
+    use roll_access::events_key::{PUBLISH_AHEAD_MS, RETIRE_AFTER_MS};
+    let d = Daemon::with_config(vec!["postgres".into(), "apps".into()], None, |c| c.events_key = roll_access::events_key::EventsKey::new("deployment-key-0123456789abcdef-0123"));
+    let posts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _ = d.access.event_hooks.set(Arc::new(Receiver(posts.clone())));
+    let token = d.token(json!([{ "product": "apps", "resources": "*", "actions": { "read": "allow" } }])).await;
+    let secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+    let subscribe = |url: &str, kinds: Value| {
+        let params = json!({ "name": "apps.event", "arguments": { "kinds": kinds }, "cursor": "a1:0", "delivery": { "mode": "webhook", "url": url, "secret": secret },
+            "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": { "name": "hooks", "version": "1" }, "io.modelcontextprotocol/clientCapabilities": { "extensions": { "io.modelcontextprotocol/events": {} } } } });
+        let (d, token, body) = (&d, token.clone(), json!({ "jsonrpc": "2.0", "id": 1, "method": "events/subscribe", "params": params }));
+        async move { d.http_with(&token, Method::POST, "/v1/mcp", Some(body), &[("mcp-protocol-version", "2026-07-28"), ("mcp-method", "events/subscribe"), ("mcp-name", "apps.event")]).await.2 }
+    };
+    // The card as a receiver reads it, from the origin it connects to: kid → public key.
+    let card_keys = || async {
+        let res = roll_mcp::card::routes("https://api.example.com", "https://roll.example.com", Some(d.access.clone())).oneshot(Request::builder().uri("/v1/mcp/server-card").body(Body::empty()).unwrap()).await.unwrap();
+        let etag = res.headers()["etag"].to_str().unwrap().to_string();
+        let card: Value = serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let set = &card["remotes"][0]["extensionsInfo"]["io.modelcontextprotocol/events"]["webhooks"]["signingKeys"];
+        let keys: Vec<(String, Vec<u8>)> = set["keys"].as_array().unwrap_or_else(|| panic!("{card}")).iter().map(|k| {
+            assert_eq!((k["kty"].as_str(), k["crv"].as_str()), (Some("OKP"), Some("Ed25519")), "{k}");
+            (k["kid"].as_str().unwrap().to_string(), base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, k["x"].as_str().unwrap()).unwrap())
+        }).collect();
+        (keys, etag)
+    };
+    // Which card key a POST's `v1a,` verifies with (its HMAC verifying too, as before).
+    let signer = |(headers, body): &Post, keys: &[(String, Vec<u8>)]| -> Option<String> {
+        let h = |k: &str| headers.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap();
+        let (id, ts) = (h("webhook-id"), h("webhook-timestamp"));
+        let sigs = h("webhook-signature");
+        let hmac = roll_access::event_subs::sign(&roll_access::event_subs::secret_key(secret).unwrap(), &id, ts.parse().unwrap(), body);
+        assert!(sigs.split(' ').any(|s| s == hmac), "the HMAC still goes: {sigs}");
+        let v1a: Vec<&str> = sigs.split(' ').filter_map(|s| s.strip_prefix("v1a,")).collect();
+        assert_eq!(v1a.len(), 1, "{sigs}");
+        let sig = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, v1a[0]).unwrap();
+        let msg = [format!("{id}.{ts}.").as_bytes(), body].concat();
+        keys.iter().find(|(_, x)| ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, x).verify(&msg, &sig).is_ok()).map(|(kid, _)| kid.clone())
+    };
+
+    // The key, made three days ago by the schedule (a first key signs at once).
+    let now = code_sql::now_ms();
+    d.access.sweep_events_key_at(now - 3 * 86_400_000, 90 * 86_400_000).unwrap();
+    let made = subscribe("https://hooks.example.com/good", json!(["deploy.*"])).await;
+    assert!(made["error"].is_null(), "{made}");
+    let round = roll_mcp::events::deliver(d.router.clone(), d.access.clone(), &["apps".to_string()]).await;
+    assert_eq!(round.delivered, 2, "{round:?}");
+    let (keys, etag) = card_keys().await;
+    assert_eq!(keys.len(), 1);
+    let first = keys[0].0.clone();
+    let sent: Vec<Post> = posts.lock().unwrap().drain(..).collect();
+    assert_eq!(sent.len(), 3, "a challenge and two events");
+    assert!(sent.iter().all(|p| signer(p, &keys).as_deref() == Some(first.as_str())), "each verifies against the card's key");
+
+    // Its rotation, on schedule (rotating every three days): the next key is on the card two days
+    // before it signs, the card's ETag changes, and from then the next delivery is signed with it
+    // while the old key stays listed.
+    d.access.sweep_events_key_at(now - PUBLISH_AHEAD_MS, 3 * 86_400_000).unwrap();
+    let (keys, rotated) = card_keys().await;
+    assert_ne!(rotated, etag, "a new key, a new tag");
+    assert_eq!(keys.len(), 2, "both keys are listed");
+    let next = keys.iter().map(|(k, _)| k.clone()).find(|k| *k != first).unwrap();
+    assert!(subscribe("https://hooks.example.com/second/good", json!(["deploy.*", "alert.*"])).await["error"].is_null());
+    roll_mcp::events::deliver(d.router.clone(), d.access.clone(), &["apps".to_string()]).await;
+    let sent: Vec<Post> = posts.lock().unwrap().drain(..).collect();
+    assert!(sent.len() >= 2 && sent.iter().all(|p| signer(p, &keys).as_deref() == Some(next.as_str())), "the new key signs: {} posts", sent.len());
+    // A day after it started signing, the old key leaves the card.
+    d.access.sweep_events_key_at(now + RETIRE_AFTER_MS + 60_000, 90 * 86_400_000).unwrap();
+    assert_eq!(card_keys().await.0.into_iter().map(|(k, _)| k).collect::<Vec<_>>(), [next]);
 }
 
 /// An inspector that blocks deleting projects and notes a result telling the model what to do.

@@ -24,7 +24,11 @@ vi.mock("@/lib/workspace-store", async (orig) => {
 });
 // The page's frame and what it loads beside the canvas: not what's under test.
 vi.mock("../app-shell", () => ({ AppShell: ({ children }: { children: ReactNode }) => <div>{children}</div> }));
-vi.mock("../apps/live", () => ({ useProjectServices: () => ({ services: [], refresh: () => {} }) }));
+vi.mock("../apps/live", async (orig) => ({
+  ...(await orig<typeof import("../apps/live")>()),
+  useProjectServices: () => ({ services: [], refresh: () => {} }),
+  useProjectTraffic: () => null,
+}));
 vi.mock("../apps/project-drift", () => ({ ProjectDrift: () => null }));
 vi.mock("../apps/folder-deploy", () => ({ FolderDeploy: () => null }));
 vi.mock("./agents", () => ({ useAgents: () => null, threadsOf: () => [], ProjectAgents: () => null }));

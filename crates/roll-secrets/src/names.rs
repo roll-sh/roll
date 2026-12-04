@@ -26,6 +26,16 @@ pub(crate) fn plain<S: AsRef<str>>(tags: &[S]) -> bool {
     tags.iter().any(|t| t.as_ref() == PLAIN)
 }
 
+/// The tag that keeps a key to its own environment (docs/secrets.md, "Keys kept to their
+/// environment"): an environment based on this one doesn't inherit it (imports keep their own
+/// rules). It only narrows who reads the key, so any writer may set it; like [`SENSITIVE`], only
+/// deleting the key takes it off.
+pub const NO_INHERIT: &str = "no-inherit";
+
+pub(crate) fn no_inherit<S: AsRef<str>>(tags: &[S]) -> bool {
+    tags.iter().any(|t| t.as_ref() == NO_INHERIT)
+}
+
 /// Where the tags start that opt a key in for one of roll's own uses of it (docs/secrets.md,
 /// "Sensitive keys"): `use-apps-dns` lets roll apps write a domain's records with it once
 /// ([`crate::Secrets::use_once`] with `apps.dns`), even when it's sensitive. Only an admin of the
@@ -47,13 +57,14 @@ pub(crate) fn uses(tags: &[String]) -> BTreeSet<String> {
 
 /// The tags a write that carries a list from elsewhere (a promote's source, a product's chosen
 /// tags) leaves on a key that has `current`: `carried` without its opt-ins, plus the key's own
-/// opt-ins and `sensitive`. Who may use a key is the key's, not what moves between environments:
-/// such a write never opts a key in or out (`allow-use` does) and never takes `sensitive` off.
-/// `current` as it is when nothing changes, so an unchanged key compares equal. Past
-/// [`TAGS_MAX`], the carried tags go first, from the last (never `sensitive`).
+/// opt-ins, `sensitive` and `no-inherit`. Who may use a key is the key's, not what moves between
+/// environments: such a write never opts a key in or out (`allow-use` does) and never takes
+/// `sensitive` or `no-inherit` off. `current` as it is when nothing changes, so an unchanged key
+/// compares equal. Past [`TAGS_MAX`], the carried tags go first, from the last (never those two).
 pub fn carried_tags(carried: &[String], current: &[String]) -> Vec<String> {
+    let kept = |t: &String| t.starts_with(USE_PREFIX) || t == SENSITIVE || t == NO_INHERIT;
     let mut out: Vec<String> = carried.iter().filter(|t| !t.starts_with(USE_PREFIX)).cloned().collect();
-    for t in current.iter().filter(|t| t.starts_with(USE_PREFIX) || *t == SENSITIVE) {
+    for t in current.iter().filter(|t| kept(t)) {
         if !out.contains(t) {
             out.push(t.clone());
         }
@@ -62,7 +73,7 @@ pub fn carried_tags(carried: &[String], current: &[String]) -> Vec<String> {
         out.retain(|t| t != PLAIN);
     }
     while out.len() > TAGS_MAX {
-        let Some(i) = out.iter().rposition(|t| !t.starts_with(USE_PREFIX) && t != SENSITIVE) else { break };
+        let Some(i) = out.iter().rposition(|t| !kept(t)) else { break };
         out.remove(i);
     }
     let same = out.len() == current.len() && out.iter().all(|t| current.contains(t));

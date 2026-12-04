@@ -74,7 +74,9 @@ export type Revealed = { before: Shown; after: Shown; note?: string };
  * A value diff that starts masked: `load` reveals both sides (each read audited) when asked, and
  * they mask again like Reveal. For one row of a list a reviewer goes through.
  */
-export function MaskedCompare({ load, labels }: { load: () => Promise<Revealed>; labels: [string, string] }) {
+/** `held`: which sides have a value at all (an added key has none before it, a deleted one none after): an
+ *  empty side reads "not set", never dots that look like a hidden value. */
+export function MaskedCompare({ load, labels, held = [true, true] }: { load: () => Promise<Revealed>; labels: [string, string]; held?: [boolean, boolean] }) {
   const [shown, setShown] = useState<Revealed | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -121,10 +123,11 @@ export function MaskedCompare({ load, labels }: { load: () => Promise<Revealed>;
         <div className="overflow-hidden rounded-lg border border-line-2 font-mono text-[11.5px]">
           <div className="grid grid-cols-2 text-[10.5px] text-subtle">
             <span className="truncate px-2 py-1">
-              {labels[0]} <span className="ml-1 hidden text-faint select-none sm:inline">••••••••</span>
+              {labels[0]} {held[0] ? <span className="ml-1 hidden text-faint select-none sm:inline">••••••••</span> : <span className="ml-1 text-faint">not set</span>}
             </span>
             <span className="flex min-w-0 items-center border-l border-line-2 px-2 py-1">
-              <span className="truncate">{labels[1]}</span> <span className="ml-1 hidden text-faint select-none sm:inline">••••••••</span>
+              <span className="truncate">{labels[1]}</span>{" "}
+              {held[1] ? <span className="ml-1 hidden text-faint select-none sm:inline">••••••••</span> : <span className="ml-1 text-faint">not set</span>}
               {eye}
             </span>
           </div>

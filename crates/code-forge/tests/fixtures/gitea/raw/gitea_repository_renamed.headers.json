@@ -1,0 +1,10 @@
+{
+ "Content-Type": "application/json",
+ "X-Gitea-Delivery": "c83b9ab9-d57f-492c-8485-77920c4881f7",
+ "X-Gitea-Event": "repository",
+ "X-Gitea-Event-Type": "repository",
+ "X-Gitea-Hook-Installation-Target-Type": "repository",
+ "X-Gitea-Signature": "666351cd7fe654b22ae681e3beef8c25be0ab2418c249627e74e24ce1ee90fec",
+ "X-Hub-Signature": "sha1=83ea7e40ed5e9cdf809efc9c4a67a10b0f19d197",
+ "X-Hub-Signature-256": "sha256=666351cd7fe654b22ae681e3beef8c25be0ab2418c249627e74e24ce1ee90fec"
+}

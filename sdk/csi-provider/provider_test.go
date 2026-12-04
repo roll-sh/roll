@@ -134,13 +134,13 @@ func fakeRollState(t *testing.T) (*httptest.Server, *rollState) {
 type invoke func(ctx context.Context, method string, req interface{ marshal() []byte }, out interface{ unmarshal([]byte) error }) error
 
 // driver is the CSI driver's side: a client on the provider's socket.
-func driver(t *testing.T) (invoke, func(ctx context.Context, req *mountRequest) (*mountResponse, error)) {
+func driver(t *testing.T, api string) (invoke, func(ctx context.Context, req *mountRequest) (*mountResponse, error)) {
 	sock := filepath.Join(t.TempDir(), "roll.sock")
 	l, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := serve(l, &provider{http: http.DefaultClient, version: "test", allowHTTP: true})
+	srv := serve(l, &provider{http: http.DefaultClient, version: "test", allowHTTP: true, apis: []string{api}})
 	t.Cleanup(func() { srv.Close() })
 	protocols := new(http.Protocols)
 	protocols.SetUnencryptedHTTP2(true)
@@ -202,7 +202,7 @@ func attributes(api string, extra map[string]string) string {
 // logged in with its own service account token, versioned by the folder's digest.
 func TestAMountGetsTheEnvironmentAsFiles(t *testing.T) {
 	roll, st := fakeRollState(t)
-	call, mount := driver(t)
+	call, mount := driver(t, roll.URL)
 	ctx := context.Background()
 	v := &versionResponse{}
 	if err := call(ctx, "Version", &versionRequest{Version: "v1alpha1"}, v); err != nil || v.RuntimeName != "roll" {
@@ -287,7 +287,7 @@ func TestDotenvValuesAreQuotedAsRollsOwnWritersQuoteThem(t *testing.T) {
 // login's mount never builds on the pod's answer.
 func TestARotationPollReadsOnlyWhatChanged(t *testing.T) {
 	roll, st := fakeRollState(t)
-	_, mount := driver(t)
+	_, mount := driver(t, roll.URL)
 	ctx := context.Background()
 	check := func(when string, extra map[string]string, secrets, wantDB, version string, fullSets, sent int) {
 		t.Helper()
@@ -331,7 +331,7 @@ func TestARotationPollReadsOnlyWhatChanged(t *testing.T) {
 // had) and says why, naming keys and never a value.
 func TestAMountWithoutAWholeAnswerFails(t *testing.T) {
 	roll := fakeRoll(t)
-	_, mount := driver(t)
+	_, mount := driver(t, roll.URL)
 	ctx := context.Background()
 	for _, c := range []struct {
 		name  string
@@ -341,7 +341,7 @@ func TestAMountWithoutAWholeAnswerFails(t *testing.T) {
 		{"unresolved", map[string]string{"path": "/broken"}, "BROKEN (strict"},
 		{"dynamic", map[string]string{"keys": "TEMP_KEY"}, `TEMP_KEY is a dynamic credential: set parameters.dynamic: "true"`},
 		{"unset", map[string]string{"keys": "NOPE"}, "NOPE isn't set there"},
-		{"audience", map[string]string{"audience": "vault"}, `no service account token for audience "vault"`},
+		{"audience", map[string]string{"audience": "vault"}, `parameters.audience "vault" isn't roll's`},
 		{"refused", map[string]string{"identity": "idn_2"}, "the token isn't the identity's"},
 		{"no login", map[string]string{"identity": ""}, "set parameters.identity"},
 		{"file", map[string]string{"keys": "DATABASE_URL=../etc/passwd"}, "isn't a file name"},
@@ -356,9 +356,32 @@ func TestAMountWithoutAWholeAnswerFails(t *testing.T) {
 	}
 }
 
-// A pod's token goes only over TLS, and only to the APIs the provider's operator allows.
+// A pod's token goes only over TLS, only to the APIs the provider's operator set, and only one
+// for roll's own audience: a SecretProviderClass can't name another URL, or another provider's
+// audience (AWS's, Azure's) to have that token sent to roll's API or anywhere else.
 func TestTheAPIIsHTTPSAndOneTheProviderServes(t *testing.T) {
+	if _, err := (&provider{}).parse(map[string]string{"api": "https://api.roll.example", "environment": "production"}); err == nil || !strings.Contains(err.Error(), "serves no roll API") {
+		t.Fatalf("no -api: %v", err)
+	}
 	p := &provider{http: http.DefaultClient, apis: []string{"https://api.roll.example"}}
+	if got, err := p.parse(map[string]string{"environment": "production"}); err != nil || got.api != "https://api.roll.example" || got.audience != "https://api.roll.example" {
+		t.Fatalf("the provider's own API and audience: %+v %v", got, err)
+	}
+	for _, aud := range []string{"sts.amazonaws.com", "api://AzureADTokenExchange", "vault"} {
+		if _, err := p.parse(map[string]string{"environment": "production", "audience": aud}); err == nil || !strings.Contains(err.Error(), "isn't roll's") {
+			t.Fatalf("another provider's audience %s: %v", aud, err)
+		}
+	}
+	configured := &provider{apis: []string{"https://api.roll.example", "https://api.eu.roll.example"}, audiences: []string{"roll"}}
+	if _, err := configured.parse(map[string]string{"environment": "production"}); err == nil || !strings.Contains(err.Error(), "picks one") {
+		t.Fatalf("two APIs, none picked: %v", err)
+	}
+	if got, err := configured.parse(map[string]string{"api": "https://api.eu.roll.example", "environment": "production"}); err != nil || got.audience != "roll" {
+		t.Fatalf("an allowed API with roll's configured audience: %+v %v", got, err)
+	}
+	if _, err := configured.parse(map[string]string{"api": "https://api.eu.roll.example", "audience": "https://api.eu.roll.example", "environment": "production"}); err == nil {
+		t.Fatal("past -audience, not even the API's URL")
+	}
 	if _, err := p.parse(map[string]string{"api": "http://api.roll.example", "environment": "production"}); err == nil || !strings.Contains(err.Error(), "https://") {
 		t.Fatalf("plain http: %v", err)
 	}

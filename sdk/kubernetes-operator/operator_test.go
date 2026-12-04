@@ -254,6 +254,11 @@ func TestTheOperatorKeepsItsSecretsInStepAndTouchesNoOtherSecret(t *testing.T) {
 		t.Fatalf("an unchanged environment wrote %d times (%v)", kubeAPI.writes-writes, err)
 	}
 
+	// Other tools label and annotate it (Reloader, Argo CD): an update keeps what they put there.
+	kubeAPI.mu.Lock()
+	web.Metadata.Labels["app.kubernetes.io/part-of"] = "shop"
+	web.Metadata.Annotations = map[string]string{"reloader.stakater.com/match": "true"}
+	kubeAPI.mu.Unlock()
 	// The environment changed, and the login's token ended meanwhile: logged in again, updated.
 	rolld.mu.Lock()
 	rolld.digest, rolld.value, rolld.live = "d2", "postgres://db/two", "ended"
@@ -263,6 +268,9 @@ func TestTheOperatorKeepsItsSecretsInStepAndTouchesNoOtherSecret(t *testing.T) {
 	}
 	if got := string(kubeAPI.secrets["apps/web"].Data["DB_URL"]); got != "postgres://db/two" || rolld.logins != 2 {
 		t.Fatalf("after the change: %q, %d logins", got, rolld.logins)
+	}
+	if m := kubeAPI.secrets["apps/web"].Metadata; m.Labels["app.kubernetes.io/part-of"] != "shop" || m.Annotations["reloader.stakater.com/match"] != "true" || m.Labels[managedLabel] != managedValue {
+		t.Fatalf("others' labels and annotations after an update: %+v", m)
 	}
 	// What reads it and opted in restarted on the change (past one that's gone), and not when the
 	// Secret was first made; the rest wait in the status.
