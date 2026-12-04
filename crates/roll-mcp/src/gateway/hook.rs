@@ -17,6 +17,10 @@
 //!   credential detector first (`roll_auth::credentials`; arguments' secret-named fields too, as
 //!   the audit log keeps them), then every sensitive value found is masked
 //!   (`roll_auth::sensitive`), and roll's or the upstream's credential is never in what it's sent.
+//! - **A person's own sign-in is theirs.** A call made with a person's own upstream credential
+//!   (an `oauth` upstream: their mail, their GitHub) shows the hook its arguments and answer as
+//!   their sizes only (`own_sign_in: true`): it may allow or deny the call, never redact it (it saw
+//!   nothing to redact). Whoever owns the hook (a project's admin) never reads a person's mail.
 //! - **Delivery** is roll_net's: https only, public addresses only (`PublicOnly`, and
 //!   `literal_private_host` for addresses written out), no redirects, no proxy; signed as
 //!   Standard Webhooks, as MCP Events' deliveries are (`roll_access::event_subs::sign`).
@@ -81,6 +85,14 @@ pub(super) struct Call<'a> {
     /// `{argument, context}`.
     pub arguments: &'a Value,
     pub ext: &'a Extensions,
+    /// Made with a person's own sign-in at the upstream (its `oauth` lane): its hook sees sizes
+    /// only, and its record keeps only that it happened (`recording.rs`).
+    pub person: bool,
+}
+
+/// What a hook or a record is shown of a person's own call's arguments or answer: its size.
+pub(super) fn sized(v: &Value) -> Value {
+    json!({ "bytes": v.to_string().len() })
 }
 
 /// A new hook's signing secret: `whsec_` and the base64 of 32 random bytes (Standard Webhooks).
@@ -265,11 +277,13 @@ impl Gateway {
             "kind": c.kind,
             "name": c.name,
             "method": c.method,
-            "arguments": unseen(shown(c.arguments, true)),
+            "arguments": if c.person { sized(c.arguments) } else { unseen(shown(c.arguments, true)) },
             "caller": caller(c.ext),
-            "answer": answer.as_deref().map(|a| unseen(shown(a, false))),
+            "answer": answer.as_deref().map(|a| if c.person { sized(a) } else { unseen(shown(a, false)) }),
+            "own_sign_in": c.person,
         });
         let decided = match self.ask_hook(&url, &secret, &body).await.and_then(|v| verdict(&v, phase)) {
+            Ok(Verdict::Redact(_)) if c.person => Err("it answered redact for a call made with a person's own sign-in, which it's shown as sizes only: it may allow or deny it".to_string()),
             Ok(v) => v,
             Err(why) => return Err(Box::new(self.hook_refusal(c, phase, Err(why), started))),
         };

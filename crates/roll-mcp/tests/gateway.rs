@@ -1622,6 +1622,31 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
     assert!(d.connect(&idp, "usr_bob", "bob").await.contains("mcp_connect=connected"));
     d.gateway.person_offboarded("usr_alice").await.unwrap();
     assert!(d.connection("usr_alice").await.is_null() && !d.connection("usr_bob").await.is_null());
+    // A call made with a person's own sign-in is theirs (docs/mcp.md, "Recording an upstream's
+    // calls", "Hooks"): recorded as metadata only, and its hook is shown sizes, never the text,
+    // and may allow or deny it but never redact it.
+    let hooked: Arc<Mutex<Hook>> = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/hook", axum::routing::post(hook)).with_state(hooked.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    assert_eq!(d.http(OPERATOR, Method::PUT, &format!("/v1/mcp/upstreams/{id}/hook"), Some(json!({ "url": format!("{hook_base}/hook") }))).await.0, StatusCode::OK);
+    assert_eq!(d.http(OPERATOR, Method::PUT, &format!("/v1/mcp/upstreams/{id}/recording"), None).await.0, StatusCode::OK);
+    let (s, mine) = d.http(&alice, Method::POST, &call("search"), Some(json!({ "arguments": { "q": "my private mail" } }))).await;
+    assert_eq!((s, mine["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some("the issues of alice")), "{mine}");
+    let seen: Vec<Value> = std::mem::take(&mut hooked.lock().unwrap().seen).into_iter().map(|(_, b)| serde_json::from_str(&b).unwrap()).collect();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen.iter().all(|b| b["own_sign_in"] == true && b["arguments"]["bytes"].is_u64() && !b.to_string().contains("private mail") && !b.to_string().contains("issues of")), "{seen:?}");
+    assert!(seen[1]["answer"]["bytes"].is_u64(), "{seen:?}");
+    let records = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}/recordings"), None).await.1["records"].clone();
+    let rec = &records[0];
+    assert_eq!((rec["caller"]["person"].as_str(), rec["outcome"].as_str()), (Some("usr_alice"), Some("answered")), "{records}");
+    let read = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}/recordings/{}", rec["id"].as_str().unwrap()), None).await.1;
+    assert_eq!(read["content"], json!({ "withheld": roll_mcp::gateway::WITHHELD }), "{read}");
+    hooked.lock().unwrap().mode = "redact";
+    let (s, refused) = d.http(&alice, Method::POST, &call("search"), Some(json!({}))).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::BAD_GATEWAY, Some("hook_failed")), "a hook that saw sizes has nothing to redact: {refused}");
+
     // Removing the upstream ends every connection to it.
     assert_eq!(d.http(OPERATOR, Method::DELETE, &format!("/v1/mcp/upstreams/{id}"), None).await.0, StatusCode::NO_CONTENT);
     assert!(d.person("usr_bob", Method::GET, "/v1/mcp/upstreams", None).await.1.as_array().unwrap().is_empty());
@@ -1632,7 +1657,7 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
     assert!(happened("connect", "usr_alice", "usr_alice") && happened("reconnect", "usr_alice", "roll") && happened("disconnect", "usr_alice", "usr_alice"), "{log}");
     assert!(happened("drop", "usr_root", "operator") && happened("drop", "usr_bob", "operator") && happened("drop", "usr_alice", "offboarding"), "{log}");
     // Whose token made each call, in order, and nothing roll answered held one.
-    assert_eq!(idp.lock().unwrap().calls, ["alice", "root", "alice", "root", "alice"]);
+    assert_eq!(idp.lock().unwrap().calls, ["alice", "root", "alice", "root", "alice", "alice", "alice"]);
     let said = d.said.lock().unwrap().join("\n");
     assert!(said.contains("work__search") && !said.contains("tok-access-") && !said.contains("tok-refresh-") && !said.contains("-ssecca-kot"), "a person's token in an answer");
 }
