@@ -149,9 +149,10 @@ impl Endpoint {
 pub(super) struct PullRequest {
     pub id: u64,
     pub title: String,
-    pub description: String,
+    pub description: Option<String>,
     pub state: String,
-    pub draft: bool,
+    /// Absent on pull requests from before Bitbucket had drafts.
+    pub draft: Option<bool>,
     pub author: Option<Account>,
     pub source: Endpoint,
     pub destination: Endpoint,
@@ -170,7 +171,7 @@ impl PullRequest {
         ChangeDraft {
             number: self.id,
             title: self.title.clone(),
-            body: self.description.clone(),
+            body: self.description.clone().unwrap_or_default(),
             head_ref: self.source.branch.name.clone(),
             head_sha: self.source.hash().to_owned(),
             base_ref: self.destination.branch.name.clone(),
@@ -182,7 +183,7 @@ impl PullRequest {
                 // DECLINED, and SUPERSEDED (an older Bitbucket state for replaced pull requests).
                 _ => ChangeState::Closed,
             },
-            draft: self.draft,
+            draft: self.draft.unwrap_or(false),
             url: self.links.html(),
             author: self.author.as_ref().and_then(Account::id),
             fork,

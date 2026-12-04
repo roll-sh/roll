@@ -74,6 +74,10 @@ pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>> {
     let Some(key) = event_key(headers) else {
         return Err(ForgeError::Invalid("bitbucket webhook: no X-Event-Key".into()));
     };
+    // Only what roll subscribes to is read; anything else is logged by its key.
+    if !HOOK_EVENTS.contains(&key) {
+        return Ok(vec![Event::Ignored(key.into())]);
+    }
     let d: Delivery = serde_json::from_slice(body).map_err(|e| ForgeError::Invalid(format!("bitbucket {key} delivery: {e}")))?;
     let one = |e: Event| Ok(vec![e]);
     match key {
