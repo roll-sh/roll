@@ -95,7 +95,7 @@ track are skipped by later scans.
 A full copy is made in three cases:
 
 - the slot is new,
-- its contents are unknown (after a restart, roll adopts the runner and scans the slot whole),
+- its last sync didn't finish, so it can't say which changeset it holds,
 - a `.gitignore` changed, since what stays may then have changed anywhere.
 
 A full copy rewrites every tracked file but still keeps ignored outputs. Only a fresh copy (a
@@ -167,8 +167,9 @@ runner. Everything in the tree is stopped first, until no new process appears, t
   - the node keeps more than `ROLL_CODE_RUNNERS` (default 64), least recently used first,
   - its repo is deleted or moves to another node. The repo's cache goes with it.
 - **After a restart.** The node adopts the runners its previous process left (labelled with its
-  home). It stops them, which ends whatever they ran, and keeps them asleep. Each slot is scanned
-  whole before its first check.
+  home). It stops them, which ends whatever they ran, and keeps them asleep. Each slot records the
+  changeset its last sync wrote and when, so its first check after a restart is still a delta: a
+  scan finds what changed since. A slot caught mid-sync records nothing and gets a full sync.
 - **On the owner only.** A repo's runners live only on the node that owns the repo. Checks run
   there (`Code::owns_repo`). When a node loses a repo, it removes the repo's runners.
 

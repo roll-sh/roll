@@ -30,8 +30,6 @@ use tokio::process::Command;
 pub const TOOLS_IMAGE: &str = "busybox:1.37-musl";
 const TOOLS_VOLUME: &str = "roll-code-tools-1.37-musl";
 const BUSYBOX: &str = "/roll/tools/busybox";
-/// A job's sync refused (something on disk isn't what it should be): copied fresh instead.
-const REFUSED: i32 = 213;
 /// Processes a runner may have, all its jobs together.
 const PIDS: u32 = 4096;
 /// The most of a removal or check list: past it, a fresh copy.
@@ -75,7 +73,16 @@ fi
 if [ "$nrm" -gt 0 ]; then $B xargs -0 $B rm -rf -- < "$c/$slot.rm" || refuse "removing"; fi
 if [ "$tar" = 1 ]; then $B tar -x -m -o -f - || refuse "writing"; fi
 $B rm -f "$c/$slot.rm" "$c/$slot.chk"
-: > "$c/$slot.stamp" && echo "$cs" > "$c/$slot.cs" || refuse "no stamp"
+# The stamp in a clock tick of its own (file times are tick-grained): what the sync wrote is
+# older, whatever the job writes is as new or newer.
+: > "$c/$slot.pre" && pre=$($B stat -c %z "$c/$slot.pre") || refuse "no stamp"
+i=0
+while [ $i -lt 100 ]; do
+  $B rm -f "$c/$slot.stamp" && : > "$c/$slot.stamp" || refuse "no stamp"
+  [ "$($B stat -c %z "$c/$slot.stamp")" != "$pre" ] && break
+  i=$((i+1))
+done
+echo "$cs" > "$c/$slot.cs" || refuse "no stamp"
 echo "$PPID $(starttime $PPID)" > "$c/$slot.pid"
 oom() { $B awk '$1=="oom_kill" { print $2; exit }' /sys/fs/cgroup/memory.events 2>/dev/null || $B awk '$1=="oom_kill" { print $2; exit }' /sys/fs/cgroup/memory/memory.oom_control 2>/dev/null; }
 before=$(oom)
@@ -238,7 +245,8 @@ impl DockerRunners {
         let mut cmd: Vec<String> = vec![BUSYBOX.into(), "sh".into(), "-c".into(), SCAN.into(), "scan".into(), n, if all { "1" } else { "0" }.into()];
         cmd.extend(prunes.find_args());
         let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
-        let (out, _) = exec_out(runner, &argv, sync::SCAN_MAX).await?;
+        // A slot waits for its scan (the next job of its check too): never forever.
+        let (out, _) = tokio::time::timeout(Duration::from_secs(120), exec_out(runner, &argv, sync::SCAN_MAX)).await.map_err(|_| anyhow::anyhow!("the scan took over 2 minutes"))??;
         sync::parse_scan(&out).context("a scan roll can't read")
     }
 
@@ -247,9 +255,11 @@ impl DockerRunners {
         let (scan, prunes) = match self.slot(runner, slot) {
             Slot::Empty => return Ok(Planned::Fresh),
             Slot::Scanned(scan, prunes) => (scan, prunes),
-            // Left by a previous process (or by a job that went wrong): what's there decides.
-            Slot::Unknown => match self.scan(runner, slot, true, &Prunes::default()).await {
-                Ok(s) => (Scan { cs: None, ..s }, Prunes::default()),
+            // Left by a previous process (or by a job that went wrong): the slot says which
+            // changeset its last sync wrote (none while a sync is under way), and its stamp
+            // when; what changed since is scanned as after any job.
+            Slot::Unknown => match self.scan(runner, slot, false, &Prunes::default()).await {
+                Ok(s) => (s, Prunes::default()),
                 Err(_) => return Ok(Planned::Fresh),
             },
         };
@@ -348,7 +358,11 @@ impl DockerRunners {
             }
             return Ok(Err(why));
         }
-        wrote?;
+        if let Err(e) = wrote {
+            // The wrapper read what it needed and started the job: whatever failed after is
+            // the pipe's end.
+            tracing::debug!(runner, slot, error = %format!("{e:#}"), "finishing a runner's sync input");
+        }
         let synced = plan.synced(files);
         let exit = tokio::spawn(async move {
             let _env_file = env_file;

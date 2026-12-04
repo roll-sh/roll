@@ -172,11 +172,11 @@ async fn land(code: &Arc<Code>, repo: &RepoRow, base: &ChangesetId, files: Value
     code.store.resolve_or_404(&repo.id, l["changeset"].as_str().unwrap()).unwrap()
 }
 
-/// A pool of runners of 2 CPUs and 512 MiB, on a node bound of 4 CPUs.
+/// A pool of runners of 2 CPUs and 2 GiB (two default checks), on a node bound of 4 CPUs.
 fn test_pool() -> Arc<Pool> {
     let config = PoolConfig {
-        runner: Size { millicpus: 2000, memory_mb: 512 },
-        node: Size { millicpus: 4000, memory_mb: 2048 },
+        runner: Size { millicpus: 2000, memory_mb: 2048 },
+        node: Size { millicpus: 4000, memory_mb: 8192 },
         slots: 4,
         runners: 8,
         idle: Duration::from_secs(600),

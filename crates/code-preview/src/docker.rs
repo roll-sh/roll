@@ -211,7 +211,9 @@ pub(crate) async fn ensure_cache(name: &str) -> anyhow::Result<()> {
     let argv: Vec<&str> = labels.iter().map(String::as_str).collect();
     docker(&argv).await?;
     let mount = format!("{name}:/c");
-    let helper = format!("{name}-init");
+    // Its own name: two runners of a repo may make the volume at once (making it twice is
+    // harmless).
+    let helper = format!("{name}-init-{}", random_suffix());
     let r = docker(&["run", "--rm", "--name", &helper, "-v", &mount, "alpine:3", "chmod", "1777", "/c"]).await;
     if r.is_err() {
         remove(&helper).await;

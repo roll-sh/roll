@@ -143,10 +143,6 @@ pub struct Prunes {
 const PRUNES_MAX: usize = 200;
 
 impl Prunes {
-    fn covers(&self, p: &str) -> bool {
-        self.paths.iter().any(|d| p == d || under(p, d)) || p.split('/').any(|c| self.names.contains(c))
-    }
-
     /// Forget whatever would hide `p`, a tracked path: its changes must be seen.
     fn uncover(&mut self, p: &str) {
         self.paths.retain(|d| !(p == d || under(p, d)));

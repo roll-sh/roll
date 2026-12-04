@@ -310,8 +310,25 @@ enum Phase {
 #[derive(Default)]
 struct Slot {
     busy: bool,
+    /// Its job ended; the slot is being scanned (still busy).
+    releasing: bool,
     cs: Option<ChangesetId>,
     check: Option<String>,
+}
+
+/// Where a job could go in a runner, best first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Pick {
+    /// A free slot that last ran this check at this changeset.
+    Same(usize),
+    /// A free slot that last ran this check (its build outputs).
+    Check(usize),
+    /// The slot that just ran this check, still being scanned: worth the moment's wait.
+    Wait,
+    /// A free slot at this changeset, then any free one, then a new one.
+    Cs(usize),
+    Any(usize),
+    New(usize),
 }
 
 struct Runner {
@@ -332,18 +349,24 @@ impl Runner {
         self.slots.iter().filter(|s| s.busy).count()
     }
 
-    /// A free slot for this check: one that last ran it at this changeset, then one that ran
-    /// it (its build outputs), then one at this changeset, then any, then a new one.
-    fn pick_slot(&self, check: &str, cs: &ChangesetId, max: usize) -> Option<usize> {
-        let free = || self.slots.iter().enumerate().filter(|(_, s)| !s.busy);
+    /// The best place in this runner for a job of `check` at `cs` ([`Pick`]).
+    fn pick_slot(&self, check: &str, cs: &ChangesetId, max: usize) -> Option<Pick> {
         let same_check = |s: &Slot| s.check.as_deref() == Some(check);
-        free()
-            .find(|(_, s)| same_check(s) && s.cs.as_ref() == Some(cs))
-            .or_else(|| free().find(|(_, s)| same_check(s)))
-            .or_else(|| free().find(|(_, s)| s.cs.as_ref() == Some(cs)))
-            .or_else(|| free().next())
-            .map(|(i, _)| i)
-            .or((self.slots.len() < max).then_some(self.slots.len()))
+        let mut best: Option<Pick> = (self.slots.len() < max).then_some(Pick::New(self.slots.len()));
+        for (i, s) in self.slots.iter().enumerate() {
+            let p = match (s.busy, s.releasing) {
+                (false, _) if same_check(s) && s.cs.as_ref() == Some(cs) => Pick::Same(i),
+                (false, _) if same_check(s) => Pick::Check(i),
+                (false, _) if s.cs.as_ref() == Some(cs) => Pick::Cs(i),
+                (false, _) => Pick::Any(i),
+                (true, true) if same_check(s) => Pick::Wait,
+                (true, _) => continue,
+            };
+            if best.is_none_or(|b| p < b) {
+                best = Some(p);
+            }
+        }
+        best
     }
 }
 
@@ -483,20 +506,23 @@ impl Pool {
     /// Run `job` in a runner for `key`, its output into `tail`.
     pub async fn run(self: &Arc<Self>, key: &Key, tree: &Tree<'_>, job: &PoolJob, tail: Arc<Mutex<Tail>>) -> PoolRun {
         let begun = Instant::now();
-        let lease = match self.lease(key, job.size, &job.check, &tree.cs).await {
+        let mut held = match self.lease(key, job.size, &job.check, &tree.cs).await {
             Ok(l) => l,
             Err(e) => return PoolRun::failed(Ended::Error(format!("{e:#}")), begun.elapsed()),
         };
+        let (runner, slot, warmth) = {
+            let l = held.lease.as_ref().expect("held");
+            (l.runner.clone(), l.slot, l.warmth)
+        };
         let queued = begun.elapsed();
-        let warmth = lease.warmth;
         let syncing = Instant::now();
-        let started = match self.backend.start(&lease.runner, lease.slot, tree, job).await {
+        let started = match self.backend.start(&runner, slot, tree, job).await {
             Ok(s) => s,
             Err(e) => {
                 // A runner that can't take a tree, or isn't there: the job runs again alone.
-                let after = self.backend.release(&lease.runner, lease.slot).await;
-                self.lost(&lease.runner);
-                self.give_back(lease, None);
+                let after = self.backend.release(&runner, slot).await;
+                self.lost(&runner);
+                self.give_back(held.take(), None);
                 let why = if after.gone { "its runner went away".to_string() } else { format!("its runner couldn't start it: {e:#}") };
                 return PoolRun { ended: Ended::Lost(why), warmth: Some(warmth), synced: None, queued, sync: syncing.elapsed(), run: Duration::ZERO };
             }
@@ -518,7 +544,7 @@ impl Pool {
         };
         let timed_out = tokio::time::timeout(job.timeout, follow).await.is_err();
         if timed_out {
-            self.backend.stop(&lease.runner, lease.slot).await;
+            self.backend.stop(&runner, slot).await;
             // Its processes are gone: the rest of its output is whatever was buffered.
             let _ = tokio::time::timeout(Duration::from_secs(30), async {
                 while let Some(b) = output.recv().await {
@@ -535,6 +561,8 @@ impl Pool {
         let run = running.elapsed();
         let done = |ended| PoolRun { ended, warmth: Some(warmth), synced: Some(synced), queued, sync, run };
         let at = Some((tree.cs, job.check.clone()));
+        let mut lease = held.take();
+        self.ended(&mut lease, &at);
         match exit {
             Ok(0) if !timed_out => {
                 // What it changed in its tree is read off the critical path; the slot stays
@@ -575,7 +603,8 @@ impl Pool {
         }
     }
 
-    async fn lease(self: &Arc<Self>, key: &Key, need: Size, check: &str, cs: &ChangesetId) -> anyhow::Result<Lease> {
+    /// A slot for a job, held until it's given back (or its run is dropped).
+    async fn lease(self: &Arc<Self>, key: &Key, need: Size, check: &str, cs: &ChangesetId) -> anyhow::Result<Held> {
         let biggest = self.config.runner.max(need).min(self.config.node);
         anyhow::ensure!(need.within(biggest), "it asks for more than this node runs at once ({} CPUs, {} MiB)", self.config.node.cpus(), self.config.node.memory_mb);
         loop {
@@ -592,34 +621,60 @@ impl Pool {
                 let backend = self.backend.clone();
                 tokio::spawn(async move { backend.remove(&name).await });
             }
+            let hold = |l: Lease| Held { pool: self.clone(), lease: Some(l) };
             match step {
                 Step::Ready(l) => {
                     self.counts.add(WARM, 1);
-                    return Ok(l);
+                    return Ok(hold(l));
                 }
                 Step::Pending(l) => {
-                    if self.wait_awake(&l.runner).await {
-                        return Ok(l);
+                    let name = l.runner.clone();
+                    let mut h = hold(l);
+                    if self.wait_awake(&name).await {
+                        return Ok(h);
                     }
+                    h.lease = None;
                     anyhow::bail!("its runner didn't start");
                 }
                 Step::Wake(l) => {
-                    let r = self.backend.wake(&l.runner).await;
-                    self.started(&l.runner, r.is_ok());
-                    r.map_err(|e| anyhow::anyhow!("waking its runner: {e:#}"))?;
+                    let name = l.runner.clone();
+                    let mut h = hold(l);
+                    // Spawned: a runner started for a job its caller dropped still ends up
+                    // awake or forgotten.
+                    let (pool, n) = (self.clone(), name.clone());
+                    let r = tokio::spawn(async move {
+                        let r = pool.backend.wake(&n).await;
+                        pool.started(&n, r.is_ok());
+                        r
+                    })
+                    .await?;
+                    if let Err(e) = r {
+                        h.lease = None;
+                        anyhow::bail!("waking its runner: {e:#}");
+                    }
                     self.counts.add(WOKEN, 1);
-                    return Ok(l);
+                    return Ok(h);
                 }
                 Step::Create(l, key, size) => {
-                    let r = self.backend.create(&l.runner, &key, size).await;
-                    self.started(&l.runner, r.is_ok());
-                    if r.is_err() {
-                        // Whatever it made of it.
-                        self.backend.remove(&l.runner).await;
+                    let name = l.runner.clone();
+                    let mut h = hold(l);
+                    let (pool, n) = (self.clone(), name.clone());
+                    let r = tokio::spawn(async move {
+                        let r = pool.backend.create(&n, &key, size).await;
+                        if r.is_err() {
+                            // Whatever it made of it.
+                            pool.backend.remove(&n).await;
+                        }
+                        pool.started(&n, r.is_ok());
+                        r
+                    })
+                    .await?;
+                    if let Err(e) = r {
+                        h.lease = None;
+                        anyhow::bail!("starting a runner: {e:#}");
                     }
-                    r.map_err(|e| anyhow::anyhow!("starting a runner: {e:#}"))?;
                     self.counts.add(CREATED, 1);
-                    return Ok(l);
+                    return Ok(h);
                 }
                 Step::Wait => {
                     let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
@@ -641,18 +696,23 @@ impl Pool {
             r.last_used = Instant::now();
             Lease { runner: r.name.clone(), slot, need, warmth }
         };
-        // A runner of the key, running or starting, with room: the most recently used first.
-        let mut best: Option<(usize, usize)> = None;
+        // A runner of the key, running or starting, with room: the best slot, then the most
+        // recently used runner.
+        let mut best: Option<(usize, Pick)> = None;
         for (i, r) in st.runners.iter().enumerate() {
             if r.key != *key || r.phase == Phase::Asleep || !r.used.plus(need).within(r.size) {
                 continue;
             }
-            let Some(slot) = r.pick_slot(check, cs, max) else { continue };
-            if best.is_none_or(|(b, _)| st.runners[b].last_used < r.last_used) {
-                best = Some((i, slot));
+            let Some(pick) = r.pick_slot(check, cs, max) else { continue };
+            if best.is_none_or(|(b, bp)| pick < bp || (pick == bp && st.runners[b].last_used < r.last_used)) {
+                best = Some((i, pick));
             }
         }
-        if let Some((i, slot)) = best {
+        if let Some((i, pick)) = best {
+            let slot = match pick {
+                Pick::Wait => return (Step::Wait, vec![], vec![]),
+                Pick::Same(s) | Pick::Check(s) | Pick::Cs(s) | Pick::Any(s) | Pick::New(s) => s,
+            };
             let r = &mut st.runners[i];
             return match r.phase {
                 Phase::Starting => (Step::Pending(take(r, slot, Warmth::Cold)), vec![], vec![]),
@@ -667,7 +727,10 @@ impl Pool {
             st.in_use = st.in_use.plus(size);
             let r = &mut st.runners[i];
             r.phase = Phase::Starting;
-            let slot = r.pick_slot(check, cs, max).unwrap_or(0);
+            let slot = match r.pick_slot(check, cs, max) {
+                Some(Pick::Same(s) | Pick::Check(s) | Pick::Cs(s) | Pick::Any(s) | Pick::New(s)) => s,
+                _ => 0,
+            };
             return (Step::Wake(take(r, slot, Warmth::Woken)), sleep, vec![]);
         }
         // A new one.
@@ -789,6 +852,25 @@ impl Pool {
         }
     }
 
+    /// A job ended: what it asked for is free now; its slot stays taken (scanned) until it's
+    /// given back.
+    fn ended(&self, lease: &mut Lease, at: &Option<(ChangesetId, String)>) {
+        {
+            let mut st = self.state.lock();
+            if let Some(r) = st.runners.iter_mut().find(|r| r.name == lease.runner) {
+                r.used = r.used.minus(lease.need);
+                if let Some(s) = r.slots.get_mut(lease.slot) {
+                    s.releasing = true;
+                    if let Some((cs, check)) = at {
+                        (s.cs, s.check) = (Some(*cs), Some(check.clone()));
+                    }
+                }
+            }
+        }
+        lease.need = Size::default();
+        self.changed.notify_waiters();
+    }
+
     /// A job's slot back, with the changeset and check it ran (`None`: its tree is unknown).
     fn give_back(&self, lease: Lease, at: Option<(ChangesetId, String)>) {
         {
@@ -798,6 +880,7 @@ impl Pool {
                 r.last_used = Instant::now();
                 if let Some(s) = r.slots.get_mut(lease.slot) {
                     s.busy = false;
+                    s.releasing = false;
                     match at {
                         Some((cs, check)) => (s.cs, s.check) = (Some(cs), Some(check)),
                         None => s.cs = None,
@@ -854,6 +937,36 @@ async fn reap(pool: Weak<Pool>) {
         match pool.upgrade() {
             Some(p) => p.tidy(),
             None => return,
+        }
+    }
+}
+
+/// A leased slot, handed back however its run ends: a run whose caller gave up on it (the merge
+/// queue's timeout drops it) has its job stopped and its slot back, its tree unknown.
+struct Held {
+    pool: Arc<Pool>,
+    lease: Option<Lease>,
+}
+
+impl Held {
+    fn take(&mut self) -> Lease {
+        self.lease.take().expect("a lease is taken once")
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let Some(l) = self.lease.take() else { return };
+        let pool = self.pool.clone();
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async move {
+                pool.backend.stop(&l.runner, l.slot).await;
+                let after = pool.backend.release(&l.runner, l.slot).await;
+                if after.gone {
+                    pool.lost(&l.runner);
+                }
+                pool.give_back(l, None);
+            });
         }
     }
 }
