@@ -133,7 +133,9 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
     workspace's refs, homes and kept homes, and roll secrets' repo bindings, all go by name, and
     rewriting them belongs to a workspace-wide rename, not to roll previews. What looks a repo up
     by its new name follows its old names back to the canvas instead (`Db::old_names`: the
-    redirects that still lead to it, matched without case, as roll code keeps them lowercase): an
+    redirects that still lead to it), and every name is matched without case
+    (`Workspace::refs_named`, an index on `lower(ref)`), as roll code keeps old names lowercase
+    and a rename that only changes case leaves no redirect: an
     event about it discovers its project at once, `POST /v1/code/changes/{id}/preview` makes the
     project's preview, and one made by hand for the canvas's name takes the change under the new
     one (`Source::same_repo`). While a project's `required` rules hold the renamed repo its old

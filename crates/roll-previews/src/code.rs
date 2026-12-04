@@ -747,7 +747,8 @@ impl Backend {
             return Some((engine, project, full));
         }
         let old = self.source.code.db.old_names(&repo.id).ok()?;
-        let (project, canvas) = engine.canvas_repos(&old).ok()?.into_iter().find_map(|r| engine.speaker(roll_workspace::Kind::Repo, &r).map(|(p, _)| (p, r)))?;
+        let names: Vec<String> = std::iter::once(full).chain(old).collect();
+        let (project, canvas) = engine.canvas_repos(&names).ok()?.into_iter().find_map(|r| engine.speaker(roll_workspace::Kind::Repo, &r).map(|(p, _)| (p, r)))?;
         Some((engine, project, canvas))
     }
 }

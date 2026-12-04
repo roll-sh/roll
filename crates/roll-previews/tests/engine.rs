@@ -394,6 +394,14 @@ async fn a_renamed_repo_stays_held_by_its_projects_rules() {
     code.create_repo(&admin, &json!({ "owner": "acme", "name": "blog" })).await.unwrap();
     assert!(taken(code.update_repo(&admin, "acme", "blog", &json!({ "name": "Web" })).await), "nor a rename");
     assert_eq!(held_by(&code, &repo, &c.id).await, ["visual"]);
+
+    // Back to its first name in another case: no redirect leads from `acme/web` now (the canvas's
+    // name is the repo's own but for case), and the canvas still has it.
+    code.update_repo(&admin, "acme", "site", &json!({ "name": "Web" })).await.unwrap();
+    let web = code.repo_by_id(&repo.id).unwrap();
+    let cased = code.create_change(&web, &admin, &json!({ "title": "five", "message": "five", "author": "ada", "files": { "index.html": { "content": "five" } } }), None).await.unwrap();
+    code.create_preview(&web, &cased).await.unwrap();
+    assert_eq!(store.row_by_change(&cased.id).unwrap().expect("the project's preview, whatever the case").project_id, shop.id);
 }
 
 /// A change the project's own filters leave out (`ignore_paths`, `skip_authors`) has no preview

@@ -10,7 +10,7 @@ use crate::{Desired, Error, Kind, Mode, Preview, ResourceState, Result, ServiceS
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use roll_workspace::Workspace;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -667,16 +667,18 @@ impl Engine {
         if let Err(e) = self.store.note_pushes(&changed.pushes) {
             warn!(error = %e, "previews: keeping who pushed a branch");
         }
-        // A renamed repo is on its canvases by the name it was put there by.
-        let old = match self.canvas_repos(&changed.old_names) {
+        // A repo is on its canvases by the name it was put there by: its case, or a name it was
+        // renamed away from.
+        let names: Vec<String> = changed.repos.iter().chain(&changed.old_names).cloned().collect();
+        let refs = match self.canvas_repos(&names) {
             Ok(refs) => refs,
             Err(e) => {
-                warn!(error = %e, "previews: reading the canvases a renamed repo is on");
+                warn!(error = %e, "previews: reading the canvases a repo is on");
                 unheard = true;
                 Vec::new()
             }
         };
-        for repo in changed.repos.iter().chain(&old) {
+        for repo in &refs {
             match self.workspace.projects_of(roll_workspace::Kind::Repo.as_str(), repo) {
                 Ok(projects) => self.discover_wanted.lock().extend(projects),
                 Err(e) => {
@@ -714,25 +716,11 @@ impl Engine {
         Ok(Some(wanted))
     }
 
-    /// The repos on a project's canvas by one of `names` (`owner/name`, matched without case, as
-    /// roll code keeps a renamed repo's old names), by the name the canvas has: every project is
-    /// read, so only for the names a rename left.
+    /// The repos on a project's canvas by one of `names` (`owner/name`), by the name the canvas
+    /// has: matched without case, as a repo's name is one whatever its case and roll code keeps a
+    /// renamed repo's old names lowercase.
     pub fn canvas_repos(&self, names: &[String]) -> Result<Vec<String>> {
-        if names.is_empty() {
-            return Ok(Vec::new());
-        }
-        let names: HashSet<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
-        let mut refs: Vec<String> = self
-            .workspace
-            .list(roll_workspace::Scope::All)?
-            .into_iter()
-            .flat_map(|p| p.resources)
-            .filter(|r| r.kind == roll_workspace::Kind::Repo && names.contains(&r.r#ref.to_ascii_lowercase()))
-            .map(|r| r.r#ref)
-            .collect();
-        refs.sort();
-        refs.dedup();
-        Ok(refs)
+        Ok(self.workspace.refs_named(roll_workspace::Kind::Repo.as_str(), names)?)
     }
 
     /// On a node that doesn't discover: the projects wanted here are written for the node that
