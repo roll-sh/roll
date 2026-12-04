@@ -1329,15 +1329,19 @@ impl Store {
     /// 750,000 rows) and its blocks are cheaper to read. No compaction copies its blocks (a
     /// file without a dictionary isn't one a compressing store's outputs copy from:
     /// `Copies::new`, `SstWriter::can_copy_from`), so whichever compaction next takes it
-    /// writes its rows with zstd again. In a store writing column blocks its blocks of rows
-    /// are column blocks too (`SstWriter::colblocks`: format 5, no dictionary).
+    /// writes its rows with zstd again.
+    ///
+    /// In a store writing column blocks (format 5) as well its blocks are rows, on purpose:
+    /// the table's first column encode is left to that next compaction. A bulk DELETE's
+    /// rewrite is often the first time a loaded table (`COPY`'s linked runs, plain blocks) is
+    /// written again, and encoding its rows as column blocks here cost the statement's window
+    /// about 0.6 G instructions a 750,000-row table (the DELETE +16% against format 4, HANDOFF
+    /// "Storage format 5: ... rewrite writes rows"). Reads of the table until that compaction
+    /// read rows, as format 4's do. (`SstWriter::colblocks` would take this writer: an L1
+    /// writer of LZ4 or none.)
     pub(super) fn rewrite_writer(&self, id: u64) -> Result<SstWriter> {
         let codec = if self.opts.compress { sst::Codec::Lz4 } else { sst::Codec::None };
-        let mut w = SstWriter::create_with(&self.dir, id, codec, self.opts.format >= 2)?;
-        if self.opts.colblocks {
-            w.colblocks();
-        }
-        Ok(w)
+        SstWriter::create_with(&self.dir, id, codec, self.opts.format >= 2)
     }
 
     /// `sst_writer` for an L0 file (a flush, an ingested commit): its blocks as before small

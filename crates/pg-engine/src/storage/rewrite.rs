@@ -1324,10 +1324,11 @@ mod tests {
     /// `held` when the compaction looks drops the rewrite, and the compaction merges as
     /// before; a file with newer keys in the range than the scan's snapshot (`foreign`)
     /// starts none. In a store writing column blocks (`cols`, storage format 5) the file is
-    /// LZ4's column blocks with no dictionary; once it is in place one compaction takes it with
-    /// a file of zstd column blocks and a dictionary (table 11's, whose clean blocks it
-    /// copies) and plain ones (tables 8 and 10: values that aren't rows), and every row
-    /// reads as before it, with no LZ4 block in any output.
+    /// LZ4's blocks of rows too (its column encode left to the next compaction); once it is in
+    /// place one compaction takes it with a file of zstd column blocks and a dictionary (table
+    /// 11's, whose clean blocks it copies) and plain ones (tables 8 and 10: values that aren't
+    /// rows), writes the table's rows as column blocks, and every row reads as before it, with
+    /// no LZ4 block in any output.
     #[test]
     fn rewrite_takes_the_place_of_its_base() {
         let _one = ONE.lock();
@@ -1465,14 +1466,13 @@ mod tests {
                 assert_eq!(table.len(), 1, "{what}");
                 assert_eq!((table[0].meta.entries, table[0].meta.deletes, table[0].meta.max_ts), (n as u64 * 3 / 4, 0, snap), "{what}");
                 assert_eq!(v.l1.iter().filter(|f| before.contains(&f.meta.id)).count(), 2 + cols as usize, "{what}");
-                // (Its blocks LZ4's, every one: `Store::rewrite_writer`; with `cols`, column
-                // blocks, in a file without a dictionary.)
+                // (Its blocks LZ4's, every one: `Store::rewrite_writer`; with `cols` too, blocks
+                // of rows, in a file without a dictionary: the table's first column encode is the
+                // next compaction's.)
                 let (lz4, blocks) = (table[0].lz4_blocks().unwrap(), table[0].block_count());
                 assert!(blocks > 1 && lz4 == blocks, "{what}: {lz4} of {blocks} blocks LZ4's");
-                if cols {
-                    let col_blocks = (0..blocks).filter(|&b| table[0].block(b).unwrap().is_cols()).count();
-                    assert!(table[0].meta.cols && !table[0].meta.dict && col_blocks == blocks, "{what}: {col_blocks} of {blocks} column blocks");
-                }
+                let col_blocks = (0..blocks).filter(|&b| table[0].block(b).unwrap().is_cols()).count();
+                assert!(!table[0].meta.cols && !table[0].meta.dict && col_blocks == 0, "{what}: {col_blocks} of {blocks} column blocks");
                 assert_eq!(v.l0.iter().filter(|f| f.has_user_key_in(&start, &end).unwrap()).count(), flushed as usize, "{what}");
                 // (What the UPDATE's commit wrote beside the rows: a file of its own; or,
                 // where the rows were the file's last entries, the file itself read without
@@ -1489,8 +1489,9 @@ mod tests {
                 assert_eq!(read(&s, ts), at_commit, "{what}");
                 assert_eq!(points(&s, ts), points_commit, "{what}");
                 if cols {
-                    // (New rows in tables 8 and 11 (one between two of table 11's): one compaction takes the rewrite's file of
-                    // LZ4 column blocks, table 11's of zstd column blocks with a dictionary,
+                    // (New rows in tables 8 and 11 (one between two of table 11's): one compaction
+                    // takes the rewrite's file of LZ4 rows, which it writes as column blocks,
+                    // table 11's of zstd column blocks with a dictionary,
                     // whose clean blocks it copies, and tables 8's and 10's plain files. Every
                     // row reads as before it, and no LZ4 block is copied into an output.)
                     let mut mid = key(11, m / 2);
