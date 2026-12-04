@@ -1431,11 +1431,12 @@ rows stay in their sections, a provider's card opens on a match inside it, and `
 
 A sandbox is a machine roll hosts: a container running `roll agent up` with a machine token, so it
 appears on the canvas like any other machine (`Machine.sandbox`: backend, size, status, price). It's
-the product for people who don't want to connect their own machine: 3¢ per running hour for a
-2 vCPU / 4 GB (`standard`; `large` 6¢, `xlarge` 10¢; sizes are priced in config), and it runs only
-while its agents work: it sleeps when idle and wakes when an agent needs it ("Sleep and wake" below).
-Prices are integer US cents per running hour (`hourly_cents`), and that is what's charged, from the first time its daemon connects: a sandbox that never reaches roll is never billed. Code: `code-control/src/agents/sandbox/`;
-routes: docs/code/http-api.md, "Sandboxes".
+the product for people who don't want to connect their own machine. It costs what its provider
+charges roll for it, plus roll's 20% ("Metering" below): a `standard` 2 vCPU / 4 GB on agent37 is
+$0.0084 a running hour ($0.0070 agent37's, $0.0014 roll's). It runs only while its agents work: it
+sleeps when idle and wakes when an agent needs it ("Sleep and wake" below). It's charged from the
+first time its daemon connects: a sandbox that never reaches roll is never billed. Code:
+`code-control/src/agents/sandbox/`; routes: docs/code/http-api.md, "Sandboxes".
 
 - **Backends** implement `SandboxBackend` (create, find by roll's id, status, start, stop, delete;
   all idempotent):
@@ -1509,15 +1510,52 @@ routes: docs/code/http-api.md, "Sandboxes".
   one of a sandbox that has its instance. One tagged with a sandbox this server doesn't know is
   logged and left alone: another deployment may share the account (roll never removes sandbox
   rows, so its own are always known).
-- **Metering**: at each look, running time is added to `agent_sandbox_usage` per sandbox and UTC
-  month (split at month boundaries), with the size's hourly price at creation; a row costs
-  hours × `hourly_cents` / 100 dollars. `GET …/sandboxes/usage` shows it; there's no payment processor.
-  Metering ends at the look that sees it stopped, asleep or not.
-- **Limits** (config): sandboxes per owner (`ROLL_SANDBOX_MAX_PER_OWNER`, 5), sizes
-  (`ROLL_SANDBOX_SIZES`), the URL sandboxes connect to (`ROLL_SANDBOX_API_URL`, default the API URL).
+- **Metering**: a sandbox costs what its provider charges roll for it, plus roll's markup
+  (`ROLL_SANDBOX_MARKUP_PERCENT`, 20). The rule is `code-control/src/pricing.rs`, for any compute
+  roll passes on (roll CI's runner time next): integer nano-dollars, the price the exact cost ×
+  (1 + markup) rounded once. Each backend says what an hour of a size costs
+  (`SandboxBackend::hourly_cost`), running and stopped:
+  - **agent37**: their published rates for `default` instances, $0.80 a vCPU, $0.70 a GB of memory
+    and $0.09 a GB of disk per 730-hour month, metered by the minute (agent37.com/pricing and their
+    billing docs, read 2026-12-04). Stopped or asleep they charge for the disk alone. Their API
+    reports what was billed a day at a time (`GET /v1/usage`) and no instance's rate, so the rates
+    are built in (`ResourceRates::AGENT37`).
+  - **fargate**: AWS's on-demand Linux/ARM64 rates for the size the task runs at
+    (`fargate_size` rounds a size up to one Fargate has), plus ephemeral storage past the 20 GiB
+    every task gets; built in for us-east-1 and eu-west-1 from AWS's price list (published
+    2026-11-25: $0.03238 a vCPU-hour, $0.00356 a GB-hour, storage $0.000111 / $0.000122 a
+    GB-hour). Elsewhere `ROLL_SANDBOX_RATES` is needed, or rolld won't start sandboxes. Stopped
+    is no task, so nothing.
+  - **docker** (self-hosted): there's no provider. The operator says what a running hour of a
+    size costs them (the fourth field of `ROLL_SANDBOX_SIZES`, cents, decimals allowed), or each
+    resource (`ROLL_SANDBOX_RATES`); with neither it's free.
 
-**Sleep and wake** (`sandbox/wake.rs`). Billing is per running hour, so a sandbox runs only while
-its agents work: it stops when it's idle or only waiting on its user, and everything about it stays
+  `ROLL_SANDBOX_RATES` (`vcpu=0.0011,memory_gb=0.00096,disk_gb=0.00012,disk_gb_stopped=0.00012`,
+  dollars an hour) replaces a backend's built-in rates, and a size's stated cost wins over both for
+  its running hour. The default sizes cost, an hour:
+
+  | Size | agent37 running | agent37 asleep | Fargate us-east-1 | Fargate eu-west-1 |
+  |---|---|---|---|---|
+  | `standard` (2 vCPU, 4 GB, 8 GB) | $0.007014 → **$0.008416** | $0.000986 → $0.001184 | $0.079 → **$0.0948** | $0.079 → **$0.0948** |
+  | `large` (4, 8, 16) | $0.014027 → **$0.016833** | $0.001973 → $0.002367 | $0.158 → **$0.1896** | $0.158 → **$0.1896** |
+  | `xlarge` (4, 16, 32) | $0.023671 → **$0.028405** | $0.003945 → $0.004734 | $0.187812 → **$0.225374** | $0.187944 → **$0.225533** |
+
+  Each look charges the time since the look before (split at UTC month boundaries) at the rates
+  that look took, as what it found the sandbox doing: running, or stopped (asleep too) at the
+  stopped rate. A look then takes the rates of now (`agent_sandboxes`' `*_cost_nanos`,
+  `markup_percent`), so a change of rate, markup or backend counts from that look and the hours
+  before keep theirs; a request that moves it on (a start, a stop, a delete) charges the time up to
+  it first. `agent_sandbox_usage` keeps each month's running and stopped time, what the provider
+  charged roll (`cost_nanos`) and what it's charged (`price_nanos`). `GET …/sandboxes/usage` shows
+  them, and every price the API, the canvas and MCP show comes with the provider's cost and the
+  markup. There's no payment processor. A month from before prices followed the provider keeps
+  what it was charged at roll's own price list, its cost unknown (`cost_usd: null`).
+- **Limits** (config): sandboxes per owner (`ROLL_SANDBOX_MAX_PER_OWNER`, 5), sizes
+  (`ROLL_SANDBOX_SIZES`, `name=cpu:memory_gb:disk_gb[:cost]`), the URL sandboxes connect to
+  (`ROLL_SANDBOX_API_URL`, default the API URL).
+
+**Sleep and wake** (`sandbox/wake.rs`). Compute is billed per running hour, so a sandbox runs only
+while its agents work: it stops when it's idle or only waiting on its user, and everything about it stays
 on the server meanwhile.
 
 - **Idle** means no thread of the machine is `starting` or `running` in the mirror (and the machine
