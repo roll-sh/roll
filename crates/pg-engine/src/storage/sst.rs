@@ -701,10 +701,18 @@ impl SstWriter {
     }
 
     /// Write its blocks of a table's rows as column blocks where they fit one (format 5,
-    /// `storage::colblock`): an L1 writer (one with a dictionary) of a store that has them
-    /// switched on, before its first entry.
+    /// `storage::colblock`): an L1 writer of a store that has them switched on, before its
+    /// first entry. A zstd one with a dictionary (a compaction's), or one of LZ4 or none (a
+    /// bulk DELETE's rewrite, `Store::rewrite_writer`; a store that doesn't compress): its
+    /// file is format 5 with a dictionary's offset and length 0, which no compressing store's
+    /// compaction copies blocks of (`Copies::new`, `can_copy_from`). Not a file of plain
+    /// blocks (`plain_blocks`: L0's, a transaction's runs).
     pub(crate) fn colblocks(&mut self) {
-        if self.entries == 0 && self.v2 && self.dict.is_some() {
+        let l1 = match self.codec {
+            Codec::Zstd => self.dict.is_some(),
+            Codec::Lz4 | Codec::None => self.block_target.is_none(),
+        };
+        if self.entries == 0 && self.v2 && l1 {
             self.colblocks = true;
         }
     }
