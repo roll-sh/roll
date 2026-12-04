@@ -260,9 +260,26 @@ endpoint for an hour's access token, rather than holding a long-lived token in a
       same syntax as roll secrets' workload identities (docs/secrets.md, "Claims").
       `jwks` pins the issuer's keys for one roll can't reach.
     - **Signing in:** RFC 7523's grant,
-      `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer&client_id=mcl_…&assertion=<the OIDC token>`.
-      The client id is named because a shared issuer's token says nothing about which roll client
-      it's for.
+      `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer&assertion=<the OIDC token>`, with
+      `client_id=mcl_…` or without it.
+      - **Without a client id** (SEP-1933, Workload Identity Federation: a workload presents its
+        platform's token and nothing it was registered with), every live client trusting an
+        identity from the token's issuer is checked. Exactly one must trust it. When two or more
+        do, it's `invalid_grant` saying to name one, since a shared issuer's token can't say which
+        roll client it's for. Past 1,000 clients on one issuer, the request names its client.
+      - **The audience:** the identity's `audience`, exactly. For the default (roll's API, which
+        is its authorization server's issuer), the token may name the issuer with or without a
+        trailing `/`, or the token endpoint, as RFC 7523 §3 allows.
+      - **Not refused:** a token presented twice within its lifetime. GitLab's `id_tokens` are one
+        token for a whole job, and SEP-1933 leaves replay open (its question 4). The conformance
+        suite counts replay as the server's own policy.
+      - **Checked:** `a_workload_signs_in_as_sep_1933_profiles_it` (roll-access) holds this to the
+        SEP's draft (modelcontextprotocol PR #1933) and to the official conformance suite's
+        `auth/wif-jwt-bearer` scenario (conformance #223; a client scenario, so it isn't in
+        `pnpm test:mcp-conformance`, which runs server scenarios). The test sends `grant_type`,
+        `assertion` and `resource`, the metadata's `grant_types_supported` has the grant, and an
+        expired, misaddressed, foreign-key, untrusted-subject or malformed token is `invalid_grant`.
+        A missing assertion is `invalid_request` and another `resource` is `invalid_target`.
     - **What's checked:** `crates/roll-oidc`, the same code roll secrets' workload identities use
       (moved there with the secrets thread's review): RS256 or ES256, `iss` exactly, `aud`, `exp`
       and `nbf` with 60 s of leeway, a lifetime of at most a day, then the subject and the claims.

@@ -1006,7 +1006,15 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
         }
         let (Some(method), Some(id)) = (msg.get("method").and_then(Value::as_str), msg.get("id").cloned()) else { continue };
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
-        let rid = id.clone();
+        // The tags it sends back for an experimental ETag, checked before anything is read.
+        let asked = match (ctx.etags && early::TAGGED.contains(&method)).then(|| early::asked(&ctx.headers, &params)) {
+            Some(Err(why)) => {
+                responses.push(modern::finish(method, rpc_error(id, modern::HEADER_MISMATCH, format!("Header mismatch: {why}"))));
+                continue;
+            }
+            Some(Ok(tags)) => Some(tags),
+            None => None,
+        };
         let resp = match method {
             // 2026-07-28 is stateless: it has neither (removed with the handshake), so a request of
             // that revision asking for them is a method it doesn't have (404).
@@ -1270,13 +1278,9 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
             other => rpc_error(id, -32601, format!("method not found: {other}")),
         };
         // Tagged for this caller, or "not modified" when the request sent the tag back.
-        let resp = if ctx.etags && early::TAGGED.contains(&method) {
-            match early::asked(&ctx.headers, &params) {
-                Ok(asked) => early::tagged(&caller_key(ctx), resp, &asked),
-                Err(why) => rpc_error(rid, modern::HEADER_MISMATCH, format!("Header mismatch: {why}")),
-            }
-        } else {
-            resp
+        let resp = match &asked {
+            Some(tags) => early::tagged(&caller_key(ctx), resp, tags),
+            None => resp,
         };
         responses.push(if ctx.modern { modern::finish(method, resp) } else { resp });
     }

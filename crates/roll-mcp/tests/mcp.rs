@@ -876,7 +876,7 @@ async fn modern_call(d: &Daemon, token: &str, method: &str, mut params: Value, c
 async fn an_etag_holds_until_what_the_caller_sees_changes() {
     let d = Daemon::new();
     let caps = json!({ "experimental": { "roll/etag": {} } });
-    let (s, made) = d.http(OPERATOR, Method::POST, "/v1/access/tokens", Some(json!({ "name": "agent", "rules": [{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }] }))).await;
+    let (s, _, made) = d.http(OPERATOR, Method::POST, "/v1/access/tokens", Some(json!({ "name": "agent", "rules": [{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }] }))).await;
     assert_eq!(s, StatusCode::CREATED, "{made}");
     let (token, id) = (made["token"].as_str().unwrap().to_string(), made["grant"]["id"].as_str().unwrap().to_string());
 
@@ -917,7 +917,7 @@ async fn tools_resolve_shows_only_what_the_caller_may_use() {
     let (s, _, out) = modern_call(&d, &reader, "tools/resolve", ask.clone(), caps.clone(), &[]).await;
     assert_eq!((s, names(&out["result"])), (StatusCode::OK, vec!["postgres_query".to_string()]), "{out}");
     let query = &out["result"]["tools"][0];
-    assert!(query["inputSchema"]["properties"]["project"]["x-mcp-header"].is_string(), "as a 2026-07-28 list shows it: {query}");
+    assert!(query["outputSchema"]["properties"]["results"].is_object(), "as a 2026-07-28 list shows it: {query}");
     // Beside search mode, which lists only its own tools.
     let (_, _, out) = d
         .http_with(&reader, Method::POST, "/v1/mcp?tools=search", Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/resolve", "params": { "names": ["postgres_query"], "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": caps } } })), &[("mcp-protocol-version", "2026-07-28"), ("mcp-method", "tools/resolve")])
