@@ -460,6 +460,29 @@ impl<F: FillRows> DisplacedFill<F> {
     #[inline(never)]
     fn fill_displaced_lazy(&mut self, b: &mut RowBatch, lazy: &mut LazyRows, max: usize) -> Result<()> {
         let DisplacedFill { inner, skip, put, batch, at, done, lz } = self;
+        // (As `fill`'s: the source's next rows are `b`'s as they are, and their unmade runs
+        // `lazy`'s, when none of them is passed over and no displaced row comes before one.)
+        if b.is_empty() && batch.remaining() == 0 && !*done {
+            batch.clear();
+            lz.clear();
+            inner.fill_lazy(batch, lz, max)?;
+            match ((!batch.is_empty()).then(|| batch.key(0)), batch.last_key()) {
+                (Some(first), Some(last)) => {
+                    while skip.get(at.0).is_some_and(|s| s.as_slice() < first) {
+                        at.0 += 1;
+                    }
+                    let passed = skip.get(at.0).is_some_and(|s| s.as_slice() <= last);
+                    let goes_in = matches!(put.get(at.1), Some((_, Some(a), ..)) if a.as_slice() <= last);
+                    if !passed && !goes_in {
+                        std::mem::swap(b, batch);
+                        batch.clear();
+                        lazy.adopt(lz);
+                        return Ok(());
+                    }
+                }
+                _ => *done = true,
+            }
+        }
         let target = b.len() + max;
         // (The run of `lz` the next row is in, or the first after it.)
         let mut ri = 0usize;
@@ -1848,8 +1871,8 @@ fn log_gaps(lazy: &LazyRows, want: &mut Option<Box<KeyWant>>) {
 /// when it turned itself off, `off`: the row path reads every row after).
 #[cold]
 #[inline(never)]
-fn make_marked(lazy: &mut LazyRows, batch: &mut RowBatch, from: usize, skip: &[u8], off: bool, mask: Option<&[bool]>) {
-    lazy.make_cols_with(batch, from, |i| off || skip.get(i - from).is_none_or(|f| *f != DROP), mask);
+fn make_marked(lazy: &mut LazyRows, batch: &mut RowBatch, from: usize, skip: &[u8], off: bool, keep_passed: bool, mask: Option<&[bool]>) {
+    lazy.make_cols_with(batch, from, |i| off || skip.get(i - from).is_none_or(|f| *f != DROP && !(keep_passed && *f == PASSED)), mask);
 }
 
 impl<'c> Reader<'c> {
@@ -1977,19 +2000,22 @@ impl<'c> Reader<'c> {
         self.batch.advance();
         let key = self.batch.key(i);
         Some(match l.row_of(i) {
-            Some((blk, row)) => d.row_cols(key, blk, row, out, scratch).map(|_| (key, None)),
+            Some((blk, row)) => d.row_cols(key, blk, row, out, scratch, None).map(|_| (key, None)),
             None => Ok((key, Some(self.batch.get(i).1))),
         })
     }
 
     fn next_row(&mut self) -> Option<Result<(&[u8], &[u8])>> {
-        self.next_row_with(None, &mut 0, &mut false)
+        self.next_row_with::<false>(None, &mut 0, &mut false, &mut None)
     }
 
     /// `next_row`, a fill's rows first offered a batch at a time to `pre` (`Pre`): the
     /// rows it drops are passed over, counted in `skipped`; `passed`: the row returned
     /// passed the scan's whole filter there.
-    fn next_row_with(&mut self, mut pre: Option<&mut Pre<'_>>, skipped: &mut u32, passed: &mut bool) -> Option<Result<(&[u8], &[u8])>> {
+    /// `C` (storage format 5, `run_rows_in::<true>`): a row of a column block `pre` passed is
+    /// left unmade (`make_marked`) and handed out as its block and row in `col`, its bytes
+    /// empty: the reader decodes it from the block's columns.
+    fn next_row_with<const C: bool>(&mut self, mut pre: Option<&mut Pre<'_>>, skipped: &mut u32, passed: &mut bool, col: &mut Option<(Arc<crate::storage::sst::Block>, u32)>) -> Option<Result<(&[u8], &[u8])>> {
         *passed = false;
         if self.left == 0 {
             return None;
@@ -2031,7 +2057,7 @@ impl<'c> Reader<'c> {
                         if let Some(l) = &mut self.lazy
                             && !l.is_empty()
                         {
-                            make_marked(l, self.batch, i, &self.skip, pre.off, self.mask.as_deref());
+                            make_marked(l, self.batch, i, &self.skip, pre.off, C, self.mask.as_deref());
                         }
                     }
                     let fate = self.skip[i - self.skip_from];
@@ -2052,6 +2078,12 @@ impl<'c> Reader<'c> {
                 Self::credit(&mut self.want, &self.passed, Some(i));
                 self.left -= 1;
                 self.batch.advance();
+                if C && *passed
+                    && let Some((blk, row)) = self.lazy.as_deref().and_then(|l| l.row_of(i))
+                {
+                    *col = Some((blk.clone(), row));
+                    return Some(Ok((self.batch.key(i), &[])));
+                }
                 return Some(Ok(self.batch.get(i)));
             },
             Source::Rows(it) => {
@@ -2333,7 +2365,10 @@ impl Decode {
     /// `row_with` (`need`'s columns) of row `row` of column block `blk` (storage format 5),
     /// decoded from the block's columns (`ColDir::decoded`) into `out`, never made into a row's
     /// bytes: a column the row was stored without as its `missing` value.
-    fn row_cols(&self, key: &[u8], blk: &crate::storage::sst::Block, row: u32, out: &mut Row, scratch: &mut Vec<u8>) -> Result<()> {
+    /// `leave`: columns left NULL, not decoded. (Inlined in each of its format 5 callers: out of
+    /// line once it had two, TPC-H q14 +0.5% with column blocks.)
+    #[inline(always)]
+    fn row_cols(&self, key: &[u8], blk: &crate::storage::sst::Block, row: u32, out: &mut Row, scratch: &mut Vec<u8>, leave: Option<&[bool]>) -> Result<()> {
         let dir = blk.col_dir().expect("a column block");
         let data = &blk.data()[..];
         let (ncols, stored) = (self.missing.len(), dir.ncols as usize);
@@ -2341,7 +2376,7 @@ impl Decode {
         out.clear();
         out.reserve(ncols + 1 + self.extra.len() + super::pipe::spare(&self.stages, 0));
         for i in 0..ncols {
-            let needed = need.is_none_or(|n| n.get(i).copied().unwrap_or(false));
+            let needed = need.is_none_or(|n| n.get(i).copied().unwrap_or(false)) && leave.is_none_or(|l| !l.get(i).copied().unwrap_or(false));
             out.push(match (needed, i < stored) {
                 (false, _) => Value::Null,
                 (true, true) => dir.decoded(data, i, row as usize, scratch)?,
@@ -2907,6 +2942,41 @@ fn run_rows<'d>(
     lazy: &mut LazyBuf,
     held: Option<&mut Option<super::partial::Partials<'d>>>,
 ) -> bool {
+    // (Storage format 5: a filtered scan of column blocks whose rows the filter is done with in
+    // place has its own instance, the rows the batch filter passed decoded from the columns.)
+    match scan.lazy.is_some() && d.spec.is_none() && cols_passed_fit(d) {
+        true => run_rows_passed(scan, out, d, stopped, scratch, lazy),
+        false => run_rows_in::<false>(scan, out, d, stopped, scratch, lazy, held),
+    }
+}
+
+/// Whether `run_rows_in::<true>` takes a scan's rows: a filter with nothing computed over the
+/// row, its rows filtered in place (`run_rows`' `in_place`, no bounded sort).
+fn cols_passed_fit(d: &Decode) -> bool {
+    d.filter.is_some() && d.ios.is_none() && d.extra.is_empty() && d.topk.is_none() && d.need_raw.is_none() && d.raw.is_empty()
+}
+
+/// `run_rows_in::<true>` (format 5's instance, out of `run_rows`' way).
+#[cold]
+#[inline(never)]
+fn run_rows_passed(scan: &mut Reader<'_>, out: Sender<Msg>, d: &Decode, stopped: &dyn Fn() -> bool, scratch: &mut super::pipe::Scratch, lazy: &mut LazyBuf) -> bool {
+    run_rows_in::<true>(scan, out, d, stopped, scratch, lazy, None)
+}
+
+/// Rows of column blocks a filter passed in the batch, decoded from the blocks' columns
+/// (`run_rows_passed`; tests check it ran).
+pub static PASSED_COL_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline(always)]
+fn run_rows_in<'d, const C: bool>(
+    scan: &mut Reader<'_>,
+    out: Sender<Msg>,
+    d: &'d Decode,
+    stopped: &dyn Fn() -> bool,
+    scratch: &mut super::pipe::Scratch,
+    lazy: &mut LazyBuf,
+    held: Option<&mut Option<super::partial::Partials<'d>>>,
+) -> bool {
     {
         // (Rows a run given up left in the stages.)
         scratch.forget();
@@ -2944,7 +3014,8 @@ fn run_rows<'d>(
         let mut dropped = 0u32;
         let mut passed = false;
         let fill_passed = scan.passed();
-        while let Some(r) = scan.next_row_with(pre.as_mut().filter(|p| !p.off), &mut dropped, &mut passed) {
+        let (mut colrow, mut cbuf) = (None, Vec::new());
+        while let Some(r) = scan.next_row_with::<C>(pre.as_mut().filter(|p| !p.off), &mut dropped, &mut passed, &mut colrow) {
             n = n.wrapping_add(1);
             if n % 1024 == 1023 && stopped() {
                 return false;
@@ -3008,6 +3079,21 @@ fn run_rows<'d>(
                 }
             } else {
                 match (&d.filter, in_place) {
+                    // (A row of a column block the batch filter passed: decoded from the block.)
+                    // (Its columns only the filter reads NULL, never decoded: `into_row_passed`.)
+                    (Some(_), true) if C && let Some((blk, row)) = colrow.take() => {
+                        let mut r = Vec::new();
+                        match d.row_cols(key, &blk, row, &mut r, &mut cbuf, d.late.as_deref()) {
+                            Ok(()) => {
+                                PASSED_COL_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                (r, true)
+                            }
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                    }
                     (Some(f), true) => {
                         let made = lazy.read(d, key, bytes).and_then(|lz| match if passed { Some(true) } else { f.passes(&lz) } {
                             Some(false) => Ok(None),
