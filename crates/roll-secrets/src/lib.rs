@@ -183,6 +183,8 @@ CREATE TABLE IF NOT EXISTS secrets (
     UNIQUE (env_id, path, key, owner)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS secrets_project ON secrets (project_id);
+-- The keys linked to something, by project (public certificates' keys and their checks).
+CREATE INDEX IF NOT EXISTS secrets_linked ON secrets (project_id) WHERE link IS NOT NULL;
 -- The same value elsewhere in a project (insights' exposed_in), and a key in every project (find).
 CREATE INDEX IF NOT EXISTS secrets_fp ON secrets (project_id, fp);
 CREATE INDEX IF NOT EXISTS secrets_key ON secrets (key, project_id);
@@ -560,6 +562,7 @@ impl Secrets {
         db.ensure_schema(syncs::SCHEMA)?;
         db.ensure_schema(sinks::SCHEMA)?;
         db.ensure_schema(folder_policy::SCHEMA)?;
+        db.ensure_schema(elevations::SCHEMA)?;
         // The references in a value (`staging.DB_URL`), so listings decrypt nothing; NULL for rows
         // written before it, which are decrypted to find them.
         db.add_column("secrets", "refs", "TEXT")?;
@@ -638,6 +641,11 @@ impl Secrets {
         // Scheduled rotations and revocations that fail, for health (health.rs).
         db.add_column("secrets", "rotation_error", "TEXT")?;
         db.add_column("secrets", "rotation_failed_at", "INTEGER")?;
+        // Who wrote a key's link (write.rs): whose rights a CA's link issues under, through later
+        // changes and rotations that keep it. Rows from before it take their last writer, as
+        // `updated_by` was read until then (readers fall back to it too, for an older node's write).
+        db.add_column("secrets", "linked_by", "TEXT")?;
+        db.migrate("secrets-linked-by", |c| c.execute_batch("UPDATE secrets SET linked_by = updated_by WHERE link IS NOT NULL AND linked_by IS NULL"))?;
         db.add_column("leases", "revoke_error", "TEXT")?;
         // Who a dynamic lease was issued to (the caller's principal; `consumer` is a name it chose):
         // a reader may end its own leases, not another's.
@@ -748,6 +756,7 @@ impl Secrets {
         for (column, decl) in public_certs::ADDED {
             db.add_column("public_certs", column, decl)?;
         }
+        db.ensure_schema(public_certs::INDEXES)?;
         // Route 53 claims are by hosted zone and name: a same-named zone in another account is
         // another record set (public_certs.rs).
         db.migrate("secrets-public-cert-dns-claims-by-zone", |c| c.execute_batch("DROP TABLE IF EXISTS public_cert_dns_claims"))?;

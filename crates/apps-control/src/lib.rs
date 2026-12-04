@@ -44,7 +44,9 @@ pub mod scale;
 pub mod registry;
 pub mod config;
 pub mod cron;
+mod cycle;
 pub mod data_copy;
+pub mod data_rollback;
 pub mod data_follow;
 pub mod redis_copy;
 pub mod ci_hosts;
@@ -476,6 +478,8 @@ pub struct Apps {
     /// The copies' own logins this process still uses (what ends each, `copy_logins`' `kept`):
     /// the minute's pass ends every other one of a service this node has.
     copy_logins: Mutex<std::collections::HashSet<String>>,
+    /// The rollbacks with their data this process is driving (`data_rollback.rs`): one driver each.
+    data_rollbacks: Mutex<std::collections::HashSet<String>>,
     /// Followed copies (`data_follow`) whose cutover or end runs in this process now: the
     /// minute's pass leaves them alone. And when it next tries to end one whose end failed.
     pub(crate) follows_busy: Mutex<std::collections::HashSet<String>>,
@@ -628,6 +632,9 @@ pub struct Apps {
     /// Path schedules whose call is still out (`sched:<service>/<env>/<name>`): the next due
     /// time is skipped, as a command's is while its job runs.
     pub(crate) calling: Mutex<std::collections::HashSet<String>>,
+    /// Environments a scheduled restart (`run.restart_every_h`) is replacing an instance of, or
+    /// waits to try again after a failed one: until when (unix ms; `i64::MAX` while it goes).
+    pub(crate) cycling: Mutex<HashMap<String, i64>>,
     /// Each environment's `needs_deploy` as last worked out (it decrypts every variable and asks
     /// each linked product for its own): when, the settings generation and active deployment it
     /// was for, and the answer. Good for a minute, or until either moves.
@@ -967,6 +974,7 @@ impl Apps {
             running_jobs: Mutex::new(HashMap::new()),
             copies: Mutex::default(),
             copy_logins: Mutex::default(),
+            data_rollbacks: Mutex::default(),
             follows_busy: Mutex::default(),
             follow_retry_at: Mutex::default(),
             running_runs: Mutex::default(),
@@ -1036,6 +1044,7 @@ impl Apps {
             errors_seen: Mutex::new(HashMap::new()),
             rollout_waits: Mutex::new(HashMap::new()),
             calling: Mutex::new(std::collections::HashSet::new()),
+            cycling: Mutex::new(HashMap::new()),
             needs: Mutex::new(HashMap::new()),
             settings_gen: std::sync::atomic::AtomicU64::new(0),
             changes: tokio::sync::broadcast::channel(256).0,
@@ -2555,6 +2564,14 @@ impl Apps {
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err(Error::BadRequest("paused is a boolean".into())),
         };
+        // A rollback with its data stops what writes to the databases until it's done: nothing
+        // starts it again before then.
+        if paused == Some(false) {
+            self.refuse_data_rollback(service, env, "resuming it").await?;
+        }
+        if o.get("scheduled") == Some(&Value::Bool(true)) {
+            self.refuse_data_rollback(service, env, "turning its schedules on").await?;
+        }
         // CORS preflights to these paths reach the app past its gate (Vercel's OPTIONS Allowlist);
         // on its own, so setting it never resends the access's secrets.
         let preflight: Option<Vec<String>> = match o.get("preflight") {
@@ -5425,7 +5442,7 @@ impl Apps {
                     }
                     return false;
                 }
-                jwt.str("sub").is_some_and(|sub| roll_oidc::wildcard(&rule.subject, sub)) && jwt.unmatched(&rule.claims).is_none()
+                jwt.str("sub").is_some_and(|sub| roll_oidc::wildcard(&rule.subject, sub)) && jwt.unmatched(&rule.claims).is_none() && !roll_oidc::unasked_pull_request_target(&rule.issuer, &jwt, &rule.claims)
             })
         })
         .await

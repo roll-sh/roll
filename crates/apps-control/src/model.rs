@@ -1016,6 +1016,12 @@ pub struct Run {
     pub restart: Restart,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restart_tries: Option<u32>,
+    /// Replace each instance once it's this many hours old (Heroku's daily dyno cycling), so a
+    /// slow leak never builds to a crash: 6–168, unset never. Staggered (a stable jitter of up to
+    /// a tenth of it per instance) and one at a time, as the restart route replaces one
+    /// ([`crate::Apps::restart_every_pass`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_every_h: Option<u32>,
     /// A visitor keeps going to the same instance while it's up and has room (Cloud Run's
     /// session affinity: a cookie), for apps that keep sessions in memory.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1796,6 +1802,7 @@ impl Default for Run {
             memory_target: None,
             restart: Restart::Always,
             restart_tries: None,
+            restart_every_h: None,
             affinity: false,
             tcp: false,
             udp: false,
@@ -2140,6 +2147,14 @@ impl Run {
             }
             if !(1..=100).contains(&t) {
                 return bad("restart_tries is 1–100");
+            }
+        }
+        if let Some(h) = self.restart_every_h {
+            if !(6..=168).contains(&h) {
+                return bad("restart_every_h is 6–168 (hours)");
+            }
+            if self.kind == RunType::Cron {
+                return bad("restart_every_h is for a web service or a worker (each cron run is a fresh instance)");
             }
         }
         if let Some(t) = self.cpu_target {
@@ -3873,6 +3888,120 @@ pub struct Deployment {
     /// that waits at `ready` until the leader's deployment went live.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release: Option<Release>,
+    /// Where each linked roll Postgres branch and Redis was just before it ran its pre-deploy
+    /// command (`crate::data_rollback`): what a rollback with its data rewinds them to. On a
+    /// single deployment's GET.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub restore_points: Vec<RestorePoint>,
+}
+
+/// Where a linked database was when a deployment was about to run its pre-deploy command: what
+/// its own product's restore route rewinds it to (docs/apps/README.md, "The data rolled back with
+/// the code"). Read, never copied.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestorePoint {
+    /// `postgres` or `redis`.
+    pub kind: LinkKind,
+    /// The linked resource (a roll Postgres project, a Redis database).
+    #[serde(rename = "ref")]
+    pub r#ref: String,
+    /// The environment's own branch of it (`data: "branch"`: a Postgres branch's id, a Redis
+    /// branch's database), which is what's rewound; none: the resource itself (its main branch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// When it was read (unix seconds): the time it goes back to.
+    pub at: i64,
+    /// Postgres: the WAL position it goes back to exactly, and its timeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline: Option<u32>,
+    /// Why nothing could be recorded (the deploy went on): it can't be rewound to this deployment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl RestorePoint {
+    /// `postgres:<ref>` or `redis:<ref>`, with `/<branch>` for an environment's own.
+    pub fn label(&self) -> String {
+        match &self.branch {
+            Some(b) => format!("{}:{}/{b}", self.kind.as_str(), self.r#ref),
+            None => format!("{}:{}", self.kind.as_str(), self.r#ref),
+        }
+    }
+}
+
+/// A rollback with its data (`POST …/rollback {data: true}`): its steps, kept so a crash midway
+/// resumes on the service's owner (`crate::data_rollback`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DataRollback {
+    /// `drb_…`
+    pub id: String,
+    pub service: String,
+    pub environment: String,
+    /// The deployment rolled back to.
+    pub to: String,
+    /// What was live when it began.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// The restore points' deployment: the first after `to` that recorded them.
+    pub points_of: String,
+    pub state: DataRollbackState,
+    pub databases: Vec<DataRollbackDb>,
+    /// The rollback's deployment, once it's made.
+    #[serde(default)]
+    pub deployment: Option<String>,
+    /// Whether the variables stay as they are (`keep_variables`).
+    #[serde(default)]
+    pub keep_variables: bool,
+    /// Who asked (as the audit log names them).
+    #[serde(default)]
+    pub actor: Option<String>,
+    /// What went wrong, when it `failed`.
+    #[serde(default)]
+    pub error: Option<String>,
+    pub started_at: i64,
+    #[serde(default)]
+    pub finished_at: Option<i64>,
+}
+
+/// Where a rollback with its data is. In order: `maintenance` (the environment is put in
+/// maintenance), `rewinding` (each database through its product), `deploying` (the image rolled
+/// back, waiting for it to go live), then `done` (out of maintenance) or `failed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataRollbackState {
+    Maintenance,
+    Rewinding,
+    Deploying,
+    Done,
+    Failed,
+}
+
+impl DataRollbackState {
+    pub fn finished(self) -> bool {
+        matches!(self, DataRollbackState::Done | DataRollbackState::Failed)
+    }
+}
+
+/// One database of a rollback with its data.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DataRollbackDb {
+    #[serde(flatten)]
+    pub point: RestorePoint,
+    /// `pending`, `rewound` or `failed`.
+    pub state: String,
+    /// What keeps the state it had until the rewind, as its product named it (a Postgres branch,
+    /// a Redis archive to branch from).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
+    /// The name its product keeps that under (`before-<rollback>`: a Postgres branch, a Redis
+    /// archive's suffix), kept here before the product is asked: a retry asks with the same one,
+    /// so the product keeps the first backup rather than making another of rewound data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A follower's deploy and the leader's deployment it goes live after ([`Run::release_after`]).

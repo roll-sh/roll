@@ -53,7 +53,7 @@ export function ProjectApps({ project, projectName }: { project: string; project
     return (
       <div className="space-y-4">
         <p className="px-1 text-[13px] text-muted">Only roll's admins manage {projectName}'s services for now: promoting, log drains, spend limits, its status page and the rest.</p>
-        <NotificationsPanel project={project} projectName={projectName} runner={runner} />
+        <NotificationsPanel project={project} projectName={projectName} runner={runner} ownOnly />
         <RunnerError runner={runner} />
       </div>
     );

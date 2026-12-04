@@ -1784,6 +1784,13 @@ pub enum SshCasCmd {
         /// None: any, linked by whoever may reveal and write the whole project.
         #[arg(long = "environment")]
         environments: Vec<String>,
+        /// An address every user certificate it signs logs in from (a CIDR; repeatable): links and
+        /// sign-user get these, or narrow them.
+        #[arg(long = "source-address")]
+        source_address: Vec<String>,
+        /// The one command every user certificate it signs runs.
+        #[arg(long)]
+        force_command: Option<String>,
     },
     /// Print an SSH CA's public key, for servers' TrustedUserCAKeys.
     Key { id: String },
@@ -4164,8 +4171,11 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     println!("{}  {:<16} {}  up to {} h", s(&a["id"]), s(&a["name"]), p.join(","), a["max_hours"]);
                 }
             }
-            SshCasCmd::Add { name, principals, max_hours, host_domains, max_host_days, environments } => {
-                let mut body = json!({ "name": name, "principals": principals, "host_domains": host_domains, "environments": environments });
+            SshCasCmd::Add { name, principals, max_hours, host_domains, max_host_days, environments, source_address, force_command } => {
+                let mut body = json!({ "name": name, "principals": principals, "host_domains": host_domains, "environments": environments, "source_address": source_address });
+                if let Some(c) = force_command {
+                    body["force_command"] = json!(c);
+                }
                 if let Some(h) = max_hours {
                     body["max_hours"] = json!(h);
                 }

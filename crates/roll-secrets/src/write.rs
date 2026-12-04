@@ -323,9 +323,11 @@ pub(crate) struct Current {
     pub link: Option<Link>,
     pub link_state: Option<Json>,
     pub expires_at: Option<i64>,
+    /// Who wrote its link (`Caller::did`), kept while the link stays as it is.
+    pub linked_by: Option<String>,
 }
 
-const CURRENT_COLUMNS: &str = "id, version, value, fp, comment, tags, link, link_state, expires_at";
+const CURRENT_COLUMNS: &str = "id, version, value, fp, comment, tags, link, link_state, expires_at, linked_by";
 
 /// [`CURRENT_COLUMNS`], from column `at` on.
 fn current_row(r: &code_sql::Row<'_>, at: usize) -> code_sql::Result<Current> {
@@ -339,6 +341,7 @@ fn current_row(r: &code_sql::Row<'_>, at: usize) -> code_sql::Result<Current> {
         link: r.get::<_, Option<String>>(at + 6)?.and_then(|s| serde_json::from_str(&s).ok()),
         link_state: r.get::<_, Option<String>>(at + 7)?.and_then(|s| serde_json::from_str(&s).ok()),
         expires_at: r.get(at + 8)?,
+        linked_by: r.get(at + 9)?,
     })
 }
 
@@ -496,6 +499,7 @@ struct Write<'i> {
     expires_at: Option<i64>,
     weak: Option<&'static str>,
     public: Option<String>,
+    linked_by: Option<String>,
 }
 
 fn text(s: &Option<String>) -> ValueRef<'_> {
@@ -664,6 +668,7 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                     expires_at: cur.expires_at,
                     weak: None,
                     public: None,
+                    linked_by: None,
                 });
                 gone.push(cur.id.clone());
                 // A decoy ends with its key (its token is revoked after the write: `end_decoys`).
@@ -767,6 +772,13 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                 if cur.is_none() {
                     folders.extend(names::parents(&item.path).into_iter().chain([item.path.clone()]));
                 }
+                // Who vouches for the link: whoever wrote it, through any later change that keeps
+                // it (a comment, tags, a rotation), so a rotation never becomes its writer.
+                let linked_by = match (&link_now, link_changed) {
+                    (None, _) => None,
+                    (Some(_), true) => Some(caller.did().to_string()),
+                    (Some(_), false) => cur.as_ref().and_then(|c| c.linked_by.clone()),
+                };
                 writes.push(Write {
                     item,
                     id,
@@ -783,6 +795,7 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                     expires_at: expires_now,
                     weak,
                     public,
+                    linked_by,
                 });
                 let open = !names::sensitive(&tags_now) && !cur.as_ref().is_some_and(|c| names::sensitive(&c.tags));
                 diffs.push(ItemDiff { key: item.key.clone(), path: item.path.clone(), kind: kind_of, what, from_fp: cur.map(|c| c.fp).filter(|_| open), to_fp: open.then_some(fp), owner: item.owner.clone() });
@@ -805,15 +818,15 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
         steps.in_list_then(&recheck, &[], &gone, ")");
         // A key's row keeps its id: an existing one is updated in place.
         steps.insert(
-            "INSERT INTO secrets (id, project_id, env_id, path, key, owner, version, value, fp, comment, tags, link, link_state, refs, updated_at, updated_by, expires_at, weak, public)",
+            "INSERT INTO secrets (id, project_id, env_id, path, key, owner, version, value, fp, comment, tags, link, link_state, refs, updated_at, updated_by, expires_at, weak, public, linked_by)",
             " ON CONFLICT (id) DO UPDATE SET version = excluded.version, value = excluded.value, fp = excluded.fp, comment = excluded.comment, tags = excluded.tags, link = excluded.link,
-               link_state = excluded.link_state, refs = excluded.refs, updated_at = excluded.updated_at, updated_by = excluded.updated_by, expires_at = excluded.expires_at, weak = excluded.weak, public = excluded.public",
-            19,
+               link_state = excluded.link_state, refs = excluded.refs, updated_at = excluded.updated_at, updated_by = excluded.updated_by, expires_at = excluded.expires_at, weak = excluded.weak, public = excluded.public, linked_by = excluded.linked_by",
+            20,
             &sets,
             |w, v| {
                 let i = w.item;
                 v.extend([Text(&w.id), Text(project), Text(env_id), Text(&i.path), Text(&i.key), Text(&i.owner), Int(w.version), w.value.as_deref().map_or(Null, Blob), text(&w.fp)]);
-                v.extend([Text(&w.comment), Text(&w.tags), text(&w.link), text(&w.link_state), Text(&w.refs), Int(now), Text(by), int(w.expires_at), w.weak.map_or(Null, Text), text(&w.public)]);
+                v.extend([Text(&w.comment), Text(&w.tags), text(&w.link), text(&w.link_state), Text(&w.refs), Int(now), Text(by), int(w.expires_at), w.weak.map_or(Null, Text), text(&w.public), text(&w.linked_by)]);
             },
         );
         steps.insert("INSERT INTO folders (env_id, path, created_at)", " ON CONFLICT (env_id, path) DO NOTHING", 3, &folders, |p, v| v.extend([Text(env_id), Text(p), Int(now)]));
@@ -1473,7 +1486,7 @@ impl Secrets {
         let (here, others) = self.db.read(|c| {
             let here = envs::by_slug(c, project, env)?;
             let others: Vec<(String, String, i64)> = c.query(
-                "SELECT s.link, e.slug, e.protected FROM secrets s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.project_id = ? AND s.owner = '' AND s.env_id <> ? AND s.link LIKE ?",
+                "SELECT s.link, e.slug, e.protected FROM secrets s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.project_id = ? AND s.owner = '' AND s.env_id <> ? AND s.link IS NOT NULL AND s.link LIKE ?",
                 params![project, here.id, format!("%\"kind\":\"{}\"%", crate::public_certs::KIND)],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;

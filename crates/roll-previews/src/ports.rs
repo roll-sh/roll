@@ -242,6 +242,14 @@ pub trait Brancher: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// What the parent's catalog says for a subset's estimate under `rules` ([`crate::subset`]):
+    /// its tables' and foreign keys' statistics, and the planner's estimate for each `where`,
+    /// never a scan of its rows. `None` from products without a subset mode. A parent that
+    /// sleeps isn't woken for it: [`Asleep`].
+    async fn subset_stats(&self, _parent: &str, _rules: &crate::settings::SubsetRule) -> anyhow::Result<Option<crate::subset::Stats>> {
+        Ok(None)
+    }
+
     /// [`Brancher::columns`] read on `branch` of the parent, just made from it (so the parent's
     /// columns, without waking a parent that sleeps): what's masked by default comes from here.
     /// The parent's, where the product reads those without waking anything.

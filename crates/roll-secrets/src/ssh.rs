@@ -70,6 +70,14 @@ pub struct SshPolicy {
     /// project, as `…/sign-user` asks (its logins are every environment's servers').
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub environments: Vec<String>,
+    /// The addresses every user certificate it signs logs in from (CIDRs): a link or `sign-user`
+    /// without its own gets these, and one of its own must lie within them. None: anywhere.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_address: Vec<String>,
+    /// The one command every user certificate it signs runs: a link or `sign-user` may only
+    /// repeat it. None: whatever the login asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_command: Option<String>,
 }
 
 impl SshPolicy {
@@ -98,6 +106,7 @@ impl SshPolicy {
         if !(1..=397).contains(&self.max_host_days) {
             return Err(Error::BadRequest("max_host_days is 1–397".into()));
         }
+        Critical::read(self.source_address.clone(), self.force_command.clone())?;
         crate::links::check_environments(&self.environments)
     }
 }
@@ -253,6 +262,26 @@ impl Critical {
         Critical::read(addresses, link.options.get("force_command").and_then(Json::as_str).map(String::from))
     }
 
+    /// What a certificate from the CA `name` carries: these within its policy's. The CA's own fill
+    /// in what isn't asked; an address outside them, or another command, is refused (400).
+    fn within(self, name: &str, policy: &SshPolicy) -> Result<Critical> {
+        let source_address = match (policy.source_address.is_empty(), self.source_address.is_empty()) {
+            (true, _) => self.source_address,
+            (false, true) => policy.source_address.clone(),
+            (false, false) => match self.source_address.iter().find(|a| !policy.source_address.iter().any(|o| cidr_within(a, o))) {
+                Some(a) => return Err(Error::BadRequest(format!("{name} signs only for logins from {}: {a} isn't within them", policy.source_address.join(", ")))),
+                None => self.source_address,
+            },
+        };
+        let force_command = match (&policy.force_command, self.force_command) {
+            (None, asked) => asked,
+            (Some(c), None) => Some(c.clone()),
+            (Some(c), Some(asked)) if asked == *c => Some(asked),
+            (Some(c), Some(_)) => return Err(Error::BadRequest(format!("{name}'s certificates run only {c}: leave force_command out, or give that one"))),
+        };
+        Ok(Critical { source_address, force_command })
+    }
+
     /// Encoded as the certificate carries them: sorted by name, each value a string inside a string.
     fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -267,6 +296,26 @@ impl Critical {
         }
         out
     }
+}
+
+/// Whether the address or network `inner` (`10.1.0.0/16`, `203.0.113.7`) lies within `outer`:
+/// the same family, a prefix at least as long, and the same bits up to `outer`'s. Both checked
+/// already ([`Critical::read`]).
+fn cidr_within(inner: &str, outer: &str) -> bool {
+    // Each as (IPv4?, its address in the top bits of 128, its prefix length): an IPv4 address sits
+    // in the top 32 bits, so a mask of its prefix's length is its network.
+    let net = |c: &str| -> Option<(bool, u128, u32)> {
+        let (ip, prefix) = c.split_once('/').unwrap_or((c, ""));
+        let (v4, bits, max) = match ip.parse::<std::net::IpAddr>().ok()? {
+            std::net::IpAddr::V4(a) => (true, u128::from(u32::from(a)) << 96, 32),
+            std::net::IpAddr::V6(a) => (false, u128::from(a), 128),
+        };
+        let len = if prefix.is_empty() { max } else { prefix.parse().ok().filter(|p| *p <= max)? };
+        Some((v4, bits, len))
+    };
+    let (Some((v4_in, bits_in, len_in)), Some((v4_out, bits_out, len_out))) = (net(inner), net(outer)) else { return false };
+    let mask = if len_out == 0 { 0 } else { u128::MAX << (128 - len_out) };
+    v4_in == v4_out && len_in >= len_out && bits_in & mask == bits_out & mask
 }
 
 /// The `<type>-cert-v01@openssh.com …` line, and its serial (hex).
@@ -551,7 +600,7 @@ impl LinkProvider for Provider {
     fn check(&self, link: &Link) -> Result<()> {
         let (name, _, policy) = self.open(&link.r#ref)?;
         allowed(&name, &principals_of(link), &policy)?;
-        Critical::of(link).map(|_| ())
+        Critical::of(link)?.within(&name, &policy).map(|_| ())
     }
 
     /// What `…/sign-user` asks (reveal and write), on the whole project unless the CA names the
@@ -573,7 +622,7 @@ impl LinkProvider for Provider {
         let user = new_key();
         // The key id names the lease's label (what it's for), as sshd logs it.
         let key_id: String = label.chars().map(|c| if c.is_ascii_graphic() { c } else { '-' }).take(128).collect();
-        let cert = certificate(&ca, &user.verifying_key().to_bytes(), &key_id, &principals, &Critical::of(link)?, after, before);
+        let cert = certificate(&ca, &user.verifying_key().to_bytes(), &key_id, &principals, &Critical::of(link)?.within(&name, &policy)?, after, before);
         let key = private_key(&user, &key_id);
         let parts = BTreeMap::from([("certificate".to_string(), Value::new(cert)), ("private_key".to_string(), Value::new(key.to_string()))]);
         Ok(Issued { expires_at: None, parts, handle: json!({ "principals": principals, "valid_before": before }) })
@@ -667,7 +716,7 @@ impl Secrets {
         if !(5..=u64::from(policy.max_hours) * 60).contains(&minutes) {
             return Err(Error::BadRequest(format!("a certificate from {name} lives 5 minutes to {} hours", policy.max_hours)));
         }
-        let critical = Critical::read(req.source_address.clone(), req.force_command.clone())?;
+        let critical = Critical::read(req.source_address.clone(), req.force_command.clone())?.within(&name, &policy)?;
         let (key_type, key_fields) = parse_public_key(&req.public_key)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
         let (after, before) = (now.saturating_sub(60), now + minutes * 60);

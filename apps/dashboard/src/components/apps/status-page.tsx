@@ -1,9 +1,9 @@
 import { ExternalLink, Globe, RefreshCw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { appsApi, type Domain, type Incident, type IncidentState, type StatusPage } from "@/lib/apps-api";
-import { btn, input, Panel, primary, useCopy } from "../ui";
-import { Record } from "./domains";
-import { since, SureButton, type Runner } from "./shared";
+import { btn, input, LoadError, Panel, primary, useCopy } from "../ui";
+import { Record, Records } from "./domains";
+import { absent, message, since, SureButton, type Runner } from "./shared";
 
 const STATES: IncidentState[] = ["investigating", "identified", "monitoring", "maintenance", "resolved"];
 const when = (ms: number) => new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
@@ -69,10 +69,23 @@ function OwnDomain({ project, runner }: { project: string; runner: Runner }) {
   const [d, setD] = useState<Domain | null | undefined>(undefined);
   const [host, setHost] = useState("");
   const { copied, copy } = useCopy();
+  const [error, setError] = useState<string | null>(null);
+  const load = () =>
+    appsApi
+      .statusDomain(project)
+      .catch(absent)
+      .then(
+        (x) => {
+          setD(x);
+          setError(null);
+        },
+        (e: unknown) => setError(message(e)),
+      );
   useEffect(() => {
-    appsApi.statusDomain(project).then(setD, () => setD(null));
+    void load();
   }, [project]);
   const busy = runner.busy !== null;
+  if (d === undefined && error) return <LoadError what="its domain" error={error} onRetry={() => void load()} className="border-t border-line px-5 py-4" />;
   if (d === undefined) return null;
   if (d === null)
     return (
@@ -111,12 +124,10 @@ function OwnDomain({ project, runner }: { project: string; runner: Runner }) {
       </div>
       {d.status !== "active" && (
         <>
-          <table className="w-full overflow-hidden rounded-lg border border-line font-mono text-[12px]">
-            <tbody>
-              {d.record !== "txt" && <Record type="CNAME" name={d.hostname} value={d.target} copied={copied} copy={copy} />}
-              {d.record !== "cname" && <Record type="TXT" name={`_roll-challenge.${d.hostname}`} value={d.token} copied={copied} copy={copy} />}
-            </tbody>
-          </table>
+          <Records>
+            {d.record !== "txt" && <Record type="CNAME" name={d.hostname} value={d.target} copied={copied} copy={copy} />}
+            {d.record !== "cname" && <Record type="TXT" name={`_roll-challenge.${d.hostname}`} value={d.token} copied={copied} copy={copy} />}
+          </Records>
           {d.error && <p className="text-[12px] text-danger">{d.error}</p>}
         </>
       )}
@@ -137,16 +148,40 @@ export function StatusPagePanel({ project, projectName, runner }: { project: str
   // A scheduled maintenance's window, as the browser's local time (datetime-local).
   const [window_, setWindow] = useState<{ on: boolean; from: string; until: string }>({ on: false, from: "", until: "" });
   const [incidents, setIncidents] = useState<Incident[]>([]);
-  const reload = () => void appsApi.incidents(project).then(setIncidents, () => setIncidents([]));
+  const [incidentsError, setIncidentsError] = useState<string | null>(null);
+  const reload = () =>
+    void appsApi.incidents(project).then(
+      (i) => {
+        setIncidents(i);
+        setIncidentsError(null);
+      },
+      (e: unknown) => setIncidentsError(message(e)),
+    );
+  const [error, setError] = useState<string | null>(null);
+  const load = () =>
+    appsApi
+      .statusPage(project)
+      .catch(absent)
+      .then(
+        (p) => {
+          setPage(p);
+          setError(null);
+          if (p) reload();
+        },
+        (e: unknown) => setError(message(e)),
+      );
   useEffect(() => {
-    appsApi.statusPage(project).then((p) => {
-      setPage(p);
-      if (p) reload();
-    }, () => setPage(null));
+    void load();
   }, [project]);
   const busy = runner.busy !== null;
   const save = (t: string) => runner.run("status-page", async () => setPage(await appsApi.putStatusPage(project, { title: t.trim() || undefined })));
-  if (page === undefined) return null;
+  if (page === undefined && !error) return null;
+  if (page === undefined)
+    return (
+      <Panel title="Status page">
+        <LoadError what="its status page" error={error!} onRetry={() => void load()} />
+      </Panel>
+    );
   return (
     <Panel title="Status page" aside={<span className="text-[12px] text-muted">its uptime checks and heartbeats, in public</span>}>
       {page ? (
@@ -194,6 +229,7 @@ export function StatusPagePanel({ project, projectName, runner }: { project: str
           <span className="w-full text-[12px] text-muted">Checks going down and heartbeats missed open and close their own.</span>
         </form>
       )}
+      {page && incidentsError && <LoadError what="its incidents" error={incidentsError} onRetry={reload} className="border-t border-line px-5 py-4" />}
       {page && <Incidents project={project} incidents={incidents} runner={runner} reload={reload} />}
       {!page && (
         <form

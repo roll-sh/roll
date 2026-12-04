@@ -194,6 +194,12 @@
           "minimum": 0,
           "description": "Restarts before it's left stopped (on_failure)."
         },
+        "restart_every_h": {
+          "type": "integer",
+          "minimum": 6,
+          "maximum": 168,
+          "description": "Replace each instance once it's this many hours old, staggered and one at a time (a slow leak never builds to a crash)."
+        },
         "affinity": {
           "type": "boolean",
           "description": "Send a client back to the same instance (a cookie)."

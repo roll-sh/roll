@@ -446,6 +446,9 @@ type Grant = {
   revoked_at: number | null;
   client?: { id: string; name: string; uri?: string }; // OAuth only
   rate_per_minute?: number; // 1–100,000 requests a minute across the fleet (each node a share); absent: no limit
+  sponsor?: string;      // usr_…: who answers for a grant no person owns ("Sponsors, suspending and access reviews")
+  suspended?: { at: number; why: "admin" | "person" | "review_missed" | "sponsor_offboarded"; by: string; note?: string }; // refused with 401 suspended
+  reviewed_at?: number;  // its sponsor's last confirmation: an access review's clock
 };
 
 type Rule = {
@@ -1553,6 +1556,9 @@ secrets:reveal@production=2`, the overview's "Require several approvers…"):
 - Approving adds to `approved_by`. The approval stays `pending` until every gate has its approvals
   (`gates: [{approvals, approvers?, approved}]` on a pending approval, from the policy as it is
   then); the request waits on as before, and runs once. Anyone who may decide can deny it.
+  Approvals are counted before the write and the write lands only if `approved_by` hasn't moved
+  since; if it has (two approvers at once), it's counted again. One path does it for a token's
+  approval and a person's elevation alike, so two simultaneous approvals never leave it pending.
 - Such a request is approved once: never remembered, since a rule for a while would let the next
   ones through with fewer people. A rule remembered for a while before a gate covered it asks
   again, and an approval approved before a gate came (one the same request would run with) asks
@@ -1649,7 +1655,8 @@ not a second system:
   and starts `unconfirmed` (`TOKEN_ELEVATION_ASKS_NEED_THE_PERSON`): invisible to approvers,
   unmailed and not approvable (404) until its person confirms it with their own session (`POST
   /v1/access/elevations/{id}/confirm`, the answer's `confirm_url`; a token is refused), and it
-  lapses after 15 minutes. Why: D19 lets an elevation reach `roll login`'s connection, which agents
+  lapses after 15 minutes. A person holds at most 2 unconfirmed asks, which don't count toward the
+  5 below, and a session's ask is never merged into one: it's its own request. Why: D19 lets an elevation reach `roll login`'s connection, which agents
   often run on. The operator's tokens are refused.
   `role` is `developer` or `admin` (never `owner`); `for` is `15m`, `1h`, `4h`, `8h` or `1d`, within
   the project's policy (`GET`/`PUT /v1/workspace/projects/{id}/elevation-policy`, docs/workspace.md).
@@ -2286,6 +2293,14 @@ most serious first, and its fix.
 | `unused` | no request in 30 days (or never, 30 days after it was made) | revoke |
 | `narrower` | its requests in the last 30 days needed less than its rules allow (its tighten proposal is narrower; checked for up to 200 recently used tokens) | tighten |
 | `roams` | used from five or more networks, with no address limit | limit its addresses |
+| `suspended` | suspended (first: it doesn't work) | resume it, or (its sponsor offboarded) name a sponsor |
+| `review_due` | its sponsor's access review is due ("Access reviews") | its sponsor confirms it |
+| `no_sponsor` | no person owns it and nobody sponsors it | an admin names a sponsor |
+
+A person's checkup is their own tokens' and the ones they sponsor: it's their attention list. The
+hourly look for new findings (`checkup_finding` on `access.alert`) leaves out `suspended` and
+`review_due` (each is its own alert when it happens) and `no_sponsor` (it would be news about every
+old token at once).
 
 ### New networks
 
@@ -2361,6 +2376,57 @@ Decided 2026-12-03 (safest):
   so registration still stores nothing) and doesn't rotate. All it lets anyone do is change what
   the client says it is, which holds its connections for their people. It's no more than
   registering a lookalike client would give.
+
+### What would change
+
+`POST /v1/access/simulate` (`roll access simulate`, the MCP tool `access_simulate`, the "What would
+change" panel on a token's editor and on the access policy) replays the last days' requests against
+a proposed change, as GCP's Policy Simulator replays recent access. The change is one of:
+
+- a token's new rules (`token` and `rules`): its rows, and its children's (tokens exchanged from it
+  are honoured only while its rules cover theirs);
+- a policy change (`policy`): any of `never`, `agents_ask` and `flow_guard`, each replacing the
+  policy's (the other fields stay as they are), held to `PUT /v1/access/policy`'s checks: everyone's
+  rows;
+- an upstream tool's pin (`upstream: {id, tool, action?, constraints?}`): the calls of that tool, at
+  its new action, or `constraints: true` when its constraint sets would change.
+
+`days` is the window (1 to 90, default 7) and `max` the most rows read (1 to 20,000, default
+5,000), newest first. Each row is decided twice, as the rules and policy are now and with the change,
+at the row's own time (rules' windows, `agents_ask`'s hours), and each row whose decision differs is
+listed: `{audit_id, at, grant, user?, route, product, resource, action, was, would_be, rule_was,
+rule_would_be}` (`user`: a person's session's row). Then `totals: {replayed, changed, gained, lost,
+may, skipped}` and `capped` (more rows than `max` in the window). `skipped`: rows with nothing to
+decide them by any more (a deleted token, a route no row classifies).
+
+**Deciding as the gate.** Both decisions are `Access::decide_as_gate`'s (`roll_access::decide`),
+the function `POST /v1/access/check` answers with: the catalogue row and the action, the target,
+the grant's standing (revoked, expired, idle, a decoy: refused) and the tokens it was exchanged from,
+its temporary rules (those the policy's approval rules now ask again), a person's token within their
+session (D19), the guardrails (admins too unless `exempt_admins`), `agents_ask` for an MCP call, a
+session's "never asks", "ask for anything else", and argument constraints from a tool call's
+`arguments`. A request's own row is replayed as that one check: a copy's or a link's reveal is a row
+of its own. The gate (`evaluate::judge`) keeps what only a request that runs has: audit rows,
+approvals asked, quotas charged, the flow guard's marks.
+
+Decided 2026-12-03 (the safest choice each time):
+
+- **Read-only.** It changes nothing and charges no quota: a quota isn't replayed at all (a day's
+  count is what that day's requests made, and the change would have changed them), so a row is
+  decided as if under its quota.
+- **Admin only:** `admin` on `access`. A replay reads every grant's recent requests, so a token
+  below that, or a person who isn't an admin, is refused (403); a person's own token never reaches it.
+- **No values in answers:** ids, routes, resources, actions and the rules that decide. Never a body,
+  a value or an argument (an MCP call's row keeps its arguments; the answer never repeats them).
+- **One evaluator:** the replay and `/check` call the same function, so a simulated answer and a
+  real one can't drift.
+- **What a row didn't keep is `may`.** An audit row keeps the route, the resource and the action,
+  never the body, the environment or folder a path or body named, a secret's key, or a call's
+  arguments. When a rule, guardrail or agents' ask that reads one of those (`environments`,
+  `unprotected`, `paths`, `keys`, a constraint set) is about the row's product and action and the
+  change touches it, the row is `would_be: "may"` (with `rule_would_be: null`), never gained or
+  lost. So is an agent's call that could send data out when `flow_guard` changes: the guard reads
+  what the token read in the hour before, which no row keeps.
 
 ### Who can do X
 
@@ -2595,6 +2661,110 @@ sees them, 500 a call, and of those only the ones whose every rule names that pr
 token that reaches beyond it (the operator's `*`, another project) is left to the operator and
 listed as `skipped`; the operator's cut-off revokes them too.
 
+## Sponsors, suspending and access reviews
+
+After Entra Agent ID's sponsors and lifecycle workflows and Okta for AI Agents' owners: an agent's
+credential that no person owns still has a person who answers for it, can be stopped without
+losing it, and is looked at again on a schedule (`crates/roll-access/src/sponsors.rs`,
+`store/sponsors.rs`).
+
+### Sponsors
+
+- **Who has one.** A grant no person owns: the operator's tokens (made with `ROLL_ADMIN_TOKEN`),
+  machine clients and OAuth connections the operator made, and what those make
+  (`Grant::sponsorable`: `user` is empty, not a workload's, not a decoy).
+- **A person's own grant has none:** their tokens, their connections and machine clients, an
+  enterprise app's connections (each acts as its person), and a workload's token whose identity a
+  person set up. They already answer for it, and offboarding already ends it (it stops when they
+  can't sign in). Decided 2026-12-03.
+- **Naming one** is an admin's (`PUT /v1/access/tokens/{id}/sponsor {sponsor: "usr_…"}`, `roll token
+  sponsor <id> <usr_…>`; `admin` on `access` in the catalogue, and the route takes only the operator
+  or an admin's session: a person names who answers for a credential, never a token). The sponsor
+  must be a person who can sign in now (400 otherwise); a person's own grant is a 409. The sponsor
+  is mailed. Naming one starts its review's clock and resumes a grant suspended because its sponsor
+  was offboarded.
+- **New ones:** a token that a grant of no person's makes takes that grant's sponsor; one a person
+  makes for no person would take that person (today a person's call always owns what it makes, so
+  that's the rule for any later path). A grant made with the operator's token alone has no person
+  to default to.
+- **Existing ones** have none: the checkup says `no_sponsor` (fix `sponsor`), and the dashboard
+  shows "no sponsor" on the token's row and page.
+- **What a sponsor sees:** the grants they sponsor are in their token list, their token page and
+  their checkup (their attention list), and their alert feed has those grants' alerts. Changing a
+  grant's rules, rotating or revoking it stay the owner's and the admins'.
+
+### Suspending a grant
+
+- `POST /v1/access/tokens/{id}/suspend {note?}` (`roll token suspend <id> [--note …]`, the MCP tool
+  `access_suspend_token`): any kind, a person's own tokens too. Kept whole (rules, secrets,
+  connections, approvals), unlike a revoke, and resumable.
+- **At the gate** it's refused with 401 `{code: "suspended", why, suspended_at}`, from its very next
+  request: grants are looked up on every request. It's checked where a grant's standing is
+  (`Access::standing`, `Standing::Suspended`), after revoked, expired and pending and before any
+  rule, so it's never another decision. No `WWW-Authenticate` challenge: signing in again wouldn't
+  help, a person resumes it. roll's own work for it (`roll_auth::Grants::grant`, `ActAs`, reach,
+  token exchange, an exchanged child) stops too.
+- **Who:** an admin (`why: "admin"`); a person for a grant they own or sponsor, themselves or with a
+  token of theirs (`why: "person"`); a token of no person's with `admin` on `access` for a grant it
+  covers, as it may revoke it (counted as an admin's). Anyone else gets 404.
+- `POST /v1/access/tokens/{id}/resume` (`roll token resume <id>`): it works again from its next
+  request, and a sponsored grant's review clock starts again. A person's call, never a token's (no
+  MCP tool): an admin resumes any; its owner or sponsor resumes a person's suspension, and its
+  sponsor a missed review's. An admin's suspension and a sponsor's offboarding are an admin's to
+  lift (403).
+- Every suspend and resume is in the audit log (source `access`, decision `suspend` or `resume`,
+  who in `args.by`); roll's own suspensions write a row with `args.by: "roll"` and why. The person
+  who answers for it and didn't do it is mailed and gets a `suspended` alert.
+
+### Access reviews
+
+- **Opt-in:** the policy's `reviews: {every_days}` (1 to 365; off when left out). `since`, when
+  reviews were turned on, is roll's: no review's clock starts before it, so turning them on finds
+  nothing overdue at once.
+- A sponsored grant's clock starts when it got its sponsor, was confirmed or resumed. Due
+  `every_days` after that, its sponsor hears once (a `review_due` alert on their feed, `access.alert`,
+  and a mail) and it's on their checkup (`review_due`, fix `confirm`).
+- **Confirming** (`POST /v1/access/tokens/{id}/confirm`, `roll token confirm <id>`; its sponsor or an
+  admin, never a token: a review is a person's word) starts the clock again.
+- **Missed:** past due by a quarter of the period (the grace), it's **suspended**, why
+  `review_missed`: a `suspended` alert on its sponsor's feed and the operator's, an audit row, and
+  the admins and the sponsor mailed. Its sponsor confirming it, or anyone allowed resuming it, brings
+  it back.
+- Every node runs the pass hourly (`Access::review_scan`); one write decides, so nobody hears twice.
+
+### Offboarding a sponsor
+
+When a sponsor is offboarded (disabled, deleted, SCIM-deactivated: roll accounts' offboarding outbox,
+docs/accounts.md), every live grant they sponsor is suspended in one write, why
+`sponsor_offboarded`, each with an audit row and a `suspended` alert, and the admins are mailed. It
+stays suspended until an admin names a new sponsor (which resumes it) or resumes it. Someone who
+only stopped being an admin can still sign in, so they still answer for theirs.
+
+### Decided (2026-12-03, the safest option each time)
+
+- **A missed review suspends, never revokes:** a person can resume it, and nothing is lost.
+- **Offboarding suspends what the person sponsors:** nothing keeps running with nobody answering for
+  it.
+- **A suspended grant gets 401 `suspended`, never another decision,** checked where standing is,
+  before rules: a suspended credential's holder learns exactly that, and no rule or approval can let
+  it through.
+- **Reviews are off by default** (a policy setting): turning them on is the operator's choice, and
+  starts no clock in the past.
+- **A person's own grants need no sponsor:** they're already theirs, and offboarding already ends
+  them. That includes an enterprise app's connections and a person's machine clients, which act as
+  their person.
+- **Resume, naming a sponsor and confirming are a person's, never a token's** (no MCP tools for
+  them): what was stopped comes back only on a person's say. Suspending has a tool (`admin`), since
+  stopping is the safe direction.
+- **An admin's suspension is an admin's to lift,** so a person can't undo what an admin stopped.
+- **`review_due` and `suspended` are kinds on `access.alert`,** the feed MCP Events already
+  delivers, rather than a feed of their own.
+- **Tests:** `roll-access/tests/access.rs::a_suspended_token_is_refused_at_once_and_works_again_when_resumed`
+  (401 `suspended` at once, resumed it works; only an admin or the sponsor suspends; a person's own
+  token takes no sponsor), `a_missed_access_review_suspends_the_token_with_an_alert`,
+  `a_sponsors_offboarding_suspends_what_they_sponsor`;
+  `roll-cli/tests/token.rs::suspending_from_the_cli_stops_a_token_until_it_is_resumed`.
+
 ## Decoy tokens
 
 A decoy (a honeytoken, as Thinkst's canary tokens are) is a token made to be found: `POST
@@ -2705,9 +2875,14 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `GET /v1/access/tokens/{id}` | access read | a grant, and `quota_use: {today: [{rule, action, quota, used}], resets_at}` when its rules have quotas ("Quotas"); a held OAuth connection's `client_changed: {fields, was, now}` ("When a client changes") |
 | `PATCH /v1/access/tokens/{id}` | access admin | `{name?, rules?, expires_at?, ip_allow?, rate_per_minute?}`: narrow or widen (within the caller's own); `rate_per_minute: null` takes the limit off |
 | `DELETE /v1/access/tokens/{id}` | access admin | revoke, at once |
+| `POST /v1/access/tokens/{id}/suspend` | access admin: an admin, its owner or sponsor, or a token covering it | `{note?}`: refused with 401 `suspended` from its next request, everything kept; 409 if it already is → the grant ("Suspending a grant") |
+| `POST /v1/access/tokens/{id}/resume` | access admin: an admin, or its owner or sponsor for a person's suspension (its sponsor for a missed review); never a token | it works again → the grant; 409 if it isn't suspended |
+| `PUT /v1/access/tokens/{id}/sponsor` | access admin: an admin only | `{sponsor: "usr_…"}`, a person who can sign in → the grant; 409 for a person's own; resumes one suspended for its sponsor's offboarding ("Sponsors") |
+| `POST /v1/access/tokens/{id}/confirm` | access admin: its sponsor or an admin; never a token | its access review: the clock starts again, and a missed review's suspension ends → the grant ("Access reviews") |
 | `POST /v1/access/tokens/revoke` | operator | `{ids, why}`: every listed token revoked at once, all or none (404 for an unknown id), `why` on each → `{revoked: Grant[]}` |
 | `POST /v1/access/requests` | the token itself | `{product, action, resource?, environment?, path?, index?, for, reason}`: ask for one more rule for a while ("Access requests"); `202` the pending approval |
 | `DELETE /v1/access/tokens/{id}/temporary/{approval}` | operator | take back what an approval allowed it for a while, and the approval if its request hasn't used it |
+| `POST /v1/access/simulate` | access admin | `{token, rules}`, `{policy: {never?, agents_ask?, flow_guard?}}` or `{upstream: {id, tool, action?, constraints?}}`, with `days?` (1-90, 7) and `max?` (1-20,000, 5,000) → `{days, since, rows: [{audit_id, at, grant, user?, route, product, resource, action, was, would_be, rule_was, rule_would_be}], totals: {replayed, changed, gained, lost, may, skipped}, capped}`: the last days' requests replayed against a proposed change; read-only, no values ("What would change") |
 | `POST /v1/access/tokens/{id}/tighten` | operator | `{from, days?}`: apply the proposal, made again now, if its rules are still `from` (else 409) → the grant |
 | `GET /v1/access/checkup` | access read | the live tokens that need attention: `[{grant, findings: [{kind, why, fix}]}]` ("Checkup") |
 | `GET /v1/access/reach` | access admin (a person: their own lines) | `?product=&resource=&action=&index=&environment=&limit=&after=&at=` → `{product, resource, action, lines: [{kind, id, name, user?, handle?, outcome, rule?, role?, ask_otherwise?, expires_at?, last_used_at?}], total, next, people?, never?, agents_never?}`: every principal that can ("Who can do X") |
@@ -2733,7 +2908,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `PATCH /v1/access/enterprise/apps/{id}` | operator | `{name?, rules?}`: the app as changed; its people's connections take new rules in the same write |
 | `POST /v1/access/enterprise/apps/{id}/rotate` | operator | `{public_jwk?, keep_old_for_s?}`: a new key, or a new `client_secret` answered once; the old secret works that long (at most a week) or stops now with every token its people hold |
 | `DELETE /v1/access/enterprise/apps/{id}` | operator | remove an app, revoking its people's connections: `{revoked}` |
-| `GET /v1/access/policy` | operator | `{max_days, require_expiry, max_idle_days, approve_people, approval_rules, agents_ask, mcp_lockdown, mcp_read_only, mcp_require_grant, oauth_clients, approval_wait_minutes, never, exempt_admins, flow_guard}`: roll's rules for every grant, what needs several approvers ("Two-person approvals"), and what nobody may do ("Guardrails") |
+| `GET /v1/access/policy` | operator | `{max_days, require_expiry, max_idle_days, approve_people, approval_rules, agents_ask, mcp_lockdown, mcp_read_only, mcp_require_grant, oauth_clients, approval_wait_minutes, never, exempt_admins, flow_guard, reviews}`: roll's rules for every grant, what needs several approvers ("Two-person approvals"), and what nobody may do ("Guardrails") |
 | `PUT /v1/access/policy` | operator | change them; a grant made, rotated, or whose rules, lifetime or addresses change, must fit (consent too). Removing or changing a guardrail, or `exempt_admins`, is the operator's own token's only (403 for an admin signed in) |
 | `GET /v1/access/notify` | operator | where approvals are posted: `{chat: {install, channel, approvers} \| null}` |
 | `PUT /v1/access/notify` | operator | `{chat: {install, channel, approvers} \| null}` |

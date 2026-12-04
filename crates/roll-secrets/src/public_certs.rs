@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS public_certs (
     not_before INTEGER,
     not_after INTEGER,
     issued_at INTEGER,
+    -- How many renewals were asked for (a count: `renew_served` is the last one an order
+    -- brought, so one is pending while it's ahead).
     renew_requested INTEGER NOT NULL DEFAULT 0,
     claimed_until INTEGER,
     last_error TEXT,
@@ -117,7 +119,17 @@ pub(crate) const ADDED: &[(&str, &str)] = &[
     ("dns_held_since", "INTEGER"),
     // RFC 2136's server, zone and TSIG key name and algorithm (JSON: `Rfc2136Target`).
     ("dns_target", "TEXT"),
+    // The last renewal asked for (`renew_requested`'s count) an order brought: asks after it stay
+    // pending whatever the order did.
+    ("renew_served", "INTEGER"),
+    // When the schedule renews it (set at issue, cleared when rotate_days changes): only narrows
+    // the job's read, `Row::due_at` decides.
+    ("renew_at", "INTEGER"),
 ];
+
+/// Indexes on the columns above (made after lib.rs adds them).
+pub(crate) const INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS public_certs_previous_end ON public_certs (previous_not_after) WHERE previous_not_after IS NOT NULL;";
 
 pub(crate) const KIND: &str = "public_cert";
 
@@ -787,7 +799,9 @@ struct Row {
     not_before: Option<i64>,
     not_after: Option<i64>,
     issued_at: Option<i64>,
-    renew_requested: bool,
+    /// Renewals asked for, and the last of them an order brought: one is pending while ahead.
+    asks: i64,
+    served: i64,
     last_error: Option<String>,
     failed_at: Option<i64>,
     created_at: i64,
@@ -800,7 +814,10 @@ struct Row {
     target: Option<Rfc2136Target>,
 }
 
-const COLUMNS: &str = "id, project_id, name, directory, domains, dns_provider, eab_kid, rotate_days, CASE WHEN certificate IS NULL THEN 0 ELSE 1 END, serial, not_before, not_after, issued_at, renew_requested, last_error, failed_at, created_at, created_by, previous_serial, previous_not_after, aws_role, asked_renewals, dns_target";
+/// 1 while a renewal asked for is still to come, else 0.
+const PENDING: &str = "CASE WHEN renew_requested > COALESCE(renew_served, 0) THEN 1 ELSE 0 END";
+
+const COLUMNS: &str = "id, project_id, name, directory, domains, dns_provider, eab_kid, rotate_days, CASE WHEN certificate IS NULL THEN 0 ELSE 1 END, serial, not_before, not_after, issued_at, renew_requested, last_error, failed_at, created_at, created_by, previous_serial, previous_not_after, aws_role, asked_renewals, dns_target, COALESCE(renew_served, 0)";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
     let domains: String = r.get(4)?;
@@ -819,7 +836,8 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
         not_before: r.get(10)?,
         not_after: r.get(11)?,
         issued_at: r.get(12)?,
-        renew_requested: r.get::<_, i64>(13)? != 0,
+        asks: r.get(13)?,
+        served: r.get(23)?,
         last_error: r.get(14)?,
         failed_at: r.get(15)?,
         created_at: r.get(16)?,
@@ -833,15 +851,21 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
 }
 
 impl Row {
+    /// Whether a renewal asked for is still to come (an order that failed or was superseded leaves
+    /// it pending).
+    fn pending(&self) -> bool {
+        self.asks > self.served
+    }
+
     /// When the next order is due: at once while it has none or a renewal was asked for (a failed
-    /// one an hour after it failed), else `renew_days` after it was issued.
+    /// one an hour after it failed, until it succeeds), else `renew_days` after it was issued.
     fn due_at(&self) -> i64 {
         let retry = self.failed_at.map_or(0, |f| f + RETRY_MS);
-        if self.renew_requested {
-            return 0;
+        if self.pending() {
+            return retry;
         }
         match (self.has_cert, self.issued_at, self.not_before, self.not_after) {
-            (true, Some(at), Some(nb), Some(na)) => (at + renew_days(self.rotate_days, ((na - nb) / 86_400_000).max(1) as u64) as i64 * 86_400_000).max(retry),
+            (true, Some(at), Some(nb), Some(na)) => scheduled(at, nb, na, self.rotate_days).max(retry),
             _ => retry,
         }
     }
@@ -884,6 +908,11 @@ impl Row {
     }
 }
 
+/// When the schedule renews a certificate issued at `at` (valid `nb` to `na`): `renew_days` later.
+fn scheduled(at: i64, nb: i64, na: i64, rotate_days: Option<u64>) -> i64 {
+    at + renew_days(rotate_days, ((na - nb) / 86_400_000).max(1) as u64) as i64 * 86_400_000
+}
+
 /// When a renewal asked for now may come instead, if it can't now: one an hour and three a week,
 /// leaks' counted with people's. The week's first leak renewal comes at once whatever was asked
 /// (a leaked key must be replaced); a later one is held like any other, so a writer who keeps
@@ -920,7 +949,7 @@ pub(crate) enum Renewal {
 pub(crate) fn leak_renewal_held(c: &code_sql::Conn<'_>, env_id: &str, path: &str, key: &str, now: i64) -> Result<Option<(String, i64)>> {
     let link: Option<Option<String>> = c.query_row("SELECT link FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [env_id, path, key], |r| r.get(0)).optional()?;
     let Some(link) = link.flatten().and_then(|l| serde_json::from_str::<Link>(&l).ok()).filter(|l| l.kind == KIND) else { return Ok(None) };
-    let row: Option<(String, Option<String>, i64)> = c.query_row("SELECT name, asked_renewals, renew_requested FROM public_certs WHERE id = ?", [&link.r#ref], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?))).optional()?;
+    let row: Option<(String, Option<String>, i64)> = c.query_row(&format!("SELECT name, asked_renewals, {PENDING} FROM public_certs WHERE id = ?"), [&link.r#ref], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?))).optional()?;
     // A renewal on its way already brings a new key: revoking the current one spends nothing.
     let Some((name, asked, 0)) = row else { return Ok(None) };
     let asked: Vec<(i64, bool)> = asked.and_then(|a| serde_json::from_str(&a).ok()).unwrap_or_default();
@@ -1136,13 +1165,13 @@ impl Secrets {
                 changed.push("name");
             }
             if let Some(d) = domains.as_ref().filter(|d| **d != r.domains) {
-                c.execute("UPDATE public_certs SET domains = ?, renew_requested = 1, failed_at = NULL WHERE id = ?", params![crate::json(d), id])?;
+                c.execute("UPDATE public_certs SET domains = ?, renew_requested = renew_requested + 1, failed_at = NULL WHERE id = ?", params![crate::json(d), id])?;
                 changed.push("domains");
             }
             let mut moved = String::new();
             if let (Some((sealed, role)), Some(by)) = (&credential, &replacer) {
                 moved = replace_registration_credential(c, Registration::PublicCertDns, id, sealed, by)?;
-                c.execute("UPDATE public_certs SET aws_role = ?, renew_requested = 1, failed_at = NULL WHERE id = ?", params![role, id])?;
+                c.execute("UPDATE public_certs SET aws_role = ?, renew_requested = renew_requested + 1, failed_at = NULL WHERE id = ?", params![role, id])?;
                 if let Some(t) = &target {
                     c.execute("UPDATE public_certs SET dns_target = ? WHERE id = ?", params![crate::json(t), id])?;
                     changed.push("RFC 2136 server, zone and key");
@@ -1154,7 +1183,7 @@ impl Secrets {
                 }
             }
             if let Some(d) = ch.rotate_days.filter(|d| *d != r.rotate_days) {
-                c.execute("UPDATE public_certs SET rotate_days = ? WHERE id = ?", params![d.map(|d| d as i64), id])?;
+                c.execute("UPDATE public_certs SET rotate_days = ?, renew_at = NULL WHERE id = ?", params![d.map(|d| d as i64), id])?;
                 changed.push("rotate_days");
             }
             if !changed.is_empty() {
@@ -1182,9 +1211,9 @@ impl Secrets {
         let urgent = why != Renewal::Asked;
         let now = self.db.now_ms()?;
         self.db.write(|c| {
-            let row: Option<(String, Option<String>, i64)> = c.query_row("SELECT name, asked_renewals, renew_requested FROM public_certs WHERE id = ? AND project_id = ?", [id, project], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?))).optional()?;
-            let (name, asked, requested) = row.ok_or_else(|| Error::NotFound(format!("no public certificate {id}")))?;
-            if urgent && requested != 0 {
+            let row: Option<(String, Option<String>, i64)> = c.query_row(&format!("SELECT name, asked_renewals, {PENDING} FROM public_certs WHERE id = ? AND project_id = ?"), [id, project], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?))).optional()?;
+            let (name, asked, pending) = row.ok_or_else(|| Error::NotFound(format!("no public certificate {id}")))?;
+            if urgent && pending != 0 {
                 return Ok(());
             }
             let mut asked: Vec<(i64, bool)> = asked.and_then(|a| serde_json::from_str(&a).ok()).unwrap_or_default();
@@ -1197,7 +1226,7 @@ impl Secrets {
                 return Err(Error::TooMany(format!("public certificate {name}: {why}, and each spends the CA's limit for these names (Let's Encrypt issues 5 a week): ask again after {}", day_time(next))));
             }
             asked.push((now, urgent));
-            c.execute("UPDATE public_certs SET renew_requested = 1, failed_at = NULL, asked_renewals = ? WHERE id = ?", params![crate::json(&asked), id])?;
+            c.execute("UPDATE public_certs SET renew_requested = renew_requested + 1, failed_at = NULL, asked_renewals = ? WHERE id = ?", params![crate::json(&asked), id])?;
             audit::record(c, self.keys()?, project, caller, "public_cert.renew", None, None, &[], &format!("asked for a new certificate for public certificate {name}"), now)
         })
     }
@@ -1417,9 +1446,22 @@ impl Secrets {
         // Revocations first: a compromised key is worse than a late renewal.
         self.retry_revocations(ca.as_ref(), &mut out)?;
         let now = self.db.now_ms()?;
-        let rows = self.db.read(|c| c.query(&format!("SELECT {COLUMNS} FROM public_certs WHERE (claimed_until IS NULL OR claimed_until <= ?) AND {}", crate::deleted::live("project_id")), [now], row))?;
+        // Only rows that may be due: a renewal asked for, none issued, a failed order (each tried
+        // again an hour after), or the schedule passed (or not known: issued before renew_at was
+        // kept, or rotate_days just changed). `due_at` decides below.
+        let rows = self.db.read(|c| {
+            c.query(
+                &format!(
+                    "SELECT {COLUMNS} FROM public_certs WHERE (claimed_until IS NULL OR claimed_until <= ?)
+                     AND (renew_requested > COALESCE(renew_served, 0) OR certificate IS NULL OR failed_at IS NOT NULL OR renew_at IS NULL OR renew_at <= ?) AND {}",
+                    crate::deleted::live("project_id")
+                ),
+                params![now, now],
+                row,
+            )
+        })?;
         // A replaced certificate that ended has nothing left to revoke.
-        if rows.iter().any(|r| r.previous_serial.is_some() && r.previous(now).is_none()) {
+        if self.db.read(|c| c.query_row("SELECT 1 FROM public_certs WHERE previous_not_after <= ? LIMIT 1", [now], |_| Ok(())).optional())?.is_some() {
             self.db.write(|c| c.execute("UPDATE public_certs SET previous_certificate = NULL, previous_serial = NULL, previous_not_after = NULL WHERE previous_not_after <= ?", [now]))?;
         }
         // The longest due first (then by id), so rows that keep failing, each tried again an hour
@@ -1494,7 +1536,7 @@ impl Secrets {
             Ok::<_, Error>(
                 c.execute(
                     "UPDATE public_certs SET claimed_until = ? WHERE id = ? AND (claimed_until IS NULL OR claimed_until <= ?) AND COALESCE(serial, '') = ? AND renew_requested = ?",
-                    params![now + CLAIM_MS, r.id, now, r.serial.clone().unwrap_or_default(), r.renew_requested as i64],
+                    params![now + CLAIM_MS, r.id, now, r.serial.clone().unwrap_or_default(), r.asks],
                 )? == 1,
             )
         })?;
@@ -1533,13 +1575,13 @@ impl Secrets {
 
     /// An order that failed (`ordered`: it was claimed and tried) or was held too long, as `why`:
     /// on the registration (`last_error`, the hour's wait), in the audit log, and on every key it
-    /// renews (rotation.failed, and health's rotation_failing). A held one keeps a renewal asked
-    /// for, and has no claim to let go.
+    /// renews (rotation.failed, and health's rotation_failing). A renewal asked for stays asked for
+    /// (tried again after the hour, until one succeeds); a held one has no claim to let go.
     fn order_failed(&self, r: &Row, why: &str, ordered: bool, now: i64) -> Result<()> {
         let caller = Caller::consumer(JOB);
         let _ = self.db.write(|c| {
             match ordered {
-                true => c.execute("UPDATE public_certs SET claimed_until = NULL, renew_requested = 0, last_error = ?, failed_at = ? WHERE id = ?", params![why, now, r.id])?,
+                true => c.execute("UPDATE public_certs SET claimed_until = NULL, last_error = ?, failed_at = ? WHERE id = ?", params![why, now, r.id])?,
                 false => c.execute("UPDATE public_certs SET last_error = ?, failed_at = ? WHERE id = ?", params![why, now, r.id])?,
             };
             audit::record(c, self.keys()?, &r.project, &caller, "public_cert.failed", None, None, &[], &format!("ordering public certificate {} failed: {why}", r.name), now)
@@ -1631,22 +1673,39 @@ impl Secrets {
         let sealed = dek.seal(&aad(&r.project, &r.id, "certificate"), &stored);
         let caller = Caller::consumer(JOB);
         let end = time::OffsetDateTime::from_unix_timestamp(leaf.not_after / 1000).map(|t| t.date().to_string()).unwrap_or_default();
-        self.db.write(|c| {
+        let renew_at = scheduled(now, leaf.not_before, leaf.not_after, r.rotate_days);
+        let kept = self.db.write(|c| {
+            // Its names changed while it was ordered: a certificate for the old ones isn't kept, and
+            // the change's renewal stays asked for (the next pass orders the new names).
+            let domains: Option<String> = c.query_row("SELECT domains FROM public_certs WHERE id = ?", [&r.id], |x| x.get(0)).optional()?;
+            if domains.and_then(|d| serde_json::from_str::<Vec<String>>(&d).ok()).as_ref() != Some(&r.domains) {
+                c.execute("UPDATE public_certs SET claimed_until = NULL WHERE id = ?", [&r.id])?;
+                return Ok::<_, Error>(false);
+            }
             c.execute(
                 // The certificate it replaces stays (sealed) until it ends: it may still need revoking.
-                "UPDATE public_certs SET previous_certificate = certificate, previous_serial = serial, previous_not_after = not_after, certificate = ?, serial = ?, not_before = ?, not_after = ?, issued_at = ?, renew_requested = 0, claimed_until = NULL, last_error = NULL, failed_at = NULL WHERE id = ?",
-                params![sealed, leaf.serial, leaf.not_before, leaf.not_after, now, r.id],
+                // The renewals asked for up to the one it was claimed for are served; later ones stay.
+                // The schedule is kept unless rotate_days changed meanwhile (the next statement: then
+                // due_at decides).
+                "UPDATE public_certs SET previous_certificate = certificate, previous_serial = serial, previous_not_after = not_after, certificate = ?, serial = ?, not_before = ?, not_after = ?, issued_at = ?,
+                 renew_served = ?, renew_at = ?, claimed_until = NULL, last_error = NULL, failed_at = NULL WHERE id = ?",
+                params![sealed, leaf.serial, leaf.not_before, leaf.not_after, now, r.asks, renew_at, r.id],
             )?;
-            audit::record(c, self.keys()?, &r.project, &caller, "public_cert.issued", None, None, &[], &format!("{} issued public certificate {} (serial {}, until {end})", r.directory, r.name, leaf.serial), now)
+            c.execute("UPDATE public_certs SET renew_at = NULL WHERE id = ? AND COALESCE(rotate_days, -1) <> ?", params![r.id, r.rotate_days.map_or(-1, |d| d as i64)])?;
+            audit::record(c, self.keys()?, &r.project, &caller, "public_cert.issued", None, None, &[], &format!("{} issued public certificate {} (serial {}, until {end})", r.directory, r.name, leaf.serial), now)?;
+            Ok(true)
         })?;
-        Ok(true)
+        if !kept {
+            tracing::info!(project = %r.project, cert = %r.id, "a public certificate's names changed while it was ordered: the new names are ordered next");
+        }
+        Ok(kept)
     }
 
     /// The keys linked to registration `id`.
     fn public_cert_keys(&self, project: &str, id: &str) -> Result<Vec<LinkedKey>> {
         let rows: Vec<(String, LinkedKey)> = self.db.read(|c| {
             c.query(
-                "SELECT e.slug, s.path, s.key, s.link, s.link_state FROM secrets s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.project_id = ? AND s.owner = '' AND s.link LIKE ? AND s.link LIKE ?",
+                "SELECT e.slug, s.path, s.key, s.link, s.link_state FROM secrets s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.project_id = ? AND s.owner = '' AND s.link IS NOT NULL AND s.link LIKE ? AND s.link LIKE ?",
                 params![project, format!("%\"kind\":\"{KIND}\"%"), format!("%\"ref\":\"{id}\"%")],
                 |r| Ok((r.get(3)?, (r.get(0)?, r.get(1)?, r.get(2)?, r.get(4)?))),
             )

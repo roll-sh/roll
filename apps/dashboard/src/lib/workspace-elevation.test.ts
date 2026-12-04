@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ElevationPolicy } from "./workspace-api";
-import { askFromLink, describeElevation, elevationChoices } from "./workspace-elevation";
+import { askFromLink, confirmFromLink, describeElevation, elevationChoices } from "./workspace-elevation";
 
 const policy = (p: Partial<ElevationPolicy> = {}): ElevationPolicy => ({ enabled: true, approvals: 1, protected_approvals: 2, approvers: ["role:admin", "role:owner"], max_for: "8h", roles: ["developer", "admin"], ...p });
 
@@ -22,6 +22,14 @@ describe("the request sheet offers what the project's policy allows", () => {
     expect(askFromLink("?elevate=admin&env=production&for=1h&reason=rotate+the+key", choices)).toEqual({ role: "admin", environment: "production", for: "1h", reason: "rotate the key" });
     expect(askFromLink("?elevate=owner&for=1d", choices)).toMatchObject({ role: "developer", for: "1h" });
     expect(askFromLink("?tab=members", choices)).toBeNull();
+  });
+
+  it("opens a confirm link's own unconfirmed ask, and says one line for any other id", () => {
+    const list = [{ id: "apr_fake1", state: "unconfirmed" as const }, { id: "apr_fake2", state: "pending" as const }];
+    expect(confirmFromLink("?confirm=apr_fake1", list)).toEqual({ confirm: "apr_fake1" });
+    expect(confirmFromLink("?confirm=apr_fake2", list)).toHaveProperty("note");
+    expect(confirmFromLink("?confirm=apr_someoneelse", list)).toHaveProperty("note");
+    expect(confirmFromLink("?tab=members", list)).toBeNull();
   });
 
   it("reads an elevation as the header says it", () => {

@@ -509,11 +509,17 @@ impl Control {
 
     /// Restore a database in place to `at` (Unix seconds). Clients are disconnected and
     /// reconnect to the restored state. The pre-restore state stays available: branch from the
-    /// returned archive id to get it back.
-    pub async fn restore(&self, id: &str, at: i64) -> Result<String> {
+    /// returned archive id to get it back. `archive`: its suffix, chosen by the caller (a retry
+    /// with the same one keeps the first archive: `Node::restore_in_place`).
+    pub async fn restore(&self, id: &str, at: i64, archive: Option<&str>) -> Result<String> {
+        if let Some(a) = archive
+            && (a.is_empty() || a.len() > 64 || !a.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'))
+        {
+            return Err(ControlError::Invalid("archive: 1-64 of [a-z0-9-_]".into()));
+        }
         let d = self.get(id)?;
         self.check_window(&d, at)?;
-        let archive = self.node.restore_in_place(&d.id, Until::time(at * 1000)).await?;
+        let archive = self.node.restore_in_place(&d.id, Until::time(at * 1000), archive).await?;
         // Replicas, wherever they're served, load the restored history afresh.
         for r in self.store.replicas(&d.id)? {
             self.evict_replica(&r.id).await?;
@@ -603,6 +609,18 @@ impl Control {
             }),
             None => serde_json::json!({ "state": "idle" }),
         })
+    }
+
+    /// Whether database `id` has history to restore through: its manifest is in object storage,
+    /// or it's loaded here with writes its next flush puts there (a restore flushes first). A
+    /// database nothing has written to yet has none, and a point-in-time restore of it fails.
+    pub async fn has_history(&self, id: &str) -> Result<bool> {
+        let d = self.get(id)?;
+        if self.node.get_loaded(&d.id).is_some_and(|db| db.stream_offset() > 0) {
+            return Ok(true);
+        }
+        let Some(shipper) = &self.node.shipper else { return Ok(false) };
+        Ok(persist::read_manifest(&shipper.objects, &d.id).await?.is_some())
     }
 
     /// Run one command as the default user (dashboard console).

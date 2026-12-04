@@ -17,6 +17,7 @@ mod bootstrap;
 pub mod catalog;
 pub mod checkup;
 pub mod constraints;
+pub mod decide;
 pub mod decided;
 pub mod dpop;
 pub mod elevation;
@@ -28,6 +29,7 @@ pub mod event_subs;
 pub mod oauth;
 pub mod rate;
 pub mod reach;
+pub mod simulate;
 pub mod sinks;
 pub mod client_credentials;
 pub mod client_change;
@@ -44,6 +46,7 @@ pub(crate) fn parse_at(at: Option<&str>, now: i64) -> Result<i64> {
 mod clients_api;
 pub mod redact;
 pub mod store;
+pub mod sponsors;
 pub mod tighten;
 pub mod recordings;
 pub mod upstreams;
@@ -116,6 +119,19 @@ impl IntoResponse for Error {
         };
         (status, Json(serde_json::json!({ "error": self.to_string(), "code": code }))).into_response()
     }
+}
+
+/// An approval decided over the approvals as they were read (a token's or an elevation's): one
+/// landing in between makes the write answer "moved" (409), and it's counted again, so two people
+/// approving at once never leave it short. At most 5 tries.
+pub(crate) fn counted_again<T>(mut once: impl FnMut() -> Result<T>) -> Result<T> {
+    for _ in 0..5 {
+        match once() {
+            Err(Error::Code(_, "moved", _)) => continue,
+            r => return r,
+        }
+    }
+    Err(Error::Conflict("the approvals kept changing: try again".into()))
 }
 
 /// `prefix_` and 16 random characters of lowercase base32.
@@ -199,6 +215,9 @@ mod policy_tests {
                 consented: false,
                 taint: Default::default(),
                 client_changed: None,
+                sponsor: None,
+                suspended: None,
+                reviewed_at: None,
             };
             let now = 100 * day;
             assert!(p.idle(&g(0, None), now), "made 100 days ago, never used");
@@ -873,6 +892,25 @@ impl Access {
         g.user.is_none() && self.standing(&g, now) == Standing::Honoured && g.rules.at(now).outcome(&roll_auth::scope::Target::One(self.resource_as(false, product, kind, id)), action) == roll_auth::scope::Outcome::Allow
     }
 
+    /// Whether who roll acts for in process may make `method path` now, as the gate would decide
+    /// that request: `acting` is a person (`usr_…`, as their session is now: `ActAsPerson`) or a
+    /// grant's id (`ActAs`: a token or a connection, and for a person's own token the person
+    /// too). The catalogue's row for the route says the action and the resource, resolved as the
+    /// gate resolves it; an `ask` is a no, and so is a route with no row of its own resource.
+    /// What a product asks before it acts on another product's resources for someone, so a
+    /// refusal comes before anything changes (roll apps' rollback with its data asks it of each
+    /// database's restore route). The call itself still goes through the gate. Decided by
+    /// [`Access::decide_as_gate`], so it can't drift from the gate; never cached.
+    pub async fn acting_may(self: &Arc<Self>, acting: &str, method: &str, path: &str, body: Option<&serde_json::Value>) -> bool {
+        // As the gate decides it (`decide_as_gate`): a person's session as it is now, or a stored
+        // grant with its standing, lineage, temporary rules and the policy's guardrails. An
+        // in-process call isn't an agent's (no MCP context).
+        let subject = if acting.starts_with("usr_") { decide::Subject::Session(acting.to_string()) } else { decide::Subject::Grant(acting.to_string()) };
+        let headers = axum::http::HeaderMap::new();
+        let req = decide::GateRequest { method, path, headers: &headers, body, agent: false };
+        matches!(self.decide_as_gate(subject, req, code_sql::now_ms()).await, Ok(d) if d.outcome == roll_auth::scope::Outcome::Allow)
+    }
+
     /// The rule a person's grant gets for what they own of `product` (`Resolvers::owned_fn`):
     /// every action on each, by id. `None`: the product registers none, or they own nothing.
     pub fn own_rule(&self, product: &str, user: &str) -> Option<roll_auth::scope::Rule> {
@@ -1216,7 +1254,7 @@ impl Access {
         let mut current = std::collections::BTreeSet::new();
         let mut found = Vec::new();
         for r in &rows {
-            for f in r["findings"].as_array().into_iter().flatten() {
+            for f in r["findings"].as_array().into_iter().flatten().filter(|f| !checkup::NOT_NEWS.contains(&f["kind"].as_str().unwrap_or_default())) {
                 let key = format!("{}:{}", r["grant"]["id"].as_str().unwrap_or_default(), f["kind"].as_str().unwrap_or_default());
                 current.insert(key.clone());
                 found.push((key, r, f));
@@ -1659,6 +1697,10 @@ impl Access {
     /// `factor`: the fresh second factor `by` proved for this approval, when it takes one (the
     /// caller checked it, bound to this approval); without one such an approval isn't approved.
     pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, factor: Option<roll_auth::Factor>) -> Result<store::Approval> {
+        counted_again(|| self.decide_once(id, approve, by, reason, factor))
+    }
+
+    fn decide_once(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, factor: Option<roll_auth::Factor>) -> Result<store::Approval> {
         let found = self.store.approval(id)?;
         // A client's change is its connection's person's consent again, not a request.
         if found.method == client_change::CLIENT_CHANGED {
@@ -1693,17 +1735,13 @@ impl Access {
         };
         let grants = rule.as_ref().map(|(r, ms)| (r, *ms, !gates.is_empty()));
         // Who counts is read now, outside the write (it asks the accounts), for everyone who has
-        // approved and `by`; an approval landing meanwhile counts once its name is a rule's.
+        // approved and `by`; the write takes them only over the same approvals (else "moved", and
+        // `decide` counts again: 59th review, item 3).
         let mut known: Vec<String> = found.approved_by.clone();
         known.push(by.to_string());
-        let counted: Vec<(String, Vec<bool>)> = known.iter().map(|w| (w.clone(), gates.iter().map(|g| self.rule_counts(g, w)).collect())).collect();
-        let enough = |who: &[String]| {
-            gates.iter().enumerate().all(|(i, g)| {
-                let n = who.iter().filter(|w| counted.iter().find(|(k, _)| k == *w).map_or_else(|| g.approvers.as_ref().is_some_and(|l| l.contains(w)), |(_, c)| c[i])).count();
-                n >= usize::from(g.approvals)
-            })
-        };
-        self.store.decide(id, approve, by, reason, &enough, grants, factor.map(|f| f.as_str())).map(|a| self.gated(a))
+        let counted: std::collections::HashMap<String, Vec<bool>> = known.iter().map(|w| (w.clone(), gates.iter().map(|g| self.rule_counts(g, w)).collect())).collect();
+        let enough = |who: &[String]| gates.iter().enumerate().all(|(i, g)| who.iter().filter(|w| counted.get(*w).is_some_and(|c| c[i])).count() >= usize::from(g.approvals));
+        self.store.decide(id, approve, by, reason, &found.approved_by, &enough, grants, factor.map(|f| f.as_str())).map(|a| self.gated(a))
     }
 
     /// Whether `by` counts toward roll's approval rule `r` (docs/permissions.md, "Two-person
@@ -1775,11 +1813,15 @@ impl Access {
 /// [`Access::standing`] with the policy read only if it's needed (`policy`: read once for a whole
 /// list of grants, `crate::reach`).
 pub(crate) fn standing_with<P: std::borrow::Borrow<Policy>>(g: &store::Grant, now: i64, policy: impl FnOnce() -> P) -> Standing {
-    if !g.usable(now) {
+    if !g.started(now) {
         return Standing::Unusable;
     }
     if g.decoy {
         return Standing::Decoy;
+    }
+    // Before every rule (docs/permissions.md, "Suspending a grant"): kept whole, refused.
+    if g.suspended.is_some() {
+        return Standing::Suspended;
     }
     let policy = policy();
     let policy = policy.borrow();
@@ -1802,6 +1844,9 @@ pub enum Standing {
     Unusable,
     /// A decoy token: never honoured, and its use is reported.
     Decoy,
+    /// Suspended (by a person, a missed access review, or its sponsor's offboarding): refused with
+    /// 401 `suspended` until someone resumes it.
+    Suspended,
     /// Unused longer than the policy's `max_idle_days`.
     Idle,
     /// An OAuth connection whose client the policy no longer lets connect.
@@ -1881,6 +1926,34 @@ pub struct Policy {
     /// Off: guardrails bind admins (decided 2026-12-01, reversible).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exempt_admins: bool,
+    /// Access reviews (docs/permissions.md, "Access reviews"): each sponsor confirms the grants
+    /// they sponsor every `every_days`; one not confirmed within a quarter of that after it's due
+    /// is suspended. Off when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<Reviews>,
+}
+
+/// The policy's access reviews ([`Policy::reviews`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reviews {
+    /// 1 to 365 days between confirmations.
+    pub every_days: u32,
+    /// When reviews were turned on (unix ms; set by roll, whatever is sent): no clock starts
+    /// before it, so turning reviews on finds nothing overdue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
+}
+
+impl Reviews {
+    pub fn every_ms(&self) -> i64 {
+        i64::from(self.every_days) * 86_400_000
+    }
+
+    /// A review missed: suspended once this long past due (a quarter of the period).
+    pub fn grace_ms(&self) -> i64 {
+        self.every_ms() / 4
+    }
 }
 
 /// The longest a request waits for its people: a day.
@@ -2100,6 +2173,9 @@ impl Policy {
     pub fn problems(&self) -> Option<String> {
         if self.max_days == Some(0) || self.max_idle_days == Some(0) {
             return Some("max_days and max_idle_days are at least 1 (or null for no limit)".into());
+        }
+        if self.reviews.as_ref().is_some_and(|r| !(1..=365).contains(&r.every_days)) {
+            return Some("reviews.every_days is 1 to 365".into());
         }
         if self.approval_wait_minutes.is_some_and(|m| !(1..=MAX_WAIT_MINUTES).contains(&m)) {
             return Some(format!("approval_wait_minutes is 1 to {MAX_WAIT_MINUTES}"));

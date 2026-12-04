@@ -857,8 +857,13 @@ impl Apps {
                         Some(_) => String::new(),
                         None => wanted.iter().map(|(n, s)| format!("{n} {s}\n")).collect(),
                     };
-                    if follow.is_some() {
-                        this.follow_slot_soon(&id).await;
+                    // Recorded before the step makes the slot, or it isn't made: an untracked
+                    // slot would hold the source's WAL with nothing to drop it.
+                    if follow.is_some()
+                        && let Err(e) = this.follow_slot_soon(&id).await
+                    {
+                        sys.line(format!("failed: the copy's record couldn't be kept ({e}). Nothing was copied"));
+                        break 'copy (RunStatus::Failed, None);
                     }
                     ended(live.run_tool(&image, &script, step("copy", vec![("ROLL_COPY_EXTENSIONS".into(), own), ("ROLL_COPY_SKIP_SCHEMAS".into(), skip.join(" "))]), SIZE, TIMEOUT, log.clone(), cancel).await)
                 }

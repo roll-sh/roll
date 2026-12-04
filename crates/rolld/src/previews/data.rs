@@ -44,7 +44,7 @@ impl Su {
 }
 
 /// The last result's rows of an answer of [`Su::run`] or the query route.
-fn last_rows(v: &Value) -> Vec<Value> {
+pub(super) fn last_rows(v: &Value) -> Vec<Value> {
     v["results"].as_array().and_then(|r| r.last()).and_then(|r| r["rows"].as_array()).cloned().unwrap_or_default()
 }
 
@@ -380,6 +380,22 @@ impl Brancher for Postgres {
         }
         let rows = last_rows(&self.1.run(&self.0, &ep, &columns_sql(max)).await?);
         Ok(rows.iter().filter_map(|r| column(r[0].as_str()?)).collect())
+    }
+
+    /// What a subset's estimate reads of the parent (`subset::stats`): `main`'s statistics, the
+    /// branch a subset's rows come from, as [`Self::columns`] reads it. A parent whose compute
+    /// sleeps isn't woken for it ([`roll_previews::ports::Asleep`]).
+    async fn subset_stats(&self, parent: &str, rules: &roll_previews::settings::SubsetRule) -> anyhow::Result<Option<roll_previews::subset::Stats>> {
+        let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
+        let branches = p["branches"].as_array().cloned().unwrap_or_default();
+        let main = branches.iter().find(|b| b["name"] == "main").or_else(|| branches.iter().find(|b| b["parent_id"].is_null())).ok_or_else(|| anyhow::anyhow!("{parent} has no main branch"))?;
+        let ep = s(&main["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("{parent}'s main branch has no endpoint"))?;
+        if main["endpoint"]["state"] != "running" {
+            return Err(roll_previews::ports::Asleep.into());
+        }
+        let uri = s(&main["connection_uri"]).ok_or_else(|| anyhow::anyhow!("{parent}'s main branch has no endpoint"))?;
+        let version = p["pg_version"].as_u64().ok_or_else(|| anyhow::anyhow!("{parent} doesn't say its Postgres version"))? as u32;
+        super::subset::stats(&self.0, &self.1, version, (&ep, &uri), rules).await.map(Some)
     }
 
     /// [`Self::columns`] on a branch of the parent (one just made from it): read on the branch's
@@ -3194,18 +3210,167 @@ mod tests {
             (roles[0][0].clone(), sessions[0][0].clone())
         };
 
-        let per_statement = super::super::subset::Limits { statement: Duration::from_millis(200), deadline: Duration::from_secs(120) };
+        let per_statement = super::super::subset::Limits { statement: Duration::from_millis(200), deadline: Duration::from_secs(120), rows: 1_000 };
         let failed = super::super::subset::TEST_LIMITS.scope(per_statement, pg.subset("proj", "pv-slow-rule", &sleeping(30), &[])).await.expect_err("a rule past its statement's limit fails");
         let failed = format!("{failed:#}");
         assert!(failed.contains("public.customers's rule") && failed.contains("SQLSTATE 57014") && failed.contains("runs for at most 200 ms"), "{failed}");
         assert_eq!(left().await, ("0".into(), "0".into()), "roles and sessions left behind");
 
-        let deadline = super::super::subset::Limits { statement: Duration::from_secs(120), deadline: Duration::from_secs(1) };
+        let deadline = super::super::subset::Limits { statement: Duration::from_secs(120), deadline: Duration::from_secs(1), rows: 1_000 };
         let started = Instant::now();
         let failed = super::super::subset::TEST_LIMITS.scope(deadline, pg.subset("proj", "pv-slow-subset", &sleeping(30), &[])).await.expect_err("a subset past its deadline fails");
         let failed = format!("{failed:#}");
         assert!(failed.contains("a subset may hold its snapshot of the parent for at most 1 s"), "{failed}");
         assert!(started.elapsed() < Duration::from_secs(20), "the subset waited for its rule: {:?}", started.elapsed());
         assert_eq!(left().await, ("0".into(), "0".into()), "the rule's statement still runs on the parent, or its role is left");
+    }
+
+    /// A subset's estimate, from the parent's statistics alone, is near what the subset then
+    /// keeps, table by table and in all: a `where` by the planner's estimate (planned as a role
+    /// of the estimate's own, gone after), children down from it, and the customers its orders
+    /// reference; it says which tables are kept whole, and a rule set over a lowered cap is
+    /// flagged. (Docker, as above.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs Docker"]
+    async fn subset_on_real_postgres_estimate_is_near_what_it_keeps() {
+        use roll_previews::ports::Brancher;
+        let (server, pg) = subset_parent(
+            "estimate",
+            "CREATE TABLE countries (code text PRIMARY KEY);
+             CREATE TABLE customers (id bigserial PRIMARY KEY, country text REFERENCES countries);
+             CREATE TABLE orders (id bigserial PRIMARY KEY, customer_id bigint NOT NULL REFERENCES customers, placed date NOT NULL);
+             CREATE TABLE order_items (order_id bigint REFERENCES orders, line int, PRIMARY KEY (order_id, line));
+             CREATE TABLE notes (id serial PRIMARY KEY);
+             INSERT INTO countries SELECT 'c' || i FROM generate_series(1, 50) i;
+             INSERT INTO customers (country) SELECT 'c' || (1 + i % 50) FROM generate_series(1, 2000) i;
+             INSERT INTO orders (customer_id, placed) SELECT 1 + abs(hashint4(i)) % 2000, date '2025-01-01' + i % 600 FROM generate_series(1, 20000) i;
+             INSERT INTO order_items SELECT o, l FROM generate_series(1, 20000) o, generate_series(1, 3) l;
+             INSERT INTO notes SELECT FROM generate_series(1, 500);
+             ANALYZE;",
+        )
+        .await;
+        let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({
+            "percent": 10,
+            "tables": { "public.orders": "where placed >= date '2025-01-01' + 540", "public.countries": "all", "public.notes": "none" },
+            "children": { "public.order_items": ["public.orders"] }
+        }))
+        .unwrap();
+        let stats = pg.subset_stats("proj", &rules).await.unwrap().expect("Postgres has subsets");
+        let estimate = roll_previews::subset::estimate(&stats, &rules).unwrap();
+        let su = server.connect("parent").await;
+        assert_eq!(rows(&su, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await, [["0"]], "the estimate's role is left");
+        drop(su);
+
+        pg.subset("proj", "pv-estimate", &rules, &[]).await.unwrap();
+        let branch = server.connect("pv_subset").await;
+        let mut kept = 0;
+        for t in ["countries", "customers", "orders", "order_items", "notes"] {
+            let got: f64 = rows(&branch, &format!("SELECT count(*) FROM {t}")).await[0][0].parse().unwrap();
+            kept += got as u64;
+            let e = estimate.tables.iter().find(|e| e.table == format!("public.{t}")).unwrap_or_else(|| panic!("no estimate for {t}: {estimate:?}"));
+            let near = if got == 0.0 { e.kept == 0 } else { (0.5..=2.0).contains(&(e.kept as f64 / got)) };
+            assert!(near, "{t}: estimated {} rows, the subset kept {got}: {estimate:?}", e.kept);
+            eprintln!("{t}: estimated {}, kept {got}", e.kept);
+        }
+        assert!((0.67..=1.5).contains(&(estimate.total as f64 / kept as f64)), "estimated {} rows in all, the subset kept {kept}", estimate.total);
+        let t = |n: &str| estimate.tables.iter().find(|e| e.table == n).unwrap();
+        assert!(t("public.countries").whole && !t("public.orders").whole && t("public.orders").own.is_some(), "{estimate:?}");
+        assert!(!estimate.over_cap && !estimate.over_deadline && estimate.max_rows == 10_000_000, "{estimate:?}");
+
+        let lowered = super::super::subset::Limits { statement: std::time::Duration::from_secs(60), deadline: std::time::Duration::from_secs(900), rows: 5_000 };
+        let stats = super::super::subset::TEST_LIMITS.scope(lowered, pg.subset_stats("proj", &rules)).await.unwrap().unwrap();
+        let over = roll_previews::subset::estimate(&stats, &rules).unwrap();
+        assert!(over.over_cap && over.max_rows == 5_000 && over.of_cap > 1.0, "{over:?}");
+    }
+
+    /// Removes the computes and networks a test's own pg-control made (labelled with its home).
+    struct PgControlComputes(String);
+
+    impl Drop for PgControlComputes {
+        fn drop(&mut self) {
+            let label = format!("label=roll.home={}", self.0);
+            for (list, rm) in [(["ps", "-a", "{{.Names}}"], &["rm", "-f"][..]), (["network", "ls", "{{.Name}}"], &["network", "rm"][..])] {
+                let Ok(out) = std::process::Command::new("docker").args(&list[..2]).args(["--filter", &label, "--format", list[2]]).output() else { continue };
+                let names: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(String::from).collect();
+                if !names.is_empty() {
+                    let _ = std::process::Command::new("docker").args(rm).args(&names).output();
+                }
+            }
+        }
+    }
+
+    /// roll's hosted fleet's path (#1691), through a real pg-control with `tenant_superuser` off:
+    /// connection strings name no login, the proxy refuses the superuser, and the operator's SQL
+    /// runs as the branch's own role. A subset signs in as roles of its own, and it and masking
+    /// run roll's superuser SQL in process ([`super::Su::Internal`]): the branch holds the rule's
+    /// rows with their foreign key, the masked column is masked, and no subset role is left.
+    /// (Docker: `cargo test -p rolld --bin rolld fleets_path -- --ignored`.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs Docker"]
+    async fn subset_and_masks_on_real_pg_control_take_the_fleets_path() {
+        use roll_previews::ports::Brancher;
+        let home = tempfile::Builder::new().prefix("rpv-fleet-").tempdir().unwrap();
+        let _computes = PgControlComputes(home.path().display().to_string());
+        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = api_listener.local_addr().unwrap();
+        let proxy_listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut config = pg_control::Config::local(home.path().to_path_buf());
+        config.public_port = proxy_listen.port();
+        config.learn_answers_at_start = false;
+        config.tenant_superuser = false;
+        let control = pg_control::Control::new(config).await.unwrap();
+        let router = pg_control::api::router(control.clone());
+        tokio::spawn(async move { axum::serve(api_listener, router).await });
+        let proxy = pg_proxy::Proxy::new(pg_control::api::proxy_router(control.clone()), pg_proxy::ProxyConfig { listen: proxy_listen, default_endpoint: None });
+        tokio::spawn(async move { proxy.serve().await });
+
+        let project = control.create_project("rpv-fleet", Some(18)).await.unwrap();
+        let main = control.branch_in(&project.id, "main").unwrap();
+        let main_ep = control.store.endpoint_for_branch(&main.id).unwrap().expect("main's endpoint").id;
+        control.ensure_running(&main_ep).await.unwrap();
+        let started = std::time::Instant::now();
+        while control.store.bases(&main.id).unwrap().is_empty() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(120), "no base image of main");
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let pg = super::Postgres(super::super::Api::new(api_addr), super::Su::Internal(control.clone()));
+        // The tenant's tables, made as the operator: as the branch's own role here.
+        let made = pg.0.post(&format!("/v1/endpoints/{main_ep}/query"), serde_json::json!({ "sql":
+            "CREATE TABLE customers (id int PRIMARY KEY, email text NOT NULL);
+             CREATE TABLE orders (id int PRIMARY KEY, customer_id int NOT NULL REFERENCES customers);
+             INSERT INTO customers SELECT i, 'person' || i || '@corp.example' FROM generate_series(1, 100) i;
+             INSERT INTO orders SELECT i, 1 + i % 100 FROM generate_series(1, 300) i;" })).await.unwrap();
+        assert_eq!(made["ran_as"], serde_json::json!(main.id), "{made}");
+
+        let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({ "tables": { "public.orders": "where id % 10 = 0", "public.customers": "0%" } })).unwrap();
+        let branch = pg.subset(&project.id, "pv-fleet", &rules, &[]).await.unwrap().r#ref;
+        let masks: std::collections::BTreeMap<String, String> = [("public.customers.email".to_string(), "email".to_string())].into();
+        pg.mask(&project.id, &branch, None, &masks, &[], &roll_previews::mask::Salt::new("rpv-fleet-salt")).await.unwrap();
+
+        let p = pg.0.get(&format!("/v1/projects/{}", project.id)).await.unwrap();
+        let of = |id: &str| p["branches"].as_array().unwrap().iter().find(|b| b["id"] == id).cloned().unwrap();
+        let branch_ep = of(&branch)["endpoint"]["id"].as_str().unwrap().to_string();
+        assert!(!of(&main.id)["connection_uri"].as_str().unwrap().contains('@'), "a connection string names a login: {p}");
+        let one = async |ep: &str, sql: &str| -> String {
+            let results = control.query(ep, sql, pg_control::SqlAs::Internal).await.unwrap();
+            results.last().and_then(|r| r.rows.first()).and_then(|r| r[0].clone()).unwrap_or_default()
+        };
+        // The rule's 30 orders and the 10 customers they reference, the key intact; nothing else.
+        assert_eq!(one(&branch_ep, "SELECT count(*) FILTER (WHERE id % 10 = 0) || '/' || count(*) FROM public.orders").await, "30/30");
+        assert_eq!(one(&branch_ep, "SELECT count(*) FROM public.customers").await, "10");
+        assert_eq!(one(&branch_ep, "SELECT count(*) FROM public.orders o WHERE NOT EXISTS (SELECT FROM public.customers c WHERE c.id = o.customer_id)").await, "0");
+        assert_eq!(one(&branch_ep, "SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND conrelid = 'public.orders'::regclass AND convalidated").await, "1");
+        // Masked on the branch only.
+        assert_eq!(one(&branch_ep, "SELECT count(*) FROM public.customers WHERE email NOT LIKE '%@example.invalid'").await, "0");
+        assert_eq!(one(&main_ep, "SELECT count(*) FROM public.customers WHERE email LIKE '%@corp.example'").await, "100");
+        // The subset's roles went, on both computes.
+        for ep in [&main_ep, &branch_ep] {
+            assert_eq!(one(ep, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await, "0", "a subset role is left on {ep}");
+        }
+        // The fleet's conditions: the superuser doesn't sign in through the proxy.
+        let mut su = tokio_postgres::Config::new();
+        su.host("127.0.0.1").port(proxy_listen.port()).user(pg_control::control::SUPERUSER).password(&project.password).dbname("main").options(format!("endpoint={main_ep}"));
+        let Err(refused) = su.connect(tokio_postgres::NoTls).await else { panic!("the superuser signed in through the proxy") };
+        assert!(refused.as_db_error().is_some_and(|e| e.message().contains("doesn't sign in from outside")), "{refused:?}");
     }
 }

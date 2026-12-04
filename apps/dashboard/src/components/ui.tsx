@@ -1,5 +1,5 @@
 import { DotField, HorizonMark } from "@roll/brand";
-import { Check, Copy, Eye, EyeOff } from "lucide-react";
+import { Check, Copy, Eye, EyeOff, RefreshCw } from "lucide-react";
 import { useEffect, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { ROLL_API } from "@/lib/roll-api";
 import { ago as since } from "@/lib/time";
@@ -184,6 +184,24 @@ export function ErrorNote({ error }: { error: string | null }) {
   if (!error) return null;
   return (
     <p className="rise mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">{error}</p>
+  );
+}
+
+/**
+ * A read that failed, said as a failure with a Retry (never an empty list or a missing panel):
+ * "Couldn't load deployments: <reason>". `className` places it (padding inside a panel).
+ */
+export function LoadError({ what, error, onRetry, className = "px-5 py-4" }: { what?: string; error: string; onRetry: () => void; className?: string }) {
+  return (
+    <div role="alert" className={`flex flex-wrap items-center justify-between gap-3 ${className}`}>
+      <p className="min-w-0 break-words text-[13px] text-danger">
+        {what && <>Couldn&apos;t load {what}: </>}
+        {error}
+      </p>
+      <button type="button" onClick={onRetry} className={btn}>
+        <RefreshCw className="size-3.5" strokeWidth={1.5} /> Retry
+      </button>
+    </div>
   );
 }
 
