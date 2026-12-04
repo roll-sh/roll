@@ -532,7 +532,7 @@ Ranked by what a person notices first. The top item is in progress.
    the files it edits: search's cluster list's id line, cut on a phone like storage's was (#1689),
    and the cluster page's `<pre>` that scrolls sideways but takes no focus (axe
    `scrollable-region-focusable`).
-2. **Enforce the Content-Security-Policy.** It's reported now (#XXXX), with no violation on the
+2. **Enforce the Content-Security-Policy.** It's reported now (#1784), with no violation on the
    main pages. Before switching `content-security-policy-report-only` to enforcing, drive what the
    first pass didn't: Redis's data browser (it fetches a database's REST URL), previews' replay
    frame, a public share, sign-in's OAuth hops, and `vite dev` (its own inline scripts may need the
@@ -679,7 +679,7 @@ Looked at and fixed on 2026-12-02:
   'strict-dynamic' lets what they load run), `connect-src` this origin, rolld's API and the product
   endpoints it hands out next to it, `object-src 'none'`, `base-uri` and `form-action 'self'`. Every
   main page, the agents popup and New project, dark and light: no violation, and with the policy
-  enforced through a proxy every page rendered (#XXXX).
+  enforced through a proxy every page rendered (#1784).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
