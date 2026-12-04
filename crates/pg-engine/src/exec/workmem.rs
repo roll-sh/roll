@@ -745,6 +745,12 @@ impl Blocks {
             self.allocated += size + self.hdr + CHUNK_HDR;
             return;
         }
+        self.alloc_in_block(size)
+    }
+
+    /// `alloc` of a chunk that is not past the context's chunk limit, whatever its size
+    /// with its header says (an aset.c chunk of the limit itself).
+    pub fn alloc_in_block(&mut self, size: i64) {
         if size > self.free {
             let mut b = self.next;
             self.next = (self.next * 2).min(self.max);
@@ -776,12 +782,52 @@ impl Blocks {
     }
 }
 
+/// A varlena datum's bytes as an aggregate's transition function is handed it and
+/// datumCopy copies it: with the short header it has in a tuple (`packed`: a column of the
+/// input) when it fits one, with a 4-byte header as an expression made it; a fixed-length
+/// value's bytes.
+pub fn datum_len(v: &Value, ty: &DataType, packed: bool, ctx: &super::ExecCtx) -> i64 {
+    let n = data_len(std::iter::once((v, ty)), ctx);
+    if !packed && ty.typlen() == -1 && n <= 127 { n + 3 } else { n }
+}
+
+/// What BuildTupleHashTable allocates in a HashAggregate's meta context before the bucket
+/// array's block, as aset.c chunks: the table and its simplehash, the copied descriptor
+/// (`natts` columns) and its slot, the hash and the equality expression of `ncols` keys
+/// (an ExprState, its steps in arrays of 16 doubling, a call's frame a key), and the
+/// table's ExprContext.
+pub fn table_structs(natts: usize, ncols: usize) -> i64 {
+    let (natts, ncols) = (natts.max(1) as i64, ncols as i64);
+    let steps = |n: i64| {
+        let (mut alloc, mut total) = (16, 0);
+        loop {
+            total += aset_chunk(64 * alloc);
+            if n <= alloc {
+                return total;
+            }
+            alloc *= 2;
+        }
+    };
+    let desc = aset_chunk(24 + 120 * natts);
+    let slot = aset_chunk(112 + 8 * natts + maxalign(natts));
+    let hash = 136 + steps(2 * ncols + 2) + 72 * ncols;
+    let eq = 136 + steps(3 * ncols + 3) + 72 * ncols + 72;
+    136 + 72 + desc + slot + hash + eq + 264
+}
+
 /// A HashAggregate's memory as nodeAgg counts it (hash_agg_check_limits): the meta context
-/// (the hash table's bucket array), the table context (each group's MinimalTuple with its
-/// per-group states) and the per-tuple context (by-reference transition values).
+/// (the hash table's structures and bucket array, and the table's expression context, a
+/// child with a first block of its own), the table context (each group's MinimalTuple with
+/// its per-group states) and the per-tuple context (by-reference transition values).
 #[derive(Clone, Debug)]
 pub struct HashAggMem {
     pub meta: i64,
+    /// The meta context's blocks (`table`): its own, with the table's structures and the
+    /// bucket arrays up to aset.c's chunk limit (one the table grew out of stays, on a free
+    /// list); the array's own block past the limit; the slots last counted.
+    own: Blocks,
+    big: i64,
+    slots: u64,
     pub entries: Blocks,
     pub tvals: Blocks,
     /// MAXALIGN(numtrans * sizeof(AggStatePerGroupData)), and the chunks a group's
@@ -793,7 +839,14 @@ pub struct HashAggMem {
     pub ngroups_limit: u64,
     /// hash_mem_peak.
     pub peak: i64,
+    /// The transition values' context: its chunk limit, and its freed chunks by size (8
+    /// bytes doubling), which the next value of that size takes (`swap`).
+    tval_limit: i64,
+    tfree: [u32; 11],
 }
+
+/// CreateStandaloneExprContext's per-tuple context under the meta context.
+const TABLE_EXPR_CONTEXT: i64 = 8192;
 
 impl HashAggMem {
     pub fn new(work_mem: i64, num_trans: usize, trans_chunks: Vec<i64>) -> HashAggMem {
@@ -802,8 +855,20 @@ impl HashAggMem {
         let w = (work_mem / 16).max(1) as u64;
         let max = (1u64 << (63 - w.leading_zeros())) as i64;
         let max = max.clamp(8192, 8 << 20);
+        // (aset.c's allocChunkLimit: a chunk with its header at most a quarter of a block.)
+        let mut tval_limit = SEPARATE_THRESHOLD;
+        while tval_limit + CHUNK_HDR > (max - 40) / 4 {
+            tval_limit >>= 1;
+        }
+        let mut own = Blocks::aset(8 << 20);
+        own.alloc(table_structs(1, 1));
         HashAggMem {
-            meta: 8192,
+            meta: own.allocated + TABLE_EXPR_CONTEXT,
+            own,
+            big: 0,
+            slots: 0,
+            tval_limit,
+            tfree: [0; 11],
             entries: Blocks::bump(max),
             tvals: Blocks::aset(max),
             additional: maxalign(16 * num_trans as i64),
@@ -815,10 +880,67 @@ impl HashAggMem {
         }
     }
 
-    /// The hash table's bucket array holds `slots` entries (SH_CREATE / SH_GROW).
+    /// The table is over an input of `natts` columns, grouped by `ncols` of them (before its
+    /// first `table`).
+    pub fn shape(&mut self, natts: usize, ncols: usize) {
+        self.own = Blocks::aset(8 << 20);
+        self.own.alloc(table_structs(natts, ncols));
+        self.meta = self.own.allocated + TABLE_EXPR_CONTEXT;
+    }
+
+    /// The hash table's bucket array holds `slots` entries (SH_CREATE / SH_GROW): a chunk of
+    /// the meta context's blocks up to aset.c's chunk limit, a block of its own past it (the
+    /// one it replaces freed).
+    #[inline]
     pub fn table(&mut self, slots: u64) {
+        if slots != self.slots {
+            self.array(slots);
+        }
+    }
+
+    #[inline(never)]
+    fn array(&mut self, slots: u64) {
+        self.slots = slots;
         let arr = slots as i64 * 16;
-        self.meta = 8192 + if arr > SEPARATE_THRESHOLD { arr + 48 } else if arr > 4096 { 8192 } else { 0 };
+        if arr > SEPARATE_THRESHOLD {
+            self.big = arr + 48;
+        } else {
+            self.own.alloc_in_block(aset_chunk(arr));
+        }
+        self.meta = self.own.allocated + TABLE_EXPR_CONTEXT + self.big;
+    }
+
+    /// A by-reference transition value of `new` bytes takes the place of one of `old` bytes
+    /// (none: the group's first), as ExecAggCopyTransValue does it: the new value copied
+    /// into the context, then the old one freed. A freed chunk goes to its size's free
+    /// list; a value past the chunk limit has a block of its own.
+    pub fn swap(&mut self, old: Option<i64>, new: i64) {
+        let class = |size: i64| (64 - ((size.max(8) - 1) as u64 >> 3).leading_zeros()) as usize;
+        if new > self.tval_limit {
+            self.tvals.allocated += maxalign(new) + 40 + CHUNK_HDR;
+        } else if self.tfree[class(new)] > 0 {
+            self.tfree[class(new)] -= 1;
+        } else {
+            let chunk = (8 << class(new)) + CHUNK_HDR;
+            if chunk <= self.tvals.free {
+                self.tvals.free -= chunk;
+            } else {
+                // (The rest of the block being filled goes to the free lists, AllocSetAlloc.)
+                let mut rest = self.tvals.free;
+                while rest >= 8 + CHUNK_HDR {
+                    let c = (60 - ((rest - CHUNK_HDR) as u64).leading_zeros()) as usize;
+                    self.tfree[c.min(10)] += 1;
+                    rest -= (8 << c.min(10)) + CHUNK_HDR;
+                }
+                self.tvals.free = 0;
+                self.tvals.alloc_in_block(chunk);
+            }
+        }
+        match old {
+            Some(o) if o > self.tval_limit => self.tvals.allocated -= maxalign(o) + 40 + CHUNK_HDR,
+            Some(o) => self.tfree[class(o)] += 1,
+            None => {}
+        }
     }
 
     pub fn total(&self) -> i64 {
@@ -847,6 +969,7 @@ impl HashAggMem {
     pub fn reset(&mut self) {
         self.entries.reset();
         self.tvals.reset();
+        self.tfree = [0; 11];
         self.ngroups = 0;
     }
 }
