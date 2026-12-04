@@ -694,6 +694,9 @@ pub struct Approval {
     /// not stored).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fresh_factor_required: bool,
+    /// Why it asked (docs/permissions.md, "Why it asked"): none on approvals made before roll kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_because: Option<crate::decided::AskedBecause>,
 }
 
 /// What deciding reads of an approval: state, expiry, approvers so far, grant, factors proved.
@@ -731,6 +734,8 @@ pub struct Ask<'a> {
     pub also: Option<&'a roll_auth::scope::Rule>,
     /// Why the flow guard asks, when it's the one asking ([`Approval::flow`]).
     pub flow: Option<&'a str>,
+    /// Why it asks ([`Approval::asked_because`]).
+    pub asked_because: crate::decided::AskedBecause,
 }
 
 /// An approved request runs within this long (and a decided one is shown this long).
@@ -1140,7 +1145,7 @@ pub(crate) fn name_rules(c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<(
 }
 
 const APPROVAL_COLUMNS: &str =
-    "id, grant_id, grant_name, product, action, resource, method, route, path, summary, args, tool, state, reason, created_at, decided_at, decided_by, expires_at, request_hash, environment, scope_path, scope_index, approved_by, also, scope_key, flow, fresh_factors";
+    "id, grant_id, grant_name, product, action, resource, method, route, path, summary, args, tool, state, reason, created_at, decided_at, decided_by, expires_at, request_hash, environment, scope_path, scope_index, approved_by, also, scope_key, flow, fresh_factors, asked_because";
 
 fn approval_row(r: &code_sql::Row<'_>) -> code_sql::Result<Approval> {
     let args: Option<String> = r.get(10)?;
@@ -1174,6 +1179,7 @@ fn approval_row(r: &code_sql::Row<'_>) -> code_sql::Result<Approval> {
         flow: r.get(25)?,
         fresh_factors: r.get::<_, Option<String>>(26)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         fresh_factor_required: false,
+        asked_because: r.get::<_, Option<String>>(27)?.and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
@@ -1296,7 +1302,8 @@ impl Store {
         // ...and the one secret key a lend's approval is about (`scope_key`).
         // ...and why the flow guard asked, when it did (`flow`).
         // ...and the fresh factor each approver proved, by approver (`fresh_factors`).
-        for col in ["environment", "scope_path", "scope_index", "approved_by", "also", "scope_key", "flow", "fresh_factors"] {
+        // ...and why it asked (`asked_because`, JSON).
+        for col in ["environment", "scope_path", "scope_index", "approved_by", "also", "scope_key", "flow", "fresh_factors", "asked_because"] {
             if !db.has_column("approvals", col)? {
                 db.add_column("approvals", col, "TEXT")?;
             }
@@ -3326,7 +3333,7 @@ fn insert_approval(c: &code_sql::Conn<'_>, id: &str, a: &Ask<'_>, now: i64) -> R
         return Err(Error::TooMany("this token has 50 approvals waiting: decide some first".into()));
     }
     c.execute(
-        &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL)"),
+        &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?)"),
         params![
             id,
             a.grant.id,
@@ -3348,7 +3355,8 @@ fn insert_approval(c: &code_sql::Conn<'_>, id: &str, a: &Ask<'_>, now: i64) -> R
             a.scope_index,
             a.also.and_then(|r| serde_json::to_string(r).ok()),
             a.scope_key,
-            a.flow
+            a.flow,
+            serde_json::to_string(&a.asked_because).ok()
         ],
     )?;
     Ok(())

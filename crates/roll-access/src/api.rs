@@ -1558,6 +1558,7 @@ async fn request_access(State(a): S, ext: Extensions, Json(r): Json<AccessReques
             wait_ms,
             also: None,
             flow: None,
+            asked_because: crate::decided::AskedBecause::only(crate::decided::AskKind::AccessRequest),
         })
     })
     .await?;

@@ -1221,6 +1221,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     ctx.about = lent.as_ref().map(|(p, _)| *p);
     // An agent asks a person first for what the policy says agents always ask about, whatever its
     // token allows; roll's unattended work for the grant is refused rather than asked.
+    let mut agent_asked = false;
     if outcome == Outcome::Allow && agent {
         let env = match &target {
             Target::One(r) => r.environment.clone(),
@@ -1228,6 +1229,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         };
         if policy.agent_asks(about, action, env.as_deref(), Some(now)) {
             outcome = Outcome::Ask;
+            agent_asked = true;
         }
     }
     // Daily quotas (docs/permissions.md, "Quotas"): a request the rules allow is counted against
@@ -1462,7 +1464,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 let via = ctx.mcp.as_ref().map(|m| format!(", tool {}", m.tool)).unwrap_or_default();
                 format!("{action} {p} {id}{at}{also} ({} {}{via})", ctx.method, row.route)
             });
-            let asked = Asked { headers: &parts.headers, path: original.path(), body: &bytes, request_hash, args: ctx.args.clone(), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(rule)), &unmet), flow: flow.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))) };
+            let asked_rule = crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(rule)), &unmet);
+            let asked = Asked { headers: &parts.headers, path: original.path(), body: &bytes, request_hash, args: ctx.args.clone(), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: asked_rule.clone(), flow: flow.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))), because: crate::decided::AskedBecause::gate(flow.is_some(), agent_asked, over_quota.is_some(), asked_rule) };
             match ask(&ctx, row, action, resource.clone(), asked).await {
                 Ok(a) => {
                     // What the person approved reaches the product too, for this request alone: a
@@ -2032,6 +2035,8 @@ struct Asked<'a> {
     rule: Option<crate::decided::Decided>,
     /// Over a daily quota: the quota in words and as JSON (crate::store::Over).
     quota: Option<(String, Value)>,
+    /// Why it asks (kept on the approval).
+    because: crate::decided::AskedBecause,
 }
 
 /// A secrets folder in the query that roll secrets would refuse (`//`, `/a//b`, `..`, too deep):
@@ -2049,7 +2054,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     if ctx.mcp.as_ref().is_some_and(|m| m.quiet || m.unattended) {
         return Err(Box::new(deny(StatusCode::FORBIDDEN, "would_ask", "this would ask a person, and roll's own work for a connection never does".into(), json!({}))));
     }
-    let Asked { headers, path, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary: lent_summary, also, rule: req_rule, flow, quota } = req;
+    let Asked { headers, path, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary: lent_summary, also, rule: req_rule, flow, quota, because } = req;
     let access = &ctx.access;
     let mut existing = headers.get(APPROVAL_HEADER).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string());
     // The same request again (a client retrying after the person opened the approval, an agent
@@ -2107,6 +2112,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
                     wait_ms,
                     also: also.as_ref(),
                     flow: why.as_deref(),
+                    asked_because: because,
                 })
             })
             .await

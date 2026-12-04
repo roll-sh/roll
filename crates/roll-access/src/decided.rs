@@ -75,6 +75,85 @@ pub enum Decided {
     },
 }
 
+/// Why an approval asked a person (docs/permissions.md, "Why it asked"): kept on the approval when
+/// it's made, so its card, its mail and `roll mcp approvals` say it. `rule` is the rule that asked,
+/// or allowed what something else then asked about ("Which rule decided"), when one did.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AskedBecause {
+    pub kind: AskKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<Decided>,
+}
+
+/// What made an approval ask. Two-person rules and a fresh second factor never make one ask: they
+/// are what deciding it takes (`gates`, `fresh_factor_required`), shown beside this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskKind {
+    /// One of the token's rules says `ask` for this.
+    Rule,
+    /// No rule allows it, and the token asks for anything else.
+    AskOtherwise,
+    /// The policy's `agents_ask`: an agent's call its token allows.
+    AgentsAsk,
+    /// The rule that allowed it used its daily quota.
+    OverQuota,
+    /// The flow guard (docs/mcp.md, "Flow guard").
+    FlowGuard,
+    /// The token asked for one more rule for a while ("Access requests").
+    AccessRequest,
+    /// A connection's client changed since its person consented ("When a client changes").
+    ClientChanged,
+    /// A person asked for a role for a while ("Time-boxed elevation for people").
+    Elevation,
+}
+
+impl AskKind {
+    /// Fixed words for mail, which never carries anyone's text (a rule's name or values are).
+    pub fn words(self) -> &'static str {
+        match self {
+            AskKind::Rule => "one of the token's rules asks a person for this",
+            AskKind::AskOtherwise => "the token's rules don't allow it, and the token asks a person for anything else",
+            AskKind::AgentsAsk => "roll's policy asks a person first when an agent does this",
+            AskKind::OverQuota => "the token used its daily quota for this",
+            AskKind::FlowGuard => "roll's flow guard holds an agent's call that sends data out after it read outside text and private data",
+            AskKind::AccessRequest => "the token asks for one more rule for a while",
+            AskKind::ClientChanged => "the connection's client changed since it was consented to",
+            AskKind::Elevation => "a person asks for a role for a while",
+        }
+    }
+}
+
+impl AskedBecause {
+    /// Why a request the gate holds asked: the flow guard, the policy's `agents_ask` (`agent`), a
+    /// spent quota, or else the rule that asked (none: the token asks for anything else).
+    pub fn gate(flow: bool, agent: bool, over_quota: bool, rule: Option<Decided>) -> Self {
+        let innermost = |mut d: &Decided| loop {
+            match d {
+                Decided::Unmet { rule: Some(r), .. } | Decided::OverQuota { rule: r, .. } => d = r,
+                _ => return d.clone(),
+            }
+        };
+        let kind = if flow {
+            AskKind::FlowGuard
+        } else if agent {
+            AskKind::AgentsAsk
+        } else if over_quota {
+            AskKind::OverQuota
+        } else if rule.as_ref().is_none_or(|d| matches!(innermost(d), Decided::AskOtherwise | Decided::Unmet { rule: None, .. })) {
+            AskKind::AskOtherwise
+        } else {
+            AskKind::Rule
+        };
+        AskedBecause { kind, rule }
+    }
+
+    /// Just the kind, for what no rule decides (an access request, a client's change, an elevation).
+    pub fn only(kind: AskKind) -> Self {
+        AskedBecause { kind, rule: None }
+    }
+}
+
 /// The constraint sets the call's arguments didn't meet, of the rules `within` one that would
 /// otherwise have decided `action` more permissively than `outcome` did: what kept them from
 /// deciding. Each set once. Empty for anything but a call of a tool.
