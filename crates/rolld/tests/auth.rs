@@ -63,6 +63,14 @@ async fn status_of(r: reqwest::Response) -> u16 {
     status
 }
 
+
+/// Whether `route` is `prefix` or a route under it, by whole path segments: `/v1/apps/hooks`
+/// covers `/v1/apps/hooks/{id}`, never `/v1/apps/hooksets`; a `prefix` ending in `/` (`/t/`) is
+/// the routes under it.
+fn under(route: &str, prefix: &str) -> bool {
+    let p = prefix.trim_end_matches('/');
+    (route == p && !prefix.ends_with('/')) || route.strip_prefix(p).is_some_and(|rest| rest.starts_with('/'))
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_control_plane_route_needs_the_operator_token() {
     let home = tempfile::tempdir().unwrap();
@@ -565,7 +573,6 @@ async fn every_control_plane_route_needs_the_operator_token() {
         ("/v1/previews/hooks", "previews' deploy hooks: the secret in the URL"),
         ("/v1/apps/unsubscribe", "a mail's one-click unsubscribe link: its signed token is the credential"),
         ("/v1/code/names", "public name lookups"),
-        ("/v1/apps/hooks", "deploy hooks: the secret in the URL"),
         ("/v1/accounts", "people's accounts: sign-in, sessions and invites are a person's, never a token's"),
         ("/v1/workspace/invites", "a person's own project invites: their session, never a token"),
         ("/v1/workspace/groups", "groups are the operator's and roll's admins' (a person's session lists its own); never a token's"),
@@ -584,10 +591,14 @@ async fn every_control_plane_route_needs_the_operator_token() {
         .lock()
         .unwrap()
         .iter()
-        .filter(|(h, r, class)| h == "api" && class == "none" && !UNSCOPED.iter().any(|(p, _)| r.starts_with(p)))
+        .filter(|(h, r, class)| h == "api" && class == "none" && !UNSCOPED.iter().any(|(p, _)| under(r, p)))
         .map(|(_, r, _)| r.clone())
         .collect();
     assert!(unscoped.is_empty(), "routes no scoped token can be classified for (add catalogue rows in roll-access): {unscoped:#?}");
+    // Each line still names a route rolld serves: a stale one would leave a route added under it
+    // later unclassified without a word.
+    let stale: Vec<_> = UNSCOPED.iter().filter(|(p, _)| !routes.iter().any(|(h, r, _)| h == "api" && under(r, p))).map(|(p, _)| *p).collect();
+    assert!(stale.is_empty(), "UNSCOPED lines that match no route rolld serves (remove them): {stale:?}");
     // roll-access reads a secret key (what `keys: [...]` rules reach) only from a path under
     // `…/secrets/{key}`: every secrets route naming a `{key}` is under it, or it says why its
     // `{key}` isn't a secret key here.

@@ -5001,6 +5001,14 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     let (s, refused) = d.call(t["token"].as_str().unwrap(), Method::POST, &review, Some(json!({ "verdict": "approve" }))).await;
     assert_eq!((s, refused["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{refused}");
     assert!(refused["url"].as_str().is_some_and(|u| u.ends_with(&format!("/dashboard/projects/{id}/secrets?env=production&tab=requests"))), "{refused}");
+    // Nor through roll's MCP server on her own session: an agent would act through her open session.
+    let (cookie, csrf) = ("roll_session=rls_usr_cy".to_string(), roll_auth::csrf_token("rls_usr_cy"));
+    let mut req = Request::builder().method(Method::POST).uri(&review).header("content-type", "application/json").header("cookie", &cookie).header("x-roll-csrf", &csrf).body(Body::from(json!({ "verdict": "approve" }).to_string())).unwrap();
+    req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "secrets_review".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+    let resp = d.router.clone().oneshot(req).await.unwrap();
+    let (s, body) = (resp.status(), resp.into_body().collect().await.unwrap().to_bytes());
+    let via_mcp: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    assert_eq!((s, via_mcp["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{via_mcp}");
     assert_eq!(d.as_user("usr_cy", Method::POST, &review, Some(json!({ "verdict": "approve" }))).await.0, StatusCode::OK, "a standing admin reviews");
     // The grant: standing rules apart, and nothing past `until`.
     let now = d.access.session_at("usr_bob", None, until - 1).unwrap();
