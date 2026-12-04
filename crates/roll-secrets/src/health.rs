@@ -304,7 +304,7 @@ impl Secrets {
         // Stored values of unprotected environments, by fingerprint: where a protected one's also is.
         // (environment, folder) of each: access is checked where the copy actually is.
         let mut unprotected: HashMap<&str, BTreeSet<(&str, &str)>> = HashMap::new();
-        for (env_id, at, _, fp, link, refs, .., tags) in &rows {
+        for (env_id, at, _, fp, link, refs, .., tags, _) in &rows {
             if let Some(e) = slug.get(env_id.as_str())
                 && !e.protected
                 && !config(tags)
