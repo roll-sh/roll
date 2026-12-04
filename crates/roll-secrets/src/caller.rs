@@ -98,7 +98,7 @@ impl Secrets {
             // A workload token an identity's login got is that identity in the audit log, and
             // reads as one: never past a freeze, whatever its rules.
             return Ok(match self.login_of(&g.id)? {
-                Some(identity) => Caller::acting(format!("identity:{identity}"), grants),
+                Some(identity) => Caller::acting(format!("identity:{identity}"), grants).login(&g.id),
                 // A connection its person signed in themselves (the consent screen, a device
                 // code they approved) is them for personal values too. A token they made
                 // (`rlt_…`), a machine client's, or an app their company's identity provider
