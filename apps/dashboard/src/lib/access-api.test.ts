@@ -319,6 +319,10 @@ describe("describeAlert", () => {
     });
     expect(describeAlert({ seq: 3, at: 0, kind: "checkup_finding", grant: "tok_b", name: "ci", why: "it never expires" }).text).toBe('"ci": it never expires.');
     expect(describeAlert({ seq: 4, at: 0, kind: "suspended", grant: "tok_c", name: "nightly", why: "review_missed" })).toEqual({ text: '"nightly" was suspended: its access review was missed.', grant: "tok_c" });
+    expect(describeAlert({ seq: 5, at: 0, kind: "unusual", grant: "tok_e", name: "agent", unusual: "action", why: "its first delete on postgres in 30 days", asks: true })).toEqual({
+      text: '"agent" did something unusual for it: its first delete on postgres in 30 days, so it asked a person.',
+      grant: "tok_e",
+    });
   });
 });
 

@@ -162,6 +162,7 @@ export type Problem = { key: string; problem: string };
 /** `plain`: keys that aren't credentials (tagged `plain`, and linked keys whose field is a host or a port): logs may show them; every other value is a secret. */
 /** `GET …/secrets/{key}/totp`: a TOTP key's code (a credential), valid until `expires_at` (ms: the end of its step). */
 export type Totp = { code: string; expires_at: number; period: number };
+/** Printed, logged or stringified (`console.log`, `util.inspect`, `JSON.stringify`, `String`), a `Values` the client returns names its keys only; read values through `values`. */
 export type Values = { values: Record<string, string>; problems: Problem[]; leases: string[]; dynamic: string[]; linked: string[]; links?: Linked[]; plain?: string[]; withheld?: string[]; sensitive?: string[]; followed?: Followed[]; placeholders?: Placeholder[]; digest?: string };
 /** What a watcher holds, for `POST …/values/delta`: its last answer's digest, basis and each key's stamp (`{}`: nothing held). */
 export type HeldValues = { digest?: string; basis?: string; stamps?: Record<string, string> };
@@ -647,7 +648,7 @@ export type Rfc2136Target = { server: string; zone: string; key_name: string; al
 export type PublicCert = { id: string; name: string; directory_url: string; domains: string[]; dns_provider: PublicCertDns; aws_role?: string; rfc2136?: Rfc2136Target; eab_kid?: string; rotate_days?: number; status: "pending" | "issued" | "failing"; serial?: string; not_after?: number; issued_at?: number; renews_at?: number; renewals_asked: number; renew_after?: number; last_error?: string; failed_at?: number; previous_serial?: string; revocations?: PublicCertRevocation[]; created_at: number; created_by: string };
 export type RevokeReason = "unspecified" | "keyCompromise" | "affiliationChanged" | "superseded" | "cessationOfOperation";
 /** A certificate roll revoked (a leak's, `keyCompromise`, or by hand), or is still asking the CA to (`pending`, with why it failed). */
-export type PublicCertRevocation = { serial: string; reason: RevokeReason; state: "revoked" | "pending"; asked_at: number; asked_by: string; revoked_at?: number; last_error?: string };
+export type PublicCertRevocation = { serial: string; reason: RevokeReason; state: "revoked" | "pending" | "held"; asked_at: number; asked_by: string; revoked_at?: number; last_error?: string };
 /** `serial`: `current` (the default: a new certificate is ordered at once) or `previous` (the one the last renewal replaced). */
 export type RevokePublicCert = { serial?: "current" | "previous"; reason?: RevokeReason };
 /** `directory_url`: Let's Encrypt (production or staging), ZeroSSL, Google Trust Services, or one the operator allows; `dns_credential`: the DNS provider's credential (Cloudflare: an API token with Zone DNS edit on the names' zones; Route 53: `ACCESS_KEY_ID:SECRET_ACCESS_KEY`; RFC 2136: the TSIG secret in base64), or for Route 53 `aws_role` instead (one of the project's AWS roles: no key kept); `rfc2136`: RFC 2136's server, zone and key (needed for it); `eab_*`: External Account Binding, for CAs that ask (ZeroSSL, Google); `rotate_days`: default two thirds of the certificate's lifetime, at most the lifetime less 14 days. */

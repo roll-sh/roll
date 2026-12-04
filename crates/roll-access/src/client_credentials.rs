@@ -9,8 +9,8 @@
 //! client from a wrong credential.
 //!
 //! A client that trusts an identity instead signs in with RFC 7523's `jwt-bearer` grant: its CI's
-//! own OIDC token as the `assertion`, and its `client_id` (a shared issuer's token names no roll
-//! client). The token is checked by roll-oidc, as roll secrets' workload identities' are, then
+//! own OIDC token as the `assertion`, and its `client_id`, or none (SEP-1933: the one client that
+//! trusts the token). The token is checked by roll-oidc, as roll secrets' workload identities' are, then
 //! against the client's subject and claims ([`federated`]).
 
 use crate::{Access, Error, hash};
@@ -207,65 +207,100 @@ fn check_resource(a: &Access, f: &HashMap<String, String>) -> Result<String, Err
     Ok(api)
 }
 
+/// An identity's issuer, audience and pinned keys: what one signature check covers.
+type Checked = (String, String, Option<String>);
+
 /// The token for a trusted machine client's `jwt-bearer` grant: its CI's OIDC token checked
 /// against the identity it trusts (or, after a rotation that kept it, the one before).
+///
+/// `client_id` may be left out, as SEP-1933 (Workload Identity Federation) has it: a workload
+/// presents its platform's token and nothing else. Every live client trusting an identity from the
+/// token's issuer is then checked, and exactly one must trust it; when more than one does, the
+/// request names the one it signs in as.
 pub async fn federated(a: Arc<Access>, f: &HashMap<String, String>, ip: Option<std::net::IpAddr>) -> Result<(crate::store::Grant, String), Error> {
-    check_resource(&a, f)?;
+    let api = check_resource(&a, f)?;
     let read_only = read_only_scope(f)?;
     let get = |k: &str| f.get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-    let client_id = get("client_id").ok_or_else(|| Error::OAuth("invalid_request", "client_id names the machine client this token signs in as".into()))?;
-    let assertion = get("assertion").ok_or_else(|| Error::OAuth("invalid_request", "assertion is the CI's OIDC token".into()))?;
+    let named = get("client_id");
+    let assertion = get("assertion").ok_or_else(|| Error::OAuth("invalid_request", "assertion is the workload's OIDC token".into()))?;
     tokio::task::spawn_blocking(move || {
         let refused = |why: String| Error::OAuth("invalid_grant", why);
-        let client = a.store.machine_client(&client_id)?.ok_or_else(|| refused("no machine client trusts this token".into()))?;
-        let identities: Vec<crate::store::TrustedIdentity> = [&client.oidc, &client.old_oidc].into_iter().flatten().filter_map(|o| serde_json::from_str(o).ok()).collect();
-        if identities.is_empty() {
-            return Err(refused("no machine client trusts this token".into()));
-        }
         let jwt = roll_oidc::Jwt::parse(&assertion).map_err(|e| refused(e.to_string()))?;
+        let candidates = match &named {
+            Some(id) => a.store.machine_client(id)?.map(|c| vec![(id.clone(), c)]).unwrap_or_default(),
+            None => a.store.machine_clients_trusting(jwt.str("iss").unwrap_or_default())?,
+        };
+        if candidates.len() > crate::store::MAX_TRUSTING {
+            return Err(refused(format!("more than {} machine clients trust this issuer: name the one to sign in as with client_id", crate::store::MAX_TRUSTING)));
+        }
+        // roll's own audience (the default) is its authorization server, which RFC 7523 lets a
+        // token name by its issuer (with or without a trailing `/`) or its token endpoint.
+        let (with_slash, endpoint) = (format!("{api}/"), format!("{api}/v1/access/oauth/token"));
         let now_s = code_sql::now_ms() / 1000;
         let fetch = a.oidc_fetch.get().map(|f| f.as_ref() as &dyn roll_oidc::Fetch);
-        let mut why = String::new();
-        for i in &identities {
-            // The shared-issuer rule again, at every sign-in: an identity stored before roll-oidc
-            // knew a spelling of a shared issuer (#1650), or a new shared issuer, never lets
-            // another tenant's runs in.
-            if let Err(e) = roll_oidc::check_identity(&i.issuer, &i.subject, &i.claims) {
-                why = format!("this client's trusted identity no longer passes roll's rules ({e}); an admin saves it again");
-                continue;
-            }
-            match a.oidc_keys.verify(fetch, i.jwks.as_deref(), &jwt, &i.issuer, &i.audience, now_s) {
-                Ok(()) => {}
-                // The issuer's keys couldn't be had: say so, it's not the token's fault.
-                Err(e @ (roll_oidc::Error::Unavailable(_) | roll_oidc::Error::Fetch(_) | roll_oidc::Error::Off)) => {
-                    why = format!("its issuer's keys couldn't be checked: {e}");
+        // Clients sharing an issuer, audience and keys share one signature check.
+        let mut checked: Vec<(Checked, Result<(), String>)> = Vec::new();
+        let mut why = String::from("no machine client trusts this token");
+        let mut matched: Vec<(String, crate::store::MachineClient, crate::store::TrustedIdentity)> = Vec::new();
+        for (client_id, client) in candidates {
+            let identities: Vec<crate::store::TrustedIdentity> = [&client.oidc, &client.old_oidc].into_iter().flatten().filter_map(|o| serde_json::from_str(o).ok()).collect();
+            let mut trusted = None;
+            for i in identities {
+                // The shared-issuer rule again, at every sign-in: an identity stored before roll-oidc
+                // knew a spelling of a shared issuer (#1650), or a new shared issuer, never lets
+                // another tenant's runs in.
+                if let Err(e) = roll_oidc::check_identity(&i.issuer, &i.subject, &i.claims) {
+                    why = format!("this client's trusted identity no longer passes roll's rules ({e}); an admin saves it again");
                     continue;
                 }
-                Err(e) => {
-                    why = e.to_string();
+                let key = (i.issuer.clone(), i.audience.clone(), i.jwks.clone());
+                let verdict = match checked.iter().find(|(k, _)| *k == key) {
+                    Some((_, v)) => v.clone(),
+                    None => {
+                        let audiences: Vec<&str> = if i.audience.trim_end_matches('/') == api { vec![api.as_str(), with_slash.as_str(), endpoint.as_str()] } else { vec![i.audience.as_str()] };
+                        let v = match a.oidc_keys.verify_any(fetch, i.jwks.as_deref(), &jwt, &i.issuer, &audiences, now_s) {
+                            Ok(()) => Ok(()),
+                            // The issuer's keys couldn't be had: say so, it's not the token's fault.
+                            Err(e @ (roll_oidc::Error::Unavailable(_) | roll_oidc::Error::Fetch(_) | roll_oidc::Error::Off)) => Err(format!("its issuer's keys couldn't be checked: {e}")),
+                            Err(e) => Err(e.to_string()),
+                        };
+                        checked.push((key, v.clone()));
+                        v
+                    }
+                };
+                if let Err(e) = verdict {
+                    why = e;
                     continue;
                 }
+                if !roll_oidc::wildcard(&i.subject, jwt.str("sub").unwrap_or_default()) {
+                    why = "the token's subject isn't the one this client trusts".into();
+                    continue;
+                }
+                if let Some(k) = jwt.unmatched(&i.claims) {
+                    why = format!("the token's {k} isn't the one this client trusts");
+                    continue;
+                }
+                trusted = Some(i);
+                break;
             }
-            let sub = jwt.str("sub").unwrap_or_default();
-            if !roll_oidc::wildcard(&i.subject, sub) {
-                why = "the token's subject isn't the one this client trusts".into();
-                continue;
+            if let Some(i) = trusted {
+                matched.push((client_id, client, i));
             }
-            if let Some(k) = jwt.unmatched(&i.claims) {
-                why = format!("the token's {k} isn't the one this client trusts");
-                continue;
-            }
-            // Counted only once a token checks out: anyone can send junk naming a client, and
-            // that mustn't lock its CI out. This caps what a valid identity mints.
-            if !a.sign_ins.allow(&client_id, SIGN_INS_PER_MINUTE) {
-                return Err(Error::TooMany(format!("at most {SIGN_INS_PER_MINUTE} sign-ins a minute for one machine client")));
-            }
-            let made = a.store.issue_client_access(&client.grant_id, &client_id, client.generation, read_only)?;
-            // Which CI run it was: the token's subject (`repo:acme/web:ref:…`), never the token.
-            audit_sign_in(&a, &made.0, &client_id, json!({ "by": client_id, "credential": "oidc", "issuer": i.issuer, "subject": sub, "read_only": read_only }), ip);
-            return Ok(made);
         }
-        Err(refused(why))
+        if matched.len() > 1 {
+            return Err(refused(format!("{} machine clients trust this token: name the one to sign in as with client_id", matched.len())));
+        }
+        let Some((client_id, client, i)) = matched.pop() else { return Err(refused(why)) };
+        // Counted only once a token checks out: anyone can send junk naming a client, and that
+        // mustn't lock its CI out. This caps what a valid identity mints.
+        if !a.sign_ins.allow(&client_id, SIGN_INS_PER_MINUTE) {
+            return Err(Error::TooMany(format!("at most {SIGN_INS_PER_MINUTE} sign-ins a minute for one machine client")));
+        }
+        let made = a.store.issue_client_access(&client.grant_id, &client_id, client.generation, read_only)?;
+        // Which CI run it was: the token's subject (`repo:acme/web:…`), never the token.
+        let sub = jwt.str("sub").unwrap_or_default();
+        audit_sign_in(&a, &made.0, &client_id, json!({ "by": client_id, "credential": "oidc", "issuer": i.issuer, "subject": sub, "read_only": read_only, "named": named.is_some() }), ip);
+        Ok(made)
     })
     .await
     .map_err(|e| Error::Internal(e.to_string()))?

@@ -1838,6 +1838,13 @@ both NextGen prices only through its Example 10's arithmetic (608 search OCU-hou
 100 GB-months for $30.00). The older always-on comparison (one OCU around the clock) is gone. The always-on
 alternatives bill the hours the cluster existed.
 
+Background merges aren't metered: neither their CPU nor the memory they reserve is billed (the
+resident size above leaves it out). They are roll's cost. When merges keep up with sustained
+indexing they take about a third of the indexing CPU: 105 µs a document against 68 on one merge
+thread (docs/benchmarks/search.md, "Merge threads"). What bounds how much of a node one person
+drives is the merge budget's fairness rule (architecture.md, "Write path"). Whether merges
+should be billed is a pricing decision that is still open.
+
 ## Tests
 
 ```sh
@@ -1925,9 +1932,12 @@ Then:
 - the size ceiling's follow-ups (gap 5; measured in docs/benchmarks/search.md, "Size ceiling":
   one shard to 65.9M documents / 9.7 GiB on 4 cores, nothing broke; segments pile up past ~20,000
   docs/s a shard):
-  - persistent shards merging on more than one thread, with a fleet fairness rule
-    (`persist/mod.rs` `merge_threads: 1`; 4 threads held 21–172 segments where 1 reached 2,100
-    at 4 GiB);
+  - persistent shards merging on more than one thread, with a fleet fairness rule: in review
+    (#1677: a node pool of `cores / 2` threads beside each merging shard's own, split by payer,
+    tenant, cluster and shard, with merge memory reserved (within 1.0× of a 2^18-document
+    merge's measured peak), own threads capped per node, failed merges backing off, and
+    `_forcemerge` off the async workers; docs/search/architecture.md, "Write path"; at 1 GiB,
+    14–50 segments against 308–461 on one thread);
   - searches ahead of bulk work on a busy node (a top-10 match: 91 ms at 20,000 docs/s, 2.4 ms
     idle);
   - then the same runs on S3 and with several shards and tenants;

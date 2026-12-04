@@ -775,6 +775,13 @@ impl LinkProvider for Provider {
         Ok(())
     }
 
+    /// `reveal` and `write` on the whole project, as a CA's link asks: its key is the one every
+    /// environment that links it serves (production's names, publicly trusted), so a writer of
+    /// one environment never reads it through a link of their own. A `confirm` is no stand-in.
+    fn link_needs(&self, _: &Link, _: &str) -> Result<Option<crate::links::LinkNeeds>> {
+        Ok(Some(crate::links::LinkNeeds { actions: &[Action::Reveal, Action::Write], in_env: false }))
+    }
+
     /// The registration renews on its own schedule; a link only takes what it has.
     fn check(&self, link: &Link) -> Result<()> {
         if link.options.contains_key("rotate_days") || link.options.contains_key("rotate_window") {
@@ -1018,17 +1025,18 @@ impl Secrets {
 
     /// Revocations of certificates that haven't ended, by registration, newest first.
     fn revocations(&self, project: &str, id: Option<&str>, now: i64) -> Result<BTreeMap<String, Vec<Revocation>>> {
-        type R = (String, String, String, i64, String, Option<i64>, Option<String>);
+        type R = (String, String, String, i64, String, Option<i64>, Option<String>, bool);
         let rows: Vec<R> = self.db.read(|c| {
             c.query(
-                "SELECT cert_id, serial, reason, asked_at, asked_by, revoked_at, last_error FROM public_cert_revocations WHERE project_id = ? AND (? = '' OR cert_id = ?) AND not_after > ? ORDER BY asked_at DESC, serial",
+                "SELECT cert_id, serial, reason, asked_at, asked_by, revoked_at, COALESCE(held, last_error), CASE WHEN held IS NULL THEN 0 ELSE 1 END FROM public_cert_revocations WHERE project_id = ? AND (? = '' OR cert_id = ?) AND not_after > ? ORDER BY asked_at DESC, serial",
                 params![project, id.unwrap_or_default(), id.unwrap_or_default(), now],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get::<_, i64>(7)? != 0)),
             )
         })?;
         let mut out: BTreeMap<String, Vec<Revocation>> = BTreeMap::new();
-        for (cert, serial, reason, asked_at, asked_by, revoked_at, last_error) in rows {
-            let state = if revoked_at.is_some() { "revoked" } else { "pending" };
+        for (cert, serial, reason, asked_at, asked_by, revoked_at, last_error, held) in rows {
+            // `held`: a leak's, waiting for an admin's `…/revoke` (`last_error` says why).
+            let state = if revoked_at.is_some() { "revoked" } else if held { "held" } else { "pending" };
             out.entry(cert).or_default().push(Revocation { serial, reason: RevokeReason::parse(&reason).unwrap_or_default(), state, asked_at, asked_by, revoked_at, last_error: last_error.filter(|_| revoked_at.is_none()) });
         }
         Ok(out)
@@ -1245,7 +1253,7 @@ impl Secrets {
             other => return Err(Error::BadRequest(format!("serial is current or previous, not {other:?}"))),
         };
         let reason = req.reason.unwrap_or_default();
-        let revoked = self.revoke_serial(project, id, &serial, reason, caller);
+        let revoked = self.revoke_serial(project, id, &serial, reason, caller, None);
         // A revoked certificate in use is a broken one: its replacement comes at once.
         if which == "current" {
             self.request_renewal(project, id, caller, Renewal::Revocation)?;
@@ -1256,8 +1264,11 @@ impl Secrets {
 
     /// Revoke registration `id`'s certificate `serial` (its current or previous one): asked for
     /// in a write (once: asking again for one revoked is a no-op), then claimed and sent to the CA
-    /// outside it. `Ok`: revoked. An error leaves it pending: the job asks again.
-    pub(crate) fn revoke_serial(&self, project: &str, id: &str, serial: &str, reason: RevokeReason, caller: &Caller) -> Result<()> {
+    /// outside it. `Ok`: revoked. An error leaves it pending: the job asks again. `hold` (why):
+    /// kept, not sent, until an admin asks for it (`…/revoke`, which sends a held one): a leak
+    /// reported by someone who may not link the certificate.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn revoke_serial(&self, project: &str, id: &str, serial: &str, reason: RevokeReason, caller: &Caller, hold: Option<&str>) -> Result<()> {
         let ca = self.public_ca()?.clone();
         let dek = self.project(project)?;
         let r = self.public_cert_row(project, id)?;
@@ -1280,15 +1291,25 @@ impl Secrets {
         let der = leaf_der(&s.certificate)?;
         let by = caller.did().to_string();
         self.db.write(|c| {
+            // A held one is sent once someone asks without holding it (an admin's `…/revoke`).
             let n = c.execute(
-                "INSERT INTO public_cert_revocations (cert_id, serial, project_id, directory, certificate, not_after, reason, asked_by, asked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (cert_id, serial) DO NOTHING",
-                params![id, serial, project, r.directory, der, not_after, reason.as_str(), by, now],
+                "INSERT INTO public_cert_revocations (cert_id, serial, project_id, directory, certificate, not_after, reason, asked_by, asked_at, held) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (cert_id, serial) DO UPDATE SET held = NULL, reason = excluded.reason, asked_by = excluded.asked_by, asked_at = excluded.asked_at
+                 WHERE public_cert_revocations.held IS NOT NULL AND excluded.held IS NULL",
+                params![id, serial, project, r.directory, der, not_after, reason.as_str(), by, now, hold],
             )?;
             if n == 1 {
-                audit::record(c, self.keys()?, project, caller, "public_cert.revoke", None, None, &[], &format!("asked to revoke public certificate {}'s certificate {serial} ({})", r.name, reason.as_str()), now)?;
+                let summary = match hold {
+                    Some(why) => format!("held the revocation of public certificate {}'s certificate {serial} for an admin: {why}", r.name),
+                    None => format!("asked to revoke public certificate {}'s certificate {serial} ({})", r.name, reason.as_str()),
+                };
+                audit::record(c, self.keys()?, project, caller, "public_cert.revoke", None, None, &[], &summary, now)?;
             }
             Ok::<_, Error>(())
         })?;
+        if hold.is_some() {
+            return Ok(());
+        }
         match self.send_revocation(ca.as_ref(), id, serial)? {
             Sent::Revoked | Sent::Held => Ok(()),
             Sent::Failed(why) => Err(Error::Link(format!("the CA didn't revoke public certificate {}'s certificate {serial} yet (roll asks again every few minutes): {why}", r.name))),
@@ -1304,7 +1325,7 @@ impl Secrets {
             let p: Option<Pending> = c
                 .query_row("SELECT project_id, directory, certificate, reason, revoked_at FROM public_cert_revocations WHERE cert_id = ? AND serial = ?", [id, serial], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?)))
                 .optional()?;
-            let claimed = c.execute("UPDATE public_cert_revocations SET claimed_until = ? WHERE cert_id = ? AND serial = ? AND revoked_at IS NULL AND (claimed_until IS NULL OR claimed_until <= ?)", params![now + CLAIM_MS, id, serial, now])? == 1;
+            let claimed = c.execute("UPDATE public_cert_revocations SET claimed_until = ? WHERE cert_id = ? AND serial = ? AND revoked_at IS NULL AND held IS NULL AND (claimed_until IS NULL OR claimed_until <= ?)", params![now + CLAIM_MS, id, serial, now])? == 1;
             Ok::<_, Error>(p.filter(|p| p.4.is_some() || claimed))
         })?;
         let Some((project, directory, der, reason, revoked_at)) = pending else { return Ok(Sent::Held) };
@@ -1347,7 +1368,7 @@ impl Secrets {
         let due: Vec<(String, String, String, bool)> = self.db.read(|c| {
             c.query(
                 &format!(
-                    "SELECT cert_id, serial, project_id, CASE WHEN failed_at IS NULL THEN 0 ELSE 1 END FROM public_cert_revocations WHERE revoked_at IS NULL AND not_after > ? AND (claimed_until IS NULL OR claimed_until <= ?) AND (failed_at IS NULL OR failed_at <= ?) AND {} ORDER BY asked_at LIMIT 5",
+                    "SELECT cert_id, serial, project_id, CASE WHEN failed_at IS NULL THEN 0 ELSE 1 END FROM public_cert_revocations WHERE revoked_at IS NULL AND held IS NULL AND not_after > ? AND (claimed_until IS NULL OR claimed_until <= ?) AND (failed_at IS NULL OR failed_at <= ?) AND {} ORDER BY asked_at LIMIT 5",
                     crate::deleted::live("project_id")
                 ),
                 params![now, now, now - REVOKE_RETRY_MS],

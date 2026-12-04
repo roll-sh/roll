@@ -160,7 +160,7 @@ func (f *fakeRolld) gatewaySub(r *http.Request, id, sub string, b map[string]any
 // The gateway as code: a stdio server registered in a project (its credential sent once, never
 // in the state) and changed in place; an upstream's tools pinned by the hashes in the
 // configuration (one with findings only with their digest), one curated with argument
-// constraints, a hook whose secret goes to a file and never the state, and recording. Each is
+// constraints, a hook whose secret goes to a file and never the state, recording and masking. Each is
 // adopted by import. When the upstream changes a definition the plan shows it, and applying the
 // reviewed hash is refused until the configuration names the new one.
 func TestMcpGatewayAsCode(t *testing.T) {
@@ -216,6 +216,10 @@ resource "roll_mcp_upstream_recording" "pay" {
   upstream       = roll_mcp_upstream.pay.id
   retention_days = 7
 }
+resource "roll_mcp_upstream_mask" "pay" {
+  upstream = roll_mcp_upstream.pay.id
+  kinds    = ["card", "iban"]
+}
 `, srv.URL, version, hosts, searchHash, secretFile)
 	}
 	held := func(check func(files, pay map[string]any, pins map[string]*fakePin) error) resource.TestCheckFunc {
@@ -270,6 +274,9 @@ resource "roll_mcp_upstream_recording" "pay" {
 						if pay["recording"].(map[string]any)["retention_days"] != float64(7) {
 							return fmt.Errorf("recording %v", pay["recording"])
 						}
+						if fmt.Sprint(pay["mask"]) != "[card iban]" {
+							return fmt.Errorf("mask %v", pay["mask"])
+						}
 						text, err := os.ReadFile(secretFile)
 						if info, _ := os.Stat(secretFile); err != nil || string(text) != "whsec_fake_1\n" || info.Mode().Perm() != 0o600 {
 							return fmt.Errorf("secret file %q, %v", text, err)
@@ -298,6 +305,7 @@ resource "roll_mcp_upstream_recording" "pay" {
 			{ResourceName: "roll_mcp_tool_curation.refund", ImportState: true, ImportStateId: "mcpu_2/refund", ImportStateVerify: true},
 			{ResourceName: "roll_mcp_upstream_hook.pay", ImportState: true, ImportStateId: "mcpu_2", ImportStateVerify: true, ImportStateVerifyIgnore: []string{"url", "secret_file"}},
 			{ResourceName: "roll_mcp_upstream_recording.pay", ImportState: true, ImportStateId: "mcpu_2", ImportStateVerify: true},
+			{ResourceName: "roll_mcp_upstream_mask.pay", ImportState: true, ImportStateId: "mcpu_2", ImportStateVerify: true},
 			{
 				// The upstream changes search's definition: the plan shows the hash it lists now.
 				PreConfig: func() {
