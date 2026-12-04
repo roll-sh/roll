@@ -588,6 +588,12 @@ impl Secrets {
         db.add_column("syncs", "checked_at", "INTEGER")?;
         // What a certificate sync's target calls what it pushed (syncs.rs).
         db.add_column("syncs", "remote_id", "TEXT")?;
+        // A push's claim (syncs.rs, `Claim`): its generation fences what it records; a push that
+        // lost its claim after sending counts in `lost`, and the next push sends everything again
+        // until one records having seen it (`lost_seen`).
+        db.add_column("syncs", "generation", "INTEGER NOT NULL DEFAULT 0")?;
+        db.add_column("syncs", "lost", "INTEGER NOT NULL DEFAULT 0")?;
+        db.add_column("syncs", "lost_seen", "INTEGER NOT NULL DEFAULT 0")?;
         // Syncs a change marked due (checked_at NULL), found every couple of seconds (syncs.rs).
         db.ensure_schema("CREATE INDEX IF NOT EXISTS syncs_due ON syncs (retry_at) WHERE checked_at IS NULL;")?;
         db.add_column("leases", "path", "TEXT")?;

@@ -284,7 +284,8 @@ impl Access {
         self.store.audit(&e);
     }
 
-    fn recording_row(&self, route: &str, upstream: &str, record: Option<&str>, by: &str, detail: serde_json::Value) -> crate::store::AuditEvent {
+    /// An audit row of a change to an upstream's settings (source `gateway`, decision `changed`).
+    pub(crate) fn recording_row(&self, route: &str, upstream: &str, record: Option<&str>, by: &str, detail: serde_json::Value) -> crate::store::AuditEvent {
         let mut args = serde_json::json!({ "by": by });
         if let (Some(a), Some(d)) = (args.as_object_mut(), detail.as_object()) {
             a.extend(d.clone());

@@ -14,7 +14,7 @@ import (
 
 // roll_access_simulation: what a proposed change would do to the last days' requests
 // (POST /v1/access/simulate, an admin's), so a plan can refuse a change that would cut off
-// traffic: a token's new rules, or the policy's never, agents_ask or flow_guard. roll replays its
+// traffic: a token's new rules, or the policy's never, agents_ask, flow_guard or unusual. roll replays its
 // own audit log through its own evaluator; nothing here decides anything.
 type accessSimulationDataSource struct{ c *client }
 
@@ -48,7 +48,7 @@ func (d *accessSimulationDataSource) Schema(_ context.Context, _ datasource.Sche
 		Attributes: map[string]schema.Attribute{
 			"token":    schema.StringAttribute{Optional: true, Description: "The token whose rules change (tok_…), with rules."},
 			"rules":    schema.StringAttribute{Optional: true, Description: "Its new rules, as JSON (roll_token's rules)."},
-			"policy":   schema.StringAttribute{Optional: true, Description: "A policy change, as JSON: any of never, agents_ask and flow_guard, each replacing the policy's."},
+			"policy":   schema.StringAttribute{Optional: true, Description: "A policy change, as JSON: any of never, agents_ask, flow_guard and unusual, each replacing the policy's."},
 			"days":     schema.Int64Attribute{Optional: true, Description: "Days of requests to replay (1-90; 7 when left out)."},
 			"max":      schema.Int64Attribute{Optional: true, Description: "Requests to read at most (5,000 when left out)."},
 			"replayed": count("Requests replayed."),

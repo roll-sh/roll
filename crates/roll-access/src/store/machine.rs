@@ -83,6 +83,9 @@ const LIVE: &str = "FROM oauth_clients o JOIN grants g ON g.id = o.grant_id \
      WHERE o.id = ? AND o.confidential = 1 AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > ?) \
      AND (g.pending IS NULL OR g.pending = 0) AND (g.not_before IS NULL OR g.not_before <= ?)";
 
+/// The most machine clients a sign-in that names none is checked against (they share an issuer).
+pub const MAX_TRUSTING: usize = 1000;
+
 /// A machine client's secret prefix (with a checksum, as every roll secret has).
 pub const CLIENT_SECRET_PREFIX: &str = "rlc_";
 
@@ -178,6 +181,30 @@ impl Store {
             c.execute("INSERT INTO client_jtis (client_id, jti, expires_at) VALUES (?, ?, ?) ON CONFLICT (client_id, jti) DO NOTHING", params![client_id, jti, expires_at])
         })?;
         Ok(n == 1)
+    }
+
+    /// The live machine clients that trust an identity from `issuer` (their current one, or the one
+    /// before a rotation while it still works), one more than [`MAX_TRUSTING`] at most: a `jwt-bearer` sign-in
+    /// that names no client is checked against each (SEP-1933 needs no client registration).
+    pub fn machine_clients_trusting(&self, issuer: &str) -> Result<Vec<(String, MachineClient)>> {
+        type Row = (String, String, i64, Option<String>, Option<String>);
+        let now = code_sql::now_ms();
+        let rows: Vec<Row> = self.db.read(|c| {
+            c.query(
+                "SELECT o.id, g.id, o.generation, o.oidc, CASE WHEN o.old_until > ? THEN o.old_oidc END FROM oauth_clients o JOIN grants g ON g.id = o.grant_id \
+                 WHERE o.confidential = 1 AND (o.oidc IS NOT NULL OR o.old_oidc IS NOT NULL) AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > ?) \
+                 AND (g.pending IS NULL OR g.pending = 0) AND (g.not_before IS NULL OR g.not_before <= ?) ORDER BY o.created_at",
+                params![now, now, now],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+        })?;
+        let from = |o: &Option<String>| o.as_deref().and_then(|o| serde_json::from_str::<TrustedIdentity>(o).ok()).is_some_and(|i| i.issuer.trim_end_matches('/') == issuer.trim_end_matches('/'));
+        Ok(rows
+            .into_iter()
+            .filter(|(_, _, _, oidc, old)| from(oidc) || from(old))
+            .take(MAX_TRUSTING + 1)
+            .map(|(id, grant_id, generation, oidc, old_oidc)| (id, MachineClient { grant_id, generation, secret_hash: None, jwk: None, old_secret_hash: None, old_jwk: None, oidc, old_oidc }))
+            .collect())
     }
 
     /// The machine clients, newest first.

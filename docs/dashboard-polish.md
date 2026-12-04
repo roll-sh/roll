@@ -528,17 +528,26 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Enforce the Content-Security-Policy.** It's reported now (#1784), with no violation on the
-   main pages. Before switching `content-security-policy-report-only` to enforcing, drive what the
-   first pass didn't: Redis's data browser (it fetches a database's REST URL), previews' replay
-   frame, a public share, sign-in's OAuth hops, and `vite dev` (its own inline scripts may need the
-   policy off there).
-2. **What else every page carries**, now that motion is gone: by source over Home's first load,
-   React's DOM (202 KiB minified), Base UI (79), the router (58) and seroval (23, hydration) are the
-   framework. What's ours: `access-api` (24), `agents-api` (21) and `apps-api` (21) whole for a
-   call or two each, the agents client's automations, Linear and integrations clients (12), and
-   `search-api`'s relevance tooling (`search-analytics` → `search-relevance`, 5; waits on #1683,
-   which edits those files). Measure with `tools/srctop.cjs` and `tools/srcdiff.cjs`.
+1. **What else every page carries**, after the product clients (below): by source over Home's
+   first load, React's DOM (202 KiB minified), Base UI (79), the router (58) and seroval (23,
+   hydration) are the framework. What's ours: `agents-api` (21) with its automations, Linear and
+   integrations clients (12), for the agents row's live state: its stream decoders are most of it,
+   and the file is the agents thread's, regenerated with its fixtures; `search-api` (7) plus its
+   relevance tooling (5) for `workspace-resources`' clusters, which waits on #1683 (it edits
+   `search-api.ts`); `queues-api` (4), whose call layer would have to move with its two calls; the
+   sidebar's elevation panel (10) and `accounts-api` (10, the session and the re-auth dialog).
+   `provider-logos` (12 on Home, for three marks) stays: the three are 5 of it and the file is
+   generated. A bundle keeps a module whole, so each needs the part the shell uses in a file of its
+   own; `WHOLE_CLIENTS` in the conventions test lists the clients split so far. Measure with
+   `tools/srctop.cjs` over the chunks the manifest says the shell and Home load
+   (`review-1204/closure.mjs`).
+2. **Enforce the Content-Security-Policy.** It's reported (#1784), with no violation on any page,
+   the extra pages (Redis's data browser, a public share, sign-in's hops) or `vite dev`, and every
+   page renders with it enforced. Enforcing waits on previews' session replays: their frame loads
+   the preview's own stylesheets and fonts, which `style-src`/`font-src 'self'` refuse; previews
+   offered to inline recorded styles. Then drive a note's replay with it enforced, merge main into
+   `feature/dashboard-csp-enforce` (enforced, `frame-ancestors` in the policy,
+   `ROLL_DASHBOARD_CSP=report-only` to step back) and land it.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
@@ -681,6 +690,22 @@ Looked at and fixed on 2026-12-02:
   and "<$0.0001" on the cluster's page; the shared `formatUsd` says "<$0.0001" for anything under
   four places now, everywhere. The cluster list's id line wraps on a phone, and the cluster's
   Quickstart `<pre>`, which scrolls sideways, takes focus so a keyboard can scroll it (#1786).
+- The access client was on every page for the shell's waiting approvals and elevations: a bundle
+  keeps a module whole, so their seven calls brought all 27 KiB of `access-api.ts`. They're
+  `access-approvals.ts` now (re-exported from `access-api`), and Home's "Connect an agent" loads its
+  choices with the client on the first hover or open. Every page is 25 KiB minified lighter (10
+  gzipped), Home 33 (12); the shell-imports test covers Home too and names the access client.
+- The apps client was on every page too, for the services and usage the sidebar, Home and the
+  canvas list (`workspace-resources.ts`) and the link a staged card makes on Deploy: those three
+  calls and the cards' labels are `apps-services.ts` now (re-exported from `apps-api`, and still in
+  `appsApi`). 22 KiB minified less on every page (7 gzipped); the shell-imports test names the apps
+  client as well.
+- `workspace-resources.ts` lists every product's resources for the sidebar, Home and the canvas,
+  so it brought storage's, NoSQL's, Redis's and the MCP gateway's clients whole for a list, a
+  create and a usage each. Those calls are `storage-buckets.ts`, `nosql-databases.ts`,
+  `redis-databases.ts` and `mcp-upstreams.ts` (re-exported, and still in each client's object).
+  33 KiB minified less on every page (11 gzipped): since the morning, 839 → 759 KiB on every page
+  and 958 → 870 on Home. The shell-imports test reads the clients from one list, `WHOLE_CLIENTS`.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

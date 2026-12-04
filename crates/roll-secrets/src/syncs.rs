@@ -456,6 +456,18 @@ fn clip(s: String) -> String {
 }
 
 /// What one push did, for the record.
+/// A push's claim on its sync ([`Secrets::claim_sync`]).
+#[derive(Clone, Copy)]
+struct Claim {
+    /// The claim's generation: the push records its outcome only while the sync still has it.
+    generation: i64,
+    /// Overtaken pushes counted when it was claimed: a recorded push has seen them.
+    lost: i64,
+    /// One overtaken since the last recorded push may have left older values at the target:
+    /// every key goes again.
+    full: bool,
+}
+
 struct Outcome {
     digest: String,
     state: BTreeMap<String, String>,
@@ -805,20 +817,31 @@ impl Secrets {
         if r.info.paused_at.is_some() {
             return Err(Error::Conflict("paused", format!("sync {id} is paused: resume it first")));
         }
-        let hold = self.claim_sync(id, r.info.last_digest.as_deref())?.ok_or_else(|| Error::Conflict("running", format!("sync {id} is being pushed right now")))?;
-        self.push_sync(r, hold, None, true);
+        let claim = self.claim_sync(id, r.info.last_digest.as_deref())?.ok_or_else(|| Error::Conflict("running", format!("sync {id} is being pushed right now")))?;
+        self.push_sync(r, claim, None, true);
         Ok(self.shown(project, self.sync_row(project, id)?.info))
     }
 
-    /// Claim a sync for one push: `Some(hold)` when this caller won it.
+    /// Claim a sync for one push: `Some` when this caller won it.
     /// The claim also checks the digest the caller read: a node that read the row before another
-    /// pushed and released it doesn't push the same change twice.
-    fn claim_sync(&self, id: &str, read_digest: Option<&str>) -> Result<Option<i64>> {
+    /// pushed and released it doesn't push the same change twice. Each claim is a new generation:
+    /// a push records its outcome only while it still holds its own, so one that outlived its
+    /// hold, and was overtaken, never overwrites the newer push's record.
+    fn claim_sync(&self, id: &str, read_digest: Option<&str>) -> Result<Option<Claim>> {
         let now = self.db.now_ms()?;
         let hold = now + HOLD_MS;
         let seen = read_digest.unwrap_or("");
-        let n = self.db.write(|c| c.execute("UPDATE syncs SET running_until = ? WHERE id = ? AND paused_at IS NULL AND running_until <= ? AND COALESCE(last_digest, '') = ?", params![hold, id, now, seen]))?;
-        Ok((n == 1).then_some(hold))
+        self.db.write(|c| {
+            let n = c.execute(
+                "UPDATE syncs SET running_until = ?, generation = generation + 1 WHERE id = ? AND paused_at IS NULL AND running_until <= ? AND COALESCE(last_digest, '') = ?",
+                params![hold, id, now, seen],
+            )?;
+            if n != 1 {
+                return Ok(None);
+            }
+            let (generation, lost, lost_seen): (i64, i64, i64) = c.query_row("SELECT generation, lost, lost_seen FROM syncs WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok::<_, Error>(Some(Claim { generation, lost, full: lost > lost_seen }))
+        })
     }
 
     /// Who a sync resolves as: its maker's access, looked up now ([`Secrets::maker_caller`]),
@@ -870,14 +893,14 @@ impl Secrets {
             if pushed + failed >= PER_SWEEP || started.elapsed() >= CHECK_BUDGET {
                 break;
             }
-            let batch: Vec<(Row, Option<i64>)> = self.db.write(|c| {
+            let batch: Vec<(Row, Option<i64>, bool)> = self.db.write(|c| {
                 // Least recently checked first: every sync gets its turn, however many there are.
                 let rows = c.query(
-                    &format!("SELECT {COLUMNS}, s.checked_at FROM syncs s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.paused_at IS NULL AND {live} AND s.running_until <= ? AND s.retry_at <= ? AND COALESCE(s.checked_at, 0) < ?{marked} ORDER BY COALESCE(s.checked_at, 0), s.id LIMIT {CLAIM}"),
+                    &format!("SELECT {COLUMNS}, s.checked_at, CASE WHEN s.lost > s.lost_seen THEN 1 ELSE 0 END FROM syncs s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.paused_at IS NULL AND {live} AND s.running_until <= ? AND s.retry_at <= ? AND COALESCE(s.checked_at, 0) < ?{marked} ORDER BY COALESCE(s.checked_at, 0), s.id LIMIT {CLAIM}"),
                     params![now, now, now],
-                    |r| Ok((row(r)?, r.get::<_, Option<i64>>(19)?)),
+                    |r| Ok((row(r)?, r.get::<_, Option<i64>>(19)?, r.get::<_, i64>(20)? != 0)),
                 )?;
-                for (r, _) in &rows {
+                for (r, ..) in &rows {
                     c.execute("UPDATE syncs SET checked_at = ? WHERE id = ?", params![now, r.info.id])?;
                 }
                 Ok::<_, Error>(rows)
@@ -886,24 +909,26 @@ impl Secrets {
                 break;
             }
             let mut batch = batch.into_iter();
-            while let Some((r, was)) = batch.next() {
+            while let Some((r, was, overtaken)) = batch.next() {
                 if pushed + failed >= PER_SWEEP || started.elapsed() >= CHECK_BUDGET {
                     unreached.push((r.info.id, was));
-                    unreached.extend(batch.map(|(r, was)| (r.info.id, was)));
+                    unreached.extend(batch.map(|(r, was, _)| (r.info.id, was)));
                     break 'sweep;
                 }
                 // Only a sync whose environment changed, or that never ran. One whose creator lost
                 // access fails here, and waits out `retry_at` like any failed push.
                 let digest = self.sync_caller(&r).and_then(|c| self.digest(&r.project, &r.info.environment, &r.info.path, &c));
+                // Unchanged, unless an overtaken push may have left older values at the target.
                 if let Ok(d) = &digest
                     && r.info.last_digest.as_deref() == Some(d.as_str())
+                    && !overtaken
                 {
                     continue;
                 }
-                let Some(hold) = self.claim_sync(&r.info.id, r.info.last_digest.as_deref())? else {
+                let Some(claim) = self.claim_sync(&r.info.id, r.info.last_digest.as_deref())? else {
                     continue;
                 };
-                match self.push_sync(r, hold, digest.ok(), false) {
+                match self.push_sync(r, claim, digest.ok(), false) {
                     true => pushed += 1,
                     false => failed += 1,
                 }
@@ -921,7 +946,7 @@ impl Secrets {
     }
 
     /// Push a claimed sync and record what happened. `true`: it pushed.
-    fn push_sync(&self, mut r: Row, hold: i64, digest: Option<String>, force: bool) -> bool {
+    fn push_sync(&self, mut r: Row, claim: Claim, digest: Option<String>, force: bool) -> bool {
         // Its target's URLs, opened (sealed at rest).
         if let Err(e) = self.open_urls(&mut r) {
             tracing::warn!(project = %r.project, sync = %r.info.id, "a sync's target couldn't be opened: {e}");
@@ -929,13 +954,20 @@ impl Secrets {
         }
         // Within what its maker may do. Not a runtime: a sync's target is one its maker chose and
         // may read back (a webhook sealed to their key, a cluster of theirs), so sensitive keys
-        // stay out (named under "not synced"; the target keeps what it had).
-        let caller = self.sync_caller(&r);
+        // stay out (named under "not synced"; the target keeps what it had). And only while they
+        // may still make it (`admin`, a product's kind `reveal`), as an export is read only while
+        // its maker may still share the folder: a demoted maker's feed ends.
+        let scope = Scope::at(&r.project, &r.info.environment, &r.info.path);
+        let needs = self.sync_needs(&r.info.kind);
+        let caller = self.sync_caller(&r).and_then(|c| match c.allows(needs, &scope) {
+            true => Ok(c),
+            false => Err(Error::Forbidden(format!("{} may no longer {} {}:{}, which this sync takes: make the sync again", r.info.created_by, needs.as_str(), r.info.environment, r.info.path))),
+        });
         if let Err(Error::Forbidden(why)) = &caller {
             self.note_unreachable(&r.project, &r.info.environment, &r.info.path, &r.info.created_by, &format!("sync:{}", r.info.id), why);
         }
-        let outcome = caller.and_then(|caller| self.push_once(&r, &caller, digest, force));
-        let now = self.db.now_ms().unwrap_or(hold - HOLD_MS);
+        let outcome = caller.and_then(|caller| self.push_once(&r, &caller, digest, force, claim.full));
+        let now = self.db.now_ms().unwrap_or_default();
         let (project, id, env, path) = (r.project.as_str(), r.info.id.as_str(), r.info.environment.as_str(), r.info.path.as_str());
         let actor = Caller::acting(format!("sync:{id}"), Arc::new(Everything));
         let ok = outcome.is_ok();
@@ -946,17 +978,23 @@ impl Secrets {
             if let Ok(Outcome { remote: Some(remote), .. }) = &outcome {
                 c.execute("UPDATE syncs SET remote_id = ? WHERE id = ?", params![remote, id])?;
             }
-            match &outcome {
+            let ours = match &outcome {
                 Ok(o) => c.execute(
-                    "UPDATE syncs SET status = ?, error = ?, last_digest = ?, state = ?, last_synced_at = ?, running_until = 0, retry_at = 0 WHERE id = ? AND running_until = ?",
-                    params![if o.problems.is_some() { "error" } else { "ok" }, o.problems, o.digest, json(&o.state), now, id, hold],
+                    "UPDATE syncs SET status = ?, error = ?, last_digest = ?, state = ?, last_synced_at = ?, running_until = 0, retry_at = 0, lost_seen = ? WHERE id = ? AND generation = ?",
+                    params![if o.problems.is_some() { "error" } else { "ok" }, o.problems, o.digest, json(&o.state), now, claim.lost, id, claim.generation],
                 )?,
                 // Never a value: target errors name keys and the target.
                 Err(e) => c.execute(
-                    "UPDATE syncs SET status = 'error', error = ?, running_until = 0, retry_at = ? WHERE id = ? AND running_until = ?",
-                    params![clip(e.to_string()), now + RETRY_MS, id, hold],
+                    "UPDATE syncs SET status = 'error', error = ?, running_until = 0, retry_at = ? WHERE id = ? AND generation = ?",
+                    params![clip(e.to_string()), now + RETRY_MS, id, claim.generation],
                 )?,
-            };
+            } == 1;
+            // Overtaken (it outlived its hold, and a newer push claimed the sync): its record is
+            // the newer push's, but its values may have reached the target after the newer one's.
+            // The next push sends every key again, and the sync is due for it now.
+            if !ours && outcome.as_ref().map_or(true, |o| !o.keys.is_empty()) {
+                c.execute("UPDATE syncs SET lost = lost + 1, checked_at = NULL WHERE id = ?", [id])?;
+            }
             // The audit row whether or not the hold was still ours: values went out either way.
             match &outcome {
                 Ok(o) if !o.keys.is_empty() || force => audit::record(c, self.keys()?, project, &actor, "sync.push", Some(env), Some(path), &o.keys, &o.summary, now)?,
@@ -978,7 +1016,7 @@ impl Secrets {
         ok
     }
 
-    fn push_once(&self, r: &Row, caller: &Caller, digest: Option<String>, force: bool) -> Result<Outcome> {
+    fn push_once(&self, r: &Row, caller: &Caller, digest: Option<String>, force: bool, full: bool) -> Result<Outcome> {
         let (project, env, path) = (r.project.as_str(), r.info.environment.as_str(), r.info.path.as_str());
         let target = self.syncs.get(&r.info.kind)?.clone();
         caller.need(Action::Reveal, &Scope::at(project, env, path))?;
@@ -1033,11 +1071,14 @@ impl Secrets {
                 }
             }
         }
-        let changed: Vec<String> = stamps.iter().filter(|(n, s)| !skipped.contains(*n) && (force || r.state.get(*n) != Some(s))).map(|(n, _)| n.clone()).collect();
+        let changed: Vec<String> = stamps.iter().filter(|(n, s)| !skipped.contains(*n) && (force || full || r.state.get(*n) != Some(s))).map(|(n, _)| n.clone()).collect();
         let removed: Vec<String> = r.state.keys().filter(|n| !stamps.contains_key(*n)).cloned().collect();
         let state = stamps;
         let problems = (!problems.is_empty()).then(|| clip(format!("not synced: {}", problems.join("; "))));
-        if changed.is_empty() && removed.is_empty() && !force {
+        // A certificate's key the resolver refused (a sensitive one) is never pushed, a forced
+        // `…/run` included: its private key would leave roll past the refusal.
+        let refused = target.certificate() && r.info.keys.as_ref().and_then(|k| k.first()).is_some_and(|k| skipped.contains(&name(k)));
+        if (changed.is_empty() && removed.is_empty() && !force) || refused {
             resolver.finish(env)?;
             return Ok(Outcome { digest, state, keys: vec![], summary: String::new(), problems, remote: None });
         }
@@ -1138,7 +1179,31 @@ impl Secrets {
         }
         let entries = self.view(project, slug, path, caller, true, Action::Reveal)?;
         let e = entries.iter().find(|e| e.row.key == *key && e.row.owner.is_empty()).ok_or_else(|| Error::BadRequest(format!("{key} isn't in {slug}:{path}")))?;
-        managed_pki(e, kind)
+        managed_pki(e, kind)?;
+        self.no_sensitive_holder(project, &e.row.id, key, kind)
+    }
+
+    /// A certificate sync pushes its key's whole credential, private key included, which every key
+    /// linked to the same certificate shares: refused when any of them is `sensitive` (only roll's
+    /// runtimes get one, and a sync's target is its maker's). Asked on create and before each push.
+    fn no_sensitive_holder(&self, project: &str, secret_id: &str, key: &str, kind: &str) -> Result<()> {
+        let holders: Vec<(String, String, String)> = self.db.read(|c| {
+            let state: Option<String> = c.query_row("SELECT link_state FROM secrets WHERE id = ?", [secret_id], |x| x.get(0)).optional()?.flatten();
+            let Some(credential) = state.and_then(|s| serde_json::from_str::<Json>(&s).ok()).and_then(|s| s.get("credential").and_then(Json::as_str).map(String::from)) else {
+                return Ok::<_, Error>(vec![]);
+            };
+            let rows: Vec<(String, String, String)> = c.query(
+                "SELECT key, tags, link_state FROM secrets WHERE project_id = ? AND link_state LIKE ?",
+                params![project, format!("%{credential}%")],
+                |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
+            )?;
+            Ok(rows.into_iter().filter(|(_, _, s)| serde_json::from_str::<Json>(s).ok().and_then(|s| s.get("credential").and_then(Json::as_str).map(|c| c == credential)).unwrap_or(false)).collect())
+        })?;
+        match holders.iter().find(|(_, tags, _)| names::sensitive(&from_json::<Vec<String>>(tags))) {
+            Some((other, ..)) if other == key => Err(Error::BadRequest(format!("{key} is sensitive: a {kind} sync would send its private key out of roll, and only roll's runtimes get it"))),
+            Some((other, ..)) => Err(Error::BadRequest(format!("{key} shares its certificate's credential with {other}, which is sensitive: a {kind} sync would send that private key out of roll"))),
+            None => Ok(()),
+        }
     }
 
     /// The certificate, key and chain of the one key a certificate sync names, opened from its
@@ -1147,6 +1212,7 @@ impl Secrets {
         let key = r.info.keys.as_ref().and_then(|k| k.first()).ok_or_else(|| Error::BadRequest(format!("a {} sync names one key", r.info.kind)))?;
         let e = entries.iter().find(|e| e.row.key == *key).ok_or_else(|| Error::BadRequest(format!("{key} isn't in {slug}:{path} any more: the {} sync has no certificate to push", r.info.kind)))?;
         managed_pki(e, &r.info.kind)?;
+        self.no_sensitive_holder(project, &e.row.id, key, &r.info.kind)?;
         let state: Option<String> = self.db.read(|c| c.query_row("SELECT link_state FROM secrets WHERE id = ?", [&e.row.id], |x| x.get(0)).optional())?.flatten();
         let state: Json = state.and_then(|s| serde_json::from_str(&s).ok()).ok_or_else(|| Error::BadRequest(format!("{key} has no certificate yet")))?;
         let mut parts = crate::write::open_parts(dek, project, &state)?;

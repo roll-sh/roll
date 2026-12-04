@@ -3,7 +3,10 @@
  * the Upstash-compatible HTTP data API every database serves (crates/redis-server/src/http.rs).
  */
 
+import { redisDatabasesApi, redisDb as db } from "./redis-databases";
 import { call } from "./roll-api";
+
+export { redisDatabasesApi } from "./redis-databases";
 
 export interface RedisDefaults {
   max_memory_mb: number;
@@ -113,14 +116,11 @@ export interface RedisUsage {
   };
 }
 
-const db = (id: string) => `/v1/redis/databases/${encodeURIComponent(id)}`;
 
 export const redisApi = {
   info: () => call<RedisInfo>("GET", "/v1/redis"),
-  list: () => call<RedisDb[]>("GET", "/v1/redis/databases"),
+  ...redisDatabasesApi,
   get: (id: string) => call<RedisDb>("GET", db(id)),
-  create: (name: string, settings: Partial<RedisSettings>) =>
-    call<RedisDb>("POST", "/v1/redis/databases", { name, ...settings }),
   update: (id: string, settings: Partial<RedisSettings> & { name?: string }) => call<RedisDb>("PATCH", db(id), settings),
   remove: (id: string) => call<{ deleted: string }>("DELETE", db(id)),
   branch: (id: string, name: string, at?: number) => call<RedisDb>("POST", `${db(id)}/branches`, { name, at }),
@@ -129,7 +129,6 @@ export const redisApi = {
   rotatePassword: (id: string) => call<RedisDb>("POST", `${db(id)}/password`, {}),
   addReplica: (id: string) => call<RedisReplica>("POST", `${db(id)}/replicas`, {}),
   deleteReplica: (replica: string) => call<{ deleted: string }>("DELETE", `/v1/redis/replicas/${encodeURIComponent(replica)}`),
-  usage: (id: string, days = 30) => call<RedisUsage>("GET", `${db(id)}/usage?days=${days}`),
   unload: (id: string) => call<{ unloaded: boolean }>("POST", `${db(id)}/unload`, {}),
 };
 

@@ -631,7 +631,13 @@ impl Keys {
     /// issuer's published keys, or with `pinned` (a JWKS) when the identity carries its own: the
     /// workload policy (RS256 or ES256, one audience, 60 s of leeway, a day's lifetime at most).
     pub fn verify(&self, get: Option<&dyn Fetch>, pinned: Option<&str>, jwt: &Jwt<'_>, issuer: &str, audience: &str, now_s: i64) -> Result<()> {
-        let policy = Policy { issuer, exact_issuer: false, audiences: &[audience], algs: &[Alg::Rs256, Alg::Es256], leeway_s: LEEWAY_S, max_lifetime_s: Some(LIFETIME_MAX_S), require_iat: false, audience_claim: "aud" };
+        self.verify_any(get, pinned, jwt, issuer, &[audience], now_s)
+    }
+
+    /// [`Keys::verify`], for a token whose `aud` holds any one of `audiences` (spellings of one
+    /// audience: an authorization server's issuer with or without its `/`, or its token endpoint).
+    pub fn verify_any(&self, get: Option<&dyn Fetch>, pinned: Option<&str>, jwt: &Jwt<'_>, issuer: &str, audiences: &[&str], now_s: i64) -> Result<()> {
+        let policy = Policy { issuer, exact_issuer: false, audiences, algs: &[Alg::Rs256, Alg::Es256], leeway_s: LEEWAY_S, max_lifetime_s: Some(LIFETIME_MAX_S), require_iat: false, audience_claim: "aud" };
         // Identities keep their issuer without a trailing `/`; Entra's v1 tokens (an Azure VM's
         // managed identity, `https://sts.windows.net/<tenant>/`) carry one. Checked before any
         // fetch, so a token from elsewhere never makes roll reach an issuer.
