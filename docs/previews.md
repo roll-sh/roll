@@ -92,19 +92,29 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
     `PATCH /v1/code/changes/{id} {labels}`); a skip, from the title or a label, wins.
   - **A `required` rule holds a change with no preview.** `visual_review`, `notes`,
     `release_checks`, `browser_checks` and `regressions` set to `required` are the project's
-    rules, never the change's, so taking the preview away doesn't switch them off. Each pass
-    roll previews tells roll code which of them are `required` for every open change of the
-    project (`Code::report_preview_rules`; a change no longer open there is told none). While the
-    change has a preview they read it, as below. Without one (never made: skipped from the start,
-    outside `branches` or `paths`, `manual`; or skipped later, past its TTL, deleted), each rule
-    holds the change unless the preview it last had passed it at the change's current head: what
-    that preview said when it went is kept on the change (`preview_hold`, off the API; its open
-    notes, visual review, rehearsal, browser checks and regressions). The blocker says what to
-    do: take `[skip preview]` out of the title or the `no-preview` label off, put `[preview]` in
-    the title, push again after a deletion, or have an admin land it over the rule (`bypass`,
-    audited as `preview_bypass`; on a queue repo the queue's own bypass). A visual review counts
-    only with `github.screenshot` on, a release check only with a `release`. Turning a rule off
-    frees the changes it held on the next pass.
+    rules, never the change's, so taking the preview away doesn't switch them off. roll previews
+    tells roll code, per project, which of them are `required` on the repos the project stands
+    for (`Code::report_preview_rules`), and roll code keeps that on each repo, by project
+    (`preview_rules`, off the API). A change is held by every project's rules with its repo on
+    the canvas (their union: each project tells only its own, so two projects never take turns),
+    from its first head on, before any preview: a brand-new change waits, its blockers saying
+    "wait for its preview", until its preview reports and passes them. While the change has a
+    preview they read it, as below, and a rule whose result isn't in yet holds it (a visual
+    review not compared with main's at its head, notes not counted yet). Without one (never
+    made: skipped from the start, outside `branches` or `paths`, `manual`; or skipped later,
+    past its TTL, deleted), each rule holds the change unless the preview it last had passed it
+    at the change's current head: what that preview said when it went is kept on the change
+    (`preview_hold`, off the API; its open notes, visual review, rehearsal, browser checks and
+    regressions). The blocker says what to do: wait for the preview, take `[skip preview]` out of
+    the title or the `no-preview` label off, put `[preview]` in the title, push again after a
+    deletion, or have an admin land it over the rule (`bypass`, audited as `preview_bypass`; on a
+    queue repo the queue's own bypass). A visual review counts only with `github.screenshot` on,
+    a release check only with a `release`. Turning a rule off, turning previews off for the
+    project, deleting the project, or taking the repo off its canvas lets go of its rules on the
+    next pass (before its previews go). What's kept is roll code's, so this survives a restart
+    or the discovering node changing: each sweep also lets go of the rules of any project whose
+    previews are off or that's gone. Until roll previews first discovers a project after its rules
+    turn on (the next pass), its rules hold nothing yet.
   - `roll preview create --repo acme/web --branch feat-x` (or `POST /v1/previews`) makes one for a
     branch with no change. It lives until it is deleted or its TTL passes.
 - **One voice per pull request**: a Git URL service can be on two projects' canvases, the

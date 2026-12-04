@@ -1121,7 +1121,7 @@ impl Code {
     /// The projects whose previews rules hold some repo's changes ([`Code::report_preview_rules`]):
     /// roll previews lets go of those whose previews or project went.
     pub fn preview_rule_projects(&self) -> Result<Vec<String>> {
-        self.db.preview_rule_projects()
+        Ok(self.db.preview_rule_projects()?)
     }
 
     fn report_environment_with(&self, change_id: &str, preview: Option<&Preview>, teardown: Option<&str>) -> Result<()> {
