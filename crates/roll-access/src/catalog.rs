@@ -798,7 +798,7 @@ pub fn prefix_reviewed(method: &str, route: &str) -> bool {
 
 /// Every route a prefix row decides that was looked at, as `(method, route)`.
 pub fn prefix_reviewed_routes() -> impl Iterator<Item = (&'static str, &'static str)> {
-    include_str!("prefix-reviewed.txt").lines().map(str::trim).filter_map(|l| l.split_once(' '))
+    include_str!("prefix-reviewed.txt").lines().map(str::trim).filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' '))
 }
 
 /// A route listed for a nest (`/v1/storage`, `/v1/storage/`): its rows are matched by path.

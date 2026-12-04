@@ -170,7 +170,7 @@ async fn a_confirmed_adoption_registers_the_server_and_rewrites_the_files() {
     let text = std::fs::read_to_string(&codex).unwrap();
     assert!(!text.contains("tracker") && !text.contains(KEY) && text.contains("# mine\n[profiles.fast]\nmodel = \"o5-mini\"") && text.starts_with("model = \"o5\""), "{text}");
     let parsed: toml::Table = text.parse().unwrap();
-    assert_eq!(parsed["mcp_servers"]["roll"]["url"].as_str(), Some(format!("{api}/v1/mcp").as_str()));
+    assert_eq!(parsed["mcp_servers"]["roll"]["url"].as_str(), Some(format!("{api}/v1/mcp?tools=search").as_str()));
     assert_eq!(std::fs::read_to_string(home.path().join(".codex/config.toml.roll-backup")).unwrap(), codex_was);
 }
 
