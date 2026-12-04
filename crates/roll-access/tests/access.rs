@@ -5329,3 +5329,85 @@ async fn a_sponsors_offboarding_suspends_what_they_sponsor() {
     assert!(s == StatusCode::OK && g["suspended"].is_null(), "{g}");
     assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
 }
+
+/// The `unusual` alerts on the operator's feed so far.
+async fn unusual_alerts(d: &Daemon, at_least: usize) -> Vec<Value> {
+    let mut found = Vec::new();
+    for _ in 0..50 {
+        let (_, feed) = d.call(OPERATOR, Method::GET, "/v1/access/alerts?after=0", None).await;
+        found = feed["events"].as_array().unwrap().iter().filter(|e| e["kind"] == "unusual").cloned().collect();
+        if found.len() >= at_least {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    found
+}
+
+/// Unusual behaviour (docs/permissions.md, "Unusual behaviour"): nothing a token does in its first
+/// week is unusual. After it, its first delete on a product in 30 days is an `unusual` alert, told
+/// once a day per kind, and the request goes on (alert only by default); so is a day's count that
+/// reaches 10 times its median day and at least 100.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tokens_unusual_requests_are_told_after_its_first_week() {
+    let d = Daemon::new(50);
+    let rules = json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow", "delete": "allow" } }]);
+    let (old, grant) = d.token(rules.clone(), json!({})).await;
+    let reads: Vec<(i64, &str, &str, i64)> = (1..=10).map(|ago| (ago, "postgres", "read", 1)).collect();
+    d.access.store.age_for_tests(&grant, 10, &reads).unwrap();
+    let (young, young_id) = d.token(rules.clone(), json!({})).await;
+    assert_eq!(d.call(&young, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK);
+    for _ in 0..2 {
+        assert_eq!(d.call(&old, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK);
+    }
+    let told = unusual_alerts(&d, 1).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    let a = &told[0];
+    assert_eq!((a["grant"].as_str(), a["unusual"].as_str(), a["product"].as_str(), a["action"].as_str(), a["asks"].as_bool()), (Some(grant.as_str()), Some("action"), Some("postgres"), Some("delete"), Some(false)), "{a}");
+    assert!(told.iter().all(|a| a["grant"] != young_id.as_str()), "{told:?}");
+    // A read a day for ten days, and 99 today: the 100th is a spike.
+    let (busy, busy_id) = d.token(rules, json!({})).await;
+    let mut reads: Vec<(i64, &str, &str, i64)> = (1..=10).map(|ago| (ago, "postgres", "read", 1)).collect();
+    reads.push((0, "postgres", "read", 99));
+    d.access.store.age_for_tests(&busy_id, 10, &reads).unwrap();
+    assert_eq!(d.call(&busy, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+    let told = unusual_alerts(&d, 2).await;
+    let spike = told.iter().find(|a| a["grant"] == busy_id.as_str()).unwrap_or_else(|| panic!("{told:?}"));
+    assert_eq!((spike["unusual"].as_str(), spike["today"].as_u64(), spike["median"].as_u64(), spike["threshold"].as_u64()), (Some("spike"), Some(100), Some(1), Some(100)), "{spike}");
+}
+
+/// With the policy's `unusual: "ask"`, a token's unusual request asks a person, and `/check` says
+/// so first; a yes runs it, and lets the same through for the rest of the day. The alert and the
+/// approval name what was new, never a value from the request. A person's own session is never
+/// held.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unusual_request_asks_when_the_policy_says() {
+    let d = Daemon::new(50);
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "unusual": "ask" }))).await.0, StatusCode::OK);
+    let (token, grant) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow", "write": "allow" } }]), json!({})).await;
+    d.access.store.age_for_tests(&grant, 10, &[(1, "postgres", "read", 3)]).unwrap();
+    let path = "/v1/endpoints/ep_pa/query";
+    let write = json!({ "sql": "update users set password = 'hunter2'" });
+    let (_, c) = d.call(&token, Method::POST, "/v1/access/check", Some(json!({ "method": "POST", "path": path, "body": write }))).await;
+    assert_eq!((c["decision"].as_str(), c["unusual"][0]["unusual"].as_str()), (Some("ask"), Some("action")), "{c}");
+    let (s, out) = d.call(&token, Method::POST, path, Some(write.clone())).await;
+    assert_eq!((s, out["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{out}");
+    assert!(out["unusual"].as_str().is_some_and(|w| w.contains("first write on postgres")), "{out}");
+    let id = out["approval"].as_str().unwrap().to_string();
+    let (s, approved) = d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{id}/approve"), None).await;
+    assert_eq!((s, approved["unusual"].is_string()), (StatusCode::OK, true), "{approved}");
+    assert_eq!(d.send(&token, Method::POST, path, Some(write.clone()), &[("x-roll-approval", &id)]).await.0, StatusCode::OK);
+    // The yes covers the rest of the day.
+    assert_eq!(d.call(&token, Method::POST, path, Some(json!({ "sql": "insert into t values (2)" }))).await.0, StatusCode::OK);
+    let told = unusual_alerts(&d, 1).await;
+    assert_eq!((told.len(), told[0]["asks"].as_bool()), (1, Some(true)), "{told:?}");
+    assert!(!format!("{told:?}{approved}").contains("hunter2"), "{told:?} {approved}");
+    let asked = |e: &Value| e["decision"] == "ask (unusual)" && e["approval"] == id.as_str();
+    let log = d.audit_until(&format!("/v1/access/audit?grant={grant}"), |l| l.as_array().is_some_and(|l| l.iter().any(asked))).await;
+    assert!(log.as_array().is_some_and(|l| l.iter().any(asked)), "{log}");
+    // A person signed in is never unusual: their first project and its first preview go on.
+    d.people.add("usr_ada", "ada");
+    let (s, p) = d.as_user("usr_ada", Method::POST, "/v1/workspace/projects", Some(json!({ "name": "web" }))).await;
+    assert!(s.is_success(), "{p}");
+    assert_eq!(d.as_user("usr_ada", Method::GET, &format!("/v1/previews/pv_in_{}", p["id"].as_str().unwrap()), None).await.0, StatusCode::OK);
+}
