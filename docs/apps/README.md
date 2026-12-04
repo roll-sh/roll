@@ -1809,9 +1809,11 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     Deleted for good, the service's `/services/<id>` folder goes from each of its project's
     environments that has one, through roll secrets' folder delete (`SecretSource::delete_folders`)
     before anything else of the service: as whoever deletes it for good (Delete now: their grant),
-    or, when the prune sweep does, as whoever deleted it (kept with the service as roll secrets
-    records a maker, `operator`, `usr_…` or `token:<id>`), at their rights then (roll secrets'
-    `maker_caller`, audited as `apps-purge:<id>` acting for them). A sync on the folder pauses in
+    or, when the prune sweep does, as whoever deleted it (taken from the request that deleted it
+    and kept with the service as roll secrets' `Caller::made_by` records a maker: `operator`, the
+    person behind a session or their own token, or `token:<grant id>`), at their rights then
+    (`Secrets::delete_folder_as_maker`, audited as `apps:purge:<id>` acting for them; a folder it
+    keeps is named `forbidden` or `approval_required` with why). A sync on the folder pauses in
     the same write and its target keeps what it was pushed (docs/secrets.md, "Syncs"). Where they
     may not delete it (their rights, a protected environment, a folder policy, a project that no
     longer stands for the service; or nobody is known to have deleted it, a service deleted before
