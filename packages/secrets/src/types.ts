@@ -496,6 +496,10 @@ export type Sync = {
   target: Record<string, unknown>;
   keys: string[] | null;
   prefix: string;
+  /** How a key is named at the target (`{{prefix}}{{key}}` when absent): `{{key}}` once, with `{{prefix}}`, `{{environment}}` or `{{ENVIRONMENT}}`. */
+  template?: string;
+  /** A key removed in roll stays at the target. */
+  keep_removed?: boolean;
   status: "pending" | "ok" | "error";
   error: string | null;
   last_digest: string | null;
@@ -515,7 +519,7 @@ export type Sync = {
 };
 /** What a sync would push before it exists (`POST …/syncs/preview`): names only. */
 export type SyncPreview = { names: string[]; credentials: string[]; missing_credentials: string[]; unknown_keys: string[] };
-export type NewSync = { environment: string; path?: string; kind: string; target: Record<string, unknown>; keys?: string[]; prefix?: string };
+export type NewSync = { environment: string; path?: string; kind: string; target: Record<string, unknown>; keys?: string[]; prefix?: string; template?: string; keep_removed?: boolean };
 export type SyncField = { name: string; label: string; required: boolean; placeholder: string };
 /** A kind the server registered: its target's fields, whether pushes carry values, whether it has a signing secret, whether it pushes one managed `pki` key's certificate (named alone in `keys`). */
 export type SyncKind = { kind: string; label: string; values: boolean; signed: boolean; certificate: boolean; fields: SyncField[] };
