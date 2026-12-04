@@ -147,6 +147,7 @@ fn reads() -> Vec<(&'static str, String)> {
         repo("/work/{wn}"),
         repo("/events"),
         repo("/queue"),
+        repo("/ci"),
         ("GET", "/v1/code/changes/{change}".into()),
         ("GET", "/v1/code/work/{work}".into()),
     ]

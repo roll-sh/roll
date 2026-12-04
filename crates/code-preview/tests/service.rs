@@ -1,10 +1,11 @@
 //! What triggers checks and previews, with a fake runner (no Docker): checks on every change
 //! head with stale results dropped, post-merge runs that coalesce, `broken-main` items opening
 //! once and closing on green, a broken roll.toml, repos without roll.toml, previews created and
-//! removed with their change, and checks resumed after a restart.
+//! removed with their change, checks resumed after a restart, and roll CI's decisions (a tree
+//! the queue tested, paths, rules from main, reuse, deferring).
 
 use async_trait::async_trait;
-use code_control::model::{Change, Check, CheckStatus, Preview, PreviewState, RepoRow};
+use code_control::model::{Change, Check, CheckStatus, DecisionKind, Preview, PreviewState, RepoRow};
 use code_control::{Code, Config, PreviewBackend, Runner};
 use code_preview::Service;
 use parking_lot::Mutex;
@@ -116,6 +117,51 @@ impl App {
     fn main_runs(&self) -> Vec<String> {
         self.runner.runs.lock().iter().filter(|(c, _)| c.is_none()).map(|(_, n)| n.clone()).collect()
     }
+
+    fn runs(&self) -> usize {
+        self.runner.runs.lock().len()
+    }
+
+    /// The repo as it is now (its land policy).
+    fn repo(&self) -> RepoRow {
+        self.code.repo_by_id(&self.repo.id).unwrap()
+    }
+
+    /// Land through the merge queue, tested by the same fake runner.
+    async fn queue(&self) {
+        self.code.set_runner(self.runner.clone());
+        self.code.update_repo(&code_control::Caller::Admin, "acme", "web", &json!({ "land_policy": "queue" })).await.unwrap();
+        self.code.start_queues().unwrap();
+    }
+
+    async fn enqueue(&self, c: &Change) {
+        self.code.enqueue(&self.repo(), &self.get(&c.id), code_control::model::Lane::Normal, &code_control::Caller::Admin).await.unwrap();
+    }
+
+    fn landed(&self, c: &Change) -> Option<()> {
+        (self.get(&c.id).state == code_control::model::ChangeState::Landed).then_some(())
+    }
+
+    /// The post-merge run of main's head finished green (its decisions and history kept).
+    fn main_green(&self) -> Option<()> {
+        let head = code_control::cs_id(&self.code.head(&self.repo).unwrap()?);
+        (self.code.db.repo_queue(&self.repo.id).unwrap().last_green.as_deref() == Some(head.as_str())).then_some(())
+    }
+
+    /// The default branch's last pass of `test`, as roll CI recorded it.
+    fn last_main_pass(&self) -> Option<String> {
+        let settings = code_control::settings::Settings::default();
+        let v = self.code.ci_view(&self.repo, &settings).unwrap();
+        v["checks"].as_array()?.iter().find(|k| k["name"] == "test")?["last_main_pass"].as_str().map(str::to_string)
+    }
+
+    fn check(&self, c: &Change) -> Option<Check> {
+        self.get(&c.id).checks.into_iter().find(|k| k.name == "test" && k.status.finished())
+    }
+}
+
+fn decided(k: &Check) -> DecisionKind {
+    k.decision.as_ref().map(|d| d.kind).unwrap_or_else(|| panic!("{k:?} has no decision"))
 }
 
 async fn until<T>(what: &str, secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
@@ -311,4 +357,121 @@ async fn auto_revert_undoes_the_change_that_broke_main() {
     assert_eq!(&status.data[..], b"pass", "main is back to passing");
     assert!(a.code.store.read_file(&a.repo.id, &head, "other").await.unwrap().is_some(), "only the culprit was reverted");
     until("the item to finish", 10, || (a.code.work_or_404(&item.id).unwrap().state == code_control::model::WorkState::Done).then_some(())).await;
+}
+
+/// roll CI: a tree the merge queue tested green lands without its post-merge run running it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tree_the_queue_tested_isnt_run_again_after_landing() {
+    let a = app(true, TOML).await;
+    until("the first post-merge run", 10, || (a.main_runs().len() == 1).then_some(())).await;
+    a.queue().await;
+    // Two changes in one batch: its tip is a tree neither change's head had, so the queue runs it.
+    a.code.set_queue_paused(&a.repo(), &code_control::Caller::Admin, true).unwrap();
+    let x = a.change(json!({ "x": { "content": "1" } })).await;
+    let y = a.change(json!({ "y": { "content": "1" } })).await;
+    until("both changes' checks", 10, || (a.check(&x).is_some() && a.check(&y).is_some()).then_some(())).await;
+    a.enqueue(&x).await;
+    a.enqueue(&y).await;
+    let before = a.runs();
+    a.code.set_queue_paused(&a.repo(), &code_control::Caller::Admin, false).unwrap();
+    until("the batch to land", 10, || a.landed(&x).and(a.landed(&y))).await;
+    let head = code_control::cs_id(&a.code.head(&a.repo).unwrap().unwrap());
+    until("the post-merge run of the tip", 10, || (a.last_main_pass().as_deref() == Some(head.as_str())).then_some(())).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(a.runs(), before + 1, "the queue ran the tip once; the post-merge run took its pass");
+    assert!(a.code.db.ci_counters(&a.repo.id).unwrap().tested_tree >= 1);
+}
+
+/// roll CI: a check whose `paths` didn't change is skipped, says why, and counts for the rule that
+/// requires it, so the change lands without a run anywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_whose_paths_didnt_change_is_skipped_and_the_change_still_lands() {
+    let toml = format!("{TOML}paths = [\"src/**\"]\n[queue]\nrequire_change_checks = true\n");
+    let a = app(true, &toml).await;
+    until("the first post-merge run", 10, || (a.main_runs().len() == 1).then_some(())).await;
+    a.queue().await;
+    let c = a.change(json!({ "docs/a.md": { "content": "hi" } })).await;
+    let k = until("the change's check", 10, || a.check(&c)).await;
+    assert_eq!((k.status, decided(&k)), (CheckStatus::Skipped, DecisionKind::Skipped));
+    assert!(k.summary.as_deref().unwrap().starts_with("skipped: nothing under src/** changed since its merge base cs_"), "{k:?}");
+    a.enqueue(&c).await;
+    until("the change to land", 10, || a.landed(&c)).await;
+    until("the post-merge decision", 10, || (a.code.db.ci_counters(&a.repo.id).unwrap().skipped == 3).then_some(())).await;
+    assert_eq!(a.runs(), 1, "skipped on the change, in the queue and after landing");
+}
+
+/// roll CI: the rules are the default branch's. A change that edits roll.toml runs everything, and
+/// a change carrying an older roll.toml (one that would skip) gets the default branch's rules.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rules_are_the_default_branchs_and_editing_roll_toml_runs_everything() {
+    let scoped = format!("{TOML}paths = [\"src/**\"]\n");
+    let a = app(true, &scoped).await;
+    until("the first post-merge run", 10, || (a.main_runs().len() == 1).then_some(())).await;
+    let edits = a.change(json!({ "roll.toml": { "content": format!("{scoped}# tuned\n") } })).await;
+    let k = until("the roll.toml change's check", 10, || a.check(&edits)).await;
+    assert_eq!((k.status, decided(&k)), (CheckStatus::Success, DecisionKind::Run));
+    assert!(k.decision.unwrap().reason.starts_with("runs: roll.toml changed, so every check runs"));
+
+    // main drops `paths`; a change branched before that still has them in its tree.
+    let old_main = code_control::cs_id(&a.code.head(&a.repo).unwrap().unwrap());
+    a.land(json!({ "roll.toml": { "content": TOML } })).await;
+    let input = json!({ "title": "docs", "message": "docs", "base": old_main, "files": { "docs/a.md": { "content": "hi" } } });
+    let c = a.code.create_change(&a.repo, &code_control::Caller::Admin, &input, None).await.unwrap();
+    let k = until("the old-based change's check", 10, || a.check(&c)).await;
+    assert_eq!((k.status, decided(&k)), (CheckStatus::Success, DecisionKind::Run), "main's rule has no paths: it runs");
+}
+
+/// roll CI: a pass on the same inputs stands for a run (and says where it came from); a fork's
+/// head reads none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_passed_result_is_reused_and_an_untrusted_head_gets_none() {
+    let a = app(true, &format!("{TOML}paths = [\"src/**\"]\n")).await;
+    until("the first post-merge run", 10, || (a.main_runs().len() == 1).then_some(())).await;
+    let first = a.change(json!({ "src/a": { "content": "1" } })).await;
+    until("the first change's check", 10, || a.check(&first)).await;
+    let runs = a.runs();
+    let same = a.change(json!({ "src/a": { "content": "1" }, "docs/b.md": { "content": "x" } })).await;
+    let k = until("the second change's check", 10, || a.check(&same)).await;
+    assert_eq!((k.status, decided(&k)), (CheckStatus::Success, DecisionKind::Reused));
+    let d = k.decision.unwrap();
+    assert_eq!(d.from.as_deref(), Some(a.get(&first.id).head.as_str()));
+    assert!(d.reason.starts_with("reused: passed on the same inputs (src/** and its spec)"), "{}", d.reason);
+    assert_eq!(a.runs(), runs);
+
+    let input = json!({ "title": "fork", "message": "fork", "files": { "src/a": { "content": "1" }, "n": { "content": "fork" } } });
+    let fork = a.code.create_change_as(&a.repo, &code_control::Caller::Admin, &input, None, false).await.unwrap();
+    a.code.approve_run(&a.repo, &code_control::Caller::Admin, &fork).unwrap();
+    let k = until("the fork's check", 10, || a.check(&fork)).await;
+    assert_eq!((k.status, decided(&k)), (CheckStatus::Success, DecisionKind::Run));
+    assert_eq!(a.runs(), runs + 1);
+}
+
+/// roll CI: with `[ci] select = "auto"`, a check history says won't fail is left to the merge
+/// queue, which still tests the tree before it lands: a change that breaks it never lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_opted_in_deferral_still_runs_before_the_tree_lands_on_a_queue_repo() {
+    let a = app(true, &format!("{TOML}[ci]\nselect = \"auto\"\n")).await;
+    until("the first post-merge run", 10, || a.main_green()).await;
+    a.queue().await;
+    a.code
+        .db
+        .update_ci_stats(&a.repo.id, "test", |s| {
+            s.runs = 200;
+            s.failures = 1;
+            s.prefixes.insert("status".into(), [40, 0]);
+        })
+        .unwrap();
+    let c = a.change(json!({ "status": { "content": "fail" } })).await;
+    let k = until("the change's check", 10, || a.check(&c)).await;
+    assert_eq!((k.status, decided(&k)), (CheckStatus::Skipped, DecisionKind::Deferred));
+    let d = k.decision.unwrap();
+    assert_eq!(d.stage.as_deref(), Some("queue"));
+    assert!(d.reason.starts_with("deferred to the merge queue, which tests it before it lands: it failed 1 of its last 200 runs"), "{}", d.reason);
+    assert_eq!(a.runs(), 1, "nothing ran on the change");
+
+    a.enqueue(&c).await;
+    until("the queue to eject it", 10, || (a.get(&c.id).queue.as_ref().map(|q| q.state.as_str()) == Some("ejected")).then_some(())).await;
+    assert!(a.runs() >= 2, "the queue ran it");
+    let head = a.code.head(&a.repo).unwrap().unwrap();
+    assert_eq!(&a.code.store.read_file(&a.repo.id, &head, "status").await.unwrap().unwrap().data[..], b"pass", "the change that breaks it never landed");
 }

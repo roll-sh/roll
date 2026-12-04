@@ -214,7 +214,7 @@ impl Code {
             stats = ctx.stats;
         }
         let mut counters = Counters::default();
-        if table.is_some() && decided.values().all(|d| d.check.status != CheckStatus::Queued) {
+        if !decided.is_empty() && decided.values().all(|d| d.check.status != CheckStatus::Queued) {
             // Every check is settled: the tree is never checked out.
             let mut out = Vec::new();
             for d in decided.into_values() {
@@ -504,8 +504,18 @@ impl Code {
             },
             (_, Some(_)) => "it has no paths rule, so it always runs".to_string(),
         };
-        // The same inputs passed already: the same tree, or the same files under its paths.
         if let Some(k) = &key {
+            // The default branch: nothing it reads changed since its last pass there.
+            if job.stage == Stage::Main
+                && !patterns.is_empty()
+                && stats.main_key.as_deref() == Some(k.as_str())
+            {
+                let from = stats.main_cs.clone().unwrap_or_default();
+                let reason = format!("skipped: nothing under {} changed since {}, where it passed on {}", listed(&rule.paths), short(&from), job.repo.default_branch);
+                let d = Decision { kind: DecisionKind::Skipped, reason, from: Some(from), stage: Some("main".into()), retried: false };
+                return Decided { check: finished(name, CheckStatus::Skipped, d), key, rank: 0.0 };
+            }
+            // The same inputs passed already: the same tree, or the same files under its paths.
             let fresh = now() - i64::from(job.settings.ci.reuse_hours) * 3600;
             if rule.reuse
                 && let Ok(Some(p)) = self.db.ci_pass(&job.repo.id, name, k, fresh)
@@ -517,15 +527,6 @@ impl Code {
                 };
                 let d = Decision { kind, reason, from: Some(p.changeset), stage: Some(p.stage), retried: false };
                 return Decided { check: finished(name, CheckStatus::Success, d), key, rank: 0.0 };
-            }
-            if job.stage == Stage::Main
-                && !patterns.is_empty()
-                && stats.main_key.as_deref() == Some(k.as_str())
-            {
-                let from = stats.main_cs.clone().unwrap_or_default();
-                let reason = format!("skipped: nothing under {} changed since {}, where it passed on {}", listed(&rule.paths), short(&from), job.repo.default_branch);
-                let d = Decision { kind: DecisionKind::Skipped, reason, from: Some(from), stage: Some("main".into()), retried: false };
-                return Decided { check: finished(name, CheckStatus::Skipped, d), key, rank: 0.0 };
             }
         }
         // History: leave it to a later stage that still runs before (or right after) it lands.

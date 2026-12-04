@@ -33,6 +33,8 @@ struct QueueRunner {
     gate: Option<Arc<Semaphore>>,
     /// Plans that fail outright (the runner broke) before planning works again.
     fail_plans: AtomicUsize,
+    /// Runs that fail whatever the tree (a flaky check) before runs go by the tree again.
+    flaky: AtomicUsize,
 }
 
 impl QueueRunner {
@@ -71,7 +73,8 @@ impl Runner for QueueRunner {
             g.acquire().await?.forget();
         }
         self.runs.fetch_add(1, Ordering::SeqCst);
-        let bad = dir.join("bad").is_dir() || dir.join(format!("bad-{}", check.name)).exists();
+        let flake = self.flaky.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+        let bad = flake || dir.join("bad").is_dir() || dir.join(format!("bad-{}", check.name)).exists();
         Ok(Check {
             status: if bad { CheckStatus::Failure } else { CheckStatus::Success },
             summary: Some(if bad { format!("{}: 1 test failed", check.name) } else { "ok".into() }),
@@ -1183,7 +1186,8 @@ async fn find_culprit_bisects_from_the_last_green_head() {
 async fn throughput_with_culprits() {
     let n: usize = std::env::var("CODE_QUEUE_N").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
     let runner = Arc::new(QueueRunner::default());
-    let a = queue_app("", runner.clone()).await;
+    // `docs` reads only docs/, which no change here touches: roll CI skips it in every batch.
+    let a = queue_app("[checks.docs]\nimage = \"busybox\"\nrun = \"true\"\npaths = [\"docs/**\"]\n", runner.clone()).await;
     let r = a.code.find_repo("acme", "api").unwrap();
     // Deterministic culprits: ~2%.
     let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
@@ -1216,11 +1220,13 @@ async fn throughput_with_culprits() {
     assert_eq!(last["stats"]["depth"], 0, "the queue drained: {}", last["stats"]);
     let secs = t0.elapsed().as_secs_f64();
     let landed = n - culprits.len();
+    let runs = runner.runs.load(Ordering::SeqCst);
     println!(
-        "merge queue: {landed} changes landed ({} culprits ejected) in {secs:.1}s = {:.0} merges/s · {} test runs",
+        "merge queue: {landed} changes landed ({} culprits ejected) in {secs:.1}s = {:.0} merges/s · {} test plans · {runs} check runs = {:.2} per landing",
         culprits.len(),
         landed as f64 / secs,
-        runner.plans.load(Ordering::SeqCst)
+        runner.plans.load(Ordering::SeqCst),
+        runs as f64 / landed as f64
     );
     for (i, id) in ids.iter().enumerate() {
         let c = a.code.change_or_404(id).unwrap();
@@ -1607,4 +1613,42 @@ async fn a_batch_that_runs_out_of_time_is_ejected() {
     assert_eq!(x["queue"]["state"], "ejected");
     assert_eq!(x["queue"]["error"], "failed the queue's checks: ci");
     assert!(x["queue"]["output"].as_str().unwrap().contains("timeout (1s) ran out"), "{x}");
+}
+
+/// roll CI: a check whose history says it's flaky is run once more when it fails, and says so;
+/// it's never retried twice. The repo's counters (`GET …/ci`) count both runs of each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flaky_failure_is_retried_once() {
+    let runner = Arc::new(QueueRunner::default());
+    let a = app(None);
+    a.repo("acme", "api").await;
+    a.code.set_runner(runner.clone());
+    let v = a.ok("POST", &format!("{P}/land"), Some(json!({ "message": "init", "files": { "roll.toml": { "content": toml("") } } }))).await;
+    let r = a.code.find_repo("acme", "api").unwrap();
+    let cs = a.code.store.resolve(&r.id, v["changeset"].as_str().unwrap()).unwrap().unwrap();
+    // It failed then passed on the same inputs in 3 of its 8 failures.
+    a.code.db.update_ci_stats(&r.id, "ci", |s| {
+        s.runs = 40;
+        s.failures = 8;
+        s.flakes = 3;
+    }).unwrap();
+    let settings = a.code.settings(&r).await;
+    runner.flaky.store(1, Ordering::SeqCst);
+    let under = code_control::queue::Under::main();
+    let k = a.code.test_at(&r, &settings, &cs, None, None, under).await.unwrap().checks.remove(0);
+    assert_eq!(k.status, CheckStatus::Success);
+    let d = k.decision.as_ref().unwrap();
+    assert!(d.retried && d.reason.contains("flaky: it failed, then passed on a retry"), "{d:?}");
+    assert!(k.summary.as_deref().unwrap().starts_with("flaky: it failed, then passed on a retry (it's flaky: 3 of its last"), "{k:?}");
+    assert_eq!(runner.runs.load(Ordering::SeqCst), 2);
+
+    runner.flaky.store(2, Ordering::SeqCst);
+    let k = a.code.test_at(&r, &settings, &cs, None, None, under).await.unwrap().checks.remove(0);
+    assert_eq!(k.status, CheckStatus::Failure);
+    assert!(k.decision.as_ref().unwrap().retried && k.summary.as_deref().unwrap().starts_with("failed twice: retried once because it's flaky"), "{k:?}");
+    assert_eq!(runner.runs.load(Ordering::SeqCst), 4, "never a third run");
+
+    let ci = a.ok("GET", &format!("{P}/ci"), None).await;
+    assert_eq!((ci["counters"]["ran"].as_u64(), ci["counters"]["retried"].as_u64()), (Some(4), Some(2)), "{ci}");
+    assert_eq!(ci["rules"]["checks"]["ci"]["reuse"], true);
 }

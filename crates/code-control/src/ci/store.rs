@@ -102,7 +102,7 @@ impl Db {
     }
 
     /// Change one check's statistics (read and written in one transaction).
-    pub(crate) fn update_ci_stats(&self, repo: &str, check: &str, f: impl Fn(&mut Stats)) -> Result<()> {
+    pub fn update_ci_stats(&self, repo: &str, check: &str, f: impl Fn(&mut Stats)) -> Result<()> {
         Ok(self.write(|c| {
             let old: Option<String> = c.query_row("SELECT stats FROM ci_history WHERE repo_id = ? AND check_name = ?", params![repo, check], |r| r.get(0)).optional()?;
             let mut s: Stats = old.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();

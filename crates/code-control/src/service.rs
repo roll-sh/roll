@@ -1085,6 +1085,13 @@ impl Code {
     /// is still at `head`: a conflict otherwise.
     pub fn put_check(&self, c: &Change, head: Option<&str>, check: &Check) -> Result<Change> {
         let mut check = check.clone();
+        let t = now();
+        if check.status != CheckStatus::Queued && check.started_at.is_none() {
+            check.started_at = Some(t);
+        }
+        if check.status.finished() && check.finished_at.is_none() {
+            check.finished_at = Some(t);
+        }
         if let Some(s) = &check.summary
             && s.chars().count() > 4000
         {

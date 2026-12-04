@@ -138,6 +138,7 @@ POST /v1/code/repos/{owner}/{repo}/changes
 GET /v1/code/repos/{owner}/{repo}/changes/{number}
 POST /v1/code/repos/{owner}/{repo}/changesets
 GET /v1/code/repos/{owner}/{repo}/changesets/{id}
+GET /v1/code/repos/{owner}/{repo}/ci
 GET /v1/code/repos/{owner}/{repo}/compare/{spec}
 GET /v1/code/repos/{owner}/{repo}/events
 GET /v1/code/repos/{owner}/{repo}/learnings

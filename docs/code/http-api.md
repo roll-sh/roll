@@ -171,7 +171,12 @@ POST /land  {base, message, files…, ref?, bypass?} | {changeset, ref?, bypass?
 ```
 Check   = {name, status: "queued" | "running" | "success" | "failure" | "cancelled" | "skipped",
            source: "runner" | "external" | "github", url: string | null, summary: string | null,
-           started_at: number | null, finished_at: number | null}
+           started_at: number | null, finished_at: number | null,
+           decision?: {kind: "run" | "skipped" | "reused" | "tested_tree" | "deferred", reason: string,
+                       from?: string /* reused, tested_tree: the changeset whose pass stands (cs_…) */,
+                       stage?: "change" | "queue" | "main" /* deferred: who runs it instead; reused: where the pass came from */,
+                       retried?: true /* failed, flaky by its history, ran once more */}
+             /* roll CI's, on runner checks only (docs/code/ci-decisions.md); a reported check has none */}
 Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | null,
            postgres: {project_id, branch_id} | null, redis: {db_id} | null, error: string | null, created_at,
            environment?: {id /* pv_… */, slug, state /* roll previews' Preview.state */,
@@ -291,6 +296,7 @@ GET  /v1/code/repos/{owner}/{repo}/queue → Queue          readable by whoever 
 POST /v1/code/repos/{owner}/{repo}/queue/pause → Queue    writers; the batch being tested finishes
 POST /v1/code/repos/{owner}/{repo}/queue/resume → Queue
 GET  /v1/code/repos/{owner}/{repo}/audit → AuditEntry[]   writers; newest first, 200 at most
+GET  /v1/code/repos/{owner}/{repo}/ci → Ci                readable by whoever can read the repo
 
 Queue = {repo /* full name */, policy: "post_merge" | "queue",
          state: "idle" | "paused" | "testing" | "bisecting" | "landing", paused: bool,
@@ -306,6 +312,12 @@ Queue = {repo /* full name */, policy: "post_merge" | "queue",
                     batch_size, timeout_s, require_change_checks: bool, auto_revert: bool,
                     error: string | null /* roll.toml on the default branch couldn't be read; defaults apply */},
          last_green: string | null /* newest default-branch head whose checks all passed */}
+Ci    = {repo, counters: {ran, skipped, reused, tested_tree, deferred, retried,
+                         saved_ms /* the avoided runs at each check's average */, since: number | null},
+         checks: [{name, runs, failures, flakes, mean_ms, flaky: bool, last_main_pass: string | null,
+                   prefixes: [{prefix, runs, failures}] /* most failures first, 20 at most */}],
+         rules: {select: "all" | "auto", reuse_hours, checks: {[name]: {paths: string[], needs: string[], reuse: bool}}},
+         error: string | null}    /* docs/code/ci-decisions.md */
 Entry = {id, change, number, title, author, position: number | null, lane, state: EntryState, error: string | null,
          output: string | null, batch: string | null, enqueued_at, enqueued_by: string | null, finished_at: number | null}
 AuditEntry = {id, at, actor, action: "queue_bypass" | "queue_pause" | "queue_resume" | "queue_lane" | "approve_run"

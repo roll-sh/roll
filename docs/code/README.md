@@ -100,6 +100,13 @@ image = "rust:1"
 run = "cargo test"
 timeout = 900          # seconds
 secrets = "development"  # roll secrets: this environment's values (or "staging:/api"); never a protected one
+paths = ["crates/**", "/Cargo.lock"]  # roll CI: runs only when one of these changed (default: always)
+needs = ["build"]      # runs after build; skipped when build didn't pass
+reuse = true           # a pass on the same inputs may stand for a run (default)
+
+[ci]
+select = "auto"        # leave checks history says won't fail to the merge queue or post-merge run (default "all")
+reuse_hours = 24       # how long a pass may stand for another run (1-168)
 
 [preview]
 image = "node:22"
@@ -112,6 +119,12 @@ redis = "rdb_…"        # roll Redis database to branch
 - **Checks** run on every revision of a change, and on main after landings, coalesced so only
   the latest head runs. A red main opens one P0 `broken-main` work item, which closes itself when
   main is green again.
+- **roll CI decides first.** A check is skipped when nothing under its `paths` changed. A pass on
+  the same inputs is reused, and a tree the merge queue already passed isn't tested again after
+  it lands. A flaky check is retried once. With `select = "auto"`, a check that history says won't
+  fail is left to the merge queue or the post-merge run. Each check's `decision` says what was
+  decided and why, and `GET …/ci` counts the runs avoided. The rules are always read from the
+  default branch. See [ci-decisions.md](ci-decisions.md).
 - **Previews** start on the first request to `chg-<id>.preview.localhost:7070`.
   - The container gets `DATABASE_URL`, `REDIS_URL`, `PORT`, `ROLL_REPO`, `ROLL_CHANGE` and
     `ROLL_CHANGESET`.

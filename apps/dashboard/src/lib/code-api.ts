@@ -380,6 +380,55 @@ export interface Check {
   summary: string | null;
   started_at: number | null;
   finished_at: number | null;
+  /** What roll CI decided for a runner check, and why (docs/code/ci-decisions.md). */
+  decision?: CheckDecision;
+}
+
+export type DecisionKind = "run" | "skipped" | "reused" | "tested_tree" | "deferred";
+
+export interface CheckDecision {
+  kind: DecisionKind;
+  reason: string;
+  /** `reused` / `tested_tree`: the changeset whose pass stands for this run (`cs_…`). */
+  from?: string;
+  /** `deferred`: the stage that runs it instead; `reused`: where the pass came from. */
+  stage?: "change" | "queue" | "main";
+  /** It failed, its history says it's flaky, and it ran once more. */
+  retried?: boolean;
+}
+
+/** `GET …/ci`: what roll CI's decisions saved in a repo, each check's history, the rules in force. */
+export interface CiView {
+  repo: string;
+  counters: {
+    ran: number;
+    skipped: number;
+    reused: number;
+    tested_tree: number;
+    deferred: number;
+    retried: number;
+    /** The runs avoided, at each check's average run time. */
+    saved_ms: number;
+    since: number | null;
+  };
+  checks: {
+    name: string;
+    runs: number;
+    failures: number;
+    flakes: number;
+    mean_ms: number;
+    flaky: boolean;
+    last_main_pass: string | null;
+    /** The path prefixes changes touched, most failures first (20 at most). */
+    prefixes: { prefix: string; runs: number; failures: number }[];
+  }[];
+  rules: {
+    select: "all" | "auto";
+    reuse_hours: number;
+    checks: Record<string, { paths: string[]; needs: string[]; reuse: boolean }>;
+  };
+  /** roll.toml on the default branch couldn't be read; defaults apply. */
+  error: string | null;
 }
 
 export type PreviewState = "creating" | "running" | "sleeping" | "failed";
@@ -1541,6 +1590,7 @@ export function createCodeApi(
     moveLane: (id: string, lane: Lane) => call<Change>("PATCH", `${ch(id)}/enqueue`, { lane }),
     dequeue: (id: string) => call<Change>("DELETE", `${ch(id)}/enqueue`),
     queue: (repo: string) => call<Queue>("GET", `${rp(repo)}/queue`),
+    ci: (repo: string) => call<CiView>("GET", `${rp(repo)}/ci`),
     pauseQueue: (repo: string) => call<Queue>("POST", `${rp(repo)}/queue/pause`),
     resumeQueue: (repo: string) => call<Queue>("POST", `${rp(repo)}/queue/resume`),
     audit: (repo: string) => call<AuditEntry[]>("GET", `${rp(repo)}/audit`),
