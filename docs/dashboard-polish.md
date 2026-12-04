@@ -680,7 +680,7 @@ Looked at and fixed on 2026-12-02:
   cap read well and pass the sweep and axe. The same tiny cost read "$0.0000" in the list (free)
   and "<$0.0001" on the cluster's page; the shared `formatUsd` says "<$0.0001" for anything under
   four places now, everywhere. The cluster list's id line wraps on a phone, and the cluster's
-  Quickstart `<pre>`, which scrolls sideways, takes focus so a keyboard can scroll it (#XXXX).
+  Quickstart `<pre>`, which scrolls sideways, takes focus so a keyboard can scroll it (#1786).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
