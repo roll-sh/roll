@@ -532,6 +532,28 @@ export interface BoardPanel {
   metric: (typeof BOARD_METRICS)[number] | `app:${string}`;
 }
 
+/** One caller, service called and environment of `GET …/projects/{project}/traffic` (`flows.rs`): calls over the private network. */
+export interface TrafficEdge {
+  from: string;
+  to: string;
+  environment: string;
+  /** Connections `from` opened. */
+  conns: number;
+  /** Bytes `from` sent, and got back (IP packets' bytes). */
+  bytes_in: number;
+  bytes_out: number;
+  /** Refused or broken-off connections, either way. */
+  resets: number;
+}
+
+/** `counted` false: the runtime doesn't count these (the fleet), so none are shown. */
+export interface ProjectTraffic {
+  counted: boolean;
+  since: number;
+  until: number;
+  edges: TrafficEdge[];
+}
+
 export interface ServicePatch {
   name?: string;
   source?: Source;
@@ -2111,6 +2133,7 @@ export const appsApi = {
   addSilence: (id: string, e: string, body: { until?: number; reason: string; alerts?: string[]; every?: Silence["every"] }) => call<Silence>("POST", `${env(id, e)}/silences`, body),
   endSilence: (id: string, e: string, sid: string) => call<null>("DELETE", `${env(id, e)}/silences/${enc(sid)}`),
   board: (project: string) => call<{ panels: BoardPanel[] }>("GET", `/v1/apps/projects/${enc(project)}/board`),
+  traffic: (project: string, since: number) => call<ProjectTraffic>("GET", `/v1/apps/projects/${enc(project)}/traffic?since=${since}`),
   putBoard: (project: string, panels: BoardPanel[]) => call<{ panels: BoardPanel[] }>("PUT", `/v1/apps/projects/${enc(project)}/board`, { panels }),
   statusDomain: (project: string) => call<Domain>("GET", `/v1/apps/projects/${enc(project)}/status-page/domain`),
   setStatusDomain: (project: string, hostname: string) => call<Domain>("POST", `/v1/apps/projects/${enc(project)}/status-page/domain`, { hostname }),
