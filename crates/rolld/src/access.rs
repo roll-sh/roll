@@ -349,7 +349,7 @@ impl roll_access::sinks::SinkTransport for SinkPost {
         self.sealer.open(&sink_aad(self.aad, id), sealed).map_err(|e| e.to_string())
     }
 
-    fn post(&self, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<(), String>> {
+    fn post(&self, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<Vec<u8>, String>> {
         let client = self.client.clone();
         let check = self.check(&url);
         Box::pin(async move {
@@ -362,14 +362,14 @@ impl roll_access::sinks::SinkTransport for SinkPost {
             // Errors without the URL: its path or query may hold a token of the receiver's.
             let mut resp = req.send().await.map_err(|e| format!("{host}: {}", e.without_url()))?;
             let status = resp.status();
-            let mut read = 0;
-            while read < 64 << 10 {
+            let mut answer = Vec::new();
+            while answer.len() < 64 << 10 {
                 match resp.chunk().await {
-                    Ok(Some(c)) => read += c.len(),
+                    Ok(Some(c)) => answer.extend_from_slice(&c[..c.len().min((64 << 10) - answer.len())]),
                     _ => break,
                 }
             }
-            if status.is_success() { Ok(()) } else { Err(format!("{host} answered {status}")) }
+            if status.is_success() { Ok(answer) } else { Err(format!("{host} answered {status}")) }
         })
     }
 

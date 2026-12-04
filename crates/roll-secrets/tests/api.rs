@@ -3467,13 +3467,37 @@ async fn a_sync_pushes_each_change_once_removes_deleted_keys_and_is_audited() {
     assert_eq!(audit.as_array().unwrap().len(), 2);
     assert!(!audit.to_string().contains("sk_live_123") && !audit.to_string().contains("postgres://"));
 
+    // Names by a template beyond `prefix` (checked when it's made, the platform's own names too),
+    // and a key removed in roll kept at the target.
+    let templated = |template: &str| json!({ "environment": "staging", "kind": "fake", "target": { "name": "y", "token_key": "PLATFORM_TOKEN" }, "keys": ["DB_URL", "GONE"], "template": template, "keep_removed": true });
+    for bad in ["{{key}}{{key}}", "{{env}}_{{key}}", "{{prefix}} {{key}}", "FAKE_{{key}}"] {
+        assert_eq!(api.call(Method::POST, "/syncs", Some(templated(bad))).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    api.set("staging", "GONE", "fake-gone").await;
+    let p = api.ok(Method::POST, "/syncs/preview", Some(templated("{{ENVIRONMENT}}__{{key}}"))).await;
+    assert_eq!(p["names"], json!(["STAGING__DB_URL", "STAGING__GONE"]));
+    let kept = api.ok(Method::POST, "/syncs", Some(templated("{{ENVIRONMENT}}__{{key}}"))).await;
+    assert_eq!((&kept["template"], &kept["keep_removed"]), (&json!("{{ENVIRONMENT}}__{{key}}"), &json!(true)));
+    let before = api.sync.pushes.lock().unwrap().len();
+    api.secrets.sweep().unwrap();
+    let mine = |from: usize| api.sync.pushes.lock().unwrap()[from..].iter().find(|(v, ..)| v.keys().any(|k| k.starts_with("STAGING__"))).cloned().unwrap();
+    assert_eq!(mine(before).1, vec!["STAGING__DB_URL".to_string(), "STAGING__GONE".into()]);
+    let before = api.sync.pushes.lock().unwrap().len();
+    api.ok(Method::DELETE, "/environments/staging/secrets/GONE", None).await;
+    api.secrets.sweep().unwrap();
+    assert!(api.sync.pushes.lock().unwrap()[before..].iter().all(|(_, _, removed)| !removed.iter().any(|r| r == "STAGING__GONE")), "kept at the target");
+    let listed = api.ok(Method::GET, "/syncs", None).await;
+    let shown = listed["syncs"].as_array().unwrap().iter().find(|x| x["id"] == kept["id"]).unwrap().clone();
+    assert_eq!(shown["synced"], 1, "its stamps forget it, so it's pushed again if it comes back: {shown}");
+    api.ok(Method::DELETE, &format!("/syncs/{}", kept["id"].as_str().unwrap()), None).await;
+
     // A change that only comes through a reference is pushed too.
     api.set("production", "HOST", "db.one").await;
     api.set("staging", "REF", "${production.HOST}/x").await;
     api.secrets.sweep().unwrap();
     api.set("production", "HOST", "db.two").await;
     api.secrets.sweep().unwrap();
-    let (values, changed, _) = pushes(3);
+    let (values, changed, _) = api.sync.pushes.lock().unwrap().last().cloned().unwrap();
     assert_eq!((values["REF"].as_str(), changed), ("db.two/x", vec!["REF".to_string()]));
 
     // Deleting a sync's folder stops the sync: what it pushed stays at the target (an empty folder
@@ -7150,6 +7174,9 @@ async fn a_workload_logs_in_with_its_oidc_token_for_a_short_lived_scoped_token()
 
     let i = api.ok(Method::POST, "/identities", Some(identity("repo:acme/web:*"))).await;
     let id = i["id"].as_str().unwrap().to_string();
+    // It trusts acme/web by name only (no repository_owner_id): a warning naming the claim, not a refusal.
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "identity_by_name" && f["key"] == id.as_str() && f["level"] == "warning" && f["detail"].as_str().unwrap().contains("repository_owner_id")), "{health}");
 
     let claims = |sub: &str, git_ref: &str, exp: i64| json!({ "iss": ISSUER, "aud": "roll", "sub": sub, "ref": git_ref, "exp": exp, "iat": now });
     let login = |token: String| api.call(Method::POST, "/v1/secrets/login", Some(json!({ "identity": id, "token": token })));

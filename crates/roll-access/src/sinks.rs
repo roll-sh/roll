@@ -11,8 +11,14 @@
 //! too (`source: "audit"`, with `digest`: crate::audit_chain), so a sink holds roll's signatures
 //! outside the database.
 //!
+//! A sink of kind `otlp` is an OTLP/HTTP logs endpoint instead (`…/v1/logs`): each batch is one
+//! `ExportLogsServiceRequest` in OTLP's JSON encoding, a log record a row, its attributes the row's
+//! fields as the webhook sends them less `args` (never arguments or answers). It has no signing
+//! secret: the collector's own headers (its key), sealed with the sink, authenticate the batch. A
+//! 2xx whose `partialSuccess` rejected records failed, and the batch is sent again.
+//!
 //! roll-access has no HTTP client and no key: rolld's [`SinkTransport`] checks URLs, posts through
-//! roll-net's `PublicOnly` client and seals each sink's secret with `ROLL_SECRET_KEY`.
+//! roll-net's `PublicOnly` client and seals each sink's secret and headers with `ROLL_SECRET_KEY`.
 
 use crate::audit_chain::{CHAIN_COLUMNS, ChainRow, chain_row};
 use crate::store::AUDIT_COLUMNS;
@@ -20,7 +26,8 @@ use crate::{Access, Error, Result, new_id, new_secret};
 use code_sql::params;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub(crate) const SCHEMA: &str = "
@@ -49,6 +56,18 @@ const RETRY_MS: i64 = 5 * 60_000;
 /// cursor past a newer row must not skip an older one still being written.
 pub const SETTLE_MS: i64 = 30_000;
 const SINKS_MAX: i64 = 10;
+/// A collector's headers: how many, and their bytes all told (names and values).
+const HEADERS_MAX: usize = 8;
+const HEADER_BYTES_MAX: usize = 8 << 10;
+
+/// The columns that came after the table: added where it's older.
+pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
+    db.add_column("audit_sinks", "kind", "TEXT NOT NULL DEFAULT 'webhook'")?;
+    // An `otlp` sink's headers, sealed (bound to the sink), and their names in the clear.
+    db.add_column("audit_sinks", "headers", "TEXT")?;
+    db.add_column("audit_sinks", "header_names", "TEXT")?;
+    Ok(())
+}
 
 /// What rolld gives roll-access to deliver with.
 pub trait SinkTransport: Send + Sync {
@@ -57,8 +76,9 @@ pub trait SinkTransport: Send + Sync {
     /// A sink's signing secret, sealed (bound to the sink's id) and opened.
     fn seal(&self, id: &str, secret: &str) -> std::result::Result<String, String>;
     fn open(&self, id: &str, sealed: &str) -> std::result::Result<String, String>;
-    /// POST `body` with `headers` (no redirects, a bounded read of the answer); `Err` unless 2xx.
-    fn post(&self, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> BoxFuture<'static, std::result::Result<(), String>>;
+    /// POST `body` with `headers` (no redirects): the answer, read to at most 64 KiB; `Err` unless
+    /// 2xx.
+    fn post(&self, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> BoxFuture<'static, std::result::Result<Vec<u8>, String>>;
     /// POST and read the answer (its status and at most 4 KiB): an MCP Events callback echoing its
     /// challenge. `Err` is a category only: `timeout`, `tls_error` or `connection_refused`.
     fn post_answer(&self, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> BoxFuture<'static, std::result::Result<(u16, Vec<u8>), String>> {
@@ -73,10 +93,35 @@ pub trait SinkTransport: Send + Sync {
     }
 }
 
+/// What a sink is sent: roll's signed webhook batches, or OTLP/HTTP logs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SinkKind {
+    #[default]
+    Webhook,
+    Otlp,
+}
+
+impl SinkKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            SinkKind::Webhook => "webhook",
+            SinkKind::Otlp => "otlp",
+        }
+    }
+
+    fn parse(s: &str) -> SinkKind {
+        if s == "otlp" { SinkKind::Otlp } else { SinkKind::Webhook }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Sink {
     pub id: String,
+    pub kind: SinkKind,
     pub url: String,
+    /// The names of an `otlp` sink's collector headers (their values are never returned).
+    pub headers: Vec<String>,
     /// `new`, `ok` or `error`.
     pub status: String,
     pub error: Option<String>,
@@ -87,19 +132,143 @@ pub struct Sink {
     pub created_by: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewSink {
     pub url: String,
     /// Every row the log still has (default: from now on).
     #[serde(default)]
     pub from_start: bool,
+    #[serde(default)]
+    pub kind: SinkKind,
+    /// An `otlp` sink's collector headers (`Authorization`, an API key's): sealed, never returned.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
 }
 
-const COLUMNS: &str = "id, url, status, error, cursor_at, delivered_at, created_at, created_by";
+impl std::fmt::Debug for NewSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewSink").field("url", &self.url).field("from_start", &self.from_start).field("kind", &self.kind).field("headers", &self.headers.keys().collect::<Vec<_>>()).finish()
+    }
+}
+
+const COLUMNS: &str = "id, url, status, error, cursor_at, delivered_at, created_at, created_by, kind, header_names";
 
 fn sink_row(r: &code_sql::Row<'_>) -> code_sql::Result<Sink> {
-    Ok(Sink { id: r.get(0)?, url: r.get(1)?, status: r.get(2)?, error: r.get(3)?, cursor_at: r.get(4)?, delivered_at: r.get(5)?, created_at: r.get(6)?, created_by: r.get(7)? })
+    let names: Option<String> = r.get(9)?;
+    Ok(Sink {
+        id: r.get(0)?,
+        kind: SinkKind::parse(&r.get::<_, String>(8)?),
+        url: r.get(1)?,
+        headers: names.and_then(|n| serde_json::from_str(&n).ok()).unwrap_or_default(),
+        status: r.get(2)?,
+        error: r.get(3)?,
+        cursor_at: r.get(4)?,
+        delivered_at: r.get(5)?,
+        created_at: r.get(6)?,
+        created_by: r.get(7)?,
+    })
+}
+
+/// A collector's headers, checked: names an HTTP token (lowercased), values visible ASCII, none
+/// roll sets itself, within [`HEADERS_MAX`] and [`HEADER_BYTES_MAX`]. Errors name a header, never
+/// a value.
+fn collector_headers(given: &BTreeMap<String, String>) -> Result<Vec<(String, String)>> {
+    if given.len() > HEADERS_MAX {
+        return Err(Error::BadRequest(format!("at most {HEADERS_MAX} headers")));
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut bytes = 0;
+    for (name, value) in given {
+        let name = name.trim().to_ascii_lowercase();
+        let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+        if name.is_empty() || name.len() > 64 || !name.bytes().all(token) {
+            return Err(Error::BadRequest("a header's name is an HTTP token of at most 64 characters".into()));
+        }
+        if matches!(name.as_str(), "host" | "content-type" | "content-length" | "content-encoding" | "transfer-encoding" | "connection" | "keep-alive" | "te" | "trailer" | "upgrade" | "expect" | "proxy-authorization") {
+            return Err(Error::BadRequest(format!("roll sets {name} itself")));
+        }
+        let value = value.trim();
+        if value.is_empty() || !value.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b)) {
+            return Err(Error::BadRequest(format!("header {name}'s value is empty or isn't plain text")));
+        }
+        if out.iter().any(|(n, _)| *n == name) {
+            return Err(Error::BadRequest(format!("header {name} is given twice")));
+        }
+        bytes += name.len() + value.len();
+        out.push((name, value.to_string()));
+    }
+    if bytes > HEADER_BYTES_MAX {
+        return Err(Error::BadRequest(format!("the headers are over {} KiB", HEADER_BYTES_MAX >> 10)));
+    }
+    Ok(out)
+}
+
+/// What a sink's headers are sealed to, apart from its secret: one can't be opened as the other.
+fn headers_binding(id: &str) -> String {
+    format!("{id}/headers")
+}
+
+/// A row's field as an OTLP `AnyValue` (JSON encoding: 64-bit integers are strings); objects and
+/// lists go as their JSON text. `None` for a null.
+fn otlp_value(v: &Value) -> Option<Value> {
+    Some(match v {
+        Value::Null => return None,
+        Value::Bool(b) => json!({ "boolValue": b }),
+        Value::Number(n) if n.is_i64() || n.is_u64() => json!({ "intValue": n.to_string() }),
+        Value::Number(n) => json!({ "doubleValue": n.as_f64() }),
+        Value::String(s) => json!({ "stringValue": s }),
+        other => json!({ "stringValue": other.to_string() }),
+    })
+}
+
+/// A row as an OTLP log record: at the row's time, a short summary as its body, and the fields
+/// the webhook sends (its chain `seq` and `hash`, a digest's `digest`) as attributes, less `args`.
+fn otlp_record(r: &ChainRow) -> Value {
+    let e = &r.event;
+    let mut fields = r.to_json();
+    let attributes: Vec<Value> = match fields.as_object_mut() {
+        Some(o) => {
+            o.remove("args");
+            o.iter().filter_map(|(k, v)| Some(json!({ "key": k, "value": otlp_value(v)? }))).collect()
+        }
+        None => Vec::new(),
+    };
+    let body = if r.digest.is_some() {
+        // The seq it signs through (its `args`, roll's own): the digest's JWS says it too.
+        let through = e.args.as_ref().and_then(|a| a["through"].as_i64());
+        through.map_or_else(|| "audit digest".to_string(), |n| format!("audit digest through seq {n}"))
+    } else {
+        let what = e.tool.as_ref().map_or_else(|| format!("{} {}", e.method, e.route), |t| format!("tool {t}"));
+        format!("{} {what} ({})", e.decision, e.status)
+    };
+    let warn = e.decision == "deny" || e.status >= 500;
+    json!({
+        "timeUnixNano": (i128::from(e.at) * 1_000_000).to_string(),
+        "severityNumber": if warn { 13 } else { 9 },
+        "severityText": if warn { "WARN" } else { "INFO" },
+        "body": { "stringValue": body },
+        "attributes": attributes,
+    })
+}
+
+/// A batch as an OTLP/HTTP `ExportLogsServiceRequest` (JSON): resource `service.name=roll`, scope
+/// `roll.access`.
+fn otlp_logs(rows: &[ChainRow]) -> Value {
+    json!({
+        "resourceLogs": [{
+            "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "roll" } }] },
+            "scopeLogs": [{ "scope": { "name": "roll.access" }, "logRecords": rows.iter().map(otlp_record).collect::<Vec<_>>() }],
+        }]
+    })
+}
+
+/// How many records a collector's answer says it rejected (`partialSuccess.rejectedLogRecords`,
+/// a number or its string); 0 for an empty or other answer.
+fn otlp_rejected(answer: &[u8]) -> i64 {
+    let Ok(v) = serde_json::from_slice::<Value>(answer) else { return 0 };
+    let n = &v["partialSuccess"]["rejectedLogRecords"];
+    n.as_i64().or_else(|| n.as_str().and_then(|s| s.parse().ok())).unwrap_or(0)
 }
 
 /// `sha256=` and the hex HMAC-SHA256 of `"{timestamp}.{body}"`.
@@ -130,17 +299,36 @@ impl Access {
         Ok(self.store.db.read(|c| c.query(&format!("SELECT {COLUMNS} FROM audit_sinks ORDER BY created_at"), (), sink_row))?)
     }
 
-    /// A new sink; the second value is its signing secret, shown once.
-    pub fn create_sink(&self, n: NewSink, created_by: &str) -> Result<(Sink, String)> {
+    /// A new sink; the second value is a webhook's signing secret, shown once (an `otlp` sink has
+    /// none).
+    pub fn create_sink(&self, n: NewSink, created_by: &str) -> Result<(Sink, Option<String>)> {
         let t = self.transport()?;
         let url = n.url.trim().to_string();
         if url.len() > 2048 {
             return Err(Error::BadRequest("the URL is too long".into()));
         }
         t.check(&url).map_err(Error::BadRequest)?;
+        let headers = collector_headers(&n.headers)?;
+        if n.kind == SinkKind::Webhook && !headers.is_empty() {
+            return Err(Error::BadRequest("headers are for an otlp sink (a webhook's batches are signed)".into()));
+        }
         let id = new_id("snk");
-        let secret = new_secret("whsec_");
-        let sealed = t.seal(&id, &secret).map_err(Error::Internal)?;
+        let (secret, sealed) = match n.kind {
+            SinkKind::Webhook => {
+                let secret = new_secret("whsec_");
+                let sealed = t.seal(&id, &secret).map_err(Error::Internal)?;
+                (Some(secret), sealed)
+            }
+            SinkKind::Otlp => (None, String::new()),
+        };
+        let (sealed_headers, names) = if headers.is_empty() {
+            (None, None)
+        } else {
+            let names = json!(headers.iter().map(|(n, _)| n).collect::<Vec<_>>()).to_string();
+            let plain = serde_json::to_string(&headers).map_err(|e| Error::Internal(e.to_string()))?;
+            (Some(t.seal(&headers_binding(&id), &plain).map_err(Error::Internal)?), Some(names))
+        };
+        let kind = n.kind.as_str();
         let now = code_sql::now_ms();
         let cursor_at = if n.from_start { 0 } else { now };
         let sink = self.store.db.write(|c| {
@@ -149,9 +337,9 @@ impl Access {
                 return Err(Error::Conflict(format!("at most {SINKS_MAX} audit sinks")));
             }
             c.execute(
-                "INSERT INTO audit_sinks (id, url, secret, cursor_at, cursor_id, status, error, delivered_at, running_until, retry_at, created_at, created_by) \
-                 VALUES (?, ?, ?, ?, '', 'new', NULL, NULL, 0, 0, ?, ?)",
-                params![id, url, sealed, cursor_at, now, created_by],
+                "INSERT INTO audit_sinks (id, url, secret, cursor_at, cursor_id, status, error, delivered_at, running_until, retry_at, created_at, created_by, kind, headers, header_names) \
+                 VALUES (?, ?, ?, ?, '', 'new', NULL, NULL, 0, 0, ?, ?, ?, ?, ?)",
+                params![id, url, sealed, cursor_at, now, created_by, kind, sealed_headers, names],
             )?;
             Ok(c.query_row(&format!("SELECT {COLUMNS} FROM audit_sinks WHERE id = ?"), [&id], sink_row)?)
         })?;
@@ -189,18 +377,19 @@ impl Access {
         let now = code_sql::now_ms();
         let settled = now - SETTLE_MS;
         let me = self.clone();
-        let due: Vec<(String, String, String, i64, String)> = blocking(move || {
+        type Due = (String, String, String, i64, String, String, Option<String>);
+        let due: Vec<Due> = blocking(move || {
             Ok(me.store.db.read(|c| {
                 c.query(
-                    "SELECT id, url, secret, cursor_at, cursor_id FROM audit_sinks WHERE running_until <= ? AND retry_at <= ? ORDER BY created_at LIMIT 100",
+                    "SELECT id, url, secret, cursor_at, cursor_id, kind, headers FROM audit_sinks WHERE running_until <= ? AND retry_at <= ? ORDER BY created_at LIMIT 100",
                     params![now, now],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
                 )
             })?)
         })
         .await?;
         let (mut ok, mut failed, mut more) = (0, 0, false);
-        for (id, url, sealed, at, last) in due {
+        for (id, url, sealed, at, last, kind, sealed_headers) in due {
             let hold = now + HOLD_MS;
             // Its batch, and a claim on it: a node that claimed it first (or moved its cursor) wins.
             let (me, id2, last2) = (self.clone(), id.clone(), last.clone());
@@ -227,10 +416,24 @@ impl Access {
             let Some(rows) = batch else { continue };
             let full = rows.len() as i64 == BATCH;
             let (end_at, end_id) = rows.last().map(|r| (r.event.at, r.event.id.clone())).unwrap_or((at, last));
-            let rows: Vec<serde_json::Value> = rows.iter().map(ChainRow::to_json).collect();
             let sent = async {
+                if SinkKind::parse(&kind) == SinkKind::Otlp {
+                    let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
+                    if let Some(sealed) = &sealed_headers {
+                        let plain = t.open(&headers_binding(&id), sealed)?;
+                        headers.extend(serde_json::from_str::<Vec<(String, String)>>(&plain).map_err(|_| "the sink's headers don't open".to_string())?);
+                    }
+                    let body = serde_json::to_vec(&otlp_logs(&rows)).map_err(|e| e.to_string())?;
+                    let answer = t.post(url.clone(), headers, body).await?;
+                    // A collector may take a batch only in part: the whole batch goes again.
+                    return match otlp_rejected(&answer) {
+                        0 => Ok(()),
+                        n => Err(format!("{} rejected {n} of {} log records", host(&url), rows.len())),
+                    };
+                }
                 let secret = t.open(&id, &sealed)?;
-                let body = serde_json::to_vec(&json!({ "sink": id, "source": "access", "events": rows })).map_err(|e| e.to_string())?;
+                let events: Vec<Value> = rows.iter().map(ChainRow::to_json).collect();
+                let body = serde_json::to_vec(&json!({ "sink": id, "source": "access", "events": events })).map_err(|e| e.to_string())?;
                 let ts = now / 1000;
                 // The same batch, sent again, is the same delivery: receivers drop what they have.
                 let delivery = format!("{id}:{end_at}:{end_id}");
@@ -241,7 +444,7 @@ impl Access {
                     ("x-roll-timestamp".to_string(), ts.to_string()),
                     ("x-roll-signature-256".to_string(), signature(&secret, ts, &body)),
                 ];
-                t.post(url.clone(), headers, body).await
+                t.post(url.clone(), headers, body).await.map(drop)
             }
             .await;
             let (me, id2, outcome) = (self.clone(), id.clone(), sent.clone());

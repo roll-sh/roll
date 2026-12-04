@@ -528,20 +528,19 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **What blocks the main thread while a page starts.** Today's work took 100 KiB minified off
-   every page (839 → 739; Home 958 → 850), but bytes are only half of it: what a person feels is
-   the time before the first click answers. Measure the long tasks (`PerformanceObserver`
-   `longtask`, Chromium at 4× CPU slowdown) from navigation to idle on Home, a product page and the
-   agents popup's first open, name the code in each (a profile's bottom-up view), and cut the
-   largest: work that could wait for idle, a store built twice, a list rendered whole.
+1. **What blocks the main thread while a page starts.** At rest it's done, and Home renders a
+   third less while it loads (both below). Next is the project canvas, which re-renders whole as
+   each card's data arrives. Today's work took 100 KiB minified off every page (839 → 739; Home
+   958 → 850), but bytes are only half of it: what a person feels is the time before the first
+   click answers. Measure the long tasks (`PerformanceObserver` `longtask`, Chromium at 4× CPU
+   slowdown) from navigation to idle on Home, a product page and the agents popup's first open,
+   name the code in each (a profile's bottom-up view; `review-1204/commits.mjs` counts React's
+   commits and what each one rendered), and cut the largest.
 2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
    `workspace-resources` lists clusters through `searchApi` (7 KiB) and brings its relevance
    tooling (`search-analytics` → `search-relevance`, 5). Same split as `storage-buckets.ts`; add the
    file to `SHELL_PARTS_ONLY`.
-3. **A replay with nothing in the console**, once previews' #1812 lands (the player drops its own
-   `<base>`, which `base-uri 'self'` refuses): drive `review-1204/csp-replay.mjs` against main and
-   tell previews if anything else trips the policy.
-4. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
    the three marks shown are 5 of it, and the file is generated). Measure with `tools/srctop.cjs`
@@ -725,6 +724,26 @@ Looked at and fixed on 2026-12-02:
   context) by default, against what the user asked for on 2026-11-30 ("we need search tools"); the
   MCP thread is making every client start in search mode (feat/mcp-connect-search). A test now
   runs start.ts's middleware: every answer refuses framing, a page holds to its enforced policy.
+- Every tab kept a core busy for nothing: the Horizon mark queued its next frame whatever it
+  showed, so each one on a page (the sidebar's, Home's prompt) redrew 60 times a second forever,
+  solid, still and offscreen; DotField did the same behind heroes and empty states, and a chart
+  that isn't live (queue depth, connections) after it had eased to its data. They stop once
+  still now and wake on what changes them (a state, the pointer near, a click, new samples, a
+  resize, a theme switch), and the mark and the field wait offscreen (#1814). Main-thread time
+  over 10 s at rest: Home 966 → 6 ms, storage 581 → 25, a project 1,048 → 34, tasks 1,471 → 138,
+  queues 3,009 → 1,157 (its live rates chart pulses its newest point on purpose). The globe
+  (`RollMark`) keeps breathing at rest, by design, and already waits offscreen.
+- With #1810 and previews' #1812 on main, a note's replay plays styled under the enforced policy
+  with nothing in the console.
+- Loading Home was 21 React commits and 5,600 component renders (counted through the devtools
+  hook on an unminified build, `review-1204/commits.mjs`). Two causes were ours: the shell read the
+  marks' state to hand it to a 15 px logo, so each "thinking" hold and release re-rendered the whole
+  shell, and every `useMarkBusy` read the same context; and each placed resource's spend set the
+  store on its own, eight renders of Home for eight resources. The state and the actions are two
+  contexts now and only `MarkLogo`/`MarkHorizon` read the state; spend that arrives within 50 ms
+  is shown together. 15 commits and 3,700-3,900 renders. Left: TanStack's `Link`s re-render on
+  the router's own state changes during load, and the canvas re-renders whole as its cards' data
+  arrives.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
