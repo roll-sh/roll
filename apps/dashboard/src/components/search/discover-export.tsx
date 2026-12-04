@@ -104,7 +104,7 @@ export function ExportPanel({ state, total, search }: { state: DiscoverState; to
     <section aria-label="Export" className="rise space-y-2 rounded-lg border border-line bg-panel px-4 py-3 text-[12px] text-muted">
       <p>
         {count ? `The ${count} matching documents` : "The matching documents"} of this range, newest first{state.sort ? ` by ${state.sort.column}` : ""}: <span className="font-mono text-fg">{columns.join(", ")}</span>
-        {state.timeField ? " (times in UTC)" : ""}. At most {formatCount(cap)} rows, read {state.timeField ? "a page at a time" : "by offset"} with your access to the view.
+        {state.timeField ? " (times in UTC)" : ""}. At most {cap.toLocaleString("en-US")} rows, read {state.timeField ? "a page at a time" : "by offset"} with your access to the view.
       </p>
       <div className="flex flex-wrap items-center gap-2">
         {(["csv", "ndjson"] as const).map((f) => (
@@ -130,7 +130,7 @@ export function ExportPanel({ state, total, search }: { state: DiscoverState; to
                 {job.name}: {formatCount(job.rows)} rows…
               </span>
             ) : job.state === "done" ? (
-              `${job.name}: ${formatCount(job.rows)} rows${job.rows >= cap ? ` (the first ${formatCount(cap)})` : ""}`
+              `${job.name}: ${formatCount(job.rows)} rows${job.rows >= cap ? ` (the first ${cap.toLocaleString("en-US")})` : ""}`
             ) : job.state === "cancelled" ? (
               `Cancelled after ${formatCount(job.rows)} rows; nothing saved`
             ) : (
