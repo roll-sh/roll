@@ -596,6 +596,11 @@ pub trait Source: Send + Sync {
     async fn open_changes(&self, repo: &str) -> anyhow::Result<Vec<ChangeInfo>>;
     /// A change by id, whatever its state (`None`: deleted).
     async fn change(&self, id: &str) -> anyhow::Result<Option<ChangeInfo>>;
+    /// Whether `a` and `b` (`owner/name`) are one repo: a canvas keeps the name a repo was put on
+    /// it by, and a change has the repo's name now.
+    fn same_repo(&self, a: &str, b: &str) -> bool {
+        a == b
+    }
     /// The changeset at the head of `branch` (`None`: the default branch). `None` if it doesn't
     /// exist.
     async fn head(&self, repo: &str, branch: Option<&str>) -> anyhow::Result<Option<String>>;
@@ -771,8 +776,11 @@ pub trait Source: Send + Sync {
 /// The repos a [`Source`] said changed ([`Source::repos_changed`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReposChanged {
-    /// Their names (`owner/name`, as a project's canvas has them).
+    /// Their names (`owner/name`).
     pub repos: Vec<String>,
+    /// The names they were renamed away from that still lead to them (`owner/name`, matched
+    /// without case): a canvas keeps the name a repo was put on it by.
+    pub old_names: Vec<String>,
     /// Some may have gone unheard (the feed lagged, or a repo couldn't be read): every project is
     /// discovered.
     pub missed: bool,

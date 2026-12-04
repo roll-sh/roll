@@ -338,8 +338,9 @@ async fn a_required_rule_holds_a_change_whose_preview_goes() {
 }
 
 /// The canvas keeps the name a repo was put on it by: renamed since, the project's `required`
-/// rules still hold its changes, and its previews stay (anyone who manages the repo can rename it,
-/// which must not free its changes from the project's rules).
+/// rules still hold its changes, its previews stay (anyone who manages the repo can rename it,
+/// which must not free its changes from the project's rules), and the repo's changes under its new
+/// name are the project's.
 #[tokio::test]
 async fn a_renamed_repo_stays_held_by_its_projects_rules() {
     let dir = tempfile::tempdir().unwrap();
@@ -369,6 +370,21 @@ async fn a_renamed_repo_stays_held_by_its_projects_rules() {
         engine.pass().await.unwrap();
     }
     assert_eq!(held_by(&code, &repo, &c.id).await, ["visual"], "renamed, the project's rule still holds it");
+    // The canvas follows the new name: roll code's own call makes the project's preview, and a new
+    // change's event reaches the project at once, not at the next sweep.
+    let site = code.repo_by_id(&repo.id).unwrap();
+    let asked = code.create_change(&site, &admin, &json!({ "title": "three", "message": "three", "author": "ada", "files": { "index.html": { "content": "three" } } }), None).await.unwrap();
+    code.create_preview(&site, &asked).await.unwrap();
+    assert_eq!(store.row_by_change(&asked.id).unwrap().expect("the project's preview").project_id, shop.id);
+    let heard = code.create_change(&site, &admin, &json!({ "title": "four", "message": "four", "author": "ada", "files": { "index.html": { "content": "four" } } }), None).await.unwrap();
+    for _ in 0..50 {
+        engine.pass().await.unwrap();
+        if store.row_by_change(&heard.id).unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(store.row_by_change(&heard.id).unwrap().is_some(), "an event under the new name finds the canvas");
     assert_eq!(store.row(&p.id).unwrap().desired, Desired::Active, "and its preview stays");
 }
 

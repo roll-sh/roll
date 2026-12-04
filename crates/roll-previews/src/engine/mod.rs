@@ -10,7 +10,7 @@ use crate::{Desired, Error, Kind, Mode, Preview, ResourceState, Result, ServiceS
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use roll_workspace::Workspace;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -667,7 +667,16 @@ impl Engine {
         if let Err(e) = self.store.note_pushes(&changed.pushes) {
             warn!(error = %e, "previews: keeping who pushed a branch");
         }
-        for repo in &changed.repos {
+        // A renamed repo is on its canvases by the name it was put there by.
+        let old = match self.canvas_repos(&changed.old_names) {
+            Ok(refs) => refs,
+            Err(e) => {
+                warn!(error = %e, "previews: reading the canvases a renamed repo is on");
+                unheard = true;
+                Vec::new()
+            }
+        };
+        for repo in changed.repos.iter().chain(&old) {
             match self.workspace.projects_of(roll_workspace::Kind::Repo.as_str(), repo) {
                 Ok(projects) => self.discover_wanted.lock().extend(projects),
                 Err(e) => {
@@ -703,6 +712,27 @@ impl Engine {
         wanted.sort();
         wanted.dedup();
         Ok(Some(wanted))
+    }
+
+    /// The repos on a project's canvas by one of `names` (`owner/name`, matched without case, as
+    /// roll code keeps a renamed repo's old names), by the name the canvas has: every project is
+    /// read, so only for the names a rename left.
+    pub fn canvas_repos(&self, names: &[String]) -> Result<Vec<String>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names: HashSet<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+        let mut refs: Vec<String> = self
+            .workspace
+            .list(roll_workspace::Scope::All)?
+            .into_iter()
+            .flat_map(|p| p.resources)
+            .filter(|r| r.kind == roll_workspace::Kind::Repo && names.contains(&r.r#ref.to_ascii_lowercase()))
+            .map(|r| r.r#ref)
+            .collect();
+        refs.sort();
+        refs.dedup();
+        Ok(refs)
     }
 
     /// On a node that doesn't discover: the projects wanted here are written for the node that

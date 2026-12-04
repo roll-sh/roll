@@ -481,7 +481,7 @@ impl Engine {
         let n = match (change, branch) {
             (Some(id), _) => {
                 let c = self.source.change(id).await.map_err(|e| Error::Internal(e.to_string()))?.ok_or_else(|| Error::NotFound(format!("no change {id}")))?;
-                if c.repo != repo {
+                if !self.source.same_repo(&c.repo, repo) {
                     return Err(Error::BadRequest(format!("change {id} is in {}, not {repo}", c.repo)));
                 }
                 if !c.open {
