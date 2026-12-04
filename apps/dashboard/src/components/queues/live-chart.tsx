@@ -126,10 +126,12 @@ export function LiveChart<P extends { t: number }>({
       }
       const target = { end: lastT, max: whole ? Math.max(2, niceMax(peak * 1.1)) : niceMax(peak * 1.1) };
       const farOff = view.max < target.max / 3 || view.max > target.max * 3;
+      let easing = false;
       if (snap || reduced || farOff || Math.abs(target.end - view.end) > windowS / 2) {
         view.end = target.end;
         view.max = target.max;
       } else {
+        easing = Math.abs(target.end - view.end) > windowS / 4000 || Math.abs(target.max - view.max) > target.max / 1000;
         // Ease-out toward the target; ~250ms time constant.
         const k = 1 - Math.exp(-dt / 0.25);
         view.end += (target.end - view.end) * k;
@@ -255,11 +257,14 @@ export function LiveChart<P extends { t: number }>({
         }
         ctx.restore();
       }
+      return easing;
     };
 
+    // A live chart pulses its newest point, so it keeps drawing; one that isn't stops once its
+    // view has eased to the data, and new data (or a hover) starts it again.
     const loop = (now: number) => {
-      draw(now);
-      raf = visible && !reduced ? requestAnimationFrame(loop) : 0;
+      const easing = draw(now);
+      raf = visible && !reduced && (dataRef.current.live || easing) ? requestAnimationFrame(loop) : 0;
     };
     const start = () => {
       if (!raf && visible && !reduced) {
@@ -269,6 +274,7 @@ export function LiveChart<P extends { t: number }>({
     };
     redrawRef.current = () => {
       if (reduced || !visible) draw(performance.now(), true);
+      else start();
     };
 
     const ro = new ResizeObserver(resize);

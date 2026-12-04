@@ -211,7 +211,7 @@ frozen it before, so:
 ```
 GET    /v1/nosql                                  info: version, endpoints, dialects, defaults, pricing, memory (budgets and use)
 GET    /v1/nosql/databases                        list
-POST   /v1/nosql/databases                        {name, dialect?, datacenter?, rack?, cluster_name?, settings?}
+POST   /v1/nosql/databases                        {name, dialect?, datacenter?, rack?, cluster_name?, settings?, durability?, idle_timeout?, history_retention?, read_only?, expires_at?, masking?}
 GET    /v1/nosql/databases/{id}                   detail: endpoints, credentials, state, parent, settings
 PATCH  /v1/nosql/databases/{id}                   settings, idle_timeout, durability, history_retention, masking, read_only, expires_at
 DELETE /v1/nosql/databases/{id}

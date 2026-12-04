@@ -192,7 +192,7 @@ pub fn now_ms() -> i64 {
 }
 
 const REPO_COLS: &str = "r.id, r.owner_id, o.name, r.name, r.description, r.visibility, r.source, r.default_branch, \
-                         r.land_policy, r.required_checks, r.github, r.import, r.created_at, r.updated_at";
+                         r.land_policy, r.required_checks, r.github, r.import, r.created_at, r.updated_at, r.preview_rules";
 
 fn repo_row(r: &Row<'_>) -> code_sql::Result<RepoRow> {
     Ok(RepoRow {
@@ -210,6 +210,7 @@ fn repo_row(r: &Row<'_>) -> code_sql::Result<RepoRow> {
         import: r.get::<_, Option<String>>(11)?.and_then(|s| serde_json::from_str(&s).ok()),
         created_at: r.get(12)?,
         updated_at: r.get(13)?,
+        preview_rules: r.get::<_, Option<String>>(14)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
     })
 }
 
@@ -271,11 +272,10 @@ fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
 }
 
 /// The change's preview `old` (stored JSON) just went: keep what its environment said in the
-/// change's `preview_hold` when a previews rule of its project is `required` ([`PreviewHold::after`]).
-fn hold_gone_in(c: &Conn<'_>, id: &str, old: Option<&str>, hold: Option<&str>) -> code_sql::Result<()> {
+/// change's `preview_hold`, for its project's `required` previews rules ([`PreviewHold::after`]).
+fn hold_gone_in(c: &Conn<'_>, id: &str, old: Option<&str>) -> code_sql::Result<()> {
     let Some(env) = old.and_then(|o| serde_json::from_str::<Preview>(o).ok()).and_then(|p| p.environment) else { return Ok(()) };
-    let new = PreviewHold::after(hold.and_then(|h| serde_json::from_str(h).ok()), &env);
-    c.execute("UPDATE changes SET preview_hold = ? WHERE id = ?", params![new.as_ref().map(json), id])?;
+    c.execute("UPDATE changes SET preview_hold = ? WHERE id = ?", params![json(&PreviewHold::after(&env)), id])?;
     Ok(())
 }
 
@@ -419,6 +419,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "labels", "TEXT NOT NULL DEFAULT '[]'"),
     // Databases from before a previews rule held a change without a preview.
     ("changes", "preview_hold", "TEXT"),
+    // Databases from before a project's previews rules held a repo's changes from their first head.
+    ("repos", "preview_rules", "TEXT"),
     // Databases from before queue entries kept a failure's output apart from its reason.
     ("queue_entries", "output", "TEXT"),
     // Databases from before AI jobs reported their stage.
@@ -928,9 +930,9 @@ impl Db {
     pub fn set_change_preview_promised(&self, id: &str, preview: Option<&Preview>, teardown: Option<&str>) -> Result<Option<(String, crate::webhooks::Promises, Value)>> {
         let new = preview.map(json);
         self.write(|c| {
-            let row: Option<(String, Option<String>, Option<String>)> =
-                c.query_row("SELECT repo_id, preview, preview_hold FROM changes WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
-            let Some((repo, old, hold)) = row else { return Ok(None) };
+            let row: Option<(String, Option<String>)> =
+                c.query_row("SELECT repo_id, preview FROM changes WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let Some((repo, old)) = row else { return Ok(None) };
             let same = match (&old, &new) {
                 (Some(a), Some(b)) => serde_json::from_str::<Value>(a).ok() == serde_json::from_str::<Value>(b).ok(),
                 (None, None) => true,
@@ -942,7 +944,7 @@ impl Db {
             c.execute("UPDATE changes SET preview = ?, updated_at = ? WHERE id = ?", params![new, now(), id])?;
             if preview.is_none() {
                 crate::github::set_mark_in(c, &format!("pv-teardown:{id}"), teardown.unwrap_or(""))?;
-                hold_gone_in(c, id, old.as_deref(), hold.as_deref())?;
+                hold_gone_in(c, id, old.as_deref())?;
             }
             // What this update reached that the stored preview hadn't at its head (`became`): an
             // automation that posts "the preview is ready" filters on it, so it posts once a push,
@@ -982,29 +984,64 @@ impl Db {
     pub fn set_change_preview(&self, id: &str, preview: Option<&Preview>) -> Result<()> {
         let new = preview.map(json);
         self.write(|c| {
-            let row: Option<(Option<String>, Option<String>)> = c.query_row("SELECT preview, preview_hold FROM changes WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let old: Option<Option<String>> = c.query_row("SELECT preview FROM changes WHERE id = ?", [id], |r| r.get(0)).optional()?;
             c.execute("UPDATE changes SET preview = ?, updated_at = ? WHERE id = ?", params![new, now(), id])?;
-            if let (None, Some((old, hold))) = (preview, row) {
-                hold_gone_in(c, id, old.as_deref(), hold.as_deref())?;
+            if let (None, Some(old)) = (preview, old) {
+                hold_gone_in(c, id, old.as_deref())?;
             }
             Ok(())
         })
     }
 
-    /// roll previews' word on which of the project's previews rules are `required` for a change
-    /// (none: nothing holds it without a preview). Keeps what its last preview said. Whether it
-    /// changed anything.
-    pub fn set_preview_rules(&self, id: &str, rules: &[String]) -> Result<bool> {
+    /// roll previews' word on project `project`'s previews rules that are `required` (`rules`,
+    /// none: off) on the repos it stands for (`repos`, by id): kept on each repo
+    /// ([`RepoRow::preview_rules`]), and taken off every other repo that had them. The repos whose
+    /// rules (every project's) changed.
+    pub fn set_preview_rules(&self, project: &str, repos: &[String], rules: &[String]) -> Result<Vec<String>> {
+        let mut rules: Vec<String> = crate::model::PREVIEW_RULES.into_iter().filter(|r| rules.iter().any(|x| x == r)).map(String::from).collect();
+        rules.dedup();
         self.write(|c| {
-            let Some(old) = c.query_row("SELECT preview_hold FROM changes WHERE id = ?", [id], |r| r.get::<_, Option<String>>(0)).optional()? else { return Ok(false) };
-            let old: Option<PreviewHold> = old.as_deref().and_then(|o| serde_json::from_str(o).ok());
-            let new = (!rules.is_empty()).then(|| PreviewHold { rules: rules.to_vec(), last: old.as_ref().and_then(|h| h.last.clone()) });
-            if new == old {
-                return Ok(false);
+            // The repos it held, and those it holds now.
+            let had: Vec<(String, String)> = c.query("SELECT id, preview_rules FROM repos WHERE preview_rules IS NOT NULL", (), |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let mut touch: Vec<(String, std::collections::BTreeMap<String, Vec<String>>)> = had
+                .into_iter()
+                .filter_map(|(id, j)| serde_json::from_str::<std::collections::BTreeMap<String, Vec<String>>>(&j).ok().filter(|m| m.contains_key(project)).map(|m| (id, m)))
+                .collect();
+            if !rules.is_empty() {
+                for id in repos {
+                    if touch.iter().any(|(t, _)| t == id) {
+                        continue;
+                    }
+                    let Some(j) = c.query_row("SELECT preview_rules FROM repos WHERE id = ?", [id], |r| r.get::<_, Option<String>>(0)).optional()? else { continue };
+                    touch.push((id.clone(), j.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()));
+                }
             }
-            c.execute("UPDATE changes SET preview_hold = ?, updated_at = ? WHERE id = ?", params![new.as_ref().map(json), now(), id])?;
-            Ok(true)
+            let mut changed = Vec::new();
+            for (id, mut map) in touch {
+                let before = map.clone();
+                if rules.is_empty() || !repos.contains(&id) {
+                    map.remove(project);
+                } else {
+                    map.insert(project.to_string(), rules.clone());
+                }
+                if map == before {
+                    continue;
+                }
+                let stored = (!map.is_empty()).then(|| json(&map));
+                c.execute("UPDATE repos SET preview_rules = ? WHERE id = ?", params![stored, id])?;
+                changed.push(id);
+            }
+            Ok(changed)
         })
+    }
+
+    /// The projects whose previews rules hold some repo's changes ([`Db::set_preview_rules`]).
+    pub fn preview_rule_projects(&self) -> Result<Vec<String>> {
+        let rows: Vec<String> = self.sql.query("SELECT preview_rules FROM repos WHERE preview_rules IS NOT NULL", (), |r| r.get(0))?;
+        let mut out: Vec<String> = rows.iter().filter_map(|j| serde_json::from_str::<std::collections::BTreeMap<String, Vec<String>>>(j).ok()).flat_map(|m| m.into_keys()).collect();
+        out.sort();
+        out.dedup();
+        Ok(out)
     }
 
     // ── checks ──
