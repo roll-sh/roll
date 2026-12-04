@@ -2384,8 +2384,9 @@ impl Store {
         let projects: Vec<String> = self.db.read(|c| c.query("SELECT DISTINCT project_id FROM previews", params![], |r| r.get(0)))?;
         let mut out = Vec::new();
         for p in projects {
-            if let Some(cols) = self.settings(&p)?.masking.get(&key).filter(|c| !c.is_empty()) {
-                out.push(crate::engine::mask_base_digest(&p, cols));
+            let s = self.settings(&p)?;
+            if let Some(cols) = s.masking.get(&key).filter(|c| !c.is_empty()) {
+                out.push(crate::engine::mask_base_digest(&p, cols, s.relations_of(&key)));
             }
         }
         Ok(out)

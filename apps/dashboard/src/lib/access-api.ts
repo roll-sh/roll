@@ -5,7 +5,10 @@
  */
 
 import { withSession } from "./code-token";
+import { approvalPath as approval, approvalsApi, isRoot, PRODUCT_NAMES, productName, query } from "./access-approvals";
 import { apiHeaders, call, ROLL_API } from "./roll-api";
+
+export { approvableTogether, approvalsApi, approvalWhere, productName, RISKY } from "./access-approvals";
 
 export const ACTIONS = ["read", "write", "delete", "reveal", "deploy", "admin", "scan"] as const;
 export type Action = (typeof ACTIONS)[number];
@@ -441,11 +444,6 @@ export const REMEMBER: { value: Remember; label: string }[] = [
   { value: "always", label: "Always" },
 ];
 
-/** Whether a folder is the root, as `roll_auth::scope::is_root` decides: none, `/`, or `/` spelled with more slashes (`//`). */
-function isRoot(path: string | null | undefined): boolean {
-  return !path || path.replace(/\/+$/, "") === "";
-}
-
 /** Whether remembering `a` reaches a whole environment's secrets: a folder's rule reaches every folder under it, so the root (or no folder) is all of them. */
 export function wholeEnvironment(a: Pick<Approval, "product" | "scope_path">): boolean {
   return a.product === "secrets" && isRoot(a.scope_path);
@@ -454,11 +452,6 @@ export function wholeEnvironment(a: Pick<Approval, "product" | "scope_path">): b
 /** How long `a` may be remembered: a whole environment's secrets for 8 hours at most (the server refuses longer). */
 export function rememberChoices(a: Pick<Approval, "product" | "scope_path">): typeof REMEMBER {
   return wholeEnvironment(a) ? REMEMBER.filter((r) => r.value === "once" || r.value === "1h" || r.value === "8h") : REMEMBER;
-}
-
-/** Where in its resource an approval is (what remembering it keeps to): "production · folder /db". */
-export function approvalWhere(a: Pick<Approval, "environment" | "scope_path"> & { scope_key?: string | null }): string {
-  return [a.environment, !isRoot(a.scope_path) ? `folder ${a.scope_path}` : null, a.scope_key ? `key ${a.scope_key}` : null].filter(Boolean).join(" · ");
 }
 
 /** Whether approving it can be remembered: it's about one resource, and roll's policy doesn't ask several people for it. */
@@ -605,25 +598,6 @@ export type FactorProof = { passkey: { id: string; credential: Record<string, un
 export type FactorStart =
   | { factor: "passkey"; passkey: { id: string; publicKey: { challenge: string; rpId: string; allowCredentials?: { type: "public-key"; id: string }[]; [k: string]: unknown } } }
   | { factor: "totp" };
-
-/** Actions that destroy, ship, expose a credential or change who may do what: approve them with care. */
-export const RISKY: Action[] = ["delete", "deploy", "reveal", "admin"];
-
-/**
- * A token's waiting requests a person may approve together, among those they can see: two or
- * more, none risky, none in production and none with a body to review (those are read one by
- * one, on their page).
- */
-export function approvableTogether(shown: Approval[]): { grant_id: string; grant_name: string; ids: string[] }[] {
-  const by = new Map<string, { grant_id: string; grant_name: string; ids: string[] }>();
-  for (const a of shown) {
-    if (RISKY.includes(a.action) || a.environment === "production" || (a.args !== null && a.args !== undefined)) continue;
-    const g = by.get(a.grant_id) ?? { grant_id: a.grant_id, grant_name: a.grant_name, ids: [] };
-    g.ids.push(a.id);
-    by.set(a.grant_id, g);
-  }
-  return [...by.values()].filter((g) => g.ids.length > 1);
-}
 
 export interface AuditEvent {
   id: string;
@@ -913,7 +887,6 @@ export interface DeviceRequest {
 }
 
 const token = (id: string) => `/v1/access/tokens/${encodeURIComponent(id)}`;
-const approval = (id: string) => `/v1/access/approvals/${encodeURIComponent(id)}`;
 const device = (code: string) => `/v1/access/oauth/devices/${encodeURIComponent(code.trim())}`;
 
 export interface AuditFilter {
@@ -930,13 +903,6 @@ export interface AuditFilter {
   connection?: string;
   before?: number;
   limit?: number;
-}
-
-function query(q: object): string {
-  const p = new URLSearchParams();
-  for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== "") p.set(k, String(v));
-  const s = p.toString();
-  return s ? `?${s}` : "";
 }
 
 /** One principal that can do it (`GET /v1/access/reach`; docs/permissions.md, "Who can do X"). */
@@ -1297,23 +1263,9 @@ export const accessApi = {
     ),
   /** Replay the last `days` of requests against a proposed change (an admin's; changes nothing). */
   simulate: (change: SimulateChange, days?: number) => call<Simulation>("POST", "/v1/access/simulate", { ...change, ...(days ? { days } : {}) }),
-  /** The newest approvals, in a state and of one token (`grant`) when given. */
-  approvals: (state?: ApprovalState, grant?: string) => call<Approval[]>("GET", `/v1/access/approvals${query({ state, grant })}`),
-  /** `remember`: also allow the same action on the same resource for a while, or always. */
-  approve: (id: string, remember?: Remember, proof?: FactorProof) =>
-    call<Approval>("POST", `${approval(id)}/approve`, { ...(remember && remember !== "once" ? { remember } : {}), ...(proof ? { proof } : {}) }),
+  ...approvalsApi,
   /** Start a fresh second factor for approving `id` (one that takes it): a passkey challenge bound to that approval, or a code. */
   startFactor: (id: string) => call<FactorStart>("POST", `${approval(id)}/factor`),
-  deny: (id: string, reason?: string) => call<Approval>("POST", `${approval(id)}/deny`, { reason }),
-  /** Ask for a time-boxed elevation (a person's session only; docs/members-v1-1.md). */
-  askElevation: (ask: ElevationAsk) => call<Elevation>("POST", "/v1/access/elevations", ask),
-  /** The caller's own elevations, and those they may decide (`mine`: only their own). */
-  elevations: (q: { project?: string; state?: ElevationState; mine?: boolean } = {}) =>
-    call<Elevation[]>("GET", `/v1/access/elevations${query({ project: q.project, state: q.state, mine: q.mine ? "1" : undefined })}`),
-  /** End an elevation now, or withdraw one still waiting. */
-  /** Confirm an ask your token made, in your own session: approvers see it from now. */
-  confirmElevation: (id: string) => call<Elevation>("POST", `/v1/access/elevations/${encodeURIComponent(id)}/confirm`),
-  endElevation: (id: string, why?: string) => call<null>("DELETE", `/v1/access/elevations/${encodeURIComponent(id)}`, why ? { why } : {}),
   audit: (f: AuditFilter = {}) => call<AuditEvent[]>("GET", `/v1/access/audit${query(f)}`),
   /** The log as CSV (a spreadsheet) or JSON lines (a log tool), for a download. */
   auditExport: async (f: AuditFilter = {}, format: "csv" | "jsonl" = "csv") => {
@@ -1393,30 +1345,6 @@ export function presetRules(p: Preset, project?: string): Rule[] {
 
 /** Whether a preset needs a project to mean what it says. */
 export const needsProject = (p: Preset) => p.rules.some((r) => r.resources === "project");
-
-const PRODUCT_NAMES: Record<string, string> = {
-  "*": "Everything",
-  workspace: "Projects",
-  postgres: "Postgres",
-  redis: "Redis",
-  storage: "Storage",
-  streams: "Streams",
-  nosql: "NoSQL",
-  queues: "Queues",
-  tasks: "Tasks",
-  code: "Code",
-  agents: "Agents",
-  secrets: "Secrets",
-  apps: "Apps",
-  previews: "Previews",
-  search: "Search",
-  observability: "Logs & metrics",
-  access: "Tokens & access",
-  mcp: "MCP servers",
-  accounts: "Accounts",
-};
-
-export const productName = (p: string) => PRODUCT_NAMES[p] ?? p;
 
 /** Every product a rule can name ("*" first). */
 export const PRODUCTS = Object.keys(PRODUCT_NAMES);

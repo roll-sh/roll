@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { accessApi } from "@/lib/access-api";
+import { approvalsApi } from "@/lib/access-approvals";
 import { getToken, operatorHeaders, subscribeToken } from "@/lib/code-token";
 
 /**
@@ -41,7 +41,7 @@ export function usePoll<T>(fn: () => Promise<T>, ms: number) {
 export function usePending(ms = 5000) {
   const [can, setCan] = useState(mayManageAccess);
   useEffect(() => subscribeToken(() => setCan(mayManageAccess())), []);
-  const { data } = usePoll(() => (can ? accessApi.approvals("pending") : Promise.resolve([])), ms);
+  const { data } = usePoll(() => (can ? approvalsApi.approvals("pending") : Promise.resolve([])), ms);
   return can ? (data ?? []) : [];
 }
 
