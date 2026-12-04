@@ -1237,6 +1237,16 @@ impl GitHub {
         Ok(())
     }
 
+    /// Whether a secret `name` exists `at` (its metadata only: GitHub never returns a value).
+    pub async fn secret_exists(&self, installation: u64, at: &SecretsAt<'_>, name: &str) -> Result<bool> {
+        let path = at.path(&format!("/{}", percent_encode(name)));
+        match self.execute(Who::Installation(installation), Method::GET, &path, None).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.is_not_found() => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Delete a secret `at`; one that doesn't exist is already deleted.
     pub async fn delete_secret(&self, installation: u64, at: &SecretsAt<'_>, name: &str) -> Result<()> {
         let path = at.path(&format!("/{}", percent_encode(name)));

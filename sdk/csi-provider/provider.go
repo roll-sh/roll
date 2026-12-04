@@ -30,8 +30,13 @@ import (
 type provider struct {
 	http    *http.Client
 	version string
-	// apis are the API URLs a SecretProviderClass may name (the provider's -api); empty: any.
+	// apis are the roll API URLs this provider serves (its -api, set by the cluster's admin): a
+	// SecretProviderClass picks one, or leaves it out when there's one, and never names another.
 	apis []string
+	// audiences are the service account token audiences that are roll's (its -audience; none: the
+	// API's own URL). A class picks one of them, never another provider's (AWS's, Azure's, a
+	// Vault role's), whose tokens the driver passes to every provider on the node.
+	audiences []string
 	// allowHTTP lets them be plain http:// (-allow-http, for a cluster-local rolld only): a pod's
 	// token otherwise goes only over TLS.
 	allowHTTP bool
@@ -156,7 +161,8 @@ type params struct {
 	keys []target
 	// format: "files" (one per key), "dotenv" or "json" (one file, named file).
 	format, file string
-	// audience: the service account token's (the CSIDriver's tokenRequests), default the API's URL.
+	// audience: the service account token's (the CSIDriver's tokenRequests): one of the provider's
+	// -audience, default its first (or the API's URL).
 	// dynamic: include dynamic credentials (their leases aren't renewed: each ends with its TTL).
 	dynamic bool
 }
@@ -173,11 +179,30 @@ func (s *provider) parse(attrs map[string]string) (params, error) {
 	if err != nil {
 		return p, err
 	}
+	// The API is the provider's, from its -api: a class only picks one of them.
+	switch {
+	case len(s.apis) == 0:
+		return p, errors.New("this provider serves no roll API: its -api (the chart's apiUrl) names the one pods' tokens go to")
+	case p.api == "" && len(s.apis) == 1:
+		p.api = s.apis[0]
+	case p.api == "":
+		return p, fmt.Errorf("parameters.api picks one of this provider's APIs: %s", strings.Join(s.apis, ", "))
+	}
 	if !s.allowHTTP && !strings.HasPrefix(p.api, "https://") {
 		return p, errors.New("parameters.api is https:// (a pod's token goes only over TLS; the provider's -allow-http allows a cluster-local http:// rolld)")
 	}
-	if len(s.apis) > 0 && !contains(s.apis, p.api) {
+	if !contains(s.apis, p.api) {
 		return p, fmt.Errorf("parameters.api %s isn't one this provider serves (its -api)", p.api)
+	}
+	// Only a token for roll's own audience is ever sent to roll.
+	ours := s.audiences
+	if len(ours) == 0 {
+		ours = []string{p.api}
+	}
+	if p.audience == "" {
+		p.audience = ours[0]
+	} else if !contains(ours, p.audience) {
+		return p, fmt.Errorf("parameters.audience %q isn't roll's: this provider sends only tokens for %s (its -audience)", p.audience, strings.Join(ours, ", "))
 	}
 	return p, nil
 }
@@ -193,19 +218,17 @@ func parse(attrs map[string]string) (params, error) {
 		format:      strings.TrimSpace(attrs["format"]),
 		file:        strings.TrimSpace(attrs["file"]),
 	}
-	u, err := url.Parse(p.api)
-	if p.api == "" || err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return p, errors.New("parameters.api is roll's API URL (https://…)")
+	var err error
+	if p.api != "" {
+		if u, err := url.Parse(p.api); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			return p, errors.New("parameters.api is roll's API URL (https://…)")
+		}
 	}
 	if p.environment == "" {
 		return p, errors.New("parameters.environment is required")
 	}
 	if p.path == "" {
 		p.path = "/"
-	}
-	// The audience the operator's and `roll run`'s tokens carry: the API's URL.
-	if p.audience == "" {
-		p.audience = p.api
 	}
 	switch p.format {
 	case "", "files":

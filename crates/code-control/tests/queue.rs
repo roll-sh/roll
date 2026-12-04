@@ -545,6 +545,7 @@ async fn blockers_keep_changes_out_of_the_queue() {
             earlier: Vec::new(),
             browser_checks: Vec::new(),
             browser_checks_rule: None,
+            browser_checks_read: false,
             open_notes: None,
             visual_change: None,
             page_speed: None,
@@ -616,12 +617,22 @@ async fn blockers_keep_changes_out_of_the_queue() {
         let e = p.environment.as_mut().unwrap();
         e.browser_checks_rule = Some("required".into());
         e.browser_checks = vec![code_control::model::PreviewBrowserCheck { service: "web".into(), name: "checkout".into(), state: state.into() }];
+        e.browser_checks_read = true;
         p
     };
     for state in ["failed", "pending"] {
         a.code.report_environment(&id(&c), Some(&checked(state))).unwrap();
         assert_eq!(kinds(&a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await), ["browser"], "{state}");
     }
+    // A new head has none until they're read there: that isn't production having none.
+    let mut unread = checked("passed");
+    let e = unread.environment.as_mut().unwrap();
+    (e.browser_checks, e.browser_checks_read) = (Vec::new(), false);
+    a.code.report_environment(&id(&c), Some(&unread)).unwrap();
+    assert_eq!(kinds(&a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await), ["browser"], "not read at its head yet");
+    unread.environment.as_mut().unwrap().browser_checks_read = true;
+    a.code.report_environment(&id(&c), Some(&unread)).unwrap();
+    assert_eq!(a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await["blockers"], json!([]), "read, and production has none");
     a.code.report_environment(&id(&c), Some(&checked("passed"))).unwrap();
     let c = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
     assert_eq!(c["blockers"], json!([]));

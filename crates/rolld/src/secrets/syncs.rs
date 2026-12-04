@@ -299,22 +299,36 @@ impl SyncTarget for GitHubSync {
                 }
             }
             let visibility = t.org.as_ref().map(|_| code_github::OrgVisibility { visibility: "selected", repository_ids: &ids });
+            // Only names this sync made: a secret of the name that roll didn't create (an org
+            // owner's `NPM_TOKEN`) is never overwritten, narrowed or deleted. Asked before the
+            // first write of each name; it's named under "not synced" until it's gone there.
+            let theirs = match t.org {
+                Some(_) => "an org secret of that name exists and roll didn't make it".to_string(),
+                None => format!("a secret of that name exists in {what} and roll didn't make it"),
+            };
             if !p.changed.is_empty() {
                 let key = gh.secrets_public_key(installation, &place).await.map_err(|e| at(format!("the secrets key: {e}")))?;
                 for name in p.changed {
                     let Some(v) = p.values.get(name) else { continue };
+                    if !p.owned.owns(name) && gh.secret_exists(installation, &place, name).await.map_err(|e| at(format!("{name}: {e}")))? {
+                        p.owned.refuse(name, theirs.clone());
+                        continue;
+                    }
                     gh.put_secret(installation, &place, &key, name, v.expose(), visibility).await.map_err(|e| at(format!("{name}: {e}")))?;
+                    p.owned.made(name);
                 }
             }
             // The rest of an organization's names take the list as it is now, so a repo that
             // left the canvas loses every one of them at this push, not only the changed ones.
             if t.org.is_some() {
-                for name in p.values.keys().filter(|n| !p.changed.contains(n)) {
+                for name in p.values.keys().filter(|n| !p.changed.contains(n) && p.owned.owns(n)) {
                     gh.set_secret_repositories(installation, &place, name, &ids).await.map_err(|e| at(format!("{name}'s repositories: {e}")))?;
                 }
             }
-            for name in p.removed {
+            // A removed name that isn't the sync's stays: it was never roll's to delete.
+            for name in p.removed.iter().filter(|n| p.owned.owns(n)) {
                 gh.delete_secret(installation, &place, name).await.map_err(|e| at(format!("deleting {name}: {e}")))?;
+                p.owned.deleted(name);
             }
             Ok(())
         })
@@ -937,6 +951,7 @@ mod cluster_ca_tests {
 #[cfg(test)]
 mod github_org {
     use super::*;
+    use roll_secrets::syncs::Owned;
     use axum::extract::{Path, State};
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Mutex;
@@ -945,7 +960,8 @@ mod github_org {
     type Seen = Arc<Mutex<Vec<(String, String, Json)>>>;
 
     /// GitHub as an organization's App installation sees it: a token for the installation, the
-    /// organization's secrets key, its repositories `web` (id 1) and `api` (id 2), and every write
+    /// organization's secrets key, its repositories `web` (id 1) and `api` (id 2), an org secret
+    /// `NPM_TOKEN` an org owner made (no other exists before roll writes it), and every request
     /// kept.
     async fn github() -> (String, Seen) {
         async fn any(State(seen): State<Seen>, method: Method, uri: axum::http::Uri, body: axum::body::Bytes) -> (axum::http::StatusCode, axum::Json<Json>) {
@@ -958,6 +974,8 @@ mod github_org {
                 p if p.ends_with("/public-key") => (ok, axum::Json(json!({ "key_id": "fake-key-1", "key": base64::engine::general_purpose::STANDARD.encode([9u8; 32]) }))),
                 "/repos/acme/web" => (ok, axum::Json(json!({ "id": 1, "name": "web", "full_name": "acme/web" }))),
                 "/repos/acme/api" => (ok, axum::Json(json!({ "id": 2, "name": "api", "full_name": "acme/api" }))),
+                "/orgs/acme/actions/secrets/NPM_TOKEN" if method == Method::GET => (ok, axum::Json(json!({ "name": "NPM_TOKEN", "visibility": "all" }))),
+                _ if method == Method::GET => (axum::http::StatusCode::NOT_FOUND, axum::Json(json!({ "message": "Not Found" }))),
                 _ => (axum::http::StatusCode::NO_CONTENT, axum::Json(Json::Null)),
             }
         }
@@ -971,7 +989,9 @@ mod github_org {
 
     /// An organization's secrets reach only the project's own repos: `all` and `private` are
     /// refused, a listed repo off the canvas is refused when the sync is made, and one that left it
-    /// since is dropped from every secret's repositories at the next push, never pushed to.
+    /// since is dropped from every secret's repositories at the next push, never pushed to. And a
+    /// sync writes only secrets it made: an org owner's `NPM_TOKEN` is neither overwritten nor
+    /// deleted, while the sync's own are updated and deleted.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_org_secret_reaches_only_the_projects_trusted_repos() {
         use rsa::pkcs1::EncodeRsaPrivateKey;
@@ -999,32 +1019,46 @@ mod github_org {
             assert!(sync.check("prj_1", &web_only, &target).unwrap_err().to_string().contains("api isn't the GitHub repo"));
             // `api` left the canvas since: the changed name and the unchanged one get `web` alone.
             let values = BTreeMap::from([("NEW".to_string(), Value::new("fake-new")), ("STAY".to_string(), Value::new("fake-stay"))]);
-            let (changed, none) = (vec!["NEW".to_string()], vec![]);
-            let p = Push {
-                sync: "syn_1",
-                project: "prj_1",
-                resources: &web_only,
-                environment: "production",
-                path: "/",
-                digest: "d",
-                at: 0,
-                values: &values,
-                changed: &changed,
-                removed: &none,
-                secret: None,
-                credentials: &BTreeMap::new(),
-                aws: None,
-                cloud_token: None,
+            // `STAY` the sync made at an earlier push.
+            let owned = Owned::new(["STAY".to_string()]);
+            let push = |values: &BTreeMap<String, Value>, changed: &[&str], removed: &[&str]| {
+                let (changed, removed): (Vec<String>, Vec<String>) = (changed.iter().map(|n| n.to_string()).collect(), removed.iter().map(|n| n.to_string()).collect());
+                let p = Push {
+                    sync: "syn_1",
+                    project: "prj_1",
+                    resources: &web_only,
+                    environment: "production",
+                    path: "/",
+                    digest: "d",
+                    at: 0,
+                    values,
+                    changed: &changed,
+                    removed: &removed,
+                    secret: None,
+                    credentials: &BTreeMap::new(),
+                    aws: None,
+                    cloud_token: None,
+                    owned: &owned,
+                };
+                sync.push(&target, &p).unwrap();
             };
-            sync.push(&target, &p).unwrap();
+            push(&values, &["NEW"], &[]);
+            // A key named like the org owner's secret: refused, the sync's own updated and deleted.
+            let values = BTreeMap::from([("NEW".to_string(), Value::new("fake-new-2")), ("NPM_TOKEN".to_string(), Value::new("fake-npm"))]);
+            push(&values, &["NEW", "NPM_TOKEN"], &["STAY"]);
+            assert!(!owned.owns("NPM_TOKEN"));
+            push(&BTreeMap::new(), &[], &["NEW", "NPM_TOKEN"]);
         })
         .await
         .unwrap();
         let seen = seen.lock().unwrap().clone();
-        let put = seen.iter().find(|s| s.1 == "/orgs/acme/actions/secrets/NEW").unwrap();
+        let put = seen.iter().find(|s| s.0 == "PUT" && s.1 == "/orgs/acme/actions/secrets/NEW").unwrap();
         assert_eq!((&put.2["visibility"], &put.2["selected_repository_ids"]), (&json!("selected"), &json!([1])), "{put:?}");
         let stay = seen.iter().find(|s| s.1 == "/orgs/acme/actions/secrets/STAY/repositories").unwrap();
         assert_eq!(stay.2["selected_repository_ids"], json!([1]));
         assert!(!seen.iter().any(|s| s.1 == "/repos/acme/api"), "never looked up, never pushed to");
+        let to = |method: &str, name: &str| seen.iter().filter(|s| s.0 == method && s.1 == format!("/orgs/acme/actions/secrets/{name}")).count();
+        assert_eq!((to("PUT", "NEW"), to("DELETE", "NEW"), to("DELETE", "STAY")), (2, 1, 1), "the sync's own: made, updated, deleted");
+        assert_eq!((to("GET", "NPM_TOKEN"), to("PUT", "NPM_TOKEN"), to("DELETE", "NPM_TOKEN")), (1, 0, 0), "the org owner's: never written or deleted");
     }
 }

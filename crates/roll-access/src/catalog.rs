@@ -42,7 +42,8 @@ pub enum Tgt {
     /// (a [`crate::Resolver`] may map it to the resource rules name, e.g. a branch to its project).
     Param(&'static [&'static str], &'static str),
     /// A list of the product's resources: items are filtered by `id_field` (in `items`, or the
-    /// answer itself when it's an array) for rules that name resources.
+    /// answer itself when it's an array) for rules that name resources. An `id_field` starting
+    /// with `/` is a JSON pointer into each item ([`list_item_id`]).
     List { items: Option<&'static str>, id_field: &'static str, kind: Option<&'static str> },
     /// A new resource. With a project-scoped rule the project comes from the path parameter
     /// `project`, or the `X-Roll-Project` header; the new resource (`id_field` of the answer)
@@ -64,6 +65,11 @@ pub enum EnvFrom {
     /// names no environment (secrets' shares' `from`). Without it the request is about every
     /// environment, as [`EnvFrom::None`]'s are.
     Body(&'static str),
+}
+
+/// A list item's id field ([`Tgt::List`]): a field of the item, or a JSON pointer into it.
+pub fn list_item_id<'a>(item: &'a Value, id_field: &str) -> Option<&'a Value> {
+    if id_field.starts_with('/') { item.pointer(id_field) } else { item.get(id_field) }
 }
 
 /// A field of a JSON body: dots name a field of an object in it (`from.path`).
@@ -425,6 +431,9 @@ const fn list(id_field: &'static str) -> Tgt {
     Tgt::List { items: None, id_field, kind: None }
 }
 /// A list whose items are resources of `kind` (tasks' queues, topics, …).
+/// The MCP registry's lists: `servers`, each entry's upstream id under roll's key in its `_meta`
+/// (a JSON pointer: the key holds a `/`).
+const REGISTRY: Tgt = Tgt::List { items: Some("servers"), id_field: "/_meta/sh.roll~1upstream/id", kind: Some(crate::upstreams::KIND) };
 const fn list_of(kind: &'static str, id_field: &'static str) -> Tgt {
     Tgt::List { items: None, id_field, kind: Some(kind) }
 }
@@ -1438,6 +1447,13 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/mcp/upstreams/{id}/resources/{resource}/read", "mcp", R, one(&["id"], crate::upstreams::KIND)).index("resource"),
     row("PUT", "/v1/mcp/upstreams/{id}/prompts/{prompt}/curation", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("PUT", "/v1/mcp/upstreams/{id}/resources/{resource}/curation", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    // The upstreams as a private MCP Registry (docs/mcp.md, "Private registry"): a read of the
+    // upstreams' list, each entry kept by its upstream's id (`_meta`), and the gateway answers
+    // only the upstreams whose tools, prompts or resources the caller is offered. One entry by
+    // its name is the same list's: the gateway's 404 for one it doesn't reach.
+    row("GET", "/v1/mcp/registry/{api}/servers", "mcp", R, REGISTRY).filters_index(),
+    row("GET", "/v1/mcp/registry/{api}/servers/{name}/versions", "mcp", R, REGISTRY).filters_index(),
+    row("GET", "/v1/mcp/registry/{api}/servers/{name}/versions/{version}", "mcp", R, REGISTRY).filters_index(),
     // rolld's own.
     row("GET", "/v1/info", "access", R, Tgt::AnyGrant),
     // ── workspace projects ──
