@@ -85,7 +85,7 @@
   stopped in 1b at 07:48) tripped it in 08d43db49's bake, rolled back at 07:55. So until the stack
   update the preflight turns the fleet's zone rebalancing off (`availabilityZoneRebalancing`
   `DISABLED`, which starts no deployment), and back on once the alarm leaves those health checks
-  out (PR_NUMBER). The cost: zones can stay uneven (two nodes in one) until the next roll places
+  out (#1815). The cost: zones can stay uneven (two nodes in one) until the next roll places
   nodes by spread. `deploy.sh status` shows the setting.
 - **Cancelled runs are mostly superseded ones** (2026-12-04: 11 between 03:12 and 05:27 UTC,
   while 0de5e75b5, 0994fbcd0, 582cb5f8b and d2ce1b44a deployed on their own). A build or deploy
