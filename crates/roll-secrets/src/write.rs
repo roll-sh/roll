@@ -1486,7 +1486,7 @@ impl Secrets {
         let (here, others) = self.db.read(|c| {
             let here = envs::by_slug(c, project, env)?;
             let others: Vec<(String, String, i64)> = c.query(
-                "SELECT s.link, e.slug, e.protected FROM secrets s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.project_id = ? AND s.owner = '' AND s.env_id <> ? AND s.link LIKE ?",
+                "SELECT s.link, e.slug, e.protected FROM secrets s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.project_id = ? AND s.owner = '' AND s.env_id <> ? AND s.link IS NOT NULL AND s.link LIKE ?",
                 params![project, here.id, format!("%\"kind\":\"{}\"%", crate::public_certs::KIND)],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;

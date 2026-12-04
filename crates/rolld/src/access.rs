@@ -35,6 +35,10 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         let e = slot.get()?.environment(project, env, &roll_secrets::Caller::operator()).ok()?;
         (e.kind == roll_secrets::EnvironmentKind::Ephemeral).then(|| "preview".to_string())
     });
+    // A gateway (its link's route names only it) is in its project: a project admin's gateway
+    // token is theirs and acts within their session, whose rules are on projects.
+    let gw = p.secrets.0.clone();
+    r.in_projects_fn("gateway", move |id: &str| gw.get()?.gateway_project(id).ok().flatten().map(|p| (id.to_string(), vec![p])));
     // A developer's default reaches every environment that isn't protected (docs/members.md, D3).
     let slot = p.secrets.0;
     r.protected_fn("secrets", move |project, env| slot.get()?.environment(project, env, &roll_secrets::Caller::operator()).ok().map(|e| e.protected));

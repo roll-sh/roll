@@ -1945,6 +1945,12 @@ async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from
         AnswerFrom::Upstream(o) => o.private && o.action == roll_auth::scope::Action::Read,
         AnswerFrom::Fronted => tools::reads_data(name),
     };
+    // An upstream's answer the gateway found sensitive data in is private data, whoever may call
+    // the upstream (docs/mcp.md, "Sensitive data in the gateway"): the flow guard decides from there.
+    let sensitive = match from {
+        AnswerFrom::Upstream(_) => sensitive_read(name, s.get("sensitive")),
+        _ => None,
+    };
     if untrusted {
         let what = match from {
             AnswerFrom::Upstream(_) => format!("{name}, an upstream MCP server's answer"),
@@ -1952,7 +1958,9 @@ async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from
         };
         access.mark(&g.id, roll_access::flow::Mark::Untrusted, &what).await;
     }
-    if private {
+    if let Some(what) = sensitive {
+        access.mark(&g.id, roll_access::flow::Mark::Private, &what).await;
+    } else if private {
         access.mark(&g.id, roll_access::flow::Mark::Private, name).await;
     }
 }
@@ -2373,15 +2381,18 @@ async fn upstream_read(ctx: &Arc<Ctx>, label: &str, (route, path): (&str, String
         return Err(json!({ "code": code, "message": message, "data": data }));
     }
     let bytes = axum::body::to_bytes(resp.into_body(), MAX_ANSWER).await.map_err(|e| fail(e.to_string()))?;
-    let envelope = serde_json::from_slice::<Value>(&bytes).ok().filter(|e| e["outside"] == true).ok_or_else(|| fail("the gateway's route answered something else".into()))?;
-    mark_upstream_read(ctx, label, private).await;
+    let mut envelope = serde_json::from_slice::<Value>(&bytes).ok().filter(|e| e["outside"] == true).ok_or_else(|| fail("the gateway's route answered something else".into()))?;
+    // Sensitive data in what it read is private data, whoever may read the upstream (docs/mcp.md,
+    // "Sensitive data in the gateway"). roll's count, taken out before the result is built.
+    let sensitive = envelope.as_object_mut().and_then(|e| e.remove("sensitive"));
+    mark_upstream_read(ctx, label, private, sensitive.as_ref()).await;
     Ok(envelope)
 }
 
 /// The flow guard's marks an upstream's prompt, resource or completion sets (docs/mcp.md, "Flow
 /// guard"): its words are from outside roll (unless lockdown withholds them), and a resource read
 /// from an upstream roll signs in to isn't public.
-async fn mark_upstream_read(ctx: &Ctx, label: &str, private: bool) {
+async fn mark_upstream_read(ctx: &Ctx, label: &str, private: bool, sensitive: Option<&Value>) {
     let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return };
     if g.kind == roll_auth::GrantKind::Session {
         return;
@@ -2389,9 +2400,18 @@ async fn mark_upstream_read(ctx: &Ctx, label: &str, private: bool) {
     if !ctx.lockdown {
         access.mark(&g.id, roll_access::flow::Mark::Untrusted, &format!("{label}, an upstream MCP server's answer")).await;
     }
-    if private {
+    if let Some(what) = sensitive_read(label, sensitive) {
+        access.mark(&g.id, roll_access::flow::Mark::Private, &what).await;
+    } else if private {
         access.mark(&g.id, roll_access::flow::Mark::Private, label).await;
     }
+}
+
+/// What a private mark says for an answer the gateway found sensitive data in (`sensitive`, roll's
+/// `{kind: count}`): the tool and the kinds, never a value. `None` when it found none.
+fn sensitive_read(label: &str, sensitive: Option<&Value>) -> Option<String> {
+    let kinds: Vec<&str> = sensitive?.as_object()?.keys().map(String::as_str).collect();
+    (!kinds.is_empty()).then(|| format!("{label}, an answer holding sensitive data ({})", kinds.join(", ")))
 }
 
 /// The approval a call waits on, when roll's gate answered it so ([`outcome`]: a refusal with

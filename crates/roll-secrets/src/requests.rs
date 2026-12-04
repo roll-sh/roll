@@ -917,7 +917,8 @@ impl Secrets {
         if superseded {
             return self.request(project, slug, &id, caller);
         }
-        match self.rotate_leaked(project, slug, &item.path, &item.key, caller) {
+        // As whoever applies it: `rotate_now` asks their rights before a revocation at a source.
+        match self.rotate_leaked(project, slug, &item.path, &item.key, caller, true) {
             Ok(applied) => {
                 let seq = applied.change.map(|c| c.seq);
                 // A leak rotation like a report's: the key isn't rotated for a leak again within the hour.

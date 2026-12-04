@@ -1,9 +1,19 @@
 import { createRouter } from "@tanstack/react-router";
+import { getGlobalStartContext } from "@tanstack/react-start";
 import { RouteError } from "./components/error-page";
 import { NotFound } from "./components/not-found";
 import { parseSearch, stringifySearch } from "./lib/search";
 import { installStaleBuildReload, isStaleChunkError, reloadForNewBuild } from "./lib/stale-build";
 import { routeTree } from "./routeTree.gen";
+
+/** The nonce start.ts made for this request; none outside one (a test, a router made early). */
+function requestNonce(): string | undefined {
+  try {
+    return getGlobalStartContext()?.nonce;
+  } catch {
+    return undefined;
+  }
+}
 
 export function getRouter() {
   const router = createRouter({
@@ -14,6 +24,9 @@ export function getRouter() {
     defaultNotFoundComponent: NotFound,
     defaultPreload: "intent",
     scrollRestoration: true,
+    // This response's nonce (start.ts) on the inline scripts the server renders; the browser reads
+    // it back from the page.
+    ssr: typeof document === "undefined" ? { nonce: requestNonce() } : undefined,
     // A route's chunk from a build a deploy replaced (lib/stale-build.ts).
     defaultOnCatch: (error) => {
       if (isStaleChunkError(error)) reloadForNewBuild(destination());
