@@ -4635,8 +4635,12 @@ impl Apps {
             }
         }
         let names: Vec<String> = set.iter().map(|v| v.name.clone()).collect();
-        // Its links' keys go in the same change (docs/apps/links-in-secrets.md).
-        let links = self.link_keys(&svc, &row, None).await?;
+        // Its links' keys go in the same change (docs/apps/links-in-secrets.md); unlisted, they stay
+        // roll apps' and the variables move all the same.
+        let links = self.link_keys(&svc, &row, None).await.unwrap_or_else(|e| {
+            log.line(format!("links: they stay roll apps' for now: {e}"));
+            Vec::new()
+        });
         let link_names: Vec<String> = links.iter().map(|v| v.name.clone()).collect();
         set.extend(links);
         let by_name = by.clone().unwrap_or_else(|| "operator".to_string());
@@ -5056,13 +5060,19 @@ impl Apps {
     /// (deploys resolve them as before), and the answer says why.
     async fn move_links(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, who: integrations::Asker<'_>, only: Option<(LinkKind, &str)>, by: Option<String>) -> Result<Option<Value>> {
         use integrations::FolderWrite;
-        let keys = self.link_keys(svc, env, only).await?;
+        let log = self.logs.sink(format!("env:{}/{}", svc.id, env.name), crate::logs::Stream::System);
+        let keys = match self.link_keys(svc, env, only).await {
+            Ok(k) => k,
+            Err(e) => {
+                log.line(format!("links: they stay roll apps' for now: {e}"));
+                return Ok(None);
+            }
+        };
         if keys.is_empty() {
             return Ok(None);
         }
         let names: Vec<String> = keys.iter().map(|k| k.name.clone()).collect();
         let folder = crate::model::service_folder(&svc.id);
-        let log = self.logs.sink(format!("env:{}/{}", svc.id, env.name), crate::logs::Stream::System);
         let answer = match self.deps.secrets.write_folder(who, &svc.project, &env.name, &svc.id, keys, Vec::new(), &format!("{}'s links, moved in from roll apps", svc.name)).await {
             Ok(FolderWrite::Applied { seq }) => {
                 self.audit("variables.moved", &svc.id, &env.name, by, json!({ "folder": folder, "links": names, "seq": seq })).await;
