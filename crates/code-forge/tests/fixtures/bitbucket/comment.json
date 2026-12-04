@@ -1,0 +1,19 @@
+{
+  "actor": {"display_name": "Grace Hopper", "type": "user", "uuid": "{0bd36fb4-9d6e-4b54-87e1-2e05e1d2f1f9}", "account_id": "557058:7a4f0f9c-0e64-4d16-9d1b-4ef1a2b8c3d4", "nickname": "grace"},
+  "repository": {"type": "repository", "uuid": "{673a6070-3421-46c9-9d48-90745f7bfe8e}", "full_name": "acme/widgets", "name": "widgets",
+    "links": {"html": {"href": "https://bitbucket.org/acme/widgets"}}},
+  "pullrequest": {
+    "id": 7, "title": "Title of pull request", "state": "OPEN", "draft": false,
+    "source": {"branch": {"name": "branch2"}, "commit": {"hash": "d3022fc0ca3d"}, "repository": {"full_name": "acme/widgets"}},
+    "destination": {"branch": {"name": "main"}, "commit": {"hash": "ce5965ddd289"}, "repository": {"full_name": "acme/widgets"}}
+  },
+  "comment": {
+    "id": 17,
+    "parent": {"id": 16},
+    "content": {"raw": "@roll retry", "html": "<p>@roll retry</p>", "markup": "markdown"},
+    "inline": {"path": "path/to/file", "from": null, "to": 10},
+    "created_on": "2015-04-06T16:52:29.982346+00:00",
+    "updated_on": "2015-04-06T16:52:29.983730+00:00",
+    "links": {"self": {"href": "https://api.bitbucket.org/2.0/repositories/acme/widgets/pullrequests/7/comments/17"}, "html": {"href": "https://bitbucket.org/acme/widgets/pull-requests/7/_/diff#comment-17"}}
+  }
+}

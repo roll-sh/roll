@@ -14,6 +14,10 @@
  * an `about:srcdoc` frame inherits, allows neither from a preview's host). A recording made
  * before the recorder inlined them names its stylesheets by `<link>`: never made, so it plays
  * unstyled.
+ *
+ * A web component's open shadow root is a node of its own (`r`) under its host: played as an open
+ * shadow root of the frame's (`attachShadow`), its nodes and its `<style>`s inside it, made and
+ * checked as every other node is.
  */
 
 export interface RecordedNode {
@@ -29,6 +33,8 @@ export interface RecordedNode {
   x?: string;
   /** An SVG element. */
   s?: number;
+  /** Its parent's shadow root (nothing of its own). */
+  r?: number;
 }
 
 export type RecordedEvent =
@@ -121,6 +127,8 @@ export class Stage {
   private readonly origin: string;
   private readonly base: string | null;
   private readonly nodes = new Map<number, Node>();
+  /** The shadow roots made, for what's found in each (a box to size). */
+  private readonly shadows = new Set<ShadowRoot>();
   private readonly ids = new WeakMap<Node, number>();
   /** The tag each element was recorded as (a replaced one is a box). */
   private readonly tags = new WeakMap<Element, string>();
@@ -211,6 +219,7 @@ export class Stage {
     for (const c of [...root.childNodes]) root.removeChild(c);
     for (const a of [...root.attributes]) root.removeAttribute(a.name);
     this.nodes.clear();
+    this.shadows.clear();
     this.root = 0;
     this.scrolls = [];
     this.pointer = this.click = null;
@@ -244,13 +253,36 @@ export class Stage {
       return;
     }
     const parent = this.nodes.get(n.p);
-    if (!(parent instanceof this.view.Element)) return;
+    if (n.r === 1) return this.shadow(n.i, parent);
+    if (!(parent instanceof this.view.Element || parent instanceof this.view.ShadowRoot)) return;
     const made = typeof n.n === "string" ? this.element(n, n.n) : typeof n.x === "string" ? this.doc.createTextNode(n.x) : null;
     if (!made) return;
     const before = n.b ? this.nodes.get(n.b) : undefined;
-    parent.insertBefore(made, before && before.parentNode === parent ? before : null);
+    // Last is before the adopted sheets' `<style>`s (always last), which cascade after every other.
+    let last: Element | null = null;
+    if (!(made instanceof this.view.Element && made.hasAttribute("data-roll-adopted")))
+      for (let c = parent.lastElementChild; c?.hasAttribute("data-roll-adopted"); c = c.previousElementSibling) last = c;
+    parent.insertBefore(made, before && before.parentNode === parent ? before : last);
     this.nodes.set(n.i, made);
     this.ids.set(made, n.i);
+  }
+
+  /** An element's shadow root, open, empty (one it has already is emptied: an element has one at
+   * most). None on an element that can't have one. */
+  private shadow(id: number, host: Node | undefined): void {
+    if (!(host instanceof this.view.Element)) return;
+    let root = host.shadowRoot;
+    if (root) for (const c of [...root.childNodes]) this.drop(c);
+    else {
+      try {
+        root = host.attachShadow({ mode: "open" });
+      } catch {
+        return;
+      }
+    }
+    this.shadows.add(root);
+    this.nodes.set(id, root);
+    this.ids.set(root, id);
   }
 
   /** The element a node is played as, or none for what's never made. */
@@ -352,6 +384,10 @@ export class Stage {
   /** After nodes went in: boxes sized, and what was scrolled put where it was. */
   private settle(): void {
     for (const el of this.doc.querySelectorAll("[data-roll-gone]")) this.hold(el);
+    for (const root of this.shadows) {
+      if (!root.host.isConnected) this.shadows.delete(root);
+      else for (const el of root.querySelectorAll("[data-roll-gone]")) this.hold(el);
+    }
     for (const [el, x, y] of this.scrolls) this.scrollTo(el, x, y);
     this.scrolls = [];
   }
@@ -362,16 +398,19 @@ export class Stage {
     el.scrollTop = y;
   }
 
-  /** Take a node out, and forget it and everything under it. */
+  /** Take a node out, and forget it and everything under it (in its shadow root too). A shadow
+   * root stays on its host, emptied. */
   private drop(node: Node | undefined): void {
     if (!node || node === this.doc.documentElement) return;
     const forget = (n: Node) => {
       const id = this.ids.get(n);
       if (id !== undefined && this.nodes.get(id) === n) this.nodes.delete(id);
       for (let c = n.firstChild; c; c = c.nextSibling) forget(c);
+      if (n instanceof this.view.Element && n.shadowRoot) forget(n.shadowRoot);
     };
     forget(node);
-    node.parentNode?.removeChild(node);
+    if (node instanceof this.view.ShadowRoot) node.replaceChildren();
+    else node.parentNode?.removeChild(node);
   }
 }
 

@@ -253,9 +253,10 @@ export function formatJson(text: string, indent = 2): string {
 
 /**
  * The table cells of a `_source` text: [`flatten`] + [`cellText`] without the loss. Strings are
- * decoded; every other leaf (numbers, literals, arrays) is its compact JSON text as written.
+ * decoded; every other leaf (numbers, literals, arrays) is its compact JSON text as written. With
+ * `raw`, strings stay JSON too (an export's NDJSON).
  */
-export function sourceCells(source: string | undefined): Map<string, string> {
+export function sourceCells(source: string | undefined, raw = false): Map<string, string> {
   const out = new Map<string, string>();
   if (source === undefined) return out;
   let root: JsonSpan;
@@ -266,7 +267,7 @@ export function sourceCells(source: string | undefined): Map<string, string> {
   }
   const leaf = (s: JsonSpan) => {
     const t = source.slice(s.start, s.end);
-    return s.kind === "string" ? (JSON.parse(t) as string) : formatJson(t, 0);
+    return s.kind === "string" && !raw ? (JSON.parse(t) as string) : formatJson(t, 0);
   };
   const walk = (s: JsonSpan, prefix: string) => {
     if (s.kind === "object") {

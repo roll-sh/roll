@@ -13,7 +13,7 @@ pub const UNUSED_DAYS: i64 = 30;
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Finding {
     /// `suspended`, `pending`, `unapproved`, `review_due`, `everything`, `never_expires`,
-    /// `secret_client`, `unused`, `narrower`, `roams` or `no_sponsor`.
+    /// `refused_identity`, `secret_client`, `unused`, `narrower`, `roams` or `no_sponsor`.
     pub kind: &'static str,
     /// In words, for the person.
     pub why: String,
@@ -43,6 +43,9 @@ pub const NOT_NEWS: [&str; 3] = ["suspended", "review_due", "no_sponsor"];
 pub struct Machine {
     /// It signs in with a secret (not a key, not CI's own identity).
     pub secret: bool,
+    /// Why the CI identity it trusts is refused at sign-in now (`roll_oidc::check_identity`: an
+    /// issuer that became shared, CircleCI's or Bitbucket's, with a subject naming no one tenant).
+    pub refused: Option<String>,
     pub last_sign_in: Option<i64>,
 }
 
@@ -81,6 +84,10 @@ pub fn findings(g: &Grant, seen: &Seen, now: i64) -> Vec<Finding> {
     }
     // A machine client that keeps nothing secret in CI is the goal (GitHub nudges secrets toward
     // OIDC the same way).
+    // A CI identity the shared-issuer rule refuses now: its next sign-in fails, so say so first.
+    if let Some(why) = seen.machine.as_ref().and_then(|m| m.refused.as_ref()) {
+        out.push(Finding { kind: "refused_identity", why: format!("the CI identity it trusts is refused at sign-in: {why}; rotate it to one that names a single project or repository"), fix: "rotate_client" });
+    }
     if seen.machine.as_ref().is_some_and(|m| m.secret) {
         out.push(Finding { kind: "secret_client", why: "it's a machine client that signs in with a secret: a key it signs with, or CI's own identity, keeps nothing secret in CI".into(), fix: "rotate_client" });
     }

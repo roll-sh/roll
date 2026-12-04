@@ -768,6 +768,15 @@ async fn a_2026_client_is_served_without_initialize() {
     assert_eq!(card["version"], r["_meta"]["io.modelcontextprotocol/serverInfo"]["version"], "{card}");
     let (_, catalog) = get("/.well-known/ai-catalog.json").await;
     assert_eq!(catalog["entries"][0]["url"], "https://api.example.com/v1/mcp/server-card", "{catalog}");
+    // Any origin reads it (the card's discovery rules), with an ETag a client sends back for a 304.
+    let routes = || roll_mcp::card::routes("https://api.example.com", "https://roll.example.com");
+    let res = routes().oneshot(Request::builder().uri("/v1/mcp/server-card").body(Body::empty()).unwrap()).await.unwrap();
+    let (h, tag) = (res.headers().clone(), res.headers()["etag"].clone());
+    assert_eq!((h["access-control-allow-origin"].to_str().unwrap(), h["access-control-expose-headers"].to_str().unwrap()), ("*", "ETag"));
+    let again = routes().oneshot(Request::builder().uri("/v1/mcp/server-card").header("if-none-match", tag.clone()).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!((again.status(), &again.headers()["etag"]), (axum::http::StatusCode::NOT_MODIFIED, &tag));
+    let pre = routes().oneshot(Request::builder().method("OPTIONS").uri("/.well-known/ai-catalog.json").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!((pre.status(), pre.headers()["access-control-allow-headers"].to_str().unwrap()), (axum::http::StatusCode::NO_CONTENT, "Content-Type, If-None-Match"));
 
     let (s, h, out) = send(OPERATOR, 2, "tools/list", json!({}), std_headers("tools/list", None)).await;
     assert_eq!((s, out["result"]["cacheScope"].as_str(), out["result"]["ttlMs"].as_u64()), (StatusCode::OK, Some("private"), Some(60_000)), "{out}");

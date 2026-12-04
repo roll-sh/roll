@@ -77,6 +77,14 @@ export function useMarkState() {
   return useMemo(() => ({ state, ...actions }), [state, actions]);
 }
 
+/** Only the ways to change the marks (`setState`, `play`, `hold`): a component that drives them but
+ *  doesn't show them never re-renders when they change. */
+export function useMarkActions() {
+  const actions = useContext(ActionsCtx);
+  if (!actions) throw new Error("useMarkActions must be used inside <MarkStateProvider>");
+  return actions;
+}
+
 /** The shared state for a mark that only shows it (idle outside a provider, as in tests). */
 export function useMarkStateValue() {
   return useContext(StateCtx) ?? "idle";

@@ -598,6 +598,8 @@ impl Secrets {
         // in roll stays at the target (syncs.rs).
         db.add_column("syncs", "template", "TEXT")?;
         db.add_column("syncs", "keep_removed", "INTEGER NOT NULL DEFAULT 0")?;
+        // The names a sync made at its target (JSON; NULL: a sync from before, whose stamps count).
+        db.add_column("syncs", "made", "TEXT")?;
         // Syncs a change marked due (checked_at NULL), found every couple of seconds (syncs.rs).
         db.ensure_schema("CREATE INDEX IF NOT EXISTS syncs_due ON syncs (retry_at) WHERE checked_at IS NULL;")?;
         db.add_column("leases", "path", "TEXT")?;

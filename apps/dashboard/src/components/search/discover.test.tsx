@@ -17,6 +17,15 @@ vi.mock("@/lib/search-discover", async (orig) => {
   return { ...real, viewerZone: () => "Europe/Budapest", shownZone: () => "Europe/Budapest" };
 });
 
+// Live polls again at once, not after 1.5 s: its tests wait on what arrives, never on the clock.
+vi.mock("@/lib/search-tail", async (orig) => {
+  const real = await orig<typeof import("@/lib/search-tail")>();
+  return { ...real, afterPoll: (...a: Parameters<typeof real.afterPoll>) => {
+    const next = real.afterPoll(...a);
+    return "stop" in next ? next : { ...next, delay: 10 };
+  } };
+});
+
 const cluster = { id: "c1", name: "logs", flavor: "elasticsearch" } as unknown as SearchCluster;
 
 afterEach(() => {
@@ -183,4 +192,63 @@ it("draws a field over the whole query and range, with its statistics, from the 
   await user.click(within(chart).getByRole("button", { name: "Request" }));
   await user.click(within(chart).getByRole("button", { name: /Console/ }));
   expect(onOpenConsole.mock.calls[0][0]).toMatch(/^POST \/logs-web\/_search\n[\s\S]*"cardinality"/);
+});
+
+it("follows a view live from the URL: new documents arrive at the top, read with an overlap and no histogram", async () => {
+  // The first poll finds web-1; every later one (from 10 s behind it) web-2 too, and web-1 again.
+  fakeCluster((body) => (JSON.stringify(body).includes(`"gte":${T - 10_000}`) ? [doc("2", T + 1000, "web-2"), doc("1", T, "web-1")] : [doc("1", T, "web-1")]));
+  window.location.hash = "#discover?view=logs-web&tf=%40timestamp&range=15m&col=host&live=1";
+  render(<DiscoverTab cluster={cluster} onOpenConsole={vi.fn()} />);
+
+  expect(await screen.findByText("web-1")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /Live/ })).toHaveAttribute("aria-pressed", "true");
+  expect(await screen.findByText("web-2")).toBeInTheDocument();
+  const rows = screen.getAllByRole("row").slice(1);
+  expect(rows.map((r) => r.textContent)).toEqual([expect.stringContaining("web-2"), expect.stringContaining("web-1")]);
+  expect(rows[0]).toHaveClass("rise");
+  // Polls only: no page of the range with its histogram; a later one reads from 10 s behind the
+  // newest row, leaving the rows shown out by id.
+  const bodies = esRaw.mock.calls.map((c) => JSON.stringify(c[3]));
+  expect(bodies.every((b) => !b.includes('"aggs"'))).toBe(true);
+  expect(bodies.some((b) => b.includes(`{"range":{"@timestamp":{"gte":${T - 10_000},"format":"epoch_millis"}}}`) && b.includes('{"term":{"_index":"logs-web"}},{"ids":{"values":["1"]}}'))).toBe(true);
+  expect(bodies.at(-1)).toContain('{"term":{"_index":"logs-web"}},{"ids":{"values":["2","1"]}}');
+  expect(window.location.hash).toContain("live=1");
+});
+
+it("marks a burst Live couldn't read in full with a gap row that opens the range as ordinary Discover", async () => {
+  const user = userEvent.setup();
+  fakeCluster(() => []);
+  // After web-1, a burst: the next poll's 4 pages all full, a millisecond apart from a minute later
+  // down; then nothing new, so the gap row holds still while it's read.
+  let burstPages = 0;
+  esRaw.mockImplementation(async (_id: string, _m: string, _path: string, sent: Record<string, unknown> | string) => {
+    const text = typeof sent === "string" ? sent : JSON.stringify(sent);
+    const body = JSON.parse(text) as { size: number };
+    let hits: unknown[];
+    let total = 1;
+    if (body.size === 0) [hits, total] = [[], 2400];
+    else if (!text.includes(`"gte":${T - 10_000}`)) hits = [doc("1", T, "web-1")];
+    else {
+      // The newest 100 not left out by id.
+      const out = new Set([...text.matchAll(/"ids":\{"values":(\[[^\]]*\])\}/g)].flatMap((m) => JSON.parse(m[1]) as string[]));
+      hits = [];
+      if (burstPages++ < 4) for (let at = T + 60_000; hits.length < 100; at--) if (!out.has(String(at))) hits.push(doc(String(at), at, "burst"));
+    }
+    const value = { took: 1, hits: { total: { value: total, relation: "eq" }, hits } };
+    return { value, text: JSON.stringify(value) };
+  });
+  window.location.hash = "#discover?view=logs-web&tf=%40timestamp&range=15m&col=host&live=1";
+  render(<DiscoverTab cluster={cluster} onOpenConsole={vi.fn()} />);
+
+  expect(await screen.findByText("web-1")).toBeInTheDocument();
+  // 2,400 in the range, less web-1 and the burst's oldest line read, both shown.
+  const gap = (await screen.findByText(/Lines not shown \(2,398 in that range\) between/)).closest("tr")!;
+  // It sits between the burst's oldest row read and web-1 (DOM steps: role queries over 400 rows are slow).
+  expect(gap.previousElementSibling).toHaveTextContent("burst");
+  expect(gap.nextElementSibling).toHaveTextContent("web-1");
+
+  await user.click(within(gap).getByRole("button", { name: "Open in Discover" }));
+  // From the newest row before the burst (the cursor) to the burst's oldest line read, inclusive.
+  await vi.waitFor(() => expect(window.location.hash).toMatch(new RegExp(`range=${T}-\\d+`)));
+  expect(window.location.hash).not.toContain("live=1");
 });
