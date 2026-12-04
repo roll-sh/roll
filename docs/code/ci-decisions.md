@@ -259,12 +259,21 @@ check reported that way has none.
 
 ## Measured
 
-The merge queue's throughput test (`code-control/tests/queue.rs::throughput_with_culprits`) is
-one `ci` check that reads everything, plus a `docs` check (`paths = ["docs/**"]`) that the
-changes never touch. Before decisions, every batch ran both checks. With decisions, `docs` is
-skipped in every batch, and in a repo running post-merge checks, each landed batch's tree is taken
-from the queue's pass instead of running again. The numbers are in the pull request that added
-this page.
+The merge queue's throughput test (`code-control/tests/queue.rs::throughput_with_culprits`)
+pushes 2,000 changes, about 2% of them culprits, with two checks: `ci`, which reads everything,
+and `docs` (`paths = ["docs/**"]`), which no change touches. Both runs use the same test file and
+the fake runner, on the commit before this change and with it (2026-12-04, a shared server at
+load 50 to 120, so the times are only indicative):
+
+| | landed | check runs | runs per landing | queue tests | time |
+| --- | --- | --- | --- | --- | --- |
+| before | 1,949 | 934 | 0.48 | 467 | 138 s |
+| after | 1,949 | 425 | 0.22 | 425 | 106 s |
+
+`docs` is skipped in every batch, and some bisect and baseline tests take a pass on a tree that was
+already tested. The test has no post-merge runs. In a repo that has them, every landed batch also
+ran each check once more before this change, and now runs none:
+`code-preview/tests/service.rs::a_tree_the_queue_tested_isnt_run_again_after_landing` shows it.
 
 ## What's not here yet
 
