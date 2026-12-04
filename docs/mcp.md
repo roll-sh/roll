@@ -71,16 +71,19 @@ not the whole list in the agent's context. The token is only in the prompt; revo
 
 ### Toolsets
 
-Every product's tools are about 650 (roll's own and roll code's: 648 tools, ~520 KB, ~85k tokens
-of what a model reads; `pnpm test:mcp-sweep` prints the count and size, `GET /v1/mcp/toolsets`
-each product's), before an agent does anything. Apps is the largest (144 tools, ~24k tokens), then
-secrets (102, ~14k), search (69, ~10k), code (50), previews (49) and tasks (47); measured on main
-2026-11-28 (9bf952e24). Building that list takes 6.5 ms at p50 and 15.5 ms at
-p99 in release (`tools_list_cost`, an ignored test: linear in the tools, 3.2 ms for 149), and a
-client keeps it for a minute (`ttlMs`). Connect to `/v1/mcp?toolsets=postgres,code` (or send `X-MCP-Toolsets: postgres,code`) to
+With every product on, a connection that may use everything lists 681 tools (roll's own, roll
+code's and the agents': ~582 KB, ~94k tokens of what a model reads, as `GET /v1/mcp/toolsets` counts
+them; `pnpm test:mcp-sweep` prints the count and size), before an agent does anything. Apps is the
+largest (150 tools, ~26k tokens), then secrets (102, ~14k), search (82, ~13k), previews (52), code
+(50) and tasks (47); measured 2026-12-04 on main (c960734f3b), the operator's connection. Building
+that list takes 6.5 ms at p50 and 15.5 ms at p99 in release, in process (`tools_list_cost`, an
+ignored test that calls the router directly: linear in the tools, 3.2 ms for 149). End to end, over
+HTTP on 127.0.0.1 to a debug rolld, the whole list took 322 ms at p50 (2026-12-04, with the host's
+load at 110-165 from other work; a release build is several times faster). A client keeps it for a
+minute (`ttlMs`). Connect to `/v1/mcp?toolsets=postgres,code` (or send `X-MCP-Toolsets: postgres,code`) to
 list only those products' tools, as GitHub's MCP server does; the access tools (approvals,
-`access_check`) are always listed. Redis alone is 13 tools and the access tools 14, ~3k
-tokens instead of ~85k. A product too big for some clients on its own splits into areas, as GitHub's server splits its
+`access_check`) are always listed. Redis alone is 13 tools and the access tools 19, ~4.5k
+tokens instead of ~94k. A product too big for some clients on its own splits into areas, as GitHub's server splits its
 toolsets: apps is `apps.observe` (logs, metrics, errors, traces, vitals, CSP reports, SLOs, usage, push,
 events: 31 tools, ~5.3k tokens), `apps.deploy` (deploys, promotions, rollbacks, jobs, cron runs,
 restarts: 49, ~8.3k), `apps.configure` (services, environments, variables, domains, volumes,
@@ -102,8 +105,8 @@ own built-in ones included ("Cannot have more than 128 tools per request"); Curs
 drop tools past about 40; Windsurf documented a limit of 100 (its docs now live under Devin's
 desktop app, whose MCP configuration states none; checked 2026-11-20). Claude Code defers a long
 list behind its own tool search. So with every product on, VS Code and Cursor need toolsets. Apps
-alone (144 tools) is past VS Code's 128, so there it's an area of apps; secrets (102) with the
-access tools (13) comes near it. Cursor counts its 40 across every server it has, and every area
+alone (150 tools) is past VS Code's 128, so there it's an area of apps; secrets (102) with the
+access tools (19) comes near it. Cursor counts its 40 across every server it has, and every area
 but `secrets.security` is past that with the access tools, so there search mode is the way in
 (`roll mcp install` writes it for both, unless `--all-tools`): the connect panel
 adds up a choice (`GET /v1/mcp/toolsets`: each product's tools, read-only tools and context cost,
@@ -114,9 +117,9 @@ that use them.
 
 ### Search mode
 
-With every product on, a node lists about 500 tools (~56k tokens), past VS Code's
+With every product on, a node lists 681 tools (~94k tokens; see [Toolsets](#toolsets)), past VS Code's
 and Cursor's limits. `/v1/mcp?tools=search` (or `X-MCP-Tools: search`) lists the access tools, `roll_find`
-(a resource by name or link, see [Finding a resource](#finding-a-resource)) and three tools instead, about 2k tokens whatever runs (the three are ~500, `roll_find` ~150). This is the pattern of Cloudflare's code mode and
+(a resource by name or link, see [Finding a resource](#finding-a-resource)) and three tools instead, about 4k tokens whatever runs (the access tools ~3.3k, the three ~500, `roll_find` ~150). Search mode builds only what it lists: 25 ms at p50 end to end for the operator's connection and 35 ms for a token listing ten tools it used lately (82 ms and 167 ms before it stopped building the whole list first, twice for such a token; a debug rolld on 127.0.0.1, 2026-12-04, measured interleaved under the same load). This is the pattern of Cloudflare's code mode and
 GitHub's dynamic toolsets, applied to a stateless server. Beside them it lists the tools this token
 ran in the last two weeks (the 12 it ran most, from the audit log; each only if it may still use
 it), so an agent's everyday calls take no search first, as Atlassian's Rovo server lists its
@@ -2864,7 +2867,7 @@ previews are listed once those products are on.
 | `redis_list_replicas` | A database's read replicas and their lag. | `GET /v1/redis/databases/{database}/replicas` |
 | `storage_list_buckets` | S3-compatible buckets. | `GET /v1/storage/buckets` |
 | `storage_get_bucket` | A bucket's settings. | `GET /v1/storage/buckets/{bucket}` |
-| `storage_create_bucket` | A new bucket. | `POST /v1/storage/buckets` |
+| `storage_create_bucket` | A new bucket (turn versioning on afterwards with storage_update_bucket, or from the start with object_lock). | `POST /v1/storage/buckets` |
 | `storage_delete_bucket` | Delete an empty bucket (force deletes every object too, irreversibly). | `DELETE /v1/storage/buckets/{bucket}` |
 | `storage_list_objects` | Objects in a bucket, by prefix; with delimiter "/" it lists one level like a folder. | `GET /v1/storage/buckets/{bucket}/objects` |
 | `storage_head_object` | An object's size, type, ETag and metadata. | `GET /v1/storage/buckets/{bucket}/object` |
@@ -2887,7 +2890,7 @@ previews are listed once those products are on.
 | `storage_revoke_role_sessions` | Deny every session issued for a role until now. | `POST /v1/storage/roles/{name}/revoke` |
 | `storage_list_replication_targets` | Buckets outside roll that replication copies to (never the secret). | `GET /v1/storage/replication-targets` |
 | `storage_get_replication_target` | One replication target (never its secret). | `GET /v1/storage/replication-targets/{name}` |
-| `storage_update_bucket` | Change a bucket's versioning, lifecycle rules, CORS, trash days, tags or whether it's public: what's left out stays. | `PATCH /v1/storage/buckets/{bucket}` |
+| `storage_update_bucket` | Change a bucket's versioning, lifecycle rules, CORS, trash days, tags, whether it's public, its bucket policy and public access block, event notifications, replication rules, website, or the developer API's size and type limits: what's left out stays. | `PATCH /v1/storage/buckets/{bucket}` |
 | `storage_delete_objects` | Delete these keys, or every object under a prefix (to the trash). | `POST /v1/storage/buckets/{bucket}/delete` |
 | `streams_list` | Kafka-compatible streams. | `GET /v1/streams` |
 | `streams_overview` | What roll streams offers here: bootstrap address, SASL, pricing. | `GET /v1/kafka` |
