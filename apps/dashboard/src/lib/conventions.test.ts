@@ -200,8 +200,9 @@ it("server functions live in src/lib, and loaders import them on demand", () => 
  */
 // Every page loads the app shell's static imports first, and Home is the page most visits start
 // on; a bundle keeps a module whole, so what they import is all of it. These stay out: the motion
-// library, and the access client (the shell's part is `access-approvals.ts`).
-it("nothing every page or Home loads imports the motion library or the whole access client", () => {
+// library, and the access and apps clients (the shell's parts are `access-approvals.ts` and
+// `apps-services.ts`).
+it("nothing every page or Home loads imports the motion library or the whole access or apps client", () => {
   const src = fileURLToPath(new URL("..", import.meta.url));
   const resolve = (from: string, spec: string): string | null => {
     const base = spec.startsWith("@/") ? join(src, spec.slice(2)) : spec.startsWith(".") ? join(dirname(from), spec) : null;
@@ -224,7 +225,7 @@ it("nothing every page or Home loads imports the motion library or the whole acc
     const text = readFileSync(file, "utf8");
     for (const [, spec] of text.matchAll(/^import(?!\s+type\b)[^;]*?from\s+"([^"]+)";/gm)) {
       const next = resolve(file, spec);
-      if (spec === "motion/react" || spec === "motion" || spec === "framer-motion" || next === join(src, "lib/access-api.ts")) {
+      if (spec === "motion/react" || spec === "motion" || spec === "framer-motion" || next === join(src, "lib/access-api.ts") || next === join(src, "lib/apps-api.ts")) {
         const chain = [];
         for (let f = file; f; f = from.get(f)!) chain.unshift(relative(src, f));
         found.push(`${chain.join(" → ")} → ${spec}`);
@@ -236,5 +237,5 @@ it("nothing every page or Home loads imports the motion library or the whole acc
       }
     }
   }
-  expect(found, "Load it with the code that needs it (`onDemand`, `lazy`, `import()`), or import the shell's part (`access-approvals.ts`), not where the shell can reach it statically.").toEqual([]);
+  expect(found, "Load it with the code that needs it (`onDemand`, `lazy`, `import()`), or import the shell's part (`access-approvals.ts`, `apps-services.ts`), not where the shell can reach it statically.").toEqual([]);
 });

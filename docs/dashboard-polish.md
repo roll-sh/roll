@@ -530,12 +530,11 @@ Ranked by what a person notices first. The top item is in progress.
 
 1. **What else every page carries**, after the access client (below): by source over Home's first
    load, React's DOM (202 KiB minified), Base UI (79), the router (58) and seroval (23, hydration)
-   are the framework. What's ours: `apps-api` (22) whole for `workspace-resources`' services, usage
-   and a few labels; `agents-api` (21) with its automations, Linear and integrations clients (12)
-   for the agents row's live state; `provider-logos` (12) for the three marks on Home's "Connect an
+   are the framework. What's ours: `agents-api` (21) with its automations, Linear and integrations
+   clients (12) for the agents row's live state; `provider-logos` (12) for the three marks on Home's "Connect an
    agent"; `search-api`'s relevance tooling (`search-analytics` → `search-relevance`, 5; waits on
    #1683, which edits those files). A bundle keeps a module whole, so each needs the part the shell
-   uses in a file of its own, as `access-approvals.ts` is. Measure with `tools/srctop.cjs` over the
+   uses in a file of its own, as `access-approvals.ts` and `apps-services.ts` are. Measure with `tools/srctop.cjs` over the
    chunks the manifest says the shell and Home load (`review-1204/closure.mjs`).
 2. **Enforce the Content-Security-Policy.** It's reported (#1784), with no violation on any page,
    the extra pages (Redis's data browser, a public share, sign-in's hops) or `vite dev`, and every
@@ -691,6 +690,11 @@ Looked at and fixed on 2026-12-02:
   `access-approvals.ts` now (re-exported from `access-api`), and Home's "Connect an agent" loads its
   choices with the client on the first hover or open. Every page is 25 KiB minified lighter (10
   gzipped), Home 33 (12); the shell-imports test covers Home too and names the access client.
+- The apps client was on every page too, for the services and usage the sidebar, Home and the
+  canvas list (`workspace-resources.ts`) and the link a staged card makes on Deploy: those three
+  calls and the cards' labels are `apps-services.ts` now (re-exported from `apps-api`, and still in
+  `appsApi`). 22 KiB minified less on every page (7 gzipped); the shell-imports test names the apps
+  client as well.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
