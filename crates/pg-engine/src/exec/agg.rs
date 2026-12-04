@@ -59,6 +59,12 @@ pub trait Accum {
     fn sum_num(&mut self) -> Option<&mut super::partial::SumNum> {
         None
     }
+    /// A transition state that is a value of the input itself (min, max): the value, and how
+    /// many values were kept before it (a HashAggregate's memory counts each copy,
+    /// `HashAggMem::swap`).
+    fn held(&self) -> Option<(u32, &Value)> {
+        None
+    }
 }
 
 pub type MakeAccum = fn(&AggInit) -> Result<Box<dyn Accum>>;
@@ -610,6 +616,8 @@ struct MinMax {
     best: Option<Value>,
     max: bool,
     lt: Option<Arc<FuncDef>>,
+    /// The values kept so far (`Accum::held`).
+    kept: u32,
 }
 impl Accum for MinMax {
     fn add(&mut self, a: &[Value], ctx: &ExecCtx) -> Result<()> {
@@ -637,6 +645,7 @@ impl Accum for MinMax {
                                 let replace = if self.max { ord == Ordering::Greater } else { ord == Ordering::Less };
                                 if replace {
                                     self.best = Some(v.clone());
+                                    self.kept = self.kept.wrapping_add(1);
                                 }
                                 Ok(())
                             };
@@ -667,11 +676,15 @@ impl Accum for MinMax {
         };
         if replace {
             self.best = Some(v.clone());
+            self.kept = self.kept.wrapping_add(1);
         }
         Ok(())
     }
     fn result(&self, _: &ExecCtx) -> Result<Value> {
         Ok(self.best.clone().unwrap_or(Value::Null))
+    }
+    fn held(&self) -> Option<(u32, &Value)> {
+        self.best.as_ref().map(|b| (self.kept, b))
     }
     // (By the type's own order only. A part's best is its rows' best under the same rule,
     // so the parts' bests taken in order give the serial best, ties kept as they would be.)
@@ -1537,6 +1550,7 @@ fn register(b: &mut Builder) {
                     best: None,
                     max: true,
                     lt: i.lt.clone(),
+                    kept: 0,
                 }))
             }
         } else {
@@ -1546,6 +1560,7 @@ fn register(b: &mut Builder) {
                     best: None,
                     max: false,
                     lt: i.lt.clone(),
+                    kept: 0,
                 }))
             }
         };
@@ -2493,6 +2508,49 @@ pub fn new_state(call: &AggCall, direct: Vec<Value>) -> Result<AggState> {
 }
 
 /// Feed one input row to an aggregate.
+/// A row fed to group `gi`'s states in a HashAggregate with `held` aggregates (min / max of
+/// a by-reference type: the aggregate, and whether its values come packed): a value one of
+/// them keeps is told to the table's memory (`lens`: every group's values' bytes).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn feed_held(
+    aggs: &[AggCall],
+    states: &mut [AggState],
+    share: &[Option<usize>],
+    held: &[(usize, bool)],
+    lens: &mut Vec<u32>,
+    gi: usize,
+    row: &[Value],
+    mem: &mut super::workmem::HashAggMem,
+    ctx: &ExecCtx,
+) -> Result<()> {
+    if lens.len() < (gi + 1) * held.len() {
+        lens.resize((gi + 1) * held.len(), 0);
+    }
+    let mut h = 0;
+    for (i, ((a, st), sh)) in aggs.iter().zip(states.iter_mut()).zip(share).enumerate() {
+        if sh.is_some() {
+            continue;
+        }
+        if held.get(h).is_none_or(|x| x.0 != i) {
+            feed(a, st, row, ctx)?;
+            continue;
+        }
+        let before = st.acc.held().map(|(n, _)| n);
+        feed(a, st, row, ctx)?;
+        if let Some((n, v)) = st.acc.held()
+            && before != Some(n)
+        {
+            let len = super::workmem::datum_len(v, &a.arg_types[0], held[h].1, ctx);
+            let slot = &mut lens[gi * held.len() + h];
+            mem.swap((*slot != 0).then_some(*slot as i64), len);
+            *slot = len as u32;
+        }
+        h += 1;
+    }
+    Ok(())
+}
+
 pub fn feed(call: &AggCall, st: &mut AggState, row: &[Value], ctx: &ExecCtx) -> Result<()> {
     if let Some(f) = &call.filter
         && !crate::sql::expr::eval_bool(f, row, ctx)?
@@ -3070,10 +3128,11 @@ impl AggNode {
             num_hashes: 1,
             total_groups: e.rows,
         };
-        let mem = super::workmem::HashAggMem::new(
+        let held = crate::sql::paths::parallel::agg_held_values(&self.aggs);
+        let mut mem = super::workmem::HashAggMem::new(
             super::workmem::work_mem(ctx),
             num_trans,
-            crate::sql::paths::parallel::agg_state_chunks(&self.aggs),
+            crate::sql::paths::parallel::agg_state_chunks_but(&self.aggs, &held),
         );
         // (The columns the aggregation reads; a spilled row keeps only those.)
         let mut need = Vec::new();
@@ -3088,6 +3147,8 @@ impl AggNode {
         }
         let types = crate::sql::paths::analyzejoins::col_types(input);
         let need = if all { vec![true; types.len()] } else { need };
+        // (The input's target list has the columns read.)
+        mem.shape(need.iter().filter(|n| **n).count(), self.groups.len());
         Some(super::hashspill::HashSpill::new(mem, sizing.entry_size(), e.rows, super::pghash::hash_mem(ctx), need, types))
     }
 
@@ -3402,7 +3463,8 @@ impl AggNode {
                     ok.then_some(cols)
                 })();
                 let types = crate::sql::paths::analyzejoins::col_types(plan_in);
-                input = super::nodes::sort_all(input, keys, types, held, ctx)?;
+                let counted = ctx.instrumented().then_some(Arc::as_ptr(plan_in) as usize);
+                input = super::nodes::sort_all(input, keys, types, held, counted, ctx)?;
             } else if let Some(keys) = presort {
                 let mut rows = Vec::new();
                 while let Some(r) = input.next(ctx)? {
@@ -3450,6 +3512,17 @@ impl AggNode {
             }
             // (A batch of spilled rows being aggregated.)
             let mut batch: Option<super::hashspill::Batch> = None;
+            // min / max of by-reference values, which the table's memory counts as they are
+            // copied: the aggregates, and each group's value's bytes now (0: none yet).
+            let held: Vec<(usize, bool)> = match &spill {
+                Some(_) => crate::sql::paths::parallel::agg_held_values(&self.aggs)
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, h)| h.map(|packed| (i, packed)))
+                    .collect(),
+                None => Vec::new(),
+            };
+            let mut held_len: Vec<u32> = Vec::new();
             let group_types: Vec<T> = self.groups.iter().map(|g| g.ty()).collect();
             let mut out = Vec::new();
             // The group of hash key `$hk` (hashing to `$h` in `index`).
@@ -3631,6 +3704,10 @@ impl AggNode {
                 }
                 last = Some(gi);
                 let states = &mut groups[gi].1;
+                if !held.is_empty() && let Some(sp) = &mut spill {
+                    feed_held(&self.aggs, states, &share, &held, &mut held_len, gi, &row, &mut sp.mem, ctx)?;
+                    continue;
+                }
                 for ((a, st), sh) in self.aggs.iter().zip(states.iter_mut()).zip(&share) {
                     if sh.is_none() {
                         feed(a, st, &row, ctx)?;
@@ -3648,7 +3725,7 @@ impl AggNode {
                 groups.push((Vec::new(), states));
             }
             if let Some(sp) = &mut spill {
-                sp.end_input(batch.is_some())?;
+                sp.end_input(batch.is_some(), hashed.slots())?;
             }
             let order = self.group_order(&groups, &mut hashed, ctx)?;
             let mut slots: Vec<Option<(Vec<Value>, Vec<AggState>)>> =
@@ -3672,6 +3749,7 @@ impl AggNode {
                     ints.clear();
                     hkeys.clear();
                     ghash.clear();
+                    held_len.clear();
                     hashed.reset();
                 }
                 None => {
@@ -4249,8 +4327,9 @@ impl AggNode {
         let ordered = self.aggs.iter().any(|a| a.distinct || !a.order_by.is_empty());
         // (PostgreSQL's order also where an aggregate sees it: one whose result depends on
         // its rows' order reads them in the presorted order.)
+        // (Under EXPLAIN ANALYZE too: the Sort PostgreSQL's plan has runs, for its figures.)
         let pg_order = distinct
-            && (self.aggs.iter().any(|a| !order_insensitive(a)) || self.distinct_past_work_mem(plan_in, ctx));
+            && (ctx.instrumented() || self.aggs.iter().any(|a| !order_insensitive(a)) || self.distinct_past_work_mem(plan_in, ctx));
         // The planner's estimate only where `run` makes it too (a grouping without DISTINCT /
         // ORDER BY aggregates: its hash table's order) or for PostgreSQL's order; a grouping
         // whose `run` sorts for its aggregates is streamed over the same sort without it.
@@ -4298,7 +4377,8 @@ impl AggNode {
             let keys = match (keys, &e) {
                 (Some(k), _) => k,
                 // (`run` hashes the groups: sorted only when they may pass work_mem.)
-                (None, Some(e)) if self.groups_past_work_mem(e, ctx) => e
+                // (Under EXPLAIN ANALYZE the Sort PostgreSQL's plan has runs, for its figures.)
+                (None, Some(e)) if ctx.instrumented() || self.groups_past_work_mem(e, ctx) => e
                     .presort
                     .iter()
                     .flatten()
@@ -4323,7 +4403,9 @@ impl AggNode {
         }
         let input = self.input.take().unwrap();
         let types = crate::sql::paths::analyzejoins::col_types(plan_in);
-        let input = super::nodes::sort_all(input, &keys, types, self.sort_held(), ctx)?;
+        // (EXPLAIN shows that Sort with its input's key: the tuplesort's figures go there.)
+        let counted = ctx.instrumented().then_some(Arc::as_ptr(plan_in) as usize);
+        let input = super::nodes::sort_all(input, &keys, types, self.sort_held(), counted, ctx)?;
         let share = shared_with(&self.aggs, |j| presorted.contains(&j));
         // (No groups: the one group open from the start, so empty input still makes its row.)
         let open = if n == 0 { Some((Vec::new(), self.stream_states(&[], &presorted, ctx)?)) } else { None };
@@ -4349,7 +4431,7 @@ impl AggNode {
         // (First with every aggregate a transition of its own: a bound needing none of
         // agg_transitions' matching, which formats each aggregate's expressions.)
         let wm = super::workmem::work_mem(ctx) as f64;
-        let space: f64 = self.aggs.iter().map(|a| crate::sql::paths::parallel::agg_trans_space(a.def.sig.oid)).sum();
+        let space: f64 = self.aggs.iter().map(crate::sql::paths::parallel::agg_call_space).sum();
         let bound = super::pghash::AggSizing { input_width: e.input_width, num_trans: self.aggs.len(), trans_space: space, num_hashes: 1, total_groups: e.rows };
         if bound.entry_size() * e.rows <= wm {
             return false;

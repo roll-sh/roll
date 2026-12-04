@@ -806,11 +806,12 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                     anti: *kind == JoinKind::Anti,
                     nbuckets: meta.hash_buckets,
                     est: meta.hash_inner,
+                    key: Arc::as_ptr(plan) as usize,
                 })
             } else if let Some((lk, rk)) = hash
                 && params.is_empty()
             {
-                Box::new(HashJoinNode::new(
+                let mut join = HashJoinNode::new(
                     *kind,
                     open_need(left, nd::join_left(need, *nleft, lk, cond.as_ref()), ctx)?,
                     left.clone(),
@@ -822,7 +823,9 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                     *nright,
                     meta,
                     need,
-                ))
+                );
+                join.filter_key = Arc::as_ptr(plan) as usize;
+                Box::new(join)
             } else if *kind == JoinKind::Full
                 && params.iter().all(|e| e.columns().is_empty())
                 && matches!(cond, Some(Expr::Const(Value::Bool(false) | Value::Null, _)))
@@ -4152,9 +4155,10 @@ pub(super) fn sort_all(
     keys: &[SortKey],
     types: Vec<crate::types::DataType>,
     held: Option<Vec<usize>>,
+    counted: Option<usize>,
     ctx: &ExecCtx,
 ) -> Result<BoxNode> {
-    sort_counted(input, keys, types, held, None, ctx)
+    sort_counted(input, keys, types, held, counted, ctx)
 }
 
 /// `sort_all`, its tuplesort's figures EXPLAIN ANALYZE's for instrumentation key `counted`.
@@ -4728,7 +4732,8 @@ impl<K: DistinctKey> HashedDistinct<K> {
         let nbuckets = sizing.nbuckets(e.rows, super::pghash::hash_mem(ctx));
         order.size(nbuckets);
         let spill = spills.then(|| {
-            let mem = super::workmem::HashAggMem::new(super::workmem::work_mem(ctx), 0, Vec::new());
+            let mut mem = super::workmem::HashAggMem::new(super::workmem::work_mem(ctx), 0, Vec::new());
+            mem.shape(types.len(), types.len());
             let need = vec![true; types.len()];
             super::hashspill::HashSpill::new(mem, sizing.entry_size(), e.rows, super::pghash::hash_mem(ctx), need, types.clone())
         });
@@ -4847,7 +4852,7 @@ impl<K: DistinctKey> HashedDistinct<K> {
         self.emit = self.order.order(self.nbuckets).into_iter();
         match &mut self.spill {
             Some(sp) => {
-                sp.end_input(from_tape)?;
+                sp.end_input(from_tape, self.order.slots())?;
                 self.spilling = false;
                 self.table.clear();
                 self.keys.clear();
@@ -5141,7 +5146,7 @@ impl UniqueNode {
 impl Node for UniqueNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         if let Some(input) = self.input.take() {
-            self.sorted = Some(sort_all(input, &self.keys, std::mem::take(&mut self.types), None, ctx)?);
+            self.sorted = Some(sort_all(input, &self.keys, std::mem::take(&mut self.types), None, None, ctx)?);
         }
         let Some(sorted) = self.sorted.as_mut() else { return Ok(None) };
         while let Some(r) = sorted.next(ctx)? {
@@ -5312,7 +5317,7 @@ impl SortedSetOpNode {
                             };
                             rows.push(r);
                             let rest = Box::new(PrefixNode { rows: rows.into_iter(), input: Some(node) });
-                            return Ok(Err((Some(sort_all(rest, &keys, types.clone(), None, ctx)?), keys)));
+                            return Ok(Err((Some(sort_all(rest, &keys, types.clone(), None, None, ctx)?), keys)));
                         }
                     }
                     rows.push(r);
@@ -7314,6 +7319,14 @@ struct HashJoinNode {
     /// table: a planned hash join's table is modelled (`hashjoin`), and batched past
     /// hash_mem.
     inner_est: Option<(f64, u32)>,
+    /// A merge join under EXPLAIN ANALYZE: what ExecMergeJoin would have read of its inner
+    /// side, walked as the outer rows are read (`merge_reads`).
+    msim: Option<Box<MergeAsk>>,
+    /// The join's plan (EXPLAIN ANALYZE's "Rows Removed by Join Filter" is counted under
+    /// it; 0: not counted), and whether an outer row is done at its first match
+    /// (single_match: no pair of it is tried after).
+    filter_key: usize,
+    single: bool,
     /// The inner columns read above the join (its output), apart from its keys and
     /// condition: they come first in the Hash's tuple (the relation's reltarget lists the
     /// target list's columns before the join clauses').
@@ -7511,6 +7524,11 @@ impl HashJoinNode {
             merge_end: None,
             merge_ended: false,
             inner_est: meta.hash_inner.filter(|_| meta.method != Some(crate::sql::plan::JoinMethod::Merge)),
+            msim: (meta.method == Some(crate::sql::plan::JoinMethod::Merge)
+                && matches!(kind, JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti))
+            .then(|| Box::new(MergeAsk { inner_unique: meta.inner_unique, material: meta.material, run: None })),
+            filter_key: 0,
+            single: meta.inner_unique,
             left_plan,
             batching: None,
         }
@@ -7664,6 +7682,48 @@ impl HashJoinNode {
             }
         }
         Ok(false)
+    }
+
+    /// EXPLAIN ANALYZE of a merge join: the join read an outer row with keys `k` (None: the
+    /// outer side's end), for what ExecMergeJoin's walk of the two sorted inputs has its
+    /// inner plan return (`mergesim::Run`, started here over the inner rows). Only a join
+    /// whose join clauses are all merge clauses.
+    #[inline(never)]
+    fn merge_reads(&mut self, k: Option<&[Value]>, ctx: &ExecCtx) -> Result<()> {
+        use super::mergesim::{Flags, Run};
+        let Some(mut m) = self.msim.take() else { return Ok(()) };
+        if m.run.is_none() {
+            let (Some(t), Some(instr)) = (self.table.as_ref(), ctx.instr.borrow().clone()) else { return Ok(()) };
+            if self.cond.is_some() || self.level != super::pipe::ALL || self.batching.is_some() {
+                return Ok(());
+            }
+            let types = crate::sql::paths::analyzejoins::col_types(&self.right_plan);
+            let cols = self.inner_cols();
+            let mut ikeys = Vec::with_capacity(t.rows.len());
+            let mut lens = m.material.then(Vec::new);
+            for j in 0..t.rows.len() {
+                let row = t.inner(j).to_row();
+                ikeys.push(normed(eval_all(&self.rkeys, &row, ctx)?, &self.rnorm));
+                if let Some(l) = &mut lens {
+                    l.push(super::workmem::minimal_tuple_len_cols(&row, &types, cols.as_deref(), ctx));
+                }
+            }
+            let anti = self.kind == JoinKind::Anti;
+            let single_match = self.kind == JoinKind::Semi || m.inner_unique;
+            let flags = Flags {
+                fill_outer: matches!(self.kind, JoinKind::Left | JoinKind::Anti),
+                anti,
+                single_match,
+                skip_mark_restore: single_match || anti,
+                extra_marks: m.material,
+            };
+            let inner_key = Arc::as_ptr(&self.right_plan) as usize;
+            m.run = Some(Run::new(self.merge_keys(), ikeys, lens, flags, inner_key, instr, ctx));
+        }
+        if m.run.as_mut().unwrap().outer(k, ctx)? && k.is_some() {
+            self.msim = Some(m);
+        }
+        Ok(())
     }
 
     /// A merge join's keys in its inputs' order: the inner input's sort, when it is a Sort
@@ -8116,6 +8176,9 @@ impl HashJoinNode {
         // ExecMergeJoin reads the outer side first: without rows, the inner side never
         // runs.
         if self.merge && self.table.is_none() {
+            if !ctx.instrumented() {
+                self.msim = None;
+            }
             let Some(l) = self.left.next(ctx)? else {
                 return Ok(None);
             };
@@ -8205,6 +8268,9 @@ impl HashJoinNode {
                 if self.merge_ended {
                     return Ok(None);
                 }
+                if self.msim.is_some() && self.table.is_none() {
+                    self.msim = None;
+                }
                 let batched = self.batching.as_ref().is_some_and(|b| b.hj.batched());
                 let next = match self.first.take() {
                     first if batched => {
@@ -8229,6 +8295,9 @@ impl HashJoinNode {
                         k.clear();
                         for (e, n) in self.lkeys.iter().zip(&self.lnorm) {
                             k.push(super::pipe::norm(eval(e, &l, ctx)?, *n));
+                        }
+                        if self.msim.is_some() {
+                            self.merge_reads(Some(&k), ctx)?;
                         }
                         if self.merge
                             && matches!(self.kind, JoinKind::Inner | JoinKind::Semi)
@@ -8264,6 +8333,7 @@ impl HashJoinNode {
                         if self.next_batch(ctx)? {
                             continue;
                         }
+                        self.merge_reads(None, ctx)?;
                         return Ok(None);
                     }
                 }
@@ -8277,10 +8347,17 @@ impl HashJoinNode {
                 if let Some(c) = &self.cond
                     && !eval_bool(c, &combined, ctx)?
                 {
+                    // (ExecHashJoin / ExecMergeJoin: InstrCountFiltered1.)
+                    if self.filter_key != 0 && !(*matched && self.single) {
+                        ctx.filtered(self.filter_key);
+                    }
                     continue;
                 }
                 *matched = true;
                 self.matched[j] = true;
+                if let Some(r) = self.msim.as_mut().and_then(|m| m.run.as_mut()) {
+                    r.joined(ctx)?;
+                }
                 match self.kind {
                     JoinKind::Semi => {
                         let Some((l, ..)) = self.cur.take() else { unreachable!() };
@@ -8397,6 +8474,8 @@ struct RightSemiNode {
     /// The planner's estimate of the hashed (left) side: PostgreSQL's table, in batches
     /// past hash_mem (`hashjoin`).
     est: Option<(f64, u32)>,
+    /// The join's plan: EXPLAIN ANALYZE's "Rows Removed by Join Filter" is counted under it.
+    key: usize,
 }
 
 impl RightSemiNode {
@@ -8527,6 +8606,11 @@ impl RightSemiNode {
             if let Some(c) = &self.cond
                 && !eval_bool(c, &concat_rows(&built.rows[j], r), ctx)?
             {
+                // (InstrCountFiltered1. Not a right anti join's: ExecHashJoin tries a hashed
+                // row that matched before again, which this loop doesn't.)
+                if !self.anti {
+                    ctx.filtered(self.key);
+                }
                 continue;
             }
             emitted[j] = true;
@@ -8933,4 +9017,14 @@ impl Node for ContextNode {
         }
         r
     }
+}
+
+/// `HashJoinNode::msim`.
+struct MergeAsk {
+    /// The join's inner side is unique for its clauses (single_match, no mark and restore).
+    inner_unique: bool,
+    /// The plan has a Materialize over the inner side.
+    material: bool,
+    /// The walk, from the first outer row probed on.
+    run: Option<super::mergesim::Run>,
 }
