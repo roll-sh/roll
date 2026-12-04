@@ -4,7 +4,8 @@ import { useSession } from "@/lib/accounts-api";
 import { useWorkspace } from "@/lib/workspace-store";
 import { dismissOffer, offerHref, useElevationOffer } from "@/lib/elevation-offer";
 import { Link } from "@/components/link";
-import { accessApi, type Elevation, type ElevationAsk, type ElevationRole } from "@/lib/access-api";
+import type { Elevation, ElevationAsk, ElevationRole } from "@/lib/access-api";
+import { approvalsApi } from "@/lib/access-approvals";
 import { ELEVATION_LENGTHS, workspaceApi, type ElevationPolicy, type Role, type WorkspaceProject } from "@/lib/workspace-api";
 import { manages } from "@/lib/workspace-members";
 import { approvalsNeeded, askFromLink, confirmFromLink, describeElevation, ELEVATION_REACH, elevationChoices, elevationReach } from "@/lib/workspace-elevation";
@@ -30,7 +31,7 @@ export function ProjectElevation({ project }: { project: WorkspaceProject }) {
 
   const load = useCallback(() => {
     workspaceApi.elevationPolicy(project.id).then(setPolicy, () => setPolicy(null));
-    accessApi
+    approvalsApi
       .elevations({ project: project.id })
       .then(setList, () => setList([]))
       .finally(() => setLoaded(true));
@@ -117,7 +118,7 @@ export function ProjectElevation({ project }: { project: WorkspaceProject }) {
           onCancel={() => setAsking(false)}
           onAsk={(ask) =>
             act(async () => {
-              await accessApi.askElevation(ask);
+              await approvalsApi.askElevation(ask);
               setAsking(false);
             })
           }
@@ -154,13 +155,13 @@ export function ProjectElevation({ project }: { project: WorkspaceProject }) {
                 <button
                   ref={e.id === target ? confirmRef : undefined}
                   className={primary}
-                  onClick={() => void act(() => accessApi.confirmElevation(e.id))}
+                  onClick={() => void act(() => approvalsApi.confirmElevation(e.id))}
                 >
                   <ShieldCheck className="size-3.5" strokeWidth={1.5} />
                   Confirm
                 </button>
               )}
-              <button className={btn} onClick={() => void act(() => accessApi.endElevation(e.id))} title={e.state === "active" ? "End now" : "Withdraw"}>
+              <button className={btn} onClick={() => void act(() => approvalsApi.endElevation(e.id))} title={e.state === "active" ? "End now" : "Withdraw"}>
                 <X className="size-3.5" strokeWidth={1.5} />
                 {e.state === "active" ? "End now" : "Withdraw"}
               </button>
@@ -322,7 +323,7 @@ export function ActiveElevations() {
   const person = session.status === "signed_in" && !session.user.admin;
   const [live, setLive] = useState<Elevation[]>([]);
   const load = useCallback(() => {
-    if (person) accessApi.elevations({ mine: true, state: "active" }).then(setLive, () => setLive([]));
+    if (person) approvalsApi.elevations({ mine: true, state: "active" }).then(setLive, () => setLive([]));
   }, [person]);
   useEffect(() => {
     load();
@@ -337,7 +338,7 @@ export function ActiveElevations() {
         <li key={e.id} title={`${ELEVATION_REACH} ${e.reason}`} className="flex items-center gap-2 rounded-md border border-accent/30 px-2 py-1 text-[12px]">
           <Clock className="size-3.5 shrink-0 text-accent" strokeWidth={1.5} />
           <span className="min-w-0 flex-1 truncate">{describeElevation(e, name(e.project))}</span>
-          <button className="text-[11px] text-muted hover:text-fg" onClick={() => void accessApi.endElevation(e.id).then(load, load)}>
+          <button className="text-[11px] text-muted hover:text-fg" onClick={() => void approvalsApi.endElevation(e.id).then(load, load)}>
             End now
           </button>
         </li>
