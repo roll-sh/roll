@@ -34,7 +34,7 @@ import {
   type PlaygroundRequest,
   type SemanticTarget,
 } from "@/lib/search-playground";
-import { useMarkState } from "../mark-state";
+import { useMarkActions } from "../mark-state";
 import { Segmented } from "../redis/shared";
 import { btn, Connecting, input, Panel, primary, useCopy } from "../ui";
 import { Chat } from "./playground-chat";
@@ -86,7 +86,7 @@ function targetKey(t: SemanticTarget) {
 }
 
 export function Playground({ cluster, onOpenInference }: { cluster: SearchCluster; onOpenInference: () => void }) {
-  const { setState, play } = useMarkState();
+  const { setState, play } = useMarkActions();
   const elastic = cluster.flavor !== "opensearch";
   const [targets, setTargets] = useState<Target[] | null>(null);
   const [endpoints, setEndpoints] = useState<string[]>([]);

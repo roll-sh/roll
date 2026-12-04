@@ -1,7 +1,7 @@
 import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, RefreshCw, Skull } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { type BrowsedMessage, errorMessage, exchangeLabel, formatBytes, qapi } from "@/lib/queues-api";
-import { useMarkState } from "../mark-state";
+import { useMarkActions } from "../mark-state";
 import { Badge, btn, CopyButton, Empty, EmptyLoading, ErrorNote, ICON, iconBtn, Segmented } from "./ui";
 
 const PAGE = 25;
@@ -75,7 +75,7 @@ function fmtValue(v: unknown) {
 
 /** Non-destructive queue browser: peeks at messages without consuming or requeueing them. */
 export function MessageBrowser({ vhost, queue, total }: { vhost: string; queue: string; total: number }) {
-  const { setState, play } = useMarkState();
+  const { setState, play } = useMarkActions();
   const [offset, setOffset] = useState(0);
   const [messages, setMessages] = useState<BrowsedMessage[] | null>(null);
   const [loading, setLoading] = useState(false);
