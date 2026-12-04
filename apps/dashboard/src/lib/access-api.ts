@@ -5,10 +5,10 @@
  */
 
 import { withSession } from "./code-token";
-import { approvalPath as approval, approvalsApi, isRoot, PRODUCT_NAMES, productName, query } from "./access-approvals";
+import { approvalPath as approval, approvalsApi, askedBecause, isRoot, PRODUCT_NAMES, productName, query } from "./access-approvals";
 import { apiHeaders, call, ROLL_API } from "./roll-api";
 
-export { approvableTogether, approvalsApi, approvalWhere, productName, RISKY } from "./access-approvals";
+export { approvableTogether, approvalsApi, approvalWhere, askedBecause, productName, RISKY } from "./access-approvals";
 
 export const ACTIONS = ["read", "write", "delete", "reveal", "deploy", "admin", "scan"] as const;
 export type Action = (typeof ACTIONS)[number];
@@ -602,22 +602,9 @@ export interface AskedBecause {
   rule?: DecidedBy;
 }
 
-/** The same fixed words roll's mail uses (`AskKind::words`). */
-const ASKED_BECAUSE: Record<AskKind, string> = {
-  rule: "one of the token's rules asks a person for this",
-  ask_otherwise: "the token's rules don't allow it, and the token asks a person for anything else",
-  agents_ask: "roll's policy asks a person first when an agent does this",
-  over_quota: "the token used its daily quota for this",
-  flow_guard: "roll's flow guard holds an agent's call that sends data out after it read outside text and private data",
-  unusual: "this is unusual for the token, and roll's policy asks a person first then",
-  access_request: "the token asks for one more rule for a while",
-  client_changed: "the connection's client changed since it was consented to",
-  elevation: "a person asks for a role for a while",
-};
-
 /** "Asked because one of the token's rules asks a person for this", and the rule that did, for the approvals page. */
 export function askedBecauseText(b: AskedBecause): { because: string; rule: string | null } {
-  return { because: `Asked because ${ASKED_BECAUSE[b.kind] ?? b.kind}`, rule: b.rule && b.kind !== "ask_otherwise" ? decidedByText(b.rule) : null };
+  return { because: askedBecause(b.kind), rule: b.rule && b.kind !== "ask_otherwise" ? decidedByText(b.rule) : null };
 }
 
 /** A fresh second factor bound to one approval: a passkey assertion for `startFactor`'s challenge, or an authenticator code. */
