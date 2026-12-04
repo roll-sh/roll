@@ -529,12 +529,15 @@ means a different structure, not a label.
 Ranked by what a person notices first. The top item is in progress.
 
 1. **What blocks the main thread while a page starts.** At rest it's done; Home and the project
-   canvas render less while they load (below). Left: TanStack's `HeadContent` looks re-rendered on
-   every commit (145 components) though it reads the router through a deep-equal selector; find
-   out whether it really does before anything else. Then the long tasks (`PerformanceObserver`
-   `longtask`, Chromium at 4× CPU slowdown) on a product page and the agents popup's first open.
-   `review-1204/commits.mjs` counts React's commits and what each rendered (an unminified build);
-   `WHY=<component>` names the hooks that changed.
+   canvas render less while they load, and the agents popup's canvas stops a frame loop (below).
+   The popup's first open is one long task (about 120 ms unthrottled), most of it the first
+   layout of what it mounts, which the browser does before painting anyway. Next: a product page's
+   long tasks (`review-1204/longtask.mjs`), and whether the popup can mount less on its first
+   frame (its sheet and dock after the canvas). `review-1204/commits.mjs` counts React's commits
+   (an unminified build; `WHY=<component>` names the hooks that changed): its totals count a
+   component whose store subscription changed without rendering (TanStack's `HeadContent` ran
+   once, at hydration, though it's counted on every commit), so trust its commits and per-component
+   diagnosis, not its totals.
 2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
    `workspace-resources` lists clusters through `searchApi` (7 KiB) and brings its relevance
    tooling (`search-analytics` → `search-relevance`, 5). Same split as `storage-buckets.ts`; add the
@@ -752,6 +755,10 @@ Looked at and fixed on 2026-12-02:
   everything again each time the canvas's inventory grew; it takes the services the page already
   polls and reads again only when the repos, names or databases it compares change. The canvas
   re-renders whole twice after mounting, not five times, and asks for its services once.
+- The agents canvas looked for the prompt bar every frame until it mounted, and it mounts only
+  once a machine is connected: with none (everyone before `roll agent up`), an open popup ran a
+  frame loop for as long as it was open, 578 callbacks and 838 ms of main-thread time every 10 s.
+  It looks four times a second now: 21 ms, and the demo's canvas still keeps clear of its bar.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
