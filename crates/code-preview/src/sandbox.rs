@@ -13,10 +13,14 @@
 //!
 //! Not kept across a stop: the task's storage, so the sandbox's home (provider logins, the
 //! daemon's `agent.db`) starts empty after a sleep. docs/cloud/README.md, "Isolated work".
+//!
+//! What AWS charges roll is the size the task runs at ([`fargate_size`] rounds a sandbox's up to
+//! one Fargate has) at its on-demand ARM rates, plus ephemeral storage past the 20 GiB every task
+//! gets; a stopped sandbox has no task, so it costs nothing.
 
 use crate::fargate::{Fargate, Launch, container_override, fargate_size, FETCH};
 use async_trait::async_trait;
-use code_control::agents::sandbox::{BackendError, BackendState, EnvChange, SandboxBackend, SandboxSpec, Tagged};
+use code_control::agents::sandbox::{BackendError, BackendState, EnvChange, HourlyCost, ResourceRates, SandboxBackend, SandboxSpec, Size, Tagged};
 use code_review::secret::Sealer;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStoreExt, PutPayload};
@@ -43,6 +47,19 @@ fn sandbox_id(name: &str) -> Option<String> {
     (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| format!("sbx_{rest}"))
 }
 
+/// AWS Fargate's on-demand Linux/ARM64 rates per hour (a vCPU, a GB of memory, a GB of ephemeral
+/// storage past the 20 GiB every task has) in the regions roll cloud runs in, from AWS's price list
+/// (`https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonECS/current/<region>/index.json`,
+/// published 2026-11-25, read 2026-12-04). Elsewhere `ROLL_SANDBOX_RATES` says.
+pub fn fargate_rates(region: &str) -> Option<ResourceRates> {
+    let arm = |storage| ResourceRates { vcpu: 32_380_000, memory_gb: 3_560_000, disk_gb: storage, disk_gb_stopped: 0 };
+    match region {
+        "us-east-1" => Some(arm(111_000)),
+        "eu-west-1" => Some(arm(122_000)),
+        _ => None,
+    }
+}
+
 /// What a start needs, kept sealed.
 #[derive(Serialize, Deserialize)]
 struct Kept {
@@ -56,6 +73,7 @@ pub struct FargateSandboxes {
     fargate: Arc<Fargate>,
     template: String,
     sealer: Sealer,
+    rates: ResourceRates,
     /// The task each sandbox started here last has (a fresh `RunTask` may not be listed yet).
     tasks: Mutex<HashMap<String, String>>,
 }
@@ -65,11 +83,16 @@ fn transient(e: impl std::fmt::Display) -> BackendError {
 }
 
 impl FargateSandboxes {
-    /// `secret_key`: `ROLL_SECRET_KEY`, which seals what a start needs.
-    pub fn new(fargate: Arc<Fargate>, secret_key: &str) -> anyhow::Result<FargateSandboxes> {
+    /// `secret_key`: `ROLL_SECRET_KEY`, which seals what a start needs. `rates`: AWS's
+    /// (`ROLL_SANDBOX_RATES`), needed outside the regions [`fargate_rates`] knows.
+    pub fn new(fargate: Arc<Fargate>, secret_key: &str, rates: Option<ResourceRates>) -> anyhow::Result<FargateSandboxes> {
         let template = fargate.cfg.sandbox_task.clone().ok_or_else(|| anyhow::anyhow!("ROLL_SANDBOX_BACKEND=fargate needs ROLL_CODE_FARGATE_SANDBOX_TASK"))?;
         let sealer = Sealer::new(secret_key).map_err(|e| anyhow::anyhow!("ROLL_SECRET_KEY: {e}"))?;
-        Ok(FargateSandboxes { fargate, template, sealer, tasks: Mutex::default() })
+        let region = fargate.cfg.region.clone().or_else(|| fargate.cfg.endpoint.as_ref().map(|_| "us-east-1".to_string()));
+        let rates = rates.or_else(|| region.as_deref().and_then(fargate_rates)).ok_or_else(|| {
+            anyhow::anyhow!("roll has no Fargate rates for {}: set ROLL_SANDBOX_RATES to AWS's (sandboxes cost what AWS charges plus roll's markup)", region.as_deref().unwrap_or("this region (AWS_REGION is unset)"))
+        })?;
+        Ok(FargateSandboxes { fargate, template, sealer, rates, tasks: Mutex::default() })
     }
 
     fn kept_key(&self, sandbox_id: &str) -> ObjPath {
@@ -172,6 +195,14 @@ fn check(name: &str) -> Result<String, BackendError> {
 impl SandboxBackend for FargateSandboxes {
     fn name(&self) -> &'static str {
         "fargate"
+    }
+
+    fn hourly_cost(&self, size: &Size) -> HourlyCost {
+        let (cpu, memory_mb) = fargate_size(size.cpu.max(1) as f64, size.memory_gb.max(1) << 10);
+        // As `launch` asks: 20 GiB unless more, at most 200.
+        let storage = if size.disk_gb > 20 { size.disk_gb.min(200) as i64 - 20 } else { 0 };
+        let r = &self.rates;
+        HourlyCost { running: r.vcpu * cpu as i64 / 1024 + r.memory_gb * memory_mb as i64 / 1024 + r.disk_gb * storage, stopped: 0 }
     }
 
     async fn create(&self, spec: &SandboxSpec) -> Result<String, BackendError> {

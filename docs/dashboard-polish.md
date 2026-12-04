@@ -528,13 +528,11 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **What blocks the main thread while a page starts.** At rest it's done; Home and the project
-   canvas render less while they load (below). Left: TanStack's `HeadContent` looks re-rendered on
-   every commit (145 components) though it reads the router through a deep-equal selector; find
-   out whether it really does before anything else. Then the long tasks (`PerformanceObserver`
-   `longtask`, Chromium at 4× CPU slowdown) on a product page and the agents popup's first open.
-   `review-1204/commits.mjs` counts React's commits and what each rendered (an unminified build);
-   `WHY=<component>` names the hooks that changed.
+1. **The flows other threads added today, driven, not only looked at**: a secrets change request
+   is done (below); next a certificate sync, an MCP upstream's recorded calls and its
+   sensitive-data marks, a preview's subset and a mention, apps' MySQL. The seeded rolld has none
+   of these, so each needs its data made first (or the product's own harness): what a person sees
+   at each step, against Linear's and Vercel's, at 390 and 1440 px.
 2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
    `workspace-resources` lists clusters through `searchApi` (7 KiB) and brings its relevance
    tooling (`search-analytics` → `search-relevance`, 5). Same split as `storage-buckets.ts`; add the
@@ -752,6 +750,45 @@ Looked at and fixed on 2026-12-02:
   everything again each time the canvas's inventory grew; it takes the services the page already
   polls and reads again only when the repos, names or databases it compares change. The canvas
   re-renders whole twice after mounting, not five times, and asks for its services once.
+- The agents canvas looked for the prompt bar every frame until it mounted, and it mounts only
+  once a machine is connected: with none (everyone before `roll agent up`), an open popup ran a
+  frame loop for as long as it was open, 578 callbacks and 838 ms of main-thread time every 10 s.
+  It looks four times a second now: 21 ms, and the demo's canvas still keeps clear of its bar.
+- Every page's start built two Intl formatters it didn't need: the month's name (`monthOf`, asked
+  on every render of the sidebar, Home and the canvas, `toLocaleString` with options each time)
+  and search's counts and the spend lines (`toLocaleString("en-US")`). The first one loads the
+  locale's data: 89-139 ms of one long task at 4× CPU slowdown on storage, a search cluster and a
+  service. The month comes from a list once a day now, and the numbers through `groupDigits`
+  (`lib/digits.ts`, the same output); neither shows in those pages' profiles.
+- What a page does to start, closed: at rest nothing draws; Home and the canvas render less
+  while they load; no formatter is built to start. The agents popup's first open mounts 142
+  components (one long task, about 120 ms on a laptop, most of it evaluating its code and the
+  first layout), so mounting less wouldn't buy anything. React's own work on a product page (about
+  400 ms at 4×, 15-20 commits) is what a page of that size costs.
+- The project canvas spent 500 ms of its start (at 4× slowdown) drawing its dot field dot by dot:
+  a card that only appeared as the page loaded (the secrets card once the project's secrets were
+  read) counted as one that had just arrived, and an arrival's ripple lifts every dot for 2.5 s. A
+  card ripples now only when it's staged or was placed in the last 10 s (`addedAt`); the field
+  draws from its pattern while the page loads (36 ms). What's left is the first layout, read a
+  little early by `fit`.
+- The fresh look at other threads' work on main since the morning (a rolld from main at 16:00 UTC):
+  the sweep at 390 and 1440 px and axe in both themes over 30 pages found nothing new; the MCP
+  connect panel now starts in search mode (23 tools, ~3,900 tokens). The secrets page's link
+  suggestions were a box of rows with no name above an empty state ("No secrets in shop yet"),
+  read as the page's first thing; they're a section headed "Link what's on the canvas" with a
+  count now. (The sweep's two "clipped" fields on a service's settings are `sr-only` checkboxes.)
+- A secrets change request driven from asking to applying (`review-1204/change-request.mjs`):
+  Production said "Protected: writes open a change request (1 approval)" and its empty state
+  "Writes here open a change request", while the write went straight in. Since #688 a new
+  project's production is protected with `approvals: 0`, and whoever may write there writes at
+  once; the dashboard still counted 0 as 1 (`Math.max(1, …)`). It says so now ("checks, sandboxes
+  and previews never reach it; writes apply at once"), and the protect switch's tooltip follows
+  the environment's own approvals. With one approval asked for: the offer said "Production is
+  protected. production is protected: open a change request." (the server's reason repeating the
+  heading; a folder gate's reason, which names its approvers, still shows); a request's added key
+  read "now ••••••••", a hidden value that isn't there ("not set" now, in Compare too); and a
+  request an admin applied without its approvals read like any applied one ("without approval"
+  now, the reason being in the audit log).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

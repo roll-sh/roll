@@ -8,6 +8,7 @@ import { GatewayPicker } from "./gateways";
 import { BootstrapMaker, Machines } from "./machines";
 import { useSecrets } from "./secrets-page";
 import { ago, button, card, Chip, dangerButton, ErrorNote, errorText, field, ghost, label, primary, Section, textareaField, useLoad } from "./ui";
+import { copyText } from "@/lib/clipboard";
 
 type Provider = "github" | "gitlab" | "azure" | "aws" | "machine" | "other";
 /** One role or user in one account; a `*` only ends a session name (the server checks it too). */
@@ -32,7 +33,7 @@ function Snippet({ snippet }: { snippet: CiSnippet }) {
         <button
           className={button}
           onClick={() => {
-            void navigator.clipboard?.writeText(snippet.text);
+            void copyText(snippet.text).catch(() => {});
             setCopied(true);
             setTimeout(() => setCopied(false), 1200);
           }}

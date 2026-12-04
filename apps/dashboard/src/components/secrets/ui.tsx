@@ -9,6 +9,9 @@ import { KIND_ICON } from "../workspace/kind";
 import type { ResourceKind } from "@/lib/workspace-api";
 import { useInstallLine } from "@/lib/install-line";
 import { useActorLabel } from "./people";
+import { CLIPBOARD_MS, copySecret } from "@/lib/clipboard";
+
+export { CLIPBOARD_MS, copySecret };
 
 /** The Secrets surface's controls, on the dashboard frame's tokens (docs/code/agents-design.md). */
 export const button =
@@ -270,37 +273,6 @@ export function ApprovalMark({ approval }: { approval: NonNullable<AuditEntry["a
   );
 }
 
-/** How long a copied value stays on the clipboard (1Password's 90 seconds). */
-export const CLIPBOARD_MS = 90_000;
-let clearing: (() => void) | null = null;
-
-/**
- * Copies a value and clears the clipboard `CLIPBOARD_MS` later, unless something else may have
- * been copied since (the window lost focus, or a copy happened in the page): clearing would wipe
- * that instead. A later copy of a value takes over the timer.
- */
-export async function copySecret(value: string) {
-  await navigator.clipboard?.writeText(value);
-  clearing?.();
-  let moved = false;
-  const mark = () => {
-    moved = true;
-  };
-  const stop = () => {
-    clearTimeout(timer);
-    window.removeEventListener("blur", mark);
-    document.removeEventListener("copy", mark);
-    clearing = null;
-  };
-  const timer = setTimeout(() => {
-    stop();
-    if (!moved && document.hasFocus()) navigator.clipboard?.writeText("").catch(() => {});
-  }, CLIPBOARD_MS);
-  window.addEventListener("blur", mark);
-  document.addEventListener("copy", mark);
-  clearing = stop;
-}
-
 /** How long a revealed value stays on screen. */
 export const REVEAL_MS = 20_000;
 
@@ -436,7 +408,7 @@ export function TotpCode({ load }: { load: () => Promise<Totp> }) {
   };
   const copy = async () => {
     if (!shown) return;
-    await navigator.clipboard?.writeText(shown.code);
+    await copySecret(shown.code);
     setCopied(true);
     setTimeout(() => setCopied(false), 1200);
   };

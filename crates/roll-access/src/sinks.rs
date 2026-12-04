@@ -265,10 +265,13 @@ fn otlp_logs(rows: &[ChainRow]) -> Value {
 
 /// How many records a collector's answer says it rejected (`partialSuccess.rejectedLogRecords`,
 /// a number or its string); 0 for an empty or other answer.
-fn otlp_rejected(answer: &[u8]) -> i64 {
-    let Ok(v) = serde_json::from_slice::<Value>(answer) else { return 0 };
-    let n = &v["partialSuccess"]["rejectedLogRecords"];
-    n.as_i64().or_else(|| n.as_str().and_then(|s| s.parse().ok())).unwrap_or(0)
+fn otlp_rejected(answer: &[u8]) -> (i64, Option<String>) {
+    let Ok(v) = serde_json::from_slice::<Value>(answer) else { return (0, None) };
+    let p = &v["partialSuccess"];
+    let n = p["rejectedLogRecords"].as_i64().or_else(|| p["rejectedLogRecords"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0);
+    // The collector's own words, as text and short: they go on the sink's status and the alert.
+    let why = p["errorMessage"].as_str().map(|m| m.chars().filter(|c| !c.is_control()).take(200).collect::<String>()).filter(|m| !m.is_empty());
+    (n, why)
 }
 
 /// `sha256=` and the hex HMAC-SHA256 of `"{timestamp}.{body}"`.
@@ -425,10 +428,12 @@ impl Access {
                     }
                     let body = serde_json::to_vec(&otlp_logs(&rows)).map_err(|e| e.to_string())?;
                     let answer = t.post(url.clone(), headers, body).await?;
-                    // A collector may take a batch only in part: the whole batch goes again.
+                    // A collector may take a batch only in part. OTLP says never to send it again
+                    // (it would duplicate what was taken and never take the rest): the cursor moves
+                    // on, and the sink says what was rejected, as an alert does.
                     return match otlp_rejected(&answer) {
-                        0 => Ok(()),
-                        n => Err(format!("{} rejected {n} of {} log records", host(&url), rows.len())),
+                        (0, _) => Ok(None),
+                        (n, why) => Ok(Some(format!("{} rejected {n} of {} log records{}", host(&url), rows.len(), why.map(|w| format!(": {w}")).unwrap_or_default()))),
                     };
                 }
                 let secret = t.open(&id, &sealed)?;
@@ -444,7 +449,7 @@ impl Access {
                     ("x-roll-timestamp".to_string(), ts.to_string()),
                     ("x-roll-signature-256".to_string(), signature(&secret, ts, &body)),
                 ];
-                t.post(url.clone(), headers, body).await.map(drop)
+                t.post(url.clone(), headers, body).await.map(|_| None)
             }
             .await;
             let (me, id2, outcome) = (self.clone(), id.clone(), sent.clone());
@@ -452,9 +457,10 @@ impl Access {
                 let done = code_sql::now_ms();
                 me.store.db.write(|c| {
                     match &outcome {
-                        Ok(()) => c.execute(
-                            "UPDATE audit_sinks SET cursor_at = ?, cursor_id = ?, status = 'ok', error = NULL, delivered_at = ?, running_until = 0, retry_at = 0 WHERE id = ? AND running_until = ?",
-                            params![end_at, end_id, done, id2, hold],
+                        // Taken (in part, `partial`, with what the collector rejected): past it.
+                        Ok(partial) => c.execute(
+                            "UPDATE audit_sinks SET cursor_at = ?, cursor_id = ?, status = ?, error = ?, delivered_at = ?, running_until = 0, retry_at = 0 WHERE id = ? AND running_until = ?",
+                            params![end_at, end_id, if partial.is_some() { "partial" } else { "ok" }, partial.as_ref().map(|p| p.chars().take(300).collect::<String>()), done, id2, hold],
                         )?,
                         Err(why) => c.execute(
                             "UPDATE audit_sinks SET status = 'error', error = ?, running_until = 0, retry_at = ? WHERE id = ? AND running_until = ?",
@@ -466,9 +472,19 @@ impl Access {
             })
             .await?;
             match sent {
-                Ok(()) => {
+                Ok(partial) => {
                     ok += 1;
                     more |= full;
+                    // On the operator's feed at most once an hour per sink: a collector that keeps
+                    // rejecting records doesn't flood it.
+                    let key = format!("sink_partial:{id}");
+                    if let Some(why) = partial
+                        && !self.store.alerted_within(&key, now, 3_600_000).unwrap_or(true)
+                        && self.store.claim_alert(&key, now, 3_600_000).unwrap_or(false)
+                    {
+                        tracing::warn!(sink = %id, host = %host(&url), "a collector took an audit batch only in part: {why}");
+                        self.alert_for("sink_partial", json!({ "sink": id, "why": why }), None);
+                    }
                 }
                 Err(why) => {
                     failed += 1;
