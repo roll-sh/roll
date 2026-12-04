@@ -528,11 +528,11 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The project canvas after it shows.** Clicking from page to page shows the next one in
-   170-430 ms at 4× CPU slowdown on the production build (about 50-100 ms on a laptop:
-   `review-1204/nav.mjs`), but the project canvas then runs 640-1,500 ms of long tasks setting
-   itself up. Name what runs (`review-1204/longtask.mjs` on the canvas, `commits.mjs` on an
-   unminified build) and cut what can wait or run once.
+1. **A fresh look, by hand, at what other threads put on main since the morning** (secrets'
+   change requests and certificate syncs, MCP's sensitive-data marking and recorded calls,
+   previews' subsets and mentions, apps' MySQL and build cache, access's unusual behaviour): the
+   sweep at 390 and 1440 px and axe in both themes, then each new surface against Linear's and
+   Vercel's, on a rolld built from main.
 2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
    `workspace-resources` lists clusters through `searchApi` (7 KiB) and brings its relevance
    tooling (`search-analytics` → `search-relevance`, 5). Same split as `storage-buckets.ts`; add the
@@ -765,6 +765,12 @@ Looked at and fixed on 2026-12-02:
   components (one long task, about 120 ms on a laptop, most of it evaluating its code and the
   first layout), so mounting less wouldn't buy anything. React's own work on a product page (about
   400 ms at 4×, 15-20 commits) is what a page of that size costs.
+- The project canvas spent 500 ms of its start (at 4× slowdown) drawing its dot field dot by dot:
+  a card that only appeared as the page loaded (the secrets card once the project's secrets were
+  read) counted as one that had just arrived, and an arrival's ripple lifts every dot for 2.5 s. A
+  card ripples now only when it's staged or was placed in the last 10 s (`addedAt`); the field
+  draws from its pattern while the page loads (36 ms). What's left is the first layout, read a
+  little early by `fit`.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
