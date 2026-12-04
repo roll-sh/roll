@@ -3237,14 +3237,21 @@ service's: "Notes on every preview", below).
   - **Shadow roots** (a web component's: Lit, Stencil, Shoelace; rrweb records them too): an
     open shadow root is a node of its own under its host (`{i, p, r: 1}`), its DOM under it and
     heard by the same `MutationObserver`, its `<style>`s inline as the document's are and its
-    `adoptedStyleSheets` as `<style data-roll-adopted>`s last in it, in the same budgets (a sheet
-    many roots adopt is a copy in each, each counted). One attached after the snapshot is heard
+    `adoptedStyleSheets` as `<style data-roll-adopted>`s last in it, in the same budgets. A sheet
+    many roots adopt (Lit and Shoelace adopt one a component class into every instance; rrweb
+    sends each constructed sheet once too) has its text once, in the first root sent with it,
+    counted once; every other root's `<style>` is empty and names that one
+    (`data-roll-same="<id>"`), and the player copies its text into each. A change to it is sent
+    once, and every copy follows. When the root with the text goes, the next root sent with the
+    sheet has it; a copy whose root went keeps the text it had and is made again, naming
+    whichever has it now, when the sheet changes. One attached after the snapshot is heard
     through `Element.prototype.attachShadow` (wrapped as `CSSStyleSheet` is, put back when the
     recorder stops) and sent whole at the next flush; `ShadowRoot`'s `adoptedStyleSheets` setter
     is wrapped as the document's. Scrolls, typing and a stylesheet's load in one are heard on
     the root itself (`scroll`, `change` and `load` don't leave it). Masking crosses into it: a
     masked host's words are masked in its shadow root, a node slotted into a masked region is
-    masked by its slot, and a field in it is dots as any other. **A closed shadow root isn't
+    masked by its slot (one walk up the composed tree, through each slot a node shows in: slots
+    nested in slots cost their depth), and a field in it is dots as any other. **A closed shadow root isn't
     recorded:** the recorder shares the page's realm, so keeping one would mean holding it in a
     `WeakMap` or `Map` whose methods the page may have replaced before the recorder ran, handing
     the root to whatever script did; and a closed root is the component's say that nothing
@@ -3285,7 +3292,11 @@ service's: "Notes on every preview", below).
     (`recording::css`). A shadow root's nodes are read the same way, masked as its host; roots
     nested past 16 and past 2,000 from a snapshot on (with its mutations) are left out with
     everything in them, and a shadow root is an element's only (never a `<style>`'s or a
-    field's) and carries nothing of its own.
+    field's) and carries nothing of its own. `data-roll-same` is kept only on a `<style>`, as it's
+    made (never set later), naming a `<style>` already kept that has its own text: at most
+    10,000 from a snapshot on, and 32 MiB copied in all (each copy at its sheet's size then, and
+    again at each later change of the sheet). Past either a copy is an empty `<style>`, and a
+    change that would pass it isn't kept.
   - **Kept sealed**, with the deployment key, bound to its preview and its row (gzip first: a
     DOM packs well), the latest 20 notes' per preview. With no key nothing is kept and the
     page's script doesn't record. It goes with the note: resolving the note deletes it (by

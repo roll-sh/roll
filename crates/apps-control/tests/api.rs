@@ -1868,6 +1868,12 @@ async fn instances_are_replaced_on_a_schedule_one_at_a_time() {
     let second = running(&env);
     w.fake.age(&id, Duration::from_secs(7 * 3600));
     w.restart().await;
+    // The new process owns nothing yet: its keeper takes the service (it has a floor) on its
+    // first pass, as rolld's does at start, and only the owner loads live state.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !w.apps.owns(&id) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let creates = Fake::count(&w.fake.counts.creates);
     w.apps.load_live(&id, "production").await.unwrap();
     assert_eq!(running(&call(&w.api, "GET", &base, None).await.1), second, "adopted");
@@ -6046,6 +6052,13 @@ async fn a_drain_into_the_projects_bucket_has_a_key_of_its_own() {
     assert_eq!((st, d["format"].as_str(), d["stream"].as_str()), (StatusCode::CREATED, Some("search"), Some("logs-roll.apps-web")), "{d}");
     assert_eq!((&d["metrics"], &d["metrics_stream"]), (&json!(true), &json!("metrics-roll.apps.otel-web")), "metrics unless it says not: {d}");
     assert!(!d.to_string().contains("sk_append"), "its key isn't shown");
+    // Listed, a search drain names its cluster and logs data stream; the URL-made drain neither.
+    let listed = call(&w.api, "GET", &base, None).await.1;
+    let search = listed.as_array().unwrap().iter().find(|x| x["id"] == d["id"]).unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!((&search["cluster"], &search["stream"]), (&json!("logs"), &json!("logs-roll.apps-web")), "{search}");
+    assert!(!listed.to_string().contains("sk_append"), "{listed}");
+    let other = listed.as_array().unwrap().iter().find(|x| x["format"] == "s3").unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!((other.get("cluster"), other.get("stream")), (None, None), "{other}");
     let both = |ns: &str| format!("key drain:{} logs {}", w.project, json!({"names": [format!("logs-roll.apps-{ns}"), format!("metrics-roll.apps.otel-{ns}")], "permission": "append"}));
     assert_eq!(std::mem::take(&mut *fake.seen.lock()), ["stream logs logs-roll.apps-web 7d".to_string(), "metrics logs metrics-roll.apps.otel-web 7d".to_string(), both("web")]);
     let id = d["id"].as_str().unwrap().to_string();

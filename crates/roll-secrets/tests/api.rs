@@ -2388,6 +2388,17 @@ async fn ephemeral_environments_inherit_their_base_and_go_by_label_or_expiry() {
     // The base changes; the preview follows.
     api.set("staging", "API", "https://staging-2").await;
     assert_eq!(api.values("pr-117", "/").await["values"]["API"], "https://staging-2");
+    // A `no-inherit` key stays in its environment: the preview's values, resolve and digest go on
+    // as if the base didn't have it, and only deleting the key takes the tag off.
+    let digest = api.ok(Method::GET, "/environments/pr-117/digest", None).await["digest"].clone();
+    api.ok(Method::PUT, "/environments/staging/secrets/SERVICE_DB", Some(json!({ "value": "postgres://fake-staging-service", "tags": ["no-inherit"] }))).await;
+    assert_eq!(api.values("staging", "/").await["values"]["SERVICE_DB"], "postgres://fake-staging-service");
+    assert!(api.values("pr-117", "/").await["values"].get("SERVICE_DB").is_none());
+    let resolved = api.ok(Method::POST, "/environments/pr-117/resolve", Some(json!({ "consumer": "app:web" }))).await;
+    assert!(resolved["values"].get("SERVICE_DB").is_none() && resolved["values"]["API"] == "https://staging-2", "{resolved}");
+    assert_eq!(api.ok(Method::GET, "/environments/pr-117/digest", None).await["digest"], digest);
+    let (s, e) = api.call(Method::PUT, "/environments/staging/secrets/SERVICE_DB", Some(json!({ "tags": [] }))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().contains("no-inherit for good"), "{e}");
     let grid = api.ok(Method::GET, "/grid", None).await;
     assert_eq!((grid["environments"].as_array().unwrap().len(), grid["previews"].as_i64()), (3, Some(1)));
 
@@ -2835,8 +2846,10 @@ async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynam
     assert_eq!(links, [of("AWS_ACCESS_KEY_ID"), of("AWS_SECRET_ACCESS_KEY"), of("BUCKET_URL")], "{all}");
     let leases = api.ok(Method::GET, "/leases", None).await;
     assert_eq!(leases[0]["kind"], "retired");
-    api.ok(Method::DELETE, &format!("/leases/{}", leases[0]["id"].as_str().unwrap()), None).await;
-    assert_eq!(*api.fake.live_keys.lock().unwrap(), ["AK2"]);
+    // Once everything runs on the new pair (roll apps), the old one goes now, before its grace
+    // ends: asked of either key's previous version, as whoever made what asks.
+    let retired = api.secrets.retire_previous_now(&api.project, "production", "/", "AWS_SECRET_ACCESS_KEY", 1, "operator").unwrap();
+    assert!(retired.revoked && *api.fake.live_keys.lock().unwrap() == ["AK2"], "{retired:?}");
 
     // Dynamic: every resolve issues a fresh credential under a lease.
     api.ok(Method::PUT, "/environments/staging/secrets/TEMP_KEY", Some(json!({ "link": { "kind": "bucket", "ref": "assets", "field": "access_key_id", "mode": "dynamic", "options": { "ttl_minutes": 1 } } }))).await;
