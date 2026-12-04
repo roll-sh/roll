@@ -1,4 +1,5 @@
 import { ArrowLeft, ArrowLeftRight, Bookmark, ChartColumn, ChevronLeft, ChevronRight, Code2, Columns3, Download, FoldVertical, Globe, Minus, Plus, Search, SquareTerminal, X } from "lucide-react";
+import { Link } from "@/components/link";
 import { Fragment, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   addFilter,
@@ -115,7 +116,9 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
   const [live, setLive] = useState(false);
   const [showExport, setShowExport] = useState(false);
   const exportJob = useExportJob();
-  const exporting = exportJob?.state === "running";
+  // An export runs on one cluster: its panel shows there, a chip elsewhere.
+  const exporting = exportJob?.state === "running" && exportJob.cluster.id === cluster.id;
+  const exportingElsewhere = exportJob?.state === "running" && exportJob.cluster.id !== cluster.id ? exportJob.cluster : null;
   // Live's own state, for the bar's dot: it pulses only while Live is following.
   const [following, setFollowing] = useState(false);
   // The server renders in its own zone: the viewer's is read once mounted.
@@ -379,6 +382,11 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
         >
           <Download className="size-3.5" strokeWidth={1.5} /> Export
         </button>
+        {exportingElsewhere && (
+          <Link href={`/dashboard/search/${encodeURIComponent(exportingElsewhere.id)}#discover`} className="rounded-md border border-line px-2 py-0.5 text-[11px] text-muted transition hover:text-fg" title="Its progress and Cancel are on that cluster's Discover">
+            Export running on {exportingElsewhere.name}
+          </Link>
+        )}
         <button type="button" onClick={() => setShowSaved((v) => !v)} className={btn} aria-pressed={showSaved} aria-label="Saved searches" title={opened ? `Opened from ${opened.name}` : "Open or save a saved search"}>
           <Bookmark className="size-3.5" strokeWidth={1.5} />
           <span className="max-w-40 truncate">{opened ? opened.name : "Saved"}</span>
@@ -412,6 +420,7 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
       {(showExport || exporting) && (state.view || exporting) && (
         <ExportPanel
           state={state}
+          cluster={{ id: cluster.id, name: cluster.name }}
           total={!liveOn && result?.kind === "hits" ? result.total : undefined}
           search={(body) => searchHits(cluster.id, viewSearch(state.view, body).path, body).then((r) => ({ hits: r.hits, value: r.value }))}
         />

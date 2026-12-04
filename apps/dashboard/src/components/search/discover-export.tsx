@@ -65,12 +65,31 @@ async function openSink(name: string, format: ExportFormat): Promise<Sink | null
   };
 }
 
-type Job = { format: ExportFormat; rows: number; cap: number; state: "running" | "done" | "cancelled" | "failed"; error?: string; name: string; full?: boolean };
+/** The cluster an export reads. */
+export interface ExportCluster {
+  id: string;
+  name: string;
+}
+
+type Job = {
+  format: ExportFormat;
+  rows: number;
+  cap: number;
+  state: "running" | "done" | "cancelled" | "failed";
+  error?: string;
+  name: string;
+  full?: boolean;
+  /** What it reads, as it was when it started. */
+  cluster: ExportCluster;
+  view: string;
+  columns: string[];
+};
 
 /**
  * The export under way, outside any component: closing the panel, switching to ES|QL, clearing
  * the view or leaving the tab doesn't stop it (only Cancel does), and the bar shows it on return.
- * One at a time.
+ * One at a time. Closing or reloading the browser tab would lose it, so the browser asks first
+ * while one runs.
  */
 let job: Job | null = null;
 let stopping = false;
@@ -88,7 +107,7 @@ export const useExportJob = () => useSyncExternalStore(subscribe, () => job, () 
 
 /** Writes the view's documents as `format`: the save picker or the in-browser file, the pages
  * through `search`, until the end, the cap, Cancel or the in-browser limit. */
-async function runExport(state: DiscoverState, format: ExportFormat, search: (body: Record<string, unknown> | string) => Promise<ExportPage>) {
+async function runExport(state: DiscoverState, cluster: ExportCluster, format: ExportFormat, search: (body: Record<string, unknown> | string) => Promise<ExportPage>) {
   if (job?.state === "running") return;
   // The view as it is now: later edits don't change a running export.
   const view = { ...state, columns: [...state.columns] };
@@ -99,7 +118,15 @@ async function runExport(state: DiscoverState, format: ExportFormat, search: (bo
   stopping = false;
   let rows = 0;
   let full = false;
-  setJob({ format, rows, cap, state: "running", name });
+  const what = { format, cap, name, cluster, view: view.view, columns: exportColumns(view) };
+  const update = (j: Pick<Job, "rows" | "state"> & Partial<Job>) => setJob({ ...what, ...j });
+  // Closing or reloading the tab ends the export: the browser asks first.
+  const warn = (e: BeforeUnloadEvent) => {
+    e.preventDefault();
+    e.returnValue = "";
+  };
+  window.addEventListener("beforeunload", warn);
+  update({ rows, state: "running" });
   try {
     await sink.write(exportHeader(format, exportColumns(view)));
     for await (const hits of exportPages(view, search, { stop: () => stopping })) {
@@ -108,18 +135,20 @@ async function runExport(state: DiscoverState, format: ExportFormat, search: (bo
         break;
       }
       rows += hits.length;
-      setJob({ format, rows, cap, state: "running", name });
+      update({ rows, state: "running" });
     }
     if (stopping) {
       await sink.abort();
-      setJob({ format, rows, cap, state: "cancelled", name });
+      update({ rows, state: "cancelled" });
       return;
     }
     await sink.close();
-    setJob({ format, rows, cap, state: "done", name, full });
+    update({ rows, state: "done", full });
   } catch (e) {
     await sink.abort().catch(() => {});
-    setJob({ format, rows, cap, state: "failed", name, error: e instanceof Error ? e.message : String(e) });
+    update({ rows, state: "failed", error: e instanceof Error ? e.message : String(e) });
+  } finally {
+    window.removeEventListener("beforeunload", warn);
   }
 }
 
@@ -129,9 +158,22 @@ async function runExport(state: DiscoverState, format: ExportFormat, search: (bo
  * Pages are read with `search_after` through Discover's own search (lib/search-export.ts). The
  * export runs outside the panel ([`runExport`]): closing it doesn't stop one.
  */
-export function ExportPanel({ state, total, search }: { state: DiscoverState; total?: { value: number; relation: string }; search: (body: Record<string, unknown> | string) => Promise<ExportPage> }) {
-  const current = useExportJob();
+export function ExportPanel({
+  state,
+  cluster,
+  total,
+  search,
+}: {
+  state: DiscoverState;
+  cluster: ExportCluster;
+  total?: { value: number; relation: string };
+  search: (body: Record<string, unknown> | string) => Promise<ExportPage>;
+}) {
+  const job = useExportJob();
+  // Another cluster's export isn't this panel's to show or cancel (the bar says it runs).
+  const current = job && job.cluster.id === cluster.id ? job : null;
   const running = current?.state === "running";
+  const busyElsewhere = job?.state === "running" && !current;
   const columns = exportColumns(state);
   const memoryOnly = typeof window !== "undefined" && !("showSaveFilePicker" in window);
   const cap = state.timeField ? EXPORT_MAX_ROWS : EXPORT_FROM_MAX;
@@ -139,7 +181,13 @@ export function ExportPanel({ state, total, search }: { state: DiscoverState; to
   const count = total ? `${total.relation === "gte" ? "≥ " : ""}${formatCount(total.value)}` : null;
   return (
     <section aria-label="Export" className="rise space-y-2 rounded-lg border border-line bg-panel px-4 py-3 text-[12px] text-muted">
-      {exportable ? (
+      {running ? (
+        <p>
+          Exporting <span className="font-mono text-fg">{current.view}</span>: <span className="font-mono text-fg">{current.columns.join(", ")}</span>, as it was when it started. Closing this panel doesn't stop it.
+        </p>
+      ) : busyElsewhere ? (
+        <p>An export is running on {job.cluster.name}: one at a time.</p>
+      ) : exportable ? (
         <p>
           {count ? `The ${count} matching documents` : "The matching documents"} of this range, newest first{state.sort ? ` by ${state.sort.column}` : ""}: <span className="font-mono text-fg">{columns.join(", ")}</span>
           {state.timeField ? " (times in UTC)" : ""}. At most {cap.toLocaleString("en-US")} rows, read {state.timeField ? "a page at a time" : "by offset"} with your access to the view
@@ -151,7 +199,7 @@ export function ExportPanel({ state, total, search }: { state: DiscoverState; to
       <div className="flex flex-wrap items-center gap-2">
         {exportable &&
           (["csv", "ndjson"] as const).map((f) => (
-            <button key={f} type="button" disabled={running} onClick={() => void runExport(state, f, search)} className={btn}>
+            <button key={f} type="button" disabled={running || busyElsewhere} onClick={() => void runExport(state, cluster, f, search)} className={btn}>
               <Download className="size-3.5" strokeWidth={1.5} /> {f === "csv" ? "CSV" : "NDJSON"}
             </button>
           ))}

@@ -2,7 +2,7 @@ import { ArrowUp, Pause, Play } from "lucide-react";
 import { type FocusEvent, type PointerEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatCount } from "@/lib/search-api";
 import { localTime, type DiscoverState } from "@/lib/search-discover";
-import { addGap, afterPoll, GAP_COUNT_MAX, hitKey, keepGaps, LIVE_ROWS, mergeTail, pollTail, startPace, type ShownGap, type TailHit, type TailPace } from "@/lib/search-tail";
+import { addGap, afterPoll, GAP_COUNT_MAX, hitKey, keepGaps, LIVE_ROWS, mergeTail, pollTail, recountGaps, startPace, type ShownGap, type TailHit, type TailPace } from "@/lib/search-tail";
 import { btn } from "../ui";
 
 /** Why the shown rows hold still (polling goes on): the pointer or the keyboard is on them, the
@@ -130,8 +130,11 @@ export function useLiveTail<H extends TailHit>({
         if (!live) return;
         const m = mergeTail(all.current, r.hits, tf, LIVE_ROWS);
         all.current = m.rows;
-        // One row a gap (overlapping ones merged), while a row older than it is kept.
-        allGaps.current = keepGaps(r.gap ? addGap(allGaps.current, r.gap, `gap:${++gapIds.current}`) : allGaps.current, all.current, tf);
+        // One row a gap (overlapping ones merged), while a row older than it is kept; one that
+        // just got lines shown inside it is counted again (and goes when none are missing).
+        const kept = keepGaps(r.gap ? addGap(allGaps.current, r.gap, `gap:${++gapIds.current}`) : allGaps.current, all.current, tf);
+        allGaps.current = await recountGaps(kept, all.current, m.fresh, view.current, tf, countRef.current);
+        if (!live) return;
         outcome = m.fresh.length ? "new" : "quiet";
         seeded.current = true;
         if (first || !holdingRef.current) show(first);

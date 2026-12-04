@@ -438,15 +438,15 @@ export function surroundingBody(s: Pick<DiscoverState, "filters">, tf: string, a
 }
 
 /**
- * A sort text whose last value is `_doc`, with that value replaced by `doc`: `search_after` from it
- * reads every document that ties on the values before it again (an inclusive page edge, for
- * Live's and an export's pages: without a point in time `_doc` is per shard and a merge renumbers
- * it, so a strict edge can skip or repeat ties; the caller drops the ones it has). `null` when the
- * text doesn't end in a number.
+ * A sort text whose last value is `_doc`, with that value replaced by `doc` (or, given a function,
+ * by what it makes of the value): `search_after` from it reads documents that tie on the values
+ * before it again (an export's page edges: without a point in time `_doc` is per shard and a merge
+ * renumbers it, so a strict edge can skip or repeat ties; the caller drops the ones it has).
+ * `null` when the text doesn't end in a number.
  */
-export function edgeAfter(sortText: string, doc: number): string | null {
-  const m = /,\s*-?\d+\s*\]\s*$/.exec(sortText);
-  return m ? `${sortText.slice(0, m.index)},${doc}]` : null;
+export function edgeAfter(sortText: string, doc: number | ((last: number) => number)): string | null {
+  const m = /,\s*(-?\d+)\s*\]\s*$/.exec(sortText);
+  return m ? `${sortText.slice(0, m.index)},${typeof doc === "function" ? doc(Number(m[1])) : doc}]` : null;
 }
 
 /** A sort text without its last value (`_doc`): what ties share. */

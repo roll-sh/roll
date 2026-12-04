@@ -216,9 +216,10 @@ it("marks a burst Live couldn't read in full with a gap row that opens the range
     if (body.size === 0) [hits, total] = [[], 2400];
     else if (!text.includes(`"gte":${T - 10_000}`)) hits = [doc("1", T, "web-1")];
     else {
-      const after = /"search_after":\[(\d+),/.exec(text);
-      const top = after ? Number(after[1]) - 1 : T + 60_000;
-      hits = Array.from({ length: 100 }, (_, i) => doc(String(top - i), top - i, "burst"));
+      // The newest 100 not left out by id: a millisecond apart from a minute later down.
+      const out = new Set(JSON.parse(/"ids":\{"values":(\[[^\]]*\])\}/.exec(text)?.[1] ?? "[]") as string[]);
+      hits = [];
+      for (let at = T + 60_000; hits.length < 100; at--) if (!out.has(String(at))) hits.push(doc(String(at), at, "burst"));
     }
     const value = { took: 1, hits: { total: { value: total, relation: "eq" }, hits } };
     return { value, text: JSON.stringify(value) };

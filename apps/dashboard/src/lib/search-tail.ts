@@ -1,24 +1,24 @@
 /**
  * Discover's Live mode: a KQL or DQL view followed as documents arrive, newest at the top.
  *
- * A poll ([`pollTail`]) reads the view's query, filters and range newest first, a page of
+ * A poll ([`pollTail`]) reads the view's query, filters and range, newest first, a page of
  * [`LIVE_BATCH`] at a time, from the cursor's overlap ([`LIVE_OVERLAP_MS`] before the newest row
- * shown, never below the oldest row kept once 500 are) up to `now+5s` on the cluster's clock. The
- * ahead bound stays under the overlap, so a host whose clock runs fast can't lift the cursor past
- * everyone else's lines. Answers are merged by `_index/_id`.
+ * shown; once 500 rows are kept, nothing older than the oldest of them) up to `now+5s` on the
+ * cluster's clock. The ahead bound stays under the overlap, so a host whose clock runs fast can't
+ * lift the cursor past everyone else's lines.
  *
- * Pages go on with `search_after` while they come back full, at most [`LIVE_PAGES`]:
- * - Above the cursor (newer than the newest row shown) every line is new; what the pages don't
- *   reach is a gap ([`TailGap`]), counted without the lines already shown, which the table shows
- *   as a row rather than rows that look contiguous.
- * - Below it only late lines can be new (a drain's batch lands after its lines' own times, and no
- *   tiebreaker follows arrival: `_doc` is per shard, `_shard_doc` needs a point in time, which
- *   never sees new documents). That part is read again only when the cluster holds more of it
- *   than the rows do (one `size: 0` count), and what isn't read there isn't a gap: lines later
- *   than the overlap are the documented limit.
- * - A page edge among lines of one time restarts that time once from its top (ties read twice,
- *   kept once), then goes strictly by `_doc` through it, so a thousand lines of one millisecond
- *   are read in order or marked, never skipped.
+ * Every page leaves out the rows already shown by id (`must_not: ids`, at most 500 plus the ones
+ * read earlier in the poll, about 20 KB), so each page is simply "the newest lines not shown yet":
+ * new lines above the cursor and late ones below it alike, with no cursor to page by (no
+ * `search_after`, no `_doc`, whose numbers are per shard and change when segments merge). A drain's
+ * batch lands after its lines' own times, and nothing a search can sort by follows arrival, so
+ * reading the whole overlap again, minus what's shown, is how late lines are caught.
+ *
+ * A poll reads at most [`LIVE_PAGES`] pages. One whose last page is still full has left lines
+ * unread in its window: that's a gap ([`TailGap`]), counted as the window's lines less the ones
+ * shown, which the table shows as a row where the lines are missing rather than rows that look
+ * contiguous. A gap's count is taken again when later polls show lines inside it, so it shrinks
+ * and goes.
  *
  * The interval adapts ([`afterPoll`]): every 1.5 s while documents arrive, slower each quiet poll
  * (to 10 s), slower still after errors (to 30 s). Nothing polls while the tab is hidden or Live is
@@ -26,13 +26,13 @@
  * and after an hour of following asks whether anyone is still watching: its polls keep the
  * cluster from sleeping.
  */
-import { edgeAfter, tieOf, timeValue, viewQuery, type DiscoverState } from "./search-discover";
+import { timeValue, viewQuery, type DiscoverState } from "./search-discover";
 
 /** The rows Live keeps: older ones go as new ones come. */
 export const LIVE_ROWS = 500;
 /** A page of a poll. */
 export const LIVE_BATCH = 100;
-/** The most pages one poll reads (about 400 documents): past it, what's above the cursor is a gap.
+/** The most pages one poll reads (400 documents): past it, the window's unread lines are a gap.
  * Fewer than [`LIVE_ROWS`], so the rows from before a burst stay under its gap row. */
 export const LIVE_PAGES = 4;
 /** How far behind the newest document shown a poll reads again (late arrivals). */
@@ -51,14 +51,10 @@ export const LIVE_SESSION_MS = 60 * 60_000;
 /** Counted at most, for a gap. */
 export const GAP_COUNT_MAX = 10_000;
 
-/** `_doc`'s largest value: `search_after` from it, newest first, reads every tie again. */
-const DOC_MAX = 2_147_483_647;
-
-/** What Live needs of a hit: who it is, its time (epoch milliseconds in `fields`), its sort text. */
+/** What Live needs of a hit: who it is, and its time (epoch milliseconds in `fields`). */
 export interface TailHit {
   _index: string;
   _id: string;
-  sortText?: string;
   fields?: Record<string, unknown[]>;
 }
 
@@ -76,28 +72,24 @@ const ms = (t: number) => Math.floor(t);
 
 /**
  * The body of one page of a poll: the view's own query and range, up to [`LIVE_AHEAD`], from
- * `floor` on when something was shown (the first poll reads the range's newest), newest first
- * with `_doc` to page by; `after` (a sort text) for a later page. `nanos`: the time field is
- * `date_nanos` in some of the view's indices.
+ * `floor` on when something was shown (the first poll reads the range's newest), the documents
+ * `exclude` names (ids) left out, newest first. `nanos`: the time field is `date_nanos` in some of
+ * the view's indices.
  */
-export function tailBody(s: Filters, tf: string, floor: number | null, nanos = false, after: string | null = null): Record<string, unknown> | string {
+export function tailBody(s: Filters, tf: string, floor: number | null, nanos = false, exclude: string[] = []): Record<string, unknown> {
   const from = floor !== null && Number.isFinite(floor) ? [{ range: { [tf]: { gte: ms(floor), format: "epoch_millis" } } }] : [];
-  const body = {
-    query: viewQuery({ ...s, timeField: tf }, [{ range: { [tf]: { lte: LIVE_AHEAD } } }, ...from]),
+  const view = viewQuery({ ...s, timeField: tf }, [{ range: { [tf]: { lte: LIVE_AHEAD } } }, ...from]);
+  return {
+    query: exclude.length ? { bool: { filter: [view], must_not: [{ ids: { values: exclude } }] } } : view,
     size: LIVE_BATCH,
-    sort: [{ [tf]: { order: "desc", unmapped_type: "date", ...(nanos ? { numeric_type: "date_nanos" } : {}) } }, { _doc: { order: "desc" } }],
+    sort: [{ [tf]: { order: "desc", unmapped_type: "date", ...(nanos ? { numeric_type: "date_nanos" } : {}) } }],
     fields: timeValue(tf),
     track_total_hits: false,
   };
-  if (after === null) return body;
-  // `search_after` goes first, so the first `"search_after":0` is its own; a function, so a `$`
-  // in the sort text is never read as a replacement pattern.
-  return JSON.stringify({ search_after: 0, ...body }).replace('"search_after":0', () => `"search_after":${after}`);
 }
 
-/** Lines newer than the rows from before a poll that the poll couldn't read: between `from` and
- * `to`, both included, `count` of them not shown (at most [`GAP_COUNT_MAX`]; `null` when not
- * counted). */
+/** Lines a poll couldn't read: between `from` and `to`, both included, `count` of them not shown
+ * (at most [`GAP_COUNT_MAX`]; `null` when not counted). */
 export interface TailGap {
   from: number;
   to: number;
@@ -106,13 +98,23 @@ export interface TailGap {
 
 /** How many documents of the view fall in `[from, to]`: `size: 0`, counted to [`GAP_COUNT_MAX`]. */
 export function rangeCountBody(s: Filters, tf: string, from: number, to: number): Record<string, unknown> {
-  return { size: 0, track_total_hits: GAP_COUNT_MAX, query: viewQuery({ ...s, timeField: tf }, [{ range: { [tf]: { gte: ms(from), lte: ms(to), format: "epoch_millis" } } }]) };
+  return { size: 0, track_total_hits: GAP_COUNT_MAX, query: viewQuery({ ...s, timeField: tf }, [{ range: { [tf]: { gte: ms(from), lte: ms(to) } } }]) };
+}
+
+/** How many of `rows` have times in `[from, to]`. */
+const within = (rows: TailHit[], tf: string, from: number, to: number) => rows.reduce((n, h) => (hitTime(h, tf) >= from && hitTime(h, tf) <= to ? n + 1 : n), 0);
+
+/** The lines of the view in `[from, to]` not among `rows` (the cluster's count less theirs), or
+ * `null` when the count failed. */
+async function missingIn<H extends TailHit>(s: Filters, tf: string, from: number, to: number, rows: H[], count: (body: Record<string, unknown>) => Promise<number>): Promise<number | null> {
+  const n = await count(rangeCountBody(s, tf, from, to)).catch(() => null);
+  return n === null ? null : Math.max(0, n - within(rows, tf, from, to));
 }
 
 /**
- * One poll after the rows `shown` (newest first, as kept): the pages its window needs (see the
- * module's notes), their hits, and the gap left above the cursor when the pages ran out before
- * it. `count` answers a `size: 0` search: without it nothing is counted and every page is read.
+ * One poll after the rows `shown` (newest first, as kept): pages of the window's newest lines not
+ * shown yet, and the gap left when the pages ran out before the window did (see the module's
+ * notes). `count` answers a `size: 0` search (a gap's count); without it a gap isn't counted.
  */
 export async function pollTail<H extends TailHit>(
   s: Filters,
@@ -125,61 +127,52 @@ export async function pollTail<H extends TailHit>(
   const newest = newestTime(shown, tf);
   // The first poll reads the range's newest: nothing is shown below it to leave a gap above.
   if (newest === null) return { hits: await search(tailBody(s, tf, null, nanos)), gap: null };
-  // Below the oldest row kept, a late line would go with the 500 cap anyway.
+  // Once the rows are full, a line older than the oldest kept would go with the cap at once.
   const oldestKept = shown.reduce((n, h) => Math.min(n, hitTime(h, tf)), Infinity);
-  const floor = shown.length >= LIVE_ROWS ? Math.max(newest - LIVE_OVERLAP_MS, oldestKept) : newest - LIVE_OVERLAP_MS;
-  const known = new Map(shown.map((h) => [hitKey(h), hitTime(h, tf)]));
-  const seen = new Set<string>();
+  const floor = shown.length >= LIVE_ROWS ? Math.max(newest - LIVE_OVERLAP_MS, oldestKept + 1) : newest - LIVE_OVERLAP_MS;
+  const known = new Set(shown.map(hitKey));
+  const exclude = shown.filter((h) => hitTime(h, tf) >= floor).map((h) => h._id);
   const hits: H[] = [];
-  // Lines known (shown or read now) with times in `[from, to]`.
-  const held = (from: number, to: number) => {
-    let n = 0;
-    for (const t of known.values()) if (t >= from && t <= to) n++;
-    return n;
-  };
-  let after: string | null = null;
-  // The time whose top a page restarted at: past it, its ties go strictly by `_doc`.
-  let restarted: string | null = null;
-  let checked = false;
-  for (let pages = 1; ; pages++) {
-    const page = await search(tailBody(s, tf, floor, nanos, after));
+  for (let pages = 1; pages <= LIVE_PAGES; pages++) {
+    const page = await search(tailBody(s, tf, floor, nanos, exclude));
     for (const h of page) {
       const k = hitKey(h);
-      if (seen.has(k)) continue;
-      seen.add(k);
+      if (known.has(k)) continue;
+      known.add(k);
       hits.push(h);
-      known.set(k, hitTime(h, tf));
+      exclude.push(h._id);
     }
     if (page.length < LIVE_BATCH) return { hits, gap: null };
-    const last = page[page.length - 1];
-    const lastTime = hitTime(last, tf);
-    if (lastTime < newest && !checked) {
-      // Below the cursor: read on only when the cluster holds lines there the rows don't.
-      checked = true;
-      if (count) {
-        const n = await count(rangeCountBody(s, tf, floor, lastTime)).catch(() => Infinity);
-        if (n <= held(floor, lastTime)) return { hits, gap: null };
-      }
-    }
-    if (pages >= LIVE_PAGES || !last.sortText) break;
-    const tie = tieOf(last.sortText);
-    const top = page[0].sortText ? tieOf(page[0].sortText) : null;
-    // A page that ends among the ties of a time that began on it restarts at that time's top,
-    // once; a page of one time, or a time restarted already, goes strictly on.
-    if (restarted !== tie && top !== tie) {
-      restarted = tie;
-      after = edgeAfter(last.sortText, DOC_MAX) ?? last.sortText;
-    } else after = last.sortText;
   }
-  // The pages ran out. Above the cursor that's a gap: from the newest row from before, to the
-  // oldest line read, counted without the lines known there. Below it, best effort.
+  // Still full: the window's lines not read yet are older than the oldest read. Lines older than
+  // the oldest row kept once these are in would go with the 500 cap anyway (and rows the cap
+  // drops now were shown): the gap starts no lower.
   const to = hits.reduce((n, h) => Math.min(n, hitTime(h, tf)), Infinity);
-  if (!Number.isFinite(to) || to <= newest) return { hits, gap: null };
-  if (!count) return { hits, gap: { from: newest, to, count: null } };
-  const n = await count(rangeCountBody(s, tf, newest, to)).catch(() => null);
-  if (n === null) return { hits, gap: { from: newest, to, count: null } };
-  const missing = n - held(newest, to);
-  return { hits, gap: missing > 0 ? { from: newest, to, count: missing } : null };
+  const kept = mergeTail(shown, hits, tf).rows;
+  const from = Math.max(floor, kept.reduce((n, h) => Math.min(n, hitTime(h, tf)), Infinity));
+  if (!Number.isFinite(to) || from > to) return { hits, gap: null };
+  if (!count) return { hits, gap: { from, to, count: null } };
+  const missing = await missingIn(s, tf, from, to, kept, count);
+  return { hits, gap: missing === 0 ? null : { from, to, count: missing } };
+}
+
+/**
+ * The gaps after a poll that showed `fresh`: a gap with a new row inside it is counted again
+ * against the rows now kept, and goes when nothing in it is missing any more.
+ */
+export async function recountGaps<H extends TailHit>(gaps: ShownGap[], rows: H[], fresh: H[], s: Filters, tf: string, count?: (body: Record<string, unknown>) => Promise<number>): Promise<ShownGap[]> {
+  if (!count || fresh.length === 0) return gaps;
+  const out: ShownGap[] = [];
+  for (const g of gaps) {
+    if (within(fresh, tf, g.from, g.to) === 0) {
+      out.push(g);
+      continue;
+    }
+    const missing = await missingIn(s, tf, g.from, g.to, rows, count);
+    if (missing === null) out.push(g);
+    else if (missing > 0) out.push({ ...g, count: missing });
+  }
+  return out;
 }
 
 /**

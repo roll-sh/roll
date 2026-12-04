@@ -261,25 +261,27 @@ What README's item 33 (slice 3) built, and why it's shaped so:
 - **Live.** Discover's Live follows a KQL or DQL view as documents arrive, newest at the top,
   the last 500 kept, like Vercel's live logs and Kibana's Logs stream. A poll reads the view's
   query from 10 s before the newest row shown to `now+5s` on the cluster's clock (under the
-  overlap, so one fast host can't hide the others), 100 at a time, page by page while pages come
-  back full (at most 4), merged by `_index/_id`. A drain or a shipper (roll apps, Filebeat,
-  Vector) writes a batch after its lines' own times, so a strict `search_after` cursor past the
-  newest time would skip late lines; the overlap catches them, and is read again only when the
-  cluster holds more of it than the rows do. What the pages can't reach above the cursor (a
-  burst, a long pause) is a gap row where the lines are missing, counted without the lines
-  already shown, one row however many polls it takes, with the range one click away. A busy
-  steady stream shows none. Lines of one millisecond are paged through, never skipped. The
-  interval is 1.5 s while documents arrive, slower when quiet (to 10 s) or failing (to 30 s),
-  nothing while the tab is hidden or Live is paused. Live stops after 15 quiet minutes and asks
-  "Still watching?" after an hour, so a forgotten tab doesn't keep the cluster awake; the bar
-  says it does. The rows hold still while someone reads them (the pointer or the keyboard on
-  them, the newest scrolled away, a document open) and count what came meanwhile.
+  overlap, so one fast host can't hide the others), 100 at a time, each page leaving out the
+  rows already shown by id: the newest lines not shown yet, new and late alike. A drain or a
+  shipper (roll apps, Filebeat, Vector) writes a batch after its lines' own times, so a strict
+  `search_after` cursor past the newest time would skip late lines; reading the overlap again,
+  minus what's shown, catches them. A poll reads at most 4 pages; what it can't reach (a burst,
+  a long pause) is a gap row where the lines are missing, counted without the lines shown, one
+  row however many polls it takes, shrinking as its lines show, with the range one click away.
+  A drain's traffic of 200 lines/s shows no gap at 4 searches a poll. The interval is 1.5 s
+  while documents arrive, slower when quiet (to 10 s) or failing (to 30 s), nothing while the
+  tab is hidden or Live is paused. Live stops after 15 quiet minutes and asks "Still watching?"
+  after an hour, so a forgotten tab doesn't keep the cluster awake; the bar says it does. The
+  rows hold still while someone reads them (the pointer or the keyboard on them, the newest
+  scrolled away, a document open) and count what came meanwhile.
 - **Export.** CSV or NDJSON of the view's documents, its visible columns and the time in UTC, at
   most 100,000 rows, paged with `search_after` through the same search route Discover uses, so
   the caller's read access decides. The range is pinned on the cluster's clock when it starts,
   and pages start at their edge inclusively, so ties at an edge are neither skipped nor written
   twice. The browser writes the file page by page where it can (a save picker), and never holds
-  more than 200 MB where it can't. Only Cancel stops it: not closing the panel or leaving.
+  more than 200 MB where it can't. Only Cancel stops it: not closing the panel or leaving the
+  tab (the browser asks before the tab itself closes); its panel and Cancel are on its own
+  cluster's Discover, with a note on the others.
 - **From an app.** A roll apps service's Logs tab links to Discover on its search drain's data
   stream, filtered to the service, environment and deployment, in Live mode.
 

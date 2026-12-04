@@ -2,19 +2,21 @@ import { expect, it } from "vitest";
 import { appLogsHref, hashLive, hashToState, initialState } from "./search-discover";
 import { afterPoll, LIVE_BATCH, LIVE_BUSY_MS, LIVE_ERROR_MAX_MS, LIVE_IDLE_STOP_MS, LIVE_QUIET_MAX_MS, LIVE_SESSION_MS, mergeTail, newestTime, startPace, tailBody, type TailHit, type TailPace } from "./search-tail";
 
-const hit = (id: string, t: number, doc = 0): TailHit => ({ _index: "logs-a", _id: id, fields: { "@timestamp": [String(t)] }, sortText: `[${t},${doc}]` });
+const hit = (id: string, t: number): TailHit => ({ _index: "logs-a", _id: id, fields: { "@timestamp": [String(t)] } });
 const view = { query: "status >= 500", filters: [{ field: "host", value: "web-1", negate: false }], range: { last: "15m" } };
 
-it("follows a view: reads from its floor up to now+5s on the cluster's clock, keeps each document once, newest first, at most the cap", () => {
+it("follows a view: reads from its floor up to now+5s on the cluster's clock without the rows shown, keeps each document once, newest first, at most the cap", () => {
   // The first poll is the range's newest; later ones start 10 s behind the newest row shown.
-  const first = tailBody(view, "@timestamp", null) as Record<string, unknown>;
-  expect(first).toMatchObject({ size: LIVE_BATCH, sort: [{ "@timestamp": { order: "desc" } }, { _doc: { order: "desc" } }], track_total_hits: false });
+  const first = tailBody(view, "@timestamp", null);
+  expect(first).toMatchObject({ size: LIVE_BATCH, sort: [{ "@timestamp": { order: "desc" } }], track_total_hits: false });
   // Nothing past now+5s, under the overlap: a fast clock can't lift the cursor past the others.
   expect(JSON.stringify(first)).toContain('{"range":{"@timestamp":{"lte":"now+5s"}}}');
   const later = JSON.stringify(tailBody(view, "@timestamp", 990_000));
   expect(later).toContain('{"range":{"@timestamp":{"gte":990000,"format":"epoch_millis"}}}');
   expect(later).toContain('"kql":{"query":"status >= 500"}');
   expect(later).toContain('"match_phrase":{"host":"web-1"}');
+  // The rows shown are left out by id: each page is the newest lines not shown yet.
+  expect(JSON.stringify(tailBody(view, "@timestamp", 990_000, false, ["a1", "a2"]))).toContain('"must_not":[{"ids":{"values":["a1","a2"]}}]');
 
   let rows = mergeTail([], [hit("3", 3000), hit("2", 2000), hit("1", 1000)], "@timestamp").rows;
   // The overlap reads 2 and 3 again, and a late line (2.5 s) lands where its time puts it.

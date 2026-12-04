@@ -2984,39 +2984,39 @@ deterministic (#396).
      range up to now, followed as documents arrive, new ones rising in at the top
      (`components/search/discover-live.tsx`, its polls in `lib/search-tail.ts`). A poll searches
      through the table's own route: the view's query, pills and range, newest first, 100 at a
-     time, from 10 s before the newest row shown (never below the oldest row kept once 500 are)
-     up to `now+5s` on the cluster's clock. The ahead bound stays under the overlap, so a host
-     whose clock runs fast can't lift the cursor past everyone else's lines. While pages come back
-     full it reads on with `search_after`, at most 4 pages:
-     - Above the cursor every line is new. What the pages don't reach there is a gap, shown as a
-       row where the lines are missing ("Lines not shown (1,234 in that range) between …", both
-       ends included), counted with one `size: 0` search less the lines already shown, with Open
-       in Discover for that range. A gap that touches an earlier one joins it: one row, never a
-       stack. 4 pages stay under the 500 rows kept, so a gap always has the rows from before it
-       underneath.
-     - Below the cursor only late lines can be new. That part is read again only when the cluster
-       holds more of it than the rows do (one `size: 0` count), and what isn't read there isn't a
-       gap: lines later than the overlap are the limit. A steady stream (100 lines/s) costs two
-       pages and a count a poll, and shows no gap.
-     - A page edge among lines of one time restarts that time once from its top (ties read
-       twice, kept once), then goes strictly by `_doc` through it: a thousand lines of one
-       millisecond are read or inside the gap, never skipped.
+     time, from 10 s before the newest row shown (once 500 rows are kept, nothing older than the
+     oldest of them) up to `now+5s` on the cluster's clock. The ahead bound stays under the
+     overlap, so a host whose clock runs fast can't lift the cursor past everyone else's lines.
+     - Every page leaves out the rows already shown by id (`must_not: ids`: at most 500 plus the
+       ones the poll has read, under 20 KB), so each page is "the newest lines not shown yet",
+       new and late alike. There's no cursor to page by: no `search_after`, and no `_doc`, whose
+       numbers are per shard and change when segments merge.
+     - A poll reads at most 4 pages. One whose last page is still full has left lines unread: a
+       gap, shown as a row where the lines are missing ("Lines not shown (1,234 in that range)
+       between …", both ends included), counted with one `size: 0` search less the rows kept,
+       with Open in Discover for that range. A gap that touches an earlier one joins it, and one
+       whose lines later polls show is counted again, so it shrinks and goes. 4 pages stay under
+       the 500 rows kept, so a gap always has the rows from before it underneath.
+     - A late line shows when it lands within 10 s of the newest row, and is newer than the
+       oldest row kept (at R lines/s the 500 rows hold 500/R s: 5 s at 100 lines/s); older ones
+       would go with the 500 cap at once.
 
      It isn't a strict `search_after` cursor on purpose: a log drain's batch lands after its lines'
-     own times, and a live search has no tiebreaker that follows arrival (`_doc` is per shard,
-     `_shard_doc` needs a point in time, which never sees new documents), so the overlap catches
-     late lines a cursor would skip. `lib/search-tail-flows.test.ts` runs those cases against a
-     simulated cluster: a busy stream, a pause, a burst of one millisecond, late lines, a fast
-     host.
+     own times, and nothing a search can sort by follows arrival, so reading the overlap again,
+     minus what's shown, is what catches late lines. `lib/search-tail-flows.test.ts` runs the cases
+     against a simulated cluster (arrival times, per-shard `_doc`, counts): a busy stream, a pause,
+     a burst of one millisecond, late lines, a fast host, and a drain's traffic (4 instances × 50
+     lines/s, batched each second): every line shown, no gap, 4 searches a poll.
 
      Every 1.5 s while documents arrive, half again slower each quiet poll to 10 s, to 30 s after
      errors. Nothing polls while the tab is hidden or Live is paused (Pause stops reading, and
      stays available while polls fail; Resume catches up from the newest row). The bar's Live
      button pulses only while Live is following. Live stops after 15 minutes with nothing new,
      and pauses after an hour of following ("Still watching?"), busy or not; its bar says once
-     that it keeps the cluster awake. An hour of polls is 2,400 at most: a quiet one reads one
-     page, a busy one two to six requests (pages and counts; 3 at a steady 100 lines/s), so up to
-     about 14,000 small searches an hour, metered as any search. The rows hold still (polling
+     that it keeps the cluster awake. An hour of polls is 2,400 at most, each one search a page
+     of new lines: 1 up to about 60 lines/s, 2 at 100, 3 at 150, 4 at 200, plus a count when a
+     gap is made or shown lines land in one. So up to about 10,000 small searches an hour on a
+     busy stream, metered as any search. The rows hold still (polling
      goes on, new ones counted, "4 new") while the pointer or the keyboard's focus is on them,
      the newest are scrolled out of sight or a document is open. The bar's live region speaks
      only when Live's state changes. Under reduced motion rows appear without rising.
@@ -3029,14 +3029,17 @@ deterministic (#396).
      own range up to `now` and resolves the same date math in a `date_range` aggregation; later
      pages read between those numbers. Pages follow with `search_after` on the table's order, the
      time field and `_doc`, sort values sent back as the cluster's text, each from its edge
-     inclusively (`_doc` -1) with the ties already written dropped, and strictly after them when a
-     page is nothing but those: without a point in time `_doc` is per shard and a merge renumbers
+     inclusively (`_doc` -1) with the ties already written dropped, and past them (from one below
+     the last `_doc`, so another shard's document of that number isn't skipped) when a page is
+     nothing but those: without a point in time `_doc` is per shard and a merge renumbers
      it, so a strict edge could skip or repeat ties. A view without a time field pages by `from`
      (then `_doc`), to 10,000. The file is written page by page where the browser has a save
      picker (Chromium); elsewhere it's put together in the browser, at most 200 MB (said in the
      panel and when it stops). An export runs outside the panel: closing it, switching to ES|QL,
      clearing the view or leaving the tab doesn't stop it (only Cancel does), and the panel shows
-     it again on return. A CSV text cell that
+     it again on return; the browser asks before the tab itself closes or reloads while one runs.
+     Its panel and Cancel are on its own cluster's Discover, with "Export running on <cluster>"
+     on the others. A CSV text cell that
      would start a formula (`=`, `+`, `-`, `@`, a tab or a carriage return) gets a leading `'`, as
      does a header that starts with `@` and reads as a call.
    - An app's logs: a roll apps service's Logs tab links to roll search when the project drains

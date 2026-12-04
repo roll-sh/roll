@@ -14,8 +14,9 @@
  * Without a point in time `_doc` is per shard and a merge renumbers it, so a strict page edge can
  * skip or repeat documents that tie on the values before it. Each page starts at its edge
  * inclusively (`_doc` -1: every tie again) and drops the ties already written; a page that is all
- * written ties goes on strictly after them. A view without a time field pages by `from` (then
- * `_doc`), to the cluster's 10,000.
+ * written ties goes on past them (from one below the last `_doc`, so the same number on another
+ * shard isn't skipped). A view without a time field pages by `from` (then `_doc`), to the
+ * cluster's 10,000.
  */
 import { formatJson, sourceCells, type TableSort } from "./search-docs";
 import { edgeAfter, tieOf, timeValue, viewQuery, type DiscoverState } from "./search-discover";
@@ -116,20 +117,25 @@ export async function* exportPages(s: View, search: (body: Record<string, unknow
   while (rows < max && !opts.stop?.()) {
     if (!s.timeField && from >= EXPORT_FROM_MAX) return;
     const want = Math.min(size, max - rows, s.timeField ? Infinity : EXPORT_FROM_MAX - from);
-    const after = last === null ? null : strict ? last : (edgeAfter(last, -1) ?? last);
-    const r = await search(exportBody(s, pin, { after, from }, want));
+    // Strictly after the last hit's `_doc` would skip documents of the same number on other shards
+    // (`search_after` goes to each with the same values): one below it re-reads those few, which
+    // the ties written drop.
+    const after = last === null ? null : strict ? (edgeAfter(last, (d) => d - 1) ?? last) : (edgeAfter(last, -1) ?? last);
+    // Room for the ties re-read past the edge, so the new rows still fill a page.
+    const ask = strict ? want + Math.min(tie.size, size) : want;
+    const r = await search(exportBody(s, pin, { after, from }, ask));
     if (last === null) pin = pinOf(r.value);
     const hits = r.hits.filter((h) => !tie.has(hitKey(h))).slice(0, max - rows);
     if (hits.length === 0) {
       // Only ties already written: on strictly after them, once.
-      if (r.hits.length < want || strict || !s.timeField) return;
+      if (r.hits.length < ask || strict || !s.timeField) return;
       strict = true;
       continue;
     }
     strict = false;
     rows += hits.length;
     yield hits;
-    if (r.hits.length < want) return;
+    if (r.hits.length < ask) return;
     from += r.hits.length;
     const end = hits[hits.length - 1].sortText ?? null;
     if (s.timeField && end === null) return;

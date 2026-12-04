@@ -31,7 +31,8 @@ it("pages an export with search_after from the cluster's own sort text, at an in
   // Later pages read between the cluster's numbers, from the last time again (`_doc` -1): the ties
   // already written are dropped, and a page of nothing but them goes on strictly after the last.
   expect(bodies[1]).toContain('"search_after":[5000,-1]');
-  expect(bodies[2]).toContain('"search_after":[5000,2]');
+  // Past them from one below the last `_doc`: another shard's document of that number isn't skipped.
+  expect(bodies[2]).toContain('"search_after":[5000,1]');
   for (const b of bodies.slice(1)) expect(b).toContain('{"range":{"@timestamp":{"gte":1000,"lte":9000,"format":"epoch_millis"}}}');
 
   // The cap stops it mid-page, and a cancel between pages.
