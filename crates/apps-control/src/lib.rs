@@ -4031,8 +4031,8 @@ impl Apps {
         };
         // Links whose keys are in the service's folder (docs/apps/links-in-secrets.md): roll
         // secrets reads them, so roll apps doesn't.
-        let in_secrets: BTreeSet<(LinkKind, String)> = match &resolved {
-            Ok(vs) => vs.iter().filter(|s| s.folder).filter_map(|s| s.link.as_ref()).filter_map(|(k, r)| Some((LinkKind::parse(k).ok()?, r.clone()))).collect(),
+        let in_secrets: BTreeSet<(&'static str, String)> = match &resolved {
+            Ok(vs) => vs.iter().filter(|s| s.folder).filter_map(|s| s.link.as_ref()).filter_map(|(k, r)| Some((LinkKind::parse(k).ok()?.as_str(), r.clone()))).collect(),
             Err(_) => BTreeSet::new(),
         };
         let mut branch_notices = Vec::new();
@@ -4042,7 +4042,7 @@ impl Apps {
         // branch or left out, so roll secrets' links to them are left out too.
         let own_links: BTreeSet<(&'static str, String)> = links.iter().filter(|l| l.0 != LinkKind::Service).map(|l| (l.0.as_str(), l.1.clone())).collect();
         for (kind, r, prefix, minted) in links {
-            if in_secrets.contains(&(kind, r.clone())) {
+            if in_secrets.contains(&(kind.as_str(), r.clone())) {
                 continue;
             }
             // A preview (an ephemeral environment) never gets a resource's production variables:
