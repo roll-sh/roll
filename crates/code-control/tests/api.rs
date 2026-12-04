@@ -86,9 +86,17 @@ async fn repos_rename_and_visibility() {
     let (s, v) = a.req("PATCH", "/v1/code/repos/acme/web", Some(json!({ "name": "site" })), tok).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["full_name"], "acme/site");
+    let site = v["id"].as_str().unwrap().to_string();
     let (s, v) = a.req("GET", "/v1/code/repos/acme/Web", None, None).await;
     assert_eq!(s, StatusCode::MOVED_PERMANENTLY);
     assert_eq!(v["redirect"], "acme/site");
+    // Not while a project's required previews rules hold the repo: a canvas follows the old name
+    // to it, and a new repo there would take those rules off its changes.
+    a.code.db.set_preview_rules("prj_shop", std::slice::from_ref(&site), &["visual".into()]).unwrap();
+    let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "web" })), tok).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("acme/site's old name"), "{v}");
+    a.code.db.set_preview_rules("prj_shop", &[], &[]).unwrap();
     // A new repo can take the old name back; the redirect goes away.
     let (s, _) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "web" })), tok).await;
     assert_eq!(s, StatusCode::CREATED);
