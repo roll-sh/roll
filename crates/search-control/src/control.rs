@@ -27,6 +27,7 @@
 
 use crate::meter::{Meter, MeterHooks, engine_figures, index_figures, now_ms};
 use crate::pricing::{Cost, Pricing};
+pub mod app_preset;
 mod browser_keys;
 pub use browser_keys::{NewBrowserKey, Revoked};
 

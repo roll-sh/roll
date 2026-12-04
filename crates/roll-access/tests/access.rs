@@ -2273,6 +2273,53 @@ async fn two_people_approve_what_the_policy_names() {
     assert_eq!(d.as_user("usr_bob", Method::POST, &format!("/v1/access/approvals/{apr}/approve"), Some(json!({}))).await.1["state"], "approved");
 }
 
+/// What `people` has been mailed, once `done` holds (mail goes out in the background).
+async fn mailed(people: &People, done: impl Fn(&[String]) -> bool) -> Vec<String> {
+    for _ in 0..100 {
+        if done(&people.1.lock().unwrap()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    people.1.lock().unwrap().clone()
+}
+
+/// A token with no person (the operator's) asks: nobody else can decide, so roll's admins are
+/// mailed, and the approval says which of its rules asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_personless_tokens_approval_mails_the_admins_and_names_the_rule_that_asked() {
+    let d = Daemon::new(0);
+    let (token, _) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }, { "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }]), json!({})).await;
+    let apr = d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.1["approval"].as_str().unwrap().to_string();
+    let told = mailed(&d.people, |m| m.iter().any(|m| m.starts_with("usr_root: "))).await;
+    assert_eq!(told, vec!["usr_root: roll token \"agent\" waits on your approval".to_string()]);
+    let (_, a) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{apr}"), None).await;
+    assert_eq!((a["asked_because"]["kind"].as_str(), a["asked_because"]["rule"]["kind"].as_str(), a["asked_because"]["rule"]["index"].as_u64()), (Some("rule"), Some("rule"), Some(1)), "{a}");
+}
+
+/// An approval the policy hands to named approvers mails them, never the person whose token asked
+/// (they don't count), and not the admins (someone named can decide).
+#[tokio::test(flavor = "multi_thread")]
+async fn named_approvers_are_mailed_and_the_requester_is_not() {
+    let d = Daemon::new(0);
+    for (u, h) in [("usr_alice", "alice"), ("usr_carol", "carol")] {
+        d.people.add(u, h);
+    }
+    let rules = json!([{ "product": "workspace", "actions": ["delete"], "approvals": 1, "approvers": ["usr_carol", "usr_alice", "operator"] }]);
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "approval_rules": rules }))).await.0, StatusCode::OK);
+    let rules = json!([{ "product": "workspace", "resources": "*", "actions": { "write": "allow", "delete": "ask" } }]);
+    let (_, made) = d.as_user("usr_alice", Method::POST, "/v1/access/tokens", Some(json!({ "name": "agent", "rules": rules }))).await;
+    let hers = made["token"].as_str().unwrap().to_string();
+    let (_, p) = d.call(&hers, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "scratch" }))).await;
+    let (_, asked) = d.call(&hers, Method::DELETE, &format!("/v1/workspace/projects/{}", p["id"].as_str().unwrap()), None).await;
+    assert!(asked["approval"].is_string(), "{asked}");
+    mailed(&d.people, |m| m.iter().any(|m| m.contains("waits on your approval"))).await;
+    // A moment more for a mail that shouldn't come.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let told: Vec<String> = d.people.1.lock().unwrap().iter().filter(|m| m.contains("waits on your approval")).cloned().collect();
+    assert_eq!(told, vec!["usr_carol: roll token \"agent\" waits on your approval".to_string()], "{told:?}");
+}
+
 /// Two approvers deciding one two-person request at the same moment both count: it ends approved,
 /// never stuck pending with each write having missed the other (decided as elevations are,
 /// counted again when the approvals moved underneath).
@@ -5539,7 +5586,7 @@ async fn an_unusual_request_asks_when_the_policy_says() {
     assert!(out["unusual"].as_str().is_some_and(|w| w.contains("first write on postgres")), "{out}");
     let id = out["approval"].as_str().unwrap().to_string();
     let (s, approved) = d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{id}/approve"), None).await;
-    assert_eq!((s, approved["unusual"].is_string()), (StatusCode::OK, true), "{approved}");
+    assert_eq!((s, approved["unusual"].is_string(), approved["asked_because"]["kind"].as_str()), (StatusCode::OK, true, Some("unusual")), "{approved}");
     assert_eq!(d.send(&token, Method::POST, path, Some(write.clone()), &[("x-roll-approval", &id)]).await.0, StatusCode::OK);
     // The yes covers the rest of the day.
     assert_eq!(d.call(&token, Method::POST, path, Some(json!({ "sql": "insert into t values (2)" }))).await.0, StatusCode::OK);

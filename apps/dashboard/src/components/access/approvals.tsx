@@ -1,7 +1,7 @@
 import { Bell, Hand } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ELEVATION_REACH_APPROVER } from "@/lib/workspace-elevation";
-import { accessApi, accessRequest, clientChange, elevationRequest, approversText, parseApprovers, approvalWhere, deciderName, forLabel, gateProgress, productName, rememberChoices, RISKY, rememberable, wholeEnvironment, type Approval, type ChatTarget, type FactorProof, type Remember } from "@/lib/access-api";
+import { accessApi, accessRequest, clientChange, elevationRequest, approversText, parseApprovers, approvalWhere, askedBecauseText, deciderName, forLabel, gateProgress, productName, rememberChoices, RISKY, rememberable, wholeEnvironment, type Approval, type ChatTarget, type FactorProof, type Remember } from "@/lib/access-api";
 import { credentialJSON, passkeyProblem, requestOptions } from "@/lib/webauthn";
 import { createIntegrationsApi, type ChatInstall } from "@/lib/integrations-api";
 import { call } from "@/lib/roll-api";
@@ -59,7 +59,7 @@ export function Approvals({ focus }: { focus?: string }) {
                     {a.summary}
                     {a.state === "expired" && a.reason && <span className="text-subtle"> · {a.reason}</span>}
                   </span>
-                  <span className="shrink-0 text-subtle">
+                  <span className="max-w-[45%] shrink-0 truncate text-subtle">
                     {a.grant_name} · {relative(a.decided_at ?? a.created_at)}
                   </span>
                 </li>
@@ -122,7 +122,7 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
   return (
     <article className={`rise rounded-xl border bg-panel p-5 ${focused ? "border-accent/60" : "border-line"}`}>
       <div className="flex flex-wrap items-start gap-3">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 max-sm:basis-full">
           {changed ? (
             <>
               <p className="text-[12px] text-subtle">
@@ -190,6 +190,7 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
               {a.method} {a.route} · asked {relative(a.created_at)} · expires {relative(a.expires_at)}
             </p>
           )}
+          {a.asked_because && !changed && !elevationRequest(a) && !accessRequest(a) && !a.flow && <AskedBecause a={a} />}
           {a.fresh_factor_required && <p className="mt-1 text-[12px] text-subtle">Approving this takes your passkey, or a code from your authenticator app, for this request only.</p>}
           {gateProgress(a) && (
             <p className="mt-1 text-[12px] text-accent">
@@ -198,7 +199,7 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
             </p>
           )}
         </div>
-        <div className="flex shrink-0 gap-2">
+        <div className="flex shrink-0 flex-wrap gap-2">
           {rememberable(a) && (
             <select
               value={remember}
@@ -260,6 +261,17 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
       )}
       <ErrorNote error={error} />
     </article>
+  );
+}
+
+/** Why it asked (the rule, the policy's agents_ask, a spent quota), and the rule that did: the mail says the why in fixed words only. */
+function AskedBecause({ a }: { a: Approval }) {
+  const { because, rule } = askedBecauseText(a.asked_because!);
+  return (
+    <p className="mt-1 text-[12px] break-words text-subtle">
+      <span className="text-muted">{because}.</span>
+      {rule && <span> {rule}</span>}
+    </p>
   );
 }
 

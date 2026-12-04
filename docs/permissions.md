@@ -803,6 +803,12 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   cluster, a copy of its indices: it also needs `write` on the parent, as
   `POST /v1/search/clusters/{id}/branches` does there, so a token whose rules name one project
   can't branch a cluster outside it.
+- An app preset index (`POST /v1/search/clusters/{id}/indices/{index}/preset`) is `write` on that
+  index, though it also makes a cluster-level object Elasticsearch keeps behind
+  `manage_search_application`: the search application `<index>-search` and its alias. Its name
+  comes from the index, a name already taken is refused, and it reads only that index, so a grant
+  on the index reaches nothing it didn't. Changing or deleting the application afterwards goes
+  through the console, which is `admin`.
 - The search console (`POST /v1/search/clusters/{id}/request`, any method and path as the
   cluster's owner) is `admin` at the gate. The gate decides who may; the cluster's IP allowlist
   then decides from where, as for a request to its endpoint (search asks it itself, for the
@@ -1465,6 +1471,7 @@ type Approval = {
   flow?: string;         // the flow guard asked, and why (docs/mcp.md, "Flow guard")
   fresh_factor_required?: true;               // pending: approving takes a fresh passkey or code ("A fresh second factor")
   fresh_factors?: Record<string, "passkey" | "totp">; // the factor each approver proved, never a code
+  asked_because?: AskedBecause;               // why it asked ("Who is told, and why it asked")
 };
 ```
 
@@ -1515,6 +1522,57 @@ type Approval = {
   behaviour"): its approval has `unusual` (why), its summary starts "unusual:", and the audit row's
   decision is `ask (unusual)`. Approving lets the same through for the rest of the day; it can't be
   remembered either.
+
+### Who is told, and why it asked
+
+A new approval reaches someone who can decide it, and says why it asked, as Teleport's access
+requests name their reviewers and AWS's policy simulator names the statement that matched.
+
+```ts
+type AskedBecause = {
+  kind:
+    | "rule"            // one of the token's rules says ask
+    | "ask_otherwise"   // no rule allows it, and the token asks for anything else
+    | "agents_ask"      // the policy's agents_ask: an agent's call its token allows
+    | "over_quota"      // the rule that allowed it used its daily quota ("Quotas")
+    | "flow_guard"      // docs/mcp.md, "Flow guard"
+    | "access_request"  // the token asked for one more rule for a while ("Access requests")
+    | "client_changed"  // a connection's client changed ("When a client changes")
+    | "elevation";      // a person asked for a role ("Time-boxed elevation for people")
+  rule?: Decided;       // the rule that asked, or allowed what the policy then asked about ("Which rule decided")
+};
+```
+
+- **Who is mailed** (`roll_access::deciders`), once it's asked, in the background:
+  - With no two-person rule covering it: the token's person, who decides their own token's. A
+    token with no person (the operator's, a workload's, a machine client's) mails roll's admin
+    accounts instead: they act as the operator, who decides it.
+  - With two-person rules ("Two-person approvals"): each rule's named approvers that are people
+    (`usr_…`), and the admin accounts for a rule that names nobody (it counts them). Never the
+    person whose token asked: they never count. `operator` and chat approvers have no mailbox;
+    a chat card reaches the chat ones ("Approvals in chat").
+  - At most 20 people, as an elevation's approvers. One mail per token per person every ten
+    minutes, within each person's 20 an hour ("Users' own tokens"); a disabled person hears
+    nothing. Elevations mail their own approvers, and a client's change its own person.
+- **Why it asked** is kept on the approval when it's made (`asked_because`): the approvals page's
+  card and the header's waiting list say "Asked because …", the card naming the rule after
+  sign-in; `GET /v1/access/approvals` answers it; `roll mcp approvals` prints it. Approvals made
+  before roll kept it have none. Two-person rules and a fresh second factor never make a request
+  ask: they're what deciding it takes, shown beside it (`gates`, `fresh_factor_required`).
+  A request that's unusual for its token under the policy's `unusual: ask` ("Unusual behaviour")
+  is `unusual`; when the flow guard also holds it, the flow guard is named.
+
+Decided 2026-12-04:
+
+- **The mail names the token, the product, the action and why it asked in fixed words, never the
+  resource, the arguments or the rule.** A request can name anything and a rule's text is anyone's,
+  while mail from roll is trusted ("A mail holds roll's words"). The card shows them after sign-in.
+- **Deciding stays in a signed-in session (D19).** The mail has the approvals page's link, never an
+  approve button or a one-click token: a forwarded or scanned mail decides nothing, and a fresh
+  second factor, where one is needed, is asked on the page.
+- **Admins are the fallback only when nobody else can decide** (a token with no person and no
+  two-person rule, or a rule naming nobody). They aren't mailed about every approval: mail they get
+  for others' tokens would teach them to ignore roll's mail.
 
 ### Ask for anything else
 
@@ -1578,7 +1636,8 @@ secrets:reveal@production=2`, the overview's "Require several approvers…"):
   tied to an account, so one human could otherwise count twice, or approve their own token's
   request from chat. A chat approver the operator linked to their account ("Approvals in chat")
   is that person, and counts as them.
-- A person named in `approvers` sees and decides the approvals naming them, admin or not.
+- A person named in `approvers` sees and decides the approvals naming them, admin or not, and is
+  mailed when one is asked ("Who is told, and why it asked").
 - An approver counts once; the person whose token asked never counts (as a change request's author
   can't approve it). A token made with the operator's token has no person: the operator approving
   its requests is the usual one-operator setup, so name people where that matters.
@@ -1856,7 +1915,7 @@ type AuditEvent = {
     stored rules'.
   - **An ask the policy adds** (agents always ask) names the rule that allowed it; the row's
     `approval` is the person who said yes. A pending approval's `ask` row names the rule that
-    asked.
+    asked, and the approval keeps it (`asked_because`).
   - It's in `GET /v1/access/audit` (and `access_audit_log`'s rows), sinks, the CSV export's last
     column (as JSON), the audit page's row detail, and `/check`'s answer. Rows from before it
     existed have none.
@@ -2165,15 +2224,17 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   where approvals go: a token, MCP client or device added to their account (at once, as GitHub
   mails "a new personal access token was added": what it may do, the network it came from and
   where to revoke it, so a phished device code or a stolen session reaches its victim), an
-  approval one of their tokens waits on (they decide it), a token of theirs used from a new network, one roll revoked as leaked, and, once a day, the ones that expire
+  approval one of their tokens waits on (when they decide it: not when the policy hands it to
+  named approvers), a token of theirs used from a new network, one roll revoked as leaked, and, once a day, the ones that expire
   within a week (made for more than a day). Each person hears of their own tokens only, a
   disabled person hears nothing (`roll_auth::Sessions::tell`, accounts' mailer).
   - **A mail holds roll's words, not anyone else's.** Names are shown as words only (`mail_name`:
     letters, digits, spaces, `-` and `_`, 40 characters), since a token's or client's name is
     anyone's text; an approval's mail names the token, the product and the action, never the
-    resource or the request's arguments (a request can name anything); a leak's mail doesn't say
+    resource or the request's arguments (a request can name anything), and why it asked only in
+    roll's fixed words ("Who is told, and why it asked"); a leak's mail doesn't say
     where it was found (the token's page does). No secret, and every link is to roll's own pages.
-  - **No floods:** one approval mail per token per ten minutes (more show on the approvals page),
+  - **No floods:** one approval mail per token per person every ten minutes (more show on the approvals page),
     and at most 20 mails a person an hour on a node.
 
 ## Managing grants

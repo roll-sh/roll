@@ -463,6 +463,33 @@ pub(crate) fn secret_aad(project: &str, id: &str) -> String {
     format!("roll-secrets:sync:{project}:{id}")
 }
 
+/// The associated data of a sync's target's URLs (`syncs.urls`).
+pub(crate) fn urls_aad(project: &str, id: &str) -> String {
+    format!("roll-secrets:sync-urls:{project}:{id}")
+}
+
+/// Whether a target's URL is shown by host only (`mask_target`): a token's backup restores it so.
+fn is_masked(u: &str) -> bool {
+    u.ends_with("/…")
+}
+
+/// A target's URLs (a deploy hook's or a chat's, often credentials themselves), taken out to be
+/// sealed: each left by host only in `target`. URLs already by host only stay.
+fn take_urls(target: &mut Json) -> BTreeMap<String, String> {
+    let mut urls = BTreeMap::new();
+    if let Some(o) = target.as_object_mut() {
+        for (k, v) in o.iter_mut() {
+            if (k == "url" || k.ends_with("_url"))
+                && let Some(u) = v.as_str().filter(|u| !is_masked(u))
+            {
+                urls.insert(k.clone(), u.to_string());
+                *v = Json::String(format!("https://{}/…", names::url_host(u)));
+            }
+        }
+    }
+    urls
+}
+
 /// What a name was when it was pushed: the secret, its version, fingerprint and link (no value).
 fn stamp(e: &crate::read::Entry) -> String {
     use sha2::{Digest, Sha256};
@@ -673,6 +700,10 @@ impl Secrets {
         let id = names::new_id("syn", 16);
         let secret = target.signed().then(|| Value::new(names::new_id("whsec", 40)));
         let sealed = secret.as_ref().map(|s| dek.seal(&secret_aad(project, &id), s));
+        // Its URLs sealed with the project's key, bound to the sync; the target keeps their hosts.
+        let mut stored = n.target.clone();
+        let urls = take_urls(&mut stored);
+        let urls = (!urls.is_empty()).then(|| dek.seal(&urls_aad(project, &id), &Value::new(json(&urls))));
         let now = self.db.now_ms()?;
         // A product's own syncs aren't a project's choice: roll secrets' policy covers the rest.
         let stored_cloud_key = target.stored_cloud_key(&n.target);
@@ -686,9 +717,9 @@ impl Secrets {
                 return Err(Error::Conflict("conflict", format!("a project has at most {PER_PROJECT} syncs")));
             }
             c.execute(
-                "INSERT INTO syncs (id, project_id, env_id, path, kind, target, keys, prefix, secret, status, error, last_digest, state, last_synced_at, running_until, retry_at, created_at, created_by, template, keep_removed)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, '{}', NULL, 0, 0, ?, ?, ?, ?)",
-                params![id, project, env.id, path, n.kind, json(&n.target), keys.as_ref().map(json), prefix, sealed, now, by, template, i64::from(n.keep_removed)],
+                "INSERT INTO syncs (id, project_id, env_id, path, kind, target, keys, prefix, secret, status, error, last_digest, state, last_synced_at, running_until, retry_at, created_at, created_by, urls, template, keep_removed)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, '{}', NULL, 0, 0, ?, ?, ?, ?, ?)",
+                params![id, project, env.id, path, n.kind, json(&stored), keys.as_ref().map(json), prefix, sealed, now, by, urls, template, i64::from(n.keep_removed)],
             )?;
             audit::record(c, self.keys()?, project, caller, "sync.create", Some(&n.environment), Some(&path), keys.as_deref().unwrap_or_default(), &format!("created {} sync {id}", n.kind), now)
         })?;
@@ -719,9 +750,38 @@ impl Secrets {
     }
 
     fn sync_row(&self, project: &str, id: &str) -> Result<Row> {
-        self.db
+        let mut r = self
+            .db
             .read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM syncs s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.id = ? AND s.project_id = ?"), [id, project], row).optional())?
-            .ok_or_else(|| Error::NotFound(format!("no sync {id}")))
+            .ok_or_else(|| Error::NotFound(format!("no sync {id}")))?;
+        self.open_urls(&mut r)?;
+        Ok(r)
+    }
+
+    /// A sync's target with its URLs: opened from `urls`. A sync made before they were sealed has
+    /// them in `target`: they're sealed now (once), and stay in `r` as they were.
+    fn open_urls(&self, r: &mut Row) -> Result<()> {
+        let urls: Option<Vec<u8>> = self.db.read(|c| c.query_row("SELECT urls FROM syncs WHERE id = ?", [&r.info.id], |x| x.get(0)).optional())?.flatten();
+        let dek = self.project(&r.project)?;
+        match urls {
+            Some(ct) => {
+                let opened: BTreeMap<String, String> = serde_json::from_str(dek.open(&urls_aad(&r.project, &r.info.id), &ct)?.expose()).unwrap_or_default();
+                if let Some(o) = r.info.target.as_object_mut() {
+                    for (k, u) in opened {
+                        o.insert(k, Json::String(u));
+                    }
+                }
+            }
+            None => {
+                let mut stored = r.info.target.clone();
+                let urls = take_urls(&mut stored);
+                if !urls.is_empty() {
+                    let sealed = dek.seal(&urls_aad(&r.project, &r.info.id), &Value::new(json(&urls)));
+                    self.db.write(|c| c.execute("UPDATE syncs SET urls = ?, target = ? WHERE id = ? AND urls IS NULL", params![sealed, json(&stored), r.info.id]))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Delete a sync. What it pushed stays at the target, unless `remove` (certificate kinds only):
@@ -983,7 +1043,12 @@ impl Secrets {
     }
 
     /// Push a claimed sync and record what happened. `true`: it pushed.
-    fn push_sync(&self, r: Row, claim: Claim, digest: Option<String>, force: bool) -> bool {
+    fn push_sync(&self, mut r: Row, claim: Claim, digest: Option<String>, force: bool) -> bool {
+        // Its target's URLs, opened (sealed at rest).
+        if let Err(e) = self.open_urls(&mut r) {
+            tracing::warn!(project = %r.project, sync = %r.info.id, "a sync's target couldn't be opened: {e}");
+            return false;
+        }
         // Within what its maker may do. Not a runtime: a sync's target is one its maker chose and
         // may read back (a webhook sealed to their key, a cluster of theirs), so sensitive keys
         // stay out (named under "not synced"; the target keeps what it had). And only while they
@@ -1292,8 +1357,9 @@ fn managed_pki(e: &crate::read::Entry, kind: &str) -> Result<()> {
 /// A live link's resource changed its credential: the syncs of projects that link it check their
 /// digests next (in the transaction that records the change).
 pub(crate) fn due_for_source(c: &code_sql::Conn<'_>, kind: &str, r#ref: &str) -> code_sql::Result<usize> {
+    // The projects linked to it, by key (link_refs), in the caller's one write.
     c.execute(
-        "UPDATE syncs SET checked_at = NULL WHERE checked_at IS NOT NULL AND project_id IN (SELECT DISTINCT project_id FROM secrets WHERE link LIKE ? AND link LIKE ?)",
-        params![format!("%\"kind\":\"{kind}\"%"), format!("%\"ref\":\"{ref}\"%", ref = r#ref)],
+        "UPDATE syncs SET checked_at = NULL WHERE checked_at IS NOT NULL AND project_id IN (SELECT project_id FROM link_refs WHERE link_kind = ? AND link_ref = ?)",
+        params![kind, r#ref],
     )
 }

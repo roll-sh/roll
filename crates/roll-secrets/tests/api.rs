@@ -3499,6 +3499,21 @@ async fn a_sync_pushes_each_change_once_removes_deleted_keys_and_is_audited() {
     api.secrets.sweep().unwrap();
     let (values, changed, _) = api.sync.pushes.lock().unwrap().last().cloned().unwrap();
     assert_eq!((values["REF"].as_str(), changed), ("db.two/x", vec!["REF".to_string()]));
+
+    // Deleting a sync's folder stops the sync: what it pushed stays at the target (an empty folder
+    // would otherwise remove every name it pushed there), and it says why.
+    api.ok(Method::PUT, "/environments/staging/secrets/WEB_KEY?path=/services/web", Some(json!({ "value": "fake-web-value" }))).await;
+    let web = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "staging", "path": "/services/web", "kind": "fake", "target": { "name": "web" } }))).await;
+    api.secrets.sweep().unwrap();
+    let before = api.sync.pushes.lock().unwrap().len();
+    assert!(api.sync.pushes.lock().unwrap()[before - 1].0.contains_key("WEB_KEY"), "pushed once");
+    api.ok(Method::DELETE, "/environments/staging/folders?path=/services/web", None).await;
+    api.secrets.sweep_due_syncs().unwrap();
+    api.secrets.sweep().unwrap();
+    assert!(api.sync.pushes.lock().unwrap()[before..].iter().all(|(_, _, removed)| !removed.contains(&"WEB_KEY".to_string())), "nothing removed at the target");
+    let listed = api.ok(Method::GET, "/syncs", None).await;
+    let paused = listed["syncs"].as_array().unwrap().iter().find(|s| s["id"] == web["id"]).unwrap().clone();
+    assert!(paused["paused_why"].as_str().is_some_and(|w| w.contains("its folder /services/web was deleted")), "{paused}");
 }
 
 #[tokio::test]

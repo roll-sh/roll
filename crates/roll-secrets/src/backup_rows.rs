@@ -143,7 +143,7 @@ pub(crate) const SYNCS: Table = Table {
     prefix: "syn",
     len: 16,
     plain: &["env_id", "path", "kind", "target", "keys", "prefix", "state", "remote_id", "template", "keep_removed"],
-    sealed: &[("secret", |p, id, _| crate::syncs::secret_aad(p, id))],
+    sealed: &[("secret", |p, id, _| crate::syncs::secret_aad(p, id)), ("urls", |p, id, _| crate::syncs::urls_aad(p, id))],
 };
 
 /// A CA's certificates (`ca_certs`), as its CRL and OCSP read them.
