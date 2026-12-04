@@ -257,10 +257,17 @@ fn regular_file(f: &impl std::os::windows::io::AsHandle) -> bool {
 }
 
 /// A command started with `env`, its masked streams copied by tasks of their own.
+///
+/// It runs in a process group of its own (Unix) or a job object (Windows), and roll signals and
+/// stops the whole of it: a server behind `sh -c`, `npm` or a Procfile runner stops with it and
+/// frees its port. On Unix, when roll had its terminal's foreground, the command's group gets it,
+/// as a shell's job does: it reads the terminal, and Ctrl-C and Ctrl-Z reach it.
 pub struct Running {
     pub child: tokio::process::Child,
     pumps: Vec<JoinHandle<()>>,
     exited: watch::Sender<bool>,
+    #[cfg(windows)]
+    job: Option<job::Job>,
 }
 
 /// `conceal`: the values roll added (an env file's own plain values aren't secrets).
@@ -278,7 +285,19 @@ pub fn spawn(command: &[String], env: &[(String, String)], remove: &[std::ffi::O
     if streams.stderr {
         cmd.stderr(Stdio::piped());
     }
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd.spawn()?;
+    #[cfg(unix)]
+    if let Some(pid) = child.id()
+        && *TAKES_TERMINAL.get_or_init(|| std::io::stdin().is_terminal() && foreground())
+    {
+        hand_terminal(pid as libc::pid_t);
+    }
+    // Anything it starts after this is in the job too (one started before it's assigned isn't:
+    // the command has barely begun by then).
+    #[cfg(windows)]
+    let job = job::Job::new().filter(|j| child.raw_handle().is_some_and(|h| j.assign(h)));
     let (exited, rx) = watch::channel(false);
     let mut pumps = vec![];
     if let (Some(from), Some(m)) = (child.stdout.take(), masker()) {
@@ -287,7 +306,13 @@ pub fn spawn(command: &[String], env: &[(String, String)], remove: &[std::ffi::O
     if let (Some(from), Some(m)) = (child.stderr.take(), masker()) {
         pumps.push(tokio::spawn(pump(from, std::io::stderr(), m, rx)));
     }
-    Ok(Running { child, pumps, exited })
+    Ok(Running {
+        child,
+        pumps,
+        exited,
+        #[cfg(windows)]
+        job,
+    })
 }
 
 impl Running {
@@ -296,6 +321,180 @@ impl Running {
         let _ = self.exited.send(true);
         for p in self.pumps {
             let _ = p.await;
+        }
+    }
+
+    /// Passes `sig` (from [`Signals::next`]) to the command's whole group; [`CHILD`] checks whether
+    /// it was stopped (Ctrl-Z reached it) and stops roll with it, as a shell's job stops.
+    #[cfg(unix)]
+    pub fn signal(&mut self, sig: i32) {
+        let Some(pid) = self.child.id() else { return };
+        let group = pid as libc::pid_t;
+        if sig == CHILD {
+            if stopped(group) {
+                suspend_with(group);
+            }
+            return;
+        }
+        // SAFETY: kill(2) on the group of our own child, which leads it.
+        unsafe { libc::kill(-group, sig) };
+    }
+
+    /// Ends the command and everything in its job.
+    #[cfg(windows)]
+    pub fn signal(&mut self, _: i32) {
+        match &self.job {
+            Some(job) => job.terminate(),
+            None => {
+                let _ = self.child.start_kill();
+            }
+        }
+    }
+
+    /// Stops the command and its group: SIGTERM, then SIGKILL to whatever is left after 10 seconds
+    /// (on Windows, the job terminated at once). Returns once the command has exited.
+    pub async fn stop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id() {
+            let group = pid as libc::pid_t;
+            // SAFETY: kill(2) on our own child's group, which it leads until it's reaped; the
+            // group's id stays taken while anything is in it.
+            unsafe { libc::kill(-group, libc::SIGTERM) };
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let reaped = matches!(self.child.try_wait(), Ok(Some(_)));
+                // SAFETY: signal 0 only asks whether any process is left in the group.
+                if reaped && unsafe { libc::kill(-group, 0) } != 0 {
+                    reclaim_terminal();
+                    return;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    // SAFETY: as above; the group still has a member, so the id is still ours.
+                    unsafe { libc::kill(-group, libc::SIGKILL) };
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        let _ = self.child.kill().await;
+        #[cfg(unix)]
+        reclaim_terminal();
+    }
+}
+
+/// From [`Signals::next`]: a child of roll's changed state (SIGCHLD), not a signal to pass on.
+pub const CHILD: i32 = 0;
+
+/// Whether roll had its terminal's foreground, and read from it, when it started its first command
+/// (an interactive run, as a shell's job control asks): then each command it starts gets it
+/// ([`hand_terminal`]).
+#[cfg(unix)]
+static TAKES_TERMINAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Makes `group` the terminal's foreground, as a shell does for the job it runs. SIGTTOU is held
+/// for the call, so roll may do it from the background too (after a restart).
+#[cfg(unix)]
+fn hand_terminal(group: libc::pid_t) {
+    use std::os::fd::AsRawFd;
+    let Ok(tty) = std::fs::File::open("/dev/tty") else { return };
+    // SAFETY: the mask is a local set; tcsetpgrp gets an open fd; the old mask is put back.
+    unsafe {
+        let mut ttou: libc::sigset_t = std::mem::zeroed();
+        let mut old: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut ttou);
+        libc::sigaddset(&mut ttou, libc::SIGTTOU);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &ttou, &mut old);
+        libc::tcsetpgrp(tty.as_raw_fd(), group);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+    }
+}
+
+/// Takes the terminal back for roll's own group, when it handed it to a command.
+#[cfg(unix)]
+fn reclaim_terminal() {
+    if TAKES_TERMINAL.get().copied().unwrap_or(false) {
+        // SAFETY: getpgrp only reads.
+        hand_terminal(unsafe { libc::getpgrp() });
+    }
+}
+
+/// Whether the command (leading `group`) is stopped. WNOWAIT leaves its state to tokio's wait.
+#[cfg(unix)]
+fn stopped(group: libc::pid_t) -> bool {
+    // SAFETY: waitid on our own child, with an info struct it fills; WNOHANG never blocks.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(libc::P_PID, group as libc::id_t, &mut info, libc::WSTOPPED | libc::WNOHANG | libc::WNOWAIT) == 0 && info.si_signo == libc::SIGCHLD
+    }
+}
+
+/// The command was stopped (Ctrl-Z reached its group): roll gives the terminal back and stops too,
+/// so the shell sees the job stopped; when it's continued (`fg`, `bg`), so is the command, with
+/// the terminal again if roll got it back (`fg`).
+#[cfg(unix)]
+fn suspend_with(group: libc::pid_t) {
+    reclaim_terminal();
+    // SAFETY: raise stops this process until a SIGCONT; kill continues our own child's group.
+    unsafe {
+        libc::raise(libc::SIGSTOP);
+        if TAKES_TERMINAL.get().copied().unwrap_or(false) && foreground() {
+            hand_terminal(group);
+        }
+        libc::kill(-group, libc::SIGCONT);
+    }
+}
+
+/// A job object that ends every process in it when it's terminated or its last handle closes
+/// (roll exiting).
+#[cfg(windows)]
+mod job {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+    };
+
+    pub struct Job(HANDLE);
+
+    // SAFETY: a job handle may be used from any thread.
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    impl Job {
+        pub fn new() -> Option<Job> {
+            // SAFETY: an unnamed job with default security; the limits struct is plain data.
+            unsafe {
+                let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if h.is_null() {
+                    return None;
+                }
+                let job = Job(h);
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let set = SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, &info as *const _ as *const core::ffi::c_void, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32);
+                (set != 0).then_some(job)
+            }
+        }
+
+        /// Puts the process behind `handle` (roll's child) in the job.
+        pub fn assign(&self, handle: std::os::windows::io::RawHandle) -> bool {
+            // SAFETY: both handles are open: the job's own, and our child's from tokio.
+            unsafe { AssignProcessToJobObject(self.0, handle as HANDLE) != 0 }
+        }
+
+        pub fn terminate(&self) {
+            // SAFETY: the job's own open handle.
+            unsafe { TerminateJobObject(self.0, 1) };
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: closed once, here.
+            unsafe { CloseHandle(self.0) };
         }
     }
 }
@@ -308,21 +507,23 @@ pub struct Signals {
     term: tokio::signal::unix::Signal,
     hup: tokio::signal::unix::Signal,
     int: tokio::signal::unix::Signal,
+    chld: tokio::signal::unix::Signal,
 }
 
 #[cfg(unix)]
 impl Signals {
     pub fn new() -> std::io::Result<Signals> {
         use tokio::signal::unix::{SignalKind, signal};
-        Ok(Signals { term: signal(SignalKind::terminate())?, hup: signal(SignalKind::hangup())?, int: signal(SignalKind::interrupt())? })
+        Ok(Signals { term: signal(SignalKind::terminate())?, hup: signal(SignalKind::hangup())?, int: signal(SignalKind::interrupt())?, chld: signal(SignalKind::child())? })
     }
 
-    /// The next signal to pass on.
+    /// The next signal to pass on, or [`CHILD`].
     pub async fn next(&mut self) -> i32 {
         loop {
             tokio::select! {
                 _ = self.term.recv() => return libc::SIGTERM,
                 _ = self.hup.recv() => return libc::SIGHUP,
+                _ = self.chld.recv() => return CHILD,
                 _ = self.int.recv() => {
                     if !foreground() {
                         return libc::SIGINT;
@@ -332,8 +533,11 @@ impl Signals {
         }
     }
 
-    /// Passes `sig` to `child`.
+    /// Passes `sig` to `child` alone (one roll didn't start with [`spawn`]: it shares roll's group).
     pub fn pass(child: &mut tokio::process::Child, sig: i32) {
+        if sig == CHILD {
+            return;
+        }
         if let Some(pid) = child.id() {
             // SAFETY: kill(2) on our own child's pid.
             unsafe { libc::kill(pid as libc::pid_t, sig) };
