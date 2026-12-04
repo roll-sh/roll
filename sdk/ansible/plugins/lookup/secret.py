@@ -48,8 +48,9 @@ options:
       - name: ROLL_API_URL
   insecure_http:
     description:
-      - Allow a plain C(http://) O(api_url) that isn't loopback, such as an in-cluster rolld: the
-        token then crosses that network in the clear. Without it, only C(https://) or loopback.
+      - Allow a plain C(http://) O(api_url) that isn't loopback, such as an in-cluster rolld. The
+        token then crosses that network in the clear.
+      - Without it, only C(https://) or loopback.
     type: bool
     env:
       - name: ROLL_INSECURE_HTTP

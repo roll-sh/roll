@@ -41,9 +41,9 @@ func (p *rollProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp 
 	resp.Schema = schema.Schema{
 		Description: "roll secrets, roll apps and roll search as code. Each setting falls back to the environment variable `roll` reads (ROLL_API_URL, ROLL_TOKEN, ROLL_PROJECT).",
 		Attributes: map[string]schema.Attribute{
-			"api_url": schema.StringAttribute{Optional: true, Description: "rolld's API, e.g. https://api.roll.example (ROLL_API_URL)."},
-			"token":   schema.StringAttribute{Optional: true, Sensitive: true, Description: "A roll token with a rule on the project, or the operator token (ROLL_TOKEN)."},
-			"project": schema.StringAttribute{Optional: true, Description: "The default project (prj_…) for resources that don't name one (ROLL_PROJECT)."},
+			"api_url":       schema.StringAttribute{Optional: true, Description: "rolld's API, e.g. https://api.roll.example (ROLL_API_URL)."},
+			"token":         schema.StringAttribute{Optional: true, Sensitive: true, Description: "A roll token with a rule on the project, or the operator token (ROLL_TOKEN)."},
+			"project":       schema.StringAttribute{Optional: true, Description: "The default project (prj_…) for resources that don't name one (ROLL_PROJECT)."},
 			"insecure_http": schema.BoolAttribute{Optional: true, Description: "Lets api_url be plain http:// on another machine, the token in the clear (an in-cluster rolld on a network you trust; ROLL_INSECURE_HTTP=1). Without it, only https:// or loopback."},
 		},
 	}

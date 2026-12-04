@@ -58,8 +58,8 @@ options:
   insecure_http:
     description:
       - Allow a plain C(http://) O(api_url) that isn't loopback (or C(ROLL_INSECURE_HTTP)), such as
-        an in-cluster rolld: the token then crosses that network in the clear. Without it, only
-        C(https://) or loopback.
+        an in-cluster rolld. The token then crosses that network in the clear.
+      - Without it, only C(https://) or loopback.
     type: bool
   token:
     description:
