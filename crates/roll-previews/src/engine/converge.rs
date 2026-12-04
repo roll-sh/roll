@@ -179,9 +179,10 @@ impl Engine {
 
     /// What a subset of the project's Postgres resource `resource` (`postgres:<ref>`, one on its
     /// canvas that the project stands for) would keep (`POST …/subset-estimate`): under `rules`
-    /// (a draft, checked as the settings check it), else the rules saved for it. From the
-    /// parent's statistics alone ([`crate::subset`]), read for [`ESTIMATE_READ_FOR`] at most; a
-    /// parent that sleeps isn't woken for it (409).
+    /// (a draft, checked as the settings check it), else the rules saved for it, following the
+    /// relations saved for it. From the parent's statistics alone ([`crate::subset`]), read for
+    /// [`ESTIMATE_READ_FOR`] at most; a parent that sleeps isn't woken for it (409), and a
+    /// relation the subset would refuse is refused as it would be (400).
     pub async fn subset_estimate(&self, project_id: &str, resource: &str, rules: Option<crate::settings::SubsetRule>) -> crate::Result<crate::subset::Estimate> {
         let project = self.workspace_project(project_id)?;
         let Some(parent) = resource.strip_prefix("postgres:") else {
@@ -191,17 +192,19 @@ impl Engine {
         if !on_canvas {
             return Err(crate::Error::NotFound(format!("{resource} isn't a database of {project_id}'s")));
         }
+        let settings = self.store.settings(project_id)?;
         let rules = match rules {
             Some(r) => {
                 r.check().map_err(|e| crate::Error::BadRequest(format!("rules: {e}")))?;
                 r
             }
-            None => self.store.settings(project_id)?.subset.get(resource).cloned().unwrap_or_default(),
+            None => settings.subset.get(resource).cloned().unwrap_or_default(),
         };
         let b = self.brancher(Kind::Postgres).map_err(|e| crate::Error::Conflict(e.to_string()))?;
-        let stats = match tokio::time::timeout(ESTIMATE_READ_FOR, b.subset_stats(parent, &rules)).await {
+        let stats = match tokio::time::timeout(ESTIMATE_READ_FOR, b.subset_stats(parent, &rules, settings.relations_of(resource))).await {
             Err(_) => return Err(crate::Error::Conflict(format!("{resource}'s statistics weren't read within {} s", ESTIMATE_READ_FOR.as_secs()))),
             Ok(Err(e)) if e.is::<crate::ports::Asleep>() => return Err(crate::Error::Conflict(format!("{resource} is asleep: open it to estimate a subset (reading its statistics would wake it)"))),
+            Ok(Err(e)) if e.is::<crate::ports::Refused>() => return Err(crate::Error::BadRequest(format!("{resource}: {e}"))),
             Ok(Err(e)) => return Err(crate::Error::Internal(format!("reading {resource}'s statistics: {e:#}"))),
             Ok(Ok(None)) => return Err(crate::Error::BadRequest(format!("{resource} can't be a subset"))),
             Ok(Ok(Some(s))) => s,

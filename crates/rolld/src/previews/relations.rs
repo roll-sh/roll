@@ -70,9 +70,15 @@ pub(super) fn input(relations: &[Relation]) -> anyhow::Result<String> {
 /// [`SQL`] with its input inline (hex, so no quoting or `standard_conforming_strings` reaches
 /// it), as the superuser ([`super::NO_TRIGGERS`]) for at most 10 s.
 pub(super) fn sql_inline(input: &str) -> String {
+    format!("{}SET statement_timeout = '10s'; {}", pg_control::roles::NO_TRIGGERS, inline(SQL, input))
+}
+
+/// `sql` with its JSON input (`$1::text::pg_catalog.json`) inline, as hex, so no quoting or
+/// `standard_conforming_strings` reaches it.
+pub(super) fn inline(sql: &str, input: &str) -> String {
     let hex: String = input.bytes().map(|b| format!("{b:02x}")).collect();
     let at = format!("pg_catalog.convert_from(pg_catalog.decode('{hex}', 'hex'), 'UTF8')::pg_catalog.json");
-    format!("{}SET statement_timeout = '10s'; {}", pg_control::roles::NO_TRIGGERS, SQL.replace("$1::text::pg_catalog.json", &at))
+    sql.replace("$1::text::pg_catalog.json", &at)
 }
 
 /// One JSON object per pair of [`input`]'s (`$1`), in its order: each side's table (its oid,

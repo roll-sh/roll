@@ -66,6 +66,20 @@ impl std::fmt::Display for Asleep {
 
 impl std::error::Error for Asleep {}
 
+/// What [`Brancher::subset_stats`] fails with when the settings name what the parent can't
+/// follow (a relation naming a column it doesn't have): the settings' to fix, said as a subset
+/// would fail.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// One data product's branches. Every method is idempotent: the engine may call it again after
 /// a crash, a timeout or a retry.
 #[async_trait]
@@ -242,11 +256,12 @@ pub trait Brancher: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// What the parent's catalog says for a subset's estimate under `rules` ([`crate::subset`]):
-    /// its tables' and foreign keys' statistics, and the planner's estimate for each `where`,
-    /// never a scan of its rows. `None` from products without a subset mode. A parent that
-    /// sleeps isn't woken for it: [`Asleep`].
-    async fn subset_stats(&self, _parent: &str, _rules: &crate::settings::SubsetRule) -> anyhow::Result<Option<crate::subset::Stats>> {
+    /// What the parent's catalog says for a subset's estimate under `rules` and `relations`
+    /// ([`crate::subset`]): its tables' and foreign keys' statistics (each relation among the
+    /// keys), and the planner's estimate for each `where`, never a scan of its rows. `None` from
+    /// products without a subset mode. A parent that sleeps isn't woken for it: [`Asleep`]; a
+    /// relation the subset would refuse is [`Refused`].
+    async fn subset_stats(&self, _parent: &str, _rules: &crate::settings::SubsetRule, _relations: &[crate::settings::Relation]) -> anyhow::Result<Option<crate::subset::Stats>> {
         Ok(None)
     }
 

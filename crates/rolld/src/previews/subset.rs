@@ -424,7 +424,7 @@ units AS (
          NOT EXISTS (SELECT 1 FROM rels l WHERE l.unit = u.oid AND l.leaf AND l.reltuples < 0) AS analyzed
     FROM rels u WHERE u.unit = u.oid)
 SELECT pg_catalog.json_build_object(
-  'tables', COALESCE((SELECT pg_catalog.json_agg(pg_catalog.json_build_object('name', name, 'sql', sql, 'partitioned', partitioned, 'extension', extension, 'rows', rows, 'analyzed', analyzed)) FROM units), '[]'),
+  'tables', COALESCE((SELECT pg_catalog.json_agg(pg_catalog.json_build_object('oid', oid::pg_catalog.int8, 'name', name, 'sql', sql, 'partitioned', partitioned, 'extension', extension, 'rows', rows, 'analyzed', analyzed)) FROM units), '[]'),
   'keys', COALESCE((SELECT pg_catalog.json_agg(pg_catalog.json_build_object(
       'child', (SELECT u.name FROM rels r JOIN units u ON u.oid = r.unit WHERE r.oid = k.conrelid),
       'parent', (SELECT u.name FROM rels r JOIN units u ON u.oid = r.unit WHERE r.oid = k.confrelid),
@@ -446,6 +446,7 @@ struct Catalog {
 
 #[derive(serde::Deserialize)]
 struct CatalogTable {
+    oid: i64,
     name: String,
     sql: String,
     partitioned: bool,
@@ -469,19 +470,98 @@ struct CatalogStats {
     null_frac: Option<f64>,
 }
 
+/// What [`stats`] reads of each relation the database doesn't declare, as [`STATS_SQL`] reads a
+/// foreign key: given `[{from, to, columns}]` (`$1`: the referencing table's and the referenced
+/// one's oids, and the referencing columns), one JSON object each, in its order: each side's
+/// table's top table (`from_unit`, `to_unit`: the table it's a partition of, or its own),
+/// whether an index leads with the referencing columns, and their first one's `n_distinct` and
+/// `null_frac`. Catalog only: no row is read.
+const RELATION_KEYS_SQL: &str = r"
+WITH i AS (
+  SELECT e.ord, (e.x ->> 'from')::pg_catalog.oid AS f, (e.x ->> 'to')::pg_catalog.oid AS t,
+         ARRAY(SELECT a.attnum FROM pg_catalog.json_array_elements_text(e.x -> 'columns') WITH ORDINALITY AS c (name, n)
+                 JOIN pg_catalog.pg_attribute a ON a.attrelid = (e.x ->> 'from')::pg_catalog.oid AND a.attname = c.name ORDER BY c.n) AS key
+    FROM pg_catalog.json_array_elements($1::text::pg_catalog.json) WITH ORDINALITY AS e (x, ord))
+SELECT pg_catalog.json_build_object(
+  'from_unit', (SELECT CASE WHEN c.relispartition THEN pg_catalog.pg_partition_root(c.oid) ELSE c.oid END FROM pg_catalog.pg_class c WHERE c.oid = i.f)::pg_catalog.int8,
+  'to_unit', (SELECT CASE WHEN c.relispartition THEN pg_catalog.pg_partition_root(c.oid) ELSE c.oid END FROM pg_catalog.pg_class c WHERE c.oid = i.t)::pg_catalog.int8,
+  'indexed', EXISTS (SELECT 1 FROM pg_catalog.pg_index x WHERE x.indrelid = i.f AND x.indpred IS NULL AND x.indnkeyatts >= pg_catalog.cardinality(i.key)
+                      AND (SELECT pg_catalog.array_agg(y ORDER BY y) FROM pg_catalog.unnest((x.indkey::pg_catalog.int2[])[0:pg_catalog.cardinality(i.key) - 1]) AS y)
+                        = (SELECT pg_catalog.array_agg(y ORDER BY y) FROM pg_catalog.unnest(i.key) AS y)),
+  'stats', (SELECT pg_catalog.json_build_object('n_distinct', s.n_distinct, 'null_frac', s.null_frac) FROM pg_catalog.pg_stats s
+              JOIN pg_catalog.pg_class c ON c.oid = i.f JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+              JOIN pg_catalog.pg_attribute a ON a.attrelid = i.f AND a.attnum = i.key[1]
+             WHERE s.schemaname = n.nspname AND s.tablename = c.relname AND s.attname = a.attname ORDER BY s.inherited DESC LIMIT 1))::text
+  FROM i ORDER BY i.ord";
+
+/// One row of [`RELATION_KEYS_SQL`].
+#[derive(serde::Deserialize)]
+struct RelationKey {
+    from_unit: Option<i64>,
+    to_unit: Option<i64>,
+    indexed: bool,
+    stats: Option<CatalogStats>,
+}
+
+/// Relation `c`'s tables as the parent has them, `unit_of` saying each table's top table (the
+/// table it's a partition of, or its own; none where it isn't a table of the parent's): both
+/// sides must be the parent's tables, and neither a partition. The subset and its estimate fail
+/// alike.
+fn relation_tables(c: &super::relations::Checked, unit_of: impl Fn(u32) -> Option<u32>) -> anyhow::Result<()> {
+    for (oid, side) in [(c.from_oid, &c.from), (c.to_oid, &c.to)] {
+        match unit_of(oid) {
+            None => anyhow::bail!("relation {}: {} isn't one of the parent's tables", c.relation, side.name()),
+            Some(unit) if unit != oid => anyhow::bail!("relation {}: {} is a partition: name the table it's a partition of", c.relation, side.name()),
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// The relations the database doesn't declare, as [`stats`] adds them to the parent's foreign
+/// keys: checked as a subset checks them ([`super::relations`], its errors
+/// [`roll_previews::ports::Refused`]), then read as [`STATS_SQL`] reads a key
+/// ([`RELATION_KEYS_SQL`]), both as roll's own SQL as the superuser with only the catalog's names.
+async fn relation_keys(api: &Api, su: &Su, ep: &str, tables: &[CatalogTable], relations: &[Relation]) -> anyhow::Result<Vec<CatalogKey>> {
+    let refused = |e: anyhow::Error| anyhow::Error::new(roll_previews::ports::Refused(format!("{e:#}")));
+    let v = su.run(api, ep, &super::relations::sql_inline(&super::relations::input(relations).map_err(refused)?)).await.context("reading the relations on the parent")?;
+    let rows: Vec<String> = last_rows(&v).iter().map(|r| r[0].as_str().unwrap_or_default().to_string()).collect();
+    let checked = super::relations::checked(relations, &rows).map_err(refused)?;
+    let input = serde_json::Value::Array(checked.iter().map(|c| serde_json::json!({ "from": c.from_oid, "to": c.to_oid, "columns": c.from.columns })).collect()).to_string();
+    let v = su.run(api, ep, &format!("{NO_TRIGGERS}{}", super::relations::inline(RELATION_KEYS_SQL, &input))).await.context("reading the relations' statistics")?;
+    let found: Vec<RelationKey> = last_rows(&v).iter().map(|r| serde_json::from_str(r[0].as_str().unwrap_or_default())).collect::<Result<_, _>>().context("reading the relations' statistics")?;
+    anyhow::ensure!(found.len() == checked.len(), "the relations' statistics don't pair up with the relations");
+    let units: HashSet<u32> = tables.iter().map(|t| t.oid as u32).collect();
+    let mut keys = Vec::with_capacity(checked.len());
+    for (c, k) in checked.iter().zip(found) {
+        let unit_of = |oid: u32| {
+            let unit = if oid == c.from_oid { k.from_unit } else { k.to_unit };
+            unit.map(|u| u as u32).filter(|u| units.contains(u))
+        };
+        relation_tables(c, unit_of).map_err(refused)?;
+        keys.push(CatalogKey { child: Some(c.from.name()), parent: Some(c.to.name()), columns: c.from.columns.clone(), indexed: k.indexed, stats: k.stats });
+    }
+    Ok(keys)
+}
+
 /// What a subset's estimate reads of the parent (`from`: its endpoint id and connection string)
-/// under `rules`, on Postgres `pg_version` (`roll_previews::subset`): the catalog's statistics
-/// ([`STATS_SQL`], roll's own SQL as the superuser, [`NO_TRIGGERS`]), and the planner's estimate
+/// under `rules` and `relations`, on Postgres `pg_version` (`roll_previews::subset`): the
+/// catalog's statistics ([`STATS_SQL`], roll's own SQL as the superuser, [`NO_TRIGGERS`]), each
+/// relation a key among the foreign keys ([`relation_keys`]), and the planner's estimate
 /// of each `where` (`EXPLAIN`, never run), as a reading role made for it as a subset's is (only
 /// `pg_read_all_data`, so a function a `where` calls while it's planned has that role's rights,
 /// for [`ESTIMATE_STATEMENT`] at most, and dropped after). A `where` that can't be planned says
 /// its SQLSTATE, never Postgres's message.
-pub async fn stats(api: &Api, su: &Su, pg_version: u32, from: (&str, &str), rules: &SubsetRule) -> anyhow::Result<roll_previews::subset::Stats> {
+pub async fn stats(api: &Api, su: &Su, pg_version: u32, from: (&str, &str), rules: &SubsetRule, relations: &[Relation]) -> anyhow::Result<roll_previews::subset::Stats> {
     use roll_previews::subset::{Key, Limits as EstimateLimits, Stats, Table};
     let (ep, uri) = from;
     let v = su.run(api, ep, &format!("{NO_TRIGGERS}{STATS_SQL}")).await.context("reading the parent's statistics")?;
     let text = last_rows(&v).first().and_then(|r| r[0].as_str().map(str::to_string)).ok_or_else(|| anyhow::anyhow!("the parent's statistics came back empty"))?;
-    let catalog: Catalog = serde_json::from_str(&text).context("reading the parent's statistics")?;
+    let mut catalog: Catalog = serde_json::from_str(&text).context("reading the parent's statistics")?;
+    if !relations.is_empty() {
+        let keys = relation_keys(api, su, ep, &catalog.tables, relations).await?;
+        catalog.keys.extend(keys);
+    }
     let wheres: Vec<(String, String)> = rules
         .tables
         .keys()
@@ -688,13 +768,7 @@ async fn choose(reader: &Client, rules: &SubsetRule, relations: &[Relation]) -> 
         let input = super::relations::input(relations)?;
         let rows: Vec<String> = reader.query(super::relations::SQL, &[&input]).await.map_err(pg)?.iter().map(|r| r.get(0)).collect();
         for c in super::relations::checked(relations, &rows)? {
-            for (oid, side) in [(c.from_oid, &c.from), (c.to_oid, &c.to)] {
-                match rels.get(&oid) {
-                    None => anyhow::bail!("relation {}: {} isn't one of the parent's tables", c.relation, side.name()),
-                    Some(rel) if rel.unit != oid => anyhow::bail!("relation {}: {} is a partition: name the table it's a partition of", c.relation, side.name()),
-                    Some(_) => {}
-                }
-            }
+            relation_tables(&c, |oid| rels.get(&oid).map(|r| r.unit))?;
             fks.push(ForeignKey { child: c.from_oid, parent: c.to_oid, child_cols: c.from_sql, parent_cols: c.to_sql, ops: c.ops });
         }
     }

@@ -385,7 +385,7 @@ impl Brancher for Postgres {
     /// What a subset's estimate reads of the parent (`subset::stats`): `main`'s statistics, the
     /// branch a subset's rows come from, as [`Self::columns`] reads it. A parent whose compute
     /// sleeps isn't woken for it ([`roll_previews::ports::Asleep`]).
-    async fn subset_stats(&self, parent: &str, rules: &roll_previews::settings::SubsetRule) -> anyhow::Result<Option<roll_previews::subset::Stats>> {
+    async fn subset_stats(&self, parent: &str, rules: &roll_previews::settings::SubsetRule, relations: &[roll_previews::settings::Relation]) -> anyhow::Result<Option<roll_previews::subset::Stats>> {
         let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
         let branches = p["branches"].as_array().cloned().unwrap_or_default();
         let main = branches.iter().find(|b| b["name"] == "main").or_else(|| branches.iter().find(|b| b["parent_id"].is_null())).ok_or_else(|| anyhow::anyhow!("{parent} has no main branch"))?;
@@ -395,7 +395,7 @@ impl Brancher for Postgres {
         }
         let uri = s(&main["connection_uri"]).ok_or_else(|| anyhow::anyhow!("{parent}'s main branch has no endpoint"))?;
         let version = p["pg_version"].as_u64().ok_or_else(|| anyhow::anyhow!("{parent} doesn't say its Postgres version"))? as u32;
-        super::subset::stats(&self.0, &self.1, version, (&ep, &uri), rules).await.map(Some)
+        super::subset::stats(&self.0, &self.1, version, (&ep, &uri), rules, relations).await.map(Some)
     }
 
     /// [`Self::columns`] on a branch of the parent (one just made from it): read on the branch's
@@ -3134,8 +3134,9 @@ mod tests {
     /// each kept order's user through `orders.user_id` → `users.id` (an `integer` compared with
     /// a `bigint` key by the key's own equality), as a foreign key would, and an order whose user
     /// isn't there stays as it is; a mask on `users.email` is carried to `orders.user_email`
-    /// through a relation, so both sides stay equal. A relation naming a column the parent doesn't
-    /// have fails the subset, naming it. (Docker, as above.)
+    /// through a relation, so both sides stay equal. The subset's estimate follows the relations
+    /// as keys too, near what the subset then keeps. A relation naming a column the parent
+    /// doesn't have fails the subset and its estimate alike, naming it. (Docker, as above.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "needs Docker"]
     async fn subset_on_real_postgres_follows_relations_the_database_doesnt_declare() {
@@ -3145,20 +3146,31 @@ mod tests {
             "CREATE TABLE users (id bigint PRIMARY KEY, email varchar(200) NOT NULL);
              CREATE TABLE orders (id bigserial PRIMARY KEY, user_id integer, user_email varchar(200), total int);
              INSERT INTO users SELECT i, 'person' || i || '@corp.example' FROM generate_series(1, 500) i;
-             INSERT INTO orders (user_id, user_email, total) SELECT 1 + i % 500, 'person' || (1 + i % 500) || '@corp.example', i FROM generate_series(1, 2000) i;
-             INSERT INTO orders (user_id, user_email, total) VALUES (9999, 'gone@corp.example', 0);",
+             INSERT INTO orders (user_id, user_email, total) SELECT u, 'person' || u || '@corp.example', i FROM generate_series(1, 2000) i, LATERAL (SELECT 1 + abs(hashint4(i)) % 500 AS u) x;
+             INSERT INTO orders (user_id, user_email, total) VALUES (9999, 'gone@corp.example', 0);
+             ANALYZE;",
         )
         .await;
-        let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({ "tables": { "public.users": "none", "public.orders": "where id % 5 = 0 OR user_id = 9999" } })).unwrap();
+        let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({ "tables": { "public.users": "none", "public.orders": "where id > 1600 OR user_id = 9999" } })).unwrap();
         let relation = |from: &str, to: &str| roll_previews::settings::Relation { from: from.into(), to: to.into() };
         let missing = [relation("public.orders(user_id)", "public.users(nope)")];
         let failed = format!("{:#}", pg.subset("proj", "pv-relations", &rules, &missing).await.expect_err("a relation to a column the parent doesn't have"));
         assert!(failed.contains("relation public.orders(user_id) → public.users(nope): public.users has no column nope"), "{failed}");
+        let refused = pg.subset_stats("proj", &rules, &missing).await.expect_err("the estimate refuses it too");
+        assert!(refused.is::<roll_previews::ports::Refused>() && refused.to_string().contains("relation public.orders(user_id) → public.users(nope): public.users has no column nope"), "{refused:#}");
 
+        // The estimate follows them as keys: the users the kept orders reference, with no constraint.
         let relations = [relation("public.orders(user_id)", "public.users(id)"), relation("public.orders(user_email)", "public.users(email)")];
+        let stats = pg.subset_stats("proj", &rules, &relations).await.unwrap().expect("Postgres has subsets");
+        let estimate = roll_previews::subset::estimate(&stats, &rules).unwrap();
         pg.subset("proj", "pv-relations", &rules, &relations).await.unwrap();
         let branch = server.connect("pv_subset").await;
         assert_eq!(rows(&branch, "SELECT count(*) FROM orders").await, [["401"]], "the rule's orders");
+        for t in ["users", "orders"] {
+            let got: f64 = rows(&branch, &format!("SELECT count(*) FROM {t}")).await[0][0].parse().unwrap();
+            let e = estimate.tables.iter().find(|e| e.table == format!("public.{t}")).unwrap_or_else(|| panic!("no estimate for {t}: {estimate:?}"));
+            assert!((0.5..=2.0).contains(&(e.kept as f64 / got)), "{t}: estimated {} rows, the subset kept {got}: {estimate:?}", e.kept);
+        }
         assert_eq!(rows(&branch, "SELECT count(*) FROM orders o WHERE o.user_id <> 9999 AND NOT EXISTS (SELECT FROM users u WHERE u.id = o.user_id)").await, [["0"]], "every kept order's user");
         assert_eq!(rows(&branch, "SELECT count(*) FROM users").await, rows(&branch, "SELECT count(DISTINCT user_id) FROM orders WHERE user_id <> 9999").await, "and no other user");
         assert_eq!(rows(&branch, "SELECT user_email FROM orders WHERE user_id = 9999").await, [["gone@corp.example"]], "an order whose user isn't there, as it was");
@@ -3255,7 +3267,7 @@ mod tests {
             "children": { "public.order_items": ["public.orders"] }
         }))
         .unwrap();
-        let stats = pg.subset_stats("proj", &rules).await.unwrap().expect("Postgres has subsets");
+        let stats = pg.subset_stats("proj", &rules, &[]).await.unwrap().expect("Postgres has subsets");
         let estimate = roll_previews::subset::estimate(&stats, &rules).unwrap();
         let su = server.connect("parent").await;
         assert_eq!(rows(&su, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await, [["0"]], "the estimate's role is left");
@@ -3278,7 +3290,7 @@ mod tests {
         assert!(!estimate.over_cap && !estimate.over_deadline && estimate.max_rows == 10_000_000, "{estimate:?}");
 
         let lowered = super::super::subset::Limits { statement: std::time::Duration::from_secs(60), deadline: std::time::Duration::from_secs(900), rows: 5_000 };
-        let stats = super::super::subset::TEST_LIMITS.scope(lowered, pg.subset_stats("proj", &rules)).await.unwrap().unwrap();
+        let stats = super::super::subset::TEST_LIMITS.scope(lowered, pg.subset_stats("proj", &rules, &[])).await.unwrap().unwrap();
         let over = roll_previews::subset::estimate(&stats, &rules).unwrap();
         assert!(over.over_cap && over.max_rows == 5_000 && over.of_cap > 1.0, "{over:?}");
     }
