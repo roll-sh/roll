@@ -1228,6 +1228,15 @@ impl GitHub {
         Ok(())
     }
 
+    /// Set which repositories may use an organization's secret `name` (`at` an organization's),
+    /// without sending its value again: `PUT …/secrets/{name}/repositories`.
+    pub async fn set_secret_repositories(&self, installation: u64, at: &SecretsAt<'_>, name: &str, repository_ids: &[u64]) -> Result<()> {
+        let path = at.path(&format!("/{}/repositories", percent_encode(name)));
+        let body = json!({"selected_repository_ids": repository_ids});
+        self.execute(Who::Installation(installation), Method::PUT, &path, Some(&body)).await?;
+        Ok(())
+    }
+
     /// Delete a secret `at`; one that doesn't exist is already deleted.
     pub async fn delete_secret(&self, installation: u64, at: &SecretsAt<'_>, name: &str) -> Result<()> {
         let path = at.path(&format!("/{}", percent_encode(name)));

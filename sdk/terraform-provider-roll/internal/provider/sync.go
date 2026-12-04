@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
@@ -62,6 +63,29 @@ func (r *syncResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				Description: "A key removed in roll stays at the target instead of being deleted there."},
 			"signing_secret": schema.StringAttribute{Computed: true, Sensitive: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}, Description: "A signed kind's (webhook) signing secret, shown once when it's made."},
 		},
+	}
+}
+
+var _ resource.ResourceWithValidateConfig = (*syncResource)(nil)
+
+// ValidateConfig refuses a GitHub organization's secrets for anything but the repos it lists: an
+// org secret reaches only the project's own repos (roll answers 400 too).
+func (r *syncResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var m syncModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() || m.Kind.ValueString() != "github" || m.Target.IsNull() || m.Target.IsUnknown() {
+		return
+	}
+	target := map[string]string{}
+	resp.Diagnostics.Append(m.Target.ElementsAs(ctx, &target, false)...)
+	if target["org"] == "" {
+		return
+	}
+	if v := target["visibility"]; v != "" && v != "selected" {
+		resp.Diagnostics.AddAttributeError(path.Root("target").AtMapKey("visibility"), "an org secret reaches only the project's own repos", "list them in repos: visibility is selected (all and private would reach other teams' workflows)")
+	}
+	if target["repos"] == "" {
+		resp.Diagnostics.AddAttributeError(path.Root("target").AtMapKey("repos"), "an org secret reaches only the project's own repos", "list them in repos")
 	}
 }
 

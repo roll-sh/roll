@@ -6382,7 +6382,7 @@ certificate):
 
 | Kind | Target | Pushes |
 | --- | --- | --- |
-| `github` | `{repo: "owner/name", environment?: "production", secrets?: "actions" \| "dependabot"}` or `{org: "acme", visibility: "all" \| "private" \| "selected", repos?: ["web"], secrets?}` | Repository Actions secrets, a GitHub environment's, a repository's Dependabot secrets, or an organization's Actions or Dependabot secrets, through roll's GitHub App |
+| `github` | `{repo: "owner/name", environment?: "production", secrets?: "actions" \| "dependabot"}` or `{org: "acme", repos: ["web"], secrets?}` | Repository Actions secrets, a GitHub environment's, a repository's Dependabot secrets, or an organization's Actions or Dependabot secrets, through roll's GitHub App |
 | `webhook` | `{url, recipient}` (a base64url X25519 public key) | Every synced value, sealed to `recipient`, POSTed to `url` |
 | `notify` | `{url}` | No values: that the environment changed, and which keys, POSTed to `url` (deploy hooks) |
 | `vercel` | `{project: "<id or name>", team?: "<team id>", target: ["production" \| "preview" \| "development", …], token_key: "VERCEL_TOKEN"}` | A Vercel project's environment variables (`type: "encrypted"`) for those environments |
@@ -6417,15 +6417,16 @@ certificate):
 - `secrets: "dependabot"` writes a repository's Dependabot secrets (`PUT …/dependabot/secrets/{name}`,
   sealed to that key; no environment), what Dependabot's updates read for private registries.
 - **An organization's secrets** (`org` in place of `repo`): `PUT /orgs/{org}/actions/secrets/{name}`
-  (or `…/dependabot/secrets/{name}`), sealed to the organization's key, with `visibility`
-  required: `all`, `private` (its private and internal repositories), or `selected` with
-  `repos` (1–100, by name, or `owner/name` of that organization; a comma-separated string in the
-  form), sent as their ids. The organization must be the owner of a roll repo on the project's
-  canvas (its App installation is the one used), and every selected repository must be one too, so a
-  project's selected secrets reach only its own repos. `all` and `private` reach every repository of
-  the organization the App's installation does: that's the organization admin's grant of
-  "Secrets" to roll's App, and the sync's maker an admin of the folder, so pick `selected` unless the
-  secret is the organization's own. Removed names are deleted there as a repo's are.
+  (or `…/dependabot/secrets/{name}`), sealed to the organization's key, visible to the
+  repositories `repos` names (1–100, by name, or `owner/name` of that organization; a
+  comma-separated string in the form), sent as their ids. **An org secret reaches only the
+  project's own repos:** `visibility` is `selected` (the default), and `all` or `private` is a 400,
+  since they'd reach other teams' workflows and a canvas proves nothing about the rest of the
+  organization. Every listed repository must be the GitHub repo of a roll repo the project's
+  canvas stands for (`Workspace::trusts`, as a repo sync's), checked when the sync is made and at
+  every push: one that left the canvas, or isn't trusted any more, drops out of every secret's
+  repositories at the next push (`PUT …/secrets/{name}/repositories` for the names that didn't
+  change), and is never pushed to. Removed names are deleted there as a repo's are.
 
 ### Platform credentials (`vercel`, `cloudflare`, `aws-ssm`, `aws-secrets-manager`, `google-secret-manager`, `azure-key-vault`, `supabase`, `cloudflare-pages`, `azure-app-configuration`, `vault-kv`)
 

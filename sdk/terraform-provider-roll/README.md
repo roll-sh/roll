@@ -70,7 +70,7 @@ resource "roll_secrets_sync" "vercel" {
 resource "roll_secrets_sync" "github_org" {
   environment = "production"
   kind        = "github"
-  target      = { org = "acme", visibility = "selected", repos = "web,api" }
+  target      = { org = "acme", repos = "web,api" }
   template    = "{{ENVIRONMENT}}__{{key}}"
 }
 
