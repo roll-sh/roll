@@ -4623,8 +4623,8 @@ async fn a_guardrail_refuses_everyone_but_the_operators_token() {
     refused(d.as_user("usr_root", Method::DELETE, "/v1/projects/prod-db", None).await);
     // A product's pre-check for acting on someone's behalf (`acting_may`) is held the same way,
     // the grant and an admin alike, so a guardrail can't leave work half done.
-    assert!(!d.access.acting_may(&grant, "DELETE", "/v1/projects/prod-db", None).await && !d.access.acting_may("usr_root", "DELETE", "/v1/projects/prod-db", None).await);
-    assert!(d.access.acting_may(&grant, "DELETE", "/v1/projects/pa", None).await, "outside production");
+    assert!(!d.access.acting_may(&grant, false, "DELETE", "/v1/projects/prod-db", None).await && !d.access.acting_may("usr_root", false, "DELETE", "/v1/projects/prod-db", None).await);
+    assert!(d.access.acting_may(&grant, false, "DELETE", "/v1/projects/pa", None).await, "outside production");
     let log = d.audit_until("/v1/access/audit?decision=deny", |l| l.to_string().matches("\"never\"").count() >= 3).await;
     let row = log.as_array().unwrap().iter().find(|r| r["grant_id"] == grant.as_str()).unwrap();
     assert_eq!((row["rule"]["kind"].as_str(), row["rule"]["index"].as_u64(), row["rule"]["allowed_by"]["kind"].as_str()), (Some("never"), Some(0), Some("rule")), "{row}");
@@ -5363,4 +5363,24 @@ async fn a_held_request_is_refused_once_its_token_is_suspended_or_revoked() {
         assert_eq!(a["state"], "expired", "{a}");
         assert!(a["reason"].as_str().is_some_and(|r| r.contains(if stop == "suspend" { "suspended" } else { "revoked" })), "{a}");
     }
+}
+
+/// What a product asks before acting for an agent (roll apps' rollback with its data, asked
+/// through roll's MCP server, before it rewinds each database) meets the policy's agent rules, as
+/// the agent calling the restore route itself would: an agents-only `never` and `agents_ask`
+/// refuse it before anything changes, while the same token's own (non-agent) request passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn acting_for_an_agent_meets_the_agents_only_rules() {
+    let d = Daemon::new(50);
+    let (_, grant) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "allow" } }]), json!({})).await;
+    let restore = "/v1/projects/pa";
+    assert!(d.access.acting_may(&grant, true, "DELETE", restore, None).await, "no agent rule yet");
+    let never = json!({ "never": [{ "product": "postgres", "actions": ["delete"], "agents_only": true }] });
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(never)).await.0, StatusCode::OK);
+    assert!(!d.access.acting_may(&grant, true, "DELETE", restore, None).await, "an agents-only never holds an agent's rollback");
+    assert!(d.access.acting_may(&grant, false, "DELETE", restore, None).await, "the token's own request isn't an agent's");
+    let ask = json!({ "agents_ask": [{ "product": "postgres", "actions": ["delete"] }] });
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(ask)).await.0, StatusCode::OK);
+    assert!(!d.access.acting_may(&grant, true, "DELETE", restore, None).await, "agents_ask: an ask is a no");
+    assert!(d.access.acting_may(&grant, false, "DELETE", restore, None).await);
 }

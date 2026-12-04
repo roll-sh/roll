@@ -29,6 +29,20 @@ pub const APPROVAL_HEADER: &str = "x-roll-approval";
 /// person's approval of an `ask`, so the owner, which doesn't ask again, knows it was approved
 /// rather than allowed (an older owner reads no grant there and decides again: it fails closed).
 const ASKED: &str = ":asked";
+/// Last in a forward's signed decision: the node that decided it decided an agent's call (a call
+/// through roll's MCP server), so the owner holds it by the policy's agent rules too and tells its
+/// product so ([`roll_auth::AgentCall`]). An older owner reads no grant there and decides again.
+const AGENT: &str = ":agent";
+
+/// A forward's signed decision for `grant`: whether it's this grant's, passed on an approval, and
+/// was an agent's.
+fn decided_for(d: Option<&str>, grant: &str) -> (bool, bool, bool) {
+    let Some(d) = d else { return (false, false, false) };
+    let (d, agent) = d.strip_suffix(AGENT).map_or((d, false), |d| (d, true));
+    let (d, asked) = d.strip_suffix(ASKED).map_or((d, false), |d| (d, true));
+    let ours = d == grant;
+    (ours, ours && asked, ours && agent)
+}
 /// Names the workspace project a create goes in.
 pub const PROJECT_HEADER: &str = "x-roll-project";
 
@@ -602,7 +616,7 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     // failure is a 401, never another answer. roll's own calls for it (an MCP tool's, a hop
     // another node decided) were checked where the request came in.
     if acting.is_none() {
-        let inner = req.extensions().get::<McpCall>().is_some() || req.extensions().get::<roll_cluster::Forwarded>().and_then(|f| f.decided.as_deref()).is_some_and(|d| d.strip_suffix(ASKED).unwrap_or(d) == grant.id.as_str());
+        let inner = req.extensions().get::<McpCall>().is_some() || decided_for(req.extensions().get::<roll_cluster::Forwarded>().and_then(|f| f.decided.as_deref()), &grant.id).0;
         match (&grant.dpop_jkt, roll_auth::dpop_bound(req.headers()).is_some()) {
             (Some(_), false) => return dpop_refused(&access, "invalid_token", "this token is bound to a DPoP key: send it as Authorization: DPoP <token>, with a DPoP proof"),
             (None, true) => return invalid_token_because(&access, "this token isn't bound to a DPoP key: send it as Authorization: Bearer <token>"),
@@ -637,8 +651,7 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     // Forwarded by a node that decided it for this grant already (a signed hop to an owner): a
     // person isn't asked twice, and the first node logs it. Everything else is decided again.
     let decided = req.extensions().get::<roll_cluster::Forwarded>().and_then(|f| f.decided.as_deref());
-    let decided_before = decided.is_some_and(|d| d.strip_suffix(ASKED).unwrap_or(d) == grant.id.as_str());
-    let approved_before = decided.and_then(|d| d.strip_suffix(ASKED)) == Some(grant.id.as_str());
+    let (decided_before, approved_before, agent_before) = decided_for(decided, &grant.id);
     // A token for roll's MCP server (an MCP client's, RFC 8707) works there and in the calls that
     // server makes for it (or a hop another node decided), never on the API directly: what the
     // server adds (lockdown, the credential guard, a read-only connection URL) can't be stepped
@@ -740,7 +753,7 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
         None => None,
     };
     let within = elevated.as_ref().map(|s| s.grant.clone());
-    judge(ctx, req, next, Judge { session: false, as_user, decided_before, approved_before, limit, person, within, elevated }).await
+    judge(ctx, req, next, Judge { session: false, as_user, decided_before, approved_before, agent_before, limit, person, within, elevated }).await
 }
 
 /// How [`judge`] decides: for a token (a person's acts `within` their session), or for a person's
@@ -751,6 +764,8 @@ struct Judge {
     decided_before: bool,
     /// The node that decided it let it through on a person's approval of an `ask` ([`ASKED`]).
     approved_before: bool,
+    /// The node that decided it decided an agent's call ([`AGENT`]).
+    agent_before: bool,
     limit: Option<(u32, u32, std::time::Duration)>,
     person: Option<roll_auth::SignedIn>,
     within: Option<roll_auth::Grant>,
@@ -797,7 +812,7 @@ async fn decide_session(access: Arc<Access>, req: Request, next: Next) -> Respon
     let by = crate::audit::By::of(&req, &person);
     let client = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).and_then(client_name);
     let ctx = Ctx { access: access.clone(), grant: stored, started: Instant::now(), ip, mcp: None, method, route, args: None, list_prefix: None, about: None, client, session: true, by, person: true, row_id: None };
-    judge(ctx, req, next, Judge { session: true, as_user: true, decided_before: false, approved_before: false, limit: None, person: Some(person), within: None, elevated: Some(elevated) }).await
+    judge(ctx, req, next, Judge { session: true, as_user: true, decided_before: false, approved_before: false, agent_before: false, limit: None, person: Some(person), within: None, elevated: Some(elevated) }).await
 }
 
 /// A refusal for a person's session or their token's session: a project they aren't a member of
@@ -858,7 +873,7 @@ async fn elevation_offer(access: &Arc<Access>, ctx: &Ctx, person: Option<&roll_a
 
 /// The decision itself, once the grant is known: the route's row, the resource, the rules.
 async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
-    let Judge { session, as_user, decided_before, approved_before, limit, person, mut within, elevated } = j;
+    let Judge { session, as_user, decided_before, approved_before, agent_before, limit, person, mut within, elevated } = j;
     let access = ctx.access.clone();
     ctx.person = as_user;
     // A nested service (storage) sees its path without the prefix: the original has it.
@@ -927,7 +942,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // session is a person, never an agent). roll's unattended work for the grant (a webhook
     // delivery, a completion, `roll_find`'s lookups) is held too; a quiet probe whose answer
     // reaches nobody (the credential guard's scan) isn't.
-    let agent = !session && ctx.mcp.as_ref().is_some_and(|m| !m.quiet || m.unattended);
+    // So is a forward of a call the first node decided as an agent's.
+    let agent = !session && (agent_before || ctx.mcp.as_ref().is_some_and(|m| !m.quiet || m.unattended));
     // The guardrails (the policy's `never`): everyone's, admins' tokens too unless they're exempt.
     let guard = crate::guardrails::Guard::new(&policy, agent, policy.exempt_admins && person.as_ref().is_some_and(|p| p.admin));
     let now = code_sql::now_ms();
@@ -1557,7 +1573,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // owner skips asking either way, and only this says which it was.
     if !session {
         let approved = outcome == Outcome::Ask && (!decided_before || approved_before);
-        let decision = if approved { format!("{}{ASKED}", ctx.grant.id) } else { ctx.grant.id.to_string() };
+        let decision = format!("{}{}{}", ctx.grant.id, if approved { ASKED } else { "" }, if agent { AGENT } else { "" });
         parts.extensions.insert(roll_cluster::Decided(decision));
     } else if let Some(by) = &ctx.by {
         // A person's change is logged here: the owner it's sent on to writes no second row.
@@ -1580,6 +1596,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let capable: Vec<Action> = row.capable.iter().copied().filter(|a| action == *a || scope.outcome(&target, *a) == Outcome::Allow).collect();
     if !capable.is_empty() {
         parts.extensions.insert(roll_auth::Capable(capable));
+    }
+    if agent {
+        parts.extensions.insert(roll_auth::AgentCall);
     }
     // A route that answers only the indices the grant reaches of its resource: which they are, as
     // the gate decided it (the resource's project and all), the token's held within the person's

@@ -899,15 +899,17 @@ impl Access {
     /// gate resolves it; an `ask` is a no, and so is a route with no row of its own resource.
     /// What a product asks before it acts on another product's resources for someone, so a
     /// refusal comes before anything changes (roll apps' rollback with its data asks it of each
-    /// database's restore route). The call itself still goes through the gate. Decided by
-    /// [`Access::decide_as_gate`], so it can't drift from the gate; never cached.
-    pub async fn acting_may(self: &Arc<Self>, acting: &str, method: &str, path: &str, body: Option<&serde_json::Value>) -> bool {
+    /// database's restore route). `agent`: the request it acts for was an agent's (the gate put
+    /// [`roll_auth::AgentCall`] on it), so the policy's agent rules (`agents_ask`, an agents-only
+    /// `never`) hold this too, as they would the agent calling the route itself. The call itself
+    /// still goes through the gate. Decided by [`Access::decide_as_gate`] (as `/check` and the
+    /// simulator decide); never cached.
+    pub async fn acting_may(self: &Arc<Self>, acting: &str, agent: bool, method: &str, path: &str, body: Option<&serde_json::Value>) -> bool {
         // As the gate decides it (`decide_as_gate`): a person's session as it is now, or a stored
-        // grant with its standing, lineage, temporary rules and the policy's guardrails. An
-        // in-process call isn't an agent's (no MCP context).
+        // grant with its standing, lineage, temporary rules and the policy's guardrails.
         let subject = if acting.starts_with("usr_") { decide::Subject::Session(acting.to_string()) } else { decide::Subject::Grant(acting.to_string()) };
         let headers = axum::http::HeaderMap::new();
-        let req = decide::GateRequest { method, path, headers: &headers, body, agent: false };
+        let req = decide::GateRequest { method, path, headers: &headers, body, agent };
         matches!(self.decide_as_gate(subject, req, code_sql::now_ms()).await, Ok(d) if d.outcome == roll_auth::scope::Outcome::Allow)
     }
 

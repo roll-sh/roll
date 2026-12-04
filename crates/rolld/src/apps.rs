@@ -948,13 +948,14 @@ impl Resources for RollResources {
     /// catalogue's row: `delete` on the database, since a rewind drops what came since).
     async fn may_rewind(&self, who: &apps_control::integrations::Acting, p: &RestorePoint) -> bool {
         use apps_control::integrations::Acting as A;
-        let acting = match who {
+        let (acting, agent) = match who {
             A::Operator => return true,
-            A::Person(u) => u.clone(),
-            A::Grant(g) => g.clone(),
+            A::Person(u) => (u.clone(), false),
+            A::Grant(g) => (g.clone(), false),
+            A::Agent(g) => (g.clone(), true),
         };
         let (Some(access), Ok((path, body))) = (self.access.get().cloned(), restore_call(p, None)) else { return false };
-        access.acting_may(&acting, "POST", &path, Some(&body)).await
+        access.acting_may(&acting, agent, "POST", &path, Some(&body)).await
     }
 
     /// The product's own restore route, as `who` through rolld's gate: Postgres keeps what the
