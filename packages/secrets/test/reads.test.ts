@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { loginWithIdentity, SecretsError } from "../src/index.js";
+import { createClient, loginWithIdentity, SecretsError } from "../src/index.js";
 
 test("a key's record and stored value, after a login whose OIDC token comes from a source", async () => {
   let logins = 0;
@@ -50,4 +50,24 @@ test("a key's record and stored value, after a login whose OIDC token comes from
   current = "rlt_reads2";
   assert.equal((await client.secret("staging", "A", { path: "/api" }))?.version, 3);
   assert.deepEqual([sourced, logins], [2, 2]);
+});
+
+test("a Values logged, inspected or stringified names its keys, never a value; export reads the text", async () => {
+  const fetch = (async (url: string | URL | Request) => {
+    const u = new URL(String(url));
+    if (u.pathname !== "/v1/secrets/projects/prj_a/environments/staging/values") return new Response("{}", { status: 404 });
+    if (u.searchParams.get("format") === "dotenv") return new Response('FAKE_TOKEN="fake-value-1"\n', { status: 200 });
+    return new Response(JSON.stringify({ values: { FAKE_TOKEN: "fake-value-1", FAKE_URL: "fake-value-2" }, problems: [], leases: [], dynamic: [], linked: [] }), { status: 200 });
+  }) as typeof globalThis.fetch;
+  const { inspect } = await import("node:util");
+  for (const cacheTtlMs of [0, 60_000]) {
+    const client = createClient({ api: "http://rolld.test", token: "rlt_fake", project: "prj_a", fetch, cacheTtlMs });
+    const v = await client.values("staging");
+    assert.equal(v.values.FAKE_TOKEN, "fake-value-1", "read through `values`");
+    for (const shown of [inspect(v), inspect({ nested: v }, { depth: 5 }), JSON.stringify(v), JSON.stringify({ nested: v }), String(v), `${v}`]) {
+      assert.ok(!shown.includes("fake-value"), shown);
+      assert.ok(shown.includes("FAKE_TOKEN"), shown);
+    }
+    assert.equal(await client.export("staging", "dotenv"), 'FAKE_TOKEN="fake-value-1"\n');
+  }
 });

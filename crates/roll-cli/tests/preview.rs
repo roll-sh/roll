@@ -92,7 +92,7 @@ impl roll_previews::ports::Brancher for FakePostgres {
     async fn usage(&self, _: &str, _: &str) -> anyhow::Result<roll_previews::ports::Usage> {
         Ok(Default::default())
     }
-    async fn subset_stats(&self, _: &str, rules: &roll_previews::settings::SubsetRule) -> anyhow::Result<Option<roll_previews::subset::Stats>> {
+    async fn subset_stats(&self, _: &str, rules: &roll_previews::settings::SubsetRule, _: &[roll_previews::settings::Relation]) -> anyhow::Result<Option<roll_previews::subset::Stats>> {
         use roll_previews::subset::{Key, Limits, Stats, Table};
         let planned = rules.tables.get("public.orders").is_some_and(|r| r.starts_with("where")).then_some(Ok(2_000.0));
         Ok(Some(Stats {

@@ -241,11 +241,12 @@ async fn an_acme_client_gets_certificates_from_a_projects_ca_only_with_a_live_bi
 
     // revoke-cert by the ordering account puts it on the CA's CRL.
     let der = tokio_rustls::rustls::pki_types::CertificateDer::from(pems[0].contents.clone());
-    account.revoke(&RevocationRequest { certificate: &der, reason: None }).await.unwrap();
+    account.revoke(&RevocationRequest { certificate: &der, reason: Some(instant_acme::RevocationReason::Superseded) }).await.unwrap();
     let crl = s.router.clone().oneshot(Request::get(format!("/v1/secrets/crl/{id}")).body(Body::empty()).unwrap()).await.unwrap();
     let crl = crl.into_body().collect().await.unwrap().to_bytes();
     let (_, crl) = x509_parser::parse_x509_crl(&crl).unwrap();
-    assert!(crl.iter_revoked_certificates().any(|r| r.raw_serial() == leaf.raw_serial()), "the CRL lists the revoked certificate");
+    let entry = crl.iter_revoked_certificates().find(|r| r.raw_serial() == leaf.raw_serial()).expect("the CRL lists the revoked certificate");
+    assert_eq!(entry.reason_code().map(|(_, r)| r.0), Some(4), "with the reason it was revoked for (superseded)");
     let audit = s.ok(Method::GET, "/audit", None).await;
     let actions: Vec<&str> = audit.as_array().unwrap().iter().filter_map(|e| e["action"].as_str()).collect();
     assert!(actions.contains(&"ca.acme.issue") && actions.contains(&"ca.revoke"), "{actions:?}");
@@ -275,6 +276,10 @@ async fn an_acme_client_gets_certificates_from_a_projects_ca_only_with_a_live_bi
     assert_eq!(order.state().status, OrderStatus::Ready);
     order.finalize().await.unwrap();
     assert!(order.poll_certificate(&fast).await.unwrap().contains("BEGIN CERTIFICATE"));
+    // Turned off, the names it took on the binding's word end at once: the same name is proven again.
+    s.ok(Method::PATCH, &format!("/cas/{id}/acme"), Some(json!({ "pre_authorize": false }))).await;
+    assert_eq!(db_account.new_order(&NewOrder::new(&[dns("primary.db.svc.internal")])).await.unwrap().state().status, OrderStatus::Pending);
+    s.ok(Method::PATCH, &format!("/cas/{id}/acme"), Some(json!({ "pre_authorize": true }))).await;
 
     // The project deleted: its CA issues nothing while it's recoverable (its CRL is still
     // served), and again once it's back.

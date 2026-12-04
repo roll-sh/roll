@@ -117,8 +117,10 @@ pub const RULES: &[Rule] = &[
     Rule { route: "/v1/secrets/audit/key", access: Access::Operator },
     Rule { route: "/v1/secrets/audit/jwks", access: Access::Public("the audit log's digest keys: public, as an export is checked against them offline") },
     // A gateway's link (docs/secrets.md, "Gateways"): only its own token or a workload identity's
-    // login opens it, never a person's session (a WebSocket upgrade is a GET with no CSRF check).
-    Rule { route: "/v1/secrets/gateways/{id}/connect", access: Access::Credential("a gateway's own roll token (rlt_…) or a workload identity's login; the operator's token is refused (403)") },
+    // login opens it, never a person's session (a WebSocket upgrade is a GET with no CSRF check):
+    // the link refuses a session there. A person's token passes the gate (the gateway's token a
+    // project admin made is theirs), checked within their session on the gateway's project.
+    Rule { route: "/v1/secrets/gateways/{id}/connect", access: Access::UserOrCredential("a gateway's own roll token (rlt_…) or a workload identity's login; a session or the operator's token is refused (403)") },
     // A one-time share's link: the value is encrypted with a key only the link holds, and opens
     // a few times at most (docs/secrets.md, "Sharing a value once").
     // A sealed node's unseal (docs/secrets.md, "Starting sealed"): nothing exists to authenticate

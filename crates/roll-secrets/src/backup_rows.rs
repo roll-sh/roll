@@ -147,7 +147,7 @@ pub(crate) const SYNCS: Table = Table {
 };
 
 /// A CA's certificates (`ca_certs`), as its CRL and OCSP read them.
-const CA_CERTS: &[&str] = &["serial", "names", "source", "not_after", "issued_at", "issued_by", "revoked_at", "revoked_by"];
+const CA_CERTS: &[&str] = &["serial", "names", "source", "not_after", "issued_at", "issued_by", "revoked_at", "revoked_by", "reason"];
 
 /// Registrations a backup doesn't carry: their trust names the project they were made in (an AWS
 /// role's ExternalId, a cloud's federated subject), or they hold a token of the server's own (a
