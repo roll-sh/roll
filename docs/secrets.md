@@ -1638,6 +1638,11 @@ binding's environment and folder empty),
 `stored_cloud_key` (a recommendation: a sync that signs in to AWS, Google or Azure with a key
 stored in roll where it could sign in without one; `key` is the sync's id, the detail says what to
 use instead; see "Syncing without a cloud key"),
+`identity_by_name` (a warning: an enabled GitHub Actions identity whose subject and claims pin
+neither `repository_owner_id` nor `repository_id` to a number, so it trusts a repository by name
+only, and a name is registered again by someone else once its owner is renamed or deleted; logins
+still work; `key` is its id, `environment` and `path` empty, the detail the claim to add; see
+"Workload identities (OIDC)"),
 `stale`, then `unread` (nobody revealed, exported, resolved or synced it in 90 days,
 and it's older than that). Each `Finding` names the environment, folder and key where it's set,
 with a detail (the other environments, the reason, the date): never a value, and nothing is
@@ -7435,7 +7440,16 @@ minutes.
   (`https://login.microsoftonline.com/<tenant>/v2.0`), but every project, pipeline and app in it
   shares them, so an identity names one pipeline (`p://acme/shop/deploy`) or service connection
   (`sc://acme/shop/roll-prod`, or Entra's `/eid1/…` subject) exactly, without `*` (see "Azure
-  Pipelines" above). An issuer is that issuer however a token spells it (a trailing slash,
+  Pipelines" above). CircleCI's issuer is one per organization
+  (`https://oidc.circleci.com/org/<organization id>`) and Bitbucket Pipelines' one per workspace
+  (`https://api.bitbucket.org/2.0/workspaces/<workspace>/pipelines-config/identity/oidc`), shared
+  by every project or repository in it, so a CircleCI identity names one project
+  (`org/<org id>/project/<project id>/…`, or v3's `org:<org id>:project:<project id>:…`) and a
+  Bitbucket one starts with one repository's UUID (`{<repository uuid>}:*`). A GitHub identity
+  already names one repository, but by name: Health warns about one whose subject and claims don't
+  pin `repository_owner_id` or `repository_id` too (`identity_by_name`), since a name is
+  registered again by someone else once its owner is renamed or deleted, and the numbers never
+  are. It's a warning; its logins still work. An issuer is that issuer however a token spells it (a trailing slash,
   Google's scheme-less `accounts.google.com`). The rule, and the claims' rules below, are checked
   when an identity is made, restored or enabled, and again at every login before its token is
   verified: one saved before a rule (or before it knew a spelling) is refused with a 403 naming
