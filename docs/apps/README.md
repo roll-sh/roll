@@ -1748,7 +1748,11 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     deployment from before the move brings its variables back as roll apps' own (they win over
     the folder until unset); the folder has roll secrets' own history and rollback. A service
     moved to another project leaves its folders in the old one (named with the old project's
-    secrets it was using). `rolld/tests/secrets.rs::each_service_reads_its_own_folder_and_its_variables_move_there_as_the_caller`.
+    secrets it was using). Deleting a service leaves its folder in every environment as it is:
+    nothing in roll apps deletes a `/services/<id>` folder, because deleting a folder a sync
+    pushes makes that sync delete what it pushed at its target (a Vercel project, AWS Secrets
+    Manager). Deletion comes once roll secrets stops a deleted folder's syncs and keeps the
+    target's values. `rolld/tests/secrets.rs::each_service_reads_its_own_folder_and_its_variables_move_there_as_the_caller`.
   - **Links** (`DATABASE_URL` and the rest) are still roll apps' own links: they're next to become
     per-environment keys in the service's folder, as roll secrets' links are.
 - Reference variables (Railway's): a variable's value may hold `${{ VAR }}` (another of the
