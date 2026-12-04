@@ -203,30 +203,30 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { h
         </fieldset>
       )}
       {!onService && (
-      <Field
-        label="Start from"
-        hint={
-          known ? (
-            <>
-              {known.about}{" "}
-              <a href={known.docs} target="_blank" rel="noreferrer" className="text-accent hover:underline">
-                {known.name}&apos;s MCP docs
-              </a>
-            </>
-          ) : (
-            "A server roll knows fills in its name, URL and sign-in. Every field stays yours to change, and it's reviewed like any other."
-          )
-        }
-      >
-        <select value={from} onChange={(e) => startFrom(e.target.value)} className={`${input} w-full text-[12px]`}>
-          <option value="">Nothing: type it in</option>
-          {KNOWN_SERVERS.map((k) => (
-            <option key={k.id} value={k.id}>
-              {k.name}
-            </option>
-          ))}
-        </select>
-      </Field>
+        <Field
+          label="Start from"
+          hint={
+            known ? (
+              <>
+                {known.about}{" "}
+                <a href={known.docs} target="_blank" rel="noreferrer" className="text-accent hover:underline">
+                  {known.name}&apos;s MCP docs
+                </a>
+              </>
+            ) : (
+              "A server roll knows fills in its name, URL and sign-in. Every field stays yours to change, and it's reviewed like any other."
+            )
+          }
+        >
+          <select value={from} onChange={(e) => startFrom(e.target.value)} className={`${input} w-full text-[12px]`}>
+            <option value="">Nothing: type it in</option>
+            {KNOWN_SERVERS.map((k) => (
+              <option key={k.id} value={k.id}>
+                {k.name}
+              </option>
+            ))}
+          </select>
+        </Field>
       )}
       <div className="grid gap-3 @xl:grid-cols-[minmax(0,14rem)_minmax(0,1fr)]">
         <Field label="Name" hint="Its tools are listed as name__tool. Lowercase letters, digits and -.">
@@ -255,25 +255,25 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { h
         )}
       </div>
       {!onService && (
-      <fieldset className="space-y-2">
-        <legend className="text-[11px] text-subtle">Whose credential a call carries</legend>
-        <div className="flex flex-wrap gap-2">
-          {(
-            [
-              ["shared", "One shared credential", home ? "The project's, the same for every member who reaches it." : "Yours, the same for every caller. Its tools are for the operator's tokens."],
-              ["oauth", "Each person's own sign-in", "Everyone connects their own account there. roll holds no credential of its own."],
-            ] as const
-          ).map(([id, label, what]) => (
-            <label key={id} className={`flex min-w-56 flex-1 cursor-pointer gap-2 rounded-lg border px-3 py-2 transition-colors duration-150 ${auth === id ? "border-line-2 bg-panel" : "border-line"}`}>
-              <input type="radio" name="upstream-auth" checked={auth === id} onChange={() => setAuth(id)} className="mt-0.5" />
-              <span>
-                <span className="block text-[13px] text-fg">{label}</span>
-                <span className="block text-muted">{what}</span>
-              </span>
-            </label>
-          ))}
-        </div>
-      </fieldset>
+      <fieldset   className="space-y-2">
+          <legend className="text-[11px] text-subtle">Whose credential a call carries</legend>
+          <div className="flex flex-wrap gap-2">
+            {(
+              [
+                ["shared", "One shared credential", home ? "The project's, the same for every member who reaches it." : "Yours, the same for every caller. Its tools are for the operator's tokens."],
+                ["oauth", "Each person's own sign-in", "Everyone connects their own account there. roll holds no credential of its own."],
+              ] as const
+            ).map(([id, label, what]) => (
+              <label key={id} className={`flex min-w-56 flex-1 cursor-pointer gap-2 rounded-lg border px-3 py-2 transition-colors duration-150 ${auth === id ? "border-line-2 bg-panel" : "border-line"}`}>
+                <input type="radio" name="upstream-auth" checked={auth === id} onChange={() => setAuth(id)} className="mt-0.5" />
+                <span>
+                  <span className="block text-[13px] text-fg">{label}</span>
+                  <span className="block text-muted">{what}</span>
+                </span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
       )}
       {auth === "shared" || onService ? (
         <div className="grid gap-3 @xl:grid-cols-[minmax(0,12rem)_minmax(0,8rem)_minmax(0,1fr)]">

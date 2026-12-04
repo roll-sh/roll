@@ -133,8 +133,8 @@ func (r *mcpUpstreamResource) Schema(_ context.Context, _ resource.SchemaRequest
 	resp.Schema = schema.Schema{
 		Description: "Another MCP server behind roll's gateway (docs/mcp.md): agents connected to roll list its pinned tools beside roll's, and roll decides, records and limits every call. Registered with the operator's token (a token with admin on mcp registers one without a credential), or in a project with a token of one of its admins. Its limits, and what a stdio server runs, change in place; a new name, URL, auth, project or credential registers it again, and its pins go with the old one. Registering offers nothing yet: a person reviews what it lists and pins it by hash (roll_mcp_upstream_pins, the dashboard, or roll mcp upstream review), and roll_mcp_tool_curation says how each pinned tool is offered.",
 		Attributes: map[string]schema.Attribute{
-			"id":     schema.StringAttribute{Computed: true, Description: "The upstream's id (mcpu_…), what a rule names.", PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
-			"name":   schema.StringAttribute{Required: true, PlanModifiers: replace, Description: "1 to 32 lowercase letters, digits and -: its tools are listed as <name>__<tool>."},
+			"id":   schema.StringAttribute{Computed: true, Description: "The upstream's id (mcpu_…), what a rule names.", PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
+			"name": schema.StringAttribute{Required: true, PlanModifiers: replace, Description: "1 to 32 lowercase letters, digits and -: its tools are listed as <name>__<tool>."},
 			"service": schema.StringAttribute{Optional: true, PlanModifiers: replace,
 				Description: "An MCP server deployed as a roll apps service of project (svc_…), instead of a url: roll reaches it privately through roll apps, so it needs no public address. Only a service its project stands for, checked at every request; registering it with a token also takes read on that apps service."},
 			"service_path": schema.StringAttribute{Optional: true, Computed: true, PlanModifiers: append(replace, stringplanmodifier.UseStateForUnknown()),
