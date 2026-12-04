@@ -1,9 +1,10 @@
 //! Sandboxes in control.db: one row per sandbox (what the owner asked for, what the backend last
-//! said, what's sealed until the backend has it) and its running time per month. A change that
+//! said, what's sealed until the backend has it) and what it was charged per month. A change that
 //! the canvas shows also rewrites the machine's `sandbox` column under a new owner cursor, in the
 //! same transaction, so the `machine` event and the record never disagree.
 
-use super::{Desired, Size};
+use super::{Desired, HourlyCost, SandboxRates, Size};
+use crate::pricing::{Amount, Markup};
 use crate::agents::store::{self as machines, MachineRow};
 use agent_proto::{SandboxInfo, SandboxStatus, StopReason};
 use code_sql::{Conn, OptionalExtension, Row, params};
@@ -14,7 +15,7 @@ CREATE TABLE IF NOT EXISTS agent_sandboxes (
     owner_id TEXT NOT NULL,
     machine_id TEXT NOT NULL,
     name TEXT NOT NULL,
-    -- agent37 | docker
+    -- agent37 | docker | fargate
     backend TEXT NOT NULL,
     -- The backend's id (agent37 instance id, container name) once it made one.
     backend_id TEXT,
@@ -22,7 +23,12 @@ CREATE TABLE IF NOT EXISTS agent_sandboxes (
     cpu INTEGER NOT NULL,
     memory_gb INTEGER NOT NULL,
     disk_gb INTEGER NOT NULL,
-    hourly_cents INTEGER NOT NULL,
+    -- What its provider charges an hour running and stopped (nano-dollars) and roll's markup (%),
+    -- as of the last look: the time to the next look is charged at these. NULL until the first
+    -- look of a sandbox from before prices followed the provider.
+    running_cost_nanos INTEGER,
+    stopped_cost_nanos INTEGER,
+    markup_percent INTEGER,
     -- creating | starting | running | stopped | failed | deleting (agent_proto::SandboxStatus)
     status TEXT NOT NULL,
     -- running | stopped | asleep | deleted: what the owner asked for (asleep: the reconciler
@@ -33,7 +39,7 @@ CREATE TABLE IF NOT EXISTS agent_sandboxes (
     error TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
-    -- Running time is metered up to here; set while the sandbox runs.
+    -- Time is metered up to here; set while the sandbox runs or is stopped (asleep).
     metered_at INTEGER,
     deleted_at INTEGER,
     -- When its machine last did something (a thread running, a command, terminal traffic, a
@@ -59,8 +65,13 @@ CREATE TABLE IF NOT EXISTS agent_sandbox_usage (
     month TEXT NOT NULL,
     owner_id TEXT NOT NULL,
     size TEXT NOT NULL,
-    hourly_cents INTEGER NOT NULL,
     running_ms INTEGER NOT NULL,
+    stopped_ms INTEGER NOT NULL DEFAULT 0,
+    -- What the provider charged roll and what roll charges, in nano-dollars, each look's time at
+    -- the rate of that look. cost_nanos is NULL for a month part of which was charged at roll's
+    -- own price list, from before prices followed the provider (its cost isn't known).
+    cost_nanos INTEGER,
+    price_nanos INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (sandbox_id, month)
 );
 CREATE INDEX IF NOT EXISTS agent_sandbox_usage_owner ON agent_sandbox_usage (owner_id, month);
@@ -75,6 +86,8 @@ pub struct SandboxRow {
     pub backend: String,
     pub backend_id: Option<String>,
     pub size: Size,
+    /// What it's charged an hour, as of the last look.
+    pub rates: Option<SandboxRates>,
     pub status: SandboxStatus,
     pub desired: Desired,
     pub sealed: Option<String>,
@@ -105,7 +118,7 @@ impl SandboxRow {
             backend: self.backend.clone(),
             size: self.size.name.clone(),
             status: self.status,
-            hourly_cents: self.size.hourly_cents,
+            hourly: self.rates.map(|r| r.info()),
             stopped_reason: self.stopped_reason(),
         }
     }
@@ -120,8 +133,9 @@ impl SandboxRow {
     }
 }
 
-const COLS: &str = "id, owner_id, machine_id, name, backend, backend_id, size, cpu, memory_gb, disk_gb, hourly_cents, status, desired, sealed, error, \
-                    created_at, updated_at, metered_at, deleted_at, last_active_at, secrets_by, secrets_from, secrets_dropped, secrets_unset";
+const COLS: &str = "id, owner_id, machine_id, name, backend, backend_id, size, cpu, memory_gb, disk_gb, status, desired, sealed, error, \
+                    created_at, updated_at, metered_at, deleted_at, last_active_at, secrets_by, secrets_from, secrets_dropped, secrets_unset, \
+                    running_cost_nanos, stopped_cost_nanos, markup_percent";
 
 pub(crate) fn status_str(s: SandboxStatus) -> &'static str {
     match s {
@@ -154,20 +168,24 @@ fn row(r: &Row<'_>) -> code_sql::Result<SandboxRow> {
         name: r.get(3)?,
         backend: r.get(4)?,
         backend_id: r.get(5)?,
-        size: Size { name: r.get(6)?, cpu: u(7)?, memory_gb: u(8)?, disk_gb: u(9)?, hourly_cents: u(10)? },
-        status: parse_status(&r.get::<_, String>(11)?),
-        desired: Desired::parse(&r.get::<_, String>(12)?),
-        sealed: r.get(13)?,
-        error: r.get(14)?,
-        created_at: r.get(15)?,
-        updated_at: r.get(16)?,
-        metered_at: r.get(17)?,
-        deleted_at: r.get(18)?,
-        last_active_at: r.get(19)?,
-        secrets_by: r.get(20)?,
-        secrets_from: r.get::<_, Option<String>>(21)?.and_then(|j| serde_json::from_str(&j).ok()),
-        secrets_dropped: r.get(22)?,
-        secrets_unset: r.get(23)?,
+        size: Size { cost: None, ..Size::new(&r.get::<_, String>(6)?, u(7)?, u(8)?, u(9)?) },
+        status: parse_status(&r.get::<_, String>(10)?),
+        desired: Desired::parse(&r.get::<_, String>(11)?),
+        sealed: r.get(12)?,
+        error: r.get(13)?,
+        created_at: r.get(14)?,
+        updated_at: r.get(15)?,
+        metered_at: r.get(16)?,
+        deleted_at: r.get(17)?,
+        last_active_at: r.get(18)?,
+        secrets_by: r.get(19)?,
+        secrets_from: r.get::<_, Option<String>>(20)?.and_then(|j| serde_json::from_str(&j).ok()),
+        secrets_dropped: r.get(21)?,
+        secrets_unset: r.get(22)?,
+        rates: match (r.get::<_, Option<i64>>(23)?, r.get::<_, Option<i64>>(24)?, r.get::<_, Option<i64>>(25)?) {
+            (Some(running), Some(stopped), Some(markup)) => Some(SandboxRates { cost: HourlyCost { running, stopped }, markup: Markup(markup.clamp(0, u32::MAX as i64) as u32) }),
+            _ => None,
+        },
     })
 }
 
@@ -232,6 +250,7 @@ pub struct NewSandbox<'a> {
     pub name: &'a str,
     pub backend: &'a str,
     pub size: &'a Size,
+    pub rates: SandboxRates,
     pub token_hash: &'a str,
     pub sealed: &'a str,
     pub max: u32,
@@ -251,7 +270,7 @@ pub fn create(db: &code_sql::Db, n: &NewSandbox<'_>) -> code_sql::Result<Created
             return Ok(Created::TooManyMachines);
         }
         c.execute(
-            &format!("INSERT INTO agent_sandboxes ({COLS}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'creating', 'running', ?, NULL, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL)"),
+            &format!("INSERT INTO agent_sandboxes ({COLS}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'creating', 'running', ?, NULL, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, ?, ?, ?)"),
             params![
                 n.id,
                 n.owner_id,
@@ -262,13 +281,15 @@ pub fn create(db: &code_sql::Db, n: &NewSandbox<'_>) -> code_sql::Result<Created
                 n.size.cpu as i64,
                 n.size.memory_gb as i64,
                 n.size.disk_gb as i64,
-                n.size.hourly_cents as i64,
                 n.sealed,
                 now,
                 now,
                 now,
                 n.secrets_by,
-                n.secrets_from.map(|f| serde_json::to_string(f).unwrap_or_default())
+                n.secrets_from.map(|f| serde_json::to_string(f).unwrap_or_default()),
+                n.rates.cost.running,
+                n.rates.cost.stopped,
+                n.rates.markup.0 as i64
             ],
         )?;
         let s = get(c, n.id)?.expect("just inserted");
@@ -277,19 +298,31 @@ pub fn create(db: &code_sql::Db, n: &NewSandbox<'_>) -> code_sql::Result<Created
     })
 }
 
-/// Add `[from, to)` of running time to the sandbox's months, once its daemon has connected: a
-/// sandbox that never reached roll was of no use, so its running time isn't billed (the caller
-/// still moves `metered_at` on, so the wait isn't billed when it connects later).
-fn meter(c: &Conn<'_>, s: &SandboxRow, from: i64, to: i64) -> code_sql::Result<()> {
+/// Charge `[from, to)` to the sandbox's months as what the last look found it doing (running, or
+/// stopped: the provider's charge for its disk), at the rates of that look (`now`'s for a sandbox
+/// that had none; with neither, nothing). Only once its daemon has connected: a sandbox that never reached roll was of no
+/// use, so it isn't billed (the caller still moves `metered_at` on, so the wait isn't billed when
+/// it connects later).
+fn meter(c: &Conn<'_>, s: &SandboxRow, now: Option<SandboxRates>, from: i64, to: i64) -> code_sql::Result<()> {
+    let Some(rates) = s.rates.or(now) else { return Ok(()) };
+    let (rate, running) = match s.status {
+        SandboxStatus::Running => (rates.running(), true),
+        SandboxStatus::Stopped => (rates.stopped(), false),
+        _ => return Ok(()),
+    };
     let connected = c.query_row("SELECT 1 FROM agent_machines WHERE id = ? AND last_seen IS NOT NULL", [&s.machine_id], |_| Ok(())).optional()?.is_some();
     if !connected {
         return Ok(());
     }
     for (month, ms) in super::split_by_month(from, to) {
+        let Amount { cost, price } = rate.over(ms);
+        let (running_ms, stopped_ms) = if running { (ms, 0) } else { (0, ms) };
         c.execute(
-            "INSERT INTO agent_sandbox_usage (sandbox_id, month, owner_id, size, hourly_cents, running_ms) VALUES (?, ?, ?, ?, ?, ?) \
-             ON CONFLICT (sandbox_id, month) DO UPDATE SET running_ms = agent_sandbox_usage.running_ms + excluded.running_ms",
-            params![s.id, month, s.owner_id, s.size.name.as_str(), s.size.hourly_cents as i64, ms],
+            "INSERT INTO agent_sandbox_usage (sandbox_id, month, owner_id, size, running_ms, stopped_ms, cost_nanos, price_nanos) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (sandbox_id, month) DO UPDATE SET running_ms = agent_sandbox_usage.running_ms + excluded.running_ms, \
+             stopped_ms = agent_sandbox_usage.stopped_ms + excluded.stopped_ms, cost_nanos = agent_sandbox_usage.cost_nanos + excluded.cost_nanos, \
+             price_nanos = agent_sandbox_usage.price_nanos + excluded.price_nanos",
+            params![s.id, month, s.owner_id, s.size.name.as_str(), running_ms, stopped_ms, cost, price],
         )?;
     }
     Ok(())
@@ -305,9 +338,10 @@ pub struct Observed<'a> {
     pub unseal: bool,
 }
 
-/// Record what the backend says, meter running time up to `now`, and sync the machine when what
-/// the canvas shows changed: the sandbox, and the machine to publish (if it changed).
-pub fn observe(db: &code_sql::Db, id: &str, o: &Observed<'_>, now: i64) -> code_sql::Result<Option<(SandboxRow, Option<MachineRow>)>> {
+/// Record what the backend says, meter its time up to `now`, take `rates` as what it's charged from
+/// now on, and sync the machine when what the canvas shows changed: the sandbox, and the machine
+/// to publish (if it changed).
+pub fn observe(db: &code_sql::Db, id: &str, o: &Observed<'_>, rates: SandboxRates, now: i64) -> code_sql::Result<Option<(SandboxRow, Option<MachineRow>)>> {
     db.write(|c| {
         let Some(s) = get(c, id)? else { return Ok(None) };
         if s.deleted_at.is_some() {
@@ -318,16 +352,28 @@ pub fn observe(db: &code_sql::Db, id: &str, o: &Observed<'_>, now: i64) -> code_
         if let Some(from) = s.metered_at
             && from < now
         {
-            meter(c, &s, from, now)?;
+            meter(c, &s, Some(rates), from, now)?;
         }
-        let metered_at = (status == SandboxStatus::Running).then_some(now.max(s.metered_at.unwrap_or(0)));
-        let changed = status != s.status || o.error != s.error.as_deref();
+        let metered_at = matches!(status, SandboxStatus::Running | SandboxStatus::Stopped).then_some(now.max(s.metered_at.unwrap_or(0)));
+        let changed = status != s.status || o.error != s.error.as_deref() || s.rates != Some(rates);
         // Coming up is activity: its idle window starts once it runs, however long it took.
         let active = if status == SandboxStatus::Running && s.status != SandboxStatus::Running { Some(now.max(s.last_active_at.unwrap_or(0))) } else { s.last_active_at };
         c.execute(
             "UPDATE agent_sandboxes SET status = ?, error = ?, metered_at = ?, updated_at = ?, backend_id = COALESCE(?, backend_id), \
-             sealed = CASE WHEN ? THEN NULL ELSE sealed END, last_active_at = ? WHERE id = ?",
-            params![status_str(status), o.error, metered_at, if changed { now } else { s.updated_at }, o.backend_id, o.unseal, active, id],
+             sealed = CASE WHEN ? THEN NULL ELSE sealed END, last_active_at = ?, running_cost_nanos = ?, stopped_cost_nanos = ?, markup_percent = ? WHERE id = ?",
+            params![
+                status_str(status),
+                o.error,
+                metered_at,
+                if changed { now } else { s.updated_at },
+                o.backend_id,
+                o.unseal,
+                active,
+                rates.cost.running,
+                rates.cost.stopped,
+                rates.markup.0 as i64,
+                id
+            ],
         )?;
         let s = get(c, id)?.expect("still there");
         let m = if changed { sync_machine(c, &s)? } else { None };
@@ -351,9 +397,18 @@ pub fn set_desired(db: &code_sql::Db, owner_id: &str, id: &str, desired: Desired
             _ => s.status,
         };
         let active = if desired == Desired::Running { Some(now) } else { s.last_active_at };
+        // Leaving the state the last look found (deleting, or starting from stopped): its time so
+        // far is charged as that, and none after until a look sees it again.
+        let mut metered_at = s.metered_at;
+        if status != s.status
+            && let Some(from) = metered_at.take()
+            && from < now
+        {
+            meter(c, &s, None, from, now)?;
+        }
         c.execute(
-            "UPDATE agent_sandboxes SET desired = ?, status = ?, updated_at = ?, last_active_at = ? WHERE id = ?",
-            params![desired.as_str(), status_str(status), now, active, id],
+            "UPDATE agent_sandboxes SET desired = ?, status = ?, updated_at = ?, last_active_at = ?, metered_at = ? WHERE id = ?",
+            params![desired.as_str(), status_str(status), now, active, metered_at, id],
         )?;
         let was = s.info();
         let s = get(c, id)?.expect("still there");
@@ -408,9 +463,9 @@ pub fn unsleep(db: &code_sql::Db, id: &str) -> code_sql::Result<()> {
     Ok(())
 }
 
-/// The backend deleted it: meter the last of its running time, mark it deleted and revoke its
-/// machine. The cursor of the machine's removal, if it was still live.
-pub fn deleted(db: &code_sql::Db, id: &str, now: i64) -> code_sql::Result<Option<u64>> {
+/// The backend deleted it: meter the last of its time, mark it deleted and revoke its machine. The
+/// cursor of the machine's removal, if it was still live.
+pub fn deleted(db: &code_sql::Db, id: &str, rates: SandboxRates, now: i64) -> code_sql::Result<Option<u64>> {
     db.write(|c| {
         let Some(s) = get(c, id)? else { return Ok(None) };
         if s.deleted_at.is_some() {
@@ -419,7 +474,7 @@ pub fn deleted(db: &code_sql::Db, id: &str, now: i64) -> code_sql::Result<Option
         if let Some(from) = s.metered_at
             && from < now
         {
-            meter(c, &s, from, now)?;
+            meter(c, &s, Some(rates), from, now)?;
         }
         c.execute(
             "UPDATE agent_sandboxes SET deleted_at = ?, updated_at = ?, metered_at = NULL, sealed = NULL, status = 'deleting' WHERE id = ?",
@@ -442,19 +497,22 @@ pub fn machine_revoked(db: &code_sql::Db, machine_id: &str) -> code_sql::Result<
     Ok(db.query_row("SELECT 1 FROM agent_machines WHERE id = ? AND revoked_at IS NULL", [machine_id], |_| Ok(())).optional()?.is_none())
 }
 
-/// One sandbox's running time in a month.
+/// One sandbox's month: its time, what the provider charged roll for it (`None` when part of the
+/// month was charged at roll's own old prices) and what it's charged (nano-dollars).
 #[derive(Clone, Debug)]
 pub struct UsageRow {
     pub sandbox_id: String,
     pub name: Option<String>,
     pub size: String,
-    pub hourly_cents: u32,
     pub running_ms: i64,
+    pub stopped_ms: i64,
+    pub cost_nanos: Option<i64>,
+    pub price_nanos: i64,
 }
 
 pub fn usage(db: &code_sql::Db, owner_id: &str, month: &str) -> code_sql::Result<Vec<UsageRow>> {
     db.query(
-        "SELECT u.sandbox_id, s.name, u.size, u.hourly_cents, u.running_ms FROM agent_sandbox_usage u \
+        "SELECT u.sandbox_id, s.name, u.size, u.running_ms, u.stopped_ms, u.cost_nanos, u.price_nanos FROM agent_sandbox_usage u \
          LEFT JOIN agent_sandboxes s ON s.id = u.sandbox_id WHERE u.owner_id = ? AND u.month = ? ORDER BY u.sandbox_id",
         [owner_id, month],
         |r| {
@@ -462,8 +520,10 @@ pub fn usage(db: &code_sql::Db, owner_id: &str, month: &str) -> code_sql::Result
                 sandbox_id: r.get(0)?,
                 name: r.get(1)?,
                 size: r.get(2)?,
-                hourly_cents: r.get::<_, i64>(3)?.clamp(0, u32::MAX as i64) as u32,
-                running_ms: r.get(4)?,
+                running_ms: r.get(3)?,
+                stopped_ms: r.get(4)?,
+                cost_nanos: r.get(5)?,
+                price_nanos: r.get(6)?,
             })
         },
     )

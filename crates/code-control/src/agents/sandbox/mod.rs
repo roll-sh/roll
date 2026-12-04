@@ -8,6 +8,10 @@
 //!   makes the backend match, syncs what it reports into the sandbox and its machine (a `machine`
 //!   event), and meters running time for billing. It runs on the node holding the lease
 //!   `agents:<owner id>`, like everything else of the owner's agents (docs/code/cluster.md).
+//! - A sandbox costs what its provider charges roll for it plus roll's markup
+//!   ([`crate::pricing`]; docs/code/agents.md, "Metering"): each backend says what an hour of a
+//!   size costs ([`SandboxBackend::hourly_cost`]), from the provider's rates ([`ResourceRates`]),
+//!   and the reconciler charges each look's time at the rate then.
 //! - Sandboxes run only while their agents work ([`wake`]): the reconciler puts one to sleep
 //!   (stops it) when its machine has been idle for `idle_stop`, and a command to it wakes it.
 //! - What a sandbox needs to start (its machine token and the provider env the owner gave) is
@@ -30,6 +34,8 @@ mod reconcile;
 pub mod store;
 mod wake;
 
+use crate::pricing::{self, Markup, Rate};
+use agent_proto::{HourlyPrice, SandboxPrice};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -39,20 +45,112 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::sync::Notify;
 
-/// A size owners pick, and its price.
+/// A size owners pick.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Size {
     pub name: String,
     pub cpu: u32,
     pub memory_gb: u32,
     pub disk_gb: u32,
-    /// What it costs per running hour, in US cents.
-    pub hourly_cents: u32,
+    /// What a running hour of it costs the operator (nano-dollars), when they said
+    /// (`ROLL_SANDBOX_SIZES`): it wins over the backend's rates.
+    #[serde(skip)]
+    pub cost: Option<i64>,
 }
 
 impl Size {
-    fn new(name: &str, cpu: u32, memory_gb: u32, disk_gb: u32, hourly_cents: u32) -> Size {
-        Size { name: name.into(), cpu, memory_gb, disk_gb, hourly_cents }
+    pub fn new(name: &str, cpu: u32, memory_gb: u32, disk_gb: u32) -> Size {
+        Size { name: name.into(), cpu, memory_gb, disk_gb, cost: None }
+    }
+
+    fn same_shape(&self, other: &Size) -> bool {
+        (self.cpu, self.memory_gb, self.disk_gb) == (other.cpu, other.memory_gb, other.disk_gb)
+    }
+}
+
+/// What a provider charges per hour for each resource of a sandbox, in nano-dollars
+/// (`ROLL_SANDBOX_RATES`; the backends' built-in ones are theirs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResourceRates {
+    pub vcpu: i64,
+    pub memory_gb: i64,
+    /// A GB of disk while it runs.
+    pub disk_gb: i64,
+    /// A GB of disk while it's stopped or asleep (zero where the provider keeps nothing).
+    pub disk_gb_stopped: i64,
+}
+
+/// A price a month (730 hours, as agent37 and AWS count one) as one an hour, in nano-dollars.
+const fn per_month(usd_millionths: i64) -> i64 {
+    (usd_millionths * 1000 * 2 + 730) / (730 * 2)
+}
+
+impl ResourceRates {
+    /// agent37's Sandbox API, `default` instances: $0.80 a vCPU, $0.70 a GB of memory and $0.09
+    /// a GB of disk per 730-hour month, metered by the minute; stopped or asleep, the disk alone.
+    /// Their pricing page and billing docs (agent37.com/pricing, agent37.com/docs/agents-api/billing),
+    /// read 2026-12-04 ("checked October 21, 2026"). Their API reports what was billed only a day
+    /// at a time (`GET /v1/usage`) and no instance's rate, so the rates are kept here.
+    pub const AGENT37: ResourceRates = ResourceRates { vcpu: per_month(800_000), memory_gb: per_month(700_000), disk_gb: per_month(90_000), disk_gb_stopped: per_month(90_000) };
+
+    /// `vcpu=0.0011,memory_gb=0.00096,disk_gb=0.00012,disk_gb_stopped=0.00012`: US dollars an
+    /// hour; `vcpu` and `memory_gb` are needed, a disk rate left out is zero.
+    pub fn parse(s: &str) -> anyhow::Result<ResourceRates> {
+        const FORM: &str = "expected vcpu=USD,memory_gb=USD[,disk_gb=USD][,disk_gb_stopped=USD], dollars an hour";
+        let mut r = ResourceRates::default();
+        let (mut vcpu, mut memory) = (false, false);
+        for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let (k, v) = part.split_once('=').ok_or_else(|| anyhow::anyhow!("{part:?}: {FORM}"))?;
+            let n = crate::pricing::parse_decimal(v, crate::pricing::NANOS_PER_USD).ok_or_else(|| anyhow::anyhow!("{k}: {v:?} isn't an amount of dollars"))?;
+            match k.trim() {
+                "vcpu" => (r.vcpu, vcpu) = (n, true),
+                "memory_gb" => (r.memory_gb, memory) = (n, true),
+                "disk_gb" => r.disk_gb = n,
+                "disk_gb_stopped" => r.disk_gb_stopped = n,
+                other => anyhow::bail!("{other} isn't a rate: {FORM}"),
+            }
+        }
+        if !(vcpu && memory) {
+            anyhow::bail!("{FORM}");
+        }
+        Ok(r)
+    }
+
+    /// An hour of `size` as it asks: each resource at its rate.
+    pub fn of(&self, size: &Size) -> HourlyCost {
+        let disk = size.disk_gb as i64;
+        HourlyCost { running: self.vcpu * size.cpu as i64 + self.memory_gb * size.memory_gb as i64 + self.disk_gb * disk, stopped: self.disk_gb_stopped * disk }
+    }
+}
+
+/// What the provider charges roll for an hour of a sandbox, in nano-dollars.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HourlyCost {
+    pub running: i64,
+    /// Stopped or asleep.
+    pub stopped: i64,
+}
+
+/// What a sandbox is charged an hour: the provider's cost and roll's markup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SandboxRates {
+    pub cost: HourlyCost,
+    pub markup: Markup,
+}
+
+impl SandboxRates {
+    pub fn running(&self) -> Rate {
+        Rate { cost: self.cost.running, markup: self.markup }
+    }
+
+    pub fn stopped(&self) -> Rate {
+        Rate { cost: self.cost.stopped, markup: self.markup }
+    }
+
+    /// As the API and the canvas show it.
+    pub fn info(&self) -> SandboxPrice {
+        let hour = |r: Rate| HourlyPrice { cost_usd: pricing::usd(r.cost), price_usd: pricing::usd(r.price()) };
+        SandboxPrice { markup_percent: self.markup.0, running: hour(self.running()), stopped: hour(self.stopped()) }
     }
 }
 
@@ -99,6 +197,11 @@ pub struct SandboxConfig {
     pub backend: Option<BackendConfig>,
     /// What owners may pick from; the first is the default.
     pub sizes: Vec<Size>,
+    /// The provider's rates, in place of the backend's built-in ones (`ROLL_SANDBOX_RATES`; needed
+    /// on Fargate in a region roll has none for).
+    pub rates: Option<ResourceRates>,
+    /// roll's markup on what the provider charges (`ROLL_SANDBOX_MARKUP_PERCENT`, 20).
+    pub markup: Markup,
     /// Sandboxes one owner may have.
     pub max_per_owner: u32,
     /// How often an owner's reconciler looks at the backend (and meters).
@@ -143,6 +246,8 @@ impl Default for SandboxConfig {
         SandboxConfig {
             backend: None,
             sizes: default_sizes(),
+            rates: None,
+            markup: Markup::default(),
             max_per_owner: 5,
             reconcile_every: Duration::from_secs(30),
             create_timeout: Duration::from_secs(15 * 60),
@@ -171,25 +276,35 @@ fn parse_duration(s: &str) -> Option<Duration> {
     Some(Duration::from_secs(secs))
 }
 
-/// 3¢ an hour for the 2 vCPU / 4 GB, and the larger agent37 shapes.
+/// The 2 vCPU / 4 GB, and the larger agent37 shapes.
 pub fn default_sizes() -> Vec<Size> {
-    vec![Size::new("standard", 2, 4, 8, 3), Size::new("large", 4, 8, 16, 6), Size::new("xlarge", 4, 16, 32, 10)]
+    vec![Size::new("standard", 2, 4, 8), Size::new("large", 4, 8, 16), Size::new("xlarge", 4, 16, 32)]
 }
 
-/// `name=cpu:memory_gb:disk_gb:hourly_cents,…`.
+/// `name=cpu:memory_gb:disk_gb[:cost],…`: `cost` is what a running hour of it costs the operator,
+/// in US cents (decimals allowed: `0.5`).
 pub fn parse_sizes(s: &str) -> anyhow::Result<Vec<Size>> {
+    const FORM: &str = "expected name=cpu:memory_gb:disk_gb[:cost], cost in cents an hour";
     let mut out: Vec<Size> = Vec::new();
     for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-        let (name, rest) = part.split_once('=').ok_or_else(|| anyhow::anyhow!("size {part:?}: expected name=cpu:memory_gb:disk_gb:hourly_cents"))?;
-        let n: Vec<u32> = rest.split(':').map(|x| x.trim().parse::<u32>()).collect::<Result<_, _>>().map_err(|_| anyhow::anyhow!("size {part:?}: numbers expected"))?;
+        let (name, rest) = part.split_once('=').ok_or_else(|| anyhow::anyhow!("size {part:?}: {FORM}"))?;
+        let fields: Vec<&str> = rest.split(':').map(str::trim).collect();
+        if !(3..=4).contains(&fields.len()) {
+            anyhow::bail!("size {part:?}: {FORM}");
+        }
+        let n: Vec<u32> = fields[..3].iter().map(|x| x.parse::<u32>()).collect::<Result<_, _>>().map_err(|_| anyhow::anyhow!("size {part:?}: numbers expected"))?;
+        let cost = match fields.get(3) {
+            None => None,
+            Some(c) => Some(pricing::parse_decimal(c, pricing::NANOS_PER_USD / 100).ok_or_else(|| anyhow::anyhow!("size {part:?}: {c:?} isn't an amount of cents"))?),
+        };
         let name = name.trim();
-        if n.len() != 4 || n[0] == 0 || n[1] == 0 || name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-            anyhow::bail!("size {part:?}: expected name=cpu:memory_gb:disk_gb:hourly_cents");
+        if n[0] == 0 || n[1] == 0 || name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            anyhow::bail!("size {part:?}: {FORM}");
         }
         if out.iter().any(|s| s.name == name) {
             anyhow::bail!("size {name} is named twice");
         }
-        out.push(Size::new(name, n[0], n[1], n[2], n[3]));
+        out.push(Size { cost, ..Size::new(name, n[0], n[1], n[2]) });
     }
     if out.is_empty() {
         anyhow::bail!("no sizes");
@@ -206,8 +321,9 @@ impl SandboxConfig {
     ///   `ROLL_SANDBOX_DOCKER_NETWORK` (default: `roll-sandboxes`, made on first use),
     ///   `ROLL_SANDBOX_DOCKER_HOST_GATEWAY` (`1`: `host.docker.internal`), `ROLL_SANDBOX_DOCKER_DISK_LIMIT`
     ///   (`1`: `--storage-opt size=`)
-    /// - `ROLL_SANDBOX_SIZES` (`name=cpu:memory_gb:disk_gb:hourly_cents,…`), `ROLL_SANDBOX_MAX_PER_OWNER`,
-    ///   `ROLL_SANDBOX_API_URL`
+    /// - `ROLL_SANDBOX_SIZES` (`name=cpu:memory_gb:disk_gb[:cost],…`, cost in cents a running
+    ///   hour), `ROLL_SANDBOX_MAX_PER_OWNER`, `ROLL_SANDBOX_API_URL`
+    /// - `ROLL_SANDBOX_RATES` (the provider's, [`ResourceRates::parse`]), `ROLL_SANDBOX_MARKUP_PERCENT` (`20`)
     /// - `ROLL_SANDBOX_IDLE_STOP` (`5m`; `0` keeps sandboxes up), `ROLL_SANDBOX_WAKE_TIMEOUT` (`180s`):
     ///   seconds, or with `s`, `m` or `h`
     pub fn from_env() -> anyhow::Result<SandboxConfig> {
@@ -255,6 +371,12 @@ impl SandboxConfig {
         };
         if let Some(s) = get("ROLL_SANDBOX_SIZES") {
             c.sizes = parse_sizes(&s).map_err(|e| anyhow::anyhow!("ROLL_SANDBOX_SIZES: {e}"))?;
+        }
+        if let Some(r) = get("ROLL_SANDBOX_RATES") {
+            c.rates = Some(ResourceRates::parse(&r).map_err(|e| anyhow::anyhow!("ROLL_SANDBOX_RATES: {e}"))?);
+        }
+        if let Some(m) = get("ROLL_SANDBOX_MARKUP_PERCENT") {
+            c.markup = Markup::parse(&m).ok_or_else(|| anyhow::anyhow!("ROLL_SANDBOX_MARKUP_PERCENT is a whole number of percent up to 1000, not {m:?}"))?;
         }
         if let Some(n) = get("ROLL_SANDBOX_MAX_PER_OWNER") {
             c.max_per_owner = n.parse().map_err(|_| anyhow::anyhow!("ROLL_SANDBOX_MAX_PER_OWNER is a number"))?;
@@ -348,6 +470,8 @@ pub struct Tagged {
 pub trait SandboxBackend: Send + Sync {
     /// `agent37`, `docker` or `fargate` (`SandboxInfo.backend`).
     fn name(&self) -> &'static str;
+    /// What the provider charges roll for an hour of a sandbox of `size`, running and stopped.
+    fn hourly_cost(&self, size: &Size) -> HourlyCost;
     /// Create sandbox `spec.id` and start it: the backend's id for it. If it exists already (a
     /// create whose answer was lost), its id.
     async fn create(&self, spec: &SandboxSpec) -> Result<String, BackendError>;
@@ -375,6 +499,9 @@ pub trait SandboxBackend: Send + Sync {
 /// Sandboxes' live state on this node: the backend and the owners' reconcilers.
 pub struct Sandboxes {
     pub(crate) backend: Option<Arc<dyn SandboxBackend>>,
+    /// The sizes on offer (what the operator said they cost) and roll's markup.
+    sizes: Vec<Size>,
+    markup: Markup,
     reconcilers: Mutex<HashMap<String, Arc<Reconciler>>>,
     /// One look at a sandbox at a time (the reconciler's, the sweep's, or a request's).
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -398,19 +525,30 @@ impl Sandboxes {
     pub fn new(config: &SandboxConfig) -> anyhow::Result<Sandboxes> {
         let backend: Option<Arc<dyn SandboxBackend>> = match &config.backend {
             None => None,
-            Some(BackendConfig::Agent37(c)) => Some(Arc::new(agent37::Agent37::new(c.clone())?)),
-            Some(BackendConfig::Docker(c)) => Some(Arc::new(docker::Docker::new(c.clone()))),
+            Some(BackendConfig::Agent37(c)) => Some(Arc::new(agent37::Agent37::new(c.clone(), config.rates.unwrap_or(ResourceRates::AGENT37))?)),
+            Some(BackendConfig::Docker(c)) => Some(Arc::new(docker::Docker::new(c.clone(), config.rates))),
             Some(BackendConfig::External(b)) => Some(b.0.clone()),
             Some(BackendConfig::Fargate) => {
                 anyhow::bail!("ROLL_SANDBOX_BACKEND=fargate runs sandboxes as Fargate tasks: it needs ROLL_CODE_RUNNER=fargate and its settings")
             }
         };
-        Ok(Sandboxes { backend, reconcilers: Mutex::default(), locks: Mutex::default(), sweeping: AtomicBool::new(false), stopped_links: Mutex::default() })
+        Ok(Sandboxes { backend, sizes: config.sizes.clone(), markup: config.markup, reconcilers: Mutex::default(), locks: Mutex::default(), sweeping: AtomicBool::new(false), stopped_links: Mutex::default() })
     }
 
     /// `agent37` or `docker`; `None` when sandboxes are off.
     pub fn backend_name(&self) -> Option<&'static str> {
         self.backend.as_ref().map(|b| b.name())
+    }
+
+    /// What a sandbox of `size` is charged an hour now: what the operator said a running hour of
+    /// that size costs them, else what the backend's provider charges (nothing with sandboxes
+    /// off), plus roll's markup.
+    pub fn rates(&self, size: &Size) -> SandboxRates {
+        let mut cost = self.backend.as_ref().map(|b| b.hourly_cost(size)).unwrap_or_default();
+        if let Some(stated) = self.sizes.iter().find(|s| s.name == size.name && s.same_shape(size)).and_then(|s| s.cost) {
+            cost.running = stated;
+        }
+        SandboxRates { cost, markup: self.markup }
     }
 
     fn lock(&self, sandbox_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -438,18 +576,6 @@ pub fn split_by_month(from: i64, to: i64) -> Vec<(String, i64)> {
     out
 }
 
-/// What `running_ms` of a size priced at `hourly_cents` costs, in US dollars: hours × cents / 100.
-pub fn price_usd(running_ms: i64, hourly_cents: u32) -> f64 {
-    // ms × cents is exact in i128; one division keeps whole hours at whole cents.
-    (running_ms.max(0) as i128 * hourly_cents as i128) as f64 / 360_000_000.0
-}
-
-/// A dollar amount as the API shows it: to a hundredth of a cent, so short runs at a few cents an
-/// hour don't round to nothing.
-pub fn round_usd(usd: f64) -> f64 {
-    (usd * 10_000.0).round() / 10_000.0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,27 +587,32 @@ mod tests {
         assert_eq!(split_by_month(t(2026, 1, 31, 23), t(2026, 2, 1, 2)), vec![("2026-01".into(), 3_600_000), ("2026-02".into(), 7_200_000)]);
         assert_eq!(split_by_month(t(2026, 12, 31, 0), t(2027, 1, 1, 1)), vec![("2026-12".into(), 86_400_000), ("2027-01".into(), 3_600_000)]);
         assert_eq!(split_by_month(t(2026, 5, 1, 0), t(2026, 5, 1, 0)), vec![]);
-        // Running time is priced by the hour.
-        let hour = 3_600_000;
-        assert_eq!(round_usd(price_usd(hour, 3)), 0.03);
-        assert_eq!(round_usd(price_usd(hour * 3 / 2, 3)), 0.045);
-        assert_eq!(round_usd(price_usd(730 * hour, 10)), 73.0);
-        assert_eq!(price_usd(-1, 3), 0.0);
-        assert_eq!(default_sizes()[0], Size::new("standard", 2, 4, 8, 3));
     }
 
     #[test]
     fn sizes_and_env_config() {
-        let s = parse_sizes("small=2:4:8:3, big=4:16:32:10").unwrap();
-        assert_eq!(s[1], Size::new("big", 4, 16, 32, 10));
-        for bad in ["", "x=1:2:3", "x=0:2:3:4", "=1:2:3:4", "a=1:1:1:1,a=1:1:1:1", "a b=1:1:1:1"] {
+        // A size's cost is the operator's, in cents a running hour; without one the backend's.
+        let s = parse_sizes("small=2:4:8:0.36, big=4:16:32").unwrap();
+        assert_eq!((s[0].cost, s[1].cost), (Some(3_600_000), None));
+        for bad in ["", "x=1:2", "x=0:2:3:4", "=1:2:3:4", "a=1:1:1:1,a=1:1:1:1", "a b=1:1:1:1", "x=1:2:3:-1", "x=1:2:3:4:5"] {
             assert!(parse_sizes(bad).is_err(), "{bad}");
+        }
+        // agent37's rates: the standard size is $5.12 a 730-hour month running, its disk $0.72.
+        let a = ResourceRates::AGENT37.of(&default_sizes()[0]);
+        assert_eq!((a.running, a.stopped), (7_013_700, 986_304));
+        let r = ResourceRates::parse("vcpu=0.03238, memory_gb=0.00356, disk_gb=0.000111").unwrap();
+        assert_eq!((r.vcpu, r.memory_gb, r.disk_gb, r.disk_gb_stopped), (32_380_000, 3_560_000, 111_000, 0));
+        for bad in ["vcpu=1", "vcpu=1,memory_gb=x", "vcpu=1,memory_gb=1,gpu=1"] {
+            assert!(ResourceRates::parse(bad).is_err(), "{bad}");
         }
         let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
         assert!(SandboxConfig::from_lookup(env(&[])).unwrap().backend.is_none());
         let c = SandboxConfig::from_lookup(env(&[("ROLL_AGENT37_API_KEY", "sk_live_x"), ("ROLL_SANDBOX_MAX_PER_OWNER", "2")])).unwrap();
         assert!(matches!(c.backend, Some(BackendConfig::Agent37(_))));
-        assert_eq!(c.max_per_owner, 2);
+        assert_eq!((c.max_per_owner, c.markup, c.rates), (2, Markup(20), None));
+        let c = SandboxConfig::from_lookup(env(&[("ROLL_SANDBOX_MARKUP_PERCENT", "35"), ("ROLL_SANDBOX_RATES", "vcpu=0.001,memory_gb=0.001")])).unwrap();
+        assert_eq!((c.markup, c.rates.map(|r| r.vcpu)), (Markup(35), Some(1_000_000)));
+        assert!(SandboxConfig::from_lookup(env(&[("ROLL_SANDBOX_MARKUP_PERCENT", "20%")])).is_err());
         // The key never shows in Debug output.
         assert!(!format!("{c:?}").contains("sk_live_x"));
         let c = SandboxConfig::from_lookup(env(&[("ROLL_SANDBOX_BACKEND", "docker"), ("ROLL_SANDBOX_RUNTIME", "runsc")])).unwrap();

@@ -665,6 +665,12 @@
  },
  "agents_get_sandbox_usage": {
   "properties": {
+   "markup_percent": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
    "month": {
     "type": [
      "string",
@@ -685,6 +691,18 @@
    },
    "totals": {
     "properties": {
+     "cost_usd": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "markup_usd": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
      "price_usd": {
       "type": [
        "number",
@@ -698,6 +716,18 @@
       ]
      },
      "running_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "stopped_hours": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "stopped_ms": {
       "type": [
        "number",
        "null"
@@ -748,6 +778,12 @@
  "agents_list_sandboxes": {
   "properties": {
    "backend": {},
+   "markup_percent": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
    "max": {
     "type": [
      "number",
@@ -775,9 +811,14 @@
         "null"
        ]
       },
-      "hourly_cents": {
+      "hourly": {
+       "properties": {
+        "markup_percent": {},
+        "running": {},
+        "stopped": {}
+       },
        "type": [
-        "number",
+        "object",
         "null"
        ]
       },
