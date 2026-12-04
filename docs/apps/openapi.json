@@ -1819,7 +1819,7 @@
     },
     "/v1/apps/services/{id}": {
       "delete": {
-        "description": "Answers 204: the service stops (pending deploys cancelled, instances removed) and is hidden, kept 48 hours for a restore with its environments, volumes, images, backups, domains, links and name; every other route of it is a 404. A deleted service's `DELETE` deletes it for good now (frees its name); the prune sweep does after 48 hours.",
+        "description": "Answers 204: the service stops (pending deploys cancelled, instances removed) and is hidden, kept 48 hours for a restore with its environments, volumes, images, backups, domains, links and name; every other route of it is a 404. A deleted service's `DELETE` deletes it for good now (frees its name; its roll secrets folders as the caller); the prune sweep does after 48 hours (its folders as whoever deleted it). For good, when it had folders: 200 `{secrets: {deleted: [env], kept: [{environment, kept}]}}`, `kept` a folder the caller may not delete and why (the service goes either way).",
         "operationId": "deleteServicesId",
         "parameters": [
           {
@@ -1833,7 +1833,7 @@
         ],
         "responses": {
           "204": {
-            "description": "204: the service stops (pending deploys cancelled, instances removed) and is hidden, kept 48 hours for a restore with its environments, volumes, images, backups, domains, links and name; every other route of it is a 404. A deleted service's `DELETE` deletes it for good now (frees its name); the prune sweep does after 48 hours"
+            "description": "204: the service stops (pending deploys cancelled, instances removed) and is hidden, kept 48 hours for a restore with its environments, volumes, images, backups, domains, links and name; every other route of it is a 404. A deleted service's `DELETE` deletes it for good now (frees its name; its roll secrets folders as the caller); the prune sweep does after 48 hours (its folders as whoever deleted it). For good, when it had folders: 200 `{secrets: {deleted: [env], kept: [{environment, kept}]}}`, `kept` a folder the caller may not delete and why (the service goes either way)"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"

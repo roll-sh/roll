@@ -675,9 +675,14 @@ async fn patch_service(State(apps): S, Path(id): Path<String>, ext: Extensions, 
     ok(s)
 }
 
+/// 204 for a delete (a restore can follow); a deleted service's delete is for good, and answers
+/// what became of its roll secrets folders when it had any (deleted as the caller, or kept and
+/// why).
 async fn delete_service(State(apps): S, Path(id): Path<String>, ext: Extensions) -> R {
-    apps.delete_service(&id, actor(&ext)).await?;
-    Ok(StatusCode::NO_CONTENT.into_response())
+    match apps.delete_service(&id, actor(&ext), asker(&ext), maker(&ext)).await? {
+        Some(v) => ok(v),
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
 }
 
 async fn restore_service(State(apps): S, Path(id): Path<String>, ext: Extensions) -> R {

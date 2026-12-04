@@ -1260,7 +1260,10 @@ Deleting a folder deletes what is under it, as one change.
 roll apps owns `/services/<service id>` in every environment: each service's own variables live
 there (docs/apps/README.md, "roll secrets as the env store"), and a service's deploy reads `/` and
 that folder only. Don't make folders under `/services` by hand; a key put in a service's folder
-is that service's variable. Deleting the service leaves its folder in place.
+is that service's variable. Deleting the service keeps its folder while it can be restored (48
+hours); deleted for good, its folder is deleted in every environment, as whoever deletes it (or
+deleted it, for the prune sweep), and its syncs pause. One they may not delete stays, and roll
+apps says why.
 
 ### Secrets
 

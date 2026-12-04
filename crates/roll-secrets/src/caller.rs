@@ -399,7 +399,8 @@ impl Secrets {
     /// one, else their memberships' roles now); a roll-access grant while it lives (a person's
     /// within their session). Anything else, or a maker that's gone, is `Forbidden`; a lookup that
     /// failed is an error of its own (500), never "gone". Looked up on every use, never cached.
-    pub(crate) fn maker_caller(&self, by: &str, name: &str) -> Result<Caller> {
+    /// roll apps deletes a purged service's folders as whoever deleted the service through it.
+    pub fn maker_caller(&self, by: &str, name: &str) -> Result<Caller> {
         let gone = || Error::Forbidden(format!("{by} made this and can't reach secrets any more"));
         let mut c = if by == "operator" {
             Caller::operator()

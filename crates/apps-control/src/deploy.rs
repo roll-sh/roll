@@ -698,9 +698,14 @@ impl Apps {
                 if !self.deps.cluster.owns(&key) && self.deps.cluster.preferred(&key).is_none_or(|n| n.id == self.deps.cluster.node_id()) {
                     let _ = self.deps.cluster.lease(&key).await;
                 }
-                if self.owns(&svc.id)
-                    && let Err(e) = self.purge_service(&svc.id).await
-                {
+                if !self.owns(&svc.id) {
+                    continue;
+                }
+                // Its folders go as whoever deleted it, at their rights now.
+                let sid = svc.id.clone();
+                let by = self.db(move |s| s.deleted_by(&sid)).await.ok().flatten();
+                let who = by.as_deref().map_or(crate::integrations::Deleter::Nobody, crate::integrations::Deleter::Maker);
+                if let Err(e) = self.purge_service(&svc.id, who, None).await {
                     warn!(service = %svc.id, deleted_at = at, error = %e, "apps: deleting a deleted service for good failed");
                 }
             }

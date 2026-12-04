@@ -1775,6 +1775,9 @@ impl Store {
         // A deleted service is kept this long (`DELETED_KEPT_MS`), stopped, until it's restored
         // or the prune sweep deletes it for good.
         db.add_column("services", "deleted_at", "INTEGER")?;
+        // Who deleted it (`operator`, `usr_…`, `token:<id>`): its purge deletes its roll secrets
+        // folders as them, at their rights then.
+        db.add_column("services", "deleted_by", "TEXT")?;
         // Whether other builders' files name its commands when its build doesn't say
         // (`build.read_builder_files`): a service made before they were read keeps its build.
         db.add_column("services", "builder_files", "INTEGER NOT NULL DEFAULT 0")?;
@@ -2116,14 +2119,19 @@ impl Store {
         })
     }
 
-    /// Delete a service until it's restored (`at`), or restore it (`None`). Answers whether it
-    /// changed: deleting a deleted service, or restoring a live one, doesn't.
-    pub fn set_deleted(&self, id: &str, at: Option<i64>) -> Result<bool> {
+    /// Delete a service until it's restored (`at`, by whom), or restore it (`None`). Answers
+    /// whether it changed: deleting a deleted service, or restoring a live one, doesn't.
+    pub fn set_deleted(&self, id: &str, at: Option<i64>, by: Option<&str>) -> Result<bool> {
         let n = match at {
-            Some(at) => self.db.execute("UPDATE services SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL", params![at, id])?,
-            None => self.db.execute("UPDATE services SET deleted_at = NULL WHERE id = ? AND deleted_at IS NOT NULL", [id])?,
+            Some(at) => self.db.execute("UPDATE services SET deleted_at = ?, deleted_by = ? WHERE id = ? AND deleted_at IS NULL", params![at, by, id])?,
+            None => self.db.execute("UPDATE services SET deleted_at = NULL, deleted_by = NULL WHERE id = ? AND deleted_at IS NOT NULL", [id])?,
         };
         Ok(n > 0)
+    }
+
+    /// Who deleted a deleted service ([`Store::set_deleted`]), if roll apps kept it.
+    pub fn deleted_by(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.db.query_row("SELECT deleted_by FROM services WHERE id = ?", [id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())
     }
 
     pub fn create_service(&self, s: &ServiceRow) -> Result<()> {

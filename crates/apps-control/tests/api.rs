@@ -10121,9 +10121,32 @@ async fn requests_and_cpu_through_the_proxy_are_billed() {
 /// volume and hostname wait, and a restore brings it back as it was. Deleted again, or once the
 /// prune sweep finds it past 48 hours, it goes for good and leaves nothing running or kept: its
 /// volume goes (after a last backup), and the project's network once no other service uses it.
+/// Its roll secrets folders stay through a restore's window and go with it for good: as whoever
+/// deletes it for good, or, for the sweep, whoever deleted it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deleted_service_is_restored_or_goes_for_good() {
-    let w = world_full(|_| {}, true, |_| {}).await;
+    use apps_control::integrations::{Deleter, FolderGone, SecretVar};
+    struct Folders;
+    static ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    #[async_trait]
+    impl apps_control::integrations::SecretSource for Folders {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        async fn resolve(&self, _: &str, _: &str, _: &str) -> anyhow::Result<Vec<SecretVar>> {
+            Ok(Vec::new())
+        }
+        async fn delete_folders(&self, who: Deleter<'_>, _: &str, service: &str) -> anyhow::Result<Vec<FolderGone>> {
+            let who = match who {
+                Deleter::Asking(_) => "asking".to_string(),
+                Deleter::Maker(m) => m.to_string(),
+                Deleter::Nobody => "nobody".to_string(),
+            };
+            ASKED.lock().push(format!("{service} {who}"));
+            Ok(vec![FolderGone { environment: "production".into(), kept: None }])
+        }
+    }
+    let w = world_full(|_| {}, true, |d| d.secrets = Arc::new(Folders)).await;
     let (db, _) = image_service(&w, "db", json!({"type": "worker", "volume": {"mount": "/data", "size_gb": 1}})).await;
     let (web, _) = image_service(&w, "web", json!({"port": 80, "min_instances": 1})).await;
     let url = host(&web["environments"][0]["url"]);
@@ -10164,18 +10187,22 @@ async fn a_deleted_service_is_restored_or_goes_for_good() {
     let (_, trail) = call(&w.api, "GET", &format!("/v1/apps/services/{web}/activity"), None).await;
     let kinds: Vec<&str> = trail.as_array().unwrap().iter().filter_map(|e| e["kind"].as_str()).collect();
     assert_eq!(kinds[..2], ["audit.restored", "audit.deleted"], "{trail}");
-    // Deleted twice: gone for good, its volume (after a last backup) and instances with it.
-    for _ in 0..2 {
-        assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{db}"), None).await.0, StatusCode::NO_CONTENT);
-    }
+    assert!(ASKED.lock().is_empty(), "a restore can follow a delete: its folders stay");
+    // Deleted twice: gone for good, its volume (after a last backup) and instances with it, and
+    // its folders as whoever asks.
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{db}"), None).await.0, StatusCode::NO_CONTENT);
+    let (st, gone) = call(&w.api, "DELETE", &format!("/v1/apps/services/{db}"), None).await;
+    assert_eq!((st, &gone["secrets"]), (StatusCode::OK, &json!({ "deleted": ["production"], "kept": [] })), "{gone}");
+    assert_eq!(*ASKED.lock(), [format!("{db} asking")]);
     assert_eq!((w.fake.volume(&volume), w.fake.instances(&db).len()), (None, 0), "its volume and instances");
     assert!(w.fake.networks().contains(&net), "web still uses the network");
     assert_eq!(call(&w.api, "POST", &format!("/v1/apps/services/{db}/restore"), None).await.0, StatusCode::NOT_FOUND);
     // Past 48 hours, the prune sweep deletes it for good.
     assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{web}"), None).await.0, StatusCode::NO_CONTENT);
-    w.apps.store.set_deleted(&web, None).unwrap();
-    w.apps.store.set_deleted(&web, Some(code_sql::now_ms() - 49 * 3600 * 1000)).unwrap();
+    w.apps.store.set_deleted(&web, None, None).unwrap();
+    w.apps.store.set_deleted(&web, Some(code_sql::now_ms() - 49 * 3600 * 1000), Some("usr_deleter")).unwrap();
     w.apps.prune().await;
+    assert_eq!(ASKED.lock()[1], format!("{web} usr_deleter"), "the sweep's purge acts as whoever deleted it");
     assert_eq!(call(&w.api, "GET", &format!("/v1/apps/services?project={}&deleted=true", w.project), None).await.1, json!([]));
     assert!(!w.fake.networks().contains(&net) && w.fake.instances(&web).is_empty(), "{:?}", w.fake.networks());
 }
