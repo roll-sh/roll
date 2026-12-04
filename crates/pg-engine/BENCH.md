@@ -3039,6 +3039,76 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## Planning time of large join searches (2026-12-04, agent 361)
+
+HANDOFF "Planning time of large join searches: the search's repeated work done once" has what changed. Plain dist
+builds (`tools/dist.sh`): **b2** = origin's `1208de4439`, **n2** = cand/a361-2's code on it, **n3** = cand/a361-3's
+code on that. `~/.cache/a361/pinstr.sh`: user instructions of the server process (`perf stat -e instructions:u -p`,
+PostgreSQL's backends included) around K `EXPLAIN (COSTS OFF)` of one query in one session after a warm-up pass,
+per EXPLAIN; `ptime.sh`: psql's `\timing`, the least of seven. The probe tables of `a361_join_search` (2,000 to
+20,000 rows, analyzed), `max_parallel_workers_per_gather = 0`.
+
+### An EXPLAIN's planning: roll before and after, PostgreSQL 18.6
+
+| | b2, M instr | n3, M instr | PostgreSQL 18.6, M instr | n3 / PostgreSQL | b2 ms | n3 ms | PostgreSQL ms |
+|---|---|---|---|---|---|---|---|
+| nine relations in a chain (`chain9`) | 26.07 | 11.08 (-57%) | 5.69 | 1.95x | 6.7 | 4.2 | 1.9 |
+| twelve in a chain, geqo off (`chain12`) | 108.08 | 31.48 (-71%) | 17.51 | 1.80x | 17.6 | 9.2 | 5.8 |
+| ten joined on one key (`star10`) | 3535.66 | 968.69 (-73%) | 691.35 | 1.40x | 457.3 | 131.6 | 217.7 |
+| eight joined on one key (`star8`) | 326.79 | 99.85 (-69%) | 70.06 | 1.43x | 41.3 | 20.9 | 21.4 |
+| seven, JOIN syntax with two LEFT JOINs (`snow7`) | 9.41 | 5.68 (-40%) | 2.85 | 1.99x | 3.4 | 2.5 | 1.1 |
+| twelve through GEQO (`geqo12`) | 804.70 | 206.75 (-74%) | 125.48 | 1.65x | 104.4 | 32.5 | 39.4 |
+
+The instruction counts repeat within 1% (PostgreSQL's two runs an hour apart: 5.50 / 5.69, 17.51, 694.03 / 691.35,
+70.06, 2.85, 125.49 / 125.48). The wall times are one sitting at load 35, under other tenants' work: read the
+instructions.
+
+### TPC-H SF1, the 22 (lane C, two passes each, n3 / n2 / n2 / n3; hashes equal in every pass)
+
+EXPLAIN of the 22 with costs shown, b2 against n3 on one copy of the data: all 582 lines the same.
+
+| | n2 -> n3, G user instructions | passes |
+|---|---|---|
+| q01 | 7.4063 -> 7.4066 (+0.00%) | 2 / 2 |
+| q02 | 1.6527 -> 1.6470 (-0.34%) | 2 / 2 |
+| q03 | 3.5127 -> 3.5117 (-0.03%) | 2 / 2 |
+| q04 | 0.9614 -> 0.9612 (-0.03%) | 2 / 2 |
+| q05 | 1.8687 -> 1.8419 (-1.44%) | 2 / 2 |
+| q06 | 2.7876 -> 2.7877 (+0.00%) | 2 / 2 |
+| q07 | 2.3174 -> 2.2958 (-0.93%) | 2 / 2 |
+| q08 | 1.1130 -> 1.0745 (-3.46%) | 2 / 2 |
+| q09 | 7.2737 -> 7.2313 (-0.58%) | 2 / 2 |
+| q10 | 4.5147 -> 4.5062 (-0.19%) | 2 / 2 |
+| q11 | 0.6372 -> 0.6392 (+0.31%) | 2 / 2 |
+| q12 | 5.9407 -> 5.9404 (-0.01%) | 2 / 2 |
+| q13 | 3.8650 -> 3.8711 (+0.16%) | 2 / 2 |
+| q14 | 1.3294 -> 1.3314 (+0.15%) | 2 / 2 |
+| q15 | 1.0931 -> 1.0931 (+0.01%) | 2 / 2 |
+| q16 | 2.1213 -> 2.1196 (-0.08%) | 2 / 2 |
+| q17 | 1.3700 -> 1.3701 (+0.01%) | 2 / 2 |
+| q18 | 14.5755 -> 14.5849 (+0.06%) | 2 / 2 |
+| q19 | 0.3813 -> 0.3807 (-0.16%) | 2 / 2 |
+| q20 | 0.6001 -> 0.5988 (-0.21%) | 2 / 2 |
+| q21 | 4.9057 -> 4.8948 (-0.22%) | 2 / 2 |
+| q22 | 0.4755 -> 0.4751 (-0.08%) | 2 / 2 |
+| sum | 70.703 -> 70.563 (-0.20%) | |
+
+Foreign cores on the servers' CPUs per pass: n3 1.71, n2 2.8, n2 3.03, n3 2.79. Peak anon + shmem (MB): n3 1618.6, n2 1607.4, n2 1607.9, n3 1610.3. The gains are
+planning: q08 joins eight tables, q05 six, q07 six, q09 six.
+
+### Point select (`oltp.sh` S8: pgbench -S, scale 32, 8 clients, prepared; lane A; user instructions a read)
+
+| pair | first arm | second arm |
+|---|---|---|
+| 1 | n2: 36,498 (47,160 tps, L0 empty, 1.75 foreign) | n3: 39,216 (41,627 tps, three L0 files, 2.04 foreign) |
+| 2 | n3: 40,559 (42,851 tps, three L0 files, 1.89 foreign) | n2: 38,511 (40,997 tps, L0 empty, 1.95 foreign) |
+| 3 | n3: 36,676 (35,964 tps, L0 empty, 2.34 foreign) | n2: 41,051 (34,402 tps, three L0 files, 2.31 foreign) |
+| 4 | n2: 40,018 (49,426 tps, three L0 files, 1.5 foreign) | n3: 37,689 (52,810 tps, three L0 files, 1.56 foreign) |
+| 5 | n3: 35,989 (57,370 tps, L0 empty, 1.47 foreign) | n2: 37,517 (51,768 tps, L0 empty, 1.58 foreign) |
+
+By the state the load left: L0 empty, n2 36,498 / 38,511 / 37,517 and n3 36,676 / 35,989; three L0 files, n2 41,051
+/ 40,018 and n3 39,216 / 40,559 / 37,689. No join in a point select: none of the changed code runs for it.
+
 ## EXPLAIN ANALYZE's memory and storage lines: the plain dist pair (2026-12-04, agent 361)
 
 HANDOFF "EXPLAIN ANALYZE's memory and storage lines as PostgreSQL 18.6 counts them" has what changed (a hash
