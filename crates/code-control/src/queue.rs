@@ -968,16 +968,16 @@ impl Code {
 
     // ── testing trees ──
 
-    /// Run checks on `cs`: the queue's required checks (or, with `only`, just those), as roll
-    /// CI decides them ([`Code::ci_check`]: a check whose paths didn't change is skipped, a pass
-    /// on the same inputs stands). Without a runner (or a `roll.toml` and an explicit list)
-    /// there's nothing to run: a pass.
+    /// Run checks on `cs`, where a landing is decided: the queue's required checks (or, with
+    /// `only`, just those), as roll CI decides them ([`Code::ci_check`]: a check whose paths
+    /// didn't change is skipped, a pass on the same inputs stands). `under.trusted`: everything
+    /// in it is the repo's own (a tree holding a fork's change isn't). Without a runner (or a
+    /// `roll.toml` and an explicit list) there's nothing to run: a pass.
     pub async fn test_at(
         &self,
         r: &RepoRow,
         settings: &Settings,
         cs: &ChangesetId,
-        trusted: bool,
         only: Option<&BTreeSet<String>>,
         progress: Option<&Worker>,
         under: Under,
