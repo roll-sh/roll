@@ -24,6 +24,9 @@ pub enum ForgeError {
     /// Network errors and 5xx: retried for as long as it takes.
     #[error("{0}")]
     Transient(String),
+    /// roll can't connect to this kind of host yet: its module isn't in this build.
+    #[error("roll can't connect to {0} yet")]
+    Unavailable(HostKind),
     /// A payload that couldn't be read, or a webhook that didn't verify.
     #[error("{0}")]
     Invalid(String),

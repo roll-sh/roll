@@ -192,7 +192,7 @@ pub fn now_ms() -> i64 {
 }
 
 const REPO_COLS: &str = "r.id, r.owner_id, o.name, r.name, r.description, r.visibility, r.source, r.default_branch, \
-                         r.land_policy, r.required_checks, r.github, r.import, r.created_at, r.updated_at, r.preview_rules";
+                         r.land_policy, r.required_checks, r.github, r.import, r.created_at, r.updated_at, r.preview_rules, r.remote";
 
 fn repo_row(r: &Row<'_>) -> code_sql::Result<RepoRow> {
     Ok(RepoRow {
@@ -211,6 +211,7 @@ fn repo_row(r: &Row<'_>) -> code_sql::Result<RepoRow> {
         created_at: r.get(12)?,
         updated_at: r.get(13)?,
         preview_rules: r.get::<_, Option<String>>(14)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+        remote: r.get::<_, Option<String>>(15)?.and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
@@ -233,7 +234,7 @@ fn owner_row(r: &Row<'_>) -> code_sql::Result<Owner> {
 /// A change row without its checks (and repo full name), filled in by the caller.
 const CHANGE_COLS: &str = "id, repo_id, number, title, body, author, state, base, head, revision, work_item, branch, github_pr, \
                            github_url, preview, landed_as, conflict, created_at, updated_at, trusted, draft, \
-                           (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold";
+                           (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, host";
 
 fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
     Ok(Change {
@@ -252,6 +253,10 @@ fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
         branch: r.get(11)?,
         github_pr: r.get::<_, Option<i64>>(12)?.map(|n| n as u64),
         github_url: r.get(13)?,
+        origin: match (r.get::<_, Option<String>>(24)?.as_deref().and_then(code_forge::HostKind::parse), r.get::<_, Option<i64>>(12)?) {
+            (Some(host), Some(n)) => Some(crate::model::Origin { host, number: n as u64, url: r.get(13)? }),
+            _ => None,
+        },
         checks: Vec::new(),
         preview: r.get::<_, Option<String>>(14)?.and_then(|s| serde_json::from_str(&s).ok()),
         landed_as: r.get(15)?,
@@ -355,6 +360,7 @@ fn work_row(r: &Row<'_>) -> code_sql::Result<WorkItem> {
         state: WorkState::parse(&r.get::<_, String>(7)?).unwrap_or(WorkState::Open),
         source: r.get(8)?,
         github_url: r.get(9)?,
+        origin: crate::model::Origin::of_source(&r.get::<_, String>(8)?, r.get(9)?),
         claimed_by: r.get(10)?,
         lease_until: r.get(11)?,
         changes: Vec::new(),
@@ -486,6 +492,10 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     // Databases from before an owner's provider key could be a roll secrets reference.
     ("owner_review_providers", "key_ref", "TEXT"),
     ("owner_review_providers", "key_maker", "TEXT"),
+    // Databases from before repos connected to hosts other than GitHub's App (`hosts::Remote`).
+    ("repos", "remote", "TEXT"),
+    // Databases from before a change said which host its merge request is on.
+    ("changes", "host", "TEXT"),
 ];
 
 impl Db {
@@ -499,6 +509,7 @@ impl Db {
             crate::webhooks::SCHEMA,
             crate::leaks::SCHEMA,
             crate::github::SCHEMA,
+            crate::hosts::SCHEMA,
             crate::broken::SCHEMA,
             crate::mcp::SCHEMA,
             crate::agents::SCHEMA,
@@ -538,6 +549,11 @@ impl Db {
                 "INSERT INTO outside_changesets (repo_id, changeset) SELECT c.repo_id, r.head FROM change_revisions r JOIN changes c ON c.id = r.change_id WHERE c.trusted = 0 ON CONFLICT (repo_id, changeset) DO NOTHING",
                 (),
             )?;
+            Ok(())
+        })?;
+        // Every merge request before `changes.host` was a GitHub pull request.
+        sql.migrate("changes_host_github", |c| {
+            c.execute("UPDATE changes SET host = 'github' WHERE github_pr IS NOT NULL AND host IS NULL", ())?;
             Ok(())
         })?;
         // `required_checks` was the queue's old name.
@@ -650,12 +666,12 @@ impl Db {
 
     /// Insert a repo; `false` when the owner already has one by that name.
     pub fn insert_repo(&self, r: &RepoRow) -> Result<bool> {
-        let (name_lower, required, github, import) =
-            (r.name.to_ascii_lowercase(), json(&r.required_checks), r.github.as_ref().map(json), r.import.as_ref().map(json));
+        let (name_lower, required, github, remote, import) =
+            (r.name.to_ascii_lowercase(), json(&r.required_checks), r.github.as_ref().map(json), r.remote.as_ref().map(json), r.import.as_ref().map(json));
         self.write(|c| {
             let n = c.execute(
                 "INSERT OR IGNORE INTO repos (id, owner_id, name, name_lower, description, visibility, source, default_branch, \
-                 land_policy, required_checks, github, import, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 land_policy, required_checks, github, remote, import, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     r.id,
                     r.owner_id,
@@ -668,6 +684,7 @@ impl Db {
                     r.land_policy.as_str(),
                     required,
                     github,
+                    remote,
                     import,
                     r.created_at,
                     r.updated_at

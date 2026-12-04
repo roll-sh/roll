@@ -459,6 +459,7 @@ fn repo() -> RepoRow {
         land_policy: LandPolicy::PostMerge,
         required_checks: Vec::new(),
         github: None,
+        remote: None,
         import: None,
         created_at: 0,
         updated_at: 0,

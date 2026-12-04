@@ -449,11 +449,18 @@ auto = true            # a preview for every change (default); they cost nothing
   - On the 2,000-change queue test (2% culprits, batch size 8), the queue went from 25 to 74–124
     merges/s (two runs on a shared machine).
 
-## GitHub-connected repositories
+## Connected repositories
 
-When a user creates a repository, they choose **Create on roll** (native) or **Connect GitHub**.
-Setting up the App is described in [github-app.md](github-app.md); the code is in
-`crates/code-control/src/github/`.
+When a user creates a repository, they choose **Create on roll** (native), **Connect GitHub**
+(roll's GitHub App), or connect another host: GitLab, Bitbucket, Gitea or Forgejo, Azure DevOps
+with an owner's own credentials, or any git remote ([hosts.md](hosts.md)). Setting up the App is
+described in [github-app.md](github-app.md).
+
+Every host follows the rules below; they're written for GitHub, where roll first did this, and
+the differences for the others are at the end. The host-neutral parts (ingesting pushes, merge
+requests and issues; the mirror loop) are `crates/code-control/src/hosts/` (`ingest.rs`,
+`mirror.rs`), which GitHub's App (`crates/code-control/src/github/`) uses too; when to push is
+`code_forge::Mirror`.
 
 - **Import**:
   - roll fetches every branch and tag over git with the installation token, then ingests them
@@ -556,6 +563,34 @@ Setting up the App is described in [github-app.md](github-app.md); the code is i
   answers, so a native repo (or one this machine never saw reach roll) gets a plain "roll is
   unreachable" error. The daemon keeps its intent with the thread in `agent.db` and answers
   `landing: queued`; publishing the thread again once roll is back links and lands the change.
+
+### Other hosts
+
+A repo connected to another host (`source: {host: {connection, path}}` or `{git: {url}}`) keeps
+its link as `repos.remote` (`hosts::Remote`; `Repo.remote` is the same shape for GitHub's link
+too) and goes through the host's `code_forge::Forge`. What differs from GitHub:
+
+- **Credentials** are the owner's connection (`host_connections`, the token sealed to its row),
+  or a plain remote's own login sealed to the repo (`host_repo_keys`), never an App's. Every
+  request, git's included, goes through a client that reaches public addresses only, with no
+  redirects (`Code::host_clients`).
+- **Webhooks** arrive per repo at `/v1/code/hosts/hooks/{repo}`. Each is checked with the repo's
+  sealed secret by the host's `verify`, and a delivery about another repository is dropped. It is
+  recorded in `host_inbox` by the host's delivery id (`host_deliveries`) before it's
+  acknowledged, then handled on the repo's owner (`hosts/inbox.rs`). Deliveries can be partial: a
+  merge request with a short head sha is read again from the host (`Forge::change`).
+- **Reconciling** (`hosts/sync.rs`) runs on the repo's owner every ten minutes with a hook and
+  every minute without one, holding the repo's delivery lock. It reads the repository by the
+  host's id (a rename or deletion some hosts never deliver), compares branch heads over
+  `ls-refs`, and reads the merge requests and issues updated since the last look started. It's
+  the only source for hosts without hooks and for plain remotes.
+- **Outbound** (`hosts/outbox.rs`) uses the same delivery queue as GitHub, with the target
+  `hs_<repo id>`. A landed merge request is commented on and closed, a finished issue is closed,
+  and checks are posted as commit statuses (`roll/<check>`). The marks are the ones GitHub uses
+  (`pr-landed:`, `issue-closed:`).
+- **Trust**: a fork's merge request is untrusted, as on GitHub. Hosts often can't say what an
+  author may do (GitLab never does), so an author a draft marks `outside` is asked about
+  (`Forge::can_push`) before anything treats them as inside.
 
 ## HTTP API (`/v1/code`)
 

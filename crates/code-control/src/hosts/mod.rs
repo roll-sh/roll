@@ -1,0 +1,550 @@
+//! Repositories connected to a git host (docs/code/hosts.md): GitLab, Bitbucket, Gitea and
+//! Forgejo, Azure DevOps, or any git remote, each through `code_forge`'s [`Forge`]. GitHub goes
+//! through roll's GitHub App ([`crate::github`]), on the same host-neutral parts:
+//!
+//! - [`ingest`]: a host's history, pushes, merge requests and issues brought into roll (the
+//!   import, webhooks and reconciling all go through it, GitHub's too).
+//! - [`mirror`]: roll's landed default branch pushed back as one fast-forward per few seconds.
+//! - [`connections`]: an owner's credentials for a host, sealed, and the repositories they reach.
+//! - [`sync`]: the engine for a connected repo on its owner: import, webhooks ([`inbox`]),
+//!   reconciling (the only source for hosts without hooks), and what roll tells the host
+//!   ([`outbox`], through the one delivery queue).
+//!
+//! roll is the landing authority, as with GitHub: merge requests into the default branch become
+//! changes (a fork's untrusted), issues work items; the host's default branch follows roll's.
+
+pub mod connections;
+pub(crate) mod inbox;
+pub(crate) mod ingest;
+pub(crate) mod mirror;
+pub(crate) mod outbox;
+pub(crate) mod sync;
+
+pub use sync::Reconciled;
+
+use crate::model::RepoRow;
+use crate::{Code, Error, Result};
+use code_forge::{Forge, HostKind, Login, MirrorConfig};
+use code_sql::{OptionalExtension, params};
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+pub(crate) const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS host_connections (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    base_url TEXT NOT NULL,
+    scheme TEXT,
+    username TEXT,
+    workspace TEXT,
+    token TEXT NOT NULL,
+    label TEXT,
+    created_by TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS host_connections_owner ON host_connections (owner_id);
+CREATE TABLE IF NOT EXISTS host_repo_keys (
+    repo_id TEXT PRIMARY KEY,
+    hook_secret TEXT,
+    username TEXT,
+    token TEXT
+);
+CREATE TABLE IF NOT EXISTS host_deliveries (
+    repo_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (repo_id, id)
+);
+CREATE TABLE IF NOT EXISTS host_inbox (
+    id TEXT PRIMARY KEY,
+    repo_id TEXT NOT NULL,
+    headers TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    state TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_at INTEGER NOT NULL,
+    error TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS host_inbox_due ON host_inbox (state, next_at);
+CREATE INDEX IF NOT EXISTS host_inbox_repo ON host_inbox (repo_id, created_at);
+"#;
+
+/// How the mirror to a host is doing: `Repo.remote.mirror` (and `Repo.github.mirror`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MirrorView {
+    /// `ok`, `pending`, `error` or `paused`.
+    pub state: String,
+    pub last_push_at: Option<i64>,
+    pub behind: u64,
+    pub error: Option<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A repo's link to its host: stored as `repos.remote` for hosts other than GitHub's App, and
+/// returned as `Repo.remote` for every connected repo (GitHub's projected from its link).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Remote {
+    pub kind: HostKind,
+    /// The owner's host connection (`hc_…`) it goes through; `None` for a plain git remote
+    /// (its login, if any, is the repo's own) and for GitHub (the App's installation).
+    #[serde(default)]
+    pub connection: Option<String>,
+    /// The host's web address (`https://gitlab.example.com`), or a plain remote's origin.
+    pub base_url: String,
+    /// The repository's path on the host (`group/sub/project`).
+    pub path: String,
+    /// The host's own id for the repository, which a rename never hands to someone else.
+    #[serde(default)]
+    pub id: Option<String>,
+    pub web_url: String,
+    /// Where git reaches it, without credentials.
+    pub clone_url: String,
+    pub mirror: MirrorView,
+    /// The host's default branch as last seen (resumes the mirror after a restart).
+    #[serde(default)]
+    pub remote_head: Option<String>,
+    /// `false` once roll lost access (the connection was removed, the repository deleted).
+    #[serde(default = "yes")]
+    pub connected: bool,
+    #[serde(default)]
+    pub private: Option<bool>,
+    #[serde(default)]
+    pub default_branch_protected: Option<bool>,
+    /// The webhook roll made on the host; `None`: roll polls.
+    #[serde(default)]
+    pub hook_id: Option<String>,
+    /// GitHub only: the App installation the repo goes through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installation_id: Option<u64>,
+}
+
+impl Remote {
+    pub fn repo_path(&self) -> code_forge::RepoPath {
+        code_forge::RepoPath(self.path.clone())
+    }
+
+    fn matches(&self, kind: HostKind, base_url: &str, path: &str) -> bool {
+        self.kind == kind && same_base(&self.base_url, base_url) && self.path.trim_matches('/').eq_ignore_ascii_case(path.trim_matches('/'))
+    }
+}
+
+fn same_base(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/').eq_ignore_ascii_case(b.trim_end_matches('/'))
+}
+
+/// A repo's own host link (not GitHub's App, which is [`crate::github::link_of`]).
+pub(crate) fn remote_of(r: &RepoRow) -> Option<Remote> {
+    serde_json::from_value(r.remote.clone()?).ok()
+}
+
+/// `Repo.remote`: the repo's link to its host, whichever it is.
+pub(crate) fn remote_view(code: &Code, r: &RepoRow) -> Option<Remote> {
+    if let Some(remote) = remote_of(r) {
+        return Some(remote);
+    }
+    let link = crate::github::link_of(r)?;
+    let base = code.github_hub().map(|h| h.config.web_base.clone()).unwrap_or_else(|| crate::kept::origin(&link.url));
+    Some(Remote {
+        kind: HostKind::GitHub,
+        connection: None,
+        base_url: base,
+        path: link.full_name(),
+        id: link.repository_id.map(|id| id.to_string()),
+        clone_url: format!("{}.git", link.url.trim_end_matches('/')),
+        web_url: link.url.clone(),
+        mirror: link.mirror.clone(),
+        remote_head: link.remote_head.clone(),
+        connected: link.connected,
+        private: link.private,
+        default_branch_protected: link.default_branch_protected,
+        hook_id: None,
+        installation_id: Some(link.installation_id),
+    })
+}
+
+/// Repos connected to a host other than GitHub's App.
+pub(crate) fn remote_repos(code: &Code) -> Result<Vec<RepoRow>> {
+    Ok(code.db.repos(None)?.into_iter().filter(|r| r.remote.is_some()).collect())
+}
+
+/// Read-modify-write a repo's link in one database write, so the mirror's updates and the
+/// webhooks' (from any node) don't overwrite each other. `f` may run more than once.
+pub(crate) fn update_remote(code: &Code, repo_id: &str, mut f: impl FnMut(&mut Remote)) -> Result<Option<Remote>> {
+    Ok(code.db.write(|db| {
+        let raw: Option<Option<String>> = db.query_row("SELECT remote FROM repos WHERE id = ?", [repo_id], |r| r.get(0)).optional()?;
+        let Some(mut remote) = raw.flatten().and_then(|s| serde_json::from_str::<Remote>(&s).ok()) else { return Ok(None) };
+        let before = serde_json::to_value(&remote).unwrap_or_default();
+        f(&mut remote);
+        let after = serde_json::to_value(&remote).unwrap_or_default();
+        if before != after {
+            db.execute("UPDATE repos SET remote = ? WHERE id = ?", params![after.to_string(), repo_id])?;
+        }
+        Ok(Some(remote))
+    })?)
+}
+
+/// The hosts' wire: `code_forge`'s dispatch by kind, or a test's fakes
+/// ([`Code::set_host_connector`]).
+pub trait Connector: Send + Sync {
+    /// A [`Forge`] for a connection (`code_forge::connect` with the hosts' guarded client).
+    fn connect(&self, kind: HostKind, http: reqwest::Client, base: &str, login: Option<Login>) -> code_forge::Result<Arc<dyn Forge>>;
+    fn verify(&self, kind: HostKind, headers: &code_forge::Headers<'_>, body: &[u8], secret: &str) -> code_forge::Result<()>;
+    fn parse(&self, kind: HostKind, headers: &code_forge::Headers<'_>, body: &[u8]) -> code_forge::Result<Vec<code_forge::Event>>;
+}
+
+/// [`Connector`] by `code_forge`'s dispatch.
+struct Forges;
+
+impl Connector for Forges {
+    fn connect(&self, kind: HostKind, http: reqwest::Client, base: &str, login: Option<Login>) -> code_forge::Result<Arc<dyn Forge>> {
+        code_forge::connect(kind, http, base, login)
+    }
+
+    fn verify(&self, kind: HostKind, headers: &code_forge::Headers<'_>, body: &[u8], secret: &str) -> code_forge::Result<()> {
+        code_forge::verify(kind, headers, body, secret)
+    }
+
+    fn parse(&self, kind: HostKind, headers: &code_forge::Headers<'_>, body: &[u8]) -> code_forge::Result<Vec<code_forge::Event>> {
+        code_forge::parse(kind, headers, body)
+    }
+}
+
+/// Tunables; the defaults suit production.
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub mirror: MirrorConfig,
+    /// How often a repo's owner compares the host's branches, merge requests and issues with
+    /// roll's when the host delivers webhooks (a backstop for missed deliveries).
+    pub reconcile_every: Duration,
+    /// …and when it doesn't (a plain remote, a hook roll couldn't make): the only way roll hears.
+    pub poll_every: Duration,
+    /// How long a webhook is handled before the host gets 202 and it finishes in the background.
+    pub webhook_budget: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            mirror: MirrorConfig::default(),
+            reconcile_every: Duration::from_secs(10 * 60),
+            poll_every: Duration::from_secs(60),
+            webhook_budget: Duration::from_secs(8),
+        }
+    }
+}
+
+/// What a node keeps for connected repos: their running mirrors, imports and reconcilers.
+#[derive(Default)]
+pub struct Hosts {
+    opts: RwLock<Options>,
+    connector: RwLock<Option<Arc<dyn Connector>>>,
+    clients: Mutex<Option<(reqwest::Client, code_git::Client)>>,
+    pub(crate) mirrors: Mutex<HashMap<String, mpsc::UnboundedSender<mirror::Cmd>>>,
+    pub(crate) imports: Mutex<HashSet<String>>,
+    pub(crate) reconcilers: Mutex<HashSet<String>>,
+    /// One handler of a repo's deliveries at a time; reconciling holds it too.
+    pub(crate) locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// One send to a repo's host at a time ([`outbox`]).
+    pub(crate) outbox_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    started: std::sync::atomic::AtomicBool,
+}
+
+impl Hosts {
+    pub(crate) fn opts(&self) -> Options {
+        self.opts.read().clone()
+    }
+
+    pub(crate) fn lock(&self, repo_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.locks.lock().entry(repo_id.to_string()).or_default().clone()
+    }
+}
+
+/// How long a request to a host may take.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+impl Code {
+    /// Tests: the hosts' tunables.
+    #[doc(hidden)]
+    pub fn set_host_options(&self, opts: Options) {
+        *self.hosts.opts.write() = opts;
+    }
+
+    /// Tests: make connections' forges with `connector` instead of `code_forge::connect`.
+    #[doc(hidden)]
+    pub fn set_host_connector(&self, connector: Arc<dyn Connector>) {
+        *self.hosts.connector.write() = Some(connector);
+    }
+
+    /// Hosts' base URLs and plain remotes may be loopback and private addresses
+    /// (`ROLL_CODE_HOSTS_ALLOW_PRIVATE`; unset: only on an open local daemon).
+    pub(crate) fn private_hosts_allowed(&self) -> bool {
+        self.config.allow_private_hosts.unwrap_or(!self.config.locked())
+    }
+
+    /// The clients every request to a tenant's host goes through, git's too: names that resolve
+    /// to private addresses are refused on every connection (unless allowed), no redirects.
+    pub(crate) fn host_clients(&self) -> Result<(reqwest::Client, code_git::Client)> {
+        let mut c = self.hosts.clients.lock();
+        if let Some(c) = c.as_ref() {
+            return Ok(c.clone());
+        }
+        let mut b = reqwest::Client::builder().timeout(HTTP_TIMEOUT).redirect(reqwest::redirect::Policy::none()).user_agent("roll-code");
+        if !self.private_hosts_allowed() {
+            b = b.dns_resolver(roll_net::PublicOnly).no_proxy();
+        }
+        let http = b.build().map_err(|e| Error::Internal(e.into()))?;
+        let git = code_git::Client::with_http(http.clone(), code_git::Limits::default());
+        *c = Some((http.clone(), git.clone()));
+        Ok((http, git))
+    }
+
+    /// A URL a tenant chose, checked before anything is sent to it: HTTPS (HTTP too where private
+    /// hosts are allowed), no credentials, and not a private address written as a literal (which
+    /// skips the guarded resolver).
+    pub(crate) fn check_host_url(&self, s: &str) -> Result<url::Url> {
+        let u = code_forge::base_url(s).map_err(|e| Error::Invalid(e.to_string()))?;
+        let private_ok = self.private_hosts_allowed();
+        if u.scheme() != "https" && !private_ok {
+            return Err(Error::Invalid("the host's URL must be an https:// address".into()));
+        }
+        if !private_ok && roll_net::literal_private_host(&u) {
+            return Err(Error::Invalid("the host's URL is a private address".into()));
+        }
+        Ok(u)
+    }
+
+    pub(crate) fn host_connector(&self) -> Arc<dyn Connector> {
+        self.hosts.connector.read().clone().unwrap_or_else(|| Arc::new(Forges))
+    }
+
+    /// A [`Forge`] for `kind` at `base` with `login`.
+    pub(crate) fn host_forge(&self, kind: HostKind, base: &str, login: Option<Login>) -> Result<Arc<dyn Forge>> {
+        self.check_host_url(base)?;
+        let (http, _) = self.host_clients()?;
+        self.host_connector().connect(kind, http, base, login).map_err(forge_error)
+    }
+
+    /// The forge a connected repo goes through: its connection's, or its own plain remote's.
+    pub(crate) fn repo_forge(&self, r: &RepoRow, remote: &Remote) -> Result<Arc<dyn Forge>> {
+        let login = match &remote.connection {
+            Some(id) => Some(connections::login(self, id, &r.owner_id)?),
+            None => connections::repo_login(self, &r.id)?,
+        };
+        self.host_forge(remote.kind, &remote.base_url, login)
+    }
+}
+
+/// A host's error as roll's: what it says, never a credential (hosts' errors carry none).
+pub(crate) fn forge_error(e: code_forge::ForgeError) -> Error {
+    use code_forge::ForgeError as F;
+    match e {
+        F::NotFound => Error::NotFound("the repository on the host (or the credentials can't see it)".into()),
+        F::Unauthorized => Error::Unprocessable("the host refused the credentials".into()),
+        F::Unavailable(_) | F::Unsupported { .. } | F::Invalid(_) => Error::Unprocessable(e.to_string()),
+        F::Refused { .. } => Error::Unprocessable(e.to_string()),
+        F::RateLimited { .. } | F::Transient(_) => Error::Internal(anyhow::Error::new(e)),
+    }
+}
+
+/// Start the hosts' background work on this node: the inbox's poll, and each connected repo it
+/// owns. Idempotent; needs a Tokio runtime.
+pub(crate) fn start(code: &Arc<Code>) {
+    if tokio::runtime::Handle::try_current().is_err() || code.hosts.started.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    inbox::start_poll(code);
+    match remote_repos(code) {
+        Ok(repos) => {
+            for r in repos {
+                if code.owns_repo(&r.id) {
+                    resume(code, &r);
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "reading repos connected to hosts"),
+    }
+}
+
+/// Start what a connected repo needs on its owner: its import if unfinished, else its mirror and
+/// reconciler; a disconnected repo's stop. Idempotent.
+pub(crate) fn resume(code: &Arc<Code>, r: &RepoRow) {
+    let Some(remote) = remote_of(r) else { return };
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    {
+        let (code2, id) = (code.clone(), r.id.clone());
+        let t = tokio::spawn(async move { inbox::process_due(&code2, &id).await });
+        code.track(&r.id, t.abort_handle());
+    }
+    if !remote.connected {
+        forget(code, &r.id);
+        return;
+    }
+    code.kick_deliveries();
+    match r.import.as_ref().and_then(|i| i.get("state")).and_then(serde_json::Value::as_str) {
+        Some("done") => {
+            mirror::start(code, &r.id);
+            sync::start_reconcile(code, &r.id, true);
+        }
+        _ => sync::start_import(code, &r.id),
+    }
+}
+
+/// The repo moved to another node, or was deleted or disconnected: its work stops here (its
+/// tasks are aborted by the caller).
+pub(crate) fn forget(code: &Code, repo_id: &str) {
+    code.hosts.mirrors.lock().remove(repo_id);
+    code.hosts.imports.lock().remove(repo_id);
+    code.hosts.reconcilers.lock().remove(repo_id);
+}
+
+/// What a freshly made repo connected to a host starts with.
+pub(crate) struct Prepared {
+    pub kind: HostKind,
+    pub default_branch: Option<String>,
+    pub private: bool,
+    pub remote: Remote,
+    /// A plain remote's own login, sealed to the repo once it has an id.
+    pub login: Option<Login>,
+}
+
+/// `source: {host: {connection, path}}` or `source: {git: {url, username?, token?}}` of a new
+/// repo of `owner_id`: the host's word on it, checked with the credentials.
+pub(crate) async fn prepare(code: &Code, owner_id: &str, source: &serde_json::Value) -> Result<Prepared> {
+    let s = |v: &serde_json::Value, k: &str| v.get(k).and_then(serde_json::Value::as_str).map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+    let (kind, base, path, connection, login) = if let Some(h) = source.get("host") {
+        let (Some(id), Some(path)) = (s(h, "connection"), s(h, "path")) else {
+            return Err(Error::Invalid("source.host needs connection and path".into()));
+        };
+        let c = connections::get(code, &id)?.filter(|c| c.owner_id == owner_id).ok_or_else(|| Error::NotFound(format!("host connection {id}")))?;
+        let login = connections::login(code, &id, owner_id)?;
+        (c.kind, c.base_url, path.trim_matches('/').to_string(), Some(id), Some(login))
+    } else if let Some(g) = source.get("git") {
+        let url = s(g, "url").ok_or_else(|| Error::Invalid("source.git needs url".into()))?;
+        let u = code.check_host_url(&url)?;
+        let path = u.path().trim_matches('/').to_string();
+        if path.is_empty() {
+            return Err(Error::Invalid("source.git.url names a repository (https://host/path.git)".into()));
+        }
+        let base = crate::kept::origin(u.as_str());
+        let login = s(g, "token").map(|t| Login { username: s(g, "username"), token: code_forge::Secret::new(t), ..Default::default() });
+        (HostKind::Git, base, path, None, login)
+    } else {
+        return Err(Error::Invalid("source must be \"native\", {github: {…}}, {host: {connection, path}} or {git: {url}}".into()));
+    };
+    for r in remote_repos(code)? {
+        if let Some(rm) = remote_of(&r).filter(|rm| rm.connected && rm.matches(kind, &base, &path)) {
+            return Err(Error::Conflict(format!("{} is already connected as {}", rm.web_url, r.full_name())));
+        }
+    }
+    let forge = code.host_forge(kind, &base, login.clone())?;
+    let repo = forge.repository(&code_forge::RepoPath(path.clone())).await.map_err(forge_error)?;
+    let default_branch = match repo.default_branch.clone() {
+        Some(b) => Some(b),
+        // A plain remote says it over git: its `HEAD`, read with the login (which checks it).
+        None => {
+            let (_, git) = code.host_clients()?;
+            let creds = forge.git_credentials(&repo.path).await.map_err(forge_error)?.map(git_creds);
+            let refs = git.ls_refs(&repo.clone_url, creds.as_ref()).await.map_err(|e| Error::Unprocessable(format!("reading the remote: {}", without_url(&e))))?;
+            refs.head.as_deref().and_then(|h| h.strip_prefix("refs/heads/")).map(str::to_string)
+        }
+    };
+    let protected = match &default_branch {
+        Some(b) => forge.branch_protected(&repo.path, b).await.unwrap_or(None),
+        None => None,
+    };
+    let remote = Remote {
+        kind,
+        connection,
+        base_url: base,
+        path: repo.path.0.clone(),
+        id: Some(repo.id.clone()).filter(|id| !id.is_empty()),
+        web_url: repo.web_url.clone(),
+        clone_url: repo.clone_url.clone(),
+        mirror: MirrorView { state: "pending".into(), ..Default::default() },
+        remote_head: None,
+        connected: true,
+        private: Some(repo.private),
+        default_branch_protected: protected,
+        hook_id: None,
+        installation_id: None,
+    };
+    Ok(Prepared { kind, default_branch, private: repo.private, remote, login: if kind == HostKind::Git { login } else { None } })
+}
+
+/// The repo was just made from [`prepare`]: keep its own login, then import it on its owner.
+pub(crate) fn connected(code: &Arc<Code>, r: &RepoRow, login: Option<Login>) -> Result<()> {
+    if let Some(l) = login {
+        connections::set_repo_login(code, &r.id, &l)?;
+    }
+    if code.cluster().is_some() && !code.owns_repo(&r.id) {
+        code.kick_owner(&r.id);
+        return Ok(());
+    }
+    sync::start_import(code, &r.id);
+    Ok(())
+}
+
+/// A deleted repo: its hook on the host goes (best effort), then its keys and deliveries.
+pub(crate) async fn deleted(code: &Code, r: &RepoRow) -> Result<()> {
+    forget(code, &r.id);
+    if let Some(remote) = remote_of(r)
+        && let Some(hook) = &remote.hook_id
+        && let Ok(forge) = code.repo_forge(r, &remote)
+        && let Err(e) = forge.remove_hook(&remote.repo_path(), hook).await
+    {
+        tracing::warn!(repo = %r.full_name(), error = %e, "removing roll's webhook from the host");
+    }
+    code.db.write(|c| {
+        c.execute("DELETE FROM host_repo_keys WHERE repo_id = ?", [&r.id])?;
+        c.execute("DELETE FROM host_inbox WHERE repo_id = ?", [&r.id])?;
+        c.execute("DELETE FROM host_deliveries WHERE repo_id = ?", [&r.id])?;
+        c.execute("DELETE FROM review_deliveries WHERE app_id = ?", [outbox::target(&r.id)])?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+pub(crate) fn git_creds(c: code_forge::GitCredentials) -> code_git::Credentials {
+    code_git::Credentials { username: c.username, password: c.password.expose().to_string(), vouched: false }
+}
+
+/// A git client error without the URL it names (a URL never carries credentials here, but it is
+/// the tenant's, and errors are shown).
+pub(crate) fn without_url(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<reqwest::Error>() {
+        Some(r) => r.to_string().split(" for url").next().unwrap_or("request failed").to_string(),
+        None => e.to_string(),
+    }
+}
+
+/// `GET /v1/code/hosts`: the hosts roll connects to, what each can do, and what connecting
+/// needs.
+pub fn kinds() -> serde_json::Value {
+    let list: Vec<serde_json::Value> = HostKind::ALL
+        .into_iter()
+        .map(|k| {
+            serde_json::json!({
+                "kind": k,
+                "name": k.display(),
+                "available": k == HostKind::GitHub || code_forge::available(k),
+                "connect": if k == HostKind::GitHub { "app" } else if k == HostKind::Git { "remote" } else { "token" },
+                "default_base_url": k.default_base_url(),
+                "needs_base_url": k.default_base_url().is_none() && k != HostKind::Git,
+                "needs_username": k.needs_username(),
+                "features": code_forge::features(k),
+            })
+        })
+        .collect();
+    serde_json::json!({ "hosts": list })
+}

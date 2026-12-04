@@ -90,13 +90,16 @@ pub struct RepoRow {
     pub name: String,
     pub description: Option<String>,
     pub visibility: Visibility,
-    /// `native` or `github`.
+    /// `native`, `github`, or the host kind of a repo connected to another host
+    /// (`code_forge::HostKind`: `gitlab`, `bitbucket`, `gitea`, `azure`, `git`).
     pub source: String,
     pub default_branch: String,
     pub land_policy: LandPolicy,
     pub required_checks: Vec<String>,
     /// GitHub link (phase 2), as stored.
     pub github: Option<Value>,
+    /// Another host's link ([`crate::hosts::Remote`]), as stored.
+    pub remote: Option<Value>,
     pub import: Option<Value>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -166,7 +169,11 @@ pub struct Repo {
     pub required_checks: Vec<String>,
     pub clone_url: String,
     pub web_url: String,
+    /// The GitHub App's link, as before `remote`; read `remote`.
     pub github: Option<Value>,
+    /// Where the repo is also kept and how the mirror there is doing, the same shape for every
+    /// host (GitHub's App included); `None` for a native repo.
+    pub remote: Option<crate::hosts::Remote>,
     pub import: Option<Value>,
     pub languages: std::collections::BTreeMap<String, u64>,
     pub readme: Option<String>,
@@ -1100,8 +1107,12 @@ pub struct Change {
     pub work_item: Option<String>,
     /// The git branch it was pushed as, if any.
     pub branch: Option<String>,
+    /// The merge request's number and URL on the repo's host (any host; the names are from when
+    /// GitHub was the only one). Read [`Change::origin`].
     pub github_pr: Option<u64>,
     pub github_url: Option<String>,
+    /// The host's merge request it came from.
+    pub origin: Option<Origin>,
     /// `false` for a pull request from a fork: someone without write access wrote it, so roll
     /// doesn't run its checks or start its preview on its own (a writer can still ask for one).
     pub trusted: bool,
@@ -1173,7 +1184,10 @@ pub struct WorkItem {
     pub priority: i64,
     pub state: WorkState,
     pub source: String,
+    /// The issue's URL on the repo's host (any host). Read [`WorkItem::origin`].
     pub github_url: Option<String>,
+    /// The host's issue it came from (`source` is `<host>#<number>`).
+    pub origin: Option<Origin>,
     /// Opened by someone who can't push to the repo (a GitHub issue anyone could open): roll's
     /// MCP server in lockdown (`?lockdown=1`) withholds its text from a model.
     pub outside: bool,
@@ -1182,6 +1196,22 @@ pub struct WorkItem {
     pub changes: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// Where a change or work item came from: a merge request or an issue on the repo's host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Origin {
+    pub host: code_forge::HostKind,
+    pub number: u64,
+    pub url: Option<String>,
+}
+
+impl Origin {
+    /// A work item's `source` (`gitlab#12`) and URL.
+    pub fn of_source(source: &str, url: Option<String>) -> Option<Origin> {
+        let (host, number) = source.split_once('#')?;
+        Some(Origin { host: code_forge::HostKind::parse(host)?, number: number.parse().ok()?, url })
+    }
 }
 
 /// One entry of a repo's event feed (`/events`).

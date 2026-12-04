@@ -216,6 +216,8 @@ fn owner_writes() -> Vec<(&'static str, String)> {
         ("PATCH", "/v1/code/owners/acme".into()),
         ("POST", "/v1/code/owners/acme/tokens".into()),
         ("DELETE", "/v1/code/owners/acme/tokens/{token}".into()),
+        ("POST", "/v1/code/owners/acme/hosts".into()),
+        ("DELETE", "/v1/code/owners/acme/hosts/hc_x".into()),
     ]
 }
 
@@ -300,6 +302,12 @@ async fn every_repo_route_follows_the_auth_matrix() {
         ("anonymous", None, NOT_FOUND),
     ] {
         assert_eq!(call(a, "GET", "/v1/code/owners/acme/tokens", None, token).await, want, "{who}");
+        assert_eq!(call(a, "GET", "/v1/code/owners/acme/hosts", None, token).await, want, "{who}");
+    }
+    // Connecting a host with the owner's credentials is the owner's to manage, as its tokens are.
+    let connect = json!({ "owner": "acme", "name": "mirror", "source": { "git": { "url": "https://git.example.com/acme/app.git" } } });
+    for (who, token, want) in [("agent", agent, FORBIDDEN), ("review app", app_in, FORBIDDEN), ("another owner", other, FORBIDDEN), ("anonymous", None, UNAUTHORIZED)] {
+        assert_eq!(call(a, "POST", "/v1/code/repos", Some(&connect), token).await, want, "{who} connects a remote");
     }
     // Admin-only routes.
     for (who, token, want) in [("owner", acme, FORBIDDEN), ("agent", agent, FORBIDDEN), ("review app", app_in, FORBIDDEN), ("anonymous", None, UNAUTHORIZED)] {
@@ -335,6 +343,7 @@ async fn bad_tokens_are_401_on_every_route() {
     let mut routes: Vec<(&str, String)> = reads().into_iter().chain(documents()).chain(writes()).chain(manages()).chain(owner_writes()).collect();
     routes.extend([
         ("GET", "/v1/code/owners/acme/tokens".into()),
+        ("GET", "/v1/code/owners/acme/hosts".into()),
         ("GET", "/v1/code/owners".into()),
         ("POST", "/v1/code/owners".into()),
         ("GET", "/v1/code/owners/acme".into()),
@@ -356,6 +365,7 @@ async fn bad_tokens_are_401_on_every_route() {
         assert_eq!((s, v["auth"]["caller"]["kind"].as_str()), (OK, Some("invalid")));
         assert_eq!(call(a, "GET", "/v1/code/names/neworg", None, Some(token)).await, OK);
         assert_eq!(call(a, "GET", "/v1/code/github", None, Some(token)).await, OK);
+        assert_eq!(call(a, "GET", "/v1/code/hosts", None, Some(token)).await, OK);
         assert_eq!(call(a, "GET", "/v1/code/health", None, Some(token)).await, OK);
         assert_eq!(call(a, "GET", "/v1/code/github/setup", None, Some(token)).await, StatusCode::FOUND);
         assert_eq!(call(a, "POST", "/v1/code/github/webhook", Some(&json!({})), Some(token)).await, NOT_FOUND, "no App configured");

@@ -1,4 +1,4 @@
-//! GitHub-connected repositories (docs/code/architecture.md, "GitHub-connected repositories").
+//! GitHub-connected repositories (docs/code/architecture.md, "Connected repositories").
 //!
 //! - Connecting imports the history over git with the App's installation token (byte-exact,
 //!   so commit ids match GitHub's), then open issues as work items and open PRs as changes.
@@ -30,6 +30,7 @@ pub use notify::{preview_comment_for, preview_states};
 pub use reconcile::Reconciled;
 pub use sync::webhook;
 
+use crate::hosts::MirrorView;
 use crate::model::RepoRow;
 use crate::{Code, Error, Result};
 use code_forge::MirrorConfig;
@@ -139,15 +140,6 @@ pub struct Link {
 
 fn yes() -> bool {
     true
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct MirrorView {
-    /// `ok`, `pending`, `error` or `paused`.
-    pub state: String,
-    pub last_push_at: Option<i64>,
-    pub behind: u64,
-    pub error: Option<String>,
 }
 
 impl Link {

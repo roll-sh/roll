@@ -2,7 +2,7 @@
 //! connected repo's owner compares GitHub's branch heads (`git ls-remote` with the installation's
 //! credentials) and the pull requests updated since its last look with roll's state, and ingests
 //! what's missing through the code paths webhooks use ([`sync::handle_push`],
-//! [`sync::upsert_pr`]). It runs when the owner takes the repo (after a restart, a handoff or an
+//! [`ingest::upsert_change`]). It runs when the owner takes the repo (after a restart, a handoff or an
 //! outage) and every [`super::Options::reconcile_every`], holding the repo's delivery lock so it
 //! never races a webhook for the same push.
 //!
@@ -16,9 +16,9 @@
 //!   upserted unless their change already matches.
 
 use super::{Hub, link_of, mark, set_mark, sync};
-use crate::model::{ChangeState, RepoRow};
+use crate::hosts::ingest;
 use crate::{Code, Result};
-use code_forge::{ChangeDraft, ChangeState as MrState, PushDraft};
+use code_forge::PushDraft;
 use code_github::mapping;
 use code_store::Oid;
 use std::sync::Arc;
@@ -98,7 +98,7 @@ pub(super) async fn reconcile(code: &Arc<Code>, hub: &Hub, repo_id: &str) -> Res
         if !is_default && code.store.changeset_of_git(repo_id, &Oid(rf.oid.0))?.is_some() {
             continue;
         }
-        if is_default && default_in_sync(code, &r, &rf.oid.to_hex())? {
+        if is_default && ingest::default_in_sync(code, &r, &rf.oid.to_hex())? {
             super::mirror::observed(code, repo_id, Some(rf.oid.to_hex()));
             continue;
         }
@@ -122,10 +122,10 @@ pub(super) async fn reconcile(code: &Arc<Code>, hub: &Hub, repo_id: &str) -> Res
     let r = code.repo_by_id(repo_id)?;
     for pr in &prs {
         let d = mapping::pull_request_draft(pr);
-        if d.base_ref != r.default_branch || pr_in_sync(code, &r, &d)? {
+        if d.base_ref != r.default_branch || ingest::change_in_sync(code, &r, &d)? {
             continue;
         }
-        match sync::upsert_pr(code, hub, &r, &link, &d).await {
+        match ingest::upsert_change(code, &sync::GitHubSide { hub, link: &link }, &r, &d).await {
             Ok(()) => done.pulls += 1,
             Err(e) => tracing::warn!(repo = %r.full_name(), pr = d.number, error = %e, "reconciling a pull request with GitHub"),
         }
@@ -135,31 +135,6 @@ pub(super) async fn reconcile(code: &Arc<Code>, hub: &Hub, repo_id: &str) -> Res
         tracing::info!(repo = %r.full_name(), branches = done.branches, pulls = done.pulls, "caught up with GitHub");
     }
     Ok(done)
-}
-
-/// GitHub's default branch is roll's head, or behind it (the mirror catches it up).
-fn default_in_sync(code: &Code, r: &RepoRow, remote: &str) -> Result<bool> {
-    let Some(oid) = code_git::ObjectId::from_hex(remote.as_bytes()) else { return Ok(false) };
-    let (Some(remote), Some(head)) = (code.store.changeset_of_git(&r.id, &Oid(oid.0))?, code.head(r)?) else { return Ok(false) };
-    Ok(code.store.is_ancestor(&r.id, &remote, &head)?)
-}
-
-/// The pull request's change already says what GitHub says.
-fn pr_in_sync(code: &Code, r: &RepoRow, d: &ChangeDraft) -> Result<bool> {
-    let Some(id) = sync::change_by_pr(code, &r.id, d.number)? else { return Ok(false) };
-    let c = code.change_or_404(&id)?;
-    Ok(match d.state {
-        MrState::Merged => c.state == ChangeState::Landed,
-        MrState::Closed => matches!(c.state, ChangeState::Closed | ChangeState::Landed),
-        MrState::Open => {
-            let head = code.store.resolve(&r.id, &c.head)?.and_then(|cs| code.store.git_of(&r.id, &cs).ok().flatten()).map(|(g, _)| g.hex());
-            !matches!(c.state, ChangeState::Closed)
-                && (c.state == ChangeState::Landed || head.as_deref() == Some(d.head_sha.as_str()))
-                && c.draft == d.draft
-                && c.title == d.title.chars().take(300).collect::<String>()
-                && c.body == d.body
-        }
-    })
 }
 
 impl Code {

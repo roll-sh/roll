@@ -2560,6 +2560,8 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/review-apps/{id}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}/", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/github", "code", R, Tgt::Product),
+    // The hosts roll code connects to and what each can do: static, nobody's.
+    row("GET", "/v1/code/hosts", "code", R, Tgt::Product),
     row("GET", "/v1/code/github/installations", "code", ADMIN, Tgt::Product),
     // A person's own GitHub authorization for an owner (roll code checks the owner is the caller's
     // to manage): who it is and what it reaches are reads; starting one, and dropping it, connect

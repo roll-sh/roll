@@ -1,12 +1,39 @@
-//! A webhook delivery from a host. Each host module has the same two functions:
+//! A webhook delivery from a host. Each host module has the same functions:
 //!
 //! ```ignore
 //! pub fn verify(headers: &Headers, body: &[u8], secret: &str) -> Result<()>;
-//! pub fn parse(headers: &Headers, body: &[u8]) -> Result<Event>;
+//! /// Every event in the delivery, in order: one push can move several refs (Bitbucket's
+//! /// `repo:push`, Azure's `git.push` with several `refUpdates`).
+//! pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>>;
+//! /// The host's own id for the delivery, from a header or the body, if it sends one.
+//! pub fn delivery_id(headers: &Headers, body: &[u8]) -> Option<String>;
+//! /// The host's id ([`crate::RemoteRepo::id`]) of the repository the delivery is about.
+//! pub fn repository_id(headers: &Headers, body: &[u8]) -> Option<String>;
 //! ```
 //!
-//! `verify` first, always, in constant time; `parse` only reads what verified. A delivery roll
-//! doesn't act on is [`Event::Ignored`], never an error, so the host isn't told to retry it.
+//! `verify` gets every header of the request (Azure DevOps authenticates with HTTP Basic in
+//! `Authorization`). roll's webhook route is one per connected repository, and a host's "test"
+//! button sends made-up repositories, so after `verify` the caller drops (as ignored) a delivery
+//! whose `repository_id` isn't its link's.
+//!
+//! `verify` first, always, in constant time; `parse_all` only reads what verified. A delivery
+//! roll doesn't act on is [`Event::Ignored`], never an error, so the host isn't told to retry it.
+//! Callers go through [`crate::connect`]'s dispatch by kind.
+//!
+//! Who may do what: hosts often can't say what an author may do (GitLab never does), so
+//! `outside: false` on a draft may be believed and `outside: true` means "ask": before anything
+//! treats an author as inside (running a merge request's checks on its own, obeying an `@roll`
+//! command), the caller asks [`crate::Forge::can_push`]. A fork's merge request is outside code
+//! whoever wrote it.
+//!
+//! Some hosts never deliver a rename, move, deletion or visibility change (GitLab's project
+//! hooks), so the caller re-reads the repository by the host's id ([`crate::RemoteRepo::id`],
+//! which every host's [`crate::Forge::repository`] takes as the path too) when it reconciles.
+//!
+//! What a delivery carries can be partial: a merge request's head sha may be short (Bitbucket
+//! sends 12 characters) or missing, so the caller re-reads it ([`crate::Forge::change`]); a
+//! push's `default_branch` is `false` when the delivery doesn't say, so the caller compares the
+//! ref with the default branch it knows; `base_sha` may be empty.
 
 use crate::draft::{ChangeDraft, PushDraft, WorkItemDraft};
 

@@ -1,0 +1,232 @@
+//! roll → a host, durably: a landed merge request commented on and closed (closed, not merged:
+//! roll already put the commit on the default branch), a finished issue commented on and closed,
+//! and roll's checks as commit statuses. Through the one delivery queue webhooks, review apps and
+//! GitHub use (`review_deliveries`), with the target `hs_<repo id>`, queued with the event
+//! ([`queue`], from `webhooks::queue_deliveries`) and sent on the repo's owner one at a time,
+//! reading the state as it is when sent, so retries and reordering converge. Marks
+//! (`github_marks`, shared with GitHub) make the closes happen once.
+//!
+//! A host that's down is retried for as long as it takes; only its refusals (a 4xx) count
+//! towards giving up (GitHub's [`Failure`] and backoff).
+
+use super::{remote_of, sync::HostSide};
+use crate::github::outbox::Failure;
+use crate::model::{Change, ChangeState, CheckStatus, RepoRow, WorkState};
+use crate::review::store::DeliveryRow;
+use crate::{Code, Error, new_id};
+use code_forge::{CommitState, CommitStatus, DraftState, ForgeError, Thread};
+use code_sql::{Conn, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Delivery targets for hosts: `hs_<repo id>` (three characters, like GitHub's `gh_`).
+pub(crate) const PREFIX: &str = "hs_";
+const KINDS: [&str; 3] = ["change", "work", "check"];
+
+pub(crate) fn target(repo_id: &str) -> String {
+    format!("{PREFIX}{repo_id}")
+}
+
+/// What a delivery brings up to date on the host.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Job {
+    /// A change from a merge request landed: comment and close it.
+    ChangeLanded { change: String },
+    /// A work item from an issue is done or closed: comment and close the issue.
+    IssueClosed { work: String },
+    /// A check on a merge request's change: its commit status on the change's head.
+    Status { change: String, name: String },
+}
+
+impl Job {
+    fn name(&self) -> &'static str {
+        match self {
+            Job::ChangeLanded { .. } => "change_landed",
+            Job::IssueClosed { .. } => "issue_closed",
+            Job::Status { .. } => "status",
+        }
+    }
+}
+
+/// Inside a transaction: whether a `kind` event of the repo goes to its host (it's connected).
+pub(crate) fn listens(c: &Conn<'_>, repo_id: &str, kind: &str) -> code_sql::Result<bool> {
+    if !KINDS.contains(&kind) {
+        return Ok(false);
+    }
+    let raw: Option<Option<String>> = c.query_row("SELECT remote FROM repos WHERE id = ?", [repo_id], |r| r.get(0)).optional()?;
+    Ok(raw.flatten().and_then(|s| serde_json::from_str::<super::Remote>(&s).ok()).is_some_and(|rm| rm.connected))
+}
+
+fn done(c: &Conn<'_>, key: &str) -> code_sql::Result<bool> {
+    let v: Option<String> = c.query_row("SELECT value FROM github_marks WHERE key = ?", [key], |r| r.get(0)).optional()?;
+    Ok(v.is_some_and(|v| v != "pending"))
+}
+
+fn from_host(c: &Conn<'_>, change: &str) -> code_sql::Result<bool> {
+    let n: Option<Option<i64>> = c.query_row("SELECT github_pr FROM changes WHERE id = ?", [change], |r| r.get(0)).optional()?;
+    Ok(n.flatten().is_some())
+}
+
+/// Inside the write that queues an event's deliveries: the host's, when the repo is connected
+/// and the event changes something there. How many were queued.
+pub(crate) fn queue(c: &Conn<'_>, r: &RepoRow, kind: &str, data: &Value) -> code_sql::Result<usize> {
+    let Some(remote) = remote_of(r).filter(|rm| rm.connected) else { return Ok(0) };
+    let s = |v: &Value| v.as_str().map(str::to_string);
+    let features = code_forge::features(remote.kind);
+    let job = match kind {
+        "change" => match s(&data["id"]) {
+            Some(id) if data["state"] == "landed" && !data["github_pr"].is_null() && !done(c, &format!("pr-landed:{id}"))? => Some(Job::ChangeLanded { change: id }),
+            _ => None,
+        },
+        "work" => match s(&data["id"]) {
+            Some(id)
+                if data["source"].as_str().is_some_and(|x| x.starts_with(&format!("{}#", remote.kind.as_str())))
+                    && matches!(data["state"].as_str(), Some("done" | "closed"))
+                    && !done(c, &format!("issue-closed:{id}"))? =>
+            {
+                Some(Job::IssueClosed { work: id })
+            }
+            _ => None,
+        },
+        "check" if features.statuses => match (s(&data["change"]), s(&data["check"]["name"])) {
+            (Some(change), Some(name)) if data["check"]["source"] != remote.kind.as_str() && from_host(c, &change)? => Some(Job::Status { change, name }),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(job) = job else { return Ok(0) };
+    let payload = serde_json::to_string(&job).unwrap_or_default();
+    let target = target(&r.id);
+    let now = crate::db::now_ms();
+    let waiting = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM review_deliveries WHERE app_id = ? AND payload = ? AND state = 'pending' AND attempts = 0 AND next_at <= ?)",
+        params![target, payload, now],
+        |r| r.get::<_, bool>(0),
+    )?;
+    if waiting {
+        return Ok(0);
+    }
+    c.execute(crate::review::store::INSERT_DELIVERY, params![new_id("dl"), target, format!("host.{}", job.name()), payload, now, crate::db::now()])?;
+    Ok(1)
+}
+
+impl From<ForgeError> for Failure {
+    fn from(e: ForgeError) -> Failure {
+        let error = e.to_string();
+        match e {
+            ForgeError::RateLimited { retry_after } => {
+                Failure { error, status: Some(429), retry_at: retry_after.map(|d| crate::db::now_ms() + d.as_millis() as i64), refused: false }
+            }
+            ForgeError::Transient(_) => Failure::transient(error),
+            ForgeError::Refused { status, .. } => Failure { error, status: Some(status), retry_at: None, refused: true },
+            ForgeError::NotFound => Failure { error, status: Some(404), retry_at: None, refused: true },
+            ForgeError::Unauthorized => Failure { error, status: Some(401), retry_at: None, refused: true },
+            ForgeError::Unsupported { .. } | ForgeError::Unavailable(_) | ForgeError::Invalid(_) => Failure::refused(error),
+        }
+    }
+}
+
+/// Send an `hs_…` delivery, on the repo's owner.
+pub(crate) async fn send(code: &Code, d: &DeliveryRow) -> Result<(), Failure> {
+    let job: Job = serde_json::from_str(&d.payload).map_err(|e| Failure::refused(format!("unreadable delivery: {e}")))?;
+    let repo_id = d.app_id.strip_prefix(PREFIX).unwrap_or_default();
+    let Some(r) = code.db.repo_by_id(repo_id).map_err(|e| Failure::transient(e.to_string()))? else { return Ok(()) };
+    if !remote_of(&r).is_some_and(|rm| rm.connected) {
+        return Err(Failure::refused("the repository isn't connected to its host any more"));
+    }
+    let lock = code.hosts.outbox_locks.lock().entry(repo_id.to_string()).or_default().clone();
+    let _one = lock.lock().await;
+    let side = HostSide::of(code, &r).map_err(|e| Failure::refused(e.to_string()))?;
+    let wrap = |e: Error| Failure::transient(e.to_string());
+    match job {
+        Job::ChangeLanded { change } => {
+            let Some(_) = code.db.change(&change).map_err(|e| wrap(e.into()))? else { return Ok(()) };
+            let c = code.change_or_404(&change).map_err(wrap)?;
+            change_landed(code, &side, &r, &c).await
+        }
+        Job::IssueClosed { work } => {
+            let Some(_) = code.db.work(&work).map_err(|e| wrap(e.into()))? else { return Ok(()) };
+            let w = code.work_or_404(&work).map_err(wrap)?;
+            let key = format!("issue-closed:{}", w.id);
+            let Some(number) = w.origin.as_ref().filter(|o| o.host == side.remote.kind).map(|o| o.number) else { return Ok(()) };
+            if !matches!(w.state, WorkState::Done | WorkState::Closed) || crate::github::mark(code, &key).map_err(wrap)?.is_some_and(|v| v != "pending") {
+                return Ok(());
+            }
+            let finished = w.state == WorkState::Done;
+            let body = if finished { "Done in roll." } else { "Closed in roll." };
+            let path = side.remote.repo_path();
+            side.forge.comment(&path, Thread::Issue(number), body).await?;
+            side.forge.set_issue_state(&path, number, if finished { DraftState::Completed } else { DraftState::NotPlanned }).await?;
+            crate::github::set_mark(code, &key, "done").map_err(wrap)
+        }
+        Job::Status { change, name } => {
+            let Some(_) = code.db.change(&change).map_err(|e| wrap(e.into()))? else { return Ok(()) };
+            let c = code.change_or_404(&change).map_err(wrap)?;
+            let Some(check) = c.checks.iter().find(|k| k.name == name) else { return Ok(()) };
+            let Some(sha) = head_sha(code, &r, &c) else { return Ok(()) };
+            let state = match check.status {
+                CheckStatus::Queued | CheckStatus::Running => CommitState::Pending,
+                CheckStatus::Success | CheckStatus::Skipped => CommitState::Success,
+                CheckStatus::Failure => CommitState::Failure,
+                CheckStatus::Cancelled => CommitState::Error,
+            };
+            let status = CommitStatus {
+                context: format!("roll/{}", check.name),
+                state,
+                description: check.summary.clone().unwrap_or_else(|| format!("{} {}", check.name, check.status.as_str())).chars().take(140).collect(),
+                target_url: check.url.clone().or_else(|| Some(format!("{}/changes/{}", code.web_url(&r), c.number))),
+            };
+            Ok(side.forge.set_status(&side.remote.repo_path(), &sha, &status).await?)
+        }
+    }
+}
+
+fn head_sha(code: &Code, r: &RepoRow, c: &Change) -> Option<String> {
+    let cs = code.store.resolve(&r.id, &c.head).ok().flatten()?;
+    code.store.git_of(&r.id, &cs).ok().flatten().map(|(g, _)| g.hex())
+}
+
+async fn change_landed(code: &Code, side: &HostSide, r: &RepoRow, c: &Change) -> Result<(), Failure> {
+    let wrap = |e: Error| Failure::transient(e.to_string());
+    let (Some(number), ChangeState::Landed) = (c.github_pr, c.state) else { return Ok(()) };
+    let key = format!("pr-landed:{}", c.id);
+    if crate::github::mark(code, &key).map_err(wrap)?.is_some_and(|v| v != "pending") {
+        return Ok(());
+    }
+    let path = side.remote.repo_path();
+    // Closed on the host already (by hand, or a send whose answer was lost): nothing to say.
+    let open = match side.forge.change(&path, number).await {
+        Ok(d) => d.state == code_forge::ChangeState::Open,
+        Err(ForgeError::Unsupported { .. }) => true,
+        Err(e) => return Err(e.into()),
+    };
+    if open {
+        let commit = c
+            .landed_as
+            .as_deref()
+            .and_then(|l| code.store.resolve(&r.id, l).ok().flatten())
+            .and_then(|cs| code.store.git_of(&r.id, &cs).ok().flatten())
+            .map(|(g, _)| g.hex());
+        let body = format!(
+            "Landed on `{branch}` by roll{at} · [change #{n}]({web}/changes/{n})\n\nroll lands changes itself and mirrors `{branch}` here, so this is closed rather than merged.",
+            branch = r.default_branch,
+            at = commit.map(|s| format!(" as `{}`", &s[..12])).unwrap_or_default(),
+            n = c.number,
+            web = code.web_url(r),
+        );
+        side.forge.comment(&path, Thread::Change(number), &body).await?;
+        side.forge.close_change(&path, number).await?;
+    }
+    crate::github::set_mark(code, &key, "done").map_err(wrap)
+}
+
+/// Repos with host deliveries due by `now_ms` (for nodes to wake their owners).
+pub(crate) fn due_repos(code: &Code, now_ms: i64) -> crate::Result<Vec<String>> {
+    let targets: Vec<String> = code.db.sql().query(
+        "SELECT DISTINCT app_id FROM review_deliveries WHERE state = 'pending' AND next_at <= ? AND substr(app_id, 1, 3) = 'hs_' LIMIT 1000",
+        [now_ms],
+        |r| r.get(0),
+    )?;
+    Ok(targets.into_iter().filter_map(|t| t.strip_prefix(PREFIX).map(str::to_string)).collect())
+}
