@@ -247,10 +247,10 @@ async fn code_with_web(dir: &std::path::Path) -> (std::sync::Arc<code_control::C
     (code, repo)
 }
 
-/// The kinds of what keeps change `id` from landing.
+/// The kinds of what keeps change `id` from landing (its repo read now, as a request does).
 async fn held_by(code: &code_control::Code, repo: &code_control::model::RepoRow, id: &str) -> Vec<String> {
     let c = code.change_or_404(id).unwrap();
-    code.mergeable(repo, &c).await.err().unwrap_or_default().into_iter().map(|b| b.kind).collect()
+    code.mergeable(&code.repo_by_id(&repo.id).unwrap(), &c).await.err().unwrap_or_default().into_iter().map(|b| b.kind).collect()
 }
 
 /// A `required` previews rule is the project's, not the change's: it holds a change from its
@@ -300,6 +300,7 @@ async fn a_required_rule_holds_a_change_whose_preview_goes() {
     assert!(store.row(&p.id).is_err(), "its preview went");
     let now = code.change_or_404(&c.id).unwrap();
     assert!(now.preview.is_none(), "no preview on the change: {:?}", now.preview);
+    let repo = code.repo_by_id(&repo.id).unwrap();
     let blockers = code.mergeable(&repo, &now).await.unwrap_err();
     assert_eq!(blockers.iter().map(|b| b.kind.as_str()).collect::<Vec<_>>(), ["visual", "notes"], "{blockers:?}");
     assert!(blockers[1].message.starts_with("1 open note on its preview: resolve them there; it has no preview: wait for its preview, take `[skip preview]` out of its title"), "{}", blockers[1].message);
@@ -343,10 +344,22 @@ async fn two_projects_on_one_repo_hold_its_changes_by_both_rules() {
     let dir = tempfile::tempdir().unwrap();
     let (code, repo) = code_with_web(dir.path()).await;
     let c = code.create_change(&repo, &code_control::Caller::Admin, &json!({ "title": "two [skip preview]", "message": "two", "author": "ada", "files": { "index.html": { "content": "two" } } }), None).await.unwrap();
+    // The operator's project, and Ada's (a project of the same owner would take the repo off the
+    // other's canvas).
+    struct Ada;
+    impl roll_workspace::Owners for Ada {
+        fn trusts(&self, user: &str, _: roll_workspace::Kind, r: &str) -> bool {
+            user == "usr_ada" && r == "acme/web"
+        }
+        fn owns(&self, user: &str, kind: roll_workspace::Kind, r: &str) -> bool {
+            self.trusts(user, kind, r)
+        }
+    }
     let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+    ws.set_owners(Arc::new(Ada));
     let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
-    for (name, rules) in [("shop", json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true } })), ("blog", json!({ "enabled": true, "notes": "required" }))] {
-        let p = ws.create("", name, "", None).unwrap();
+    for (owner, name, rules) in [("", "shop", json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true } })), ("usr_ada", "blog", json!({ "enabled": true, "notes": "required" }))] {
+        let p = ws.create(owner, name, "", None).unwrap();
         ws.place(roll_workspace::Scope::All, &p.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
         store.put_settings(&p.id, &roll_previews::Settings::default().patched(&rules).unwrap()).unwrap();
     }
