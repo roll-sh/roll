@@ -2255,7 +2255,11 @@ impl Store {
     ///
     /// `factor`: the fresh second factor `by` proved for it, kept beside their name.
     #[allow(clippy::too_many_arguments)]
-    pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, enough: &dyn Fn(&[String]) -> bool, grants: Option<(&roll_auth::scope::Rule, i64, bool)>, factor: Option<&str>) -> Result<Approval> {
+    ///
+    /// `before`: the approvals the caller counted over; another landed since is "moved" (409), and
+    /// the caller counts again (`crate::counted_again`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, before: &[String], enough: &dyn Fn(&[String]) -> bool, grants: Option<(&roll_auth::scope::Rule, i64, bool)>, factor: Option<&str>) -> Result<Approval> {
         let now = code_sql::now_ms();
         let changed = self.db.write(|c| {
             let row: Option<Pending> = c
@@ -2275,6 +2279,9 @@ impl Store {
             let mut who: Vec<String> = so_far.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
             if who.iter().any(|w| w == by) {
                 return Err(Error::Conflict("you've approved this already: it needs someone else too".into()));
+            }
+            if who != before {
+                return Err(Error::Code(409, "moved", "another approval landed meanwhile".into()));
             }
             who.push(by.to_string());
             let list = serde_json::to_string(&who).unwrap_or_default();
