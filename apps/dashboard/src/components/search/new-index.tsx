@@ -1,6 +1,6 @@
-import { Plus, SquareTerminal, Trash2, X } from "lucide-react";
+import { KeyRound, Plus, SquareTerminal, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { esJson, esRaw, indexPath, type SearchCluster } from "@/lib/search-api";
+import { esJson, esRaw, indexPath, searchApi, type SearchCluster } from "@/lib/search-api";
 import { NEW_FIELD_TYPES, newIndexBody, newIndexProblem, type NewField, type NewFieldType } from "@/lib/search-docs";
 import { indexNameProblem } from "@/lib/search-import";
 import { Field, Segmented } from "../redis/shared";
@@ -35,8 +35,25 @@ function useEmbeddingEndpoints(cluster: string, wanted: boolean) {
  * A new index with its fields mapped up front (Kibana's index management, without writing JSON):
  * a row per field, the options that matter for its type, `dynamic: strict` to refuse fields not
  * listed, and the request shown as it will be sent (or opened in the console to edit further).
+ * Or, on an Elasticsearch-flavor cluster, the `app` preset: no fields to list, any JSON pushed is
+ * searchable with typos, prefixes, facets and highlights, through the search application
+ * `<name>-search` (docs/search/guides/app-search.md).
  */
-export function NewIndexPanel({ cluster, existing, onClose, onCreated, onOpenConsole }: { cluster: SearchCluster; existing: string[]; onClose: () => void; onCreated: (index: string) => void; onOpenConsole: (text: string) => void }) {
+export function NewIndexPanel({
+  cluster,
+  existing,
+  onClose,
+  onCreated,
+  onOpenConsole,
+  onBrowserKeys,
+}: {
+  cluster: SearchCluster;
+  existing: string[];
+  onClose: () => void;
+  onCreated: (index: string) => void;
+  onOpenConsole: (text: string) => void;
+  onBrowserKeys: () => void;
+}) {
   const opensearch = cluster.flavor === "opensearch";
   const [name, setName] = useState("");
   const [fields, setFields] = useState<NewField[]>([
@@ -44,6 +61,10 @@ export function NewIndexPanel({ cluster, existing, onClose, onCreated, onOpenCon
     { name: "", type: "keyword" },
   ]);
   const [dynamic, setDynamic] = useState<"true" | "strict">("true");
+  const [start, setStart] = useState<"fields" | "app">("fields");
+  // An app preset index just made: its search application, for the next step.
+  const [made, setMade] = useState<{ index: string; application: string } | null>(null);
+  const app = start === "app" && !opensearch;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const endpoints = useEmbeddingEndpoints(cluster.id, fields.some((f) => f.type === "semantic_text"));
@@ -55,13 +76,54 @@ export function NewIndexPanel({ cluster, existing, onClose, onCreated, onOpenCon
   }, [endpoints, fields]);
 
   const body = useMemo(() => newIndexBody(fields, dynamic, opensearch), [fields, dynamic, opensearch]);
-  const request = `PUT ${indexPath(name.trim() || "my-index")}\n${JSON.stringify(body, null, 2)}`;
   const trimmed = name.trim();
-  const problem = (trimmed ? indexNameProblem(trimmed) : null) ?? (existing.includes(trimmed) ? `${trimmed} exists already.` : null) ?? newIndexProblem(fields, opensearch);
+  const presetPath = `/v1/search/clusters/${cluster.id}/indices/${trimmed || "my-index"}/preset`;
+  const presetBody = { preset: "app" };
+  const request = app ? `POST ${presetPath}\n${JSON.stringify(presetBody, null, 2)}` : `PUT ${indexPath(trimmed || "my-index")}\n${JSON.stringify(body, null, 2)}`;
+  const problem =
+    (trimmed ? indexNameProblem(trimmed) : null) ??
+    (existing.includes(trimmed) ? `${trimmed} exists already.` : null) ??
+    (app ? (existing.includes(`${trimmed}-search`) ? `${trimmed}-search exists already: the search application needs that name.` : null) : newIndexProblem(fields, opensearch));
 
   const set = (i: number, patch: Partial<NewField>) => setFields((fs) => fs.map((f, j) => (j === i ? { ...f, ...patch } : f)));
   const setType = (i: number, type: NewFieldType) =>
     set(i, type === "dense_vector" ? { type, dims: fields[i].dims ?? 384, similarity: fields[i].similarity ?? "cosine" } : type === "text" ? { type, keyword: fields[i].keyword ?? true } : { type });
+
+  if (made) {
+    return (
+      <Panel
+        title="New index"
+        className="rise"
+        aside={
+          <button onClick={() => onCreated(made.index)} className={btn} aria-label="Close new index">
+            <X className="size-3.5" />
+          </button>
+        }
+      >
+        <div className="space-y-3 px-5 py-4 text-[13px]">
+          <p>
+            <span className="font-mono">{made.index}</span> is ready: push any JSON to it. A page searches it through the search application{" "}
+            <span className="font-mono">{made.application}</span>:
+          </p>
+          <pre className="overflow-auto rounded-lg border border-line px-3 py-2 font-mono text-[12px] leading-relaxed">
+            {`POST /_application/search_application/${made.application}/_search
+{"params": {"q": "…", "facets": ["brand"], "highlight": ["name"]}}`}
+          </pre>
+          <p className="text-muted">
+            Give the page a browser key made for <span className="font-mono">{made.application}</span>: it can only run that search, never write, and is rate limited.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" onClick={onBrowserKeys} className={primary}>
+              <KeyRound className="size-3.5" /> Make a browser key
+            </button>
+            <button type="button" onClick={() => onCreated(made.index)} className={btn}>
+              Done
+            </button>
+          </div>
+        </div>
+      </Panel>
+    );
+  }
 
   return (
     <Panel
@@ -80,6 +142,11 @@ export function NewIndexPanel({ cluster, existing, onClose, onCreated, onOpenCon
           setBusy(true);
           setError(null);
           try {
+            if (app) {
+              const r = await searchApi.createPresetIndex(cluster.id, trimmed, "app");
+              setMade({ index: r.index, application: r.application });
+              return;
+            }
             await esRaw(cluster.id, "PUT", indexPath(trimmed), body);
             onCreated(trimmed);
           } catch (err) {
@@ -93,18 +160,42 @@ export function NewIndexPanel({ cluster, existing, onClose, onCreated, onOpenCon
           <Field label="Name">
             <input value={name} onChange={(e) => setName(e.target.value)} placeholder="products" className={`${input} w-full font-mono`} spellCheck={false} autoFocus />
           </Field>
-          <Field label="Fields not listed">
-            <Segmented
-              value={dynamic}
-              options={[
-                { label: "mapped", value: "true" },
-                { label: "refused", value: "strict" },
-              ]}
-              onChange={setDynamic}
-            />
-          </Field>
+          {!opensearch && (
+            <Field label="Start from">
+              <Segmented
+                value={start}
+                options={[
+                  { label: "fields", value: "fields" },
+                  { label: "app search", value: "app" },
+                ]}
+                onChange={setStart}
+              />
+            </Field>
+          )}
+          {!app && (
+            <Field label="Fields not listed">
+              <Segmented
+                value={dynamic}
+                options={[
+                  { label: "mapped", value: "true" },
+                  { label: "refused", value: "strict" },
+                ]}
+                onChange={setDynamic}
+              />
+            </Field>
+          )}
         </div>
 
+        {app ? (
+          <div className="space-y-1.5 text-[13px] text-muted">
+            <p>
+              No mapping to write: push any JSON and it&apos;s searchable at once, with typo tolerance, prefix matching as people type, highlights, and facets on every string, number and boolean.
+            </p>
+            <p>
+              A page searches it through the search application <span className="font-mono text-fg">{trimmed || "my-index"}-search</span> with one call, <span className="font-mono text-fg">{`{"params": {"q", "filters", "facets", "highlight", "sort"}}`}</span>, and a browser key made for that application (Settings → Browser search).
+            </p>
+          </div>
+        ) : (
         <div className="space-y-2">
           {fields.map((f, i) => (
             <div key={i} className="grid items-center gap-2 sm:grid-cols-[minmax(0,14rem)_9.5rem_minmax(0,1fr)_auto]">
@@ -170,17 +261,20 @@ export function NewIndexPanel({ cluster, existing, onClose, onCreated, onOpenCon
             <Plus className="size-3.5" /> Field
           </button>
         </div>
+        )}
 
         <details className="rounded-lg border border-line">
           <summary className="cursor-pointer px-3 py-2 text-[12px] text-muted">Request</summary>
           <div className="relative border-t border-line">
-            <button type="button" onClick={() => onOpenConsole(request)} className="absolute top-2 right-2 rounded-md p-1 text-subtle transition hover:text-fg" title="Open in console">
-              <SquareTerminal className="size-3.5" />
-            </button>
+            {!app && (
+              <button type="button" onClick={() => onOpenConsole(request)} className="absolute top-2 right-2 rounded-md p-1 text-subtle transition hover:text-fg" title="Open in console">
+                <SquareTerminal className="size-3.5" />
+              </button>
+            )}
             <pre className="max-h-72 overflow-auto px-3 py-2 font-mono text-[12px] leading-relaxed">
-              <span className="text-muted">PUT {indexPath(trimmed || "my-index")}</span>
+              <span className="text-muted">{app ? `POST ${presetPath}` : `PUT ${indexPath(trimmed || "my-index")}`}</span>
               {"\n"}
-              <JsonText text={JSON.stringify(body, null, 2)} />
+              <JsonText text={JSON.stringify(app ? presetBody : body, null, 2)} />
             </pre>
           </div>
         </details>

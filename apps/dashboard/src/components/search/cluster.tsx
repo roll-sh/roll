@@ -164,6 +164,10 @@ export function SearchClusterPage({ id }: { id: string }) {
       setTab("settings");
       setScrollTo("api-keys");
     },
+    onBrowserKeys: () => {
+      setTab("settings");
+      setScrollTo("browser-search");
+    },
   };
 
   return (
@@ -389,6 +393,8 @@ interface SampleProps {
   onSamples: (id: SampleId, loaded: boolean) => void;
   onOpenConsole: (text: string) => void;
   onManageKeys: () => void;
+  /** Settings → Browser search (a browser key for an app preset's application). */
+  onBrowserKeys: () => void;
 }
 
 function OverviewTab({ cluster, info, samples, onSamples, onOpenConsole, onManageKeys }: { cluster: SearchCluster; info: SearchInfo } & SampleProps) {
@@ -613,7 +619,7 @@ function healthDot(h: string) {
   return "bg-accent";
 }
 
-function IndicesTab({ cluster, samples, onSamples, onOpenConsole, onManageKeys }: { cluster: SearchCluster } & SampleProps) {
+function IndicesTab({ cluster, samples, onSamples, onOpenConsole, onManageKeys, onBrowserKeys }: { cluster: SearchCluster } & SampleProps) {
   const [rows, setRows] = useState<SearchIndex[] | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -774,6 +780,7 @@ function IndicesTab({ cluster, samples, onSamples, onOpenConsole, onManageKeys }
           existing={rows?.map((r) => r.index) ?? []}
           onClose={() => setCreating(false)}
           onOpenConsole={onOpenConsole}
+          onBrowserKeys={onBrowserKeys}
           onCreated={async (index) => {
             setCreating(false);
             await load();
@@ -1516,7 +1523,9 @@ function SettingsTab({
 
       <AllowedNetworks cluster={cluster} busy={busy} run={run} />
 
-      <BrowserSearch cluster={cluster} busy={busy} run={run} />
+      <div id="browser-search" className="scroll-mt-16">
+        <BrowserSearch cluster={cluster} busy={busy} run={run} />
+      </div>
 
       <div id="api-keys" className="scroll-mt-16">
         <ApiKeys cluster={cluster} />

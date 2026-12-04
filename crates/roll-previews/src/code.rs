@@ -641,8 +641,12 @@ impl Source for CodeSource {
         }
     }
 
-    async fn hold(&self, change: &str, rules: &[String]) -> anyhow::Result<()> {
-        Ok(self.code.report_preview_rules(change, rules)?)
+    async fn hold(&self, project: &str, repos: &[String], rules: &[String]) -> anyhow::Result<()> {
+        Ok(self.code.report_preview_rules(project, repos, rules)?)
+    }
+
+    async fn held_projects(&self) -> anyhow::Result<Vec<String>> {
+        Ok(self.code.preview_rule_projects()?)
     }
 
     fn nudges(&self) -> Option<broadcast::Receiver<()>> {

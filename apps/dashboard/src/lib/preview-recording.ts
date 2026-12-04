@@ -128,9 +128,6 @@ export class Stage {
   private scrolls: [Element, number, number][] = [];
   /** The recorded `<html>`'s id, once the frame's own element stands for it. */
   private root = 0;
-  /** The player's own `<base>`: made once and kept through every rebuild (taking one out counts
-   * as setting the base again, which the frame's policy reports). */
-  private baseEl: Element | null = null;
   /** How many events are applied, and the moment they bring the stage to. */
   private applied = 0;
   private now = -1;
@@ -211,7 +208,7 @@ export class Stage {
 
   private build(snap: Extract<RecordedEvent, { k: "snap" }>): void {
     const root = this.doc.documentElement;
-    for (const c of [...root.childNodes]) if (c !== this.baseEl) root.removeChild(c);
+    for (const c of [...root.childNodes]) root.removeChild(c);
     for (const a of [...root.attributes]) root.removeAttribute(a.name);
     this.nodes.clear();
     this.root = 0;
@@ -220,14 +217,10 @@ export class Stage {
     this.width = clamp(snap.w, 200, 4000);
     this.height = clamp(snap.h, 200, 4000);
     for (const n of Array.isArray(snap.nodes) ? snap.nodes : []) this.add(n);
-    // The player's own: where the page's relative URLs point (its own origin, which the policy
-    // allows; the document's first `<base>`, wherever it sits), and how a box that holds nothing
-    // looks.
-    if (this.base && !this.baseEl) {
-      this.baseEl = this.doc.createElement("base");
-      this.baseEl.setAttribute("href", this.base);
-      root.insertBefore(this.baseEl, root.firstChild);
-    }
+    // No `<base>`: the frame inherits the dashboard's `base-uri 'self'`, which refuses one, and
+    // nothing needs it. An attribute's URL is resolved against the page's own address as it's set
+    // (`url`), and the recording's CSS comes with its URLs absolute (#1797). The player's own: how
+    // a box that holds nothing looks.
     const head = this.doc.head ?? root.appendChild(this.doc.createElement("head"));
     const style = this.doc.createElement("style");
     style.textContent = "[data-roll-gone]{background:rgba(127,127,127,.16);outline:1px solid rgba(127,127,127,.3);outline-offset:-1px}[data-roll-gone]:not(img){display:inline-block}";

@@ -225,29 +225,45 @@ async fn open_notes_hold_a_change_until_they_are_resolved() {
     assert!(now.is_empty(), "every note resolved frees it at once: {now:?}");
 }
 
-/// A `required` previews rule is the project's, not the change's: its author taking the preview
-/// away (`[skip preview]` in its title) leaves the change held by what its preview last said (an
-/// open note; a visual review that never came). A change that never had a preview waits for one,
-/// and a project that turns its rules off frees both. Real roll code in process, as above.
-#[tokio::test]
-async fn a_required_rule_holds_a_change_whose_preview_goes() {
-    struct NoPreviews;
-    #[async_trait::async_trait]
-    impl code_control::ext::PreviewBackend for NoPreviews {
-        async fn create(&self, _: &code_control::model::RepoRow, _: &code_control::model::Change, _: &std::path::Path) -> anyhow::Result<code_control::model::Preview> {
-            anyhow::bail!("no container previews here")
-        }
-        async fn delete(&self, _: &code_control::model::RepoRow, _: &code_control::model::Change) -> anyhow::Result<()> {
-            Ok(())
-        }
+struct NoPreviews;
+#[async_trait::async_trait]
+impl code_control::ext::PreviewBackend for NoPreviews {
+    async fn create(&self, _: &code_control::model::RepoRow, _: &code_control::model::Change, _: &std::path::Path) -> anyhow::Result<code_control::model::Preview> {
+        anyhow::bail!("no container previews here")
     }
-    let dir = tempfile::tempdir().unwrap();
-    let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
-    let code = code_control::Code::open(code_control::Config::local(dir.path().to_path_buf()), objects).unwrap();
+    async fn delete(&self, _: &code_control::model::RepoRow, _: &code_control::model::Change) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// Real roll code in process with `acme/web` and one landing on it.
+async fn code_with_web(dir: &std::path::Path) -> (std::sync::Arc<code_control::Code>, code_control::model::RepoRow) {
+    let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.join("objects"))).unwrap();
+    let code = code_control::Code::open(code_control::Config::local(dir.to_path_buf()), objects).unwrap();
     let admin = code_control::Caller::Admin;
     code.create_owner(&admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
     let repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
     code.land_api(&repo, &admin, &serde_json::from_value(json!({ "message": "one", "files": { "index.html": { "content": "one" } } })).unwrap(), None, false).await.unwrap();
+    (code, repo)
+}
+
+/// The kinds of what keeps change `id` from landing (its repo read now, as a request does).
+async fn held_by(code: &code_control::Code, repo: &code_control::model::RepoRow, id: &str) -> Vec<String> {
+    let c = code.change_or_404(id).unwrap();
+    code.mergeable(&code.repo_by_id(&repo.id).unwrap(), &c).await.err().unwrap_or_default().into_iter().map(|b| b.kind).collect()
+}
+
+/// A `required` previews rule is the project's, not the change's: it holds a change from its
+/// first head (a visual review and notes not in yet hold it too), and its author taking the
+/// preview away (`[skip preview]` in its title) leaves the change held by what its preview last
+/// said (an open note; a visual review that never came). A change that never had a preview waits
+/// for one. A project that turns its rules or its previews off frees them, also when the engine
+/// that held them is gone. Real roll code in process, as above.
+#[tokio::test]
+async fn a_required_rule_holds_a_change_whose_preview_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, repo) = code_with_web(dir.path()).await;
+    let admin = code_control::Caller::Admin;
     let c = code.create_change(&repo, &admin, &json!({ "title": "two", "message": "two", "author": "ada", "files": { "index.html": { "content": "two" } } }), None).await.unwrap();
     let never = code.create_change(&repo, &admin, &json!({ "title": "three [skip preview]", "message": "three", "author": "ada", "files": { "three.html": { "content": "three" } } }), None).await.unwrap();
 
@@ -259,8 +275,8 @@ async fn a_required_rule_holds_a_change_whose_preview_goes() {
     store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&rules).unwrap()).unwrap();
     let source = roll_previews::code::CodeSource::new(code.clone());
     let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
-    let engine = roll_previews::Engine::new(config, store.clone(), ws, source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
-    let backend = roll_previews::code::Backend::new(Arc::new(NoPreviews), source);
+    let engine = roll_previews::Engine::new(config.clone(), store.clone(), ws.clone(), source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    let backend = roll_previews::code::Backend::new(Arc::new(NoPreviews), source.clone());
     backend.attach(&engine);
     code.set_preview_backend(backend);
     engine.pass().await.unwrap();
@@ -268,15 +284,13 @@ async fn a_required_rule_holds_a_change_whose_preview_goes() {
 
     let held = |id: String| {
         let (code, repo) = (code.clone(), repo.clone());
-        async move {
-            let c = code.change_or_404(&id).unwrap();
-            code.mergeable(&repo, &c).await.err().unwrap_or_default().into_iter().map(|b| b.kind).collect::<Vec<_>>()
-        }
+        async move { held_by(&code, &repo, &id).await }
     };
     assert_eq!(held(never.id.clone()).await, ["visual", "notes"], "skipped from the start, it waits for a preview to pass");
     let body = json!({ "verdict": "comment", "body": "**Feedback on the preview** · `/cart` · `button.pay`\n\nThe button is cut off" });
     code.submit_review(&repo, &code.change_or_404(&c.id).unwrap(), &code_control::review::Reviewer::user("bob"), &body, &code_control::review::Origin::ROLL).await.unwrap();
-    assert_eq!(held(c.id.clone()).await, ["notes"], "a note holds it while its preview stands");
+    assert!(code.change_or_404(&c.id).unwrap().preview.and_then(|p| p.environment).is_some_and(|e| e.visual_review.is_none()), "its preview stands, not compared with main's");
+    assert_eq!(held(c.id.clone()).await, ["visual", "notes"], "a note holds it while its preview stands, and so do its pages not compared yet");
 
     // Its author takes the preview away: it goes, and the rules still hold the change.
     code.update_change(&repo, &code.change_or_404(&c.id).unwrap(), &json!({ "title": "two [skip preview]" })).unwrap();
@@ -286,9 +300,10 @@ async fn a_required_rule_holds_a_change_whose_preview_goes() {
     assert!(store.row(&p.id).is_err(), "its preview went");
     let now = code.change_or_404(&c.id).unwrap();
     assert!(now.preview.is_none(), "no preview on the change: {:?}", now.preview);
+    let repo = code.repo_by_id(&repo.id).unwrap();
     let blockers = code.mergeable(&repo, &now).await.unwrap_err();
     assert_eq!(blockers.iter().map(|b| b.kind.as_str()).collect::<Vec<_>>(), ["visual", "notes"], "{blockers:?}");
-    assert!(blockers[1].message.starts_with("1 open note on its preview: resolve them there; it has no preview: take `[skip preview]` out of its title"), "{}", blockers[1].message);
+    assert!(blockers[1].message.starts_with("1 open note on its preview: resolve them there; it has no preview: wait for its preview, take `[skip preview]` out of its title"), "{}", blockers[1].message);
 
     // Only an admin lands over the rules, and nothing else does.
     let writer = code_control::Caller::Owner { id: repo.owner_id.clone(), name: "acme".into(), token: "t".into() };
@@ -301,6 +316,69 @@ async fn a_required_rule_holds_a_change_whose_preview_goes() {
     engine.want(&shop.id);
     engine.pass().await.unwrap();
     assert!(held(c.id.clone()).await.is_empty(), "off, the rules hold nothing");
+
+    // Previews turned off for the project free it as well.
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&rules).unwrap()).unwrap();
+    engine.pass().await.unwrap();
+    assert_eq!(held(c.id.clone()).await, ["visual", "notes"], "on again, they hold it again");
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": false })).unwrap()).unwrap();
+    engine.want(&shop.id);
+    engine.tick().await.unwrap();
+    assert!(held(c.id.clone()).await.is_empty(), "previews off, the rules hold nothing");
+
+    // And so when they're turned off while no engine runs: the next one lets go.
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&rules).unwrap()).unwrap();
+    engine.pass().await.unwrap();
+    assert_eq!(held(c.id.clone()).await, ["visual", "notes"]);
+    drop(engine);
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": false })).unwrap()).unwrap();
+    let restarted = roll_previews::Engine::new(config, store.clone(), ws, source, Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    restarted.pass().await.unwrap();
+    assert!(held(c.id.clone()).await.is_empty(), "previews off before a restart, the rules hold nothing after it");
+}
+
+/// A repo on two projects' canvases: each project's `required` rules hold its changes, by the
+/// union of them, and passes that change nothing say nothing (no change event each time).
+#[tokio::test]
+async fn two_projects_on_one_repo_hold_its_changes_by_both_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, repo) = code_with_web(dir.path()).await;
+    let c = code.create_change(&repo, &code_control::Caller::Admin, &json!({ "title": "two [skip preview]", "message": "two", "author": "ada", "files": { "index.html": { "content": "two" } } }), None).await.unwrap();
+    // The operator's project, and Ada's (a project of the same owner would take the repo off the
+    // other's canvas).
+    struct Ada;
+    impl roll_workspace::Owners for Ada {
+        fn trusts(&self, user: &str, _: roll_workspace::Kind, r: &str) -> bool {
+            user == "usr_ada" && r == "acme/web"
+        }
+        fn owns(&self, user: &str, kind: roll_workspace::Kind, r: &str) -> bool {
+            self.trusts(user, kind, r)
+        }
+    }
+    let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+    ws.set_owners(Arc::new(Ada));
+    let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
+    for (owner, name, rules) in [("", "shop", json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true } })), ("usr_ada", "blog", json!({ "enabled": true, "notes": "required" }))] {
+        let p = ws.create(owner, name, "", None).unwrap();
+        ws.place(roll_workspace::Scope::All, &p.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
+        store.put_settings(&p.id, &roll_previews::Settings::default().patched(&rules).unwrap()).unwrap();
+    }
+    let source = roll_previews::code::CodeSource::new(code.clone());
+    let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
+    let engine = roll_previews::Engine::new(config, store, ws, source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    roll_previews::code::Backend::new(Arc::new(NoPreviews), source).attach(&engine);
+    engine.pass().await.unwrap();
+    assert_eq!(held_by(&code, &repo, &c.id).await, ["visual", "notes"], "held by both projects' rules");
+    let mut events = code.subscribe();
+    for _ in 0..3 {
+        engine.pass().await.unwrap();
+    }
+    let mut said = Vec::new();
+    while let Ok(e) = events.try_recv() {
+        said.push(e.kind);
+    }
+    assert!(!said.contains(&"change"), "passes that change nothing emit no change event: {said:?}");
+    assert_eq!(held_by(&code, &repo, &c.id).await, ["visual", "notes"]);
 }
 
 /// A preview goes when its TTL ends, on the pass at that time: its row keeps when its project is

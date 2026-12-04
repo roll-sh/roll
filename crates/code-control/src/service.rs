@@ -329,6 +329,7 @@ impl Code {
             import: github.as_ref().map(|_| json!({ "state": "importing", "commits": 0, "total": null, "error": null })),
             created_at: t,
             updated_at: t,
+            preview_rules: Default::default(),
         };
         self.store.create_repo(&row.id)?;
         if !self.db.insert_repo(&row)? {
@@ -1100,15 +1101,27 @@ impl Code {
         self.report_environment_with(change_id, None, teardown)
     }
 
-    /// roll previews: which of the change's project's previews rules are `required` (none: off).
-    /// They hold it whenever it has no preview environment (`PreviewHold`); cheap to repeat.
-    pub fn report_preview_rules(&self, change_id: &str, rules: &[String]) -> Result<()> {
-        if self.db.set_preview_rules(change_id, rules)?
-            && let Ok(c) = self.change_or_404(change_id)
-        {
-            self.emit_change(&c);
+    /// roll previews: project `project`'s previews rules that are `required` (none: off) hold
+    /// every change of `repos` (full names; the repos it stands for), from a change's first head
+    /// and whether it has a preview or not; any other repo it held is let go. Each project says
+    /// only its own, and a change is held by every project's ([`RepoRow::required_preview_rules`]).
+    /// Cheap to repeat: nothing is written or emitted unless it changes something.
+    pub fn report_preview_rules(&self, project: &str, repos: &[String], rules: &[String]) -> Result<()> {
+        let ids: Vec<String> = repos.iter().filter_map(|full| full.split_once('/')).filter_map(|(o, n)| self.find_repo(o, n).ok()).map(|r| r.id).collect();
+        for repo in self.db.set_preview_rules(project, &ids, rules)? {
+            for c in self.db.changes(&repo, Some(ChangeState::Open), 1000)? {
+                if let Ok(c) = self.change_view(c) {
+                    self.emit_change(&c);
+                }
+            }
         }
         Ok(())
+    }
+
+    /// The projects whose previews rules hold some repo's changes ([`Code::report_preview_rules`]):
+    /// roll previews lets go of those whose previews or project went.
+    pub fn preview_rule_projects(&self) -> Result<Vec<String>> {
+        Ok(self.db.preview_rule_projects()?)
     }
 
     fn report_environment_with(&self, change_id: &str, preview: Option<&Preview>, teardown: Option<&str>) -> Result<()> {

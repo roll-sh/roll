@@ -14510,6 +14510,35 @@
   },
   "type": "object"
  },
+ "search_create_app_index": {
+  "properties": {
+   "application": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "index": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "preset": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "search": {
+    "type": [
+     "string",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
  "search_create_cluster": {
   "properties": {
    "branches": {
