@@ -131,11 +131,14 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
     now, so renaming a repo, which anyone who manages it may do, doesn't free its changes from a
     project's rules or take its previews away. The canvas isn't rewritten on a rename: the
     workspace's refs, homes and kept homes, and roll secrets' repo bindings, all go by name, and
-    rewriting them belongs to a workspace-wide rename, not to roll previews. Until then, what
-    looks a repo up by its new name finds no project: an event about it discovers its project
-    at the next sweep (`discover_every`) rather than at once, and `POST
-    /v1/code/changes/{id}/preview` makes roll code's own preview. A new repo made at the old name
-    takes it over (the redirect goes), as it does everywhere a name is kept. A visual review counts only with `github.screenshot` on,
+    rewriting them belongs to a workspace-wide rename, not to roll previews. What looks a repo up
+    by its new name follows its old names back to the canvas instead (`Db::old_names`: the
+    redirects that still lead to it, matched without case, as roll code keeps them lowercase): an
+    event about it discovers its project at once, `POST /v1/code/changes/{id}/preview` makes the
+    project's preview, and one made by hand for the canvas's name takes the change under the new
+    one (`Source::same_repo`). While a project's `required` rules hold the renamed repo its old
+    name can't be taken (409, by a new repo or a rename); otherwise a new repo made at the old
+    name takes it over (the redirect goes), as it does everywhere a name is kept. A visual review counts only with `github.screenshot` on,
     a release check only with a `release`. Turning a rule off, turning previews off for the
     project, deleting the project, or taking the repo off its canvas lets go of its rules on the
     next pass (before its previews go). What's kept is roll code's, so this survives a restart
@@ -5001,16 +5004,15 @@ and an unsubscribe link refused once its person changes the setting again, one-c
 only (#1831); and roll search called in process, which needed nothing of roll search's #1656 after
 all (#1825, replacing #1668). Then replays recording web components' open shadow roots (their
 DOM, styles and adopted sheets, masked as the page) and a rule's declarations changed in place
-through `setProperty` or `cssText` (#1844).
+through `setProperty` or `cssText` (#1844), the replay CSS cleaner's output read back by
+`cssparser` (Firefox's tokenizer) over tricky and generated CSS (#1849), and the twenty-fourth
+review's fixes (#1863). Then a canvas that follows a repo's rename: an event under the new name
+reaches the project at once, and roll code's own preview call makes the project's preview, not
+roll code's (#PRNUM; roll secrets' repo bindings still go by name, which is roll secrets' to
+follow).
 
-1. **The replay CSS cleaner checked against a browser's tokenizer**, in progress: its output read
-   back by `cssparser` (Firefox's), over tricky and generated CSS, with nothing that reads as
-   `@import`, a URL it doesn't allow or a script vector.
-2. **A canvas that follows a repo's rename**: the workspace's resources and homes, and roll
-   secrets' repo bindings, are keyed by `owner/name`, so after a rename previews follows the old
-   name to the repo (#1830) but an event under the new name finds its project only at the next
-   sweep, and `POST …/preview` makes roll code's own preview instead of the project's. Vercel and
-   Netlify link a project to the repo's id.
+1. **A twenty-fifth review**: everything since the twenty-fourth (#1844 on), and the product
+   against the same competitors.
 
 Blocked on other threads or unowned:
 
