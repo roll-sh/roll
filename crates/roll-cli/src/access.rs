@@ -1916,9 +1916,39 @@ pub fn config(client: Client, url: &str, token: Option<&str>) -> String {
 fn print_approval(a: &Value) {
     let tool = a["tool"].as_str().map(|t| format!(" via {t}")).unwrap_or_default();
     println!("{}  {}  {}{tool}  ({}, {})", s(&a["id"]), s(&a["state"]), s(&a["summary"]), s(&a["grant_name"]), when(&a["created_at"]));
+    if let Some(why) = asked_because(&a["asked_because"]) {
+        println!("  asked because {why}");
+    }
     if !a["args"].is_null() {
         println!("  {}", a["args"]);
     }
+}
+
+/// An approval's `asked_because` in words (docs/permissions.md, "Why it asked"), naming the
+/// token's rule by its number (from 1, as the dashboard does) when one of its rules asked.
+fn asked_because(b: &Value) -> Option<String> {
+    // roll's mail's words (`roll_access::decided::AskKind::words`): roll-access isn't the CLI's.
+    let words = match b["kind"].as_str()? {
+        "rule" => "one of the token's rules asks a person for this",
+        "ask_otherwise" => "the token's rules don't allow it, and the token asks a person for anything else",
+        "agents_ask" => "roll's policy asks a person first when an agent does this",
+        "over_quota" => "the token used its daily quota for this",
+        "flow_guard" => "roll's flow guard holds an agent's call that sends data out after it read outside text and private data",
+        "unusual" => "this is unusual for the token, and roll's policy asks a person first then",
+        "access_request" => "the token asks for one more rule for a while",
+        "client_changed" => "the connection's client changed since it was consented to",
+        "elevation" => "a person asks for a role for a while",
+        _ => return None,
+    };
+    // The rule that asked, past any wrapping (a quota spent, constraints missed).
+    let mut rule = &b["rule"];
+    while matches!(rule["kind"].as_str(), Some("over_quota" | "unmet")) && !rule["rule"].is_null() {
+        rule = &rule["rule"];
+    }
+    Some(match (rule["kind"].as_str(), rule["index"].as_u64()) {
+        (Some("rule"), Some(i)) => format!("{words} (its rule {})", i + 1),
+        _ => words.to_string(),
+    })
 }
 
 pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
