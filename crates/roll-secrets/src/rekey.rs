@@ -59,6 +59,7 @@ impl Secrets {
                 l.r#ref = to.to_string();
                 let json = serde_json::to_string(&l).map_err(|e| Error::Internal(e.to_string()))?;
                 c.execute("UPDATE secrets SET link = ? WHERE id = ?", params![json, id])?;
+                c.execute("INSERT INTO link_refs (link_kind, link_ref, project_id) VALUES (?, ?, ?) ON CONFLICT (link_kind, link_ref, project_id) DO NOTHING", params![kind, to, project])?;
                 keys.push(key);
             }
             if !keys.is_empty() {

@@ -42,6 +42,16 @@
 //! - **Events** (`limits.events`): `search_click` and `roll_conversion` events about the
 //!   indices and search applications the key reaches, at most [`MAX_EVENT_BYTES`]; counted for
 //!   the key's own identity (`crate::xpack::entsearch::experiments`), never stored.
+//! - **Highlighting**: every highlighted field of every hit costs what the highlighter does,
+//!   against `max_highlight_work` per request ([`super::dls::ReadSecurity::spend_highlight`]):
+//!   [`WALK_WEIGHT`] per leaf of the query it matches (with `require_field_match`, the field's own
+//!   clauses), charged before the walk, then the bytes analyzed × (1 + [`MULTI_TERM_WEIGHT`] ×
+//!   its multi-term queries: prefixes, fuzzy words), before the analysis. A fuzzy query
+//!   highlighted on a pattern of fields (`"*"`) is past it at once: it grows with the square of
+//!   the field count. Past these, or past the clause cap in a highlight query, the request's hits
+//!   answer without highlights and the answer says `highlight_skipped`
+//!   ([`crate::search::highlight::highlight_hit`]), never a 400. Its queries hold at most
+//!   [`crate::search::highlight::BROWSER_MAX_CLAUSES`] leaves (a 400 past them).
 //! - **Items**: an `_msearch`'s searches and an `_mget`'s documents, as the engine parsed them,
 //!   are charged to the key's rate limits before they run ([`charge_items`]); more than
 //!   `max_items` is a 429.
@@ -73,6 +83,15 @@ pub fn check_inference_text(text: &str) -> EsResult<()> {
     }
     Ok(())
 }
+
+/// What a multi-term query (a fuzzy word, a prefix) costs per analyzed byte against
+/// `max_highlight_work`: the highlighter runs its automaton over every token; an exact term is
+/// one lookup of a set for all of them.
+pub const MULTI_TERM_WEIGHT: i64 = 8;
+
+/// What each leaf of the query a highlighted field is matched with costs against
+/// `max_highlight_work`, before its value is read.
+pub const WALK_WEIGHT: i64 = 64;
 
 /// A `text_similarity_reranker` costs a browser key one item per this many documents reranked.
 pub const RERANK_DOCS_PER_ITEM: i64 = 10;
@@ -137,6 +156,8 @@ pub struct Policy {
     pub max_inference: i64,
     /// The most documents a `text_similarity_reranker` may rerank.
     pub max_rerank_window: i64,
+    /// The highlighting work one request may do ([`WALK_WEIGHT`], [`MULTI_TERM_WEIGHT`]).
+    pub max_highlight_work: i64,
     /// Inference endpoints the key may use besides those of its indices' `semantic_text` fields.
     pub inference_endpoints: Vec<String>,
     pub allow_scripts: bool,
@@ -159,6 +180,7 @@ impl Default for Policy {
             max_items: 100,
             max_inference: 4,
             max_rerank_window: 100,
+            max_highlight_work: 10_000_000,
             inference_endpoints: Vec::new(),
             allow_scripts: false,
             allow_expensive_queries: false,
@@ -199,6 +221,7 @@ impl Policy {
             max_items: n("max_items").map_or(d.max_items, |n| n as usize),
             max_inference: n("max_inference").unwrap_or(d.max_inference),
             max_rerank_window: n("max_rerank_window").unwrap_or(d.max_rerank_window),
+            max_highlight_work: n("max_highlight_work").unwrap_or(d.max_highlight_work),
             inference_endpoints: l.and_then(|l| l.get("inference_endpoints")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default(),
             allow_scripts: b("allow_scripts"),
             allow_expensive_queries: b("allow_expensive_queries"),
