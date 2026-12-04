@@ -5,12 +5,16 @@ import { relative } from "./shell";
 
 /**
  * The audit log streamed to a SIEM (docs/permissions.md, "Audit sinks"): the operator's sinks, each
- * with how far it got; a new one shows its signing secret once. Hidden when the API says no (a
- * token signed in, or streaming off without ROLL_SECRET_KEY).
+ * with how far it got; a new webhook shows its signing secret once, and an OTLP collector takes
+ * a header (its key), sealed and never shown again. Hidden when the API says no (a token signed
+ * in, or streaming off without ROLL_SECRET_KEY).
  */
 export function Sinks() {
   const [sinks, setSinks] = useState<AuditSink[] | null>(null);
   const [url, setUrl] = useState("");
+  const [kind, setKind] = useState<AuditSink["kind"]>("webhook");
+  const [header, setHeader] = useState("");
+  const [headerValue, setHeaderValue] = useState("");
   const [fromStart, setFromStart] = useState(false);
   const [made, setMade] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -42,14 +46,18 @@ export function Sinks() {
       <div className="space-y-3 p-5 text-[12px]">
         <p className="text-muted">
           New rows go to each URL in order, in signed batches (<code className="font-mono">X-Roll-Signature</code>, as roll's
-          webhooks), and a failed batch is sent again later.
+          webhooks) or as OpenTelemetry logs to a collector's <code className="font-mono">/v1/logs</code>, and a failed batch is
+          sent again later.
         </p>
         {sinks.length > 0 && (
           <ul className="divide-y divide-line rounded-lg border border-line">
             {sinks.map((s) => (
               <li key={s.id} className="flex flex-wrap items-center gap-3 px-3 py-2">
                 <span className={`w-12 shrink-0 ${s.status === "error" ? "text-danger" : s.status === "ok" ? "text-ok" : "text-subtle"}`}>{s.status}</span>
-                <span title={s.url} className="min-w-0 flex-1 truncate font-mono">{s.url}</span>
+                <span title={s.url} className="min-w-0 flex-1 truncate font-mono">
+                  {s.kind === "otlp" && <span className="mr-2 text-subtle">OTLP</span>}
+                  {s.url}
+                </span>
                 <span className="shrink-0 text-subtle">{s.delivered_at ? `sent ${relative(s.delivered_at)}` : "nothing sent yet"}</span>
                 {s.status === "error" && (
                   <button onClick={() => void act(() => accessApi.retrySink(s.id))} className={btn}>
@@ -78,13 +86,39 @@ export function Sinks() {
           onSubmit={(e) => {
             e.preventDefault();
             void act(async () => {
-              const r = await accessApi.addSink(url.trim(), fromStart);
+              const otlp = kind === "otlp" ? { headers: header.trim() ? { [header.trim()]: headerValue } : {} } : undefined;
+              const r = await accessApi.addSink(url.trim(), fromStart, otlp);
               setMade(r.secret);
               setUrl("");
+              setHeaderValue("");
             });
           }}
         >
-          <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://siem.example/roll" className={`${input} min-w-64 flex-1 font-mono text-[12px]`} aria-label="Sink URL" />
+          <select value={kind} onChange={(e) => setKind(e.target.value as AuditSink["kind"])} className={`${input} text-[12px]`} aria-label="Sink kind">
+            <option value="webhook">Webhook</option>
+            <option value="otlp">OTLP logs</option>
+          </select>
+          <input
+            value={url}
+            onChange={(e) => setUrl(e.target.value)}
+            placeholder={kind === "otlp" ? "https://collector.example/v1/logs" : "https://siem.example/roll"}
+            className={`${input} min-w-64 flex-1 font-mono text-[12px]`}
+            aria-label="Sink URL"
+          />
+          {kind === "otlp" && (
+            <>
+              <input value={header} onChange={(e) => setHeader(e.target.value)} placeholder="Authorization" className={`${input} w-36 font-mono text-[12px]`} aria-label="Collector header" />
+              <input
+                type="password"
+                autoComplete="off"
+                value={headerValue}
+                onChange={(e) => setHeaderValue(e.target.value)}
+                placeholder="its value (sealed)"
+                className={`${input} w-48 font-mono text-[12px]`}
+                aria-label="Collector header value"
+              />
+            </>
+          )}
           <label className="flex items-center gap-1.5 text-muted">
             <input type="checkbox" checked={fromStart} onChange={(e) => setFromStart(e.target.checked)} />
             send what the log still has

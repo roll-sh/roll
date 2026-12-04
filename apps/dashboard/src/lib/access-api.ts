@@ -967,7 +967,11 @@ export function reachWhy(l: ReachLine): string {
 /** Where the audit log streams to (a SIEM): signed batches of new rows, in order. */
 export interface AuditSink {
   id: string;
+  /** `webhook`: roll's signed batches; `otlp`: OTLP/HTTP logs, a log record a row. */
+  kind: "webhook" | "otlp";
   url: string;
+  /** An `otlp` sink's collector headers, by name (their values are sealed and never returned). */
+  headers: string[];
   status: "new" | "ok" | "error";
   error: string | null;
   /** When the last row it was sent happened. */
@@ -1291,7 +1295,9 @@ export const accessApi = {
   },
   /** The operator's rules for every token: at most `max_days`, and whether every token expires. */
   sinks: () => call<AuditSink[]>("GET", "/v1/access/audit/sinks"),
-  addSink: (url: string, from_start = false) => call<{ sink: AuditSink; secret: string }>("POST", "/v1/access/audit/sinks", { url, from_start }),
+  /** A webhook's answer has its signing secret, shown once; an `otlp` sink's has none. */
+  addSink: (url: string, from_start = false, otlp?: { headers: Record<string, string> }) =>
+    call<{ sink: AuditSink; secret: string | null }>("POST", "/v1/access/audit/sinks", otlp ? { kind: "otlp", url, from_start, headers: otlp.headers } : { url, from_start }),
   retrySink: (id: string) => call<null>("POST", `/v1/access/audit/sinks/${encodeURIComponent(id)}/retry`),
   removeSink: (id: string) => call<null>("DELETE", `/v1/access/audit/sinks/${encodeURIComponent(id)}`),
   policy: () => call<Policy>("GET", "/v1/access/policy"),
