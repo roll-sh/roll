@@ -59,6 +59,9 @@ POST /v1/nosql/databases/{id}/flush                                            t
 POST /v1/nosql/databases/{id}/imports                                          the operator's (an SSTable backup import from storage the operator holds)
 POST /v1/nosql/databases/{id}/password                                         answers or sets a credential
 POST /v1/nosql/databases/{id}/unload                                           the operator's (health, migrations, process control)
+GET /v1/previews/mail/me                                                       a person's own notification settings
+PUT /v1/previews/mail/me                                                       a person's own notification settings
+POST /v1/previews/unsubscribe                                                  a mail's one-click unsubscribe link (its signed token, no session)
 GET /v1/previews/events                                                        an MCP Events feed (previews.event): events/poll, events/stream and webhooks read it; a tool answers once
 DELETE /v1/previews/projects/{project}/bypass                                  answers or sets a credential
 GET /v1/previews/projects/{project}/bypass                                     answers or sets a credential
@@ -161,7 +164,7 @@ PUT /v1/secrets/projects/{project}/environments/{env}/folder-policies          a
 PUT /v1/secrets/projects/{project}/environments/{env}/policy                   a person's call: an environment's protection and approvers
 DELETE /v1/secrets/projects/{project}/environments/{env}/reach/cut-off         a person's call (approving, accepting, cutting off)
 POST /v1/secrets/projects/{project}/environments/{env}/reach/cut-off           a person's call (approving, accepting, cutting off)
-POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/review    a person's call (reviewing what someone sent)
+POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/review    a person's call (reviewing what someone sent): only their signed-in session, every token gets needs_session
 GET /v1/secrets/projects/{project}/environments/{env}/requests/{id}/values     answers or sets a credential (a request's values)
 POST /v1/secrets/projects/{project}/environments/{env}/resolve                 answers or sets a credential (resolved values)
 DELETE /v1/secrets/projects/{project}/environments/{env}/secrets/{name}/hosts  a person's call: the hosts a key's value may go to through a placeholder (#520)

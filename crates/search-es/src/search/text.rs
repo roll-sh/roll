@@ -769,8 +769,15 @@ pub fn multi_match(ctx: &QueryCtx, m: &MultiMatch) -> EsResult<QueryRef> {
         auto_generate_synonyms_phrase_query: m.auto_generate_synonyms_phrase_query,
     };
     let mut queries = Vec::new();
+    // A browser key's query stops at the clause cap as it's built, not after: a fuzzy word on
+    // every field of a wide index is the expensive part.
+    let mut leaves = 0;
     for (name, boost) in &fields {
         if let Some(q) = field_query(ctx, name, &m.query, mt, &o, "multi_match")? {
+            if ctx.browser().is_some() {
+                leaves += super::highlight::leaf_count(&q);
+                super::highlight::over_clause_cap(leaves)?;
+            }
             let q = if matches!(mt, MatchType::Boolean | MatchType::BooleanPrefix) { apply_msm(q, m.minimum_should_match.as_deref())? } else { q };
             queries.push(boosted(q, *boost));
         }

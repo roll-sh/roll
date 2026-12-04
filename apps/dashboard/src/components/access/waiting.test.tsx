@@ -11,7 +11,7 @@ vi.mock("../link", () => ({ Link: ({ children, href }: { children: React.ReactNo
 
 const waiting = (id: string, action: string): Approval =>
   ({ id, grant_id: "tok_1", grant_name: "cursor", product: "postgres", action, resource: "prj_billing", method: "DELETE", route: "/v1/projects/{id}", state: "pending" }) as Approval;
-vi.mock("./use-access", () => ({ usePending: () => [waiting("apr_1", "delete"), waiting("apr_2", "write")] }));
+vi.mock("./use-access", () => ({ usePending: () => [waiting("apr_1", "delete"), { ...waiting("apr_2", "write"), asked_because: { kind: "over_quota" } }] }));
 
 /** The top bar's waiting badge opens the requests, to approve or deny them right there. */
 describe("waiting approvals", () => {
@@ -23,5 +23,11 @@ describe("waiting approvals", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: /1\s*waiting/ })).toBeTruthy());
     await userEvent.click(screen.getByRole("button", { name: "Deny" }));
     expect(deny).toHaveBeenCalledWith("apr_2");
+  });
+
+  it("says why each request asked", async () => {
+    render(<WaitingApprovals />);
+    await userEvent.click(screen.getByRole("button", { name: /waiting/ }));
+    expect(screen.getByText("Asked because the token used its daily quota for this")).toBeTruthy();
   });
 });

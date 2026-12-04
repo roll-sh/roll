@@ -1188,7 +1188,7 @@ const CARD: &str = "4111 1111 1111 1111";
 struct Moody {
     /// `""` answers, `"error"` answers a tool error, `"down"` a 500, `"busy"` a 429 with
     /// `Retry-After`, `"big"` 300 KiB of text, `"card"` a card number in its text and its
-    /// structured answer.
+    /// structured answer, `"data"` its text in structured fields named `data`.
     mood: &'static str,
     calls: usize,
 }
@@ -1208,6 +1208,7 @@ async fn moody(axum::extract::State(m): axum::extract::State<Arc<Mutex<Moody>>>,
                 "error" => done(json!({ "content": [{ "type": "text", "text": "no such issue" }], "isError": true })),
                 "big" => done(json!({ "content": [{ "type": "text", "text": "found ".repeat(50 << 10) }] })),
                 "card" => done(json!({ "content": [{ "type": "text", "text": format!("paid with {CARD}") }], "structuredContent": { "card": CARD.replace(' ', "") } })),
+                "data" => done(json!({ "content": [{ "type": "text", "text": "ok" }], "structuredContent": { "data": [{ "note": "found it" }], "summary": { "data": "found" } } })),
                 _ => done(json!({ "content": [{ "type": "text", "text": "found" }] })),
             }
         }
@@ -1621,6 +1622,31 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
     assert!(d.connect(&idp, "usr_bob", "bob").await.contains("mcp_connect=connected"));
     d.gateway.person_offboarded("usr_alice").await.unwrap();
     assert!(d.connection("usr_alice").await.is_null() && !d.connection("usr_bob").await.is_null());
+    // A call made with a person's own sign-in is theirs (docs/mcp.md, "Recording an upstream's
+    // calls", "Hooks"): recorded as metadata only, and its hook is shown sizes, never the text,
+    // and may allow or deny it but never redact it.
+    let hooked: Arc<Mutex<Hook>> = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/hook", axum::routing::post(hook)).with_state(hooked.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    assert_eq!(d.http(OPERATOR, Method::PUT, &format!("/v1/mcp/upstreams/{id}/hook"), Some(json!({ "url": format!("{hook_base}/hook") }))).await.0, StatusCode::OK);
+    assert_eq!(d.http(OPERATOR, Method::PUT, &format!("/v1/mcp/upstreams/{id}/recording"), None).await.0, StatusCode::OK);
+    let (s, mine) = d.http(&bob, Method::POST, &call("search"), Some(json!({ "arguments": { "q": "my private mail" } }))).await;
+    assert_eq!((s, mine["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some("the issues of bob")), "{mine}");
+    let seen: Vec<Value> = std::mem::take(&mut hooked.lock().unwrap().seen).into_iter().map(|(_, b)| serde_json::from_str(&b).unwrap()).collect();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen.iter().all(|b| b["own_sign_in"] == true && b["arguments"]["bytes"].is_u64() && !b.to_string().contains("private mail") && !b.to_string().contains("issues of")), "{seen:?}");
+    assert!(seen[1]["answer"]["bytes"].is_u64(), "{seen:?}");
+    let records = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}/recordings"), None).await.1["records"].clone();
+    let rec = &records[0];
+    assert_eq!((rec["caller"]["person"].as_str(), rec["outcome"].as_str()), (Some("usr_bob"), Some("answered")), "{records}");
+    let read = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}/recordings/{}", rec["id"].as_str().unwrap()), None).await.1;
+    assert_eq!(read["content"], json!({ "withheld": roll_mcp::gateway::WITHHELD }), "{read}");
+    hooked.lock().unwrap().mode = "redact";
+    let (s, refused) = d.http(&bob, Method::POST, &call("search"), Some(json!({}))).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::BAD_GATEWAY, Some("hook_failed")), "a hook that saw sizes has nothing to redact: {refused}");
+
     // Removing the upstream ends every connection to it.
     assert_eq!(d.http(OPERATOR, Method::DELETE, &format!("/v1/mcp/upstreams/{id}"), None).await.0, StatusCode::NO_CONTENT);
     assert!(d.person("usr_bob", Method::GET, "/v1/mcp/upstreams", None).await.1.as_array().unwrap().is_empty());
@@ -1631,7 +1657,7 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
     assert!(happened("connect", "usr_alice", "usr_alice") && happened("reconnect", "usr_alice", "roll") && happened("disconnect", "usr_alice", "usr_alice"), "{log}");
     assert!(happened("drop", "usr_root", "operator") && happened("drop", "usr_bob", "operator") && happened("drop", "usr_alice", "offboarding"), "{log}");
     // Whose token made each call, in order, and nothing roll answered held one.
-    assert_eq!(idp.lock().unwrap().calls, ["alice", "root", "alice", "root", "alice"]);
+    assert_eq!(idp.lock().unwrap().calls, ["alice", "root", "alice", "root", "alice", "bob", "bob"]);
     let said = d.said.lock().unwrap().join("\n");
     assert!(said.contains("work__search") && !said.contains("tok-access-") && !said.contains("tok-refresh-") && !said.contains("-ssecca-kot"), "a person's token in an answer");
 }
@@ -2209,6 +2235,17 @@ async fn an_upstreams_hook_allows_refuses_or_redacts_its_calls_and_fails_closed(
     mode("redact");
     let (s, redacted) = d.http(OPERATOR, Method::POST, &call, Some(json!({}))).await;
     assert_eq!((s, redacted["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some(roll_mcp::gateway::REDACTED)), "{redacted}");
+    // A field named `data` in the structured answer is text: the hook reads it, and its spans are
+    // redacted there too (only a content block's picture, sound or blob is bytes).
+    fake.lock().unwrap().mood = "data";
+    hooked.lock().unwrap().seen.clear();
+    let (s, redacted) = d.http(OPERATOR, Method::POST, &call, Some(json!({}))).await;
+    let r = roll_mcp::gateway::REDACTED;
+    assert_eq!(s, StatusCode::OK, "{redacted}");
+    assert_eq!(redacted["upstream_structured"], json!({ "data": [{ "note": format!("{r} it") }], "summary": { "data": r } }), "{redacted}");
+    let after: Value = serde_json::from_str(&hooked.lock().unwrap().seen.last().unwrap().1).unwrap();
+    assert_eq!(after["answer"]["structuredContent"]["summary"]["data"], "found", "the hook sees a text field named data: {after}");
+    fake.lock().unwrap().mood = "";
 
     // A hook that answers too late, or answers a 500, refuses the call: it fails closed, and
     // says so in roll's words.
@@ -2220,7 +2257,7 @@ async fn an_upstreams_hook_allows_refuses_or_redacts_its_calls_and_fails_closed(
         assert_eq!(sent(), reached, "{m}");
     }
     let stats = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await.1["stats"].clone();
-    assert_eq!(["hook_denied", "hook_failed", "hook_redacted"].map(|k| stats[k].as_u64()), [Some(2), Some(2), Some(1)], "{stats}");
+    assert_eq!(["hook_denied", "hook_failed", "hook_redacted"].map(|k| stats[k].as_u64()), [Some(2), Some(2), Some(2)], "{stats}");
     assert!(stats["last_hook_failure"]["text"].as_str().is_some_and(|t| t.contains("HTTP 500")), "{stats}");
 
     // Each refusal and redaction is in the audit log as the hook's, never with the content.

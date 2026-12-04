@@ -135,9 +135,35 @@ pub struct Row {
     /// Decided by a person's standing rules only (docs/members-v1-1.md, D16): a time-boxed
     /// elevation does the work, and never decides for others (a review, an accept, a fork's run).
     pub standing: bool,
+    /// A person's own call (a second pair of eyes): only their signed-in session decides it, never a
+    /// token of any kind (their own, `roll login`'s, an agent's or a workload's), as roll-access's
+    /// approvals are. The operator's token isn't decided here, and keeps what it does.
+    pub session_only: Option<SessionOnly>,
     /// A JSON body field whose presence makes it `admin` (apps' `freeze`: setting or lifting a
     /// freeze is the same call as going past one).
     pub admin_if_field: Option<&'static [&'static str]>,
+}
+
+/// A row only a person's session decides ([`Row::session_only`]).
+#[derive(Clone, Copy, Debug)]
+pub struct SessionOnly {
+    /// What the call is, for the refusal: "{what} needs your signed-in session".
+    pub what: &'static str,
+    /// Where the person does it in the dashboard (`{param}`s from the route's), answered as `url` so
+    /// a tool or an agent can hand it to them.
+    pub page: &'static str,
+}
+
+impl SessionOnly {
+    /// The dashboard page, its `{param}`s filled from the request's path parameters.
+    pub fn url(&self, web: &str, params: &[(String, String)]) -> String {
+        let mut page = self.page.to_string();
+        for (k, v) in params {
+            let v: String = v.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')).collect();
+            page = page.replace(&format!("{{{k}}}"), &v);
+        }
+        format!("{web}{page}")
+    }
 }
 
 /// Where a request names other resources it hands to this one ([`Row::lends`]).
@@ -380,7 +406,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -500,6 +526,10 @@ impl Row {
         self.standing = true;
         self
     }
+    const fn session_only(mut self, what: &'static str, page: &'static str) -> Row {
+        self.session_only = Some(SessionOnly { what, page });
+        self
+    }
 }
 
 /// The workspace kind of a product's resources (docs/workspace.md), for project selectors.
@@ -552,6 +582,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/secrets/audit/key/rotate", "the audit log's digest key signs every project's digests: rotating or pulling it is the operator's"),
     ("/v1/secrets/policy", "roll secrets' guardrails are floors for every project: reading and setting them is the operator's (or an admin account's)"),
     ("/v1/secrets/policy/report", "every project's distance from roll secrets' guardrails, and every grant past them: the operator's (or an admin account's)"),
+    ("/v1/previews/mail/me", "a person's own previews mail settings are their session's (rolld's gate sees it), never a token's"),
     ("/v1/previews/{id}/visit", "a browser session in a team-access preview is a signed-in person's (rolld's gate sees their session), never a token's"),
     ("/v1/apps/services/{id}/environments/{env}/visit", "a browser session in a sign-in-gated environment is a signed-in person's (rolld's gate sees their session), never a token's"),
     ("/v1/apps/services/{id}/github", "roll's GitHub App installations span tenants: connecting a service to one (its tokens fetch any repository the installation sees) is the operator's, as connecting a repo is roll code's admin token's"),
@@ -768,7 +799,7 @@ pub fn prefix_reviewed(method: &str, route: &str) -> bool {
 
 /// Every route a prefix row decides that was looked at, as `(method, route)`.
 pub fn prefix_reviewed_routes() -> impl Iterator<Item = (&'static str, &'static str)> {
-    include_str!("prefix-reviewed.txt").lines().map(str::trim).filter_map(|l| l.split_once(' '))
+    include_str!("prefix-reviewed.txt").lines().map(str::trim).filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' '))
 }
 
 /// A route listed for a nest (`/v1/storage`, `/v1/storage/`): its rows are matched by path.
@@ -1785,6 +1816,9 @@ static ROWS: &[Row] = &[
     row("*", "/v1/search/clusters/{id}/indices/{index}", "search", M, one(PG, "cluster")).index("index"),
     row("*", "/v1/search/clusters/{id}/indices/{index}/", "search", M, one(PG, "cluster")).index("index"),
     row("POST", "/v1/search/clusters/{id}/indices/{index}/search", "search", R, one(PG, "cluster")).index("index"),
+    // A preset makes the index and a search application over it alone, named after it
+    // (`<index>-search`, refused when the name is taken): a write of the index.
+    row("POST", "/v1/search/clusters/{id}/indices/{index}/preset", "search", W, one(PG, "cluster")).index("index"),
     // ES|QL, read-only: a query names its own indices, so the engine checks each it reads against
     // the indices the grant reaches (`IndexScope` on the cluster's route, the path's on an index's).
     row("POST", "/v1/search/clusters/{id}/esql", "search", R, one(PG, "cluster")).filters_index(),
@@ -2027,7 +2061,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")),
     row("PUT", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
     row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
-    row("POST", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/review", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing(),
+    row("POST", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/review", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("reviewing a change request", "/dashboard/projects/{project}/secrets?env={env}&tab=requests"),
     // Values and a folder's list answer only the keys the grant reaches (a rule limited to some
     // keys reads those alone).
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/values", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").filters_keys(),

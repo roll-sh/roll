@@ -174,13 +174,21 @@ impl Code {
         if !c.trusted && !c.run_approved {
             out.push(Blocker::new("untrusted", "from someone without write access: a writer must approve running it"));
         }
-        // The project's previews rules that are `required` (the project's, not the change's): read
-        // from its preview environment, or, with none (never made, skipped, past its TTL,
-        // deleted), from what holds it (`PreviewHold`): what its last preview said at its head.
-        match (c.preview.as_ref().and_then(|p| p.environment.as_ref()), c.preview_hold.as_ref()) {
-            (Some(e), _) => out.extend(e.required_rules().iter().filter_map(|rule| Self::preview_rule(c, e, rule))),
-            (None, Some(h)) => out.extend(Self::preview_held(c, h)),
-            (None, None) => {}
+        // The previews rules that are `required` (the projects', never the change's): every
+        // project's with the repo on its canvas (`RepoRow::preview_rules`, from a change's first
+        // head on), and its environment's. Read from its preview environment, or, with none (not
+        // made yet, skipped, past its TTL, deleted), from what its last preview said at its head.
+        let env = c.preview.as_ref().and_then(|p| p.environment.as_ref());
+        let mut rules = r.required_preview_rules();
+        for rule in env.map(|e| e.required_rules()).unwrap_or_default() {
+            if !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+        rules.sort_by_key(|r| crate::model::PREVIEW_RULES.iter().position(|k| k == r));
+        match env {
+            Some(e) => out.extend(rules.iter().filter_map(|rule| Self::preview_rule(c, e, rule))),
+            None => out.extend(Self::preview_held(c, c.preview_hold.as_ref().and_then(|h| h.last.as_ref()), &rules)),
         }
         if r.land_policy == LandPolicy::Queue {
             let pending: Vec<String> = settings
@@ -206,7 +214,11 @@ impl Code {
             // Pages that differ from main wait for someone. Accepted by its own author doesn't
             // count (as with approvals).
             "visual" => {
-                let Some(v) = e.visual_review.as_ref() else { return Some(Blocker::new("visual", "its pages haven't been compared with main's yet")) };
+                // Compared, and accepted, at its head: a review of an earlier head says nothing
+                // of this one.
+                let Some(v) = e.visual_review.as_ref().filter(|v| v.head.as_deref().or(e.head.as_deref()).is_none_or(|h| same_head(h, &c.head))) else {
+                    return Some(Blocker::new("visual", "its pages haven't been compared with main's at its head yet"));
+                };
                 match v.state.as_str() {
                     // Only stories it touched that its run didn't take: said as that.
                     "changed" if !v.pages_waiting() && v.untaken_waiting().is_some() => {
@@ -280,16 +292,16 @@ impl Code {
         }
     }
 
-    /// The `required` previews rules of a change that has no preview environment: each holds
-    /// unless its last preview passed it at the change's head (a preview past its TTL at a head
-    /// that passed doesn't hold it); the author can't switch a rule off by taking the preview away.
-    fn preview_held(c: &Change, h: &crate::model::PreviewHold) -> Vec<Blocker> {
-        const GONE: &str = "it has no preview: take `[skip preview]` out of its title or the `no-preview` label off, put `[preview]` in its title, or push again after its preview was deleted; or an admin lands it over the rule";
-        let last = h.last.as_ref().filter(|e| e.head.as_deref().is_some_and(|x| same_head(x, &c.head)));
-        h.rules
+    /// The `required` previews `rules` of a change that has no preview environment (`last`: what
+    /// its last one said): each holds unless its last preview passed it at the change's head (a
+    /// preview past its TTL at a head that passed doesn't hold it); the author can't switch a rule
+    /// off by taking the preview away, and a new change waits for its first preview.
+    fn preview_held(c: &Change, last: Option<&crate::model::PreviewEnvironment>, rules: &[&str]) -> Vec<Blocker> {
+        const GONE: &str = "it has no preview: wait for its preview, take `[skip preview]` out of its title or the `no-preview` label off, put `[preview]` in its title, or push again after its preview was deleted; or an admin lands it over the rule";
+        let last = last.filter(|e| e.head.as_deref().is_some_and(|x| same_head(x, &c.head)));
+        rules
             .iter()
-            .filter(|r| crate::model::PREVIEW_RULES.contains(&r.as_str()))
-            .filter_map(|rule| match last {
+            .filter_map(|&rule| match last {
                 None => Some(Blocker::new(rule, format!("no preview has passed it at its head; {GONE}"))),
                 Some(e) => Self::preview_rule(c, e, rule).map(|b| Blocker::new(rule, format!("{}; {GONE}", b.message))),
             })

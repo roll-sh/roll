@@ -54,10 +54,12 @@ describe("the access page", () => {
     await userEvent.click(within(panel as HTMLElement).getByRole("button", { name: "Revoke" }));
     await waitFor(() => expect(revoke).toHaveBeenCalledWith("tok_old"));
 
-    // A client that can't take the whole list starts in search mode; one that can doesn't.
+    // Every client starts in search mode, and its checkbox turns it off.
     await userEvent.click(await screen.findByRole("tab", { name: "VS Code" }));
     await waitFor(() => expect(screen.getAllByText(/tools=search/).length).toBeGreaterThan(0));
     await userEvent.click(screen.getByRole("tab", { name: "Claude Code" }));
+    await waitFor(() => expect(screen.getAllByText(/tools=search/).length).toBeGreaterThan(0));
+    await userEvent.click(screen.getByRole("checkbox", { name: /^Search:/ }));
     await waitFor(() => expect(screen.queryAllByText(/tools=search/)).toHaveLength(0));
     await userEvent.click(await screen.findByRole("button", { name: "Redis" }));
     expect(screen.getAllByText(/\/v1\/mcp\?toolsets=redis/).length).toBeGreaterThan(0);

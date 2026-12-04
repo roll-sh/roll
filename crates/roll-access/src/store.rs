@@ -26,7 +26,8 @@ mod quota;
 mod usage;
 pub use quota::{Over, Settled, day_of, resets_at, rule_key};
 pub use exchange::{CHILD_MAX_MS, EXCHANGED, MAX_EXCHANGE_DEPTH, MAX_LIVE_CHILDREN, parent_of};
-use exchange::revoke_children;
+pub(crate) use exchange::{end_approvals, revoke_children};
+pub use exchange::{ENDED_REVOKED, ENDED_SUSPENDED};
 pub use bootstrap::{BOOTSTRAP_MINUTES, BOOTSTRAP_PREFIX, ChainSecret, ChainState, Issued, MACHINE_HOURS, MACHINE_PREFIX, Machine, Presented};
 pub use machine::{CLIENT_SECRET_PREFIX, ClientKey, ListedClient, MAX_TRUSTING, MachineClient, TrustedIdentity};
 pub use tasks::{McpTask, TASK_STALE_MS, TASK_TTL_MS, TASKS_PER_OWNER, TaskUpdate, iso};
@@ -699,6 +700,9 @@ pub struct Approval {
     /// not stored).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fresh_factor_required: bool,
+    /// Why it asked (docs/permissions.md, "Why it asked"): none on approvals made before roll kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_because: Option<crate::decided::AskedBecause>,
 }
 
 /// What deciding reads of an approval: state, expiry, approvers so far, grant, factors proved.
@@ -738,6 +742,8 @@ pub struct Ask<'a> {
     pub flow: Option<&'a str>,
     /// Why it's unusual, when that's what asks ([`Approval::unusual`]).
     pub unusual: Option<&'a str>,
+    /// Why it asks ([`Approval::asked_because`]).
+    pub asked_because: crate::decided::AskedBecause,
 }
 
 /// An approved request runs within this long (and a decided one is shown this long).
@@ -1149,7 +1155,7 @@ pub(crate) fn name_rules(c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<(
 }
 
 const APPROVAL_COLUMNS: &str =
-    "id, grant_id, grant_name, product, action, resource, method, route, path, summary, args, tool, state, reason, created_at, decided_at, decided_by, expires_at, request_hash, environment, scope_path, scope_index, approved_by, also, scope_key, flow, fresh_factors, unusual";
+    "id, grant_id, grant_name, product, action, resource, method, route, path, summary, args, tool, state, reason, created_at, decided_at, decided_by, expires_at, request_hash, environment, scope_path, scope_index, approved_by, also, scope_key, flow, fresh_factors, unusual, asked_because";
 
 fn approval_row(r: &code_sql::Row<'_>) -> code_sql::Result<Approval> {
     let args: Option<String> = r.get(10)?;
@@ -1184,6 +1190,7 @@ fn approval_row(r: &code_sql::Row<'_>) -> code_sql::Result<Approval> {
         fresh_factors: r.get::<_, Option<String>>(26)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         fresh_factor_required: false,
         unusual: r.get(27)?,
+        asked_because: r.get::<_, Option<String>>(28)?.and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
@@ -1306,7 +1313,8 @@ impl Store {
         // ...and the one secret key a lend's approval is about (`scope_key`).
         // ...and why the flow guard asked, when it did (`flow`).
         // ...and the fresh factor each approver proved, by approver (`fresh_factors`).
-        for col in ["environment", "scope_path", "scope_index", "approved_by", "also", "scope_key", "flow", "fresh_factors"] {
+        // ...and why it asked (`asked_because`, JSON).
+        for col in ["environment", "scope_path", "scope_index", "approved_by", "also", "scope_key", "flow", "fresh_factors", "asked_because"] {
             if !db.has_column("approvals", col)? {
                 db.add_column("approvals", col, "TEXT")?;
             }
@@ -1629,6 +1637,7 @@ impl Store {
             let n = c.execute("UPDATE grants SET revoked_at = ?, revoked_why = ? WHERE id = ? AND kind = 'workload' AND revoked_at IS NULL", params![now, why, id])?;
             if n > 0 {
                 c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [id])?;
+                end_approvals(c, id, now, ENDED_REVOKED)?;
             }
             Ok::<_, Error>(n > 0)
         })
@@ -1641,6 +1650,7 @@ impl Store {
             let n = c.execute("UPDATE grants SET revoked_at = ?, revoked_why = ? WHERE id = ? AND decoy = 1 AND revoked_at IS NULL", params![now, why, id])?;
             if n > 0 {
                 c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [id])?;
+                end_approvals(c, id, now, ENDED_REVOKED)?;
             }
             Ok::<_, Error>(n > 0)
         })
@@ -1864,6 +1874,7 @@ impl Store {
             revoke_children(c, id, now, "the token it was made from was revoked")?;
             Ok(())
         })?;
+        self.db.notify_after_commit(crate::APPROVALS_CHANNEL);
         self.get(id)
     }
 
@@ -1889,6 +1900,7 @@ impl Store {
             }
             Ok(())
         })?;
+        self.db.notify_after_commit(crate::APPROVALS_CHANNEL);
         ids.iter().map(|id| self.get(id)).collect()
     }
 
@@ -1991,10 +2003,14 @@ impl Store {
             // A bootstrap token's or machine credential's: its whole chain, spent or not.
             let chain: Option<Option<String>> = c.query_row("SELECT chain FROM grants WHERE id = ?", [&id], |r| r.get(0)).optional()?;
             if let Some(chain) = chain.flatten() {
+                for link in c.query("SELECT id FROM grants WHERE chain = ? AND revoked_at IS NULL", [chain.as_str()], |r| r.get::<_, String>(0))? {
+                    end_approvals(c, &link, now, ENDED_REVOKED)?;
+                }
                 n += c.execute("UPDATE grants SET revoked_at = ?, revoked_why = ? WHERE chain = ? AND revoked_at IS NULL", params![now, why, chain])?;
             }
             Ok((n > 0).then_some(id))
         })?;
+        self.db.notify_after_commit(crate::APPROVALS_CHANNEL);
         id.map(|id| self.get(&id)).transpose()
     }
 
@@ -3339,7 +3355,7 @@ fn insert_approval(c: &code_sql::Conn<'_>, id: &str, a: &Ask<'_>, now: i64) -> R
         return Err(Error::TooMany("this token has 50 approvals waiting: decide some first".into()));
     }
     c.execute(
-        &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?)"),
+        &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?)"),
         params![
             id,
             a.grant.id,
@@ -3362,7 +3378,8 @@ fn insert_approval(c: &code_sql::Conn<'_>, id: &str, a: &Ask<'_>, now: i64) -> R
             a.also.and_then(|r| serde_json::to_string(r).ok()),
             a.scope_key,
             a.flow,
-            a.unusual
+            a.unusual,
+            serde_json::to_string(&a.asked_because).ok()
         ],
     )?;
     Ok(())
