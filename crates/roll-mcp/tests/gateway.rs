@@ -2173,7 +2173,8 @@ async fn an_upstream_whose_service_moved_out_is_refused() {
     assert_eq!(s, StatusCode::CREATED, "{up}");
     let id = up["id"].as_str().unwrap().to_string();
     assert_eq!(d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::OK);
-    let call = || d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/tools/echo/call"), Some(json!({ "arguments": { "text": "hi" } })));
+    let path = format!("/v1/mcp/upstreams/{id}/tools/echo/call");
+    let call = || d.person("usr_ada", Method::POST, &path, Some(json!({ "arguments": { "text": "hi" } })));
     assert_eq!(call().await.0, StatusCode::OK);
     let sent = d.apps.as_ref().unwrap().fake.mcp_bearers.lock().len();
     let (s, moved) = d.apps_post(&format!("/v1/apps/services/{service}/move"), json!({ "project": other })).await;
