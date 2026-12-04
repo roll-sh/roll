@@ -632,6 +632,9 @@ impl ShardEngine {
         if st.merges_failed > 0 {
             add("merges", "failed", st.merges_failed as i64);
         }
+        if st.merges_bp_skipped > 0 {
+            add("merges", "bp_skipped", st.merges_bp_skipped as i64);
+        }
         let ops = ld(&c.translog_ops);
         let bytes = TRANSLOG_HEADER_BYTES as i64 + ld(&c.translog_bytes);
         add("translog", "operations", ops);

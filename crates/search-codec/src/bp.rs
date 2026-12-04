@@ -60,6 +60,9 @@ pub struct BpOptions {
     /// Set, the reordering stops at its next check (building the forward index, each bisection
     /// and each swap iteration) and returns `None`: Lucene's `OneMerge.checkAborted`.
     pub abort: Option<Arc<AtomicBool>>,
+    /// Set when the reordering returns `None` because its forward index wouldn't fit
+    /// `ram_budget_bytes` (the segment is then written in its merge order).
+    pub over_budget: Option<Arc<AtomicBool>>,
     /// Nested documents: a bitset (`max_doc` bits, little-endian words) of parent docs. Each
     /// parent and the non-parent docs right before it form a block that is never split. Docs
     /// after the last parent form a final block.
@@ -79,6 +82,7 @@ impl Default for BpOptions {
             postings_hint: None,
             parents: None,
             abort: None,
+            over_budget: None,
         }
     }
 }
@@ -156,6 +160,15 @@ fn build_forward(src: &dyn SegmentSource, opts: &BpOptions) -> Result<Option<For
                 if d >= max_doc {
                     return Err(invalid(format!("postings doc {d} >= max_doc {max_doc}")));
                 }
+                // Grow only within the budget: the new capacity, and later the transposed list as
+                // long as the kept postings, must fit (the old capacity is freed by then).
+                if flat.len() == flat.capacity() {
+                    let grown = (flat.capacity() * 2).max(1024);
+                    if grown.saturating_mul(8) > opts.ram_budget_bytes {
+                        return Ok(over_budget(opts));
+                    }
+                    flat.reserve_exact(grown - flat.len());
+                }
                 flat.push(if unit_of.is_empty() { d } else { unit_of[d as usize] });
             }
             if aborted(opts) {
@@ -166,7 +179,7 @@ fn build_forward(src: &dyn SegmentSource, opts: &BpOptions) -> Result<Option<For
                 term_ends.push(flat.len() as u64);
                 // The list's capacity plus the transposed list built from it.
                 if (flat.capacity() + flat.len()).saturating_mul(4) > opts.ram_budget_bytes {
-                    return Ok(None);
+                    return Ok(over_budget(opts));
                 }
             } else {
                 flat.truncate(start);
@@ -193,6 +206,14 @@ fn build_forward(src: &dyn SegmentSource, opts: &BpOptions) -> Result<Option<For
         start = end as usize;
     }
     Ok(Some(Forward { offsets, terms, num_terms, unit_start }))
+}
+
+/// A forward index past the budget: reported, and no reordering.
+fn over_budget<T>(opts: &BpOptions) -> Option<T> {
+    if let Some(f) = &opts.over_budget {
+        f.store(true, Ordering::Relaxed);
+    }
+    None
 }
 
 fn aborted(opts: &BpOptions) -> bool {

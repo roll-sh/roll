@@ -322,6 +322,8 @@ pub struct ShardStats {
     /// failure. A failed merge's segments wait before the next try: 1 s, doubling to 17 min.
     pub merges_failed: u64,
     pub merges_last_failure: Option<String>,
+    /// Merges written in their merge order because BP's forward index wouldn't fit its budget.
+    pub merges_bp_skipped: u64,
     /// Docs (`max_doc` sum) and bytes of the segments being merged now.
     pub merges_current_docs: u64,
     pub merges_current_bytes: u64,
@@ -739,6 +741,8 @@ struct MergeState {
     total_time: Duration,
     failed: u64,
     last_failure: Option<String>,
+    /// Merges written unordered because BP's forward index wouldn't fit its budget.
+    bp_skipped: u64,
 }
 
 /// A claimed merge and what it needs ([`Shard::plan`]).
@@ -752,12 +756,23 @@ struct Job {
     bp: Option<(usize, usize)>,
 }
 
-/// Segments of merges that failed, by uid: how many times, and until when they sit out of
-/// natural merges ([`Shard::note_failure`]). Per segment, not per group, so a retry that picks
-/// the same segments in another combination still waits longer.
+/// Segments of merges that failed, by uid ([`Shard::note_failure`]): each its own count and
+/// deadline, and the set of its last failure (the group's members). Which members of a set come
+/// back once past their deadlines is a bisection, so the healthy ones merge without a bad one:
+/// those failed fewer times than the set's most-failed first; with no difference, the lower half
+/// (by uid). A bad segment keeps failing, alone or with fresh segments, and waits longer each
+/// time; the others come back after 1 s.
 #[derive(Default)]
 struct Failures {
-    by_segment: HashMap<u64, (u32, Instant)>,
+    by_segment: HashMap<u64, Failure>,
+    next_set: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Failure {
+    count: u32,
+    until: Instant,
+    set: u64,
 }
 
 /// The longest a failed merge's segments wait before the next try (1 s doubling: 17 min).
@@ -2114,8 +2129,9 @@ impl Shard {
             let now = Instant::now();
             let at: HashMap<u64, usize> = st.segments.iter().enumerate().map(|(i, e)| (e.uid, i)).collect();
             f.by_segment.retain(|u, _| at.contains_key(u));
-            for (u, (_, until)) in &f.by_segment {
-                if *until > now {
+            let back = returning(&f.by_segment, now);
+            for u in f.by_segment.keys() {
+                if !back.contains(u) {
                     infos[at[u]].merging = true;
                 }
             }
@@ -2129,13 +2145,17 @@ impl Shard {
     fn note_failure(&self, group: &[Arc<SegEntry>], e: &Error) {
         let step = {
             let mut f = self.inner.failures.lock();
-            let tries = group.iter().filter_map(|g| f.by_segment.get(&g.uid)).map(|(n, _)| *n).max().unwrap_or(0);
-            let step = tries.min(MAX_BACKOFF_STEP);
-            let until = Instant::now() + Duration::from_secs(1 << step);
+            let set = f.next_set;
+            f.next_set += 1;
+            let now = Instant::now();
+            let mut most = 0;
             for g in group {
-                f.by_segment.insert(g.uid, (tries + 1, until));
+                let count = f.by_segment.get(&g.uid).map_or(0, |r| r.count);
+                most = most.max(count);
+                let until = now + Duration::from_secs(1 << count.min(MAX_BACKOFF_STEP));
+                f.by_segment.insert(g.uid, Failure { count: count + 1, until, set });
             }
-            step
+            most.min(MAX_BACKOFF_STEP)
         };
         let mut m = self.inner.merges.lock();
         m.failed += 1;
@@ -2558,6 +2578,7 @@ impl Shard {
                     Some(m)
                 }
             } else if self.reorders(docs, forced) {
+                let over_budget = Arc::new(AtomicBool::new(false));
                 let reordered = {
                     let threads = fan(BpOptions::default().threads);
                     let bp = BpOptions {
@@ -2566,10 +2587,15 @@ impl Shard {
                         ram_budget_bytes: bp_plan.map_or(BpOptions::default().ram_budget_bytes, |(_, ram)| ram),
                         postings_hint: bp_plan.map(|(hint, _)| hint),
                         abort: Some(inner.merges_stopped.clone()),
+                        over_budget: Some(over_budget.clone()),
                         ..Default::default()
                     };
                     bp_reorder(&ms, &bp)?
                 };
+                if over_budget.load(Ordering::Relaxed) {
+                    inner.merges.lock().bp_skipped += 1;
+                    tracing::warn!(docs, "a merge's BP reordering didn't fit its memory budget; written in merge order");
+                }
                 if self.merges_stopped() {
                     return Err(Error::Closed);
                 }
@@ -2596,6 +2622,12 @@ impl Shard {
             #[cfg(test)]
             if tests::FAIL_IN_MERGE.load(Ordering::Relaxed) == Arc::as_ptr(&self.inner) as usize {
                 return Err(Error::Io(std::io::Error::other("test merge failure")));
+            }
+            #[cfg(test)]
+            if tests::BAD_SHARD.load(Ordering::Relaxed) == Arc::as_ptr(&self.inner) as usize
+                && group.iter().any(|e| e.uid == tests::BAD_SEGMENT.load(Ordering::Relaxed))
+            {
+                return Err(Error::Io(std::io::Error::other("test bad segment")));
             }
             let (path, data) = sink.finish()?;
             (path, data, map)
@@ -2714,6 +2746,7 @@ impl Shard {
         s.merges_memory_bytes = m.reserved as u64;
         s.merges_failed = m.failed;
         s.merges_last_failure = m.last_failure.clone();
+        s.merges_bp_skipped = m.bp_skipped;
         s.merges_current_docs = m.current_docs;
         s.merges_current_bytes = m.current_bytes;
         s.merges_total = m.total;
@@ -3111,26 +3144,60 @@ impl Shard {
 }
 
 /// The postings BP will keep merging `group`: those of terms in at least
-/// `BpOptions::min_doc_freq` of its docs. Estimated from the inputs' term dictionaries (doc
-/// freqs only, no postings): a term counts in an input where it is in at least its share of
-/// that threshold (`min_doc_freq / inputs`), which every frequent term is in one input at least.
+/// `BpOptions::min_doc_freq` of its docs. Read from the inputs' term dictionaries merged term by
+/// term (doc freqs only, no postings), as BP's own term iterator does; deleted docs count, so it
+/// is never below what BP keeps.
 fn bp_postings(group: &[Arc<SegEntry>]) -> u64 {
-    let min = u64::from(BpOptions::default().min_doc_freq).div_ceil(group.len().max(1) as u64);
+    let min = u64::from(BpOptions::default().min_doc_freq);
+    let readers: Vec<SegmentReader> = group.iter().map(|e| e.reader()).collect();
+    let fields: std::collections::BTreeSet<u32> =
+        readers.iter().flat_map(|r| r.info().fields.iter().filter(|f| f.index.is_indexed()).map(|f| f.number)).collect();
+    fn next(it: &mut search_codec::TermsIter<'_>) -> Option<(Vec<u8>, u64)> {
+        let term = it.next()?.to_vec();
+        Some((term, u64::from(it.doc_freq())))
+    }
     let mut n = 0u64;
-    for e in group {
-        let r = e.reader();
-        for f in r.info().fields.iter().filter(|f| f.index.is_indexed()) {
-            let Some(t) = r.terms(f.number) else { continue };
-            let mut it = t.iter();
-            while it.next().is_some() {
-                let df = u64::from(it.doc_freq());
-                if df >= min {
-                    n += df;
+    for field in fields {
+        let mut iters: Vec<_> = readers.iter().filter_map(|r| r.terms(field)).map(|t| t.iter()).collect();
+        let mut heads: Vec<Option<(Vec<u8>, u64)>> = iters.iter_mut().map(next).collect();
+        loop {
+            let Some(term) = heads.iter().flatten().map(|(t, _)| t).min().cloned() else { break };
+            let mut df = 0;
+            for (k, head) in heads.iter_mut().enumerate() {
+                if head.as_ref().is_some_and(|(t, _)| *t == term) {
+                    df += head.as_ref().map_or(0, |(_, d)| *d);
+                    *head = next(&mut iters[k]);
                 }
+            }
+            if df >= min {
+                n += df;
             }
         }
     }
     n
+}
+
+/// The failed segments that may join natural merges now ([`Failures`]): of each set's members
+/// past their deadlines, those failed fewer times than the most-failed, or with no difference,
+/// the lower half by uid.
+fn returning(by_segment: &HashMap<u64, Failure>, now: Instant) -> HashSet<u64> {
+    let mut sets: HashMap<u64, Vec<(u64, u32)>> = HashMap::new();
+    for (&u, r) in by_segment {
+        if r.until <= now {
+            sets.entry(r.set).or_default().push((u, r.count));
+        }
+    }
+    let mut back = HashSet::new();
+    for mut due in sets.into_values() {
+        let most = due.iter().map(|&(_, c)| c).max().unwrap_or(0);
+        if due.iter().any(|&(_, c)| c < most) {
+            back.extend(due.iter().filter(|&&(_, c)| c < most).map(|&(u, _)| u));
+        } else {
+            due.sort_unstable();
+            back.extend(due.iter().take(due.len().div_ceil(2)).map(|&(u, _)| u));
+        }
+    }
+    back
 }
 
 /// Gives up a claimed group that won't be merged.
@@ -3300,6 +3367,9 @@ mod tests {
     /// written.
     pub(super) static PANIC_IN_MERGE: AtomicUsize = AtomicUsize::new(0);
     pub(super) static FAIL_IN_MERGE: AtomicUsize = AtomicUsize::new(0);
+    /// The shard, and its segment, whose merges with that segment fail.
+    pub(super) static BAD_SHARD: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static BAD_SEGMENT: AtomicU64 = AtomicU64::new(u64::MAX);
 
     fn temp_dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("roll-shard-{name}-{}", std::process::id()));
@@ -3316,8 +3386,7 @@ mod tests {
     }
 
     /// A merge that fails once its output is written leaves no `.seg.tmp`, shows in the stats,
-    /// and its segments wait 1 s, then 2 s, before the next tries, refreshes or not; once it
-    /// works again they merge.
+    /// and its segments sit out for a while, refreshes or not; once merges work again they merge.
     #[test]
     fn a_failing_merge_backs_off_and_cleans_up() {
         use crate::merge::budget::{MergeBudget, MergeLimits};
@@ -3337,34 +3406,73 @@ mod tests {
         assert!(first.merges_failed >= 1, "the merge ran and failed");
         assert_eq!(first.merges_last_failure.as_deref(), Some("test merge failure"));
         assert_eq!(tmp_files(&dir), 0, "a failed merge left its temporary file");
-        // Within its backoff, refreshes don't run it again.
+        // Within the backoff, refreshes don't run it again.
         for _ in 0..20 {
             s.refresh().unwrap();
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(s.wait_for_merges_for(Duration::from_secs(20)));
         assert_eq!(s.stats().merges_failed, first.merges_failed, "retried within its backoff");
-        // Past it, the next refresh tries again, and fails again: the wait doubles.
-        std::thread::sleep(Duration::from_millis(700));
-        s.refresh().unwrap();
-        assert!(s.wait_for_merges_for(Duration::from_secs(20)));
-        let second = s.stats().merges_failed;
-        assert!(second > first.merges_failed, "tried again after the backoff");
-        std::thread::sleep(Duration::from_millis(1100));
-        s.refresh().unwrap();
-        assert!(s.wait_for_merges_for(Duration::from_secs(20)));
-        assert_eq!(s.stats().merges_failed, second, "the second wait is 2 s");
-        // Fixed: the next try merges.
+        // Fixed: the segments come back and merge.
         FAIL_IN_MERGE.store(0, Ordering::Relaxed);
-        std::thread::sleep(Duration::from_millis(1500));
-        s.refresh().unwrap();
-        assert!(s.wait_for_merges_for(Duration::from_secs(20)));
-        let segs = s.stats().segments;
-        assert!(segs < 10, "{segs} segments: never merged after the failures ended");
+        let t = Instant::now();
+        while s.stats().segments >= 10 {
+            assert!(t.elapsed() < Duration::from_secs(30), "never merged after the failures ended");
+            s.refresh().unwrap();
+            assert!(s.wait_for_merges_for(Duration::from_secs(20)));
+            std::thread::sleep(Duration::from_millis(100));
+        }
         assert_eq!(tmp_files(&dir), 0);
         assert_eq!((budget.lent(), budget.merging(), budget.reserved()), (0, 0, 0));
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One segment whose merges always fail doesn't keep the healthy segments that failed with
+    /// it from merging: they come back first and merge without it, while it waits longer each
+    /// time.
+    #[test]
+    fn a_healthy_segment_beside_a_failing_one_merges() {
+        use crate::merge::budget::{MergeBudget, MergeLimits};
+        let budget = MergeBudget::new(MergeLimits { pool: 2, own: 2, per_shard: 3, memory: usize::MAX, forced: 1 });
+        let cfg = ShardConfig { merge_threads: 3, merge_share: Some(budget.share(["p", "t", "c", "0"])), ..Default::default() };
+        let s = Shard::open(cfg, body_schema(), Vec::new()).unwrap();
+        let mut n = 0;
+        let mut batch = |s: &Shard| {
+            for _ in 0..10 {
+                s.index(crate::IndexOp::new(doc(n))).unwrap();
+                n += 1;
+            }
+            s.refresh().unwrap();
+        };
+        batch(&s);
+        let bad = s.inner.state.read().segments[0].uid;
+        BAD_SEGMENT.store(bad, Ordering::Relaxed);
+        BAD_SHARD.store(Arc::as_ptr(&s.inner) as usize, Ordering::Relaxed);
+        let t = Instant::now();
+        let mut first: Option<Vec<u64>> = None;
+        loop {
+            assert!(t.elapsed() < Duration::from_secs(40), "the healthy segments failed with the bad one never merged: {first:?}");
+            batch(&s);
+            std::thread::sleep(Duration::from_millis(50));
+            if first.is_none() {
+                let f = s.inner.failures.lock();
+                if let Some(set) = f.by_segment.get(&bad).map(|r| r.set) {
+                    first = Some(f.by_segment.iter().filter(|(u, r)| r.set == set && **u != bad).map(|(u, _)| *u).collect());
+                }
+            }
+            if let Some(healthy) = &first {
+                let live: HashSet<u64> = s.inner.state.read().segments.iter().map(|e| e.uid).collect();
+                if !healthy.is_empty() && healthy.iter().all(|u| !live.contains(u)) {
+                    break;
+                }
+            }
+        }
+        assert!(s.wait_for_merges_for(Duration::from_secs(20)));
+        BAD_SHARD.store(0, Ordering::Relaxed);
+        assert!(s.inner.state.read().segments.iter().any(|e| e.uid == bad), "the bad segment merged");
+        let count = s.inner.failures.lock().by_segment.get(&bad).map_or(0, |r| r.count);
+        assert!(count >= 2, "the bad segment failed {count} times: its wait should grow");
     }
 
     /// A shard waiting for an own thread that is closed (its last handle drops, no worker alive)

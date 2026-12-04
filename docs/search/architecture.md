@@ -131,18 +131,22 @@ server.
      toward (its owner, else who made it in a project; per-person caps and usage count the
      same), the tenant its project, else that person; the operator's clusters are payers of
      their own. With two people merging, neither holds more than half the pool, however many
-     projects and clusters each has. Own threads past the node's cap, and forced-merge slots, go
-     to the waiter whose payer holds the fewest. A share is checked when a merge or fan-out starts
+     projects and clusters each has. Own threads past the node's cap go to the waiter whose payer
+     holds the fewest; forced-merge slots too, and among payers holding equally few, to the one
+     granted a slot longest ago, so payers take turns however many calls one has queued. A share is checked when a merge or fan-out starts
      and never taken away mid-merge: when a second person starts merging, the first one's pool
      threads stop after their current merge, so a newcomer waits at most one (pool merges being
      the small ones).
    - **Memory.** A merge reserves what it may hold before it starts
      (`search_index::merge::budget::merge_bytes`), and BP is held to its part:
      - when it BP-reorders (2^18 documents and more), BP's forward index: the postings BP will
-       keep (those of terms in 4,096 documents or more) are estimated from the inputs' term
-       dictionaries, BP's list is allocated for them with a quarter more room, and BP's RAM budget
-       is set to that (8 bytes a posting), so it never holds more; capped at 768 MiB (a larger
-       merge isn't reordered); plus about 28 bytes a document;
+       keep (those of terms in 4,096 documents or more) are counted from the inputs' term
+       dictionaries merged term by term (doc freqs, no postings; deleted documents count, so the
+       count is never low), BP's list is allocated for them with a quarter more room, and BP's RAM
+       budget is set to that (8 bytes a posting). BP never grows its list past the budget: past
+       it, the merge is written in its merge order and counted in `_stats`
+       (`merges.bp_skipped`, roll's own, shown once it happens). Capped at 768 MiB; plus about 28
+       bytes a document;
      - the writer: up to 64 MiB in each of the five spill streams a segment writer grows side by
        side, never more than the data it writes, and for vector fields the HNSW graph (about
        `8m + 52` bytes a vector);
@@ -163,9 +167,11 @@ server.
      shard drops, and a shard gone while waiting for a thread leaves the wait list (a shard opened
      again at its place, after `_close` and `_open`, waits anew).
    - **Failures.** A merge that fails (an error, or a panic, which fails it alone) removes its
-     partial file, gives back its threads and memory, and its segments sit out of natural merges
-     for 1 s, doubling at each failure of the same segments up to 17 min, while the shard's other
-     merges go on. Each failure logs one line and counts in `_stats` (`merges.failed` and
+     partial file and gives back its threads and memory, and its segments sit out of natural
+     merges while the shard's other merges go on. Each segment waits by its own count of failures
+     (1 s, doubling up to 17 min), and the segments of one failed merge come back by bisection:
+     those failed fewer times than the most-failed first, or with no difference, the lower half.
+     The healthy ones merge without a bad one, which keeps failing and waits longer each time. Each failure logs one line and counts in `_stats` (`merges.failed` and
      `merges.last_failure`, roll's own, shown only once a merge failed).
    - **`_forcemerge`** waits for one of the node's `max(1, cores / 8)` forced-merge slots
      (Elasticsearch's `force_merge` pool), handed out fairly by payer, only when there is

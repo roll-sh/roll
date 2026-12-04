@@ -24,8 +24,9 @@
 //! share is checked when a merge (or a fan-out) starts, never taken away while it runs: when
 //! another payer starts merging, the shares shrink and the busy payer's pool threads stop after
 //! their current merge, so a newcomer waits at most one (pool merges being the small ones). Own
-//! threads and forced-merge slots go to waiters by the payer level: the one whose payer holds the
-//! fewest first, then in arrival order.
+//! threads go to waiters by the payer level: the one whose payer holds the fewest first, then in
+//! arrival order. Forced-merge slots too, except that among payers holding equally few the one
+//! granted a slot longest ago goes first: payers take turns, however many calls one has queued.
 //!
 //! **Memory.** Before a merge starts it reserves what it may hold ([`merge_bytes`]): the larger
 //! of BP's phase and the writer's (BP frees its forward index before writing starts), plus 16
@@ -114,6 +115,10 @@ struct Tree {
     forced_waiting: Vec<(u64, Arc<str>)>,
     forced_granted: Vec<u64>,
     next_ticket: u64,
+    /// When each payer with a forced merge running or waiting was last granted a slot (a count
+    /// of grants): ties go to the one granted longest ago, so payers take turns.
+    forced_last: HashMap<Arc<str>, u64>,
+    forced_grants: u64,
     /// Shards waiting for an own thread or memory, in arrival order (share token, payer, wake).
     waiting: Vec<(u64, Option<Arc<str>>, Wake)>,
 }
@@ -344,14 +349,14 @@ impl MergeShare {
     }
 
     /// Waits for a forced-merge slot, held until the permit drops. Slots go to waiters by payer:
-    /// the one whose payer runs the fewest forced merges first, the earliest among equals. Blocks:
-    /// never call it on an async runtime's worker.
+    /// the one whose payer runs the fewest forced merges first, then the payer granted one
+    /// longest ago (payers take turns, whatever one has queued), then the earliest. Blocks: never
+    /// call it on an async runtime's worker.
     pub(crate) fn forced_permit(&self) -> ForcedPermit {
         let payer = self.payer().unwrap_or_else(|| Arc::from(""));
         let mut t = self.budget.tree.lock();
         if t.forcing < self.budget.limits.forced && t.forced_waiting.is_empty() {
-            t.forcing += 1;
-            *t.forcing_by.entry(payer.clone()).or_default() += 1;
+            grant_forced(&mut t, payer.clone());
         } else {
             let ticket = t.next_ticket;
             t.next_ticket += 1;
@@ -386,15 +391,30 @@ impl Drop for ForcedPermit {
         }
         if t.forcing < self.budget.limits.forced && !t.forced_waiting.is_empty() {
             let held = |p: &Arc<str>| t.forcing_by.get(p).copied().unwrap_or(0);
-            let i = (0..t.forced_waiting.len()).min_by_key(|&i| (held(&t.forced_waiting[i].1), i)).expect("not empty");
+            let last = |p: &Arc<str>| t.forced_last.get(p).copied().unwrap_or(0);
+            let i = (0..t.forced_waiting.len())
+                .min_by_key(|&i| (held(&t.forced_waiting[i].1), last(&t.forced_waiting[i].1), i))
+                .expect("not empty");
             let (ticket, payer) = t.forced_waiting.remove(i);
-            t.forcing += 1;
-            *t.forcing_by.entry(payer).or_default() += 1;
+            grant_forced(&mut t, payer);
             t.forced_granted.push(ticket);
-            drop(t);
-            self.budget.forced_free.notify_all();
         }
+        if !t.forcing_by.contains_key(&self.payer) && !t.forced_waiting.iter().any(|(_, p)| *p == self.payer) {
+            // Neither running nor waiting: its turn is forgotten.
+            t.forced_last.remove(&self.payer);
+        }
+        drop(t);
+        self.budget.forced_free.notify_all();
     }
+}
+
+/// Gives `payer` a forced-merge slot.
+fn grant_forced(t: &mut Tree, payer: Arc<str>) {
+    t.forcing += 1;
+    t.forced_grants += 1;
+    let n = t.forced_grants;
+    t.forced_last.insert(payer.clone(), n);
+    *t.forcing_by.entry(payer).or_default() += 1;
 }
 
 /// Spill streams a segment writer grows side by side (a field's positions, payloads, term
@@ -695,6 +715,43 @@ mod tests {
         });
         assert_eq!(*order.lock(), ["quiet", "busy"]);
         assert_eq!(b.forcing(), 0);
+    }
+
+    /// With one slot (every node under 16 cores), a payer's backlog doesn't hold another payer
+    /// back: payers take turns.
+    #[test]
+    fn one_forced_slot_takes_turns_across_payers() {
+        let b = MergeBudget::new(MergeLimits { pool: 0, own: 1, per_shard: 1, memory: usize::MAX, forced: 1 });
+        let busy = shard(&b, "busy", "c", "s0");
+        let quiet = shard(&b, "quiet", "c", "s0");
+        let first = busy.forced_permit();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        std::thread::scope(|sc| {
+            for k in 0..3 {
+                let (o, x) = (order.clone(), busy.clone());
+                sc.spawn(move || {
+                    let p = x.forced_permit();
+                    o.lock().push(format!("busy{k}"));
+                    drop(p);
+                });
+                while b.tree.lock().forced_waiting.len() < k + 1 {
+                    std::thread::yield_now();
+                }
+            }
+            let (o, x) = (order.clone(), quiet.clone());
+            sc.spawn(move || {
+                let p = x.forced_permit();
+                o.lock().push("quiet".to_string());
+                drop(p);
+            });
+            while b.tree.lock().forced_waiting.len() < 4 {
+                std::thread::yield_now();
+            }
+            drop(first);
+        });
+        assert_eq!(order.lock()[0], "quiet", "the payer queued behind another's backlog goes next: {:?}", order.lock());
+        assert_eq!(b.forcing(), 0);
+        assert!(b.tree.lock().forced_last.is_empty(), "turns of payers gone are forgotten");
     }
 
     #[test]
