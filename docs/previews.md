@@ -4989,7 +4989,9 @@ read, a renamed repo keeping its projects' rules, and a change the project's own
 (#1830); replays keeping the styles an app adds after the snapshot (`insertRule`, adopted sheets)
 and an unsubscribe link refused once its person changes the setting again, one-click over HTTPS
 only (#1831); and roll search called in process, which needed nothing of roll search's #1656 after
-all (#1825, replacing #1668).
+all (#1825, replacing #1668). Then replays recording web components' open shadow roots (their
+DOM, styles and adopted sheets, masked as the page) and a rule's declarations changed in place
+through `setProperty` or `cssText` (#1844).
 
 1. **The replay CSS cleaner checked against a browser's tokenizer**, in progress: its output read
    back by `cssparser` (Firefox's), over tricky and generated CSS, with nothing that reads as
@@ -4999,8 +5001,6 @@ all (#1825, replacing #1668).
    name to the repo (#1830) but an event under the new name finds its project only at the next
    sweep, and `POST …/preview` makes roll code's own preview instead of the project's. Vercel and
    Netlify link a project to the repo's id.
-3. **Shadow roots in replays**: a web component's shadow DOM and its styles aren't recorded, and a
-   declaration changed on a rule in place (`rule.style.x = …`) isn't either (rrweb records both).
 
 Blocked on other threads or unowned:
 
