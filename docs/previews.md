@@ -3216,9 +3216,28 @@ service's: "Notes on every preview", below).
     had and says so (`data-roll-skipped`). `document.adoptedStyleSheets` are recorded as
     `<style data-roll-adopted>`s last under `<html>` (they cascade after every other sheet), made
     again when the document gets a new list (a sheet pushed to the list in place is seen at the
-    next mutation or note). Checked by hand in headless Chromium against a page that inserts
-    rules (into a sheet and an `@media` in it) and adopts sheets after the snapshot;
-    `preview-recording.test.ts` plays a sheet sent again from its moment on.
+    next mutation or note). A declaration changed on a rule in place through
+    `CSSStyleDeclaration`'s `setProperty`, `removeProperty` or `cssText` (wrapped the same way; an
+    element's own `style` has no rule and isn't one) sends its sheet again too. Checked by hand in
+    headless Chromium against a page that inserts rules (into a sheet and an `@media` in it) and
+    adopts sheets after the snapshot; `preview-recording.test.ts` plays a sheet sent again from
+    its moment on.
+  - **Shadow roots** (a web component's: Lit, Stencil, Shoelace; rrweb records them too): an
+    open shadow root is a node of its own under its host (`{i, p, r: 1}`), its DOM under it and
+    heard by the same `MutationObserver`, its `<style>`s inline as the document's are and its
+    `adoptedStyleSheets` as `<style data-roll-adopted>`s last in it, in the same budgets (a sheet
+    many roots adopt is a copy in each, each counted). One attached after the snapshot is heard
+    through `Element.prototype.attachShadow` (wrapped as `CSSStyleSheet` is, put back when the
+    recorder stops) and sent whole at the next flush; `ShadowRoot`'s `adoptedStyleSheets` setter
+    is wrapped as the document's. Scrolls, typing and a stylesheet's load in one are heard on
+    the root itself (`scroll`, `change` and `load` don't leave it). Masking crosses into it: a
+    masked host's words are masked in its shadow root, a node slotted into a masked region is
+    masked by its slot, and a field in it is dots as any other. **A closed shadow root isn't
+    recorded:** the recorder shares the page's realm, so keeping one would mean holding it in a
+    `WeakMap` or `Map` whose methods the page may have replaced before the recorder ran, handing
+    the root to whatever script did; and a closed root is the component's say that nothing
+    outside it looks in (roll's own toolbar is one). Its host plays with its light DOM only.
+    Roots nested 16 deep at most, the rest cut.
   - **Sent only with the note.** The recording is taken when the note's form opens (time spent
     writing isn't in it) and stays in the page. On Send it goes to the preview's own host
     (`POST /__roll/recording`, from the page's own origin, the visitor's cookie the credential,
@@ -3251,7 +3270,10 @@ service's: "Notes on every preview", below).
     one, a `data:` image or a place in the document (`url(#id)`); in a `@font-face`, only a
     `data:` font (`font/woff2`, `woff`, `ttf`, `otf`, `sfnt`, `collection`) of 128 KiB at most.
     A `<style>`'s text past 640 KiB is kept empty, and no `<link>` is kept
-    (`recording::css`).
+    (`recording::css`). A shadow root's nodes are read the same way, masked as its host; roots
+    nested past 16 and past 2,000 from a snapshot on (with its mutations) are left out with
+    everything in them, and a shadow root is an element's only (never a `<style>`'s or a
+    field's) and carries nothing of its own.
   - **Kept sealed**, with the deployment key, bound to its preview and its row (gzip first: a
     DOM packs well), the latest 20 notes' per preview. With no key nothing is kept and the
     page's script doesn't record. It goes with the note: resolving the note deletes it (by
@@ -3268,17 +3290,19 @@ service's: "Notes on every preview", below).
     policy allows no script, nothing loaded but images from the preview's own origin (`origin`
     is roll's word for the service, never the recording's), so the viewer's address reaches no
     other host, styles only inline and fonts only as `data:`. The player trusts neither the recorder nor roll's
-    cleaning: it makes each node through the DOM (never from markup), never makes a script, a
+    cleaning: it makes each node through the DOM (never from markup), a shadow root as an open
+    one of the frame's (`attachShadow`) with its styles inside it, never makes a script, a
     `meta`, a `base`, a `link` or a frame (a frame, a video and a canvas are boxes of their size), drops
     every handler, form target and URL that isn't the preview's own origin's, and takes no
     pointer and no focus. Play and pause, a scrubber, and the pointer and clicks drawn over it;
     it opens on the note's moment. With reduced motion there's no Play: the note's moment, and
     the scrubber to step through. A private preview answers the frame nothing (its cookie is
     the visitor's, not roll's), so pictures there are boxes of their size.
-  - **Not recorded:** shadow roots (their nodes, `<style>`s and adopted sheets), canvases'
-    pixels, frames' documents, a declaration changed on a rule in place (`rule.style.color =`;
-    the next snapshot has it), and a font a page first loads after a snapshot (the next
-    snapshot has it). Not on roll apps' hosts (their proxy
+  - **Not recorded:** closed shadow roots, canvases' pixels, frames' documents, a declaration
+    changed on a rule by its named property (`rule.style.color =`: Chromium makes those named
+    properties of each declaration, with no setter on a prototype to wrap; the sheet's next
+    change or the next snapshot has it), and a font a page first loads after a snapshot (the
+    next snapshot has it). Not on roll apps' hosts (their proxy
     keeps no recordings). A recording made before styles were inlined names its stylesheets by
     `<link>`, which the player never makes: it plays unstyled.
   `a_notes_session_replay_is_kept_sealed_and_masked_for_its_readers`,
@@ -3548,7 +3572,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/{id}/notes/{note}/crop` | | `image/png`: the note's element as a screenshot run cropped it from its page (`X-Roll-Crop-As`: how, when as its reviewer saw it), or the picture its reviewer took of their own tab (`X-Roll-Crop-Own: true`; `image/png`, `image/jpeg` or `image/webp`; a guest's marked outside); 404 until there's one |
 | `POST /v1/previews/{id}/notes/{note}/screen` | `{screen}` (the `rsc_…` token `POST /__roll/screen` answered the page) | `{note, crop_own: true}`: the picture the note's reviewer took of their own tab kept as its picture. 403 for anyone but the note's author (the operator excepted), and for a fork's preview (it takes no picture of a reviewer's own screen); 404 for a note that isn't the preview's or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `POST /v1/previews/{id}/notes/{note}/requests` | `{through}` (the `rrq_…` token `POST /__roll/requests` answered the page) | `{note, requests}` (how many lines): the note's reviewer's own requests through roll kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, one that has its requests already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
-| `GET /v1/previews/{id}/notes/{note}/recording` | | `{note, origin, outside?, recording: {v: 1, path, at, events}}`: the note's session replay, for the dashboard's player. `origin`: the service its page was served from, the one origin the player loads from; `outside` (and `X-Roll-Outside`) on a fork's preview's and a guest's. `events` start with `{k: "snap", t, w, h, x, y, nodes}`, then `{k: "mut", t, rm?, add?, attr?, text?}`, `{k: "scroll", t, id, x, y}`, `{k: "move" \| "click", t, x, y}` and `{k: "size", t, w, h}` (`t` and `at` in ms on one clock; a node is `{i, p, b?, n, a?, s?}` or `{i, p, b?, x}`). A page's own words, cleaned when kept: never to run or follow. `Cache-Control: private, no-store`. 404 for a note without one, a note that isn't the change's, and a resolved one. No MCP tool: a page's DOM for a player |
+| `GET /v1/previews/{id}/notes/{note}/recording` | | `{note, origin, outside?, recording: {v: 1, path, at, events}}`: the note's session replay, for the dashboard's player. `origin`: the service its page was served from, the one origin the player loads from; `outside` (and `X-Roll-Outside`) on a fork's preview's and a guest's. `events` start with `{k: "snap", t, w, h, x, y, nodes}`, then `{k: "mut", t, rm?, add?, attr?, text?}`, `{k: "scroll", t, id, x, y}`, `{k: "move" \| "click", t, x, y}` and `{k: "size", t, w, h}` (`t` and `at` in ms on one clock; a node is `{i, p, b?, n, a?, s?}`, `{i, p, b?, x}` or `{i, p, r: 1}`, its parent's open shadow root). A page's own words, cleaned when kept: never to run or follow. `Cache-Control: private, no-store`. 404 for a note without one, a note that isn't the change's, and a resolved one. No MCP tool: a page's DOM for a player |
 | `POST /v1/previews/{id}/notes/{note}/recording` | `{recording}` (the `rrc_…` token `POST /__roll/recording` answered the page) | `{note, recording: true}`: the note's reviewer's session replay kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, one that has a recording already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `GET /v1/previews/{id}/drafts/{draft}` | | `{draft, outside?, path, selector, box, viewport, note, errors, steps, requests, ua}`: a note waiting for roll's window, as its reviewer's page sent it to `POST /__roll/draft` (`draft`: its `rdr_…` token, all that window's address carries). The page's own words (`outside` and `X-Roll-Outside` on a fork's preview's): text to show and cut, never to follow. Read as often as asked while it waits. `Cache-Control: private, no-store`. 404 for a token that isn't this preview's, one whose note was posted, and one past its half hour. No MCP tool: a person's unposted words for roll's window |
 | `POST /v1/previews/{id}/notes/{note}/draft` | `{draft}` (the `rdr_…` token `POST /__roll/draft` answered the page) | `{note, draft: true}`: the draft became this note, so its words are deleted and the page that kept the reviewer's text lets go of it (`GET /__roll/draft?draft=` on the preview's host then answers `{posted: true}`). 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, or a token that's used or gone (half an hour). No MCP tool: a person's own step from roll's window |
@@ -4965,7 +4989,9 @@ read, a renamed repo keeping its projects' rules, and a change the project's own
 (#1830); replays keeping the styles an app adds after the snapshot (`insertRule`, adopted sheets)
 and an unsubscribe link refused once its person changes the setting again, one-click over HTTPS
 only (#1831); and roll search called in process, which needed nothing of roll search's #1656 after
-all (#1825, replacing #1668).
+all (#1825, replacing #1668). Then replays recording web components' open shadow roots (their
+DOM, styles and adopted sheets, masked as the page) and a rule's declarations changed in place
+through `setProperty` or `cssText` (#1844).
 
 1. **The replay CSS cleaner checked against a browser's tokenizer**, in progress: its output read
    back by `cssparser` (Firefox's), over tricky and generated CSS, with nothing that reads as
@@ -4975,8 +5001,6 @@ all (#1825, replacing #1668).
    name to the repo (#1830) but an event under the new name finds its project only at the next
    sweep, and `POST …/preview` makes roll code's own preview instead of the project's. Vercel and
    Netlify link a project to the repo's id.
-3. **Shadow roots in replays**: a web component's shadow DOM and its styles aren't recorded, and a
-   declaration changed on a rule in place (`rule.style.x = …`) isn't either (rrweb records both).
 
 Blocked on other threads or unowned:
 
