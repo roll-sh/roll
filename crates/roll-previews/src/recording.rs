@@ -271,6 +271,12 @@ fn node(mut n: Node, known: &mut HashMap<u32, Known>, kept: &mut Kept) -> Option
         known.insert(n.i, Known { text: true, masked: parent.masked, css: parent.css, depth: parent.depth, of: n.p, len: text.len(), copies: copies_of(known, n.i), ..Known::default() });
         return Some(Node { x: Some(text), a: BTreeMap::new(), s: 0, ..n });
     };
+    // A `<style>` holds only text: what an element under it holds is no stylesheet (a `<style>`
+    // applies its own text only), so it's never cleaned as one, and a copy's `textContent` would
+    // make it one.
+    if parent.css {
+        return None;
+    }
     // Nothing that runs, nor what only shows where nothing runs; never roll's own toolbar. No
     // link: a replay loads no stylesheet (the recorder inlines them) and nothing else a link names.
     let svg = n.s == 1;
@@ -509,6 +515,9 @@ mod tests {
             serde_json::json!({ "i": 4, "p": 3, "r": 1 }),
             serde_json::json!({ "i": 5, "p": 4, "n": "style", "a": { "data-roll-adopted": "" } }),
             serde_json::json!({ "i": 6, "p": 5, "x": ".lit{margin:0}" }),
+            // An element in a `<style>` holds no stylesheet: never kept, so never copied as one.
+            serde_json::json!({ "i": 8, "p": 5, "n": "b" }),
+            serde_json::json!({ "i": 9, "p": 8, "x": "@import url(https://evil.example/x.css);" }),
             serde_json::json!({ "i": 7, "p": 4, "n": "span" }),
             // Each names something that isn't a kept `<style>` with text of its own.
             serde_json::json!({ "i": 10, "p": 4, "n": "style", "a": { "data-roll-same": "5" } }),
@@ -535,5 +544,6 @@ mod tests {
         let len = |id: u64| out["events"][0]["nodes"].as_array().unwrap().iter().find(|n| n["i"] == id).unwrap()["x"].as_str().unwrap().len();
         assert_eq!(named.len() - 1, (super::MAX_COPIED - len(6)) / len(21), "{named:?}");
         assert!(out["events"][1].get("attr").is_none(), "{}", out["events"][1]);
+        assert!(!out.to_string().contains("evil.example"), "an element's text in a <style> is left out");
     }
 }

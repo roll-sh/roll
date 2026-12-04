@@ -413,7 +413,8 @@ export class Stage {
       }
       if (!fresh.has(el) && !changed.has(of)) continue;
       const from = this.nodes.get(of);
-      if (from instanceof this.view.Element && this.tags.get(from) === "style" && !this.copies.has(from)) el.textContent = from.textContent;
+      // Its own text only, what a `<style>` applies (never text under an element in it).
+      if (from instanceof this.view.Element && this.tags.get(from) === "style" && !this.copies.has(from)) el.textContent = ownText(from, this.view.Node.TEXT_NODE);
     }
   }
 
@@ -448,6 +449,13 @@ export class Stage {
     if (node instanceof this.view.ShadowRoot) node.replaceChildren();
     else node.parentNode?.removeChild(node);
   }
+}
+
+/** The text of `el`'s own text children: what a `<style>` applies. */
+function ownText(el: Element, textNode: number): string {
+  let text = "";
+  for (const c of el.childNodes) if (c.nodeType === textNode) text += c.nodeValue ?? "";
+  return text;
 }
 
 function clamp(n: number, low: number, high: number): number {

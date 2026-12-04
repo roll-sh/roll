@@ -179,6 +179,9 @@ it("plays a sheet shared by shadow roots from one copy, and its changes in each"
           { i: 5, p: 4, n: "button" },
           { i: 6, p: 4, n: "style", a: { "data-roll-adopted": "" } },
           { i: 7, p: 6, x: before },
+          // Text under an element in a `<style>` isn't its sheet, and never reaches a copy.
+          { i: 12, p: 6, n: "b" },
+          { i: 13, p: 12, x: "@import url(https://evil.example/x.css);" },
           { i: 8, p: 2, n: "sl-button" },
           { i: 9, p: 8, r: 1 },
           { i: 10, p: 9, n: "button" },
@@ -189,7 +192,7 @@ it("plays a sheet shared by shadow roots from one copy, and its changes in each"
     ],
   };
   const stage = new Stage(doc, recording, ORIGIN);
-  const sheets = () => [...doc.querySelectorAll("sl-button")].map((b) => b.shadowRoot?.querySelector("style")?.textContent);
+  const sheets = () => [...doc.querySelectorAll("sl-button")].map((b) => b.shadowRoot?.querySelector("style")?.firstChild?.textContent);
   stage.seek(500);
   expect(sheets()).toEqual([before, before]);
   stage.seek(1500);
