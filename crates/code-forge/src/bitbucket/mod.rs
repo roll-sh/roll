@@ -16,7 +16,7 @@ mod api;
 mod model;
 mod webhook;
 
-pub use webhook::{delivery_id, parse, parse_all, repository_id, sign, verify, HOOK_EVENTS};
+pub use webhook::{delivery_id, parse, parse_all, repository_id, sign, verify, HOOK_EVENTS, PARSE_HEADERS};
 
 use crate::draft::ChangeDraft;
 use crate::error::ForgeError;

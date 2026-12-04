@@ -202,6 +202,7 @@ impl Code {
         let forge = self.host_forge(kind, &base, Some(login))?;
         forge.repositories(PageRequest { limit: 1, ..Default::default() }).await.map_err(|e| match e {
             code_forge::ForgeError::Unauthorized | code_forge::ForgeError::NotFound => Error::Unprocessable(format!("{} refused the token", kind.display())),
+            e @ (code_forge::ForgeError::Transient(_) | code_forge::ForgeError::RateLimited { .. }) => Error::Unprocessable(format!("couldn't reach {}: {e}", kind.display())),
             e => forge_error(e),
         })?;
         let c = Connection {
@@ -258,7 +259,9 @@ impl Code {
             .repositories(PageRequest { cursor: q.get("cursor").cloned(), limit, search: q.get("search").cloned().filter(|s| !s.trim().is_empty()) })
             .await
             .map_err(forge_error)?;
-        let connected: Vec<(Remote, String)> = remote_repos(self)?.iter().filter_map(|r| remote_of(r).filter(|rm| rm.connected).map(|rm| (rm, r.full_name()))).collect();
+        // The owner's own repos only: another owner's connection of the same repository is theirs.
+        let connected: Vec<(Remote, String)> =
+            remote_repos(self)?.iter().filter(|r| r.owner_id == o.id).filter_map(|r| remote_of(r).filter(|rm| rm.connected).map(|rm| (rm, r.full_name()))).collect();
         let repos: Vec<Value> = page
             .items
             .iter()
@@ -273,7 +276,7 @@ impl Code {
                     "default_branch": r.default_branch,
                     "web_url": r.web_url,
                     "can_push": r.can_push,
-                    "connected_repo": connected.iter().find(|(rm, _)| rm.matches(c.kind, &c.base_url, r.path.as_str())).map(|(_, n)| n.clone()),
+                    "connected_repo": connected.iter().find(|(rm, _)| rm.matches(c.kind, &c.base_url, Some(r.id.as_str()), r.path.as_str())).map(|(_, n)| n.clone()),
                 })
             })
             .collect();

@@ -398,12 +398,35 @@ pub(crate) fn change_in_sync(code: &Code, r: &RepoRow, d: &ChangeDraft) -> Resul
         MrState::Open => {
             let head = code.store.resolve(&r.id, &c.head)?.and_then(|cs| code.store.git_of(&r.id, &cs).ok().flatten()).map(|(g, _)| g.hex());
             !matches!(c.state, ChangeState::Closed)
-                && (c.state == ChangeState::Landed || head.as_deref() == Some(d.head_sha.as_str()))
+                && (c.state == ChangeState::Landed || head.as_deref().is_some_and(|h| same_commit(h, &d.head_sha)))
                 && c.draft == d.draft
                 && c.title == d.title.chars().take(300).collect::<String>()
                 && c.body == d.body
         }
     })
+}
+
+/// `full` is the commit a host named as `sha`, which some hosts shorten (Bitbucket's 12
+/// characters).
+fn same_commit(full: &str, sha: &str) -> bool {
+    full == sha || (sha.len() >= 7 && sha.len() < full.len() && full.starts_with(sha))
+}
+
+/// The issue's work item already says what the host says (or there's nothing to make: an issue
+/// roll never had, closed): a look that finds it changes nothing and emits nothing.
+pub(crate) fn issue_in_sync(code: &Code, r: &RepoRow, d: &WorkItemDraft) -> Result<bool> {
+    let Some(w) = code.db.work_by_source(&r.id, &d.external_id)? else { return Ok(d.state != DraftState::Open) };
+    let state = match d.state {
+        DraftState::Open => matches!(w.state, WorkState::Open | WorkState::Claimed | WorkState::Review),
+        DraftState::Completed => w.state == WorkState::Done,
+        DraftState::NotPlanned => w.state == WorkState::Closed,
+    };
+    Ok(state
+        && w.title == d.title.chars().take(300).collect::<String>()
+        && w.body == d.body
+        && w.labels == d.labels
+        && w.outside == d.outside
+        && (d.url.is_none() || w.github_url == d.url))
 }
 
 /// The host's default branch is roll's head, or behind it (the mirror catches it up).
@@ -438,8 +461,20 @@ pub(crate) async fn apply_push(code: &Code, side: &dyn Side, r: &RepoRow, p: &Pu
     }
     let Some(branch) = p.branch() else { return Ok(()) };
     let name = code_store::full_ref(branch);
+    // Deliveries come late, twice and out of order: a push moves roll's branch only from where the
+    // push says it started (a compare-and-swap), or forward. An older push retried after a newer
+    // one, or one that doesn't say where roll's branch is, leaves it for the reconcile, which
+    // compares roll's branch with the host's head.
+    let current = code.store.get_ref(&r.id, &name)?;
+    let before = p.before.as_deref().and_then(oid_hex).and_then(|o| code.store.changeset_of_git(&r.id, &o).ok().flatten());
+    let expect = |c: Option<ChangesetId>| c.map_or(Expect::Absent, Expect::Is);
     let Some(after) = &p.after else {
-        code.store.update_ref(&r.id, &name, Expect::Any, None).await?;
+        let Some(c) = current else { return Ok(()) };
+        if before.is_some_and(|b| b != c) || (before.is_none() && p.before.is_some()) {
+            tracing::debug!(repo = %r.full_name(), branch, "a deletion of a branch that has moved since: left to the reconcile");
+            return Ok(());
+        }
+        code.store.update_ref(&r.id, &name, Expect::Is(c), None).await?;
         if let Some(c) = code.db.change_by_branch(&r.id, branch)?
             && c.github_pr.is_none()
         {
@@ -448,7 +483,17 @@ pub(crate) async fn apply_push(code: &Code, side: &dyn Side, r: &RepoRow, p: &Pu
         return Ok(());
     };
     let cs = changeset_for(code, side, r, after).await?;
-    code.store.update_ref(&r.id, &name, Expect::Any, Some(cs)).await?;
+    match current {
+        Some(c) if c == cs => {}
+        // roll's branch is past it already: an older push.
+        Some(c) if code.store.is_ancestor(&r.id, &cs, &c)? => return Ok(()),
+        Some(c) if before == Some(c) || code.store.is_ancestor(&r.id, &c, &cs)? => code.store.update_ref(&r.id, &name, expect(current), Some(cs)).await?,
+        Some(_) => {
+            tracing::debug!(repo = %r.full_name(), branch, "a push that doesn't start where roll's branch is: left to the reconcile");
+            return Ok(());
+        }
+        None => code.store.update_ref(&r.id, &name, Expect::Absent, Some(cs)).await?,
+    }
     match code.db.change_by_branch(&r.id, branch)? {
         Some(c) if c.head == cs_id(&cs) => {}
         Some(c) => {
@@ -567,37 +612,106 @@ async fn land(code: &Code, side: &dyn Side, r: &RepoRow, cs: ChangesetId) -> Res
     }
 }
 
-/// Compare the host's branch heads (`ls-refs`) with roll's and ingest what's missing through
-/// [`apply_push`]: the default branch always (fast-forward, merge, or nothing when roll is
-/// ahead), other branches when their head is a commit roll doesn't have. Branches only roll has
-/// stay. How many it ingested.
-pub(crate) async fn reconcile_refs(code: &Code, side: &dyn Side, r: &RepoRow) -> Result<usize> {
+/// Compare the host's branch heads (`ls-refs`) with roll's: the pushes that bring roll level,
+/// for the caller to apply through its push path ([`apply_push`] and what goes with it). The
+/// default branch whenever the host has what roll doesn't (fast-forward, merge, or nothing when
+/// roll is ahead); another branch whenever roll's isn't the host's head or past it, as a push
+/// from where roll's branch is (so it applies however the host got there). Branches only roll
+/// has stay.
+pub(crate) async fn stale_refs(code: &Code, side: &dyn Side, r: &RepoRow) -> Result<Vec<PushDraft>> {
     let ep = side.endpoint().await?;
     let refs = side.git().ls_refs(&ep.url, ep.creds.as_ref()).await?;
     let default_ref = code_store::full_ref(&r.default_branch);
-    let mut done = 0;
+    let mut out = Vec::new();
     for rf in refs.refs.iter().filter(|x| x.name.starts_with("refs/heads/")) {
         let is_default = rf.name == default_ref;
-        if !is_default && code.store.changeset_of_git(&r.id, &Oid(rf.oid.0))?.is_some() {
-            continue;
-        }
-        if is_default && default_in_sync(code, r, &rf.oid.to_hex())? {
-            side.observed(code, &r.id, Some(rf.oid.to_hex()));
-            continue;
-        }
-        let p = PushDraft {
+        let before = if is_default {
+            if default_in_sync(code, r, &rf.oid.to_hex())? {
+                side.observed(code, &r.id, Some(rf.oid.to_hex()));
+                continue;
+            }
+            side.remote_head()
+        } else {
+            let current = code.store.get_ref(&r.id, &rf.name)?;
+            let host = code.store.changeset_of_git(&r.id, &Oid(rf.oid.0))?;
+            if let (Some(c), Some(h)) = (current, host)
+                && (c == h || code.store.is_ancestor(&r.id, &h, &c)?)
+            {
+                continue;
+            }
+            current.map(|c| code.store.derive_git(&r.id, &c)).transpose()?.map(|(g, _)| g.hex())
+        };
+        out.push(PushDraft {
             ref_name: rf.name.clone(),
-            before: if is_default { side.remote_head() } else { None },
+            before,
             after: Some(rf.oid.to_hex()),
-            forced: false,
+            forced: !is_default,
             default_branch: is_default,
             commits: Vec::new(),
             sender: None,
-        };
-        match apply_push(code, side, r, &p, is_default).await {
-            Ok(()) => done += 1,
-            Err(e) => tracing::warn!(repo = %r.full_name(), r#ref = %rf.name, error = %e, "reconciling a branch with its host"),
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host whose merge requests' heads aren't kept on the repository (Bitbucket's), so a fork's
+    /// comes from the fork's own clone URL.
+    struct Forks(code_git::Client);
+
+    #[async_trait::async_trait]
+    impl Side for Forks {
+        fn kind(&self) -> HostKind {
+            HostKind::Bitbucket
+        }
+        fn git(&self) -> &code_git::Client {
+            &self.0
+        }
+        async fn endpoint(&self) -> Result<Endpoint> {
+            Ok(Endpoint { url: "https://bitbucket.org/acme/app.git".into(), creds: None })
+        }
+        fn remote_head(&self) -> Option<String> {
+            None
+        }
+        fn observed(&self, _: &Code, _: &str, _: Option<String>) {}
+        fn pause(&self, _: &Code, _: &str, _: String) -> Result<()> {
+            Ok(())
         }
     }
-    Ok(done)
+
+    #[tokio::test]
+    async fn a_forks_clone_url_is_a_tenants() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::Config::local(dir.path().to_path_buf());
+        // A locked daemon: only public addresses, over HTTPS.
+        config.admin_token = Some("admin".into());
+        let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+        let code = Code::open(config, objects).unwrap();
+        let side = Forks(code_git::Client::new(code_git::Limits::default()));
+        let mut d = ChangeDraft {
+            number: 4,
+            title: "fix".into(),
+            body: String::new(),
+            head_ref: "fix".into(),
+            head_sha: "a".repeat(40),
+            base_ref: "main".into(),
+            base_sha: String::new(),
+            state: MrState::Open,
+            draft: false,
+            url: None,
+            author: None,
+            fork: Some("eve/app".into()),
+            outside: false,
+            head_clone_url: Some("https://bitbucket.org/eve/app.git".into()),
+            labels: vec![],
+        };
+        assert_eq!(side.change_endpoint(&code, &d).await.unwrap().url, "https://bitbucket.org/eve/app.git");
+        for url in ["https://10.0.0.7/eve/app.git", "http://bitbucket.org/eve/app.git", "https://[::1]/eve/app.git"] {
+            d.head_clone_url = Some(url.into());
+            assert!(side.change_endpoint(&code, &d).await.is_err(), "{url}");
+        }
+    }
 }

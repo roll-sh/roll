@@ -76,6 +76,10 @@ pub fn parse(headers: &Headers, body: &[u8]) -> Result<Event> {
 }
 
 /// A verified delivery as events: one per ref for a `repo:push`, one for anything else.
+/// The headers [`parse_all`], [`delivery_id`] and [`repository_id`] read: all a recorded
+/// delivery keeps.
+pub const PARSE_HEADERS: &[&str] = &["X-Event-Key", "X-Request-UUID"];
+
 pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>> {
     let Some(key) = event_key(headers) else {
         return Err(ForgeError::Invalid("bitbucket webhook: no X-Event-Key".into()));

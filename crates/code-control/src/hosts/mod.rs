@@ -23,7 +23,7 @@ pub(crate) mod sync;
 pub use sync::Reconciled;
 
 use crate::model::RepoRow;
-use crate::{Code, Error, Result};
+use crate::{Caller, Code, Error, Result};
 use code_forge::{Forge, HostKind, Login, MirrorConfig};
 use code_sql::{OptionalExtension, params};
 use parking_lot::{Mutex, RwLock};
@@ -122,6 +122,10 @@ pub struct Remote {
     /// The webhook roll made on the host; `None`: roll polls.
     #[serde(default)]
     pub hook_id: Option<String>,
+    /// Set while roll is still reading the host's merge requests and issues: a look stops at its
+    /// budget and the next goes on (a huge history, or a host that keeps paging).
+    #[serde(default)]
+    pub catching_up: Option<String>,
     /// GitHub only: the App installation the repo goes through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installation_id: Option<u64>,
@@ -132,8 +136,15 @@ impl Remote {
         code_forge::RepoPath(self.path.clone())
     }
 
-    fn matches(&self, kind: HostKind, base_url: &str, path: &str) -> bool {
-        self.kind == kind && same_base(&self.base_url, base_url) && self.path.trim_matches('/').eq_ignore_ascii_case(path.trim_matches('/'))
+    /// The same repository on the same host: by the host's id when both know it (a rename keeps
+    /// it), else by path.
+    fn matches(&self, kind: HostKind, base_url: &str, id: Option<&str>, path: &str) -> bool {
+        self.kind == kind
+            && same_base(&self.base_url, base_url)
+            && match (self.id.as_deref(), id) {
+                (Some(a), Some(b)) => a == b,
+                _ => self.path.trim_matches('/').eq_ignore_ascii_case(path.trim_matches('/')),
+            }
     }
 }
 
@@ -167,6 +178,7 @@ pub(crate) fn remote_view(code: &Code, r: &RepoRow) -> Option<Remote> {
         private: link.private,
         default_branch_protected: link.default_branch_protected,
         hook_id: None,
+        catching_up: None,
         installation_id: Some(link.installation_id),
     })
 }
@@ -229,6 +241,10 @@ pub struct Options {
     pub poll_every: Duration,
     /// How long a webhook is handled before the host gets 202 and it finishes in the background.
     pub webhook_budget: Duration,
+    /// The most merge requests and issues one look reads, and the most bytes of them: a look
+    /// handles them page by page and stops there, and the next goes on from the host's cursor.
+    pub list_max_items: usize,
+    pub list_max_bytes: usize,
 }
 
 impl Default for Options {
@@ -238,6 +254,8 @@ impl Default for Options {
             reconcile_every: Duration::from_secs(10 * 60),
             poll_every: Duration::from_secs(60),
             webhook_budget: Duration::from_secs(8),
+            list_max_items: 5_000,
+            list_max_bytes: 64 << 20,
         }
     }
 }
@@ -305,6 +323,12 @@ impl Code {
         let git = code_git::Client::with_http(http.clone(), code_git::Limits::default());
         *c = Some((http.clone(), git.clone()));
         Ok((http, git))
+    }
+
+    /// Tests: the client every request to a tenant's host goes through.
+    #[doc(hidden)]
+    pub fn host_http(&self) -> Result<reqwest::Client> {
+        Ok(self.host_clients()?.0)
     }
 
     /// A URL a tenant chose, checked before anything is sent to it: HTTPS (HTTP too where private
@@ -442,15 +466,20 @@ pub(crate) async fn prepare(code: &Code, owner_id: &str, source: &serde_json::Va
     } else {
         return Err(Error::Invalid("source must be \"native\", {github: {…}}, {host: {connection, path}} or {git: {url}}".into()));
     };
-    for r in remote_repos(code)? {
-        if let Some(rm) = remote_of(&r).filter(|rm| rm.connected && rm.matches(kind, &base, &path)) {
-            return Err(Error::Conflict(format!("{} is already connected as {}", rm.web_url, r.full_name())));
-        }
-    }
     let forge = code.host_forge(kind, &base, login.clone())?;
     let repo = forge.repository(&code_forge::RepoPath(path.clone())).await.map_err(forge_error)?;
     // Where git will go is the host's answer: checked as the tenant's URL it is.
     code.check_host_url(&repo.clone_url)?;
+    // Once the credentials proved they reach it, and only among the owner's own repos: another
+    // owner may connect the same repository with credentials of their own (each mirror pushes
+    // with a compare-and-swap and ingests the other's pushes), and is never named here.
+    let id = Some(repo.id.as_str()).filter(|id| !id.is_empty());
+    if let Some(r) = remote_repos(code)?
+        .into_iter()
+        .find(|r| r.owner_id == owner_id && remote_of(r).is_some_and(|rm| rm.connected && rm.matches(kind, &base, id, repo.path.as_str())))
+    {
+        return Err(Error::Conflict(format!("{} is already connected as {}", repo.web_url, r.full_name())));
+    }
     let default_branch = match repo.default_branch.clone() {
         Some(b) => Some(b),
         // A plain remote says it over git: its `HEAD`, read with the login (which checks it).
@@ -479,6 +508,7 @@ pub(crate) async fn prepare(code: &Code, owner_id: &str, source: &serde_json::Va
         private: Some(repo.private),
         default_branch_protected: protected,
         hook_id: None,
+        catching_up: None,
         installation_id: None,
     };
     Ok(Prepared { kind, default_branch, private: repo.private, remote, login: if kind == HostKind::Git { login } else { None } })
@@ -495,6 +525,77 @@ pub(crate) fn connected(code: &Arc<Code>, r: &RepoRow, login: Option<Login>) -> 
     }
     sync::start_import(code, &r.id);
     Ok(())
+}
+
+impl Code {
+    /// `PUT /v1/code/repos/{owner}/{repo}/remote` `{connection?, username?, token?}`: connect a
+    /// repo to its host again, through another of the owner's connections of the same kind (a
+    /// rotated token, another account), the one it has (`{}`: after the host gave access back), or,
+    /// for a plain remote, with a new login. The host must show the repository (by its id, so a
+    /// renamed one is found) before anything changes; then the mirror, the hook and the reconcile
+    /// start again on the repo's owner.
+    pub async fn reconnect_repo(self: &Arc<Self>, caller: &Caller, owner: &str, name: &str, input: &serde_json::Value) -> Result<RepoRow> {
+        let r = self.writable(caller, owner, name)?;
+        self.check_manage(caller, &r)?;
+        let rm = remote_of(&r).ok_or_else(|| Error::Invalid(format!("{} isn't connected to a host (GitHub's App reconnects through its installation)", r.full_name())))?;
+        let s = |k: &str| input.get(k).and_then(serde_json::Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+        let connection = match (rm.kind, s("connection")) {
+            (HostKind::Git, Some(_)) => return Err(Error::Invalid("a plain git remote has no connection: give username and token".into())),
+            (HostKind::Git, None) => None,
+            (_, Some(id)) => {
+                let c = connections::get(self, &id)?.filter(|c| c.owner_id == r.owner_id).ok_or_else(|| Error::NotFound(format!("host connection {id}")))?;
+                if c.kind != rm.kind || !same_base(&c.base_url, &rm.base_url) {
+                    return Err(Error::Invalid(format!("{id} is a connection to {}, not to {}", c.base_url, rm.base_url)));
+                }
+                Some(id)
+            }
+            (_, None) => Some(rm.connection.clone().ok_or_else(|| Error::Invalid("connection is required".into()))?),
+        };
+        let login = match &connection {
+            Some(id) => Some(connections::login(self, id, &r.owner_id)?),
+            None => match s("token") {
+                Some(t) => Some(Login { username: s("username"), token: code_forge::Secret::new(t), ..Default::default() }),
+                None => connections::repo_login(self, &r.id)?,
+            },
+        };
+        let forge = self.host_forge(rm.kind, &rm.base_url, login.clone())?;
+        let by = match (&rm.id, rm.kind) {
+            (Some(id), k) if k != HostKind::Git => id.clone(),
+            _ => rm.path.clone(),
+        };
+        let repo = forge.repository(&code_forge::RepoPath(by)).await.map_err(forge_error)?;
+        self.check_host_url(&repo.clone_url)?;
+        if rm.kind == HostKind::Git {
+            // The remote must take the login too: its refs, read with it.
+            let (_, git) = self.host_clients()?;
+            let creds = forge.git_credentials(&repo.path).await.map_err(forge_error)?.map(git_creds);
+            git.ls_refs(&repo.clone_url, creds.as_ref()).await.map_err(|e| Error::Unprocessable(format!("reading the remote: {}", without_url(&e))))?;
+            if let (Some(l), true) = (&login, s("token").is_some()) {
+                connections::set_repo_login(self, &r.id, l)?;
+            }
+        }
+        update_remote(self, &r.id, |m| {
+            m.connection = connection.clone();
+            m.connected = true;
+            m.path = repo.path.0.clone();
+            m.web_url = repo.web_url.clone();
+            m.clone_url = repo.clone_url.clone();
+            m.private = Some(repo.private);
+            m.mirror.state = "pending".into();
+            m.mirror.error = None;
+        })?;
+        let r = self.repo_by_id(&r.id)?;
+        if self.cluster().is_some() && !self.owns_repo(&r.id) {
+            self.kick_owner(&r.id);
+        } else if r.import.as_ref().and_then(|i| i["state"].as_str()) == Some("done") {
+            let side = sync::HostSide::of(self, &r)?;
+            sync::hook(self, &r, &side).await;
+            resume(self, &self.repo_by_id(&r.id)?);
+        } else {
+            resume(self, &r);
+        }
+        self.repo_by_id(&r.id)
+    }
 }
 
 /// A deleted repo: its hook on the host goes (best effort), then its keys and deliveries.

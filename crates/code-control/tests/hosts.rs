@@ -29,6 +29,12 @@ struct Host {
     hook_secret: Mutex<Option<String>>,
     down: AtomicBool,
     parsed: AtomicUsize,
+    /// The clone URL the host answers, when not its git side's (a private address).
+    clone_url: Mutex<Option<String>>,
+    /// Making roll's hook waits while set (an import that's still going).
+    hold_hook: AtomicBool,
+    /// (cursor, limit) of every merge request listing asked for.
+    asked: Mutex<Vec<(Option<String>, usize)>>,
 }
 
 impl Host {
@@ -56,7 +62,7 @@ impl Conn {
             default_branch: Some("main".into()),
             private: true,
             web_url: format!("{}/acme/app", self.host.base),
-            clone_url: format!("{}/git/acme/app.git", self.host.base),
+            clone_url: self.host.clone_url.lock().clone().unwrap_or_else(|| format!("{}/git/acme/app.git", self.host.base)),
             can_push: Some(true),
             archived: false,
         }
@@ -101,6 +107,9 @@ impl Forge for Conn {
     async fn ensure_hook(&self, _: &RepoPath, hook: &HookSpec) -> code_forge::Result<String> {
         *self.host.hook_secret.lock() = Some(hook.secret.expose().to_string());
         self.host.calls.lock().push(format!("hook {}", hook.url));
+        while self.host.hold_hook.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         Ok("hook-1".into())
     }
 
@@ -108,14 +117,15 @@ impl Forge for Conn {
         Ok(())
     }
 
-    async fn issues(&self, _: &RepoPath, _: Option<&str>, _: PageRequest) -> code_forge::Result<Page<WorkItemDraft>> {
+    async fn issues(&self, _: &RepoPath, _: Option<&str>, page: PageRequest) -> code_forge::Result<Page<WorkItemDraft>> {
         self.allowed()?;
-        Ok(Page { items: self.host.issues.lock().clone(), next: None })
+        Ok(paged(self.host.issues.lock().clone(), &page))
     }
 
-    async fn changes(&self, _: &RepoPath, _: Option<&str>, _: PageRequest) -> code_forge::Result<Page<ChangeDraft>> {
+    async fn changes(&self, _: &RepoPath, _: Option<&str>, page: PageRequest) -> code_forge::Result<Page<ChangeDraft>> {
         self.allowed()?;
-        Ok(Page { items: self.host.changes.lock().clone(), next: None })
+        self.host.asked.lock().push((page.cursor.clone(), page.limit));
+        Ok(paged(self.host.changes.lock().clone(), &page))
     }
 
     async fn change(&self, _: &RepoPath, number: u64) -> code_forge::Result<ChangeDraft> {
@@ -151,8 +161,15 @@ impl Forge for Conn {
     }
 }
 
+/// A page of `all` as the host hands them out: `limit` at a time, the cursor an offset.
+fn paged<T: Clone>(all: Vec<T>, page: &PageRequest) -> Page<T> {
+    let start: usize = page.cursor.as_deref().and_then(|c| c.parse().ok()).unwrap_or(0);
+    let end = (start + page.limit.max(1)).min(all.len());
+    Page { items: all.get(start..end).unwrap_or_default().to_vec(), next: (end < all.len()).then(|| end.to_string()) }
+}
+
 /// The fake host's wire: deliveries carry the hook's secret in `x-fake-token`, and name the
-/// merge request they're about.
+/// merge request (`{change}`) or the push (`{push: {ref, before, after}}`) they're about.
 struct Wire(Arc<Host>);
 
 impl Connector for Wire {
@@ -167,6 +184,18 @@ impl Connector for Wire {
     fn parse(&self, _: HostKind, _: &Headers<'_>, body: &[u8]) -> code_forge::Result<Vec<Event>> {
         self.0.parsed.fetch_add(1, Ordering::SeqCst);
         let v: Value = serde_json::from_slice(body).map_err(|e| ForgeError::Invalid(e.to_string()))?;
+        if let Some(p) = v.get("push") {
+            let sha = |k: &str| p[k].as_str().map(str::to_string);
+            return Ok(vec![Event::Push(code_forge::PushDraft {
+                ref_name: sha("ref").unwrap_or_default(),
+                before: sha("before"),
+                after: sha("after"),
+                forced: false,
+                default_branch: false,
+                commits: vec![],
+                sender: Some("ada".into()),
+            })]);
+        }
         let n = v["change"].as_u64().unwrap_or(0);
         let d = self.0.changes.lock().iter().find(|d| d.number == n).cloned();
         Ok(d.map(Event::Change).into_iter().collect())
@@ -290,8 +319,9 @@ struct Setup {
     repo_id: String,
 }
 
-async fn connected() -> Setup {
-    let remote = remote().await;
+/// The fake host for `remote`: merge requests 5 (its `feature` branch) and 6 (a fork's), and
+/// issue 1.
+fn host_for(remote: &Remote) -> Arc<Host> {
     let host = Arc::new(Host { base: remote.base.clone(), ..Default::default() });
     host.changes.lock().extend([mr(5, "feature", &remote.feature, None), mr(6, "patch", &remote.contrib, Some("eve/app"))]);
     host.issues.lock().push(WorkItemDraft {
@@ -306,11 +336,15 @@ async fn connected() -> Setup {
         outside: true,
         updated_at: None,
     });
-    let a = app_with(|c| c.review_app_retry_ms = 50);
-    a.code.set_host_options(quick());
-    a.code.set_host_connector(Arc::new(Wire(host.clone())));
-    a.ok("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" }))).await;
+    host
+}
 
+/// roll (open, with `opts`) with `host` wired in and owner `acme`: `acme/app` connected through a
+/// connection made with the owner's token, its import started. The connection's id and the
+/// repo's.
+async fn start(a: &App, remote: &Remote, opts: Options) -> (String, String) {
+    a.code.set_host_options(opts);
+    a.ok("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" }))).await;
     // A token the host refuses makes nothing; one it takes is kept, never shown.
     let (s, _) = a.req("POST", "/v1/code/owners/acme/hosts", Some(json!({ "kind": "gitlab", "base_url": remote.base, "token": "nope" })), None).await;
     assert_eq!(s, 422);
@@ -320,11 +354,26 @@ async fn connected() -> Setup {
     let id = conn["id"].as_str().unwrap().to_string();
     let picker = a.ok("GET", &format!("/v1/code/owners/acme/hosts/{id}/repos"), None).await;
     assert_eq!((picker["repos"][0]["path"].as_str(), picker["repos"][0]["connected_repo"].is_null()), (Some("acme/app"), true));
-
     let repo = a.ok("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "app", "source": { "host": { "connection": id, "path": "acme/app" } } }))).await;
     assert_eq!((repo["source"].as_str(), repo["visibility"].as_str()), (Some("gitlab"), Some("private")));
-    let repo_id = repo["id"].as_str().unwrap().to_string();
+    (id, repo["id"].as_str().unwrap().to_string())
+}
+
+async fn imported(a: &App) {
     until("import", || async { a.ok("GET", "/v1/code/repos/acme/app", None).await["import"]["state"] == "done" }).await;
+}
+
+fn hosted(a: &App, host: &Arc<Host>) {
+    a.code.set_host_connector(Arc::new(Wire(host.clone())));
+}
+
+async fn connected() -> Setup {
+    let remote = remote().await;
+    let host = host_for(&remote);
+    let a = app_with(|c| c.review_app_retry_ms = 50);
+    hosted(&a, &host);
+    let (_, repo_id) = start(&a, &remote, quick()).await;
+    imported(&a).await;
     // Open merge requests and issues come in right after the history.
     until("merge requests", || async {
         let changes = a.ok("GET", "/v1/code/repos/acme/app/changes", None).await;
@@ -376,6 +425,9 @@ async fn a_webhook_must_verify_and_counts_once() {
     host.changes.lock().push(mr(7, "feature-b", &remote.feature, None));
     assert_eq!(deliver(&a, &repo_id, "forged", "d1", json!({ "change": 7 })).await, 401);
     assert_eq!(host.parsed.load(Ordering::SeqCst), 0, "nothing is read before it verifies");
+    // Verified, but about another project (a host's sample, a reused hook): ignored.
+    assert_eq!(deliver(&a, &repo_id, &secret, "d0", json!({ "project": { "id": 999 }, "change": 7 })).await, 200);
+    assert_eq!(host.parsed.load(Ordering::SeqCst), 0, "another repository's delivery isn't read");
     assert_eq!(deliver(&a, &repo_id, &secret, "d1", json!({ "change": 7 })).await, 200);
     assert_eq!(deliver(&a, &repo_id, &secret, "d1", json!({ "change": 7 })).await, 200);
     assert_eq!(host.parsed.load(Ordering::SeqCst), 1, "one delivery, handled once");
@@ -390,6 +442,14 @@ async fn a_webhook_must_verify_and_counts_once() {
     let repo = a.ok("GET", "/v1/code/repos/acme/app", None).await;
     assert_eq!((repo["remote"]["connected"].as_bool(), repo["remote"]["mirror"]["state"].as_str()), (Some(false), Some("paused")));
     assert_eq!(deliver(&a, &repo_id, &secret, "d2", json!({ "change": 7 })).await, 404);
+
+    // Connected again through a new connection (a rotated token): the hook answers again.
+    let (_, fresh) = a.req("POST", "/v1/code/owners/acme/hosts", Some(json!({ "kind": "gitlab", "base_url": remote.base, "token": TOKEN })), None).await;
+    let fresh = fresh["id"].as_str().unwrap().to_string();
+    let repo = a.ok("PUT", "/v1/code/repos/acme/app/remote", Some(json!({ "connection": fresh }))).await;
+    assert_eq!((repo["remote"]["connected"].as_bool(), repo["remote"]["connection"].as_str()), (Some(true), Some(fresh.as_str())));
+    let secret = host.hook_secret.lock().clone().unwrap();
+    assert_eq!(deliver(&a, &repo_id, &secret, "d3", json!({ "change": 7 })).await, 200);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -440,4 +500,144 @@ async fn a_plain_remote_is_imported_and_polled() {
     let done = a.code.host_reconcile_now(&repo_id).await.unwrap();
     assert_eq!(done.branches, 1);
     assert_eq!(a.ok("GET", "/v1/code/repos/acme/app", None).await["head_git"], new);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owners_connect_the_same_repository_apart() {
+    let Setup { remote, a, .. } = connected().await;
+    let mine = a.ok("GET", "/v1/code/owners/acme/hosts", None).await["connections"][0]["id"].as_str().unwrap().to_string();
+    a.ok("POST", "/v1/code/owners", Some(json!({ "name": "other", "kind": "org" }))).await;
+    let theirs = a.ok("POST", "/v1/code/owners/other/hosts", Some(json!({ "kind": "gitlab", "base_url": remote.base, "token": TOKEN }))).await["id"].as_str().unwrap().to_string();
+    // Another owner's connection is nobody's here.
+    let via = |c: &str, owner: &str, name: &str| json!({ "owner": owner, "name": name, "source": { "host": { "connection": c, "path": "acme/app" } } });
+    assert_eq!(a.req("POST", "/v1/code/repos", Some(via(&theirs, "acme", "again")), None).await.0, 404);
+    assert_eq!(a.req("PUT", "/v1/code/repos/acme/app/remote", Some(json!({ "connection": theirs })), None).await.0, 404);
+    // The owner's own second connection of it is a conflict, naming the owner's own repo.
+    let (s, v) = a.req("POST", "/v1/code/repos", Some(via(&mine, "acme", "again")), None).await;
+    assert_eq!(s, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("acme/app"), "{v}");
+    // Another owner may connect the same repository with its own credentials: its picker and its
+    // answer name nothing of acme's.
+    let picker = a.ok("GET", &format!("/v1/code/owners/other/hosts/{theirs}/repos"), None).await;
+    assert!(picker["repos"][0]["connected_repo"].is_null(), "{picker}");
+    let (s, v) = a.req("POST", "/v1/code/repos", Some(via(&theirs, "other", "app")), None).await;
+    assert_eq!((s.as_u16(), v["full_name"].as_str()), (201, Some("other/app")), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retried_older_push_doesnt_move_a_branch_back() {
+    let Setup { remote, host, a, repo_id } = connected().await;
+    let secret = host.hook_secret.lock().clone().unwrap();
+    remote.git(&["checkout", "-q", "feature"]);
+    let mut shas = vec![remote.feature.clone()];
+    for n in 2..=3 {
+        write(&remote.work(), "feature.txt", &format!("feature {n}\n"));
+        remote.git(&["commit", "-qam", &format!("feature {n}")]);
+        remote.git(&["push", "-q", "origin", "feature"]);
+        shas.push(remote.git(&["rev-parse", "HEAD"]));
+    }
+    let push = |before: &str, after: &str| json!({ "push": { "ref": "refs/heads/feature", "before": before, "after": after } });
+    let at = || {
+        let cs = a.code.store.get_ref(&repo_id, "refs/heads/feature").unwrap().unwrap();
+        a.code.store.derive_git(&repo_id, &cs).unwrap().0.hex()
+    };
+    assert_eq!(deliver(&a, &repo_id, &secret, "p1", push(&shas[0], &shas[1])).await, 200);
+    assert_eq!(deliver(&a, &repo_id, &secret, "p2", push(&shas[1], &shas[2])).await, 200);
+    assert_eq!(at(), shas[2]);
+    // The first push again, after the second (a host's retry under a new id): nothing moves back.
+    assert_eq!(deliver(&a, &repo_id, &secret, "p1-again", push(&shas[0], &shas[1])).await, 200);
+    assert_eq!(at(), shas[2]);
+    let changes = a.ok("GET", "/v1/code/repos/acme/app/changes", None).await;
+    let c5 = changes.as_array().unwrap().iter().find(|c| c["origin"]["number"] == 5).unwrap().clone();
+    let head = a.code.store.resolve(&repo_id, c5["head"].as_str().unwrap()).unwrap().unwrap();
+    assert_eq!(a.code.store.derive_git(&repo_id, &head).unwrap().0.hex(), shas[2], "its change stays on the newest push too");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delivery_during_the_import_is_handled_after_it() {
+    let remote = remote().await;
+    let host = host_for(&remote);
+    host.hold_hook.store(true, Ordering::SeqCst);
+    let a = app(None);
+    hosted(&a, &host);
+    let (_, repo_id) = start(&a, &remote, quick()).await;
+    until("roll's hook", || async { host.hook_secret.lock().is_some() }).await;
+    let secret = host.hook_secret.lock().clone().unwrap();
+    // A branch pushed on the host while roll is still importing: kept, not handled yet.
+    let push = json!({ "push": { "ref": "refs/heads/late", "after": remote.feature } });
+    assert_eq!(deliver(&a, &repo_id, &secret, "late-1", push).await, 202);
+    assert!(a.code.store.get_ref(&repo_id, "refs/heads/late").unwrap().is_none());
+    host.hold_hook.store(false, Ordering::SeqCst);
+    imported(&a).await;
+    until("the delivery, after the import", || async { a.code.store.get_ref(&repo_id, "refs/heads/late").unwrap().is_some() }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_huge_listing_is_cut_and_resumed() {
+    let remote = remote().await;
+    let host = host_for(&remote);
+    *host.changes.lock() = (1..=5).map(|n| mr(n, &format!("b{n}"), &remote.feature, None)).collect();
+    let a = app(None);
+    hosted(&a, &host);
+    // Two merge requests a look.
+    let (_, _) = start(&a, &remote, Options { list_max_items: 2, ..quick() }).await;
+    imported(&a).await;
+    until("every merge request, look after look", || async {
+        let changes = a.ok("GET", "/v1/code/repos/acme/app/changes", None).await;
+        changes.as_array().unwrap().iter().filter(|c| !c["origin"].is_null()).count() == 5
+    })
+    .await;
+    let asked = host.asked.lock().clone();
+    assert!(asked.iter().all(|(_, limit)| *limit <= 2), "{asked:?}");
+    assert!(asked.iter().any(|(cursor, _)| cursor.is_some()), "a look went on from the cursor: {asked:?}");
+    until("caught up", || async { a.ok("GET", "/v1/code/repos/acme/app", None).await["remote"]["catching_up"].is_null() }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_locked_daemon_reaches_only_public_hosts() {
+    const ADMIN: &str = "admin-token";
+    let admin = Some(ADMIN);
+    let host = Arc::new(Host { base: "https://gitlab.example.com".into(), ..Default::default() });
+    *host.clone_url.lock() = Some("https://10.0.0.1/acme/app.git".into());
+    let a = app_with(|c| c.admin_token = Some(ADMIN.into()));
+    hosted(&a, &host);
+    let (s, _) = a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), admin).await;
+    assert!(s.is_success());
+    for base in ["http://gitlab.example.com", "https://127.0.0.1", "https://[::1]:8443", "https://169.254.169.254", "https://app.localhost"] {
+        let (s, v) = a.req("POST", "/v1/code/owners/acme/hosts", Some(json!({ "kind": "gitlab", "base_url": base, "token": TOKEN })), admin).await;
+        assert_eq!(s, 400, "{base}: {v}");
+    }
+    for url in ["http://git.example.com/acme/app.git", "https://10.1.2.3/acme/app.git", "https://localhost/acme/app.git"] {
+        let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "app", "source": { "git": { "url": url } } })), admin).await;
+        assert_eq!(s, 400, "{url}: {v}");
+    }
+    // A public host whose answer names a private clone URL: nothing is fetched, nothing made.
+    let (s, conn) = a.req("POST", "/v1/code/owners/acme/hosts", Some(json!({ "kind": "gitlab", "base_url": "https://gitlab.example.com", "token": TOKEN })), admin).await;
+    assert_eq!(s, 201, "{conn}");
+    let body = json!({ "owner": "acme", "name": "app", "source": { "host": { "connection": conn["id"], "path": "acme/app" } } });
+    let (s, v) = a.req("POST", "/v1/code/repos", Some(body), admin).await;
+    assert_eq!(s, 400, "{v}");
+    assert_eq!(a.req("GET", "/v1/code/repos/acme/app", None, admin).await.0, 404);
+
+    // And a name that resolves to a private address is refused when it's resolved.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, axum::Router::new().route("/", axum::routing::get(|| async { "hi" }))).await.unwrap() });
+    let mut name = None;
+    for candidate in ["localhost.localdomain", "ip6-localhost", "ip6-loopback"] {
+        if let Ok(mut addrs) = tokio::net::lookup_host((candidate, port)).await
+            && addrs.any(|a| a.ip().is_loopback() && a.is_ipv4())
+        {
+            name = Some(candidate);
+            break;
+        }
+    }
+    match name {
+        Some(name) => {
+            let url = format!("http://{name}:{port}/");
+            assert!(reqwest::Client::new().get(&url).send().await.unwrap().status().is_success(), "{name} reaches the server");
+            assert!(a.code.host_http().unwrap().get(&url).send().await.is_err(), "{name} resolves to a private address");
+        }
+        None => eprintln!("no name here resolves to 127.0.0.1 but localhost: the resolver's part isn't checked"),
+    }
 }

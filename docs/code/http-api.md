@@ -96,6 +96,8 @@ Remote = {kind: "github" | "gitlab" | "bitbucket" | "gitea" | "azure" | "git",
           mirror: {state: "ok" | "pending" | "error" | "paused", last_push_at: number | null, behind: number, error: string | null},
           remote_head: sha | null /* the host's default branch as last seen */, connected: bool, private: bool | null,
           default_branch_protected: bool | null, hook_id: string | null /* roll's webhook on the host; null: roll polls */,
+          catching_up: string | null /* set while roll is still reading the host's merge requests and issues: a look reads
+            at most a budget of them, page by page, and the next goes on from the host's cursor */,
           installation_id?: number /* GitHub only */}
 GET    /v1/code/repos?owner= → Repo[]
 POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken; a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub); a host or git source needs someone who manages the owner (see Hosts)
@@ -1342,7 +1344,7 @@ POST   /v1/code/owners/{owner}/hosts {kind, base_url? /* default the host's publ
        made only once the host takes the token (one page of the repositories it reaches); 422 the host refused it;
        400 github (roll's App) or git (a plain remote's login goes with the repo), or what the host needs is missing
 DELETE /v1/code/owners/{owner}/hosts/{id} → 204   the token is forgotten; repos connected through it stay, disconnected
-       (remote.connected false, the mirror paused) until connected again
+       (remote.connected false, the mirror paused) until connected again (PUT …/remote)
 GET    /v1/code/owners/{owner}/hosts/{id}/repos?search=&cursor=&limit= → {repos: [{path, id, description, private, archived,
        default_branch, web_url, can_push: bool | null, connected_repo: "owner/name" | null}], next: string | null}
        the picker: what the connection reaches, a page at a time (limit 1-100, default 30)
@@ -1351,11 +1353,19 @@ POST   /v1/code/repos {owner, name, source: {host: {connection, path}}}        a
 POST   /v1/code/repos {owner, name, source: {git: {url, username?, token?}}}  any git remote over HTTPS (a token is sealed to the repo)
        → 201 Repo with import.state "importing", once the host showed the repository (and a plain remote its refs) with the
        credentials. The host decides the default branch and, unless `visibility` is given, the privacy. 409 already connected.
-       URLs are a tenant's: HTTPS only, never a private address (ROLL_CODE_HOSTS_ALLOW_PRIVATE allows both, local development only).
+       URLs are a tenant's: HTTPS only, never a private address (ROLL_CODE_HOSTS_ALLOW_PRIVATE allows both, local development only);
+       so are the clone URLs a host answers. The duplicate check (409) is among the owner's own repos: two owners may each connect
+       the same repository with credentials of their own.
+PUT    /v1/code/repos/{owner}/{repo}/remote {connection?} | {username?, token?} → Repo   connect a repo to its host again: through
+       another of the owner's connections to the same host (a rotated token, another account), the one it has ({}: after the host
+       gave access back), or, for a plain remote, with a new login. The host must show the repository (by its id) first; then the
+       mirror, the hook and the reconcile start again. Who manages the owner; 400 GitHub's App repos or a connection to another
+       host, 404 another owner's connection, 422 the host refused
 POST   /v1/code/hosts/hooks/{repo id}   a host's webhook for one connected repo, verified with that repo's secret (every header
        goes to the host's check: Azure DevOps signs with HTTP Basic); 401 when it doesn't verify, 404 for a repo without a hook;
        200 once handled or already recorded by the host's delivery id (a delivery about another repository is ignored);
-       202 when it's recorded and handled after the answer
+       202 when it's recorded and handled after the answer (one that comes during the repo's import waits for it). What's
+       recorded keeps only the headers the host's parsing reads, never its secret; one given up on is kept 7 days
 ```
 
 A change from a host's merge request has `origin: {host, number, url}` (and, as before, the number

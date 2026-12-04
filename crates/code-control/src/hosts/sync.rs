@@ -8,11 +8,9 @@ use super::{Remote, forge_error, mirror, remote_of, update_remote};
 use crate::model::RepoRow;
 use crate::{Code, Error, Result};
 use code_forge::event::RepositoryChange;
-use code_forge::{ChangeDraft, ChangeState as MrState, DraftState, Event, Forge, HookSpec, HostKind, PageRequest};
+use code_forge::{ChangeDraft, ChangeState as MrState, Event, Forge, HookSpec, HostKind, PageRequest, PushDraft, WorkItemDraft};
 use std::sync::Arc;
 
-/// Most pages one listing reads (a host that keeps handing out cursors can't keep roll reading).
-const MAX_PAGES: usize = 1000;
 /// How far back a repo never reconciled looks for merge requests and issues.
 const FIRST_LOOK: i64 = 3 * 24 * 3600;
 /// What was updated this long before the last look counts again (clocks, in-flight updates).
@@ -92,10 +90,12 @@ pub(crate) fn start_import(code: &Arc<Code>, repo_id: &str) {
             match result {
                 // The repo moved to another node, which imports it again.
                 None => {}
-                Some(Ok(())) => {
+                // Deliveries that came during the import, then the next look: a while away when the
+                // import listed everything, at once when it left listings to the reconcile.
+                Some(Ok(listed)) => {
                     mirror::start(&code, &repo_id);
-                    // The import read everything; the next look is a while away.
-                    start_reconcile(&code, &repo_id, false);
+                    super::inbox::process_due(&code, &repo_id).await;
+                    start_reconcile(&code, &repo_id, !listed);
                 }
                 Some(Err(e)) => {
                     tracing::warn!(repo = %repo_id, error = %e, "importing from the host failed");
@@ -108,9 +108,12 @@ pub(crate) fn start_import(code: &Arc<Code>, repo_id: &str) {
     code.track(repo_id, task.abort_handle());
 }
 
-async fn import(code: &Arc<Code>, repo_id: &str) -> Result<()> {
+/// The history, then merge requests and issues: whether it listed them all (else the reconcile
+/// goes on from where it stopped).
+async fn import(code: &Arc<Code>, repo_id: &str) -> Result<bool> {
     let r = code.repo_by_id(repo_id)?;
     let side = HostSide::of(code, &r)?;
+    let started = crate::db::now();
     let (refs, total) = ingest::import_history(code, &side, &r, |done, total| set_import(code, repo_id, "importing", done, total, None)).await?;
     // A plain remote's default branch is its `HEAD`'s (when the repo was made empty-handed).
     if let Some(head) = refs.head.as_deref().and_then(|h| h.strip_prefix("refs/heads/"))
@@ -125,56 +128,26 @@ async fn import(code: &Arc<Code>, repo_id: &str) -> Result<()> {
     let r = code.repo_by_id(repo_id)?;
     let remote_head = refs.get(&code_store::full_ref(&r.default_branch)).map(|rf| rf.oid.to_hex());
     update_remote(code, repo_id, |rm| rm.remote_head = remote_head.clone())?;
-    // The hook first: what happens on the host from here on is delivered (and handled once the
-    // import is done; the reconcile after it catches anything in between).
+    // The hook first: what happens on the host from here on is delivered, and kept until the
+    // import is done ([`super::inbox`] leaves it pending till then).
     let side = HostSide::of(code, &r)?;
     hook(code, &r, &side).await;
+    // Merge requests and issues under the repo's lock, so a delivery about one waits for them.
+    let lock = code.hosts.lock(repo_id);
+    let _one = lock.lock().await;
     set_import(code, repo_id, "done", total, Some(total), None);
-    // Open issues become work items, open merge requests changes.
-    let path = side.remote.repo_path();
-    let features = side.forge.features();
-    if features.issues {
-        for d in list(|page| side.forge.issues(&path, None, page)).await? {
-            if d.state == DraftState::Open {
-                ingest::upsert_issue(code, side.kind(), &r, &d, false)?;
-            }
-        }
+    let mut look = Look::default();
+    listings(code, &side, &r, None, started, &mut look).await?;
+    if look.cut || look.failed > 0 {
+        return Ok(false);
     }
-    if features.changes {
-        for d in list(|page| side.forge.changes(&path, None, page)).await? {
-            if d.state != MrState::Open {
-                continue;
-            }
-            if let Err(e) = change(code, &side, &r, d).await {
-                tracing::warn!(repo = %r.full_name(), error = %e, "importing a merge request");
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Every page of a listing, up to [`MAX_PAGES`].
-async fn list<T, F, Fut>(mut page: F) -> Result<Vec<T>>
-where
-    F: FnMut(PageRequest) -> Fut,
-    Fut: std::future::Future<Output = code_forge::Result<code_forge::Page<T>>>,
-{
-    let mut out = Vec::new();
-    let mut cursor = None;
-    for _ in 0..MAX_PAGES {
-        let p = page(PageRequest { cursor: cursor.take(), limit: code_forge::MAX_PAGE, search: None }).await.map_err(forge_error)?;
-        out.extend(p.items.into_iter().take(code_forge::MAX_PAGE));
-        match p.next {
-            Some(n) => cursor = Some(n),
-            None => break,
-        }
-    }
-    Ok(out)
+    crate::github::set_mark(code, &mark_key(repo_id), &started.to_string())?;
+    Ok(true)
 }
 
 /// Make sure roll's webhook is on the repository, where the host has them and roll has a public
 /// address; without one roll polls ([`super::Options::poll_every`]).
-async fn hook(code: &Code, r: &RepoRow, side: &HostSide) {
+pub(crate) async fn hook(code: &Code, r: &RepoRow, side: &HostSide) {
     if !side.forge.features().hooks {
         return;
     }
@@ -200,25 +173,169 @@ async fn change(code: &Code, side: &HostSide, r: &RepoRow, mut d: ChangeDraft) -
     ingest::upsert_change(code, side, r, &d).await
 }
 
+/// A listed merge request, when roll has something to do with it: one roll never had and the
+/// host closed, one already in sync, and one into another branch are nothing. Whether it acted.
+async fn listed_change(code: &Code, side: &HostSide, r: &RepoRow, d: ChangeDraft) -> Result<bool> {
+    if d.base_ref != r.default_branch {
+        return Ok(false);
+    }
+    let known = ingest::change_by_number(code, &r.id, d.number)?.is_some();
+    if (!known && d.state != MrState::Open) || (known && ingest::change_in_sync(code, r, &d)?) {
+        return Ok(false);
+    }
+    change(code, side, r, d).await?;
+    Ok(true)
+}
+
+/// An issue, unless its work item already says the same (no `work` event for nothing).
+fn listed_issue(code: &Code, kind: HostKind, r: &RepoRow, d: &WorkItemDraft) -> Result<bool> {
+    if ingest::issue_in_sync(code, r, d)? {
+        return Ok(false);
+    }
+    ingest::upsert_issue(code, kind, r, d, false)?;
+    Ok(true)
+}
+
+/// A push on the host, brought into roll, then (on a roll secrets project) read for its values
+/// as GitHub's are ([`crate::github::push_scan`], reported as a commit status).
+async fn push(code: &Code, side: &HostSide, r: &RepoRow, p: &PushDraft) -> Result<()> {
+    // A delivery doesn't always say which branch is the default: roll knows.
+    let is_default = p.branch() == Some(r.default_branch.as_str());
+    ingest::apply_push(code, side, r, p, is_default).await?;
+    super::outbox::queue_push_scan(code, r, p).await
+}
+
+// ── listings ──
+
+/// One listing walked across looks: the `since` it began with, where it is, and when it began
+/// (what the reconcile's mark moves to once every listing is through).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Walk {
+    since: Option<String>,
+    cursor: Option<String>,
+    began: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listing {
+    Changes,
+    Issues,
+}
+
+impl Listing {
+    fn key(self, repo_id: &str) -> String {
+        match self {
+            Listing::Changes => format!("host-walk:{repo_id}:changes"),
+            Listing::Issues => format!("host-walk:{repo_id}:issues"),
+        }
+    }
+}
+
+/// What one look did, and what it couldn't.
+#[derive(Default)]
+struct Look {
+    changes: usize,
+    issues: usize,
+    items: usize,
+    bytes: usize,
+    failed: usize,
+    /// A listing ran past the look's budget: it goes on next time.
+    cut: bool,
+    /// The oldest start of a listing this look finished.
+    began: Option<i64>,
+}
+
+fn draft_bytes(title: &str, body: &str, labels: &[String]) -> usize {
+    title.len() + body.len() + labels.iter().map(String::len).sum::<usize>()
+}
+
+/// Merge requests and issues: each listing resumes where an earlier look stopped, else starts
+/// at `since`. Page by page, each handled as it comes, within the look's budget of items and of
+/// bytes read ([`super::Options::list_max_items`], `list_max_bytes`); a listing cut there keeps
+/// its cursor for the next look, and the repo's link says it's catching up. A failed item is
+/// counted, never passed over: the reconcile's mark stays where it was.
+async fn listings(code: &Code, side: &HostSide, r: &RepoRow, since: Option<String>, started: i64, look: &mut Look) -> Result<()> {
+    let opts = code.hosts.opts();
+    let path = side.remote.repo_path();
+    let features = side.forge.features();
+    for listing in [Listing::Changes, Listing::Issues] {
+        if (listing == Listing::Changes && !features.changes) || (listing == Listing::Issues && !features.issues) {
+            continue;
+        }
+        let key = listing.key(&r.id);
+        let mut walk = crate::github::mark(code, &key)?.and_then(|v| serde_json::from_str::<Walk>(&v).ok()).unwrap_or(Walk { since: since.clone(), cursor: None, began: started });
+        loop {
+            let left = opts.list_max_items.saturating_sub(look.items);
+            if left == 0 || look.bytes >= opts.list_max_bytes {
+                look.cut = true;
+                crate::github::set_mark(code, &key, &serde_json::to_string(&walk).unwrap_or_default())?;
+                break;
+            }
+            let page = PageRequest { cursor: walk.cursor.clone(), limit: left.min(code_forge::MAX_PAGE), search: None };
+            let next = match listing {
+                Listing::Changes => {
+                    let p = side.forge.changes(&path, walk.since.as_deref(), page).await.map_err(forge_error)?;
+                    for d in p.items.into_iter().take(code_forge::MAX_PAGE) {
+                        look.items += 1;
+                        look.bytes += draft_bytes(&d.title, &d.body, &d.labels);
+                        match listed_change(code, side, r, d).await {
+                            Ok(acted) => look.changes += acted as usize,
+                            Err(e) => {
+                                look.failed += 1;
+                                tracing::warn!(repo = %r.full_name(), error = %e, "a merge request from the host; the next look tries again");
+                            }
+                        }
+                    }
+                    p.next
+                }
+                Listing::Issues => {
+                    let p = side.forge.issues(&path, walk.since.as_deref(), page).await.map_err(forge_error)?;
+                    for d in p.items.into_iter().take(code_forge::MAX_PAGE) {
+                        look.items += 1;
+                        look.bytes += draft_bytes(&d.title, &d.body, &d.labels);
+                        match listed_issue(code, side.kind(), r, &d) {
+                            Ok(acted) => look.issues += acted as usize,
+                            Err(e) => {
+                                look.failed += 1;
+                                tracing::warn!(repo = %r.full_name(), error = %e, "an issue from the host; the next look tries again");
+                            }
+                        }
+                    }
+                    p.next
+                }
+            };
+            match next {
+                Some(n) => walk.cursor = Some(n),
+                None => {
+                    crate::github::clear_mark(code, &key)?;
+                    look.began = Some(look.began.map_or(walk.began, |b| b.min(walk.began)));
+                    break;
+                }
+            }
+        }
+    }
+    let note = look.cut.then(|| format!("catching up: roll reads {} merge requests and issues a look and goes on with the rest", opts.list_max_items));
+    if look.cut {
+        tracing::warn!(repo = %r.full_name(), items = look.items, bytes = look.bytes, "a look at the host's merge requests and issues stopped at its budget; the next one goes on");
+    }
+    update_remote(code, &r.id, |rm| rm.catching_up = note.clone())?;
+    Ok(())
+}
+
 // ── events ──
 
-/// A verified delivery's events, on the repo's owner (holding the repo's lock).
+/// A verified delivery's events, on the repo's owner, holding the repo's lock, once its import
+/// is done ([`super::inbox`] keeps deliveries until then).
 pub(crate) async fn handle(code: &Arc<Code>, r: &RepoRow, events: Vec<Event>) -> Result<()> {
-    if r.import.as_ref().and_then(|i| i["state"].as_str()) != Some("done") {
-        // The import reads everything; the reconcile after it catches up with the rest.
-        return Ok(());
-    }
     let side = HostSide::of(code, r)?;
     for event in events {
         match event {
             Event::Ping | Event::Ignored(_) | Event::Comment(_) => {}
-            Event::Push(p) => {
-                // A delivery doesn't always say which branch is the default: roll knows.
-                let is_default = p.branch() == Some(r.default_branch.as_str());
-                ingest::apply_push(code, &side, r, &p, is_default).await?;
-            }
+            Event::Push(p) => push(code, &side, r, &p).await?,
             Event::Change(d) => change(code, &side, r, d).await?,
-            Event::Issue(d) => ingest::upsert_issue(code, side.kind(), r, &d, false)?,
+            Event::Issue(d) => {
+                listed_issue(code, side.kind(), r, &d)?;
+            }
             Event::Repository(c) => repository_changed(code, r, c)?,
         }
     }
@@ -257,10 +374,12 @@ pub struct Reconciled {
     pub branches: usize,
     pub changes: usize,
     pub issues: usize,
+    /// A listing stopped at the look's budget: the next look goes on, soon.
+    pub cut: bool,
 }
 
 /// Start a connected repo's reconcile loop on its owner (idempotent): at once when `now`
-/// (taking the repo), else first after a period (right after its import).
+/// (taking the repo, or an import that left listings to it), else first after a period.
 pub(crate) fn start_reconcile(code: &Arc<Code>, repo_id: &str, now: bool) {
     if !code.owns_repo(repo_id) || tokio::runtime::Handle::try_current().is_err() {
         return;
@@ -289,12 +408,14 @@ pub(crate) fn start_reconcile(code: &Arc<Code>, repo_id: &str, now: bool) {
             if !code.hosts.reconcilers.lock().contains(&id) || !code.owns_repo(&id) {
                 break;
             }
+            let mut wait = every(&code);
             match code.while_owner(&id, reconcile(&code, &id)).await {
                 None => break,
+                // More to read: soon, not a period later.
+                Some(Ok(done)) if done.cut => wait = wait.min(CUT_AGAIN),
                 Some(Ok(_)) => {}
                 Some(Err(e)) => tracing::warn!(repo = %id, error = %e, "reconciling with the host; trying again later"),
             }
-            let wait = every(&code);
             drop(code);
             tokio::time::sleep(wait).await;
         }
@@ -305,8 +426,12 @@ pub(crate) fn start_reconcile(code: &Arc<Code>, repo_id: &str, now: bool) {
     code.track(repo_id, task.abort_handle());
 }
 
+/// How soon a look that stopped at its budget goes on.
+const CUT_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// One look: the repository itself (a rename or a deletion some hosts never deliver), its
-/// branches, then merge requests and issues updated since the last look started.
+/// branches, then merge requests and issues updated since the last look that went through
+/// started. The mark moves only when every listing went through without a failure.
 pub(crate) async fn reconcile(code: &Arc<Code>, repo_id: &str) -> Result<Reconciled> {
     let mut done = Reconciled::default();
     let r = code.repo_by_id(repo_id)?;
@@ -316,8 +441,8 @@ pub(crate) async fn reconcile(code: &Arc<Code>, repo_id: &str) -> Result<Reconci
     }
     let lock = code.hosts.lock(repo_id);
     let _one = lock.lock().await;
-    // The cursor is when this look started, not the newest update seen: not every host can
-    // list "updated since" (Azure's merge requests), and clocks differ.
+    // Not every host can list "updated since" in order (Azure's merge requests can't, Gitea's
+    // aren't oldest first), and clocks differ: the cursor is when a look started.
     let started = crate::db::now();
     let since = crate::github::mark(code, &mark_key(repo_id))?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(started - FIRST_LOOK);
     let since = chrono::DateTime::from_timestamp((since - MARGIN).max(0), 0).map(|t| t.to_rfc3339()).unwrap_or_default();
@@ -329,6 +454,7 @@ pub(crate) async fn reconcile(code: &Arc<Code>, repo_id: &str) -> Result<Reconci
     {
         match forge.repository(&code_forge::RepoPath(id.clone())).await {
             Ok(now) if now.path.as_str() != remote.path || Some(now.private) != remote.private || now.clone_url != remote.clone_url => {
+                code.check_host_url(&now.clone_url)?;
                 update_remote(code, repo_id, |rm| {
                     rm.path = now.path.0.clone();
                     rm.private = Some(now.private);
@@ -346,30 +472,25 @@ pub(crate) async fn reconcile(code: &Arc<Code>, repo_id: &str) -> Result<Reconci
     }
     let r = code.repo_by_id(repo_id)?;
     let side = HostSide::of(code, &r)?;
-    done.branches = ingest::reconcile_refs(code, &side, &r).await?;
+    let mut failed = 0;
+    for p in ingest::stale_refs(code, &side, &r).await? {
+        match push(code, &side, &r, &p).await {
+            Ok(()) => done.branches += 1,
+            Err(e) => {
+                failed += 1;
+                tracing::warn!(repo = %r.full_name(), r#ref = %p.ref_name, error = %e, "reconciling a branch with its host");
+            }
+        }
+    }
     let r = code.repo_by_id(repo_id)?;
-    let path = side.remote.repo_path();
-    let features = side.forge.features();
-    if features.changes {
-        for d in list(|page| side.forge.changes(&path, Some(&since), page)).await? {
-            if d.base_ref != r.default_branch || ingest::change_in_sync(code, &r, &d)? {
-                continue;
-            }
-            match change(code, &side, &r, d).await {
-                Ok(()) => done.changes += 1,
-                Err(e) => tracing::warn!(repo = %r.full_name(), error = %e, "reconciling a merge request with its host"),
-            }
-        }
+    let mut look = Look::default();
+    listings(code, &side, &r, Some(since), started, &mut look).await?;
+    (done.changes, done.issues, done.cut) = (look.changes, look.issues, look.cut);
+    if failed == 0 && look.failed == 0 && !look.cut {
+        crate::github::set_mark(code, &mark_key(repo_id), &look.began.unwrap_or(started).to_string())?;
     }
-    if features.issues {
-        for d in list(|page| side.forge.issues(&path, Some(&since), page)).await? {
-            ingest::upsert_issue(code, side.kind(), &r, &d, false)?;
-            done.issues += 1;
-        }
-    }
-    crate::github::set_mark(code, &mark_key(repo_id), &started.to_string())?;
     if done != Reconciled::default() {
-        tracing::info!(repo = %r.full_name(), branches = done.branches, changes = done.changes, issues = done.issues, "caught up with the host");
+        tracing::info!(repo = %r.full_name(), branches = done.branches, changes = done.changes, issues = done.issues, cut = done.cut, "caught up with the host");
     }
     Ok(done)
 }

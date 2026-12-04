@@ -37,6 +37,14 @@ pub(crate) enum Job {
     IssueClosed { work: String },
     /// A check on a merge request's change: its commit status on the change's head.
     Status { change: String, name: String },
+    /// A push checked for roll secrets' values (`github::push_scan::scan`): its `roll secrets`
+    /// commit status, where the host has statuses.
+    PushScan {
+        r#ref: String,
+        before: Option<String>,
+        after: String,
+        pusher: Option<String>,
+    },
 }
 
 impl Job {
@@ -45,6 +53,7 @@ impl Job {
             Job::ChangeLanded { .. } => "change_landed",
             Job::IssueClosed { .. } => "issue_closed",
             Job::Status { .. } => "status",
+            Job::PushScan { .. } => "push_scan",
         }
     }
 }
@@ -96,8 +105,28 @@ pub(crate) fn queue(c: &Conn<'_>, r: &RepoRow, kind: &str, data: &Value) -> code
         _ => None,
     };
     let Some(job) = job else { return Ok(0) };
-    let payload = serde_json::to_string(&job).unwrap_or_default();
-    let target = target(&r.id);
+    queue_job(c, &r.id, &job)
+}
+
+/// After a push's commits are in roll: its scan, when the repo is on a roll secrets project
+/// (a deletion or a tag queues nothing).
+pub(crate) async fn queue_push_scan(code: &Code, r: &RepoRow, p: &code_forge::PushDraft) -> crate::Result<()> {
+    let (Some(_), Some(after)) = (p.branch(), &p.after) else { return Ok(()) };
+    let Some(secrets) = code.secret_env.get().cloned() else { return Ok(()) };
+    // When roll secrets can't say, the scan asks again.
+    if !secrets.scans_pushes(&r.full_name()).await.unwrap_or(true) {
+        return Ok(());
+    }
+    let job = Job::PushScan { r#ref: p.ref_name.clone(), before: p.before.clone(), after: after.clone(), pusher: p.sender.clone() };
+    code.db.write(|c| queue_job(c, &r.id, &job))?;
+    code.kick_deliveries();
+    Ok(())
+}
+
+/// Inside a write: `job` for repo `repo_id`'s host, unless the same one is waiting untaken.
+fn queue_job(c: &Conn<'_>, repo_id: &str, job: &Job) -> code_sql::Result<usize> {
+    let payload = serde_json::to_string(job).unwrap_or_default();
+    let target = target(repo_id);
     let now = crate::db::now_ms();
     let waiting = c.query_row(
         "SELECT EXISTS (SELECT 1 FROM review_deliveries WHERE app_id = ? AND payload = ? AND state = 'pending' AND attempts = 0 AND next_at <= ?)",
@@ -178,6 +207,21 @@ pub(crate) async fn send(code: &Code, d: &DeliveryRow) -> Result<(), Failure> {
                 target_url: check.url.clone().or_else(|| Some(format!("{}/changes/{}", code.web_url(&r), c.number))),
             };
             Ok(side.forge.set_status(&side.remote.repo_path(), &sha, &status).await?)
+        }
+        Job::PushScan { r#ref, before, after, pusher } => {
+            let principal = format!("{}:{}", side.remote.kind, side.remote.connection.as_deref().unwrap_or(&side.remote.base_url));
+            let scanned = crate::github::push_scan::scan(code, &r, &r#ref, before.as_deref(), &after, principal, pusher.as_deref()).await;
+            let Some(o) = scanned.map_err(wrap)? else { return Ok(()) };
+            if !side.forge.features().statuses {
+                return Ok(());
+            }
+            let status = CommitStatus {
+                context: crate::github::push_scan::CHECK.into(),
+                state: if o.failed { CommitState::Failure } else { CommitState::Success },
+                description: o.title.chars().take(140).collect(),
+                target_url: Some(code.web_url(&r)),
+            };
+            Ok(side.forge.set_status(&side.remote.repo_path(), &after, &status).await?)
         }
     }
 }

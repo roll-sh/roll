@@ -132,6 +132,19 @@ pub fn verify(kind: HostKind, headers: &Headers<'_>, body: &[u8], secret: &str) 
     }
 }
 
+/// The headers a delivery of this kind is parsed with ([`parse`], [`delivery_id`],
+/// [`delivery_repository`]): all a caller keeps of one it records. Never the secret a host
+/// authenticates deliveries with (GitLab's `X-Gitlab-Token`, Azure's `Authorization`).
+pub fn kept_headers(kind: HostKind) -> &'static [&'static str] {
+    match kind {
+        HostKind::GitLab => crate::gitlab::PARSE_HEADERS,
+        HostKind::Bitbucket => crate::bitbucket::PARSE_HEADERS,
+        HostKind::Gitea => crate::gitea::PARSE_HEADERS,
+        HostKind::Azure => crate::azure::PARSE_HEADERS,
+        HostKind::GitHub | HostKind::Git => &[],
+    }
+}
+
 /// Read a verified delivery: every event in it, the host module's `parse_all`.
 pub fn parse(kind: HostKind, headers: &Headers<'_>, body: &[u8]) -> Result<Vec<Event>> {
     match kind {

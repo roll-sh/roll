@@ -14,7 +14,7 @@
 mod hooks;
 mod wire;
 
-pub use hooks::{delivery, delivery_id, parse, parse_all, repository_id, verify, Delivery, HOOK_USER};
+pub use hooks::{delivery, delivery_id, parse, parse_all, repository_id, verify, Delivery, HOOK_USER, PARSE_HEADERS};
 
 use crate::draft::ChangeDraft;
 use crate::error::ForgeError;

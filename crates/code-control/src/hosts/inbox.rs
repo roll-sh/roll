@@ -38,6 +38,12 @@ fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
     headers.iter().filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), v.to_string()))).collect()
 }
 
+/// How long a delivery given up on is kept (for the record), and its de-duplication row.
+const FAILED_KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
+const DELIVERED_KEEP_S: i64 = 30 * 24 * 3600;
+/// How many polls between sweeps of what's past keeping.
+const SWEEP_EVERY: u32 = 120;
+
 /// `POST /v1/code/hosts/hooks/{repo}`.
 pub async fn webhook(code: Arc<Code>, repo_id: String, headers: HeaderMap, body: Bytes) -> Result<StatusCode> {
     let gone = || Error::NotFound("webhook".into());
@@ -57,7 +63,11 @@ pub async fn webhook(code: Arc<Code>, repo_id: String, headers: HeaderMap, body:
         return Ok(StatusCode::OK);
     }
     let delivery = code_forge::delivery_id(remote.kind, &h, &body);
-    let headers_json = serde_json::to_string(&pairs).unwrap_or_else(|_| "[]".into());
+    // Only what reading it takes: never the secret a host authenticates with (GitLab's
+    // `X-Gitlab-Token`, Azure's `Authorization`), nor anything else the request carried.
+    let keep = code_forge::kept_headers(remote.kind);
+    let kept: Vec<&(String, String)> = pairs.iter().filter(|(k, _)| keep.iter().any(|w| w.eq_ignore_ascii_case(k))).collect();
+    let headers_json = serde_json::to_string(&kept).unwrap_or_else(|_| "[]".into());
     let payload = String::from_utf8_lossy(&body).into_owned();
     let now = code.db.sql().now_ms()?;
     let until = now + CLAIM_MS;
@@ -86,7 +96,12 @@ pub async fn webhook(code: Arc<Code>, repo_id: String, headers: HeaderMap, body:
         async move { process(&code, &repo, &id, until).await }
     });
     match tokio::time::timeout(budget, task).await {
-        Ok(Ok(Ok(()))) => Ok(StatusCode::OK),
+        Ok(Ok(Ok(true))) => Ok(StatusCode::OK),
+        // The repo's import isn't done: kept, due, and handled once it is.
+        Ok(Ok(Ok(false))) => {
+            code.db.sql().execute("UPDATE host_inbox SET next_at = 0 WHERE id = ? AND state = 'pending' AND next_at = ?", params![id, until])?;
+            Ok(StatusCode::ACCEPTED)
+        }
         // Kept, and retried here with backoff: the host needn't send it again.
         Ok(Ok(Err(e))) => {
             tracing::warn!(repo = %r.full_name(), error = %e, "a host's delivery failed; it will be retried");
@@ -99,10 +114,15 @@ pub async fn webhook(code: Arc<Code>, repo_id: String, headers: HeaderMap, body:
 }
 
 /// On the repo's owner: handle delivery `id` if it's still `expected` (its claim when it was
-/// recorded, or the `next_at` it was due at). `Ok` if it's done, or someone else has it.
-pub(crate) async fn process(code: &Arc<Code>, repo_id: &str, id: &str, expected: i64) -> Result<()> {
+/// recorded, or the `next_at` it was due at). `Ok(true)` if it's done, or someone else has it;
+/// `Ok(false)` while the repo's import isn't done (the delivery waits for it, untouched: the
+/// import ends by handling what's due).
+pub(crate) async fn process(code: &Arc<Code>, repo_id: &str, id: &str, expected: i64) -> Result<bool> {
     let lock = code.hosts.lock(repo_id);
     let _one = lock.lock().await;
+    if code.db.repo_by_id(repo_id)?.is_some_and(|r| r.import.as_ref().and_then(|i| i["state"].as_str()) != Some("done")) {
+        return Ok(false);
+    }
     let now = code.db.sql().now_ms()?;
     let mut until = now + CLAIM_MS;
     let row: Option<(String, String, i64)> = code.db.write(|c| {
@@ -115,7 +135,7 @@ pub(crate) async fn process(code: &Arc<Code>, repo_id: &str, id: &str, expected:
         }
         c.query_row("SELECT headers, payload, attempts FROM host_inbox WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()
     })?;
-    let Some((headers, payload, attempts)) = row else { return Ok(()) };
+    let Some((headers, payload, attempts)) = row else { return Ok(true) };
     let work = async {
         let r = code.repo_by_id(repo_id)?;
         let Some(remote) = remote_of(&r).filter(|rm| rm.connected) else { return Ok(()) };
@@ -141,7 +161,7 @@ pub(crate) async fn process(code: &Arc<Code>, repo_id: &str, id: &str, expected:
     match result {
         Ok(()) => {
             code.db.sql().execute("DELETE FROM host_inbox WHERE id = ? AND next_at = ?", params![id, until])?;
-            Ok(())
+            Ok(true)
         }
         Err(e) => {
             let msg = e.to_string();
@@ -155,6 +175,16 @@ pub(crate) async fn process(code: &Arc<Code>, repo_id: &str, id: &str, expected:
             Err(e)
         }
     }
+}
+
+/// Deliveries given up on, past keeping, and de-duplication rows older than any host retries.
+fn sweep(code: &Code, now_ms: i64) -> Result<()> {
+    code.db.write(|c| {
+        c.execute("DELETE FROM host_inbox WHERE state = 'failed' AND created_at < ?", [now_ms - FAILED_KEEP_MS])?;
+        c.execute("DELETE FROM host_deliveries WHERE at < ?", [crate::db::now() - DELIVERED_KEEP_S])?;
+        Ok(())
+    })?;
+    Ok(())
 }
 
 /// Handle every due delivery of a repo, oldest first (on its owner).
@@ -187,10 +217,17 @@ pub(crate) async fn process_due(code: &Arc<Code>, repo_id: &str) {
 pub(super) fn start_poll(code: &Arc<Code>) {
     let me = Arc::downgrade(code);
     tokio::spawn(async move {
+        let mut polls = 0u32;
         loop {
             tokio::time::sleep(POLL).await;
             let Some(code) = me.upgrade() else { return };
             let Ok(now) = code.db.sql().now_ms() else { continue };
+            polls = polls.wrapping_add(1);
+            if polls % SWEEP_EVERY == 0
+                && let Err(e) = sweep(&code, now)
+            {
+                tracing::warn!(error = %e, "sweeping hosts' old deliveries");
+            }
             let repos: Vec<String> =
                 match code.db.sql().query("SELECT DISTINCT repo_id FROM host_inbox WHERE state = 'pending' AND next_at <= ? LIMIT 1000", [now], |r| r.get(0)) {
                     Ok(r) => r,

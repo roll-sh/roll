@@ -9,18 +9,17 @@
 //! - The default branch always goes through the push path: a fast-forward lands, both sides
 //!   moved merges, roll ahead is nothing; and the mirror re-observes GitHub's head. A mirror that
 //!   stopped because GitHub had commits roll never saw resumes once they're ingested.
-//! - Other branches are ingested when GitHub's head is a commit roll doesn't have: one roll has
-//!   is roll's own, or one roll already moved past. Branches only roll has stay (roll doesn't
-//!   mirror them).
+//! - Another branch is brought level when roll's isn't GitHub's head or past it
+//!   ([`ingest::stale_refs`]), as a push from where roll's branch is. Branches only roll has stay
+//!   (roll doesn't mirror them).
 //! - Pull requests into the default branch updated since the last look (and a margin) are
-//!   upserted unless their change already matches.
+//!   upserted unless their change already matches. A look with a failure doesn't move the mark,
+//!   so the next one tries again.
 
 use super::{Hub, link_of, mark, set_mark, sync};
 use crate::hosts::ingest;
 use crate::{Code, Result};
-use code_forge::PushDraft;
 use code_github::mapping;
-use code_store::Oid;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -90,30 +89,16 @@ pub(super) async fn reconcile(code: &Arc<Code>, hub: &Hub, repo_id: &str) -> Res
     let started = crate::db::now();
     let since = mark(code, &key(repo_id))?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(started - FIRST_LOOK);
 
-    let (url, creds) = sync::credentials(hub, &link).await?;
-    let refs = hub.git.ls_refs(&url, Some(&creds)).await?;
-    let default_ref = code_store::full_ref(&r.default_branch);
-    for rf in refs.refs.iter().filter(|x| x.name.starts_with("refs/heads/")) {
-        let is_default = rf.name == default_ref;
-        if !is_default && code.store.changeset_of_git(repo_id, &Oid(rf.oid.0))?.is_some() {
-            continue;
-        }
-        if is_default && ingest::default_in_sync(code, &r, &rf.oid.to_hex())? {
-            super::mirror::observed(code, repo_id, Some(rf.oid.to_hex()));
-            continue;
-        }
-        let p = PushDraft {
-            ref_name: rf.name.clone(),
-            before: if is_default { link.remote_head.clone() } else { None },
-            after: Some(rf.oid.to_hex()),
-            forced: false,
-            default_branch: is_default,
-            commits: Vec::new(),
-            sender: None,
-        };
+    // A failure isn't passed over: the look's mark only moves when everything went in.
+    let mut failed = 0;
+    let side = sync::GitHubSide { hub, link: &link };
+    for p in ingest::stale_refs(code, &side, &r).await? {
         match sync::handle_push(code, hub, &r, &link, &p).await {
             Ok(()) => done.branches += 1,
-            Err(e) => tracing::warn!(repo = %r.full_name(), r#ref = %rf.name, error = %e, "reconciling a branch with GitHub"),
+            Err(e) => {
+                failed += 1;
+                tracing::warn!(repo = %r.full_name(), r#ref = %p.ref_name, error = %e, "reconciling a branch with GitHub");
+            }
         }
     }
 
@@ -127,10 +112,15 @@ pub(super) async fn reconcile(code: &Arc<Code>, hub: &Hub, repo_id: &str) -> Res
         }
         match ingest::upsert_change(code, &sync::GitHubSide { hub, link: &link }, &r, &d).await {
             Ok(()) => done.pulls += 1,
-            Err(e) => tracing::warn!(repo = %r.full_name(), pr = d.number, error = %e, "reconciling a pull request with GitHub"),
+            Err(e) => {
+                failed += 1;
+                tracing::warn!(repo = %r.full_name(), pr = d.number, error = %e, "reconciling a pull request with GitHub");
+            }
         }
     }
-    set_mark(code, &key(repo_id), &started.to_string())?;
+    if failed == 0 {
+        set_mark(code, &key(repo_id), &started.to_string())?;
+    }
     if done != Reconciled::default() {
         tracing::info!(repo = %r.full_name(), branches = done.branches, pulls = done.pulls, "caught up with GitHub");
     }

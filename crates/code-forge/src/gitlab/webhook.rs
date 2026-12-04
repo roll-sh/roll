@@ -90,6 +90,10 @@ pub fn parse(headers: &Headers, body: &[u8]) -> Result<Event> {
 
 /// Every event a delivery carries: GitLab sends one per delivery (a push of several branches
 /// is several deliveries).
+/// The headers [`parse_all`], [`delivery_id`] and [`repository_id`] read: all a recorded
+/// delivery keeps (never `X-Gitlab-Token`, the secret itself).
+pub const PARSE_HEADERS: &[&str] = &["X-Gitlab-Event", "webhook-id", "Idempotency-Key", "X-Gitlab-Event-UUID"];
+
 pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>> {
     Ok(vec![parse(headers, body)?])
 }

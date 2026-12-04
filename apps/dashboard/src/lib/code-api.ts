@@ -145,6 +145,8 @@ export interface Remote {
   default_branch_protected: boolean | null;
   /** roll's webhook on the host; null: roll polls. */
   hook_id: string | null;
+  /** Set while roll is still reading the host's merge requests and issues, a budget a look. */
+  catching_up: string | null;
   installation_id?: number;
 }
 
@@ -1757,7 +1759,11 @@ export function createCodeApi(
 
     hosts: () => call<{ hosts: HostInfo[] }>("GET", "/v1/code/hosts"),
     hostConnections: (owner: string) => call<{ connections: HostConnection[] }>("GET", `/v1/code/owners/${enc(owner)}/hosts`),
-    createHostConnection: (owner: string, input: HostConnectionInput) => call<HostConnection>("POST", `/v1/code/owners/${enc(owner)}/hosts`, input),
+    /** The new connection (no repos yet: `repos` comes with the list). */
+    createHostConnection: (owner: string, input: HostConnectionInput) =>
+      call<Omit<HostConnection, "repos">>("POST", `/v1/code/owners/${enc(owner)}/hosts`, input),
+    /** Connect a repo to its host again: another of the owner's connections, the one it has (`{}`), or a plain remote's new login. */
+    reconnectRepo: (repo: string, input: { connection?: string; username?: string; token?: string } = {}) => call<Repo>("PUT", `${rp(repo)}/remote`, input),
     deleteHostConnection: (owner: string, id: string) => call<void>("DELETE", `/v1/code/owners/${enc(owner)}/hosts/${enc(id)}`),
     hostRepos: (owner: string, id: string, q: { search?: string; cursor?: string; limit?: number } = {}) =>
       call<{ repos: HostRepo[]; next: string | null }>("GET", `/v1/code/owners/${enc(owner)}/hosts/${enc(id)}/repos${qs(q)}`),

@@ -253,11 +253,15 @@ async fn protection_and_push_rights() {
 async fn pull_requests_come_with_full_hashes_and_forks_recognised() {
     let m = Mock::start().await;
     let c = m.client(access_token());
+    // A deleted fork's pull request names no source repository.
+    let mut gone = pull_request(5, "OPEN", "grace/widgets", "d3022fc0ca3d");
+    gone["source"]["repository"] = Value::Null;
     m.on("GET", "/repositories/acme/widgets/pullrequests", 200, json!({ "values": [
         pull_request(1, "OPEN", "acme/widgets", "d3022fc0ca3d"),
         pull_request(2, "DECLINED", "grace/widgets", "d3022fc0ca3d"),
         pull_request(3, "SUPERSEDED", "acme/widgets", "0123456789ab"),
-        pull_request(4, "MERGED", "acme/widgets", "d3022fc0ca3d")
+        pull_request(4, "MERGED", "acme/widgets", "d3022fc0ca3d"),
+        gone
     ]}));
     m.on("GET", "/repositories/acme/widgets/commit/d3022fc0ca3d", 200, json!({ "hash": FULL }));
 
@@ -271,7 +275,8 @@ async fn pull_requests_come_with_full_hashes_and_forks_recognised() {
     assert_eq!(list.iter().filter(|s| s.path.contains("/commit/")).count(), 2);
     assert_eq!(list.iter().find(|s| s.path.contains("/commit/")).unwrap().q("fields"), ["hash"]);
 
-    let [same, fork, superseded, merged] = &page.items[..] else { panic!("{:?}", page.items) };
+    let [same, fork, superseded, merged, gone] = &page.items[..] else { panic!("{:?}", page.items) };
+    assert_eq!((same.outside, fork.outside, gone.fork.as_deref(), gone.outside), (false, false, None, true), "a deleted fork's code is outside");
     assert_eq!((same.head_sha.as_str(), same.state, same.fork.as_deref(), same.head_clone_url.as_deref()), (FULL, ChangeState::Open, None, None));
     assert_eq!((same.head_ref.as_str(), same.base_ref.as_str()), ("topic-1", "main"));
     assert_eq!(same.author.as_deref(), Some("{d301aafa-d676-4ee0-88be-962be7417567}"));

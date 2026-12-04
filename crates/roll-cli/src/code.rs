@@ -65,6 +65,18 @@ pub enum Code {
         #[arg(long, requires = "remote")]
         username: Option<String>,
     },
+    /// Connect a repository to its host again: through another of the owner's connections
+    /// (`--host`), the one it has, or, for a plain remote, with a new token from `ROLL_HOST_TOKEN`.
+    Reconnect {
+        /// owner/name
+        repo: String,
+        /// The host connection (`hc_…`) to go through now.
+        #[arg(long)]
+        host: Option<String>,
+        /// A plain remote's username, sent with `ROLL_HOST_TOKEN`.
+        #[arg(long, conflicts_with = "host")]
+        username: Option<String>,
+    },
     /// The hosts roll code connects to (no subcommand), and an owner's connections to them.
     Hosts {
         #[command(subcommand)]
@@ -1146,6 +1158,17 @@ pub async fn run(api: &Api, json_out: bool, cmd: Code) -> anyhow::Result<()> {
             }
             v
         }
+        Code::Reconnect { repo, host, username } => {
+            let spec = Spec::parse(&repo)?;
+            let token = std::env::var("ROLL_HOST_TOKEN").ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+            let body = json!({ "connection": host, "username": username, "token": token.filter(|_| host.is_none()) });
+            let v = c.call(Method::PUT, &format!("{}/remote", spec.path()), Some(body)).await?;
+            if !json_out {
+                print_repo(&v);
+                return Ok(());
+            }
+            v
+        }
         Code::Hosts { cmd: None } => {
             let v = c.get("/v1/code/hosts").await?;
             if !json_out {
@@ -2073,6 +2096,8 @@ mod tests {
         assert!(matches!(parse(&["create", "acme/app", "--remote", "https://git.example.com/a.git"]), Code::Create { remote: Some(_), .. }));
         assert!(T::try_parse_from(["code", "create", "a/b", "--host", "hc_1"]).is_err(), "--host needs --path");
         assert!(matches!(parse(&["hosts"]), Code::Hosts { cmd: None }));
+        assert!(matches!(parse(&["reconnect", "acme/app", "--host", "hc_2"]), Code::Reconnect { host: Some(_), .. }));
+        assert!(T::try_parse_from(["code", "reconnect", "a/b", "--host", "hc_2", "--username", "u"]).is_err());
         assert!(matches!(parse(&["hosts", "add", "acme", "gitlab", "--base-url", "https://gl.example.com"]), Code::Hosts { cmd: Some(Hosts::Add { .. }) }));
         assert!(matches!(parse(&["hosts", "repos", "acme", "hc_1", "--search", "app"]), Code::Hosts { cmd: Some(Hosts::Repos { .. }) }));
         assert!(matches!(parse(&["hosts", "remove", "acme", "hc_1"]), Code::Hosts { cmd: Some(Hosts::Remove { .. }) }));

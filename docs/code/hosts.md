@@ -33,10 +33,23 @@ The rules are the same for every host. They are described in
 - **Webhooks, then polling.** Where the host has webhooks, roll makes one on the repository that
   points at `/v1/code/hosts/hooks/<repo id>`, with a secret of its own. Each delivery is verified,
   recorded by the host's delivery id, and then handled, so a delivery sent twice is handled once.
-  Every ten minutes the repo's owner node reconciles anyway. It compares branch heads
-  (`ls-refs`), then reads the merge requests and issues updated since its last look, and the
-  repository itself (a rename some hosts never deliver). Without a webhook (a plain remote, or a
-  hook roll couldn't make), that look runs every minute and is the only way roll hears.
+  roll keeps only the headers it reads, never the hook's secret. A delivery about another
+  repository (a host's "test" button) is ignored, and one that comes during the import waits for
+  it. Every ten minutes the repo's owner node reconciles anyway. It compares branch heads
+  (`ls-refs`) with roll's, then reads the merge requests and issues updated since its last look,
+  and the repository itself (a rename some hosts never deliver). Without a webhook (a plain
+  remote, or a hook roll couldn't make), that look runs every minute and is the only way roll
+  hears.
+- **Big histories.** A look reads merge requests and issues page by page, up to 5,000 of them
+  (and 64 MiB), and stops there. The next look, a few seconds later, goes on from the host's
+  cursor, and `remote.catching_up` says so meanwhile. A look that stops early, or fails on one
+  item, doesn't move its mark, so nothing is skipped.
+- **Pushes, in any order.** A delivered push moves roll's branch only from where the push says it
+  started, or forward: an older push delivered late never moves a branch back. The reconcile
+  brings any branch that doesn't match the host's head level.
+- **Leaked secrets.** On a roll secrets project, every pushed branch is read for the project's
+  values, as GitHub's are ([docs/secrets.md](../secrets.md)). A value found is a leak, and the
+  commit gets a failing `roll secrets` status where the host has statuses.
 - **Either side down.** What roll tells the host goes through the durable delivery queue and is
   retried for as long as the host is down. Only the host's refusals (4xx) count towards giving
   up. Webhook deliveries are kept until they're handled. A missed one is picked up by the next
@@ -49,7 +62,10 @@ address) and a token, plus a username, workspace or token scheme where the host 
 checks the token with the host before it keeps it. The token is sealed with `ROLL_SECRET_KEY`,
 bound to its row, and is never answered, logged or put in an error. Only the owner manages
 connections (`Code::manages`); agent tokens can't. Removing a connection disconnects the repos
-that use it, and their mirrors pause.
+that use it, and their mirrors pause, until they're connected again through another of the
+owner's connections (`roll code reconnect`, `PUT …/remote`): after a token is rotated, or to
+use another account. Two owners may each connect the same repository with credentials of their
+own; one owner connects it once.
 
 ```sh
 roll code hosts                                   # what roll connects to
@@ -59,7 +75,8 @@ roll code hosts list acme                         # its connections
 roll code hosts repos acme hc_…                   # what one reaches
 roll code create acme/app --host hc_… --path group/app
 roll code create acme/tool --remote https://git.example.com/acme/tool.git [--username u]   # a token: ROLL_HOST_TOKEN
-roll code hosts remove acme hc_…
+roll code reconnect acme/app --host hc_…          # through another connection (a rotated token)
+roll code hosts remove acme hc_…                  # its repos stay, disconnected, until reconnected
 ```
 
 A plain git remote needs no connection: its URL, and a username and token if it isn't public,

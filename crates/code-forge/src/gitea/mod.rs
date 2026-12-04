@@ -9,7 +9,7 @@ mod api;
 mod http;
 mod webhook;
 
-pub use webhook::{delivery_id, event_name, parse, parse_all, repository_id, verify};
+pub use webhook::{delivery_id, event_name, parse, parse_all, repository_id, verify, PARSE_HEADERS};
 
 use crate::draft::{ChangeDraft, DraftState, WorkItemDraft};
 use crate::error::ForgeError;

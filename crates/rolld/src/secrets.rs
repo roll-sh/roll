@@ -3490,9 +3490,9 @@ impl code_control::SecretEnv for ForCode {
         let (secrets, ws) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
         let (r, push) = (repo.to_string(), push.clone());
         tokio::task::spawn_blocking(move || {
-            // One principal per installation and repo: an installation spans tenants, so one
-            // repo's pushes never spend another's scan limits.
-            let principal = format!("github:{}:{r}", push.installation);
+            // One principal per installation (or host connection) and repo: an installation spans
+            // tenants, so one repo's pushes never spend another's scan limits.
+            let principal = format!("{}:{r}", push.principal);
             let said = roll_secrets::leaks::Push { breakglass: false, pusher: push.pusher.clone(), refs: vec![push.r#ref.clone()] };
             let mut out = Vec::new();
             for p in ws.projects_of(roll_workspace::Kind::Repo.as_str(), &r)?.into_iter().filter(|p| secrets.counts_for_repo(p, &r)) {

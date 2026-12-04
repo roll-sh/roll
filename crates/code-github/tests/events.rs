@@ -150,7 +150,8 @@ fn states_and_accessors() {
     let draft = pull_request_draft(&pr(&|v| v["pull_request"]["draft"] = true.into()).pull_request);
     assert!(draft.draft);
     let gone_fork = pull_request_draft(&pr(&|v| v["pull_request"]["head"]["repo"] = Value::Null).pull_request);
-    assert_eq!((gone_fork.fork, gone_fork.head_clone_url), (None, None), "a deleted fork");
+    assert_eq!((gone_fork.fork, gone_fork.head_clone_url, gone_fork.outside), (None, None, true), "a deleted fork's code is still outside");
+    assert!(!pull_request_draft(&open.pull_request).outside);
     assert_eq!(open.installation.as_ref().map(|i| i.id), Some(61234567));
 
     let issue = |state: &str, reason: Value| {

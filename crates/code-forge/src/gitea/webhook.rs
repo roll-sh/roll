@@ -62,6 +62,10 @@ pub fn event_name<'a>(headers: &Headers<'a>) -> Option<&'a str> {
 }
 
 /// Every event a verified delivery carries: always one here.
+/// The headers [`parse_all`], [`delivery_id`] and [`repository_id`] read: all a recorded
+/// delivery keeps.
+pub const PARSE_HEADERS: &[&str] = &["X-Forgejo-Event", "X-Gitea-Event", "X-Forgejo-Delivery", "X-Gitea-Delivery"];
+
 pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>> {
     Ok(vec![parse(headers, body)?])
 }

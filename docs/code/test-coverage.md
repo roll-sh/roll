@@ -120,6 +120,7 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `POST /v1/code/owners/{owner}/hosts` | 201 once the host takes the token (never answered), 401, 403 (agents, review apps, other owners), 422 the host refused it | `hosts.rs::connect_imports_byte_exact_and_merge_requests_become_changes`, `routes.rs::every_repo_route_follows_the_auth_matrix`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `DELETE /v1/code/owners/{owner}/hosts/{id}` | 204, its repos disconnected; 401, 403 | `hosts.rs::a_webhook_must_verify_and_counts_once`, `routes.rs::every_repo_route_follows_the_auth_matrix`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `GET /v1/code/owners/{owner}/hosts/{id}/repos` | 200 the picker, with what's connected | `hosts.rs::connect_imports_byte_exact_and_merge_requests_become_changes` |
+| `PUT /v1/code/repos/{owner}/{repo}/remote` | 200 the repo connected again through the owner's connection (or a remote's new login); 401, 403 (agents, review apps, other owners), 404 another owner's connection | `hosts.rs::a_webhook_must_verify_and_counts_once`, `routes.rs::every_repo_route_follows_the_auth_matrix` |
 | `POST /v1/code/hosts/hooks/{repo}` | 200 (handled, or a repeat by the host's delivery id), 401 not verified (nothing read) | `hosts.rs::a_webhook_must_verify_and_counts_once` |
 | `POST /v1/code/mcp` | 200, 202, 400, 401, 403, 404, 429 | `mcp.rs::transport_sessions_and_protocol`, `mcp.rs::protocol_edges`, `mcp.rs::responses_as_server_sent_events`, `mcp.rs::modern_clients_need_no_session`, `mcp.rs::every_tool_is_authorized_like_its_route`, `mcp.rs::invalid_tokens_and_foreign_sessions`, `mcp.rs::sessions_work_through_any_node`, `tokens.rs::tokens_are_listed_and_revoked_everywhere_at_once`, `streams.rs::mcp_event_stream_answers_share_the_callers_slots` |
 | `GET /v1/code/mcp` | 405 | `mcp.rs::transport_sessions_and_protocol`, `mcp.rs::protocol_edges` |
@@ -538,6 +539,7 @@ included), 2 a conflict to rebase, 3 `work claim` with nothing to claim.
 | `roll code hosts list` | an owner's connections and their repos | `roll-cli` `code::tests::args` |
 | `roll code hosts add` | the token from `ROLL_HOST_TOKEN` or stdin, never an argument | `roll-cli` `code::tests::args` |
 | `roll code hosts remove` | by id | `roll-cli` `code::tests::args` |
+| `roll code reconnect` | `--host`, or a remote's token from `ROLL_HOST_TOKEN` (the route: `hosts.rs`) | `roll-cli` `code::tests::args` |
 | `roll code hosts repos` | the picker, `--search` | `roll-cli` `code::tests::args` |
 | `roll code repo` | text (empty head, clone, landing policy, stats); not found and malformed exit 1 | `roll-cli/tests/code.rs::owners_repos_and_reading`, `roll-cli/tests/code.rs::repo_land_and_usage_edges` |
 | `roll code rename` | renames; onto a taken name exit 1 | `roll-cli/tests/code.rs::owners_repos_and_reading`, `roll-cli/tests/code.rs::repo_land_and_usage_edges` |

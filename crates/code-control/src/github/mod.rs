@@ -20,7 +20,7 @@ pub(crate) mod mirror;
 mod notify;
 pub(crate) mod outbox;
 pub mod people;
-mod push_scan;
+pub(crate) mod push_scan;
 mod reconcile;
 mod reviews;
 pub(crate) mod sync;

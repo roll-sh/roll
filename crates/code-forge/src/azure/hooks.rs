@@ -116,6 +116,10 @@ pub fn parse(headers: &Headers, body: &[u8]) -> Result<Event> {
     one(headers, env)
 }
 
+/// The headers [`parse_all`], [`delivery_id`] and [`repository_id`] read: none (everything is in
+/// the body), so a recorded delivery keeps none (never `Authorization`, the secret).
+pub const PARSE_HEADERS: &[&str] = &[];
+
 /// Every event a delivery carries: one [`Event::Push`] per ref a push moved, in Azure's order;
 /// one event for anything else.
 pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>> {

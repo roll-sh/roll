@@ -119,6 +119,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route(&repo("/blame/{rev}/{*path}"), get(blame))
         .route(&repo("/leaks"), get(scan_leaks))
         .route(&repo("/webhooks"), get(list_webhooks).post(create_webhook))
+        .route(&repo("/remote"), axum::routing::put(reconnect_repo))
         .route(&repo("/webhooks/{id}"), get(get_webhook).patch(update_webhook).delete(delete_webhook))
         .route(&repo("/webhooks/{id}/ping"), post(ping_webhook))
         .route(&repo("/webhooks/{id}/deliveries"), get(webhook_deliveries))
@@ -389,6 +390,13 @@ async fn get_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(Str
 
 async fn update_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Body(b): Body) -> Result<Json<Repo>> {
     let r = code.update_repo(&caller, &owner, &repo, &b).await?;
+    Ok(Json(code.repo_view(&r).await?))
+}
+
+/// Connect a repo to its host again: another of the owner's connections (a rotated token, another
+/// account), or a plain remote's new login.
+async fn reconnect_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Body(b): Body) -> Result<Json<Repo>> {
+    let r = code.reconnect_repo(&caller, &owner, &repo, &b).await?;
     Ok(Json(code.repo_view(&r).await?))
 }
 
