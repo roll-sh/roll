@@ -914,19 +914,21 @@ impl ColDir {
         Some((lo as u32, k.word.get(d, lo) == tw, !k.ver.get(d, lo)))
     }
 
-    /// Row `r`'s stored values for a test of the columns `mask` marks (a lookup's comparisons
-    /// over stored values: `StoredCmps::passes_with`), onto `out`: the row's column count, then
-    /// up to the last column marked each marked one's value (`value`), the others NULL.
-    pub fn cmp_into(&self, d: &[u8], r: usize, mask: &[bool], out: &mut Vec<u8>) {
-        put_varint(out, self.ncols as u64);
-        let last = mask.iter().rposition(|&m| m).map_or(0, |i| i + 1).min(self.ncols as usize);
-        for (c, &m) in mask[..last].iter().enumerate() {
-            match m {
-                true => self.value(d, c, r, out),
-                false => out.push(tag::NULL),
-            }
+    /// Row `r`'s stored values for a lookup's comparisons over stored values (`StoredCmps::
+    /// compact`'s, `passes_with`), onto `out`: the count of the columns `cols` (ascending), then
+    /// each one's value (`value`); one past the row's columns: a count of 0, which leaves the
+    /// row to the kernel.
+    pub fn cmp_cols_into(&self, d: &[u8], r: usize, cols: &[usize], out: &mut Vec<u8>) {
+        if cols.last().is_some_and(|&c| c >= self.ncols as usize) {
+            put_varint(out, 0);
+            return;
+        }
+        put_varint(out, cols.len() as u64);
+        for &c in cols {
+            self.value(d, c, r, out);
         }
     }
+
 
     /// Column `c`'s value in row `r` decoded, as `row::decode_value` decodes what `value`
     /// writes: from the column's layout where it is a plain one (integers, dates, timestamps,
