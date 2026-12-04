@@ -8296,6 +8296,7 @@ dependencies = [
  "percent-encoding",
  "regex",
  "reqwest",
+ "ring",
  "roll-access",
  "roll-auth",
  "roll-cluster",
