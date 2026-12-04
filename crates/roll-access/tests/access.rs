@@ -5378,8 +5378,8 @@ async fn a_tokens_unusual_requests_are_told_after_its_first_week() {
 
 /// With the policy's `unusual: "ask"`, a token's unusual request asks a person, and `/check` says
 /// so first; a yes runs it, and lets the same through for the rest of the day. The alert and the
-/// approval name what was new, never a value from the request. A person's own session is never
-/// held.
+/// approval's `unusual` name what was new, never a value from the request. A person's own session
+/// is never held.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unusual_request_asks_when_the_policy_says() {
     let d = Daemon::new(50);
@@ -5401,7 +5401,8 @@ async fn an_unusual_request_asks_when_the_policy_says() {
     assert_eq!(d.call(&token, Method::POST, path, Some(json!({ "sql": "insert into t values (2)" }))).await.0, StatusCode::OK);
     let told = unusual_alerts(&d, 1).await;
     assert_eq!((told.len(), told[0]["asks"].as_bool()), (1, Some(true)), "{told:?}");
-    assert!(!format!("{told:?}{approved}").contains("hunter2"), "{told:?} {approved}");
+    // (The approval's `args` show the person the body, as every approval's do.)
+    assert!(!format!("{told:?}{}", approved["unusual"]).contains("hunter2"), "{told:?} {approved}");
     let asked = |e: &Value| e["decision"] == "ask (unusual)" && e["approval"] == id.as_str();
     let log = d.audit_until(&format!("/v1/access/audit?grant={grant}"), |l| l.as_array().is_some_and(|l| l.iter().any(asked))).await;
     assert!(log.as_array().is_some_and(|l| l.iter().any(asked)), "{log}");
