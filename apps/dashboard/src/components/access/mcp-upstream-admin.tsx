@@ -20,6 +20,7 @@ import {
   RETENTION_DEFAULT,
   retentionProblem,
   SENSITIVE_KINDS,
+  sensitiveCounts,
   NO_LIMITS,
   offeredKeys,
   refusedRow,
@@ -371,7 +372,8 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [removing, setRemoving] = useState(false);
-  const [tab, setTab] = useState<"review" | "recordings">("review");
+  // Review is its tools; Settings its limits, hook and masking; Recordings its recorded calls.
+  const [tab, setTab] = useState<"review" | "recordings" | "settings">("review");
 
   const take = (d: UpstreamDetail) => {
     setDetail(d);
@@ -477,7 +479,7 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
         </button>
       </div>
       <div role="tablist" aria-label={`${upstream.name}'s admin`} className="flex gap-1 border-b border-line">
-        {(["review", "recordings"] as const).map((t) => (
+        {(["review", "recordings", "settings"] as const).map((t) => (
           <button
             key={t}
             role="tab"
@@ -485,12 +487,18 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
             onClick={() => setTab(t)}
             className={`-mb-px border-b px-2 py-1 text-[12px] ${tab === t ? "border-accent text-fg" : "border-transparent text-subtle hover:text-muted"}`}
           >
-            {t === "review" ? "Review" : "Recordings"}
+            {t === "review" ? "Review" : t === "recordings" ? "Recordings" : "Settings"}
           </button>
         ))}
       </div>
       {tab === "recordings" ? (
         <Recordings upstream={upstream} recording={detail.recording ?? null} onChanged={(recording) => setDetail((d) => d && { ...d, recording })} />
+      ) : tab === "settings" ? (
+        <>
+          <Health upstream={upstream} limits={detail.limits ?? NO_LIMITS} stats={detail.stats} onLimited={(limits) => setDetail((d) => d && { ...d, limits })} />
+          <Hook upstream={upstream} hook={detail.hook ?? null} stats={detail.stats} onChanged={(hook) => setDetail((d) => d && { ...d, hook })} />
+          <Mask upstream={upstream} mask={detail.mask ?? []} onChanged={(mask) => setDetail((d) => d && { ...d, mask })} />
+        </>
       ) : (
         <>
       {!detail.reachable && (
@@ -503,9 +511,6 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
           {note}
         </p>
       )}
-      <Health upstream={upstream} limits={detail.limits ?? NO_LIMITS} stats={detail.stats} onLimited={(limits) => setDetail((d) => d && { ...d, limits })} />
-      <Hook upstream={upstream} hook={detail.hook ?? null} stats={detail.stats} onChanged={(hook) => setDetail((d) => d && { ...d, hook })} />
-      <Mask upstream={upstream} mask={detail.mask ?? []} onChanged={(mask) => setDetail((d) => d && { ...d, mask })} />
       {rows.length === 0 ? (
         detail.reachable && <p className="text-subtle">It lists no tools, prompts or resources.</p>
       ) : (
@@ -715,6 +720,11 @@ function Recordings({ upstream, recording, onChanged }: { upstream: Upstream; re
                 {bytes(r.bytes)}
                 {r.cut_bytes > 0 && `, ${bytes(r.cut_bytes)} cut`}
               </span>
+              {sensitiveCounts(r.sensitive) && (
+                <span title="Sensitive data found in what it sent and answered, by kind: never a value" className="font-mono text-muted tabular-nums">
+                  {sensitiveCounts(r.sensitive)}
+                </span>
+              )}
               <button onClick={() => void read(r.id)} disabled={busy} className={`${btn} ml-auto`} aria-label={`Read record ${r.id}`}>
                 Read
               </button>
@@ -732,6 +742,7 @@ function Recordings({ upstream, recording, onChanged }: { upstream: Upstream; re
               </>
             )}
             {open.cut_bytes > 0 && `; ${bytes(open.cut_bytes)} cut past what a record keeps`}
+            {sensitiveCounts(open.sensitive) && `; it carried ${sensitiveCounts(open.sensitive)}`}
           </p>
           <h5 className="text-[11px] text-subtle">What it sent (credentials taken out)</h5>
           <pre className="max-h-64 overflow-auto font-mono text-[12px] break-all whitespace-pre-wrap text-fg">{recordedText(open.content.arguments)}</pre>

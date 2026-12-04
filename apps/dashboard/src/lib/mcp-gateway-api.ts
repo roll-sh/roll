@@ -237,6 +237,12 @@ export interface RecordedCall {
   bytes: number;
   /** Bytes cut past what a record keeps (256 KiB). */
   cut_bytes: number;
+  /**
+   * What roll's sensitive-data detectors found in what the call sent and answered, `{kind: count}`
+   * (`{}`: nothing): never a value. Left out for a record kept before they were, and for a call
+   * made with a person's own sign-in.
+   */
+  sensitive?: Record<string, number>;
 }
 
 export interface RecordingList {
@@ -325,6 +331,14 @@ export const SENSITIVE_KINDS: readonly { kind: SensitiveKind; label: string; mas
   { kind: "ssn", label: "US SSNs", masked: "[ssn ••••]" },
   { kind: "national_id", label: "National ids", masked: "[national id ••••]" },
 ];
+
+/** A record's sensitive counts as a list says them, `card ×1, email ×20`; empty for none. */
+export function sensitiveCounts(counts: Record<string, number> | undefined): string {
+  return Object.entries(counts ?? {})
+    .filter(([, n]) => n > 0)
+    .map(([kind, n]) => `${kind.replace("_", " ")} ×${n.toLocaleString("en-US")}`)
+    .join(", ");
+}
 
 /** A pinned prompt or resource, as the list names it. */
 export interface OfferedItem {
