@@ -1,5 +1,5 @@
 import { AlertTriangle, KeyRound, Plus, X } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode, type TextareaHTMLAttributes } from "react";
 import { GITHUB_ACTIONS_ISSUER, isProduction, issuerForm, issuerRules, parseRelations, parseRouteBudgets, parseSubset, PREVIEW_OIDC_AUDIENCE, previewsApi, relationLines, routeBudgetLines, subsetEstimateLine, subsetLines, unmaskedNote, type IssuerRow, type MaskSuggestion, type MaskSuggestions, type PageState, type PreviewBypass, type PreviewHook, type PreviewJob, type PreviewSettings, type Relation, type ResourceRule, type SettingsPatch, type SubsetEstimate, type SubsetRule } from "@/lib/previews-api";
 import { ROLL_API } from "@/lib/roll-api";
 import { keepable } from "@/lib/secret-names";
@@ -344,12 +344,12 @@ function Form({
                   {unmasked && <p className="px-2.5 pb-1.5 text-[11px] text-soft">{unmasked}</p>}
                   {(r.kind === "nosql" || r.kind === "postgres" || r.kind === "search") && (
                     <div className="px-2.5 pb-2">
-                      <textarea
+                      <LinesArea
                         aria-label={`Masked ${r.kind === "search" ? "fields" : "columns"} of ${names.get(id) ?? r.ref}`}
                         key={masks}
-                        defaultValue={masks}
+                        lines={masks}
+                        min={1}
                         placeholder={r.kind === "postgres" ? "public.users.email = email" : r.kind === "search" ? "users.email = email" : "app.users.email = mask_default()"}
-                        rows={Math.max(1, masks.split("\n").length)}
                         onBlur={(e) => {
                           const cols: Record<string, string> = {};
                           for (const line of e.target.value.split("\n")) {
@@ -361,8 +361,6 @@ function Form({
                           else delete map[id];
                           set("masking", map);
                         }}
-                        className={`${field} w-full resize-y py-1.5 font-mono text-[11px]`}
-                        spellCheck={false}
                       />
                       <p className="mt-1 text-[11px] text-subtle">
                         {r.kind === "postgres"
@@ -1094,6 +1092,24 @@ function Choice<T extends string>({ value, options, labels, onChange }: { value:
   );
 }
 
+/** A textarea of lines taken in on blur, remounted (`key`) on the lines read back. Its height
+ *  follows what's typed, so taking it in doesn't grow it under the pointer: the click that blurred
+ *  it (Estimate its size, just below) lands where it was aimed. */
+function LinesArea({ lines, min, ...rest }: { lines: string; min: number } & Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, "defaultValue" | "rows">) {
+  const height = (text: string) => Math.max(min, text.split("\n").length);
+  const [rows, setRows] = useState(() => height(lines));
+  return (
+    <textarea
+      {...rest}
+      defaultValue={lines}
+      rows={rows}
+      onInput={(e) => setRows(height(e.currentTarget.value))}
+      className={`${field} w-full resize-y py-1.5 font-mono text-[11px]`}
+      spellCheck={false}
+    />
+  );
+}
+
 /** A resource's relations, one per line. A line that isn't one is said back and the text kept as typed: nothing
  *  is taken in until every line reads. */
 function RelationsField({ label, relations, onChange }: { label: string; relations: Relation[] | undefined; onChange: (relations: Relation[]) => void }) {
@@ -1101,20 +1117,18 @@ function RelationsField({ label, relations, onChange }: { label: string; relatio
   const lines = relationLines(relations);
   return (
     <>
-      <textarea
+      <LinesArea
         aria-label={label}
         aria-invalid={bad.length > 0 || undefined}
         key={lines}
-        defaultValue={lines}
+        lines={lines}
+        min={1}
         placeholder="public.orders(user_id) -> public.users(id)"
-        rows={Math.max(1, lines.split("\n").length)}
         onBlur={(e) => {
           const read = parseRelations(e.target.value);
           setBad(read.bad);
           if (!read.bad.length) onChange(read.relations);
         }}
-        className={`${field} w-full resize-y py-1.5 font-mono text-[11px]`}
-        spellCheck={false}
       />
       {bad.length > 0 && (
         <p role="alert" className="mt-1 text-[11px] text-danger">
@@ -1132,20 +1146,18 @@ function SubsetField({ label, rule, onChange }: { label: string; rule: SubsetRul
   const lines = subsetLines(rule);
   return (
     <>
-      <textarea
+      <LinesArea
         aria-label={label}
         aria-invalid={bad.length > 0 || undefined}
         key={lines}
-        defaultValue={lines}
+        lines={lines}
+        min={2}
         placeholder={"* = 10%\npublic.countries = all\npublic.orders = where placed > now() - interval '30 days'\npublic.order_items = with public.orders"}
-        rows={Math.max(2, lines.split("\n").length)}
         onBlur={(e) => {
           const read = parseSubset(e.target.value);
           setBad(read.bad);
           if (!read.bad.length) onChange(read.rule);
         }}
-        className={`${field} w-full resize-y py-1.5 font-mono text-[11px]`}
-        spellCheck={false}
       />
       {bad.length > 0 && (
         <p role="alert" className="mt-1 text-[11px] text-danger">
