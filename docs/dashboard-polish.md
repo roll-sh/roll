@@ -528,14 +528,11 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **What blocks the main thread while a page starts.** At rest it's done; Home and the project
-   canvas render less while they load, the agents popup's canvas stops a frame loop, and no page
-   builds a date or number formatter to start (below). What's left on a product page is React's
-   own work (about 400 ms at 4× slowdown, 15-20 commits) and the first layout. Next: whether the
-   popup and a product page can mount less on their first frame (the popup's sheet and dock after
-   its canvas). `review-1204/longtask.mjs` profiles a page's start, `commits.mjs` counts React's
-   commits on an unminified build (`WHY=<component>` names the hooks that changed; trust its
-   commits and per-component diagnosis, not its totals).
+1. **The project canvas after it shows.** Clicking from page to page shows the next one in
+   170-430 ms at 4× CPU slowdown on the production build (about 50-100 ms on a laptop:
+   `review-1204/nav.mjs`), but the project canvas then runs 640-1,500 ms of long tasks setting
+   itself up. Name what runs (`review-1204/longtask.mjs` on the canvas, `commits.mjs` on an
+   unminified build) and cut what can wait or run once.
 2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
    `workspace-resources` lists clusters through `searchApi` (7 KiB) and brings its relevance
    tooling (`search-analytics` → `search-relevance`, 5). Same split as `storage-buckets.ts`; add the
@@ -763,6 +760,11 @@ Looked at and fixed on 2026-12-02:
   locale's data: 89-139 ms of one long task at 4× CPU slowdown on storage, a search cluster and a
   service. The month comes from a list once a day now, and the numbers through `groupDigits`
   (`lib/digits.ts`, the same output); neither shows in those pages' profiles.
+- What a page does to start, closed: at rest nothing draws; Home and the canvas render less
+  while they load; no formatter is built to start. The agents popup's first open mounts 142
+  components (one long task, about 120 ms on a laptop, most of it evaluating its code and the
+  first layout), so mounting less wouldn't buy anything. React's own work on a product page (about
+  400 ms at 4×, 15-20 commits) is what a page of that size costs.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
