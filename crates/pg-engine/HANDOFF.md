@@ -25881,6 +25881,66 @@ prefix. (3) Storage's ~80 instructions a row in each of the two range reads (`ru
 `fill_batch_rows`): the index's entries are made into rows of a batch only for `fetch_dense_ref` to read their data
 keys back.
 
+## Analytic CPU, round 26: q10's groups in key order by their bytes; q14 on format 4 ranked by owner (`cand/a362-7`, agent 362)
+
+`cand/a362-7`: one code commit on origin's `f069a3817c` and this section; BENCH "Analytic CPU, round
+26" has the tables. Two rows of "Standing, 2026-12-01" nobody owned: q10 (4.37 G against pgrust's
+4.33, 1.01x) and q14 on the default format 4 (1.16 against pgrust's 0.68, 1.70x). Profiles: plain
+dist `f069a3817c`, `perf record -e instructions:upp -c 4000003 --call-graph lbr` of the server's
+cgroup, q14 twelve runs (3,994 samples), q10 four (4,512).
+
+**q10** (4.51 G plain). 72% is the scan threads' (lineitem's keyed walk for the probe's orders,
+`Block::run_counted` alone 0.94 G; the probe, the joined rows): agents 352's and 356's files. On the
+connection thread (1.27 G): the hash join's build 0.33 (`build_hashed`, `Narrow::shrink`,
+`workmem::minimal_tuple_len_order`: agent 360's), the probe keys read from `orders_pkey` 0.26
+(`scan::probe_keys`, `walk::EntryWalk::range`), the aggregation 0.18, the Sort and the top 20
+0.09. Of the aggregation, 0.11 to 0.13 was `AggNode::group_order`: the 40,162 groups by (c_custkey,
+n_name) put in the order the GroupAggregate's input is sorted on by PostgreSQL's quicksort
+(`pgsort::pg_qsort`) with `compare_values` on two keys a comparison, 1.3 million comparisons.
+
+**What changed** (`exec/agg.rs`). That branch of `group_order` first asks `fastsort::order_with` for
+the order by the sort keys' order-preserving bytes (each key's direction and NULL place as the
+plan's Sort has them), as the branch under a DISTINCT or ordered aggregate does since
+`cand/a362-3`. It is the quicksort's order whenever no two groups' sort keys compare equal: then
+there is one order. Where two do (the input sorted on fewer keys than the grouping's: `GROUP BY
+k2, v ORDER BY k2`), `order_with` runs PostgreSQL's quicksort itself from the groups' order of
+appearance, comparing the bytes, the same outcomes as comparing the values; a key that doesn't
+encode (a type `fastsort` has no bytes for, a USING operator) leaves the old path.
+
+**Measured** (TPC-H SF1, plain dist, lane C, user instructions; two pairs in both orders): q10
+4.513 -> 4.440 and 4.514 -> 4.441 G (-1.62 / -1.63%), q03 -0.63 / -0.59% (its GroupAggregate's
+11,620 groups), the 22 -0.11 / -0.14%, every other query within 0.3% (q13 -0.4 / +0.2%, its own
+spread); hashes equal. Point select and the 100-row range level. At the shipped build's 4.37 G the
+same share puts q10 at about 4.30, under pgrust's 4.33 by less than 1%, and `cand/a362-5`'s
+selection lists take another 0.2% of it: a lead inside what two builds differ by, to be read off
+the next standing. Golden `a362_group_runs` (PostgreSQL 18.6) has six GroupAggregate cases more:
+several keys, text and date keys, NULLs last and first, a descending order, an input sorted for an
+ORDER BY on fewer keys than the grouping's, a float key with both zeros; its earlier queries'
+output is unchanged.
+
+**Left in q10, in the aggregation.** The scans aggregate in parts, and for each part's group the
+node makes the group's normalised key to look it up (`agg::group_key`: n_name is a bpchar, compared
+trimmed: a new string a group, about 122,000 of them): 0.04 G. A lookup that hashes and compares
+the trimmed bytes where they lie would make the key only for a new group (0.6% of q10); not done:
+it needs the hash of the borrowed form kept equal to the made key's.
+
+**q14 on format 4** (1.33 G plain; the same plan on all three servers: a bitmap heap scan of
+lineitem by l_shipdate, 80,409 rows; a hash join to all 200,000 rows of part; one aggregate).
+Nothing over 1% of it is in aggregation, sorting, the index build or the hash aggregate: nothing
+was built. By part, with the files' owners:
+
+| # | part of q14 | G | where | whose |
+|---|---|---:|---|---|
+| 1 | part's scan read as whole rows (no batch kernel: no filter, no probe above it), 1.4k instructions a row | 0.29 | `parscan::run_rows` -> `Decode::row_with` -> `row::decode_row_need_spare` 0.16, `decode_value` 0.06 (p_type made a string) | `exec/parscan.rs`, `storage/row.rs`: agent 356 (format 5 has `run_rows_cols` for it, `cand/a356-5`; format 4 has no twin) |
+| 2 | the hash join's build of 200,000 parts, with its allocations and drops | 0.19 + about 0.15 | `HashJoinNode::build_hashed`, `Narrow::shrink` 0.07, `normed`, `workmem::minimal_tuple_len_order`, `hashjoin::insert_entry` | `exec/nodes.rs`: agent 360 |
+| 3 | lineitem's 80,409 rows fetched by key through the bitmap, 2.1k a row | 0.17 | `IndexChunk::fill` -> `Store::get_versions_with` -> `point::newest` / `file_get` | `storage/point.rs`, `storage/mod.rs`: agents 356 / 352 |
+| 4 | the bitmap's keys from lineitem_l_shipdate_idx, 2.3k an entry | 0.18 | `scan::bitmap_keys` 0.11, `bitmap_rows` 0.04, `dense_bitmap_scan::entries` 0.03 | `exec/scan.rs`'s bitmaps: agent 352 |
+| 5 | the probe, the joined rows and the CASE / LIKE sums over them | 0.22 | `parscan::joined_to` 0.14, `K::num` / `K::run` over `Joined` 0.08 | `exec/parscan.rs`, `exec/kernel.rs`: agents 356 / 351 |
+| 6 | opening the plan | 0.03 | `nodes::open`, `scan::open_scan` | |
+
+pgrust's whole q14 is 0.68 G: items 1 and 2 together are roll's distance to it, and each lies in
+one owner's file.
+
 ## Analytic CPU, round 23, third part: a reordered heap's displaced rows kept between scans, its batches passed whole (agent 360)
 
 BENCH "Analytic CPU, round 23, third part" has the tables. The brief's item 3: the sequential scan of part costs 860

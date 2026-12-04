@@ -3200,6 +3200,36 @@ resolve under 5% at this load.
 
 The plans are PostgreSQL's in all three. b1 planned none of them (more than eight items: the tree as written).
 
+## Analytic CPU, round 26: q10's groups in key order by their bytes (2026-12-04, agent 362)
+
+HANDOFF "Analytic CPU, round 26" has what changed and why, and q14's profile on format 4 by owner.
+Lane C, `~/.cache/a362/bench/pair22.sh`. G user instructions of the server's cgroup, plain dist:
+**b5** origin's `f069a3817c` (sha256 `d70e2903...`), **n8** the candidate on it (sha256
+`49e080b2...`). TPC-H SF1 loaded by b5 (`l0=0`, 59 files in the last level). Two pairs, the second
+with n8 first (2026-12-04 04:00 and 04:17 UTC):
+
+| query | b5 | n8 | % | b5 (n8 first) | n8 | % |
+|---|---:|---:|---:|---:|---:|---:|
+| q10 | 4.513 | 4.440 | -1.62 | 4.514 | 4.441 | -1.63 |
+| q03 | 3.513 | 3.491 | -0.63 | 3.513 | 3.492 | -0.59 |
+| q13 | 3.868 | 3.852 | -0.41 | 3.890 | 3.900 | +0.24 |
+| q11 | 0.639 | 0.641 | +0.28 | 0.640 | 0.639 | -0.16 |
+| the other 18, each | | | -0.01 to +0.18 | | | |
+| the 22 | 69.243 | 69.165 | -0.11 | 69.273 | 69.178 | -0.14 |
+
+Result hashes and row counts equal. Foreign load 3.1-3.2 and 1.3-3.3 cores on the server CPUs, 7.8
+and 6.5 on the lane (`lane.sh`): instruction counts only. Reads (b5 / n8, one pair each; the code
+is not on their paths): select-only, 8 clients 34,813 / 37,501 user instructions a read at 46.6k /
+55.3k tps (lane A, 1.8 / 1.4 foreign cores on the server CPUs); the 100-row range 294,167 / 271,724
+(lane B, n8 first, 1.6 / 1.5): inside what a read's count moves with the load.
+`tools/crash-binary.py` on n8: ok. No shipped (PGO) pair: the change adds a call to an existing
+function in one branch.
+
+q10's connection thread before the change (b5, 1.27 of 4.51 G; inclusive, LBR call graphs): the
+hash join's build 0.33, the probe keys from the index 0.26, `AggNode::run` 0.18 with the groups'
+quicksort 0.11 to 0.13 (`pgsort::qsort_range` 0.13, the comparison closure 0.11, `compare_values`
+0.08; their stacks are cut by LBR's 32 frames), the Sort node 0.09, libc without a caller 0.18.
+
 ## Analytic CPU, round 23, third part: a reordered heap's displaced rows kept between scans, its batches passed whole (2026-12-02, agent 360)
 
 HANDOFF "Analytic CPU, round 23, third part" has what it means. Plain dist builds: **b3** = origin's `02ea0b529c`,
