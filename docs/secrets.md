@@ -1611,7 +1611,9 @@ whoever reads the whole project; under a policy that keeps `leaks.rotate` manage
 within two weeks: links' certificates are replaced by roll, a CSR's only by whoever asked; `key` is
 its names, `path` its CA), `kubernetes_unscoped` (a Kubernetes cluster registered before namespace
 allowlists, `key` its name: a link to it may name any namespace and make cluster-wide roles until a
-project admin sets its namespaces; ["Kubernetes service-account tokens"](#kubernetes-service-account-tokens)), `operator_made` (a sync, a workload identity, a folder shared with
+project admin sets its namespaces; ["Kubernetes service-account tokens"](#kubernetes-service-account-tokens)), `sync_stopped` (serious: a sync whose maker may no longer push
+it, gone or no longer allowed to make it, `key` its id: its target keeps what it had until someone
+who may makes it again), `operator_made` (a sync, a workload identity, a folder shared with
 another project (`key` the project), an open secret request or share link, a gateway, a live ACME
 binding, or a live placeholder, made as the operator account: "made by the
 operator account: re-save to bind it to a person"; or a personal value the operator account was
@@ -3609,10 +3611,14 @@ listener or a hostname keeps serving it; what the target calls it is the sync's 
   Certificates group; `syncs ls` shows `remote_id`). `keys` names one key of that folder, its own (not imported
   or inherited), linked `managed` to one of the project's CAs or public certificates: any other key, more than one, a
   `prefix` or a dynamic link is refused when the sync is made, and checked again before each push.
-  Which field the key links doesn't matter: the push takes every part of its credential.
+  Which field the key links doesn't matter: the push takes every part of its credential, which
+  every key linked to the same certificate shares. So it's refused (400 when it's made, an error at
+  each push) when any of those keys is `sensitive`: a sync on `TLS_CERT` would otherwise send a
+  sensitive `TLS_KEY`'s private key out of roll. A key the resolver refuses is never pushed, a
+  forced `…/run` included.
 - **Who.** Making one needs `admin` on the folder, as any sync, and `reveal` too: it sends a
   private key out of roll. Like every sync it pushes as its maker's access now (`sync:<id>`), so a
-  maker who can no longer reveal the key stops it.
+  maker who can no longer reveal the key, or make the sync, stops it.
 - **Never an untrusted environment.** An ephemeral environment that isn't trusted (a fork's
   preview) can't have one: code nobody vetted never sends a private key out.
 - **The private key** goes only into the request to the target, over TLS. It's never in the audit
@@ -4125,7 +4131,8 @@ it, and leaves out dynamic keys and what doesn't resolve instead of failing the 
     request's values hide it, when it's sensitive now or the request makes it so (a promote, a new
     key). A backup carries its name, not its value.
   - Checks, sandboxes (a terminal), previews, syncs (a target its maker chose and may read back:
-    the key is "not synced" and the target keeps what it had) and CI's workload identities don't
+    the key is "not synced" and the target keeps what it had; a certificate sync whose credential a
+    sensitive key holds is refused, a forced `…/run` too) and CI's workload identities don't
     get it.
   - Nor does another roll product's reference that a person or a token chose
     (`Secrets::bind_ref`, then `resolve_as`: search's snapshot repositories). Whoever may write
@@ -6289,6 +6296,11 @@ A sync is `{id: "syn_…", environment, path, kind, target, keys, prefix, status
 last_synced_at, error, remote_id?}` (`remote_id`: a certificate kind's, what the target calls the
 certificate):
 
+- **As whom.** Its maker's access now (`sync:<id>`), checked before every push: they must still
+  `reveal` the folder and still be allowed to make the sync (`admin`, or `reveal` for a product's
+  own kind), as an export is read only while its maker may still share the folder. A maker who's
+  gone, or demoted (an admin made developer), stops it: "make the sync again", and Health lists it
+  (`sync_stopped`).
 - **What it pushes.** The folder's effective values (own, imported, inherited from a base),
   resolved, as `roll run` gets them. `keys` limits it to some keys (default: all); `prefix` is put
   in front of every name at the target (`prefix: "APP_"` pushes `DB_URL` as `APP_DB_URL`). Personal
@@ -6301,7 +6313,11 @@ certificate):
   rest, least recently checked first, each node claiming a batch of its own. Either compares the
   sync's environment `digest` (the hash `roll run --watch` polls) with the sync's
   `last_digest`. A sync whose digest moved is claimed with a compare-and-swap on its
-  `running_until` (5 minutes), so two nodes never push one sync at once. A new sync first pushes
+  `running_until` (5 minutes), so two nodes never push one sync at once. Each claim is a new
+  `generation`, and a push records its outcome only while the sync still has it: one that outlived
+  its hold and was overtaken never overwrites the newer push's record. Its values may still have
+  reached the target after the newer one's, so it counts as `lost`, the sync is due at once, and
+  the next push sends every key again. A new sync first pushes
   within seconds. `POST …/syncs/{id}/run` pushes now, every key, whatever the digest says. The
   2-second pass takes only the syncs a change marked; a credential changed where roll doesn't see
   it (SQL, a product's own automation) reaches syncs at the next 30 s sweep, through the digest.

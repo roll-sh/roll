@@ -3540,6 +3540,7 @@ async fn a_certificate_sync_pushes_a_pki_keys_certificate_on_issue_and_each_rota
         api.call(Method::POST, &format!("/syncs/{sync}/run"), None).await;
     }
     assert_eq!(pushes().len(), pushed, "neither run sent the certificate");
+    api.ok(Method::DELETE, &format!("/syncs/{}", on_key["id"].as_str().unwrap()), None).await;
 
     // Deleting it with remove=true deletes the certificate at the target first; while the target
     // refuses (in use), the sync stays with its error.
