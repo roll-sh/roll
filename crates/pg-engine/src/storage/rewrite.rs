@@ -1323,7 +1323,11 @@ mod tests {
     /// `flushed`: in an L0 file), and after a reopen. A snapshot from before the commit still
     /// `held` when the compaction looks drops the rewrite, and the compaction merges as
     /// before; a file with newer keys in the range than the scan's snapshot (`foreign`)
-    /// starts none.
+    /// starts none. In a store writing column blocks (`cols`, storage format 5) the file is
+    /// LZ4's column blocks with no dictionary; once it is in place one compaction takes it with
+    /// a file of zstd column blocks and a dictionary (table 11's, whose clean blocks it
+    /// copies) and plain ones (tables 8 and 10: values that aren't rows), and every row
+    /// reads as before it, with no LZ4 block in any output.
     #[test]
     fn rewrite_takes_the_place_of_its_base() {
         let _one = ONE.lock();
@@ -1333,21 +1337,47 @@ mod tests {
     fn takes_the_place_of_its_base() {
         let n = 8_000u32;
         let (start, end) = range(9);
-        for (held, foreign, flushed, last) in [(false, false, false, false), (false, false, true, false), (true, false, false, false), (false, true, false, false), (false, false, false, true)] {
-            let what = format!("held {held}, foreign {foreign}, flushed {flushed}, last {last}");
+        let cases = [(false, false, false, false, false), (false, false, true, false, false), (true, false, false, false, false), (false, true, false, false, false), (false, false, false, true, false), (false, false, false, false, true)];
+        for (held, foreign, flushed, last, cols) in cases {
+            let what = format!("held {held}, foreign {foreign}, flushed {flushed}, last {last}, cols {cols}");
             let dir = tempfile::tempdir().unwrap();
+            let opts = || StoreOptions { colblocks: cols, ..opts() };
             let mut s = Store::open(dir.path(), opts()).unwrap();
-            // (Other tables' rows before and after it, in files of their own.)
-            for t in [8, 10] {
-                s.commit(vec![(key(t, 0), Some(Bytes::from_static(b"other")))], |_| Ok(())).unwrap();
+            // (A value: a table's row where the store writes column blocks.)
+            let val = |v: String| -> Bytes {
+                if !cols {
+                    return Bytes::from(v);
+                }
+                let mut b = vec![row::ROW_HEADER];
+                sst::put_varint(&mut b, 100);
+                b.extend(row::encode_row(&[crate::types::Value::Text(v.into()), crate::types::Value::Int4(7)]));
+                Bytes::from(b)
+            };
+            // (Other tables' rows before and after it, in files of their own; with `cols`,
+            // table 11's rows after them: a file of column blocks with a dictionary.)
+            let m = if cols { 30_000u32 } else { 0 };
+            for t in [8, 10, 11] {
+                let w = match t {
+                    11 => (0..m).map(|i| (key(11, i), Some(val(format!("t11 {i} {}", "z".repeat(30)))))).collect(),
+                    _ => vec![(key(t, 0), Some(Bytes::from_static(b"other")))],
+                };
+                if w.is_empty() {
+                    continue;
+                }
+                s.commit(w, |_| Ok(())).unwrap();
                 s.flush_memtables().unwrap();
                 s.compact().unwrap();
+            }
+            if cols {
+                let v = s.view();
+                let t11 = v.l1.iter().find(|f| user_key(&f.meta.first_key).starts_with(&range(11).0)).expect("table 11's file");
+                assert!(t11.meta.cols && t11.meta.dict, "{what}");
             }
             let spill = dir.path().join(SPILL_DIR);
             std::fs::create_dir_all(&spill).unwrap();
             let mut w = SstWriter::create_run(&spill, 1, true).unwrap();
             for i in 0..n {
-                w.add(&mvcc_key(&key(9, i), 3), Some(format!("row {i} {}", "x".repeat(20)).as_bytes())).unwrap();
+                w.add(&mvcc_key(&key(9, i), 3), Some(&val(format!("row {i} {}", "x".repeat(20))))).unwrap();
             }
             let run = Arc::new(SstReader::open(&spill, w.finish().unwrap(), s.opts.cache.clone()).unwrap());
             let none = || std::iter::empty::<Result<(Vec<u8>, Option<Bytes>)>>();
@@ -1355,7 +1385,7 @@ mod tests {
             assert!(s.view().l1.iter().any(|f| f.meta.entries == n as u64 && f.meta.commit_ts.is_some()), "{what}");
             // The UPDATE: every other row, in its commit's L0 file with two other tables' rows
             // (`last`: with one before them only, the table's the file's last entries).
-            let mut w: Vec<_> = (0..n).step_by(2).map(|i| (key(9, i), Some(Bytes::from(format!("new {i} {}", "y".repeat(20)))))).collect();
+            let mut w: Vec<_> = (0..n).step_by(2).map(|i| (key(9, i), Some(val(format!("new {i} {}", "y".repeat(20)))))).collect();
             w.push((key(8, 1), Some(Bytes::from_static(b"with the update"))));
             if !last {
                 w.push((key(10, 1), None));
@@ -1399,13 +1429,14 @@ mod tests {
             let ts = s.commit_rewriting(0, &mut none(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![run], Some((prepared, vec![0]))).unwrap();
             assert!(s.rewrites_wait(), "{what}");
             // (Another commit after it: a row changed, one deleted, one new.)
-            let w = vec![(key(9, 2), Some(Bytes::from_static(b"later"))), (key(9, 4), None), (key(9, n + 5), Some(Bytes::from_static(b"added")))];
+            let w = vec![(key(9, 2), Some(val("later".into()))), (key(9, 4), None), (key(9, n + 5), Some(val("added".into())))];
             let later = s.commit(w, |_| Ok(())).unwrap();
             let read = |s: &Store, at: u64| -> Vec<(Vec<u8>, Bytes)> { s.scan(b"", &[0xff], at).map(|r| r.unwrap()).collect() };
             let points = |s: &Store, at: u64| -> Vec<Option<Bytes>> { (0..n + 8).map(|i| s.get(&key(9, i), at).unwrap()).collect() };
             let (old_rows, at_commit, at_later) = (read(&s, snap), read(&s, ts), read(&s, later));
             let (points_commit, points_later) = (points(&s, ts), points(&s, later));
-            assert_eq!((old_rows.len(), at_commit.len(), at_later.len()), (n as usize + 3, n as usize * 3 / 4 + 3, n as usize * 3 / 4 + 3), "{what}");
+            let others = 2 + m as usize;
+            assert_eq!((old_rows.len(), at_commit.len(), at_later.len()), (n as usize + others + 1, n as usize * 3 / 4 + others + 1, n as usize * 3 / 4 + others + 1), "{what}");
             match flushed {
                 true => s.flush_memtables().unwrap(),
                 false => s.flush_all().unwrap(),
@@ -1433,10 +1464,15 @@ mod tests {
                 let table: Vec<_> = v.l1.iter().filter(|f| user_key(&f.meta.first_key).starts_with(&start)).collect();
                 assert_eq!(table.len(), 1, "{what}");
                 assert_eq!((table[0].meta.entries, table[0].meta.deletes, table[0].meta.max_ts), (n as u64 * 3 / 4, 0, snap), "{what}");
-                assert_eq!(v.l1.iter().filter(|f| before.contains(&f.meta.id)).count(), 2, "{what}");
-                // (Its blocks LZ4's, every one: `Store::rewrite_writer`.)
+                assert_eq!(v.l1.iter().filter(|f| before.contains(&f.meta.id)).count(), 2 + cols as usize, "{what}");
+                // (Its blocks LZ4's, every one: `Store::rewrite_writer`; with `cols`, column
+                // blocks, in a file without a dictionary.)
                 let (lz4, blocks) = (table[0].lz4_blocks().unwrap(), table[0].block_count());
                 assert!(blocks > 1 && lz4 == blocks, "{what}: {lz4} of {blocks} blocks LZ4's");
+                if cols {
+                    let col_blocks = (0..blocks).filter(|&b| table[0].block(b).unwrap().is_cols()).count();
+                    assert!(table[0].meta.cols && !table[0].meta.dict && col_blocks == blocks, "{what}: {col_blocks} of {blocks} column blocks");
+                }
                 assert_eq!(v.l0.iter().filter(|f| f.has_user_key_in(&start, &end).unwrap()).count(), flushed as usize, "{what}");
                 // (What the UPDATE's commit wrote beside the rows: a file of its own; or,
                 // where the rows were the file's last entries, the file itself read without
@@ -1452,6 +1488,26 @@ mod tests {
                 drop(v);
                 assert_eq!(read(&s, ts), at_commit, "{what}");
                 assert_eq!(points(&s, ts), points_commit, "{what}");
+                if cols {
+                    // (New rows in tables 8 and 11 (one between two of table 11's): one compaction takes the rewrite's file of
+                    // LZ4 column blocks, table 11's of zstd column blocks with a dictionary,
+                    // whose clean blocks it copies, and tables 8's and 10's plain files. Every
+                    // row reads as before it, and no LZ4 block is copied into an output.)
+                    let mut mid = key(11, m / 2);
+                    mid.push(b'a');
+                    let w = vec![(key(8, 2), Some(Bytes::from_static(b"other"))), (mid, Some(val("t11 new".into())))];
+                    let at = s.commit(w, |_| Ok(())).unwrap();
+                    s.flush_memtables().unwrap();
+                    let (rows_at, points_at, copied) = (read(&s, at), points(&s, at), s.copied_blocks.load(Ordering::Relaxed));
+                    s.compact().unwrap();
+                    assert_eq!((read(&s, at), points(&s, at)), (rows_at, points_at), "{what}");
+                    let v = s.view();
+                    assert!(v.l0.is_empty(), "{what}");
+                    assert_eq!(v.l1.iter().map(|f| f.lz4_blocks().unwrap()).sum::<usize>(), 0, "{what}");
+                    assert!(s.copied_blocks.load(Ordering::Relaxed) > copied, "{what}");
+                    let rows = |f: &&Arc<SstReader>| [9, 11].iter().any(|&t| user_key(&f.meta.first_key).starts_with(&range(t).0));
+                    assert!(v.l1.iter().filter(rows).all(|f| f.meta.cols) && v.l1.iter().any(|f| f.meta.cols && f.meta.dict), "{what}");
+                }
                 // (The compaction of what L0 still holds: the commit's snapshot is no longer
                 // read after it.)
                 s.maybe_compact().unwrap();
