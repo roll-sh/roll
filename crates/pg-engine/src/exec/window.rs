@@ -250,7 +250,7 @@ impl Chain {
                 node = if common > 0 {
                     super::nodes::incremental_sort(node, keys, common)
                 } else {
-                    super::nodes::sort_all(node, &keys, types.clone(), None, ctx)?
+                    super::nodes::sort_all(node, &keys, types.clone(), None, None, ctx)?
                 };
                 sorted = need.iter().map(|k| k.repr.clone()).collect();
             }
