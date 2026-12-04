@@ -2062,6 +2062,34 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Bulk writes, round 37: the statement's per-row work cut (2026-12-04, agent 351)
+
+HANDOFF "Bulk writes, round 37" has what changed and why, and corrects round 36's split of the
+deletion runs' writing (0.233 → 0.214 G, not → 0.150). Lane C. Plain dist builds:
+- **b17**: `2118c59d67`, sha256 `f10ea58e...`.
+- **n35**: the candidate on it, `9bc005ea...`.
+- **b18**: `19e9f20a76`, `54595984...`.
+- **n36**: the candidate on it, `5e191434...`.
+
+| | b17 | n35 | b18 | n36 | % |
+|---|---:|---:|---:|---:|---:|
+| UPDATE half | 12.155 | 12.078 | 12.155 | 12.078-12.085 | -0.6 |
+| **DELETE a quarter, with its compaction** | **4.083** | **3.901** | **4.083** | **3.901** | **-4.5** |
+| of it the statement's thread (profile) | 1.821 | 1.639 | 1.821 | 1.639 | -10 |
+| the deletion runs' writing (profile) | 0.181 | 0.161 | | | -11 |
+| count after | 0.284 | 0.284 | 0.284 | 0.284 | |
+| the whole script (two runs an arm) | | | 65.559 | 65.132 | -0.65 |
+| TPC-H's 22 once (three runs an arm) | | | 11.7254 | 11.7206 | -0.04 |
+| range_scan_100 an operation (four runs) | | | 296,988 | 295,665 | -0.45 |
+| secondary_lookup (two runs) | | | 227,580 | 226,650 | -0.4 |
+| point_select (two runs) | | | 42,310 | 42,579 | +0.6 |
+
+The whole script's steps, b18 / n36: copy_out -3.4%, insert_select -1.8%, update_half -0.6%,
+delete_quarter -4.5%, the rest level (`CREATE INDEX` 2.195-2.238 on b18 and 2.181-2.226 on n36: a
+parallel build). Rows, sums, ctid hashes, the peak, TPC-H's hashes and its 22 plans are equal. The
+isolation suite with every row lock compact (`ROLL_COMPACT_LOCKS_AFTER=0`): 1,647 / 1,648 on both,
+`intra-grant-inplace` differing on both.
+
 ## Bulk writes, round 36: two sources merged by their user keys once; the deletion runs written without their keys made whole (2026-12-04, agent 351)
 
 HANDOFF "Bulk writes, round 36" has what changed and why. Lane C, `~/.cache/a351/bench`. Plain dist

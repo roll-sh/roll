@@ -10635,6 +10635,100 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Bulk writes, round 37: the statement's rest by name, and its per-row work cut (agent 351)
+
+`cand/a351-13`: one code commit on origin's `802e070bce` and this section, measured on `2118c59d67` and on
+`19e9f20a76` (`cand/a351-12` landed; the one commit since, a column block's sorted multi-get, touches
+none of its code).
+BENCH "Bulk writes, round 37" has the tables.
+
+**A correction to round 36.** The deletion runs' writing went 0.233 → 0.214 G (−8%), not 0.232 →
+0.150. Splitting `add_deletion` out of `add_from` left three of its helpers out of line
+(`put_varint`, `common_prefix`, a Vec append), and round 36 didn't count them. Its DELETE figure
+(4.182 → 4.083 G) was measured whole and stands; `zip_rows` gave 0.080 G of it.
+
+**Where the statement's 1.82 G went** (plain dist on `cand/a351-12`, `prof4.sh`):
+
+| Part | G |
+|---|---|
+| Reading the rows from two sources (`zip_rows` 0.35) | 0.73 |
+| The deletion entries (the batch's loop 0.19, the runs' writing 0.18, their sorts and puts 0.07) | 0.37 |
+| The filter | 0.17 |
+| Row locks | 0.14 |
+| `RowBatch::get` (twice a row) | 0.083 |
+| The kept-row record (`Left::batch`) | 0.063 |
+| The scan's batch plumbing (`next_raw_ref`, `next_plain`) | 0.10 |
+| Each deleted row's header parsed with its numbers (`split_header_tid`, `get_varint_long`) | 0.053 |
+| `heap_mode` | 0.020 |
+| The size model | 0.034 |
+| `ctx.check` / `filtered`, closures, drops, the allocator | ~0.07 |
+
+**Built** (meaning, locks and stored bytes unchanged):
+- **The scan.** `ScanNode::next_plain` no longer peeks at the row (a second `RowBatch::get` a row)
+  unless a key or a sample is asked for; the caller peeks at it. `next_raw_ref` calls `heap_mode`
+  only until the scan is known to be streamed: its whole body is under that test.
+- **The deleted rows' values.** `BulkDels::ints` and `BulkDelete::toast_gone` step over the row's
+  header unread (`row_data_fast`) instead of parsing its xmin and TID.
+- **The index keys.** An integer key is put by `keys::encode_index_int`: its tag and 8 bytes,
+  inverted for a descending column, the bytes `encode_index_value` makes for a non-NULL integer.
+  Debug builds compare each key with the decoded way, as before.
+- **The runs' writer.** `add_deletion`'s varint and prefix compare are in line again: the bytes
+  as before, the calls gone. The key's bytes are still copied by `extend_from_slice`; a loop of
+  pushes, tried, cost more.
+- **The row locks.** Rows `lock_rows_compact` took are marked modified in their compact set at
+  once (`LockManager::mark_rows_modified_compact`), without first looking into the main table.
+  - Why that lookup always missed for such a row: `lock_rows_compact` takes a row only when the
+    main table holds nothing for it, and nothing can be added there while this transaction holds
+    it for an update or delete, which conflicts with every hold. Compact holds aren't moved there
+    either: other transactions read them where they are (`bulk_row_holds`).
+  - Any other row, or a row not found in the set, goes `mark_modified`'s way.
+  - So conflicts, waits and errors are the same, a hold for a hold.
+  - Checked with the isolation suite run with every lock compact (`ROLL_COMPACT_LOCKS_AFTER=0`;
+    every DELETE and UPDATE row lock then goes this way) on the base and on the candidate:
+    1,647 / 1,648 permutations on both, the same one (`intra-grant-inplace`) differing, as in every
+    quick-check.
+  - Also checked by `compact_locks` (NOWAIT, SKIP LOCKED, lock_timeout, strengths, unique keys
+    waiting on their writer, savepoints, prepare).
+
+**Results** (plain dist, lane C; b18 = `19e9f20a76`, n36 = the candidate on it; the same on
+`2118c59d67`, b17 / n35):
+- **The bulk script.**
+  - The DELETE with its compaction: 4.083 → 3.901 G (−4.5%), the same every run on both bases.
+  - The statement's thread: 1.82 → 1.64 G. `RowBatch::get` 0.087 → 0.045; the header parses,
+    `heap_mode`, `encode_value`, the lock table's lookup and the writer's out-of-line helpers gone
+    (0.21 together). The runs' writing 0.181 → 0.161.
+  - The UPDATE: 12.155 → 12.078-12.085 (−0.6%, its scan's peek). The count after: level.
+- **The whole script:** 65.559 → 65.132 (−0.65%, two runs an arm). `copy_out` −3.4% and
+  `insert_select` −1.8% (their scans' peek). Every other step level (`CREATE INDEX` varies on
+  both builds, its build being parallel). Rows, sums, ctid hashes and the peak: equal.
+- **TPC-H SF 0.1:** the 22 plans equal. The 22 once, three runs an arm: 11.7254 → 11.7206
+  (−0.04%). Hashes equal.
+- **The OLTP reads** (40,000 operations, both orders):
+  - range_scan_100 296,988 → 295,665 (four runs an arm; a first pair had one base run at 282,383,
+    below every other run of either build)
+  - secondary_lookup 227,580 → 226,650
+  - point_select 42,310 → 42,579 (inside its spread)
+
+Verification:
+- Debug: `compact_locks`, `stored_filters`, `big_tables bulk_delete`, `crash_bulk kill_`, and
+  `crash_random power_cut_at_every_point`.
+- `tools/crash-binary.py --kinds rewrite,...` on n36, 8 seeds (`--power drop` 6, `--power keep`
+  2): all ok. In seeds 2 and 4 the rewrite went in before the kill, and its LZ4 file was read
+  after the later cuts.
+- `tools/quick-check.sh` (`QC_CHECKED=1`, `QC_TESTS="big_tables crash_bulk storage_linked_gc
+  disk_full"`) on the candidate on `802e070bce`: 493 tests in 26 binaries, the checked build too,
+  crash seeds 1-3 and both power-cut tests, regress 51,148 / 51,150, isolation 1,647 / 1,648,
+  pg_dump_tap 14,609: all ok.
+
+**Left:**
+- The index files' dead runs (−0.8 G), waiting for the user.
+- On the statement (1.64 G):
+  - reading the rows (about 0.6, `zip_rows` 0.29-0.35)
+  - the batch's loop (0.23)
+  - the runs' writing (0.16)
+  - the filter (0.15)
+  - the row locks' two lookups a row in the compact set (0.06)
+
 ## Bulk writes, round 36: two sources merged by their user keys once; the deletion runs written without their keys made whole (agent 351)
 
 `cand/a351-12`: one code commit on origin's `8c8db0165f` and this section, measured on `4cbf018a9e`
