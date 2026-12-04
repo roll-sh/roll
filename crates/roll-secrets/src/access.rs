@@ -790,7 +790,7 @@ impl Caller {
     /// otherwise do: an untrusted one ([`Secrets::untrusted`](crate::Secrets::untrusted)), which
     /// never reads past a freeze.
     pub fn without(&self, except: Vec<String>) -> Caller {
-        Caller { principal: self.principal.clone(), grants: std::sync::Arc::new(Narrowed(self.grants.clone(), Except(except))), ip: self.ip.clone(), runtime: self.runtime, approval: self.approval.clone(), frozen: false, maker: self.maker.clone(), session: false, client_of: self.client_of.clone() }
+        Caller { principal: self.principal.clone(), grants: std::sync::Arc::new(Narrowed(self.grants.clone(), Except(except))), ip: self.ip.clone(), runtime: self.runtime, approval: self.approval.clone(), frozen: false, maker: self.maker.clone(), session: false, client_of: self.client_of.clone(), login: self.login.clone() }
     }
 
     pub fn allows(&self, action: Action, at: &Scope<'_>) -> bool {
