@@ -17,7 +17,11 @@
 // fetched where it allows it), with its imports in place, its relative URLs made whole, and its
 // fonts as data: URLs. The budgets, inside the recording's 2 MiB: CSS 256 KiB a stylesheet and
 // 384 KiB a snapshot, fonts 96 KiB each and 256 KiB in all (as base64, about a third more), a
-// snapshot with all of it 1.25 MiB, and 640 KiB of events a segment.
+// snapshot with all of it 1.25 MiB, and 640 KiB of events a segment. A sheet whose rules change
+// through the CSS object model (a styled-components or Emotion app's `insertRule`) is sent again,
+// whole, half a second after at most (at once when a note takes the recording), and
+// `document.adoptedStyleSheets` are `<style>`s after everything else under `<html>`. Shadow roots
+// aren't recorded.
 (skip) => {
   const MAX = 2 << 20, SNAP_MAX = 1280 << 10, SEG_MAX = 640 << 10, SEG_MS = 30000, PAST_MS = 60000, ATTR_MAX = 16 << 10;
   const CSS_MAX = 256 << 10, CSS_ALL = 384 << 10, FONT_MAX = 96 << 10, FONTS_MAX = 256 << 10, FONT_WAIT = 3000;
@@ -254,10 +258,10 @@
   // A stylesheet as it's recorded: its text, with what was left out of it (`dropped`), or why
   // there's none (`why`: "loading", "unreadable", another host's that doesn't allow it, or "too
   // big").
-  const sheetText = (el) => {
+  const sheetText = (el) =>
     // A `<style>` that isn't CSS (another `type`) has no sheet: its text as it is.
-    if (el.localName === "style" && !el.sheet) return { text: el.textContent };
-    const sheet = el.sheet;
+    el.localName === "style" && !el.sheet ? { text: el.textContent } : cssOf(el.sheet);
+  const cssOf = (sheet) => {
     const got = { css: 0, fonts: 0, dropped: 0, imports: 0 };
     const text = sheet ? rules(sheet, got, 0) : null;
     if (text === null) return { why: !sheet ? "loading" : got.css > CSS_MAX ? "too big" : "unreadable" };
@@ -269,15 +273,59 @@
   // The `<style>` that stands for a stylesheet (a `<link>`'s, or a `<style>`'s own) and its text
   // node, whose id says where its text goes when it changes.
   const styles = new WeakMap();
-  const styleNodes = (el, id, parent, at, a, into) => {
-    const s = sheetText(el);
+  const said = (s, a) => {
     if (s.why) a["data-roll-skipped"] = s.why;
     if (s.dropped) a["data-roll-dropped"] = s.dropped;
+    return a;
+  };
+  const styleNodes = (el, id, parent, at, a, into) => {
+    const s = sheetText(el);
+    said(s, a);
     into.push({ i: id, p: parent, ...at, n: "style", a, ...(el.namespaceURI === SVG ? { s: 1 } : {}) });
     const text = s.text ?? "";
     const tid = styles.get(el) || next++;
     styles.set(el, tid);
     into.push({ i: tid, p: id, x: text });
+  };
+  // Sheets whose rules changed through the CSSOM since they were last sent (the top sheet, for an
+  // import's): sent again as their `<style>`'s text at the next flush.
+  const dirty = new Set();
+  // The document's adopted sheets as they were last sent, `[sheet, id, text id]` each: `<style>`s
+  // last under `<html>` (they cascade after every other sheet), made again when the list changes.
+  let adopted = [];
+  const adoptedNow = () => document.adoptedStyleSheets || [];
+  const adoptedMoved = () => {
+    const now = adoptedNow();
+    return now.length !== adopted.length || adopted.some(([sheet], i) => sheet !== now[i]);
+  };
+  const adoptedNodes = (into) => {
+    const root = ids.get(document.documentElement);
+    adopted = [];
+    if (!root) return;
+    for (const sheet of adoptedNow()) {
+      const s = cssOf(sheet), id = next++, tid = next++;
+      into.push({ i: id, p: root, n: "style", a: said(s, { "data-roll-adopted": "" }) });
+      into.push({ i: tid, p: id, x: s.text ?? "" });
+      adopted.push([sheet, id, tid]);
+    }
+  };
+  // What changed through the CSSOM, into mutation `e`: each changed sheet's rules again (a sheet
+  // now past its budget keeps the text it had, and says so), and the adopted sheets made again
+  // when they're other ones.
+  const restyle = (e) => {
+    for (const sheet of dirty) {
+      const el = sheet.ownerNode, own = adopted.find(([s]) => s === sheet);
+      let id, tid, s;
+      if (el && el.isConnected && styles.has(el) && !out(el)) [id, tid, s] = [ids.get(el), styles.get(el), sheetText(el)];
+      else if (!el && own) [id, tid, s] = [own[1], own[2], cssOf(sheet)];
+      else continue;
+      e.attr.push([id, "data-roll-skipped", s.why ?? null]);
+      if (s.text !== undefined) e.text.push([tid, s.text]);
+    }
+    dirty.clear();
+    if (!adoptedMoved()) return;
+    for (const [, id] of adopted) e.rm.push(id);
+    adoptedNodes(e.add);
   };
   // `node` and everything under it, in document order, into `into`.
   const walk = (node, parent, before, hide, into) => {
@@ -310,6 +358,8 @@
     const nodes = [];
     cssLeft = CSS_ALL;
     walk(document.documentElement, 0, 0, false, nodes);
+    adoptedNodes(nodes);
+    dirty.clear();
     return { k: "snap", t: now(), w: innerWidth, h: innerHeight, x: Math.round(scrollX), y: Math.round(scrollY), nodes };
   };
 
@@ -364,7 +414,7 @@
   // Mutations, read at the end of each batch: what's gone, what's new (whole, once, in document
   // order, each before its next sibling that was there already), and what changed on the rest.
   const flush = (records) => {
-    if (dead || !records.length) return;
+    if (dead || (!records.length && !dirty.size && !adoptedMoved())) return;
     const gone = new Set(), fresh = new Set(), changed = new Map(), texts = new Set(), restyled = new Set();
     for (const r of records) {
       const style = r.type === "attributes" ? null : r.type === "childList" ? r.target : r.target.parentNode;
@@ -402,7 +452,9 @@
     for (const el of restyled) {
       if (!el.isConnected || !styles.has(el) || fresh.has(el) || under(el) || out(el)) continue;
       e.text.push([styles.get(el), sheetText(el).text ?? ""]);
+      dirty.delete(el.sheet);
     }
+    restyle(e);
     for (const k of ["rm", "add", "attr", "text"]) if (!e[k].length) delete e[k];
     if (e.rm || e.add || e.attr || e.text) push(e);
   };
@@ -471,11 +523,44 @@
     f("input", onInput, true);
     f("change", onInput, true);
   };
+  // The CSSOM's writes, heard where a page makes them (rrweb's way): each marks its sheet changed
+  // and asks for a flush, half a second apart at most. Put back as they were when it stops.
+  const later = every(500, () => { if (!dead) try { flush(observer.takeRecords()); } catch { stop(); } });
+  const mark = (sheet) => {
+    let s = sheet;
+    while (s && s.parentStyleSheet) s = s.parentStyleSheet;
+    if (s && !dead) { dirty.add(s); later(); }
+  };
+  const patched = [];
+  const wrap = (proto, name, sheetOf) => {
+    const f = proto && Object.prototype.hasOwnProperty.call(proto, name) ? proto[name] : null;
+    if (typeof f !== "function") return;
+    const w = function (...a) {
+      const r = f.apply(this, a);
+      try {
+        if (r && typeof r.then === "function") r.then(() => mark(sheetOf(this)), () => {});
+        else mark(sheetOf(this));
+      } catch {}
+      return r;
+    };
+    proto[name] = w;
+    patched.push([proto, name, f, w]);
+  };
+  const W = window;
+  for (const name of ["insertRule", "deleteRule", "addRule", "removeRule", "replace", "replaceSync"]) wrap(W.CSSStyleSheet && CSSStyleSheet.prototype, name, (t) => t);
+  for (const name of ["insertRule", "deleteRule"]) wrap(W.CSSGroupingRule && CSSGroupingRule.prototype, name, (t) => t.parentStyleSheet);
+  // A new list of adopted sheets (one pushed to the list in place is seen at the next flush).
+  const adoptedSet = Object.getOwnPropertyDescriptor(Document.prototype, "adoptedStyleSheets");
+  if (adoptedSet && adoptedSet.set && adoptedSet.configurable)
+    Object.defineProperty(Document.prototype, "adoptedStyleSheets", { ...adoptedSet, set(v) { adoptedSet.set.call(this, v); if (this === document && !dead) later(); } });
   function stop() {
     dead = true;
     segs = [];
     observer.disconnect();
     listen(false);
+    for (const [proto, name, f, w] of patched) if (proto[name] === w) proto[name] = f;
+    patched.length = 0;
+    if (adoptedSet && adoptedSet.set && adoptedSet.configurable) Object.defineProperty(Document.prototype, "adoptedStyleSheets", adoptedSet);
   }
   observer.observe(document, { childList: true, subtree: true, attributes: true, characterData: true });
   listen(true);
