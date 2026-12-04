@@ -2074,6 +2074,8 @@ impl Daemon {
         let (s, svc) = self.apps_post("/v1/apps/services", json!({ "project": project, "name": name, "source": { "kind": "upload" }, "run": { "type": "web", "port": 8080, "public": false } })).await;
         assert_eq!(s, StatusCode::CREATED, "{svc}");
         let id = svc["id"].as_str().unwrap().to_string();
+        // Made through the project: its home, as rolld's gate makes it (roll-access's WorkspaceResolver).
+        self.workspace.set_home(&roll_workspace::Actor::operator(), project, roll_workspace::Kind::Service, &id, true).unwrap();
         let vars = json!({ "set": { "MCP_TOKEN": SERVICE_KEY }, "seal": ["MCP_TOKEN"] });
         let (s, out) = self.apps_send(Method::PATCH, &format!("/v1/apps/services/{id}/environments/production/variables"), "application/json", vars.to_string().into_bytes()).await;
         assert!(s.is_success(), "{out}");
