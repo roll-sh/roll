@@ -9107,6 +9107,75 @@ async fn variables_move_into_the_services_folder_and_a_deploy_from_it_drops_roll
     assert_eq!(source(&l, "REGION"), Some(("secret".into(), Some(folder))), "{l}");
 }
 
+/// A MySQL template's credentials moved into its folder are still what links and references to
+/// it read (its own variables as its deploy reads them, resolved as it). A caller roll secrets
+/// refused isn't asked again by each deploy, until a move is asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_to_a_template_database_reads_its_credentials_after_they_move() {
+    use apps_control::integrations::{FolderVar, FolderWrite, SecretVar};
+    struct Folders;
+    // Each service's folder: (service, name, value, sensitive).
+    static KEYS: Mutex<Vec<(String, String, String, bool)>> = Mutex::new(Vec::new());
+    static REFUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    #[async_trait]
+    impl apps_control::integrations::SecretSource for Folders {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        async fn resolve(&self, _: &str, _: &str, service: &str) -> anyhow::Result<Vec<SecretVar>> {
+            Ok(KEYS.lock().iter().filter(|k| k.0 == service).map(|(_, name, value, sensitive)| SecretVar { name: name.clone(), value: value.clone(), link: None, sensitive: *sensitive, plain: false, binding: None, folder: true }).collect())
+        }
+        async fn folder_available(&self, _: &str, _: &str, _: &str) -> bool {
+            true
+        }
+        async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, service: &str, set: Vec<FolderVar>, _: Vec<String>, _: &str) -> anyhow::Result<FolderWrite> {
+            WRITES.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(!REFUSE.load(Ordering::SeqCst), "no write on the folder");
+            KEYS.lock().extend(set.into_iter().map(|v| (service.to_string(), v.name, v.value, v.sensitive)));
+            Ok(FolderWrite::Applied { seq: 1 })
+        }
+    }
+    let w = world_full(|_| {}, false, |d| d.secrets = Arc::new(Folders)).await;
+    let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{db}");
+    let id = db["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    let redeploy = |base: String, sid: String| {
+        let w = &w;
+        async move {
+            let (st, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+            assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+            assert_eq!(settled(w, &sid, "production", d["id"].as_str().unwrap()).await["status"], "active");
+            d
+        }
+    };
+
+    // Refused: said once, and the next deploy doesn't ask again.
+    assert_eq!(redeploy(base.clone(), id.clone()).await["variables_move"]["state"], "apps");
+    assert!(redeploy(base.clone(), id.clone()).await.get("variables_move").is_none());
+    assert_eq!(WRITES.load(Ordering::SeqCst), 1, "asked once");
+    // Asked for: asked again; moved, and a deploy from the folder drops roll apps' copies.
+    REFUSE.store(false, Ordering::SeqCst);
+    let (st, m) = call(&w.api, "POST", &format!("{base}/variables/move"), None).await;
+    assert_eq!((st, &m["state"]), (StatusCode::OK, &json!("moved")), "{m}");
+    redeploy(base.clone(), id.clone()).await;
+    assert_eq!(call(&w.api, "GET", &format!("{base}/variables"), None).await.1["store"]["state"], "folder");
+    let password = KEYS.lock().iter().find(|k| k.0 == id && k.1 == "MYSQL_PASSWORD").map(|k| k.2.clone()).expect("moved");
+
+    // A service linked to it, and one referring to it set after the move, read the folder.
+    let (app, _) = image_service(&w, "blog", json!({"port": 80})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{app_id}/links/service/{id}"), Some(json!({}))).await.0, StatusCode::OK);
+    let app_base = format!("/v1/apps/services/{app_id}/environments/production");
+    call(&w.api, "PATCH", &format!("{app_base}/variables"), Some(json!({"set": {"WHO": "${{ db.MYSQL_USER }}", "FAKE_ECHO": "DATABASE_URL,WHO"}}))).await;
+    let d = redeploy(app_base, app_id).await;
+    let (_, body) = visit_deployment(&w, &host(&app["environments"][0]["url"]), d["id"].as_str().unwrap()).await;
+    assert_eq!(body["vars"]["DATABASE_URL"], format!("mysql://app:{password}@db.production.internal:3306/app"), "{body}");
+    assert_eq!(body["vars"]["WHO"], "app", "{body}");
+}
+
 /// Project secrets in an environment's values are shown only to whom roll secrets would show
 /// them: otherwise the reveal is a 403 naming them, never a partial answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

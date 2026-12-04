@@ -1792,11 +1792,12 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     deploy nobody started (a push, a schedule) doesn't. Refused (they may not write the folder
     outright: a rule that asks is refused there, never held; docs/permissions.md, "A deploy writes
     roll secrets as its caller"), the deploy says so and goes on with roll apps' sealed copies,
-    untouched. Sealed variables
+    untouched. The refusal is kept for that caller (a token's grant, a person, the operator), so
+    their next deploys don't ask again (no audit row or log line each time) until the variables
+    change or someone asks for the move (`POST …/variables/move`). Sealed variables
     become `sensitive` keys. What stays roll apps' own, with why: `${{ … }}` references (roll apps
-    fills them), `roll://` ones (they read roll secrets already), files, runtime-only ones, and one
-    another service's `${{ <this>.NAME }}` reads (it never reads this folder). No value goes
-    through a log, an error or an audit row: names only.
+    fills them), `roll://` ones (they read roll secrets already), files and runtime-only ones. No
+    value goes through a log, an error or an audit row: names only.
   - **After it**: the moved variables are read from the folder at once; roll apps' sealed copies
     stay (read by nothing) until an instance's variables next resolve from the folder, then
     they're deleted (`Store::confirm_move`). From then a plain variable set through roll apps (a
@@ -1810,11 +1811,18 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     pushes makes that sync delete what it pushed at its target (a Vercel project, AWS Secrets
     Manager). Deletion comes once roll secrets stops a deleted folder's syncs and keeps the
     target's values. `rolld/tests/secrets.rs::each_service_reads_its_own_folder_and_its_variables_move_there_as_the_caller`.
+  - **Read by other services**: a link to a template's database (MySQL's `DATABASE_URL` from its
+    `MYSQL_*`) and another service's `${{ <this>.NAME }}` read this service's own variables as its
+    deploy reads them: its folder (resolved as this service, audited as it), then roll apps' own
+    rows over it (`Apps::own_values`), never the environment's root or a closed environment's key
+    bound to hosts. A folder's `sensitive` key read by a reference seals the reference.
+    `api.rs::a_link_to_a_template_database_reads_its_credentials_after_they_move`.
   - **Links** (`DATABASE_URL` and the rest) are still roll apps' own links: they're next to become
     per-environment keys in the service's folder, as roll secrets' links are.
 - Reference variables (Railway's): a variable's value may hold `${{ VAR }}` (another of the
   environment's variables as it resolves: roll's, a link's, a secret, its own) or `${{ api.VAR }}`
-  (another service of the project in the same environment: its own variables, `PORT`,
+  (another service of the project in the same environment: its own variables, from its roll
+  secrets folder too once they moved, `PORT`,
   `ROLL_PRIVATE_HOST`, `ROLL_PUBLIC_URL`), filled in at each deploy one level deep (`refs.rs`).
   One naming nothing is empty, and the deploy's log says so; one naming a service the project
   doesn't have is refused when it's set. A reference reads another service's values, so setting
