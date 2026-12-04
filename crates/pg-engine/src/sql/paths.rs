@@ -5767,7 +5767,7 @@ impl Planner<'_, '_> {
             let trans = match &*p {
                 Plan::Agg { aggs, .. } => (
                     aggs.len(),
-                    aggs.iter().map(|a| parallel::agg_trans_space(a.def.sig.oid)).sum::<f64>(),
+                    aggs.iter().map(parallel::agg_call_space).sum::<f64>(),
                 ),
                 _ => (0, 0.0),
             };

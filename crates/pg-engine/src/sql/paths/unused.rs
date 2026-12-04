@@ -52,6 +52,17 @@ fn droppable(e: &Expr) -> bool {
     !srf && !matches!(e, Expr::Const(..) | Expr::Col(..)) && !volatile(e)
 }
 
+/// A query level's FROM is one table (preprocess_minmax_aggregates: a single RangeTblRef to a
+/// relation, an inheritance parent too, or a flattened UNION ALL), filtered or projected.
+fn one_table(p: &Plan) -> bool {
+    match p {
+        Plan::Scan(_) => true,
+        Plan::Filter { input, .. } | Plan::Project { input, .. } => one_table(input),
+        Plan::Append { inputs, .. } => inputs.iter().all(|c| one_table(c)),
+        _ => false,
+    }
+}
+
 impl Planner<'_, '_> {
     /// remove_unused_subquery_outputs on a query level's select list (its top projection,
     /// under a LIMIT, sort or row locking): an output nothing reads that isn't a sort or
@@ -188,6 +199,17 @@ impl Planner<'_, '_> {
                             })
                         })
                         .unwrap();
+                }
+                // No aggregate left to compute, no grouping, one table: the path
+                // preprocess_minmax_aggregates makes of a level whose aggregates are all
+                // MIN / MAX holds for none at all, and costs nothing: a Result, one row
+                // whatever the table holds, which is never read.
+                if let Plan::Agg { input: below, groups, sets: None, aggs } = &**input
+                    && groups.is_empty()
+                    && aggs.is_empty()
+                    && one_table(below)
+                {
+                    *take(input) = Plan::One;
                 }
             }
         }

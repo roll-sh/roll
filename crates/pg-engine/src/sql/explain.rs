@@ -550,6 +550,9 @@ struct ExNode {
     details: Vec<Detail>,
     /// The plan node whose counters these are.
     key: Option<usize>,
+    /// Where the executor counted this node apart from `key`'s node, when it did (a merge
+    /// join's Materialize: `HashJoinNode::merge_reads`).
+    counted_at: Option<usize>,
     /// The planner had to use it although its enable_* setting is off.
     disabled: bool,
     initplans: Vec<ExNode>,
@@ -17466,9 +17469,8 @@ impl Builder<'_, '_> {
         }
         self.num_exec = saved_num_exec;
         if let Some(t) = and_text(join_filter) {
-            // (Under ANALYZE, the pairs a nested loop's filter rejected.)
-            let removed = (method == JoinMethod::NestLoop).then_some(Removed::Scan(at));
-            n.add_qual("Join Filter", "Rows Removed by Join Filter", t, removed);
+            // (Under ANALYZE, the pairs the join's filter rejected.)
+            n.add_qual("Join Filter", "Rows Removed by Join Filter", t, Some(Removed::Scan(at)));
         }
         if material {
             let mut m = joins::material(&input(&r.node), &g);
@@ -17478,8 +17480,11 @@ impl Builder<'_, '_> {
                 m.startup = r.node.startup_cost;
                 m.total = r.node.total_cost + costs::CPU_OPERATOR_COST * r.node.rows;
             }
+            // (A merge join's Materialize returns the rows the join asked it for, some more
+            // than once: the executor counts it apart, at its input's key + 2.)
             let mut mn = ExNode {
                 key: r.node.key,
+                counted_at: r.node.key.map(|k| k + 2).filter(|_| method == JoinMethod::Merge),
                 rows: r.node.rows,
                 width: r.node.width,
                 cols: r.node.cols.clone(),
@@ -19370,7 +19375,7 @@ impl Render<'_> {
                 ..Default::default()
             });
         }
-        let s = self.stats(n.key)?;
+        let s = self.stats(n.counted_at).or_else(|| self.stats(n.key))?;
         // A plain partial aggregation under a Gather returns a row from each process that
         // runs it (the run here made one), and the Gather above gets them all.
         let partial_plain = |n: &ExNode| n.node_type == "Aggregate" && n.strategy == Some("Plain") && n.partial_mode == Some("Partial");
@@ -20025,7 +20030,8 @@ impl Render<'_> {
             }
         }
         if executed && matches!(n.node_type, "WindowAgg" | "Materialize") {
-            let rows = self.stats(n.key).map_or(0, |s| s.rows / s.loops.max(1));
+            let own = self.stats(n.counted_at).or_else(|| self.stats(n.key));
+            let rows = own.map_or(0, |s| s.rows / s.loops.max(1));
             let bytes = rows * (n.width as u64 + 40);
             let disk = bytes > (self.jg.work_mem * 1024.0) as u64;
             let kb = if disk {
@@ -20034,7 +20040,7 @@ impl Render<'_> {
                 17.max(bytes / 1024 + 9)
             };
             // (A Materialize or WindowAgg the executor counted as PostgreSQL's tuplestore.)
-            let ran = self.stats(n.key).and_then(|s| match n.node_type {
+            let ran = own.and_then(|s| match n.node_type {
                 "Materialize" => s.material,
                 _ => s.winstore.get(n.win_seq).copied().flatten(),
             });
