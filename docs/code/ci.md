@@ -262,8 +262,10 @@ Not done yet:
 
 ## Measured
 
-On ai-server, 2026-12-04: 36 cores shared with other tenants, load 50–62 during the run. Docker
-29.9 with runc (no gVisor), image `busybox:1.37`, a repo of 200 small files, debug build.
+On ai-server, 2026-12-04 at 23:05: 36 cores shared with other tenants, load 45–51 during the run.
+Docker 29.9 with runc (no gVisor), image `busybox:1.37`, a repo of 200 small files, debug build.
+Every warm sync starts with a scan of its slot, and every warm run waits for the after-job look
+at its runner before its result counts (see [Trust](#trust)).
 
 Method: `cargo test -p code-preview --test docker measure_cold_and_warm -- --ignored --nocapture`
 (`MEASURE_ROUNDS=10`). It runs one check (`echo hi`) two ways:
@@ -283,14 +285,17 @@ arms take turns:
 
 | | cold: median (min–max) | warm: median (min–max) |
 |---|---|---|
-| first output (n = 10 each) | 874 ms (572–1833) | 314 ms (120–1237) |
-| 20 checks (n = 3 each) | 34.9 s (26.3–36.9) | 10.4 s (5.9–11.8) |
+| first output (n = 10 each) | 612 ms (518–780) | 120 ms (100–221) |
+| 20 checks (n = 3 each) | 38.6 s (28.0–43.9) | 8.2 s (6.8–10.8) |
 
 The 70 warm runs synced 71 files in all: one changed file each, plus the first run's copy of the
 200-file tree.
 
-On a loaded host, most of a warm start is the `docker` CLI: about 150–250 ms per call at this
-load against about 70 ms for the same exec through the Engine API socket. A warm run makes one
-call to sync and start, and one more to scan after it. Moving the exec onto the socket (as roll
-apps' `runtime/engine.rs` does) is the next step down. Spread is wide on this machine: the
-foreign load moved run times by 3–4× between neighbouring runs of the same arm.
+An earlier run (before the scan moved into every sync and the after-job look became blocking) at
+load 50–62 measured 874 → 314 ms and 34.9 → 10.4 s. The two runs differ more by the machine's
+foreign load than by those changes. Load moved times by 3–4× between neighbouring runs of one arm.
+
+On a loaded host, most of a warm start is the `docker` CLI: about 150–250 ms per call at load 70+,
+against about 70 ms for the same exec through the Engine API socket. A warm run makes one call
+to scan, sync and start, and one more to look at the runner after the job. Moving the exec onto
+the socket (as roll apps' `runtime/engine.rs` does) is the next step down.

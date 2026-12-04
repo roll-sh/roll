@@ -761,6 +761,7 @@ impl Runtime {
             cache: Some(cache_name(&t.repo)),
             // The project limits what its previews' code reaches: the preview's own network.
             network: if t.egress == crate::settings::EgressRule::Roll && self.iso.name() == "docker" { Some(preview_network(preview, self.cfg.networks).await?) } else { None },
+            hardened: false,
         };
         // Hosts outside roll it may still reach: through the preview's egress proxy, the one way
         // out of its network (code that ignores the variables still can't get out).
