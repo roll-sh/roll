@@ -2062,6 +2062,44 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Bulk writes, round 38: the scan's runs and the row locks' places (2026-12-04, agent 351)
+
+HANDOFF "Bulk writes, round 38" has what changed and why. Lane C. Plain dist builds:
+- **b19**: `07e9cf2ece` (`cand/a351-13`), sha256 `7742c7d3...`.
+- **n38**: the candidate without `RowBatch::get` and `row_data_fast` always in line, `150be126...`.
+- **n39**: the candidate, `d632e6be...`.
+
+| | b19 | n38 | n39 | % (n39) |
+|---|---:|---:|---:|---:|
+| UPDATE half | 12.078 | 12.020-12.024 | 12.017-12.021 | -0.5 |
+| **DELETE a quarter, with its compaction** | **3.901** | **3.677** | **3.661** | **-6.2** |
+| of it the statement's thread (profile) | 1.639 | 1.414 | 1.398 | -14.7 |
+| the scan's plumbing a row (profile) | 0.306 | | 0.129 | -58 |
+| the batch's loop with its row locks (profile) | 0.327 | | 0.275 | -16 |
+| count after | 0.284 | 0.284 | 0.283 | -0.35 |
+| the whole script (two runs an arm) | 65.146 | 64.662 | 64.612 | -0.82 |
+| TPC-H's 22 once (three runs an arm) | 11.7205 | 11.7037 | 11.6845 | -0.31 |
+| range_scan_100 an operation | 296,024 | 291,630 | 289,648 | -2.2 |
+| secondary_lookup | 229,277 | 228,171 | 228,920 | -0.2 |
+| point_select | 42,735 | 42,570 | 42,358 | -0.9 |
+
+- The DELETE pairs ran in both orders, three of b19 / n38 and two of n38 / n39; each build gave
+  the same count every run.
+- The scan's plumbing is `each_keyed`, `next_plain`, `next_raw_ref`, `RowBatch::get`,
+  `row_data_fast`, the left-out row's closure, `ExecCtx::filtered` and `check` on b19, and
+  `each_keyed` alone on n39.
+- The batch's loop is `delete_batch` with `sizing::deleted_rows`, `KeySet::find` and the lock
+  table's `get` on b19, and `delete_batch_rows`, `hash_one` and `KeySet::find` on n39.
+- The whole script's steps, b19 / n39: `copy_out` -5.9%, `delete_quarter` -6.15%, `analyze`
+  -2.6%, `vacuum` -1.8%, `update_half` -0.5%, the rest level or lower (`CREATE INDEX` 2.211-2.229
+  on b19 and 2.208-2.216 on n39: a parallel build).
+- Rows, sums, ctid hashes, disk use, TPC-H's hashes and its 22 plans are equal.
+- The OLTP reads: 40,000 operations, b19 and n38 four runs each and n39 two, interleaved.
+  - Cycles an operation are within the base's own spread: range_scan_100 b19 427-488 k, n38
+    477-525 k, n39 456-472 k, at 2.4-3.5 foreign cores.
+  - This host's JCC erratum moves cycles with code layout, so the instruction counts decide.
+- TPC-H's cycles: b19 11.23-12.12, n39 11.99-12.40, at 1.8-3.2 and 2.8-3.3 foreign cores.
+
 ## Bulk writes, round 37: the statement's per-row work cut (2026-12-04, agent 351)
 
 HANDOFF "Bulk writes, round 37" has what changed and why, and corrects round 36's split of the

@@ -10635,6 +10635,91 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Bulk writes, round 38: a bulk DELETE's scan hands its batch's rows in a loop of its own; its row locks marked where they were put (agent 351)
+
+`cand/a351-15`: one code commit on origin's `8a3f298f87` and this section, measured on `cand/a351-13`'s
+head (`07e9cf2ece`, landed as `88b43ffedb`/`c7ff6ea822`). BENCH "Bulk writes, round 38" has the
+tables.
+
+**Where it went** (plain dist on `cand/a351-13`, `prof4.sh`; the statement's thread 1.639 G of the
+DELETE's 3.901):
+- Reading the rows: `zip_rows` 0.346, the scan's plumbing a row 0.306 (`each_keyed` 0.106,
+  `next_plain` 0.048, `RowBatch::get` 0.043, `next_raw_ref` 0.041, the left-out row's closure
+  0.019, `row_data_fast` 0.018, `ExecCtx::filtered` 0.016 and `check` 0.015), the kept rows'
+  record (`Left::batch`) 0.064.
+- The batch's loop with its row locks: 0.327. Of it the locks about 0.17: each row's key hashed
+  three times (the main table's look, the compact set's insert, the mark), each hash copying the
+  key's last bytes into a word by a call to memcpy; `KeySet::find` twice a row.
+
+**Built** (meaning, locks and stored bytes unchanged):
+- **The scan's runs.** After `each_keyed` hands out a row of the store's batch, the rows after it
+  in that batch are handed to the statement in a loop of its own, while the filter decides each
+  on its stored values: read in place, the batch's cursor moved past each, with no call of
+  `next_raw_ref` / `next_plain` a row. A row the filter can't decide so, the batch's last row (the
+  kept rows go to the rewrite before the batch is filled again) and the rows of a scan that does
+  more for each (heap order, a CLUSTER's kills) go `next_raw_ref`'s way as before.
+  - A row filtered out there isn't counted for EXPLAIN ANALYZE: `each_keyed` is never taken under
+    it.
+  - `RowBatch::get` and `row_data_fast` are always in line; the left-out row's record is a
+    function in line, not a closure called a row.
+- **The row locks marked where they were put.** `lock_rows_compact` records where each row's
+  entry is in the compact set (`Placed`: the set's layout and the offset), and
+  `mark_rows_modified_compact` tags it there, without hashing the key or looking it up again, and
+  finds the (sub)transaction's set once, not once a row.
+  - An entry stays where it was put until the set's arena is laid out again (`KeySet::grow`
+    dropping removed entries), which gives the set a new `epoch`, unique in the process: a place
+    of another layout or another set is looked up by its key, as before, and so is an entry taken
+    out since (put back elsewhere, or gone: then `mark_modified`'s way).
+  - The rows not marked there go `mark_modified`'s way after the others; each mark touches its
+    own row's hold alone, so the order doesn't matter.
+- **`FastHasher`'s last word.** A key's last 1-7 bytes are read by loads that may overlap the
+  bytes before them, not copied into a zeroed word by a call to memcpy: the same word, so the
+  same hash. Every executor hash table hashing byte keys takes it.
+- **`ExecCtx::check`** counts its tick in line; the look at cancellation and the deadline every
+  256th call is a cold function of its own.
+
+**Results** (plain dist, lane C; b19 = `07e9cf2ece`, `cand/a351-13`; n39 = the candidate; n38 =
+it without the two functions always in line):
+- **The bulk script.**
+  - The DELETE with its compaction: 3.901 → 3.661 G (−6.2%), the same every run (n38 3.677).
+  - The statement's thread: 1.639 → 1.398 G. The scan's plumbing a row 0.306 → 0.129, the
+    batch's loop with its locks 0.327 → 0.275.
+  - The UPDATE: 12.078 → 12.021 (−0.5%). The count after: 0.284 → 0.283.
+- **The whole script:** 65.146 → 64.612 (−0.82%, two runs an arm). `copy_out` −5.9% (its scan's
+  runs), `analyze` −2.6%, `vacuum` −1.8%, every other step level or lower. Rows, sums, ctid
+  hashes, disk use and the peak: equal (the peak within the base's own runs).
+- **TPC-H SF 0.1:** the 22 plans equal to the text and the costs. The 22 once, three runs an arm:
+  11.7205 → 11.6845 (−0.31%). Hashes equal.
+- **The OLTP reads** (40,000 operations; b19 four runs, n39 two, interleaved with n38):
+  range_scan_100 296,024 → 289,648 (−2.2%), secondary_lookup 229,277 → 228,920, point_select
+  42,735 → 42,358. Cycles an operation within the base's own spread (range_scan_100 b19
+  427-488 k, n39 456-472 k).
+
+Verification:
+- `txn::bulklocks::tests::keyset_matches_a_map` re-tags at the places keys were put, since taken
+  out, put back or laid out again, against a map. `exec::fasthash::tests::
+  tail_words_are_the_copied_bytes`: the last word read for keys of 1 to 40 bytes is the copied
+  one.
+- Debug: `compact_locks`, `stored_filters`, `big_tables bulk_delete`, `crash_bulk kill_`, and
+  `crash_random power_cut_at_every_point`.
+- `tools/crash-binary.py --kinds rewrite,...` on n38, 8 seeds (`--power drop` 6, `--power keep`
+  2): all ok; in seeds 2, 4 and 8 the rewrite went in before the kill.
+- `tools/quick-check.sh` (`QC_CHECKED=1`, `QC_TESTS="big_tables crash_bulk storage_linked_gc
+  disk_full"`) on the candidate on `8a3f298f87`: 498 tests in 26 binaries, the checked build too,
+  crash seeds 1-3 and both power-cut tests, regress 51,148 / 51,150, isolation 1,647 / 1,648 and
+  its pass with every row lock compact 87 / 87 specs, pg_dump_tap 14,609: all ok.
+
+**Left on the statement** (1.40 G):
+- `zip_rows` 0.35
+- the deletion runs' writing (`add_deletion` 0.14, their sort 0.044, `put_deletes_sorted` and
+  `BulkDels::put` 0.065)
+- the filter (`passes_ints` 0.12)
+- the batch's loop 0.22: the deletion entries about 0.12 (a row key and two index keys a row),
+  the locks' remaining look into the main table and insert about 0.1 (three hashes a row, now
+  about 45 instructions each)
+- the kept rows' record (`Left::batch`) 0.064
+- The index files' dead runs (−0.8 G) wait for the user.
+
 ## Bulk writes, round 37: the statement's rest by name, and its per-row work cut (agent 351)
 
 `cand/a351-13`: one code commit on origin's `802e070bce` and this section, measured on `2118c59d67` and on
