@@ -203,3 +203,36 @@ it("follows a view live from the URL: new documents arrive at the top, read with
   expect(JSON.stringify(bodies.at(-1))).toContain(`{"range":{"@timestamp":{"gte":${T - 10_000},"format":"epoch_millis"}}}`);
   expect(window.location.hash).toContain("live=1");
 });
+
+it("marks a burst Live couldn't read in full with a gap row that opens the range as ordinary Discover", async () => {
+  const user = userEvent.setup();
+  fakeCluster(() => []);
+  // After web-1, an endless burst: every page full, a millisecond apart, from a minute later down.
+  esRaw.mockImplementation(async (_id: string, _m: string, _path: string, sent: Record<string, unknown> | string) => {
+    const text = typeof sent === "string" ? sent : JSON.stringify(sent);
+    const body = JSON.parse(text) as { size: number };
+    let hits: unknown[];
+    let total = 1;
+    if (body.size === 0) [hits, total] = [[], 2400];
+    else if (!text.includes(`"gte":${T - 10_000}`)) hits = [doc("1", T, "web-1")];
+    else {
+      const after = /"search_after":\[(\d+),/.exec(text);
+      const top = after ? Number(after[1]) - 1 : T + 60_000;
+      hits = Array.from({ length: 100 }, (_, i) => doc(String(top - i), top - i, "burst"));
+    }
+    const value = { took: 1, hits: { total: { value: total, relation: "eq" }, hits } };
+    return { value, text: JSON.stringify(value) };
+  });
+  window.location.hash = "#discover?view=logs-web&tf=%40timestamp&range=15m&col=host&live=1";
+  render(<DiscoverTab cluster={cluster} onOpenConsole={vi.fn()} />);
+
+  expect(await screen.findByText("web-1")).toBeInTheDocument();
+  const gap = (await screen.findByText(/Lines not shown \(2,400 in that range\) between/, {}, { timeout: 4000 })).closest("tr")!;
+  // It sits between the burst's oldest row read and web-1 (DOM steps: role queries over 400 rows are slow).
+  expect(gap.previousElementSibling).toHaveTextContent("burst");
+  expect(gap.nextElementSibling).toHaveTextContent("web-1");
+
+  await user.click(within(gap).getByRole("button", { name: "Open in Discover" }));
+  await vi.waitFor(() => expect(window.location.hash).toMatch(new RegExp(`range=${T - 10_000}-\\d+`)));
+  expect(window.location.hash).not.toContain("live=1");
+});

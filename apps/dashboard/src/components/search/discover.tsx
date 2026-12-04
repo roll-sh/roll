@@ -38,13 +38,14 @@ import {
   type ViewField,
 } from "@/lib/search-discover";
 import { esJson, esRaw, formatCount, type SavedSearch, type SearchCluster, searchApi } from "@/lib/search-api";
-import { liveProblem } from "@/lib/search-tail";
+import { gapsAt, liveProblem } from "@/lib/search-tail";
 import { cellText, hitSortTexts, hitSources, nextSort, sortField, sourceCells, TIME_PRESETS, timeBuckets, timeFieldOf, type TimeBucket } from "@/lib/search-docs";
 import { Segmented } from "../redis/shared";
 import { btn, Connecting, input, pressable } from "../ui";
+import { confirmAction } from "../confirm-dialog";
 import { FieldChart } from "./discover-chart";
 import { ExportPanel } from "./discover-export";
-import { LiveBar, useHoldOnScrollAndHover, useLiveTail } from "./discover-live";
+import { GapRow, LiveBar, useHoldOnScrollAndHover, useLiveTail } from "./discover-live";
 import { RequestList, RequestsButton } from "./discover-requests";
 import { SavedSearches } from "./discover-saved";
 import { JsonDoc, TimeHistogram } from "./index-browser";
@@ -114,6 +115,7 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
   // Live mode (the URL's `live=1`): new documents as they come, instead of the range's pages.
   const [live, setLive] = useState(false);
   const [showExport, setShowExport] = useState(false);
+  const [exporting, setExporting] = useState(false);
   // The server renders in its own zone: the viewer's is read once mounted.
   const [zone, setZone] = useState("UTC");
 
@@ -367,7 +369,11 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
         </button>
         <button
           type="button"
-          onClick={() => setShowExport((v) => !v)}
+          onClick={async () => {
+            // Closing the panel cancels a running export: ask first.
+            if (showExport && exporting && !(await confirmAction("Cancel the export? What it has read so far isn't saved."))) return;
+            setShowExport((v) => !v);
+          }}
           disabled={!state.view || piped(state.mode) || state.timeField === undefined}
           className={btn}
           aria-pressed={showExport}
@@ -405,7 +411,12 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
       )}
 
       {showExport && state.view && !piped(state.mode) && state.timeField !== undefined && (
-        <ExportPanel state={state} total={!liveOn && result?.kind === "hits" ? result.total : undefined} search={(body) => searchHits(cluster.id, viewSearch(state.view, body).path, body).then((r) => r.hits)} />
+        <ExportPanel
+          state={state}
+          total={!liveOn && result?.kind === "hits" ? result.total : undefined}
+          search={(body) => searchHits(cluster.id, viewSearch(state.view, body).path, body).then((r) => ({ hits: r.hits, value: r.value }))}
+          onBusy={setExporting}
+        />
       )}
 
       {showRequest && request && (
@@ -433,7 +444,19 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
             }}
           />
           {liveOn && state.timeField && !context ? (
-            <LiveDocuments cluster={cluster} state={state} fields={fields ?? []} timeField={state.timeField} zone={zone} onSurround={setContext} onOpenConsole={onOpenConsole} />
+            <LiveDocuments
+              cluster={cluster}
+              state={state}
+              fields={fields ?? []}
+              timeField={state.timeField}
+              zone={zone}
+              onSurround={setContext}
+              onOpenRange={(range) => {
+                setLive(false);
+                setState((s) => ({ ...s, range }));
+              }}
+              onOpenConsole={onOpenConsole}
+            />
           ) : context && state.timeField ? (
             <Surrounding cluster={cluster} state={state} fields={fields ?? []} timeField={state.timeField} anchor={context} zone={zone} onBack={() => setContext(null)} onOpenConsole={onOpenConsole} />
           ) : (
@@ -517,8 +540,8 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
 
 /**
  * Live mode's documents (`useLiveTail`): the view's newest, new ones rising in at the top, the
- * last 500 kept. They hold still while the pointer is on them, the newest are scrolled away or a
- * document is open, and catch up when let go.
+ * last 500 kept, a row where lines are missing. They hold still while the pointer or the keyboard
+ * is on them, the newest are scrolled away or a document is open, and catch up when let go.
  */
 function LiveDocuments({
   cluster,
@@ -527,6 +550,7 @@ function LiveDocuments({
   timeField,
   zone,
   onSurround,
+  onOpenRange,
   onOpenConsole,
 }: {
   cluster: SearchCluster;
@@ -535,11 +559,16 @@ function LiveDocuments({
   timeField: string;
   zone: string;
   onSurround: (hit: Hit) => void;
+  /** A gap's range, as ordinary Discover. */
+  onOpenRange: (range: { gte: number; lt: number }) => void;
   onOpenConsole: (text: string) => void;
 }) {
   const nanos = fields.some((f) => f.name === timeField && f.types.includes("date_nanos"));
-  const search = useCallback((body: Record<string, unknown>) => searchHits(cluster.id, viewSearch(state.view, body).path, body).then((r) => r.hits), [cluster.id, state.view]);
-  const tail = useLiveTail<Hit>({ on: true, state, tf: timeField, nanos, search });
+  const search = useCallback((body: Record<string, unknown> | string) => searchHits(cluster.id, viewSearch(state.view, body).path, body).then((r) => r.hits), [cluster.id, state.view]);
+  const count = useCallback((body: Record<string, unknown>) => searchHits(cluster.id, viewSearch(state.view, body).path, body).then((r) => r.total?.value ?? 0), [cluster.id, state.view]);
+  const tail = useLiveTail<Hit>({ on: true, state, tf: timeField, nanos, search, count });
+  const gaps = useMemo(() => gapsAt(tail.rows, tail.gaps, timeField), [tail.rows, tail.gaps, timeField]);
+  const before = (key: string, span: number) => gaps.get(key)?.map((g) => <GapRow key={g.id} gap={g} span={span} zone={zone} onOpen={onOpenRange} />);
   const [open, setOpen] = useState<string | null>(null);
   const { hold } = tail;
   useEffect(() => hold("open", open !== null), [hold, open]);
@@ -554,12 +583,12 @@ function LiveDocuments({
         </p>
       )}
       {tail.status === "starting" && tail.rows.length === 0 && !tail.error ? (
-        <p className="px-5 py-6 text-[13px] text-subtle">
-          <span className="shimmer">Reading the newest documents…</span>
-        </p>
+        <div className="px-5 py-4">
+          <Connecting shape="lines" rows={3} label="Reading the newest documents" />
+        </div>
       ) : (
         <div {...handlers}>
-          <Documents cluster={cluster} state={state} fields={fields} hits={tail.rows} zone={zone} loading={false} open={open} onOpen={setOpen} fresh={tail.fresh} onSurround={onSurround} onOpenConsole={onOpenConsole} empty="Nothing in this range yet: new documents show up here as they arrive." />
+          <Documents cluster={cluster} state={state} fields={fields} hits={tail.rows} zone={zone} loading={false} open={open} onOpen={setOpen} fresh={tail.fresh} before={before} onSurround={onSurround} onOpenConsole={onOpenConsole} empty="Nothing in this range yet: new documents show up here as they arrive." />
         </div>
       )}
     </div>
@@ -942,6 +971,7 @@ function Documents({
   onOpen,
   mark,
   fresh,
+  before,
   empty,
   onSort,
   onRemoveColumn,
@@ -960,6 +990,8 @@ function Documents({
   mark?: string;
   /** Rows that just arrived (Live): they rise in. */
   fresh?: Set<string>;
+  /** Full-width rows before a row (Live's gaps), given the row's key and the column count. */
+  before?: (key: string, span: number) => ReactNode;
   /** What an empty table says. */
   empty?: string;
   /** Without it, the columns don't sort (the surrounding documents are in time order). */
@@ -1016,6 +1048,7 @@ function Documents({
             const isOpen = open === key;
             return (
               <Fragment key={key}>
+                {before?.(key, span)}
                 <tr
                   {...pressable(() => onOpen(isOpen ? null : key))}
                   aria-expanded={isOpen}

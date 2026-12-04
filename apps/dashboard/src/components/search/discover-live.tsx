@@ -1,39 +1,46 @@
 import { ArrowUp, Pause, Play } from "lucide-react";
-import { type PointerEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type FocusEvent, type PointerEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatCount } from "@/lib/search-api";
-import type { DiscoverState } from "@/lib/search-discover";
-import { afterPoll, hitKey, LIVE_ROWS, mergeTail, newestTime, startPace, tailBody, type TailHit, type TailPace } from "@/lib/search-tail";
+import { localTime, type DiscoverState } from "@/lib/search-discover";
+import { afterPoll, GAP_COUNT_MAX, hitKey, hitTime, LIVE_ROWS, mergeTail, newestTime, pollTail, startPace, type TailGap, type TailHit, type TailPace } from "@/lib/search-tail";
 import { btn } from "../ui";
 
-/** Why the rows hold still: the pointer is on them, the newest are scrolled away, a document is
- * open, or the viewer paused. */
-export type HoldReason = "hover" | "scroll" | "open" | "paused";
+/** Why the shown rows hold still (polling goes on): the pointer or the keyboard is on them, the
+ * newest are scrolled away, or a document is open. */
+export type HoldReason = "hover" | "focus" | "scroll" | "open";
+
+export type LiveGap = TailGap & { id: string };
+
+export type LiveStatus = "starting" | "live" | "hidden" | "paused" | "stopped" | "watching";
 
 export interface LiveTail<H> {
   /** The rows shown, newest first. */
   rows: H[];
   /** Rows that came with the last update (they rise in). */
   fresh: Set<string>;
+  /** Where lines may be missing among the rows shown. */
+  gaps: LiveGap[];
   /** New rows held back while the view holds still. */
   held: number;
-  status: "starting" | "live" | "hidden" | "stopped";
+  /** `paused`, `stopped` (nothing new for 15 minutes) and `watching` (an hour of following) don't poll. */
+  status: LiveStatus;
   error: string | null;
   /** The next poll's delay. */
   delay: number;
   holding: boolean;
-  /** The viewer's own pause (the bar's button). */
-  paused: boolean;
   hold: (reason: HoldReason, on: boolean) => void;
   /** Shows the held rows now (the button), whatever holds the view. */
   showHeld: () => void;
-  /** Starts again after Live stopped. */
-  restart: () => void;
+  /** Stops polling; `resume` catches up from the newest row shown. */
+  pause: () => void;
+  resume: () => void;
 }
 
 /**
- * Live mode's loop (`lib/search-tail.ts` decides each poll's body and pace): polls while `on` and
- * the tab is visible, keeps at most [`LIVE_ROWS`], and holds the shown rows still while anything
- * holds the view (new ones are counted, shown on release). A view change starts over.
+ * Live mode's loop (`lib/search-tail.ts` decides each poll and its pace): polls while `on`,
+ * running and the tab is visible, keeps at most [`LIVE_ROWS`] and the gaps among them, and holds
+ * the shown rows still while anything holds the view (new ones are counted, shown on release). A
+ * view change starts over; a pause, a hidden tab or a stop picks up from the newest row shown.
  */
 export function useLiveTail<H extends TailHit>({
   on,
@@ -41,34 +48,43 @@ export function useLiveTail<H extends TailHit>({
   tf,
   nanos,
   search,
+  count,
 }: {
   on: boolean;
   state: Pick<DiscoverState, "view" | "query" | "filters" | "range">;
   tf: string | null;
   nanos: boolean;
   /** One `_search` of the view (Discover's own request path). */
-  search: (body: Record<string, unknown>) => Promise<H[]>;
+  search: (body: Record<string, unknown> | string) => Promise<H[]>;
+  /** How many documents a `size: 0` search matches (a gap's count). */
+  count?: (body: Record<string, unknown>) => Promise<number>;
 }): LiveTail<H> {
   const [rows, setRows] = useState<H[]>([]);
   const [fresh, setFresh] = useState<Set<string>>(() => new Set());
+  const [gaps, setGaps] = useState<LiveGap[]>([]);
   const [held, setHeld] = useState(0);
-  const [status, setStatus] = useState<LiveTail<H>["status"]>("starting");
+  const [status, setStatus] = useState<LiveStatus>("starting");
+  const [running, setRunning] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [delay, setDelay] = useState(0);
   const [reasons, setReasons] = useState<ReadonlySet<HoldReason>>(() => new Set());
-  const [round, setRound] = useState(0);
   const all = useRef<H[]>([]);
+  const allGaps = useRef<LiveGap[]>([]);
   const shown = useRef<H[]>([]);
+  const seeded = useRef(false);
   const holding = reasons.size > 0;
   const holdingRef = useRef(holding);
   holdingRef.current = holding;
   const searchRef = useRef(search);
   searchRef.current = search;
+  const countRef = useRef(count);
+  countRef.current = count;
 
   const show = useCallback((first: boolean) => {
     const before = new Set(shown.current.map(hitKey));
     shown.current = all.current;
     setRows(all.current);
+    setGaps(allGaps.current);
     setFresh(first ? new Set() : new Set(all.current.map(hitKey).filter((k) => !before.has(k))));
     setHeld(0);
   }, []);
@@ -80,17 +96,24 @@ export function useLiveTail<H extends TailHit>({
 
   useEffect(() => {
     if (!on || !tf) return;
-    let live = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let asleep = false;
-    let first = true;
     all.current = [];
+    allGaps.current = [];
     shown.current = [];
+    seeded.current = false;
     setRows([]);
+    setGaps([]);
     setFresh(new Set());
     setHeld(0);
     setError(null);
     setStatus("starting");
+    setRunning(true);
+  }, [on, key, tf]);
+
+  useEffect(() => {
+    if (!on || !tf || !running) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let asleep = false;
     let pace: TailPace = startPace(Date.now());
     const tick = async () => {
       if (!live) return;
@@ -101,14 +124,18 @@ export function useLiveTail<H extends TailHit>({
       }
       let outcome: "new" | "quiet" | "error";
       try {
-        const got = await searchRef.current(tailBody(view.current, tf, newestTime(all.current, tf), nanos));
+        const first = !seeded.current;
+        const r = await pollTail(view.current, tf, newestTime(all.current, tf), nanos, searchRef.current, countRef.current);
         if (!live) return;
-        const m = mergeTail(all.current, got, tf, LIVE_ROWS);
+        const m = mergeTail(all.current, r.hits, tf, LIVE_ROWS);
         all.current = m.rows;
+        // A gap stays while a row older than it is kept.
+        const oldest = all.current.reduce((n, h) => Math.min(n, hitTime(h, tf)), Infinity);
+        allGaps.current = [...allGaps.current, ...(r.gap ? [{ ...r.gap, id: `gap:${r.gap.from}:${r.gap.to}` }] : [])].filter((g) => oldest < g.to);
         outcome = m.fresh.length ? "new" : "quiet";
+        seeded.current = true;
         if (first || !holdingRef.current) show(first);
         else if (m.fresh.length) setHeld((n) => Math.min(n + m.fresh.length, LIVE_ROWS));
-        first = false;
         setError(null);
         setStatus("live");
       } catch (e) {
@@ -117,15 +144,16 @@ export function useLiveTail<H extends TailHit>({
         setError(e instanceof Error ? e.message : String(e));
       }
       const next = afterPoll(pace, outcome, Date.now());
-      if (!next) {
-        setStatus("stopped");
+      if ("stop" in next) {
+        setRunning(false);
+        setStatus(next.stop === "quiet" ? "stopped" : "watching");
         return;
       }
       pace = next;
       setDelay(next.delay);
       timer = setTimeout(tick, next.delay);
     };
-    // Back from a hidden tab: a poll at once, the idle clock from now.
+    // Back from a hidden tab: a poll at once (it catches up from the newest row), the clocks from now.
     const onVisible = () => {
       if (document.visibilityState === "hidden" || !asleep) return;
       asleep = false;
@@ -141,7 +169,7 @@ export function useLiveTail<H extends TailHit>({
     };
     // `key` stands for the view; `state` is read through `view`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [on, key, round, show]);
+  }, [on, key, running, show]);
 
   // Released: the rows that came meanwhile.
   useEffect(() => {
@@ -161,22 +189,27 @@ export function useLiveTail<H extends TailHit>({
   return {
     rows,
     fresh,
+    gaps,
     held,
     status,
     error,
     delay,
     holding,
-    paused: reasons.has("paused"),
     hold,
     showHeld: () => show(false),
-    restart: () => setRound((n) => n + 1),
+    pause: () => {
+      setRunning(false);
+      setStatus("paused");
+    },
+    resume: () => setRunning(true),
   };
 }
 
 /**
  * Holds the tail while the newest rows are scrolled out of sight (the marker above the table has
- * gone off the top of the viewport; a table below the fold doesn't hold it) and while the pointer
- * (a mouse, not a touch) is over the rows. Returns the marker's ref and the rows' handlers.
+ * gone off the top of the viewport; a table below the fold doesn't hold it), while the pointer
+ * (a mouse, not a touch) is over the rows, and while the keyboard's focus is in them. Returns the
+ * marker's ref and the rows' handlers.
  */
 export function useHoldOnScrollAndHover(hold: (reason: HoldReason, on: boolean) => void) {
   const [marker, setMarker] = useState<HTMLElement | null>(null);
@@ -193,52 +226,85 @@ export function useHoldOnScrollAndHover(hold: (reason: HoldReason, on: boolean) 
     () => ({
       onPointerEnter: (e: PointerEvent) => e.pointerType === "mouse" && hold("hover", true),
       onPointerLeave: (e: PointerEvent) => e.pointerType === "mouse" && hold("hover", false),
+      onFocus: () => hold("focus", true),
+      onBlur: (e: FocusEvent) => {
+        if (!(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))) hold("focus", false);
+      },
     }),
     [hold],
   );
   return { marker: setMarker, handlers };
 }
 
-/** Above the live rows: what Live follows, its pace, and the held rows. */
+/** What the bar's live region says: only Live's state, never its pace, so it speaks on a change. */
+function stateText(tail: Pick<LiveTail<unknown>, "status" | "holding">): string {
+  switch (tail.status) {
+    case "starting":
+      return "Starting";
+    case "hidden":
+      return "Waiting while the tab is hidden";
+    case "paused":
+      return "Paused";
+    case "stopped":
+      return "Stopped: nothing new for 15 minutes";
+    case "watching":
+      return "Paused after an hour. Still watching?";
+    default:
+      return tail.holding ? "Holding still while you read" : "Following";
+  }
+}
+
+/** Above the live rows: what Live follows, its state and pace, what it costs, and the held rows. */
 export function LiveBar<H>({ tail, tf }: { tail: LiveTail<H>; tf: string }) {
-  const secs = (ms: number) => `${(ms / 1000).toFixed(ms % 1000 ? 1 : 0)} s`;
-  const state =
-    tail.status === "stopped"
-      ? "Stopped: nothing new for 15 minutes"
-      : tail.status === "hidden"
-        ? "Waiting while the tab is hidden"
-        : tail.status === "starting"
-          ? "Starting"
-          : tail.paused
-            ? "Paused"
-            : tail.holding
-              ? "Holding still while you read"
-            : `Every ${secs(tail.delay || 1500)}`;
+  const polling = tail.status === "live" || tail.status === "starting" || tail.status === "hidden";
+  const following = tail.status === "live" && !tail.holding;
   return (
-    <div className="flex flex-wrap items-center gap-3 border-b border-line px-5 py-2.5 text-[12px] text-muted" aria-label="Live">
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line px-5 py-2.5 text-[12px] text-muted" aria-label="Live">
       <span className="inline-flex items-center gap-1.5 text-fg">
-        <i className={`size-1.5 rounded-full ${tail.status === "live" && !tail.holding ? "pulse-dot bg-accent" : "bg-subtle"}`} aria-hidden />
+        <i className={`size-1.5 rounded-full ${following ? "pulse-dot bg-accent" : "bg-subtle"}`} aria-hidden />
         Live
       </span>
-      <span className="min-w-0 truncate">
-        New documents by <span className="font-mono">{tf}</span>, newest first, the last {formatCount(LIVE_ROWS)} kept · <span aria-live="polite">{state}</span>
+      <span className="min-w-0">
+        New documents by <span className="font-mono">{tf}</span>, newest first, the last {formatCount(LIVE_ROWS)} kept · <span aria-live="polite">{stateText(tail)}</span>
+        {following && tail.delay > 0 && <span className="text-subtle"> · every {Math.max(1, Math.round(tail.delay / 1000))} s</span>}
       </span>
+      <span className="text-[11px] text-subtle">Live keeps this cluster awake</span>
       <span className="ml-auto flex items-center gap-1.5">
         {tail.held > 0 && (
           <button type="button" onClick={tail.showHeld} className={`${btn} rise text-accent`}>
             <ArrowUp className="size-3.5" strokeWidth={1.5} /> {formatCount(tail.held)} new
           </button>
         )}
-        {tail.status === "stopped" ? (
-          <button type="button" onClick={tail.restart} className={btn}>
-            <Play className="size-3.5" strokeWidth={1.5} /> Follow again
+        {polling ? (
+          <button type="button" onClick={tail.pause} className={btn} title="Stop reading the cluster until you resume">
+            <Pause className="size-3.5" strokeWidth={1.5} /> Pause
           </button>
         ) : (
-          <button type="button" onClick={() => tail.hold("paused", !tail.paused)} className={btn} aria-pressed={tail.paused}>
-            {tail.paused ? <Play className="size-3.5" strokeWidth={1.5} /> : <Pause className="size-3.5" strokeWidth={1.5} />} {tail.paused ? "Resume" : "Pause"}
+          <button type="button" onClick={tail.resume} className={btn} title="Read on from the newest row shown">
+            <Play className="size-3.5" strokeWidth={1.5} /> Resume
           </button>
         )}
       </span>
     </div>
+  );
+}
+
+/** A gap among the live rows: lines between two times a poll couldn't read in full (a burst past
+ * its pages, or a long pause), with the range opened as ordinary Discover. */
+export function GapRow({ gap, span, zone, onOpen }: { gap: LiveGap; span: number; zone: string; onOpen: (range: { gte: number; lt: number }) => void }) {
+  const n = gap.count;
+  return (
+    <tr className="border-b border-line bg-panel-2/40">
+      <td colSpan={span} className="px-4 py-1.5 font-sans text-[12px] text-muted">
+        <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span>
+            Lines not shown{n !== null ? ` (${formatCount(n)}${n >= GAP_COUNT_MAX ? "+" : ""} in that range)` : ""} between <span className="font-mono text-fg">{localTime(gap.from, zone)}</span> and <span className="font-mono text-fg">{localTime(gap.to, zone)}</span>
+          </span>
+          <button type="button" onClick={() => onOpen({ gte: Math.floor(gap.from), lt: Math.floor(gap.to) + 1 })} className="text-accent hover:underline">
+            Open in Discover
+          </button>
+        </span>
+      </td>
+    </tr>
   );
 }

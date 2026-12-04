@@ -6,13 +6,20 @@
  * who can see Discover can export it; the console's point in time is the cluster admin's). They
  * follow each other with `search_after` on the table's order, then the time field, then `_doc`,
  * the sort values sent back as the cluster's own text (a `date_nanos` past 2^53 stays exact).
- * The range is pinned when the export starts (`lt` its start), so documents written meanwhile
- * don't shift the pages. Without a point in time `_doc` is per shard: two documents of one time
- * and one `_doc` number on different shards can lose the second at a page's edge (as Surrounding
- * documents can). A view without a time field pages by `from`, to the cluster's 10,000.
+ *
+ * The range is pinned on the cluster's clock, never the browser's: the first page reads the view's
+ * own range (`now-15m` up to `now`) and resolves the same date math in a `date_range` aggregation;
+ * later pages read between those two numbers, so documents written meanwhile don't shift the pages.
+ *
+ * Without a point in time `_doc` is per shard and a merge renumbers it, so a strict page edge can
+ * skip or repeat documents that tie on the values before it. Each page starts at its edge
+ * inclusively (`_doc` -1: every tie again) and drops the ties already written; a page that is all
+ * written ties goes on strictly after them. A view without a time field pages by `from` (then
+ * `_doc`), to the cluster's 10,000.
  */
 import { formatJson, sourceCells, type TableSort } from "./search-docs";
-import { rangeBounds, timeValue, viewQuery, type DiscoverState } from "./search-discover";
+import { edgeAfter, tieOf, timeValue, viewQuery, type DiscoverState } from "./search-discover";
+import { hitKey } from "./search-tail";
 
 export type ExportFormat = "csv" | "ndjson";
 
@@ -34,7 +41,19 @@ export interface ExportHit {
   fields?: Record<string, unknown[]>;
 }
 
+/** A page's answer: its hits, and the parsed response (the first page's `pin` aggregation). */
+export interface ExportPage {
+  hits: ExportHit[];
+  value?: unknown;
+}
+
 type View = Pick<DiscoverState, "view" | "query" | "filters" | "range" | "timeField" | "columns" | "sort">;
+
+/** The range every page after the first reads, as the cluster resolved it (epoch milliseconds). */
+export interface ExportPin {
+  gte?: number;
+  lte: number;
+}
 
 /** The columns a file has: the time field (UTC, ISO 8601), then the chosen columns, or the
  * whole document (`_source`) when none is chosen. */
@@ -48,46 +67,78 @@ function exportSort(sort: TableSort | null, tf: string): unknown[] {
 }
 
 /**
- * The body of the page after `after` (the last hit's sort text; `null`: the first page). A view
- * without a time field takes `from` instead. The range is the one the export started with, ending
- * at `started`.
+ * The body of a page: after `after` (a sort text; `null` for the first page), or at `from` for a
+ * view without a time field. With no `pin` yet, the view's own range up to `now`, and (for a range
+ * up to now) the `pin` aggregation that says what the cluster took those to be; with one, its
+ * numbers.
  */
-export function exportBody(s: View, started: number, page: { after: string | null; from: number }, size = EXPORT_PAGE): Record<string, unknown> | string {
+export function exportBody(s: View, pin: ExportPin | null, page: { after: string | null; from: number }, size = EXPORT_PAGE): Record<string, unknown> | string {
   const tf = s.timeField;
-  const b = tf ? rangeBounds(s.range, started) : {};
-  const bound = tf ? [{ range: { [tf]: { ...(b.gte !== undefined ? { gte: b.gte } : {}), lt: b.lt ?? started, format: "epoch_millis" } } }] : [];
-  // The pinned bound replaces the view's own (`now-15m` would move).
-  const query = viewQuery({ ...s, range: { last: null } }, bound);
   const source = s.columns.length ? s.columns : true;
-  if (!tf) return { query, from: page.from, size, _source: source, track_total_hits: false, ...(s.sort ? { sort: [{ [s.sort.field]: { order: s.sort.order, missing: "_last" } }] } : {}) };
-  const body = { query, size, sort: exportSort(s.sort, tf), _source: source, fields: timeValue(tf), track_total_hits: false };
+  if (!tf) {
+    const sort = [...(s.sort ? [{ [s.sort.field]: { order: s.sort.order, missing: "_last" } }] : []), "_doc"];
+    return { query: viewQuery(s), from: page.from, size, _source: source, sort, track_total_hits: false };
+  }
+  const relative = !("gte" in s.range);
+  const query = pin
+    ? viewQuery({ ...s, range: { last: null } }, [{ range: { [tf]: { ...(pin.gte !== undefined ? { gte: pin.gte } : {}), lte: pin.lte, format: "epoch_millis" } } }])
+    : viewQuery(s, relative ? [{ range: { [tf]: { lte: "now" } } }] : []);
+  const last = "last" in s.range ? s.range.last : null;
+  const aggs = !pin && relative ? { aggs: { pin: { date_range: { field: tf, format: "epoch_millis", ranges: [{ ...(last ? { from: `now-${last}` } : {}), to: "now" }] } } } } : {};
+  const body = { query, size, sort: exportSort(s.sort, tf), _source: source, fields: timeValue(tf), track_total_hits: false, ...aggs };
   if (page.after === null) return body;
   // `search_after` goes first, so the first `"search_after":0` in the text is its own; a function,
   // so a `$` in the sort text is never read as a replacement pattern.
   return JSON.stringify({ search_after: 0, ...body }).replace('"search_after":0', () => `"search_after":${page.after}`);
 }
 
+/** The first page's `pin` aggregation as numbers, or `null` when it has none. */
+export function pinOf(value: unknown): ExportPin | null {
+  const b = (value as { aggregations?: { pin?: { buckets?: { from?: number; to?: number }[] } } } | null)?.aggregations?.pin?.buckets?.[0];
+  return b && typeof b.to === "number" ? { ...(typeof b.from === "number" ? { gte: b.from } : {}), lte: b.to } : null;
+}
+
 /**
- * The export's pages: each search's hits as they come, until a short page, the cap, or (by
- * `from`) the cluster's window. `stop()` is asked between pages (a cancel).
+ * The export's pages: each search's hits as they come (ties already written dropped), until a
+ * short page, the cap, or (by `from`) the cluster's window. `stop()` is asked between pages (a
+ * cancel).
  */
-export async function* exportPages(s: View, search: (body: Record<string, unknown> | string) => Promise<ExportHit[]>, opts: { started: number; max?: number; page?: number; stop?: () => boolean }): AsyncGenerator<ExportHit[]> {
+export async function* exportPages(s: View, search: (body: Record<string, unknown> | string) => Promise<ExportPage>, opts: { max?: number; page?: number; stop?: () => boolean } = {}): AsyncGenerator<ExportHit[]> {
   const max = opts.max ?? EXPORT_MAX_ROWS;
   const size = opts.page ?? EXPORT_PAGE;
-  let after: string | null = null;
+  let pin: ExportPin | null = null;
+  // The last hit written, and the ones written that tie with it.
+  let last: string | null = null;
+  let tie = new Set<string>();
+  let strict = false;
   let from = 0;
   let rows = 0;
   while (rows < max && !opts.stop?.()) {
     if (!s.timeField && from >= EXPORT_FROM_MAX) return;
     const want = Math.min(size, max - rows, s.timeField ? Infinity : EXPORT_FROM_MAX - from);
-    const hits = await search(exportBody(s, opts.started, { after, from }, want));
-    if (hits.length === 0) return;
+    const after = last === null ? null : strict ? last : (edgeAfter(last, -1) ?? last);
+    const r = await search(exportBody(s, pin, { after, from }, want));
+    if (last === null) pin = pinOf(r.value);
+    const hits = r.hits.filter((h) => !tie.has(hitKey(h))).slice(0, max - rows);
+    if (hits.length === 0) {
+      // Only ties already written: on strictly after them, once.
+      if (r.hits.length < want || strict || !s.timeField) return;
+      strict = true;
+      continue;
+    }
+    strict = false;
     rows += hits.length;
     yield hits;
-    if (hits.length < want) return;
-    from += hits.length;
-    after = hits[hits.length - 1].sortText ?? null;
-    if (s.timeField && after === null) return;
+    if (r.hits.length < want) return;
+    from += r.hits.length;
+    const end = hits[hits.length - 1].sortText ?? null;
+    if (s.timeField && end === null) return;
+    if (end !== null) {
+      const t = tieOf(end);
+      if (last === null || tieOf(last) !== t) tie = new Set();
+      for (const h of hits) if (h.sortText && tieOf(h.sortText) === t) tie.add(hitKey(h));
+    }
+    last = end;
   }
 }
 
@@ -111,9 +162,10 @@ function isoTime(h: ExportHit, tf: string): string {
   return Number.isFinite(t) ? new Date(Math.floor(t)).toISOString() : "";
 }
 
-/** The file's first line: a CSV header (NDJSON has none). */
+/** The file's start: a CSV header after a UTF-8 byte order mark (so Excel reads it as UTF-8);
+ * NDJSON has none. A header may start with `@` (ECS's `@timestamp`), unless it reads as a call. */
 export function exportHeader(format: ExportFormat, columns: string[]): string {
-  return format === "csv" ? `${columns.map((c) => csvField(c, /^[=+\-\t\r]/)).join(",")}\r\n` : "";
+  return format === "csv" ? `\uFEFF${columns.map((c) => csvField(c, /^([=+\-\t\r]|@.*\()/)).join(",")}\r\n` : "";
 }
 
 /**
@@ -135,7 +187,7 @@ export function exportLine(format: ExportFormat, h: ExportHit, s: Pick<View, "ti
   return `{${parts.join(",")}}\n`;
 }
 
-/** The file's name: the view, the export's start (UTC), the format. */
+/** The file's name: the view, when the export started (UTC, the browser's clock), the format. */
 export function exportName(view: string, started: number, format: ExportFormat): string {
   const safe = view.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 80) || "discover";
   return `${safe}-${new Date(started).toISOString().slice(0, 19).replace(/:/g, "")}Z.${format}`;
