@@ -541,6 +541,8 @@ struct Derived {
     /// The planner's settings (`paths::Gucs::read`, `parallel::ParCfg::read`), read on first
     /// use: every planning pass and cost estimate asks for them.
     planner: std::sync::OnceLock<(crate::sql::paths::Gucs, crate::sql::paths::parallel::ParCfg)>,
+    /// The joins' settings (`joins::JoinGucs::read`), read on first use as `planner` is.
+    joins: std::sync::OnceLock<crate::sql::joins::JoinGucs>,
     /// parallel_leader_participation off: a Gather's part runs in the workers alone, whose
     /// locks end with them (`exec::parallel_part`).
     workers_alone: bool,
@@ -1438,6 +1440,15 @@ impl Settings {
         self.derived().planner.get_or_init(|| read(self))
     }
 
+    /// The joins' settings as `read` gives them from these settings, read once per
+    /// generation.
+    pub(crate) fn join_gucs(
+        &self,
+        read: impl FnOnce(&Settings) -> crate::sql::joins::JoinGucs,
+    ) -> crate::sql::joins::JoinGucs {
+        *self.derived().joins.get_or_init(|| read(self))
+    }
+
     fn derived(&self) -> &Derived {
         self.derived.0.get_or_init(|| {
             static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1478,6 +1489,7 @@ impl Settings {
                     .to_string(),
                 path_memo: PathMemo::default(),
                 planner: std::sync::OnceLock::new(),
+                joins: std::sync::OnceLock::new(),
                 default_txn: (
                     self.get_str("default_transaction_isolation")
                         .and_then(crate::txn::Isolation::parse)
