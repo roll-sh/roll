@@ -2091,6 +2091,7 @@ impl Apps {
             }
             self.logs.delete(&format!("build:{}", d.id)).await;
         }
+        self.deps.builder.forget_service(id).await;
         let sid = id.to_string();
         let domains = self.db(move |s| s.custom_domains_of(&sid, None)).await?;
         let sid = id.to_string();
