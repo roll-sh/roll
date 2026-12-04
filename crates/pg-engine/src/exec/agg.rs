@@ -3022,6 +3022,16 @@ impl AggNode {
                 });
                 return Ok(idx);
             }
+            // (By the keys' order-preserving bytes where every key encodes (`fastsort`, as the
+            // groups under a DISTINCT aggregate above and a Sort node's rows): the quicksort's
+            // order below whenever no two groups' sort keys compare equal, and the quicksort
+            // itself over the bytes where two do (the input sorted on some of the keys). TPC-H
+            // q10's 40,162 groups by (c_custkey, n_name) cost 0.11 G through `compare_values`,
+            // 2.5% of the query.)
+            let by: Vec<SortKey> = sk.iter().map(|(_, k)| k.clone()).collect();
+            if let Some(order) = super::fastsort::order_with(n, &by, |g, k| &keys[g].0[sk[k].0], |_, _| false, None) {
+                return Ok(order);
+            }
             let mut f = |a: &usize, b: &usize| -> Result<Ordering> {
                 for (i, k) in &sk {
                     match super::nodes::compare_values(&keys[*a].0[*i], &keys[*b].0[*i], k, ctx)? {
