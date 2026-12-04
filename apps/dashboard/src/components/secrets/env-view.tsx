@@ -889,7 +889,11 @@ function SecretRow({
             </span>
           )}
           {s.tags.map((t) => (
-            <span key={t} className="shrink-0 rounded border border-line-2 px-1 font-mono text-[10px] text-subtle">
+            <span
+              key={t}
+              className="shrink-0 rounded border border-line-2 px-1 font-mono text-[10px] text-subtle"
+              title={t === "no-inherit" ? "Kept to this environment: an environment based on it doesn't inherit it" : undefined}
+            >
               {t}
             </span>
           ))}

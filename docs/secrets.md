@@ -1170,7 +1170,8 @@ roll previews (docs/previews.md) makes one environment per change or pull reques
 environment is a first-class kind, built to be cheap:
 
 - It has a **base** (a standard environment, e.g. `staging`). It stores only its overrides: a key it
-  doesn't set is read from the base, at the same path, at read time. Creating one copies nothing, so
+  doesn't set is read from the base, at the same path, at read time, except one tagged `no-inherit`
+  ("Keys kept to their environment"). Creating one copies nothing, so
   creating or deleting hundreds is a few rows each.
 - It carries **labels** (`{"change": "chg_42", "pr": "117"}`, keys and values of `[a-z0-9_.-]`, up
   to 16) and an optional **expiry**. It is deleted when it expires (its leases are revoked first),
@@ -1875,7 +1876,12 @@ A link is `{kind, ref, field, mode, options}`:
   credential, stores it as the secret's value (encrypted, versioned), and can **rotate** it, on
   demand or every `rotate_days`. Rotation issues a new credential, makes it the current version, and
   revokes the previous one after `grace_minutes` (default 60), so running services have time to
-  pick up the new value. With `rotate_window` (as AWS Secrets Manager's schedule window: `"sun
+  pick up the new value. A product that knows every consumer runs on the new one (roll apps, once
+  its instances have restarted) ends the previous version sooner, in process
+  (`Secrets::retire_previous_now`, no route): as the maker of what asks, with a rotation's `write`,
+  it makes that version's retirement due now and revokes it after its transaction. Any key holding
+  the credential names it (a pair's either key), the current version is refused (400), asking again
+  changes nothing, and the audit row (`secrets.rotate`) names the key only. With `rotate_window` (as AWS Secrets Manager's schedule window: `"sun
   02:00-04:00"`, `"mon,thu 22:00-01:00"`, `"daily 03:00-05:00"`; UTC, at least an hour, ending past
   midnight on the next day), a due rotation waits for the window to open and runs inside it, so a
   credential changes only when you expect it to; `next_due` says when that is. A window goes with
@@ -4207,6 +4213,23 @@ it.
   read it.
 - A key is `plain` or `sensitive`, never both (400). Sensitive is for good, so a sensitive key never
   becomes plain, and a promote that carries `plain` onto a sensitive key drops it.
+
+### Keys kept to their environment (no-inherit)
+
+A key tagged `no-inherit` (`roll secrets set DB_URL … --tag no-inherit`) stays in its environment:
+an environment based on this one (an ephemeral environment's base, "Ephemeral environments") doesn't
+inherit it, as if the base didn't have it. roll apps keeps a service's links (`/services/<id>`) this
+way, so a preview based on production never gets production's credentials through the base.
+- It's left out where a read follows the base, before anything is read, issued or decrypted for it,
+  so values, resolves, reveals, digests, listings, syncs and exports of the based environment all
+  agree. A person's own value over the key is kept to the environment too.
+- It only narrows who reads the key, so any writer may set it.
+- It's for good, like `sensitive`: only deleting the key takes it off. A write or a batch that
+  drops the tag is refused (400), and a promote or a product's chosen tags carry it over.
+- **Imports keep their own rules:** a folder that imports this one still gets the key. An import
+  is a choice made where both folders are readable (a reader never gets a key through an import
+  of a folder it couldn't read), and another project's share carries only stored values, never a
+  link or a reference. To keep a key out of an import, keep it out of the imported folder.
 ### Encryption keys
 Encryption as a service, as Vault's Transit engine and Infisical's KMS give: an app sends data and
 gets ciphertext back under a named key that never leaves roll, so it can keep encrypted fields (card
