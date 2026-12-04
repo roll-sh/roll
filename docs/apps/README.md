@@ -470,6 +470,9 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   - BuildKit's S3 cache works with roll storage as it is: path-style requests, SigV4 with a
     session token, HEAD, multipart uploads and its touch of what exists. Nothing was missing, so
     no registry fallback was needed.
+  - **When storage is down**, builds go on without the cache. BuildKit skips a cache it can't
+    read, a failed write is ignored (`ignore-error`), and a build whose session can't be minted
+    or handed over leaves the cache out. Tried with an endpoint that refuses: the build exited 0.
 
   `api.rs::a_layer_caches_session_reaches_only_its_own_projects_prefix`,
   `api.rs::a_closed_build_never_gets_the_layer_cache`,

@@ -2406,8 +2406,20 @@ impl Builder for DockerBuilder {
                 // apart ([`hand_session`]), never in the cache's attributes, which BuildKit keeps
                 // in its builds' history, nor argv; the CLI reads no AWS credentials of its own
                 // (buildx would add them to those attributes).
-                if let Some(r) = &job.remote_layers {
-                    hand_session(&e.builder, &r.grant).await.context("the layer cache's session")?;
+                // Storage being down never fails a build: BuildKit skips a cache it can't read
+                // and `ignore-error` a write it can't make; a session it can't be handed skips
+                // the cache.
+                let layers = match &job.remote_layers {
+                    Some(r) => match hand_session(&e.builder, &r.grant).await {
+                        Ok(()) => Some(r),
+                        Err(err) => {
+                            log.line(format!("the layer cache's session couldn't reach the builder ({err:#}): this build reads only this node's layers"));
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                if let Some(r) = layers {
                     let g = &r.grant;
                     let at = |names: &str| format!("type=s3,endpoint_url={},use_path_style=true,region={},bucket={},prefix={},name={names}", g.endpoint, g.region, g.bucket, g.prefix);
                     for name in &r.import {
