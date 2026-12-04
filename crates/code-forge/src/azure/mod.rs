@@ -9,7 +9,7 @@
 //! What Azure can't answer stays unanswered rather than guessed: who can push (permissions are
 //! ACLs on security namespaces, evaluated only for the caller), so every author is outside; and
 //! issues, which live in Azure Boards per project rather than per repository (the doc says what
-//! turning them on would take). Webhooks are service hook subscriptions: [`hooks`].
+//! turning them on would take). Webhooks are service hook subscriptions (`hooks.rs`).
 
 mod hooks;
 mod wire;
@@ -373,7 +373,7 @@ impl Forge for Client {
         let needle = page.search.as_deref().map(str::to_lowercase);
         let mut all: Vec<RemoteRepo> =
             list.value.iter().map(|r| self.remote(r)).filter(|r| needle.as_deref().is_none_or(|n| r.path.as_str().to_lowercase().contains(n))).collect();
-        all.sort_by(|a, b| a.path.as_str().to_lowercase().cmp(&b.path.as_str().to_lowercase()));
+        all.sort_by_cached_key(|r| r.path.as_str().to_lowercase());
         let n = limit(&page);
         let next = (all.len() > skip + n).then(|| (skip + n).to_string());
         Ok(Page { items: all.into_iter().skip(skip).take(n).collect(), next })

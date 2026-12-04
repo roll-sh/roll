@@ -58,7 +58,7 @@ pub struct Delivery {
     /// The event's `id`: the same on every retry of it, so it's the de-duplication key.
     pub id: String,
     pub event_type: String,
-    /// The subscription that sent it (one of the ids [`super::Client::ensure_hook`] returned).
+    /// The subscription that sent it (one of the ids `ensure_hook` joined).
     pub subscription_id: Option<String>,
     /// The repository's GUID, where the event has one: check it's the connected repository's
     /// before acting on [`parse`]'s event, since a project administrator's "Test" button sends
@@ -123,10 +123,8 @@ fn invalid(what: &'static str) -> impl Fn(serde_json::Error) -> ForgeError {
     move |e| ForgeError::Invalid(format!("{what} payload: {e}"))
 }
 
-/// A hook's repository URL (`remoteUrl`, else the API `url`), without credentials, when it's
-/// HTTPS: what drafts built from a payload link to.
-fn repo_base(r: &Repo) -> Option<url::Url> {
-    let raw = r.remote_url.as_deref().or(r.url.as_deref())?;
+/// An HTTPS URL from a payload, without credentials.
+fn https(raw: &str) -> Option<url::Url> {
     let mut u = url::Url::parse(raw).ok()?;
     if u.scheme() != "https" {
         return None;
@@ -136,15 +134,21 @@ fn repo_base(r: &Repo) -> Option<url::Url> {
     Some(u)
 }
 
+/// A payload repository's URL (`remoteUrl`, else the API `url`): where its host and organization
+/// are read from.
+fn repo_base(r: &Repo) -> Option<url::Url> {
+    https(r.remote_url.as_deref().or(r.url.as_deref())?)
+}
+
 /// `organization/project/repository` for a payload's repository.
 fn repo_path(r: &Repo) -> Option<String> {
     let org = wire::organization_of(&repo_base(r)?)?;
     Some(format!("{org}/{}/{}", r.project_name(), r.name))
 }
 
-/// A payload repository's URL as a string, without credentials or a trailing slash.
+/// Where people and git reach a payload's repository: its `remoteUrl` (the API `url` is neither).
 fn repo_web(r: &Repo) -> Option<String> {
-    repo_base(r).map(|u| u.as_str().trim_end_matches('/').to_owned())
+    https(r.remote_url.as_deref()?).map(|u| u.as_str().trim_end_matches('/').to_owned())
 }
 
 fn hook_change(pr: &PullRequest) -> crate::draft::ChangeDraft {

@@ -525,6 +525,10 @@ fn pull_request_events_read_as_their_state_now() {
     let Event::Change(f) = azure::parse(&Headers(&[]), v.to_string().as_bytes()).unwrap() else { panic!() };
     assert!(f.fork.is_some());
     assert_eq!(f.head_clone_url, None, "never another host");
+    // Without a `remoteUrl` there's no page to link: the API `url` isn't one.
+    v["resource"]["repository"].as_object_mut().unwrap().remove("remoteUrl");
+    let Event::Change(f) = azure::parse(&Headers(&[]), v.to_string().as_bytes()).unwrap() else { panic!() };
+    assert_eq!(f.url, None);
 }
 
 #[test]
