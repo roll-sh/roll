@@ -227,7 +227,8 @@ impl SubsetRule {
         self.tables.get(table).and_then(|r| parse_table_rule(r).ok()).unwrap_or(TableRule::Percent(self.percent))
     }
 
-    fn check(&self) -> std::result::Result<(), String> {
+    /// Whether the rules are well formed (a draft's, before it's saved): why not.
+    pub fn check(&self) -> std::result::Result<(), String> {
         if !self.percent.is_finite() || !(0.0..=100.0).contains(&self.percent) {
             return Err("percent: 0 to 100".into());
         }

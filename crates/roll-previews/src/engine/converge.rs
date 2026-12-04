@@ -13,6 +13,10 @@ pub(super) struct KeptBuild {
 /// How long one resource's columns are read for mask suggestions before it's named in `unread`.
 pub const SUGGEST_READ_FOR: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long a parent's statistics are read for a subset's estimate (each `where` is planned for
+/// a few seconds at most) before the estimate gives up.
+pub const ESTIMATE_READ_FOR: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// How strong a Postgres lock mode is (`pg_locks.mode`): `ShareLock` (5) and up make writes wait,
 /// `AccessExclusiveLock` (8) reads too.
 fn lock_rank(mode: &str) -> u8 {
@@ -171,6 +175,38 @@ impl Engine {
             }
         }
         Ok(serde_json::json!({ "suggestions": suggestions, "unread": unread }))
+    }
+
+    /// What a subset of the project's Postgres resource `resource` (`postgres:<ref>`, one on its
+    /// canvas that the project stands for) would keep (`POST …/subset-estimate`): under `rules`
+    /// (a draft, checked as the settings check it), else the rules saved for it. From the
+    /// parent's statistics alone ([`crate::subset`]), read for [`ESTIMATE_READ_FOR`] at most; a
+    /// parent that sleeps isn't woken for it (409).
+    pub async fn subset_estimate(&self, project_id: &str, resource: &str, rules: Option<crate::settings::SubsetRule>) -> crate::Result<crate::subset::Estimate> {
+        let project = self.workspace_project(project_id)?;
+        let Some(parent) = resource.strip_prefix("postgres:") else {
+            return Err(crate::Error::BadRequest(format!("resource: {resource:?} isn't \"postgres:<ref>\" (only a Postgres branch can be a subset)")));
+        };
+        let on_canvas = project.resources.iter().any(|r| Kind::of_workspace(r.kind) == Some(Kind::Postgres) && r.r#ref == parent && self.workspace.trusts(&project, r.kind, &r.r#ref));
+        if !on_canvas {
+            return Err(crate::Error::NotFound(format!("{resource} isn't a database of {project_id}'s")));
+        }
+        let rules = match rules {
+            Some(r) => {
+                r.check().map_err(|e| crate::Error::BadRequest(format!("rules: {e}")))?;
+                r
+            }
+            None => self.store.settings(project_id)?.subset.get(resource).cloned().unwrap_or_default(),
+        };
+        let b = self.brancher(Kind::Postgres).map_err(|e| crate::Error::Conflict(e.to_string()))?;
+        let stats = match tokio::time::timeout(ESTIMATE_READ_FOR, b.subset_stats(parent, &rules)).await {
+            Err(_) => return Err(crate::Error::Conflict(format!("{resource}'s statistics weren't read within {} s", ESTIMATE_READ_FOR.as_secs()))),
+            Ok(Err(e)) if e.is::<crate::ports::Asleep>() => return Err(crate::Error::Conflict(format!("{resource} is asleep: open it to estimate a subset (reading its statistics would wake it)"))),
+            Ok(Err(e)) => return Err(crate::Error::Internal(format!("reading {resource}'s statistics: {e:#}"))),
+            Ok(Ok(None)) => return Err(crate::Error::BadRequest(format!("{resource} can't be a subset"))),
+            Ok(Ok(Some(s))) => s,
+        };
+        crate::subset::estimate(&stats, &rules).map_err(crate::Error::BadRequest)
     }
 
     /// A head nobody approved yet: nothing of it runs (its services sleep) until a writer does.
