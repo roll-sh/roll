@@ -95,6 +95,23 @@ CREATE TABLE IF NOT EXISTS trace_ingest (
     sealed TEXT NOT NULL,
     PRIMARY KEY (service, env)
 ) WITHOUT ROWID;
+-- Where an environment's variables live once they move into roll secrets, the service's own folder
+-- (docs/apps/README.md, roll secrets as the env store): `requested` (a change request opened as
+-- the person who deployed, waiting), `moved` (written: the moved rows are marked and read from the
+-- folder, kept until a deploy resolves from it), `folder` (confirmed: the rows are gone, and new
+-- plain variables are written there) or `declined` (its request ended unapplied: roll apps' own,
+-- and deploys don't ask again). No row: roll apps' own, as before.
+CREATE TABLE IF NOT EXISTS env_stores (
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    state TEXT NOT NULL,
+    names TEXT NOT NULL,
+    request TEXT,
+    seq INTEGER,
+    by TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (service, env)
+) WITHOUT ROWID;
 -- Who chose a variable's roll:// reference into another environment (roll secrets' maker): each
 -- deploy reads it as them.
 CREATE TABLE IF NOT EXISTS variable_makers (
@@ -1192,6 +1209,9 @@ pub struct ServiceRow {
     pub build: Build,
     pub run: Run,
     pub created_at: i64,
+    /// The template it was made from (`mysql`), kept for its life: it stays private, and a link
+    /// to it reads its credentials ([`crate::template::Template`]).
+    pub template: Option<String>,
 }
 
 /// What a new deployment is.
@@ -1315,7 +1335,7 @@ pub struct Store {
 pub type PreviewDomainRow = (String, DomainStatus, String, Option<String>, i64);
 pub type StatusDomainRow = (String, DomainStatus, String, Option<String>, TlsStatus, Option<String>, i64);
 
-const SERVICE_COLS: &str = "id, project, name, source, build, run, created_at";
+const SERVICE_COLS: &str = "id, project, name, source, build, run, created_at, template";
 /// An environment's (or any row with a `service` column's) service isn't deleted.
 /// What a hand-on ticket ([`Store::put_pass_ticket`]) holds where a dashboard's holds the SHA-256
 /// of its browser's state: never one, so neither kind is taken as the other.
@@ -1512,6 +1532,7 @@ fn service_row(r: &code_sql::Row<'_>) -> code_sql::Result<ServiceRow> {
         build: json(&r.get::<_, String>(4)?)?,
         run: json(&r.get::<_, String>(5)?)?,
         created_at: r.get(6)?,
+        template: r.get(7)?,
     })
 }
 
@@ -1757,6 +1778,8 @@ impl Store {
         // Whether other builders' files name its commands when its build doesn't say
         // (`build.read_builder_files`): a service made before they were read keeps its build.
         db.add_column("services", "builder_files", "INTEGER NOT NULL DEFAULT 0")?;
+        // The template a service was made from (`mysql`).
+        db.add_column("services", "template", "TEXT")?;
         db.add_column("runs", "instance", "TEXT")?;
         db.add_column("domains", "warned_at", "INTEGER")?;
         // Targets made before filters follow every environment, previews too, as they did.
@@ -1829,6 +1852,9 @@ impl Store {
         // sealed value (a reference isn't secret): roll secrets' reach reads it without opening
         // anything. NULL: set before this column, marked by `mark_references` when the store opens.
         db.add_column("variables", "reference", "TEXT")?;
+        // Moved into the service's roll secrets folder (`env_stores`), kept until a deploy resolved
+        // from it: read by nothing.
+        db.add_column("variables", "moved", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("services", "build_cache", "TEXT")?;
         db.add_column("environments", "pages", "TEXT")?;
         db.add_column("environments", "redeploy_on_secrets", "INTEGER NOT NULL DEFAULT 0")?;
@@ -2076,14 +2102,14 @@ impl Store {
     /// A service, deleted or not, and when it was deleted.
     pub fn service_any(&self, id: &str) -> Result<(ServiceRow, Option<i64>)> {
         self.db
-            .query_row(&format!("SELECT {SERVICE_COLS}, deleted_at FROM services WHERE id = ?"), [id], |r| Ok((service_row(r)?, r.get(7)?)))
+            .query_row(&format!("SELECT {SERVICE_COLS}, deleted_at FROM services WHERE id = ?"), [id], |r| Ok((service_row(r)?, r.get(8)?)))
             .optional()?
             .ok_or_else(|| Error::NotFound(format!("no service {id}")))
     }
 
     /// The deleted services (of `project`, or all), newest first, with when each was deleted.
     pub fn deleted_services(&self, project: Option<&str>) -> Result<Vec<(ServiceRow, i64)>> {
-        let row = |r: &code_sql::Row<'_>| Ok((service_row(r)?, r.get(7)?));
+        let row = |r: &code_sql::Row<'_>| Ok((service_row(r)?, r.get(8)?));
         Ok(match project {
             Some(p) => self.db.query(&format!("SELECT {SERVICE_COLS}, deleted_at FROM services WHERE project = ? AND deleted_at IS NOT NULL ORDER BY deleted_at DESC"), [p], row)?,
             None => self.db.query(&format!("SELECT {SERVICE_COLS}, deleted_at FROM services WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC"), (), row)?,
@@ -2107,8 +2133,8 @@ impl Store {
                 return Err(Error::Refused(Code::NameTaken, name_taken(&s.name, deleted)));
             }
             c.execute(
-                &format!("INSERT INTO services ({SERVICE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?)"),
-                params![s.id, s.project, s.name, to_json(&s.source), to_json(&s.build), to_json(&s.run), s.created_at],
+                &format!("INSERT INTO services ({SERVICE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
+                params![s.id, s.project, s.name, to_json(&s.source), to_json(&s.build), to_json(&s.run), s.created_at, s.template],
             )?;
             c.execute("UPDATE services SET builder_files = 1 WHERE id = ?", [&s.id])?;
             Ok(())
@@ -2306,6 +2332,10 @@ impl Store {
                 c.execute("DELETE FROM variables WHERE service = ? AND env = ? AND name = ?", [service, env, n])?;
             }
             c.execute("DELETE FROM variable_makers WHERE service = ?", [service])?;
+            // Its folders are the old project's: its variables there stay there (named with the
+            // old project's secrets below), and a deploy here starts as roll apps' own.
+            c.execute("DELETE FROM variables WHERE service = ? AND moved = 1", [service])?;
+            c.execute("DELETE FROM env_stores WHERE service = ?", [service])?;
             let mut left_out: Vec<String> = references.iter().map(|(e, n)| format!("{e} variable {n} (a roll:// reference)")).collect();
             let mut named_left = left_out.clone();
             if !secrets.is_empty() {
@@ -2511,7 +2541,7 @@ impl Store {
             c.execute("DELETE FROM deploy_git WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM state WHERE key LIKE ?", [format!("%:{id}/%")])?;
             c.execute("DELETE FROM status_days WHERE key LIKE ?", [format!("%:{id}/%")])?;
-            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks"] {
+            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "env_stores", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ?"), [id])?;
             }
             match c.execute("DELETE FROM services WHERE id = ?", [id])? {
@@ -2651,7 +2681,7 @@ impl Store {
             if n == 0 {
                 return Err(Error::NotFound(format!("service {service} has no environment {env}")));
             }
-            for t in ["variables", "variable_files", "error_groups", "domains", "preview_hosts", "runs", "jobs", "metrics", "deploy_keys", "env_access", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "form_submissions", "env_data", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives"] {
+            for t in ["variables", "env_stores", "variable_files", "error_groups", "domains", "preview_hosts", "runs", "jobs", "metrics", "deploy_keys", "env_access", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "form_submissions", "env_data", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ? AND env = ?"), [service, env])?;
             }
             // Its schedules', challenge's and base images' state goes with it.
@@ -4146,14 +4176,14 @@ impl Store {
 
     pub fn variables(&self, service: &str, env: &str) -> Result<BTreeMap<String, String>> {
         let rows: Vec<(String, String)> =
-            self.db.query("SELECT name, sealed FROM variables WHERE service = ? AND env = ? ORDER BY name", [service, env], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            self.db.query("SELECT name, sealed FROM variables WHERE service = ? AND env = ? AND moved = 0 ORDER BY name", [service, env], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.into_iter().map(|(n, s)| Ok((n.clone(), self.sealer.open(&Self::aad(service, env, &n), &s)?))).collect()
     }
 
     /// `env`'s variables that are `roll://` references, and what each names, by name: read from
     /// beside the values, never opening one (roll secrets' reach).
     pub fn variable_references(&self, service: &str, env: &str) -> Result<BTreeMap<String, String>> {
-        Ok(self.db.query("SELECT name, reference FROM variables WHERE service = ? AND env = ? AND reference IS NOT NULL AND reference <> ''", [service, env], |r| Ok((r.get(0)?, r.get(1)?)))?.into_iter().collect())
+        Ok(self.db.query("SELECT name, reference FROM variables WHERE service = ? AND env = ? AND moved = 0 AND reference IS NOT NULL AND reference <> ''", [service, env], |r| Ok((r.get(0)?, r.get(1)?)))?.into_iter().collect())
     }
 
     /// Marks the variables set before references were kept beside them: each is opened once, here.
@@ -4180,7 +4210,7 @@ impl Store {
 
     /// The names of `env`'s sealed variables: set and run with, never shown again.
     pub fn sealed_variables(&self, service: &str, env: &str) -> Result<BTreeSet<String>> {
-        Ok(self.db.query("SELECT name FROM variables WHERE service = ? AND env = ? AND write_only = 1", [service, env], |r| r.get(0))?.into_iter().collect())
+        Ok(self.db.query("SELECT name FROM variables WHERE service = ? AND env = ? AND moved = 0 AND write_only = 1", [service, env], |r| r.get(0))?.into_iter().collect())
     }
 
     /// Set, then unset, then seal (`seal`: names set here or kept). A sealed variable a new
@@ -4205,7 +4235,7 @@ impl Store {
             }
             for (n, s, r) in &sealed {
                 c.execute(
-                    "INSERT INTO variables (service, env, name, sealed, reference) VALUES (?, ?, ?, ?, ?) ON CONFLICT (service, env, name) DO UPDATE SET sealed = excluded.sealed, reference = excluded.reference",
+                    "INSERT INTO variables (service, env, name, sealed, reference) VALUES (?, ?, ?, ?, ?) ON CONFLICT (service, env, name) DO UPDATE SET sealed = excluded.sealed, reference = excluded.reference, moved = 0",
                     [service, env, n, s, r],
                 )?;
             }
@@ -4214,6 +4244,69 @@ impl Store {
             }
             Ok(())
         })
+    }
+
+    /// Where `env`'s variables live ([`EnvStore`]); None: roll apps' own.
+    pub fn env_store(&self, service: &str, env: &str) -> Result<Option<EnvStore>> {
+        let row = self.db.query_row(
+            "SELECT state, names, request, seq, by, at FROM env_stores WHERE service = ? AND env = ?",
+            [service, env],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?)),
+        );
+        Ok(row.optional()?.map(|(state, names, request, seq, by, at)| EnvStore { state: EnvStoreState::parse(&state), names: serde_json::from_str(&names).unwrap_or_default(), request, seq, by, at }))
+    }
+
+    /// `names` written into the service's folder (`seq`, roll secrets' change) or asked for
+    /// (`request`): written, they're marked moved (read by nothing, kept until a deploy resolves
+    /// from the folder); asked for, they stay as they are until the request is applied.
+    pub fn start_move(&self, service: &str, env: &str, names: &[String], seq: Option<i64>, request: Option<&str>, by: &str) -> Result<()> {
+        let now = self.now()?;
+        let state = if request.is_some() { EnvStoreState::Requested } else { EnvStoreState::Moved };
+        let json = serde_json::to_string(names).unwrap_or_default();
+        self.db.write(|c| {
+            c.execute(
+                "INSERT INTO env_stores (service, env, state, names, request, seq, by, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (service, env) DO UPDATE SET state = excluded.state, names = excluded.names, request = excluded.request, seq = excluded.seq, by = excluded.by, at = excluded.at",
+                params![service, env, state.as_str(), json, request, seq, by, now],
+            )?;
+            if state == EnvStoreState::Moved {
+                for n in names {
+                    c.execute("UPDATE variables SET moved = 1 WHERE service = ? AND env = ? AND name = ?", [service, env, n])?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// A move's change request was applied: its names are moved now.
+    pub fn move_applied(&self, service: &str, env: &str) -> Result<()> {
+        self.db.write(|c| {
+            let names: Option<String> = c.query_row("SELECT names FROM env_stores WHERE service = ? AND env = ? AND state = 'requested'", [service, env], |r| r.get(0)).optional()?;
+            let Some(names) = names else { return Ok(()) };
+            c.execute("UPDATE env_stores SET state = 'moved' WHERE service = ? AND env = ?", [service, env])?;
+            for n in serde_json::from_str::<Vec<String>>(&names).unwrap_or_default() {
+                c.execute("UPDATE variables SET moved = 1 WHERE service = ? AND env = ? AND name = ?", [service, env, &n])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// A deploy resolved from the folder: the moved rows (the old sealed copies) go, and the
+    /// environment's plain variables are written there from now on. True when this confirmed it.
+    pub fn confirm_move(&self, service: &str, env: &str) -> Result<bool> {
+        self.db.write(|c| {
+            let n = c.execute("UPDATE env_stores SET state = 'folder' WHERE service = ? AND env = ? AND state = 'moved'", [service, env])?;
+            if n > 0 {
+                c.execute("DELETE FROM variables WHERE service = ? AND env = ? AND moved = 1", [service, env])?;
+            }
+            Ok(n > 0)
+        })
+    }
+
+    /// A move's change request ended without being applied (closed, declined): roll apps' own
+    /// again, and deploys don't ask again (`POST …/variables/move` does).
+    pub fn decline_move(&self, service: &str, env: &str) -> Result<()> {
+        self.db.execute("UPDATE env_stores SET state = 'declined' WHERE service = ? AND env = ? AND state = 'requested'", [service, env])?;
+        Ok(())
     }
 
     /// Who chose each of an environment's references into another environment, by variable.
@@ -7694,5 +7787,49 @@ mod tests {
         assert!(s.switch_active(&sw(None, "dep_new", 2)).unwrap());
         assert!(!s.switch_active(&sw(Some("dep_new"), "dep_old", 1)).unwrap());
         assert!(s.switch_active(&sw(Some("dep_new"), "dep_next", 2)).unwrap());
+    }
+}
+
+/// Where an environment's variables live ([`Store::env_store`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvStore {
+    pub state: EnvStoreState,
+    /// The variables the move took (names only).
+    pub names: Vec<String>,
+    /// The change request it opened, while `requested`.
+    pub request: Option<String>,
+    /// roll secrets' change that wrote them.
+    pub seq: Option<i64>,
+    /// Who moved them (as the audit names them).
+    pub by: String,
+    pub at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvStoreState {
+    Requested,
+    Moved,
+    Folder,
+    /// Its change request ended unapplied: roll apps' own, and only an explicit move asks again.
+    Declined,
+}
+
+impl EnvStoreState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EnvStoreState::Requested => "requested",
+            EnvStoreState::Moved => "moved",
+            EnvStoreState::Folder => "folder",
+            EnvStoreState::Declined => "declined",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "requested" => EnvStoreState::Requested,
+            "moved" => EnvStoreState::Moved,
+            "declined" => EnvStoreState::Declined,
+            _ => EnvStoreState::Folder,
+        }
     }
 }

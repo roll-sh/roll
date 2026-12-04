@@ -42,6 +42,7 @@ pub mod imports;
 pub mod project;
 mod python;
 pub mod site_configs;
+pub mod templates;
 mod ruby;
 mod scala;
 mod shell;

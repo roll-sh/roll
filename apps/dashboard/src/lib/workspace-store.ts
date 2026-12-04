@@ -95,15 +95,31 @@ function withProject(id: string, f: (p: WorkspaceProject) => WorkspaceProject) {
   set({ projects: state.projects.map((p) => (p.id === id ? f(p) : p)) });
 }
 
+// Each placed resource's spend arrives on its own, often milliseconds apart: they're shown together,
+// those within 50 ms in one update, so a project of eight resources isn't eight renders of Home.
+const arrivedSpend = new Map<string, number | null>();
+let spendFlush: ReturnType<typeof setTimeout> | null = null;
+function flushSpend() {
+  if (spendFlush) clearTimeout(spendFlush);
+  spendFlush = null;
+  if (!arrivedSpend.size) return;
+  const spend = new Map(state.spend);
+  for (const [k, v] of arrivedSpend) spend.set(k, v);
+  arrivedSpend.clear();
+  set({ spend });
+}
+
 async function loadSpend() {
   const month = monthOf(new Date());
-  const placed = state.projects.flatMap((p) => p.resources).filter((r) => !state.spend.has(resourceKey(r)));
+  const placed = state.projects.flatMap((p) => p.resources).filter((r) => !state.spend.has(resourceKey(r)) && !arrivedSpend.has(resourceKey(r)));
   await Promise.all(
     placed.map(async (r) => {
       const v = await spentThisMonth(r.kind, r.ref, month).catch(() => null);
-      set({ spend: new Map(state.spend).set(resourceKey(r), v) });
+      arrivedSpend.set(resourceKey(r), v);
+      spendFlush ??= setTimeout(flushSpend, 50);
     }),
   );
+  flushSpend();
 }
 
 export function loadWorkspace(): Promise<void> {

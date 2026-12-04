@@ -1257,6 +1257,11 @@ A path is `/` or `/` followed by 1–8 segments of 1–64 characters of `[A-Za-z
 Folders exist explicitly (they can be empty). Writing a secret creates the folders on its path.
 Deleting a folder deletes what is under it, as one change.
 
+roll apps owns `/services/<service id>` in every environment: each service's own variables live
+there (docs/apps/README.md, "roll secrets as the env store"), and a service's deploy reads `/` and
+that folder only. Don't make folders under `/services` by hand; a key put in a service's folder
+is that service's variable. Deleting the service leaves its folder in place.
+
 ### Secrets
 
 - **Key**: `[A-Za-z_][A-Za-z0-9_]*`, at most 256 characters, unique per environment, path and
@@ -1638,6 +1643,11 @@ binding's environment and folder empty),
 `stored_cloud_key` (a recommendation: a sync that signs in to AWS, Google or Azure with a key
 stored in roll where it could sign in without one; `key` is the sync's id, the detail says what to
 use instead; see "Syncing without a cloud key"),
+`identity_by_name` (a warning: an enabled GitHub Actions identity whose subject and claims pin
+neither `repository_owner_id` nor `repository_id` to a number, so it trusts a repository by name
+only, and a name is registered again by someone else once its owner is renamed or deleted; logins
+still work; `key` is its id, `environment` and `path` empty, the detail the claim to add; see
+"Workload identities (OIDC)"),
 `stale`, then `unread` (nobody revealed, exported, resolved or synced it in 90 days,
 and it's older than that). Each `Finding` names the environment, folder and key where it's set,
 with a detail (the other environments, the reason, the date): never a value, and nothing is
@@ -6311,7 +6321,17 @@ certificate):
   (`sync_stopped`).
 - **What it pushes.** The folder's effective values (own, imported, inherited from a base),
   resolved, as `roll run` gets them. `keys` limits it to some keys (default: all); `prefix` is put
-  in front of every name at the target (`prefix: "APP_"` pushes `DB_URL` as `APP_DB_URL`). Personal
+  in front of every name at the target (`prefix: "APP_"` pushes `DB_URL` as `APP_DB_URL`).
+  `template` names keys beyond that, as Infisical's key schema does: `{{key}}` exactly once, with
+  `{{prefix}}`, `{{environment}}` (the slug) or `{{ENVIRONMENT}}` (upper-cased, `-` as `_`) and
+  literal `A-Z a-z 0-9 _ . - /` between them, 128 characters at most (`{{ENVIRONMENT}}__{{key}}`
+  pushes `DB_URL` from `staging` as `STAGING__DB_URL`; `--template` on `syncs add`). `prefix` is
+  the template `{{prefix}}{{key}}`, the default. A template is checked when the sync is made, and
+  so are the names it gives against the platform's own (GitHub's charset, Supabase's reserved
+  prefix), as each push checks them again. `keep_removed: true` (`--keep-removed`) keeps a key
+  removed in roll (deleted, or left out by `keys`) at the target instead of deleting it there: it
+  leaves the sync's stamps, so if it comes back it's pushed again. Neither applies to a
+  certificate sync. Personal
   values never sync, and neither do dynamic links (a short-lived credential would expire at the
   target): a dynamic key, or a reference that can't resolve, is left out and named in `error`.
 - **When.** A change marks its project's syncs due in the same transaction (as does roll rotating
@@ -6372,7 +6392,7 @@ certificate):
 
 | Kind | Target | Pushes |
 | --- | --- | --- |
-| `github` | `{repo: "owner/name", environment?: "production"}` | Repository Actions secrets, or a GitHub environment's secrets, through roll's GitHub App |
+| `github` | `{repo: "owner/name", environment?: "production", secrets?: "actions" \| "dependabot"}` or `{org: "acme", repos: ["web"], secrets?}` | Repository Actions secrets, a GitHub environment's, a repository's Dependabot secrets, or an organization's Actions or Dependabot secrets, through roll's GitHub App |
 | `webhook` | `{url, recipient}` (a base64url X25519 public key) | Every synced value, sealed to `recipient`, POSTed to `url` |
 | `notify` | `{url}` | No values: that the environment changed, and which keys, POSTed to `url` (deploy hooks) |
 | `vercel` | `{project: "<id or name>", team?: "<team id>", target: ["production" \| "preview" \| "development", …], token_key: "VERCEL_TOKEN"}` | A Vercel project's environment variables (`type: "encrypted"`) for those environments |
@@ -6403,7 +6423,20 @@ certificate):
   `PUT …/environments/{environment}/secrets/{name}`. Removed names are deleted (a 404 counts as
   done).
 - GitHub's names are `[A-Za-z_][A-Za-z0-9_]*` and may not start with `GITHUB_`; a key that would is
-  an error naming it (rename it or use `keys`/`prefix`).
+  an error naming it (rename it or use `keys`/`prefix`), when the sync is made and at each push.
+- `secrets: "dependabot"` writes a repository's Dependabot secrets (`PUT …/dependabot/secrets/{name}`,
+  sealed to that key; no environment), what Dependabot's updates read for private registries.
+- **An organization's secrets** (`org` in place of `repo`): `PUT /orgs/{org}/actions/secrets/{name}`
+  (or `…/dependabot/secrets/{name}`), sealed to the organization's key, visible to the
+  repositories `repos` names (1–100, by name, or `owner/name` of that organization; a
+  comma-separated string in the form), sent as their ids. **An org secret reaches only the
+  project's own repos:** `visibility` is `selected` (the default), and `all` or `private` is a 400,
+  since they'd reach other teams' workflows and a canvas proves nothing about the rest of the
+  organization. Every listed repository must be the GitHub repo of a roll repo the project's
+  canvas stands for (`Workspace::trusts`, as a repo sync's), checked when the sync is made and at
+  every push: one that left the canvas, or isn't trusted any more, drops out of every secret's
+  repositories at the next push (`PUT …/secrets/{name}/repositories` for the names that didn't
+  change), and is never pushed to. Removed names are deleted there as a repo's are.
 
 ### Platform credentials (`vercel`, `cloudflare`, `aws-ssm`, `aws-secrets-manager`, `google-secret-manager`, `azure-key-vault`, `supabase`, `cloudflare-pages`, `azure-app-configuration`, `vault-kv`)
 
@@ -6419,7 +6452,12 @@ naming it. The calls go to the platforms' fixed hosts (`api.vercel.com`, `api.cl
 1 MiB of an answer read; an error carries the platform's status and error code, never its message.
 
 - **`vercel`**: changed names are upserted in batches of 50 (`POST /v10/projects/{project}/env?upsert=true`,
-  `type: "encrypted"`, the target's environments). A removed name is looked up by id
+  the target's environments), as `type: "encrypted"`, or Vercel's `sensitive` (a value nobody,
+  the team included, reads back; production and preview only). `sensitive` in the target chooses:
+  `credentials` (the default: a name that says it's a credential, `*_TOKEN`, `*_SECRET`,
+  `*_PASSWORD`, `*_KEY`…, not `*_URL` or `*_ID`), `all`, or `none`. A target with `development` in
+  it takes no sensitive variable: `all` is refused there (400), and the default sends `encrypted`.
+  (A key tagged `sensitive` in roll never syncs at all: only roll's runtimes get it.) A removed name is looked up by id
   (`GET …/env`) and deleted (`DELETE /v9/projects/{project}/env/{id}`) only where every
   environment it serves is one of the sync's: a variable that also serves another environment is
   the team's own. `target` may also be a comma-separated string (the dashboard's form). Values are
@@ -7407,7 +7445,16 @@ minutes.
   (`https://login.microsoftonline.com/<tenant>/v2.0`), but every project, pipeline and app in it
   shares them, so an identity names one pipeline (`p://acme/shop/deploy`) or service connection
   (`sc://acme/shop/roll-prod`, or Entra's `/eid1/…` subject) exactly, without `*` (see "Azure
-  Pipelines" above). An issuer is that issuer however a token spells it (a trailing slash,
+  Pipelines" above). CircleCI's issuer is one per organization
+  (`https://oidc.circleci.com/org/<organization id>`) and Bitbucket Pipelines' one per workspace
+  (`https://api.bitbucket.org/2.0/workspaces/<workspace>/pipelines-config/identity/oidc`), shared
+  by every project or repository in it, so a CircleCI identity names one project
+  (`org/<org id>/project/<project id>/…`, or v3's `org:<org id>:project:<project id>:…`) and a
+  Bitbucket one starts with one repository's UUID (`{<repository uuid>}:*`). A GitHub identity
+  already names one repository, but by name: Health warns about one whose subject and claims don't
+  pin `repository_owner_id` or `repository_id` too (`identity_by_name`), since a name is
+  registered again by someone else once its owner is renamed or deleted, and the numbers never
+  are. It's a warning; its logins still work. An issuer is that issuer however a token spells it (a trailing slash,
   Google's scheme-less `accounts.google.com`). The rule, and the claims' rules below, are checked
   when an identity is made, restored or enabled, and again at every login before its token is
   verified: one saved before a rule (or before it knew a spelling) is refused with a 403 naming
@@ -8531,13 +8578,14 @@ type NewToken = { name: string; environments?: string[]; paths?: string[]; actio
 type Action = "read" | "reveal" | "write" | "delete" | "admin";
 type Sync = {
   id: string; environment: string; path: string; kind: string; target: Record<string, unknown>;
-  keys: string[] | null; prefix: string; status: "pending" | "ok" | "error"; error: string | null;
+  keys: string[] | null; prefix: string; template?: string; keep_removed: boolean;
+  status: "pending" | "ok" | "error"; error: string | null;
   last_digest: string | null; last_synced_at: number | null; synced: number; // names at the target
   signed: boolean; created_at: number; created_by: string;
   remote_id?: string; // a certificate kind's: the ACM ARN, Key Vault version or Cloudflare id it pushed to
   subject?: string; // a federated one's (Google, Azure without a stored key): the subject its trust names, roll-secrets:<project>:sync:<id>
 };
-type NewSync = { environment: string; path?: string; kind: string; target: Record<string, unknown>; keys?: string[]; prefix?: string };
+type NewSync = { environment: string; path?: string; kind: string; target: Record<string, unknown>; keys?: string[]; prefix?: string; template?: string; keep_removed?: boolean };
 type SyncKind = { kind: string; label: string; values: boolean; signed: boolean; certificate: boolean; fields: { name: string; label: string; required: boolean; placeholder: string }[] }; // certificate: keys names one managed pki key
 type AuditEntry = { id: number; seq?: number; hash?: string; at: number; actor: string; as_operator?: boolean; action: string; environment: string | null; path: string | null; keys: string[]; summary: string; ip: string | null; approval?: Approval; digest?: string };
 type AuditVerification = { ok: boolean; from: number | null; through: number | null; signed_at: number | null; head: number | null; rows: number; digests: number; unchained: number; broken: { seq?: number; reason: string; detail: string } | null; legacy?: { signer: "issuer key"; digests: number; through: number }; pulled?: { kid: string; pulled_at: number; digests: number; first: number; last: number; countersigned: number | null }[] }; // digests: the ones that vouch (digest key and legacy); pulled: digests on pulled keys, countersigned by the next good digest's own row, or null (a `pulled` break)

@@ -178,6 +178,25 @@ export function VariablesTab({
     }
   };
 
+  // Where the variables live: roll apps' own until they move into the service's roll secrets
+  // folder, which a deploy someone starts does too.
+  const store = vars?.store;
+  const folder = store?.folder ?? `/services/${service}`;
+  const inFolder = store?.state === "moved" || store?.state === "folder";
+  const [moveNote, setMoveNote] = useState<string | null>(null);
+  const moveAll = async () => {
+    const out = await runner.run("move", () => appsApi.moveVariables(service, env.name));
+    if (!out) return;
+    const kept = (out.kept ?? []).map((k) => k.name);
+    setMoveNote(
+      out.state === "requested"
+        ? (out.message ?? `Waiting for roll secrets' change request ${out.request}.`)
+        : `${out.moved?.length ? `${out.moved.join(", ")} moved into ${folder}.` : `New variables go into ${folder}.`}${kept.length ? ` Kept in roll apps: ${kept.join(", ")}.` : ""}`,
+    );
+    setValues(null);
+    await load();
+  };
+
   const reveal = async () => {
     if (values) return setValues(null);
     const v = await runner.run("reveal", () => appsApi.reveal(service, env.name));
@@ -281,6 +300,29 @@ export function VariablesTab({
             </div>
           </div>
         )}
+        {store && (store.available || store.state !== "apps") && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-2.5 text-[12px]">
+            <span className="flex min-w-0 items-center gap-2 text-muted">
+              <KeyRound className="size-3.5 shrink-0" strokeWidth={1.5} />
+              {inFolder ? (
+                <span className="min-w-0">
+                  In roll secrets: <span className="font-mono text-fg" title={`${env.name}'s ${folder}, this service's own folder`}>{folder}</span>, over {env.name}&apos;s <span className="font-mono">/</span>
+                  {store.state === "moved" && <span className="text-subtle"> · roll apps keeps its copies until the next deploy</span>}
+                </span>
+              ) : store.state === "requested" ? (
+                <span className="min-w-0">Moving into <span className="font-mono text-fg">{folder}</span> waits for roll secrets&apos; change request <span className="font-mono">{store.request}</span></span>
+              ) : (
+                <span className="min-w-0">roll apps&apos; own. They can live in roll secrets, in <span className="font-mono text-fg">{folder}</span>: a deploy you start moves them too.</span>
+              )}
+            </span>
+            {store.state === "apps" && (
+              <button className={btn} disabled={runner.busy !== null} onClick={() => void moveAll()} title="Write them into this service's own roll secrets folder as you (one change of yours; a request where approval is needed)">
+                {runner.busy === "move" ? <span className="shimmer">Moving…</span> : "Move to roll secrets"}
+              </button>
+            )}
+          </div>
+        )}
+        {moveNote && <p className="border-b border-line px-5 py-2.5 text-[12px] text-muted">{moveNote}</p>}
         {error && <p className="px-5 py-4 text-[13px] text-danger">{error}</p>}
         {!vars && !error && <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>}
         {vars && raw && rawParsed && (
@@ -315,13 +357,21 @@ export function VariablesTab({
             {vars.vars.length === 0 && added.length === 0 && <li className="px-5 py-4 text-[13px] text-muted">No variables yet. roll sets PORT and ROLL_* on every deploy.</li>}
             {vars.vars.map((v) => {
               // A reference is its own variable: edited as its template, never as what it resolves to.
-              const editable = v.source === "service" || v.source === "reference";
+              const own = v.source === "service" || v.source === "reference";
+              // One in the service's folder is edited here too: the change goes there, as you.
+              const mine = v.source === "secret" && !!v.path && v.path === folder;
+              const editable = own || mine;
               const gone = removed.has(v.name);
               const editing = v.name in edits;
               return (
                 <li key={v.name} className={`flex flex-wrap items-center gap-3 px-5 py-2.5 ${gone ? "opacity-50" : ""}`}>
                   <span title={v.name} className={`w-56 max-w-full truncate font-mono text-[12px] ${gone ? "line-through" : ""}`}>{v.name}</span>
                   <span className={`rounded border px-1.5 font-mono text-[10.5px] ${SOURCE_TONE[v.source]}`}>{SOURCE_LABEL[v.source]}</span>
+                  {v.path && (
+                    <span className="font-mono text-[10.5px] text-subtle" title={v.path === "/" ? `${env.name}'s secrets, every service's` : `${v.path}: this service's own folder, over ${env.name}'s /`}>
+                      {v.path === "/" ? "/" : "service folder"}
+                    </span>
+                  )}
                   {v.sealed && (
                     <span className="inline-flex items-center gap-1 text-[11px] text-subtle" title="Sealed: the app runs with it, nothing shows it again">
                       <Lock className="size-3.5" strokeWidth={1.5} /> sealed
@@ -356,7 +406,7 @@ export function VariablesTab({
                       {v.sealed ? v.masked : (v.reference ?? values?.[v.name] ?? v.masked)}
                     </button>
                   )}
-                  {editable && !v.sealed && !gone && (
+                  {own && !v.sealed && !gone && (
                     <button
                       onClick={() => toggle(setSealing, v.name)}
                       className={`p-1 hover:text-fg ${sealing.has(v.name) ? "text-accent" : "text-subtle"}`}
@@ -367,7 +417,7 @@ export function VariablesTab({
                       {sealing.has(v.name) ? <Lock className="size-3.5" /> : <LockOpen className="size-3.5" />}
                     </button>
                   )}
-                  {editable && !v.sealed && !gone && v.source === "service" && !v.reference && looksSecret(v.name) && (
+                  {own && !inFolder && !v.sealed && !gone && v.source === "service" && !v.reference && looksSecret(v.name) && (
                     <SureButton
                       className="p-1 text-subtle hover:text-fg"
                       disabled={runner.busy !== null}
@@ -379,7 +429,7 @@ export function VariablesTab({
                       <KeyRound className="size-3.5" />
                     </SureButton>
                   )}
-                  {editable && !gone && (
+                  {own && !gone && (
                     <button
                       onClick={() => void runtimeOnly(v.name, !v.runtime_only)}
                       disabled={runner.busy !== null}
@@ -391,7 +441,7 @@ export function VariablesTab({
                       <Server className="size-3.5" />
                     </button>
                   )}
-                  {editable && !gone && (
+                  {own && !gone && (
                     <button
                       onClick={() => setFiling(filing?.name === v.name ? null : { name: v.name, path: v.file ?? `/etc/secrets/${v.name.toLowerCase().replace(/_/g, "-")}` })}
                       className={`p-1 hover:text-fg ${v.file ? "text-fg" : "text-subtle"}`}

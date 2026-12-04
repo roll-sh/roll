@@ -1,4 +1,3 @@
-import { HorizonMark } from "@roll/brand";
 import { ArrowUp } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { DEMO_OWNER } from "@/lib/agents-client";
@@ -6,7 +5,7 @@ import { composeGoal } from "@/lib/agents-compose";
 import type { AgentsData } from "@/lib/agents-store";
 import { showAgents } from "@/lib/agents-surface";
 import { useDemoParam, useShownOwner } from "../agents/use-connection";
-import { useMarkState } from "../mark-state";
+import { MarkHorizon } from "../mark-state";
 import { threadsOf } from "./agents";
 
 /**
@@ -16,7 +15,6 @@ import { threadsOf } from "./agents";
  * that fit what the workspace holds; one fills the box, never sends.
  */
 export function HomePrompt({ agents, problem, ideas }: { agents: AgentsData | null; problem: string | null; ideas: string[] }) {
-  const { state } = useMarkState();
   const shown = useShownOwner();
   const demo = useDemoParam();
   const owner = demo ? DEMO_OWNER : (shown?.owner ?? null);
@@ -51,7 +49,7 @@ export function HomePrompt({ agents, problem, ideas }: { agents: AgentsData | nu
     >
       <div className="flex items-start gap-3 px-3.5 pt-3.5">
         <span className="mt-px shrink-0">
-          <HorizonMark state={state} size={22} interactive={false} label="" />
+          <MarkHorizon size={22} interactive={false} label="" />
         </span>
         <textarea
           ref={area}
