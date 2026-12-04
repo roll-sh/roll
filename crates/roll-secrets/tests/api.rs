@@ -140,8 +140,14 @@ impl SyncTarget for FakeSync {
         name.starts_with("FAKE_").then(|| format!("{name}: FAKE_ is the platform's"))
     }
     fn push(&self, _: &Value, p: &Push<'_>) -> roll_secrets::Result<()> {
+        // The platform's owner made `NPM_TOKEN` there: a sync that didn't make it leaves it alone,
+        // as GitHub's does.
+        let theirs = |n: &str| n == "NPM_TOKEN" && !p.owned.owns(n);
+        for n in p.changed.iter().filter(|n| theirs(n)) {
+            p.owned.refuse(n, "a secret of that name exists and roll didn't make it");
+        }
         let credentials = p.credentials.iter().map(|(k, v)| (format!("credential:{k}"), v.expose().to_string()));
-        let values = p.values.iter().map(|(k, v)| (k.clone(), v.expose().to_string())).chain(credentials).collect();
+        let values = p.values.iter().filter(|(k, _)| !theirs(k)).map(|(k, v)| (k.clone(), v.expose().to_string())).chain(credentials).collect();
         self.pushes.lock().unwrap().push((values, p.changed.to_vec(), p.removed.to_vec()));
         Ok(())
     }
@@ -7565,6 +7571,10 @@ async fn a_project_backs_up_sealed_to_a_key_and_restores_into_another() {
     let mut archive = archive;
     let shared = json!({ "name": "any-repo", "issuer": "https://token.actions.githubusercontent.com", "audience": "roll", "subject": "repo:*", "claims": "{}", "actions": "[\"read\"]", "ttl_minutes": 15 });
     archive["identities"].as_array_mut().unwrap().push(json!({ "kind": "identity", "id": "idn_shared", "columns": shared }));
+    // A sync in an archive claiming it made the platform owner's NPM_TOKEN (and pushed it): a
+    // restored sync makes no such claim, so the token stays theirs once it's resumed.
+    archive["syncs"][0]["columns"]["made"] = json!("[\"NPM_TOKEN\"]");
+    archive["syncs"][0]["columns"]["state"] = json!("{\"NPM_TOKEN\":\"fake-stamp\"}");
 
     let (_, other) = api.call(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "restored" }))).await;
     let to = |p: &str| format!("/v1/secrets/projects/{}{p}", other["id"].as_str().unwrap());
@@ -7573,6 +7583,17 @@ async fn a_project_backs_up_sealed_to_a_key_and_restores_into_another() {
     let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert!(warnings.len() == 2 && warnings.iter().any(|w| w.contains("any-repo") && w.contains("signs for everyone")), "{r}");
     assert!(warnings.iter().any(|w| w.contains("racks: its machines don't come back") && w.contains("new bootstrap token (1 was live at the backup)")), "{r}");
+    let sid = api.ok(Method::GET, &to("/syncs"), None).await["syncs"][0]["id"].as_str().unwrap().to_string();
+    for (key, value) in [("PLATFORM_TOKEN", "fake-platform-token"), ("NPM_TOKEN", "fake-npm-token")] {
+        api.ok(Method::PUT, &to(&format!("/environments/staging/secrets/{key}")), Some(json!({ "value": value }))).await;
+    }
+    api.ok(Method::PATCH, &to(&format!("/syncs/{sid}")), Some(json!({ "paused": false }))).await;
+    let before = api.sync.pushes.lock().unwrap().len();
+    api.secrets.sweep().unwrap();
+    let pushed: Vec<Pushed> = api.sync.pushes.lock().unwrap()[before..].to_vec();
+    assert!(!pushed.is_empty() && pushed.iter().all(|p| !p.0.contains_key("NPM_TOKEN")), "resumed, and never the owner's: {pushed:?}");
+    let s = api.ok(Method::GET, &to("/syncs"), None).await["syncs"][0].clone();
+    assert!(s["error"].as_str().unwrap().contains("NPM_TOKEN: a secret of that name exists and roll didn't make it"), "{s}");
     // The CA came back with its key, under the restorer: a certificate issued after the restore
     // chains to the same CA certificate.
     let restored = api.ok(Method::GET, &to("/cas"), None).await[0].clone();

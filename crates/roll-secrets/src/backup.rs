@@ -837,8 +837,13 @@ impl Secrets {
                 }
                 let why = if r.without_credential { crate::syncs::NO_CREDENTIAL } else { RESTORED };
                 let id = names::new_id(SYNCS.prefix, SYNCS.len);
+                // No names: what it made at its target and pushed there (`made`, the stamps an older
+                // sync's count as made) is an archive's claim, and a project admin writes the
+                // archive. A GitHub sync then touches only names it makes again (syncs.rs, `Owned`).
                 let extra = [
                     ("env_id", Cell::Text(env.id)),
+                    ("made", Cell::Text("[]".into())),
+                    ("state", Cell::Text("{}".into())),
                     ("status", Cell::Text("pending".into())),
                     ("running_until", Cell::Int(0)),
                     ("retry_at", Cell::Int(0)),
