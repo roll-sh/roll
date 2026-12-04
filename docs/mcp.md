@@ -2326,6 +2326,12 @@ without one it's a 401 (`WWW-Authenticate: Bearer`), never an anonymous list. It
 it's for a client's settings, and `mcp_list_upstreams` is the agent's (`no-tool.txt`). Listing
 roll's own server in the public registry is another decision, the user's ([Next](#next)).
 
+Watched: whether Copilot and VS Code send a token when they read a registry URL. If a client reads
+it anonymously, it sees a 401 and an empty registry, and "Registry only" then blocks every server.
+Check with a live client before pointing an organisation's policy at roll. If they don't send
+one, the way out is a registry URL carrying a read-only registry key that lists the
+deployment's approved upstreams, never an anonymous list of what a deployment runs.
+
 Its tests are in `crates/roll-mcp/tests/gateway.rs`: a token sees only the upstream its rule
 reaches, with roll's URL as the remote and no credential or upstream URL, the operator pages
 through both reviewed ones, and the remote's connection lists that upstream's tools alone; one
