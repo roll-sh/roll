@@ -121,8 +121,8 @@ fn error(status: StatusCode, message: &str) -> Response {
     (status, axum::Json(json!({ "error": message }))).into_response()
 }
 
-fn api_known(api: &str) -> Result<(), Response> {
-    if APIS.contains(&api) { Ok(()) } else { Err(error(StatusCode::NOT_FOUND, "Not found")) }
+fn unknown_api() -> Response {
+    error(StatusCode::NOT_FOUND, "Not found")
 }
 
 fn list(entries: Vec<&Entry>, next: Option<&str>) -> Response {
@@ -136,8 +136,8 @@ fn list(entries: Vec<&Entry>, next: Option<&str>) -> Response {
 /// `GET /v1/mcp/registry/{api}/servers?cursor=&limit=&search=&version=&updated_since=`: the
 /// entries by name, a page at a time; `cursor` is the last name of the page before.
 async fn servers(State(g): G, Path(api): Path<String>, Query(q): Query<HashMap<String, String>>, ext: Extensions) -> Response {
-    if let Err(r) = api_known(&api) {
-        return r;
+    if !APIS.contains(&api.as_str()) {
+        return unknown_api();
     }
     let limit = match q.get("limit").map(|l| l.parse::<usize>()) {
         None => LIMIT,
@@ -167,26 +167,36 @@ async fn servers(State(g): G, Path(api): Path<String>, Query(q): Query<HashMap<S
 }
 
 /// The entry named `name`, if the caller reaches it.
-async fn named(g: &super::Gateway, api: &str, name: &str, ext: &Extensions) -> Result<Entry, Response> {
-    api_known(api)?;
-    let all = entries(g, ext).await.map_err(IntoResponse::into_response)?;
-    all.into_iter().find(|e| e.name == name).ok_or_else(|| error(StatusCode::NOT_FOUND, "Server not found"))
+async fn named(g: &super::Gateway, name: &str, ext: &Extensions) -> Result<Option<Entry>, roll_access::Error> {
+    Ok(entries(g, ext).await?.into_iter().find(|e| e.name == name))
+}
+
+fn not_found() -> Response {
+    error(StatusCode::NOT_FOUND, "Server not found")
 }
 
 /// `GET /v1/mcp/registry/{api}/servers/{name}/versions`: its one version.
 async fn versions(State(g): G, Path((api, name)): Path<(String, String)>, ext: Extensions) -> Response {
-    match named(&g, &api, &name, &ext).await {
-        Ok(e) => list(vec![&e], None),
-        Err(r) => r,
+    if !APIS.contains(&api.as_str()) {
+        return unknown_api();
+    }
+    match named(&g, &name, &ext).await {
+        Ok(Some(e)) => list(vec![&e], None),
+        Ok(None) => not_found(),
+        Err(e) => e.into_response(),
     }
 }
 
 /// `GET /v1/mcp/registry/{api}/servers/{name}/versions/{version}`: `latest`, or the version it is.
 async fn version(State(g): G, Path((api, name, version)): Path<(String, String, String)>, ext: Extensions) -> Response {
-    match named(&g, &api, &name, &ext).await {
-        Ok(e) if version == "latest" || version == e.version => axum::Json(e.body).into_response(),
-        Ok(_) => error(StatusCode::NOT_FOUND, "Server version not found"),
-        Err(r) => r,
+    if !APIS.contains(&api.as_str()) {
+        return unknown_api();
+    }
+    match named(&g, &name, &ext).await {
+        Ok(Some(e)) if version == "latest" || version == e.version => axum::Json(e.body).into_response(),
+        Ok(Some(_)) => error(StatusCode::NOT_FOUND, "Server version not found"),
+        Ok(None) => not_found(),
+        Err(e) => e.into_response(),
     }
 }
 
