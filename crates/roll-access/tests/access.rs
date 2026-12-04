@@ -1984,15 +1984,9 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
     }
 }
 
-/// The audit log is a hash chain roll signs hourly (docs/permissions.md, "Tamper evidence"): a row
-/// edited or deleted in the database shows, and retention's cut doesn't.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_audit_log_is_a_chain_roll_signs() {
-    let d = Daemon::with(50, |c| c.audit_key = roll_access::audit_chain::AuditKey::new("deployment-key-0123456789abcdef-0123"));
-    let store = &d.access.store;
-    let (hour, days90) = (3_600_000, 90 * 86_400_000);
-    let now = code_sql::now_ms();
-    let row = |n: i64, at: i64| roll_access::store::AuditEvent {
+/// An MCP call's audit row, `aud_<n>` at `at`, as roll-access records one.
+fn audit_row(n: i64, at: i64) -> roll_access::store::AuditEvent {
+    roll_access::store::AuditEvent {
         id: format!("aud_{n:03}"),
         at,
         grant_id: Some("tok_1".into()),
@@ -2014,7 +2008,49 @@ async fn the_audit_log_is_a_chain_roll_signs() {
         user: None,
         connection: Some("conn_1".into()),
         rule: (n % 2 == 0).then_some(roll_access::decided::Decided::AskOtherwise),
-    };
+    }
+}
+
+/// rolld restarting keeps the audit log's chain: a store reopened on the same database with the
+/// deployment's key verifies what the last one wrote and chains on from its head; with another key
+/// nothing it signed is vouched for.
+#[test]
+fn the_audit_chain_verifies_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |secret: &str| roll_access::store::Store::with_audit_key(test_db(dir.path().join("access.db"), "access"), roll_access::audit_chain::AuditKey::new(secret)).unwrap();
+    let key = "deployment-key-0123456789abcdef-0123";
+    let now = code_sql::now_ms();
+    let (hour, days90) = (3_600_000, 90 * 86_400_000);
+    {
+        let store = open(key);
+        for n in 0..3 {
+            store.audit(&audit_row(n, now - hour + n));
+        }
+        assert!(store.sweep_audit_chain_at(now - hour + 10, days90, days90).unwrap());
+    }
+    let store = open(key);
+    let v = store.verify_audit_chain().unwrap();
+    assert!(v.ok && v.rows == 4 && v.digests == 1, "what the last process wrote: {v:?}");
+    for n in 10..13 {
+        store.audit(&audit_row(n, now + n));
+    }
+    assert!(store.sweep_audit_chain_at(now + 20, days90, days90).unwrap());
+    let v = store.verify_audit_chain().unwrap();
+    assert!(v.ok && v.rows == 8 && v.digests == 2 && v.through == Some(7), "chained on from its head: {v:?}");
+    drop(store);
+    let v = open("another-key-0123456789abcdef-01234567").verify_audit_chain().unwrap();
+    assert!(!v.ok && v.broken.is_some(), "another key vouches for nothing: {v:?}");
+}
+
+/// The audit log is a hash chain roll signs hourly (docs/permissions.md, "Tamper evidence"): a row
+/// edited or deleted in the database shows, and retention's cut doesn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_audit_log_is_a_chain_roll_signs() {
+    let d = Daemon::with(50, |c| c.audit_key = roll_access::audit_chain::AuditKey::new("deployment-key-0123456789abcdef-0123"));
+    let store = &d.access.store;
+    let (hour, days90) = (3_600_000, 90 * 86_400_000);
+    let now = code_sql::now_ms();
+    let row = audit_row;
     // Three spells of rows, the sweeper signing after each (its clock moved): #1-3, digest #4,
     // #5-7, digest #8, #9-11, digest #12.
     for (i, at) in [now - 3 * hour, now - 3 * hour / 2, now].into_iter().enumerate() {

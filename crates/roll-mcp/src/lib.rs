@@ -294,7 +294,7 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
         }
     }
     // Search mode's own tools (`?tools=search`): listed in place of every product's, `roll_find` too.
-    let mut meta: Vec<Value> = search::listed(&ctx.tools()).into_iter().filter(|t| t["name"].as_str().is_some_and(|n| [search::FIND, search::RUN_READ, search::RUN].contains(&n))).collect();
+    let mut meta: Vec<Value> = ctx.search_tools(&[]).into_iter().filter(|t| t["name"].as_str().is_some_and(|n| [search::FIND, search::RUN_READ, search::RUN].contains(&n))).collect();
     meta.push(find::definition());
     let search = json!({
         "tools": meta.len(),
@@ -974,26 +974,50 @@ impl Ctx {
     /// Every tool this caller can use, as `tools/list` shows it.
     fn tools(&self) -> Vec<Value> {
         let mut out: Vec<Value> = self.usable_tools().into_iter().map(std::borrow::Cow::into_owned).collect();
-        // Only a tool whose calls can wait for a person takes the approval argument: a model reads
-        // every schema, and on all 500-odd tools it was ~13k tokens a listing. A fronted set's
-        // tool (roll code's) takes it wherever any of the connection's could.
+        self.drop_approvals(&mut out);
+        out
+    }
+
+    /// What search mode's `tools/list` answers (`?tools=search`, [`search::listed`]), and beside it
+    /// `used` (the tools this token ran lately) that the caller may still use, in that order. Only
+    /// these are copied out of the usable tools and shaped: the other ~600 never are.
+    fn search_tools(&self, used: &[String]) -> Vec<Value> {
+        let usable = self.usable_tools();
+        let mut out = search::listed(usable.iter().map(|t| t.as_ref()));
+        for name in used {
+            if out.iter().any(|t| t["name"].as_str() == Some(name)) {
+                continue;
+            }
+            if let Some(t) = usable.iter().find(|t| t["name"].as_str() == Some(name.as_str())) {
+                out.push(t.as_ref().clone());
+            }
+        }
+        self.drop_approvals(&mut out);
+        out
+    }
+
+    /// Only a tool whose calls can wait for a person takes the approval argument: a model reads
+    /// every schema, and on all 500-odd tools it was ~13k tokens a listing. A fronted set's tool
+    /// (roll code's) takes it wherever any of the connection's could.
+    fn drop_approvals(&self, out: &mut [Value]) {
         let policy = self.m.config.access.as_ref().map(|a| a.policy_now());
-        let roll: std::collections::HashMap<&str, &tools::Tool> = tools::all().iter().map(|t| (t.name, t)).collect();
-        let any = roll.values().any(|t| self.might_ask(t.product, t.ask_scope(), policy.as_ref()));
-        for t in &mut out {
+        let any = std::cell::OnceCell::new();
+        for t in out {
+            if t["inputSchema"]["properties"].get("approval").is_none() {
+                continue;
+            }
             let name = t["name"].as_str().unwrap_or_default();
-            let asks = match (roll.get(name), self.upstream.iter().find(|o| o.name == name)) {
+            let asks = match (tools::by_name(name), self.upstream.iter().find(|o| o.name == name)) {
                 (Some(tool), _) => self.might_ask(tool.product, tool.ask_scope(), policy.as_ref()),
                 // An upstream's tool: an `approval` of its own is its own argument and stays;
                 // roll's is there only where a call of its pinned action can wait.
                 (None, Some(o)) => !o.roll_approval || self.might_ask("mcp", &tools::AskScope { actions: vec![o.action], others: false }, policy.as_ref()),
-                (None, None) => any,
+                (None, None) => *any.get_or_init(|| tools::all().iter().any(|t| self.might_ask(t.product, t.ask_scope(), policy.as_ref()))),
             };
             if !asks && let Some(p) = t["inputSchema"]["properties"].as_object_mut() {
                 p.remove("approval");
             }
         }
-        out
     }
 }
 
@@ -1047,21 +1071,9 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                 Err((code, message, data)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message, "data": data } }),
             },
             "tools/list" => {
-                let mut tools = if ctx.search { search::listed(&ctx.tools()) } else { ctx.tools() };
                 // Search mode lists the tools this token ran lately too, so its everyday calls take
                 // no search first (each still only if it may use it now).
-                if ctx.search {
-                    let used = used_lately(ctx).await;
-                    if !used.is_empty() {
-                        let have: Vec<String> = tools.iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
-                        let all = ctx.tools();
-                        for name in used.iter().filter(|n| !have.contains(n)) {
-                            if let Some(t) = all.iter().find(|t| t["name"].as_str() == Some(name.as_str())) {
-                                tools.push(t.clone());
-                            }
-                        }
-                    }
-                }
+                let mut tools = if ctx.search { ctx.search_tools(&used_lately(ctx).await) } else { ctx.tools() };
                 // In search mode too: finding a resource by name is what a client with few tools needs.
                 if ctx.pick.keeps(find::NAME) {
                     let mut def = find::definition();
