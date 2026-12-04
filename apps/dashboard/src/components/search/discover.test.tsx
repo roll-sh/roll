@@ -211,7 +211,7 @@ it("follows a view live from the URL: new documents arrive at the top, read with
   const bodies = esRaw.mock.calls.map((c) => JSON.stringify(c[3]));
   expect(bodies.every((b) => !b.includes('"aggs"'))).toBe(true);
   expect(bodies.some((b) => b.includes(`{"range":{"@timestamp":{"gte":${T - 10_000},"format":"epoch_millis"}}}`) && b.includes('{"term":{"_index":"logs-web"}},{"ids":{"values":["1"]}}'))).toBe(true);
-  // web-2 shows as soon as the poll that read it returns; the next poll (1.5 s on) leaves out both.
+  // web-2 shows as soon as the poll that read it returns; the poll after it leaves out both.
   await waitFor(() => expect(JSON.stringify(esRaw.mock.calls.at(-1)?.[3])).toContain('{"term":{"_index":"logs-web"}},{"ids":{"values":["2","1"]}}'), { timeout: 3_000 });
   expect(window.location.hash).toContain("live=1");
 });
