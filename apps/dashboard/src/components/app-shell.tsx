@@ -12,7 +12,7 @@ import { NavProgress } from "./loading";
 import { useMarkState } from "./mark-state";
 import { ReauthDialog } from "./reauth-dialog";
 import { Link } from "@/components/link";
-import { useSession } from "@/lib/accounts-api";
+import { useSession } from "@/lib/accounts-session";
 import { findJumps, jumpTargets } from "@/lib/jump";
 import { useUnreachableSince } from "@/lib/reach";
 import { useWorkspace } from "@/lib/workspace-store";
