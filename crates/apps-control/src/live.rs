@@ -73,6 +73,16 @@ enum Phase {
     Crashed,
 }
 
+/// How long past `every` (ms) an instance is replaced by `run.restart_every_h`: up to a tenth of
+/// it, the same for the same name on every node (a digest of it), so an environment's instances,
+/// started together, go one after another rather than all at once.
+pub fn restart_jitter(name: &str, every: i64) -> i64 {
+    use sha2::Digest;
+    let d = sha2::Sha256::digest(name.as_bytes());
+    let n = u64::from_be_bytes(d[..8].try_into().expect("8 bytes"));
+    (n % (every / 10).max(1) as u64) as i64
+}
+
 pub struct Inst {
     pub name: String,
     pub deployment: String,
@@ -1939,7 +1949,7 @@ impl EnvLive {
     async fn keep_running(&self, tpl: &Template) -> usize {
         let prefix = instance_prefix(&self.service, &self.env, &tpl.deployment);
         let here: Vec<String> = self.insts.lock().iter().map(|i| i.name.clone()).collect();
-        let mut kept = 0;
+        let (mut kept, mut unknown_start) = (0, 0);
         let listed = self.runtime.list(Some(&self.service)).await;
         // Only names that still exist need remembering.
         self.mine.lock().retain(|n| listed.contains(n));
@@ -1957,6 +1967,7 @@ impl EnvLive {
             let mut spec = tpl.spec.clone();
             spec.name = name.clone();
             let found = self.runtime.adopt(&spec, self.log.instance(&name, &tpl.deployment)).await;
+            let started_at = found.and_then(|a| a.started_at);
             let phase = match (tpl.run.kind, found) {
                 (_, None) => None,
                 // Asleep and frozen: kept so, nothing asked of it (a frozen process answers nothing).
@@ -1982,12 +1993,21 @@ impl EnvLive {
             }
             *i.ports.lock() = found;
             *i.phase.lock() = phase;
-            *i.started_at.lock() = Some(now_ms());
+            // Its age goes on from its process's start (`run.restart_every_h`): a fleet
+            // redeployed daily still cycles what it keeps. Unknown, it counts from now.
+            let now = now_ms();
+            if started_at.is_none() {
+                unknown_start += 1;
+            }
+            *i.started_at.lock() = Some(started_at.map_or(now, |t| t.min(now)));
             self.insts.lock().push(i);
             kept += 1;
         }
         if kept > 0 {
             self.log.stream(Stream::System).line(format!("kept {kept} instance{} the previous owner ran", if kept == 1 { "" } else { "s" }));
+        }
+        if unknown_start > 0 {
+            tracing::warn!(service = %self.service, env = %self.env, instances = unknown_start, "apps: the runtime gave no start time for kept instances; their scheduled restarts count from now");
         }
         kept
     }
@@ -2085,10 +2105,10 @@ impl EnvLive {
     }
 
     /// Replace one instance (a stuck one, its pool leaked). A web service's, of the live
-    /// deployment, without a volume and below `max_instances`: a fresh one is started (outside
-    /// the wake lock, as a deploy's are) and answering first, then the two swap under the lock and
-    /// this one drains. Otherwise (a volume, a worker, an old deployment's or a canary's, at its
-    /// most) it stops first, as a volume rollout does, and the reaper or the next request starts
+    /// deployment, without a volume or `rollout.overlap: false` and below `max_instances`: a fresh
+    /// one is started (outside the wake lock, as a deploy's are) and answering first, then the two
+    /// swap under the lock and this one drains. Otherwise (a volume, no overlap, a worker, an old
+    /// deployment's or a canary's, at its most) it stops first, as a volume rollout does, and the reaper or the next request starts
     /// what's wanted. If the fresh one doesn't start, this one stays.
     pub async fn restart_instance(self: &Arc<Self>, name: &str) -> Result<(), String> {
         self.may_wake().map_err(|e| e.to_string())?;
@@ -2098,6 +2118,7 @@ impl EnvLive {
             let inst = self.instances().into_iter().find(|i| i.name == name).ok_or_else(|| format!("no instance {name} here"))?;
             let replace = tpl.run.kind == RunType::Web
                 && !tpl.run.one_writer()
+                && tpl.run.rollout.overlap
                 && inst.awake()
                 && inst.deployment == tpl.deployment
                 && self.canary.lock().is_none()
@@ -2138,6 +2159,36 @@ impl EnvLive {
         self.log.stream(Stream::System).line(format!("restarting {name}: a fresh instance answers in its place"));
         self.drain(vec![inst], self.drain_of(&tpl.run));
         Ok(())
+    }
+
+    /// The instance `run.restart_every_h` replaces next at `now` (unix ms): the live
+    /// deployment's running one most overdue, once its age passes the cadence plus its jitter.
+    /// None while a gradual rollout goes, an instance drains (the last one replaced, or a
+    /// deploy's) or nothing runs (scaled to zero).
+    pub fn due_restart(&self, now: i64) -> Option<String> {
+        let tpl = self.template()?;
+        let every = i64::from(tpl.run.restart_every_h?) * 3_600_000;
+        // One at a time: the last one replaced drains first.
+        if self.closed.load(Ordering::SeqCst) || self.canary.lock().is_some() || !self.draining.lock().is_empty() {
+            return None;
+        }
+        self.instances()
+            .into_iter()
+            .filter(|i| i.deployment == tpl.deployment && matches!(i.phase(), Phase::Running(_)))
+            .filter_map(|i| Some((i.started_at()? + every + restart_jitter(&i.name, every), i.name.clone())))
+            .filter(|(due, _)| *due <= now)
+            .min()
+            .map(|(_, name)| name)
+    }
+
+    /// Make every instance look started `d` earlier than it was (tests drive
+    /// `run.restart_every_h` with this instead of waiting hours).
+    pub fn age(&self, d: Duration) {
+        for i in self.instances() {
+            if let Some(t) = i.started_at.lock().as_mut() {
+                *t -= d.as_millis() as i64;
+            }
+        }
     }
 
     /// Make every instance look idle for `d` longer than it is (tests drive the reaper with

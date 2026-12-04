@@ -273,6 +273,8 @@ export interface Run {
   /** A worker that stops: started again always (default), on failure (up to restart_tries in a row), or never. */
   restart?: "always" | "on_failure" | "never";
   restart_tries?: number;
+  /** Each instance replaced once it's this many hours old (6–168), staggered, one at a time. */
+  restart_every_h?: number;
   /** A web service keeps each visitor on one instance (a cookie) while it's up. */
   affinity?: boolean;
   /** Its port speaks TCP, not HTTP: each environment answers on a port of its own. */

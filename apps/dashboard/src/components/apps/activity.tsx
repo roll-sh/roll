@@ -85,6 +85,8 @@ export function describe(e: AppEvent): string {
       return "removed the registry login";
     case "audit.console.opened":
       return `opened a console${where}`;
+    case "audit.instance.restarted":
+      return `restarted ${String(d.instance ?? "an instance")}${d.scheduled ? ` on schedule (every ${String(d.every_h ?? "")} h)` : ""}${where}`;
     case "audit.deleted":
       return "deleted the service";
     case "audit.restored":
