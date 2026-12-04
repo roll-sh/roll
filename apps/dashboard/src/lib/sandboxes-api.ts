@@ -157,32 +157,50 @@ export const sandboxUsageD = obj<SandboxUsage>({
   totals: obj<SandboxCharges>(charges),
 });
 
-/** Dollars with enough digits that a fraction of a cent isn't `$0.00`: `$0.0084`, `$0.19`, `$4.76`. */
-export function formatUsd(usd: number): string {
-  if (Math.abs(usd) >= 1) return `$${usd.toFixed(2)}`;
-  return `$${usd.toFixed(4).replace(/(\.\d\d\d*?)0+$/, "$1")}`;
+/** Dollars as hundredths of a cent, the precision an hourly rate is shown at. */
+const cents = (usd: number) => Math.round(usd * 10_000) / 100;
+
+/**
+ * An hourly rate as shown: cents to the hundredth below a dollar (`0.84¢`, `22.54¢`), which tells
+ * the sizes apart and keeps a breakdown's parts adding up; dollars from a dollar (`$1.20`); `free`
+ * at nothing.
+ */
+export function formatRate(usd: number): string {
+  if (usd <= 0) return "free";
+  if (usd >= 1) return `$${usd.toFixed(2)}`;
+  const c = cents(usd);
+  return c > 0 ? `${c}¢` : "<0.01¢";
 }
 
-/** What a sandbox is charged per running hour, as shown: `$0.0084/h`. */
+/** What a sandbox is charged per running hour, as shown: `0.84¢/h`, or `free`. */
 export function formatHourly(price: SandboxPrice | null | undefined): string {
-  return price ? `${formatUsd(price.running.price_usd)}/h` : "";
+  if (!price) return "";
+  return price.running.price_usd > 0 ? `${formatRate(price.running.price_usd)}/h` : "free";
 }
 
-/** Who charges roll for a backend's sandboxes, as a price's breakdown names them. */
-export function providerName(backend: string | null | undefined): string {
-  if (backend === "fargate") return "AWS";
-  if (backend === "docker") return "this server";
-  return backend ?? "the provider";
+/** Who charges roll for a backend's sandboxes, possessive, as a breakdown names them: `agent37's`. */
+export function providerOf(backend: string | null | undefined): string {
+  if (backend === "fargate") return "AWS's";
+  if (backend === "docker") return "this server's";
+  return backend ? `${backend}'s` : "the provider's";
 }
 
 /**
- * What a running hour is made of: "$0.0070 agent37 + $0.0014 roll (20%)". Empty for a free one
- * (a self-hosted server that states no cost).
+ * What a running hour is made of: the provider's cost and roll's markup, in the cents the price
+ * shows, so they add up to it (`0.7¢` + `0.14¢` = `0.84¢`). `null` for a free one.
  */
-export function formatBreakdown(price: SandboxPrice | null | undefined, backend: string | null | undefined): string {
-  if (!price || price.running.price_usd <= 0) return "";
+export function breakdown(price: SandboxPrice | null | undefined): { cost: string; markup: string } | null {
+  if (!price || price.running.price_usd <= 0) return null;
   const { cost_usd, price_usd } = price.running;
-  return `${formatUsd(cost_usd)} ${providerName(backend)} + ${formatUsd(price_usd - cost_usd)} roll (${price.markup_percent}%)`;
+  if (price_usd >= 1) return { cost: formatRate(cost_usd), markup: formatRate(price_usd - cost_usd) };
+  const markup = Math.round((cents(price_usd) - cents(cost_usd)) * 100) / 100;
+  return { cost: formatRate(cost_usd), markup: markup > 0 ? `${markup}¢` : "0¢" };
+}
+
+/** A running hour's breakdown in one line, for a tooltip: "agent37's 0.7¢ + roll's 20% (0.14¢)". */
+export function formatBreakdown(price: SandboxPrice | null | undefined, backend: string | null | undefined): string {
+  const b = breakdown(price);
+  return b && price ? `${providerOf(backend)} ${b.cost} + roll's ${price.markup_percent}% (${b.markup})` : "";
 }
 
 /** A sandbox the owner can start (stopped or asleep, and not on its way out). */

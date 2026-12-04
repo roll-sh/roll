@@ -16,7 +16,7 @@ import type { AgentsServices } from "@/lib/agents-services";
 import { setAgentsView } from "@/lib/agents-surface";
 import { desktop } from "@/lib/desktop";
 import { DEFAULT_OWNER_SETTINGS, RESTORABLE, type NotifyMode, type OwnerSettings } from "@/lib/owner-settings";
-import { formatUsd } from "@/lib/sandboxes-api";
+import { formatUsd } from "@/lib/roll-api";
 import { INTEGRATION_SETTINGS, IntegrationsSection } from "./integrations";
 import { LINEAR_SETTINGS, LinearSettingsSection } from "./linear-settings";
 import { ShareLinks } from "./share";

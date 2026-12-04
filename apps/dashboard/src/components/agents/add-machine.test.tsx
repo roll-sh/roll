@@ -34,11 +34,11 @@ describe("AddMachinePaths", () => {
     renderAgents(<AddMachinePaths onCreated={onCreated} />, h);
     await userEvent.click(screen.getByRole("radio", { name: /large/ }));
     // The price comes with what it's made of: the server's cost and roll's markup.
-    expect(screen.getByLabelText("Price breakdown")).toHaveTextContent("$0.06 an hour running: $0.05, what this server costs, plus roll's 20% ($0.01). Asleep, nothing.");
+    expect(screen.getByLabelText("Price breakdown")).toHaveTextContent("6¢ an hour: this server's 5¢ plus roll's 20% (1¢). Asleep, nothing.");
     await userEvent.type(screen.getByRole("textbox", { name: "Sandbox name" }), "scratch");
     await userEvent.click(screen.getByRole("button", { name: /Add provider API keys/ }));
     await userEvent.type(screen.getByLabelText("Anthropic API key"), " sk-ant-test ");
-    await userEvent.click(screen.getByRole("button", { name: "Rent for $0.06/h" }));
+    await userEvent.click(screen.getByRole("button", { name: "Rent for 6¢/h" }));
     await waitFor(() => expect(onCreated).toHaveBeenCalledWith(booting));
     expect(create).toHaveBeenCalledWith("acme", { name: "scratch", size: "large", env: { ANTHROPIC_API_KEY: "sk-ant-test" } });
     expect(h.client.data.machines.get("mch_new")?.value.sandbox?.status).toBe("creating");
@@ -67,7 +67,7 @@ describe("AddMachinePaths", () => {
 
     const full = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [sandbox, sandbox, sandbox], sizes: [SIZE], markup_percent: 20, max: 3, backend: "docker" } }) } });
     renderAgents(<AddMachinePaths />, full);
-    expect(screen.getByRole("button", { name: "Rent for $0.03/h" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Rent for 3¢/h" })).toBeDisabled();
     expect(screen.getByText(/Delete one to rent another/)).toBeInTheDocument();
   });
 

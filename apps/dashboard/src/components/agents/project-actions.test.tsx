@@ -82,7 +82,7 @@ describe("a new sandbox for a project", () => {
     const dialog = await screen.findByRole("dialog", { name: "New sandbox for roll" });
     expect(within(dialog).getByRole("radio", { name: /standard/ })).toBeChecked();
     expect(within(dialog).getByRole("textbox", { name: "Sandbox name" })).toHaveValue("roll-sandbox");
-    await userEvent.click(within(dialog).getByRole("button", { name: "Rent for $0.03/h and clone" }));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Rent for 3¢/h and clone" }));
     expect(create).toHaveBeenCalledWith("acme", { name: "roll-sandbox", size: "standard" });
     const steps = within(dialog).getByRole("list", { name: "Progress" });
     await waitFor(() => expect(within(steps).getAllByRole("listitem")[1]).toHaveAttribute("aria-current", "step"));

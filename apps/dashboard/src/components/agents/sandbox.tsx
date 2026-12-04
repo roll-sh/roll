@@ -4,7 +4,8 @@ import type { Machine, SandboxInfo } from "@/lib/agents-api";
 import { ApiError } from "@/lib/code-api";
 import type { AgentsData } from "@/lib/agents-store";
 import type { AgentsServices } from "@/lib/agents-services";
-import { canStart, canStop, formatBreakdown, formatHourly, formatUsd, type Sandbox, type SandboxList, type SandboxUsageRow } from "@/lib/sandboxes-api";
+import { formatUsd } from "@/lib/roll-api";
+import { canStart, canStop, formatBreakdown, formatHourly, formatRate, type Sandbox, type SandboxList, type SandboxUsageRow } from "@/lib/sandboxes-api";
 import { useAgents } from "./use-agents";
 import { useEscapeLayer } from "./escape-layers";
 
@@ -145,8 +146,15 @@ export function SandboxPanel({ machine }: { machine: Machine }) {
 
   const size = sb?.size;
   const hourly = sb?.hourly ?? info.hourly;
-  // Asleep it's billed only what its provider charges for its disk, if anything.
-  const asleepCost = hourly && hourly.stopped.price_usd > 0 ? formatHourly({ ...hourly, running: hourly.stopped }) : null;
+  // Stopped or asleep it's billed only what its provider charges for its disk, if anything: that
+  // rate is the one it shows then.
+  const asleepCost = hourly && hourly.stopped.price_usd > 0 ? `${formatRate(hourly.stopped.price_usd)}/h` : null;
+  const free = hourly?.running.price_usd === 0;
+  const rate = status === "stopped" ? asleepCost : formatHourly(hourly);
+  const rateTitle =
+    status === "stopped"
+      ? asleepCost && `Stopped, only its disk is billed. Running: ${formatHourly(hourly)}`
+      : formatBreakdown(hourly, info.backend);
   const tool = "grid size-6 place-items-center rounded-md hover:bg-panel-2 hover:text-fg disabled:opacity-40";
   return (
     <div className="space-y-1 rounded-lg border border-line bg-bg px-2.5 py-2" data-nodrag role="group" aria-label="Sandbox">
@@ -166,8 +174,9 @@ export function SandboxPanel({ machine }: { machine: Machine }) {
                     : info.size
                   : sandboxLabel(info)}
         </span>
-        <span className="ml-auto shrink-0 font-mono text-[11px] text-muted" title={formatBreakdown(hourly, info.backend) || undefined}>
-          {formatHourly(hourly)}
+        {/* Always there: it pushes the controls right even with no rate to show. */}
+        <span className="ml-auto shrink-0 font-mono text-[11px] text-muted" title={rateTitle || undefined}>
+          {rate}
         </span>
         {sb && services && status !== "deleting" && !confirm && (
           <span className="-mr-1 flex shrink-0 items-center text-subtle">
@@ -190,7 +199,13 @@ export function SandboxPanel({ machine }: { machine: Machine }) {
       {used && (
         // This month's use: a detail (compact density hides it; the size's tooltip keeps it).
         <p data-detail data-line className="text-[11.5px] text-subtle">
-          <span className="font-mono text-muted">{used.running_hours.toFixed(1)} h</span> this month · <span className="font-mono text-muted">{formatUsd(used.price_usd)}</span>
+          <span className="font-mono text-muted">{used.running_hours.toFixed(1)} h</span> this month
+          {!(free && used.price_usd === 0) && (
+            <>
+              {" "}
+              · <span className="font-mono text-muted">{formatUsd(used.price_usd)}</span>
+            </>
+          )}
         </p>
       )}
       {status === "creating" && <p data-line className="text-[11.5px] text-subtle">Booting. It connects on its own in a minute or so, and isn't billed until it does.</p>}

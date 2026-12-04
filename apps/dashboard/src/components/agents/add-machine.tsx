@@ -5,7 +5,7 @@ import { flushSync } from "react-dom";
 import type { EndpointProfile, Machine } from "@/lib/agents-api";
 import { NewSandboxGatewayNotice } from "./gateway/machine";
 import { KIND_LABEL } from "@/lib/agents-endpoints";
-import { formatHourly, formatUsd, providerName, type SandboxOffer } from "@/lib/sandboxes-api";
+import { breakdown, formatHourly, formatRate, providerOf, type SandboxOffer } from "@/lib/sandboxes-api";
 import type { SandboxPrice } from "@/lib/agents-api";
 import { SandboxesProblem } from "./sandbox";
 import { Connecting, CopyButton, primary, useCopy } from "../ui";
@@ -163,7 +163,7 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
     });
   };
 
-  const lead = "A machine roll hosts for you, with Claude Code and Codex installed. It runs while its agents work, sleeps when they're idle and wakes when one needs it. It costs what its provider charges roll, plus roll's markup. Log the providers in from the canvas, or give it API keys.";
+  const lead = "A machine roll hosts for you, with Claude Code and Codex installed. It runs while its agents work, sleeps when they're idle and wakes when one needs it. Log the providers in from the canvas, or give it API keys.";
   if (pending)
     return (
       <Path icon={<Cloud className="size-4 text-muted" />} title="Rent a sandbox" lead={`${pending.machine.name} is on the canvas, starting up.`} page="applying">
@@ -346,17 +346,24 @@ function Applying({ pending: { machine, profile, state }, onDone }: { pending: {
  * and what it costs asleep. The number on the button is the one people check this against.
  */
 export function PriceNote({ price, backend }: { price: SandboxPrice; backend: string | null }) {
-  const { running, stopped } = price;
-  const who = backend === "docker" ? "what this server costs" : `what ${providerName(backend)} charges roll`;
-  const asleep = stopped.price_usd > 0 ? `Asleep, ${formatUsd(stopped.price_usd)} an hour for its disk.` : "Asleep, nothing.";
+  const parts = breakdown(price);
+  const mono = "font-mono text-muted";
   return (
     <p className="text-[11.5px] text-subtle" aria-label="Price breakdown">
-      {running.price_usd > 0 ? (
+      {parts ? (
         <>
-          <span className="font-mono text-muted">{formatUsd(running.price_usd)}</span> an hour running: <span className="font-mono text-muted">{formatUsd(running.cost_usd)}</span>, {who}, plus roll&apos;s {price.markup_percent}% (<span className="font-mono">{formatUsd(running.price_usd - running.cost_usd)}</span>). {asleep}
+          <span className={mono}>{formatRate(price.running.price_usd)}</span> an hour: {providerOf(backend)} <span className={mono}>{parts.cost}</span> plus roll&apos;s{" "}
+          {price.markup_percent}% (<span className={mono}>{parts.markup}</span>).{" "}
+          {price.stopped.price_usd > 0 ? (
+            <>
+              Asleep, <span className={mono}>{formatRate(price.stopped.price_usd)}</span> an hour for its disk.
+            </>
+          ) : (
+            "Asleep, nothing."
+          )}
         </>
       ) : (
-        "No charge: this server states no cost for its sandboxes."
+        "Free: this server doesn't charge for its sandboxes."
       )}
     </p>
   );
@@ -380,7 +387,11 @@ export function SizeOption({ size, checked, onChange }: { size: SandboxOffer; ch
       </span>
       <span className="shrink-0 text-right">
         <span className="block font-mono text-[11.5px]">{formatHourly(size.hourly)}</span>
-        {size.hourly.running.price_usd > 0 && <span className="block font-mono text-[10.5px] text-subtle">{formatUsd(size.hourly.running.cost_usd)} + {size.hourly.markup_percent}%</span>}
+        {size.hourly.running.price_usd > 0 && (
+          <span className="block font-mono text-[10.5px] text-subtle">
+            {formatRate(size.hourly.running.cost_usd)} + {size.hourly.markup_percent}%
+          </span>
+        )}
       </span>
     </label>
   );

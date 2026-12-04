@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createSandboxesApi, formatBreakdown, formatHourly, formatUsd, sandboxListD, type Sandbox } from "./sandboxes-api";
+import { createSandboxesApi, formatBreakdown, formatHourly, formatRate, sandboxListD, type Sandbox } from "./sandboxes-api";
 import type { SandboxPrice } from "./agents-api";
 import { decode } from "./decode";
 
@@ -56,8 +56,9 @@ describe("sandboxes api", () => {
     const api = createSandboxesApi("https://api", "rlc_tok", undefined, f);
     const list = await api.list("acme");
     expect([list.backend, list.max, list.sizes[0].hourly.running.price_usd]).toEqual(["agent37", 5, 0.008416]);
-    expect([formatHourly(list.sizes[0].hourly), formatBreakdown(list.sizes[0].hourly, list.backend)]).toEqual(["$0.0084/h", "$0.007 agent37 + $0.0014 roll (20%)"]);
-    expect([formatUsd(0), formatUsd(0.0036), formatUsd(0.19), formatUsd(4.756)]).toEqual(["$0.00", "$0.0036", "$0.19", "$4.76"]);
+    // Cents to the hundredth below a dollar, and the breakdown's parts add up to the price.
+    expect([formatHourly(list.sizes[0].hourly), formatBreakdown(list.sizes[0].hourly, list.backend)]).toEqual(["0.84¢/h", "agent37's 0.7¢ + roll's 20% (0.14¢)"]);
+    expect([formatRate(0), formatRate(0.000986), formatRate(0.225374), formatRate(1.2)]).toEqual(["free", "0.1¢", "22.54¢", "$1.20"]);
     const made = await api.create("acme", { name: "box", env: { ANTHROPIC_API_KEY: "sk-ant" } });
     expect([made.sandbox.status, made.machine.sandbox?.status]).toEqual(["creating", "creating"]);
     expect(asked[1].body).toEqual({ name: "box", env: { ANTHROPIC_API_KEY: "sk-ant" } });
