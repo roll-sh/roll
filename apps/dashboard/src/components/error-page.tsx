@@ -1,7 +1,7 @@
 import { HorizonMark } from "@roll/brand";
 import { useLocation, useRouter, useRouterState, type ErrorComponentProps } from "@tanstack/react-router";
 import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from "react";
-import { useMarkState, useMarkStateValue } from "./mark-state";
+import { useMarkActions, useMarkStateValue } from "./mark-state";
 import { PublicShell } from "./repo/public-header";
 import { reportFor, sendReport, type ReportKind } from "@/lib/client-errors";
 import { isStaleChunkError } from "@/lib/stale-build";
@@ -86,7 +86,7 @@ export function RouteError({ error }: ErrorComponentProps) {
 /** What broke, said calmly: the mark in `error`, a line of what happened, Try again and Reload, Details. */
 export function ErrorPanel({ kind, error, onRetry }: { kind: ReportKind; error: unknown; onRetry: () => void }) {
   const stale = isStaleChunkError(error);
-  const { setState } = useMarkState();
+  const { setState } = useMarkActions();
   const state = useMarkStateValue();
   useEffect(() => {
     setState("error");

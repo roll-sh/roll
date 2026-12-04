@@ -8,6 +8,7 @@
 
 import { ApiError, apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
 import { withSession } from "./code-token";
+import { groupDigits } from "./digits";
 import { analyticsQuery, type AnalyticsRange, type SearchAnalytics } from "./search-analytics";
 import type { EvalConfiguration, Evaluation, Judgment, JudgmentList } from "./search-evaluate";
 import type { SuggestionsStatus } from "./search-suggestions";
@@ -815,7 +816,7 @@ export type Method = (typeof METHODS)[number];
 
 export function formatCount(n: number | null | undefined) {
   if (n == null) return "—";
-  if (n < 10_000) return n.toLocaleString("en-US");
+  if (n < 10_000) return groupDigits(n);
   if (n < 1e6) return `${(n / 1e3).toFixed(1)}k`;
   if (n < 1e9) return `${(n / 1e6).toFixed(n < 1e7 ? 2 : 1)}M`;
   return `${(n / 1e9).toFixed(2)}B`;

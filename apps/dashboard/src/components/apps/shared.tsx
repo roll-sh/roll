@@ -2,7 +2,7 @@ import { ArrowDown, Pause, Play, Search, X } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode, useMemo } from "react";
 import { deployStatus, instanceStateLabel, instanceTone, type AccessLine, type DeployStatus, type InstanceState, type LogLine, type Tone } from "@/lib/apps-api";
 import { ApiError } from "@/lib/roll-api";
-import { useMarkState } from "../mark-state";
+import { useMarkActions } from "../mark-state";
 
 export const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -44,7 +44,7 @@ export function StateBadge({ state }: { state: InstanceState }) {
 
 /** Runs an action against rolld; a failure shows and plays `error` on every mark. */
 export function useRunner(after: () => unknown) {
-  const { play } = useMarkState();
+  const { play } = useMarkActions();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   // What failed (the action's key: "firewall", "restart:<instance>"), for the toast to name.

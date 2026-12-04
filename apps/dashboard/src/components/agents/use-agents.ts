@@ -5,7 +5,7 @@ import type { AgentsClient, AgentsSnapshot } from "@/lib/agents-client";
 import type { AgentsServices } from "@/lib/agents-services";
 import { DEFAULT_OWNER_SETTINGS, type OwnerSettings, type OwnerSettingsState } from "@/lib/owner-settings";
 import type { SandboxesState } from "./sandbox";
-import { useMarkState } from "../mark-state";
+import { useMarkActions } from "../mark-state";
 
 /** The client's state, re-rendering on every batch. */
 export function useAgentsSnapshot(client: AgentsClient | null): AgentsSnapshot | null {
@@ -82,7 +82,7 @@ export function machineFor(client: AgentsClient, thread: Thread | string): Machi
  * nothing else is running, and a short error when one fails.
  */
 export function useMarkDriver(snap: AgentsSnapshot | null) {
-  const { setState, play } = useMarkState();
+  const { setState, play } = useMarkActions();
   const prev = useRef<{ busy: boolean; runs: Map<string, string> } | null>(null);
   const data = snap?.data;
 

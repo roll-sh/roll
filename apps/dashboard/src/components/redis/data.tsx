@@ -13,7 +13,7 @@ import {
   type RedisDb,
   type Resp,
 } from "@/lib/redis-api";
-import { useMarkState } from "../mark-state";
+import { useMarkActions } from "../mark-state";
 import { btn, Connecting, CopyButton, input, Panel, pressable, primary, useCopy } from "../ui";
 
 type Api = ReturnType<typeof dataApi>;
@@ -586,7 +586,7 @@ const MAX_LINES = 2000;
 const MAX_STRING = 16 * 1024;
 
 function Console({ api, name, prefill }: { api: Api; name: string; prefill: { line: string; n: number } | null }) {
-  const { setState, play } = useMarkState();
+  const { setState, play } = useMarkActions();
   const [line, setLine] = useState("");
   const [entries, setEntries] = useState<Entry[]>([]);
   const [running, setRunning] = useState(false);
