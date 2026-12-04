@@ -163,8 +163,8 @@ budget): the README's ["Search from the browser"](../README.md).
 - **Size and indexing.** The catch-all and its prefixes (up to 10 letters) are indexed ahead,
   which costs some space and indexing time. Measured on Elasticsearch 9.5.5 with 10,000 records of
   40 short text fields (25 MB of JSON), against an index with no mapping written: 1.8× the size
-  (109 MB against 61 MB) and 1.6 to 2.3× the indexing CPU; ROLL_LINE. Searching stays fast
-  whatever the width.
+  (109 MB against 61 MB) and 1.6 to 2.3× the indexing CPU; roll measures 1.8× the size and 2.8×
+  the CPU at 2,000 such records. Searching stays fast whatever the width.
 - **`_app` is reserved.** It holds the catch-all field: a document with `"_app": "x"` is a 400.
   Because every value is in `_app.text`, a key whose filter or field security hides a field still
   finds that field's words through `q` (Elasticsearch's `copy_to` works the same way).
