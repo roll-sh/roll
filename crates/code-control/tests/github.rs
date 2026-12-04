@@ -827,6 +827,7 @@ async fn connect_import_webhooks_and_mirror() {
             earlier: Vec::new(),
             browser_checks: Vec::new(),
             browser_checks_rule: None,
+            browser_checks_read: false,
             open_notes: None,
             visual_change: None,
             page_speed: None,
