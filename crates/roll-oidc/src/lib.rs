@@ -596,8 +596,12 @@ impl Keys {
             Ok(keys) => {
                 let keys = Arc::new(keys);
                 let mut cache = self.cache.lock().unwrap();
-                if cache.len() >= MAX_CACHED {
-                    cache.clear();
+                // Full: the issuer fetched longest ago goes, not everyone's keys (a tenant with many
+                // issuers would otherwise make every login fetch again).
+                if cache.len() >= MAX_CACHED && !cache.contains_key(issuer)
+                    && let Some(oldest) = cache.iter().min_by_key(|(_, c)| c.fetched).map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest);
                 }
                 cache.insert(issuer.to_string(), Cached { keys: keys.clone(), fetched: Instant::now() });
                 self.failed.lock().unwrap().remove(issuer);
@@ -605,8 +609,10 @@ impl Keys {
             }
             Err(e) => {
                 let mut failed = self.failed.lock().unwrap();
-                if failed.len() >= MAX_CACHED {
-                    failed.clear();
+                if failed.len() >= MAX_CACHED && !failed.contains_key(issuer)
+                    && let Some(oldest) = failed.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone())
+                {
+                    failed.remove(&oldest);
                 }
                 failed.insert(issuer.to_string(), Instant::now());
                 drop(failed);
