@@ -859,6 +859,10 @@ export async function screenshotUrl(id: string, previous = false, phone = false,
   return URL.createObjectURL(await res.blob());
 }
 
+/** A person's own setting for the mail about notes: `all` that the project's `note_mail` sends,
+ * `threads` only threads they're in and mentions (no new notes on their previews), or `off`. */
+export type NoteMail = "all" | "threads" | "off";
+
 export const previewsApi = {
   browse: (id: string, resource: string, table?: string) =>
     call<Browse>("GET", `${one(id)}/data/${encodeURIComponent(resource)}${table ? `?table=${encodeURIComponent(table)}` : ""}`),
@@ -986,6 +990,9 @@ export const previewsApi = {
   /** Newest first. */
   activity: (id: string) => call<PreviewActivity[]>("GET", `${one(id)}/activity`),
   visitors: (id: string) => call<PreviewVisitor[]>("GET", `${one(id)}/visitors`),
+  /** Your own setting for previews' mail about notes, in every project (a signed-in person's; the operator has none). */
+  myMail: () => call<{ note_mail: NoteMail }>("GET", "/v1/previews/mail/me"),
+  setMyMail: (note_mail: NoteMail) => call<{ note_mail: NoteMail }>("PUT", "/v1/previews/mail/me", { note_mail }),
   settings: (projectId: string) => call<PreviewSettings>("GET", `${project(projectId)}/settings`),
   putSettings: (projectId: string, patch: SettingsPatch) => call<PreviewSettings>("PUT", `${project(projectId)}/settings`, patch),
   usage: (projectId: string) => call<PreviewUsage>("GET", `${project(projectId)}/usage`),
