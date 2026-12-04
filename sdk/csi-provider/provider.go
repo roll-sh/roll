@@ -218,6 +218,7 @@ func parse(attrs map[string]string) (params, error) {
 		format:      strings.TrimSpace(attrs["format"]),
 		file:        strings.TrimSpace(attrs["file"]),
 	}
+	var err error
 	if p.api != "" {
 		if u, err := url.Parse(p.api); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 			return p, errors.New("parameters.api is roll's API URL (https://…)")
