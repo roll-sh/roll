@@ -1827,6 +1827,32 @@ fn head(b: &[u8], pos: &mut usize) -> (usize, usize, usize) {
     (shared, unshared, v(b, pos))
 }
 
+/// `head` for a seek's walk (`Block::seek_from`): an entry whose shared and unshared counts
+/// take a byte each and whose value field one or two (a row's: its length) read from one
+/// 4-byte word, its bytes tested together; any other as `head` reads it. (A point read's
+/// seek walks up to 15 entries before the one it wants: `head`'s bytes read and tested one
+/// at a time were about half of the walk, TPC-H q20's row fetches.)
+#[inline(always)]
+fn head_word(b: &[u8], pos: &mut usize) -> (usize, usize, usize) {
+    let p = *pos;
+    if let Some(w) = b.get(p..p + 4) {
+        let w = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        if w & 0x8080 == 0 {
+            let (shared, us, x) = ((w & 0xff) as usize, (w >> 8 & 0xff) as usize, w >> 16 & 0xff);
+            if x < 0x80 {
+                *pos = p + 3;
+                return (shared, us, x as usize);
+            }
+            let y = w >> 24;
+            if y < 0x80 {
+                *pos = p + 4;
+                return (shared, us, (x & 0x7f) as usize | (y as usize) << 7);
+            }
+        }
+    }
+    head(b, pos)
+}
+
 /// The number of a checked block's varint at `at` and its length in bytes (`head`'s numbers
 /// of three bytes or more).
 #[cold]
@@ -2128,7 +2154,7 @@ impl Block {
         let mut m = 0;
         for i in r << self.rlog..end {
             let at = (p, v);
-            let (shared, us, vf) = head(b, &mut p);
+            let (shared, us, vf) = head_word(b, &mut p);
             let unshared = us >> 2;
             // (Most entries of a block of rows: keys alike but for their row id's last byte. An
             // entry sharing `m` bytes whose next byte is below `key`'s is below `key`, sharing
