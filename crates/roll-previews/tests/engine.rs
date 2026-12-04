@@ -350,21 +350,21 @@ async fn a_renamed_repo_stays_held_by_its_projects_rules() {
     let shop = ws.create("", "shop", "", None).unwrap();
     ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
     let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
-    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true, "notes": "required" })).unwrap()).unwrap();
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true } })).unwrap()).unwrap();
     let source = roll_previews::code::CodeSource::new(code.clone());
     let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
     let engine = roll_previews::Engine::new(config, store.clone(), ws, source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
     roll_previews::code::Backend::new(Arc::new(NoPreviews), source).attach(&engine);
     engine.pass().await.unwrap();
     let p = store.row_by_change(&c.id).unwrap().expect("its preview");
-    assert_eq!(held_by(&code, &repo, &c.id).await, ["notes"]);
+    assert_eq!(held_by(&code, &repo, &c.id).await, ["visual"]);
 
     code.update_repo(&admin, "acme", "web", &json!({ "name": "site" })).await.unwrap();
     for _ in 0..3 {
         engine.want(&shop.id);
         engine.pass().await.unwrap();
     }
-    assert_eq!(held_by(&code, &repo, &c.id).await, ["notes"], "renamed, the project's rule still holds it");
+    assert_eq!(held_by(&code, &repo, &c.id).await, ["visual"], "renamed, the project's rule still holds it");
     assert_eq!(store.row(&p.id).unwrap().desired, Desired::Active, "and its preview stays");
 }
 

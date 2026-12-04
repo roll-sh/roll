@@ -214,6 +214,10 @@ type MainRun = (String, Vec<(String, String)>);
 /// The repos and the `required` rules last told roll code for a project.
 type HoldsTold = (Vec<String>, Vec<String>);
 
+/// Whether the project's filters leave each open change out, as last told roll code, by (project,
+/// change): the head and why, or nothing.
+type LeftOutTold = HashMap<(String, String), Option<(String, String)>>;
+
 pub struct Engine {
     pub cfg: Config,
     pub store: Arc<Store>,
@@ -322,7 +326,7 @@ pub struct Engine {
     holds_told: Mutex<HashMap<String, HoldsTold>>,
     /// What was last told roll code of each open change the project's own filters leave out, by
     /// (project, change): the head and why, or nothing ([`Source::left_out`](crate::ports::Source::left_out)).
-    left_out_told: Mutex<HashMap<(String, String), Option<(String, String)>>>,
+    left_out_told: Mutex<LeftOutTold>,
     /// The rules' references last left out per preview, their writers unable to now (told once).
     refs_told: Mutex<HashMap<String, Vec<String>>>,
     /// Code run on roll's runtime on a copy of a preview's data, by (preview, service as it runs:
