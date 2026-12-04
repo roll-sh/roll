@@ -177,7 +177,7 @@ pub struct Fake {
     /// What each instance's network counted from its peers ([`Fake::set_flows`]), and who holds
     /// each address on each network ([`Fake::set_address`]).
     flows: Mutex<HashMap<String, Vec<super::flows::PeerFlow>>>,
-    addresses: Mutex<HashMap<String, HashMap<std::net::IpAddr, (String, String)>>>,
+    addresses: Mutex<HashMap<String, super::AddressMap>>,
 }
 
 impl Fake {
@@ -546,7 +546,7 @@ impl Runtime for Fake {
         self.flows.lock().get(name).cloned()
     }
 
-    async fn addresses(&self, network: &str) -> HashMap<std::net::IpAddr, (String, String)> {
+    async fn addresses(&self, network: &str) -> super::AddressMap {
         self.addresses.lock().get(network).cloned().unwrap_or_default()
     }
 

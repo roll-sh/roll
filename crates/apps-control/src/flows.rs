@@ -95,7 +95,7 @@ impl Apps {
         }
         let Ok(services) = self.db(|s| s.services(None)).await else { return };
         let project_of: HashMap<String, String> = services.into_iter().map(|s| (s.id, s.project)).collect();
-        let mut maps: HashMap<String, HashMap<IpAddr, (String, String)>> = HashMap::new();
+        let mut maps: HashMap<String, crate::runtime::AddressMap> = HashMap::new();
         let minute = code_sql::now_ms() / 60_000;
         for l in lives {
             let (Some(tpl), Some(project)) = (l.template(), project_of.get(&l.service)) else { continue };

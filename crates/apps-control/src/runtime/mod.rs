@@ -32,6 +32,9 @@ use std::time::Duration;
 pub const LABEL: &str = "sh.roll.apps";
 pub const PREFIX: &str = "roll-apps-";
 
+/// Who holds each address on a network: the service and environment ([`Runtime::addresses`]).
+pub type AddressMap = std::collections::HashMap<std::net::IpAddr, (String, String)>;
+
 /// A Docker node's runtime and what its start found ([`Runtime::node`]).
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct NodeStatus {
@@ -247,8 +250,8 @@ pub trait Runtime: Send + Sync {
     /// Who holds each address on `network` now: the service and environment of its instances
     /// (a web instance's sandbox), workers, cron runs and jobs. Addresses of anything else there
     /// (the host, relays, proxies, peers) aren't in it.
-    async fn addresses(&self, _network: &str) -> std::collections::HashMap<std::net::IpAddr, (String, String)> {
-        std::collections::HashMap::new()
+    async fn addresses(&self, _network: &str) -> AddressMap {
+        AddressMap::new()
     }
     /// Whether [`Runtime::suspend`] freezes (Docker's pause) rather than stops.
     fn can_suspend(&self) -> bool;

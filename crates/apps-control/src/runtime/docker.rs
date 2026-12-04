@@ -1245,7 +1245,7 @@ impl Runtime for Docker {
         super::flows::parse(&buf)
     }
 
-    async fn addresses(&self, network: &str) -> HashMap<std::net::IpAddr, (String, String)> {
+    async fn addresses(&self, network: &str) -> super::AddressMap {
         let Some(engine) = &self.engine else { return HashMap::new() };
         let role = format!("{LABEL}.role");
         let env = format!("{LABEL}.env");
