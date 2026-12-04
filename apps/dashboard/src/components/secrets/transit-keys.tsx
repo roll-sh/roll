@@ -2,6 +2,7 @@ import { Check, KeySquare, Plus, RotateCw, Signature } from "lucide-react";
 import { useState } from "react";
 import { useSecrets } from "./secrets-page";
 import { ActorMark, ago, button, card, ErrorNote, errorText, field, ghost, primary, Section, useLoad } from "./ui";
+import { copyText } from "@/lib/clipboard";
 
 /**
  * Encryption keys (docs/secrets.md, "Encryption keys"): encryption as a service. Apps encrypt and
@@ -21,7 +22,7 @@ export function TransitKeys() {
   const copyPublic = (key: string) =>
     run(`public:${key}`, async () => {
       const all = await api.transitPublicKeys(key);
-      await navigator.clipboard?.writeText(all[all.length - 1]?.pem ?? "");
+      await copyText(all[all.length - 1]?.pem ?? "");
       setCopied(key);
       setTimeout(() => setCopied((c) => (c === key ? null : c)), 1500);
     });
