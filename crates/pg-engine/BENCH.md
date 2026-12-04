@@ -3224,6 +3224,81 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## Planning time of large join searches, second part (2026-12-04, agent 361)
+
+HANDOFF "Planning time of large join searches, second part" has what changed. Plain dist builds
+(`tools/dist.sh`) on origin's `802e070bce`: **n4** = cand/a361-4's code (`c3f0019bcf`), **n5** = cand/a361-5's
+code on it. PostgreSQL 18.6 is `a361-pg` with the same tables and statistics. (origin's own build, b6, plans in
+n4's instructions: 2.70 / 11.12 / 31.46 / 965.04 / 99.58 / 5.71 / 206.69 M.)
+
+### User instructions an EXPLAIN (M; `pinstr.sh`: `perf stat -e instructions:u` of the server over 40 `EXPLAIN (COSTS OFF)` after a warm-up pass)
+
+| query | n4 | n5 | change | PostgreSQL 18.6 | n4 / PostgreSQL | n5 / PostgreSQL |
+|---|---|---|---|---|---|---|
+| four relations in a chain (`four`) | 2.72 | 1.94 | -28.7% | 1.29 | 2.11 | 1.50 |
+| nine in a chain (`chain9`) | 11.13 | 8.80 | -20.9% | 5.50 | 2.02 | 1.60 |
+| twelve in a chain (`chain12`) | 31.48 | 25.20 | -19.9% | 17.51 | 1.80 | 1.44 |
+| ten on one key (`star10`) | 965.29 | 763.55 | -20.9% | 691.34 | 1.40 | 1.10 |
+| eight on one key (`star8`) | 99.60 | 79.27 | -20.4% | 70.06 | 1.42 | 1.13 |
+| seven, two LEFT JOINs (`snow7`) | 5.71 | 4.32 | -24.3% | 2.85 | 2.00 | 1.52 |
+| twelve through GEQO (`geqo12`) | 206.68 | 159.96 | -22.6% | 125.49 | 1.65 | 1.27 |
+
+The 104 EXPLAINs of "The join search PostgreSQL 18.6 makes" on n5: all PostgreSQL's (34 + 32 + 10 + 6 + 19 + 3).
+
+### TPC-H SF1, the 22 (lane C, two passes each, n4 / n5 / n5 / n4; hashes equal in every pass)
+
+EXPLAIN of the 22 with costs shown, n4 against n5 on one copy of the data: all 582 lines the same.
+
+| | n4 -> n5, G user instructions | passes |
+|---|---|---|
+| q01 | 6.1459 -> 6.1460 (+0.00%) | 2 / 2 |
+| q02 | 1.6414 -> 1.6377 (-0.23%) | 2 / 2 |
+| q03 | 3.4868 -> 3.4863 (-0.01%) | 2 / 2 |
+| q04 | 0.9603 -> 0.9594 (-0.10%) | 2 / 2 |
+| q05 | 1.8420 -> 1.8390 (-0.16%) | 2 / 2 |
+| q06 | 2.7631 -> 2.7631 (+0.00%) | 2 / 2 |
+| q07 | 2.2910 -> 2.2882 (-0.12%) | 2 / 2 |
+| q08 | 1.0693 -> 1.0632 (-0.57%) | 2 / 2 |
+| q09 | 7.2087 -> 7.2039 (-0.07%) | 2 / 2 |
+| q10 | 4.4344 -> 4.4360 (+0.04%) | 2 / 2 |
+| q11 | 0.5899 -> 0.5890 (-0.14%) | 2 / 2 |
+| q12 | 5.7599 -> 5.7613 (+0.02%) | 2 / 2 |
+| q13 | 3.7994 -> 3.8050 (+0.15%) | 2 / 2 |
+| q14 | 1.3262 -> 1.3298 (+0.27%) | 2 / 2 |
+| q15 | 1.0771 -> 1.0771 (+0.00%) | 2 / 2 |
+| q16 | 1.9843 -> 1.9841 (-0.01%) | 2 / 2 |
+| q17 | 1.3696 -> 1.3695 (-0.01%) | 2 / 2 |
+| q18 | 14.2170 -> 14.2154 (-0.01%) | 2 / 2 |
+| q19 | 0.3752 -> 0.3752 (-0.00%) | 2 / 2 |
+| q20 | 0.5948 -> 0.5947 (-0.03%) | 2 / 2 |
+| q21 | 4.8956 -> 4.8943 (-0.03%) | 2 / 2 |
+| q22 | 0.4667 -> 0.4667 (-0.01%) | 2 / 2 |
+| sum | 68.299 -> 68.285 (-0.02%) | |
+
+Foreign cores on the servers' CPUs per pass: n4 3.23, n5 3.28, n5 3.27, n4 3.14 (over the 1.0 limit: the
+instructions only). Peak anon + shmem (MB): n4 1602.4, n5 1609.6, n5 1600.6, n4 1600.8.
+
+### Point select (`oltp.sh` S8: pgbench -S, scale 32, 8 clients, prepared; lane A; user instructions a read)
+
+| pair | first arm | second arm |
+|---|---|---|
+| 1 | n4: 40,618 (21,877 tps, 2.76 foreign) | n5: 40,320 (20,802 tps, 2.89 foreign) |
+| 2 | n5: 41,227 (21,597 tps, 2.75 foreign) | n4: 41,269 (30,934 tps, 2.38 foreign) |
+
+No cell is under the 1.0 foreign core limit, so none counts for throughput; by instructions the arms are level in
+both pairs. The figure itself follows the cell's throughput (the connection's idle read spins longer for a slower
+client; HANDOFF "A measuring trap"): eight cells of the same code built on origin's `8c8db0165f` read 36 to 45
+thousand in one arm. Taken out of it there: `perf record` (period 4000003) of the server over 240,000
+statements of one session, the samples outside `server::IdleRead`, each arm twice:
+
+| statement | base | this |
+|---|---|---|
+| `SELECT b FROM a361_a WHERE id = <n>` (planned each time) | 1,897 / 2,099 | 1,890 / 2,104 |
+| `EXECUTE` of it prepared (2,000 rows) | 3,175 / 3,246 | 3,085 / 3,215 |
+| `EXECUTE` of the like over 20,000 rows | 3,252 / 3,326 | 3,275 / 3,241 |
+
+Level: -0.0%, -1.9%, -0.9% on the means, inside the 2% between two runs of one arm.
+
 ## EXPLAIN ANALYZE's lines counted, second part: the plain dist pair (2026-12-04, agent 361)
 
 HANDOFF "EXPLAIN ANALYZE's lines counted as PostgreSQL 18.6 counts them, second part" has what changed (a grouped

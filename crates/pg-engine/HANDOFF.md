@@ -25445,6 +25445,105 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## Planning time of large join searches, second part: no lists made for a candidate that is turned away, a clause's classes and a column's readers kept, an index's end read as one row (agent 361)
+
+The follow-up to "Planning time of large join searches: the search's repeated work done once", whose "Left" this
+takes up: allocation-free clause lists and per-clause merge-key data, aiming at 1.2 times PostgreSQL's user
+instructions an EXPLAIN on the six queries with no plan change. Reached: the two searches over many join relations are within it (ten relations on one key 1.10 times PostgreSQL, eight 1.13; were 1.40 and 1.42), the genetic one 1.27 (was 1.65), the chains and the outer-join query 1.44 to 1.60 (were 1.80 to 2.04): 20 to 28% fewer instructions on every one, no plan changed. cand/a361-5, on cand/a361-4.
+
+**How it was measured.** As before: `~/.cache/a361/pinstr.sh` (`perf stat -e instructions:u` of the server around
+40 `EXPLAIN (COSTS OFF)` of one query, a warm-up pass first), plain dist builds, the six queries of the last
+section and a four-table chain (`four`); profiles by `pprof.sh` (period 4000003, LBR), read with
+`~/.cache/a361/perf/sites.py` (allocation, copy and drop samples by the nearest frames of the engine's own code)
+and `excl.py`.
+
+**What the profiles showed, and what changed.**
+
+- **Lists made for candidates that are turned away** (`joinpath.rs`; 24 to 30% of an EXPLAIN's samples were allocation,
+  copies and drops). A candidate join path's clause lists, merge keys and pathkeys are inline small vectors now
+  (`Ids`, `Sides`, `Keys`: smallvec) and become the path's vectors only when add_path would take it
+  (`would_add_join` first, as before); the pathkeys of an outer path are passed by reference to every candidate
+  over it (were cloned for each); `Extra` borrows the pair's clause list (was a copy a pair and order);
+  `make_join_rel` reads the pair's kept list (`crossing_rc`) instead of a copy; the outer and inner relations'
+  path lists are walked by place (were cloned to walk them: `match_unsorted_outer`, `hash_inner_and_outer`).
+- **A clause's classes, asked once** (`SearchMemo::sides`, `clause_sides`). The merge key lists
+  (`outer_keys_for_merge`, `clauses_for_outer_keys`, `inner_keys_for`) and `join_pathkeys` looked each
+  operand's class up from its expression for every pair and outer path (`side_ec`, `key_col`); kept per clause
+  while the search runs, as PostgreSQL has left_ec / right_ec on the RestrictInfo. With it: the leaves of each
+  class as a mask and the mergeable clauses of each class by their relations (`class_leaves`, `merge_leaves`:
+  pathkeys_useful_for_merging without a walk of every column and clause), the query's pathkeys (`qkeys`).
+- **A column's readers** (`Reads::clauses_of`, `needed_above`). Whether a column is needed above a relation
+  asked every clause whether it reads the column; the clauses (and PlaceHolderVars) are listed by column now,
+  and `needed_above` uses the list wherever the search runs (was `width_of` only).
+- **mergejoinscansel once a clause** (`Search::scansel`). The four selectivities were worked out for each
+  orientation of a clause; the other way round they are the same four with the sides swapped, as PostgreSQL's
+  one cache entry a clause is read. `costs.rs`: the MCV loop of `scalar_ineq` and `var_range` read the slot's
+  numbers and values in place (were copied a call).
+- **An index's end read as one row** (the planner's get_actual_variable_range: `exec::scan::column_end_by_index`).
+  It scanned the index's whole range and took the first entry. For a small relation that the store keeps as a hot
+  range (`storage/hot.rs`: up to 2,048 keys, kept after 8 scans, which these probes are) a scan copies every
+  entry of the range: 150 thousand instructions a probe, a quarter of a four-table EXPLAIN. `Hot::end`,
+  `Store::end_kept`, `TxnState::end_snap` / `end_now` read the first or last visible entry of the range (narrowed
+  to the entries that aren't a NULL's) under the same conditions `first_snap` reads one; anything else (a range
+  not kept, own writes in it) scans as before. Storage and transaction files are other agents': the three
+  functions are additions, nothing existing changes.
+- **EXPLAIN's copies of a join's sides** (`explain.rs` `Builder::join`). Every join copied both sides' whole
+  trees four times for the partial-plan variants (the sides gathered, unsorted), whether or not a side has a
+  partial plan: quadratic in the join's depth (EXPLAIN's tree was 17% of a nine-table EXPLAIN, 9% without
+  them). The copies are made where they are read (`gathered_copies`, `unsorted_partial`).
+
+**Measured.** M user instructions an EXPLAIN, plain dist builds (n4 = cand/a361-4's code on origin's `802e070bce`, n5 = this on it):
+
+| query | n4 | n5 | change | PostgreSQL 18.6 | n4 / PostgreSQL | n5 / PostgreSQL |
+|---|---|---|---|---|---|---|
+| four relations in a chain (`four`) | 2.72 | 1.94 | -28.7% | 1.29 | 2.11 | 1.50 |
+| nine in a chain (`chain9`) | 11.13 | 8.80 | -20.9% | 5.50 | 2.02 | 1.60 |
+| twelve in a chain (`chain12`) | 31.48 | 25.20 | -19.9% | 17.51 | 1.80 | 1.44 |
+| ten on one key (`star10`) | 965.29 | 763.55 | -20.9% | 691.34 | 1.40 | 1.10 |
+| eight on one key (`star8`) | 99.60 | 79.27 | -20.4% | 70.06 | 1.42 | 1.13 |
+| seven, two LEFT JOINs (`snow7`) | 5.71 | 4.32 | -24.3% | 2.85 | 2.00 | 1.52 |
+| twelve through GEQO (`geqo12`) | 206.68 | 159.96 | -22.6% | 125.49 | 1.65 | 1.27 |
+
+On the verify build after each step (`four` / `chain9` / `chain12` / `star10` / `star8` / `snow7` / `geqo12`): before 3.56 / 14.9 / 41.9 / 1,304 / 134.6 / 7.59 / 265.5; the candidates' lists inline 3.53 / 13.4 / 36.2 / 1,022 / 107.0 / 7.12 / 219.2; the scan selectivities once and the index ends 2.69 / 12.2 / 34.8 / 1,022 / 106.6 / 6.11 / 217.9; EXPLAIN's copies and the statistics slots read in place 2.56 / 11.7 / 34.0 / 1,021 / 106.1 / 5.73 / 217.0; the columns' readers, the classes' merge clauses, the hash pairs by place 2.54 / 11.5 / 33.1 / 1,004 / 104.3 / 5.67 / 211.6.
+
+**Plans.** The 104 EXPLAINs of "The join search PostgreSQL 18.6 makes" are PostgreSQL's as before, after every
+step; all goldens pass; TPC-H's 22 EXPLAINs with costs are the base's line for line.
+
+**Gates.** quick-check with `QC_CHECKED=1` on the stack's head, on origin's `802e070bce` (`05e38886c5`): all ok (532 tests in 30 binaries, the crash seeds and both power-cut sweeps, the same 532 on the checked build, regress 51148/51150 with 0 newly differing, isolation 1647/1648, pg_dump 14609: the storage and transaction files select the larger set). Plain dist pair n4 / n5 on origin's `802e070bce` (BENCH "Planning time of large join
+searches, second part"): TPC-H's 22 with costs shown plan the same (582 lines), two passes each 68.299 -> 68.285 G
+user instructions (-0.02%), hashes equal in every pass; point select level (below); the 104 EXPLAINs PostgreSQL's
+on the dist binary too. `crash-binary` on n5: ok (7 rounds, 302 s).
+
+**A measuring trap found on the way.** `oltp.sh`'s "user instructions a read" is the server's whole cgroup over
+the window, and that includes the connection's idle read (`server::IdleRead`: it spins a while for the client's
+next message before it blocks). The slower the client comes back (a loaded machine, fewer transactions a
+second), the more instructions a read: 36 to 45 thousand in one arm across cells here. A pair in cells of unlike
+throughput read 4% apart; counted as samples outside the idle read (`perf/nonidle.py`, 240,000 statements an
+arm, twice; taken on the pair of the same code built on origin's `8c8db0165f`), the base and this are level
+(-0.9% and -1.9%, the spread 2%). Pairs by this figure need cells of like
+throughput, or the idle read taken out.
+
+**Left.** Not at 1.2 times yet where a search has few join relations and the work around each pair counts: nine in a
+chain 1.60, twelve 1.44, the outer-join query 1.51, four relations 1.50; the genetic optimizer 1.27. The last
+profile of `chain9` (n5's code): the search 65% of the EXPLAIN (the merge candidates 13%, hash 11%, nested loop
+10%, a pair's clauses 6%, its setup 3%), EXPLAIN's own tree 9%, binding 7%, the plan's nodes 4%; no function
+over 5% exclusive.
+
+- A candidate's full cost is worked out before it is compared. PostgreSQL costs in two steps
+  (initial_cost_mergejoin / hashjoin, add_path_precheck, then the final cost): most candidates stop at the
+  first. `Search::precheck` exists for hash joins' bucket statistics only; a lower bound for merge and nested
+  loop candidates needs their initial costs split out of `joins::mergejoin` / `nestloop`.
+- A pair's clauses (`crossing_all`: every clause tested against the pair, a class's first members found) could
+  be lists by relation, as joininfo and the classes' ec_relids are.
+- mergejoinscansel still walks both MCV lists four times a clause (as PostgreSQL does, with cheaper compares):
+  5% of `chain9`.
+- An index's end in a range the store doesn't keep hot is a merging scan (the first entry) or a reverse scan (a
+  block decoded) per probe; `Store::first_with` and `first_noted` still copy a whole kept range to take its
+  first row for a range wider than one key (the store's own callers ask for one key's entries, so they don't
+  pay it).
+- EXPLAIN's `Builder::join` re-derives each join's costs from the plan; binding a twelve-table FROM list and
+  the plan's nodes are a tenth of the EXPLAIN together.
+
 ## EXPLAIN ANALYZE's lines counted as PostgreSQL 18.6 counts them, second part: a grouped aggregate's Sort, a merge join's inner side, HashAggregate memory and spilling, join filters, unread aggregates (agent 361)
 
 The coordinator's next round after "EXPLAIN ANALYZE's memory and storage lines as PostgreSQL 18.6 counts them": the
