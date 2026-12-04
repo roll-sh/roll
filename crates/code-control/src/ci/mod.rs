@@ -231,8 +231,8 @@ impl Code {
         let mut specs = BTreeMap::new();
         if let Some(table) = &table {
             let checks = table.get("checks").and_then(|c| c.as_table()).cloned().unwrap_or_default();
-            let specs = checks.iter().map(|(n, t)| (n.clone(), canonical(&serde_json::to_value(t).unwrap_or(Value::Null)))).collect();
-            let ctx = self.ci_context(job, specs);
+            let tables = checks.iter().map(|(n, t)| (n.clone(), canonical(&serde_json::to_value(t).unwrap_or(Value::Null)))).collect();
+            let ctx = self.ci_context(job, tables);
             for name in checks.keys().filter(|n| job.only.is_none_or(|o| o.contains(*n))) {
                 decided.insert(name.clone(), self.decide(job, &ctx, name));
             }
