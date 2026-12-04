@@ -174,6 +174,20 @@ impl Store {
         })
     }
 
+    /// The token `g` was exchanged from first (itself, if it wasn't): its family's name, which
+    /// shares one bound of DPoP proofs on a node (`crate::dpop`). An ancestor gone is the last
+    /// one found.
+    pub fn family_root(&self, g: &Grant) -> String {
+        let mut root = g.id.clone();
+        let mut at = parent_of(g).map(str::to_string);
+        for _ in 0..MAX_EXCHANGE_DEPTH {
+            let Some(p) = at.take() else { break };
+            root = p;
+            at = self.get(&root).ok().and_then(|g| parent_of(&g).map(str::to_string));
+        }
+        root
+    }
+
     pub fn lineage_holds(&self, g: &Grant, now: i64) -> Result<bool> {
         self.lineage_holds_with(g, now, None)
     }

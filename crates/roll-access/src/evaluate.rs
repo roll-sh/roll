@@ -262,8 +262,9 @@ fn invalid_token_because(access: &Access, why: &str) -> Response {
 }
 
 /// A request's DPoP proof (its one `DPoP` header) for a token bound to `jkt`: for this method and
-/// URL (roll's public API URL and the path), this token, that key, and a `jti` not seen before.
-fn dpop_ok(access: &Access, req: &Request, token: &str, jkt: &str) -> Result<(), &'static str> {
+/// URL (roll's public API URL and the path), this token and that key. Its `jti` is remembered
+/// later ([`remember_proof`]), once the grant's own request limit has counted it.
+fn dpop_ok(access: &Access, req: &Request, token: &str, jkt: &str) -> Result<crate::dpop::Proof, &'static str> {
     let proof = crate::dpop::header(req.headers()).ok_or("a DPoP-bound token needs one DPoP proof (the DPoP header) with each request")?;
     let path = req.extensions().get::<axum::extract::OriginalUri>().map_or_else(|| req.uri().path(), |u| u.path());
     let htu = format!("{}{path}", access.config.api_url.trim_end_matches('/'));
@@ -272,7 +273,20 @@ fn dpop_ok(access: &Access, req: &Request, token: &str, jkt: &str) -> Result<(),
     if !roll_auth::constant_eq(p.jkt.as_bytes(), jkt.as_bytes()) {
         return Err("the DPoP proof's key isn't the one this token is bound to");
     }
-    access.dpop_seen.first(&crate::dpop::ath(token), &p, now)
+    Ok(p)
+}
+
+/// A checked proof's `jti`, new for this token, remembered in its family's share of the node's
+/// replay cache (the token and those exchanged from it: one tenant fills only its own share).
+async fn remember_proof(access: &Arc<Access>, grant: &Grant, token: &str, p: &crate::dpop::Proof) -> Result<(), &'static str> {
+    let family = match crate::store::parent_of(grant) {
+        None => grant.id.clone(),
+        Some(_) => {
+            let (a, g) = (access.clone(), grant.clone());
+            tokio::task::spawn_blocking(move || a.store.family_root(&g)).await.unwrap_or_else(|_| grant.id.clone())
+        }
+    };
+    access.dpop_seen.first(&family, &crate::dpop::ath(token), p, code_sql::now_ms() / 1000)
 }
 
 /// A 401 for a DPoP-bound token (RFC 9449 7.1): `invalid_token` sent as Bearer, or
@@ -615,16 +629,16 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     // fresh proof by that key for this very request, checked before anything is decided; a
     // failure is a 401, never another answer. roll's own calls for it (an MCP tool's, a hop
     // another node decided) were checked where the request came in.
+    let mut proof = None;
     if acting.is_none() {
         let inner = req.extensions().get::<McpCall>().is_some() || decided_for(req.extensions().get::<roll_cluster::Forwarded>().and_then(|f| f.decided.as_deref()), &grant.id).0;
         match (&grant.dpop_jkt, roll_auth::dpop_bound(req.headers()).is_some()) {
             (Some(_), false) => return dpop_refused(&access, "invalid_token", "this token is bound to a DPoP key: send it as Authorization: DPoP <token>, with a DPoP proof"),
             (None, true) => return invalid_token_because(&access, "this token isn't bound to a DPoP key: send it as Authorization: Bearer <token>"),
-            (Some(jkt), true) if !inner => {
-                if let Err(why) = dpop_ok(&access, &req, &token, jkt) {
-                    return dpop_refused(&access, "invalid_dpop_proof", why);
-                }
-            }
+            (Some(jkt), true) if !inner => match dpop_ok(&access, &req, &token, jkt) {
+                Ok(p) => proof = Some(p),
+                Err(why) => return dpop_refused(&access, "invalid_dpop_proof", why),
+            },
             _ => {}
         }
     }
@@ -675,6 +689,13 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
             crate::rate::Verdict::Over { retry_after } => return rate_limited(rate, retry_after),
             crate::rate::Verdict::Allowed { remaining, reset } => limit = Some((rate, remaining, reset)),
         }
+    }
+    // A proof's `jti` is remembered after the grant's own limit counted the request: a flood is
+    // its own grant's to pay for first, and fills only its family's share of the replay cache.
+    if let Some(p) = &proof
+        && let Err(why) = remember_proof(&access, &grant, &token, p).await
+    {
+        return dpop_refused(&access, "invalid_dpop_proof", why);
     }
     let mut ctx = Ctx { access: access.clone(), grant, started, ip, mcp: req.extensions().get::<McpCall>().cloned(), method: req.method().as_str().to_string(), route, args: None, list_prefix: None, about: None, client: None, session: false, by: None, person: false, row_id: None };
     ctx.client = match ctx.mcp.as_ref().and_then(|m| m.client.clone()) {
