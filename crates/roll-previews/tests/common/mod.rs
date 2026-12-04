@@ -950,6 +950,7 @@ pub fn change(id: &str, n: i64) -> ChangeInfo {
         trusted: true,
         approved: false,
         author: "carol".into(),
+        verified_author: Some("carol".into()),
         github_pr: Some(100 + n),
         owner_id: "own_acme".into(),
     }

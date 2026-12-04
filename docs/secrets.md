@@ -232,7 +232,9 @@ tarballs, and checks the x86_64 build on every pull request that touches `crates
   still set by name (never on its command line), and roll exits with its exit code. Ctrl-C and
   Ctrl-Break reach the command from the console themselves, so roll doesn't pass them on; closing
   the console, logging off or shutting down ends the command (Windows has no SIGTERM to pass).
-  `--watch` restarts the command by ending it at once rather than after a SIGTERM.
+  `--watch` restarts the command by ending it at once rather than after a SIGTERM: the command
+  runs in a job object (kill on close), so ending it ends what it started too (`npm.cmd`'s node),
+  and so does roll exiting.
 - **What refuses, and says so**: `roll secrets mount` (a named pipe on Windows can't be opened as a
   file: run the tool with `roll run` instead), `roll agent login` and `roll agent up` (roll code
   agents' daemon runs on Linux and macOS, or in WSL; `roll agent automation` works), and `roll
@@ -4441,8 +4443,21 @@ roll completions bash|zsh|fish|powershell
   being read (or re-read, or newly referenced) is still a change, never folded into what it
   compares against. After a change it reads only what changed (`…/values/delta`, "Delta reads"),
   merged into what it holds. The message names the folders that moved (`production:/ changed`). A change
-  that doesn't resolve keeps the running command. A live link's resource rotated through roll
+  that doesn't resolve, or whose read fails (no answer, a 5xx), keeps the running command and is
+  read again: 1 s, doubling up to `--interval`, each wait with jitter, until it arrives (what it
+  compares against moves only once a read worked). A live link's resource rotated through roll
   moves the digest of every folder that links it (a password changed outside roll can't).
+  - **A restart stops the whole command.** On Linux and macOS the command runs in a process group
+    of its own, and the SIGTERM (then SIGKILL after 10 s, to whatever is left) goes to the group,
+    so a server behind `sh -c`, `npm` or a Procfile runner stops and frees its port before the new
+    one starts. Run from a terminal, the group gets the terminal's foreground, as a shell's job
+    does: it reads the terminal (a dev server's shortcuts), Ctrl-C reaches it, and Ctrl-Z stops it
+    and roll together (`fg` resumes both).
+  - **A refused token ends it.** A 401 (the token revoked, suspended or unknown), or a 403 saying
+    it was revoked or expired, from a poll, a read or a lease's renewal stops the command (its
+    group) and roll exits non-zero, saying the token was refused: the process it fed doesn't
+    outlive it. Anything else (no answer, a 5xx, a refusal of one read) keeps it running and
+    trying. `roll secrets render --watch` does the same, its file left as it was.
 - `roll secrets edit` opens the folder's own keys as a `.env` in `$EDITOR` (a 0600 file under
   `$XDG_RUNTIME_DIR` when there is one, removed after) and applies what changed as one change
   (`import` with `replace`: a removed line deletes its key; linked and personal keys aren't in the
@@ -6190,8 +6205,9 @@ written, so shell snippets in the file survive. The values are read through the 
 With `--watch` it keeps running, like `roll run --watch`: it checks the environment's digest every
 `--interval` seconds (default 5), renders again when it changes, and replaces the file whole (a
 file beside it, then a rename, so a reader never sees half of one) only when the text changed;
-then `--exec "systemctl reload nginx"` runs through `sh -c`. A render that fails (a key deleted)
-leaves the last good file in place and says why. Dynamic credentials' leases are renewed every 10
+then `--exec "systemctl reload nginx"` runs through `sh -c`. A render that fails (a key deleted, a
+read with no answer) leaves the last good file in place, says why, and is tried again as `roll run
+--watch`'s reads are (1 s doubling up to `--interval`); a refused token (401) ends it non-zero. Dynamic credentials' leases are renewed every 10
 minutes.
 
 ### Finding a key

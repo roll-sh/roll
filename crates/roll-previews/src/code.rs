@@ -197,6 +197,7 @@ impl CodeSource {
             trusted: c.trusted,
             approved: c.run_approved,
             author: c.author.clone(),
+            verified_author: c.github_author.clone(),
             github_pr: c.github_pr.map(|n| n as i64),
             owner_id: repo.owner_id.clone(),
         }
