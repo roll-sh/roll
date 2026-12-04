@@ -6,6 +6,7 @@ import { Dialog } from "../agents/ui/dialog";
 import { Select } from "../agents/ui/select";
 import { useSecrets } from "./secrets-page";
 import { button, ErrorNote, errorText, field, ghost, label, primary, textareaField, until } from "./ui";
+import { copySecret } from "@/lib/clipboard";
 
 /** What's shared: a secret (revealed through the audited value route) or a value typed here. */
 export type ShareSource = { kind: "secret"; env: string; key: string; path: string } | { kind: "value" };
@@ -90,7 +91,7 @@ function Form({ source, onClose, onShared }: { source: ShareSource; onClose: () 
           <button
             className={button}
             onClick={() => {
-              void navigator.clipboard?.writeText(made.link);
+              void copySecret(made.link).catch(() => {});
               setCopied(true);
               setTimeout(() => setCopied(false), 1200);
             }}

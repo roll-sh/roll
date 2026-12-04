@@ -15,6 +15,12 @@ rules:
   - apiGroups: [roll.sh]
     resources: [rollsecrets/status]
     verbs: [patch]
+  # A Secret names its RollSecret as owner with blockOwnerDeletion, which needs update on the
+  # owner's finalizers where OwnerReferencesPermissionEnforcement is on (OpenShift, hardened
+  # clusters); without it no Secret is made there.
+  - apiGroups: [roll.sh]
+    resources: [rollsecrets/finalizers]
+    verbs: [update]
   - apiGroups: [""]
     resources: [secrets]
     verbs: [get, create, update]

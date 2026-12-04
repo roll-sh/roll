@@ -1,6 +1,6 @@
 import type { MarkState } from "@roll/brand";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useMarkState } from "@/components/mark-state";
+import { useMarkActions } from "@/components/mark-state";
 import { BUSY, previewsApi, type Preview, type PreviewState } from "@/lib/previews-api";
 import { formatUsd } from "@/lib/roll-api";
 
@@ -164,7 +164,7 @@ function steadyOf(list: Preview[]): MarkState {
  * view are asleep. `act` wraps an action the user started the same way. Back to idle on unmount.
  */
 export function usePreviewMark(inView: Preview[] | null) {
-  const { setState, play } = useMarkState();
+  const { setState, play } = useMarkActions();
   const was = useRef<Map<string, PreviewState> | null>(null);
   const steady = useRef<MarkState | null>(null);
 

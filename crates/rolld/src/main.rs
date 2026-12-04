@@ -591,6 +591,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 streams: streams.is_some(),
                 queues: queues.is_some(),
                 tasks: tasks.is_some(),
+                routes: products_api.routes(),
             };
             let p = previews::start(&args, &home, c, workspace.clone(), cluster.clone(), on_products, apps.as_ref().map(|a| a.apps.clone()))?;
             router = router.merge(roll_previews::api::router(p.engine.clone()));
@@ -965,7 +966,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         .info_route(cluster.node_id().to_string())
         .merge(on.off_routes())
         .merge(roll_access::oauth::public_router(access.clone()))
-        .merge(roll_mcp::card::routes(&access::api_url(&args), &args.web_url))
+        .merge(roll_mcp::card::routes(&access::api_url(&args), &args.web_url, Some(access.clone())))
         .merge(auth.gate("api", router));
     let mut router = auth.cors(router).layer(axum::middleware::from_fn(logs::access));
     if let Some(c) = &code {

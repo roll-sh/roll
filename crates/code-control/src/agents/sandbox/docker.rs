@@ -8,8 +8,11 @@
 //!
 //! The env (the machine token, the owner's provider keys) goes in through an env file only this
 //! user can read, removed once `docker run` returns: never on a command line.
+//!
+//! There's no provider to charge roll: a sandbox costs what the operator says an hour of its size
+//! costs them (`ROLL_SANDBOX_SIZES`), or each resource at `ROLL_SANDBOX_RATES`, else nothing.
 
-use super::{BackendError, BackendState, EnvChange, SandboxBackend, SandboxSpec, Tagged};
+use super::{BackendError, BackendState, EnvChange, HourlyCost, ResourceRates, SandboxBackend, SandboxSpec, Size, Tagged};
 use async_trait::async_trait;
 use std::process::Stdio;
 use std::time::Duration;
@@ -81,6 +84,8 @@ impl Default for DockerConfig {
 
 pub struct Docker {
     config: DockerConfig,
+    /// What the operator said each resource costs them (`ROLL_SANDBOX_RATES`).
+    rates: Option<ResourceRates>,
     /// What `Runtime::Auto` resolved to.
     runtime: tokio::sync::OnceCell<Option<String>>,
 }
@@ -163,8 +168,8 @@ impl Drop for EnvFile {
 }
 
 impl Docker {
-    pub fn new(config: DockerConfig) -> Docker {
-        Docker { config, runtime: tokio::sync::OnceCell::new() }
+    pub fn new(config: DockerConfig, rates: Option<ResourceRates>) -> Docker {
+        Docker { config, rates, runtime: tokio::sync::OnceCell::new() }
     }
 
     fn network(&self) -> &str {
@@ -233,6 +238,10 @@ impl Docker {
 impl SandboxBackend for Docker {
     fn name(&self) -> &'static str {
         "docker"
+    }
+
+    fn hourly_cost(&self, size: &Size) -> HourlyCost {
+        self.rates.map(|r| r.of(size)).unwrap_or_default()
     }
 
     async fn create(&self, spec: &SandboxSpec) -> Result<String, BackendError> {
@@ -358,7 +367,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_args_are_hardened_and_carry_no_secrets() {
-        let d = Docker::new(DockerConfig { runtime: Runtime::Named("runsc".into()), ..Default::default() });
+        let d = Docker::new(DockerConfig { runtime: Runtime::Named("runsc".into()), ..Default::default() }, None);
         let spec = SandboxSpec {
             id: "sbx_abc".into(),
             name: "box".into(),
@@ -384,7 +393,7 @@ mod tests {
         for never in ["--privileged", "--network host", "docker.sock", "rlm_secret", "--cap-add", "--storage-opt", "host-gateway"] {
             assert!(!a.contains(never), "{never}: {a}");
         }
-        let capped = Docker::new(DockerConfig { disk_limit: true, network: Some("theirs".into()), ..Default::default() });
+        let capped = Docker::new(DockerConfig { disk_limit: true, network: Some("theirs".into()), ..Default::default() }, None);
         let a = capped.run_args(&spec, "/tmp/x.env").await.join(" ");
         assert!(a.contains("--storage-opt size=8G") && a.contains("--network theirs") && !a.contains("roll-sandboxes"), "{a}");
         assert!(check_name("roll-sbx-abc").is_ok());
@@ -395,7 +404,7 @@ mod tests {
         for bad in ["host", "container:x", ""] {
             assert!(!network_allowed(bad), "{bad}");
         }
-        let host = Docker::new(DockerConfig { network: Some("host".into()), ..Default::default() });
+        let host = Docker::new(DockerConfig { network: Some("host".into()), ..Default::default() }, None);
         assert!(matches!(host.create(&spec).await, Err(BackendError::Permanent(_))));
     }
 }

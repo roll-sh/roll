@@ -1,4 +1,3 @@
-import { RollLogo } from "@roll/brand";
 import { LucideProvider, Menu, X } from "lucide-react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
@@ -9,7 +8,7 @@ import { DialogSheet } from "./agents/ui/dialog";
 import { ContentBoundary } from "./error-page";
 import { GoKeys } from "./go-keys";
 import { NavProgress } from "./loading";
-import { useMarkState } from "./mark-state";
+import { MarkLogo } from "./mark-state";
 import { ReauthDialog } from "./reauth-dialog";
 import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-session";
@@ -45,7 +44,6 @@ export function AppShell({
   full?: boolean;
   children: ReactNode;
 }) {
-  const { state } = useMarkState();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [drawer, setDrawer] = useState(false);
   const pathname = useLocation({ select: (l) => l.pathname });
@@ -96,7 +94,7 @@ export function AppShell({
                 <Menu className="size-4" />
               </button>
               <span className="md:hidden">
-                <RollLogo state={state} size={15} />
+                <MarkLogo size={15} />
               </span>
               <span className="flex min-w-0 items-center gap-1.5 text-[13px] font-medium max-sm:hidden">{crumb}</span>
               <span className="scroll-fade-x ml-auto flex min-w-0 shrink items-center gap-2 overflow-x-auto [scrollbar-width:none]">

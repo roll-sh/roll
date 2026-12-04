@@ -1961,7 +1961,8 @@ struct UnsubscribeQuery {
     t: String,
 }
 
-/// A small page of its own (no dashboard, no session), every value escaped.
+/// A small page of its own (no dashboard, no session), every value escaped, linking to the
+/// person's own settings (the Account page, a path on roll's own URL: rolld serves both).
 fn unsubscribe_html(status: StatusCode, heading: &str, lead: &str, form: Option<&str>) -> Response {
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
     let form = form.map_or(String::new(), |t| {
@@ -1972,9 +1973,9 @@ fn unsubscribe_html(status: StatusCode, heading: &str, lead: &str, form: Option<
     });
     let page = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta name=\"robots\" content=\"noindex\"><title>roll</title>\
-         <style>body{{margin:0;font:14px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;background:#000;color:#ededed}}main{{max-width:420px;margin:12vh auto;padding:0 16px}}h1{{font-size:20px;font-weight:600;letter-spacing:-0.04em;margin:0 0 8px}}p{{color:#a1a1a1;margin:0 0 20px}}button{{font:inherit;background:#ededed;color:#000;border:0;border-radius:8px;padding:9px 16px;cursor:pointer}}\
-         @media (prefers-color-scheme:light){{body{{background:#fff;color:#0a0a0a}}p{{color:#525252}}button{{background:#0a0a0a;color:#fff}}}}</style></head>\
-         <body><main><h1>{}</h1><p>{}</p>{form}</main></body></html>",
+         <style>body{{margin:0;font:14px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;background:#000;color:#ededed}}main{{max-width:420px;margin:12vh auto;padding:0 16px}}h1{{font-size:20px;font-weight:600;letter-spacing:-0.04em;margin:0 0 8px}}p{{color:#a1a1a1;margin:0 0 20px}}button{{font:inherit;background:#ededed;color:#000;border:0;border-radius:8px;padding:9px 16px;cursor:pointer}}a{{color:#4c8dff}}form{{margin:0 0 20px}}\
+         @media (prefers-color-scheme:light){{body{{background:#fff;color:#0a0a0a}}p{{color:#525252}}button{{background:#0a0a0a;color:#fff}}a{{color:#2065df}}}}</style></head>\
+         <body><main><h1>{}</h1><p>{}</p>{form}<p><a href=\"/dashboard/account\">Your previews mail settings</a></p></main></body></html>",
         esc(heading),
         esc(lead)
     );

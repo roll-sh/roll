@@ -120,6 +120,13 @@ behave alike in these places:
   `Authorization`: fetch and Go's and Python's clients drop it there, .NET's on every redirect, and
   Java's and Ruby's follow none. No client cuts an answer short: the Go, Python, Java, .NET and
   Ruby clients fail on one over 16 MiB.
+- **No answer is the client's own error, and a read is tried again.** A network failure or a
+  timeout is the client's error type (`SecretsError`, `*secrets.Error`, `RollSecretsException`)
+  with status 0 and the code `io` or `timeout`, the transport's error as its cause, named by its
+  kind only (never the URL's token or a value), so `except SecretsError: use_cached()` holds in an
+  outage. A read (a GET) that got no answer or a 5xx is tried again `retries` times (2 by default,
+  0 for none; Go's `Retries`: 0 is the default, negative none) after 250 ms and then 500 ms, with
+  jitter; never a write, and never a 4xx.
 - **Printed, a `Values` names its keys only.** Go's `String`/`GoString`/`Format`/`LogValue`,
   Python's `__repr__`, Java's `toString`, .NET's and Ruby's `inspect`, and TypeScript's
   `toString`, `toJSON` and `util.inspect` say `Values{keys: […], problems: n, leases: n}`, so a
@@ -225,7 +232,9 @@ tarballs, and checks the x86_64 build on every pull request that touches `crates
   still set by name (never on its command line), and roll exits with its exit code. Ctrl-C and
   Ctrl-Break reach the command from the console themselves, so roll doesn't pass them on; closing
   the console, logging off or shutting down ends the command (Windows has no SIGTERM to pass).
-  `--watch` restarts the command by ending it at once rather than after a SIGTERM.
+  `--watch` restarts the command by ending it at once rather than after a SIGTERM: the command
+  runs in a job object (kill on close), so ending it ends what it started too (`npm.cmd`'s node),
+  and so does roll exiting.
 - **What refuses, and says so**: `roll secrets mount` (a named pipe on Windows can't be opened as a
   file: run the tool with `roll run` instead), `roll agent login` and `roll agent up` (roll code
   agents' daemon runs on Linux and macOS, or in WSL; `roll agent automation` works), and `roll
@@ -473,8 +482,10 @@ Three ways, as the best products offer (the steps for each, and a sidecar agent:
   Install the driver with `tokenRequests[0].audience=<the API's URL>`, then the provider
   (`sdk/csi-provider/chart`, or `deploy/provider.yaml`): a DaemonSet that writes `roll.sock` into
   the driver's provider directory. It needs no Kubernetes permissions. A pod's token goes only to
-  an `https://` API (`-allow-http` for a cluster-local rolld), and `-api` (the chart's `apis`) pins
-  which APIs SecretProviderClasses may name; a mount, login and read together, takes 30 s at most.
+  an `https://` API (`-allow-http` for a cluster-local rolld). Which API is the provider's own
+  `-api` (required; the chart's `apiUrl` and `apis`): a class leaves `api` out or picks one of
+  them, never another URL; and only a token for roll's audience is sent (`-audience`, else the
+  API's URL), never one the driver minted for another provider (AWS's, Azure's, Vault's); a mount, login and read together, takes 30 s at most.
   `format: dotenv` quotes each value as every `.env` roll writes is ("Quoting" under `roll run`:
   the provider's Go port of `dotenv_value`, checked against the same table of cases), so a pod
   that sources the mounted file gets each value back, a certificate's line breaks included, and
@@ -1159,7 +1170,8 @@ roll previews (docs/previews.md) makes one environment per change or pull reques
 environment is a first-class kind, built to be cheap:
 
 - It has a **base** (a standard environment, e.g. `staging`). It stores only its overrides: a key it
-  doesn't set is read from the base, at the same path, at read time. Creating one copies nothing, so
+  doesn't set is read from the base, at the same path, at read time, except one tagged `no-inherit`
+  ("Keys kept to their environment"). Creating one copies nothing, so
   creating or deleting hundreds is a few rows each.
 - It carries **labels** (`{"change": "chg_42", "pr": "117"}`, keys and values of `[a-z0-9_.-]`, up
   to 16) and an optional **expiry**. It is deleted when it expires (its leases are revoked first),
@@ -1256,6 +1268,11 @@ above) wins over the base's as always, so a key previews already writes isn't fo
 A path is `/` or `/` followed by 1–8 segments of 1–64 characters of `[A-Za-z0-9_-]`, joined by `/`.
 Folders exist explicitly (they can be empty). Writing a secret creates the folders on its path.
 Deleting a folder deletes what is under it, as one change.
+
+roll apps owns `/services/<service id>` in every environment: each service's own variables live
+there (docs/apps/README.md, "roll secrets as the env store"), and a service's deploy reads `/` and
+that folder only. Don't make folders under `/services` by hand; a key put in a service's folder
+is that service's variable. Deleting the service leaves its folder in place.
 
 ### Secrets
 
@@ -1573,7 +1590,11 @@ isn't also `stored_cloud_key`), or a `breakglass` list naming someone under `no_
 (an enabled workload identity that making one refuses now, saved before a rule or before the
 shared-issuer rule knew a spelling of its issuer: its logins are refused until an admin makes it
 again; `key` its id, `environment` and `path` empty, the detail the rule's reason; see "Workload
-identities (OIDC)"), `production_unprotected` (the project's `production` has no protection
+identities (OIDC)"), `backup_failing` (the project's scheduled backup failed its last run, so the
+newest one in its bucket is older than it should be: its maker may no longer back the project up,
+its bucket left the project, or it grew past what a restore takes; `key` the bucket, `environment`
+and `path` empty, the detail the run's error; gone at the next good run, see "Backup and
+restore"), `production_unprotected` (the project's `production` has no protection
 policy, as projects made before new ones started with it protected: checks, sandboxes and
 untrusted previews may read it and nothing there needs approval; the detail names what reaches it,
 owners, admins and developers who name it by handle, and the checks and sandboxes that resolved it
@@ -1638,6 +1659,11 @@ binding's environment and folder empty),
 `stored_cloud_key` (a recommendation: a sync that signs in to AWS, Google or Azure with a key
 stored in roll where it could sign in without one; `key` is the sync's id, the detail says what to
 use instead; see "Syncing without a cloud key"),
+`identity_by_name` (a warning: an enabled GitHub Actions identity whose subject and claims pin
+neither `repository_owner_id` nor `repository_id` to a number, so it trusts a repository by name
+only, and a name is registered again by someone else once its owner is renamed or deleted; logins
+still work; `key` is its id, `environment` and `path` empty, the detail the claim to add; see
+"Workload identities (OIDC)"),
 `stale`, then `unread` (nobody revealed, exported, resolved or synced it in 90 days,
 and it's older than that). Each `Finding` names the environment, folder and key where it's set,
 with a detail (the other environments, the reason, the date): never a value, and nothing is
@@ -1850,7 +1876,12 @@ A link is `{kind, ref, field, mode, options}`:
   credential, stores it as the secret's value (encrypted, versioned), and can **rotate** it, on
   demand or every `rotate_days`. Rotation issues a new credential, makes it the current version, and
   revokes the previous one after `grace_minutes` (default 60), so running services have time to
-  pick up the new value. With `rotate_window` (as AWS Secrets Manager's schedule window: `"sun
+  pick up the new value. A product that knows every consumer runs on the new one (roll apps, once
+  its instances have restarted) ends the previous version sooner, in process
+  (`Secrets::retire_previous_now`, no route): as the maker of what asks, with a rotation's `write`,
+  it makes that version's retirement due now and revokes it after its transaction. Any key holding
+  the credential names it (a pair's either key), the current version is refused (400), asking again
+  changes nothing, and the audit row (`secrets.rotate`) names the key only. With `rotate_window` (as AWS Secrets Manager's schedule window: `"sun
   02:00-04:00"`, `"mon,thu 22:00-01:00"`, `"daily 03:00-05:00"`; UTC, at least an hour, ending past
   midnight on the next day), a due rotation waits for the window to open and runs inside it, so a
   credential changes only when you expect it to; `next_due` says when that is. A window goes with
@@ -4182,6 +4213,23 @@ it.
   read it.
 - A key is `plain` or `sensitive`, never both (400). Sensitive is for good, so a sensitive key never
   becomes plain, and a promote that carries `plain` onto a sensitive key drops it.
+
+### Keys kept to their environment (no-inherit)
+
+A key tagged `no-inherit` (`roll secrets set DB_URL … --tag no-inherit`) stays in its environment:
+an environment based on this one (an ephemeral environment's base, "Ephemeral environments") doesn't
+inherit it, as if the base didn't have it. roll apps keeps a service's links (`/services/<id>`) this
+way, so a preview based on production never gets production's credentials through the base.
+- It's left out where a read follows the base, before anything is read, issued or decrypted for it,
+  so values, resolves, reveals, digests, listings, syncs and exports of the based environment all
+  agree. A person's own value over the key is kept to the environment too.
+- It only narrows who reads the key, so any writer may set it.
+- It's for good, like `sensitive`: only deleting the key takes it off. A write or a batch that
+  drops the tag is refused (400), and a promote or a product's chosen tags carry it over.
+- **Imports keep their own rules:** a folder that imports this one still gets the key. An import
+  is a choice made where both folders are readable (a reader never gets a key through an import
+  of a folder it couldn't read), and another project's share carries only stored values, never a
+  link or a reference. To keep a key out of an import, keep it out of the imported folder.
 ### Encryption keys
 Encryption as a service, as Vault's Transit engine and Infisical's KMS give: an app sends data and
 gets ciphertext back under a named key that never leaves roll, so it can keep encrypted fields (card
@@ -4264,7 +4312,7 @@ roll secrets envs    ls | add NAME [--base ENV --ephemeral] | rename OLD NEW | r
 roll secrets history [KEY]   roll secrets rollback --to SEQ | --at TIME
 roll secrets diff    --from development --to staging [--all] | --file .env   # two environments (--all: matching keys too; a sensitive key is "(sensitive)", never compared), or a local copy
 roll secrets promote --from development --to staging [KEY… | --all] [--dry-run | --yes]   # lists what it adds and overwrites, then asks
-roll secrets audit   [--key KEY] [--format csv|jsonl] | verify [--since TIME] [--file F --jwks F]
+roll secrets audit   [--key KEY] [--format csv|jsonl] | verify [--since TIME] [--file F --jwks F [--allow-unsigned-tail]]
 roll secrets events  [--kinds K,…] [--env ENV] [--after SEQ] [--follow]   # the events feed ("Events")
 roll secrets syncs   ls | add KIND --target name=value… | run ID | rm ID
 roll secrets sinks   ls | add URL [--from-start] [--format splunk|datadog|bearer] (token on stdin) | rm ID
@@ -4418,8 +4466,21 @@ roll completions bash|zsh|fish|powershell
   being read (or re-read, or newly referenced) is still a change, never folded into what it
   compares against. After a change it reads only what changed (`…/values/delta`, "Delta reads"),
   merged into what it holds. The message names the folders that moved (`production:/ changed`). A change
-  that doesn't resolve keeps the running command. A live link's resource rotated through roll
+  that doesn't resolve, or whose read fails (no answer, a 5xx), keeps the running command and is
+  read again: 1 s, doubling up to `--interval`, each wait with jitter, until it arrives (what it
+  compares against moves only once a read worked). A live link's resource rotated through roll
   moves the digest of every folder that links it (a password changed outside roll can't).
+  - **A restart stops the whole command.** On Linux and macOS the command runs in a process group
+    of its own, and the SIGTERM (then SIGKILL after 10 s, to whatever is left) goes to the group,
+    so a server behind `sh -c`, `npm` or a Procfile runner stops and frees its port before the new
+    one starts. Run from a terminal, the group gets the terminal's foreground, as a shell's job
+    does: it reads the terminal (a dev server's shortcuts), Ctrl-C reaches it, and Ctrl-Z stops it
+    and roll together (`fg` resumes both).
+  - **A refused token ends it.** A 401 (the token revoked, suspended or unknown), or a 403 saying
+    it was revoked or expired, from a poll, a read or a lease's renewal stops the command (its
+    group) and roll exits non-zero, saying the token was refused: the process it fed doesn't
+    outlive it. Anything else (no answer, a 5xx, a refusal of one read) keeps it running and
+    trying. `roll secrets render --watch` does the same, its file left as it was.
 - `roll secrets edit` opens the folder's own keys as a `.env` in `$EDITOR` (a 0600 file under
   `$XDG_RUNTIME_DIR` when there is one, removed after) and applies what changed as one change
   (`import` with `replace`: a removed line deletes its key; linked and personal keys aren't in the
@@ -5797,7 +5858,15 @@ printed); `roll secrets backup --to <public key> --out shop.backup` writes the w
   **private keys** (and a CA's certificates that haven't ended, revoked ones too, so its CRL stays
   whole), SaaS rotators, public certificates with their DNS credential, certificate and the
   project's ACME accounts, rotators, databases outside roll and GitHub Apps;
-- its identities and syncs, and its settings (`history_days`, `validity_checks`, `leaks.rotate`).
+- its identities and syncs, and its settings (`history_days`, `validity_checks`, `leaks.rotate`,
+  `breakglass`).
+
+An archive is at most 48 MiB (its JSON, before sealing; `ARCHIVE_MAX`): a backup that would be
+larger isn't made (409 `limit`, naming its size), and a scheduled one fails its run, which Health
+lists (`backup_failing`), so nothing roll writes fails to come back. `…/restore` and
+`…/backup/verify` take bodies up to 65 MiB (the sealed size of the largest archive, which the drill
+reads from a bucket, with room for its envelope; an archive made before the cap restores up to
+that too). Only the bytes received are held, never a size the archive states.
 
 The archive is sealed to that key (`roll-seal-v1`, associated data
 `roll-secrets-backup:<project>`), so the file is safe at rest anywhere and only the key's holder
@@ -5835,9 +5904,19 @@ there: the browser never holds the secret key.
 `roll secrets restore shop.backup --key roll-secrets-backup.key` opens it on the CLI's machine and
 loads it into the selected project, which must have no secrets yet (`POST …/restore` with the
 opened archive; admin, audited `project.restore`), on this server or another. Archives of version
-1 still restore. In order:
+1 still restore.
 
-1. **Registrations**, in one write, each made by the restorer (recorded as anything else they make
+**A restore that stops part-way resumes.** Its first write checks the project is empty and marks it
+restoring that backup (`<its project>@<its time>`), in one transaction, so two restores can't both
+find it empty; its last write (identities, syncs, the audit row) clears the mark. Cut off in
+between (a restart, a proxy's timeout on a big project), it finishes when the same backup is
+restored again (`resumed: true`): registrations an earlier attempt made are reused by name, keys it
+wrote are kept as they are (never written twice, so a linked one doesn't issue a second
+credential), and settings, imports and policies are set again. While a project holds another
+backup's mark and keys, a restore of a different one is a 409 naming the backup to restore again;
+with no keys left, a new restore takes the project over. In order:
+
+1. **Registrations** (and the settings), in one write, each made by the restorer (recorded as anything else they make
    is: their person, or their token), with a new id; links move to it. Each is checked first as
    registering it would be, without asking its service (that happens at its first use): a name
    roll takes, a rotator's URL, a database's URL and CA, a GitHub App's API and ceiling, a public
@@ -5849,7 +5928,11 @@ opened archive; admin, audited `project.restore`), on this server or another. Ar
    One that fails is left out with a warning, never written unchecked. One this project already has
    by that name is kept as it is; a database reached through a gateway isn't restored (a backup
    carries no gateway). A restored CA signs with the same key, so every client that trusts it keeps
-   trusting what it issues.
+   trusting what it issues. The break-glass list then goes through what setting it does (`PUT
+   …/breakglass`: a login binds to the one hook token that named it in this project, and the row
+   `scan.breakglass`); a list it refuses (a pusher no hook here has named yet, or a policy with no
+   break glass) isn't restored at all, so no one may push past the hook until an admin sets it, and
+   a warning says why. The restore's audit row says whether it came back.
 2. **Environments and keys.** Values are written before any environment is protected, so a restore
    isn't a change request; managed links issue fresh credentials from the restored registrations.
 3. **Identities and syncs**, in one write, with no maker: identities come back disabled and syncs
@@ -5857,7 +5940,16 @@ opened archive; admin, audited `project.restore`), on this server or another. Ar
    is: its TTL, an AWS one's role pattern, a machine one's empty fields, an OIDC one's issuer URL
    (or pinned keys), audience, subject and the shared-issuer rule (a GitHub identity for `repo:*`
    is refused), its address list, and a scope within what the restorer may grant; a sync passes
-   roll secrets' policy as making it would. An admin enables or resumes each
+   roll secrets' policy as making it would, and its names' `template` and `keep_removed` the checks
+   making it runs (a certificate sync has neither). A sync comes back with no names: the archive's
+   `made` and stamps are its claim, never roll's record, so its first push sends every key, a
+   GitHub sync touches only names it creates again (its old ones show as not synced, "…exists and
+   roll didn't make it", until they're deleted on GitHub), and names the archive's sync had pushed
+   that the folder no longer has stay at the target. A certificate sync comes back with no
+   `remote_id` either: a restore takes only `admin`, not `reveal`, so a forged archive's id would
+   point the folder's own credential at any certificate it reaches (another team's) to replace or
+   delete. Its first push after resuming imports a new certificate; the old one stays at the target
+   until someone removes it or it expires. Nothing an archive carries grants authority. An admin enables or resumes each
    (`PATCH …/identities/{id}`, `PATCH …/syncs/{id}`) and becomes its maker then, so a restored
    workload acts only at the rights of a person who chose to turn it on. Enabling any identity runs
    the same checks again, so one written before a rule existed stays off. A machine identity comes
@@ -6136,8 +6228,9 @@ written, so shell snippets in the file survive. The values are read through the 
 With `--watch` it keeps running, like `roll run --watch`: it checks the environment's digest every
 `--interval` seconds (default 5), renders again when it changes, and replaces the file whole (a
 file beside it, then a rename, so a reader never sees half of one) only when the text changed;
-then `--exec "systemctl reload nginx"` runs through `sh -c`. A render that fails (a key deleted)
-leaves the last good file in place and says why. Dynamic credentials' leases are renewed every 10
+then `--exec "systemctl reload nginx"` runs through `sh -c`. A render that fails (a key deleted, a
+read with no answer) leaves the last good file in place, says why, and is tried again as `roll run
+--watch`'s reads are (1 s doubling up to `--interval`); a refused token (401) ends it non-zero. Dynamic credentials' leases are renewed every 10
 minutes.
 
 ### Finding a key
@@ -6311,7 +6404,17 @@ certificate):
   (`sync_stopped`).
 - **What it pushes.** The folder's effective values (own, imported, inherited from a base),
   resolved, as `roll run` gets them. `keys` limits it to some keys (default: all); `prefix` is put
-  in front of every name at the target (`prefix: "APP_"` pushes `DB_URL` as `APP_DB_URL`). Personal
+  in front of every name at the target (`prefix: "APP_"` pushes `DB_URL` as `APP_DB_URL`).
+  `template` names keys beyond that, as Infisical's key schema does: `{{key}}` exactly once, with
+  `{{prefix}}`, `{{environment}}` (the slug) or `{{ENVIRONMENT}}` (upper-cased, `-` as `_`) and
+  literal `A-Z a-z 0-9 _ . - /` between them, 128 characters at most (`{{ENVIRONMENT}}__{{key}}`
+  pushes `DB_URL` from `staging` as `STAGING__DB_URL`; `--template` on `syncs add`). `prefix` is
+  the template `{{prefix}}{{key}}`, the default. A template is checked when the sync is made, and
+  so are the names it gives against the platform's own (GitHub's charset, Supabase's reserved
+  prefix), as each push checks them again. `keep_removed: true` (`--keep-removed`) keeps a key
+  removed in roll (deleted, or left out by `keys`) at the target instead of deleting it there: it
+  leaves the sync's stamps, so if it comes back it's pushed again. Neither applies to a
+  certificate sync. Personal
   values never sync, and neither do dynamic links (a short-lived credential would expire at the
   target): a dynamic key, or a reference that can't resolve, is left out and named in `error`.
 - **When.** A change marks its project's syncs due in the same transaction (as does roll rotating
@@ -6372,7 +6475,7 @@ certificate):
 
 | Kind | Target | Pushes |
 | --- | --- | --- |
-| `github` | `{repo: "owner/name", environment?: "production"}` | Repository Actions secrets, or a GitHub environment's secrets, through roll's GitHub App |
+| `github` | `{repo: "owner/name", environment?: "production", secrets?: "actions" \| "dependabot"}` or `{org: "acme", repos: ["web"], secrets?}` | Repository Actions secrets, a GitHub environment's, a repository's Dependabot secrets, or an organization's Actions or Dependabot secrets, through roll's GitHub App |
 | `webhook` | `{url, recipient}` (a base64url X25519 public key) | Every synced value, sealed to `recipient`, POSTed to `url` |
 | `notify` | `{url}` | No values: that the environment changed, and which keys, POSTed to `url` (deploy hooks) |
 | `vercel` | `{project: "<id or name>", team?: "<team id>", target: ["production" \| "preview" \| "development", …], token_key: "VERCEL_TOKEN"}` | A Vercel project's environment variables (`type: "encrypted"`) for those environments |
@@ -6401,9 +6504,35 @@ certificate):
   libsodium sealed box (`crypto_box_seal`: X25519, XSalsa20-Poly1305, nonce BLAKE2b-24(epk ‖ pk);
   `code_github::seal_secret`), then `PUT …/actions/secrets/{name}` or
   `PUT …/environments/{environment}/secrets/{name}`. Removed names are deleted (a 404 counts as
-  done).
+  done), if the sync made them.
+- **Only secrets roll made.** A sync records the names it created at the target (`made`, kept
+  whatever a push's outcome; a sync from before the record counts the names it had pushed). Only
+  those are updated, narrowed or deleted (`keep_removed` still applies). Before its first write of
+  a name it looks it up: a secret of that name the sync didn't make (an org owner's `NPM_TOKEN`) is
+  left alone, the key is named under "not synced" ("an org secret of that name exists and roll
+  didn't make it"; for a repo or environment, "a secret of that name exists in owner/name…") and
+  shows on Health, and the other keys still push. It's tried again at the next push, so it syncs
+  once that secret is gone there. Repo, environment, Dependabot and organization secrets alike.
+- **The App's permissions:** repository "Secrets" (read and write) for a repo's and an
+  environment's, "Dependabot secrets" for Dependabot's, and for an organization's, the
+  organization permissions "Secrets" (`organization_secrets: write`) or "Dependabot secrets"
+  (`organization_dependabot_secrets: write`): without them GitHub answers 403 and the push fails
+  with it.
 - GitHub's names are `[A-Za-z_][A-Za-z0-9_]*` and may not start with `GITHUB_`; a key that would is
-  an error naming it (rename it or use `keys`/`prefix`).
+  an error naming it (rename it or use `keys`/`prefix`), when the sync is made and at each push.
+- `secrets: "dependabot"` writes a repository's Dependabot secrets (`PUT …/dependabot/secrets/{name}`,
+  sealed to that key; no environment), what Dependabot's updates read for private registries.
+- **An organization's secrets** (`org` in place of `repo`): `PUT /orgs/{org}/actions/secrets/{name}`
+  (or `…/dependabot/secrets/{name}`), sealed to the organization's key, visible to the
+  repositories `repos` names (1–100, by name, or `owner/name` of that organization; a
+  comma-separated string in the form), sent as their ids. **An org secret reaches only the
+  project's own repos:** `visibility` is `selected` (the default), and `all` or `private` is a 400,
+  since they'd reach other teams' workflows and a canvas proves nothing about the rest of the
+  organization. Every listed repository must be the GitHub repo of a roll repo the project's
+  canvas stands for (`Workspace::trusts`, as a repo sync's), checked when the sync is made and at
+  every push: one that left the canvas, or isn't trusted any more, drops out of every secret's
+  repositories at the next push (`PUT …/secrets/{name}/repositories` for the names that didn't
+  change), and is never pushed to. Removed names are deleted there as a repo's are.
 
 ### Platform credentials (`vercel`, `cloudflare`, `aws-ssm`, `aws-secrets-manager`, `google-secret-manager`, `azure-key-vault`, `supabase`, `cloudflare-pages`, `azure-app-configuration`, `vault-kv`)
 
@@ -6419,7 +6548,12 @@ naming it. The calls go to the platforms' fixed hosts (`api.vercel.com`, `api.cl
 1 MiB of an answer read; an error carries the platform's status and error code, never its message.
 
 - **`vercel`**: changed names are upserted in batches of 50 (`POST /v10/projects/{project}/env?upsert=true`,
-  `type: "encrypted"`, the target's environments). A removed name is looked up by id
+  the target's environments), as `type: "encrypted"`, or Vercel's `sensitive` (a value nobody,
+  the team included, reads back; production and preview only). `sensitive` in the target chooses:
+  `credentials` (the default: a name that says it's a credential, `*_TOKEN`, `*_SECRET`,
+  `*_PASSWORD`, `*_KEY`…, not `*_URL` or `*_ID`), `all`, or `none`. A target with `development` in
+  it takes no sensitive variable: `all` is refused there (400), and the default sends `encrypted`.
+  (A key tagged `sensitive` in roll never syncs at all: only roll's runtimes get it.) A removed name is looked up by id
   (`GET …/env`) and deleted (`DELETE /v9/projects/{project}/env/{id}`) only where every
   environment it serves is one of the sync's: a variable that also serves another environment is
   the team's own. `target` may also be a comma-separated string (the dashboard's form). Values are
@@ -7407,7 +7541,16 @@ minutes.
   (`https://login.microsoftonline.com/<tenant>/v2.0`), but every project, pipeline and app in it
   shares them, so an identity names one pipeline (`p://acme/shop/deploy`) or service connection
   (`sc://acme/shop/roll-prod`, or Entra's `/eid1/…` subject) exactly, without `*` (see "Azure
-  Pipelines" above). An issuer is that issuer however a token spells it (a trailing slash,
+  Pipelines" above). CircleCI's issuer is one per organization
+  (`https://oidc.circleci.com/org/<organization id>`) and Bitbucket Pipelines' one per workspace
+  (`https://api.bitbucket.org/2.0/workspaces/<workspace>/pipelines-config/identity/oidc`), shared
+  by every project or repository in it, so a CircleCI identity names one project
+  (`org/<org id>/project/<project id>/…`, or v3's `org:<org id>:project:<project id>:…`) and a
+  Bitbucket one starts with one repository's UUID (`{<repository uuid>}:*`). A GitHub identity
+  already names one repository, but by name: Health warns about one whose subject and claims don't
+  pin `repository_owner_id` or `repository_id` too (`identity_by_name`), since a name is
+  registered again by someone else once its owner is renamed or deleted, and the numbers never
+  are. It's a warning; its logins still work. An issuer is that issuer however a token spells it (a trailing slash,
   Google's scheme-less `accounts.google.com`). The rule, and the claims' rules below, are checked
   when an identity is made, restored or enabled, and again at every login before its token is
   verified: one saved before a rule (or before it knew a spelling) is refused with a 403 naming
@@ -8157,7 +8300,11 @@ with signed digests, so such a change shows:
   name is looked up), and so is a row with a field this `roll` doesn't know: a newer roll's export,
   which an older one can't hash ("The chain" above). An export of the newest 10,000 rows starts
   checking at its first digest, and a row without a `seq` after the chain began is `unchained`.
-  Staleness isn't checked offline: an export is a copy from some time.
+  Staleness isn't checked offline: an export is a copy from some time. Rows after the last signed
+  digest are chained but signed by nothing yet, so whoever holds the file could rewrite them and
+  their hashes: they're named (`rows #N–#M aren't signed by a digest yet`, `unsigned: {from, to}`
+  with `--json`) and fail the check unless `--allow-unsigned-tail`; compare them with a sink's
+  copy.
 - **Retention** cuts the chain only at a digest at least 400 days old, which is then where the log
   starts: a signed anchor, its hash the one before it. The digest written in the cut's own
   transaction signs the new start, so rows removed from the start any other way are a `cut`.
@@ -8209,13 +8356,13 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/imports?path=` | | `Import[]` |
 | `PUT /environments/{env}/imports?path=` | `Import[]` | `Import[]` |
 | `GET /environments/{env}/exports?path=` | | `Export[]` |
-| `POST /backup` | `{recipient}` | `{sealed, context, warnings}`: the whole project, sealed to `recipient` (admin and reveal over the whole project: `admin` alone is a 403; archive version 2; a token's carries registrations and encryption keys by name only and syncs without their credentials, `warnings` naming them) |
-| `POST /backup/verify` | `Archive` (an opened backup) | `{project, at, v, environments, keys, registrations, identities, syncs, refused, names, settings, left_out, live_keys}` (admin and reveal over the whole project; nothing written; 10 a minute for anyone but the operator, then 429): each part `{archive, live, missing, extra, changed, counts}`, by name; a token's has `names: false`, counts only and no `refused` |
+| `POST /backup` | `{recipient}` | `{sealed, context, warnings}`: the whole project, sealed to `recipient` (admin and reveal over the whole project: `admin` alone is a 403; archive version 2, at most 48 MiB before sealing, else 409 `limit`; a token's carries registrations and encryption keys by name only and syncs without their credentials, `warnings` naming them) |
+| `POST /backup/verify` | `Archive` (an opened backup; a body up to 65 MiB) | `{project, at, v, environments, keys, registrations, identities, syncs, refused, names, settings, left_out, live_keys}` (admin and reveal over the whole project; nothing written; 10 a minute for anyone but the operator, then 429): each part `{archive, live, missing, extra, changed, counts}`, by name; a token's has `names: false`, counts only and no `refused` |
 | `GET /backup/latest` | | `{sealed, context, key}`: the schedule's newest backup, still sealed (admin; 404 with no schedule or none landed yet) |
 | `GET /backup/schedule` | | `BackupSchedule` or null (admin): bucket, recipient, `every_hours`, `keep`, `next_at`, `last_at`, `last_key`, `last_error`, `created_by`, `registrations`, `paused_at`, `paused_why` |
 | `PUT /backup/schedule` | `{bucket, recipient, every_hours?, keep?}` | `BackupSchedule` (admin and reveal over the whole project; one of the project's roll buckets; the first backup at once; lifts a cut-off's pause) |
 | `DELETE /backup/schedule` | | 204 (admin; the backups made stay) |
-| `POST /restore` | `Archive` (an opened backup, version 1 or 2) | `{environments, secrets, registrations, identities, syncs, warnings}` (admin; an empty project; identities disabled and syncs paused until an admin resumes them) |
+| `POST /restore` | `Archive` (an opened backup, version 1 or 2; a body up to 65 MiB) | `{environments, secrets, registrations, identities, syncs, resumed, warnings}` (admin; an empty project, or one a restore of the same backup stopped part-way in, which it finishes: `resumed`; identities disabled and syncs paused until an admin resumes them) |
 | `GET /suggestions` | | `Suggestion[]`: canvas resources linked nowhere yet, with their usual keys and where they'd go |
 | `GET /shared` | | `Import[]`: the folders other projects share with this one |
 | `PUT /environments/{env}/exports?path=` | `{project}[]` | `Export[]` (admin) |
@@ -8302,7 +8449,7 @@ isn't in the workspace is 404.
 | `POST /audit/sinks` | `{url, from_start?, format?, token?}` (an HTTPS endpoint, or on the canvas `bucket:<name>`, `search:<cluster>/<index>` or `stream:<id>/<topic>`; `format` `splunk`, `datadog` or `bearer` takes an HTTPS endpoint and its `token`, sealed) | 201 `Sink & {secret}` (shown once; a `Sink` names its `format`, never its token) |
 | `DELETE /audit/sinks/{id}` | | 204 |
 | `GET /v1/secrets/findings` | | `{project, project_name, findings: Finding[]}[]`: every project's findings the caller may read, projects with none left out |
-| `GET /health?code=` | | `Finding[]`, worst first: every standard environment's findings the caller may read (`read` on the project). A `Finding` is `{issue, level: "critical" \| "serious" \| "warning", environment, path, key, detail, owner?, decoy?, leak?: {found, first_at, last_at, rotatable}, dismissed?: {reason, comment?, by, at}}` ("Health") |
+| `GET /health?code=` | | `Finding[]`, worst first: every standard environment's findings the caller may read (`read` on the project). A `Finding` is `{issue, level: "critical" \| "serious" \| "warning", environment, path, key, detail, owner?, decoy?, leak?: {found, first_at, last_at, rotatable}, dismissed?: {reason, comment?, by, at}, version?}` (`version`: the key's when the finding was made, on a finding about one stored key; the dashboard's fixes send it as `if_version`, so a key changed since isn't overwritten) ("Health") |
 | `POST /health/dismiss` | `{issue, environment, path, key, reason: "revoked" \| "false_positive" \| "used_in_tests" \| "wont_fix", comment?}` (the finding as `…/health` lists it; `comment` one line, at most 500 characters) | `{reason, comment?, by, at}` (`write` where it is, `admin` of the project for one with no environment; 404 for a finding the caller doesn't see now; audited as `health.dismiss`) |
 | `POST /health/reopen` | `{issue, environment, path, key}` | 204 (the same rights; 404 when it isn't dismissed; audited as `health.reopen`) |
 | `POST /leaks` | `{candidates: string[], leaked?: boolean}` (at most 20,000; `leaked`: the text was published, so what it matches is a leak, answered as in "When a value leaks": it rotates a managed key only where the caller may `write`, and a live link's resource only where it's an `admin`; 400 with the guard header); header `X-Roll-Guard: 1` from a credential guard (roll MCP's check of what a tool call would write), audited as `secrets.guard` instead of `secrets.scan`; rolld keeps the header only on a request roll MCP's guard tool makes in process, and removes anyone else's | `{index, key, environment, path, not_rotated?}[]`: candidates that are values the caller may reveal (`read` on the project); `not_rotated`, on a `leaked` report under `leaks.rotate = managed`: why this key wasn't rotated (the right `…/rotate` needs, and where) |
@@ -8531,13 +8678,14 @@ type NewToken = { name: string; environments?: string[]; paths?: string[]; actio
 type Action = "read" | "reveal" | "write" | "delete" | "admin";
 type Sync = {
   id: string; environment: string; path: string; kind: string; target: Record<string, unknown>;
-  keys: string[] | null; prefix: string; status: "pending" | "ok" | "error"; error: string | null;
+  keys: string[] | null; prefix: string; template?: string; keep_removed: boolean;
+  status: "pending" | "ok" | "error"; error: string | null;
   last_digest: string | null; last_synced_at: number | null; synced: number; // names at the target
   signed: boolean; created_at: number; created_by: string;
   remote_id?: string; // a certificate kind's: the ACM ARN, Key Vault version or Cloudflare id it pushed to
   subject?: string; // a federated one's (Google, Azure without a stored key): the subject its trust names, roll-secrets:<project>:sync:<id>
 };
-type NewSync = { environment: string; path?: string; kind: string; target: Record<string, unknown>; keys?: string[]; prefix?: string };
+type NewSync = { environment: string; path?: string; kind: string; target: Record<string, unknown>; keys?: string[]; prefix?: string; template?: string; keep_removed?: boolean };
 type SyncKind = { kind: string; label: string; values: boolean; signed: boolean; certificate: boolean; fields: { name: string; label: string; required: boolean; placeholder: string }[] }; // certificate: keys names one managed pki key
 type AuditEntry = { id: number; seq?: number; hash?: string; at: number; actor: string; as_operator?: boolean; action: string; environment: string | null; path: string | null; keys: string[]; summary: string; ip: string | null; approval?: Approval; digest?: string };
 type AuditVerification = { ok: boolean; from: number | null; through: number | null; signed_at: number | null; head: number | null; rows: number; digests: number; unchained: number; broken: { seq?: number; reason: string; detail: string } | null; legacy?: { signer: "issuer key"; digests: number; through: number }; pulled?: { kid: string; pulled_at: number; digests: number; first: number; last: number; countersigned: number | null }[] }; // digests: the ones that vouch (digest key and legacy); pulled: digests on pulled keys, countersigned by the next good digest's own row, or null (a `pulled` break)

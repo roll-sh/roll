@@ -172,8 +172,16 @@ pub struct Add {
     /// 1 to 32 lowercase letters, digits and `-`: its tools are listed as `<name>__<tool>`
     /// (with --from: the server's id unless you name it).
     name: Option<String>,
-    /// Its MCP endpoint (https; with --from: the server's own unless you give one; none with --stdio).
+    /// Its MCP endpoint (https; with --from: the server's own unless you give one; none with
+    /// --stdio or --service).
     url: Option<String>,
+    /// An MCP server deployed as a roll apps service of --project (svc_…), reached privately
+    /// through roll apps: it needs no public address. Its credential, if any, as a URL's.
+    #[arg(long, value_name = "SVC", requires = "project", conflicts_with_all = ["url", "from", "stdio", "issuer", "client_id", "client_secret_stdin", "scopes", "ema_connection"])]
+    service: Option<String>,
+    /// With --service: the path its MCP endpoint is on (default: /mcp).
+    #[arg(long, value_name = "PATH", requires = "service")]
+    path: Option<String>,
     /// Start from a server roll knows (github, linear, sentry, atlassian, notion, stripe,
     /// cloudflare, supabase): its name, URL and `--auth oauth` are filled in, and any flag you
     /// pass wins. It's reviewed like any other.
@@ -795,14 +803,31 @@ fn new_upstream(a: Add) -> anyhow::Result<Value> {
         body["stdio"] = stdio;
         return Ok(body);
     }
-    let known = match &a.from {
-        Some(id) => Some(crate::mcp_catalogue::find(id).ok_or_else(|| anyhow!("roll doesn't know a server called {}. --from takes one of:{}", line(id), crate::mcp_catalogue::listing()))?),
-        None => None,
+    let known = match (&a.from, &a.service) {
+        (_, Some(_)) => None,
+        (Some(id), None) => Some(crate::mcp_catalogue::find(id).ok_or_else(|| anyhow!("roll doesn't know a server called {}. --from takes one of:{}", line(id), crate::mcp_catalogue::listing()))?),
+        (None, None) => None,
     };
-    let (Some(name), Some(url)) = (a.name.or_else(|| known.map(|k| k.id.to_string())), a.url.or_else(|| known.map(|k| k.url.to_string()))) else {
-        bail!("say what to register: <name> <url>, or --from <id> for a server roll knows:{}", crate::mcp_catalogue::listing());
+    let mut body = match a.service {
+        // A service of its project: its id and path in place of a URL.
+        Some(svc) => {
+            let Some(name) = a.name else { bail!("name it: roll mcp upstream add <name> --service <svc_…> --project <prj_…>") };
+            if a.auth == Some(Auth::Oauth) {
+                bail!("an MCP server on roll apps is reached privately with its project's credential: it's shared, never each person's own sign-in");
+            }
+            let mut body = json!({ "name": name, "service": svc });
+            if let Some(p) = a.path {
+                body["path"] = json!(p);
+            }
+            body
+        }
+        None => {
+            let (Some(name), Some(url)) = (a.name.or_else(|| known.map(|k| k.id.to_string())), a.url.or_else(|| known.map(|k| k.url.to_string()))) else {
+                bail!("say what to register: <name> <url>, <name> --service <svc_…> --project <prj_…>, or --from <id> for a server roll knows:{}", crate::mcp_catalogue::listing());
+            };
+            json!({ "name": name, "url": url })
+        }
     };
-    let mut body = json!({ "name": name, "url": url });
     if let Some(p) = a.project {
         body["project"] = json!(p);
     }
@@ -940,6 +965,9 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
             }
             if let Some(svc) = up["stdio"]["service"].as_str() {
                 println!("it runs on roll apps as service {} (mcp-{name}), closed to all but its hosts: its first build is under way, and it sleeps when it isn't called", line(svc));
+            }
+            if let Some(svc) = up["service"]["id"].as_str() {
+                println!("it's reached privately through roll apps, as service {} at {}: only while that service stays in its project", line(svc), cell(&up["service"]["path"]));
             }
             match up["auth"].as_str() {
                 Some("oauth") => println!("it takes each person's own sign-in: connect to it yourself ({}), then pin its tools with `roll mcp upstream review {name}` as yourself", dashboard(api)),

@@ -24,7 +24,14 @@ spec:
   exact. A restarted operator reads each folder in full once.
 - It writes only Secrets it made: labelled `roll.sh/managed-by: rollsecret` and owned by their
   RollSecret, so deleting the RollSecret deletes them. A Secret of the same name someone else made
-  is left alone, and the RollSecret's status says so.
+  is left alone, and the RollSecret's status says so. An update sets only what's the operator's
+  (the data, its label, its owner reference): labels, annotations, other owners and finalizers
+  other tools put on the Secret (Reloader, Argo CD) stay.
+- Its ClusterRole has `update` on `rollsecrets/finalizers`: a Secret names its RollSecret as owner
+  with `blockOwnerDeletion`, which OpenShift (and any cluster with the
+  `OwnerReferencesPermissionEnforcement` admission plugin) allows only to whoever may set the
+  owner's finalizers. Without it no Secret is made there, and every status says 403. A ClusterRole
+  of your own needs the same rule.
 - Values that don't resolve leave the Secret as it was, and the status names the key.
 - **What reads it restarts when it changes**, as Infisical's reload annotation and Vault Secrets
   Operator's `rolloutRestartTargets` do: `spec.rolloutRestart: [{kind: Deployment, name: web}]`

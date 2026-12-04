@@ -1816,12 +1816,12 @@ impl roll_access::sinks::SinkTransport for FakeSink {
     fn open(&self, id: &str, sealed: &str) -> Result<String, String> {
         sealed.strip_prefix(&format!("{id}|")).map(str::to_string).ok_or_else(|| "sealed for another sink".into())
     }
-    fn post(&self, _url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<(), String>> {
+    fn post(&self, _url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<Vec<u8>, String>> {
         let failing = self.fail.load(std::sync::atomic::Ordering::SeqCst);
         if !failing {
             self.sent.lock().unwrap().push((headers, body));
         }
-        Box::pin(async move { if failing { Err("siem.example answered 503".to_string()) } else { Ok(()) } })
+        Box::pin(async move { if failing { Err("siem.example answered 503".to_string()) } else { Ok(Vec::new()) } })
     }
 }
 
@@ -1982,6 +1982,113 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
         assert_eq!(ids(&sent["events"]), vec!["aud_003"]);
         assert_eq!(d.call(OPERATOR, Method::DELETE, &format!("/v1/access/audit/sinks/{id}"), None).await.0, StatusCode::NO_CONTENT);
     }
+}
+
+/// Posts as rolld's sink transport does with `ROLL_ACCESS_SINK_ALLOW_PRIVATE` (no redirects, 10 s,
+/// the answer read to 64 KiB), to the test's own collector on 127.0.0.1.
+struct Loopback(reqwest::Client);
+
+impl roll_access::sinks::SinkTransport for Loopback {
+    fn check(&self, url: &str) -> Result<(), String> {
+        if url.starts_with("http://127.0.0.1:") { Ok(()) } else { Err("a sink is on this machine here".into()) }
+    }
+    fn seal(&self, id: &str, secret: &str) -> Result<String, String> {
+        Ok(format!("{id}|{}", secret.chars().rev().collect::<String>()))
+    }
+    fn open(&self, id: &str, sealed: &str) -> Result<String, String> {
+        let rest = sealed.strip_prefix(&format!("{id}|")).ok_or("sealed for another sink")?;
+        Ok(rest.chars().rev().collect())
+    }
+    fn post(&self, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<Vec<u8>, String>> {
+        let mut req = self.0.post(url).body(body);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        Box::pin(async move {
+            let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
+            let status = resp.status();
+            let answer = resp.bytes().await.map_err(|e| e.to_string())?;
+            if status.is_success() { Ok(answer[..answer.len().min(64 << 10)].to_vec()) } else { Err(format!("answered {status}")) }
+        })
+    }
+}
+
+/// An audit sink of kind `otlp` (docs/permissions.md, "Audit sinks"): a collector gets OTLP/HTTP
+/// JSON logs, a record a row with its chain `seq` and `hash` and never its arguments, the hourly
+/// digest a record too, with its sealed header, which the sink's GET never shows; a 2xx whose
+/// `partialSuccess` rejected records is never sent again (OTLP's rule): the cursor moves on, the
+/// sink says `partial` with the collector's words, and the operator's feed hears of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_rows_reach_an_otlp_collector_with_its_sealed_header() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let d = Daemon::with(50, |c| c.audit_key = roll_access::audit_chain::AuditKey::new("deployment-key-0123456789abcdef-0123"));
+    let got: Arc<std::sync::Mutex<Vec<Sent>>> = Default::default();
+    let reject = Arc::new(AtomicBool::new(true));
+    let (g, r) = (got.clone(), reject.clone());
+    let collector = Router::new().route(
+        "/v1/logs",
+        post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
+            g.lock().unwrap().push((headers.iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or_default().to_string())).collect(), body.to_vec()));
+            let rejected = if r.load(SeqCst) { json!({ "partialSuccess": { "rejectedLogRecords": "2", "errorMessage": "over quota" } }) } else { json!({}) };
+            axum::Json(rejected)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/logs", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(10)).no_proxy().build().unwrap();
+    let _ = d.access.sinks.set(Arc::new(Loopback(client)));
+
+    let add = |body: Value| d.call(OPERATOR, Method::POST, "/v1/access/audit/sinks", Some(body));
+    assert_eq!(add(json!({ "url": url, "headers": { "Authorization": "Bearer k" } })).await.0, StatusCode::BAD_REQUEST, "a webhook is signed instead");
+    assert_eq!(add(json!({ "kind": "otlp", "url": url, "headers": { "Content-Type": "text/plain" } })).await.0, StatusCode::BAD_REQUEST, "roll sets it");
+    let (s, made) = add(json!({ "kind": "otlp", "url": url, "from_start": true, "headers": { "Authorization": "Bearer otlp-key-1" } })).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    assert_eq!((&made["secret"], &made["sink"]["kind"], &made["sink"]["headers"]), (&Value::Null, &json!("otlp"), &json!(["authorization"])), "{made}");
+    let id = made["sink"]["id"].as_str().unwrap().to_string();
+    let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/audit/sinks", None).await;
+    assert!(!list.to_string().contains("otlp-key-1") && !made.to_string().contains("otlp-key-1"), "{list}");
+
+    // Two settled rows with arguments, then the hour's digest.
+    let old = code_sql::now_ms() - 60_000;
+    for n in 0..2 {
+        let mut row = audit_row(n, old + n);
+        row.args = Some(json!({ "sql": "select 'arg-value-1'" }));
+        d.access.store.audit(&row);
+    }
+    let days90 = 90 * 86_400_000;
+    assert!(d.access.store.sweep_audit_chain_at(old + 10, days90, days90).unwrap());
+
+    // Taken only in part: never again (OTLP's rule), past it, and said so.
+    assert_eq!(d.access.sweep_sinks().await.unwrap(), (1, 0));
+    let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/audit/sinks", None).await;
+    assert_eq!((list[0]["status"].as_str(), list[0]["error"].as_str()), (Some("partial"), Some("127.0.0.1 rejected 2 of 3 log records: over quota")), "{list}");
+    assert_eq!(d.access.sweep_sinks().await.unwrap(), (0, 0), "nothing twice");
+    let (_, feed) = d.call(OPERATOR, Method::GET, "/v1/access/alerts?after=0", None).await;
+    assert!(feed["events"].as_array().unwrap().iter().any(|e| e["kind"] == "sink_partial" && e["sink"] == id.as_str()), "{feed}");
+    reject.store(false, SeqCst);
+    let sent = got.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "the batch went once");
+
+    let (headers, body) = &sent[0];
+    let h = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+    assert_eq!((h("authorization"), h("content-type")), (Some("Bearer otlp-key-1"), Some("application/json")));
+    assert!(h("x-roll-signature-256").is_none() && h("x-roll-sink").is_none(), "the collector's key authenticates it");
+    assert!(!String::from_utf8_lossy(body).contains("arg-value-1"), "never arguments");
+    let logs: Value = serde_json::from_slice(body).unwrap();
+    let resource = &logs["resourceLogs"][0];
+    assert_eq!(resource["resource"]["attributes"], json!([{ "key": "service.name", "value": { "stringValue": "roll" } }]));
+    assert_eq!(resource["scopeLogs"][0]["scope"]["name"], "roll.access");
+    let records = resource["scopeLogs"][0]["logRecords"].as_array().unwrap();
+    let attr = |r: &Value, k: &str| r["attributes"].as_array().unwrap().iter().find(|a| a["key"] == k).map(|a| a["value"].clone());
+    // Their places in the chain, in order (the daemon's own first row is before them; rows this
+    // test's own calls wrote may follow, once a slow run has let them settle).
+    let seqs: Vec<i64> = records.iter().map(|r| attr(r, "seq").unwrap()["intValue"].as_str().unwrap().parse().unwrap()).collect();
+    assert!(seqs.len() >= 3 && seqs.windows(2).all(|w| w[1] == w[0] + 1), "{logs}");
+    assert!(records.iter().all(|r| attr(r, "hash").is_some() && attr(r, "args").is_none()), "{logs}");
+    assert_eq!((&records[0]["timeUnixNano"], &records[0]["body"]), (&json!((i128::from(old) * 1_000_000).to_string()), &json!({ "stringValue": "allow tool postgres_query (200)" })));
+    assert_eq!((attr(&records[0], "id"), attr(&records[0], "status")), (Some(json!({ "stringValue": "aud_000" })), Some(json!({ "intValue": "200" }))));
+    assert!(attr(&records[2], "digest").is_some(), "the digest is a record too: {}", records[2]);
 }
 
 /// An MCP call's audit row, `aud_<n>` at `at`, as roll-access records one.
@@ -3434,6 +3541,25 @@ async fn the_checkup_names_what_needs_attention() {
     d.access.checkup_alerts_every(0).unwrap();
     let (_, again) = d.call(OPERATOR, Method::GET, &format!("/v1/access/alerts?after={before}"), None).await;
     assert!(!again["events"].as_array().unwrap().iter().any(|e| e["grant"] == broad.as_str()), "not again: {again}");
+}
+
+/// A machine client trusting a CI identity that the shared-issuer rule refuses now (CircleCI became
+/// shared after it was made, and its subject names every project in the organization) is named in
+/// the checkup, with the fix to rotate it, before its next sign-in fails.
+#[tokio::test]
+async fn the_checkup_names_a_machine_client_a_shared_issuer_now_refuses() {
+    use roll_access::store::{ClientKey, Issuer, NewGrant};
+    let d = Daemon::new(50);
+    let new = |name: &str| serde_json::from_value::<NewGrant>(json!({ "name": name, "rules": [{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }] })).unwrap();
+    let identity = |subject: &str| ClientKey::Oidc(json!({ "issuer": "https://oidc.circleci.com/org/0f1e2d3c", "audience": "roll", "subject": subject }).to_string());
+    let by = || Issuer { created_by: "operator", user: None };
+    let broad = d.access.store.create_machine_client(&new("every project"), identity("org/0f1e2d3c/project/*"), by()).unwrap().1.id;
+    let one = d.access.store.create_machine_client(&new("one project"), identity("org/0f1e2d3c/project/9a8b7c6d/user/*"), by()).unwrap().1.id;
+    let (s, rows) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
+    assert_eq!(s, StatusCode::OK, "{rows}");
+    let kinds = |id: &str| rows.as_array().unwrap().iter().find(|r| r["grant"]["id"] == id).map(|r| r["findings"].as_array().unwrap().iter().map(|f| (f["kind"].as_str().unwrap().to_string(), f["fix"].as_str().unwrap().to_string())).collect::<Vec<_>>()).unwrap_or_default();
+    assert!(kinds(&broad).contains(&("refused_identity".to_string(), "rotate_client".to_string())), "{rows}");
+    assert!(!kinds(&one).iter().any(|(k, _)| k == "refused_identity"), "{rows}");
 }
 
 /// What a product asks to list the tokens made for, or that may reach, one of its resources (roll
@@ -5001,6 +5127,14 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     let (s, refused) = d.call(t["token"].as_str().unwrap(), Method::POST, &review, Some(json!({ "verdict": "approve" }))).await;
     assert_eq!((s, refused["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{refused}");
     assert!(refused["url"].as_str().is_some_and(|u| u.ends_with(&format!("/dashboard/projects/{id}/secrets?env=production&tab=requests"))), "{refused}");
+    // Nor through roll's MCP server on her own session: an agent would act through her open session.
+    let (cookie, csrf) = ("roll_session=rls_usr_cy".to_string(), roll_auth::csrf_token("rls_usr_cy"));
+    let mut req = Request::builder().method(Method::POST).uri(&review).header("content-type", "application/json").header("cookie", &cookie).header("x-roll-csrf", &csrf).body(Body::from(json!({ "verdict": "approve" }).to_string())).unwrap();
+    req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "secrets_review".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+    let resp = d.router.clone().oneshot(req).await.unwrap();
+    let (s, body) = (resp.status(), resp.into_body().collect().await.unwrap().to_bytes());
+    let via_mcp: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    assert_eq!((s, via_mcp["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{via_mcp}");
     assert_eq!(d.as_user("usr_cy", Method::POST, &review, Some(json!({ "verdict": "approve" }))).await.0, StatusCode::OK, "a standing admin reviews");
     // The grant: standing rules apart, and nothing past `until`.
     let now = d.access.session_at("usr_bob", None, until - 1).unwrap();

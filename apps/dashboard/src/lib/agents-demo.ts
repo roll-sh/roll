@@ -43,6 +43,7 @@ import type {
   RequestResponse,
   Run,
   SandboxInfo,
+  SandboxPrice,
   State,
   StreamEvent,
   Terminal,
@@ -61,7 +62,7 @@ import { PLAN_IMPLEMENTATION_PREFIX, planTitle } from "./agents-plan";
 import { ApiError } from "./code-api";
 import { memoryLinear, type LinearStatus, type LinearTeam } from "./linear-api";
 import { demoLookup } from "./lookup-demo";
-import type { Sandbox, SandboxSize } from "./sandboxes-api";
+import type { Sandbox, SandboxOffer, SandboxUsageRow } from "./sandboxes-api";
 import { isMemberId, MAX_MEMBERS, type ChatInstall, type ChatPlatform, type Integrations, type IntegrationsApi } from "./integrations-api";
 import { reasoningLevels } from "@/lib/agents-model-options";
 
@@ -257,11 +258,19 @@ const antigravity: ProviderInfo = {
   capabilities: { steer: false, fork: false, rollback: false, plan_mode: true, images: true, subagents: true, mode_switch: true },
 };
 
-const DEMO_SIZES: SandboxSize[] = [
-  { name: "standard", cpu: 2, memory_gb: 4, disk_gb: 20, hourly_cents: 3 },
-  { name: "large", cpu: 4, memory_gb: 8, disk_gb: 40, hourly_cents: 6 },
-  { name: "xl", cpu: 8, memory_gb: 16, disk_gb: 80, hourly_cents: 10 },
-];
+/** What agent37 charges for an hour of a size ($0.80 a vCPU, $0.70 a GB of memory, $0.09 a GB of disk per 730-hour month; asleep, the disk), plus roll's 20%. */
+function agent37Price(cpu: number, memory_gb: number, disk_gb: number): SandboxPrice {
+  const hour = (monthly: number) => {
+    const cost = monthly / 730;
+    return { cost_usd: Math.round(cost * 1e6) / 1e6, price_usd: Math.round(cost * 1.2 * 1e6) / 1e6 };
+  };
+  return { markup_percent: 20, running: hour(cpu * 0.8 + memory_gb * 0.7 + disk_gb * 0.09), stopped: hour(disk_gb * 0.09) };
+}
+
+const size = (name: string, cpu: number, memory_gb: number, disk_gb: number): SandboxOffer => ({ name, cpu, memory_gb, disk_gb, hourly: agent37Price(cpu, memory_gb, disk_gb) });
+const DEMO_SIZES: SandboxOffer[] = [size("standard", 2, 4, 8), size("large", 4, 8, 16), size("xlarge", 4, 16, 32)];
+/** A self-hosted sandbox whose server states no cost. */
+const FREE: SandboxPrice = { markup_percent: 20, running: { cost_usd: 0, price_usd: 0 }, stopped: { cost_usd: 0, price_usd: 0 } };
 
 /** How long a demo sandbox with nothing running stays up before it sleeps (scaled by `speed`). */
 const DEMO_IDLE_MS = 20_000;
@@ -1104,7 +1113,7 @@ export class DemoOwner implements AgentsTransport {
   private sandboxMachine(s: Sandbox, patch: Partial<Machine>) {
     const m = this.machines.get(s.machine);
     if (!m) return;
-    const sandbox: SandboxInfo = { backend: s.backend, size: s.size.name, status: s.status, hourly_cents: s.size.hourly_cents };
+    const sandbox: SandboxInfo = { backend: s.backend, size: s.size.name, status: s.status, ...(s.hourly && { hourly: s.hourly }) };
     if (s.status === "stopped") sandbox.stopped_reason = s.desired === "stopped" ? "owner" : "idle";
     const next: Machine = { ...m, ...patch, sandbox };
     this.machines.set(m.id, next);
@@ -1133,16 +1142,16 @@ export class DemoOwner implements AgentsTransport {
       sandboxes: {
         async list() {
           owner.start();
-          return { sandboxes: [...owner.sandboxes.values()].filter((s) => s.desired !== "deleted"), sizes: DEMO_SIZES, max: 5, backend: "agent37" };
+          return { sandboxes: [...owner.sandboxes.values()].filter((s) => s.desired !== "deleted"), sizes: DEMO_SIZES, markup_percent: 20, max: 5, backend: "agent37" };
         },
         async create(_o, req = {}) {
           owner.start();
           if ([...owner.sandboxes.values()].filter((s) => s.desired !== "deleted").length >= 5) throw new ApiError("at the limit of 5 sandboxes", 422, null);
-          const size = DEMO_SIZES.find((z) => z.name === req.size) ?? DEMO_SIZES[0];
+          const { hourly, ...size } = DEMO_SIZES.find((z) => z.name === req.size) ?? DEMO_SIZES[0];
           const sid = id("sbx_");
           const mid = id("mch_");
           const name = req.name?.trim() || `sandbox-${owner.sandboxes.size + 1}`;
-          const s: Sandbox = { id: sid, name, machine: mid, backend: "agent37", size, status: "creating", desired: "running", stopped_reason: null, error: null, created_at: now(), updated_at: now(), last_active_at: now() };
+          const s: Sandbox = { id: sid, name, machine: mid, backend: "agent37", size, hourly, status: "creating", desired: "running", stopped_reason: null, error: null, created_at: now(), updated_at: now(), last_active_at: now() };
           owner.sandboxes.set(sid, s);
           owner.machines.set(mid, { id: mid, name, online: false, info: null, sandbox: null, appearance: {}, created_at: now(), last_seen: null });
           owner.sandboxMachine(s, {});
@@ -1189,24 +1198,37 @@ export class DemoOwner implements AgentsTransport {
           return owner.sandboxes.get(sid)!;
         },
         async usage(_o, month) {
-          const rows = [...owner.sandboxes.values()].map((s) => {
+          const rows: SandboxUsageRow[] = [...owner.sandboxes.values()].map((s) => {
             const hours = s.status === "running" ? Math.max(0.01, (now() - s.created_at) / 3_600_000) : 0;
+            const rate = s.hourly?.running ?? { cost_usd: 0, price_usd: 0 };
             return {
               sandbox: s.id,
               name: s.name,
               size: s.size.name,
-              hourly_cents: s.size.hourly_cents,
               running_ms: Math.round(hours * 3_600_000),
               running_hours: hours,
-              price_usd: (hours * s.size.hourly_cents) / 100,
+              stopped_ms: 0,
+              stopped_hours: 0,
+              cost_usd: hours * rate.cost_usd,
+              markup_usd: hours * (rate.price_usd - rate.cost_usd),
+              price_usd: hours * rate.price_usd,
             };
           });
-          const sum = (f: (r: (typeof rows)[number]) => number) => rows.reduce((a, r) => a + f(r), 0);
+          const sum = (f: (r: SandboxUsageRow) => number) => rows.reduce((a, r) => a + f(r), 0);
           return {
             owner: "demo",
             month: month ?? new Date().toISOString().slice(0, 7),
+            markup_percent: 20,
             sandboxes: rows,
-            totals: { running_ms: sum((r) => r.running_ms), running_hours: sum((r) => r.running_hours), price_usd: sum((r) => r.price_usd) },
+            totals: {
+              running_ms: sum((r) => r.running_ms),
+              running_hours: sum((r) => r.running_hours),
+              stopped_ms: 0,
+              stopped_hours: 0,
+              cost_usd: sum((r) => r.cost_usd ?? 0),
+              markup_usd: sum((r) => r.markup_usd ?? 0),
+              price_usd: sum((r) => r.price_usd),
+            },
           };
         },
       },
@@ -1296,7 +1318,7 @@ export class DemoOwner implements AgentsTransport {
       name: "build-box",
       online: true,
       info: { hostname: "build-box", os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/roll", seal_key: DEMO_SEAL_KEY, ...this.catalog(BOX, "/home/roll", [codex(), claude("missing"), muse]) },
-      sandbox: { backend: "agent37", size: "standard", status: "running", hourly_cents: 3 },
+      sandbox: { backend: "agent37", size: "standard", status: "running", hourly: DEMO_SIZES[0].hourly },
       appearance: {},
       created_at: t0,
       last_seen: now(),
@@ -1307,6 +1329,7 @@ export class DemoOwner implements AgentsTransport {
       machine: BOX,
       backend: "agent37",
       size: DEMO_SIZES[0],
+      hourly: DEMO_SIZES[0].hourly,
       status: "running",
       desired: "running",
       stopped_reason: null,
@@ -1332,7 +1355,7 @@ export class DemoOwner implements AgentsTransport {
       name: "ai-sandbox",
       online: true,
       info: { hostname: "ai-sandbox", os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/roll", seal_key: DEMO_SEAL_KEY, ...this.catalog(DOCK, "/home/roll", [claude("missing"), codex("missing")]) },
-      sandbox: { backend: "docker", size: "standard", status: "running", hourly_cents: 0 },
+      sandbox: { backend: "docker", size: "standard", status: "running", hourly: FREE },
       appearance: {},
       created_at: t0,
       last_seen: now(),
@@ -1343,6 +1366,7 @@ export class DemoOwner implements AgentsTransport {
       machine: DOCK,
       backend: "docker",
       size: DEMO_SIZES[0],
+      hourly: FREE,
       status: "running",
       desired: "running",
       stopped_reason: null,

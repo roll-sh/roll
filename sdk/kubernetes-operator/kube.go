@@ -153,6 +153,7 @@ type meta struct {
 	Labels          map[string]string `json:"labels,omitempty"`
 	Annotations     map[string]string `json:"annotations,omitempty"`
 	OwnerReferences []ownerRef        `json:"ownerReferences,omitempty"`
+	Finalizers      []string          `json:"finalizers,omitempty"`
 }
 
 type ownerRef struct {

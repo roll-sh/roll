@@ -2898,7 +2898,7 @@ async fn an_environment_with_its_own_data_gets_a_branch_of_each_database() {
             "fake"
         }
         async fn resolve(&self, _: &str, _: &str, _: &str) -> anyhow::Result<Vec<apps_control::integrations::SecretVar>> {
-            let var = |name: &str, value: &str, kind: &str, r: &str| apps_control::integrations::SecretVar { binding: None, name: name.into(), value: value.into(), link: Some((kind.into(), r.into())), sensitive: false, plain: false };
+            let var = |name: &str, value: &str, kind: &str, r: &str| apps_control::integrations::SecretVar { folder: false, binding: None, name: name.into(), value: value.into(), link: Some((kind.into(), r.into())), sensitive: false, plain: false };
             Ok(vec![var("PG_URL", "postgres://app:pw@db.roll.test:5432/main", "postgres", "main"), var("BUCKET_URL", "s3://assets", "bucket", "assets")])
         }
         async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> bool {
@@ -6052,6 +6052,13 @@ async fn a_drain_into_the_projects_bucket_has_a_key_of_its_own() {
     assert_eq!((st, d["format"].as_str(), d["stream"].as_str()), (StatusCode::CREATED, Some("search"), Some("logs-roll.apps-web")), "{d}");
     assert_eq!((&d["metrics"], &d["metrics_stream"]), (&json!(true), &json!("metrics-roll.apps.otel-web")), "metrics unless it says not: {d}");
     assert!(!d.to_string().contains("sk_append"), "its key isn't shown");
+    // Listed, a search drain names its cluster and logs data stream; the URL-made drain neither.
+    let listed = call(&w.api, "GET", &base, None).await.1;
+    let search = listed.as_array().unwrap().iter().find(|x| x["id"] == d["id"]).unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!((&search["cluster"], &search["stream"]), (&json!("logs"), &json!("logs-roll.apps-web")), "{search}");
+    assert!(!listed.to_string().contains("sk_append"), "{listed}");
+    let other = listed.as_array().unwrap().iter().find(|x| x["format"] == "s3").unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!((other.get("cluster"), other.get("stream")), (None, None), "{other}");
     let both = |ns: &str| format!("key drain:{} logs {}", w.project, json!({"names": [format!("logs-roll.apps-{ns}"), format!("metrics-roll.apps.otel-{ns}")], "permission": "append"}));
     assert_eq!(std::mem::take(&mut *fake.seen.lock()), ["stream logs logs-roll.apps-web 7d".to_string(), "metrics logs metrics-roll.apps.otel-web 7d".to_string(), both("web")]);
     let id = d["id"].as_str().unwrap().to_string();
@@ -9026,6 +9033,93 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
     assert!(failed.contains("OTHER") && failed.contains("didn't resolve"), "{failed}");
 }
 
+/// roll secrets as the env store, roll apps' side: a deploy asks to move the environment's
+/// variables into the service's folder; where that needs approval it waits on the change request
+/// with roll apps' copies in use; once applied they're read from the folder, a deploy resolving
+/// from it confirms the move and drops roll apps' copies, and a plain variable set after that
+/// goes to the folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn variables_move_into_the_services_folder_and_a_deploy_from_it_drops_roll_apps_copies() {
+    use apps_control::integrations::{FolderVar, FolderWrite, RequestState, SecretVar};
+    struct Folder;
+    static KEYS: Mutex<Vec<(String, String, bool)>> = Mutex::new(Vec::new());
+    static ASKED: Mutex<Vec<(String, String, bool)>> = Mutex::new(Vec::new());
+    static APPROVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    #[async_trait]
+    impl apps_control::integrations::SecretSource for Folder {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        async fn resolve(&self, _: &str, _: &str, _: &str) -> anyhow::Result<Vec<SecretVar>> {
+            Ok(KEYS.lock().iter().map(|(name, value, sensitive)| SecretVar { name: name.clone(), value: value.clone(), link: None, sensitive: *sensitive, plain: false, binding: None, folder: true }).collect())
+        }
+        async fn folder_available(&self, _: &str, _: &str, _: &str) -> bool {
+            true
+        }
+        // Production is protected: the first write opens a request, which is applied by hand.
+        async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, set: Vec<FolderVar>, _: Vec<String>, _: &str) -> anyhow::Result<FolderWrite> {
+            let set = set.into_iter().map(|v| (v.name, v.value, v.sensitive));
+            if ASKED.lock().is_empty() && KEYS.lock().is_empty() {
+                ASKED.lock().extend(set);
+                return Ok(FolderWrite::Requested { id: "req_1".into() });
+            }
+            KEYS.lock().extend(set);
+            Ok(FolderWrite::Applied { seq: 2 })
+        }
+        async fn folder_request(&self, _: &str, _: &str, id: &str) -> anyhow::Result<RequestState> {
+            assert_eq!(id, "req_1");
+            if !APPROVED.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(RequestState::Open);
+            }
+            KEYS.lock().extend(ASKED.lock().drain(..));
+            Ok(RequestState::Applied)
+        }
+    }
+    let w = world_full(|_| {}, false, |d| d.secrets = Arc::new(Folder)).await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    let vars = format!("{base}/variables");
+    call(&w.api, "PATCH", &vars, Some(json!({"set": {"LOG_LEVEL": "debug", "API_KEY": "fake-key", "GREETING": "${{ LOG_LEVEL }}"}, "seal": ["API_KEY"]}))).await;
+    let source = |l: &Value, n: &str| l["vars"].as_array().unwrap().iter().find(|v| v["name"] == n).map(|v| (v["source"].as_str().unwrap().to_string(), v["path"].as_str().map(str::to_string)));
+    let deploy = || async {
+        let (st, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+        assert_eq!(settled(&w, &id, "production", d["id"].as_str().unwrap()).await["status"], "active");
+        d
+    };
+
+    // Asked: a request, and roll apps' copies stay in use.
+    let d = deploy().await;
+    assert_eq!(d["variables_move"]["state"], "requested", "{d}");
+    assert_eq!(*ASKED.lock(), [("API_KEY".to_string(), "fake-key".to_string(), true), ("LOG_LEVEL".to_string(), "debug".to_string(), false)]);
+    let (_, l) = call(&w.api, "GET", &vars, None).await;
+    assert_eq!((l["store"]["state"].as_str(), l["store"]["request"].as_str()), (Some("requested"), Some("req_1")), "{l}");
+    assert_eq!(source(&l, "LOG_LEVEL"), Some(("service".into(), None)), "{l}");
+    // Still open: asked again by the next deploy, nothing changes.
+    assert_eq!(deploy().await["variables_move"]["state"], "requested");
+
+    // Applied: read from the folder; that deploy resolved from it, so roll apps' copies are gone.
+    APPROVED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let d = deploy().await;
+    assert_eq!(d["variables_move"]["state"], "moved", "{d}");
+    let (_, l) = call(&w.api, "GET", &vars, None).await;
+    assert_eq!(l["store"]["state"], "folder", "{l}");
+    let folder = format!("/services/{id}");
+    assert_eq!(source(&l, "LOG_LEVEL"), Some(("secret".into(), Some(folder.clone()))), "{l}");
+    assert_eq!(source(&l, "GREETING"), Some(("reference".into(), None)), "the reference stays roll apps': {l}");
+    assert!(l["vars"].as_array().unwrap().iter().any(|v| v["name"] == "API_KEY" && v["sealed"] == true), "{l}");
+    // Its pending changes name the moved ones as gone from roll apps (names only).
+    assert!(!call(&w.api, "GET", &format!("{base}/pending"), None).await.1.to_string().contains("fake-key"));
+
+    // A plain variable set now goes to the folder; a reference still stays roll apps'.
+    let (st, l) = call(&w.api, "PATCH", &vars, Some(json!({"set": {"REGION": "eu", "WHERE": "${{ REGION }}"}}))).await;
+    assert_eq!(st, StatusCode::OK, "{l}");
+    assert!(KEYS.lock().iter().any(|(k, v, _)| k == "REGION" && v == "eu"));
+    assert!(!KEYS.lock().iter().any(|(k, _, _)| k == "WHERE"));
+    assert_eq!(source(&l, "REGION"), Some(("secret".into(), Some(folder))), "{l}");
+}
+
 /// Project secrets in an environment's values are shown only to whom roll secrets would show
 /// them: otherwise the reveal is a 403 naming them, never a partial answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -9058,8 +9152,8 @@ async fn secret_values_are_revealed_only_as_roll_secrets_allows() {
                 n => format!("s3cret-{n}"),
             };
             Ok(vec![
-                apps_control::integrations::SecretVar { binding: None, name: "DB_PASSWORD".into(), value: pw, link: None, sensitive: false, plain: false },
-                apps_control::integrations::SecretVar { binding: None, name: "SIGNING_KEY".into(), value: "only-for-runtimes".into(), link: None, sensitive: true, plain: false },
+                apps_control::integrations::SecretVar { folder: false, binding: None, name: "DB_PASSWORD".into(), value: pw, link: None, sensitive: false, plain: false },
+                apps_control::integrations::SecretVar { folder: false, binding: None, name: "SIGNING_KEY".into(), value: "only-for-runtimes".into(), link: None, sensitive: true, plain: false },
             ])
         }
         async fn may_reveal(&self, who: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> bool {
@@ -10865,7 +10959,7 @@ async fn a_private_git_url_fetches_with_its_login() {
         }
         async fn resolve(&self, _: &str, env: &str, _: &str) -> anyhow::Result<Vec<apps_control::integrations::SecretVar>> {
             assert_eq!(env, "production");
-            Ok(vec![apps_control::integrations::SecretVar { binding: None, name: "GIT_TOKEN".into(), value: TOKEN.lock().clone(), link: None, sensitive: true, plain: false }])
+            Ok(vec![apps_control::integrations::SecretVar { folder: false, binding: None, name: "GIT_TOKEN".into(), value: TOKEN.lock().clone(), link: None, sensitive: true, plain: false }])
         }
         async fn bind_ref_runtime(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, reference: &str, runtime_env: &str) -> anyhow::Result<String> {
             assert_eq!(runtime_env, "production");
@@ -11945,7 +12039,7 @@ impl apps_control::integrations::SecretSource for FakeVault {
         "fake vault"
     }
     async fn resolve(&self, _project: &str, _env: &str, _service: &str) -> anyhow::Result<Vec<apps_control::integrations::SecretVar>> {
-        Ok(vec![apps_control::integrations::SecretVar { binding: None, name: "STRIPE_KEY".into(), value: "sk_live_real".into(), sensitive: true, link: None, plain: false }])
+        Ok(vec![apps_control::integrations::SecretVar { folder: false, binding: None, name: "STRIPE_KEY".into(), value: "sk_live_real".into(), sensitive: true, link: None, plain: false }])
     }
     /// As roll secrets does: each placeholder made is new random text (and a record), made only
     /// when asked to mint; otherwise a marker with its binding.
@@ -11959,7 +12053,7 @@ impl apps_control::integrations::SecretSource for FakeVault {
             }
             false => "rlph_(made at deploy)".to_string(),
         };
-        Ok(apps_control::integrations::ClosedSecrets { vars: vec![apps_control::integrations::SecretVar { binding: Some("api.stripe.com".into()), name: "STRIPE_KEY".into(), value, sensitive: false, link: None, plain: false }], notice: None })
+        Ok(apps_control::integrations::ClosedSecrets { vars: vec![apps_control::integrations::SecretVar { folder: false, binding: Some("api.stripe.com".into()), name: "STRIPE_KEY".into(), value, sensitive: false, link: None, plain: false }], notice: None })
     }
     async fn intercept(&self, project: &str, env: &str, _hosts: &[String]) -> anyhow::Result<Option<apps_control::integrations::Intercept>> {
         self.0.lock().push(format!("intercept {project}/{env}"));
@@ -12595,6 +12689,47 @@ async fn a_projects_audit_log_has_every_services_changes_and_its_own() {
     // Another project's listing has none of it.
     let (_, other) = call(&w.api, "GET", "/v1/apps/projects/elsewhere/activity", None).await;
     assert_eq!(other, json!([]));
+}
+
+/// Traffic between services (Railway's network flows): what an instance's network counted from
+/// each peer address becomes an edge from the service at that address to the instance's, only
+/// what grew between reads, by minute; an address of another project's service (which its
+/// private network can't carry) or of anything else never becomes one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_between_a_projects_services_are_edges_of_its_traffic() {
+    use apps_control::runtime::flows::PeerFlow;
+    let w = world().await;
+    let (api, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
+    let (web, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let (api, web) = (api["id"].as_str().unwrap().to_string(), web["id"].as_str().unwrap().to_string());
+    let other = w.ws.create("", "elsewhere", "", None).unwrap().id;
+    let (st, spy) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": other, "name": "spy", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{spy}");
+    let spy = spy["id"].as_str().unwrap().to_string();
+    let mut name = None;
+    for _ in 0..200 {
+        name = w.fake.instances(&api).into_iter().find(|(_, _, st)| *st == FakeState::Running).map(|(n, _, _)| n);
+        if name.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let name = name.expect("api runs");
+    let net = w.fake.spec(&name).unwrap().network.expect("on the project's network");
+    let (web_ip, spy_ip, host_ip) = ("10.252.0.5".parse().unwrap(), "10.252.0.6".parse().unwrap(), "10.252.0.1".parse().unwrap());
+    w.fake.set_address(&net, web_ip, &web, "production");
+    w.fake.set_address(&net, spy_ip, &spy, "production");
+    let flow = |peer, conns, bytes_in, bytes_out, resets| PeerFlow { peer, conns, bytes_in, bytes_out, resets };
+    w.fake.set_flows(&name, vec![flow(web_ip, 3, 1200, 5400, 0), flow(spy_ip, 9, 900, 900, 9), flow(host_ip, 7, 700, 700, 0)]);
+    w.apps.sample_flows().await;
+    w.fake.set_flows(&name, vec![flow(web_ip, 5, 2000, 9000, 1), flow(spy_ip, 12, 1200, 1200, 9), flow(host_ip, 8, 800, 800, 0)]);
+    w.apps.sample_flows().await;
+    w.apps.flush_meters(true).await;
+    let (st, t) = call(&w.api, "GET", &format!("/v1/apps/projects/{}/traffic", w.project), None).await;
+    assert_eq!((st, &t["counted"]), (StatusCode::OK, &json!(true)), "{t}");
+    assert_eq!(t["edges"], json!([{ "from": web, "to": api, "environment": "production", "conns": 5, "bytes_in": 2000, "bytes_out": 9000, "resets": 1 }]), "{t}");
+    let (_, theirs) = call(&w.api, "GET", &format!("/v1/apps/projects/{other}/traffic"), None).await;
+    assert_eq!(theirs["edges"], json!([]), "{theirs}");
 }
 
 /// A build's session for its project's layer cache (`layer_cache`) reads and writes that

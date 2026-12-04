@@ -21,8 +21,10 @@ spec:
       containers:
         - name: provider
           image: ghcr.io/roll-sh/roll-secrets-csi-provider:0.1.0
-          # -api=https://api.roll.example pins the APIs SecretProviderClasses may name.
-          args: ["-endpoint=/provider/roll.sock"]
+          # -api (required): the roll API pods' tokens go to; set it to yours. A comma-separated list
+          # lets SecretProviderClasses pick one of several. -audience: roll's token audiences when
+          # they aren't the API's URL. A class can't name any other URL or audience.
+          args: ["-endpoint=/provider/roll.sock", "-api=https://api.roll.example"]
           securityContext: { runAsUser: 0, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
           resources:
             requests: { cpu: 10m, memory: 16Mi }

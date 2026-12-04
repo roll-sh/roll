@@ -827,6 +827,7 @@ async fn connect_import_webhooks_and_mirror() {
             earlier: Vec::new(),
             browser_checks: Vec::new(),
             browser_checks_rule: None,
+            browser_checks_read: false,
             open_notes: None,
             visual_change: None,
             page_speed: None,
@@ -1825,6 +1826,9 @@ async fn pull_request_issue_and_installation_actions() {
     connect(a).await;
     until("PR import", || async { imported(a).await }).await;
     let c3 = a.ok("GET", "/v1/code/repos/acme/app/changes", None).await[0]["id"].as_str().unwrap().to_string();
+    // Who GitHub says opened it is kept apart from its author: the one roll previews'
+    // `skip_authors` trusts to free it from a project's rules.
+    assert_eq!(a.code.db.change(&c3).unwrap().unwrap().github_author.as_deref(), Some("octo"));
     let repo = repo_json(&g.mock);
     let inst = json!({ "id": INSTALLATION });
     let pr_ev = |action: &str, pr: &Value| json!({ "action": action, "number": pr["number"], "pull_request": pr, "repository": repo, "installation": inst });

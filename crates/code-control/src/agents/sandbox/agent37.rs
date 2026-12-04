@@ -8,10 +8,14 @@
 //! but deleted) and reaches the container at its next start or restart, never a wake: a start with
 //! fresh or fewer copied values edits it, then starts it (restarts a sleeping one), its disk kept.
 //!
+//! What roll pays agent37 is their published rates ([`ResourceRates::AGENT37`], or
+//! `ROLL_SANDBOX_RATES`) for the instance's resources: compute and disk while it runs, the disk
+//! alone while it's stopped or asleep.
+//!
 //! Every call has timeouts, follows no redirects and reads at most a bounded body. The API key is
 //! sent as a bearer token and never logged, returned or put in an error.
 
-use super::{BackendError, BackendState, EnvChange, SandboxBackend, SandboxSpec, Tagged};
+use super::{BackendError, BackendState, EnvChange, HourlyCost, ResourceRates, SandboxBackend, SandboxSpec, Size, Tagged};
 use async_trait::async_trait;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -57,6 +61,7 @@ impl std::fmt::Debug for Agent37Config {
 
 pub struct Agent37 {
     config: Agent37Config,
+    rates: ResourceRates,
     http: reqwest::Client,
 }
 
@@ -106,9 +111,9 @@ fn check_id(id: &str) -> Result<&str, BackendError> {
 }
 
 impl Agent37 {
-    pub fn new(config: Agent37Config) -> anyhow::Result<Agent37> {
+    pub fn new(config: Agent37Config, rates: ResourceRates) -> anyhow::Result<Agent37> {
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build()?;
-        Ok(Agent37 { config, http })
+        Ok(Agent37 { config, rates, http })
     }
 
     async fn call(&self, method: Method, path: &str, body: Option<&Value>, timeout: Duration, cap: usize) -> Result<Answer, BackendError> {
@@ -171,6 +176,11 @@ pub fn state_of(instance: &Value) -> BackendState {
 impl SandboxBackend for Agent37 {
     fn name(&self) -> &'static str {
         "agent37"
+    }
+
+    /// `default` instances: compute isn't multiplied (`vm` would be 2.5×, `performance` 4×).
+    fn hourly_cost(&self, size: &Size) -> HourlyCost {
+        self.rates.of(size)
     }
 
     async fn create(&self, spec: &SandboxSpec) -> Result<String, BackendError> {

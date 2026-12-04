@@ -95,6 +95,23 @@ CREATE TABLE IF NOT EXISTS trace_ingest (
     sealed TEXT NOT NULL,
     PRIMARY KEY (service, env)
 ) WITHOUT ROWID;
+-- Where an environment's variables live once they move into roll secrets, the service's own folder
+-- (docs/apps/README.md, roll secrets as the env store): `requested` (a change request opened as
+-- the person who deployed, waiting), `moved` (written: the moved rows are marked and read from the
+-- folder, kept until a deploy resolves from it), `folder` (confirmed: the rows are gone, and new
+-- plain variables are written there) or `declined` (its request ended unapplied: roll apps' own,
+-- and deploys don't ask again). No row: roll apps' own, as before.
+CREATE TABLE IF NOT EXISTS env_stores (
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    state TEXT NOT NULL,
+    names TEXT NOT NULL,
+    request TEXT,
+    seq INTEGER,
+    by TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (service, env)
+) WITHOUT ROWID;
 -- Who chose a variable's roll:// reference into another environment (roll secrets' maker): each
 -- deploy reads it as them.
 CREATE TABLE IF NOT EXISTS variable_makers (
@@ -877,6 +894,31 @@ CREATE TABLE IF NOT EXISTS route_metrics_hourly (
     p95_ms REAL NOT NULL,
     PRIMARY KEY (service, env, route, hour)
 ) WITHOUT ROWID;
+-- Traffic between services (flows.rs): what `peer` (a service on the same private network, so
+-- of the same project and environment) sent `service`'s instances in `env` and got back, by
+-- minute, counted where it was called; rolled up into hours as `metrics` is.
+CREATE TABLE IF NOT EXISTS traffic_metrics (
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    peer TEXT NOT NULL,
+    minute INTEGER NOT NULL,
+    conns INTEGER NOT NULL,
+    bytes_in INTEGER NOT NULL,
+    bytes_out INTEGER NOT NULL,
+    resets INTEGER NOT NULL,
+    PRIMARY KEY (service, env, peer, minute)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS traffic_metrics_hourly (
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    peer TEXT NOT NULL,
+    hour INTEGER NOT NULL,
+    conns INTEGER NOT NULL,
+    bytes_in INTEGER NOT NULL,
+    bytes_out INTEGER NOT NULL,
+    resets INTEGER NOT NULL,
+    PRIMARY KEY (service, env, peer, hour)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS usage (
     service TEXT NOT NULL,
     env TEXT NOT NULL,
@@ -1597,14 +1639,16 @@ fn drain_of(id: String, project: String, host: String, created_at: i64, sources:
     let list = |j: Option<String>| -> Vec<String> { j.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default() };
     // A drain made before sources were chosen sends its runtime output.
     let sources = sources.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_else(|| vec!["runtime".to_string()]);
-    LogDrain { id, project, host, created_at, sources, environments: list(environments), services: list(services), previews, headers: list(names), format: "ndjson".into(), metrics: None, metrics_stream: None }
+    LogDrain { id, project, host, created_at, sources, environments: list(environments), services: list(services), previews, headers: list(names), format: "ndjson".into(), metrics: None, metrics_stream: None, cluster: None, stream: None }
 }
 
-/// A drain's row with its format and (a search drain's) whether its minutes go and where.
-fn drain_with(d: LogDrain, format: Option<String>, metrics: bool, metrics_stream: Option<String>) -> LogDrain {
+/// A drain's row with its format and (a search drain's) its cluster, its logs data stream, and
+/// whether its minutes go and where.
+fn drain_with(d: LogDrain, format: Option<String>, metrics: bool, metrics_stream: Option<String>, cluster: Option<String>, stream: Option<String>) -> LogDrain {
     let format = format.unwrap_or_else(|| "ndjson".into());
-    let metrics = (format == "search").then_some(metrics && metrics_stream.is_some());
-    LogDrain { format, metrics, metrics_stream, ..d }
+    let search = format == "search";
+    let metrics = search.then_some(metrics && metrics_stream.is_some());
+    LogDrain { format, metrics, metrics_stream, cluster: cluster.filter(|_| search), stream: stream.filter(|_| search), ..d }
 }
 
 fn spend_row(r: &code_sql::Row<'_>) -> code_sql::Result<crate::spend::Limits> {
@@ -1835,6 +1879,9 @@ impl Store {
         // sealed value (a reference isn't secret): roll secrets' reach reads it without opening
         // anything. NULL: set before this column, marked by `mark_references` when the store opens.
         db.add_column("variables", "reference", "TEXT")?;
+        // Moved into the service's roll secrets folder (`env_stores`), kept until a deploy resolved
+        // from it: read by nothing.
+        db.add_column("variables", "moved", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("services", "build_cache", "TEXT")?;
         db.add_column("environments", "pages", "TEXT")?;
         db.add_column("environments", "redeploy_on_secrets", "INTEGER NOT NULL DEFAULT 0")?;
@@ -1903,6 +1950,9 @@ impl Store {
         // metrics; its key appends to its logs' stream only), and whether its minutes go there.
         db.add_column("log_drains", "metrics_stream", "TEXT")?;
         db.add_column("log_drains", "metrics", "INTEGER NOT NULL DEFAULT 0")?;
+        // A search drain's logs data stream, unsealed: a drain lists without opening its URL.
+        // Filled for search drains made before it (`fill_drain_streams`).
+        db.add_column("log_drains", "logs_stream", "TEXT")?;
         db.add_column("domains", "redirect_to", "TEXT")?;
         // A domain that went pending as its service went to another owner: only the TXT record
         // of its new token proves it (its CNAME still points here from before).
@@ -1926,7 +1976,22 @@ impl Store {
         let store = Store { db, sealer };
         store.mark_references()?;
         store.quote_log_patterns()?;
+        store.fill_drain_streams()?;
         Ok(store)
+    }
+
+    /// Search drains made before `logs_stream` get it from their URL (`<endpoint>/<stream>/_bulk`).
+    /// Only rows still without one are written, so a second node's pass changes nothing; a URL
+    /// that won't open is left (the drain lists without its stream).
+    fn fill_drain_streams(&self) -> Result<()> {
+        let rows: Vec<(String, String)> = self.db.query("SELECT id, url_sealed FROM log_drains WHERE format = 'search' AND logs_stream IS NULL", (), |r| Ok((r.get(0)?, r.get(1)?)))?;
+        for (id, u) in rows {
+            let Ok(url) = self.sealer.open(&format!("drain:{id}:url"), &u) else { continue };
+            if let Some((_, stream)) = url.strip_suffix("/_bulk").and_then(|u| u.rsplit_once('/')) {
+                self.db.execute("UPDATE log_drains SET logs_stream = ? WHERE id = ? AND logs_stream IS NULL", params![stream, id])?;
+            }
+        }
+        Ok(())
     }
 
     /// Once (`state`'s `log-patterns-quoted`): log alerts' and log metrics' patterns saved while
@@ -2312,6 +2377,10 @@ impl Store {
                 c.execute("DELETE FROM variables WHERE service = ? AND env = ? AND name = ?", [service, env, n])?;
             }
             c.execute("DELETE FROM variable_makers WHERE service = ?", [service])?;
+            // Its folders are the old project's: its variables there stay there (named with the
+            // old project's secrets below), and a deploy here starts as roll apps' own.
+            c.execute("DELETE FROM variables WHERE service = ? AND moved = 1", [service])?;
+            c.execute("DELETE FROM env_stores WHERE service = ?", [service])?;
             let mut left_out: Vec<String> = references.iter().map(|(e, n)| format!("{e} variable {n} (a roll:// reference)")).collect();
             let mut named_left = left_out.clone();
             if !secrets.is_empty() {
@@ -2517,7 +2586,7 @@ impl Store {
             c.execute("DELETE FROM deploy_git WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM state WHERE key LIKE ?", [format!("%:{id}/%")])?;
             c.execute("DELETE FROM status_days WHERE key LIKE ?", [format!("%:{id}/%")])?;
-            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks"] {
+            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "env_stores", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ?"), [id])?;
             }
             match c.execute("DELETE FROM services WHERE id = ?", [id])? {
@@ -2657,7 +2726,7 @@ impl Store {
             if n == 0 {
                 return Err(Error::NotFound(format!("service {service} has no environment {env}")));
             }
-            for t in ["variables", "variable_files", "error_groups", "domains", "preview_hosts", "runs", "jobs", "metrics", "deploy_keys", "env_access", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "form_submissions", "env_data", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives"] {
+            for t in ["variables", "env_stores", "variable_files", "error_groups", "domains", "preview_hosts", "runs", "jobs", "metrics", "deploy_keys", "env_access", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "form_submissions", "env_data", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ? AND env = ?"), [service, env])?;
             }
             // Its schedules', challenge's and base images' state goes with it.
@@ -4152,14 +4221,14 @@ impl Store {
 
     pub fn variables(&self, service: &str, env: &str) -> Result<BTreeMap<String, String>> {
         let rows: Vec<(String, String)> =
-            self.db.query("SELECT name, sealed FROM variables WHERE service = ? AND env = ? ORDER BY name", [service, env], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            self.db.query("SELECT name, sealed FROM variables WHERE service = ? AND env = ? AND moved = 0 ORDER BY name", [service, env], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.into_iter().map(|(n, s)| Ok((n.clone(), self.sealer.open(&Self::aad(service, env, &n), &s)?))).collect()
     }
 
     /// `env`'s variables that are `roll://` references, and what each names, by name: read from
     /// beside the values, never opening one (roll secrets' reach).
     pub fn variable_references(&self, service: &str, env: &str) -> Result<BTreeMap<String, String>> {
-        Ok(self.db.query("SELECT name, reference FROM variables WHERE service = ? AND env = ? AND reference IS NOT NULL AND reference <> ''", [service, env], |r| Ok((r.get(0)?, r.get(1)?)))?.into_iter().collect())
+        Ok(self.db.query("SELECT name, reference FROM variables WHERE service = ? AND env = ? AND moved = 0 AND reference IS NOT NULL AND reference <> ''", [service, env], |r| Ok((r.get(0)?, r.get(1)?)))?.into_iter().collect())
     }
 
     /// Marks the variables set before references were kept beside them: each is opened once, here.
@@ -4186,7 +4255,7 @@ impl Store {
 
     /// The names of `env`'s sealed variables: set and run with, never shown again.
     pub fn sealed_variables(&self, service: &str, env: &str) -> Result<BTreeSet<String>> {
-        Ok(self.db.query("SELECT name FROM variables WHERE service = ? AND env = ? AND write_only = 1", [service, env], |r| r.get(0))?.into_iter().collect())
+        Ok(self.db.query("SELECT name FROM variables WHERE service = ? AND env = ? AND moved = 0 AND write_only = 1", [service, env], |r| r.get(0))?.into_iter().collect())
     }
 
     /// Set, then unset, then seal (`seal`: names set here or kept). A sealed variable a new
@@ -4211,7 +4280,7 @@ impl Store {
             }
             for (n, s, r) in &sealed {
                 c.execute(
-                    "INSERT INTO variables (service, env, name, sealed, reference) VALUES (?, ?, ?, ?, ?) ON CONFLICT (service, env, name) DO UPDATE SET sealed = excluded.sealed, reference = excluded.reference",
+                    "INSERT INTO variables (service, env, name, sealed, reference) VALUES (?, ?, ?, ?, ?) ON CONFLICT (service, env, name) DO UPDATE SET sealed = excluded.sealed, reference = excluded.reference, moved = 0",
                     [service, env, n, s, r],
                 )?;
             }
@@ -4220,6 +4289,69 @@ impl Store {
             }
             Ok(())
         })
+    }
+
+    /// Where `env`'s variables live ([`EnvStore`]); None: roll apps' own.
+    pub fn env_store(&self, service: &str, env: &str) -> Result<Option<EnvStore>> {
+        let row = self.db.query_row(
+            "SELECT state, names, request, seq, by, at FROM env_stores WHERE service = ? AND env = ?",
+            [service, env],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?)),
+        );
+        Ok(row.optional()?.map(|(state, names, request, seq, by, at)| EnvStore { state: EnvStoreState::parse(&state), names: serde_json::from_str(&names).unwrap_or_default(), request, seq, by, at }))
+    }
+
+    /// `names` written into the service's folder (`seq`, roll secrets' change) or asked for
+    /// (`request`): written, they're marked moved (read by nothing, kept until a deploy resolves
+    /// from the folder); asked for, they stay as they are until the request is applied.
+    pub fn start_move(&self, service: &str, env: &str, names: &[String], seq: Option<i64>, request: Option<&str>, by: &str) -> Result<()> {
+        let now = self.now()?;
+        let state = if request.is_some() { EnvStoreState::Requested } else { EnvStoreState::Moved };
+        let json = serde_json::to_string(names).unwrap_or_default();
+        self.db.write(|c| {
+            c.execute(
+                "INSERT INTO env_stores (service, env, state, names, request, seq, by, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (service, env) DO UPDATE SET state = excluded.state, names = excluded.names, request = excluded.request, seq = excluded.seq, by = excluded.by, at = excluded.at",
+                params![service, env, state.as_str(), json, request, seq, by, now],
+            )?;
+            if state == EnvStoreState::Moved {
+                for n in names {
+                    c.execute("UPDATE variables SET moved = 1 WHERE service = ? AND env = ? AND name = ?", [service, env, n])?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// A move's change request was applied: its names are moved now.
+    pub fn move_applied(&self, service: &str, env: &str) -> Result<()> {
+        self.db.write(|c| {
+            let names: Option<String> = c.query_row("SELECT names FROM env_stores WHERE service = ? AND env = ? AND state = 'requested'", [service, env], |r| r.get(0)).optional()?;
+            let Some(names) = names else { return Ok(()) };
+            c.execute("UPDATE env_stores SET state = 'moved' WHERE service = ? AND env = ?", [service, env])?;
+            for n in serde_json::from_str::<Vec<String>>(&names).unwrap_or_default() {
+                c.execute("UPDATE variables SET moved = 1 WHERE service = ? AND env = ? AND name = ?", [service, env, &n])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// A deploy resolved from the folder: the moved rows (the old sealed copies) go, and the
+    /// environment's plain variables are written there from now on. True when this confirmed it.
+    pub fn confirm_move(&self, service: &str, env: &str) -> Result<bool> {
+        self.db.write(|c| {
+            let n = c.execute("UPDATE env_stores SET state = 'folder' WHERE service = ? AND env = ? AND state = 'moved'", [service, env])?;
+            if n > 0 {
+                c.execute("DELETE FROM variables WHERE service = ? AND env = ? AND moved = 1", [service, env])?;
+            }
+            Ok(n > 0)
+        })
+    }
+
+    /// A move's change request ended without being applied (closed, declined): roll apps' own
+    /// again, and deploys don't ask again (`POST …/variables/move` does).
+    pub fn decline_move(&self, service: &str, env: &str) -> Result<()> {
+        self.db.execute("UPDATE env_stores SET state = 'declined' WHERE service = ? AND env = ? AND state = 'requested'", [service, env])?;
+        Ok(())
     }
 
     /// Who chose each of an environment's references into another environment, by variable.
@@ -5958,8 +6090,57 @@ impl Store {
             )?;
             c.execute("DELETE FROM route_metrics WHERE minute < ?", [before_minute])?;
             c.execute("DELETE FROM route_metrics_hourly WHERE hour < ?", [before_minute / 60 - HOURS_KEPT])?;
+            // Traffic between services, the same way (every column a count).
+            c.execute(
+                "INSERT INTO traffic_metrics_hourly (service, env, peer, hour, conns, bytes_in, bytes_out, resets) \
+                 SELECT service, env, peer, minute / 60, SUM(conns), SUM(bytes_in), SUM(bytes_out), SUM(resets) FROM traffic_metrics WHERE minute < ? GROUP BY service, env, peer, minute / 60 \
+                 ON CONFLICT (service, env, peer, hour) DO UPDATE SET conns = traffic_metrics_hourly.conns + excluded.conns, bytes_in = traffic_metrics_hourly.bytes_in + excluded.bytes_in, \
+                 bytes_out = traffic_metrics_hourly.bytes_out + excluded.bytes_out, resets = traffic_metrics_hourly.resets + excluded.resets",
+                [before_minute],
+            )?;
+            c.execute("DELETE FROM traffic_metrics WHERE minute < ?", [before_minute])?;
+            c.execute("DELETE FROM traffic_metrics_hourly WHERE hour < ?", [before_minute / 60 - HOURS_KEPT])?;
             Ok(())
         })
+    }
+
+    /// Traffic minutes of `service` in `env` from its peers, added to what a minute has (a
+    /// minute written again keeps both halves).
+    pub fn put_traffic_minutes(&self, service: &str, env: &str, rows: &[crate::flows::TrafficRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.db.write(|c| {
+            for r in rows {
+                c.execute(
+                    "INSERT INTO traffic_metrics (service, env, peer, minute, conns, bytes_in, bytes_out, resets) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+                     ON CONFLICT (service, env, peer, minute) DO UPDATE SET conns = traffic_metrics.conns + excluded.conns, bytes_in = traffic_metrics.bytes_in + excluded.bytes_in, \
+                     bytes_out = traffic_metrics.bytes_out + excluded.bytes_out, resets = traffic_metrics.resets + excluded.resets",
+                    params![service, env, r.peer, r.minute, r.conns as i64, r.bytes_in as i64, r.bytes_out as i64, r.resets as i64],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// What `service`'s peers sent it since `since_minute`, summed by (environment, peer): its
+    /// minutes, and the hours they were rolled up into.
+    pub fn traffic_to(&self, service: &str, since_minute: i64) -> Result<Vec<(String, String, [u64; 4])>> {
+        let mut by: std::collections::BTreeMap<(String, String), [u64; 4]> = std::collections::BTreeMap::new();
+        for (table, unit, since) in [("traffic_metrics", "minute", since_minute), ("traffic_metrics_hourly", "hour", since_minute / 60)] {
+            let rows = self.db.query(
+                &format!("SELECT env, peer, SUM(conns), SUM(bytes_in), SUM(bytes_out), SUM(resets) FROM {table} WHERE service = ? AND {unit} >= ? GROUP BY env, peer"),
+                params![service, since],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, [r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?])),
+            )?;
+            for (env, peer, n) in rows {
+                let e = by.entry((env, peer)).or_default();
+                for (a, b) in e.iter_mut().zip(n) {
+                    *a += b.max(0) as u64;
+                }
+            }
+        }
+        Ok(by.into_iter().map(|((env, peer), n)| (env, peer, n)).collect())
     }
 
     /// Routes' minutes (`route` its label: `POST /api/checkout`), added to what a minute has (a
@@ -6993,7 +7174,8 @@ impl Store {
     /// A drain, and (a bucket drain's) the minted key to revoke when it goes, in one write.
     /// `metrics`: a search drain's metrics data stream, its minutes going there from now.
     #[allow(clippy::too_many_arguments)]
-    pub fn add_drain_linked(&self, project: &str, host: &str, url: &str, secret: &str, format: &str, d: &DrainSettings, link: Option<(&str, &str, &str)>, metrics: Option<&str>) -> Result<LogDrain> {
+    pub fn add_drain_linked(&self, project: &str, host: &str, url: &str, secret: &str, format: &str, d: &DrainSettings, link: Option<(&str, &str, &str)>, streams: Option<(&str, Option<&str>)>) -> Result<LogDrain> {
+        let (logs, metrics) = (streams.map(|(l, _)| l), streams.and_then(|(_, m)| m));
         let id = new_id("lgd");
         let now = self.now()?;
         let (u, s) = (self.sealer.seal(&format!("drain:{id}:url"), url), self.sealer.seal(&format!("drain:{id}:secret"), secret));
@@ -7001,8 +7183,8 @@ impl Store {
         let names = to_json(&d.headers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>());
         self.db.write(|c| {
             c.execute(
-                "INSERT INTO log_drains (id, project, host, url_sealed, secret_sealed, created_at, sources, environments, services, previews, headers_sealed, header_names, format, metrics_stream, metrics) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, project, host, u, s, now, to_json(&d.sources), to_json(&d.environments), to_json(&d.services), d.previews, h, names, format, metrics, metrics.is_some()],
+                "INSERT INTO log_drains (id, project, host, url_sealed, secret_sealed, created_at, sources, environments, services, previews, headers_sealed, header_names, format, metrics_stream, metrics, logs_stream) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, project, host, u, s, now, to_json(&d.sources), to_json(&d.environments), to_json(&d.services), d.previews, h, names, format, metrics, metrics.is_some(), logs],
             )?;
             if let Some((kind, r, kept)) = link {
                 c.execute("INSERT INTO drain_links (drain, kind, ref, kept) VALUES (?, ?, ?, ?)", params![id, kind, r, kept])?;
@@ -7039,15 +7221,15 @@ impl Store {
 
     /// A project's drains, nothing opened (their URLs, secrets and headers stay sealed).
     pub fn drains(&self, project: &str) -> Result<Vec<LogDrain>> {
-        type Row = (String, String, String, i64, Option<String>, Option<String>, Option<String>, bool, Option<String>, Option<String>, Option<String>, bool);
+        type Row = (String, String, String, i64, Option<String>, Option<String>, Option<String>, bool, Option<String>, Option<String>, Option<String>, bool, Option<String>, Option<String>);
         let rows: Vec<Row> = self.db.query(
-            "SELECT id, project, host, created_at, sources, environments, services, previews, header_names, format, metrics_stream, metrics FROM log_drains WHERE project = ? ORDER BY created_at",
+            "SELECT d.id, d.project, d.host, d.created_at, d.sources, d.environments, d.services, d.previews, d.header_names, d.format, d.metrics_stream, d.metrics, l.ref, d.logs_stream FROM log_drains d LEFT JOIN drain_links l ON l.drain = d.id AND l.kind = 'search' WHERE d.project = ? ORDER BY d.created_at",
             [project],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get::<_, i64>(7)? != 0, r.get(8)?, r.get(9)?, r.get(10)?, r.get::<_, i64>(11)? != 0)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get::<_, i64>(7)? != 0, r.get(8)?, r.get(9)?, r.get(10)?, r.get::<_, i64>(11)? != 0, r.get(12)?, r.get(13)?)),
         )?;
         Ok(rows
             .into_iter()
-            .map(|(id, project, host, created_at, sources, environments, services, previews, names, format, stream, metrics)| drain_with(drain_of(id, project, host, created_at, sources, environments, services, previews, names), format, metrics, stream))
+            .map(|(id, project, host, created_at, sources, environments, services, previews, names, format, metrics_stream, metrics, cluster, stream)| drain_with(drain_of(id, project, host, created_at, sources, environments, services, previews, names), format, metrics, metrics_stream, cluster, stream))
             .collect())
     }
 
@@ -7162,7 +7344,7 @@ impl Store {
                 match opened {
                     Ok((url, secret, headers)) => {
                         let names = names.or_else(|| Some(to_json(&headers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>())));
-                        let drain = drain_with(drain_of(id, project, host, created_at, sources, environments, services, previews, names), format, metrics, stream);
+                        let drain = drain_with(drain_of(id, project, host, created_at, sources, environments, services, previews, names), format, metrics, stream, None, None);
                         Some(OpenedDrain { drain, url, secret, headers })
                     }
                     Err(e) => {
@@ -7700,5 +7882,49 @@ mod tests {
         assert!(s.switch_active(&sw(None, "dep_new", 2)).unwrap());
         assert!(!s.switch_active(&sw(Some("dep_new"), "dep_old", 1)).unwrap());
         assert!(s.switch_active(&sw(Some("dep_new"), "dep_next", 2)).unwrap());
+    }
+}
+
+/// Where an environment's variables live ([`Store::env_store`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvStore {
+    pub state: EnvStoreState,
+    /// The variables the move took (names only).
+    pub names: Vec<String>,
+    /// The change request it opened, while `requested`.
+    pub request: Option<String>,
+    /// roll secrets' change that wrote them.
+    pub seq: Option<i64>,
+    /// Who moved them (as the audit names them).
+    pub by: String,
+    pub at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvStoreState {
+    Requested,
+    Moved,
+    Folder,
+    /// Its change request ended unapplied: roll apps' own, and only an explicit move asks again.
+    Declined,
+}
+
+impl EnvStoreState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EnvStoreState::Requested => "requested",
+            EnvStoreState::Moved => "moved",
+            EnvStoreState::Folder => "folder",
+            EnvStoreState::Declined => "declined",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "requested" => EnvStoreState::Requested,
+            "moved" => EnvStoreState::Moved,
+            "declined" => EnvStoreState::Declined,
+            _ => EnvStoreState::Folder,
+        }
     }
 }

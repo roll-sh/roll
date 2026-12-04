@@ -1,7 +1,7 @@
 import { CircleCheck, Dices, EyeOff, FileSearch, RotateCcw, RotateCw, ShieldCheck } from "lucide-react";
 import { useState } from "react";
 import { Link } from "@/components/link";
-import { needsApproval, secretsPolicyReport, type DismissReason, type Finding, type Guardrails, type Op, type SecretsApi, type SetSecret } from "@/lib/secrets-api";
+import { needsApproval, secretsPolicyReport, type DismissReason, type Finding, type Guardrails, type Op, type SecretsApi, type SetSecret, type Written } from "@/lib/secrets-api";
 import { decoyUse } from "@/lib/secrets-decoy";
 import { generateValue } from "@/lib/secrets-generate";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../agents/ui/menu";
@@ -16,6 +16,7 @@ const ISSUES: { issue: Finding["issue"]; title: string; what: string; serious: b
   { issue: "backup_left", title: "Backups that left", what: "Someone who may no longer back this project up took a backup that carried registrations' keys: they can restore those anywhere. Re-issue each CA it held and rotate each credential.", serious: true },
   { issue: "off_policy", title: "Below roll's policy", what: "Floors roll secrets' policy sets for every project (Guardrails), which this project was made or set below. Nothing changes them for you; a write that stays below a floor is refused, so raise each to the floor or above.", serious: true },
   { issue: "identity_refused", title: "Identities that can't log in", what: "Workload identities saved before roll's rules refused what they trust, such as a subject any tenant of a shared issuer (GitHub, Google) could log in as: roll refuses their logins. Make each again with a subject that names one repo or account, then delete the old one.", serious: true },
+  { issue: "backup_failing", title: "Backups failing", what: "The project's scheduled backup failed its last run, so the newest backup in its bucket is older than it should be: its maker may no longer back it up, its bucket left the project, or it grew past what a restore takes. Fix what the detail says; it clears at the next good run.", serious: true },
   { issue: "expired", title: "Expired", what: "Their values stopped working outside roll, or a SaaS rotator's own credential did: roll can't issue or revoke its keys.", serious: true },
   { issue: "rotation_failing", title: "Rotation failing", what: "Their scheduled rotation fails: the database, vendor or rotator refused or didn't answer. The old credential keeps working; roll tries again.", serious: true },
   { issue: "revoke_failing", title: "Not revoked yet", what: "Credentials roll retired or that expired but couldn't revoke yet, and public certificates the CA hasn't revoked yet: they still work until it can. roll keeps trying.", serious: true },
@@ -29,6 +30,7 @@ const ISSUES: { issue: Finding["issue"]; title: string; what: string; serious: b
   { issue: "operator_made", title: "Made as the operator", what: "Syncs, workload identities, folders shared with other projects, open secret requests and share links, and gateways an admin's session made before roll recorded the person: they'd keep acting after that admin is demoted or can't sign in. Make each again from your session to bind it to you.", serious: false },
   { issue: "sync_stopped", title: "Syncs stopped", what: "Syncs whose maker may no longer push them: they left, or may no longer make the sync (an admin made developer). Their targets keep what they had. Someone who may makes each sync again.", serious: true },
   { issue: "stored_cloud_key", title: "Cloud keys kept in roll", what: "Syncs that sign in to AWS, Google or Azure with a key stored here, when they could sign in without one: the project's AWS role, or roll's issuer through workload identity federation or a federated credential. The key works, but it can leak, expire and needs rotating. Make each sync again without it, then delete the key.", serious: false },
+  { issue: "identity_by_name", title: "Identities that trust a name", what: "GitHub Actions identities that trust a repository by its name only: if its owner is renamed or deleted, whoever registers the name next can log in. Add the claim repository_owner_id (the owner's numeric id) or repository_id to each identity's claims.", serious: false },
   { issue: "expiring", title: "Expiring", what: "Values that stop working outside roll within two weeks, and SaaS rotators whose own credential does.", serious: false },
   { issue: "certificate_expiring", title: "Certificates ending", what: "Certificates a CA here signed for a CSR that end within two weeks: nothing renews them but whoever asked. Sign a new CSR.", serious: false },
   { issue: "stale", title: "Stale", what: "Unchanged for longer than their environment allows.", serious: false },
@@ -77,12 +79,22 @@ export function HealthView() {
       setBusy(null);
     }
   };
+  // A fix's outcome, here instead of every finding computed again: the fixed ones go, and the same
+  // keys' other findings carry their new version (none when it isn't known, so no stale check).
+  const settle = (fixed: Finding[], versions: Map<string, number | undefined>) => {
+    const gone = new Set(fixed.map(rowKey));
+    const update = (list: Finding[] | null) => list?.filter((x) => !gone.has(rowKey(x))).map((x) => (versions.has(keyOf(x)) ? { ...x, version: versions.get(keyOf(x)) } : x));
+    const b = update(base.data);
+    if (b) base.set(b);
+    const c = update(coded.data);
+    if (c) coded.set(c);
+  };
   const fix = async (f: Finding, body: SetSecret, what: string) => {
     setError(null);
     try {
-      const asked = await write(api, f, body, what);
-      setNote(asked ? `${f.key} in ${f.environment}: a change request is open (the environment is protected)` : `${f.key} in ${f.environment}: ${what}`);
-      found.reload();
+      const written = await write(api, f, { ...body, if_version: f.version }, what);
+      setNote(written === "asked" ? `${f.key} in ${f.environment}: a change request is open (the environment is protected)` : `${f.key} in ${f.environment}: ${what}`);
+      if (written !== "asked") settle([f], new Map([[keyOf(f), written.secret?.version]]));
       reloadEnvs();
     } catch (e) {
       setError(errorText(e));
@@ -104,18 +116,18 @@ export function HealthView() {
   // Every weak key of one environment, a new random value each: one change, or one request.
   const fixAll = async (env: string, rows: Finding[]) => {
     setError(null);
-    const ops: Op[] = rows.map((f) => ({ op: "set", key: f.key, path: f.path, value: fresh(f) }));
+    const ops: Op[] = rows.map((f) => ({ op: "set", key: f.key, path: f.path, value: fresh(f), if_version: f.version }));
     const message = `new random values for ${rows.length} weak ${rows.length === 1 ? "key" : "keys"} (from Health)`;
     try {
       try {
         await api.batch(env, { path: "/", message, ops });
         setNote(`${name(env)}: ${rows.length} weak ${rows.length === 1 ? "key has" : "keys have"} new values`);
+        settle(rows, new Map(rows.map((f) => [keyOf(f), undefined])));
       } catch (e) {
         if (!needsApproval(e)) throw e;
         await api.openRequest(env, { path: "/", message, ops });
         setNote(`${name(env)}: a change request is open for ${rows.length} new ${rows.length === 1 ? "value" : "values"} (the environment is protected)`);
       }
-      found.reload();
       reloadEnvs();
     } catch (e) {
       setError(errorText(e));
@@ -176,10 +188,10 @@ export function HealthView() {
                 <div key={rowKey(f)} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-3 py-1.5 text-[12.5px]">
                   {f.issue === "production_unprotected" || (f.issue === "off_policy" && !f.key) ? (
                     <span className="text-fg">{f.environment ? name(f.environment) : "Leaked keys"}</span>
-                  ) : f.issue === "certificate_expiring" || f.issue === "kubernetes_unscoped" || f.issue === "operator_made" || f.issue === "sync_stopped" || f.issue === "identity_refused" || f.issue === "public_repo_no_leak_rotation" || f.issue === "stored_cloud_key" || f.issue === "off_policy" || f.issue === "backup_left" || registration(f) ? (
+                  ) : f.issue === "certificate_expiring" || f.issue === "kubernetes_unscoped" || f.issue === "operator_made" || f.issue === "sync_stopped" || f.issue === "identity_refused" || f.issue === "identity_by_name" || f.issue === "backup_failing" || f.issue === "public_repo_no_leak_rotation" || f.issue === "stored_cloud_key" || f.issue === "off_policy" || f.issue === "backup_left" || registration(f) ? (
                     <span className="flex min-w-0 items-center gap-3">
                       <span className="font-mono text-fg">{f.key}</span>
-                      <span className="text-subtle">{f.issue === "certificate_expiring" ? `CA ${f.path}` : f.issue === "kubernetes_unscoped" ? "Kubernetes cluster" : registration(f) ? (f.issue === "revoke_failing" ? "public certificate" : "SaaS rotator") : f.environment ? `${name(f.environment)}${f.path === "/" ? "" : ` ${f.path}`}` : ""}</span>
+                      <span className="text-subtle">{f.issue === "certificate_expiring" ? `CA ${f.path}` : f.issue === "kubernetes_unscoped" ? "Kubernetes cluster" : f.issue === "backup_failing" ? "backup bucket" : registration(f) ? (f.issue === "revoke_failing" ? "public certificate" : "SaaS rotator") : f.environment ? `${name(f.environment)}${f.path === "/" ? "" : ` ${f.path}`}` : ""}</span>
                     </span>
                   ) : (
                     <Link href={secretsHref(project.id, { env: f.environment, path: f.path === "/" ? undefined : f.path, key: f.issue === "missing" ? undefined : f.key })} className="flex min-w-0 items-center gap-3 rounded transition-colors hover:text-accent">
@@ -364,17 +376,23 @@ function Rotations() {
   );
 }
 
-/** Set one finding's key (a change request where the environment is protected). True: one was opened. */
-async function write(api: SecretsApi, f: Finding, body: SetSecret, what: string): Promise<boolean> {
+/**
+ * Set one finding's key, checked against the version Health saw (`if_version`: a key someone
+ * changed since isn't overwritten), or open a change request where the environment is protected
+ * (`"asked"`).
+ */
+async function write(api: SecretsApi, f: Finding, body: SetSecret, what: string): Promise<Written | "asked"> {
   try {
-    await api.set(f.environment, f.key, { ...body, message: `${what} (from Health)` }, f.path);
-    return false;
+    return await api.set(f.environment, f.key, { ...body, message: `${what} (from Health)` }, f.path);
   } catch (e) {
     if (!needsApproval(e)) throw e;
     await api.openRequest(f.environment, { path: f.path, message: `${what} (from Health)`, ops: [{ op: "set", key: f.key, ...body }] });
-    return true;
+    return "asked";
   }
 }
+
+/** One stored key, whatever its findings. */
+const keyOf = (f: Finding) => `${f.environment}\u0000${f.path}\u0000${f.key}`;
 
 /** A new expiry date for a key whose value was renewed outside roll. */
 function NewDate({ onSet }: { onSet: (at: number) => void }) {

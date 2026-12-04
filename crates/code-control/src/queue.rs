@@ -178,8 +178,12 @@ impl Code {
         // project's with the repo on its canvas (`RepoRow::preview_rules`, from a change's first
         // head on), and its environment's. Read from its preview environment, or, with none (not
         // made yet, skipped, past its TTL, deleted), from what its last preview said at its head.
+        // A project whose own filters (`ignore_paths`, `skip_authors`) left it out at its head has
+        // no preview coming: its rules don't hold it (as a build step that ignores a commit
+        // passes). What its author chose (`[skip preview]`, `no-preview`, its branch) still holds.
         let env = c.preview.as_ref().and_then(|p| p.environment.as_ref());
-        let mut rules = r.required_preview_rules();
+        let left_out = |project: &str| c.preview_hold.as_ref().and_then(|h| h.left_out.get(project)).is_some_and(|l| same_head(&l.head, &c.head));
+        let mut rules = r.preview_rules_of(|project| !left_out(project));
         for rule in env.map(|e| e.required_rules()).unwrap_or_default() {
             if !rules.contains(&rule) {
                 rules.push(rule);
@@ -251,15 +255,16 @@ impl Code {
                     Some(_) => None,
                 }
             }
-            // Production's browser checks: failing, still running, or not yet run at its head,
-            // it waits (none in production: nothing to wait for).
+            // Production's browser checks: not read at its head yet, failing or still running, it
+            // waits. None in production is nothing to wait for, once they were read at its head: a
+            // new head has none until its preview is up and they're read.
             "browser" => {
-                if e.browser_checks.is_empty() {
-                    return None;
-                }
                 let current = e.head.as_deref().is_none_or(|h| same_head(h, &c.head));
+                if !current || !e.browser_checks_read {
+                    return Some(Blocker::new("browser", "production's browser checks haven't been read on its preview's head yet"));
+                }
                 let failed: Vec<String> = e.browser_checks.iter().filter(|x| x.state == "failed").map(|x| format!("{}: {}", x.service, x.name)).collect();
-                if !current || e.browser_checks.iter().any(|x| x.state == "pending") {
+                if e.browser_checks.iter().any(|x| x.state == "pending") {
                     Some(Blocker::new("browser", "production's browser checks haven't finished on its preview's head yet"))
                 } else if !failed.is_empty() {
                     Some(Blocker::new("browser", format!("production's browser checks failed on its preview: {}", failed.join(", "))))
@@ -297,7 +302,7 @@ impl Code {
     /// preview past its TTL at a head that passed doesn't hold it); the author can't switch a rule
     /// off by taking the preview away, and a new change waits for its first preview.
     fn preview_held(c: &Change, last: Option<&crate::model::PreviewEnvironment>, rules: &[&str]) -> Vec<Blocker> {
-        const GONE: &str = "it has no preview: wait for its preview, take `[skip preview]` out of its title or the `no-preview` label off, put `[preview]` in its title, or push again after its preview was deleted; or an admin lands it over the rule";
+        const GONE: &str = "it has no preview: wait for its preview, take `[skip preview]` out of its title or the `no-preview` label off, put `[preview]` in its title (also on a branch the project doesn't preview), or push again after its preview was deleted; or an admin lands it over the rule";
         let last = last.filter(|e| e.head.as_deref().is_some_and(|x| same_head(x, &c.head)));
         rules
             .iter()

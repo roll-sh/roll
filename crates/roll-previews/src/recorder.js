@@ -17,9 +17,23 @@
 // fetched where it allows it), with its imports in place, its relative URLs made whole, and its
 // fonts as data: URLs. The budgets, inside the recording's 2 MiB: CSS 256 KiB a stylesheet and
 // 384 KiB a snapshot, fonts 96 KiB each and 256 KiB in all (as base64, about a third more), a
-// snapshot with all of it 1.25 MiB, and 640 KiB of events a segment.
+// snapshot with all of it 1.25 MiB, and 640 KiB of events a segment. A sheet whose rules change
+// through the CSS object model (a styled-components or Emotion app's `insertRule`) is sent again,
+// whole, half a second after at most (at once when a note takes the recording), and so is one
+// whose rule's declaration changes through `setProperty`, `removeProperty` or `cssText` (Chromium's
+// `rule.style.color =` is a named property of each declaration, with no setter to wrap: the sheet's
+// next change or snapshot has it). `document.adoptedStyleSheets` are `<style>`s after everything
+// else under `<html>`.
+//
+// An open shadow root is a node of its own under its host (`r: 1`), with its DOM, its `<style>`s
+// and its adopted sheets (`<style>`s last in it), heard by the same observer; one attached later
+// (`attachShadow`, wrapped) is sent at the next flush. Masking crosses into it: a region's host
+// masks what's in its shadow root, and a node slotted into a masked region is masked. A closed
+// shadow root isn't recorded: keeping it would hand it to whatever the page put on the builtins
+// the recorder would keep it in, and the component said nothing outside it sees in (roll's own
+// toolbar is one). Not past SHADOW_DEPTH roots deep.
 (skip) => {
-  const MAX = 2 << 20, SNAP_MAX = 1280 << 10, SEG_MAX = 640 << 10, SEG_MS = 30000, PAST_MS = 60000, ATTR_MAX = 16 << 10;
+  const MAX = 2 << 20, SNAP_MAX = 1280 << 10, SEG_MAX = 640 << 10, SEG_MS = 30000, PAST_MS = 60000, ATTR_MAX = 16 << 10, SHADOW_DEPTH = 16;
   const CSS_MAX = 256 << 10, CSS_ALL = 384 << 10, FONT_MAX = 96 << 10, FONTS_MAX = 256 << 10, FONT_WAIT = 3000;
   const SVG = "http://www.w3.org/2000/svg";
   const enc = new TextEncoder();
@@ -45,10 +59,17 @@
   const mask = (s) => s.replace(/\S/g, "•");
   const runs = (v) => /^(javascript:|vbscript:|data:text\/html)/i.test(v.replace(/[\u0000- ]/g, ""));
   const region = (el) => el.hasAttribute("data-roll-mask") || (el.hasAttribute("contenteditable") && el.getAttribute("contenteditable").trim().toLowerCase() !== "false") || el.localName === "textarea" || el.localName === "select";
-  // Whether text under `el` is masked, and whether `node` is left out, by its ancestors.
-  const hidden = (el) => { for (let e = el; e; e = e.parentElement) if (region(e)) return true; return false; };
+  // A node's parent, a shadow root's being its host.
+  const parentOf = (n) => n.parentNode || (n.nodeType === 11 && n.host) || null;
+  // Whether text in `n` is masked: by an element it's in, across shadow roots, or by the slot it
+  // shows in. Whether `node` is left out, by its ancestors.
+  const hidden = (n) => {
+    for (let e = n; e; e = parentOf(e)) if ((e.nodeType === 1 && region(e)) || (e.assignedSlot && hidden(e.assignedSlot))) return true;
+    return false;
+  };
+  const slotted = (n) => !!n.assignedSlot && hidden(n.assignedSlot);
   const out = (node) => {
-    for (let e = node.nodeType === 1 ? node : node.parentElement; e; e = e.parentElement) if (e === skip || e.localName === "script" || e.localName === "noscript") return true;
+    for (let e = node; e; e = parentOf(e)) if (e === skip || e.localName === "script" || e.localName === "noscript") return true;
     return false;
   };
   // An element's attributes as they're kept (`hide`: it's in a masked region).
@@ -185,14 +206,17 @@
     // What the page has loaded is known once it has.
     if (document.readyState !== "complete") await new Promise((ok) => addEventListener("load", ok, { once: true }));
     if (document.fonts) await document.fonts.ready;
+    // The document's sheets and those in the shadow roots the last snapshot found.
+    const all = [...document.styleSheets];
+    for (const root of adopted.keys()) if (root !== document) all.push(...root.styleSheets);
     const sheets = [];
-    for (const s of document.styleSheets) eachSheet(s, (href) => sheets.push(fetchSheet(href)), null);
+    for (const s of all) eachSheet(s, (href) => sheets.push(fetchSheet(href)), null);
     await Promise.all(sheets);
     const unq = (f) => f.trim().replace(/^["']|["']$/g, "").toLowerCase();
     const used = new Set();
     for (const f of document.fonts || []) if (f.status === "loaded") used.add(unq(f.family));
     const wanted = [];
-    for (const s of document.styleSheets)
+    for (const s of all)
       eachSheet(s, null, (r, base) => {
         const url = used.has(unq(r.style.getPropertyValue("font-family"))) && firstFont(r, base);
         if (url && !/^data:/i.test(url) && !fonts.has(url)) wanted.push([latin(r.style.getPropertyValue("unicode-range")) ? 0 : 1, url]);
@@ -254,10 +278,10 @@
   // A stylesheet as it's recorded: its text, with what was left out of it (`dropped`), or why
   // there's none (`why`: "loading", "unreadable", another host's that doesn't allow it, or "too
   // big").
-  const sheetText = (el) => {
+  const sheetText = (el) =>
     // A `<style>` that isn't CSS (another `type`) has no sheet: its text as it is.
-    if (el.localName === "style" && !el.sheet) return { text: el.textContent };
-    const sheet = el.sheet;
+    el.localName === "style" && !el.sheet ? { text: el.textContent } : cssOf(el.sheet);
+  const cssOf = (sheet) => {
     const got = { css: 0, fonts: 0, dropped: 0, imports: 0 };
     const text = sheet ? rules(sheet, got, 0) : null;
     if (text === null) return { why: !sheet ? "loading" : got.css > CSS_MAX ? "too big" : "unreadable" };
@@ -269,22 +293,103 @@
   // The `<style>` that stands for a stylesheet (a `<link>`'s, or a `<style>`'s own) and its text
   // node, whose id says where its text goes when it changes.
   const styles = new WeakMap();
-  const styleNodes = (el, id, parent, at, a, into) => {
-    const s = sheetText(el);
+  const said = (s, a) => {
     if (s.why) a["data-roll-skipped"] = s.why;
     if (s.dropped) a["data-roll-dropped"] = s.dropped;
+    return a;
+  };
+  const styleNodes = (el, id, parent, at, a, into) => {
+    const s = sheetText(el);
+    said(s, a);
     into.push({ i: id, p: parent, ...at, n: "style", a, ...(el.namespaceURI === SVG ? { s: 1 } : {}) });
     const text = s.text ?? "";
     const tid = styles.get(el) || next++;
     styles.set(el, tid);
     into.push({ i: tid, p: id, x: text });
   };
+  // Sheets whose rules changed through the CSSOM since they were last sent (the top sheet, for an
+  // import's): sent again as their `<style>`'s text at the next flush.
+  const dirty = new Set();
+  // Each recorded root's adopted sheets (the document's, a shadow root's) as they were last sent,
+  // `[sheet, id, text id]` each: `<style>`s last under `<html>` or in the shadow root (they cascade
+  // after its other sheets), made again when the list changes. A sheet adopted by many roots is a
+  // copy in each, each counted against the CSS budget.
+  const adopted = new Map();
+  const moved = (root) => {
+    const now = root.adoptedStyleSheets || [], was = adopted.get(root);
+    return now.length !== was.length || was.some(([sheet], i) => sheet !== now[i]);
+  };
+  const adoptedMoved = () => {
+    for (const root of [...adopted.keys()]) {
+      // A shadow root taken out with its host is forgotten (put back, it's walked again).
+      if (root !== document && !root.host.isConnected) adopted.delete(root);
+      else if (moved(root)) return true;
+    }
+    return false;
+  };
+  const adoptedNodes = (root, into) => {
+    const parent = ids.get(root === document ? document.documentElement : root);
+    adopted.delete(root);
+    if (!parent) return;
+    const list = [];
+    for (const sheet of root.adoptedStyleSheets || []) {
+      const s = cssOf(sheet), id = next++, tid = next++;
+      into.push({ i: id, p: parent, n: "style", a: said(s, { "data-roll-adopted": "" }) });
+      into.push({ i: tid, p: id, x: s.text ?? "" });
+      list.push([sheet, id, tid]);
+    }
+    adopted.set(root, list);
+  };
+  // What changed through the CSSOM, into mutation `e`: each changed sheet's rules again (a sheet
+  // now past its budget keeps the text it had, and says so), and a root's adopted sheets made
+  // again when they're other ones.
+  const restyle = (e) => {
+    const again = (id, tid, s) => {
+      e.attr.push([id, "data-roll-skipped", s.why ?? null]);
+      if (s.text !== undefined) e.text.push([tid, s.text]);
+    };
+    for (const sheet of dirty) {
+      const el = sheet.ownerNode;
+      if (el) { if (el.isConnected && styles.has(el) && !out(el)) again(ids.get(el), styles.get(el), sheetText(el)); }
+      else for (const list of adopted.values()) for (const [s, id, tid] of list) if (s === sheet) again(id, tid, cssOf(sheet));
+    }
+    dirty.clear();
+    for (const root of [...adopted.keys()]) {
+      if (!moved(root)) continue;
+      for (const [, id] of adopted.get(root)) e.rm.push(id);
+      adoptedNodes(root, e.add);
+    }
+  };
+  // Shadow roots heard (observed, their events listened to), and hosts that attached one since
+  // the last flush.
+  const heard = new WeakSet(), attached = new Set();
+  const OBSERVE = { childList: true, subtree: true, attributes: true, characterData: true };
+  // Events that don't leave a shadow root (scroll, change, load), heard on it too.
+  const rootEvents = () => [["scroll", onScroll, { capture: true, passive: true }], ["input", onInput, true], ["change", onInput, true], ["load", onLoad, true]];
+  // An element's open shadow root as a node of its own under it (`r: 1`), with what's in it and
+  // its adopted sheets, heard from then on. None past SHADOW_DEPTH roots deep.
+  const shadowOf = (host, id, hide, into) => {
+    const root = host.shadowRoot;
+    if (!root || host === skip) return;
+    let depth = 1;
+    for (let r = host.getRootNode(); r.host; r = r.host.getRootNode()) depth++;
+    if (depth > SHADOW_DEPTH) return;
+    if (!heard.has(root)) {
+      heard.add(root);
+      observer.observe(root, OBSERVE);
+      for (const [type, f, o] of rootEvents()) root.addEventListener(type, f, o);
+    }
+    const rid = idOf(root);
+    into.push({ i: rid, p: id, r: 1 });
+    for (let c = root.firstChild; c; c = c.nextSibling) walk(c, rid, 0, hide, into);
+    adoptedNodes(root, into);
+  };
   // `node` and everything under it, in document order, into `into`.
   const walk = (node, parent, before, hide, into) => {
     if (node === skip) return;
     if (node.nodeType === 3) {
       // An empty one too: text put in it later is said by its id.
-      into.push({ i: idOf(node), p: parent, ...(before ? { b: before } : {}), x: hide ? mask(node.nodeValue) : node.nodeValue });
+      into.push({ i: idOf(node), p: parent, ...(before ? { b: before } : {}), x: hide || slotted(node) ? mask(node.nodeValue) : node.nodeValue });
       return;
     }
     if (node.nodeType !== 1) return;
@@ -293,7 +398,7 @@
     // A stylesheet is its text (the replay loads none); no other link is kept.
     const sheet = tag === "link" && /(^|\s)stylesheet(\s|$)/i.test(node.getAttribute("rel") || "");
     if (tag === "link" && !sheet) return;
-    const h = hide || region(node);
+    const h = hide || region(node) || slotted(node);
     const id = idOf(node);
     const svg = node.namespaceURI === SVG ? { s: 1 } : {};
     const at = before ? { b: before } : {};
@@ -304,12 +409,17 @@
     if (tag === "style") return styleNodes(node, id, parent, at, attrs(node, false), into);
     into.push({ i: id, p: parent, ...at, n: tag, a: attrs(node, h), ...svg });
     if (tag === "textarea") return;
+    shadowOf(node, id, h, into);
     for (let c = node.firstChild; c; c = c.nextSibling) walk(c, id, 0, h, into);
   };
   const snapshot = () => {
     const nodes = [];
     cssLeft = CSS_ALL;
+    adopted.clear();
+    attached.clear();
     walk(document.documentElement, 0, 0, false, nodes);
+    adoptedNodes(document, nodes);
+    dirty.clear();
     return { k: "snap", t: now(), w: innerWidth, h: innerHeight, x: Math.round(scrollX), y: Math.round(scrollY), nodes };
   };
 
@@ -351,10 +461,10 @@
     }
   };
 
-  // `n` and everything under it as nodes to add: under its parent, before its next sibling that
-  // the recording knows already (not one of `fresh`, added with it).
+  // `n` and everything under it as nodes to add: under its parent (an element or a shadow root),
+  // before its next sibling that the recording knows already (not one of `fresh`, added with it).
   const place = (n, fresh, into) => {
-    const parent = n.parentElement;
+    const parent = n.parentNode;
     if (!parent || !ids.has(parent) || parent.localName === "textarea" || parent.localName === "style") return;
     let after = n.nextSibling;
     while (after && (fresh.has(after) || !ids.has(after) || after === skip)) after = after.nextSibling;
@@ -364,7 +474,7 @@
   // Mutations, read at the end of each batch: what's gone, what's new (whole, once, in document
   // order, each before its next sibling that was there already), and what changed on the rest.
   const flush = (records) => {
-    if (dead || !records.length) return;
+    if (dead || (!records.length && !dirty.size && !attached.size && !adoptedMoved())) return;
     const gone = new Set(), fresh = new Set(), changed = new Map(), texts = new Set(), restyled = new Set();
     for (const r of records) {
       const style = r.type === "attributes" ? null : r.type === "childList" ? r.target : r.target.parentNode;
@@ -380,8 +490,13 @@
     cssLeft = CSS_ALL;
     const e = { k: "mut", t: now(), rm: [], add: [], attr: [], text: [] };
     for (const n of gone) if (ids.has(n) && (!n.isConnected || fresh.has(n))) e.rm.push(ids.get(n));
-    const under = (n) => { for (let p = n.parentNode; p; p = p.parentNode) if (fresh.has(p)) return true; return false; };
-    const roots = [...fresh].filter((n) => n.isConnected && !out(n) && !under(n)).sort((a, b) => (a.compareDocumentPosition(b) & 4 ? -1 : 1));
+    const under = (n) => { for (let p = parentOf(n); p; p = parentOf(p)) if (fresh.has(p)) return true; return false; };
+    // A shadow root attached to an element the recording has (one walked with its host isn't).
+    const shadows = [...attached].filter((h) => h.shadowRoot && !ids.has(h.shadowRoot) && ids.has(h) && h.isConnected && !fresh.has(h) && !under(h) && !out(h));
+    attached.clear();
+    for (const h of shadows) fresh.add(h.shadowRoot);
+    const roots = [...fresh].filter((n) => n.nodeType !== 11 && n.isConnected && !out(n) && !under(n)).sort((a, b) => (a.compareDocumentPosition(b) & 4 ? -1 : 1));
+    for (const h of shadows) shadowOf(h, ids.get(h), hidden(h), e.add);
     for (const n of roots) place(n, fresh, e.add);
     for (const [el, names] of changed) {
       if (!el.isConnected || !ids.has(el) || fresh.has(el) || under(el) || out(el)) continue;
@@ -394,15 +509,17 @@
       }
     }
     for (const n of texts) {
-      const parent = n.parentElement;
+      const parent = n.parentNode;
       if (!n.isConnected || !ids.has(n) || !parent || fresh.has(n) || under(n) || out(n) || parent.localName === "textarea") continue;
-      e.text.push([ids.get(n), hidden(parent) ? mask(n.nodeValue) : n.nodeValue]);
+      e.text.push([ids.get(n), hidden(n) ? mask(n.nodeValue) : n.nodeValue]);
     }
     // A `<style>` whose text changed: its rules again, as its one text node's.
     for (const el of restyled) {
       if (!el.isConnected || !styles.has(el) || fresh.has(el) || under(el) || out(el)) continue;
       e.text.push([styles.get(el), sheetText(el).text ?? ""]);
+      dirty.delete(el.sheet);
     }
+    restyle(e);
     for (const k of ["rm", "add", "attr", "text"]) if (!e[k].length) delete e[k];
     if (e.rm || e.add || e.attr || e.text) push(e);
   };
@@ -419,6 +536,9 @@
     };
   };
   const mine = (e) => e.composedPath().includes(skip);
+  // An event is heard on the root its target is in (the document, or a shadow root, whose own
+  // listeners have it): never twice, never as its host.
+  const elsewhere = (e) => e.composedPath()[0] !== e.target;
   const scrolled = new Set();
   const scrolls = every(100, () => {
     for (const t of scrolled) {
@@ -427,7 +547,7 @@
     }
     scrolled.clear();
   });
-  const onScroll = (e) => { if (e.target === document || (e.target instanceof Element && !out(e.target))) { scrolled.add(e.target); scrolls(); } };
+  const onScroll = (e) => { if (!elsewhere(e) && (e.target === document || (e.target instanceof Element && !out(e.target)))) { scrolled.add(e.target); scrolls(); } };
   const onMove = every(80, (x, y) => push({ k: "move", t: now(), x, y }));
   const onPointer = (e) => onMove(Math.round(e.clientX), Math.round(e.clientY));
   const onClick = (e) => { if (!mine(e)) push({ k: "click", t: now(), x: Math.round(e.clientX), y: Math.round(e.clientY) }); };
@@ -435,7 +555,7 @@
   // A field changed: how much is in it now, as dots (a password field says nothing).
   const onInput = (e) => {
     const el = e.target;
-    if (mine(e) || !(el instanceof Element) || !ids.has(el) || out(el)) return;
+    if (mine(e) || elsewhere(e) || !(el instanceof Element) || !ids.has(el) || out(el)) return;
     const id = ids.get(el), tag = el.localName, attr = [];
     if (tag === "input") {
       const type = (el.getAttribute("type") || "text").trim().toLowerCase();
@@ -450,7 +570,7 @@
   // as its rules, once its fonts are fetched too.
   const onLoad = (e) => {
     const el = e.target;
-    if (dead || !(el instanceof Element) || el.localName !== "link" || !ids.has(el)) return;
+    if (dead || elsewhere(e) || !(el instanceof Element) || el.localName !== "link" || !ids.has(el)) return;
     prefetched().then(() => {
       if (dead || !el.isConnected || out(el)) return;
       try { flush(observer.takeRecords()); } catch { return stop(); }
@@ -471,11 +591,61 @@
     f("input", onInput, true);
     f("change", onInput, true);
   };
+  // The CSSOM's writes, heard where a page makes them (rrweb's way): each marks its sheet changed
+  // and asks for a flush, half a second apart at most. Put back as they were when it stops.
+  const later = every(500, () => { if (!dead) try { flush(observer.takeRecords()); } catch { stop(); } });
+  const mark = (sheet) => {
+    let s = sheet;
+    while (s && s.parentStyleSheet) s = s.parentStyleSheet;
+    if (s && !dead) { dirty.add(s); later(); }
+  };
+  const patched = [];
+  // A method's call: the page's own, then `after` with what it was called on and what it gave.
+  const wrap = (proto, name, after) => {
+    const f = proto && Object.prototype.hasOwnProperty.call(proto, name) ? proto[name] : null;
+    if (typeof f !== "function") return;
+    const w = function (...a) {
+      const r = f.apply(this, a);
+      try {
+        if (r && typeof r.then === "function") r.then(() => after(this, r), () => {});
+        else after(this, r);
+      } catch {}
+      return r;
+    };
+    proto[name] = w;
+    patched.push([proto, name, f, w]);
+  };
+  // A setter's write, heard the same way (`after` with the object written to).
+  const setters = [];
+  const wrapSet = (proto, name, after) => {
+    const d = proto && Object.getOwnPropertyDescriptor(proto, name);
+    if (!d || !d.set || !d.configurable) return;
+    Object.defineProperty(proto, name, { ...d, set(v) { d.set.call(this, v); try { if (!dead) after(this); } catch {} } });
+    setters.push([proto, name, d]);
+  };
+  const W = window;
+  for (const name of ["insertRule", "deleteRule", "addRule", "removeRule", "replace", "replaceSync"]) wrap(W.CSSStyleSheet && CSSStyleSheet.prototype, name, mark);
+  for (const name of ["insertRule", "deleteRule"]) wrap(W.CSSGroupingRule && CSSGroupingRule.prototype, name, (t) => mark(t.parentStyleSheet));
+  // A rule's declaration changed in place (an element's own `style` has no rule: nothing).
+  const ruleSheet = (t) => (t.parentRule ? t.parentRule.parentStyleSheet : null);
+  for (const name of ["setProperty", "removeProperty"]) wrap(W.CSSStyleDeclaration && CSSStyleDeclaration.prototype, name, (t) => mark(ruleSheet(t)));
+  wrapSet(W.CSSStyleDeclaration && CSSStyleDeclaration.prototype, "cssText", (t) => mark(ruleSheet(t)));
+  // A new list of adopted sheets, the document's or a shadow root's (one pushed to the list in
+  // place is seen at the next flush).
+  for (const P of [W.Document, W.ShadowRoot]) wrapSet(P && P.prototype, "adoptedStyleSheets", () => later());
+  // A shadow root attached after the snapshot: sent at the next flush.
+  wrap(W.Element && Element.prototype, "attachShadow", (host, root) => {
+    if (!dead && root && host.shadowRoot === root) { attached.add(host); later(); }
+  });
   function stop() {
     dead = true;
     segs = [];
     observer.disconnect();
     listen(false);
+    for (const [proto, name, f, w] of patched) if (proto[name] === w) proto[name] = f;
+    patched.length = 0;
+    for (const [proto, name, d] of setters) Object.defineProperty(proto, name, d);
+    setters.length = 0;
   }
   observer.observe(document, { childList: true, subtree: true, attributes: true, characterData: true });
   listen(true);

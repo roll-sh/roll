@@ -1,0 +1,13 @@
+{
+ "Content-Type": "application/json",
+ "X-Forgejo-Delivery": "c6fa514b-dcb4-4ec8-9698-8d16b9bb4f43",
+ "X-Forgejo-Event": "issues",
+ "X-Forgejo-Event-Type": "issues",
+ "X-Forgejo-Signature": "040dc7d86c6792f3289c8a5ae625ea0fc04337bb31a285be02b2ae0d540ac054",
+ "X-Gitea-Delivery": "c6fa514b-dcb4-4ec8-9698-8d16b9bb4f43",
+ "X-Gitea-Event": "issues",
+ "X-Gitea-Event-Type": "issues",
+ "X-Gitea-Signature": "040dc7d86c6792f3289c8a5ae625ea0fc04337bb31a285be02b2ae0d540ac054",
+ "X-Hub-Signature": "sha1=bc8ce059295fce190f1fb81cef42918f54fc52c7",
+ "X-Hub-Signature-256": "sha256=040dc7d86c6792f3289c8a5ae625ea0fc04337bb31a285be02b2ae0d540ac054"
+}

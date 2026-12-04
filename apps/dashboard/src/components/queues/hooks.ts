@@ -1,7 +1,7 @@
 import type { MarkState } from "@roll/brand";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage, OfflineError } from "@/lib/queues-api";
-import { useMarkBusy, useMarkState } from "../mark-state";
+import { useMarkActions, useMarkBusy } from "../mark-state";
 
 export const POLL_MS = 5000;
 
@@ -101,7 +101,7 @@ export interface RunOptions {
  * progress: `deploying` → `success` | `error`.
  */
 export function useAction() {
-  const { setState, play } = useMarkState();
+  const { setState, play } = useMarkActions();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
