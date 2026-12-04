@@ -244,6 +244,7 @@ ignore = "0.4"
 http-body = "1"
 comrak = { version = "0.56", default-features = false }
 ammonia = "4"
+cssparser = { version = "0.38", default-features = false }
 # roll storage (S3-compatible object storage).
 quick-xml = "0.41"
 # roll search's web crawler parses pages with the WHATWG algorithm (`xpack/entsearch/sync/crawler/html.rs`).

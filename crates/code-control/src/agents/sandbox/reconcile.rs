@@ -1,6 +1,6 @@
 //! An owner's reconciler: makes each sandbox what the owner asked for, records what the backend
-//! says into the sandbox and its machine, and meters running time (at each look: every
-//! `reconcile_every`, and at once when kicked).
+//! says into the sandbox and its machine, and meters its time at the rates then (at each look:
+//! every `reconcile_every`, and at once when kicked).
 //!
 //! One reconciler per owner, on the node holding `agents:<owner id>`: kicked by the owner's
 //! requests (which are routed there), started by taking the lease over (`cluster.rs`) or, on a
@@ -498,7 +498,7 @@ impl Code {
         }
         let hub = self.agents.hub(&s.owner_id);
         let _order = hub.order.lock().await;
-        match store::deleted(self.db.sql(), &s.id, code_sql::now_ms()) {
+        match store::deleted(self.db.sql(), &s.id, self.sandboxes.rates(&s.size), code_sql::now_ms()) {
             Ok(Some(cursor)) => {
                 self.agents.kick(&s.machine_id);
                 let _ = hub.events.send(Arc::new(StreamEvent::MachineRemoved { cursor, machine: MachineId(s.machine_id.clone()) }));
@@ -509,12 +509,13 @@ impl Code {
         tracing::info!(sandbox = %s.id, backend = %s.backend, "deleted a sandbox");
     }
 
-    /// Record a look (and meter), publishing the machine if what it shows changed.
+    /// Record a look (and meter, at the rates of the look before), publishing the machine if what
+    /// it shows changed.
     async fn note(&self, s: &SandboxRow, status: SandboxStatus, error: Option<String>, backend_id: Option<&str>, unseal: bool) {
         let hub = self.agents.hub(&s.owner_id);
         let _order = hub.order.lock().await;
         let o = Observed { status, error: error.as_deref(), backend_id, unseal };
-        match store::observe(self.db.sql(), &s.id, &o, code_sql::now_ms()) {
+        match store::observe(self.db.sql(), &s.id, &o, self.sandboxes.rates(&s.size), code_sql::now_ms()) {
             Ok(Some((_, Some(m)))) => self.publish_machine(&m),
             Ok(_) => {}
             Err(e) => tracing::warn!(sandbox = %s.id, error = %e, "recording a sandbox's state"),

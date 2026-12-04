@@ -42,7 +42,7 @@ describe("machineKind", () => {
     expect(machineKind(machine({ info: info("windows") }))).toBe("desktop");
     expect(machineKind(machine({ info: info("linux") }))).toBe("server");
     expect(machineKind(machine({ info: null }))).toBe("server");
-    expect(machineKind(machine({ sandbox: { backend: "agent37", size: "standard", status: "running", hourly_cents: 3 } }))).toBe("cloud");
+    expect(machineKind(machine({ sandbox: { backend: "agent37", size: "standard", status: "running" } }))).toBe("cloud");
     expect(machineKind(machine({ appearance: { kind: "container" } }))).toBe("container");
   });
 });

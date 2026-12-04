@@ -2830,12 +2830,36 @@ pub struct SandboxInfo {
     pub backend: String,
     pub size: String,
     pub status: SandboxStatus,
-    /// What it costs per running hour, in US cents.
-    pub hourly_cents: u32,
+    /// What an hour of it costs and what that's made of. Unset until the server has priced it
+    /// (a sandbox from before prices followed the provider, for one look).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hourly: Option<SandboxPrice>,
     /// Why a `stopped` sandbox is stopped: asleep (`idle`) or stopped by its owner. Unset
     /// otherwise. A command to either wakes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_reason: Option<StopReason>,
+}
+
+/// What an hour of a sandbox costs (docs/code/agents.md, "Metering"): what its provider charges
+/// roll, plus roll's markup.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SandboxPrice {
+    /// roll's markup on the provider's cost, in percent.
+    pub markup_percent: u32,
+    /// An hour running.
+    pub running: HourlyPrice,
+    /// An hour stopped or asleep: what the provider charges for keeping its disk (zero where it
+    /// keeps nothing).
+    pub stopped: HourlyPrice,
+}
+
+/// One hour, in US dollars to the micro-dollar.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HourlyPrice {
+    /// What the provider charges roll.
+    pub cost_usd: f64,
+    /// What it's charged: the cost plus the markup.
+    pub price_usd: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

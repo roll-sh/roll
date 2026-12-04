@@ -477,6 +477,14 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("agent_sandboxes", "secrets_dropped", "TEXT"),
     // Sandboxes from before they named the copied variables they started without.
     ("agent_sandboxes", "secrets_unset", "TEXT"),
+    // Sandboxes from before prices followed the provider: their rates as of the last look, and
+    // each month's time stopped and amounts charged (`agent_sandboxes_marked_up` fills them in).
+    ("agent_sandboxes", "running_cost_nanos", "INTEGER"),
+    ("agent_sandboxes", "stopped_cost_nanos", "INTEGER"),
+    ("agent_sandboxes", "markup_percent", "INTEGER"),
+    ("agent_sandbox_usage", "stopped_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("agent_sandbox_usage", "cost_nanos", "INTEGER"),
+    ("agent_sandbox_usage", "price_nanos", "INTEGER NOT NULL DEFAULT 0"),
     // Automation runs from before a wake during a step's attempt was kept.
     ("automation_runs", "woken", "INTEGER NOT NULL DEFAULT 0"),
     // Work items from before issues said whether their author can push (the next sync says).
@@ -536,6 +544,23 @@ impl Db {
                 if c.has_column(table, "monthly_cents")? && !c.has_column(table, "hourly_cents")? {
                     c.execute_batch(&format!("ALTER TABLE {table} RENAME COLUMN monthly_cents TO hourly_cents"))?;
                     c.execute(&format!("UPDATE {table} SET hourly_cents = (hourly_cents + 729) / 730"), ())?;
+                }
+            }
+            Ok(())
+        })?;
+        // Sandboxes cost what their provider charges plus roll's markup, charged look by look, where
+        // they had roll's own price per running hour (`hourly_cents`). What was charged stays as it
+        // was: a month's running time at its old price becomes the amount charged (nano-dollars;
+        // what the provider charged for it isn't known, so `cost_nanos` stays NULL), and the old
+        // column goes (sandboxes take the new rates at their next look).
+        sql.migrate("agent_sandboxes_marked_up", |c| {
+            if c.has_column("agent_sandbox_usage", "hourly_cents")? {
+                // ms × ¢/h × 10⁷ nano-dollars/¢ ÷ 3.6×10⁶ ms/h = ms × ¢/h × 25 / 9, rounded.
+                c.execute("UPDATE agent_sandbox_usage SET price_nanos = (running_ms * hourly_cents * 25 + 4) / 9, cost_nanos = NULL", ())?;
+            }
+            for table in ["agent_sandboxes", "agent_sandbox_usage"] {
+                if c.has_column(table, "hourly_cents")? {
+                    c.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN hourly_cents"))?;
                 }
             }
             Ok(())
