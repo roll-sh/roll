@@ -24,21 +24,33 @@ pub const DEFER_MAX_FAIL_PER_MILLE: u32 = 20;
 /// ...and every touched prefix seen with it at least this often.
 pub const DEFER_MIN_PREFIX_RUNS: u32 = 5;
 
+/// How often a check failed and then passed on the same inputs, counted apart for change heads
+/// and for what decides a landing (the merge queue, the default branch): a retry while landing
+/// leans only on landing runs, so nothing an unlanded change ran can let a batch through.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Flakes {
+    pub failures: u32,
+    /// Times it failed and then passed on the same inputs.
+    pub flakes: u32,
+    /// Inputs of recent failures (a pass on one of them is a flake).
+    #[serde(default)]
+    pub fail_keys: Vec<String>,
+}
+
 /// One check's running statistics in one repo.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Stats {
     pub runs: u32,
     pub failures: u32,
-    /// Times it failed and then passed on the same inputs.
-    pub flakes: u32,
+    #[serde(default)]
+    pub change: Flakes,
+    #[serde(default)]
+    pub landing: Flakes,
     /// How long a run takes (an exponential average).
     pub mean_ms: u64,
     /// Per path prefix a change touched: [runs, failures].
     #[serde(default)]
     pub prefixes: BTreeMap<String, [u32; 2]>,
-    /// Inputs of recent failures (a pass on one of them is a flake).
-    #[serde(default)]
-    pub fail_keys: Vec<String>,
     /// The inputs and changeset of the default branch's last pass of it.
     #[serde(default)]
     pub main_key: Option<String>,
@@ -81,8 +93,8 @@ pub fn secs(ms: u64) -> String {
 
 impl Stats {
     /// Count one run: whether it passed, how long it took, the prefixes the change touched (empty
-    /// outside a change), and its inputs (`None`: not comparable, such as a fork's run).
-    pub fn record(&mut self, passed: bool, ms: u64, prefixes: &[String], key: Option<&str>) {
+    /// outside a change), its inputs (`None`: not comparable), and whether it decided a landing.
+    pub fn record(&mut self, passed: bool, ms: u64, prefixes: &[String], key: Option<&str>, landing: bool) {
         self.runs += 1;
         self.mean_ms = if self.runs == 1 { ms } else { (self.mean_ms * 4 + ms) / 5 };
         if !passed {
@@ -102,23 +114,30 @@ impl Stats {
                 self.prefixes.remove(&p);
             }
         }
+        let f = if landing { &mut self.landing } else { &mut self.change };
+        if !passed {
+            f.failures += 1;
+        }
         if let Some(key) = key {
             if passed {
-                if let Some(i) = self.fail_keys.iter().position(|k| k == key) {
-                    self.fail_keys.remove(i);
-                    self.flakes += 1;
+                if let Some(i) = f.fail_keys.iter().position(|k| k == key) {
+                    f.fail_keys.remove(i);
+                    f.flakes += 1;
                 }
-            } else if !self.fail_keys.iter().any(|k| k == key) {
-                self.fail_keys.push(key.to_string());
-                if self.fail_keys.len() > MAX_FAIL_KEYS {
-                    self.fail_keys.remove(0);
+            } else if !f.fail_keys.iter().any(|k| k == key) {
+                f.fail_keys.push(key.to_string());
+                if f.fail_keys.len() > MAX_FAIL_KEYS {
+                    f.fail_keys.remove(0);
                 }
             }
         }
         if self.runs > HALVE_AT {
             self.runs /= 2;
             self.failures /= 2;
-            self.flakes /= 2;
+            for f in [&mut self.change, &mut self.landing] {
+                f.failures /= 2;
+                f.flakes /= 2;
+            }
             for v in self.prefixes.values_mut() {
                 v[0] /= 2;
                 v[1] /= 2;
@@ -127,15 +146,12 @@ impl Stats {
         }
     }
 
-    /// A failure that passed on its retry (the same inputs, moments later).
-    pub fn record_flake(&mut self) {
-        self.flakes += 1;
-    }
-
-    /// Why a failure of it is worth one retry, when its history says it's flaky.
-    pub fn flaky(&self) -> Option<String> {
-        (self.flakes >= FLAKY_MIN && self.flakes * FLAKY_SHARE_DIV >= self.failures).then(|| {
-            format!("it's flaky: {} of its last {} failures passed on the same inputs", self.flakes, self.failures.max(self.flakes))
+    /// Why a failure of it is worth one retry, when its history says it's flaky: from landing
+    /// runs alone when `landing`.
+    pub fn flaky(&self, landing: bool) -> Option<String> {
+        let f = if landing { &self.landing } else { &self.change };
+        (f.flakes >= FLAKY_MIN && f.flakes * FLAKY_SHARE_DIV >= f.failures).then(|| {
+            format!("it's flaky: {} of its last {} failures passed on the same inputs", f.flakes, f.failures.max(f.flakes))
         })
     }
 
@@ -218,17 +234,18 @@ mod tests {
     #[test]
     fn a_pass_on_inputs_that_failed_is_a_flake_and_counts_fade() {
         let mut s = Stats::default();
-        s.record(false, 1000, &[], Some("k1"));
-        s.record(true, 1000, &[], Some("k1"));
-        assert_eq!((s.runs, s.failures, s.flakes), (2, 1, 1));
-        assert_eq!(s.flaky(), None, "one flake isn't a pattern");
-        s.record(false, 1000, &[], Some("k2"));
-        s.record(true, 1000, &[], Some("k2"));
-        assert!(s.flaky().unwrap().contains("2 of its last 2 failures"));
+        s.record(false, 1000, &[], Some("k1"), true);
+        s.record(true, 1000, &[], Some("k1"), true);
+        assert_eq!((s.runs, s.failures, s.landing.flakes), (2, 1, 1));
+        assert_eq!(s.flaky(true), None, "one flake isn't a pattern");
+        s.record(false, 1000, &[], Some("k2"), true);
+        s.record(true, 1000, &[], Some("k2"), true);
+        assert!(s.flaky(true).unwrap().contains("2 of its last 2 failures"));
+        assert_eq!(s.flaky(false), None, "change heads' flakes are their own");
         for _ in 0..400 {
-            s.record(true, 1000, &["docs".into()], None);
+            s.record(true, 1000, &["docs".into()], None, false);
         }
-        assert!(s.runs <= HALVE_AT && s.flakes == 1 && s.prefixes["docs"][0] < 400, "{s:?}");
+        assert!(s.runs <= HALVE_AT && s.landing.flakes == 1 && s.prefixes["docs"][0] < 400, "{s:?}");
     }
 
     #[test]

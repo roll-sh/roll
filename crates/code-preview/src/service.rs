@@ -249,7 +249,10 @@ impl Service {
         if l.ref_name.strip_prefix("refs/heads/").unwrap_or(&l.ref_name) != r.default_branch {
             return;
         }
-        self.run_main(r, l.changeset);
+        // The branch's head now: a batch lands as one move that announces each of its changesets,
+        // and only its tip (the tree the queue tested) needs checking.
+        let head = self.code.head(&r).ok().flatten().unwrap_or(l.changeset);
+        self.run_main(r, head);
     }
 
     /// Post-merge checks on `cs`, coalesced with a run already going.
@@ -273,6 +276,11 @@ impl Service {
                 let mut main = this.main.lock();
                 let run = main.entry(r.id.clone()).or_default();
                 match run.pending.take() {
+                    // The same head again (one batch's landings): it was just checked.
+                    Some(next) if next == cs => {
+                        run.running = false;
+                        return;
+                    }
                     Some(next) => cs = next,
                     None => {
                         run.running = false;

@@ -87,18 +87,25 @@ it: file names, modes and contents. Two changesets with the same root tree id ha
 byte for byte (SHA-1, as git: a collision would need a deliberately built pair of trees in one
 repo).
 
-Every clean pass on a trusted head is stored with the tree it ran on. When the default branch
-lands a tree that already passed a check, the post-merge run takes that pass and doesn't run the
-check. The reason reads "passed on this exact tree at cs_… (the merge queue's batch)". This covers:
+Every clean pass on a trusted head is stored with the tree it ran on, and with its class:
 
-- **A merge queue batch.** The queue tests the batch's tip, then moves the default branch to that
-  same changeset (`Store::advance`), so the post-merge run's tree is the tested one. Before this
-  change, every landed batch ran its checks again after landing. That was one full redundant run
-  per batch.
-- **A change landed on an up-to-date default branch.** Landing it fast-forwards to its head, or
-  rebases it into an identical tree. Its head's passes stand.
-- **The queue itself.** A one-change batch whose change was already tested on the current head has
-  the same tree as that head. The queue takes the change's passes instead of testing again.
+- **landing**: from the merge queue (batch tips, bisects, baselines) or the default branch
+  (post-merge runs, culprit finding).
+- **change**: from a change's head.
+
+What decides a landing reads only landing passes. That covers recording the default branch green
+and letting a queue batch land. Nothing an unlanded change ran can count toward a landing, even
+on an identical tree. A change's head may read passes of either class.
+
+When the default branch lands a tree that already passed a check in a landing run, the post-merge
+run takes that pass and doesn't run the check. The reason reads "passed on this exact tree at cs_…
+(the merge queue's batch)". The main case is a merge queue batch: the queue tests the batch's tip,
+then moves the default branch to that same changeset (`Store::advance`), so the post-merge run's
+tree is the tested one. Before this change, every landed batch ran its checks again after landing.
+That was one full redundant run per batch.
+
+A change landed directly on a `post_merge` repo still runs its post-merge checks, even when its
+head's tree passed them, because a change head's pass is the wrong class.
 
 Checks the queue doesn't run (`[queue] checks` names fewer than every check) still run after
 landing, unless something else settles them.
@@ -138,7 +145,8 @@ Three things limit this:
 Trust has limits as well:
 
 - A pass is stored only from a trusted head: a change by someone with write access, a queue batch
-  with no fork's change in it, or the default branch.
+  with no fork's change in it (its bisects and baselines included), or the default branch.
+- A landing (the queue, the default branch) reads only landing passes, as above.
 - An untrusted head (a fork's pull request, approved to run) neither reads nor writes passes or
   history.
 - Passes never leave their repo.
@@ -177,6 +185,10 @@ When a check fails, roll runs it once more if its history says it's flaky:
 
 - it failed and then passed on the same inputs at least twice, and
 - that happened in at least a quarter of its failures.
+
+Flakes are counted separately for change heads and for landings (the queue and the default
+branch), and a retry while landing reads only the landing counts. A flaky change-head check can't
+earn a retry that lets a batch through.
 
 A retry that passes makes the check `success` with `retried: true`. Its summary begins "flaky: it
 failed, then passed on a retry", followed by the reason. A retry that fails leaves the failure,

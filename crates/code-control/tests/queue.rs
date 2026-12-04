@@ -1633,7 +1633,8 @@ async fn a_flaky_failure_is_retried_once() {
     a.code.db.update_ci_stats(&r.id, "ci", |s| {
         s.runs = 40;
         s.failures = 8;
-        s.flakes = 3;
+        s.landing.failures = 8;
+        s.landing.flakes = 3;
     }).unwrap();
     let settings = a.code.settings(&r).await;
     runner.flaky.store(1, Ordering::SeqCst);

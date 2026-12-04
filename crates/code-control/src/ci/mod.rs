@@ -343,7 +343,7 @@ impl Code {
         self.ci_learn(job, &done, ms, prefixes, d.key.as_deref());
         if done.status == CheckStatus::Failure
             && live()
-            && let Some(why) = stats.and_then(Stats::flaky)
+            && let Some(why) = stats.and_then(|s| s.flaky(job.stage != Stage::Change))
         {
             let (again, ms) = run_once(k.clone()).await;
             {
@@ -422,14 +422,14 @@ impl Code {
             return;
         }
         let passed = k.status == CheckStatus::Success;
-        if let Err(e) = self.db.update_ci_stats(&job.repo.id, &k.name, |s| s.record(passed, ms, prefixes, key)) {
+        if let Err(e) = self.db.update_ci_stats(&job.repo.id, &k.name, |s| s.record(passed, ms, prefixes, key, job.stage != Stage::Change)) {
             warn!(repo = %job.repo.id, check = %k.name, error = %e, "recording a check's history");
         }
     }
 
     fn ci_keep_pass(&self, job: &Job<'_>, name: &str, key: &str) {
         let Ok((_, tree)) = self.store.derive_git(&job.repo.id, &job.cs) else { return };
-        let pass = store::Pass { tree: tree.hex(), changeset: cs_id(&job.cs), stage: job.stage.as_str().into(), at: now() };
+        let pass = store::Pass { tree: tree.hex(), changeset: cs_id(&job.cs), stage: job.stage.as_str().into(), at: now(), landing: job.stage != Stage::Change };
         // Nothing reuses a pass older than the longest `reuse_hours`.
         let oldest = now() - i64::from(crate::settings::MAX_REUSE_HOURS) * 3600;
         if let Err(e) = self.db.put_ci_pass(&job.repo.id, name, key, &pass, oldest) {
@@ -557,8 +557,10 @@ impl Code {
             }
             // The same inputs passed already: the same tree, or the same files under its paths.
             let fresh = now() - i64::from(job.settings.ci.reuse_hours) * 3600;
+            // What decides a landing reads only landing passes; a change head reads either.
+            let landing_only = job.stage != Stage::Change;
             if rule.reuse
-                && let Ok(Some(p)) = self.db.ci_pass(&job.repo.id, name, k, fresh)
+                && let Ok(Some(p)) = self.db.ci_pass(&job.repo.id, name, k, fresh, landing_only)
             {
                 let (kind, reason) = if p.tree == ctx.tree {
                     (DecisionKind::TestedTree, format!("passed on this exact tree at {} ({}), {}", short(&p.changeset), stage_said(&p.stage), ago(p.at)))
@@ -609,9 +611,9 @@ impl Code {
                     "name": name,
                     "runs": s.runs,
                     "failures": s.failures,
-                    "flakes": s.flakes,
+                    "flakes": s.change.flakes + s.landing.flakes,
                     "mean_ms": s.mean_ms,
-                    "flaky": s.flaky().is_some(),
+                    "flaky": s.flaky(false).is_some() || s.flaky(true).is_some(),
                     "last_main_pass": s.main_cs,
                     "prefixes": prefixes.iter().take(20).map(|(p, [runs, failures])| json!({ "prefix": p, "runs": runs, "failures": failures })).collect::<Vec<_>>(),
                 })

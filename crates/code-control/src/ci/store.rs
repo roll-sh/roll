@@ -12,12 +12,13 @@ pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS ci_results (
     repo_id TEXT NOT NULL,
     check_name TEXT NOT NULL,
+    landing INTEGER NOT NULL,
     inputs TEXT NOT NULL,
     tree TEXT NOT NULL,
     changeset TEXT NOT NULL,
     stage TEXT NOT NULL,
     at INTEGER NOT NULL,
-    PRIMARY KEY (repo_id, check_name, inputs)
+    PRIMARY KEY (repo_id, check_name, landing, inputs)
 );
 CREATE INDEX IF NOT EXISTS ci_results_at ON ci_results (repo_id, at);
 CREATE TABLE IF NOT EXISTS ci_history (
@@ -44,6 +45,9 @@ CREATE TABLE IF NOT EXISTS ci_counters (
 /// A pass kept for reuse.
 #[derive(Clone, Debug)]
 pub struct Pass {
+    /// From a run that decides a landing (the merge queue, the default branch), not a change
+    /// head's: only these may stand for one.
+    pub landing: bool,
     /// The root tree it ran on (git tree id).
     pub tree: String,
     pub changeset: String,
@@ -72,13 +76,15 @@ pub struct Counters {
 }
 
 impl Db {
-    pub(crate) fn ci_pass(&self, repo: &str, check: &str, inputs: &str, newer_than: i64) -> Result<Option<Pass>> {
+    /// The newest pass on these inputs since `newer_than`; with `landing_only`, only a landing's.
+    pub(crate) fn ci_pass(&self, repo: &str, check: &str, inputs: &str, newer_than: i64, landing_only: bool) -> Result<Option<Pass>> {
         Ok(self
             .sql()
             .query_row(
-                "SELECT tree, changeset, stage, at FROM ci_results WHERE repo_id = ? AND check_name = ? AND inputs = ? AND at >= ?",
-                params![repo, check, inputs, newer_than],
-                |r| Ok(Pass { tree: r.get(0)?, changeset: r.get(1)?, stage: r.get(2)?, at: r.get(3)? }),
+                "SELECT tree, changeset, stage, at, landing FROM ci_results WHERE repo_id = ? AND check_name = ? AND inputs = ? AND at >= ? AND landing >= ? \
+                 ORDER BY landing DESC, at DESC LIMIT 1",
+                params![repo, check, inputs, newer_than, landing_only as i64],
+                |r| Ok(Pass { tree: r.get(0)?, changeset: r.get(1)?, stage: r.get(2)?, at: r.get(3)?, landing: r.get::<_, i64>(4)? != 0 }),
             )
             .optional()?)
     }
@@ -87,9 +93,9 @@ impl Db {
     pub(crate) fn put_ci_pass(&self, repo: &str, check: &str, inputs: &str, p: &Pass, older_than: i64) -> Result<()> {
         Ok(self.write(|c| {
             c.execute(
-                "INSERT INTO ci_results (repo_id, check_name, inputs, tree, changeset, stage, at) VALUES (?, ?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT (repo_id, check_name, inputs) DO UPDATE SET tree = excluded.tree, changeset = excluded.changeset, stage = excluded.stage, at = excluded.at",
-                params![repo, check, inputs, p.tree, p.changeset, p.stage, p.at],
+                "INSERT INTO ci_results (repo_id, check_name, landing, inputs, tree, changeset, stage, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (repo_id, check_name, landing, inputs) DO UPDATE SET tree = excluded.tree, changeset = excluded.changeset, stage = excluded.stage, at = excluded.at",
+                params![repo, check, p.landing as i64, inputs, p.tree, p.changeset, p.stage, p.at],
             )?;
             c.execute("DELETE FROM ci_results WHERE repo_id = ? AND at < ?", params![repo, older_than])?;
             Ok(())
