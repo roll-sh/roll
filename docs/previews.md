@@ -4770,7 +4770,8 @@ runs, from the parent's statistics, in the settings, `roll preview subset --esti
 
 Landed from it: CI into a private preview by its own OIDC token, `bypass_issuers` verified by
 `roll-oidc` with the shared-issuer rule, never on a fork's preview (#1652; roll apps' `pv-` gate
-takes `access.bypass_issuers` once their side lands, and previews sends it only then); and
+takes `access.bypass_issuers` too, since roll apps' #1704, its default rule pinned to GitHub's ids
+as exact claims since #1710); and
 `roll preview notes --post` and `--reply` (#1665); open notes holding a change (#1694: `notes:
 check | required`, shaped like `visual_review`); a masked key's rule carried to the columns whose
 foreign keys reference it, so every key holds on a masked branch (#1678); and each preview's own
@@ -4827,20 +4828,42 @@ Railway, PlanetScale, Supabase, Tonic and Neosync. No high-severity bug. Its fin
 roll apps' or pg-control's to fix are told to them (a preview's deploys skipping `release_after`,
 apps' `leader_of` waiting on pushes only; the masks' salt, landed above).
 
-1. **roll search called in process** (#1668, after roll search's #1656).
-2. **A subset's size before it runs**, in progress: an estimate (`reltuples` and the rules' shares) in the
-   settings and `roll preview subset --dry-run`, before the 10-million-row cap fails it (Tonic,
-   Neosync).
+Landed from it as well: a subset's size before it runs, from the parent's statistics alone
+(`POST …/subset-estimate`, the settings' "Estimate its size", `roll preview subset --estimate`,
+roll MCP's `previews_subset_estimate`) (#1765).
+
+Ranked again on 2026-12-04, early morning, after a twenty-second review: everything since the
+twenty-first, with #1773. Three of its four bugs are in #1737's holds; one is in #1719's
+mentions. Its finding that is the dashboard's (session replays under its enforced CSP) is taken
+here at the dashboard thread's choice: replays carry their styles inline.
+
+1. **Required rules that hold from a change's first head, at its head, and let go when previews
+   are off** (security, twenty-second review), in progress: `visual` and `notes` aren't required
+   until the preview has computed them, so a change whose preview is still comparing lands; an
+   acceptance at one head counts at the next; a change made before previews' first pass has no
+   hold; turning previews off or deleting the project leaves every held change held for good (only
+   the operator's admin token lands past); a repo on two projects' canvases flips its hold each pass.
+2. **Mentions only of the project's members, and previews mail with an off switch** (twenty-second
+   review), in progress: a mention reaches roll's instance admins from any project and says which
+   handles are admins; there's no per-person setting and no one-click unsubscribe (Vercel's and
+   Netlify's comments have both).
+3. **A session replay that carries its styles inline** (for the dashboard's enforced CSP, which
+   waits on it), in progress: the replay frame loads the preview origin's stylesheets and fonts by
+   URL, which the policy refuses; inlined at record time (fonts as `data:`), it also replays a
+   preview that's asleep or gone.
 
 Blocked on other threads or unowned:
 
-1. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
+1. **roll search called in process** (#1668, after roll search's #1656): as roll's own work
+   (`search_control::audit::InProcess`), so search audits previews' calls as `roll` and drops its
+   loopback rule, with roll apps' one line in `apps.rs`.
+2. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
-2. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
+3. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
    refuses to delete a bucket that has branches). Search's landed, on roll search's reset from a
    copy (#1149).
-3. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
-4. **Previews for the members thread's next products**: search is a member product (#808).
+4. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
+5. **Previews for the members thread's next products**: search is a member product (#808).
     Checked on 2026-11-27: a member's previews of a project with a cluster keep their role (the
     data sheet is `reveal`, and a search branch answers 409 there; mask suggestions read only
     clusters the project trusts, which every member role reads; the columns are read as the
@@ -4858,7 +4881,7 @@ Blocked on other threads or unowned:
     That isn't worth it while previews' own routes cover what members need.
 
     roll apps follows once its routes become member routes.
-5. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
+6. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
     through overlay volumes; recovery to a time seconds old (unowned).
 
 Not to build: more lab checks on the first page (each adds noise to every pull request), or a
