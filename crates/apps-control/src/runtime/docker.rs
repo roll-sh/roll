@@ -1652,6 +1652,38 @@ impl Runtime for Docker {
         Ok(made)
     }
 
+    /// The layer cache's endpoint on this host's loopback (rolld's S3 listener): a relay on the
+    /// node's build network answers for it (`roll-layers-<home>`, one per rolld on the host, as
+    /// its proxy's relay is), through a link's socket, so the builder dials it straight. Only a
+    /// port one of roll's own listeners answers (`Links::allowing`). Anything else (a public
+    /// endpoint) goes through the build's proxy as it is.
+    async fn reach_from_build(&self, egress: &super::BuildEgress, url: &str) -> anyhow::Result<(String, Option<String>)> {
+        let parsed = url::Url::parse(url).context("the layer cache's endpoint")?;
+        let loopback = match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain(d)) => d == "localhost",
+            None => false,
+        };
+        if !loopback {
+            return Ok((url.to_string(), None));
+        }
+        let links = self.links.as_ref().ok_or_else(|| anyhow::anyhow!("this Docker has no relays (remote, macOS or ROLL_APPS_LINK_RELAY=0)"))?;
+        anyhow::ensure!(egress.network == OPEN_BUILD_NETWORK, "only the node's build network reaches the layer cache");
+        let port = parsed.port_or_known_default().ok_or_else(|| anyhow::anyhow!("the layer cache's endpoint has no port"))?;
+        links.reach(url);
+        anyhow::ensure!(links.serves(port), "port {port} isn't one of roll's own listeners");
+        let key = open_build_key(&self.scratch);
+        let alias = format!("roll-layers-{}", key.rsplit('-').next().unwrap_or(&key));
+        let name = super::egress::relay_name(&key, &format!("layers-{port}"));
+        // As the proxy's relay is labelled, so a dead home's goes with its (`drop_dead_relays`).
+        let args = super::links::relay_args_as(&name, OPEN_BUILD_NETWORK, &alias, port, &links.socket_dir(port), "egress");
+        run_relay(&name, &args).await.map_err(|e| e.context("the layer cache's relay"))?;
+        let mut reached = parsed.clone();
+        reached.set_host(Some(&alias)).context("the layer cache's relay")?;
+        Ok((reached.as_str().trim_end_matches('/').to_string(), Some(alias)))
+    }
+
     async fn remove_build_egress(&self, project: &str) {
         // Each builder's container and its cache go with it (`buildx rm`), then the closed
         // builds' network with its relay. The node's build network stays.
@@ -2123,13 +2155,18 @@ fn buildkitd_config() -> String {
 
 /// The builder on a build's network, made once for `proxy` (BuildKit pulls base images and
 /// fetches URLs through it too), its cache bounded ([`buildkitd_config`]); one for an older
-/// proxy address, or made before its cache was bounded (no `env.ROLL_CACHE`), goes.
-async fn isolated_builder(egress: &super::BuildEgress) -> anyhow::Result<()> {
+/// proxy address, or made before its cache was bounded (no `env.ROLL_CACHE`), goes. `direct`:
+/// a host BuildKit dials itself, not through the proxy (the layer cache's relay), which a builder
+/// made without it is made again for.
+async fn isolated_builder(egress: &super::BuildEgress, direct: Option<&str>) -> anyhow::Result<()> {
     let wanted = format!("env.HTTPS_PROXY={}", egress.proxy);
     let bounded = format!("env.ROLL_CACHE={BUILDER_CACHE}");
     if let Ok(info) = docker(&["buildx", "inspect", &egress.builder]).await {
         // `Driver Options: … env.HTTPS_PROXY="http://…"`.
-        if info.contains(&format!("env.HTTPS_PROXY=\"{}\"", egress.proxy)) && info.contains(&format!("env.ROLL_CACHE=\"{BUILDER_CACHE}\"")) {
+        if info.contains(&format!("env.HTTPS_PROXY=\"{}\"", egress.proxy))
+            && info.contains(&format!("env.ROLL_CACHE=\"{BUILDER_CACHE}\""))
+            && direct.is_none_or(|d| info.contains(&format!("env.NO_PROXY=\"{d}\"")))
+        {
             return Ok(());
         }
         let _ = docker(&["buildx", "rm", "-f", &egress.builder]).await;
@@ -2141,7 +2178,11 @@ async fn isolated_builder(egress: &super::BuildEgress) -> anyhow::Result<()> {
     let net = format!("network={}", egress.network);
     let http = format!("env.HTTP_PROXY={}", egress.proxy);
     let image = format!("image={BUILDKIT_IMAGE}");
-    let args = ["buildx", "create", "--name", &egress.builder, "--driver", "docker-container", "--driver-opt", &net, "--driver-opt", &wanted, "--driver-opt", &http, "--driver-opt", &bounded, "--driver-opt", &image, "--buildkitd-config", &config_path];
+    let mut args = vec!["buildx", "create", "--name", &egress.builder, "--driver", "docker-container", "--driver-opt", &net, "--driver-opt", &wanted, "--driver-opt", &http, "--driver-opt", &bounded, "--driver-opt", &image, "--buildkitd-config", &config_path];
+    let no_proxy = direct.map(|d| format!("env.NO_PROXY={d}"));
+    if let Some(n) = &no_proxy {
+        args.extend(["--driver-opt", n]);
+    }
     match docker(&args).await {
         Ok(_) => Ok(()),
         Err(e) if e.to_string().contains("existing instance") => Ok(()),
@@ -2318,10 +2359,25 @@ impl Builder for DockerBuilder {
             // variables every package manager reads, BuildKit pulls and fetches through it, and
             // the image is loaded into the daemon's after.
             Some(e) => {
-                isolated_builder(e).await?;
+                isolated_builder(e, job.remote_layers.as_ref().and_then(|r| r.direct.as_deref())).await?;
                 cmd.args(["buildx", "build", "--builder", &e.builder, "--load", "--progress", "plain", "--file"]).arg(&dockerfile);
                 for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
                     cmd.arg("--build-arg").arg(format!("{k}={}", e.proxy));
+                }
+                // The project's layers in roll storage, read first and written after (every
+                // layer, `mode=max`; a failed write fails nothing). The session reaches the CLI
+                // only in its environment (buildx hands it to BuildKit with the cache's
+                // attributes), never in argv.
+                if let Some(r) = &job.remote_layers {
+                    let g = &r.grant;
+                    let at = |names: &str| format!("type=s3,endpoint_url={},use_path_style=true,region={},bucket={},prefix={},name={names}", g.endpoint, g.region, g.bucket, g.prefix);
+                    for name in &r.import {
+                        cmd.arg("--cache-from").arg(at(name));
+                    }
+                    if !r.export.is_empty() {
+                        cmd.arg("--cache-to").arg(format!("{},mode=max,ignore-error=true", at(&r.export.join(";"))));
+                    }
+                    cmd.env("AWS_ACCESS_KEY_ID", &g.access_key_id).env("AWS_SECRET_ACCESS_KEY", &g.secret_access_key).env("AWS_SESSION_TOKEN", &g.session_token);
                 }
             }
             // Only where the runtime has no egress proxies (a remote daemon, macOS,
@@ -2385,6 +2441,10 @@ impl Builder for DockerBuilder {
     }
 
     fn shares_caches(&self) -> bool {
+        true
+    }
+
+    fn takes_remote_layers(&self) -> bool {
         true
     }
 

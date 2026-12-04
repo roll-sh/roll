@@ -2236,6 +2236,7 @@ async fn a_build_reaches_public_hosts_and_nothing_of_the_hosts_or_a_private_netw
             layers: None,
             egress: Some(egress.clone()),
             priority: true,
+            remote_layers: None,
         }
     };
     // Each private address straight out (`-Y off`) and through the proxy, then a public one.
