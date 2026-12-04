@@ -3398,6 +3398,7 @@ previews are listed once those products are on.
 | `apps_events` | What happened to services, in order after a cursor. | `GET /v1/apps/events` |
 | `apps_list_variables` | An environment's variables, values masked. | `GET /v1/apps/services/{service}/environments/{env}/variables` |
 | `apps_set_variables` | Set or unset an environment's variables, or copy some from another (`copy_from` with `copy`; reveal on that environment too). `seal` hides values for good, `files` keeps some as files in the instances, `runtime_only` keeps some out of builds. Production is a "deploy" action. | `PATCH /v1/apps/services/{service}/environments/{env}/variables` |
+| `apps_move_variables` | Move an environment's plain variables into the service's own roll secrets folder, `/services/<service id>`, as the caller (a change request where approval is needed). Refused, nothing changes. Production is a "deploy" action. | `POST /v1/apps/services/{service}/environments/{env}/variables/move` |
 | `apps_diff_environments` | How an environment differs from another: variables missing, extra or different (names only; `differ` needs reveal on both) and settings with the body that matches each. | `GET /v1/apps/services/{service}/environments/{env}/diff` |
 | `apps_fetch` | One of an environment's pages as roll reads it, past its gate (to check what was just deployed): status, a few headers, the body as text. | `GET /v1/apps/services/{service}/environments/{env}/fetch` |
 | `apps_advice` | What an environment's last week says about its settings, each with the settings body that acts on it. | `GET /v1/apps/services/{service}/environments/{env}/advice` |
@@ -3603,8 +3604,12 @@ those rows and a product's own tests can't see a gap in them (roll apps' #1296 r
 production on `admin` alone, fixed before it merged). Decided 2026-11-28: `/v1/code/mcp` takes
 bearer tokens only, a session cookie ignored (docs/code/mcp.md, "Connect"); people reach roll
 code's tools through `/v1/mcp?toolsets=code`, where their session decides through roll's gate.
+Naming (2026-12-04 review): a token is a grant's secret, a connection is an OAuth client's grant;
+each page uses those words when it's next touched. Storage's routes are one nested service on
+rolld's side, decided by its prefix row; the S3 requests inside are S3's own (IAM), not the
+catalogue's.
 
-1. **The approved upstreams as a private MCP Registry** (the registry's v0 API, GitHub Copilot's
+1. **The approved upstreams as a private MCP Registry** (in progress, `feat/mcp-private-registry`; the registry's v0 API, GitHub Copilot's
    "Registry only" policy, Docker's catalogue, Cloudflare's portals): `GET
    /v1/mcp/registry/v0/servers` lists the gateway upstreams the caller may reach as registry
    entries that point at roll's gateway URL, so an organisation's clients (Copilot, VS Code) can be
@@ -3612,18 +3617,19 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    caller's grant reaches, no credential and no upstream URL (the entry's remote is roll's
    gateway). It's a deployment's own list for its members; listing roll itself in the public
    registry stays the user's decision (item 14).
-2. **Audit export over OTLP** (AgentCore's observability, Teleport's and Datadog's audit
+2. **Audit export over OTLP** (in progress, `feat/access-otlp-sink`; AgentCore's observability, Teleport's and Datadog's audit
    forwarding, the OpenTelemetry GenAI conventions): an audit sink of kind `otlp` sends each row
    as an OTLP/HTTP log record (`service.name=roll`, the row's fields as attributes, its chain
    `seq` and `hash`), through `roll_net::PublicOnly` with the existing sinks' cursor, batches and
    retries. Decided 2026-12-04 (safest): the same fields as the JSON sink and nothing more (no
    arguments, no answers); the collector's headers (its key) are sealed as a sink's secret is and
    never returned.
-3. **Small fixes from the 2026-12-04 review:** the guardrail list's Remove button shows for
-   admins only (others got a 403 on click); rolld/tests/auth.rs's loose checks made exact
-   (`starts_with` matches, a duplicate `/v1/apps/hooks` line, storage's nested routes); one name
-   for each thing across docs/mcp.md, docs/permissions.md and the dashboard (a token is a grant's
-   secret, a connection is an OAuth client's grant).
+3. **Machine clients a shared issuer now refuses, found before CI breaks** (after roll secrets'
+   #1823: CircleCI and Bitbucket Pipelines are shared issuers in roll-oidc, as GitHub, GitLab and
+   Azure Pipelines are). A trusted machine client registered against one with a subject that names
+   no one project or repository is refused at its next login; `security_checkup` names it first, on
+   roll-oidc's own rule (`open_to_others` and its issuer normalization), never a copy. Decided
+   2026-12-04 (safest): refuse at login and report, never grandfather a broad subject.
 4. **Requiring DPoP, a deployment policy** (RFC 9449; the binding offered to every client
    landed 2026-12-03, docs/permissions.md, "DPoP: tokens bound to a key"). An admin's policy
    (`dpop_required`) refuses a token request without a proof, and the protected resource metadata
