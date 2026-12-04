@@ -698,13 +698,21 @@ pub trait Source: Send + Sync {
     async fn report(&self, preview: &Preview, settings: &crate::Settings);
     /// The preview is gone; `teardown`: what the project's teardown said when it failed.
     async fn forget(&self, preview: &Preview, teardown: Option<&str>);
-    /// The project's rules that keep `change` from landing (`required`, [`Settings::required_rules`];
-    /// none: nothing does): they hold it whether it has a preview or not, so taking the preview
-    /// away never switches them off. Told once per change of them.
+    /// Project `project`'s rules that keep a change from landing (`required`,
+    /// [`Settings::required_rules`]; none: nothing does, as with previews off or the project
+    /// gone) on the repos it stands for (`repos`; any other repo it held is let go): they hold
+    /// every change of them from its first head, whether it has a preview or not, so taking the
+    /// preview away never switches them off. Each project tells only its own; a change is held
+    /// by every project's. Cheap to repeat.
     ///
     /// [`Settings::required_rules`]: crate::Settings::required_rules
-    async fn hold(&self, _change: &str, _rules: &[String]) -> anyhow::Result<()> {
+    async fn hold(&self, _project: &str, _repos: &[String], _rules: &[String]) -> anyhow::Result<()> {
         Ok(())
+    }
+    /// The projects whose rules [`Source::hold`] holds some repo's changes by: the sweep lets go
+    /// of those whose previews are off or whose project went, whichever node told them.
+    async fn held_projects(&self) -> anyhow::Result<Vec<String>> {
+        Ok(Vec::new())
     }
     /// What a Git URL service's preview (no roll code change) says on its repository: the
     /// `roll/preview` status and the pull request's comment, as a roll code change's preview
