@@ -7674,8 +7674,9 @@ async fn run_env(c: &Client<'_>, at: &At, r: &Run, held: &mut Option<Value>) -> 
     let v = match (read, &r.fallback) {
         (Ok(Ok(v)), _) => v,
         // Refused (a revoked token, no such environment): never the fallback.
-        (Ok(Err((status, message))), _) if !status.is_server_error() => bail!("{message}"),
-        (Ok(Err((_, message))), None) => bail!("{message}"),
+        // As the status it was, so a watch can tell its token refused (`refused_ends_watch`).
+        (Ok(Err((status, message))), _) if !status.is_server_error() => return Err(crate::ApiStatus { status, message, code: None }.into()),
+        (Ok(Err((status, message))), None) => return Err(crate::ApiStatus { status, message, code: None }.into()),
         (Err(e), None) => return Err(e),
         (Err(e), Some(_)) if !no_answer(&e) => return Err(e),
         // No answer, or rolld failing: start from the last values fetched, saying so.
