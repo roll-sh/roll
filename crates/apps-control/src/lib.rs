@@ -962,7 +962,8 @@ impl ResolvedVars {
     fn secrets_shown(&self, sealed: bool) -> Shown {
         let mut shown = Shown::default();
         for (k, v) in &self.vars {
-            if self.sources.get(k) != Some(&"secret") || (!sealed && self.sealed.contains(k)) {
+            // A Postgres URL's parts aren't keys of roll secrets: the URL they come from is asked.
+            if self.sources.get(k) != Some(&"secret") || (!sealed && self.sealed.contains(k)) || self.derived.contains(k) {
                 continue;
             }
             match (self.ref_texts.contains_key(k), self.in_folder.contains(k)) {
