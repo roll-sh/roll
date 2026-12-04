@@ -141,6 +141,11 @@ pub struct Docker {
     /// `sh.roll.apps.home=<dir>` on every network it makes: this home's, told from another
     /// rolld's on the same host (and pruned at start when nothing is on them).
     home_label: String,
+    /// Where each sandbox's traffic counter writes ([`super::flows`]): `<dir>/<instance>/`.
+    /// Kept across restarts, as the helpers are.
+    flows_dir: PathBuf,
+    /// The counter's image is being pulled (once, off any instance's path).
+    flows_pulling: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The label naming the rolld home a network was made by.
@@ -182,6 +187,11 @@ async fn docker_logs_tail(name: &str) -> String {
     let words: Vec<String> = out.split_whitespace().map(|w| if w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '/' && c != '=').len() >= 43 { "[redacted]".to_string() } else { w.to_string() }).collect();
     let line = words.join(" ");
     line.chars().take(300).collect()
+}
+
+/// The traffic counter in `instance`'s sandbox ([`super::flows`]).
+pub fn flows_name(instance: &str) -> String {
+    format!("{instance}-flows")
 }
 
 /// The waker in `instance`'s sandbox: it listens on the app's port while the app is stopped,
@@ -252,6 +262,7 @@ impl Docker {
                             if let Err(e) = engine.create(&waker_name(&spec.name), &waker_config(spec, &sandbox)).await {
                                 tracing::debug!(instance = %spec.name, error = %e, "apps: no waker; private callers can't wake it");
                             }
+                            self.create_flows(engine, spec, &sandbox).await;
                             return Ok(());
                         }
                         Err(e) => {
@@ -402,7 +413,62 @@ impl Docker {
         let ingress = relay.then(|| super::ingress::Ingress::new(scratch.with_file_name("ingress")));
         let home_label = format!("{HOME_LABEL}={}", scratch.parent().unwrap_or(&scratch).display());
         let networks = super::subnets::NETWORKS;
-        Docker { known: Mutex::new(Known::default()), scratch, engine, netns, links, egress, ingress, oci_runtime, metadata: Arc::new(Mutex::new(MetadataEndpoint::Unchecked)), networks, home_label }
+        let flows_dir = scratch.with_file_name("flows");
+        Docker { known: Mutex::new(Known::default()), scratch, engine, netns, links, egress, ingress, oci_runtime, metadata: Arc::new(Mutex::new(MetadataEndpoint::Unchecked)), networks, home_label, flows_dir, flows_pulling: Arc::default() }
+    }
+
+    /// Whether web instances get a traffic counter in their sandbox ([`super::flows`]): with
+    /// sandboxes and the Engine API, unless `ROLL_APPS_FLOWS=0`.
+    fn flows_on(&self) -> bool {
+        self.netns && self.engine.is_some() && shares_netns(self.oci_runtime.as_deref()) && std::env::var("ROLL_APPS_FLOWS").map_or(true, |v| v != "0")
+    }
+
+    /// `instance`'s counter's directory, made for it: `0733` (its root, with no capability to
+    /// override permissions, writes and renames there) under a `0700` one only rolld enters.
+    fn flows_dir_for(&self, instance: &str) -> std::io::Result<PathBuf> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.flows_dir)?;
+        let d = self.flows_dir.join(instance);
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::DirBuilder::new().mode(0o733).create(&d)?;
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o733))?;
+        Ok(d)
+    }
+
+    /// The traffic counter in a new web instance's sandbox: made now, started off the
+    /// instance's path. Its image not here yet: pulled once in the background, and this
+    /// instance goes uncounted. Never fails the instance.
+    async fn create_flows(&self, engine: &Engine, spec: &InstanceSpec, sandbox: &str) {
+        if !self.flows_on() {
+            return;
+        }
+        let dir = match self.flows_dir_for(&spec.name) {
+            Ok(d) => d,
+            Err(e) => return tracing::warn!(instance = %spec.name, error = %e, "apps: no traffic counter (its directory)"),
+        };
+        let name = flows_name(&spec.name);
+        match engine.create(&name, &flows_config(spec, sandbox, &dir)).await {
+            Ok(_) => {
+                let engine = engine.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = engine.start(&name).await {
+                        tracing::debug!(name, error = %e, "apps: the traffic counter didn't start");
+                    }
+                });
+            }
+            Err(e) if e.to_string().contains("No such image") => {
+                if !self.flows_pulling.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let pulling = self.flows_pulling.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = docker_within(&["pull", "-q", super::flows::IMAGE], Some(Duration::from_secs(600))).await {
+                            tracing::warn!(error = %e, "apps: the traffic counter's image didn't pull");
+                        }
+                        pulling.store(false, std::sync::atomic::Ordering::SeqCst);
+                    });
+                }
+            }
+            Err(e) => tracing::debug!(instance = %spec.name, error = %e, "apps: no traffic counter"),
+        }
     }
 
     /// Its networks' subnets from `pool` (`ROLL_APPS_NETWORKS`) instead of `10.252.0.0/16`.
@@ -1128,10 +1194,11 @@ impl Runtime for Docker {
             args.extend(sidecars.iter().map(String::as_str));
             let _ = docker(&args).await;
         }
-        let _ = docker(&["rm", "-f", "-v", name, &waker_name(name), &sandbox_name(name)]).await;
+        let _ = docker(&["rm", "-f", "-v", name, &waker_name(name), &flows_name(name), &sandbox_name(name)]).await;
         if let Some(i) = &self.ingress {
             i.forget(&sandbox_name(name));
         }
+        let _ = std::fs::remove_dir_all(self.flows_dir.join(name));
         let mut k = self.known.lock();
         k.containers.remove(name);
         k.sandboxes.remove(name);
@@ -1162,6 +1229,39 @@ impl Runtime for Docker {
         // Not marked (an earlier process put it to sleep): from now on.
         let mark = k.marks.entry(name.to_string()).or_insert(now);
         std::mem::replace(mark, now) < now
+    }
+
+    fn counts_flows(&self) -> bool {
+        self.flows_on()
+    }
+
+    async fn flows(&self, name: &str) -> Option<Vec<super::flows::PeerFlow>> {
+        use std::io::Read;
+        if !self.flows_on() {
+            return None;
+        }
+        let mut buf = Vec::new();
+        std::fs::File::open(self.flows_dir.join(name).join(super::flows::FILE)).ok()?.take(super::flows::MAX_FILE).read_to_end(&mut buf).ok()?;
+        super::flows::parse(&buf)
+    }
+
+    async fn addresses(&self, network: &str) -> HashMap<std::net::IpAddr, (String, String)> {
+        let Some(engine) = &self.engine else { return HashMap::new() };
+        let role = format!("{LABEL}.role");
+        let env = format!("{LABEL}.env");
+        let mut by = HashMap::new();
+        for (labels, ips) in engine.on_network(network).await.unwrap_or_default() {
+            // An instance, worker, cron run or job (no role), or a web instance's sandbox, which
+            // holds its address; never a relay, proxy, peer or helper.
+            if !labels.get(&role).is_none_or(|r| r == "network") {
+                continue;
+            }
+            let (Some(service), Some(env)) = (labels.get(LABEL), labels.get(&env)) else { continue };
+            for ip in ips {
+                by.insert(ip, (service.clone(), env.clone()));
+            }
+        }
+        by
     }
 
     async fn private_peers(&self, name: &str) -> Option<u32> {
@@ -1847,6 +1947,35 @@ fn sandbox_config(spec: &InstanceSpec, host_port: Option<u16>, extra: &[(u16, u1
     config
 }
 
+/// The traffic counter's container ([`super::flows`]), in the sandbox's network namespace:
+/// `NET_ADMIN` there and no other capability, as root (nft needs it), a read-only root, its
+/// directory the only thing it writes, 32 MiB and a tenth of a CPU. Labelled as its instance's
+/// (`.of`), so it goes with it.
+fn flows_config(spec: &InstanceSpec, sandbox: &str, dir: &std::path::Path) -> serde_json::Value {
+    use serde_json::json;
+    let ports: Vec<u16> = spec.port.into_iter().chain(spec.ports.iter().copied()).collect();
+    json!({
+        "Image": super::flows::IMAGE,
+        "Entrypoint": ["sh", "-c"],
+        "Cmd": [super::flows::script(&ports)],
+        "Labels": { LABEL: spec.service, format!("{LABEL}.env"): spec.env, format!("{LABEL}.role"): "flows", format!("{LABEL}.of"): spec.name },
+        "HostConfig": {
+            "NetworkMode": format!("container:{sandbox}"),
+            "Binds": [format!("{}:{}", dir.display(), super::flows::MOUNT)],
+            "Memory": 32i64 << 20,
+            "MemorySwap": 32i64 << 20,
+            "NanoCpus": 100_000_000i64,
+            "PidsLimit": 8,
+            "SecurityOpt": ["no-new-privileges"],
+            "CapDrop": ["ALL"],
+            "CapAdd": ["NET_ADMIN"],
+            "ReadonlyRootfs": true,
+            "RestartPolicy": {"Name": "no"},
+            "LogConfig": {"Type": "none", "Config": {}},
+        },
+    })
+}
+
 /// The waker's container, in the sandbox's network: busybox's `nc` listens once on the app's
 /// port (accepting closes its listener, so the app can bind while the caller is held), waits up
 /// to a minute for the app to listen, then joins the caller to it. Nothing else: no host, no
@@ -1881,7 +2010,7 @@ fn waker_config(spec: &InstanceSpec, sandbox: &str) -> serde_json::Value {
 const LISTED: &str = "{{.Names}} {{.Label \"sh.roll.apps.role\"}}";
 
 fn listed(out: anyhow::Result<String>) -> Vec<String> {
-    out.map(|s| s.lines().filter_map(|l| l.split_once(' ').map_or(Some(l), |(n, role)| (role.trim() != "sidecar").then_some(n))).filter(|n| !n.is_empty()).map(str::to_string).collect()).unwrap_or_default()
+    out.map(|s| s.lines().filter_map(|l| l.split_once(' ').map_or(Some(l), |(n, role)| (!matches!(role.trim(), "sidecar" | "flows")).then_some(n))).filter(|n| !n.is_empty()).map(str::to_string).collect()).unwrap_or_default()
 }
 
 /// A sidecar's container: its own image, command, settings and size, in `holder`'s network

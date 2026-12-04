@@ -877,6 +877,31 @@ CREATE TABLE IF NOT EXISTS route_metrics_hourly (
     p95_ms REAL NOT NULL,
     PRIMARY KEY (service, env, route, hour)
 ) WITHOUT ROWID;
+-- Traffic between services (flows.rs): what `peer` (a service on the same private network, so
+-- of the same project and environment) sent `service`'s instances in `env` and got back, by
+-- minute, counted where it was called; rolled up into hours as `metrics` is.
+CREATE TABLE IF NOT EXISTS traffic_metrics (
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    peer TEXT NOT NULL,
+    minute INTEGER NOT NULL,
+    conns INTEGER NOT NULL,
+    bytes_in INTEGER NOT NULL,
+    bytes_out INTEGER NOT NULL,
+    resets INTEGER NOT NULL,
+    PRIMARY KEY (service, env, peer, minute)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS traffic_metrics_hourly (
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    peer TEXT NOT NULL,
+    hour INTEGER NOT NULL,
+    conns INTEGER NOT NULL,
+    bytes_in INTEGER NOT NULL,
+    bytes_out INTEGER NOT NULL,
+    resets INTEGER NOT NULL,
+    PRIMARY KEY (service, env, peer, hour)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS usage (
     service TEXT NOT NULL,
     env TEXT NOT NULL,
@@ -5952,8 +5977,57 @@ impl Store {
             )?;
             c.execute("DELETE FROM route_metrics WHERE minute < ?", [before_minute])?;
             c.execute("DELETE FROM route_metrics_hourly WHERE hour < ?", [before_minute / 60 - HOURS_KEPT])?;
+            // Traffic between services, the same way (every column a count).
+            c.execute(
+                "INSERT INTO traffic_metrics_hourly (service, env, peer, hour, conns, bytes_in, bytes_out, resets) \
+                 SELECT service, env, peer, minute / 60, SUM(conns), SUM(bytes_in), SUM(bytes_out), SUM(resets) FROM traffic_metrics WHERE minute < ? GROUP BY service, env, peer, minute / 60 \
+                 ON CONFLICT (service, env, peer, hour) DO UPDATE SET conns = traffic_metrics_hourly.conns + excluded.conns, bytes_in = traffic_metrics_hourly.bytes_in + excluded.bytes_in, \
+                 bytes_out = traffic_metrics_hourly.bytes_out + excluded.bytes_out, resets = traffic_metrics_hourly.resets + excluded.resets",
+                [before_minute],
+            )?;
+            c.execute("DELETE FROM traffic_metrics WHERE minute < ?", [before_minute])?;
+            c.execute("DELETE FROM traffic_metrics_hourly WHERE hour < ?", [before_minute / 60 - HOURS_KEPT])?;
             Ok(())
         })
+    }
+
+    /// Traffic minutes of `service` in `env` from its peers, added to what a minute has (a
+    /// minute written again keeps both halves).
+    pub fn put_traffic_minutes(&self, service: &str, env: &str, rows: &[crate::flows::TrafficRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.db.write(|c| {
+            for r in rows {
+                c.execute(
+                    "INSERT INTO traffic_metrics (service, env, peer, minute, conns, bytes_in, bytes_out, resets) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+                     ON CONFLICT (service, env, peer, minute) DO UPDATE SET conns = traffic_metrics.conns + excluded.conns, bytes_in = traffic_metrics.bytes_in + excluded.bytes_in, \
+                     bytes_out = traffic_metrics.bytes_out + excluded.bytes_out, resets = traffic_metrics.resets + excluded.resets",
+                    params![service, env, r.peer, r.minute, r.conns as i64, r.bytes_in as i64, r.bytes_out as i64, r.resets as i64],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// What `service`'s peers sent it since `since_minute`, summed by (environment, peer): its
+    /// minutes, and the hours they were rolled up into.
+    pub fn traffic_to(&self, service: &str, since_minute: i64) -> Result<Vec<(String, String, [u64; 4])>> {
+        let mut by: std::collections::BTreeMap<(String, String), [u64; 4]> = std::collections::BTreeMap::new();
+        for (table, unit, since) in [("traffic_metrics", "minute", since_minute), ("traffic_metrics_hourly", "hour", since_minute / 60)] {
+            let rows = self.db.query(
+                &format!("SELECT env, peer, SUM(conns), SUM(bytes_in), SUM(bytes_out), SUM(resets) FROM {table} WHERE service = ? AND {unit} >= ? GROUP BY env, peer"),
+                params![service, since],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, [r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?])),
+            )?;
+            for (env, peer, n) in rows {
+                let e = by.entry((env, peer)).or_default();
+                for (a, b) in e.iter_mut().zip(n) {
+                    *a += b.max(0) as u64;
+                }
+            }
+        }
+        Ok(by.into_iter().map(|((env, peer), n)| (env, peer, n)).collect())
     }
 
     /// Routes' minutes (`route` its label: `POST /api/checkout`), added to what a minute has (a

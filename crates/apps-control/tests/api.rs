@@ -12529,3 +12529,44 @@ async fn a_projects_audit_log_has_every_services_changes_and_its_own() {
     let (_, other) = call(&w.api, "GET", "/v1/apps/projects/elsewhere/activity", None).await;
     assert_eq!(other, json!([]));
 }
+
+/// Traffic between services (Railway's network flows): what an instance's network counted from
+/// each peer address becomes an edge from the service at that address to the instance's, only
+/// what grew between reads, by minute; an address of another project's service (which its
+/// private network can't carry) or of anything else never becomes one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_between_a_projects_services_are_edges_of_its_traffic() {
+    use apps_control::runtime::flows::PeerFlow;
+    let w = world().await;
+    let (api, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
+    let (web, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let (api, web) = (api["id"].as_str().unwrap().to_string(), web["id"].as_str().unwrap().to_string());
+    let other = w.ws.create("", "elsewhere", "", None).unwrap().id;
+    let (st, spy) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": other, "name": "spy", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{spy}");
+    let spy = spy["id"].as_str().unwrap().to_string();
+    let mut name = None;
+    for _ in 0..200 {
+        name = w.fake.instances(&api).into_iter().find(|(_, _, st)| *st == FakeState::Running).map(|(n, _, _)| n);
+        if name.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let name = name.expect("api runs");
+    let net = w.fake.spec(&name).unwrap().network.expect("on the project's network");
+    let (web_ip, spy_ip, host_ip) = ("10.252.0.5".parse().unwrap(), "10.252.0.6".parse().unwrap(), "10.252.0.1".parse().unwrap());
+    w.fake.set_address(&net, web_ip, &web, "production");
+    w.fake.set_address(&net, spy_ip, &spy, "production");
+    let flow = |peer, conns, bytes_in, bytes_out, resets| PeerFlow { peer, conns, bytes_in, bytes_out, resets };
+    w.fake.set_flows(&name, vec![flow(web_ip, 3, 1200, 5400, 0), flow(spy_ip, 9, 900, 900, 9), flow(host_ip, 7, 700, 700, 0)]);
+    w.apps.sample_flows().await;
+    w.fake.set_flows(&name, vec![flow(web_ip, 5, 2000, 9000, 1), flow(spy_ip, 12, 1200, 1200, 9), flow(host_ip, 8, 800, 800, 0)]);
+    w.apps.sample_flows().await;
+    w.apps.flush_meters(true).await;
+    let (st, t) = call(&w.api, "GET", &format!("/v1/apps/projects/{}/traffic", w.project), None).await;
+    assert_eq!((st, &t["counted"]), (StatusCode::OK, &json!(true)), "{t}");
+    assert_eq!(t["edges"], json!([{ "from": web, "to": api, "environment": "production", "conns": 5, "bytes_in": 2000, "bytes_out": 9000, "resets": 1 }]), "{t}");
+    let (_, theirs) = call(&w.api, "GET", &format!("/v1/apps/projects/{other}/traffic"), None).await;
+    assert_eq!(theirs["edges"], json!([]), "{theirs}");
+}

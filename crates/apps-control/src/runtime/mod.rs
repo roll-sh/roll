@@ -15,6 +15,7 @@ pub mod ingress;
 pub mod engine;
 pub mod fake;
 pub mod fargate;
+pub mod flows;
 pub mod links;
 pub mod netns;
 pub mod scan;
@@ -230,6 +231,24 @@ pub trait Runtime: Send + Sync {
     /// when it's about to sleep.
     async fn private_peers(&self, _name: &str) -> Option<u32> {
         None
+    }
+    /// Whether this runtime counts the traffic between a project's services ([`flows`]). Where
+    /// it doesn't (Fargate, Docker without network sandboxes), nothing is shown rather than a
+    /// count that misses calls.
+    fn counts_flows(&self) -> bool {
+        false
+    }
+    /// What each peer address sent the instance's ports and got back, counted in its network
+    /// namespace since its helper started (cumulative: the caller takes differences). None when
+    /// it isn't counted (no sandbox, no helper, or nothing written yet).
+    async fn flows(&self, _name: &str) -> Option<Vec<flows::PeerFlow>> {
+        None
+    }
+    /// Who holds each address on `network` now: the service and environment of its instances
+    /// (a web instance's sandbox), workers, cron runs and jobs. Addresses of anything else there
+    /// (the host, relays, proxies, peers) aren't in it.
+    async fn addresses(&self, _network: &str) -> std::collections::HashMap<std::net::IpAddr, (String, String)> {
+        std::collections::HashMap::new()
     }
     /// Whether [`Runtime::suspend`] freezes (Docker's pause) rather than stops.
     fn can_suspend(&self) -> bool;
