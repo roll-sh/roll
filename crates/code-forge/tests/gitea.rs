@@ -238,17 +238,17 @@ async fn answers_map_to_what_the_caller_does_next() {
     m.on("GET /api/v1/repos/acme/a500", 500, json!({"message": "boom"}));
     m.on_with("GET /api/v1/repos/acme/huge", 200, vec![], vec![b' '; MAX_BODY + 1]);
     let c = client(&m);
-    let get = |name: &str| c.repository(&RepoPath(format!("acme/{name}")));
+    let path = |name: &str| RepoPath(format!("acme/{name}"));
 
-    assert!(matches!(get("a401").await, Err(ForgeError::Unauthorized)));
-    assert!(matches!(get("a404").await, Err(ForgeError::NotFound)));
-    assert!(matches!(get("a429").await, Err(ForgeError::RateLimited { retry_after: Some(d) }) if d == Duration::from_secs(30)));
-    match get("a422").await {
+    assert!(matches!(c.repository(&path("a401")).await, Err(ForgeError::Unauthorized)));
+    assert!(matches!(c.repository(&path("a404")).await, Err(ForgeError::NotFound)));
+    assert!(matches!(c.repository(&path("a429")).await, Err(ForgeError::RateLimited { retry_after: Some(d) }) if d == Duration::from_secs(30)));
+    match c.repository(&path("a422")).await {
         Err(e @ ForgeError::Refused { status: 422, .. }) => assert!(!e.to_string().contains(TOKEN) && !format!("{e:?}").contains(TOKEN), "{e:?}"),
         other => panic!("{other:?}"),
     }
-    assert!(matches!(get("a500").await, Err(e @ ForgeError::Transient(_)) if e.retryable()));
-    assert!(matches!(get("huge").await, Err(ForgeError::Invalid(_))));
+    assert!(matches!(c.repository(&path("a500")).await, Err(e @ ForgeError::Transient(_)) if e.retryable()));
+    assert!(matches!(c.repository(&path("huge")).await, Err(ForgeError::Invalid(_))));
 
     // Nothing listening: a network error, retried.
     let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
