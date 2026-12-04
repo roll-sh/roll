@@ -2661,6 +2661,12 @@ async fn a_fresh_builder_reads_the_projects_layers_from_roll_storage() {
     let (writing, _, _) = build(true).await;
     let held = cache.objects(&project).await.unwrap();
     assert!(held.iter().any(|o| o.key == format!("{project}/manifests/{service}.production")) && held.iter().any(|o| o.key.starts_with(&format!("{project}/blobs/"))), "{held:?}");
+    // Past any bound, what a build in progress imports stays whole: the layers its manifests
+    // name, as BuildKit wrote them, are every layer there.
+    let reading = apps_control::layer_cache::Use { reading: apps_control::deploy::layer_manifests(&service, "production", false).0.into_iter().collect(), ..Default::default() };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    LayerCache::new(st.control(), st.s3.clone()).with_max_bytes(1).evict(&project, now, &reading).await.unwrap();
+    assert_eq!(cache.objects(&project).await.unwrap(), held, "a build's manifests and layers stay");
     fresh().await;
     let (warm, log, secrets) = build(true).await;
     // The download step's result comes from roll storage (its last step's layers too, pulled

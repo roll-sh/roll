@@ -435,7 +435,8 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   off. A single node keeps only its builders' own caches, as before. CodeBuild already shares its
   layers in the service's registry.
   - **Where the layers are**: in one bucket roll owns, `roll-apps-build-layers`, in the
-    operator's account. It's made once; a tenant's bucket of that name is never used. Each
+    operator's account. It's made once. Names starting `roll-apps-` are reserved for that account
+    (`validate::new_bucket_name`), so no tenant can take the name first. Each
     project has its own prefix (`<project>/blobs/`, `<project>/manifests/`) and never shares
     layers with another project, so a poisoned layer can't reach another tenant. A build reads
     its environment's manifest, then its service's. A lasting environment's build writes both; a
