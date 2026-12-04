@@ -68,6 +68,7 @@ pub mod stdio;
 pub use ema::{Enterprise, EnterpriseRefusal, IdJag, IdJagAsk};
 pub use health::Counts;
 pub use hook::REDACTED;
+pub use recording::WITHHELD;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{Extensions, StatusCode};
@@ -1116,7 +1117,7 @@ async fn call_seen(g: &Gateway, id: String, tool: String, ext: &Extensions, body
         },
     }
     // The upstream's hook, when it has one, sees the call before it's sent ([`hook`]).
-    let hooked = hook::Call { up: &up, kind: "tool", name: &pin.name, method: "tools/call", arguments: &arguments, ext: &ext };
+    let hooked = hook::Call { up: &up, kind: "tool", name: &pin.name, method: "tools/call", arguments: &arguments, ext: &ext, person: lane.person.is_some() };
     *seen = recording::Seen::of(&hooked);
     if let Err(r) = g.hook_before(&hooked).await {
         return Ok(*r);
@@ -1974,7 +1975,7 @@ impl Gateway {
         // The upstream's hook, when it has one, sees what's sent first and the answer after
         // ([`hook`]), as for a tool's call; for a prompt or a resource what's sent is the request's
         // `params`.
-        let hooked = hook::Call { up, kind: what, name: &item.name, method, arguments: &params, ext };
+        let hooked = hook::Call { up, kind: what, name: &item.name, method, arguments: &params, ext, person: lane.person.is_some() };
         *seen = recording::Seen::of(&hooked);
         self.hook_before(&hooked).await?;
         self.screen_arguments(&hooked).await;
