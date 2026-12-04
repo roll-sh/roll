@@ -1997,6 +1997,10 @@ export interface LogDrain {
   metrics?: boolean;
   /** A search drain's metrics data stream (`metrics-roll.apps.otel-<namespace>`), once it has one. */
   metrics_stream?: string;
+  /** A search drain's only: the roll search cluster it writes to (the `search` it was made with). */
+  cluster?: string;
+  /** A search drain's only: its logs data stream (`logs-roll.apps-<namespace>`). */
+  stream?: string;
   /** Only in the answer that made it. */
   secret?: string;
 }
