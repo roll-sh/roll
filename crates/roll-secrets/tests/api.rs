@@ -3527,6 +3527,20 @@ async fn a_certificate_sync_pushes_a_pki_keys_certificate_on_issue_and_each_rota
         assert!(!everything.contains(line), "a private key in the audit or events");
     }
 
+    // A sensitive key's private key never leaves through a certificate sync: not through a sibling
+    // that shares its credential, nor through a forced run of a sync on the key itself.
+    let key_link = json!({ "kind": "pki", "ref": ca["id"], "field": "private_key", "mode": "managed", "options": { "names": "api.svc.internal", "rotate_days": 7 } });
+    api.ok(Method::PUT, "/environments/production/secrets/TLS_KEY", Some(json!({ "link": key_link }))).await;
+    let on_key = api.ok(Method::POST, "/syncs", Some(sync("production", json!(["TLS_KEY"])))).await;
+    api.ok(Method::PUT, "/environments/production/secrets/TLS_KEY", Some(json!({ "tags": ["sensitive"] }))).await;
+    let (s, e) = api.call(Method::POST, "/syncs", Some(sync("production", json!(["TLS_CERT"])))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().contains("TLS_KEY, which is sensitive"), "{s} {e}");
+    let pushed = pushes().len();
+    for sync in [id.as_str(), on_key["id"].as_str().unwrap()] {
+        api.call(Method::POST, &format!("/syncs/{sync}/run"), None).await;
+    }
+    assert_eq!(pushes().len(), pushed, "neither run sent the certificate");
+
     // Deleting it with remove=true deletes the certificate at the target first; while the target
     // refuses (in use), the sync stays with its error.
     api.certs.in_use.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -8304,6 +8318,22 @@ async fn a_sync_made_from_an_admins_session_acts_as_them_and_stops_when_theyre_d
     let found = api.ok(Method::GET, "/health", None).await;
     let flagged: std::collections::BTreeSet<&str> = found.as_array().unwrap().iter().filter(|f| f["issue"] == "operator_made").map(|f| f["key"].as_str().unwrap()).collect();
     assert_eq!(flagged, std::collections::BTreeSet::from([old["id"].as_str().unwrap(), old_share["id"].as_str().unwrap()]), "{found}");
+
+    // A member who made one as the project's admin, demoted to developer (who still reveals
+    // staging): it stops, as an export does, since making it takes admin.
+    let (_, team) = api.as_ada(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "team" }))).await;
+    let p = team["id"].as_str().unwrap().to_string();
+    let at = |rest: &str| format!("/v1/secrets/projects/{p}{rest}");
+    api.ok(Method::PUT, &at("/environments/staging/secrets/PLATFORM_TOKEN"), Some(json!({ "value": "tok_1" }))).await;
+    api.join(&p, "cat", "admin", None).await;
+    let (s, cats) = api.signed_in("cat", false, Method::POST, &at("/syncs"), Some(json!({ "environment": "staging", "kind": "fake", "target": { "name": "z", "token_key": "PLATFORM_TOKEN" } }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{cats}");
+    assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p}/members/usr_cat"), Some(json!({ "role": "developer" }))).await.0, StatusCode::OK);
+    api.ok(Method::PUT, &at("/environments/staging/secrets/A"), Some(json!({ "value": "3" }))).await;
+    api.secrets.sweep().unwrap();
+    let listed = api.ok(Method::GET, &at("/syncs"), None).await;
+    let theirs = listed["syncs"].as_array().unwrap().iter().find(|x| x["id"] == cats["id"]).unwrap().clone();
+    assert!(theirs["error"].as_str().unwrap_or_default().contains("may no longer admin"), "{theirs}");
 }
 
 /// An answer as the request's page makes it: each value sealed to the request's public key.
