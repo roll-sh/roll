@@ -14,7 +14,7 @@ import { Table2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { appsApi, formatMs, type Analytics, type CspReports, type Deployment, type Metrics as MetricsData, type RouteStat, type RouteStats, type Span, type TraceSummary, type Vital, type VitalName, type Vitals, type AppMetrics, type AppSeries, type ErrorGroup, type SplitStat, type InstanceSeries, type SloIndicator, type SloReport } from "@/lib/apps-api";
 import { formatBytes } from "@/lib/roll-api";
-import { btn, Connecting, CopyButton, panel, useCopy } from "../ui";
+import { btn, Connecting, CopyButton, LoadError, panel, useCopy } from "../ui";
 import { usePageVisible } from "./live";
 import { ProfilesPanel } from "./profiles";
 import { clock, message, since } from "./shared";
@@ -718,13 +718,18 @@ function Routes({ stats }: { stats: RouteStats }) {
   );
 }
 
+const INSTANCES_SHOWN = 20;
+
 /** Each instance's own CPU and memory over the last hour (Railway's per replica): now, the
  *  hour's peak, and its line. Against its limits when they're known. */
 function Instances({ rows, cpus, memoryMb }: { rows: InstanceSeries[]; cpus?: number; memoryMb?: number }) {
   const last = <T,>(v: T[]) => v[v.length - 1];
+  const [all, setAll] = useState(false);
+  const shown = all ? rows : rows.slice(0, INSTANCES_SHOWN);
   return (
     <section className={`${panel} overflow-hidden`} aria-label="By instance">
       <p className="border-b border-line px-4 py-2.5 text-[12px] text-muted">CPU and memory by instance, the last hour</p>
+      <div className="scroll-fade-x overflow-x-auto">
       <table className="w-full font-mono text-[11.5px] tabular-nums">
         <thead className="text-left text-subtle">
           <tr>
@@ -736,7 +741,7 @@ function Instances({ rows, cpus, memoryMb }: { rows: InstanceSeries[]; cpus?: nu
           </tr>
         </thead>
         <tbody>
-          {rows.slice(0, 20).map((r) => {
+          {shown.map((r) => {
             const pct = (c: number) => (cpus ? `${Math.round((c / cpus) * 100)}%` : cores(c));
             const mem = (b: number) => (memoryMb ? `${formatBytes(b)} (${Math.round((b / (memoryMb * 1048576)) * 100)}%)` : formatBytes(b));
             return (
@@ -759,6 +764,12 @@ function Instances({ rows, cpus, memoryMb }: { rows: InstanceSeries[]; cpus?: nu
           })}
         </tbody>
       </table>
+      </div>
+      {rows.length > INSTANCES_SHOWN && (
+        <button type="button" className="w-full border-t border-line px-4 py-2 text-left text-[12px] text-muted hover:text-fg" aria-expanded={all} onClick={() => setAll((a) => !a)}>
+          {all ? `Show the first ${INSTANCES_SHOWN}` : `and ${rows.length - INSTANCES_SHOWN} more`}
+        </button>
+      )}
     </section>
   );
 }
@@ -775,6 +786,7 @@ function Splits({ stats }: { stats: RouteStats }) {
       {parts.map((p) => (
         <div key={p.title} className="min-w-0 border-line md:[&:not(:first-child)]:border-l">
           <p className="border-b border-line px-4 py-2.5 text-[12px] text-muted">{p.title}, the last hour</p>
+          <div className="scroll-fade-x overflow-x-auto">
           <table className="w-full font-mono text-[11.5px] tabular-nums">
             <thead className="text-left text-subtle">
               <tr>
@@ -799,6 +811,7 @@ function Splits({ stats }: { stats: RouteStats }) {
               ))}
             </tbody>
           </table>
+          </div>
         </div>
       ))}
     </section>
@@ -842,6 +855,10 @@ export function MetricsTab({
   const span = size * (raw?.step ?? 1);
   const per = span === 1 ? "min" : span === 60 ? "hour" : span % 60 === 0 ? `${span / 60} h` : `${span} min`;
   const [error, setError] = useState<string | null>(null);
+  // The panels' reads that failed on the last round: [what, why].
+  const [sideErrors, setSideErrors] = useState<[string, string][]>([]);
+  const [poke, setPoke] = useState(0);
+  const retry = () => setPoke((n) => n + 1);
   const [table, setTable] = useState(false);
   const { copied, copy } = useCopy();
   const scrape = appsApi.prometheusUrl(service, env);
@@ -859,20 +876,28 @@ export function MetricsTab({
     let timer: ReturnType<typeof setTimeout>;
     const load = async () => {
       try {
-        // The deploys only mark the charts: metrics still show without them.
+        // The charts show without the panels' reads; a panel whose read failed is named under
+        // them with a Retry, never left out as if it had nothing to show.
+        const failed = new Map<string, string>();
+        const side = <T,>(what: string, p: Promise<T>) =>
+          p.catch((e: unknown) => {
+            failed.set(what, message(e));
+            return null;
+          });
         const [next, deps, byRoute, seen, traced, measured, own, errs, slo, blocked] = await Promise.all([
           appsApi.metrics(service, env, range.minutes),
-          appsApi.deploys(service, env).catch(() => null),
-          appsApi.routes(service, env).catch(() => null),
-          appsApi.analytics(service, env, Math.min(Math.max(range.minutes, 60), 10_080)).catch(() => null),
-          appsApi.traces(service, env, Math.min(Math.max(range.minutes, 5), 10_080)).catch(() => null),
-          appsApi.vitals(service, env, Math.min(Math.max(range.minutes, 60), 10_080)).catch(() => null),
-          appsApi.appMetrics(service, env, Math.min(Math.max(range.minutes, 5), 10_080)).catch(() => null),
-          appsApi.errors(service, env, Math.min(Math.max(range.minutes, 5), 10_080)).catch(() => null),
-          appsApi.slo(service, env).catch(() => null),
-          appsApi.cspReports(service, env, Math.min(Math.max(range.minutes, 60), 10_080)).catch(() => null),
+          side("deploy marks", appsApi.deploys(service, env)),
+          side("routes", appsApi.routes(service, env)),
+          side("visitors", appsApi.analytics(service, env, Math.min(Math.max(range.minutes, 60), 10_080))),
+          side("traces", appsApi.traces(service, env, Math.min(Math.max(range.minutes, 5), 10_080))),
+          side("speed", appsApi.vitals(service, env, Math.min(Math.max(range.minutes, 60), 10_080))),
+          side("app metrics", appsApi.appMetrics(service, env, Math.min(Math.max(range.minutes, 5), 10_080))),
+          side("errors", appsApi.errors(service, env, Math.min(Math.max(range.minutes, 5), 10_080))),
+          side("the error budget", appsApi.slo(service, env)),
+          side("CSP reports", appsApi.cspReports(service, env, Math.min(Math.max(range.minutes, 60), 10_080))),
         ]);
         if (alive) {
+          setSideErrors([...failed]);
           setM(next);
           if (deps) setDeploys(deps);
           if (byRoute) setRoutes(byRoute);
@@ -881,8 +906,8 @@ export function MetricsTab({
           if (measured) setSpeed(measured);
           if (own) setAppMetrics(own);
           if (errs) setErrorGroups(errs.groups);
-          setBudget(slo);
-          setCsp(blocked);
+          if (!failed.has("the error budget")) setBudget(slo);
+          if (!failed.has("CSP reports")) setCsp(blocked);
           setError(null);
         }
       } catch (e) {
@@ -896,7 +921,7 @@ export function MetricsTab({
       alive = false;
       clearTimeout(timer);
     };
-  }, [service, env, visible, range]);
+  }, [service, env, visible, range, poke]);
 
   const marks = useMemo(() => (m ? deployMarks(deploys, m.minutes, size) : []), [deploys, m, size]);
   const ink = "var(--soft)";
@@ -936,11 +961,12 @@ export function MetricsTab({
     ];
   }, [m, range, per, memoryMb, maxInstances, latencyTarget]);
 
-  if (error && !m) return <p className="text-[13px] text-danger">Metrics didn't load: {error}</p>;
+  if (error && !m) return <LoadError what="metrics" error={error} onRetry={retry} className="" />;
   if (!m) return <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading metrics…" /></div>;
 
   return (
     <div className="space-y-3">
+      {error && <LoadError what="the latest metrics" error={error} onRetry={retry} className="" />}
       <div className="flex items-center justify-between">
         <p className="text-[12px] text-subtle">
           {span === 1 ? "Per minute" : span === 60 ? "Per hour" : span % 60 === 0 ? `Per ${span / 60} hours` : `Per ${span} minutes`}, the last {range.label}. Asleep minutes are zeros: nothing ran.
@@ -1021,6 +1047,7 @@ export function MetricsTab({
           {marks.length > 6 && <p className="mt-0.5">and {marks.length - 6} earlier (the table marks them)</p>}
         </div>
       )}
+      {sideErrors.length > 0 && <LoadError what={sideErrors.map(([w]) => w).join(", ")} error={sideErrors[0][1]} onRetry={retry} className="" />}
       {budget?.slo && <Budget r={budget} />}
       {routes && <Routes stats={routes} />}
       {routes && <Splits stats={routes} />}

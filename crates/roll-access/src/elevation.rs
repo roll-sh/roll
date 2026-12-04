@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 /// A person's session as the evaluator decides it: the grant (standing rules and live
 /// elevations'), the standing rules alone, and each elevation's rules with its approval and end.
+#[derive(Clone)]
 pub struct Session {
     pub grant: roll_auth::Grant,
     pub standing: Arc<Scope>,
@@ -206,13 +207,7 @@ impl Access {
     pub(crate) fn decide_elevation(&self, id: &str, approve: bool, by: &str, reason: Option<&str>) -> Result<Approval> {
         // Counted and started in one write over the approvals as they were read: another one
         // landing in between has the count taken again, never short.
-        for _ in 0..5 {
-            match self.decide_elevation_once(id, approve, by, reason) {
-                Err(Error::Code(_, "moved", _)) => continue,
-                r => return r,
-            }
-        }
-        Err(Error::Conflict("the elevation's approvals kept changing: try again".into()))
+        crate::counted_again(|| self.decide_elevation_once(id, approve, by, reason))
     }
 
     fn decide_elevation_once(&self, id: &str, approve: bool, by: &str, reason: Option<&str>) -> Result<Approval> {

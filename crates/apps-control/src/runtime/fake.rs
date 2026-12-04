@@ -52,6 +52,9 @@ struct FakeInstance {
     /// An app that listens elsewhere: its port held, bound but not listening, so a connection is
     /// refused and no other test's server on this machine can be handed the port and answer.
     reserved: Option<tokio::net::TcpSocket>,
+    /// When its process last started (unix ms), as `docker inspect`'s `State.StartedAt` says;
+    /// [`Fake::age`] moves it back.
+    started_at: Option<i64>,
 }
 
 #[derive(Default)]
@@ -231,6 +234,16 @@ impl Fake {
         let mut v: Vec<_> = self.instances.lock().values().filter(|i| i.spec.service == service).map(|i| (i.spec.name.clone(), i.spec.deployment.clone(), i.state)).collect();
         v.sort();
         v
+    }
+
+    /// Make `service`'s instances' processes look started `d` earlier than they were (what a
+    /// restarted rolld reads when it adopts them).
+    pub fn age(&self, service: &str, d: Duration) {
+        for i in self.instances.lock().values_mut().filter(|i| i.spec.service == service) {
+            if let Some(t) = i.started_at.as_mut() {
+                *t -= d.as_millis() as i64;
+            }
+        }
     }
 
     /// The app breaks while it runs: every path answers 500 from now on, its port still open.
@@ -563,7 +576,7 @@ impl Runtime for Fake {
         }
         let mut m = self.instances.lock();
         anyhow::ensure!(!m.contains_key(&spec.name), "{} exists", spec.name);
-        m.insert(spec.name.clone(), FakeInstance { spec: spec.clone(), state: FakeState::Created, server: None, addr: None, extra: HashMap::new(), udp: None, reserved: None, exited: watch::channel(None).0, killed: Default::default() });
+        m.insert(spec.name.clone(), FakeInstance { spec: spec.clone(), state: FakeState::Created, server: None, addr: None, extra: HashMap::new(), udp: None, reserved: None, exited: watch::channel(None).0, killed: Default::default(), started_at: None });
         Ok(())
     }
 
@@ -787,6 +800,7 @@ impl Runtime for Fake {
         let i = m.get_mut(name).expect("exists");
         i.state = FakeState::Running;
         i.addr = addr;
+        i.started_at = Some(chrono::Utc::now().timestamp_millis());
         i.exited.send_replace(None);
         Ok(addr)
     }
@@ -974,8 +988,8 @@ impl Runtime for Fake {
         let m = self.instances.lock();
         let i = m.get(&spec.name).filter(|i| i.spec.deployment == spec.deployment)?;
         match i.state {
-            FakeState::Running => Some(super::Adopted { addr: i.addr, paused: false }),
-            FakeState::Paused => Some(super::Adopted { addr: i.addr, paused: true }),
+            FakeState::Running => Some(super::Adopted { addr: i.addr, paused: false, started_at: i.started_at }),
+            FakeState::Paused => Some(super::Adopted { addr: i.addr, paused: true, started_at: i.started_at }),
             _ => None,
         }
     }

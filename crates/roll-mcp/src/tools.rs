@@ -484,7 +484,7 @@ fn apps_area(method: &str, path: &str) -> Area {
         ["services", "environments", "deploys", "source" | "output"] => "observe",
         ["services"] | ["services", "environments"] | ["projects", "services"] => "configure",
         ["services", "environments", s, ..] => match *s {
-            "analytics" | "app-metrics" | "csp-reports" | "errors" | "logs" | "metrics" | "profiles" | "routes" | "slo" | "traces" | "usage" | "vitals" | "push" | "fetch" | "advice" | "checks" | "silences" => "observe",
+            "analytics" | "app-metrics" | "csp-reports" | "errors" | "logs" | "metrics" | "profiles" | "routes" | "slo" | "traces" | "usage" | "vitals" | "push" | "fetch" | "advice" | "checks" | "silences" | "data-rollback" => "observe",
             "deploys" | "promote" | "redeploy" | "rollback" | "pending" | "diff" | "jobs" | "runs" | "restart" | "sleep" | "wake" | "instances" | "cache" | "sandboxes" => "deploy",
             "private-network" => "configure",
             "visitors" if read => "observe",
@@ -535,6 +535,9 @@ const IDEMPOTENCY: P = P { name: "idempotency_key", ty: Ty::Str, at: At::Header(
 /// Past an environment's deploy freeze: an admin's call (roll-access makes the request `admin` and
 /// binds the header into its approval), audited by roll apps as `freeze.overridden`.
 const OVERRIDE: P = P { name: "override", ty: Ty::Bool, at: At::Header("x-roll-override"), required: false, desc: "Go past the environment's deploy freeze: an admin's call (a token that may only deploy can't), audited" };
+/// A rollback with its data (roll apps' "The data rolled back with the code").
+const DATA_TOO: P = P { name: "data", ty: Ty::Bool, at: At::Body, required: false, desc: "Also rewind the linked roll Postgres and Redis to before the deploy that replaced it, through their own restore routes with your own rights on each: what was written since is gone from them (kept only as a branch or archive). The environment is stopped meanwhile (maintenance, paused, schedules off) and takes no other deploy. Follow it with apps_data_rollback" };
+const DRY_RUN: P = P { name: "dry_run", ty: Ty::Bool, at: At::Body, required: false, desc: "With data: only list each database, the time it would go back to, and whether you may rewind it; nothing changes" };
 const IN_PROJECT: P = P { name: "workspace_project", ty: Ty::Str, at: At::Header("x-roll-project"), required: false, desc: "Workspace project (prj_…) to put the new resource in" };
 
 /// What a call of a tool could need a person for: the actions its route can be decided as (every
@@ -803,6 +806,22 @@ static TOOLS: &[Tool] = &[
         &[breq("method", Ty::Str, "HTTP method, e.g. DELETE"), breq("path", Ty::Str, "The API path, e.g. /v1/projects/prj_x"), b("body", Ty::Obj, "The JSON body, for SQL, Redis or CQL"), b("at", Ty::Str, "Decide it at this time (RFC 3339) instead of now: for rules with hours")],
     ),
     t(
+        "access_simulate",
+        "What would change",
+        "Replay the last days' requests against a proposed change (a token's new rules; the policy's guardrails, what agents ask first or its flow guard; an upstream tool's pinned action) and list each request whose decision would differ: was, would_be (may when it turns on a body or path the log didn't keep) and the rules that decide. Changes nothing; admin only.",
+        "access",
+        "POST",
+        "/v1/access/simulate",
+        &[
+            b("token", Ty::Str, "The token whose rules change (tok_…), with rules"),
+            b("rules", Ty::Arr, "The token's new rules"),
+            b("policy", Ty::Obj, "A policy change: any of its never (guardrails), agents ask (what agents ask a person first) and flow guard fields, each replacing the policy's"),
+            b("upstream", Ty::Obj, "An upstream tool's pin: {id, tool, action} or {id, tool, constraints: true}"),
+            b("days", Ty::Int, "Days of requests to replay (1-90; default 7)"),
+            b("max", Ty::Int, "Rows to read at most (default 5,000)"),
+        ],
+    ),
+    t(
         "access_request_access",
         "Ask for access for a while",
         "Ask a person to let this connection do one more thing for a while, saying why: one action on one product (one resource, environment or folder if named) for 15m, 1h, 8h or 1d. Answers the pending approval; wait for it with access_wait_approval, then go on.",
@@ -886,6 +905,7 @@ static TOOLS: &[Tool] = &[
     t("access_list_tokens", "List tokens", "Scoped tokens and OAuth connections you may see: name, rules, expiry, address limits, who made it and when it was last used (never a secret). A person sees their own.", "access", "GET", "/v1/access/tokens", &[q("product", Ty::Str, "Only tokens made for this product"), q("resource", Ty::Str, "Only tokens made for this resource (with product)"), q("kind", Ty::Str, "workload: CI and cluster logins (the latest 500) instead")]),
     t("access_get_token", "Get a token", "One token's rules, expiry, address limits, approvals for a while and last use (never its secret).", "access", "GET", "/v1/access/tokens/{id}", &[req("id", "Token id (tok_…)")]),
     t("access_tighten_token", "Propose narrower rules for a token", "A token's rules narrowed to what its requests used in the last days (never wider): the proposal, what it went by and the rules it's from. Proposing changes nothing; applying it is the operator's (the token's page, or roll token tighten --apply).", "access", "GET", "/v1/access/tokens/{id}/tighten", &[req("id", "Token id (tok_…)"), q("days", Ty::Int, "Days of activity to go by (1-90; default 30)")]),
+    t("access_suspend_token", "Suspend a token", "Stop a token or connection now, keeping everything about it: from its next request it's refused with 401 suspended, until a person resumes it (its page, or roll token resume; never a tool). For one that looks compromised or misbehaves when revoking is too much. Needs admin on access over a token your rules cover, or a token you own or sponsor; the person who answers for it is told.", "access", "POST", "/v1/access/tokens/{id}/suspend", &[req("id", "Token id (tok_…)"), b("note", Ty::Str, "Why, for whoever resumes it (at most 300 characters)")]),
     t("access_token_networks", "Where a token was used from", "The networks (an IPv4 /24 or IPv6 /48) a token was used from, with the first and last time: a leaked token shows up somewhere new.", "access", "GET", "/v1/access/tokens/{id}/networks", &[req("id", "Token id (tok_…)")]),
     // ── the gateway (gateway.rs): its upstreams' own tools are listed from their pins ──
     t("mcp_list_upstreams", "List the MCP servers roll fronts", "The other MCP servers behind this one (roll's gateway) that this connection reaches: each one's id, name, origin (scheme, host and port: never a path, which can hold a key), whose credential a call carries (auth: shared is one of the operator's, in the header named, never its value; oauth is each person's own sign-in there), the protocol it spoke, when the operator last reviewed its tools, how many calls a minute the operator lets through to it (limits: calls_per_minute in all, per_caller_per_minute for each caller, null for none; past one a call is a tool error that says when to try again), and the tools pinned for it that this connection's rules reach (tools: each one's name here, listed_as, action, and resource_arg when a call of it is about that argument's value, which a rule can name). For an oauth server, connection is yours: connected, reconnect (it stopped working), or null (not signed in); signing in is the person's, in roll's dashboard (MCP & access), never a tool's. Their tools are listed beside roll's, named after the server: an oauth server's only once you're connected, and one that changed since its review not until the operator reviews it again. A server registered in a workspace project names it (project): that project's members reach it as their role there allows (a viewer calls its read-only tools, a developer also the ones that write, an admin every one).", "mcp", "GET", "/v1/mcp/upstreams", &[q("project", Ty::Str, "Only the servers at home in this workspace project (prj_…)")]),
@@ -1902,7 +1922,9 @@ static TOOLS: &[Tool] = &[
     t("apps_list_forms", "List a site's forms", "A static site's forms with their submission counts and the last one's time (never what people sent; apps_form_submissions reads that).", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/forms", &[SERVICE, ENV]),
     t("apps_form_submissions", "Read form submissions", "What people sent through a site's form, newest first: each submission's id, time and fields. People's own data: every read is audited.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/forms/{form}/submissions", &[SERVICE, ENV, req("form", "Form name"), q("limit", Ty::Int, "At most (1-200, default 50)"), q("before", Ty::Str, "A submission's id: the page after it")]).outside(&["fields"]),
     t("apps_delete_form_submission", "Delete a form submission", "Delete one submission for good (someone asked to be forgotten, or spam). Audited.", "apps", "DELETE", "/v1/apps/services/{service}/environments/{env}/forms/{form}/submissions/{submission}", &[SERVICE, ENV, req("form", "Form name"), req("submission", "Submission id")]),
-    t("apps_rollback", "Roll back a deployment", "Roll an environment back to an earlier deploy, with the variables it went live with (keep_variables: true keeps today's). With no_traffic and variables: a view of that deploy at its own URL with some of the environment's variables given values of its own (another copy of the data), never put live.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/rollback", &[SERVICE, ENV, req("deploy", "Deploy id"), b("keep_variables", Ty::Bool, "Keep the variables as they are now"), b("no_traffic", Ty::Bool, "With variables: a view at its own URL, nothing switches"), b("variables", Ty::Obj, "With no_traffic: {NAME: value} for some of the environment's own variables (sealed, never listed)"), OVERRIDE]),
+    t("apps_rollback", "Roll back a deployment", "Roll an environment back to an earlier deploy, with the variables it went live with (keep_variables: true keeps today's). With no_traffic and variables: a view of that deploy at its own URL with some of the environment's variables given values of its own (another copy of the data), never put live.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/rollback", &[SERVICE, ENV, req("deploy", "Deploy id"), b("keep_variables", Ty::Bool, "Keep the variables as they are now"), b("no_traffic", Ty::Bool, "With variables: a view at its own URL, nothing switches"), b("variables", Ty::Obj, "With no_traffic: {NAME: value} for some of the environment's own variables (sealed, never listed)"), DATA_TOO, DRY_RUN, OVERRIDE])
+    // With data it drops what the databases held since (not only because its action is deploy).
+    .destructive(),
     t("apps_deploy_source", "A deployment's source", "What a folder upload (roll up) deployed, kept until the deployment is pruned: its paths, or with path one's text (UTF-8, at most 1 MiB).", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/source", &[SERVICE, ENV, req("deploy", "The deployment's id (dep_…)"), q("path", Ty::Str, "One file's path in the source")]),
     t("apps_deploy_output", "A static build's files", "What a static build serves (its output), from its site's index: its paths, or with path one's text (UTF-8, at most 1 MiB).", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/output", &[SERVICE, ENV, req("deploy", "The deployment's id (dep_…)"), q("path", Ty::Str, "One file's path in the output")]),
     t("apps_pin_deploy", "Pin a deployment", "Keep a deployment from pruning (its image stays, so rolling back to it stays instant), until unpinned.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/pin", &[SERVICE, ENV, req("deploy", "The deployment's id (dep_…)")]),
@@ -1912,7 +1934,11 @@ static TOOLS: &[Tool] = &[
         ENV,
         b("keep_variables", Ty::Bool, "Keep the variables as they are now"),
         b("from", Ty::Str, "Only while this deploy (the one you saw live) is still what's live and no rollback is on its way: a 409 otherwise, so asking twice walks back once"),
-    ]),
+        DATA_TOO,
+        DRY_RUN,
+    ])
+    .destructive(),
+    t("apps_data_rollback", "Rollback with data: progress", "The environment's newest rollback with its data (apps_rollback with data: true): its state (maintenance, rewinding, deploying, done, failed), each database with the time it went back to and what keeps what it held, and the rollback's deployment.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/data-rollback", &[SERVICE, ENV]),
     t("apps_logs", "Service logs", "Recent logs of a service's environment, or with http its requests (method, path, status, ms): the quickest way to find failing or slow ones.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/logs", &[
         SERVICE,
         ENV,

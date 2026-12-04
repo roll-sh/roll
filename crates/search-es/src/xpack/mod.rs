@@ -86,12 +86,33 @@ pub struct Runtime {
     pub connector_syncs: entsearch::sync::Syncs,
     /// OpenSearch alerting monitors running right now ([`crate::opensearch::alerting::Runs`]).
     pub alerting_runs: crate::opensearch::alerting::Runs,
+    /// Watches running a scheduled execution right now, each a task of its own off the job loop
+    /// (their actions may wait on slow servers).
+    pub watcher_runs: crate::opensearch::alerting::Runs,
     /// What the audit log records, as of a state version ([`security::audit::snapshot`]).
     pub audit: parking_lot::Mutex<Option<(u64, std::sync::Arc<security::audit::Snapshot>)>>,
     /// Chat answers' limits ([`chat::limits`]).
     pub chat: std::sync::Arc<chat::limits::Limiter>,
     /// Provider tokens of completions not metered yet ([`inference::tokens`]).
     pub tokens: std::sync::Arc<inference::tokens::Tokens>,
+    /// What the cluster's notifications may still send ([`crate::notify::Limits`]).
+    pub notify: crate::notify::Limits,
+}
+
+/// Ends the cluster's watch and monitor runs (it's being unloaded: deleted, handed over, capped
+/// or evicted), so none keeps sending or holds the cluster after it's gone; waits a few seconds
+/// for them to let go. Their next fire times were set before they started, so the next owner
+/// doesn't run them twice. Returns how many were ended.
+pub async fn abort_runs(cluster: &crate::Cluster) -> usize {
+    let n = cluster.xpack.watcher_runs.abort_all() + cluster.xpack.alerting_runs.abort_all();
+    if n > 0 {
+        let settled = async {
+            cluster.xpack.watcher_runs.settled().await;
+            cluster.xpack.alerting_runs.settled().await;
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), settled).await;
+    }
+    n
 }
 
 /// The `_nodes` header plus the node, as the cache-clearing APIs answer.

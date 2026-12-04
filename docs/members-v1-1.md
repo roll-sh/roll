@@ -389,7 +389,8 @@ type Elevation = ElevationAsk & {
   and approving it is a 404, until the person confirms it in their own session (one click on the
   Members tab; `POST /v1/access/elevations/{id}/confirm`, which a token, theirs or the operator's,
   can't call). Then it's `pending` and its approvers are mailed. Unconfirmed, it lapses after 15
-  minutes. `access_request` answers with `confirm_url` for the agent to hand its person, and `roll
+  minutes, and a person holds at most 2 unconfirmed (outside the limit of 5). A session's ask
+  never merges into one. `access_request` answers with `confirm_url` for the agent to hand its person, and `roll
   access elevations` prints it. Why: D19 lets an elevation reach `roll login`'s connection, which
   agents often run on, so a prompt-injected agent could otherwise ask, get a busy approver's yes,
   and use it. A session's ask doesn't wait.
@@ -525,7 +526,11 @@ A person who needs those for good needs a role, which a project admin gives.
 - **Anything issued under it ends by `until`.** A dynamic lease or a one-time share made by a
   request carrying `Approved.until` gets a lifetime no longer than `until`. roll secrets clamps
   this when it issues them (new in v1.1; a lease's renewal under a lapsed elevation is refused as
-  any reveal would be). Things the person made under it (an identity, a sync) run at their rights
+  any reveal would be). The end it clamps to is that of the elevation that covers the
+  credential's own environment and action, never another environment's: a request let through
+  by a development elevation that reaches a production credential through a reference ends with
+  production's elevation, and its row names that one. If the person's standing rules reach it,
+  nothing clamps it. Things the person made under it (an identity, a sync) run at their rights
   now (`maker_reaches`), so they stop at the end. The dashboard says so when one is made under an
   elevation: "works until 14:00 unless you hold this role then".
 
@@ -538,7 +543,9 @@ A person who needs those for good needs a role, which a project admin gives.
 - **roll secrets' tamper-evident chain** (docs/secrets.md, "Tamper evidence"): every elevation
   covers secrets (it's a member product), so the outbox calls `Secrets::elevation_changed(project,
   …)`. That writes `elevation.start` and `elevation.end` rows in the project's chain, with who
-  asked, who approved, the role, the environment, `until` and the reason (never a value). Every
+  asked, who approved, the role, the environment, `until` and the reason (never a value). Each is
+  written once: a marker keyed by (elevation, event) in the same write, never a match on the
+  audit text, which quotes the person's reason. Every
   read and write made under it already carries the approval in its row (`Caller::approval`).
 - A refused ask or decision leaves an access audit row. A session's refused request leaves none,
   as in v1.

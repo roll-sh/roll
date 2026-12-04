@@ -7,6 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The TLS provider (ring here; the FIPS one in a FIPS build).
+roll-tls.workspace = true
 anyhow.workspace = true
 axum = { workspace = true, features = ["http2"] }
 base64.workspace = true

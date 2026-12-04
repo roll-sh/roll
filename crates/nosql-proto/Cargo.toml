@@ -8,9 +8,11 @@ publish.workspace = true
 
 [features]
 # The async client (`nosql_proto::client`): the CLI and the differential test harness use it.
-client = ["dep:tokio", "dep:futures", "dep:tokio-rustls", "dep:rustls-native-certs"]
+client = ["dep:tokio", "dep:futures", "dep:tokio-rustls", "dep:rustls-native-certs", "dep:roll-tls"]
 
 [dependencies]
+# The TLS provider (the FIPS one in a FIPS build).
+roll-tls = { workspace = true, optional = true }
 bytes.workspace = true
 thiserror.workspace = true
 lz4_flex.workspace = true

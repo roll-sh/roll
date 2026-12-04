@@ -73,12 +73,12 @@ func (p *rollProvider) Resources(context.Context) []func() resource.Resource {
 		newAppServiceResource, newAppVariableResource, newAppDomainResource, newAppEnvironmentResource, newAppLinkResource, newAppNotificationResource, newAppLogDrainResource,
 		newAppStatusPageResource, newAppRegistryLoginResource, newAppDeployHookResource,
 		newPreviewSettingsResource, newPreviewBypassResource, newPreviewHookResource,
-		newMachineClientResource, newAccessTokenResource, newAccessPolicyResource, newMcpUpstreamResource,
+		newMachineClientResource, newAccessTokenResource, newAccessPolicyResource, newMcpUpstreamResource, newMcpPinsResource, newMcpCurationResource, newMcpHookResource, newMcpRecordingResource,
 		newSearchClusterResource, newSearchKeyResource, newSearchRepoResource, newSearchSynonymsResource, newSearchRulesetResource}
 }
 
 func (p *rollProvider) DataSources(context.Context) []func() datasource.DataSource {
-	return []func() datasource.DataSource{newValuesDataSource, newAppServiceDataSource, newSearchClusterDataSource, newAccessCheckDataSource}
+	return []func() datasource.DataSource{newValuesDataSource, newAppServiceDataSource, newSearchClusterDataSource, newAccessCheckDataSource, newAccessSimulationDataSource}
 }
 
 // EphemeralResources are read for one run and never written to the plan or the state.

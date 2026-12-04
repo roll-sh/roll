@@ -1,12 +1,16 @@
 //! Envelope encryption (docs/secrets.md, "Encryption"): the deployment key (`ROLL_SECRET_KEY`)
 //! derives a key-encryption key, which seals each project's random data key; the data key
 //! encrypts every value with the row it belongs to as associated data.
+//!
+//! The deployment key's, data keys' and values' cryptography goes through [`prim`]: RustCrypto in
+//! an ordinary build, aws-lc's FIPS 140-3 module in a FIPS build (docs/secrets.md, "A FIPS
+//! build"). The X25519 sealed box (`seal_to`) isn't part of it yet: whether a FIPS build keeps it
+//! is an open decision.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
@@ -59,25 +63,25 @@ pub enum CryptoError {
     Open,
 }
 
-fn cipher(key: &[u8]) -> Aes256Gcm {
+/// The sealed box's AES-256-GCM (RustCrypto in every build, for now).
+fn box_cipher(key: &[u8]) -> Aes256Gcm {
     Aes256Gcm::new_from_slice(key).expect("a 32-byte key")
 }
 
-fn seal_raw(c: &Aes256Gcm, aad: &str, msg: &[u8]) -> Vec<u8> {
-    let mut nonce = [0u8; 12];
-    getrandom::fill(&mut nonce).expect("system randomness");
-    let ct = c.encrypt(Nonce::from_slice(&nonce), Payload { msg, aad: aad.as_bytes() }).expect("encrypt");
-    let mut out = nonce.to_vec();
-    out.extend(ct);
-    out
+fn cipher(key: &[u8]) -> prim::Aead {
+    prim::Aead::new(key)
 }
 
-fn open_raw(c: &Aes256Gcm, aad: &str, raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+/// A fresh nonce, then the ciphertext and its tag.
+fn seal_raw(c: &prim::Aead, aad: &str, msg: &[u8]) -> Vec<u8> {
+    c.seal(aad.as_bytes(), msg)
+}
+
+fn open_raw(c: &prim::Aead, aad: &str, raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
     if raw.len() < 12 + 16 {
         return Err(CryptoError::Open);
     }
-    let (nonce, ct) = raw.split_at(12);
-    c.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: aad.as_bytes() }).map(Zeroizing::new).map_err(|_| CryptoError::Open)
+    c.open(aad.as_bytes(), raw).ok_or(CryptoError::Open)
 }
 
 /// AES-256-GCM with a key of the caller's (transit.rs): a random nonce first, `aad` bound in.
@@ -92,8 +96,8 @@ pub(crate) fn open_with(key: &[u8; 32], aad: &str, raw: &[u8]) -> Result<Zeroizi
 /// The key-encryption keys: the current one, and the previous one while data keys are resealed.
 #[derive(Clone)]
 pub struct Keyring {
-    current: Aes256Gcm,
-    previous: Option<Aes256Gcm>,
+    current: prim::Aead,
+    previous: Option<prim::Aead>,
     /// What tells the current key from others without revealing it (a customer-wrapped data key
     /// records which deployment key sealed it inside: kms.rs).
     current_id: String,
@@ -124,31 +128,25 @@ fn kek_id(secret: &str) -> String {
 /// `N` bytes derived from a deployment key under `label`, as hex.
 fn derived_hex<const N: usize>(secret: &str, label: &[u8]) -> String {
     let mut id = [0u8; N];
-    hkdf::Hkdf::<Sha256>::new(Some(b"roll-secrets"), secret.trim().as_bytes()).expand(label, &mut id).expect("at most 8160 bytes");
+    prim::hkdf(Some(b"roll-secrets"), secret.trim().as_bytes(), label, &mut id);
     id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn kek(secret: &str) -> Result<Aes256Gcm, CryptoError> {
+fn kek(secret: &str) -> Result<prim::Aead, CryptoError> {
     let secret = secret.trim();
     if secret.len() < 32 {
         return Err(CryptoError::WeakKey);
     }
     let mut okm = Zeroizing::new([0u8; 32]);
-    hkdf::Hkdf::<Sha256>::new(Some(b"roll-secrets"), secret.as_bytes()).expand(b"kek:v1", okm.as_mut()).expect("32 bytes");
+    prim::hkdf(Some(b"roll-secrets"), secret.as_bytes(), b"kek:v1", okm.as_mut());
     Ok(cipher(okm.as_ref()))
 }
 
 /// The audit chain's MAC key: its own label, so it's no other key.
 fn audit_key(secret: &str) -> Zeroizing<[u8; 32]> {
     let mut okm = Zeroizing::new([0u8; 32]);
-    hkdf::Hkdf::<Sha256>::new(Some(b"roll-secrets"), secret.trim().as_bytes()).expand(b"audit:head:v1", okm.as_mut()).expect("32 bytes");
+    prim::hkdf(Some(b"roll-secrets"), secret.trim().as_bytes(), b"audit:head:v1", okm.as_mut());
     okm
-}
-
-fn mac(key: &[u8; 32], msg: &[u8]) -> Hmac<Sha256> {
-    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("any key length");
-    m.update(msg);
-    m
 }
 
 impl Keyring {
@@ -159,13 +157,13 @@ impl Keyring {
 
     /// The audit chain's head MAC of `msg` (audit.rs), with the current deployment key.
     pub(crate) fn audit_mac(&self, msg: &[u8]) -> String {
-        URL_SAFE_NO_PAD.encode(mac(&self.audit, msg).finalize().into_bytes())
+        URL_SAFE_NO_PAD.encode(prim::hmac(self.audit.as_ref(), msg))
     }
 
     /// Whether `tag` is the current or the previous deployment key's [`Keyring::audit_mac`] of `msg`.
     pub(crate) fn audit_mac_ok(&self, msg: &[u8], tag: &str) -> bool {
         let Ok(tag) = URL_SAFE_NO_PAD.decode(tag) else { return false };
-        std::iter::once(&self.audit).chain(self.audit_previous.as_ref()).any(|k| mac(k, msg).verify_slice(&tag).is_ok())
+        std::iter::once(&self.audit).chain(self.audit_previous.as_ref()).any(|k| prim::hmac_verify(k.as_ref(), msg, &tag))
     }
 
     /// The current deployment key's id.
@@ -197,7 +195,7 @@ impl Keyring {
     /// A fresh data key for `project`, and its sealed form to store.
     pub fn new_dek(&self, project: &str) -> (Dek, String) {
         let mut raw = Zeroizing::new([0u8; 32]);
-        getrandom::fill(raw.as_mut()).expect("system randomness");
+        prim::random(raw.as_mut());
         let sealed = self.seal_dek(project, raw.as_ref());
         (Dek::from_raw(raw.as_ref()), sealed)
     }
@@ -244,7 +242,7 @@ fn dek_aad(project: &str) -> String {
 /// A project's data key, with the fingerprint key derived from it.
 #[derive(Clone)]
 pub struct Dek {
-    cipher: Aes256Gcm,
+    cipher: prim::Aead,
     fp_key: Zeroizing<[u8; 32]>,
 }
 
@@ -257,7 +255,7 @@ impl std::fmt::Debug for Dek {
 impl Dek {
     fn from_raw(raw: &[u8]) -> Dek {
         let mut fp_key = Zeroizing::new([0u8; 32]);
-        hkdf::Hkdf::<Sha256>::new(None, raw).expand(b"roll-secrets:fp:v1", fp_key.as_mut()).expect("32 bytes");
+        prim::hkdf(None, raw, b"roll-secrets:fp:v1", fp_key.as_mut());
         Dek { cipher: cipher(raw), fp_key }
     }
 
@@ -273,9 +271,7 @@ impl Dek {
     /// The first 8 bytes of HMAC-SHA256(fingerprint key, value), as hex: equal values have equal
     /// fingerprints inside one project, and nothing else can be learnt from one.
     pub fn fingerprint(&self, value: &str) -> String {
-        let mut m = <Hmac<Sha256> as Mac>::new_from_slice(self.fp_key.as_ref()).expect("any key length");
-        m.update(value.as_bytes());
-        m.finalize().into_bytes()[..8].iter().map(|b| format!("{b:02x}")).collect()
+        prim::hmac(self.fp_key.as_ref(), value.as_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect()
     }
 }
 
@@ -321,7 +317,7 @@ pub fn seal_to(recipient: &str, context: &str, plain: &[u8]) -> Result<Sealed, S
     hkdf::Hkdf::<Sha256>::new(Some(&salt), shared.as_ref()).expand(b"roll-seal-v1", okm.as_mut()).expect("32 bytes");
     let mut nonce = [0u8; 12];
     getrandom::fill(&mut nonce).expect("system randomness");
-    let ct = cipher(okm.as_ref()).encrypt(Nonce::from_slice(&nonce), Payload { msg: plain, aad: context.as_bytes() }).expect("encrypt");
+    let ct = box_cipher(okm.as_ref()).encrypt(Nonce::from_slice(&nonce), Payload { msg: plain, aad: context.as_bytes() }).expect("encrypt");
     Ok(Sealed { v: 1, epk: URL_SAFE_NO_PAD.encode(epk), nonce: URL_SAFE_NO_PAD.encode(nonce), ct: URL_SAFE_NO_PAD.encode(ct) })
 }
 
@@ -343,7 +339,7 @@ pub fn open_sealed(secret: &[u8; 32], context: &str, b: &Sealed) -> Result<Zeroi
     salt[32..].copy_from_slice(&public);
     let mut okm = Zeroizing::new([0u8; 32]);
     hkdf::Hkdf::<Sha256>::new(Some(&salt), shared.as_ref()).expand(b"roll-seal-v1", okm.as_mut()).expect("32 bytes");
-    cipher(okm.as_ref()).decrypt(Nonce::from_slice(&nonce), Payload { msg: &ct, aad: context.as_bytes() }).map(Zeroizing::new).map_err(|_| bad())
+    box_cipher(okm.as_ref()).decrypt(Nonce::from_slice(&nonce), Payload { msg: &ct, aad: context.as_bytes() }).map(Zeroizing::new).map_err(|_| bad())
 }
 
 /// A box's ephemeral public key, decoded: fresh for every box and bound into its key, so it names
@@ -363,6 +359,126 @@ pub fn keypair() -> (Zeroizing<[u8; 32]>, String) {
 /// The public key of an X25519 secret key, base64url (tests and in-process consumers).
 pub fn public_key(secret: &[u8; 32]) -> String {
     URL_SAFE_NO_PAD.encode(curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(*secret).to_bytes())
+}
+
+/// The primitives the deployment key, data keys and values use: AES-256-GCM (a nonce the module
+/// makes, then the ciphertext and tag), HKDF-SHA256, HMAC-SHA256 and randomness. RustCrypto in an
+/// ordinary build; aws-lc's FIPS 140-3 module in a FIPS build, where AES-GCM's nonce is made
+/// inside the module (FIPS 140-3 IG C.H). The same algorithms and layout: either build opens what
+/// the other sealed.
+mod prim {
+    use zeroize::Zeroizing;
+
+    #[cfg(not(feature = "fips"))]
+    #[derive(Clone)]
+    pub struct Aead(aes_gcm::Aes256Gcm);
+
+    #[cfg(feature = "fips")]
+    #[derive(Clone)]
+    pub struct Aead(std::sync::Arc<aws_lc_rs::aead::RandomizedNonceKey>);
+
+    #[cfg(not(feature = "fips"))]
+    impl Aead {
+        pub fn new(key: &[u8]) -> Aead {
+            use aes_gcm::KeyInit as _;
+            Aead(aes_gcm::Aes256Gcm::new_from_slice(key).expect("a 32-byte key"))
+        }
+
+        pub fn seal(&self, aad: &[u8], msg: &[u8]) -> Vec<u8> {
+            use aes_gcm::aead::{Aead as _, Payload};
+            let mut nonce = [0u8; 12];
+            random(&mut nonce);
+            let ct = self.0.encrypt(aes_gcm::Nonce::from_slice(&nonce), Payload { msg, aad }).expect("encrypt");
+            let mut out = nonce.to_vec();
+            out.extend(ct);
+            out
+        }
+
+        /// `raw`: the nonce, then the ciphertext and tag (at least 28 bytes).
+        pub fn open(&self, aad: &[u8], raw: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+            use aes_gcm::aead::{Aead as _, Payload};
+            let (nonce, ct) = raw.split_at(12);
+            self.0.decrypt(aes_gcm::Nonce::from_slice(nonce), Payload { msg: ct, aad }).ok().map(Zeroizing::new)
+        }
+    }
+
+    #[cfg(feature = "fips")]
+    impl Aead {
+        pub fn new(key: &[u8]) -> Aead {
+            Aead(std::sync::Arc::new(aws_lc_rs::aead::RandomizedNonceKey::new(&aws_lc_rs::aead::AES_256_GCM, key).expect("a 32-byte key")))
+        }
+
+        pub fn seal(&self, aad: &[u8], msg: &[u8]) -> Vec<u8> {
+            let mut ct = msg.to_vec();
+            let nonce = self.0.seal_in_place_append_tag(aws_lc_rs::aead::Aad::from(aad), &mut ct).expect("encrypt");
+            let mut out = nonce.as_ref().to_vec();
+            out.extend(ct);
+            out
+        }
+
+        pub fn open(&self, aad: &[u8], raw: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+            let (nonce, ct) = raw.split_at(12);
+            let nonce = aws_lc_rs::aead::Nonce::try_assume_unique_for_key(nonce).ok()?;
+            let mut buf = Zeroizing::new(ct.to_vec());
+            let len = self.0.open_in_place(nonce, aws_lc_rs::aead::Aad::from(aad), buf.as_mut_slice()).ok()?.len();
+            buf.truncate(len);
+            Some(buf)
+        }
+    }
+
+    /// HKDF-SHA256 into `out`; no salt is RFC 5869's (a hash length of zeros).
+    pub fn hkdf(salt: Option<&[u8]>, ikm: &[u8], info: &[u8], out: &mut [u8]) {
+        #[cfg(not(feature = "fips"))]
+        hkdf::Hkdf::<sha2::Sha256>::new(salt, ikm).expand(info, out).expect("at most 8160 bytes");
+        #[cfg(feature = "fips")]
+        {
+            use aws_lc_rs::hkdf;
+            struct Len(usize);
+            impl hkdf::KeyType for Len {
+                fn len(&self) -> usize {
+                    self.0
+                }
+            }
+            let zeros = [0u8; 32];
+            let info = [info];
+            hkdf::Salt::new(hkdf::HKDF_SHA256, salt.unwrap_or(&zeros)).extract(ikm).expand(&info, Len(out.len())).and_then(|okm| okm.fill(out)).expect("at most 8160 bytes");
+        }
+    }
+
+    pub fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
+        #[cfg(not(feature = "fips"))]
+        {
+            use hmac::Mac as _;
+            let mut m = <hmac::Hmac<sha2::Sha256> as hmac::Mac>::new_from_slice(key).expect("any key length");
+            m.update(msg);
+            m.finalize().into_bytes().into()
+        }
+        #[cfg(feature = "fips")]
+        {
+            let tag = aws_lc_rs::hmac::sign(&aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key), msg);
+            tag.as_ref().try_into().expect("32 bytes")
+        }
+    }
+
+    /// Whether `tag` is `key`'s HMAC-SHA256 of `msg`, in constant time.
+    pub fn hmac_verify(key: &[u8], msg: &[u8], tag: &[u8]) -> bool {
+        #[cfg(not(feature = "fips"))]
+        {
+            use hmac::Mac as _;
+            let mut m = <hmac::Hmac<sha2::Sha256> as hmac::Mac>::new_from_slice(key).expect("any key length");
+            m.update(msg);
+            m.verify_slice(tag).is_ok()
+        }
+        #[cfg(feature = "fips")]
+        aws_lc_rs::hmac::verify(&aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key), msg, tag).is_ok()
+    }
+
+    pub fn random(out: &mut [u8]) {
+        #[cfg(not(feature = "fips"))]
+        getrandom::fill(out).expect("system randomness");
+        #[cfg(feature = "fips")]
+        aws_lc_rs::rand::fill(out).expect("system randomness");
+    }
 }
 
 #[cfg(test)]
@@ -408,6 +524,26 @@ mod tests {
         let from = me.find("fn no_debug_prints_a_credential").unwrap();
         let canary = &me[from..from + me[from..].find("for p in printed").unwrap()];
         roll_debug_scan::check(&src, "debug-no-credential.txt", include_str!("debug-no-credential.txt"), canary);
+    }
+
+    #[test]
+    fn an_ordinary_and_a_fips_build_open_each_others_keys_and_values() {
+        // Sealed by an ordinary build (RustCrypto) under a fake deployment key: a FIPS build
+        // (aws-lc's module) derives the same key id and audit MAC, opens the data key and the value,
+        // and fingerprints the value the same; what it seals opens again.
+        let keys = Keyring::new("fake-deployment-key-for-vectors-0123456789", None).unwrap();
+        assert_eq!((keys.current_id(), keys.audit_mac(b"head").as_str()), ("64bcd3529c36", "yyaf1jhFXBO4HNL6O8BHFx-ktrNHJR_eefPBJWDhhWA"));
+        let (dek, resealed) = keys.open_dek("prj_vector", "v1:SFhD9Tf5tslM82s2qqzoxGhF7uj172OHZ6ehhM9n+/ykN2wdXCbN4MOzuHifhXsTETKSf0FnAqP5mVae").unwrap();
+        assert!(resealed.is_none());
+        let aad = value_aad("prj_vector", "sec_vector", 1);
+        let sealed = STANDARD.decode("YL57p90wcpBA5Bjw8TDg30wZFqnKR9YtiwdHqkGgkZqYMK6VEwDz+IpzxaBY").unwrap();
+        assert_eq!(dek.open(&aad, &sealed).unwrap().expose(), "fake-vector-value");
+        assert_eq!(dek.fingerprint("fake-vector-value"), "8a3418cb879f4a95");
+        assert!(dek.open(&value_aad("prj_vector", "sec_vector", 2), &sealed).is_err());
+        let again = dek.seal(&aad, &Value::new("fake-vector-value"));
+        assert_ne!(again, sealed, "a fresh nonce every time");
+        assert_eq!(dek.open(&aad, &again).unwrap().expose(), "fake-vector-value");
+        assert!(keys.audit_mac_ok(b"head", "yyaf1jhFXBO4HNL6O8BHFx-ktrNHJR_eefPBJWDhhWA"));
     }
 
     #[test]

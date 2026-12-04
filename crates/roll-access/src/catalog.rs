@@ -1300,12 +1300,20 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/access", "access", R, Tgt::AnyGrant),
     row("GET", "/v1/access/catalog", "access", R, Tgt::AnyGrant),
     row("POST", "/v1/access/check", "access", R, Tgt::AnyGrant),
+    // The policy what-if: it replays every grant's recent requests, so it's admin (it changes nothing).
+    row("POST", "/v1/access/simulate", "access", ADMIN, Tgt::Product),
     row("GET", "/v1/access/tokens", "access", R, Tgt::Product),
     row("POST", "/v1/access/tokens", "access", ADMIN, Tgt::Product),
     row("GET", "/v1/access/tokens/{id}", "access", R, Tgt::Product),
     row("PATCH", "/v1/access/tokens/{id}", "access", ADMIN, Tgt::Product),
     row("DELETE", "/v1/access/tokens/{id}", "access", ADMIN, Tgt::Product),
     row("POST", "/v1/access/tokens/{id}/rotate", "access", ADMIN, Tgt::Product),
+    // Sponsors, suspending and access reviews (docs/permissions.md): each route checks who it is
+    // too (an admin, or the person who owns or sponsors the token).
+    row("POST", "/v1/access/tokens/{id}/suspend", "access", ADMIN, Tgt::Product),
+    row("POST", "/v1/access/tokens/{id}/resume", "access", ADMIN, Tgt::Product),
+    row("PUT", "/v1/access/tokens/{id}/sponsor", "access", ADMIN, Tgt::Product),
+    row("POST", "/v1/access/tokens/{id}/confirm", "access", ADMIN, Tgt::Product),
     // Deciding a person's pending token is an admin's (the handler refuses any token).
     row("POST", "/v1/access/tokens/{id}/approve", "access", ADMIN, Tgt::Product),
     row("POST", "/v1/access/tokens/{id}/deny", "access", ADMIN, Tgt::Product),

@@ -98,7 +98,7 @@ fn tls_config(ca: Option<&str>) -> Result<rustls::ClientConfig, String> {
             roots.add(c.map_err(|_| "[ssl_ca] isn't PEM certificates".to_string())?).map_err(|e| format!("[ssl_ca]: {e}"))?;
         }
     }
-    Ok(rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    Ok(rustls::ClientConfig::builder_with_provider(roll_tls::provider(rustls::crypto::ring::default_provider))
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS: {e}"))?
         .with_root_certificates(roots)

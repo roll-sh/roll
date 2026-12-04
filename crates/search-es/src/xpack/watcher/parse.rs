@@ -244,6 +244,14 @@ fn normalize_action_body(ty: &str, body: &Value, previous: Option<&Value>, watch
             http::normalize(body, previous).map(Value::Obj).map_err(wrap)
         }
         "email" => {
+            // Elasticsearch keeps an action's own SMTP password (encrypted, printed redacted);
+            // roll sends only with the account's, sealed as a secure setting, so it never stores
+            // one in a watch.
+            if b.contains_key("password") {
+                return Err(parse_err(format!(
+                    "could not parse [email] action [{watch_id}/{action_id}]. an action's own [password] isn't taken: set the account's [xpack.notification.email.account.<name>.smtp.secure_password]"
+                )));
+            }
             for (aid, a) in b.get("attachments").and_then(Value::as_object).into_iter().flatten() {
                 if let Some(req) = a.pointer(&["http", "request"]) {
                     http::normalize(req, None).map_err(|e| parse_err(format!("could not parse email attachment [{aid}]")).caused_by(e))?;
@@ -364,6 +372,12 @@ fn map_requests(w: &Value, f: &dyn Fn(&Value) -> Value) -> Value {
                 if let Some(wh) = am.get("webhook").map(f) {
                     am.insert("webhook".into(), wh);
                 }
+                // A watch stored before an action's own password was refused never prints it.
+                if let Some(Value::Obj(e)) = am.get_mut("email")
+                    && e.contains_key("password")
+                {
+                    e.insert("password".into(), http::REDACTED.into());
+                }
                 let attachments = am.get_mut("email").and_then(Value::as_object_mut).and_then(|e| e.get_mut("attachments")).and_then(Value::as_object_mut);
                 for att in attachments.into_iter().flat_map(|m| m.values_mut()) {
                     if let Some(Value::Obj(h)) = att.as_object_mut().and_then(|m| m.get_mut("http"))
@@ -412,10 +426,19 @@ pub fn sealed_watch(cluster: &Cluster, w: &Map, trusted: &dyn Fn(&str) -> bool) 
 /// A stored watch with its secrets settled ([`http::rebind`]): sealed and bound to this cluster,
 /// or in a watch a branch `inherited`, taken out where they aren't the branch's own.
 pub fn rebound_watch(cluster: &Cluster, w: &Map, sealer: &crate::seal::Sealer, inherited: bool, copied: &dyn Fn(&str) -> bool) -> Map {
-    match map_requests(&Value::Obj(w.clone()), &|r| http::rebind(cluster, r, sealer, inherited, copied)) {
+    let mut m = match map_requests(&Value::Obj(w.clone()), &|r| http::rebind(cluster, r, sealer, inherited, copied)) {
         Value::Obj(m) => m,
         _ => w.clone(),
+    };
+    // An email action's own password, taken before roll refused it: never used, so not kept.
+    if let Some(Value::Obj(actions)) = m.get_mut("actions") {
+        for a in actions.values_mut() {
+            if let Some(Value::Obj(e)) = a.as_object_mut().and_then(|a| a.get_mut("email")) {
+                e.shift_remove("password");
+            }
+        }
     }
+    m
 }
 
 /// A stored watch without its secrets ([`http::inherited`]): a branch's copy of its parent's.
