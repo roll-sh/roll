@@ -141,6 +141,9 @@ pub struct Restored {
     pub identities: usize,
     /// Restored paused: an admin resumes each.
     pub syncs: usize,
+    /// It finished a restore of the same backup that stopped part-way (`environments` and the
+    /// rest count what this attempt wrote).
+    pub resumed: bool,
     /// What couldn't be restored and why (an import of another project's folder, a link to a
     /// resource this project doesn't have): names, never values.
     pub warnings: Vec<String>,
@@ -263,6 +266,13 @@ impl Secrets {
             }
         }
         let plain = zeroize::Zeroizing::new(serde_json::to_vec(&archive).expect("JSON"));
+        // Nothing roll writes may fail to come back: restore and verify take up to this.
+        if plain.len() > ARCHIVE_MAX {
+            return Err(Error::Conflict(
+                "limit",
+                format!("the backup would be {} MiB, over the {} MiB a restore takes: it isn't made. Move large values out of the project (a value is at most 64 KiB), or end the certificates its CAs hold", plain.len() >> 20, ARCHIVE_MAX >> 20),
+            ));
+        }
         let sealed = crate::crypto::seal_to(recipient, &context(project), &plain).map_err(Error::BadRequest)?;
         let n: usize = archive.environments.iter().map(|e| e.secrets.len()).sum();
         let carried: Vec<String> = archive.registrations.iter().map(registration_label).chain(archive.acme_accounts.iter().map(|a| format!("ACME account at {}", a.directory))).collect();
@@ -392,18 +402,40 @@ impl Secrets {
     /// name them), made by the caller; values are written before any protection is set (a restore
     /// isn't a change request); identities and syncs come last, waiting for an admin. What can't
     /// be restored is a warning.
+    ///
+    /// Resumable: the first write checks the project is empty and marks it restoring this backup
+    /// (`projects.restoring`), and the last (identities, syncs, the audit row) clears the mark. A
+    /// restore cut off between them (a restart, a proxy's timeout) finishes when the same backup is
+    /// restored again: every step in between is one a second run repeats safely (registrations by
+    /// name, keys an earlier run wrote kept as they are, settings and policies set again).
     pub fn restore(&self, project: &str, archive: Archive, caller: &Caller) -> Result<Restored> {
         caller.need(Action::Admin, &Scope::project(project))?;
         if !(1..=V).contains(&archive.v) {
             return Err(Error::BadRequest(format!("an archive of version {} (this server reads 1 to {V})", archive.v)));
         }
         let dek = self.project(project)?;
-        let used: i64 = self.db.read(|c| Ok::<_, Error>(c.query_row("SELECT COUNT(*) FROM secrets WHERE project_id = ?", [project], |r| r.get(0))?))?;
-        if used > 0 {
-            return Err(Error::Conflict("conflict", "a restore goes into a project with no secrets yet".into()));
-        }
+        let marker = format!("{}@{}", archive.project.chars().take(64).collect::<String>(), archive.at);
+        // In one write, so two restores at once can't both find the project empty.
+        let resumed = self.db.write(|c| {
+            let used: i64 = c.query_row("SELECT COUNT(*) FROM secrets WHERE project_id = ?", [project], |r| r.get(0))?;
+            let restoring: Option<String> = c.query_row("SELECT restoring FROM projects WHERE project_id = ?", [project], |r| r.get(0))?;
+            if restoring.as_deref() == Some(marker.as_str()) {
+                return Ok(true);
+            }
+            if used > 0 {
+                return Err(match restoring {
+                    Some(other) => Error::Conflict("conflict", format!("a restore of another backup ({other}) stopped part-way here: restore that backup again to finish it")),
+                    None => Error::Conflict("conflict", "a restore goes into a project with no secrets yet".into()),
+                });
+            }
+            c.execute("UPDATE projects SET restoring = ? WHERE project_id = ?", params![marker, project])?;
+            Ok::<_, Error>(false)
+        })?;
         let mut warnings = vec![];
-        let (moved, registrations) = self.restore_registrations(project, &archive, &dek, caller, &mut warnings)?;
+        if resumed {
+            warnings.push(format!("resumed the restore of {marker} that stopped part-way: what it wrote is kept as it is"));
+        }
+        let (moved, registrations, breakglass) = self.restore_registrations(project, &archive, &dek, resumed, caller, &mut warnings)?;
         let (mut environments, mut secrets) = (0, 0);
         // Standard environments first (bases), then ephemeral ones; each as it was.
         let mut order: Vec<&ArchivedEnvironment> = archive.environments.iter().filter(|e| e.kind == Kind::Standard).collect();
@@ -419,11 +451,24 @@ impl Secrets {
             }
             for f in &e.folders {
                 if f != "/" && let Err(err) = self.create_folder(project, &e.slug, f, caller) {
-                    warnings.push(format!("{}:{f}: {err}", e.slug));
+                    // An earlier attempt's folder is this one.
+                    if !(resumed && matches!(err, Error::Conflict(..))) {
+                        warnings.push(format!("{}:{f}: {err}", e.slug));
+                    }
                 }
             }
+            // Keys an earlier attempt wrote stay as they are: written again, a linked one would
+            // issue another credential.
+            let written: std::collections::BTreeSet<(String, String)> = if resumed {
+                self.db.read(|c| {
+                    let env = envs::by_slug(c, project, &e.slug)?;
+                    Ok::<_, Error>(c.query("SELECT path, key FROM secrets WHERE env_id = ? AND owner = ''", [&env.id], |r| Ok((r.get(0)?, r.get(1)?)))?.into_iter().collect())
+                })?
+            } else {
+                Default::default()
+            };
             let mut by_path: BTreeMap<&str, Vec<Op>> = BTreeMap::new();
-            for s in &e.secrets {
+            for s in e.secrets.iter().filter(|s| !written.contains(&(s.path.clone(), s.key.clone()))) {
                 by_path.entry(&s.path).or_default().push(Op::Set {
                     key: s.key.clone(),
                     value: s.value.as_ref().map(|v| v.expose().to_string()),
@@ -503,22 +548,37 @@ impl Secrets {
                 warnings.push(format!("{} policy: {err}", e.slug));
             }
         }
-        warnings.extend(self.transit_import(project, archive.encryption_keys, caller)?);
-        let (identities, syncs) = self.restore_workloads(project, &archive.identities, &archive.syncs, &archive.machines, &dek, caller, &mut warnings)?;
+        let transit = self.transit_import(project, archive.encryption_keys, caller)?;
+        // An earlier attempt's encryption keys are these.
+        warnings.extend(transit.into_iter().filter(|w| !(resumed && w.ends_with("the project has one by that name"))));
         let now = self.db.now_ms()?;
-        let summary = format!(
-            "restored {environments} environments, {secrets} keys, {registrations} registrations, {identities} identities (disabled) and {syncs} syncs (paused) from {}'s backup",
-            archive.project
-        );
-        self.db.write(|c| audit::record(c, self.keys()?, project, caller, "project.restore", None, None, &[], &summary, now))?;
-        Ok(Restored { environments, secrets, registrations, identities, syncs, warnings })
+        // The last write: identities, syncs, the audit row, and the mark cleared, together.
+        let finish = |c: &code_sql::Conn<'_>, (identities, syncs): (usize, usize)| {
+            let restoring: Option<String> = c.query_row("SELECT restoring FROM projects WHERE project_id = ?", [project], |r| r.get(0))?;
+            if restoring.as_deref() != Some(marker.as_str()) {
+                return Err(Error::Conflict("conflict", format!("another attempt at restoring {marker} finished it first")));
+            }
+            c.execute("UPDATE projects SET restoring = NULL WHERE project_id = ?", [project])?;
+            let summary = format!(
+                "restored {environments} environments, {secrets} keys, {registrations} registrations, {identities} identities (disabled) and {syncs} syncs (paused){}{} from {}'s backup",
+                if breakglass { ", and its break-glass list" } else { "" },
+                if resumed { ", resuming an attempt that stopped part-way" } else { "" },
+                archive.project
+            );
+            audit::record(c, self.keys()?, project, caller, "project.restore", None, None, &[], &summary, now)
+        };
+        let (identities, syncs) = self.restore_workloads(project, &archive.identities, &archive.syncs, &archive.machines, &dek, caller, &mut warnings, &finish)?;
+        Ok(Restored { environments, secrets, registrations, identities, syncs, resumed, warnings })
     }
 
     /// The archive's registrations, ACME accounts and settings, in one write, made by the caller
     /// (as [`Secrets::maker_of`] records it). Each is checked first as registering it would,
     /// without asking its service (that happens at its first use); one this project already has
-    /// by name is kept as it is. Returns the new id of each restored one, by its old id.
-    fn restore_registrations(&self, project: &str, archive: &Archive, dek: &crate::crypto::Dek, caller: &Caller, warnings: &mut Vec<String>) -> Result<(BTreeMap<String, String>, usize)> {
+    /// by name is kept as it is (resuming, it's the earlier attempt's, and links name it). The
+    /// break-glass list goes through [`Secrets::set_breakglass`], its checks and audit row, after.
+    /// Returns the new id of each restored one by its old id, how many, and whether break glass
+    /// came back.
+    fn restore_registrations(&self, project: &str, archive: &Archive, dek: &crate::crypto::Dek, resumed: bool, caller: &Caller, warnings: &mut Vec<String>) -> Result<(BTreeMap<String, String>, usize, bool)> {
         if !archive.left_out.is_empty() {
             warnings.push(format!("not in the backup, registered again by hand: {}", archive.left_out.join(", ")));
         }
@@ -542,15 +602,19 @@ impl Secrets {
             ok
         });
         if admitted.is_empty() && archive.acme_accounts.is_empty() && settings.is_none() {
-            return Ok((BTreeMap::new(), 0));
+            return Ok((BTreeMap::new(), 0, false));
         }
         let now = self.db.now_ms()?;
         let (moved, kept) = self.db.write(|c| {
             let (mut moved, mut kept) = (BTreeMap::new(), vec![]);
             for (t, r, id, checked) in &admitted {
                 let name = r.text("name");
-                if c.query_row(&format!("SELECT 1 FROM {} WHERE project_id = ? AND name = ?", t.table), [project, name], |_| Ok(())).optional()?.is_some() {
-                    kept.push(format!("{} {name}: this project has one by that name, kept as it is", t.what));
+                if let Some(have) = c.query_row(&format!("SELECT id FROM {} WHERE project_id = ? AND name = ?", t.table), [project, name], |r| r.get::<_, String>(0)).optional()? {
+                    if resumed {
+                        moved.insert(r.id.clone(), have);
+                    } else {
+                        kept.push(format!("{} {name}: this project has one by that name, kept as it is", t.what));
+                    }
                     continue;
                 }
                 backup_rows::import(c, t, project, id, &by, now, r, dek, checked)?;
@@ -569,21 +633,26 @@ impl Secrets {
                     leak_rotate = Some("managed".into());
                     kept.push("leaks.rotate: roll secrets' policy keeps it managed, so it's restored as managed".into());
                 }
-                let breakglass = if s.breakglass.is_empty() {
-                    None
-                } else if crate::guardrails::read(c)?.no_breakglass {
-                    kept.push("breakglass: roll secrets' policy allows no break glass, so it's restored as no one".into());
-                    None
-                } else {
-                    Some(serde_json::json!(s.breakglass).to_string())
-                };
-                c.execute("UPDATE projects SET history_days = ?, validity_checks = ?, leak_rotate = ?, breakglass = ? WHERE project_id = ?", params![s.history_days, s.validity_checks as i64, leak_rotate, breakglass, project])?;
+                c.execute("UPDATE projects SET history_days = ?, validity_checks = ?, leak_rotate = ? WHERE project_id = ?", params![s.history_days, s.validity_checks as i64, leak_rotate, project])?;
             }
             Ok::<_, Error>((moved, kept))
         })?;
         warnings.extend(kept);
+        // Who may push past the hook, as setting it checks and audits it: a login binds to the hook
+        // token that named it here, and one no hook here has named (or a list the policy forbids)
+        // isn't restored. The whole list or none: nobody gets through that the list didn't name.
+        let breakglass = match settings.as_ref().filter(|s| !s.breakglass.is_empty()) {
+            None => false,
+            Some(s) => match self.set_breakglass(project, s.breakglass.clone(), caller) {
+                Ok(_) => true,
+                Err(e) => {
+                    warnings.push(format!("breakglass ({}) not restored, so no one may push past the hook: {e}", s.breakglass.join(", ")));
+                    false
+                }
+            },
+        };
         let n = moved.len();
-        Ok((moved, n))
+        Ok((moved, n, breakglass))
     }
 
     /// A registration from an archive checked as registering it would be, without its service:
@@ -669,10 +738,17 @@ impl Secrets {
     /// first as making it is ([`Secrets::admit_archived_identity`]); one that fails, or needs what
     /// isn't here (an environment, a gateway), is a warning.
     #[allow(clippy::too_many_arguments)]
-    fn restore_workloads(&self, project: &str, identities: &[Row], syncs: &[Row], machines: &BTreeMap<String, usize>, dek: &crate::crypto::Dek, caller: &Caller, warnings: &mut Vec<String>) -> Result<(usize, usize)> {
-        if identities.is_empty() && syncs.is_empty() {
-            return Ok((0, 0));
-        }
+    fn restore_workloads(
+        &self,
+        project: &str,
+        identities: &[Row],
+        syncs: &[Row],
+        machines: &BTreeMap<String, usize>,
+        dek: &crate::crypto::Dek,
+        caller: &Caller,
+        warnings: &mut Vec<String>,
+        finish: &dyn Fn(&code_sql::Conn<'_>, (usize, usize)) -> Result<()>,
+    ) -> Result<(usize, usize)> {
         let complete = |r: &Row, columns: &[&str]| columns.iter().all(|c| r.columns.get(*c).is_some_and(|v| v.is_string() || v.is_number()));
         // Outside the write: an issuer's URL is checked through the guarded client.
         let mut admitted: Vec<(&Row, Checked)> = vec![];
@@ -723,11 +799,23 @@ impl Secrets {
                 let stored = target.and_then(|t| t.stored_cloud_key(&serde_json::from_str(r.text("target")).unwrap_or_default()));
                 floors.sync(kind, stored).err().map(|e| e.to_string())
             };
+            // Its names' template and keep_removed, as making it checks them (syncs.rs).
+            let shaped = |r: &Row| {
+                let template = r.columns.get("template").and_then(Json::as_str).filter(|t| !t.is_empty());
+                if let Some(Err(e)) = template.map(crate::syncs::check_template) {
+                    return Some(e.to_string());
+                }
+                let keep_removed = r.columns.get("keep_removed").is_some_and(|v| v.as_i64().is_some_and(|n| n != 0) || v.as_bool() == Some(true));
+                let certificate = self.syncs.get(r.text("kind")).is_ok_and(|t| t.certificate());
+                (certificate && (template.is_some_and(|t| t != crate::syncs::DEFAULT_TEMPLATE) || keep_removed)).then(|| format!("a {} sync has no template or keep_removed: it pushes one certificate", r.text("kind")))
+            };
             for r in syncs {
                 let label = sync_label(r);
                 let env = envs::by_slug(c, project, r.text("environment"));
                 let why = if !complete(r, &["path", "kind", "target", "prefix", "state"]) {
                     Some("the backup doesn't hold all of it".to_string())
+                } else if let Some(why) = shaped(r) {
+                    Some(why)
                 } else if let Some(why) = off_policy(r) {
                     Some(why)
                 } else if env.is_err() {
@@ -758,6 +846,7 @@ impl Secrets {
                 count += 1;
                 made.1 += 1;
             }
+            finish(c, made)?;
             Ok::<_, Error>((made, skipped))
         })?;
         warnings.extend(skipped);
@@ -935,7 +1024,7 @@ impl Secrets {
         if !self.members(project)?.contains(&("bucket".to_string(), schedule.bucket.clone())) {
             return Err(Error::BadRequest(self.not_linkable(project, "bucket", &schedule.bucket)));
         }
-        let mut v = deliver.get_object(&schedule.bucket, &key, LATEST_MAX)?;
+        let mut v = deliver.get_object(&schedule.bucket, &key, BODY_MAX)?;
         if !v.is_object() || !v["sealed"].is_object() {
             return Err(Error::Link(format!("{key} in {} isn't a sealed backup", schedule.bucket)));
         }
@@ -999,8 +1088,16 @@ pub(crate) fn advice(registration: &str) -> String {
     }
 }
 
-/// The most of a scheduled backup `latest_backup` reads.
-const LATEST_MAX: usize = 64 << 20;
+/// The most a backup's archive is (its JSON, before sealing): a backup over it is refused
+/// ([`Secrets::backup`], a schedule's run, which Health lists as `backup_failing`), so everything
+/// roll writes restores and verifies. Bodies aren't streamed: the archive is one JSON document.
+pub const ARCHIVE_MAX: usize = 48 << 20;
+
+/// The most `…/restore` and `…/backup/verify` take, and of a scheduled backup `latest_backup`
+/// reads: [`ARCHIVE_MAX`] sealed (base64, 4/3 of it) with room for its envelope. A restore's body
+/// is the opened archive, so this also takes one made before the cap, up to 64 MiB. Only the
+/// bytes received are buffered (axum's limit), and nothing is sized from a count in the archive.
+pub const BODY_MAX: usize = ARCHIVE_MAX / 3 * 4 + (1 << 20);
 
 /// A SHA-256 of what's compared: never answered, and the serialization is wiped.
 fn fingerprint(v: &impl Serialize) -> [u8; 32] {

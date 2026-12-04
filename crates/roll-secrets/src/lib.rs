@@ -730,6 +730,9 @@ impl Secrets {
         db.ensure_schema(guardrails::SCHEMA)?;
         // Who may push past a pre-receive hook (`breakglass`, leaks.rs): a JSON list; NULL is no one.
         db.add_column("projects", "breakglass", "TEXT")?;
+        // The backup a restore is loading (`<its project>@<its time>`), from its first write until
+        // its last: a restore cut off part-way resumes when that backup is restored again (backup.rs).
+        db.add_column("projects", "restoring", "TEXT")?;
         // The key a leak rotation was found by (at most one an hour per key), and a rotation
         // request's leaked credential and what applying it did instead of rotating.
         db.add_column("leak_rotations", "path", "TEXT")?;
