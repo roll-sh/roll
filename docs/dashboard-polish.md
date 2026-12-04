@@ -532,12 +532,11 @@ Ranked by what a person notices first. The top item is in progress.
    the files it edits: search's cluster list's id line, cut on a phone like storage's was (#1689),
    and the cluster page's `<pre>` that scrolls sideways but takes no focus (axe
    `scrollable-region-focusable`).
-2. **A full Content-Security-Policy for the dashboard.** Framing is refused now (#1752); the rest
-   of a CSP is defence in depth against a script that gets in: `script-src` with a nonce for the
-   server-rendered pages' inline scripts (TanStack Start's hydration), `connect-src` naming the API
-   origins (`VITE_ROLL_API`, rolld's product endpoints), `img-src` for avatars and previews' shots,
-   `object-src 'none'`, `base-uri 'self'`. Start with `Content-Security-Policy-Report-Only` and the
-   pages' own reports (`dashboard/client-errors.ts` takes reports) before enforcing.
+2. **Enforce the Content-Security-Policy.** It's reported now (#1784), with no violation on the
+   main pages. Before switching `content-security-policy-report-only` to enforcing, drive what the
+   first pass didn't: Redis's data browser (it fetches a database's REST URL), previews' replay
+   frame, a public share, sign-in's OAuth hops, and `vite dev` (its own inline scripts may need the
+   policy off there).
 3. **What else every page carries**, now that motion is gone: by source over Home's first load,
    React's DOM (202 KiB minified), Base UI (79), the router (58) and seroval (23, hydration) are the
    framework. What's ours: `access-api` (24), `agents-api` (21) and `apps-api` (21) whole for a
@@ -675,6 +674,12 @@ Looked at and fixed on 2026-12-02:
   `/dashboard/access` inside its frame). Every answer now says `frame-ancestors 'none'` and
   `X-Frame-Options: DENY` (the same page is refused), `nosniff`, and a referrer policy that keeps
   a page's path from the sites it links to (#1752).
+- A full Content-Security-Policy, reported but not enforced yet: scripts only with a nonce made per
+  request (TanStack puts it on its inline scripts through the router's `ssr.nonce`, and
+  'strict-dynamic' lets what they load run), `connect-src` this origin, rolld's API and the product
+  endpoints it hands out next to it, `object-src 'none'`, `base-uri` and `form-action 'self'`. Every
+  main page, the agents popup and New project, dark and light: no violation, and with the policy
+  enforced through a proxy every page rendered (#1784).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

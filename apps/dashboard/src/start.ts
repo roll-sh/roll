@@ -1,4 +1,5 @@
 import { createCsrfMiddleware, createMiddleware, createStart } from "@tanstack/react-start";
+import { ROLL_API } from "@/lib/roll-api";
 
 /** `/dashboard/` is `/dashboard`: a permanent redirect without the trailing slash, query kept. */
 const trailingSlash = createMiddleware().server(({ request, next }) => {
@@ -29,7 +30,49 @@ const headers = createMiddleware().server(async ({ next }) => {
   return result;
 });
 
+/**
+ * Where the browser may connect: this origin, rolld's API, and the product endpoints rolld hands
+ * out next to it (a Redis database's REST URL: `https://<id>.redis.<region>.roll.sh` under the
+ * fleet's domain, another port of the API's host on one node).
+ */
+function connectSources(api: string): string {
+  const { protocol, hostname, origin } = new URL(api);
+  const domain = hostname.split(".").slice(1).join(".");
+  const products = protocol === "https:" && domain.includes(".") ? `https://*.${domain}` : `${protocol}//${hostname}:*`;
+  return `'self' ${origin} ${products}`;
+}
+
+/**
+ * The policy roll's pages are meant to keep, reported but not enforced yet: scripts only with this
+ * response's nonce (TanStack puts it on its own inline scripts through `getRouter`'s `ssr.nonce`,
+ * and what they load inherits it through 'strict-dynamic'). React's `style=` needs inline styles.
+ */
+const contentSecurityPolicy = createMiddleware().server(async ({ next, handlerType }) => {
+  if (handlerType !== "router") return next();
+  const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+  const result = await next({ context: { nonce } });
+  const policy = [
+    "default-src 'self'",
+    `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob: https:",
+    "font-src 'self' data:",
+    `connect-src ${connectSources(ROLL_API)}`,
+    "frame-src 'self' blob:",
+    "worker-src 'self' blob:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+  ].join("; ");
+  try {
+    result.response.headers.set("content-security-policy-report-only", policy);
+  } catch {
+    // An immutable response (a redirect made elsewhere): no page to hold to a policy.
+  }
+  return result;
+});
+
 export const startInstance = createStart(() => ({
   // Start installs CSRF protection for server functions only when there's no start.ts; keep it.
-  requestMiddleware: [createCsrfMiddleware({ filter: (ctx) => ctx.handlerType === "serverFn" }), trailingSlash, headers],
+  requestMiddleware: [createCsrfMiddleware({ filter: (ctx) => ctx.handlerType === "serverFn" }), trailingSlash, headers, contentSecurityPolicy],
 }));
