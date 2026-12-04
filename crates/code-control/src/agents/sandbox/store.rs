@@ -168,7 +168,7 @@ fn row(r: &Row<'_>) -> code_sql::Result<SandboxRow> {
         name: r.get(3)?,
         backend: r.get(4)?,
         backend_id: r.get(5)?,
-        size: Size { cost: None, ..Size::new(&r.get::<_, String>(6)?, u(7)?, u(8)?, u(9)?) },
+        size: Size::new(&r.get::<_, String>(6)?, u(7)?, u(8)?, u(9)?),
         status: parse_status(&r.get::<_, String>(10)?),
         desired: Desired::parse(&r.get::<_, String>(11)?),
         sealed: r.get(12)?,

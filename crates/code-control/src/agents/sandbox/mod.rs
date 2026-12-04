@@ -101,7 +101,7 @@ impl ResourceRates {
         let (mut vcpu, mut memory) = (false, false);
         for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             let (k, v) = part.split_once('=').ok_or_else(|| anyhow::anyhow!("{part:?}: {FORM}"))?;
-            let n = crate::pricing::parse_decimal(v, crate::pricing::NANOS_PER_USD).ok_or_else(|| anyhow::anyhow!("{k}: {v:?} isn't an amount of dollars"))?;
+            let n = pricing::parse_decimal(v, pricing::NANOS_PER_USD).ok_or_else(|| anyhow::anyhow!("{k}: {v:?} isn't an amount of dollars"))?;
             match k.trim() {
                 "vcpu" => (r.vcpu, vcpu) = (n, true),
                 "memory_gb" => (r.memory_gb, memory) = (n, true),
