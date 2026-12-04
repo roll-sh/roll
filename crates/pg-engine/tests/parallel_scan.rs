@@ -487,6 +487,7 @@ fn probe_keys_read_from_an_index_inner() {
     // columns, `Scan::pass_keys`): the same rows, and every row counted as read still.
     s.query("VACUUM bigk").unwrap();
     let blocks = || pg_engine::exec::parscan::KEYED_BLOCK_PASSED.load(Relaxed);
+    let col_rows = || pg_engine::exec::parscan::COL_ROWS.load(Relaxed);
     let (b0, st0) = (blocks(), keyed_stats(&mut s));
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
     let serial2 = run(&mut s);
@@ -499,6 +500,18 @@ fn probe_keys_read_from_an_index_inner() {
     }
     let (z, a, b) = (n(&st0), n(&st1), n(&st2));
     assert_eq!((b[0] - a[0], b[1] - a[1]), (a[0] - z[0], a[1] - z[1]), "after VACUUM: {st0} {st1} {st2}");
+    // A scan no batch kernel reads, its rows sent on as they are (a hash join's build side, as
+    // TPC-H q14's part): in a store writing column blocks, each decoded from the blocks'
+    // columns (`run_rows_cols`), never made.
+    const BUILT: &str = "SELECT count(*), sum(a.id::bigint), sum(b.u::bigint), max(b.s) FROM bigk a JOIN bigk b ON a.id = b.id";
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    let serial_built = out(&mut s, BUILT);
+    s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+    let c1 = col_rows();
+    assert_eq!(out(&mut s, BUILT), serial_built, "{BUILT}");
+    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
+        assert!(col_rows() > c1 + 400_000, "rows decoded from the blocks' columns: {}", col_rows() - c1);
+    }
     if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
         assert!(blocks() > b0 + 3 * 300_000, "rows passed over by key columns: {}", blocks() - b0);
     }
@@ -1423,7 +1436,7 @@ fn vector_batches_body() {
     let engine = open(dir.path());
     let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
     s.query(
-        "CREATE TABLE v (id int, a int2, b int8, x numeric(20, 4), t text, c char(4), d date, ok bool, big numeric, f float8)",
+        "CREATE TABLE v (id int, a int2, b int8, x numeric(20, 4), t text, c char(4), d date, ok bool, big numeric, f float8, r char(1), u text)",
     )
     .unwrap();
     s.query(
@@ -1431,13 +1444,15 @@ fn vector_batches_body() {
          CASE WHEN i % 17 = 0 THEN NULL ELSE 'k' || (i % 40) END, \
          CASE i % 3 WHEN 0 THEN 'ab' WHEN 1 THEN 'ab  ' ELSE 'cd' END, date '2024-01-01' + i % 400, \
          CASE WHEN i % 19 = 0 THEN NULL ELSE i % 5 = 0 END, \
-         CASE WHEN i % 1000 = 0 THEN 1e40 WHEN i % 997 = 0 THEN 'NaN' ELSE i END, i / 7.0 \
+         CASE WHEN i % 1000 = 0 THEN 1e40 WHEN i % 997 = 0 THEN 'NaN' ELSE i END, i / 7.0, \
+         CASE i % 6 WHEN 0 THEN NULL WHEN 1 THEN ' ' WHEN 2 THEN 'A' WHEN 3 THEN 'N' ELSE 'R' END, \
+         CASE WHEN i % 23 = 0 THEN '' WHEN i % 5 = 0 THEN 'x' WHEN i % 29 = 0 THEN ' ' ELSE chr(65 + i % 3) END \
          FROM generate_series(1, 30000) i",
     )
     .unwrap();
     s.query("ALTER TABLE v ADD COLUMN z int DEFAULT 5").unwrap();
     s.query(
-        "INSERT INTO v SELECT i, i % 7, i, i / 4.0, 'k' || (i % 40), 'ab', date '2024-02-01', true, i, i, i % 9 \
+        "INSERT INTO v SELECT i, i % 7, i, i / 4.0, 'k' || (i % 40), 'ab', date '2024-02-01', true, i, i, 'F', 'y', i % 9 \
          FROM generate_series(30001, 40000) i",
     )
     .unwrap();
@@ -1464,7 +1479,7 @@ fn vector_batches_body() {
     }
     // Random aggregations, a whole batch at a time where they can (`batch_run`), give what
     // the row path gives.
-    let queries = random_aggregates(0x5eed_a220, 80);
+    let queries = random_aggregates(0x5eed_a220, 120);
     let rows: Vec<_> = without_vectors(|| queries.iter().map(|q| out(&mut s, q)).collect());
     let before = pg_engine::exec::parscan::RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed);
     let batched: Vec<_> = queries.iter().map(|q| out(&mut s, q)).collect();
@@ -1474,7 +1489,8 @@ fn vector_batches_body() {
     }
 }
 
-/// `n` aggregations of table `v` drawn from `seed`: up to two group keys, up to four
+/// `n` aggregations of table `v` drawn from `seed`: up to two group keys (three in every
+/// fourth: keys past a packed word among them), up to four
 /// counts, sums and averages of numeric expressions (columns of one scale, of mixed scales,
 /// past an i128, NaN; integers; constants; NULLs), of float8 and integer columns, min / max
 /// of columns, a filter or none.
@@ -1484,7 +1500,8 @@ fn random_aggregates(seed: u64, n: usize) -> Vec<String> {
         st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         ((st >> 33) % m as u64) as usize
     };
-    const KEYS: &[&str] = &["a", "c", "d", "ok", "t", "z"];
+    // (`r` and `u`: one-byte strings, a flag column's, bpchar's blank among them.)
+    const KEYS: &[&str] = &["a", "c", "d", "ok", "t", "z", "r", "u"];
     const LEAVES: &[&str] = &[
         "x", "x", "a", "b", "id", "big", "z", "2.5", "1", "0.01", "-3", "NULL::numeric", "99999999999999999999.9999",
         "4611686018427387903", "-4611686018427387904", "(b * 1000)",
@@ -1506,7 +1523,8 @@ fn random_aggregates(seed: u64, n: usize) -> Vec<String> {
     };
     (0..n)
         .map(|_| {
-            let keys: Vec<&str> = (0..next(3)).map(|_| KEYS[next(KEYS.len())]).collect();
+            let nkeys = if next(4) == 0 { 3 } else { next(3) };
+            let keys: Vec<&str> = (0..nkeys).map(|_| KEYS[next(KEYS.len())]).collect();
             let mut cols: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
             for _ in 0..1 + next(4) {
                 cols.push(match next(8) {

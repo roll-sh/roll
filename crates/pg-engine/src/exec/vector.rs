@@ -1034,6 +1034,46 @@ fn node_lane(node: LNode, done: &[Lane], o: &mut Lane, b: &ColBatch, live: &[u32
             // (The column's vectors as slices: read through `c`'s Vecs, their pointer and length
             // were loaded again for every row, as the lane's pushes might have changed them.)
             let cn = c.nulls.as_slice();
+            // (A numeric column without a NULL among the rows, an aggregate's usual argument,
+            // in one pass: whether any is NULL, the scales, the 64-bit fit and the bound
+            // gathered with the values, not in a pass each. One scale, every row's: a
+            // product's scale is its operands' sum, so rows of other scales would give it
+            // another (`other`: every row's scale xor the first's). `high`: each value's high
+            // bits xor its low word's sign, 0 when every one fits 64 bits. With a NULL: the
+            // arms below.)
+            if let ColData::Num(x) = &c.data {
+                let x = x.as_slice();
+                let s = live.first().map_or(0, |&r| x[r as usize].1);
+                let (mut null, mut other, mut high, mut m) = (false, 0, 0i128, 0u64);
+                o.n64.extend(live.iter().map(|&r| {
+                    let r = r as usize;
+                    let (n, ns) = x[r];
+                    null |= cn[r];
+                    other |= ns ^ s;
+                    high |= n ^ (n as i64 as i128);
+                    let n = n as i64;
+                    m |= (n ^ (n >> 63)) as u64;
+                    n
+                }));
+                if !null {
+                    if other != 0 {
+                        return false;
+                    }
+                    o.scale = s;
+                    o.narrow = high == 0;
+                    if o.narrow {
+                        // (`bound_of64`'s.)
+                        o.bound = if live.is_empty() { 0 } else { m as u128 + 1 };
+                        debug_assert_eq!(o.bound, bound_of64(&o.n64));
+                    } else {
+                        o.n64.clear();
+                        o.v.extend(live.iter().map(|&r| x[r as usize].0));
+                        o.bound = bound_of(&o.v);
+                    }
+                    return true;
+                }
+                o.n64.clear();
+            }
             if live.iter().any(|&r| cn[r as usize]) {
                 o.nulls.extend(live.iter().map(|&r| cn[r as usize]));
             }
@@ -1050,30 +1090,7 @@ fn node_lane(node: LNode, done: &[Lane], o: &mut Lane, b: &ColBatch, live: &[u32
                     let x = x.as_slice();
                     o.n64.extend(live.iter().map(|&r| x[r as usize]))
                 }
-                // (One scale, every row's: a product's scale is its operands' sum, so rows of
-                // other scales would give it another. Each value's high bits xor its low word's
-                // sign accumulated: 0 when every one fits 64 bits.)
-                ColData::Num(x) if nulls.is_empty() => {
-                    let x = x.as_slice();
-                    let s = live.first().map_or(0, |&r| x[r as usize].1);
-                    // (Every row's scale xor the first's: 0 when they are all one.)
-                    let (mut other, mut high) = (0, 0i128);
-                    o.n64.extend(live.iter().map(|&r| {
-                        let (n, ns) = x[r as usize];
-                        other |= ns ^ s;
-                        high |= n ^ (n as i64 as i128);
-                        n as i64
-                    }));
-                    if other != 0 {
-                        return false;
-                    }
-                    if high != 0 {
-                        o.n64.clear();
-                        o.narrow = false;
-                        o.v.extend(live.iter().map(|&r| x[r as usize].0));
-                    }
-                    o.scale = s;
-                }
+                // (With a NULL among the rows; without one: above.)
                 ColData::Num(x) => {
                     let x = x.as_slice();
                     let mut s = None;

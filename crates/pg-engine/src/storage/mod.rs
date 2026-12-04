@@ -1321,6 +1321,24 @@ impl Store {
         Ok(w)
     }
 
+    /// `sst_writer` for a bulk DELETE's rewrite of the rows it kept (`storage::rewrite`): its
+    /// blocks compressed with LZ4 where the store compresses, no dictionary. The rewrite takes
+    /// the place of a compaction the statement's deletions made due, writing every row the
+    /// table keeps, and zstd's compression was most of it (HANDOFF "Bulk writes, round 33").
+    /// The file is larger (about half again: 17.3 against 11.7 MB of the bulk script's
+    /// 750,000 rows) and its blocks are cheaper to read. No compaction copies its blocks (a
+    /// file without a dictionary isn't one a compressing store's outputs copy from:
+    /// `Copies::new`, `SstWriter::can_copy_from`), so whichever compaction next takes it
+    /// writes its rows with zstd again.
+    pub(super) fn rewrite_writer(&self, id: u64) -> Result<SstWriter> {
+        let codec = if self.opts.compress { sst::Codec::Lz4 } else { sst::Codec::None };
+        let mut w = SstWriter::create_with(&self.dir, id, codec, self.opts.format >= 2)?;
+        if self.opts.colblocks {
+            w.colblocks();
+        }
+        Ok(w)
+    }
+
     /// `sst_writer` for an L0 file (a flush, an ingested commit): its blocks as before small
     /// blocks and dictionaries (`SstWriter::plain_blocks`), as a compaction to L1 writes them
     /// again.
@@ -4279,11 +4297,17 @@ impl Cursor {
             _ if !*whole && !end.is_empty() => Some(end.as_slice()),
             _ => None,
         };
-        // (A block of derived values, an index's, goes a row at a time: a run takes none.)
-        let runs = !b.derived();
+        // (A row block's derived values, an index's, a run makes from their keys
+        // (`Block::run_rows_derived`) where it can take them: no other source's entries taken in
+        // it, and no stop unless its keys fit the run's buffer (a longer key the run leaves to
+        // the merge at a stop: TPC-H q20's lookups of 43-byte entries called it each entry for
+        // nothing, +1.9%). Else, and in a column block, a row at a time.)
+        let der = b.derived();
+        let runs = !(der && (b.is_cols() || ov.is_some() || (stop.is_some() && user_key(pos.key()).len() > sst::KEY)));
         let (mut n, mut last) = match (pushed, runs && (bound.is_none() || below || long || ov.is_some())) {
             (false, _) => (0, 0),
             // (From the head as it stands: not decoded again.)
+            (true, true) if der => b.run_rows_derived(pos, ts, max, resolve, batch, stop),
             (true, true) => b.run_rows(pos, ts, max, resolve, batch, stop, ov.as_deref_mut()),
             (true, false) => {
                 b.step(pos);
@@ -4318,7 +4342,10 @@ impl Cursor {
             n += 1;
             last = kts;
             if runs && n < max {
-                let (m, ver) = b.run_rows(pos, ts, max - n, resolve, batch, stop, ov.as_deref_mut());
+                let (m, ver) = match der {
+                    true => b.run_rows_derived(pos, ts, max - n, resolve, batch, stop),
+                    false => b.run_rows(pos, ts, max - n, resolve, batch, stop, ov.as_deref_mut()),
+                };
                 if m > 0 {
                     n += m;
                     last = ver;
@@ -8074,6 +8101,73 @@ mod tests {
         s.flush_memtables().unwrap();
         check(&model, t1, "an L0 file over it, the snapshot before", 0);
         check(&model, t2, "an L0 file over it", 2);
+    }
+
+    /// An index's entries whose values are the rows' keys they end with, stored derived
+    /// (`sst::derived_tail`), go a block run at a time (`Block::run_rows_to` makes each value from
+    /// its key) and come as the row-at-a-time scan (`Scan::next`) and the snapshot have them:
+    /// blocks mixing derived values and stored ones, an indexed value five entries share,
+    /// versions the snapshot doesn't see, deleted entries, entries written again with a value of
+    /// their own; runs stopped mid-block by the batch's room and by the range's ends.
+    #[test]
+    fn runs_take_derived_index_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), StoreOptions { background: false, ..opts() }).unwrap();
+        let mut model = Model::new();
+        let write = |s: &Arc<Store>, model: &mut Model, w: Vec<(Vec<u8>, Option<Bytes>)>| {
+            let ts = s.commit(w.clone(), |_| Ok(())).unwrap();
+            for (k, v) in w {
+                model.entry(k).or_default().push((ts, v));
+            }
+        };
+        // (The entry: the index's prefix, the indexed value (one in five entries share it), the
+        // row's key's tail; its value the row's key: the prefix's first 4 bytes, 4 zero bytes,
+        // that tail. Every third entry, and an entry written again, a value of its own.)
+        // (One indexed value in four long: keys past `sst::KEY`, the run's general way.)
+        let entry = |i: u32| format!("ixa00001v{:04}{}r{i:06}", i / 5, if (i / 5).is_multiple_of(4) { "-".repeat(20) } else { String::new() }).into_bytes();
+        let derived = |i: u32| Bytes::from([b"ixa0".as_slice(), &[0; 4], format!("r{i:06}").as_bytes()].concat());
+        let value = |i: u32, again: bool| if i.is_multiple_of(3) || again { Bytes::from(format!("own-{i}-{again}")) } else { derived(i) };
+        let n = 6000u32;
+        for c in 0..3 {
+            write(&s, &mut model, (c * n / 3..(c + 1) * n / 3).map(|i| (entry(i), Some(value(i, false)))).collect());
+        }
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        let t0 = s.visible_ts();
+        // (Held: the compaction below keeps the versions it reads.)
+        let _pin = s.pin(t0);
+        write(&s, &mut model, (0..n).filter(|i| i % 7 == 2 || i % 11 == 4).map(|i| (entry(i), (i % 7 != 2).then(|| value(i, i % 2 == 0)))).collect());
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        assert!(s.view().l0.is_empty());
+        assert!(s.view().l1.iter().any(|f| (0..f.block_count()).any(|b| f.block(b).unwrap().derived())), "no block of derived values");
+        let t1 = s.visible_ts();
+        for ts in [t0, t1] {
+            let all = model_at(&model, ts);
+            for (start, end) in [(Vec::new(), Vec::new()), (entry(1234), entry(3777)), (entry(2502), entry(2603))] {
+                let expect: Vec<_> = all.iter().filter(|(k, _)| *k >= start && (end.is_empty() || *k < end)).cloned().collect();
+                let rows: Vec<_> = s.scan(&start, &end, ts).map(|r| r.unwrap()).collect();
+                assert_eq!(rows, expect, "row at a time, at {ts}, from {start:?}");
+                for max in [1, 7, 256] {
+                    let before = sst::DERIVED_RUN.load(Ordering::Relaxed);
+                    let mut sc = s.scan_raw(&start, &end, ts);
+                    let (mut b, mut got) = (batch::RowBatch::default(), Vec::new());
+                    loop {
+                        b.clear();
+                        sc.fill_batch(&mut b, max).unwrap();
+                        if b.is_empty() {
+                            break;
+                        }
+                        got.extend((0..b.len()).map(|i| (b.get(i).0.to_vec(), b.value_bytes(i))));
+                    }
+                    assert_eq!(got, expect, "batches of {max}, at {ts}, from {start:?}");
+                    // (Past a batch's first row, derived entries come in the block's run.)
+                    if max > 1 {
+                        assert!(sst::DERIVED_RUN.load(Ordering::Relaxed) > before, "batches of {max}, at {ts}: no derived entry in a run");
+                    }
+                }
+            }
+        }
     }
 
     /// Every version written: key -> [(ts, value)].

@@ -703,6 +703,35 @@ impl RowBatch {
         self.push_ent(key, self.bufs.len() as u32 - 1, 0, len);
     }
 
+    /// `push_key` of a derived index entry (`sst::derived_tail`): its value made from its key
+    /// (the key's first 4 bytes, 4 zero bytes, its last `tail`), copied (`own`).
+    #[inline(always)]
+    pub fn push_key_derived<const K: usize>(&mut self, key: &[u8; K], n: usize, tail: usize) {
+        let start = self.keys.len();
+        self.keys.extend_from_slice(key);
+        self.keys.truncate(start + n);
+        let off = self.own.len();
+        self.own.extend_from_slice(&key[..4]);
+        self.own.extend_from_slice(&[0; 4]);
+        self.own.extend_from_slice(&key[n - tail..n]);
+        self.ents.push(Ent { key_end: (start + n) as u32, buf: OWN, off: off as u32, len: (8 + tail) as u32 });
+    }
+
+    /// `push_shared` of a derived index entry: its value made from its key (`push_key_derived`).
+    #[inline(always)]
+    pub fn push_shared_derived(&mut self, shared: usize, suffix: &[u8], tail: usize) {
+        let start = self.keys.len();
+        let prev = self.key_start(self.ents.len() - 1);
+        self.keys.extend_from_within(prev..prev + shared);
+        self.keys.extend_from_slice(suffix);
+        let end = self.keys.len();
+        let off = self.own.len();
+        self.own.extend_from_slice(&self.keys[start..start + 4]);
+        self.own.extend_from_slice(&[0; 4]);
+        self.own.extend_from_slice(&self.keys[end - tail..end]);
+        self.ents.push(Ent { key_end: end as u32, buf: OWN, off: off as u32, len: (8 + tail) as u32 });
+    }
+
     /// A row whose value is copied from `v`.
     pub fn push_copy(&mut self, key: &[u8], v: &[u8]) {
         let off = self.own.len();
