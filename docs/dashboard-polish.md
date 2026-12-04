@@ -534,11 +534,10 @@ Ranked by what a person notices first. The top item is in progress.
    integrations clients (12), for the agents row's live state: its stream decoders are most of it,
    and the file is the agents thread's, regenerated with its fixtures; `search-api` (7) plus its
    relevance tooling (5) for `workspace-resources`' clusters, which waits on #1683 (it edits
-   `search-api.ts`); `queues-api` (4), whose call layer would have to move with its two calls; the
-   sidebar's elevation panel (10) and `accounts-api` (10, the session and the re-auth dialog).
+   `search-api.ts`); `queues-api` (4), whose call layer would have to move with its two calls.
    `provider-logos` (12 on Home, for three marks) stays: the three are 5 of it and the file is
    generated. A bundle keeps a module whole, so each needs the part the shell uses in a file of its
-   own; `WHOLE_CLIENTS` in the conventions test lists the clients split so far. Measure with
+   own; `SHELL_PARTS_ONLY` in the conventions test lists the modules split so far. Measure with
    `tools/srctop.cjs` over the chunks the manifest says the shell and Home load
    (`review-1204/closure.mjs`).
 
@@ -699,6 +698,12 @@ Looked at and fixed on 2026-12-02:
   `redis-databases.ts` and `mcp-upstreams.ts` (re-exported, and still in each client's object).
   33 KiB minified less on every page (11 gzipped): since the morning, 839 → 759 KiB on every page
   and 958 → 870 on Home. The shell-imports test reads the clients from one list, `WHOLE_CLIENTS`.
+- The sidebar carried a project's whole elevation panel (its request sheet and policy form) for
+  two small notes, and the shell the whole accounts client for who's signed in and the re-auth
+  dialog. The notes are `elevation-notes.tsx`; the session store, `useSession` and signing out are
+  `accounts-session.ts`; the re-auth dialog loads the client when a change first asks for a proof.
+  20 KiB minified less on every page (7 gzipped): 739 KiB on every page, 850 on Home. The list is
+  `SHELL_PARTS_ONLY` now (it holds the elevation panel too).
 - The Content-Security-Policy is enforced (it was reported since #1784; `ROLL_DASHBOARD_CSP=report-only`
   steps back, read per request), with `frame-ancestors 'none'` in it. Previews' session replays
   were the one thing it would have broken: their frame loaded the preview's stylesheets and fonts
