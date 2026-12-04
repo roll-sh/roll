@@ -475,7 +475,7 @@ impl Workspace {
         }
         let marks = vec!["?"; names.len()].join(", ");
         let params: Vec<String> = std::iter::once(kind.to_string()).chain(names.iter().map(|n| n.to_ascii_lowercase())).collect();
-        Ok(self.db.read(|c| c.query(&format!("SELECT DISTINCT ref FROM resources WHERE kind = ? AND lower(ref) IN ({marks}) ORDER BY ref"), params, |r| r.get(0)))?)
+        Ok(self.db.read(|c| c.query(&format!("SELECT DISTINCT ref FROM resources WHERE kind = ? AND lower(ref) IN ({marks}) ORDER BY ref"), &params, |r| r.get(0)))?)
     }
 
     /// Remove a project, its canvas rows, members and homes (never the resources themselves), once
