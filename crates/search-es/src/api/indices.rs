@@ -333,8 +333,10 @@ fn create_index_unhooked(st: &mut ClusterState, provided_name: &str, name: &str,
         ));
     }
     let mut req = req;
-    // System indices are hidden.
-    if names::is_system_index(name) && !req.settings.contains("index.hidden") {
+    // System indices are hidden. OpenSearch Dashboards' (`.kibana`, its tenants' `.kibana_…`)
+    // aren't on OpenSearch: Dashboards finds them by alias when it migrates them.
+    let dashboards = st.dialect == crate::cluster::Dialect::OpenSearch && (name == ".kibana" || name.starts_with(".kibana_"));
+    if names::is_system_index(name) && !dashboards && !req.settings.contains("index.hidden") {
         req.settings.set("index.hidden", "true");
     }
     let hidden = req.settings.get("index.hidden") == Some("true");
