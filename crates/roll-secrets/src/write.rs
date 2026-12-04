@@ -765,7 +765,8 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                     gone.push(cur.id.clone());
                     ended.push(cur.id.clone());
                     if let (Some(l), Some(id)) = (&cur.link, credential_id(&cur.link_state)) {
-                        dropped_credentials.insert(id, (l.clone(), cur.link_state.clone().unwrap_or_default()));
+                        let d = dropped_credentials.entry(id).or_insert_with(|| (l.clone(), cur.link_state.clone().unwrap_or_default(), vec![]));
+                        d.2.push((item.path.clone(), item.key.clone(), cur.version));
                     }
                 }
                 // Other people's own values of the key stay theirs, where they set them.
