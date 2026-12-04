@@ -16,7 +16,7 @@
 //! - Every (sub)transaction that locks rows holds its transaction lock (ExclusiveLock on
 //!   `xact_key`) until it ends; waiting for a transaction is a ShareLock request on it.
 
-use super::bulklocks::{BulkLocks, row_tag, untag};
+use super::bulklocks::{BulkLocks, Placed, row_tag, untag};
 use crate::error::{Error, Result, code};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet};
@@ -1634,14 +1634,16 @@ impl LockManager {
     /// table, compact sets of this transaction alone, its one segment `holder`'s with its
     /// transaction id) goes into that segment in `mode`, or is held at least that strongly
     /// there already. Stops at the first row that can't go that way (for `lock_row`, which
-    /// may wait for it) and returns how many it took.
-    pub fn lock_rows_compact<'k>(
+    /// may wait for it) and returns how many it took, each one's place in the set pushed to
+    /// `placed` (`mark_rows_modified_compact`).
+    pub(crate) fn lock_rows_compact<'k>(
         &self,
         rows: impl IntoIterator<Item = &'k [u8]>,
         holder: u64,
         owner: u64,
         proc: u64,
         mode: RowLockMode,
+        placed: &mut Vec<Placed>,
     ) -> usize {
         let mut s = self.state.lock();
         if s.bulk.keys().any(|&o| o != owner) {
@@ -1665,18 +1667,19 @@ impl LockManager {
                 break;
             }
             let mut prior = None;
-            if !g.rows.upsert(row, |t| {
+            let Some(p) = g.rows.upsert_placed(row, |t| {
                 prior = t;
                 t.unwrap_or(row_tag(mode, false))
-            }) {
+            }) else {
                 break;
-            }
+            };
             match prior.map(|t| untag(t).0) {
                 None => new += 1,
                 Some(m) if m >= mode => {}
                 // (A weaker hold of ours: promoted by `lock_row`.)
                 Some(_) => break,
             }
+            placed.push(p);
             n += 1;
         }
         COMPACT_HOLDS.fetch_add(new, Ordering::Relaxed);
@@ -1692,21 +1695,27 @@ impl LockManager {
         }
     }
 
-    /// `mark_rows_modified`, each row with whether `lock_rows_compact` took it (`true`): its
-    /// hold is then the compact set's of `holder`, looked at first. (The main table held
-    /// nothing for such a row when it was taken, and nothing can be added there while this
-    /// transaction holds it for an update or delete, which conflicts with every hold:
-    /// `mark_modified`'s look into the main table finds nothing for it.)
-    pub fn mark_rows_modified_compact<'k>(&self, rows: impl IntoIterator<Item = (&'k [u8], bool)>, owner: u64, holder: u64) {
+    /// `mark_rows_modified`, each row with its place in the compact set of `holder` when
+    /// `lock_rows_compact` took it: its hold is then that set's, tagged there first.
+    /// (The main table held nothing for such a row when it was taken, and nothing can be added
+    /// there while this transaction holds it for an update or delete, which conflicts with
+    /// every hold: `mark_modified`'s look into the main table finds nothing for it.) Rows
+    /// marked one by one commute: the others go `mark_modified`'s way after them.
+    pub(crate) fn mark_rows_modified_compact<'k>(&self, rows: impl IntoIterator<Item = (&'k [u8], Option<Placed>)>, owner: u64, holder: u64) {
         let mut s = self.state.lock();
         let modified = |t: u8| row_tag(untag(t).0, true);
-        for (row, compact) in rows {
-            if compact
-                && let Some(g) = s.bulk.get_mut(&owner).and_then(|b| b.segs.iter_mut().find(|g| g.holder == holder))
-                && g.rows.update(row, modified)
-            {
-                continue;
+        let mut g = s.bulk.get_mut(&owner).and_then(|b| b.segs.iter_mut().find(|g| g.holder == holder));
+        let mut rest: Vec<&[u8]> = Vec::new();
+        for (row, placed) in rows {
+            let marked = match (placed, &mut g) {
+                (Some(p), Some(g)) => g.rows.update_placed(p, row, modified),
+                _ => false,
+            };
+            if !marked {
+                rest.push(row);
             }
+        }
+        for row in rest {
             Self::mark_modified(&mut s, row, owner, holder);
         }
     }

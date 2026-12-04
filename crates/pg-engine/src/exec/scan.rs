@@ -39,7 +39,9 @@ pub(crate) fn row_data(bytes: &[u8]) -> Result<&[u8]> {
 }
 
 /// `row_data` stepping over the header's numbers without reading them (None: not a row
-/// with a header, or a truncated one).
+/// with a header, or a truncated one). (Always in line: called for every row a scan's
+/// filter reads.)
+#[inline(always)]
 pub(crate) fn row_data_fast(bytes: &[u8]) -> Option<&[u8]> {
     let n = match *bytes.first()? {
         ROW_HEADER | ROW_HEADER_EXT => 1,
@@ -6567,20 +6569,23 @@ impl Node for ScanNode {
             // (A row left out, for `rest`: as stored only when it came in the store's batch,
             // of a scan that leaves out-of-line values where they are, `seek`.)
             let stored = self.one.is_none() && self.toast.is_some();
-            let leave = |rest: &mut Option<&mut dyn super::Rest>, left: &mut Vec<u32>, at: usize| match rest {
-                Some(_) if stored => left.push(at as u32),
-                Some(r) => {
-                    r.none();
-                    *rest = None;
+            #[inline(always)]
+            fn leave(stored: bool, rest: &mut Option<&mut dyn super::Rest>, left: &mut Vec<u32>, at: usize) {
+                match rest {
+                    Some(_) if stored => left.push(at as u32),
+                    Some(r) => {
+                        r.none();
+                        *rest = None;
+                    }
+                    None => {}
                 }
-                None => {}
-            };
+            }
             let r = match pass {
                 Some(pass) => {
                     read += 1;
                     if !pass {
                         ctx.filtered(self.key);
-                        leave(&mut rest, &mut left, self.rb.pos());
+                        leave(stored, &mut rest, &mut left, self.rb.pos());
                         Ok(())
                     } else {
                         self.emitted += 1;
@@ -6603,7 +6608,7 @@ impl Node for ScanNode {
                             read += 1;
                             if !pass {
                                 ctx.filtered(self.key);
-                                leave(&mut rest, &mut left, rb.pos());
+                                leave(stored, &mut rest, &mut left, rb.pos());
                                 Ok(())
                             } else {
                                 self.emitted += 1;
@@ -6613,7 +6618,7 @@ impl Node for ScanNode {
                         None => match self.emit(key, bytes, ctx) {
                             Ok(Some(row)) => f(key, super::Stored::Row(row)),
                             Ok(None) => {
-                                leave(&mut rest, &mut left, rb.pos());
+                                leave(stored, &mut rest, &mut left, rb.pos());
                                 Ok(())
                             }
                             Err(e) => Err(e),
@@ -6627,6 +6632,50 @@ impl Node for ScanNode {
             if let Err(e) = r {
                 self.count_rows(ctx, read);
                 return Err(e);
+            }
+            // (The rows after it in the store's batch, while the filter decides each on its
+            // stored values: each handed to `f` here, as `next_raw_ref` would hand it out next,
+            // without its calls. The batch's last row, one the filter can't decide so, and the
+            // rows of a scan that does more for each (heap order, kills) go the way above.)
+            if self.held && (if self.tid_order { self.streamed } else { self.kills.is_none() }) {
+                let kf = match self.kfilter.as_ref().and_then(|k| k.as_ref()) {
+                    Some((_, Some(c))) if ios => Some(c),
+                    _ => None,
+                };
+                while self.rb.remaining() > 1 {
+                    if let Err(e) = ctx.check() {
+                        self.count_rows(ctx, read);
+                        return Err(e);
+                    }
+                    let at = self.rb.pos() + 1;
+                    let (key, bytes) = self.rb.get(at);
+                    let pass = if crate::storage::toast::has_external(bytes) {
+                        None
+                    } else if !filtered {
+                        Some(true)
+                    } else {
+                        match (kf, row_data_fast(bytes)) {
+                            (Some(c), Some(d)) => c.passes(d),
+                            _ => None,
+                        }
+                    };
+                    let Some(pass) = pass else { break };
+                    read += 1;
+                    // (A row filtered out isn't counted, `ExecCtx::filtered`: nothing counts
+                    // under this way, which EXPLAIN ANALYZE doesn't take.)
+                    let r = if !pass {
+                        leave(stored, &mut rest, &mut left, at);
+                        Ok(())
+                    } else {
+                        self.emitted += 1;
+                        f(key, super::Stored::Bytes(bytes))
+                    };
+                    self.rb.advance();
+                    if let Err(e) = r {
+                        self.count_rows(ctx, read);
+                        return Err(e);
+                    }
+                }
             }
         }
     }

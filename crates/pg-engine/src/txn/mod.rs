@@ -4415,9 +4415,9 @@ impl TxnState {
         self.db.locks.mark_rows_modified(keys, self.id, holder);
     }
 
-    /// `rows_modified`, each key with whether `lock_rows_compact` locked it
-    /// (`LockManager::mark_rows_modified_compact`).
-    pub fn rows_modified_compact<'k>(&mut self, keys: impl IntoIterator<Item = (&'k [u8], bool)>) {
+    /// `rows_modified`, each key with its place in the compact set when `lock_rows_compact`
+    /// locked it (`LockManager::mark_rows_modified_compact`).
+    pub(crate) fn rows_modified_compact<'k>(&mut self, keys: impl IntoIterator<Item = (&'k [u8], Option<bulklocks::Placed>)>) {
         let holder = self.holder();
         self.table_used = true;
         self.db.locks.mark_rows_modified_compact(keys, self.id, holder);
@@ -4426,14 +4426,15 @@ impl TxnState {
     /// `lock_row` of a bulk statement's next rows `keys` of a table, in their order, in one
     /// trip to the lock manager where nothing can conflict: past the transaction's first row
     /// locks, those its compact set takes at once (`LockManager::lock_rows_compact`). Returns
-    /// how many it locked: the row after them is for `lock_row`, which may wait.
-    pub fn lock_rows_compact<'k>(&mut self, keys: impl IntoIterator<Item = &'k [u8]>, mode: RowLockMode) -> usize {
+    /// how many it locked (their places pushed to `placed`): the row after them is for
+    /// `lock_row`, which may wait.
+    pub(crate) fn lock_rows_compact<'k>(&mut self, keys: impl IntoIterator<Item = &'k [u8]>, mode: RowLockMode, placed: &mut Vec<bulklocks::Placed>) -> usize {
         if self.row_locks.len() < bulklocks::compact_after() {
             return 0;
         }
         let holder = self.holder();
         self.table_used = true;
-        let n = self.db.locks.lock_rows_compact(keys, holder, self.id, self.lock_proc(), mode);
+        let n = self.db.locks.lock_rows_compact(keys, holder, self.id, self.lock_proc(), mode, placed);
         if n > 0 && !self.xact_locks.contains(&holder) {
             self.xact_locks.push(holder);
         }
