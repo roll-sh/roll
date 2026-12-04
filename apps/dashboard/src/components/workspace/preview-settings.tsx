@@ -1,7 +1,7 @@
 import { AlertTriangle, KeyRound, Plus, X } from "lucide-react";
 import { useEffect, useState, type ReactNode, type TextareaHTMLAttributes } from "react";
 import { GITHUB_ACTIONS_ISSUER, isProduction, issuerForm, issuerRules, parseRelations, parseRouteBudgets, parseSubset, PREVIEW_OIDC_AUDIENCE, previewsApi, relationLines, routeBudgetLines, subsetEstimateLine, subsetLines, unmaskedNote, type IssuerRow, type MaskSuggestion, type MaskSuggestions, type PageState, type PreviewBypass, type PreviewHook, type PreviewJob, type PreviewSettings, type Relation, type ResourceRule, type SettingsPatch, type SubsetEstimate, type SubsetRule } from "@/lib/previews-api";
-import { ROLL_API } from "@/lib/roll-api";
+import { ApiError, ROLL_API } from "@/lib/roll-api";
 import { keepable } from "@/lib/secret-names";
 import { needsApproval, secretsApi } from "@/lib/secrets-api";
 import type { PlacedResource } from "@/lib/workspace-api";
@@ -318,7 +318,7 @@ function Form({
                           set("subset", map);
                         }}
                       />
-                      <SubsetSize projectId={projectId} resource={id} rule={s.subset?.[id]} />
+                      <SubsetSize projectId={projectId} resource={id} name={names.get(id) ?? r.ref} rule={s.subset?.[id]} />
                       <p className="mt-1 text-[11px] text-subtle">
                         Its structure, then some of its rows, every foreign key holding: one table per line, schema.table = all, none, a share (5%) or where &lt;condition&gt; (run on the parent as a role that only reads); * = the share of the rest (10%). Every row a kept row references comes too; schema.table = with schema.parent brings a table's rows with the parent's rows they reference (and none of its own): an order's items with the order.
                       </p>
@@ -1171,7 +1171,7 @@ function SubsetField({ label, rule, onChange }: { label: string; rule: SubsetRul
 /** What a subset would keep under the rules as they stand here (saved or not), from the parent's
  *  statistics: read only when asked, as the mask suggestions are (it plans each `where` on the
  *  parent). Rules changed since clear it. */
-function SubsetSize({ projectId, resource, rule }: { projectId: string; resource: string; rule: SubsetRule | undefined }) {
+function SubsetSize({ projectId, resource, name, rule }: { projectId: string; resource: string; name: string; rule: SubsetRule | undefined }) {
   const [read, setRead] = useState<{ estimate?: SubsetEstimate; error?: string } | "reading" | null>(null);
   const rules = JSON.stringify(rule ?? null);
   useEffect(() => setRead(null), [rules]);
@@ -1179,7 +1179,16 @@ function SubsetSize({ projectId, resource, rule }: { projectId: string; resource
     setRead("reading");
     previewsApi.subsetEstimate(projectId, resource, rule).then(
       (e) => setRead({ estimate: e }),
-      (e) => setRead({ error: errorText(e) }),
+      // A 409 is the parent asleep or its statistics slow, said by its row's name (roll's text names its ref).
+      (e) =>
+        setRead({
+          error:
+            e instanceof ApiError && e.status === 409
+              ? /asleep/.test(e.message)
+                ? `${name} is asleep: open it to estimate, since reading its statistics would wake it.`
+                : `${name}'s statistics weren't read in time: try again in a moment.`
+              : errorText(e),
+        }),
     );
   };
   const e = read && read !== "reading" ? read.estimate : undefined;
