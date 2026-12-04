@@ -41,9 +41,10 @@ on its commits and pull requests, and the landed head is pushed back. The client
   state categories: Proposed, In Progress and Resolved are open, Completed is done, Removed is not
   planned), and comments through the work item comments API, which is still a preview in 7.1.
   Until then, issues stay in Azure Boards.
-- **One ref per push.** A single `git push` can move several branches; Azure sends one event for
-  all of them. roll reads the default branch's update when it's there (else the first) and picks
-  the rest up on its next fetch.
+- **A push's commits aren't per ref.** A single `git push` can move several branches; Azure
+  sends one event for all of them, and roll reads one push per ref from it. Azure lists the
+  pushed commits without saying which ref each went to, so with several refs each one carries only
+  its new tip, and roll's fetch reads the rest.
 - **Pull request listings are by date, not by update.** Azure filters pull requests by creation
   or closing time only. When catching up, roll reads every active pull request plus those closed
   since it last looked; webhooks carry the changes in between.
