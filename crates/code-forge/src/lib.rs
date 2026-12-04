@@ -1,4 +1,4 @@
-//! Git hosts roll code connects to (docs/code/hosts.md). roll is where a repository lives and
+//! Git hosts roll code connects to (docs/code/hosts/). roll is where a repository lives and
 //! lands; a host is somewhere it's also kept: history imported byte-exactly, its merge requests
 //! and issues read as changes and work items, the landed head mirrored back.
 //!
