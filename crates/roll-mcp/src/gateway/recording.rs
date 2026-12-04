@@ -19,6 +19,10 @@
 //!   (an `oauth` upstream's lane: their mail, their GitHub) is kept as metadata only: who, what,
 //!   how it went, how long, its audit row. Never its arguments or its answer, which anyone with
 //!   `reveal` on the upstream could otherwise read.
+//! - **What was sensitive, by kind.** What the call's sensitive-data detectors found in what it
+//!   sent and what it answered is kept on the record's row as kinds and counts (as its audit rows
+//!   carry them), so a list says which calls carried any without opening one. Never for a
+//!   person's own call: that their mail held a card is theirs too.
 //! - **It never decides a call.** A record that can't be kept is logged; the call was already sent.
 
 use super::{Error, G, Gateway, blocking, by, grant_allows, hook, refuse};
@@ -29,8 +33,9 @@ use axum::response::{IntoResponse, Response};
 use roll_access::recordings::{self, Caller, NewRecording, Whose};
 use roll_access::upstreams::Upstream;
 use roll_auth::scope::Action;
+use roll_auth::sensitive::{Findings, Kind};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 /// What a record of a call made with a person's own sign-in holds in place of its content.
@@ -50,6 +55,8 @@ pub(super) struct Seen {
     started: Instant,
     /// Made with a person's own sign-in: kept as metadata only.
     person: bool,
+    /// What the detectors found in what it sent and what it answered, so far.
+    found: BTreeMap<Kind, usize>,
 }
 
 impl Seen {
@@ -62,7 +69,16 @@ impl Seen {
         if !c.up.mask.is_empty() {
             roll_auth::sensitive::mask(&mut arguments, &c.up.mask);
         }
-        Some(Seen { upstream: c.up.id.clone(), kind: c.kind, name: c.name.to_string(), method: c.method.to_string(), arguments, started: Instant::now(), person: c.person })
+        Some(Seen { upstream: c.up.id.clone(), kind: c.kind, name: c.name.to_string(), method: c.method.to_string(), arguments, started: Instant::now(), person: c.person, found: BTreeMap::new() })
+    }
+
+    /// What the detectors found in what it sent or what it answered, counted toward its record.
+    pub(super) fn found(seen: &mut Option<Seen>, found: &Findings) {
+        if let Some(s) = seen {
+            for (k, n) in &found.counts {
+                *s.found.entry(*k).or_default() += n;
+            }
+        }
     }
 }
 
@@ -120,6 +136,8 @@ impl Gateway {
             return refuse(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the call's answer couldn't be read");
         };
         let answer: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        // Kinds and counts, never a value; none for a person's own call.
+        let sensitive: Option<BTreeMap<String, u64>> = (!seen.person).then(|| seen.found.iter().map(|(k, n)| (k.as_str().to_string(), *n as u64)).collect());
         let (kept, cut) = match seen.person {
             true => (json!({ "withheld": WITHHELD }), 0),
             false => content(&seen.arguments, &answer),
@@ -146,6 +164,7 @@ impl Gateway {
                         duration_ms: took.as_millis() as i64,
                         audit: audit.as_deref(),
                         cut_bytes: cut as i64,
+                        sensitive: sensitive.as_ref(),
                         sealed: &sealed,
                     })
                 })

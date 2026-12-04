@@ -779,7 +779,7 @@ name one by its id or its name. A rule names a whole upstream, or some of its to
 | `DELETE /v1/mcp/upstreams/{id}/connections/{user}` | mcp admin; a project admin, for its upstream | drop one person's connection → 204 |
 | `PUT /v1/mcp/upstreams/{id}/recording` | mcp admin, and only the operator or a project admin in their own session (403 for a token) | `{retention_days?}` (1 to 365, 30 when left out) → the upstream, with `recording: {retention_days, set_at, set_by}`: its calls are recorded from the next one ([Recording an upstream's calls](#recording-an-upstreams-calls)). 400 without `ROLL_SECRET_KEY` |
 | `DELETE /v1/mcp/upstreams/{id}/recording` | the same | record nothing more → 204; what was kept stays until it expires |
-| `GET /v1/mcp/upstreams/{id}/recordings` | mcp read; a project's member, for its upstream | `?limit=` (1 to 200, 50) `&before=` (unix ms) → `{upstream, name, recording, whose, records: [{id, upstream, at, expires_at, kind, name, method, caller: {grant, person, operator}, outcome, status, duration_ms, audit, bytes, cut_bytes}]}`, newest first, never their content. `whose` is `all` for whoever manages the upstream or may reveal on it, else `own`: the caller's own calls |
+| `GET /v1/mcp/upstreams/{id}/recordings` | mcp read; a project's member, for its upstream | `?limit=` (1 to 200, 50) `&before=` (unix ms) → `{upstream, name, recording, whose, records: [{id, upstream, at, expires_at, kind, name, method, caller: {grant, person, operator}, outcome, status, duration_ms, audit, bytes, cut_bytes, sensitive?}]}`, newest first, never their content. `sensitive` is `{kind: count}`, what the call's [sensitive-data detectors](#sensitive-data-in-the-gateway) found in what it sent and answered (`{}`: none), never a value; left out for a record kept before it was, and for a person's own call. `whose` is `all` for whoever manages the upstream or may reveal on it, else `own`: the caller's own calls |
 | `GET /v1/mcp/upstreams/{id}/recordings/{rec}` | mcp reveal (a project's admin, for its upstream) | one record, `{…, outside: true, content: {arguments, answer}}`; audited (`mcp.recording.read`). 404 for one that isn't there or expired |
 
 `mcp_list_upstreams` is roll's tool for them (the list, with the caller's own
@@ -1947,7 +1947,7 @@ Decided 2026-12-03, each the safest choice:
   `last_hook_failure` in the upstream's `stats` ([Limits and health](#limits-and-health)), since
   this node started. A call a hook refused before it was sent isn't in `calls`.
 
-In the dashboard, an upstream's review has a "hook" row: its origin, when and by whom it was set,
+In the dashboard, an upstream's "Settings" tab has a "hook" row: its origin, when and by whom it was set,
 what it decided lately, and a field to set or replace it (the secret shown once) or take it off.
 From the CLI: `roll mcp upstream hook <id|name> --url https://… | --off`.
 
@@ -1981,7 +1981,9 @@ A record is one call that got as far as being sent (a hook's refusal before it i
 `upstream_unreachable`, `upstream_busy`, …) and `status`, `duration_ms`, `audit` (the id of the
 call's row in the audit log, when one was written: a token's call, a person's, the operator's
 through `/v1/mcp`; the operator's own token calling the route directly writes none), its size and
-what was cut. Its content is `{arguments, answer}`: what was sent, and the route's own answer,
+what was cut, and `sensitive`: what the call's [sensitive-data detectors](#sensitive-data-in-the-gateway)
+found in what it sent and what it answered together, by kind and count (`{"card": 2}`, `{}` for
+none), as its audit rows carry them. Its content is `{arguments, answer}`: what was sent, and the route's own answer,
 envelope and all. A call made with a person's own sign-in keeps no content (below).
 
 Decided 2026-12-03, each the safest choice:
@@ -2031,11 +2033,18 @@ Decided 2026-12-03, each the safest choice:
 - **Retention per upstream**: 30 days unless set, 1 to 365. A record expires at its time plus the
   upstream's retention, and a change of retention moves every record's expiry. An expired record
   is never answered, and the store's hourly prune deletes it.
+- **Which calls carried sensitive data, without a reveal.** A record's `sensitive` counts are
+  kept on its row when it's written, from the same scan its audit rows count, so a list says
+  which calls carried a card or an IBAN without opening any record's sealed content. Kinds and
+  counts only, never a value or where it was. A record written before they were kept has no
+  `sensitive` (unknown, not none), and neither has a person's own call: that their mail held a
+  card is as much theirs as the mail.
 - **It never decides a call.** A record is kept after the call was answered (it was already sent);
   one that can't be kept is logged and the call answers all the same.
 
 In the dashboard, an upstream's admin panel has a "Recordings" tab: the toggle and how long records
-are kept, the list, and a record read with its content as escaped text. From the CLI: `roll mcp
+are kept, the list (each row marked with what it carried, "card ×1, email ×20"), and a record read
+with its content as escaped text. From the CLI: `roll mcp
 upstream recordings <id|name> [--show REC] [--on [--retention-days N] | --off]`.
 
 Its tests: `crates/roll-mcp/tests/gateway.rs`
@@ -2043,7 +2052,10 @@ Its tests: `crates/roll-mcp/tests/gateway.rs`
 a token refused turning it on or off, a record's caller and audit row, the credential in the
 arguments redacted and the answer kept, a reading token listing its own calls and refused the
 content, a revealing one reading it, sealed, and audited;
-`recorded_calls_are_cut_to_size_and_swept_after_their_retention`), the CLI's
+`recorded_calls_are_cut_to_size_and_swept_after_their_retention`;
+`a_recorded_calls_sensitive_kinds_and_counts_list_without_a_reveal`: a card in an answer listed
+as `{"card": 2}` to a reading token that can't open the record, `{}` for none, and no field on an
+older record), the CLI's
 `crates/roll-cli/tests/mcp_upstream.rs`, and the dashboard's `mcp-servers.test.tsx`.
 
 ### Sensitive data in the gateway
@@ -2110,7 +2122,7 @@ Decided 2026-12-03, each the safest choice:
   project's admin in their own session; never a token, even one with `admin` on it (403): a token
   turning masking off would be a way to read what was masked.
 
-In the dashboard, an upstream's review has a "masking" row: a box for each kind and what it reads
+In the dashboard, an upstream's "Settings" tab has a "masking" row: a box for each kind and what it reads
 as once masked. From the CLI: `roll mcp upstream mask <id|name> --kinds card,iban | --off`. As
 code: `"mask": [...]` in `roll mcp export|plan|apply`'s file, and Terraform's
 `roll_mcp_upstream_mask`.
@@ -2186,18 +2198,23 @@ through `lib/mcp-gateway-api.ts`) is all of the above for a person at a screen:
 - **The token builder takes values for such a tool.** Under "MCP servers", a tool with a
   resource argument has a field beside the upstream's tools: each value typed (`acme/site`, or
   `acme/*`) is one `create_issue:<value>` selector, and ticking the tool itself is every value.
-- **An admin sets an upstream's limits and sees its health where they review it**
+- **An upstream's settings have a tab of their own.** Its admin panel is three tabs: "Review"
+  (its tools, prompts and resources: pinning, findings, curation and argument constraints, each
+  with its tool), "Recordings", and "Settings" (its limits and health, its hook and its masking),
+  so what's offered isn't pushed down by what's set once.
+- **An admin sets an upstream's limits and sees its health on its "Settings" tab**
   ([Limits and health](#limits-and-health)): a row of calls, tool errors, unreachable, limited,
   p50 and p95 over the last 15 minutes on the node that answered, when it last failed and why,
   and the two limits to edit (empty is none). Saving sends only the limit that moved and asks
   nothing of the server.
-- **An admin masks sensitive data in an upstream's answers** where they review it
+- **An admin masks sensitive data in an upstream's answers** on its "Settings" tab
   ([Sensitive data in the gateway](#sensitive-data-in-the-gateway)): a box for each kind, with what
   a masked value reads as, saved together.
 - **An admin reads an upstream's recorded calls** on its "Recordings" tab
   ([Recording an upstream's calls](#recording-an-upstreams-calls)): turn recording on with how many
   days records are kept, or off, the records newest first (when, what, who, how it went, how long,
-  its size and what was cut), and one read with what it sent and answered, as escaped text.
+  its size and what was cut, and the kinds of sensitive data it carried with how many of each,
+  `card ×1, email ×20`, without a reveal), and one read with what it sent and answered, as escaped text.
 - **A definition is only ever text.** It's the upstream's own words and, once pinned, a model's
   instructions: never HTML, never a link, and characters a reader can't see (controls,
   zero-width and bidirectional marks, Unicode's tag block) are written out as their code points.
