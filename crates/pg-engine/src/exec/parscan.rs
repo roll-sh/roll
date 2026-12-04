@@ -1358,7 +1358,11 @@ impl<'a> Pre<'a> {
             }
         }
         self.sel.clear();
-        self.sel.extend((0..n as u32).filter(|r| !self.odd[*r as usize]));
+        // (No odd row, a batch's usual: the rows as they are, not tested one by one.)
+        match self.odd.contains(&true) {
+            false => self.sel.extend(0..n as u32),
+            true => self.sel.extend((0..n as u32).filter(|r| !self.odd[*r as usize])),
+        }
         self.tri.clear();
         self.tri.resize(n, Tri::T);
         if let Some(f) = &self.plan.filter {
@@ -1608,7 +1612,11 @@ impl<'a> Pre<'a> {
         use super::vector::Tri;
         if !self.live_set {
             self.live.clear();
-            self.live.extend(self.sel.iter().copied().filter(|r| self.tri[*r as usize] == Tri::T));
+            // (Without a filter every selected row is true: `decode` left them so.)
+            match self.plan.filter.is_some() || self.tri.iter().any(|t| *t != Tri::T) {
+                false => self.live.extend_from_slice(&self.sel),
+                true => self.live.extend(self.sel.iter().copied().filter(|r| self.tri[*r as usize] == Tri::T)),
+            }
             self.live_set = true;
         }
     }
