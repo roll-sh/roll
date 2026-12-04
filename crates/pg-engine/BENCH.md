@@ -2062,6 +2062,48 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Bulk writes, round 35: a bulk DELETE's scan reads its rows in place (2026-12-04, agent 351)
+
+HANDOFF "Bulk writes, round 35" has what changed and why. Lane C, `~/.cache/a351/bench`. Plain dist
+builds:
+- **b13**: `cdd0d646a4` (cand/a351-9 before it landed), sha256 `dbbd3a26...`.
+- **n30**: the candidate on it, `fc68f2e5...`.
+- **b14**: origin's `2f8e3a6346`, `8511caa9...`.
+- **n31**: the candidate handed in, `dec0216b...`.
+
+### The bulk script (both orders)
+
+| | b13 | n30 | % | b14 | n31 | % |
+|---|---:|---:|---:|---:|---:|---:|
+| UPDATE half | 12.175-12.176 | 12.153-12.154 | -0.18 | 12.177 | 12.155 | -0.18 |
+| **DELETE a quarter, with its compaction** | **4.409** | **4.182** | **-5.15** | **4.409** | **4.182** | **-5.15** |
+| of it the statement's thread (profile) | 2.12 | 1.91 | -10 | | | |
+| count after | 0.347-0.348 | 0.347-0.348 | | 0.349 | 0.349 | |
+| the whole script (one run an arm) | 67.727 | 67.189 | -0.79 | | | |
+
+Six runs of the DELETE an arm on b13 / n30 (both orders, two holds): 4.409 and 4.182 every time.
+The DELETE statement at like foreign load (0.2-1.5 cores): n30 0.47-0.51 s, b13 0.50-0.59 s.
+The whole script's other steps, b13 / n30: copy_in -0.5%, create_index -1.2%, create_unique_index
+-1.3%, insert_select -0.7%, copy_pk -0.5%, copy_sx -0.5%, the rest level. Rows, sums, ctid hashes
+and the script's peak are equal.
+
+TPC-H SF 0.1's 22 once, three runs an arm interleaved, hashes equal, plans 22 / 22 equal:
+- b13 12.1478 / 12.1539 / 12.1656 against n30 12.1560 / 12.1637 / 12.1519 (+0.01%).
+- b14 12.1097 / 12.0922 / 12.0952 against n31 12.0900 / 12.0942 / 12.0953 (-0.05%).
+
+### The DELETE by part (prof4, G)
+
+| | b13 statement | n30 statement |
+|---|---:|---:|
+| reading the rows (two sources) | 0.90 | 0.81 |
+| the filter | 0.27 | 0.17 |
+| the deletion entries | 0.47 | 0.45 |
+| row locks | 0.14 | 0.14 |
+| the rest | 0.34 | 0.34 |
+
+The background, on b13: marking the index files 0.81; the rewrite about 1.0 (LZ4 0.44, the writer
+0.29, the filter 0.14, `Out::row` 0.09); the rest about 0.45.
+
 ## Bulk writes, round 34: the bulk DELETE's rewrite written with LZ4 (2026-12-03, agent 351)
 
 HANDOFF "Bulk writes, round 34" has what changed and why. Lane C, `~/.cache/a351/bench` (`dpair.sh`,
@@ -3127,6 +3169,65 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## EXPLAIN ANALYZE's lines counted, second part: the plain dist pair (2026-12-04, agent 361)
+
+HANDOFF "EXPLAIN ANALYZE's lines counted as PostgreSQL 18.6 counts them, second part" has what changed (a grouped
+aggregate's Sort, a merge join's inner side, HashAggregate memory and where it spills, join filters' removed rows,
+unread aggregates): compatibility, so these are the gates only. Plain dist builds (`tools/dist.sh`): **b4** =
+cand/a361-3 rebased onto origin's `f069a3817c` (`8a8e08f922`), **n4** = cand/a361-4's code on it (`8f80dcf84b`).
+Harness `~/.cache/a361/bench` (`tpch.sh run`, `oltp.sh`). G user instructions of the server's cgroup.
+
+### TPC-H SF1, the 22 (lane C, two passes each, b4 / n4 / n4 / b4; hashes equal in every pass)
+
+EXPLAIN of the 22 with costs shown, b4 against n4 on one copy of the data: all 582 lines the same.
+
+| | b4 -> n4, G user instructions | passes |
+|---|---|---|
+| q01 | 6.2695 -> 6.2695 (+0.00%) | 2 / 2 |
+| q02 | 1.6479 -> 1.6478 (-0.01%) | 2 / 2 |
+| q03 | 3.5122 -> 3.5113 (-0.03%) | 2 / 2 |
+| q04 | 0.9611 -> 0.9611 (+0.01%) | 2 / 2 |
+| q05 | 1.8421 -> 1.8416 (-0.02%) | 2 / 2 |
+| q06 | 2.7851 -> 2.7851 (+0.00%) | 2 / 2 |
+| q07 | 2.2949 -> 2.2953 (+0.02%) | 2 / 2 |
+| q08 | 1.0738 -> 1.0734 (-0.03%) | 2 / 2 |
+| q09 | 7.2308 -> 7.2306 (-0.00%) | 2 / 2 |
+| q10 | 4.5122 -> 4.5110 (-0.03%) | 2 / 2 |
+| q11 | 0.6389 -> 0.6403 (+0.23%) | 2 / 2 |
+| q12 | 5.9422 -> 5.9408 (-0.02%) | 2 / 2 |
+| q13 | 3.8632 -> 3.8744 (+0.29%) | 2 / 2 |
+| q14 | 1.3319 -> 1.3320 (+0.01%) | 2 / 2 |
+| q15 | 1.0814 -> 1.0815 (+0.00%) | 2 / 2 |
+| q16 | 1.9875 -> 1.9898 (+0.11%) | 2 / 2 |
+| q17 | 1.3695 -> 1.3697 (+0.01%) | 2 / 2 |
+| q18 | 14.4162 -> 14.4053 (-0.08%) | 2 / 2 |
+| q19 | 0.3805 -> 0.3805 (+0.01%) | 2 / 2 |
+| q20 | 0.5995 -> 0.5997 (+0.05%) | 2 / 2 |
+| q21 | 4.8968 -> 4.8937 (-0.06%) | 2 / 2 |
+| q22 | 0.4753 -> 0.4752 (-0.01%) | 2 / 2 |
+| sum | 69.112 -> 69.110 (-0.00%) | |
+
+Foreign cores on the servers' CPUs per pass: b4 3.42, n4 3.14, n4 3.26, b4 3.11 (over the 1.0 limit in every
+pass: the instructions only). Peak anon + shmem (MB): b4 1610.8, n4 1607.5, n4 1602.0, b4 1607.9. q13 and q11
+are the two with a hashed aggregation over a join; the node now asks once a row whether the table's memory
+model has values to count (`feed_held`'s branch), and q13's +0.29% is inside the layout allowance.
+
+### Point select (`oltp.sh` S8: pgbench -S, scale 32, 8 clients, prepared; lane A; user instructions a read)
+
+| pair | first arm | second arm |
+|---|---|---|
+| 1 | b4: 45,158 (14,065 tps, 3.12 foreign) | n4: 49,378 (7,821 tps, 3.42 foreign) |
+| 2 | n4: 45,244 (13,813 tps, 3.15 foreign) | b4: 44,439 (17,752 tps, 2.98 foreign) |
+| 3 | b4: 42,014 (30,836 tps, 2.32 foreign) | n4: 40,101 (31,594 tps, 2.27 foreign) |
+| 4 | n4: 46,318 (12,486 tps, 3.22 foreign) | b4: 42,705 (9,427 tps, 3.38 foreign) |
+
+No cell is under the 1.0 foreign core limit (the lane's other tenants took 6.4 to 7.4 cores of its eight CPUs
+through all four holds), so none counts for throughput, and the instructions a read moved with the load too:
+40 to 49 thousand in both arms, where a quiet lane gave 36 thousand in the last round. The cells of like
+throughput are level (45,158 / 45,244 at 14 thousand tps; 42,014 / 40,101 at 31 thousand). The change is in the
+aggregation, the joins' EXPLAIN ANALYZE counting and the planner's aggregate costs: a prepared point select
+runs none of it.
+
 ## Planning time of large join searches (2026-12-04, agent 361)
 
 HANDOFF "Planning time of large join searches: the search's repeated work done once" has what changed. Plain dist
@@ -3435,6 +3536,95 @@ block, as between two runs of b3.
 Level within the lanes' load (each cell's pairs cross or sit within the 5% the cells move by).
 
 `tools/crash-binary.py` on n4 (seed 1, 7 rounds): ok.
+
+## Analytic CPU, round 25: the count after the DELETE; a batch aggregation without keys, the selection lists (2026-12-04, agent 362)
+
+HANDOFF "Analytic CPU, round 25" has what changed and why. Lane C, `~/.cache/a362/bench` (agent
+359's standing harness copied): `cpair.sh` (the bulk script through the count after the DELETE and
+a second count, the two measured), `cprof.sh` / `cparts.sh` (the same state, then statements one a
+perf stat window, and 40 counts in one session under `perf record -e instructions:upp -c 4000003`),
+`pair22.sh`. G user instructions of the server's cgroup. Plain dist (`tools/dist.sh`): **b2**
+origin's `81ea4461b1`; **b4** origin's `64d598436d` (sha256 `dec37ae9...`), **n7** the candidate on
+it (sha256 `5db0210b...`). PostgreSQL 18.6 and pgrust: the standing's images, run today on this
+harness.
+
+The count after the DELETE, `SELECT count(*), sum(c) FROM bulk`, 750,000 rows (the manifest before
+it: `l0=0`, 7 files in the last level):
+
+| server | count after | count again |
+|---|---:|---:|
+| roll b4 (plain dist) | 0.341 | 0.341 |
+| roll n7 (plain dist) | 0.284 | 0.284 |
+| PostgreSQL 18.6 | 0.492 | 0.491 |
+| pgrust | 0.210 | 0.203 |
+
+n7 against b4 -16.7%; against pgrust 1.35 to 1.40x (b4: 1.62 to 1.68x). Row sums equal on every
+arm. Foreign load on the server CPUs 0.7-0.8 cores for roll's pair, 1.4-3.8 for the others' (their
+counts are of fixed work).
+
+The statement's parts, one statement a window after a first count (G; roll before on b2, after on
+n7):
+
+| statement | roll before | roll after | pgrust | PostgreSQL 18.6 |
+|---|---:|---:|---:|---:|
+| `SELECT 1` on a new connection | 0.0005 | 0.0005 | 0.045 | 0.010 |
+| `count(*)` | 0.166 | 0.139 | 0.089 | 0.285 |
+| `sum(c)` (float8, the last column) | 0.347 | 0.283 | 0.195 | 0.458 |
+| `count(*), sum(c)` | 0.347 | 0.284 | 0.200 | 0.491 |
+| `count(*), sum(id)` (int4, the first column) | 0.299 | 0.250 | 0.139 | 0.414 |
+| `count(b)` (text) | 0.338 | 0.290 | 0.136 | 0.417 |
+
+Where roll's instructions went before the change (b2, 40 counts, 3,416 samples; instructions a row
+of 463):
+
+| part | a row | G a count |
+|---|---:|---:|
+| the typed column decode (`Pre::decode`, `cols::decode_cols` inlined) | 197 | 0.148 |
+| the block walk (`Block::run_rows_to`) | 127 | 0.095 |
+| `memmove` under the walk | 20 | 0.016 |
+| `Partials::batch_run` | 59 | 0.044 |
+| `partial_chunk` | 25 | 0.019 |
+| the float values' serial sum (`FloatAgg::merge`), the rest | 35 | 0.025 |
+
+TPC-H SF1 (loaded by b4), b4 against n7, two pairs, the second with n7 first (2026-12-04 01:18 and
+01:22 UTC; foreign load on the server CPUs 1.5 and 0.5 cores):
+
+| query | b4 | n7 | % | b4 (n7 first) | n7 | % |
+|---|---:|---:|---:|---:|---:|---:|
+| q12 | 5.940 | 5.760 | -3.03 | 5.939 | 5.760 | -3.01 |
+| q01 | 6.270 | 6.146 | -1.97 | 6.269 | 6.146 | -1.97 |
+| q13 | 3.893 | 3.817 | -1.94 | 3.860 | 3.850 | -0.28 |
+| q22 | 0.475 | 0.467 | -1.73 | 0.475 | 0.467 | -1.74 |
+| q19 | 0.381 | 0.376 | -1.38 | 0.381 | 0.376 | -1.32 |
+| q18 | 14.399 | 14.212 | -1.30 | 14.414 | 14.212 | -1.40 |
+| q20 | 0.601 | 0.595 | -0.95 | | | |
+| q06 | 2.785 | 2.763 | -0.80 | 2.785 | 2.763 | -0.79 |
+| the other 14, each | | | -0.40 to +0.08 | | | |
+| the 22 | 69.266 | 68.598 | -0.96 | 69.243 | 68.627 | -0.89 |
+
+Result hashes and row counts equal. Reads (b4 / n7, one pair each): select-only, 8 clients 38,091 /
+35,447 user instructions a read (lane A, 1.0 foreign core on the server CPUs); the 100-row range
+292,607 / 285,271 (lane B, n7 first, 0.1-0.2): level within a read's spread. `tools/crash-binary.py`
+on n7: ok.
+
+Not run: the merged-profile PGO pair. It takes a training of each arm on `64d598436d` (nobody has
+one yet) and two optimised builds, about three hours of a build slot, for a change that adds no
+function and moves none; the plain pairs repeat to three digits.
+
+Measured and dropped (HANDOFF): the typed walk a step at a time over the batch's rows. The count on
+b2 0.348 -> 0.343 G with the selection change in the same build (the walk itself 201 instructions a
+row against 197). In-process, `cols::tests::decode_cost` under perf stat, the verify profile, 2,048
+lineitem-shaped rows, instructions a row:
+
+| mask | base | a step at a time | with the header in one word, short skips without a loop |
+|---|---:|---:|---:|
+| q06's and q01's, together | 431.0 | 423.9 | 425.4 |
+| q01's alone (columns 4-10 of 16) | | 450.7 | 454.7 |
+| one numeric (column 5) | | 228.7 | 231.7 |
+| one date after ten skipped columns | | 305.8 | 304.8 |
+
+Storage format 5 switched on (`ROLL_COLBLOCKS=1`, b2, the same script): the count 0.278 / 0.278 G
+against 0.348 with it off; sums equal.
 
 ## Analytic CPU, round 24: a batch's partial aggregation in loops of their own over slices; q01 (2026-12-03, agent 362)
 

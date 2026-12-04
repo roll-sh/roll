@@ -96,8 +96,13 @@ const BLOOM_BITS_PER_KEY: usize = 10;
 const BLOOM_K: u32 = 7;
 
 /// The bytes `put_varint` writes for `v`.
+#[inline(always)]
 fn varint_len(v: usize) -> usize {
-    (usize::BITS - (v | 1).leading_zeros()).div_ceil(7) as usize
+    // (One byte, the common case: a key's shared and new bytes, a short value's length.)
+    if v < 0x80 {
+        return 1;
+    }
+    (usize::BITS - v.leading_zeros()).div_ceil(7) as usize
 }
 
 pub fn put_varint(out: &mut Vec<u8>, mut v: u64) {

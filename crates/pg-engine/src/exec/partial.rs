@@ -1638,7 +1638,18 @@ impl<'a> Partials<'a> {
         if run.slot_of.len() < ngroups {
             run.slot_of.resize(ngroups, u32::MAX);
         }
-        assign_slots(&run.gids, &mut run.slot_of, &mut run.touched, &mut run.slots);
+        // (Without keys every row is of the one group, slot 0: no pass over the rows for their
+        // slots or the slot's count.)
+        let one = plan.keys.is_empty();
+        match one {
+            true => {
+                run.slots.clear();
+                run.slots.resize(live.len(), 0);
+                run.slot_of[0] = 0;
+                run.touched.push(0);
+            }
+            false => assign_slots(&run.gids, &mut run.slot_of, &mut run.touched, &mut run.slots),
+        }
         let nslots = run.touched.len();
         // (Sums and counts by aggregate, then slot: an aggregate's are one slice.)
         let cell = |s: usize, i: usize| i * nslots + s;
@@ -1651,7 +1662,10 @@ impl<'a> Partials<'a> {
         // (Each slot's rows, counted once: count(*)'s, and a lane's without NULLs.)
         run.rows.clear();
         run.rows.resize(nslots, 0);
-        count_slots(&run.slots, &mut run.rows);
+        match one {
+            true => run.rows[0] = live.len() as i64,
+            false => count_slots(&run.slots, &mut run.rows),
+        }
         // (The 64-bit lanes whose sums over the batch stay 64-bit, each lane's first
         // aggregate, up to 8 of them: summed together a row at a time, `lane_sums64`.)
         let mut narrow: [(usize, &[i64]); 8] = [(0, &[]); 8];
@@ -1867,7 +1881,13 @@ impl<'a> Partials<'a> {
                     let vals = live.iter().map(|&r| r as usize).filter(|&r| !col.nulls[r]).map(|r| v[r]);
                     if plan.keys.is_empty() {
                         if let Partial::Floats(xs) = &mut self.groups[0].1[i] {
-                            xs.extend(vals);
+                            // (Every row of the batch, none NULL: the column's values as
+                            // they lie, one copy. `live` is ascending: as long as the batch, it
+                            // is every row.)
+                            match live.len() == b.len && !col.nulls[..b.len].contains(&true) {
+                                true => xs.extend_from_slice(&v[..b.len]),
+                                false => xs.extend(vals),
+                            }
                         }
                     } else {
                         for (&r, &g) in live.iter().zip(&run.gids) {
