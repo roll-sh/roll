@@ -27909,6 +27909,11 @@ moved since the last table (q05 2.141 -> 1.894 G, q04 1.109 -> 0.958 G, q06 3.30
 plain dist, with 352's `Block::run_wanted` and 358's files passed by their relations; both are
 format 4's alone), format 5 not.
 
+**`cand/a356-7`** (plain dist, **r29** on `1208de4439`): q22 **-6.2%** with format 5 (0.475 -> 0.446
+G; it was +3.2%), q14 -3.4%, q20 off the list, the 22 -10.8%. **Still worse with format 5: q03 +1.0%,
+q05 +1.0%, q04 +0.4%, q16 +0.1%;** the bulk rows, the load, OLTP and TPC-B-like as below. The default
+stays off.
+
 **`cand/a356-6`** (plain dist, **r27** on `81ea4461b1`; origin's own work moved several rows since):
 the 22 -10.4% with format 5. **Still worse with format 5: q22 +3.2% (format 4 got faster), q05
 +1.0%, q03 +0.7%, q04 +0.3%, q20 +0.1%; DELETE +10.7% (the encoder took 2.6% off format 5, format 4
@@ -27931,6 +27936,61 @@ not measured again). The default stays off: nothing measured may be worse with f
 DELETE -8.9%, VACUUM -2.5%, ANALYZE -2.0%, the `count(*)` steps -5.2%, `count_after` -3.1%, the
 other reads after the DELETE -3.4%; the load -0.8%. What is left, by cause, is in its section
 ("Left").
+
+## Storage format 5: rows a batch filter passed decoded from the blocks' columns; a displaced fill takes whole batches (`cand/a356-7`, agent 356)
+
+Measured on origin's `1208de4439`; handed in rebased onto `ca62a3a28d` (cand/a356-6, the encoder,
+agent 351's bulk DELETE reading in place and LZ4 rewrites, the hashed aggregation and planner rounds
+between: the patch applied as it was; after it the all-targets check, `parallel_scan` and the storage
+unit tests both ways). Builds, plain dist: **h11** that head, **r29** this candidate on it
+(**r28** its first form, `row_cols` out of line). BENCH
+"Storage format 5, cand/a356-7" has every cell. Format 5 only; format 4's instance of the row loop
+is the code it was (`run_rows_in::<false>`).
+
+**Where q22 lost** (a profile of r27 with every symbol, after the warm-up of the 22; a report cut at
+its 70 largest symbols had shown format 5 ahead on q20 and q05 too: the cost is spread over many
+small symbols): the rows of column blocks the batch filter passed (`Pre`'s `PASSED`) were made
+whole for the row path (`make_marked`: `ColDir::rows_into` +445 samples, `make_cols_with` +67),
+which read them again (`LazyBuf::read`, `into_row_passed`); and the displaced fill of a modelled
+heap (`DisplacedFill::fill_displaced_lazy`, 344 samples against format 4's `fill` 108) pushed every
+row of every batch again, key and all, where format 4's hands a batch on whole when no key in it is
+passed over and no displaced row goes in.
+
+**What changed.**
+- `run_rows` is an instance of `run_rows_in::<C>`: format 4's (`C` false, the code it was), and
+  format 5's (`run_rows_passed`, out of line) for a filtered scan of column blocks whose rows the
+  filter is done with in place (`cols_passed_fit`: no value computed over the row, no bounded sort,
+  not an index-only scan). There `make_marked` leaves the rows the batch filter passed unmade,
+  `Reader::next_row_with::<true>` hands such a row out as its block and row, and the loop decodes it
+  from the block's columns (`Decode::row_cols`, the columns only the filter reads left NULL as
+  `into_row_passed` leaves them, never decoded). `PASSED_COL_ROWS` counts them.
+- `Decode::row_cols` is `#[inline(always)]`: with this second caller it went out of line (r28:
+  format 5 q14 +0.68 / +0.44%; r29: -0.27 / +0.23%).
+- `DisplacedFill::fill_displaced_lazy` takes the source's batch whole, its unmade runs with it
+  (`LazyRows::adopt`), where `fill` would: no key in it passed over, no displaced row before its
+  last.
+
+**Measured** (r29 against h11, two alternating pairs): format 5 q22 -9.6 / -9.6%, q10 -8.4 / -8.6%,
+q19 -4.3 / -4.4%, q20 -3.3 / -3.3%, q08 -1.4 / -1.4%, q02 -1.2 / -1.1%, q07 -0.5 / -0.5%, q14
+-0.27 / +0.23%, the 22 -0.73 / -0.73%; the bulk steps within their spread. Switch off: within the
+spread (q11 +0.82% and q13 -0.76% in one pair each, ANALYZE +1.04% in one). Format 4 against format
+5 on r29: q22 0.475 -> 0.446 G, **-6.2%** (it was +3.2%), q14 -3.4%, q20 off the list, the 22 -10.8%.
+
+**Test**: `parallel_scan::probe_keys_read_from_an_index` asserts, with `ROLL_COLBLOCKS=1`, that after
+VACUUM wrote column blocks the filtered queries decoded passed rows from the columns
+(`PASSED_COL_ROWS`), serial and parallel giving the same rows.
+
+**Checks** on `3a02ee8348` (r28's code: the same but `row_cols`' inline attribute): quick-check
+(`QC_CHECKED=1`) switch off: 433 tests in 21 binaries, verify-checked, regress, isolation, pg_dump,
+crash seeds 1-3 x 2; switch on (the diagnostic commit: 2,671 of 7,172 blocks written as column blocks
+in regress): the same. `disk_full`, the full-disk power cut with column blocks and the L0 merge's,
+switch on: pass. `tools/crash-binary.py` seeds 1-5 and `--power drop` seeds 1-5 on r28 with
+`ROLL_COLBLOCKS=1`: pass. On `f6e6f1c0ea` (r29): the storage unit tests and `parallel_scan` both ways,
+clippy: pass.
+
+**Left** (format 4 against format 5 on r29): q03 +1.0%, q05 +1.0%, q04 +0.4%, q16 +0.1%; the bulk rows
+(DELETE +10.7%, ANALYZE +7.7%, VACUUM +4.3%, the count steps +0.9%, INSERT ... SELECT +0.3%, as
+cand/a356-6 measured them); the load, OLTP and TPC-B-like to be measured again on the shipped build.
 
 ## Storage format 5: the column block encoder, a column's tags at once and fixed-width values moved whole (`cand/a356-6`, agent 356)
 
