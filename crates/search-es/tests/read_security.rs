@@ -712,6 +712,11 @@ async fn tenant_rules_follow_resolved_names() {
         let (s, v) = as_user("kc", None, "GET", uri, "").await;
         assert_eq!(s, 403, "kc {uri}: {}", v.to_json());
     }
+    // Nor through an alias over it, however the alias was made.
+    let (s, v) = call_as(&c, "POST", "/_aliases", r#"{"actions":[{"add":{"index":".kibana","alias":".kibana_ops"}}]}"#, None).await;
+    assert!(s < 300, "{}", v.to_json());
+    let (s, v) = as_user("kc", None, "GET", "/.kibana_ops/_search", "").await;
+    assert_eq!(s, 403, "kc through an alias over .kibana: {}", v.to_json());
     let mut req = EsRequest::new("POST", "/_msearch/template");
     req.body = "{\"index\":\".kibana\"}\n{\"source\":{\"query\":{\"match_all\":{}}}}\n".into();
     req.headers.push(("Content-Type".into(), "application/x-ndjson".into()));
