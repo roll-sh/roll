@@ -1916,7 +1916,18 @@ fn print_approval(a: &Value) {
 /// An approval's `asked_because` in words (docs/permissions.md, "Why it asked"), naming the
 /// token's rule by its number (from 1, as the dashboard does) when one of its rules asked.
 fn asked_because(b: &Value) -> Option<String> {
-    let words = serde_json::from_value::<roll_access::decided::AskKind>(b["kind"].clone()).ok()?.words();
+    // roll's mail's words (`roll_access::decided::AskKind::words`): roll-access isn't the CLI's.
+    let words = match b["kind"].as_str()? {
+        "rule" => "one of the token's rules asks a person for this",
+        "ask_otherwise" => "the token's rules don't allow it, and the token asks a person for anything else",
+        "agents_ask" => "roll's policy asks a person first when an agent does this",
+        "over_quota" => "the token used its daily quota for this",
+        "flow_guard" => "roll's flow guard holds an agent's call that sends data out after it read outside text and private data",
+        "access_request" => "the token asks for one more rule for a while",
+        "client_changed" => "the connection's client changed since it was consented to",
+        "elevation" => "a person asks for a role for a while",
+        _ => return None,
+    };
     // The rule that asked, past any wrapping (a quota spent, constraints missed).
     let mut rule = &b["rule"];
     while matches!(rule["kind"].as_str(), Some("over_quota" | "unmet")) && !rule["rule"].is_null() {
