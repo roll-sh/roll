@@ -14,7 +14,7 @@
 mod hooks;
 mod wire;
 
-pub use hooks::{delivery, parse, verify, Delivery, HOOK_USER};
+pub use hooks::{delivery, delivery_id, parse, parse_all, verify, Delivery, HOOK_USER};
 
 use crate::draft::ChangeDraft;
 use crate::error::ForgeError;
@@ -198,7 +198,14 @@ impl Client {
         self.get(self.repo_url(at, &["pullrequests", &number.to_string()], &[])).await
     }
 
-    fn change(&self, pr: &PullRequest) -> ChangeDraft {
+    /// One pull request read in full: its whole description (lists cut it to 400 characters),
+    /// both commit ids, and its fork.
+    pub async fn change(&self, repo: &RepoPath, number: u64) -> Result<ChangeDraft> {
+        let at = self.at(repo)?;
+        Ok(self.draft(&self.pull_request(&at, number).await?))
+    }
+
+    fn draft(&self, pr: &PullRequest) -> ChangeDraft {
         let repo = pr.repository.as_ref();
         let web = repo.map(|r| self.web(r.project_name(), &r.name));
         // Forks stay inside the organization: built from the connection's base, never from a URL
@@ -514,7 +521,7 @@ impl Forge for Client {
             } else {
                 pr
             };
-            items.push(self.change(&pr));
+            items.push(self.draft(&pr));
         }
         let next = match phase {
             _ if full => Some(format!("{phase}:{}", skip + n)),
@@ -577,7 +584,7 @@ impl Forge for Client {
             "isDraft": new.draft,
         });
         let pr: PullRequest = self.send_json(Method::POST, self.repo_url(&at, &["pullrequests"], &[]), &body).await?;
-        Ok(self.change(&pr))
+        Ok(self.draft(&pr))
     }
 
     /// A commit status, and the same status on each open pull request whose head is `sha` (Azure

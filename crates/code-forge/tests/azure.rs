@@ -255,6 +255,24 @@ async fn since_reads_every_active_then_those_closed_since_and_recognises_forks()
 }
 
 #[tokio::test]
+async fn one_pull_request_reads_in_full() {
+    let (m, c) = pat().await;
+    let mut pr = pr_json(42, "active", "ae875f124fe5c625664fae12af26cc294ed1575f");
+    pr["description"] = json!("z".repeat(2500));
+    pr["isDraft"] = json!(true);
+    pr["forkSource"] = json!({ "name": "refs/heads/feature", "repository": { "id": "f1", "name": "web", "project": { "name": "Forks" } } });
+    m.json(&format!("GET {PRS}/42"), 200, pr);
+    let d = c.change(&path(), 42).await.unwrap();
+    assert_eq!((d.number, d.draft, d.body.len()), (42, true, 2500));
+    assert_eq!(d.head_sha, "ae875f124fe5c625664fae12af26cc294ed1575f");
+    assert_eq!(d.base_sha, "f47bbc106853afe3c1b07a81754bce5f4b8dbf62");
+    assert_eq!(d.fork.as_deref(), Some("acme/Forks/web"));
+    assert!(d.url.unwrap().ends_with("/acme/My%20Shop/_git/web/pullrequest/42"));
+    assert_eq!(m.seen("GET", &format!("{PRS}/42"))[0].query.get("api-version").map(String::as_str), Some("7.1"));
+    assert!(matches!(c.change(&path(), 43).await, Err(ForgeError::NotFound)));
+}
+
+#[tokio::test]
 async fn pull_requests_open_close_and_take_comments() {
     let (m, c) = pat().await;
     m.json(&format!("POST {PRS}"), 201, pr_json(31, "active", "aa11"));
@@ -489,9 +507,33 @@ fn a_push_reads_its_ref_commits_and_pusher() {
     ]);
     let Event::Push(p) = azure::parse(&Headers(&[]), v.to_string().as_bytes()).unwrap() else { panic!() };
     assert_eq!((p.ref_name.as_str(), p.after.as_deref()), ("refs/heads/main", Some("cc")));
+    assert_eq!(azure::delivery_id(&Headers(&[]), &fixture("push.json")).as_deref(), Some("a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1"));
     v["resource"]["refUpdates"] = json!([{ "name": "refs/heads/topic", "oldObjectId": "0000000000000000000000000000000000000000", "newObjectId": "aa" }]);
     let Event::Push(p) = azure::parse(&Headers(&[]), v.to_string().as_bytes()).unwrap() else { panic!() };
     assert_eq!((p.before, p.default_branch), (None, false));
+}
+
+#[test]
+fn a_push_of_several_refs_is_one_event_per_ref_in_azures_order() {
+    let mut v: Value = serde_json::from_slice(&fixture("push.json")).unwrap();
+    v["resource"]["commits"][0]["commitId"] = json!("cc");
+    v["resource"]["refUpdates"] = json!([
+        { "name": "refs/heads/topic", "oldObjectId": "0000000000000000000000000000000000000000", "newObjectId": "aa" },
+        { "name": "refs/heads/main", "oldObjectId": "bb", "newObjectId": "cc" },
+        { "name": "refs/tags/v1", "oldObjectId": "0000000000000000000000000000000000000000", "newObjectId": "cc" },
+    ]);
+    let all = azure::parse_all(&Headers(&[]), v.to_string().as_bytes()).unwrap();
+    let pushes: Vec<_> = all.iter().map(|e| match e { Event::Push(p) => p, other => panic!("{other:?}") }).collect();
+    let refs: Vec<_> = pushes.iter().map(|p| (p.ref_name.as_str(), p.before.as_deref(), p.after.as_deref(), p.default_branch)).collect();
+    assert_eq!(refs, [("refs/heads/topic", None, Some("aa"), false), ("refs/heads/main", Some("bb"), Some("cc"), true), ("refs/tags/v1", None, Some("cc"), false)]);
+    // Azure doesn't say which ref a listed commit went to: each gets only its own tip.
+    assert!(pushes[0].commits.is_empty());
+    assert_eq!(pushes[1].commits[0].id, "cc");
+    assert!(pushes.iter().all(|p| p.sender.as_deref() == Some("Windows Live ID\\fabrikamfiber4@hotmail.com")));
+    // Anything else is one event; a push that moved nothing is ignored.
+    assert_eq!(azure::parse_all(&Headers(&[]), &fixture("repo-deleted.json")).unwrap(), [Event::Repository(RepositoryChange::Deleted)]);
+    v["resource"]["refUpdates"] = json!([]);
+    assert!(matches!(azure::parse_all(&Headers(&[]), v.to_string().as_bytes()).unwrap()[..], [Event::Ignored(_)]));
 }
 
 #[test]

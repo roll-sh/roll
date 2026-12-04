@@ -91,13 +91,50 @@ struct Envelope {
     resource: Value,
 }
 
-/// Read a delivery [`verify`] passed. Azure sends no event header: the kind is the body's
-/// `eventType`.
-pub fn parse(_headers: &Headers, body: &[u8]) -> Result<Event> {
-    let env: Envelope = serde_json::from_slice(body).map_err(|e| ForgeError::Invalid(format!("not a service hook payload: {e}")))?;
+/// The delivery's unique id, the same on every retry of it: the event's `id` (as
+/// [`delivery`] gives it).
+pub fn delivery_id(_headers: &Headers, body: &[u8]) -> Option<String> {
+    delivery(body).map(|d| d.id)
+}
+
+/// Read a delivery [`verify`] passed, as one event: for a push that moved several refs, the
+/// default branch's update (else the first). [`parse_all`] gives every one.
+pub fn parse(headers: &Headers, body: &[u8]) -> Result<Event> {
+    let env = envelope(body)?;
+    if env.event_type == "git.push" {
+        let p: PushResource = serde_json::from_value(env.resource).map_err(invalid("push"))?;
+        let default = p.repository.as_ref().and_then(|r| r.default_branch.clone());
+        let mut pushes = pushes(p);
+        let at = pushes.iter().position(|d| Some(&d.ref_name) == default.as_ref()).unwrap_or(0);
+        return Ok(if pushes.is_empty() { no_refs() } else { Event::Push(pushes.swap_remove(at)) });
+    }
+    one(headers, env)
+}
+
+/// Every event a delivery carries: one [`Event::Push`] per ref a push moved, in Azure's order;
+/// one event for anything else.
+pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>> {
+    let env = envelope(body)?;
+    if env.event_type == "git.push" {
+        let p: PushResource = serde_json::from_value(env.resource).map_err(invalid("push"))?;
+        let all: Vec<Event> = pushes(p).into_iter().map(Event::Push).collect();
+        return Ok(if all.is_empty() { vec![no_refs()] } else { all });
+    }
+    Ok(vec![one(headers, env)?])
+}
+
+/// Azure sends no event header: the kind is the body's `eventType`.
+fn envelope(body: &[u8]) -> Result<Envelope> {
+    serde_json::from_slice(body).map_err(|e| ForgeError::Invalid(format!("not a service hook payload: {e}")))
+}
+
+fn no_refs() -> Event {
+    Event::Ignored("git.push without ref updates".into())
+}
+
+fn one(_headers: &Headers, env: Envelope) -> Result<Event> {
     let res = env.resource;
     match env.event_type.as_str() {
-        "git.push" => push(serde_json::from_value(res).map_err(invalid("push"))?),
         "git.pullrequest.created" | "git.pullrequest.updated" | "git.pullrequest.merged" => {
             let pr: PullRequest = serde_json::from_value(res).map_err(invalid("pull request"))?;
             Ok(Event::Change(hook_change(&pr)))
@@ -204,37 +241,39 @@ struct GitUser {
     date: Option<String>,
 }
 
-fn push(p: PushResource) -> Result<Event> {
+/// One draft per ref the push moved, in Azure's order. Azure lists the push's commits without
+/// saying which ref each went to: with one ref they're all its; with several, each ref gets only
+/// its new tip when listed, and the caller's fetch reads the rest.
+fn pushes(p: PushResource) -> Vec<PushDraft> {
     let default = p.repository.as_ref().and_then(|r| r.default_branch.clone());
-    // One Azure push can move several refs; the contract's push is one ref. The default branch
-    // matters most (it's what roll imports), so it wins; the others are seen by the next fetch.
-    let Some(update) = p.ref_updates.iter().find(|u| Some(&u.name) == default.as_ref()).or(p.ref_updates.first()) else {
-        return Ok(Event::Ignored("git.push without ref updates".into()));
-    };
-    if p.ref_updates.len() > 1 {
-        tracing::debug!(refs = p.ref_updates.len(), kept = %update.name, "azure push moved several refs; reporting one");
-    }
-    Ok(Event::Push(PushDraft {
-        ref_name: update.name.clone(),
-        before: sha_side(&update.old_object_id),
-        after: sha_side(&update.new_object_id),
-        // Azure doesn't say; the caller's fetch sees a rewrite for itself.
-        forced: false,
-        default_branch: default.as_deref() == Some(update.name.as_str()),
-        commits: p
-            .commits
-            .into_iter()
-            .take(crate::MAX_PAGE)
-            .map(|c| PushCommit {
-                id: c.commit_id,
-                message: c.comment,
-                author_name: c.author.as_ref().and_then(|a| a.name.clone()),
-                author_email: c.author.as_ref().and_then(|a| a.email.clone()),
-                timestamp: c.author.and_then(|a| a.date),
-            })
-            .collect(),
-        sender: p.pushed_by.as_ref().and_then(wire::Identity::login),
-    }))
+    let sender = p.pushed_by.as_ref().and_then(wire::Identity::login);
+    let commits: Vec<PushCommit> = p
+        .commits
+        .into_iter()
+        .take(crate::MAX_PAGE)
+        .map(|c| PushCommit {
+            id: c.commit_id,
+            message: c.comment,
+            author_name: c.author.as_ref().and_then(|a| a.name.clone()),
+            author_email: c.author.as_ref().and_then(|a| a.email.clone()),
+            timestamp: c.author.and_then(|a| a.date),
+        })
+        .collect();
+    let several = p.ref_updates.len() > 1;
+    p.ref_updates
+        .into_iter()
+        .take(crate::MAX_PAGE)
+        .map(|u| PushDraft {
+            before: sha_side(&u.old_object_id),
+            after: sha_side(&u.new_object_id),
+            // Azure doesn't say; the caller's fetch sees a rewrite for itself.
+            forced: false,
+            default_branch: default.as_deref() == Some(u.name.as_str()),
+            commits: if several { commits.iter().filter(|c| c.id.eq_ignore_ascii_case(&u.new_object_id)).cloned().collect() } else { commits.clone() },
+            sender: sender.clone(),
+            ref_name: u.name,
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
