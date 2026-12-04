@@ -51,6 +51,21 @@ pub enum Op {
         #[serde(default)]
         if_version: Option<i64>,
     },
+    /// A shared key moved to another folder of the same environment, on the server: its row (value,
+    /// comment, tags, link, expiry, host bindings) and its history go with it, its version goes on
+    /// counting, and no value leaves the server (a sensitive key's too). `path` is where it is
+    /// (default the batch's); `if_version` checks it there. `replace`: a key already at `to` is
+    /// deleted in the same change (else it's a 409 `exists`).
+    Move {
+        key: String,
+        to: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        if_version: Option<i64>,
+        #[serde(default)]
+        replace: bool,
+    },
 }
 
 /// Never the value a set carries.
@@ -70,6 +85,7 @@ impl std::fmt::Debug for Op {
                 .field("if_version", if_version)
                 .finish(),
             Op::Delete { key, kind, path, if_version } => f.debug_struct("Delete").field("key", key).field("kind", kind).field("path", path).field("if_version", if_version).finish(),
+            Op::Move { key, to, path, if_version, replace } => f.debug_struct("Move").field("key", key).field("to", to).field("path", path).field("if_version", if_version).field("replace", replace).finish(),
         }
     }
 }
@@ -120,7 +136,7 @@ pub(crate) fn expectations(ops: &[Op]) -> Result<Vec<(usize, i64)>> {
         .iter()
         .enumerate()
         .filter_map(|(i, op)| match op {
-            Op::Set { if_version, .. } | Op::Delete { if_version, .. } => if_version.map(|v| (i, v)),
+            Op::Set { if_version, .. } | Op::Delete { if_version, .. } | Op::Move { if_version, .. } => if_version.map(|v| (i, v)),
         })
         .collect();
     if expect.iter().any(|(_, v)| *v < 0) {
@@ -134,10 +150,11 @@ pub(crate) fn check_versions(c: &Conn<'_>, env_id: &str, items: &[Item], expect:
     if expect.is_empty() {
         return Ok(());
     }
-    let now_at = currents(c, env_id, expect.iter().map(|(i, _)| &items[*i]))?;
+    let read: Vec<Item> = expect.iter().map(|(i, _)| items[*i].as_read()).collect();
+    let now_at = currents(c, env_id, read.iter())?;
     for (i, want) in expect {
         let item = &items[*i];
-        let have = now_at.get(&item.slot()).map_or(0, |c| c.version);
+        let have = now_at.get(&item.as_read().slot()).map_or(0, |c| c.version);
         if have != *want {
             let now_is = if have == 0 { "it doesn't exist".to_string() } else { format!("it's at version {have}") };
             return Err(Error::Conflict("stale", format!("{} changed since version {want}: {now_is}; read it again and reapply", item.key)));
@@ -162,6 +179,23 @@ impl Item {
     fn slot(&self) -> Slot {
         (self.path.clone(), self.key.clone(), self.owner.clone())
     }
+
+    /// Where the item's key is read before the change: a move's source, else its own slot.
+    pub(crate) fn as_read(&self) -> Item {
+        match &self.action {
+            ItemAction::Move { from, .. } => Item { path: from.clone(), key: self.key.clone(), owner: self.owner.clone(), action: ItemAction::Delete },
+            _ => self.clone(),
+        }
+    }
+
+    /// The folders the item changes: a move's source too.
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &str> {
+        let from = match &self.action {
+            ItemAction::Move { from, .. } => Some(from.as_str()),
+            _ => None,
+        };
+        std::iter::once(self.path.as_str()).chain(from)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -169,6 +203,9 @@ impl Item {
 pub(crate) enum ItemAction {
     Set { value: Option<Value>, comment: Option<String>, tags: Option<Vec<String>>, link: Option<Option<Link>>, link_state: Option<Json>, expires_at: Option<Option<i64>> },
     Delete,
+    /// The key moved here from the folder `from` ([`Op::Move`]); the item's slot is where it goes.
+    /// `replace`: a key already here is deleted in the same change.
+    Move { from: String, replace: bool },
 }
 
 impl ItemAction {
@@ -301,6 +338,18 @@ pub(crate) fn items(path: &str, ops: &[Op], caller: &Caller) -> Result<Vec<Item>
             Op::Delete { key, kind, path: p, .. } => {
                 names::key(key)?;
                 Item { path: names::path(p.as_deref().unwrap_or(path))?, key: key.clone(), owner: owner(kind, true)?, action: ItemAction::Delete }
+            }
+            Op::Move { key, to, path: p, replace, .. } => {
+                names::key(key)?;
+                let (from, to) = (names::path(p.as_deref().unwrap_or(path))?, names::path(to)?);
+                if from == to {
+                    return Err(Error::BadRequest(format!("{key} is in {to} already")));
+                }
+                // Its source is taken too: nothing else in the change touches it there.
+                if !seen.insert((from.clone(), key.clone(), String::new())) {
+                    return Err(Error::BadRequest(format!("{key} appears twice in one change")));
+                }
+                Item { path: to, key: key.clone(), owner: String::new(), action: ItemAction::Move { from, replace: *replace } }
             }
         };
         if !seen.insert((item.path.clone(), item.key.clone(), item.owner.clone())) {
@@ -639,6 +688,10 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
     let mut now_at = currents(c, &env.id, items.iter())?;
     let returning: BTreeSet<Slot> = items.iter().filter(|i| matches!(i.action, ItemAction::Set { .. })).map(Item::slot).filter(|s| !now_at.contains_key(s)).collect();
     let earlier = if returning.is_empty() { HashMap::new() } else { earlier_ids(c, &env.id, &returning)? };
+    // Moved keys' rows where they are now, and the history each takes along (id, new folder).
+    let sources: Vec<Item> = items.iter().filter(|i| matches!(i.action, ItemAction::Move { .. })).map(Item::as_read).collect();
+    let mut moving = if sources.is_empty() { HashMap::new() } else { currents(c, &env.id, sources.iter())? };
+    let mut moved: Vec<(String, String)> = vec![];
     // What the change writes, run together after the loop: the keys are distinct, so no row
     // depends on another's write.
     let (mut ended, mut gone, mut folders, mut writes): (Vec<String>, Vec<String>, BTreeSet<String>, Vec<Write<'_>>) = (vec![], vec![], BTreeSet::new(), vec![]);
@@ -679,6 +732,88 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                 // A sensitive key's fingerprint is in no diff: nothing tests a guess against it.
                 let from_fp = (!names::sensitive(&cur.tags)).then_some(cur.fp);
                 diffs.push(ItemDiff { key: item.key.clone(), path: item.path.clone(), kind: kind_of, what: vec!["deleted".into()], from_fp, to_fp: None, owner: item.owner.clone() });
+            }
+            ItemAction::Move { from, replace } => {
+                let src = moving.remove(&(from.clone(), item.key.clone(), item.owner.clone())).ok_or_else(|| Error::NotFound(format!("no secret {} in {}:{from}", item.key, env.slug)))?;
+                // The key already there goes in the same change when the mover said so, as a
+                // delete would (its row, its hosts, a decoy it was, a managed credential it held).
+                let replaced = cur.is_some();
+                if let Some(cur) = cur {
+                    if !replace {
+                        return Err(Error::Conflict("exists", format!("{} is in {}:{} already: replace it, or move it elsewhere", item.key, env.slug, item.path)));
+                    }
+                    writes.push(Write {
+                        item,
+                        id: cur.id.clone(),
+                        version: cur.version + 1,
+                        set: false,
+                        what: "replaced".into(),
+                        value: None,
+                        fp: None,
+                        comment: cur.comment.clone(),
+                        tags: json(&cur.tags),
+                        link: cur.link.as_ref().map(json),
+                        link_state: None,
+                        refs: String::new(),
+                        expires_at: cur.expires_at,
+                        weak: None,
+                        public: None,
+                        linked_by: None,
+                    });
+                    gone.push(cur.id.clone());
+                    ended.push(cur.id.clone());
+                    if let (Some(l), Some(id)) = (&cur.link, credential_id(&cur.link_state)) {
+                        dropped_credentials.insert(id, (l.clone(), cur.link_state.clone().unwrap_or_default()));
+                    }
+                }
+                // Other people's own values of the key stay theirs, where they set them.
+                let overrides: i64 = c.query_row("SELECT COUNT(*) FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner <> ''", [env.id.as_str(), from, &item.key], |r| r.get(0))?;
+                if overrides > 0 {
+                    return Err(Error::Conflict("personal_overrides", format!("{} has {overrides} personal override(s) in {from}: they're their owners' values and stay there, so it isn't moved; they delete theirs first", item.key)));
+                }
+                let decoy: i64 = c.query_row("SELECT COUNT(*) FROM decoys WHERE secret_id = ? AND ended_at IS NULL", [src.id.as_str()], |r| r.get(0))?;
+                if decoy > 0 {
+                    return Err(Error::Conflict("decoy", format!("{} is a decoy: it's watched where it is, so it isn't moved", item.key)));
+                }
+                // The same row under its new folder, one version on: its value sealed again for that
+                // version here, never leaving the server.
+                let version = src.version + 1;
+                let opened = src.value.as_ref().map(|ct| dek.open(&value_aad(project, &src.id, src.version), ct)).transpose()?;
+                // What it references elsewhere, every reader of its new folder would read: as a
+                // set there, the mover may reveal it.
+                for r in opened.as_ref().map(|v| crate::refs::refs(v.expose())).unwrap_or_default() {
+                    let Some(e) = r.env.as_deref().filter(|e| *e != env.slug || r.path != item.path) else { continue };
+                    if !caller.allows(Action::Reveal, &Scope::at(project, e, &r.path).key(&r.key)) {
+                        return Err(Error::Forbidden(format!("{} references {}, which you may not reveal: everyone who reads {} would read it", item.key, r.display(), item.path)));
+                    }
+                }
+                let ct = opened.as_ref().map(|v| dek.seal(&value_aad(project, &src.id, version), v));
+                let refs_json = json(&opened.as_ref().map(|v| crate::refs::refs(v.expose()).iter().map(crate::refs::Ref::display).collect::<Vec<_>>()).unwrap_or_default());
+                let weak = opened.as_ref().and_then(|v| crate::strength::weakness(&item.key, v.expose()));
+                let public = crate::strength::browser_exposure(&item.key, opened.as_ref().map(|v| v.expose()), None);
+                folders.extend(names::parents(&item.path).into_iter().chain([item.path.clone()]));
+                moved.push((src.id.clone(), item.path.clone()));
+                let open = !names::sensitive(&src.tags);
+                let what = if replaced { vec![format!("moved from {from}"), "replaced".into()] } else { vec![format!("moved from {from}")] };
+                diffs.push(ItemDiff { key: item.key.clone(), path: item.path.clone(), kind: kind_of, what, from_fp: None, to_fp: open.then(|| src.fp.clone()), owner: item.owner.clone() });
+                writes.push(Write {
+                    item,
+                    id: src.id.clone(),
+                    version,
+                    set: true,
+                    what: format!("moved from {from}"),
+                    value: ct,
+                    fp: Some(src.fp.clone()),
+                    comment: src.comment.clone(),
+                    tags: json(&src.tags),
+                    link: src.link.as_ref().map(json),
+                    link_state: src.link_state.as_ref().map(json),
+                    refs: refs_json,
+                    expires_at: src.expires_at,
+                    weak,
+                    public,
+                    linked_by: src.linked_by.clone(),
+                });
             }
             ItemAction::Set { value, comment, tags, link, link_state, expires_at } => {
                 let link_now: Option<Link> = match link {
@@ -819,7 +954,7 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
         // A key's row keeps its id: an existing one is updated in place.
         steps.insert(
             "INSERT INTO secrets (id, project_id, env_id, path, key, owner, version, value, fp, comment, tags, link, link_state, refs, updated_at, updated_by, expires_at, weak, public, linked_by)",
-            " ON CONFLICT (id) DO UPDATE SET version = excluded.version, value = excluded.value, fp = excluded.fp, comment = excluded.comment, tags = excluded.tags, link = excluded.link,
+            " ON CONFLICT (id) DO UPDATE SET path = excluded.path, version = excluded.version, value = excluded.value, fp = excluded.fp, comment = excluded.comment, tags = excluded.tags, link = excluded.link,
                link_state = excluded.link_state, refs = excluded.refs, updated_at = excluded.updated_at, updated_by = excluded.updated_by, expires_at = excluded.expires_at, weak = excluded.weak, public = excluded.public, linked_by = excluded.linked_by",
             20,
             &sets,
@@ -836,6 +971,10 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
             }
         }
         steps.insert("INSERT INTO folders (env_id, path, created_at)", " ON CONFLICT (env_id, path) DO NOTHING", 3, &folders, |p, v| v.extend([Text(env_id), Text(p), Int(now)]));
+        // A moved key's history goes with it: its versions are read where it is now.
+        for (id, to) in &moved {
+            steps.push("UPDATE versions SET path = ? WHERE secret_id = ?".into(), vec![Text(to), Text(id)]);
+        }
         steps.insert(
             "INSERT INTO versions (secret_id, version, seq, project_id, env_id, path, key, owner, op, what, value, fp, comment, tags, link, at, by, expires_at)",
             "",
@@ -857,7 +996,7 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
             retire(c, env, &link, handle, &caller.principal, now + link.grace_minutes() as i64 * 60_000, now)?;
         }
     }
-    let paths = items.iter().map(|i| i.path.as_str()).collect::<BTreeSet<_>>();
+    let paths = items.iter().flat_map(Item::paths).collect::<BTreeSet<_>>();
     let across = paths.len() > 1;
     let path = match paths {
         s if s.len() == 1 => s.into_iter().next().unwrap_or("/").to_string(),
@@ -1330,7 +1469,7 @@ impl Secrets {
                 return Err(Error::Conflict("approval_required", format!("{} is protected: open a change request", env.slug)));
             }
             if !force {
-                let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+                let paths: Vec<&str> = items.iter().flat_map(Item::paths).collect();
                 if let Some(p) = crate::folder_policy::covering(c, &env.id, &paths)?.first() {
                     return Err(Error::Conflict("approval_required", format!("changes to {} in {} need approval: open a change request", p.path, env.slug)));
                 }
@@ -1382,7 +1521,11 @@ impl Secrets {
                 .iter()
                 .filter(|i| {
                     let action = if matches!(i.action, ItemAction::Delete) { Action::Delete } else { Action::Write };
-                    !caller.allows(action, &Scope::at(project, env, &i.path).key(&i.key))
+                    let from_ok = match &i.action {
+                        ItemAction::Move { from, .. } => caller.allows(Action::Delete, &Scope::at(project, env, from).key(&i.key)),
+                        _ => true,
+                    };
+                    !caller.allows(action, &Scope::at(project, env, &i.path).key(&i.key)) || !from_ok
                 })
                 .map(|i| i.key.as_str())
                 .collect();
@@ -1394,6 +1537,17 @@ impl Secrets {
             let at = Scope::at(project, env, &i.path).key(&i.key);
             match &i.action {
                 ItemAction::Delete => caller.need(Action::Delete, &at)?,
+                // Taken from one folder and written in another: write and delete where it is, write
+                // where it goes.
+                ItemAction::Move { from, replace } => {
+                    let there = Scope::at(project, env, from).key(&i.key);
+                    caller.need(Action::Write, &there)?;
+                    caller.need(Action::Delete, &there)?;
+                    caller.need(Action::Write, &at)?;
+                    if *replace {
+                        caller.need(Action::Delete, &at)?;
+                    }
+                }
                 ItemAction::Set { link, value, .. } => {
                     caller.need(Action::Write, &at)?;
                     if matches!(link, Some(Some(_))) {
@@ -1457,7 +1611,7 @@ impl Secrets {
             if e.needs_request() && !own {
                 return Err(Error::Conflict("approval_required", format!("{} is protected: open a change request", e.slug)));
             }
-            let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+            let paths: Vec<&str> = items.iter().flat_map(Item::paths).collect();
             if !own && let Some(p) = crate::folder_policy::covering(c, &e.id, &paths)?.first() {
                 return Err(Error::Conflict("approval_required", format!("changes to {} in {} need approval: open a change request", p.path, e.slug)));
             }
@@ -1651,7 +1805,7 @@ impl Secrets {
         // request with the values in it.
         let guarded = self.db.read(|c| {
             let env = envs::by_slug(c, project, to)?;
-            let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+            let paths: Vec<&str> = items.iter().flat_map(Item::paths).collect();
             Ok::<_, Error>(env.needs_request() || !crate::folder_policy::covering(c, &env.id, &paths)?.is_empty())
         })?;
         if guarded {
@@ -1679,7 +1833,7 @@ impl Secrets {
         let to_link = |key: &str| target.iter().find(|t| t.row.owner.is_empty() && t.row.key == key).and_then(|t| t.row.link.clone());
         let (diff, request) = self.db.read(|c| {
             let env = envs::by_slug(c, project, to)?;
-            let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+            let paths: Vec<&str> = items.iter().flat_map(Item::paths).collect();
             let request = env.needs_request() || !crate::folder_policy::covering(c, &env.id, &paths)?.is_empty();
             Ok::<_, Error>((crate::requests::plan(c, &dek, &env, &items)?, request))
         })?;
