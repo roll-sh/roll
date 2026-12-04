@@ -2024,9 +2024,15 @@ async fn an_app_preset_index_searches_pushed_json_from_the_browser() {
     let key = browser_key("wide-search").await;
     let auth = format!("ApiKey {}", key["api_key"].as_str().unwrap());
     let run = |app: &str, params: Value| e.http.post(format!("{}/_application/search_application/{app}/_search", e.es)).header("authorization", &auth).json(&json!({ "params": params })).send();
-    for params in [json!({"q": "laptp bag", "highlight": ["f0", "f1", "f2"]}), json!({"q": "laptp bag"})] {
-        let r = run("wide-search", params).await.unwrap();
-        assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
+    let long = "laptop sleeve keyboard desk bag cable charger mouse screen stand item laptop sleeve keyboard desk bag cable charger mouse screen";
+    for params in [json!({"q": "laptp bag", "highlight": ["f0", "f1", "f2"]}), json!({"q": "laptp bag"}), json!({"q": long})] {
+        let r = run("wide-search", params.clone()).await.unwrap();
+        assert_eq!(r.status().as_u16(), 200, "{params}");
+        let v: Value = r.json().await.unwrap();
+        assert!(!v["hits"]["hits"].as_array().unwrap().is_empty(), "{params}: {v}");
+        // Highlights, or the note saying why there are none.
+        let highlighted = v["hits"]["hits"].as_array().unwrap().iter().any(|h| h.get("highlight").is_some());
+        assert!(highlighted != v.get("highlight_skipped").is_some(), "{params}: {v}");
     }
     // A pattern of fields with the fuzzy query: what costs the square of the field count.
     let r = run("wide-search", json!({"q": "laptp bag", "highlight": ["*"]})).await.unwrap();
