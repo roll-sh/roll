@@ -865,6 +865,8 @@ struct SearchMemo {
     qkeys: std::cell::RefCell<Option<Rc<[GKey]>>>,
     /// By class: the leaves of each mergeable equality with a side in it (`merge_leaves`).
     ec_merge: std::cell::RefCell<Option<Rc<hashbrown::HashMap<usize, Vec<u32>>>>>,
+    /// `members` with each one's class and its FROM item as a bit (`first_member`).
+    member_info: std::cell::RefCell<Option<Rc<Vec<(usize, u32, usize)>>>>,
 }
 
 impl SearchMemo {
@@ -875,6 +877,7 @@ impl SearchMemo {
         *self.qkeys.borrow_mut() = None;
         *self.ec_merge.borrow_mut() = None;
         *self.members.borrow_mut() = None;
+        *self.member_info.borrow_mut() = None;
         self.crossing.borrow_mut().clear();
         self.sel.borrow_mut().clear();
         self.ecs.borrow_mut().clear();
@@ -1751,6 +1754,19 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
         m
     }
 
+    /// `ec_members` (the list given, while the search runs) with each member's class and
+    /// its FROM item as a bit.
+    fn member_info(&self, members: &[usize]) -> Rc<Vec<(usize, u32, usize)>> {
+        if let Some(m) = &*self.memo.member_info.borrow()
+            && m.len() == members.len()
+        {
+            return m.clone();
+        }
+        let m = Rc::new(members.iter().map(|&g| (self.m_ec(g), 1u32 << self.m_leaf(g), g)).collect::<Vec<_>>());
+        *self.memo.member_info.borrow_mut() = Some(m.clone());
+        m
+    }
+
     fn ec_members_now(&self) -> Vec<usize> {
         // process_equivalence over the equalities as written, in deconstruct_jointree's
         // order (`ec_written`), then the clauses the group has beyond them (a semi join's,
@@ -1793,6 +1809,21 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
     /// (generate_join_implied_equalities_normal): a Var (column) before an expression,
     /// else the first in the class.
     fn first_member(&self, members: &[usize], e: usize, set: u32) -> Option<usize> {
+        // (While the search runs: the members' classes and items as kept, the class's
+        // looked through without asking each member for them.)
+        if self.memo.on.get() {
+            let info = self.member_info(members);
+            let semis = self.sjs.iter().any(|s| matches!(s.kind, JoinKind::Semi | JoinKind::Anti));
+            let mut it = info
+                .iter()
+                .filter(|&&(ec, bit, g)| ec == e && bit & set != 0 && !(semis && self.hidden(self.m_leaf(g), set)))
+                .map(|&(_, _, g)| g);
+            let first = it.next()?;
+            if first < self.ec.len() {
+                return Some(first);
+            }
+            return Some(it.find(|&g| g < self.ec.len()).unwrap_or(first));
+        }
         let mut it = members
             .iter()
             .copied()
@@ -2188,7 +2219,8 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
                 })
                 .collect()
         };
-        if self.general && !self.semi_classes() {
+        // (What follows chooses among these.)
+        if all.is_empty() || (self.general && !self.semi_classes()) {
             return all;
         }
         if !matches!(self.kind, JoinKind::Inner | JoinKind::Semi) && !self.clauses.iter().any(|c| c.derived) {
@@ -6088,7 +6120,8 @@ impl Search<'_, '_, '_> {
             && !self.general
             && ip.req & op.set != 0
             && matches!(ip.node, JNode::Scan { .. } | JNode::Join { .. });
-        let sourced = self.general
+        let sourced = param_join
+            && self.general
             && matches!(ex.jt, Jt::Inner | Jt::Left)
             && op.req & ip.set == 0
             && req_all & self.param_source_rels(ex.set) != 0;
@@ -6120,7 +6153,9 @@ impl Search<'_, '_, '_> {
         } {
             return;
         }
+        // (`hidden` is of a semi or anti join's right side: without one, nothing to look for.)
         if ip.req & op.set != 0
+            && self.sjs.iter().any(|s| matches!(s.kind, JoinKind::Semi | JoinKind::Anti))
             && self
                 .outer_params(ip)
                 .iter()
@@ -6156,8 +6191,9 @@ impl Search<'_, '_, '_> {
         {
             return;
         }
-        let mut enforced = Ids::from_slice(enforced_of(ip.memoized()));
-        enforced.extend_from_slice(enforced_of(op));
+        // (The clauses the two inputs' scans enforce: read where they are, one list made of
+        // them only for a parameterized join's own clauses.)
+        let (ei, eo) = (enforced_of(ip.memoized()), enforced_of(op));
         // (An equivalence class's clause with a member this join first makes whole, one
         // reading both sides (a PlaceHolderVar evaluated over relations of each): its
         // instance here is generate_join_implied_equalities' new_members clause, not marked
@@ -6183,15 +6219,17 @@ impl Search<'_, '_, '_> {
             .restrict
             .iter()
             .copied()
-            .filter(|&c| !enforced.contains(&c) || split(c))
+            .filter(|&c| !(ei.contains(&c) || eo.contains(&c)) || split(c))
             .collect();
         if param_join {
+            let mut enforced = Ids::from_slice(ei);
+            enforced.extend_from_slice(eo);
             self.param_clauses(ex.set, req_all, op, ip, star, &enforced, &mut quals);
         }
         let full = (1u32 << self.leaves.len()) - 1;
         let post = if ex.set == full { self.post } else { 0.0 };
         let qc: f64 = quals.iter().map(|&c| self.clauses[c].cost).sum::<f64>() + post;
-        let indexed = ip.req != 0 && quals.is_empty() && !enforced.is_empty() && index_takes_joins(ip);
+        let indexed = ip.req != 0 && quals.is_empty() && !(ei.is_empty() && eo.is_empty()) && index_takes_joins(ip);
         let mut inner = ip.input();
         if indexed {
             inner.kind = InKind::IndexedJoin;
@@ -6850,8 +6888,10 @@ impl Search<'_, '_, '_> {
         } else {
             // have_relevant_joinclause: a clause over both, even one that needs more
             // items before it can be checked (a parameterized path's).
+            // (`crossing` of a pair no clause reads both of is of the clauses of one item,
+            // checked where the last two relations join: empty anywhere else.)
             self.clauses.iter().any(|c| c.leaves & a != 0 && c.leaves & b != 0)
-                || self.crosses(a, b)
+                || ((a | b) == (1u32 << self.leaves.len()) - 1 && self.crosses(a, b))
                 || self.const_ec_relevant(a, b)
         }
     }
@@ -10266,11 +10306,14 @@ impl Planner<'_, '_> {
             }
         }
         // Each leaf: planned for itself, then sized.
+        // (The columns the clauses read, listed once for all the leaves' columns: the loop
+        // changes no clause's expression.)
+        let leaf_reads = s.reads_now();
         for (i, (mut plan, off, n)) in leaves.into_iter().enumerate() {
             let set = 1u32 << i;
             let mut lneed = vec![false; n];
             for (k, x) in lneed.iter_mut().enumerate() {
-                *x = s.needed_above(off + k, set);
+                *x = s.needed_above_in(off + k, set, Some(&leaf_reads));
             }
             // A pulled-up subquery's scan, planned for itself before: the join's paths are
             // chosen again (parameterized ones too), as for any base relation.
@@ -10903,7 +10946,11 @@ impl Planner<'_, '_> {
                 return Some(false);
             }
         }
+        // (Nothing the plan's nodes ask of the group changes while they are made either: the
+        // classes' members and the clauses' reads asked once, as while the search ran.)
+        s.memo.set(true);
         let (mut plan, layout) = s.build(&best);
+        s.memo.set(false);
         if let Plan::Join { meta, .. } = &mut plan {
             meta.fdw_alt = crate::sql::plan::FdwAlt(s.fdw_alt(&layout).map(Arc::new));
             if let Some((alt, cost)) = s.par_alt(&best, &layout) {

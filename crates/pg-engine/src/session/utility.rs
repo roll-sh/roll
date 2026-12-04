@@ -837,7 +837,14 @@ impl Session {
         let mut ctas_types = Vec::new();
         // EXPLAIN DECLARE: the cursor's plan (`bound_as`).
         let mut declare = false;
-        match inner(&q).cloned() {
+        // (Which statement it explains, asked of the tree where it is: only one read as
+        // another statement below is copied to take it apart.)
+        let rewritten = match inner(&q) {
+            Some(NodeEnum::ExecuteStmt(_) | NodeEnum::CreateTableAsStmt(_) | NodeEnum::DeclareCursorStmt(_)) => true,
+            Some(NodeEnum::SelectStmt(sel)) => crate::sql::binder::ast::select_into(sel).is_some(),
+            _ => false,
+        };
+        match rewritten.then(|| inner(&q).cloned()).flatten() {
             Some(NodeEnum::ExecuteStmt(e)) => {
                 let (p, v) = self.prepared_args(&e)?;
                 q = p
@@ -893,12 +900,13 @@ impl Session {
             }
             _ => {}
         }
+        // (The statement's tree goes into its Prepared: read from there after, not copied.)
         let p = match &prepared {
             Some(p) => p.clone(),
             None => Arc::new(Prepared {
                 sql: String::new(),
                 offset: 0,
-                stmt: Some(q.clone()).into(),
+                stmt: Some(std::mem::take(&mut q)).into(),
                 // (Bound parameters make a custom plan below, as BuildCachedPlan's
                 // boundParams do: partitions pruned and NULL comparisons folded at planning.)
                 param_types: param_types.to_vec(),
@@ -906,6 +914,10 @@ impl Session {
                 plans: Default::default(),
                 lit: None,
             }),
+        };
+        let q = match &*p.stmt {
+            Some(tree) if prepared.is_none() => tree,
+            _ => &q,
         };
         if !p.is_query() {
             // ExplainOneUtility: EXPLAIN EXECUTE of a prepared utility statement (a CALL
@@ -940,7 +952,7 @@ impl Session {
         // EXPLAIN EXECUTE takes the plan EXECUTE would (and counts it); otherwise parameter
         // values make a custom plan, unless a generic one is asked for.
         let (bq, generic) = if prepared.is_some() {
-            let (bq, custom) = self.planned_as(&p, &q, &values, false)?;
+            let (bq, custom) = self.planned_as(&p, q, &values, false)?;
             (bq, !custom)
         } else {
             let generic = o.generic_plan
@@ -953,9 +965,9 @@ impl Session {
                     == Some("force_generic_plan");
             self.infer_params = o.generic_plan;
             let bq = if !generic && !values.is_empty() && !p.param_types.is_empty() {
-                self.bound_custom(&p, &q, &values, false)
+                self.bound_custom(&p, q, &values, false)
             } else {
-                self.bound_as(&p, &q, &values, declare)
+                self.bound_as(&p, q, &values, declare)
             };
             self.infer_params = false;
             (bq?, generic)
