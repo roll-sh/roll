@@ -3176,6 +3176,21 @@ service's: "Notes on every preview", below).
     `data-roll-skipped="too big"`); fonts 96 KiB each and 256 KiB in all (about a third more
     as base64). The first snapshot waits for the fonts, 3 s at most; a stylesheet added later
     is sent once it and its fonts have loaded.
+  - **Rules added through the CSS object model** (a styled-components or Emotion app in
+    production adds its rules with `insertRule`, which no DOM mutation shows; rrweb's,
+    PostHog's and LogRocket's recorders hear them too): the recorder wraps `CSSStyleSheet`'s
+    `insertRule`, `deleteRule`, `addRule`, `removeRule`, `replace` and `replaceSync` and
+    `CSSGroupingRule`'s `insertRule` and `deleteRule` (each calls the page's own and marks its
+    sheet changed, the top one for an import's; put back when the recorder stops), and sends a
+    changed sheet again, whole, as its `<style>`'s text, half a second after at most and at once
+    when a note takes the recording. The player swaps it in at that moment, so a route a
+    reviewer opened plays styled. Within the same budgets: a sheet past them keeps the text it
+    had and says so (`data-roll-skipped`). `document.adoptedStyleSheets` are recorded as
+    `<style data-roll-adopted>`s last under `<html>` (they cascade after every other sheet), made
+    again when the document gets a new list (a sheet pushed to the list in place is seen at the
+    next mutation or note). Checked by hand in headless Chromium against a page that inserts
+    rules (into a sheet and an `@media` in it) and adopts sheets after the snapshot;
+    `preview-recording.test.ts` plays a sheet sent again from its moment on.
   - **Sent only with the note.** The recording is taken when the note's form opens (time spent
     writing isn't in it) and stays in the page. On Send it goes to the preview's own host
     (`POST /__roll/recording`, from the page's own origin, the visitor's cookie the credential,
@@ -3232,9 +3247,10 @@ service's: "Notes on every preview", below).
     it opens on the note's moment. With reduced motion there's no Play: the note's moment, and
     the scrubber to step through. A private preview answers the frame nothing (its cookie is
     the visitor's, not roll's), so pictures there are boxes of their size.
-  - **Not recorded:** shadow roots, canvases' pixels, frames' documents, rules added through
-    the CSSOM between two snapshots, `document.adoptedStyleSheets`, and a font a page first
-    loads after a snapshot (the next snapshot has it). Not on roll apps' hosts (their proxy
+  - **Not recorded:** shadow roots (their nodes, `<style>`s and adopted sheets), canvases'
+    pixels, frames' documents, a declaration changed on a rule in place (`rule.style.color =`;
+    the next snapshot has it), and a font a page first loads after a snapshot (the next
+    snapshot has it). Not on roll apps' hosts (their proxy
     keeps no recordings). A recording made before styles were inlined names its stylesheets by
     `<link>`, which the player never makes: it plays unstyled.
   `a_notes_session_replay_is_kept_sealed_and_masked_for_its_readers`,
