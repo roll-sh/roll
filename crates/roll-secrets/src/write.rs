@@ -1924,6 +1924,12 @@ pub(crate) fn plural(n: usize, w: &str) -> String {
     format!("{n} {w}{}", if n == 1 { "" } else { "s" })
 }
 
+/// A stored link's kind and ref (`link_refs`).
+pub(crate) fn link_ref(link: &str) -> Option<(String, String)> {
+    let l: serde_json::Value = serde_json::from_str(link).ok()?;
+    Some((l.get("kind")?.as_str()?.to_string(), l.get("ref")?.as_str()?.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1938,10 +1944,4 @@ mod tests {
         assert_eq!(super::certificate_expiry(&chain), Some(1_869_609_600_000));
         assert_eq!(super::certificate_expiry("not a certificate"), None);
     }
-}
-
-/// A stored link's kind and ref (`link_refs`).
-pub(crate) fn link_ref(link: &str) -> Option<(String, String)> {
-    let l: serde_json::Value = serde_json::from_str(link).ok()?;
-    Some((l.get("kind")?.as_str()?.to_string(), l.get("ref")?.as_str()?.to_string()))
 }
