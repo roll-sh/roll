@@ -8,8 +8,8 @@
 //! only (ExecMaterialMarkPos trims its tuplestore): its `Storage` line.
 //!
 //! `Walk` runs the state machine as the join feeds it its outer rows, over the inner
-//! rows by number, for a join whose only join clauses are its merge clauses (no join
-//! filter decides what is a match).
+//! rows by number; a join's other clauses (its join filter) are asked for each pair the
+//! merge clauses match (`qual`), as EXEC_MJ_JOINTUPLES asks them.
 
 use super::{ExecCtx, Instr};
 use crate::error::Result;
@@ -133,6 +133,7 @@ impl Walk {
         row: Option<Eval>,
         iev: &dyn Fn(usize) -> Eval,
         cmp: &mut dyn FnMut(usize) -> Ordering,
+        qual: &mut dyn FnMut(usize) -> bool,
         ask: &mut dyn FnMut(Inner),
     ) -> bool {
         if self.done {
@@ -158,7 +159,7 @@ impl Walk {
                 return false;
             }
         }
-        self.pending = self.run(iev, cmp, ask) == Stop::Joined;
+        self.pending = self.run(iev, cmp, qual, ask) == Stop::Joined;
         !self.done
     }
 
@@ -168,10 +169,11 @@ impl Walk {
         &mut self,
         iev: &dyn Fn(usize) -> Eval,
         cmp: &mut dyn FnMut(usize) -> Ordering,
+        qual: &mut dyn FnMut(usize) -> bool,
         ask: &mut dyn FnMut(Inner),
     ) {
         if !std::mem::take(&mut self.pending) && !self.done && !self.wants_outer() {
-            self.run(iev, cmp, ask);
+            self.run(iev, cmp, qual, ask);
         }
     }
 
@@ -181,11 +183,12 @@ impl Walk {
         &mut self,
         iev: &dyn Fn(usize) -> Eval,
         cmp: &mut dyn FnMut(usize) -> Ordering,
+        qual: &mut dyn FnMut(usize) -> bool,
         ask: &mut dyn FnMut(Inner),
     ) {
         self.pending = false;
         while !self.done && !self.wants_outer() {
-            self.run(iev, cmp, ask);
+            self.run(iev, cmp, qual, ask);
         }
     }
 
@@ -194,10 +197,12 @@ impl Walk {
     }
 
     /// To the next row the join returns, the next outer row it asks for, or its end.
+    /// `qual(i)`: the join's other clauses hold for the current outer row and inner row `i`.
     fn run(
         &mut self,
         iev: &dyn Fn(usize) -> Eval,
         cmp: &mut dyn FnMut(usize) -> Ordering,
+        qual: &mut dyn FnMut(usize) -> bool,
         ask: &mut dyn FnMut(Inner),
     ) -> Stop {
         loop {
@@ -214,6 +219,11 @@ impl Walk {
                     Eval::EndOfJoin => break,
                 },
                 St::JoinTuples => {
+                    // (A pair the join filter rejects is passed over: the next inner row.)
+                    if !qual(self.i.expect("an inner row")) {
+                        self.st = St::NextInner;
+                        continue;
+                    }
                     self.st = if self.f.anti || self.f.single_match { St::NextOuter } else { St::NextInner };
                     // (An anti join returns nothing for a match.)
                     if !self.f.anti {
@@ -339,22 +349,29 @@ impl Run {
     }
 
     /// The join read an outer row with these keys (None: the outer side's end). False once
-    /// PostgreSQL's join has ended.
-    pub fn outer(&mut self, k: Option<&[Value]>, ctx: &ExecCtx) -> Result<bool> {
-        self.go(Go::Rest, ctx)?;
+    /// PostgreSQL's join has ended. `qual(i)`: the join filter over this outer row and inner
+    /// row `i` (a join with one calls `rest` when it is done with an outer row: what is left
+    /// of the last one's walk here asks no filter).
+    pub fn outer(&mut self, k: Option<&[Value]>, qual: Qual, ctx: &ExecCtx) -> Result<bool> {
+        self.go(Go::Rest, &mut |_| Ok(true), ctx)?;
         if let Some(k) = k {
             self.okey.clear();
             self.okey.extend_from_slice(k);
         }
-        self.go(Go::Outer(k.is_some()), ctx)
+        self.go(Go::Outer(k.is_some()), qual, ctx)
     }
 
     /// The join returned a joined row of the outer row.
-    pub fn joined(&mut self, ctx: &ExecCtx) -> Result<()> {
-        self.go(Go::Joined, ctx).map(|_| ())
+    pub fn joined(&mut self, qual: Qual, ctx: &ExecCtx) -> Result<()> {
+        self.go(Go::Joined, qual, ctx).map(|_| ())
     }
 
-    fn go(&mut self, go: Go, ctx: &ExecCtx) -> Result<bool> {
+    /// The join is done with the outer row: the walk passes the pairs of it that are left.
+    pub fn rest(&mut self, qual: Qual, ctx: &ExecCtx) -> Result<()> {
+        self.go(Go::Rest, qual, ctx).map(|_| ())
+    }
+
+    fn go(&mut self, go: Go, qual: Qual, ctx: &ExecCtx) -> Result<bool> {
         let Run { keys, ikeys, okey, walk, store, .. } = self;
         let (fill_outer, nulls_first) = (self.fill_outer, self.nulls_first);
         let eval = |k: &[Value], fill: bool| {
@@ -367,19 +384,26 @@ impl Run {
             }
         };
         let iev = |i: usize| eval(&ikeys[i], false);
-        let mut err = None;
+        let err = std::cell::RefCell::new(None);
         let mut cmp = |i: usize| {
             for (x, sk) in keys.iter().enumerate() {
                 match super::nodes::compare_values(&okey[x], &ikeys[i][x], sk, ctx) {
                     Ok(Ordering::Equal) => {}
                     Ok(c) => return c,
                     Err(e) => {
-                        err.get_or_insert(e);
+                        err.borrow_mut().get_or_insert(e);
                         return Ordering::Equal;
                     }
                 }
             }
             Ordering::Equal
+        };
+        let mut holds = |i: usize| match qual(i) {
+            Ok(b) => b,
+            Err(e) => {
+                err.borrow_mut().get_or_insert(e);
+                true
+            }
         };
         let mut ask = |a: Inner| {
             if let Some(s) = store.as_mut() {
@@ -388,16 +412,16 @@ impl Run {
         };
         let more = match go {
             Go::Rest => {
-                walk.rest(&iev, &mut cmp, &mut ask);
+                walk.rest(&iev, &mut cmp, &mut holds, &mut ask);
                 true
             }
             Go::Joined => {
-                walk.joined(&iev, &mut cmp, &mut ask);
+                walk.joined(&iev, &mut cmp, &mut holds, &mut ask);
                 true
             }
-            Go::Outer(row) => walk.outer(row.then(|| eval(okey, fill_outer)), &iev, &mut cmp, &mut ask),
+            Go::Outer(row) => walk.outer(row.then(|| eval(okey, fill_outer)), &iev, &mut cmp, &mut holds, &mut ask),
         };
-        if let Some(e) = err {
+        if let Some(e) = err.into_inner() {
             return Err(e);
         }
         let reads = walk.reads;
@@ -421,6 +445,9 @@ impl Run {
         Ok(more)
     }
 }
+
+/// A join filter's verdict on the current outer row and an inner row, by its number.
+pub type Qual<'q> = &'q mut dyn FnMut(usize) -> Result<bool>;
 
 enum Go {
     Rest,
@@ -479,6 +506,17 @@ mod tests {
     use super::*;
 
     fn run(outer: &[Option<i32>], inner: &[Option<i32>], f: Flags, store: Option<&mut MarkStore>) -> (Reads, Vec<Inner>) {
+        run_with(outer, inner, f, store, &|_, _| true)
+    }
+
+    /// `qual(outer row, inner row)`: the join filter, by the rows' numbers.
+    fn run_with(
+        outer: &[Option<i32>],
+        inner: &[Option<i32>],
+        f: Flags,
+        store: Option<&mut MarkStore>,
+        qual: &dyn Fn(usize, usize) -> bool,
+    ) -> (Reads, Vec<Inner>) {
         let ev = |k: Option<i32>, fill: bool| match k {
             Some(_) => Eval::Matchable,
             None if !fill => Eval::EndOfJoin,
@@ -489,16 +527,16 @@ mod tests {
         let mut w = Walk::new(inner.len(), f);
         let iev = |i: usize| ev(inner[i], false);
         let mut last: Option<Option<i32>> = None;
-        for o in outer.iter().map(Some).chain([None]) {
+        for (on, o) in outer.iter().map(Some).chain([None]).enumerate() {
             let mut ask = |a| {
                 asked.push(a);
                 if let Some(s) = store.as_deref_mut() {
                     s.ask(a)
                 }
             };
-            w.rest(&iev, &mut |i| last.unwrap().cmp(&inner[i]), &mut ask);
+            w.rest(&iev, &mut |i| last.unwrap().cmp(&inner[i]), &mut |i| qual(on.wrapping_sub(1), i), &mut ask);
             last = o.copied().or(last);
-            if !w.outer(o.map(|k| ev(*k, f.fill_outer)), &iev, &mut |i| o.unwrap().cmp(&inner[i]), &mut ask) {
+            if !w.outer(o.map(|k| ev(*k, f.fill_outer)), &iev, &mut |i| o.unwrap().cmp(&inner[i]), &mut |i| qual(on, i), &mut ask) {
                 break;
             }
         }
@@ -529,13 +567,13 @@ mod tests {
         let iev = |_: usize| Eval::Matchable;
         let mut w = Walk::new(inner.len(), Flags::default());
         let mut cmp = |i: usize| Some(1).cmp(&inner[i]);
-        assert!(w.outer(Some(Eval::Matchable), &iev, &mut cmp, &mut |_| {}));
+        assert!(w.outer(Some(Eval::Matchable), &iev, &mut cmp, &mut |_| true, &mut |_| {}));
         assert_eq!(w.reads.inner, 5);
-        w.joined(&iev, &mut cmp, &mut |_| {});
+        w.joined(&iev, &mut cmp, &mut |_| true, &mut |_| {});
         assert_eq!(w.reads.inner, 5);
-        w.joined(&iev, &mut cmp, &mut |_| {});
+        w.joined(&iev, &mut cmp, &mut |_| true, &mut |_| {});
         assert_eq!(w.reads.inner, 6);
-        w.rest(&iev, &mut cmp, &mut |_| {});
+        w.rest(&iev, &mut cmp, &mut |_| true, &mut |_| {});
         assert_eq!(w.reads.inner, 9);
     }
 
@@ -552,6 +590,22 @@ mod tests {
         let f = Flags { fill_outer: true, ..Flags::default() };
         let (r, _) = run(&outer, &inner, f, None);
         assert_eq!((r.outer, r.inner), (5, 5));
+    }
+
+    #[test]
+    fn a_join_filter_passes_pairs_over() {
+        // Two outer rows of one key over three inner rows of it and one past it. A filter
+        // that takes nothing: each outer row reads its three and the row that ends them, the
+        // second from the marked row it is restored to (4 + 3 inner rows returned).
+        let (outer, inner) = (vec![Some(1), Some(1)], vec![Some(1), Some(1), Some(1), Some(2)]);
+        let f = Flags::default();
+        let (r, _) = run_with(&outer, &inner, f, None, &|_, _| false);
+        assert_eq!((r.outer, r.inner, r.inner_far), (2, 7, 4));
+        // A semi join whose filter takes the third pair only: with a filter the walk marks
+        // and restores (no skip_mark_restore), and an outer row is done at that pair.
+        let semi = Flags { single_match: true, ..Flags::default() };
+        let (r, _) = run_with(&outer, &inner, semi, None, &|_, i| i == 2);
+        assert_eq!((r.outer, r.inner, r.inner_far), (2, 5, 3));
     }
 
     #[test]
