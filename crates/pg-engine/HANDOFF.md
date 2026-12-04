@@ -28398,8 +28398,16 @@ moved since the last table (q05 2.141 -> 1.894 G, q04 1.109 -> 0.958 G, q06 3.30
 plain dist, with 352's `Block::run_wanted` and 358's files passed by their relations; both are
 format 4's alone), format 5 not.
 
-**The bulk rows (DELETE, VACUUM, ANALYZE, the count steps) aren't valid since `d9c265087c`**
-(agent 351's bulk DELETE rewrite written with LZ4). `Store::rewrite_writer` writes with LZ4 and no
+**`cand/a356-9`** (plain dist, **r31** on `802e070bce`): the bulk rows are valid again. A bulk
+DELETE's rewrite writes LZ4 column blocks, so format 5's reads after it read column blocks.
+Format 4 against format 5: the 22 -11.1%, `count_after` -19.5%, the sums -15.0%. **Still worse with
+format 5: DELETE +16.1%, ANALYZE +8.2%, VACUUM +5.5%, the `count(*)` steps +2.9 / +3.0%, q18 +0.8%,
+q05 +0.3%, q16 +0.3%, INSERT ... SELECT +0.3%, UPDATE +0.2%;** the load, OLTP and TPC-B-like still
+have to be measured again on the shipped build. The default stays off.
+
+**The bulk rows (DELETE, VACUUM, ANALYZE, the count steps) weren't valid from `d9c265087c` to
+`cand/a356-9`** (agent 351's bulk DELETE rewrite written with LZ4; `cand/a356-9` above has them
+measured again). `Store::rewrite_writer` writes with LZ4 and no
 dictionary, and `SstWriter::colblocks` took only writers with a dictionary. So in a store writing
 column blocks, the rewritten table had no column blocks, and from the DELETE on format 5's bulk steps
 read format 4's files. On `ca62a3a28d` format 5's `count_after`, `seq_sum` and ANALYZE equal format
@@ -28440,6 +28448,85 @@ not measured again). The default stays off: nothing measured may be worse with f
 DELETE -8.9%, VACUUM -2.5%, ANALYZE -2.0%, the `count(*)` steps -5.2%, `count_after` -3.1%, the
 other reads after the DELETE -3.4%; the load -0.8%. What is left, by cause, is in its section
 ("Left").
+
+## Storage format 5: a bulk DELETE's rewrite writes column blocks again, LZ4 without a dictionary (`cand/a356-9`, agent 356)
+
+Measured on origin's `802e070bce` (`cand/a356-8` landed). Builds, plain dist: **h13** that head,
+**r31** this candidate on it (`6d77e381f7`). BENCH "Storage format 5, cand/a356-9" has every cell.
+The coordinator's option (b) of two: (a), the zstd writer with a dictionary for format 5's rewrite,
+would have brought back format 5's DELETE cost and given up 351's LZ4 speedup.
+
+**What was wrong.** Since `d9c265087c` (agent 351) a bulk DELETE's rewrite has been written by
+`Store::rewrite_writer` with LZ4 and no dictionary. `SstWriter::colblocks` turned column blocks on
+only for writers with a dictionary, so the rewrite's call did nothing. In a store with column
+blocks the rewritten table had none, and every read after a bulk DELETE read format 4's files (the
+flip section's bulk rows, marked not valid there).
+
+**What changed.**
+- `SstWriter::colblocks` takes an L1 writer of any codec: a zstd one with a dictionary (a
+  compaction's), as before, or one of LZ4 or none (the rewrite's; a store that doesn't compress).
+  It still refuses a writer of plain blocks (`plain_blocks`: L0's, a transaction's runs).
+- The rewrite's file is format 5 with the dictionary's offset and length 0, which footers already
+  allowed (a small zstd file with no dictionary trained is the same). Its blocks are LZ4's column
+  blocks.
+- No block of it is copied into a file whose codec or dictionary doesn't match. In a compressing
+  store, `Copies::new` takes a format 5 input only when its dictionary flag matches the outputs'
+  (`f.meta.dict == (format == FORMAT_DICT)`). `SstWriter::can_copy_from` checks it again: a zstd
+  writer copies only from a file with a dictionary, and an LZ4 writer copies nothing. So the
+  next compaction writes the rewrite's rows with zstd and a dictionary again, as it did.
+- Format 4 is unchanged: `colblocks` is called only where the store has column blocks switched
+  on.
+
+**Test**: `storage::rewrite::tests::rewrite_takes_the_place_of_its_base` gets a case with column
+blocks. Its rows are real rows, plus table 11 (30,000 rows in files of zstd column blocks with a
+dictionary) beside tables 8 and 10 (plain files).
+- Once the rewrite is in place, its file is LZ4 column blocks, every block, with no dictionary.
+- Then one compaction takes it together with table 11's files and the plain ones. It copies table
+  11's clean blocks (`copied_blocks` goes up), leaves no LZ4 block in any output, and every row
+  and point reads as before it.
+- The rest of the test runs as before: the swap, the later commit, the reopen, and the last
+  compaction.
+
+**Format 4's bytes** (switch off; the bulk script to its DELETE, then a sha256 of every `.sst`, by
+`bulkx.sh`'s `sst_hashes` step; h13 three times, r31 three times): the rewrite's file (18,404,749
+bytes, LZ4, format 2) has the same hash in all six runs. Five more of the table's seven files are
+identical too. One file (6.1 MB, zstd) differs between any two runs, two runs of h13 as well, so
+its difference doesn't come from this change.
+
+**Measured** (r31 against h13, two alternating pairs each):
+- Switch off: the 22, the bulk steps and the reads within their spread. The bulk DELETE is 4.0833 G
+  in all four runs, VACUUM, ANALYZE and the count steps within +-0.09%, q13 -0.77 / +1.12% (its
+  known spread), point selects -0.12 / +1.58% (foreign load 2.65 / 3.18 cores in the second pair).
+- Format 5: the rewrite writes column blocks again, so the bulk rows from the DELETE on are format
+  5's: DELETE +15.9 / +15.9% (4.089 -> 4.739 G: the encoder), VACUUM +5.4 / +5.5%, ANALYZE +8.2 /
+  +8.1%, the `count(*)` steps +2.9 / +3.0%, `count_after` -19.5 / -19.5%, the sums -15.0 / -15.1%.
+  TPC-H doesn't rewrite and is within its spread.
+- Format 4 against format 5 on r31: the 22 -11.1% (68.34 -> 60.76 G). Worse with format 5: q05
+  +0.3%, q16 +0.3%, q18 +0.8%; DELETE +16.1%, ANALYZE +8.2%, VACUUM +5.5%, `seq_count` +2.9%,
+  `count_star` +3.0%, INSERT ... SELECT +0.3%, UPDATE +0.2%.
+- Where the DELETE's cost is (a profile of the step, `instructions:upp`, format 4 against format 5
+  on r31, samples): `colblock::encode_in` +187, the encoder's round-trip check `ColDir::rows_into`
+  +74, `Held::add_rows_cols` +38, `SstWriter::add_from` +54, `zip_rows` +36 (1,778 -> 2,479).
+
+**Checks** on `6d77e381f7` (this code):
+- Quick-check (`QC_CHECKED=1`) with the switch off: 422 tests in 20 binaries, verify-checked,
+  regress, isolation, pg_dump, crash seeds 1-3 x 2.
+- Quick-check with the switch on (the diagnostic commit: 2,741 of 8,150 blocks written as column
+  blocks in regress, against cand/a356-8's 2,671 of 7,173: the rewrites' blocks): the same.
+- With the switch on, `disk_full`, the full-disk power cut with column blocks and the L0 merge's:
+  pass.
+- `tools/crash-binary.py --kinds rewrite` on r31 with `ROLL_COLBLOCKS=1`, seeds 1-5, each as a
+  crash, `--power drop` and `--power keep`: pass. Seeds 6-10 as a crash with the rewrite's log
+  on: pass. In seed 8 the rewrite was installed before the kill, and the store kept its file of
+  column blocks without a dictionary through the crash, the check and the restart. Seed 8 with
+  `--power drop` and `--power keep`: the same.
+- Before the dist builds: the storage unit tests, switch off and on, and clippy: pass.
+
+**Left** (format 4 against format 5 on r31; the default stays off): DELETE +16.1%, ANALYZE +8.2%,
+VACUUM +5.5%, the `count(*)` steps +2.9 / +3.0%, q18 +0.8%, q05 +0.3%, q16 +0.3%, INSERT ...
+SELECT +0.3%, UPDATE +0.2% (its spread is about as wide); the load, OLTP and TPC-B-like to be
+measured again on the shipped build. Next: the encoder's round-trip check, a quarter of the
+encoder's samples in the DELETE.
 
 ## Storage format 5: a sorted multi-get's next key searched on from the row before; a lookup's stored comparisons over the columns they read alone (`cand/a356-8`, agent 356)
 
