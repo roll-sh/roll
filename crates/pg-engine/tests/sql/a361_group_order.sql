@@ -42,4 +42,24 @@ SET enable_hashagg = off;
 EXPLAIN SELECT d, a, count(*) FROM a361o_b GROUP BY d, a;
 EXPLAIN SELECT a, d, count(*) FROM a361o_b GROUP BY a, d;
 RESET enable_hashagg;
-DROP TABLE a361o_b;
+-- a grouping whose aggregate sorts its input further (make_pathkeys_for_groupagg): a path in the group keys' order
+-- is sorted within them, against the cheapest path sorted; a key the primary key determines that is the aggregate's
+-- order stays a sort key
+CREATE TABLE a361o_s (c1 int PRIMARY KEY, c2 int);
+CREATE UNIQUE INDEX a361o_s_c2 ON a361o_s (c2);
+INSERT INTO a361o_s SELECT i, i FROM generate_series(1, 100) i;
+ANALYZE a361o_s;
+SET enable_hashagg = off;
+SET enable_seqscan = off;
+EXPLAIN SELECT array_agg(c1 ORDER BY c2), c2 FROM a361o_s WHERE c2 < 100 GROUP BY c1 ORDER BY 2;
+EXPLAIN SELECT count(*), c2 FROM a361o_s WHERE c2 < 100 GROUP BY c1, c2;
+EXPLAIN SELECT count(*), c2 FROM a361o_s WHERE c2 < 100 GROUP BY c2, c1;
+RESET enable_hashagg;
+RESET enable_seqscan;
+SET work_mem = '64kB';
+EXPLAIN SELECT a, array_agg(id ORDER BY d) FROM a361o_b GROUP BY a;
+EXPLAIN SELECT a, array_agg(id ORDER BY a) FROM a361o_b GROUP BY a;
+EXPLAIN SELECT d, a, array_agg(id ORDER BY id) FROM a361o_b GROUP BY d, a;
+EXPLAIN SELECT a, array_agg(id ORDER BY d) FROM a361o_b GROUP BY a LIMIT 3;
+RESET work_mem;
+DROP TABLE a361o_b, a361o_s;

@@ -254,6 +254,102 @@ GroupAggregate  (cost=0.87..1655.23 rows=5000 width=16)
 > RESET enable_hashagg
 -- RESET
 
-> DROP TABLE a361o_b
+> CREATE TABLE a361o_s (c1 int PRIMARY KEY, c2 int)
+-- CREATE TABLE
+
+> CREATE UNIQUE INDEX a361o_s_c2 ON a361o_s (c2)
+-- CREATE INDEX
+
+> INSERT INTO a361o_s SELECT i, i FROM generate_series(1, 100) i
+-- INSERT 0 100
+
+> ANALYZE a361o_s
+-- ANALYZE
+
+> SET enable_hashagg = off
+-- SET
+
+> SET enable_seqscan = off
+-- SET
+
+> EXPLAIN SELECT array_agg(c1 ORDER BY c2), c2 FROM a361o_s WHERE c2 < 100 GROUP BY c1 ORDER BY 2
+QUERY PLAN:text
+Sort  (cost=22.42..22.67 rows=99 width=40)
+  Sort Key: c2
+  ->  GroupAggregate  (cost=17.16..19.14 rows=99 width=40)
+        Group Key: c1
+        ->  Sort  (cost=17.16..17.40 rows=99 width=8)
+              Sort Key: c1, c2
+              ->  Index Scan using a361o_s_c2 on a361o_s  (cost=0.14..13.88 rows=99 width=8)
+                    Index Cond: (c2 < 100)
+-- EXPLAIN
+
+> EXPLAIN SELECT count(*), c2 FROM a361o_s WHERE c2 < 100 GROUP BY c1, c2
+QUERY PLAN:text
+GroupAggregate  (cost=0.14..15.38 rows=99 width=16)
+  Group Key: c1
+  ->  Index Scan using a361o_s_pkey on a361o_s  (cost=0.14..13.89 rows=99 width=8)
+        Filter: (c2 < 100)
+-- EXPLAIN
+
+> EXPLAIN SELECT count(*), c2 FROM a361o_s WHERE c2 < 100 GROUP BY c2, c1
+QUERY PLAN:text
+GroupAggregate  (cost=0.14..15.38 rows=99 width=16)
+  Group Key: c1
+  ->  Index Scan using a361o_s_pkey on a361o_s  (cost=0.14..13.89 rows=99 width=8)
+        Filter: (c2 < 100)
+-- EXPLAIN
+
+> RESET enable_hashagg
+-- RESET
+
+> RESET enable_seqscan
+-- RESET
+
+> SET work_mem = '64kB'
+-- SET
+
+> EXPLAIN SELECT a, array_agg(id ORDER BY d) FROM a361o_b GROUP BY a
+QUERY PLAN:text
+GroupAggregate  (cost=0.87..1580.23 rows=2000 width=36)
+  Group Key: a
+  ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=12)
+        Sort Key: a, d
+        Presorted Key: a
+        ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=12)
+-- EXPLAIN
+
+> EXPLAIN SELECT a, array_agg(id ORDER BY a) FROM a361o_b GROUP BY a
+QUERY PLAN:text
+GroupAggregate  (cost=0.29..958.03 rows=2000 width=36)
+  Group Key: a
+  ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT d, a, array_agg(id ORDER BY id) FROM a361o_b GROUP BY d, a
+QUERY PLAN:text
+GroupAggregate  (cost=0.87..1667.73 rows=5000 width=40)
+  Group Key: a, d
+  ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=12)
+        Sort Key: a, d, id
+        Presorted Key: a
+        ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=12)
+-- EXPLAIN
+
+> EXPLAIN SELECT a, array_agg(id ORDER BY d) FROM a361o_b GROUP BY a LIMIT 3
+QUERY PLAN:text
+Limit  (cost=0.87..3.24 rows=3 width=36)
+  ->  GroupAggregate  (cost=0.87..1580.23 rows=2000 width=36)
+        Group Key: a
+        ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=12)
+              Sort Key: a, d
+              Presorted Key: a
+              ->  Index Scan using a361o_b_a on a361o_b  (cost=0.29..833.03 rows=20000 width=12)
+-- EXPLAIN
+
+> RESET work_mem
+-- RESET
+
+> DROP TABLE a361o_b, a361o_s
 -- DROP TABLE
 
