@@ -104,7 +104,9 @@ server.
 4. **Refresh** turns the buffer into an immutable in-memory segment and opens a new reader. It
    runs on `_refresh`, `?refresh=true|wait_for`, or every `index.refresh_interval` — but only for
    shards that were searched in the last `index.search.idle.after` (30 s), as in Elasticsearch's
-   search-idle mode. A shard nobody searches does no periodic work.
+   search-idle mode. A shard nobody searches does no periodic work. One refresh runs per shard
+   at a time, and a search that comes while it runs waits for it, as Elasticsearch's searches on
+   a search-idle shard wait for its pending refresh: none reads the searcher from before it.
 5. **Flush** writes refreshed segments to the local cache and object storage, writes the shard
    manifest (the commit point: segments, live-docs generations, max seq_no, mapping version) and
    trims the WAL. It runs when the WAL holds `index.translog.flush_threshold_size` (512 MiB) for
