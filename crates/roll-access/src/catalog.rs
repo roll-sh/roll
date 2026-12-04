@@ -42,7 +42,8 @@ pub enum Tgt {
     /// (a [`crate::Resolver`] may map it to the resource rules name, e.g. a branch to its project).
     Param(&'static [&'static str], &'static str),
     /// A list of the product's resources: items are filtered by `id_field` (in `items`, or the
-    /// answer itself when it's an array) for rules that name resources.
+    /// answer itself when it's an array) for rules that name resources. An `id_field` starting
+    /// with `/` is a JSON pointer into each item ([`list_item_id`]).
     List { items: Option<&'static str>, id_field: &'static str, kind: Option<&'static str> },
     /// A new resource. With a project-scoped rule the project comes from the path parameter
     /// `project`, or the `X-Roll-Project` header; the new resource (`id_field` of the answer)
@@ -64,6 +65,11 @@ pub enum EnvFrom {
     /// names no environment (secrets' shares' `from`). Without it the request is about every
     /// environment, as [`EnvFrom::None`]'s are.
     Body(&'static str),
+}
+
+/// A list item's id field ([`Tgt::List`]): a field of the item, or a JSON pointer into it.
+pub fn list_item_id<'a>(item: &'a Value, id_field: &str) -> Option<&'a Value> {
+    if id_field.starts_with('/') { item.pointer(id_field) } else { item.get(id_field) }
 }
 
 /// A field of a JSON body: dots name a field of an object in it (`from.path`).
@@ -142,6 +148,20 @@ pub struct Row {
     /// A JSON body field whose presence makes it `admin` (apps' `freeze`: setting or lifting a
     /// freeze is the same call as going past one).
     pub admin_if_field: Option<&'static [&'static str]>,
+    /// Another product's resource the route also writes, as the caller, beside its own (apps'
+    /// deploys move a service's variables into its roll secrets folder). That product decides the
+    /// write itself with the caller's grant where it happens, never the gate: `/check` and the
+    /// what-if name it (`also`, [`crate::decide::Also`]) and decide nothing by it.
+    pub writes_too: Option<WritesToo>,
+}
+
+/// What a route writes as the caller in another product ([`Row::writes_too`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WritesToo {
+    /// roll apps' env store (docs/apps/README.md, "roll secrets as the env store"): `write` on the
+    /// route's service's own roll secrets folder (`/services/<id>`) in the route's environment, on
+    /// the service's project. Refused there, the variables stay roll apps' own and the route goes on.
+    ServiceFolder,
 }
 
 /// A row only a person's session decides ([`Row::session_only`]).
@@ -406,7 +426,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -425,6 +445,9 @@ const fn list(id_field: &'static str) -> Tgt {
     Tgt::List { items: None, id_field, kind: None }
 }
 /// A list whose items are resources of `kind` (tasks' queues, topics, …).
+/// The MCP registry's lists: `servers`, each entry's upstream id under roll's key in its `_meta`
+/// (a JSON pointer: the key holds a `/`).
+const REGISTRY: Tgt = Tgt::List { items: Some("servers"), id_field: "/_meta/sh.roll~1upstream/id", kind: Some(crate::upstreams::KIND) };
 const fn list_of(kind: &'static str, id_field: &'static str) -> Tgt {
     Tgt::List { items: None, id_field, kind: Some(kind) }
 }
@@ -502,6 +525,10 @@ impl Row {
     /// See [`Row::filters_keys`].
     const fn filters_keys(mut self) -> Row {
         self.filters_keys = true;
+        self
+    }
+    const fn writes_too(mut self, w: WritesToo) -> Row {
+        self.writes_too = Some(w);
         self
     }
     const fn lends(mut self, l: Lend) -> Row {
@@ -1438,6 +1465,13 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/mcp/upstreams/{id}/resources/{resource}/read", "mcp", R, one(&["id"], crate::upstreams::KIND)).index("resource"),
     row("PUT", "/v1/mcp/upstreams/{id}/prompts/{prompt}/curation", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("PUT", "/v1/mcp/upstreams/{id}/resources/{resource}/curation", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    // The upstreams as a private MCP Registry (docs/mcp.md, "Private registry"): a read of the
+    // upstreams' list, each entry kept by its upstream's id (`_meta`), and the gateway answers
+    // only the upstreams whose tools, prompts or resources the caller is offered. One entry by
+    // its name is the same list's: the gateway's 404 for one it doesn't reach.
+    row("GET", "/v1/mcp/registry/{api}/servers", "mcp", R, REGISTRY).filters_index(),
+    row("GET", "/v1/mcp/registry/{api}/servers/{name}/versions", "mcp", R, REGISTRY).filters_index(),
+    row("GET", "/v1/mcp/registry/{api}/servers/{name}/versions/{version}", "mcp", R, REGISTRY).filters_index(),
     // rolld's own.
     row("GET", "/v1/info", "access", R, Tgt::AnyGrant),
     // ── workspace projects ──
@@ -2253,8 +2287,8 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/apps/services/{id}/environments/{env}", "apps", D, one(PG, "service")).env(EnvFrom::Param("env")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     // A person's deploy past a freeze (`X-Roll-Override: 1`) is admin; otherwise as any deploy.
-    row("POST", "/v1/apps/services/{id}/environments/{env}/deploys", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override"),
-    row("POST", "/v1/apps/services/{id}/environments/{env}/redeploy", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override"),
+    row("POST", "/v1/apps/services/{id}/environments/{env}/deploys", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override").writes_too(WritesToo::ServiceFolder),
+    row("POST", "/v1/apps/services/{id}/environments/{env}/redeploy", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override").writes_too(WritesToo::ServiceFolder),
     row("POST", "/v1/apps/services/{id}/environments/{env}/promote", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override"),
     // "Why did it fail?": reads a deploy's logs and keeps the repo owner's model's answer (metered
     // on their usage), in any environment: write, never production's deploy.

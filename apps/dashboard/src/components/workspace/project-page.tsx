@@ -140,8 +140,6 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
   const [reviewing, setReviewing] = useState(false);
   const pending = staged.length + changed.length;
   const repos = useMemo(() => new Set(project.resources.filter((r) => r.kind === "repo").map((r) => r.ref)), [project.resources]);
-  const agents = useAgents();
-  const working = agents ? threadsOf(agents, repos).filter((t) => t.status !== "idle").length : 0;
   // Open while the project has a repository its agents can work in; the toggle decides after that.
   const [agentsOpen, setAgentsOpen] = useState(repos.size > 0);
   // On a phone the panel covers the page instead of sitting beside it: closed until asked for.
@@ -160,7 +158,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     () => [
       ...project.resources.map((r): Card => {
         const key = resourceKey(r);
-        return { type: "placed", key, x: r.x, y: r.y, view: ws.inventory.get(key) ?? missing(r) };
+        return { type: "placed", key, x: r.x, y: r.y, view: ws.inventory.get(key) ?? missing(r), addedAt: r.added_at };
       }),
       ...staged.map((s): Card => ({ type: "staged", key: s.id, x: s.x, y: s.y, staged: s })),
     ],
@@ -435,11 +433,11 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
               <Eye className="size-4" />
             </button>
           )}
-          <ProjectDrift project={project} />
+          <ProjectDrift project={project} services={live.services} />
           <button className={`${btn} ${agentsOpen ? "border-line-3 bg-fg/[0.06]" : ""}`} onClick={() => setAgentsOpen((o) => !o)} aria-pressed={agentsOpen} title="This project's agents">
             <Bot className="size-3.5" />
             <span className="max-md:hidden">Agents</span>
-            {working > 0 && <span className="pulse-dot size-1.5 rounded-full bg-accent" aria-label={`${working} working`} />}
+            <AgentsWorking repos={repos} />
           </button>
           <button onClick={() => setSettings(true)} aria-label="Project settings" title="Project settings" className="grid size-7 place-items-center rounded-md text-muted hover:bg-fg/[0.05] hover:text-fg">
             <Settings className="size-4" />
@@ -842,3 +840,11 @@ const QUICK: ResourceKind[] = ["service", "postgres", "redis", "bucket"];
 
 /** A card with a "+": a service (a database for it), what a service links (a service for it), a repository (the service that deploys it). */
 const connects = (v: ResourceView) => v.state !== "missing" && (v.kind === "repo" || !!LINKABLE[v.kind]);
+
+/** The Agents button's dot while any of the project's agents works. Its own component: the agents'
+ *  state changes with every event they send, and only this dot shows it, not the whole canvas. */
+function AgentsWorking({ repos }: { repos: Set<string> }) {
+  const agents = useAgents();
+  const working = agents ? threadsOf(agents, repos).filter((t) => t.status !== "idle").length : 0;
+  return working > 0 ? <span className="pulse-dot size-1.5 rounded-full bg-accent" aria-label={`${working} working`} /> : null;
+}

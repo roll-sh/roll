@@ -138,6 +138,12 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     client. It is generic over `GitBackend`.
   - `crates/code-github` is the GitHub App: auth, webhooks, REST, event mapping and mirror
     scheduling.
+  - `crates/code-forge` is every other git host behind one interface (`Forge`): GitLab,
+    Bitbucket Cloud, Gitea/Forgejo and Azure DevOps clients, their webhooks' `verify` and
+    `parse_all`, and host-neutral drafts (docs/code/hosts/). It knows no roll record. A host's
+    base URL is a tenant's choice: the `reqwest::Client` is handed in (rolld's guarded one), a
+    pagination link is followed only on the connection's own host, and bodies and pages are
+    bounded (`MAX_BODY`, `MAX_PAGE`). An author is inside only when the host says they can push.
   - `crates/code-control` is the control plane: owners, repos, changes, work items, the git
     adapter and the `/v1/code` API.
   - control.db goes through `crates/code-sql` (SQLite on one node, Postgres in a cluster; SQL in
@@ -280,6 +286,8 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     - HTTP contract: `code-control/tests/{api,contract}.rs`
     - git end to end: `code-control/tests/{git,git_more}.rs`
     - GitHub: `code-control/tests/github.rs` and `code-github/tests`
+    - other git hosts' clients and webhooks: `code-forge/tests/<host>.rs` (a mock of the host;
+      payload fixtures from the host's own documentation or a real delivery)
     - checks and previews: `code-preview/tests/service.rs` (fake runner) and `docker.rs` (real
       Docker)
     - the CLI: `roll-cli/tests/code.rs`

@@ -4,6 +4,81 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-04 17:00.** The sixty-second review is done, and every finding from it is fixed on main, including its one live security bug. Landed since 13:00, each with main's CI green:
+- #1839, security (the 62nd's item 1): a GitHub sync writes and deletes only secrets it created.
+  - Each sync keeps a `made` record and looks a new name up before writing it.
+  - An org, repo or environment secret roll didn't make is never overwritten, narrowed or deleted; that key shows on Health and the rest still push.
+  - Repo syncs had the same flaw and are fixed too.
+  - docs/secrets.md lists the GitHub App permissions each kind needs.
+- #1836: the Kubernetes pieces (the 62nd's items 3–5).
+  - The CSI provider uses only roll's own token audience and an admin-set API list, so a SecretProviderClass can no longer send a pod's token to any URL. It needs `-api` (or the chart's `apiUrl`) to start.
+  - The operator's ClusterRole can set `rollsecrets/finalizers` (OpenShift), and its updates keep other tools' labels and annotations.
+- #1855: backups and the audit chain (the 62nd's items 2 and 5).
+  - Backups up to 48 MiB restore and verify; a larger one is refused when written, and `backup_failing` shows on Health.
+  - A restore that stops part-way resumes without issuing anything twice.
+  - A restored break-glass list goes through its normal checks.
+  - A restored sync's template is checked.
+  - `audit verify --file` fails on rows after the last signed digest unless `--allow-unsigned-tail` is passed.
+- From the other threads:
+  - roll apps' #1850 deletes a service's `/services/<id>` folder at purge, as whoever deleted the service, through a narrow `delete_folder_as_maker`, never a public `maker_caller`.
+  - roll MCP was told `roll mcp audit verify` still passes an unsigned tail.
+
+In flight: nothing of roll secrets'. FIPS past step 1 waits on the user's four decisions:
+- MD5 and SHA-1 for non-security uses;
+- argon2 or PBKDF2;
+- Ed25519 or P-256;
+- the P-256 sealed box in all six clients at once.
+
+Ranked next:
+1. The sixty-third review (cold, read only). Candidates with no cold read lately:
+   - the dashboard's secrets pages (`components/secrets`, the editor, diff, Health, the grid);
+   - the CLI's `roll run` and `--watch` paths;
+   - the Python, Java, .NET and Ruby clients' error paths.
+2. FIPS past step 1, once the user decides.
+3. Whatever the sixty-third review finds.
+
+**State, 2026-12-04 13:00.** The sixty-first review is done, and every finding from it is fixed on main, including its one live security bug. roll MCP's gap review 3 found one more in roll secrets, and that's fixed too. Landed since 05:00, each with main's CI green:
+- #1789: offboarding a person ends their gateway token at once (a test; nothing needed fixing).
+- The sixty-first review's fixes:
+  - #1803, security:
+    - A certificate sync refuses a credential that any `sensitive` key holds, at create and at every push, and a forced `…/run` never pushes a key the resolver refused.
+    - A push re-checks that its maker may still make the sync (`admin`). One that can't stops and shows on Health (`sync_stopped`).
+    - An overtaken push can't overwrite a newer one's record (a generation fence), and if it sent anything the next push resends every key.
+  - #1806:
+    - The long-poll counts each workload login separately (32 each, at most 512 per identity).
+    - `due_for_source` is an indexed lookup.
+    - Deploy-hook URLs are sealed.
+    - The JWKS cache evicts its oldest issuer when full.
+    - Deleting a folder pauses its syncs and keeps their targets' values (roll apps' `/services/<id>` folders rely on this).
+  - #1792: the TypeScript client's `Values` names only keys when logged, and it gains `export`.
+  - #1823:
+    - Health warns about GitHub identities not pinned to `repository_owner_id` or `repository_id`.
+    - CircleCI and Bitbucket Pipelines are shared issuers, so a login's subject must name one project or repository.
+- #1807, security (roll MCP's gap review 3): reviewing a change request needs the person's signed-in session (`session_only` on roll-access's catalogue row), and every token gets a 403 with the dashboard link. On a server with no sign-in, only the operator's token reviews.
+- #1816, the sync gaps a team from Doppler or Infisical meets first:
+  - GitHub organization secrets, for selected repos only, each trusted by the project at every push;
+  - Dependabot secrets;
+  - Vercel's `sensitive` type (default: credential-shaped names);
+  - `keep_removed`;
+  - key-name templates.
+
+  It also fixed main's clippy on code-preview's tests (#1809's `preview_rules`).
+- From the other threads: roll MCP will add a security-checkup finding for trusted machine clients whose issuer became shared.
+
+In flight: nothing of roll secrets'. FIPS past step 1 waits on the user's four decisions:
+- MD5 and SHA-1 for non-security uses;
+- argon2 or PBKDF2;
+- Ed25519 or P-256;
+- the P-256 sealed box in all six clients at once.
+
+Ranked next:
+1. The sixty-second review (cold, read only). Candidates with no cold read lately:
+   - backups and restore (`backup*.rs`, sealed rows, restore order);
+   - the audit chain and signed digests (`roll-secrets-chain`, `audit verify`);
+   - the Kubernetes operator and the CSI provider (`sdk/kubernetes-operator`, `sdk/csi-provider`).
+2. FIPS past step 1, once the user decides.
+3. Whatever the sixty-second review finds.
+
 **State, 2026-12-04 05:00.** The fifty-ninth and sixtieth reviews are done, and every finding from both is fixed on main. The fifty-ninth found two live security bugs in elevation, the sixtieth one in public certificates. FIPS step 1 and elevation part 4 are built. Landed since 13:30, each with main's CI green:
 - The fifty-eighth review's last items: #1746 (roll queues refuses to re-password a link's user, Cloud KMS takes `external_account` and checks CRC32C, SSH critical options) and #1757 (`ssh-cas sign-user --source-address/--force-command`).
 - #1753: elevation part 4. It adds the `access_request`, `access_elevations` and `access_end` MCP tools, and "Request access" on a member's 403. A token's ask waits `unconfirmed` until its person confirms it in a session (`TOKEN_ELEVATION_ASKS_NEED_THE_PERSON`, roll MCP's condition). #1780: the confirm link opens that step on the Members tab.

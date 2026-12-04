@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { appsApi, deployChange, isPending, type DeployWatch, type ProjectTraffic, type Service } from "@/lib/apps-api";
 import { service as serviceView } from "@/lib/workspace-resources";
 import { workspace } from "@/lib/workspace-store";
-import { useMarkState } from "../mark-state";
+import { useMarkActions } from "../mark-state";
 
 /** How often services are looked at: quickly while a deploy is on its way, calmly otherwise. */
 export const POLL_BUSY_MS = 3000;
@@ -31,7 +31,7 @@ export const anyPending = (list: Pick<Service, "environments">[]) => list.some((
  * `success` or `error` when it ends. The first look only records what's there.
  */
 export function useDeployMark(services: Pick<Service, "id" | "environments">[] | null) {
-  const { play, setState } = useMarkState();
+  const { play, setState } = useMarkActions();
   const seen = useRef<DeployWatch["seen"] | null>(null);
   const busy = useRef(false);
   useEffect(() => {

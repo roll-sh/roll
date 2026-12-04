@@ -1789,8 +1789,10 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     by deploys). A deploy started by a person or a token does it on the way (`variables_move` in
     its answer, a line in the environment's log), and so does `POST …/variables/move` (the
     variables panel's "Move to roll secrets", `roll apps vars --move`, `apps_move_variables`). A
-    deploy nobody started (a push, a schedule) doesn't. Refused (they may not write the folder),
-    the deploy says so and goes on with roll apps' sealed copies, untouched. Sealed variables
+    deploy nobody started (a push, a schedule) doesn't. Refused (they may not write the folder
+    outright: a rule that asks is refused there, never held; docs/permissions.md, "A deploy writes
+    roll secrets as its caller"), the deploy says so and goes on with roll apps' sealed copies,
+    untouched. Sealed variables
     become `sensitive` keys. What stays roll apps' own, with why: `${{ … }}` references (roll apps
     fills them), `roll://` ones (they read roll secrets already), files, runtime-only ones, and one
     another service's `${{ <this>.NAME }}` reads (it never reads this folder). No value goes

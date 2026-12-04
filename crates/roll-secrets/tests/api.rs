@@ -7596,6 +7596,21 @@ async fn a_project_backs_up_sealed_to_a_key_and_restores_into_another() {
     assert!(restored["paused_why"].as_str().unwrap().contains("without its credential"), "{restored}");
     let (s, _) = api.call(Method::PATCH, &at(&format!("/syncs/{}", restored["id"].as_str().unwrap())), Some(json!({ "paused": false }))).await;
     assert_eq!(s, StatusCode::CONFLICT);
+
+    // A backup over 2 MiB (axum's default body limit) verifies and restores: the routes take what
+    // the writer makes.
+    let (_, big) = api.call(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "big" }))).await;
+    let big = |p: &str| format!("/v1/secrets/projects/{}{p}", big["id"].as_str().unwrap());
+    let ops: Vec<Value> = (0..40).map(|i| json!({ "op": "set", "key": format!("FAKE_{i}"), "value": format!("fake-{i}-{}", "v".repeat(60_000)) })).collect();
+    for chunk in ops.chunks(10) {
+        api.ok(Method::POST, &big("/environments/staging/changes"), Some(json!({ "ops": chunk }))).await;
+    }
+    let archive = open(&api.ok(Method::POST, &big("/backup"), Some(json!({ "recipient": roll_secrets::crypto::public_key(&secret) }))).await);
+    assert!(archive.to_string().len() > 2 << 20);
+    assert_eq!(api.ok(Method::POST, &big("/backup/verify"), Some(archive.clone())).await["keys"]["archive"], 40);
+    let (_, into) = api.call(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "big-restored" }))).await;
+    let r = api.ok(Method::POST, &format!("/v1/secrets/projects/{}/restore", into["id"].as_str().unwrap()), Some(archive)).await;
+    assert_eq!((r["secrets"].as_u64(), r["resumed"].as_bool()), (Some(40), Some(false)), "{r}");
 }
 
 /// The 41st review's item 5: an identity's cap counts the machines whose credentials haven't ended,

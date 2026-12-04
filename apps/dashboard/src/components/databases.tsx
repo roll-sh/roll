@@ -17,7 +17,7 @@ import {
 } from "@/lib/roll-api";
 import { AppShell } from "./app-shell";
 import { ago, btn, Connecting, input, Offline, pressable, primary, useCopy } from "./ui";
-import { useMarkState } from "./mark-state";
+import { useMarkActions } from "./mark-state";
 import { confirmAction } from "@/components/confirm-dialog";
 
 const POLL_MS = 2500;
@@ -37,7 +37,7 @@ function StateDot({ state }: { state: Endpoint["state"] | undefined }) {
 }
 
 export function Databases() {
-  const { play, setState } = useMarkState();
+  const { play, setState } = useMarkActions();
   const [health, setHealth] = useState<Health | null>(null);
   const [offline, setOffline] = useState(false);
   const [projects, setProjects] = useState<Project[] | null>(null);
@@ -640,7 +640,7 @@ const EXAMPLES = [
 ];
 
 function SqlConsole({ branch }: { branch: Branch }) {
-  const { setState, play } = useMarkState();
+  const { setState, play } = useMarkActions();
   const [sql, setSql] = useState(EXAMPLES[0]);
   const [running, setRunning] = useState(false);
   const [out, setOut] = useState<QueryOutput | null>(null);

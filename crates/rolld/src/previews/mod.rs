@@ -80,10 +80,12 @@ impl roll_previews::ports::Visitors for AccountsVisitors {
             return Ok(false);
         }
         let list = unsubscribe.map(|url| format!("<{url}>"));
-        let headers: Vec<(&str, &str)> = match &list {
-            Some(l) => vec![("List-Unsubscribe", l.as_str()), ("List-Unsubscribe-Post", "List-Unsubscribe=One-Click")],
-            None => Vec::new(),
-        };
+        let mut headers: Vec<(&str, &str)> = list.iter().map(|l| ("List-Unsubscribe", l.as_str())).collect();
+        // One click only over HTTPS (Gmail's and Yahoo's rule): an `http://` link (no
+        // `code_public_url`) stays a link to the page that asks.
+        if unsubscribe.is_some_and(|url| url.starts_with("https://")) {
+            headers.push(("List-Unsubscribe-Post", "List-Unsubscribe=One-Click"));
+        }
         tokio::runtime::Handle::current().block_on(self.accounts.mail_user_with(user, subject, text, &headers))?;
         Ok(true)
     }

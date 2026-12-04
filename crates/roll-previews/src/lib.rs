@@ -506,6 +506,9 @@ pub struct Preview {
     /// Production's browser checks on this head (roll apps runs them on a preview's deployment as
     /// it goes live): each one's state, read until each has run.
     pub browser_checks: Vec<BrowserCheck>,
+    /// Whether they were read at this head at all: a new head has none until its preview is up
+    /// and roll apps is asked, which isn't the same as production having none.
+    pub browser_checks_read: bool,
     /// The project's rule for them (`check`, `required`), when it's more than showing them.
     pub browser_checks_rule: Option<String>,
     /// The earlier pushes' own copies of its data: how many, what they hold and keep costing
