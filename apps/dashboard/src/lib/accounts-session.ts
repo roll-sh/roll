@@ -1,0 +1,114 @@
+/**
+ * The part of the accounts client every page carries: who's signed in (`useSession`, the store
+ * behind it) and signing out, for the app shell, the sidebar's account and anything that asks.
+ * A bundle keeps a module whole, so this is its own file: `accounts-api.ts`, the rest of the
+ * client, loads with the account and admin pages. It re-exports all of this, and `accountsApi`
+ * holds these calls too.
+ */
+
+import { useEffect, useSyncExternalStore } from "react";
+import type { SessionState, SignInAnswer } from "./accounts-api";
+import { notifyTokenChanged, setCsrf, withSession } from "./code-token";
+import { withReauth } from "./reauth";
+import { ROLL_API } from "./roll-api";
+
+/** An error from the accounts API, with its `code` (`bad_code`, `invite_invalid`, `csrf`…). */
+export class AccountsError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+}
+
+/** A call, asking the person to confirm it's them when sudo mode wants it (`lib/reauth.ts`). */
+export function accountsCall<T>(method: string, path: string, body?: unknown): Promise<T> {
+  return withReauth(() => callOnce<T>(method, path, body));
+}
+
+async function callOnce<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(
+    `${ROLL_API}/v1/accounts${path}`,
+    withSession({
+      method,
+      headers: body === undefined ? undefined : { "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: "no-store",
+    }),
+  );
+  const text = await res.text();
+  let data: { error?: string; code?: string } | null = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    // Not the API's JSON (a proxy's page): the status says enough.
+  }
+  if (!res.ok) throw new AccountsError(data?.error ?? `${res.status} ${res.statusText}`.trim(), res.status, data?.code);
+  return data as T;
+}
+
+export const sessionApi = {
+  session: () => accountsCall<SessionState>("GET", "/session"),
+  signout: () => accountsCall<null>("POST", "/signout"),
+};
+
+// ── the session, for every component ──
+
+type Loaded = SessionState | { status: "loading" } | { status: "offline"; error: string };
+
+let state: Loaded = { status: "loading" };
+let loading: Promise<void> | null = null;
+const listeners = new Set<() => void>();
+
+function set(next: Loaded) {
+  state = next;
+  setCsrf("csrf" in next ? next.csrf : null);
+  for (const l of listeners) l();
+}
+
+/** Ask the API who's signed in (again after a sign-in or out), and tell everything that cares. */
+export function refreshSession(): Promise<void> {
+  loading ??= sessionApi
+    .session()
+    .then(
+      (s) => {
+        const was = state.status === "signed_in" ? state.user.id : state.status;
+        set(s);
+        // The agents, the owner and roll code resolve the caller again when it changed.
+        if (was !== "loading" && (s.status === "signed_in" ? s.user.id : s.status) !== was) notifyTokenChanged();
+      },
+      // A rolld without accounts (older) or out of reach: as signed out, with why.
+      (e) => set(e instanceof AccountsError && e.status === 404 ? { status: "anonymous" } : { status: "offline", error: e instanceof Error ? e.message : String(e) }),
+    )
+    .finally(() => (loading = null));
+  return loading;
+}
+
+/** Take an answer from a sign-in route as the session now. */
+export function acceptSignIn(answer: SignInAnswer) {
+  set(answer);
+  notifyTokenChanged();
+}
+
+export async function signOut() {
+  await sessionApi.signout().catch(() => {});
+  set({ status: "anonymous" });
+  notifyTokenChanged();
+}
+
+const subscribe = (l: () => void) => {
+  listeners.add(l);
+  return () => listeners.delete(l);
+};
+const server: Loaded = { status: "loading" };
+
+/** Who's signed in (loading it the first time anything asks). */
+export function useSession(): Loaded {
+  const s = useSyncExternalStore(subscribe, () => state, () => server);
+  useEffect(() => {
+    if (state.status === "loading" && !loading) void refreshSession();
+  }, []);
+  return s;
+}

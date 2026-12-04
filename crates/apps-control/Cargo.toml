@@ -83,3 +83,8 @@ zip.workspace = true
 
 [dev-dependencies]
 code-review.workspace = true
+# roll storage in process, for the layer cache's tests.
+s3-store.workspace = true
+s3-server.workspace = true
+s3-control.workspace = true
+aws-sdk-s3.workspace = true

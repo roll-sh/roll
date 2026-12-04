@@ -115,49 +115,106 @@ pub fn check(proof: &str, htm: &str, htu: &str, token: Option<&str>, now: i64) -
 
 /// `jti`s one token may have had seen within the window, on a node (about 80 requests a second).
 const PER_TOKEN: usize = 5_000;
-/// `jti`s kept in all, on a node.
+/// `jti`s one family (a token and the tokens exchanged from it: `Store::family_root`) may have
+/// had seen within the window, on a node: a fan-out of sub-agents shares it, so one tenant fills
+/// only its own share.
+const PER_FAMILY: usize = 20_000;
+/// `jti`s kept in all, on a node. Past it the largest family's oldest are forgotten (it's the one
+/// flooding), never anyone refused: one tenant's flood never stops another's valid proof.
 const ALL: usize = 200_000;
 
-/// The proofs seen lately, per token (keyed by its `ath`), each until it would be stale anyway.
-/// Per node: a proof replayed to another node inside the window is a narrow risk roll accepts
-/// (docs/permissions.md, "DPoP"), and the token is still bound to the key.
+/// The proofs seen lately, per family and token (keyed by its `ath`), each until it would be
+/// stale anyway. Per node: a proof replayed to another node inside the window is a narrow risk
+/// roll accepts (docs/permissions.md, "DPoP"), and the token is still bound to the key.
 #[derive(Default)]
 pub struct Seen(Mutex<Jtis>);
 
-/// Per token (its `ath`), each `jti` and until when it's kept; and how many are kept in all.
+/// Per family, per token (its `ath`), each `jti` and until when it's kept; and how many are kept,
+/// per family and in all.
 #[derive(Default)]
 pub struct Jtis {
+    families: HashMap<String, Family>,
+    count: usize,
+}
+
+#[derive(Default)]
+struct Family {
     by_token: HashMap<String, HashMap<String, i64>>,
     count: usize,
 }
 
-impl Seen {
-    /// Whether `jti` is new for `token`; remembered until `iat` + the window. Full (one token's
-    /// share, or everyone's), it's refused: a proof never passes unremembered.
-    pub fn first(&self, token: &str, p: &Proof, now: i64) -> Result<(), &'static str> {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let Jtis { by_token: map, count } = &mut *guard;
-        if *count >= ALL {
-            map.retain(|_, jtis| {
-                jtis.retain(|_, until| *until > now);
-                !jtis.is_empty()
-            });
-            *count = map.values().map(HashMap::len).sum();
-            if *count >= ALL {
-                return Err("too many DPoP proofs on this node lately: try again in a minute");
+impl Family {
+    /// Its stale `jti`s dropped; how many.
+    fn prune(&mut self, now: i64) -> usize {
+        let before = self.count;
+        self.by_token.retain(|_, jtis| {
+            jtis.retain(|_, until| *until > now);
+            !jtis.is_empty()
+        });
+        self.count = self.by_token.values().map(HashMap::len).sum();
+        before - self.count
+    }
+
+    /// Its `n` oldest `jti`s forgotten.
+    fn forget_oldest(&mut self, n: usize) {
+        let mut all: Vec<(i64, String, String)> = self.by_token.iter().flat_map(|(t, jtis)| jtis.iter().map(move |(j, u)| (*u, t.clone(), j.clone()))).collect();
+        all.sort_unstable();
+        for (_, t, j) in all.into_iter().take(n) {
+            if let Some(jtis) = self.by_token.get_mut(&t) {
+                jtis.remove(&j);
+                if jtis.is_empty() {
+                    self.by_token.remove(&t);
+                }
+                self.count -= 1;
             }
         }
-        let jtis = map.entry(token.to_string()).or_default();
+    }
+}
+
+impl Seen {
+    /// Whether `jti` is new for `token` (of family `family`); remembered until `iat` + the
+    /// window. Past the token's or the family's share it's refused (a proof never passes
+    /// unremembered); a node full of other families' proofs forgets the largest family's oldest
+    /// instead.
+    pub fn first(&self, family: &str, token: &str, p: &Proof, now: i64) -> Result<(), &'static str> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Jtis { families, count } = &mut *guard;
+        if *count >= ALL {
+            families.retain(|_, f| {
+                *count -= f.prune(now);
+                f.count > 0
+            });
+            // Still full: the largest family (the one flooding) forgets its oldest tenth.
+            if *count >= ALL
+                && let Some(f) = families.values_mut().max_by_key(|f| f.count)
+            {
+                let n = (f.count / 10).max(*count + 1 - ALL);
+                f.forget_oldest(n);
+                *count = families.values().map(|f| f.count).sum();
+            }
+        }
+        let fam = families.entry(family.to_string()).or_default();
+        let jtis = fam.by_token.entry(token.to_string()).or_default();
         let before = jtis.len();
         jtis.retain(|_, until| *until > now);
-        *count -= before - jtis.len();
+        let gone = before - jtis.len();
+        fam.count -= gone;
+        *count -= gone;
         if jtis.contains_key(&p.jti) {
             return Err("the DPoP proof's jti was used already: make a fresh proof for every request");
         }
         if jtis.len() >= PER_TOKEN {
             return Err("too many DPoP proofs for this token lately: try again in a minute");
         }
+        if fam.count >= PER_FAMILY {
+            *count -= fam.prune(now);
+            if fam.count >= PER_FAMILY {
+                return Err("too many DPoP proofs for this token and the tokens exchanged from it lately: try again in a minute");
+            }
+        }
+        let jtis = fam.by_token.entry(token.to_string()).or_default();
         jtis.insert(p.jti.clone(), p.iat + WINDOW_S);
+        fam.count += 1;
         *count += 1;
         Ok(())
     }
@@ -197,8 +254,36 @@ mod tests {
         let none = format!("{}.{}.", b64(br#"{"typ":"dpop+jwt","alg":"none"}"#), b64(claims.to_string().as_bytes()));
         assert!(check(&none, "GET", "https://roll.example/v1/mcp", None, now).is_err(), "never alg none");
         let seen = Seen::default();
-        assert!(seen.first("t", &p, now).is_ok());
-        assert!(seen.first("t", &p, now).is_err(), "a jti once");
-        assert!(seen.first("other", &p, now).is_ok(), "per token");
+        assert!(seen.first("f", "t", &p, now).is_ok());
+        assert!(seen.first("f", "t", &p, now).is_err(), "a jti once");
+        assert!(seen.first("f", "other", &p, now).is_ok(), "per token");
+    }
+
+    /// One family flooding its share, and many families filling the node, never stop another
+    /// family's valid proof: the flood is refused within its own share, and a full node forgets
+    /// the largest family's oldest proofs rather than refusing anyone.
+    #[test]
+    fn one_family_flooding_never_stops_another() {
+        let seen = Seen::default();
+        let now = 1_800_000_000;
+        let proof = |jti: String| Proof { jkt: "k".into(), jti, iat: now };
+        let mut refused = 0;
+        for i in 0..PER_FAMILY + 100 {
+            // Five tokens of one family, each within its own share.
+            if seen.first("flood", &format!("t{}", i % 5), &proof(format!("j{i}")), now).is_err() {
+                refused += 1;
+            }
+        }
+        assert_eq!(refused, 100, "the family's share holds it");
+        assert!(seen.first("calm", "c", &proof("x".into()), now).is_ok(), "another family's proof passes");
+        // Many families at their token's share fill the node: nobody else is refused.
+        for f in 0..ALL / PER_TOKEN + 2 {
+            for i in 0..PER_TOKEN {
+                let _ = seen.first(&format!("f{f}"), "t", &proof(format!("{f}-{i}")), now);
+            }
+        }
+        assert!(seen.first("calm", "c", &proof("y".into()), now).is_ok(), "a full node forgets the largest family's oldest instead");
+        assert!(seen.first("calm", "c", &proof("x".into()), now).is_err(), "and still remembers the calm family's");
+        assert!(seen.0.lock().unwrap().count <= ALL, "the backstop holds");
     }
 }

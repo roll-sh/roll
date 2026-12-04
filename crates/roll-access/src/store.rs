@@ -26,9 +26,10 @@ mod quota;
 mod usage;
 pub use quota::{Over, Settled, day_of, resets_at, rule_key};
 pub use exchange::{CHILD_MAX_MS, EXCHANGED, MAX_EXCHANGE_DEPTH, MAX_LIVE_CHILDREN, parent_of};
-use exchange::revoke_children;
+pub(crate) use exchange::{end_approvals, revoke_children};
+pub use exchange::{ENDED_REVOKED, ENDED_SUSPENDED};
 pub use bootstrap::{BOOTSTRAP_MINUTES, BOOTSTRAP_PREFIX, ChainSecret, ChainState, Issued, MACHINE_HOURS, MACHINE_PREFIX, Machine, Presented};
-pub use machine::{CLIENT_SECRET_PREFIX, ClientKey, ListedClient, MachineClient, TrustedIdentity};
+pub use machine::{CLIENT_SECRET_PREFIX, ClientKey, ListedClient, MAX_TRUSTING, MachineClient, TrustedIdentity};
 pub use tasks::{McpTask, TASK_STALE_MS, TASK_TTL_MS, TASKS_PER_OWNER, TaskUpdate, iso};
 
 const SCHEMA: &str = "
@@ -1629,6 +1630,7 @@ impl Store {
             let n = c.execute("UPDATE grants SET revoked_at = ?, revoked_why = ? WHERE id = ? AND kind = 'workload' AND revoked_at IS NULL", params![now, why, id])?;
             if n > 0 {
                 c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [id])?;
+                end_approvals(c, id, now, ENDED_REVOKED)?;
             }
             Ok::<_, Error>(n > 0)
         })
@@ -1641,6 +1643,7 @@ impl Store {
             let n = c.execute("UPDATE grants SET revoked_at = ?, revoked_why = ? WHERE id = ? AND decoy = 1 AND revoked_at IS NULL", params![now, why, id])?;
             if n > 0 {
                 c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [id])?;
+                end_approvals(c, id, now, ENDED_REVOKED)?;
             }
             Ok::<_, Error>(n > 0)
         })
@@ -1864,6 +1867,7 @@ impl Store {
             revoke_children(c, id, now, "the token it was made from was revoked")?;
             Ok(())
         })?;
+        self.db.notify_after_commit(crate::APPROVALS_CHANNEL);
         self.get(id)
     }
 
@@ -1889,6 +1893,7 @@ impl Store {
             }
             Ok(())
         })?;
+        self.db.notify_after_commit(crate::APPROVALS_CHANNEL);
         ids.iter().map(|id| self.get(id)).collect()
     }
 
@@ -1991,10 +1996,14 @@ impl Store {
             // A bootstrap token's or machine credential's: its whole chain, spent or not.
             let chain: Option<Option<String>> = c.query_row("SELECT chain FROM grants WHERE id = ?", [&id], |r| r.get(0)).optional()?;
             if let Some(chain) = chain.flatten() {
+                for link in c.query("SELECT id FROM grants WHERE chain = ? AND revoked_at IS NULL", [chain.as_str()], |r| r.get::<_, String>(0))? {
+                    end_approvals(c, &link, now, ENDED_REVOKED)?;
+                }
                 n += c.execute("UPDATE grants SET revoked_at = ?, revoked_why = ? WHERE chain = ? AND revoked_at IS NULL", params![now, why, chain])?;
             }
             Ok((n > 0).then_some(id))
         })?;
+        self.db.notify_after_commit(crate::APPROVALS_CHANNEL);
         id.map(|id| self.get(&id)).transpose()
     }
 

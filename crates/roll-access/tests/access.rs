@@ -3054,6 +3054,83 @@ async fn a_ci_job_signs_in_with_its_own_oidc_token() {
     }
 }
 
+/// SEP-1933 (Workload Identity Federation), as its draft and the conformance suite's
+/// `auth/wif-jwt-bearer` scenario put it: a workload trades its platform's token with RFC 7523's
+/// `jwt-bearer` grant, `grant_type`, `assertion` and `resource` only, no client id; its `aud` names
+/// roll's authorization server (the issuer, with or without its `/`, or the token endpoint); an
+/// expired, misaddressed, foreign or untrusted token is `invalid_grant`.
+#[tokio::test]
+async fn a_workload_signs_in_as_sep_1933_profiles_it() {
+    use base64::Engine;
+    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    let d = Daemon::new(50);
+    let rng = ring::rand::SystemRandom::new();
+    let pair = |rng: &ring::rand::SystemRandom| {
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, rng).unwrap();
+        let point = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), rng).unwrap().public_key().as_ref().to_vec();
+        (pkcs8.as_ref().to_vec(), point)
+    };
+    let ((key, point), (other_key, _)) = (pair(&rng), pair(&rng));
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let jwks = json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "k1", "x": b64(&point[1..33]), "y": b64(&point[33..]) }] }).to_string();
+    let (_, meta) = d.call("", Method::GET, "/.well-known/oauth-authorization-server", None).await;
+    assert!(meta["grant_types_supported"].as_array().unwrap().iter().any(|g| g == "urn:ietf:params:oauth:grant-type:jwt-bearer"), "{meta}");
+    let issuer = meta["issuer"].as_str().unwrap().trim_end_matches('/').to_string();
+    let endpoint = meta["token_endpoint"].as_str().unwrap().to_string();
+    // A cluster's own issuer (a Kubernetes service account), its keys pinned; the default audience.
+    let k8s = "https://k8s.example";
+    let sa = "system:serviceaccount:ci:deployer";
+    let rules = json!([{ "product": "search", "resources": [{ "id": "cl_1" }], "actions": { "read": "allow" } }]);
+    let (s, made) = d.call(OPERATOR, Method::POST, "/v1/access/clients", Some(json!({ "name": "deployer", "rules": rules, "oidc": { "issuer": k8s, "subject": sa, "jwks": jwks } }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let mint = |key: &[u8], sub: &str, aud: &str, exp: i64| {
+        let claims = json!({ "iss": k8s, "sub": sub, "aud": aud, "exp": exp, "iat": now, "jti": format!("{sub}-{aud}-{exp}") });
+        jsonwebtoken::encode(&jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256), &claims, &jsonwebtoken::EncodingKey::from_ec_der(key)).unwrap()
+    };
+    let mcp = format!("{issuer}/v1/mcp");
+    let sign_in = |jwt: String, extra: Vec<(&'static str, String)>| {
+        let (d, mcp) = (&d, mcp.clone());
+        async move {
+            let mut form = vec![("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer".to_string()), ("resource", mcp)];
+            if !jwt.is_empty() {
+                form.push(("assertion", jwt));
+            }
+            form.extend(extra);
+            let form: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            d.form("/v1/access/oauth/token", &form).await
+        }
+    };
+    // No client id: the one client that trusts the token. Each spelling of roll's own audience.
+    for aud in [issuer.clone(), format!("{issuer}/"), endpoint.clone()] {
+        let (s, got) = sign_in(mint(&key, sa, &aud, now + 300), vec![]).await;
+        assert_eq!((s, got["token_type"].as_str()), (StatusCode::OK, Some("Bearer")), "aud {aud}: {got}");
+        let token = got["access_token"].as_str().unwrap();
+        assert_eq!(d.call(token, Method::POST, "/v1/search/clusters/cl_1/indices/logs/search", Some(json!({}))).await.0, StatusCode::OK);
+    }
+    for (why, jwt, error) in [
+        ("another audience", mint(&key, sa, "https://wrong.example", now + 300), "invalid_grant"),
+        ("expired", mint(&key, sa, &issuer, now - 600), "invalid_grant"),
+        ("another key", mint(&other_key, sa, &issuer, now + 300), "invalid_grant"),
+        ("a workload nobody trusts", mint(&key, "system:serviceaccount:ci:intruder", &issuer, now + 300), "invalid_grant"),
+        ("malformed", "not.a.jwt".to_string(), "invalid_grant"),
+        ("no assertion", String::new(), "invalid_request"),
+    ] {
+        let (s, e) = sign_in(jwt, vec![]).await;
+        assert_eq!((s, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some(error)), "{why}: {e}");
+    }
+    let (_, e) = sign_in(mint(&key, sa, &issuer, now + 300), vec![("resource", "https://elsewhere.example/mcp".into())]).await;
+    assert_eq!(e["error"], "invalid_target", "{e}");
+    // A second client trusting the same workload: the token alone can't say which, so it names one.
+    let (_, second) = d.call(OPERATOR, Method::POST, "/v1/access/clients", Some(json!({ "name": "deployer-2", "rules": rules, "oidc": { "issuer": k8s, "subject": sa, "jwks": jwks } }))).await;
+    let (s, e) = sign_in(mint(&key, sa, &issuer, now + 300), vec![]).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{e}");
+    assert!(e["error_description"].as_str().unwrap().contains("client_id"), "{e}");
+    let (s, got) = sign_in(mint(&key, sa, &issuer, now + 300), vec![("client_id", second["client_id"].as_str().unwrap().to_string())]).await;
+    assert_eq!(s, StatusCode::OK, "{got}");
+}
+
 /// What a request takes from another resource needs rights on it: a link hands over the linked
 /// resource's credentials (reveal on it), and a search branch copies its parent (write on it).
 #[tokio::test]
@@ -4623,8 +4700,8 @@ async fn a_guardrail_refuses_everyone_but_the_operators_token() {
     refused(d.as_user("usr_root", Method::DELETE, "/v1/projects/prod-db", None).await);
     // A product's pre-check for acting on someone's behalf (`acting_may`) is held the same way,
     // the grant and an admin alike, so a guardrail can't leave work half done.
-    assert!(!d.access.acting_may(&grant, "DELETE", "/v1/projects/prod-db", None).await && !d.access.acting_may("usr_root", "DELETE", "/v1/projects/prod-db", None).await);
-    assert!(d.access.acting_may(&grant, "DELETE", "/v1/projects/pa", None).await, "outside production");
+    assert!(!d.access.acting_may(&grant, false, "DELETE", "/v1/projects/prod-db", None).await && !d.access.acting_may("usr_root", false, "DELETE", "/v1/projects/prod-db", None).await);
+    assert!(d.access.acting_may(&grant, false, "DELETE", "/v1/projects/pa", None).await, "outside production");
     let log = d.audit_until("/v1/access/audit?decision=deny", |l| l.to_string().matches("\"never\"").count() >= 3).await;
     let row = log.as_array().unwrap().iter().find(|r| r["grant_id"] == grant.as_str()).unwrap();
     assert_eq!((row["rule"]["kind"].as_str(), row["rule"]["index"].as_u64(), row["rule"]["allowed_by"]["kind"].as_str()), (Some("never"), Some(0), Some("rule")), "{row}");
@@ -4833,6 +4910,14 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     // A review decides for others: standing rules only (D16), for his session and his token.
     let review = format!("/v1/secrets/projects/{id}/environments/production/requests/req_1/review");
     assert_eq!(d.as_user("usr_bob", Method::POST, &review, Some(json!({ "verdict": "approve" }))).await.0, StatusCode::FORBIDDEN);
+    // Reviewing is a person's own call: the same admin's token, however much its rules allow, is
+    // refused, and told where to review it signed in.
+    let admin_rules = json!([{ "product": "secrets", "resources": "*", "actions": { "admin": "allow" } }]);
+    let (s, t) = d.as_user("usr_cy", Method::POST, "/v1/access/tokens", Some(json!({ "name": "cy-agent", "rules": admin_rules }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    let (s, refused) = d.call(t["token"].as_str().unwrap(), Method::POST, &review, Some(json!({ "verdict": "approve" }))).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{refused}");
+    assert!(refused["url"].as_str().is_some_and(|u| u.ends_with(&format!("/dashboard/projects/{id}/secrets?env=production&tab=requests"))), "{refused}");
     assert_eq!(d.as_user("usr_cy", Method::POST, &review, Some(json!({ "verdict": "approve" }))).await.0, StatusCode::OK, "a standing admin reviews");
     // The grant: standing rules apart, and nothing past `until`.
     let now = d.access.session_at("usr_bob", None, until - 1).unwrap();
@@ -5327,6 +5412,66 @@ async fn a_sponsors_offboarding_suspends_what_they_sponsor() {
     let (s, g) = d.call(OPERATOR, Method::PUT, &format!("/v1/access/tokens/{id}/sponsor"), Some(json!({ "sponsor": "usr_ada" }))).await;
     assert!(s == StatusCode::OK && g["suspended"].is_null(), "{g}");
     assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+}
+
+/// docs/permissions.md, "Suspending a grant": a request held for an approval is refused once its
+/// token is suspended or revoked while it waits, whoever approves it then; the approval ends with
+/// the token, and its card says why.
+#[tokio::test]
+async fn a_held_request_is_refused_once_its_token_is_suspended_or_revoked() {
+    for stop in ["suspend", "revoke"] {
+        let d = Daemon::new(5000);
+        let (token, id) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }]), json!({})).await;
+        let pending = || async {
+            for _ in 0..200 {
+                let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/approvals?state=pending", None).await;
+                if let Some(a) = list.as_array().and_then(|l| l.first()) {
+                    return a["id"].as_str().unwrap().to_string();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("no approval appeared");
+        };
+        let req = d.call(&token, Method::DELETE, "/v1/projects/pa", None);
+        let decide = async {
+            let approval = pending().await;
+            let stopped = match stop {
+                "suspend" => d.call(OPERATOR, Method::POST, &format!("/v1/access/tokens/{id}/suspend"), None).await,
+                _ => d.call(OPERATOR, Method::DELETE, &format!("/v1/access/tokens/{id}"), None).await,
+            };
+            assert_eq!(stopped.0, StatusCode::OK, "{stop}: {}", stopped.1);
+            // An approver clicks afterwards: nothing runs.
+            let approved = d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{approval}/approve"), None).await;
+            (approval, approved)
+        };
+        let ((s, out), (approval, (approved, _))) = tokio::join!(req, decide);
+        let code = if stop == "suspend" { "suspended" } else { "invalid_token" };
+        assert_eq!((s, out["code"].as_str()), (StatusCode::UNAUTHORIZED, Some(code)), "{stop}: {out}");
+        assert_eq!(approved, StatusCode::CONFLICT, "{stop}: the approval ended with its token");
+        let (_, a) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{approval}"), None).await;
+        assert_eq!(a["state"], "expired", "{a}");
+        assert!(a["reason"].as_str().is_some_and(|r| r.contains(if stop == "suspend" { "suspended" } else { "revoked" })), "{a}");
+    }
+}
+
+/// What a product asks before acting for an agent (roll apps' rollback with its data, asked
+/// through roll's MCP server, before it rewinds each database) meets the policy's agent rules, as
+/// the agent calling the restore route itself would: an agents-only `never` and `agents_ask`
+/// refuse it before anything changes, while the same token's own (non-agent) request passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn acting_for_an_agent_meets_the_agents_only_rules() {
+    let d = Daemon::new(50);
+    let (_, grant) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "allow" } }]), json!({})).await;
+    let restore = "/v1/projects/pa";
+    assert!(d.access.acting_may(&grant, true, "DELETE", restore, None).await, "no agent rule yet");
+    let never = json!({ "never": [{ "product": "postgres", "actions": ["delete"], "agents_only": true }] });
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(never)).await.0, StatusCode::OK);
+    assert!(!d.access.acting_may(&grant, true, "DELETE", restore, None).await, "an agents-only never holds an agent's rollback");
+    assert!(d.access.acting_may(&grant, false, "DELETE", restore, None).await, "the token's own request isn't an agent's");
+    let ask = json!({ "agents_ask": [{ "product": "postgres", "actions": ["delete"] }] });
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(ask)).await.0, StatusCode::OK);
+    assert!(!d.access.acting_may(&grant, true, "DELETE", restore, None).await, "agents_ask: an ask is a no");
+    assert!(d.access.acting_may(&grant, false, "DELETE", restore, None).await);
 }
 
 /// The `unusual` alerts on the operator's feed so far.

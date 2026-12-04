@@ -536,6 +536,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 search.as_ref().map(|s| std::sync::Arc::new(secrets::SearchGuard { workspace: workspace.clone(), search: s.control.clone() })),
                 !auth.enforcing(),
                 &listeners,
+                storage_svc.is_some(),
             )
             .await?,
         ),

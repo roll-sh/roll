@@ -7010,11 +7010,11 @@ request's answer acts as), else the principal (a consumer, a sync); never a toke
 a person. A person's session and their own tokens are one approver, so one admin can't meet
 `approvals: 2` alone, approve their own request with their own token, or approve twice (a second
 review replaces the first); two admin accounts are two approvers, and one can review the other's
-request. A token made without a person (the deployment's own token made it, or a token that one
-made) is its own approver: on a server without sign-in those tokens are how people are told
-apart, so counting them as one would make every approval a bypass there. Whoever holds
-`ROLL_ADMIN_TOKEN` could mint several to meet `approvals: N`, but they can apply with bypass
-anyway. The same goes for agents: a request a person's MCP connection or
+request. **A review needs a person's signed-in session** (or the operator's own token): any
+other token, a person's own, `roll login`'s, an agent's MCP connection or a workload's, gets 403
+`needs_session` from roll-access's gate with the dashboard page to review it in (`url`; `roll
+secrets requests approve` prints it), so no agent approves what it holds a token for. The same
+goes for agents' requests: a request a person's MCP connection or
 token proposes is theirs, so **another person approves it**; the one who connected the agent can't
 (an admin can apply it with bypass, audited). There's no self-approval setting. Requests and
 reviews from before this keep no `person`: a review is read as who its `by` is now (a person's
