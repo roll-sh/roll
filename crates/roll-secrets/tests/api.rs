@@ -3467,13 +3467,37 @@ async fn a_sync_pushes_each_change_once_removes_deleted_keys_and_is_audited() {
     assert_eq!(audit.as_array().unwrap().len(), 2);
     assert!(!audit.to_string().contains("sk_live_123") && !audit.to_string().contains("postgres://"));
 
+    // Names by a template beyond `prefix` (checked when it's made, the platform's own names too),
+    // and a key removed in roll kept at the target.
+    let templated = |template: &str| json!({ "environment": "staging", "kind": "fake", "target": { "name": "y", "token_key": "PLATFORM_TOKEN" }, "keys": ["DB_URL", "GONE"], "template": template, "keep_removed": true });
+    for bad in ["{{key}}{{key}}", "{{env}}_{{key}}", "{{prefix}} {{key}}", "FAKE_{{key}}"] {
+        assert_eq!(api.call(Method::POST, "/syncs", Some(templated(bad))).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    api.set("staging", "GONE", "fake-gone").await;
+    let p = api.ok(Method::POST, "/syncs/preview", Some(templated("{{ENVIRONMENT}}__{{key}}"))).await;
+    assert_eq!(p["names"], json!(["STAGING__DB_URL", "STAGING__GONE"]));
+    let kept = api.ok(Method::POST, "/syncs", Some(templated("{{ENVIRONMENT}}__{{key}}"))).await;
+    assert_eq!((&kept["template"], &kept["keep_removed"]), (&json!("{{ENVIRONMENT}}__{{key}}"), &json!(true)));
+    let before = api.sync.pushes.lock().unwrap().len();
+    api.secrets.sweep().unwrap();
+    let mine = |from: usize| api.sync.pushes.lock().unwrap()[from..].iter().find(|(v, ..)| v.keys().any(|k| k.starts_with("STAGING__"))).cloned().unwrap();
+    assert_eq!(mine(before).1, vec!["STAGING__DB_URL".to_string(), "STAGING__GONE".into()]);
+    let before = api.sync.pushes.lock().unwrap().len();
+    api.ok(Method::DELETE, "/environments/staging/secrets/GONE", None).await;
+    api.secrets.sweep().unwrap();
+    assert!(api.sync.pushes.lock().unwrap()[before..].iter().all(|(_, _, removed)| !removed.iter().any(|r| r == "STAGING__GONE")), "kept at the target");
+    let listed = api.ok(Method::GET, "/syncs", None).await;
+    let shown = listed["syncs"].as_array().unwrap().iter().find(|x| x["id"] == kept["id"]).unwrap().clone();
+    assert_eq!(shown["synced"], 1, "its stamps forget it, so it's pushed again if it comes back: {shown}");
+    api.ok(Method::DELETE, &format!("/syncs/{}", kept["id"].as_str().unwrap()), None).await;
+
     // A change that only comes through a reference is pushed too.
     api.set("production", "HOST", "db.one").await;
     api.set("staging", "REF", "${production.HOST}/x").await;
     api.secrets.sweep().unwrap();
     api.set("production", "HOST", "db.two").await;
     api.secrets.sweep().unwrap();
-    let (values, changed, _) = pushes(3);
+    let (values, changed, _) = api.sync.pushes.lock().unwrap().last().cloned().unwrap();
     assert_eq!((values["REF"].as_str(), changed), ("db.two/x", vec!["REF".to_string()]));
 }
 

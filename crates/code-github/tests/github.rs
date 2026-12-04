@@ -422,6 +422,15 @@ async fn delete_secret(State(m): S, Path((o, r, name)): Path<(String, String, St
     }
 }
 
+/// An organization's or a repo's Dependabot secret, kept by its path.
+async fn put_secret_at(State(m): S, uri: axum::http::Uri, h: HeaderMap, Json(body): Json<Value>) -> Response {
+    if let Some(res) = gate(&m, "/actions/secrets", &h) {
+        return res;
+    }
+    m.secrets.lock().insert(uri.path().to_string(), body);
+    StatusCode::CREATED.into_response()
+}
+
 async fn serve() -> (Arc<Mock>, String) {
     let m = Arc::new(Mock::default());
     let app = Router::new()
@@ -445,6 +454,10 @@ async fn serve() -> (Arc<Mock>, String) {
         .route("/repos/{o}/{r}/environments", get(environments))
         .route("/repos/{o}/{r}/actions/secrets/public-key", get(actions_key))
         .route("/repos/{o}/{r}/actions/secrets/{name}", axum::routing::put(put_secret).delete(delete_secret))
+        .route("/repos/{o}/{r}/dependabot/secrets/public-key", get(actions_key))
+        .route("/repos/{o}/{r}/dependabot/secrets/{name}", axum::routing::put(put_secret_at))
+        .route("/orgs/{org}/{kind}/secrets/public-key", get(actions_key))
+        .route("/orgs/{org}/{kind}/secrets/{name}", axum::routing::put(put_secret_at))
         .route("/orgs/{org}/teams", get(org_teams))
         .route("/graphql", post(graphql))
         .with_state(m.clone());
@@ -983,4 +996,19 @@ async fn actions_secrets_are_sealed_to_the_repos_key_and_deleted() {
     gh.delete_actions_secret(INSTALLATION, "acme", "api", None, "STRIPE_KEY").await.unwrap();
     gh.delete_actions_secret(INSTALLATION, "acme", "api", None, "STRIPE_KEY").await.expect("a secret that's gone is deleted");
     assert!(m.secrets.lock().is_empty());
+
+    // An organization's Actions secret, for the repositories it selects, and a repo's Dependabot
+    // secret: each sealed to its own key, as a repo's.
+    let org = code_github::SecretsAt::Org { org: "acme", dependabot: false };
+    let key = gh.secrets_public_key(INSTALLATION, &org).await.unwrap();
+    let selected = code_github::OrgVisibility { visibility: "selected", repository_ids: &[1296269] };
+    gh.put_secret(INSTALLATION, &org, &key, "NPM_TOKEN", "npm_fake_token", Some(selected)).await.unwrap();
+    let body = m.secrets.lock()["/orgs/acme/actions/secrets/NPM_TOKEN"].clone();
+    assert_eq!((&body["visibility"], &body["selected_repository_ids"]), (&json!("selected"), &json!([1296269])), "{body}");
+    assert!(!body.to_string().contains("npm_fake_token"));
+    let dependabot = code_github::SecretsAt::RepoDependabot { owner: "acme", repo: "api" };
+    let key = gh.secrets_public_key(INSTALLATION, &dependabot).await.unwrap();
+    gh.put_secret(INSTALLATION, &dependabot, &key, "NPM_TOKEN", "npm_fake_token", None).await.unwrap();
+    let body = m.secrets.lock()["/repos/acme/api/dependabot/secrets/NPM_TOKEN"].clone();
+    assert!(body.get("visibility").is_none() && body["key_id"] == "568250167242549743", "{body}");
 }
