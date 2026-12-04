@@ -3478,6 +3478,95 @@ Level within the lanes' load (each cell's pairs cross or sit within the 5% the c
 
 `tools/crash-binary.py` on n4 (seed 1, 7 rounds): ok.
 
+## Analytic CPU, round 25: the count after the DELETE; a batch aggregation without keys, the selection lists (2026-12-04, agent 362)
+
+HANDOFF "Analytic CPU, round 25" has what changed and why. Lane C, `~/.cache/a362/bench` (agent
+359's standing harness copied): `cpair.sh` (the bulk script through the count after the DELETE and
+a second count, the two measured), `cprof.sh` / `cparts.sh` (the same state, then statements one a
+perf stat window, and 40 counts in one session under `perf record -e instructions:upp -c 4000003`),
+`pair22.sh`. G user instructions of the server's cgroup. Plain dist (`tools/dist.sh`): **b2**
+origin's `81ea4461b1`; **b4** origin's `64d598436d` (sha256 `dec37ae9...`), **n7** the candidate on
+it (sha256 `5db0210b...`). PostgreSQL 18.6 and pgrust: the standing's images, run today on this
+harness.
+
+The count after the DELETE, `SELECT count(*), sum(c) FROM bulk`, 750,000 rows (the manifest before
+it: `l0=0`, 7 files in the last level):
+
+| server | count after | count again |
+|---|---:|---:|
+| roll b4 (plain dist) | 0.341 | 0.341 |
+| roll n7 (plain dist) | 0.284 | 0.284 |
+| PostgreSQL 18.6 | 0.492 | 0.491 |
+| pgrust | 0.210 | 0.203 |
+
+n7 against b4 -16.7%; against pgrust 1.35 to 1.40x (b4: 1.62 to 1.68x). Row sums equal on every
+arm. Foreign load on the server CPUs 0.7-0.8 cores for roll's pair, 1.4-3.8 for the others' (their
+counts are of fixed work).
+
+The statement's parts, one statement a window after a first count (G; roll before on b2, after on
+n7):
+
+| statement | roll before | roll after | pgrust | PostgreSQL 18.6 |
+|---|---:|---:|---:|---:|
+| `SELECT 1` on a new connection | 0.0005 | 0.0005 | 0.045 | 0.010 |
+| `count(*)` | 0.166 | 0.139 | 0.089 | 0.285 |
+| `sum(c)` (float8, the last column) | 0.347 | 0.283 | 0.195 | 0.458 |
+| `count(*), sum(c)` | 0.347 | 0.284 | 0.200 | 0.491 |
+| `count(*), sum(id)` (int4, the first column) | 0.299 | 0.250 | 0.139 | 0.414 |
+| `count(b)` (text) | 0.338 | 0.290 | 0.136 | 0.417 |
+
+Where roll's instructions went before the change (b2, 40 counts, 3,416 samples; instructions a row
+of 463):
+
+| part | a row | G a count |
+|---|---:|---:|
+| the typed column decode (`Pre::decode`, `cols::decode_cols` inlined) | 197 | 0.148 |
+| the block walk (`Block::run_rows_to`) | 127 | 0.095 |
+| `memmove` under the walk | 20 | 0.016 |
+| `Partials::batch_run` | 59 | 0.044 |
+| `partial_chunk` | 25 | 0.019 |
+| the float values' serial sum (`FloatAgg::merge`), the rest | 35 | 0.025 |
+
+TPC-H SF1 (loaded by b4), b4 against n7, two pairs, the second with n7 first (2026-12-04 01:18 and
+01:22 UTC; foreign load on the server CPUs 1.5 and 0.5 cores):
+
+| query | b4 | n7 | % | b4 (n7 first) | n7 | % |
+|---|---:|---:|---:|---:|---:|---:|
+| q12 | 5.940 | 5.760 | -3.03 | 5.939 | 5.760 | -3.01 |
+| q01 | 6.270 | 6.146 | -1.97 | 6.269 | 6.146 | -1.97 |
+| q13 | 3.893 | 3.817 | -1.94 | 3.860 | 3.850 | -0.28 |
+| q22 | 0.475 | 0.467 | -1.73 | 0.475 | 0.467 | -1.74 |
+| q19 | 0.381 | 0.376 | -1.38 | 0.381 | 0.376 | -1.32 |
+| q18 | 14.399 | 14.212 | -1.30 | 14.414 | 14.212 | -1.40 |
+| q20 | 0.601 | 0.595 | -0.95 | | | |
+| q06 | 2.785 | 2.763 | -0.80 | 2.785 | 2.763 | -0.79 |
+| the other 14, each | | | -0.40 to +0.08 | | | |
+| the 22 | 69.266 | 68.598 | -0.96 | 69.243 | 68.627 | -0.89 |
+
+Result hashes and row counts equal. Reads (b4 / n7, one pair each): select-only, 8 clients 38,091 /
+35,447 user instructions a read (lane A, 1.0 foreign core on the server CPUs); the 100-row range
+292,607 / 285,271 (lane B, n7 first, 0.1-0.2): level within a read's spread. `tools/crash-binary.py`
+on n7: ok.
+
+Not run: the merged-profile PGO pair. It takes a training of each arm on `64d598436d` (nobody has
+one yet) and two optimised builds, about three hours of a build slot, for a change that adds no
+function and moves none; the plain pairs repeat to three digits.
+
+Measured and dropped (HANDOFF): the typed walk a step at a time over the batch's rows. The count on
+b2 0.348 -> 0.343 G with the selection change in the same build (the walk itself 201 instructions a
+row against 197). In-process, `cols::tests::decode_cost` under perf stat, the verify profile, 2,048
+lineitem-shaped rows, instructions a row:
+
+| mask | base | a step at a time | with the header in one word, short skips without a loop |
+|---|---:|---:|---:|
+| q06's and q01's, together | 431.0 | 423.9 | 425.4 |
+| q01's alone (columns 4-10 of 16) | | 450.7 | 454.7 |
+| one numeric (column 5) | | 228.7 | 231.7 |
+| one date after ten skipped columns | | 305.8 | 304.8 |
+
+Storage format 5 switched on (`ROLL_COLBLOCKS=1`, b2, the same script): the count 0.278 / 0.278 G
+against 0.348 with it off; sums equal.
+
 ## Analytic CPU, round 24: a batch's partial aggregation in loops of their own over slices; q01 (2026-12-03, agent 362)
 
 HANDOFF "Analytic CPU, round 24" has what changed and why. Lane C, `~/.cache/a362/bench` (agent
