@@ -1338,6 +1338,60 @@ async fn an_agent_hears_what_happens() {
     }
 }
 
+/// A stream's reads are its token's (docs/mcp.md, MCP Events' push mode): revoking the token ends an
+/// open `events/stream` with `notifications/events/terminated` (-32024), then the stream's result.
+#[tokio::test(flavor = "multi_thread")]
+async fn revoking_a_token_ends_its_event_stream() {
+    let d = Daemon::with_products(vec!["postgres".into(), "apps".into()]);
+    let token = d.token(json!([{ "product": "apps", "resources": "*", "actions": { "read": "allow" } }])).await;
+    let meta = json!({ "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": { "name": "t", "version": "1" }, "io.modelcontextprotocol/clientCapabilities": { "extensions": { "io.modelcontextprotocol/events": {} } } });
+    let open = json!({ "jsonrpc": "2.0", "id": "s1", "method": "events/stream", "params": { "name": "apps.event", "_meta": meta } });
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/mcp")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "events/stream")
+        .header("mcp-name", "apps.event")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(open.to_string()))
+        .unwrap();
+    let mut body = d.router.clone().oneshot(req).await.unwrap().into_body();
+    let mut buf = String::new();
+    // The next JSON-RPC message, or None once the stream ends; a read comes every 15 s.
+    let mut next = async move || -> Option<Value> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(40);
+        loop {
+            if let Some(i) = buf.find("\n\n") {
+                let event: String = buf.drain(..i + 2).collect();
+                if let Some(data) = event.lines().find_map(|l| l.strip_prefix("data: ").or_else(|| l.strip_prefix("data:"))) {
+                    return Some(serde_json::from_str(data).unwrap());
+                }
+                continue;
+            }
+            let frame = tokio::time::timeout_at(deadline, body.frame()).await.expect("a message within 40 s")?.unwrap();
+            if let Ok(data) = frame.into_data() {
+                buf.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+    };
+    let active = next().await.unwrap();
+    assert_eq!(active["method"], "notifications/events/active", "{active}");
+    let (_, _, list) = d.http(OPERATOR, Method::GET, "/v1/access/tokens", None).await;
+    let id = list.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(d.http(OPERATOR, Method::DELETE, &format!("/v1/access/tokens/{id}"), None).await.0, StatusCode::OK);
+    let mut seen = Vec::new();
+    while let Some(m) = next().await {
+        seen.push(m);
+    }
+    let methods: Vec<&str> = seen.iter().map(|m| m["method"].as_str().unwrap_or("(result)")).filter(|m| *m != "notifications/events/heartbeat").collect();
+    assert_eq!(methods, ["notifications/events/terminated", "(result)"], "{seen:?}");
+    let ended = seen.iter().find(|m| m["method"] == "notifications/events/terminated").unwrap();
+    assert_eq!((ended["params"]["error"]["code"].as_i64(), &ended["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"]), (Some(-32024), &json!("s1")), "{ended}");
+    assert_eq!(seen.last().unwrap()["result"]["resultType"], "complete");
+}
+
 /// A callback that echoes MCP Events' challenge (`/good`) or doesn't (`/bad`), keeping each POST.
 /// One POST: its headers and body.
 type Post = (Vec<(String, String)>, Vec<u8>);
