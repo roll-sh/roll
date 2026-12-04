@@ -36,9 +36,10 @@ jobs:
           - name: protocols
             packages: -p redis-proto -p s3-proto
           # Secrets: values bound to their row, references, .env, token scopes; no credential in a
-          # `Debug` (roll-secrets, rolld, roll-edge, apps-control).
+          # `Debug` (roll-secrets, rolld, roll-edge, apps-control); every TLS config takes its provider
+          # from roll-tls (a `fips` build swaps them all).
           - name: secrets
-            packages: -p roll-secrets -p roll-debug-scan
+            packages: -p roll-secrets -p roll-debug-scan -p roll-tls
           # roll search's segment format (doc values, points, postings, live docs); the rest of
           # search runs in `pnpm test:search` and the on-demand `search` workflow.
           - name: search

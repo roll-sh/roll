@@ -8,8 +8,8 @@
 //! gate, with the side effects only a request that runs has; the pieces both need are shared
 //! (`target`, `copy_outcome`, `lend_outcome`, the guard, `Grant::effective`, `Grant::decided`).
 //!
-//! roll apps' `Access::acting_may` (#1751: may roll act for a grant on a request) should be
-//! `decide_as_gate(Subject::Grant(id), …).outcome == Outcome::Allow` once it lands.
+//! roll apps' `Access::acting_may` (#1751: may roll act for a grant or a person on a request) is
+//! `decide_as_gate(Subject::Grant(id) | Subject::Session(user), …).outcome == Outcome::Allow`.
 
 use crate::catalog::{self, EnvFrom, Row, Tgt};
 use crate::decided::Decided;

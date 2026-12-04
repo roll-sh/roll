@@ -1,5 +1,5 @@
 import { Clock, ShieldCheck, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSession } from "@/lib/accounts-api";
 import { useWorkspace } from "@/lib/workspace-store";
 import { dismissOffer, offerHref, useElevationOffer } from "@/lib/elevation-offer";
@@ -7,7 +7,7 @@ import { Link } from "@/components/link";
 import { accessApi, type Elevation, type ElevationAsk, type ElevationRole } from "@/lib/access-api";
 import { ELEVATION_LENGTHS, workspaceApi, type ElevationPolicy, type Role, type WorkspaceProject } from "@/lib/workspace-api";
 import { manages } from "@/lib/workspace-members";
-import { approvalsNeeded, askFromLink, describeElevation, ELEVATION_REACH, elevationChoices, elevationReach } from "@/lib/workspace-elevation";
+import { approvalsNeeded, askFromLink, confirmFromLink, describeElevation, ELEVATION_REACH, elevationChoices, elevationReach } from "@/lib/workspace-elevation";
 import { btn, ErrorNote, input, panel, primary } from "../ui";
 
 /**
@@ -20,13 +20,20 @@ export function ProjectElevation({ project }: { project: WorkspaceProject }) {
   const me: Role | undefined = project.role;
   const [policy, setPolicy] = useState<ElevationPolicy | null>(null);
   const [list, setList] = useState<Elevation[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  // A confirm link (`?confirm=apr_…`): read once; dropped from the address once it's acted on.
+  const [confirmLink, setConfirmLink] = useState(() => (typeof window === "undefined" ? "" : window.location.search));
+  const confirmRef = useRef<HTMLButtonElement | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [asking, setAsking] = useState(false);
   const [editing, setEditing] = useState(false);
 
   const load = useCallback(() => {
     workspaceApi.elevationPolicy(project.id).then(setPolicy, () => setPolicy(null));
-    accessApi.elevations({ project: project.id }).then(setList, () => setList([]));
+    accessApi
+      .elevations({ project: project.id })
+      .then(setList, () => setList([]))
+      .finally(() => setLoaded(true));
   }, [project.id]);
   useEffect(load, [load]);
 
@@ -36,17 +43,34 @@ export function ProjectElevation({ project }: { project: WorkspaceProject }) {
     if (linked && choices.roles.length) setAsking(true);
   }, [linked, choices.roles.length]);
 
+  const linkedConfirm = useMemo(() => (loaded ? confirmFromLink(confirmLink, list) : null), [loaded, confirmLink, list]);
+  const target = linkedConfirm && "confirm" in linkedConfirm ? linkedConfirm.confirm : null;
+  useEffect(() => {
+    if (!target) return;
+    confirmRef.current?.scrollIntoView({ block: "center" });
+    confirmRef.current?.focus({ preventScroll: true });
+  }, [target]);
+  const settleLink = () => {
+    if (!confirmLink) return;
+    setConfirmLink("");
+    const url = new URL(window.location.href);
+    url.searchParams.delete("confirm");
+    window.history.replaceState(window.history.state, "", url);
+  };
+
   const act = async (f: () => Promise<unknown>) => {
     setError(null);
     try {
       await f();
+      settleLink();
       load();
     } catch (e) {
       setError((e as Error).message);
     }
   };
   const shown = list.filter((e) => e.state === "unconfirmed" || e.state === "pending" || e.state === "active");
-  if (policy === null || (!policy.enabled && !manages(me) && shown.length === 0)) return null;
+  const linkNote = linkedConfirm && "note" in linkedConfirm ? linkedConfirm.note : null;
+  if (policy === null || (!policy.enabled && !manages(me) && shown.length === 0 && !linkNote)) return null;
 
   return (
     <section className={`${panel} overflow-hidden`}>
@@ -76,6 +100,14 @@ export function ProjectElevation({ project }: { project: WorkspaceProject }) {
       <div className="px-4 empty:hidden">
         <ErrorNote error={error} />
       </div>
+      {linkNote && (
+        <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-2 text-[12px] text-muted">
+          {linkNote}
+          <button className="text-subtle hover:text-fg" onClick={settleLink} aria-label="Dismiss">
+            <X className="size-3.5" strokeWidth={1.5} />
+          </button>
+        </div>
+      )}
       {asking && (
         <RequestSheet
           project={project}
@@ -119,7 +151,11 @@ export function ProjectElevation({ project }: { project: WorkspaceProject }) {
                 </div>
               </div>
               {e.state === "unconfirmed" && (
-                <button className={primary} onClick={() => void act(() => accessApi.confirmElevation(e.id))}>
+                <button
+                  ref={e.id === target ? confirmRef : undefined}
+                  className={primary}
+                  onClick={() => void act(() => accessApi.confirmElevation(e.id))}
+                >
                   <ShieldCheck className="size-3.5" strokeWidth={1.5} />
                   Confirm
                 </button>

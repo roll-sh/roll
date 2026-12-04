@@ -1377,6 +1377,35 @@ thirty-fourth review found them in the clear.
     so: a database that holds large objects (nothing says which rows point at one) and a
     partitioned table with a foreign table among its partitions. A rule naming a table the
     parent doesn't have fails the branch, naming it.
+  - **A subset's size before it runs.** `POST /v1/previews/projects/{project}/subset-estimate`
+    (the settings' Subset field, under its rules as they're typed; `roll preview subset
+    --estimate`; roll MCP's `previews_subset_estimate`) says what a subset would keep, table by
+    table and in all, against the 10,000,000-row cap and the 15-minute deadline (Tonic's and
+    Neosync's estimates). It reads the parent's statistics alone, never a row: `main`'s catalog as
+    roll's own superuser SQL (`pg_class.reltuples`, or the activity statistics' live rows for a
+    table never analyzed; a key's first column's `n_distinct` and `null_frac`; whether an index
+    leads with a key's columns). A `where` is only planned (`EXPLAIN`, its plan's rows), as a
+    reading role made for the estimate as a subset's is (only `pg_read_all_data`, its statements
+    5 s at most, dropped after); one that can't be planned in time is counted whole and named,
+    with its SQLSTATE. Then it follows the keys as the subset does: down to `children` from rows
+    kept for their own sake, a child's rows coming with the share of their parents kept; up
+    from every kept row, `k` references to a parent's `d` distinct values reaching
+    `d·(1 − (1 − 1/d)^k)` of them (references spread evenly, which reaches the most a share of
+    `k` can). So it leans high where the data is skewed, and is as good as the last `ANALYZE`.
+    Its time is the rows at 10,000 a second (the measurement below, a debug build under load),
+    plus each scan a key followed down without an index makes (each batch of 20,000 scans the
+    child whole, at about a million rows a second), named in a warning with the columns to
+    index. A parent that sleeps isn't woken for it. Measured
+    (`data.rs::subset_on_real_postgres_estimate_is_near_what_it_keeps`, Postgres 18 in Docker,
+    references spread evenly; the test holds it to a factor of 2 per table and 1.5 in all):
+
+    | Table (rule) | Estimated | Kept |
+    | --- | --- | --- |
+    | countries (`all`) | 50 | 50 |
+    | customers (10%, and what the orders reference) | 1,335 | 1,332 |
+    | orders (a `where` on a date) | 1,992 | 1,980 |
+    | order_items (children of orders) | 5,976 | 5,940 |
+    | In all | 9,353 | 9,302 |
   - Masking then runs on the subset exactly as on a full copy, before anything serves it. A
     subset is never reset in place: a reset or new rules make it again (`rules_digest`). Its rules are part of what a restore point was masked by. A fork's
     preview gets `schema`, as with `branch` (`data_forks`). `data_at`, masked bases and release
@@ -3406,6 +3435,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/projects/{project}/settings` | | `Settings`; `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, and `github.login.steps` with every typed text that isn't a `$NAME` as `"***"`, for every caller |
 | `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial) | `Settings`, `replay_login.body` and `github.login.steps` masked as the GET's. A `"***"` typed by a step of `github.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `github.login.steps` on a selector that typed no value before, and for a pasted value with no `ROLL_SECRET_KEY`; 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too) |
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why, carries}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions), and the columns the rule is carried to (`carries`: the foreign keys that reference a key); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
+| `POST /v1/previews/projects/{project}/subset-estimate` | `{resource, rules?}` (`resource`: `postgres:<ref>`, as `subset` names it; `rules`: a draft, shaped as `subset`'s entries, checked as saving them is; without it, the saved rules, else the default) | `{tables: [{table, rows, own, kept, whole, rule}], total, max_rows, of_cap, seconds, deadline_s, over_cap, over_deadline, estimated: true, warnings: string[]}`: what a subset of it would keep, from the parent's statistics alone ("A subset's size before it runs"), the most kept first. `own` is `null` for a `where` the planner couldn't estimate (counted whole, said in `warnings`). 400 for rules the subset would refuse (a table the parent doesn't have, a child with no key to its table); 404 for a resource not on the project's canvas; 409 while the parent sleeps (not woken) or isn't read within 20 s. Admin on the project, as saving the rules is (a draft's `where` is SQL the parent's planner reads); a scoped token needs read on the resource too |
 | `GET /v1/previews/projects/{project}/notes?state=&limit=&after=` | | `{notes: ProjectNote[], next}`: the open notes across the project's previews, newest first: `state` `open` (the default) or `unanswered` (nobody but its author has said anything under it); `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectNote = {id, path, selector, note, by, at, replies: [{id, note, by, at, outside?}], crop, crop_as?, crop_own?, work?: {number, url}, outside?, unanswered, preview, title, change, branch, repo, number, github_pr}`: a note as `GET …/{id}/notes` lists it (without `requests` and `recording`; `at` in milliseconds), with its preview's id and title and what it previews (`change`: `null` on a preview of no change, which keeps its notes itself; `branch`: the preview's branch). `outside` on a guest's note, and on every note and reply of a fork's preview. Only the previews the caller reads: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each note its `preview`'s). A preview being deleted has none |
 | `GET /v1/previews/projects/{project}/usage` | | `{previews, sleeping_usd_month, active_usd_hour, month_to_date_usd, bytes, spent_usd_month, max_usd_month}` |
 | `GET /v1/previews/projects/{project}/bypass` | | `{enabled, created_at, made_by, header}` (never the secret); `made_by`: its maker's handle, `"operator"` for the operator's and for one made before makers were kept, null with none |
@@ -4691,7 +4721,9 @@ reads do, the hand-off and URL grants taken on a top-level navigation only, `__H
 page uploads counted per visit (#1616, roll apps' gate the same in #1608); a note on any preview
 reaching someone through a `note` event and mail (#1612); subsetting (#1623); a branch that moved
 with no change waking its preview at the next pass (#1600); and `@mentions` on notes, with a reply
-mailing its whole thread (#1719).
+mailing its whole thread (#1719). From the twenty-first review (gap 8): a subset's size before it
+runs, from the parent's statistics, in the settings, `roll preview subset --estimate` and roll MCP
+("A subset's size before it runs").
 
 Landed from it: CI into a private preview by its own OIDC token, `bypass_issuers` verified by
 `roll-oidc` with the shared-issuer rule, never on a fork's preview (#1652; roll apps' `pv-` gate
