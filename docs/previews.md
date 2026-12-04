@@ -3343,11 +3343,17 @@ service's: "Notes on every preview", below).
   goes, so changing it holds back what's queued. Every mail carries its person's one-click
   unsubscribe link (RFC 8058, as Gmail's and Yahoo's sender rules ask): `List-Unsubscribe:
   <…/v1/previews/unsubscribe?t=…>` with `List-Unsubscribe-Post: List-Unsubscribe=One-Click`,
-  and the link in the text. Its token is the person's account, the one thing it does
-  (`previews-note-mail`) and an end 90 days on, signed with HMAC-SHA256 under the store's key
-  (sealed with the deployment key, the same on every node): no session, nothing looked up before
-  the signature checks, and it only turns that person's previews mail `off`. A GET shows a page
-  with a button and never acts (mail scanners open links); the POST acts. Its route is public at
+  and the link in the text. One click is HTTPS only (those rules again): without
+  `code_public_url` the link is rolld's `http://` address, sent as `List-Unsubscribe` alone, a
+  link to the page that asks. Its token is the person's account, the one thing it does
+  (`previews-note-mail`), an end 90 days on and when the person's setting last changed, signed
+  with HMAC-SHA256 under the store's key (sealed with the deployment key, the same on every
+  node): no session, nothing looked up before the signature checks, and it only turns that
+  person's previews mail `off`. A link made before their last change does nothing while their
+  mail is on, so a forwarded mail can't turn it off again once they've turned it back on (the
+  next mail carries a new link); while it's off, a second click answers as the first. A GET
+  shows a page with a button and never acts (mail scanners open links); the POST acts. Both
+  link to the person's settings (`/dashboard/account`, on roll's own URL). Its route is public at
   rolld's gate; `/v1/previews/mail/me` is a person's session's only (roll-access's
   `OPERATOR_ONLY`: no token sets someone's mail). `a_persons_own_mail_setting_and_one_click_unsubscribe`.
 - Notes as Slack threads (Vercel's comments in Slack), both ways, through roll code's chat ops
@@ -3469,8 +3475,8 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "note" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head; `note` is a note or a reply said on the preview's pages (a branch's, main's or a Git URL service's own, in the write that keeps it; a change's, as roll code takes its review, once a review), `data: {head, id, reply_to: string \| null, path: string \| null, branch: string \| null, by, outside, note, mentions: string[]}`: `id` the note's or reply's (a change's: its review's), `reply_to` the note a reply answers, `path` its page, `note` its words on one line, cut to 280 characters (`…` where cut), `mentions` the handles it mentions that name someone who can open the project's previews (at most 10; never one that names nobody, and none from outside the team); `outside` a share link's guest's, a reader's who can't push, or any on a fork's preview, which roll MCP's lockdown withholds (`note`, `path`, a guest's name). Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
 | `GET /v1/previews/mail/me` | | `{note_mail: "all" \| "threads" \| "off"}`: the signed-in person's own setting for the mail about notes, in every project ("Your own mail"); 400 for the operator (no person). Never a token's (403) |
 | `PUT /v1/previews/mail/me` | `{note_mail: "all" \| "threads" \| "off"}` | `{note_mail}`: what of the mail about notes reaches the caller from now on, queued mail too |
-| `GET /v1/previews/unsubscribe?t=` | | An HTML page that asks (it never acts); 400 for a link roll didn't sign or that expired. Public: the token is the credential |
-| `POST /v1/previews/unsubscribe?t=` | (`List-Unsubscribe=One-Click`, not read) | An HTML page: the link's person's previews mail is `off` now (RFC 8058); 400 for a bad or expired link |
+| `GET /v1/previews/unsubscribe?t=` | | An HTML page that asks (it never acts); 400 for a link roll didn't sign, that expired, or made before the person last changed their setting (while their mail is on). Public: the token is the credential |
+| `POST /v1/previews/unsubscribe?t=` | (`List-Unsubscribe=One-Click`, not read) | An HTML page: the link's person's previews mail is `off` now (RFC 8058); 400 for a bad, expired or superseded link |
 | `GET /v1/previews/{id}` | | `Preview` |
 | `DELETE /v1/previews/{id}` | | 202 `Preview` (`desired: "deleted"`) |
 | `POST /v1/previews/{id}/refresh` | | `Preview`: redeploy now |
