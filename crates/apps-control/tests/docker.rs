@@ -18,6 +18,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
+#[path = "common/storage.rs"]
+mod storage;
+
 /// Delete a service for good (a first delete only stops it, for a restore): what it made goes.
 async fn delete_for_good(r: &axum::Router, id: &str) -> (StatusCode, Value) {
     call(r, "DELETE", &format!("/v1/apps/services/{id}"), None, "application/json", None).await;
@@ -2249,6 +2252,7 @@ async fn a_build_reaches_public_hosts_and_nothing_of_the_hosts_or_a_private_netw
             layers: None,
             egress: Some(egress.clone()),
             priority: true,
+            remote_layers: None,
         }
     };
     // Each private address straight out (`-Y off`) and through the proxy, then a public one.
@@ -2502,4 +2506,127 @@ async fn plain_ssh_rsync_and_scp_reach_a_real_instance() {
     outlives_nothing(&user, "nohup sleep 998 & sleep 601", "99[8]|60[1]", "2").await;
     outlives_nothing(&user, "setsid sleep 304 & sleep 604", "30[4]|60[4]", "2").await;
     delete_for_good(&w.api, &id).await;
+}
+
+/// A project's layers in roll storage reach a builder that never built it (another node's, or one
+/// made again): its first build there reads them from the cache, its steps CACHED, where the same
+/// first build without the cache runs them all. Measured, each on a builder made for it:
+/// without the cache, writing it (empty), and reading it warm; then once more on the builder
+/// that's running (its own layers). The numbers go in docs/apps/README.md, "Measured".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_builder_reads_the_projects_layers_from_roll_storage() {
+    if std::env::var("ROLL_APPS_DOCKER").ok().as_deref() != Some("1") || !apps_control::runtime::docker::available().await {
+        eprintln!("skipped: set ROLL_APPS_DOCKER=1 with Docker running");
+        return;
+    }
+    use apps_control::layer_cache::LayerCache;
+    use apps_control::runtime::docker::docker;
+    use apps_control::runtime::{BuildJob, Builder, RemoteLayers, Runtime};
+    let st = storage::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Docker::new(dir.path().join("scratch")).with_link_ports(ANY_PORT);
+    let id = apps_control::model::random(10).to_lowercase();
+    let (project, service, tag) = (format!("prj_{id}"), format!("svc_{id}"), format!("roll-apps-{id}:1"));
+    struct Gone(String, String, std::path::PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let docker = |args: &[&str]| drop(std::process::Command::new("docker").args(args).output());
+            docker(&["image", "rm", &self.0]);
+            docker(&["buildx", "rm", "-f", &apps_control::runtime::docker::open_builder_name(&self.1)]);
+            drop_build_relay(&self.2);
+        }
+    }
+    let _gone = Gone(tag.clone(), project.clone(), dir.path().join("scratch"));
+    let egress = runtime.open_build_egress(&project).await.unwrap().expect("egress proxies with this Docker");
+    let cache = LayerCache::new(st.control(), st.s3.clone());
+    let tree = tempfile::tempdir().unwrap();
+    // A base image and a package download (through the build's proxy), as a small Python app's.
+    std::fs::write(tree.path().join("Dockerfile"), "FROM python:3.13-slim\nRUN pip install --no-cache-dir requests==2.32.3\nRUN python -c 'import requests; print(requests.__version__)' > /version\n").unwrap();
+    let builder = DockerBuilder::new(1);
+    let hub = apps_control::logs::LogHub::new(None);
+    let mut n = 0;
+    let mut build = async |remote: bool| -> (Duration, String, Vec<String>) {
+        let remote_layers = match remote {
+            true => {
+                let mut grant = cache.grant(&project, Duration::from_secs(900)).await.unwrap();
+                let (endpoint, direct) = runtime.reach_from_build(&egress, &grant.endpoint).await.unwrap();
+                grant.endpoint = endpoint;
+                let (import, export) = apps_control::deploy::layer_manifests(&service, "production", false);
+                Some(RemoteLayers { grant, direct, import, export })
+            }
+            false => None,
+        };
+        let secrets = remote_layers.as_ref().map(|r| r.grant.secrets()).unwrap_or_default();
+        let job = BuildJob {
+            service: service.clone(),
+            deployment: "dep_1".into(),
+            context: tree.path().to_path_buf(),
+            dockerfile: "Dockerfile".into(),
+            tag: tag.clone(),
+            cpu: 1.0,
+            memory_mb: 1024,
+            timeout: Duration::from_secs(600),
+            env: Vec::new(),
+            env_hash: String::new(),
+            own_dockerfile: true,
+            no_cache: false,
+            target: None,
+            layers: None,
+            egress: Some(egress.clone()),
+            priority: true,
+            remote_layers,
+        };
+        n += 1;
+        let key = format!("b{n}");
+        let began = Instant::now();
+        let built = builder.build(&job, &hub.sink(&key, apps_control::logs::Stream::Build), Default::default()).await;
+        let took = began.elapsed();
+        let log: String = hub.tail(&key, 2000, None).await.into_iter().map(|l| l.text + "\n").collect();
+        assert_eq!(built.ok().as_deref(), Some(tag.as_str()), "{log}");
+        // The session never shows in what BuildKit printed.
+        assert!(secrets.iter().all(|s| !log.contains(s.as_str())), "a credential in the build's log");
+        (took, log, secrets)
+    };
+    // Another node: a builder that never built this project, and no image of it.
+    let fresh = async || {
+        let _ = docker(&["buildx", "rm", "-f", &egress.builder]).await;
+        let _ = docker(&["image", "rm", &tag]).await;
+    };
+    let cached = |log: &str| log.lines().filter(|l| l.trim_end().ends_with(" CACHED")).count();
+    fresh().await;
+    let (none, log, _) = build(false).await;
+    assert!(cached(&log) == 0 && log.contains("Collecting requests"), "a new builder has nothing cached: {log}");
+    fresh().await;
+    let (writing, _, _) = build(true).await;
+    let held = cache.objects(&project).await.unwrap();
+    assert!(held.iter().any(|o| o.key == format!("{project}/manifests/{service}.production")) && held.iter().any(|o| o.key.starts_with(&format!("{project}/blobs/"))), "{held:?}");
+    fresh().await;
+    let (warm, log, secrets) = build(true).await;
+    // The download step's result comes from roll storage (its last step's layers too, pulled
+    // from there rather than run): nothing is fetched from the package index.
+    assert!(cached(&log) >= 1 && !log.contains("Collecting requests"), "the steps read from roll storage on a new builder: {log}");
+    // Nor in what BuildKit keeps of its builds (its history, which `buildx history` reads).
+    let kept = tempfile::tempdir().unwrap();
+    let history = kept.path().join("history.db");
+    docker(&["cp", &format!("buildx_buildkit_{}0:/var/lib/buildkit/history.db", egress.builder), &history.to_string_lossy()]).await.unwrap();
+    let history = std::fs::read(&history).unwrap();
+    assert!(!history.is_empty() && secrets.iter().all(|s| !history.windows(s.len()).any(|w| w == s.as_bytes())), "a credential in BuildKit's history");
+    // A later build's session is the one BuildKit uses: every earlier one revoked, its manifest
+    // is still written.
+    let manifest = format!("{project}/manifests/{service}");
+    let written = async || cache.objects(&project).await.unwrap().into_iter().find(|o| o.key == manifest).map(|o| o.modified).unwrap_or(0);
+    let before = written().await;
+    let (status, v) = st.control().call("POST", &format!("/v1/storage/roles/{}/revoke", apps_control::layer_cache::ROLE), None).await.unwrap();
+    assert_eq!(status, 200, "{v}");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (local, _, _) = build(true).await;
+    assert!(written().await > before, "the last build wrote its manifest with its own session");
+    let mb = held.iter().map(|o| o.size).sum::<u64>() as f64 / 1e6;
+    eprintln!(
+        "MEASURED a first build on a new builder: {:.1} s with no cache, {:.1} s writing the cache ({mb:.0} MB in roll storage), {:.1} s with the cache warm in roll storage; {:.1} s again on that builder",
+        none.as_secs_f64(),
+        writing.as_secs_f64(),
+        warm.as_secs_f64(),
+        local.as_secs_f64()
+    );
 }
