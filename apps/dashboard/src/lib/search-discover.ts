@@ -79,10 +79,10 @@ function pills(filters: DiscoverFilter[], filter: Record<string, unknown>[]): Re
 }
 
 /** The query of a KQL or DQL view: its text, its filter pills and the time range, all filters
- * (no scoring). */
-export function viewQuery(s: Pick<DiscoverState, "query" | "filters" | "range" | "timeField">): Record<string, unknown> {
+ * (no scoring), and `extra` filters after them (Live's and an export's bounds). */
+export function viewQuery(s: Pick<DiscoverState, "query" | "filters" | "range" | "timeField">, extra: Record<string, unknown>[] = []): Record<string, unknown> {
   const range = s.timeField ? timeFilter(s.timeField, s.range) : null;
-  return pills(s.filters, [textQuery(s.query), ...(range ? [range] : [])]);
+  return pills(s.filters, [textQuery(s.query), ...(range ? [range] : []), ...extra]);
 }
 
 /** The view's filters with one more: a pill on the same field and value is replaced (its
@@ -270,9 +270,10 @@ export function valuesField(fields: ViewField[], name: string): string | null {
 export const dateFields = (fields: ViewField[]) => fields.filter((f) => f.type === "date" || f.type === "date_nanos").map((f) => f.name);
 
 /** The view as the URL's hash keeps it:
- * `#discover?saved=…&view=…&tf=…&mode=…&q=…&f=…&range=…&col=…&sort=…`, `saved` the saved search
- * it was opened from and each `f` a filter pill as JSON (`[field, value, negate]`). */
-export function stateToHash(s: DiscoverState, saved?: string | null): string {
+ * `#discover?saved=…&view=…&tf=…&mode=…&q=…&f=…&range=…&col=…&sort=…&live=1`, `saved` the saved
+ * search it was opened from, each `f` a filter pill as JSON (`[field, value, negate]`) and `live`
+ * Live mode on ([`hashLive`]). */
+export function stateToHash(s: DiscoverState, saved?: string | null, live = false): string {
   const p = new URLSearchParams();
   if (saved) p.set("saved", saved);
   if (s.view) p.set("view", s.view);
@@ -283,7 +284,36 @@ export function stateToHash(s: DiscoverState, saved?: string | null): string {
   p.set("range", "gte" in s.range ? `${s.range.gte}-${s.range.lt}` : (s.range.last ?? "all"));
   for (const c of s.columns) p.append("col", c);
   if (s.sort) p.set("sort", `${s.sort.column}:${s.sort.field}:${s.sort.order}`);
+  if (live) p.set("live", "1");
   return `#discover?${p.toString()}`;
+}
+
+/** Whether the URL opens the view in Live mode (`live=1`). */
+export function hashLive(hash: string): boolean {
+  const at = hash.indexOf("?");
+  return hash.startsWith("#discover") && at >= 0 && new URLSearchParams(hash.slice(at + 1)).get("live") === "1";
+}
+
+/** A service's lines as a roll apps search drain writes them (crates/apps-control/src/drains.rs,
+ * `ecs_doc`): ECS documents in `logs-roll.apps-<namespace>`, the service's id in
+ * `roll.service_id`, its environment in `service.environment` and the deployment in
+ * `roll.deployment` (all keywords, `ecs@mappings`). */
+export interface AppLogs {
+  cluster: string;
+  /** The drain's data stream, or `logs-roll.apps-*` when its namespace isn't known. */
+  stream: string;
+  service: string;
+  environment?: string;
+  deployment?: string;
+}
+
+/** Discover on an app's logs (the service page's "Discover" link): its drain's data stream,
+ * filtered to the service (and environment and deployment), the last 15 minutes, in Live mode. */
+export function appLogsHref(a: AppLogs): string {
+  const pill = (field: string, value: string): DiscoverFilter => ({ field, value, negate: false });
+  const filters = [pill("roll.service_id", a.service), ...(a.environment ? [pill("service.environment", a.environment)] : []), ...(a.deployment ? [pill("roll.deployment", a.deployment)] : [])];
+  const s: DiscoverState = { view: a.stream, timeField: "@timestamp", mode: "kql", query: "", filters, range: { last: "15m" }, columns: ["log.level", "message"], sort: null };
+  return `/dashboard/search/${encodeURIComponent(a.cluster)}${stateToHash(s, null, true)}`;
 }
 
 /** [`stateToHash`] read back, what it doesn't hold (or holds wrongly) taken from `base`. */

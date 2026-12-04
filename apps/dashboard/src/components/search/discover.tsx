@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowLeftRight, Bookmark, ChartColumn, ChevronLeft, ChevronRight, Code2, Columns3, FoldVertical, Globe, Minus, Plus, Search, SquareTerminal, X } from "lucide-react";
+import { ArrowLeft, ArrowLeftRight, Bookmark, ChartColumn, ChevronLeft, ChevronRight, Code2, Columns3, Download, FoldVertical, Globe, Minus, Plus, Search, SquareTerminal, X } from "lucide-react";
 import { Fragment, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   addFilter,
@@ -10,6 +10,7 @@ import {
   DISCOVER_PAGE,
   edited,
   fromSpec,
+  hashLive,
   hashSaved,
   hashToState,
   initialState,
@@ -37,10 +38,13 @@ import {
   type ViewField,
 } from "@/lib/search-discover";
 import { esJson, esRaw, formatCount, type SavedSearch, type SearchCluster, searchApi } from "@/lib/search-api";
+import { liveProblem } from "@/lib/search-tail";
 import { cellText, hitSortTexts, hitSources, nextSort, sortField, sourceCells, TIME_PRESETS, timeBuckets, timeFieldOf, type TimeBucket } from "@/lib/search-docs";
 import { Segmented } from "../redis/shared";
 import { btn, Connecting, input, pressable } from "../ui";
 import { FieldChart } from "./discover-chart";
+import { ExportPanel } from "./discover-export";
+import { LiveBar, useHoldOnScrollAndHover, useLiveTail } from "./discover-live";
 import { RequestList, RequestsButton } from "./discover-requests";
 import { SavedSearches } from "./discover-saved";
 import { JsonDoc, TimeHistogram } from "./index-browser";
@@ -107,6 +111,9 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
   const [savedErr, setSavedErr] = useState<string | null>(null);
   const [chart, setChart] = useState<{ name: string; kind: ChartKind; field: string } | null>(null);
   const [context, setContext] = useState<Hit | null>(null);
+  // Live mode (the URL's `live=1`): new documents as they come, instead of the range's pages.
+  const [live, setLive] = useState(false);
+  const [showExport, setShowExport] = useState(false);
   // The server renders in its own zone: the viewer's is read once mounted.
   const [zone, setZone] = useState("UTC");
 
@@ -117,6 +124,7 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
     const hash = window.location.hash;
     const s = hashToState(hash, state, modes.map((m) => m.value));
     const saved = hashSaved(hash);
+    setLive(hashLive(hash));
     const start = (v: DiscoverState) => {
       setStateRaw(v);
       setDraft(v.query);
@@ -169,8 +177,8 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
   // The view goes in the URL once it's rendered (an updater runs during a render, where the
   // router mustn't hear of a new URL).
   useEffect(() => {
-    if (ready) window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${stateToHash(state, opened?.id)}`);
-  }, [ready, state, opened]);
+    if (ready) window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${stateToHash(state, opened?.id, live)}`);
+  }, [ready, state, opened, live]);
 
   useEffect(() => {
     let live = true;
@@ -209,9 +217,12 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
   }, [cluster.id, ready, state.view]);
 
   const request = useMemo(() => (state.view && state.timeField !== undefined ? viewRequest(state, now, from, zone) : null), [state, now, from, zone]);
+  const cantLive = liveProblem(state);
+  // Live replaces the range's pages: they aren't read meanwhile.
+  const liveOn = live && !cantLive && !!state.view;
 
   const load = useCallback(async () => {
-    if (!request) return;
+    if (!request || liveOn) return;
     setLoading(true);
     try {
       if (piped(state.mode)) {
@@ -235,7 +246,7 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
     } finally {
       setLoading(false);
     }
-  }, [cluster.id, request, state.mode, from]);
+  }, [cluster.id, request, state.mode, from, liveOn]);
 
   useEffect(() => {
     load();
@@ -334,11 +345,35 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
         <button type="submit" disabled={loading || !viewDraft.trim()} className={btn}>
           Search
         </button>
+        <button
+          type="button"
+          onClick={() => {
+            // Off again: the range's documents as of now.
+            if (live) setNow(Date.now());
+            setLive(!live);
+          }}
+          disabled={!!cantLive || !state.view}
+          className={btn}
+          aria-pressed={liveOn}
+          title={cantLive ?? (liveOn ? "Stop following: back to the range's documents" : "Follow new documents as they arrive")}
+        >
+          <i className={`size-1.5 rounded-full ${liveOn ? "pulse-dot bg-accent" : "bg-subtle"}`} aria-hidden /> Live
+        </button>
         <button type="button" onClick={() => setShowRequest((v) => !v)} disabled={!request} className={btn} aria-pressed={showRequest} title="Show the request this view sends">
           <Code2 className="size-3.5" strokeWidth={1.5} /> Request
         </button>
         <button type="button" onClick={() => onOpenConsole(consoleText)} disabled={!request} className={btn} title="Open this request in the console">
           <SquareTerminal className="size-3.5" strokeWidth={1.5} /> Console
+        </button>
+        <button
+          type="button"
+          onClick={() => setShowExport((v) => !v)}
+          disabled={!state.view || piped(state.mode) || state.timeField === undefined}
+          className={btn}
+          aria-pressed={showExport}
+          title={piped(state.mode) ? "Export reads KQL and DQL views" : "Download these documents as CSV or NDJSON"}
+        >
+          <Download className="size-3.5" strokeWidth={1.5} /> Export
         </button>
         <button type="button" onClick={() => setShowSaved((v) => !v)} className={btn} aria-pressed={showSaved} aria-label="Saved searches" title={opened ? `Opened from ${opened.name}` : "Open or save a saved search"}>
           <Bookmark className="size-3.5" strokeWidth={1.5} />
@@ -369,6 +404,10 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
         />
       )}
 
+      {showExport && state.view && !piped(state.mode) && state.timeField !== undefined && (
+        <ExportPanel state={state} total={!liveOn && result?.kind === "hits" ? result.total : undefined} search={(body) => searchHits(cluster.id, viewSearch(state.view, body).path, body).then((r) => r.hits)} />
+      )}
+
       {showRequest && request && (
         <pre className="rise max-h-64 overflow-auto rounded-lg border border-line bg-panel px-4 py-3 font-mono text-[11px] leading-relaxed text-muted">{consoleText}</pre>
       )}
@@ -393,7 +432,9 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
               setChart(c && chart?.name !== name ? { name, ...c } : null);
             }}
           />
-          {context && state.timeField ? (
+          {liveOn && state.timeField && !context ? (
+            <LiveDocuments cluster={cluster} state={state} fields={fields ?? []} timeField={state.timeField} zone={zone} onSurround={setContext} onOpenConsole={onOpenConsole} />
+          ) : context && state.timeField ? (
             <Surrounding cluster={cluster} state={state} fields={fields ?? []} timeField={state.timeField} anchor={context} zone={zone} onBack={() => setContext(null)} onOpenConsole={onOpenConsole} />
           ) : (
             <div className="min-w-0 overflow-hidden rounded-lg border border-line bg-panel">
@@ -468,6 +509,57 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
               )}
             </div>
           )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Live mode's documents (`useLiveTail`): the view's newest, new ones rising in at the top, the
+ * last 500 kept. They hold still while the pointer is on them, the newest are scrolled away or a
+ * document is open, and catch up when let go.
+ */
+function LiveDocuments({
+  cluster,
+  state,
+  fields,
+  timeField,
+  zone,
+  onSurround,
+  onOpenConsole,
+}: {
+  cluster: SearchCluster;
+  state: DiscoverState;
+  fields: ViewField[];
+  timeField: string;
+  zone: string;
+  onSurround: (hit: Hit) => void;
+  onOpenConsole: (text: string) => void;
+}) {
+  const nanos = fields.some((f) => f.name === timeField && f.types.includes("date_nanos"));
+  const search = useCallback((body: Record<string, unknown>) => searchHits(cluster.id, viewSearch(state.view, body).path, body).then((r) => r.hits), [cluster.id, state.view]);
+  const tail = useLiveTail<Hit>({ on: true, state, tf: timeField, nanos, search });
+  const [open, setOpen] = useState<string | null>(null);
+  const { hold } = tail;
+  useEffect(() => hold("open", open !== null), [hold, open]);
+  const { marker, handlers } = useHoldOnScrollAndHover(hold);
+  return (
+    <div className="min-w-0 overflow-hidden rounded-lg border border-line bg-panel">
+      <div ref={marker} aria-hidden />
+      <LiveBar tail={tail} tf={timeField} />
+      {tail.error && (
+        <p role="alert" className="border-b border-line px-5 py-2 font-mono text-[12px] text-danger">
+          {tail.error} (trying again in {Math.round(tail.delay / 1000)} s)
+        </p>
+      )}
+      {tail.status === "starting" && tail.rows.length === 0 && !tail.error ? (
+        <p className="px-5 py-6 text-[13px] text-subtle">
+          <span className="shimmer">Reading the newest documents…</span>
+        </p>
+      ) : (
+        <div {...handlers}>
+          <Documents cluster={cluster} state={state} fields={fields} hits={tail.rows} zone={zone} loading={false} open={open} onOpen={setOpen} fresh={tail.fresh} onSurround={onSurround} onOpenConsole={onOpenConsole} empty="Nothing in this range yet: new documents show up here as they arrive." />
         </div>
       )}
     </div>
@@ -829,6 +921,14 @@ function TopValues({
   );
 }
 
+/** A hit's cells, read once a hit (Live redraws its 500 rows on every poll). */
+const cellCache = new WeakMap<Hit, Map<string, string>>();
+function cellsOf(h: Hit): Map<string, string> {
+  let c = cellCache.get(h);
+  if (!c) cellCache.set(h, (c = sourceCells(h.source)));
+  return c;
+}
+
 /** The documents of a KQL or DQL view: its time and the chosen columns (or the document itself),
  * newest first or by a column; a row opens the document's JSON. */
 function Documents({
@@ -841,6 +941,8 @@ function Documents({
   open,
   onOpen,
   mark,
+  fresh,
+  empty,
   onSort,
   onRemoveColumn,
   onSurround,
@@ -856,14 +958,18 @@ function Documents({
   onOpen: (key: string | null) => void;
   /** The row shown as the one the others surround. */
   mark?: string;
+  /** Rows that just arrived (Live): they rise in. */
+  fresh?: Set<string>;
+  /** What an empty table says. */
+  empty?: string;
   /** Without it, the columns don't sort (the surrounding documents are in time order). */
   onSort?: (column: string, field: string) => void;
   onRemoveColumn?: (column: string) => void;
   onSurround?: (hit: Hit) => void;
   onOpenConsole: (text: string) => void;
 }) {
-  const cells = useMemo(() => hits.map((h) => sourceCells(h.source)), [hits]);
-  if (hits.length === 0) return <p className="px-5 py-6 text-[13px] text-muted">No documents match in this range.</p>;
+  const cells = useMemo(() => hits.map(cellsOf), [hits]);
+  if (hits.length === 0) return <p className="px-5 py-6 text-[13px] text-muted">{empty ?? "No documents match in this range."}</p>;
   const columns = state.columns;
   const tf = state.timeField;
   const span = (tf ? 1 : 0) + Math.max(1, columns.length);
@@ -914,7 +1020,7 @@ function Documents({
                   {...pressable(() => onOpen(isOpen ? null : key))}
                   aria-expanded={isOpen}
                   aria-current={mark === key ? "true" : undefined}
-                  className={`cursor-pointer border-b border-line align-top transition hover:bg-panel-2/60 ${mark === key ? "bg-panel-2" : ""}`}
+                  className={`cursor-pointer border-b border-line align-top transition hover:bg-panel-2/60 ${mark === key ? "bg-panel-2" : ""} ${fresh?.has(key) ? "rise" : ""}`}
                 >
                   {tf && <td className="px-4 py-1.5 whitespace-nowrap text-fg">{h.fields?.[tf]?.[0] != null ? localTime(h.fields[tf][0], zone) : cellText(row.get(tf))}</td>}
                   {columns.length === 0 && (
