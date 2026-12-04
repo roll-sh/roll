@@ -225,6 +225,12 @@ pub struct LogDrain {
     /// one: its key appends there too.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics_stream: Option<String>,
+    /// A search drain's roll search cluster (the id it was made with). Absent on every other drain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<String>,
+    /// A search drain's logs data stream (`logs-roll.apps-<namespace>`). Absent on every other drain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
 }
 
 /// How a drain's lines can go ([`LogDrain::format`]).
