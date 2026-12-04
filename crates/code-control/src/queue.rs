@@ -251,15 +251,16 @@ impl Code {
                     Some(_) => None,
                 }
             }
-            // Production's browser checks: failing, still running, or not yet run at its head,
-            // it waits (none in production: nothing to wait for).
+            // Production's browser checks: not read at its head yet, failing or still running, it
+            // waits. None in production is nothing to wait for, once they were read at its head: a
+            // new head has none until its preview is up and they're read.
             "browser" => {
-                if e.browser_checks.is_empty() {
-                    return None;
-                }
                 let current = e.head.as_deref().is_none_or(|h| same_head(h, &c.head));
+                if !current || !e.browser_checks_read {
+                    return Some(Blocker::new("browser", "production's browser checks haven't been read on its preview's head yet"));
+                }
                 let failed: Vec<String> = e.browser_checks.iter().filter(|x| x.state == "failed").map(|x| format!("{}: {}", x.service, x.name)).collect();
-                if !current || e.browser_checks.iter().any(|x| x.state == "pending") {
+                if e.browser_checks.iter().any(|x| x.state == "pending") {
                     Some(Blocker::new("browser", "production's browser checks haven't finished on its preview's head yet"))
                 } else if !failed.is_empty() {
                     Some(Blocker::new("browser", format!("production's browser checks failed on its preview: {}", failed.join(", "))))

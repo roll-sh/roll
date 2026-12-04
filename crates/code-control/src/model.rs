@@ -393,6 +393,10 @@ pub struct PreviewEnvironment {
     /// (`pending`, `passed`, `failed`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub browser_checks: Vec<PreviewBrowserCheck>,
+    /// Whether `browser_checks` were read at `head`: until they are, none isn't production having
+    /// none (a new head has none until its preview is up and they're read).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub browser_checks_read: bool,
     /// The project's rule for them (`check`: the `roll/browser-checks` status; `required`: also a
     /// blocker), when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -346,6 +346,7 @@ impl CodeSource {
                 }),
                 visual_change: p.visual_change.as_ref().map(|v| code_control::model::PreviewVisualChange { since: v.since.clone(), percent: v.percent, phone_percent: v.phone_percent }),
                 browser_checks_rule: p.browser_checks_rule.clone(),
+                browser_checks_read: p.browser_checks_read,
                 open_notes: match s.notes {
                     crate::settings::NotesRule::Off => None,
                     rule => p.open_notes.map(|(open, outside)| code_control::model::PreviewOpenNotes { required: rule == crate::settings::NotesRule::Required, open, outside }),

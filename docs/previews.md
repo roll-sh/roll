@@ -161,7 +161,9 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   `report` (the default) shows them; `check` also posts `roll/browser-checks` on the head (pending
   while one runs, failing while one failed: for GitHub's branch protection); `required` also keeps
   the change from landing in roll (a `browser` blocker in `Code::blockers`, from the project's rule,
-  never the change's) until they pass at its head. Live: `scripts/preview-apps.sh` gives production two
+  never the change's) until they pass at its head. It waits until they were read at its head
+  (`browser_checks_read`): a new head has none until its preview is up and roll apps is asked, a
+  few minutes, and that isn't production having none. Read and empty is a pass. Live: `scripts/preview-apps.sh` gives production two
   browser checks, one the preview's page passes and one whose script throws, and the preview
   reads `home` passed and `cart` failed with its error.
 - **Earlier pushes** (Vercel's per-push URLs): when a change's own service is redeployed at a new
@@ -3566,6 +3568,7 @@ type Preview = {
   gone: {service: string; revision: string; at: number; startable: boolean}[]; // earlier pushes it no longer keeps (the latest 30, newest first; at: when it went): their links answer 410; startable (a trusted preview's, a service it still runs on roll's runtime): POST …/pushes/{revision}/start
   copies: {count: number; bytes: number; usd_month: number}; // the earlier pushes' own copies of its data, said apart (counted in cost)
   browser_checks: {service: string; name: string; state: "pending" | "passed" | "failed"; error: string | null; files: {service_id: string; environment: string} | null}[]; // production's browser checks on this head (roll apps); files: where a failure's screenshot and trace are kept
+  browser_checks_read: boolean; // whether they were read at this head: a new head has none until its preview is up and they're read, which isn't production having none (a `required` rule waits for it)
   browser_checks_rule: "check" | "required" | null; // the project's rule for them, when it's more than showing them
   goes_at: number | null;             // when it goes (TTL, keep or expiry running out), once a day away (or a quarter of a shorter TTL)
   reported_by: string | null;         // the project that reports a Git URL branch's pull request, when another one does (one voice per pull request)
