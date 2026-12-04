@@ -541,13 +541,6 @@ Ranked by what a person notices first. The top item is in progress.
    own; `WHOLE_CLIENTS` in the conventions test lists the clients split so far. Measure with
    `tools/srctop.cjs` over the chunks the manifest says the shell and Home load
    (`review-1204/closure.mjs`).
-2. **Enforce the Content-Security-Policy.** It's reported (#1784), with no violation on any page,
-   the extra pages (Redis's data browser, a public share, sign-in's hops) or `vite dev`, and every
-   page renders with it enforced. Enforcing waits on previews' session replays: their frame loads
-   the preview's own stylesheets and fonts, which `style-src`/`font-src 'self'` refuse; previews
-   offered to inline recorded styles. Then drive a note's replay with it enforced, merge main into
-   `feature/dashboard-csp-enforce` (enforced, `frame-ancestors` in the policy,
-   `ROLL_DASHBOARD_CSP=report-only` to step back) and land it.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
@@ -706,6 +699,15 @@ Looked at and fixed on 2026-12-02:
   `redis-databases.ts` and `mcp-upstreams.ts` (re-exported, and still in each client's object).
   33 KiB minified less on every page (11 gzipped): since the morning, 839 → 759 KiB on every page
   and 958 → 870 on Home. The shell-imports test reads the clients from one list, `WHOLE_CLIENTS`.
+- The Content-Security-Policy is enforced (it was reported since #1784; `ROLL_DASHBOARD_CSP=report-only`
+  steps back, read per request), with `frame-ancestors 'none'` in it. Previews' session replays
+  were the one thing it would have broken: their frame loaded the preview's stylesheets and fonts
+  by URL. Since #1797 a replay carries its styles and fonts inline, and a note's replay plays
+  styled under the enforced policy (a recording stubbed in the browser: its `<style>` rules, a
+  `data:` font, an `https:` picture). The 26 page runs, the extra pages (Redis's data browser,
+  OAuth consent, sign-in, shares, a blob, the previews tab) and the replay showed no violation
+  against the server enforcing it. The player's own `<base>` is refused by `base-uri 'self'`
+  (one console line per replay; the player makes every URL absolute itself, so nothing changes).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
