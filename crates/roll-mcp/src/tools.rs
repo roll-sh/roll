@@ -1767,7 +1767,7 @@ static TOOLS: &[Tool] = &[
     t(
         "apps_move_variables",
         "Move variables to roll secrets",
-        "Move an environment's plain variables into the service's own roll secrets folder (/services/<service id>), as you: one change of yours there (a change request where the environment or folder needs approval; the variables stay until it's applied). Sealed ones become sensitive keys; references, files, runtime-only ones and ones another service reads stay. Refused, nothing changes. Deploys made by a person or token do this on their own. Production is a \"deploy\" action.",
+        "Move an environment's plain variables into the service's own roll secrets folder (/services/<service id>), as you: one change of yours there (a change request where the environment or folder needs approval; the variables stay until it's applied). Sealed ones become sensitive keys; references, ones kept as a path or out of builds, and ones another service reads stay. Refused, nothing changes. Deploys made by a person or token do this on their own. Production is a \"deploy\" action.",
         "apps",
         "POST",
         "/v1/apps/services/{service}/environments/{env}/variables/move",
