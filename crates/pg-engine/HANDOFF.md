@@ -25269,6 +25269,129 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## EXPLAIN ANALYZE's lines counted as PostgreSQL 18.6 counts them, second part: a grouped aggregate's Sort, a merge join's inner side, HashAggregate memory and spilling, join filters, unread aggregates (agent 361)
+
+The coordinator's next round after "EXPLAIN ANALYZE's memory and storage lines as PostgreSQL 18.6 counts them": the
+ten lines of that section's sweep (`~/.cache/a361/mem.sql`, 76 EXPLAIN ANALYZE against my own PostgreSQL 18.6,
+`a361-pg`) that still differed, in the order users meet them. Now one differs, for a narrower reason (under
+"Left"). cand/a361-4, on cand/a361-3 (same files; nothing in it needs that change's behaviour), rebased with it
+onto origin's `f069a3817c`.
+
+**What changed.**
+
+- **A grouped aggregate's Sort** (3 of the 10). The aggregation sorted for itself, so the Sort node EXPLAIN shows
+  had a formula's figures. Under EXPLAIN ANALYZE the input is now sorted by the tuplesort PostgreSQL's plan has
+  and counted for that node (`agg.rs` `sorted_stream` / `run`; `nodes::sort_all` passes the key on): a datum sort
+  of one int4 column 769 kB (was 860), a DISTINCT aggregate's rows 310 kB (was 235), on disk 792 kB (was 831).
+  Outside EXPLAIN ANALYZE nothing changes.
+- **A merge join's inner side** (3 of the 10). The engine reads a merge join's inner side whole and probes it;
+  PostgreSQL walks the two sorted inputs together, so its inner plan returns what the walk asks for.
+  `exec/mergesim.rs` is nodeMergejoin.c's state machine over the inner rows by number (`Walk`: the outer rows fed as
+  the join reads them, `joined` for every row it returns, so a join its parent stops reading (the outer side of
+  another merge join, a LIMIT) has read exactly what PostgreSQL's had; `Run` tells the instrumentation as it goes).
+  The inner node's `actual rows` are the walk's: 165 of 20,000 when the join ends at the outer side's last key,
+  10,984 of 3,000 with rows read again after a restore to the mark. A Materialize under the join
+  (create_mergejoin_plan's) keeps the rows from the mark on (`MarkStore`: tuplestore_trim at every ExecMarkPos,
+  the pointer array moved down once an eighth went): `Storage: Memory  Maximum Storage: 17kB`, `rows=9248` (was
+  `Disk 36kB`, `rows=3000`); its figures are counted at the inner plan's key + 2 (`explain::ExNode::counted_at`).
+  Inner, left, semi and anti joins whose join clauses are all merge clauses; under EXPLAIN ANALYZE only.
+- **A HashAggregate's memory** (2 of the 10, and what decides where it spills). Probing around the two cases
+  showed the model was off in more places than those two; each was found from PostgreSQL's numbers and holds over
+  the probes below.
+  - *The meta context.* BuildTupleHashTable makes the table's ExprContext there, whose per-tuple context is a
+    child with a first block of its own: 8 kB that MemoryContextMemAllocated(recurse) counts, so it is inside
+    hash_agg_check_limits' total. The model had it outside the limits (added for display only): a table spilled one
+    block of groups late (`SELECT d, count(*)` over 5,000 groups at work_mem 64 kB started spilling at group 1,018,
+    PostgreSQL at 922: `Batches: 5  Memory Usage: 129kB`, was 137; another case `Disk Usage: 216kB`, was 208).
+  - *The bucket array* as aset.c places it (`HashAggMem::table`, `workmem::table_structs`): the table's own
+    structures (the table, its descriptor and slot, the hash and equality expressions' steps, a call frame a key:
+    3.4 kB for one key of one column) share the first block with an array of up to 256 buckets when both fit; 512
+    buckets are a chunk of the limit's size, which with its header needs a 16 kB block (the model had 8); an
+    array the table grows out of goes to a free list, its block stays (a table made for 200 estimated groups that
+    takes 5,000: 425 kB, was 409); a lookup of a group that is already there grows a full table too
+    (SH_INSERT's check comes first), which the model saw only at the next new group (230 groups in 256 buckets:
+    56 kB, was 40; `HashSpill::end_input` takes the slots now).
+  - *min / max of a by-reference type.* Their transition value is the argument itself: ExecAggCopyTransValue
+    copies the new one into the table's context, then frees the old. The model allocated a fixed 40 bytes a
+    group. Now each value kept is counted at its size (`Accum::held`, `agg.rs` `feed_held`,
+    `HashAggMem::swap`): its aset.c chunk, the freed one to its size's free list (and the rest of a block to the
+    lists when a chunk doesn't fit), a value past the context's chunk limit a block of its own (the limit follows
+    work_mem: 1 kB at 64 kB). A value from a column has the short header it has in a tuple; one an expression made
+    a 4-byte header (`workmem::datum_len`). `max(v), min(v)` of 32-byte strings over 7,000 groups: 1,681 kB (was
+    1,425). Only when the node models its memory at all (a serial hashed aggregation); the rows of other
+    aggregates don't pass through it.
+- **The planner's transition space** (found by the above: `SELECT g, max(t) ... GROUP BY g` spilled in
+  PostgreSQL and not in roll, at any size of the model). get_agg_clause_costs adds two pointers of palloc
+  overhead to a by-reference state that is not `internal`, and takes the argument's type modifier when the state
+  is of the argument's type (`parallel::agg_call_space`; `agg_trans_space` keeps the bare width for the states'
+  chunk model). One `max(text)` over 900 groups at work_mem 64 kB is `Planned Partitions: 4`, cost
+  2217.00..2538.50 (was 567.00..576.00 and no spill); avg(int4), max(numeric), avg(float8), max(interval),
+  max(int4[]) and min(char(40)) differed the same way at some hash_mem. 200 EXPLAINs (20 aggregates at ten
+  hash_mem_multiplier settings): 32 differed, 10 do, all in one cause (below).
+- **"Rows Removed by Join Filter"** of a hash join, a merge join and a hash right semi join (1 of the 10; was
+  counted for nested loops only): `HashJoinNode::filter_key`, `RightSemiNode::key`, InstrCountFiltered1 where the
+  filter rejects a pair; none after a unique inner side's match, where PostgreSQL goes on to the next outer row.
+- **An ungrouped aggregate nothing reads** (the tenth: a plan difference). remove_unused_subquery_outputs makes
+  the output a NULL; the level then has aggregation and no aggregate, and preprocess_minmax_aggregates' path
+  ("every aggregate is MIN or MAX", true of none) is a Result of cost 0.00..0.01 that reads nothing. roll dropped
+  the aggregate and still ran an Aggregate over the scan. Now such a level over one table (a scan, filtered or
+  projected, or an append of those) is the Result (`paths/unused.rs` `one_table`): plans, costs and the join
+  order above it are PostgreSQL's, the table is not read (pg_stat's seq_scan as PostgreSQL's), a permission
+  error on it still comes. 20 EXPLAINs of such subqueries: 11 differed, 3 do (below).
+
+**A PostgreSQL behaviour the model does not follow.** aset.c keeps deleted contexts of the default sizes and
+hands them out again with their old allocChunkLimit (only maxBlockSize is set anew). After `SET work_mem` in a
+session, a HashAggregate's value context can therefore have the chunk limit of the setting before: at 64 kB
+after statements at 4 MB, 1.3 kB values go into 2 kB chunks, three to a block (`Batches: 73`); in a new
+session at 64 kB they get a block each (`Batches: 21`). The model is the new session's, and every probe is
+PostgreSQL's when the session keeps one work_mem. Values of at most 1 kB are the same either way.
+
+**exec/nodes.rs** is agent 360's; the edits there are small and listed in the commit message by line:
+`sort_all`'s `counted` parameter, `HashJoinNode`'s `msim` / `filter_key` / `single` fields with `merge_reads` and
+its call sites in the probe loop (a load and a branch on a hash join's matched row), `RightSemiNode::key`,
+`HashedDistinct`'s two calls into the memory model, `struct MergeAsk`.
+
+**Tests.** `tests/sql/a361_explain_counted.sql` (golden, 35 plans recorded from PostgreSQL 18.6: every case
+above, a LIMIT over a merge join, left / semi / anti merge joins, HashAggregates at the array sizes, by-reference
+values from 6 bytes to 9 kB, the planned spills, the Results); unit tests of the walk in `mergesim.rs`.
+
+**Measured.** The sweep's 76: 10 differed, 1 does. About 150 more EXPLAIN ANALYZE of HashAggregates
+(`~/.cache/a361/h48.sql` to `h59.sql`: group counts around each array size, growth from 32 buckets, one to six
+keys, DISTINCT, text / numeric / interval values, work_mem 64 kB / 256 kB / 1 MB / 4 MB): the HashAggregate lines
+are PostgreSQL's but the six of the recycled-context kind above. The 104 EXPLAINs of "The join search PostgreSQL
+18.6 makes" are PostgreSQL's as before.
+
+**Gates.** quick-check with `QC_CHECKED=1` on the candidate's code (`8f80dcf84b`): all ok (468 tests in 15 binaries, the
+same 468 on the checked build, regress 51148/51150 with 0 newly differing, isolation 1647/1648, pg_dump 14609);
+every golden passes, the new one recorded from PostgreSQL 18.6. Plain dist pair, b4 = cand/a361-3 on origin's
+`f069a3817c` (`8a8e08f922`) against n4 (BENCH "EXPLAIN ANALYZE's lines counted, second part: the plain dist
+pair"): TPC-H's 22 with costs shown plan the same (582 lines), two passes each 69.112 -> 69.110 G user
+instructions (-0.00%; the largest q13 +0.29%, q11 +0.23%), hashes equal in every pass; point select level by
+instructions, in cells that all ran under 2.3 to 3.4 foreign cores (no quieter hold was to be had). `crash-binary`
+on n4: ok (7 rounds, 279 s).
+
+**Left.**
+
+- The sweep's one: `FROM b, LATERAL (SELECT count(*) FROM c WHERE c.e = b.a % 40) s` with the count unread.
+  PostgreSQL's subquery stays parameterized by `b.a` though its Result reads nothing, so it joins under a Memoize
+  (and a Subquery Scan, kept for its small target list); roll joins the bare Result. Same rows, the table unread
+  in both. It needs a lateral reference kept on a plan that no longer has it.
+- A right anti hash join's removed rows are not counted: ExecHashJoin tries a hashed row that matched before
+  again, which roll's loop skips (the count would be low, so the line is left out).
+- A merge join with a join filter, in batches, or run again by a nested loop (after its first run) keeps the
+  old figures for its inner side: the walk is only run where the merge clauses alone decide a match.
+- By-reference transition values other than min / max's (any_value, bit_and of bit strings, user-defined
+  aggregates) are a fixed chunk a group; grouping sets' tables (`setspill`) keep their own meta model; a value
+  that reaches the aggregate through a subquery's projection is counted with a short header.
+- Found, not fixed: `SELECT DISTINCT id` sorting on disk shows `Disk: 235kB` for PostgreSQL's 280 (the Unique's
+  Sort counted as a datum sort; GROUP BY's is right); `GROUP BY d, a` at work_mem 64 kB is a GroupAggregate over
+  an Incremental Sort on `a, d` in PostgreSQL (the keys reordered to the index) and a spilling HashAggregate in
+  roll; an unread window function's WindowAgg stays (PostgreSQL drops it); a cast to varchar(n) inside an
+  aggregate's argument costs cpu_operator_cost a row less than PostgreSQL's (the 10 of the 200 above: the length
+  coercion is taken for a relabeling in `costs.rs`); a LATERAL
+  min / max subquery under a filter is `Filter` over the InitPlan's Result where PostgreSQL has a Memoize and a
+  One-Time Filter.
+
 ## Planning time of large join searches: the search's repeated work done once (agent 361)
 
 The second follow-up to "The join search PostgreSQL 18.6 makes": that change made roll search what it used to leave
