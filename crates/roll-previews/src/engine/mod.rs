@@ -207,6 +207,9 @@ const BASES_SWEPT_EVERY: Duration = Duration::from_secs(600);
 /// the copy's variables.
 type MainRun = (String, Vec<(String, String)>);
 
+/// The repos and the `required` rules last told roll code for a project.
+type HoldsTold = (Vec<String>, Vec<String>);
+
 pub struct Engine {
     pub cfg: Config,
     pub store: Arc<Store>,
@@ -312,7 +315,7 @@ pub struct Engine {
     secrets_told: Mutex<HashMap<String, Vec<String>>>,
     /// The `required` rules last told roll code per open change, by project
     /// ([`Source::hold`](crate::ports::Source::hold)).
-    holds_told: Mutex<HashMap<String, (Vec<String>, Vec<String>)>>,
+    holds_told: Mutex<HashMap<String, HoldsTold>>,
     /// The rules' references last left out per preview, their writers unable to now (told once).
     refs_told: Mutex<HashMap<String, Vec<String>>>,
     /// Code run on roll's runtime on a copy of a preview's data, by (preview, service as it runs:
