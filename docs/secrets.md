@@ -120,6 +120,13 @@ behave alike in these places:
   `Authorization`: fetch and Go's and Python's clients drop it there, .NET's on every redirect, and
   Java's and Ruby's follow none. No client cuts an answer short: the Go, Python, Java, .NET and
   Ruby clients fail on one over 16 MiB.
+- **No answer is the client's own error, and a read is tried again.** A network failure or a
+  timeout is the client's error type (`SecretsError`, `*secrets.Error`, `RollSecretsException`)
+  with status 0 and the code `io` or `timeout`, the transport's error as its cause, named by its
+  kind only (never the URL's token or a value), so `except SecretsError: use_cached()` holds in an
+  outage. A read (a GET) that got no answer or a 5xx is tried again `retries` times (2 by default,
+  0 for none; Go's `Retries`: 0 is the default, negative none) after 250 ms and then 500 ms, with
+  jitter; never a write, and never a 4xx.
 - **Printed, a `Values` names its keys only.** Go's `String`/`GoString`/`Format`/`LogValue`,
   Python's `__repr__`, Java's `toString`, .NET's and Ruby's `inspect`, and TypeScript's
   `toString`, `toJSON` and `util.inspect` say `Values{keys: […], problems: n, leases: n}`, so a
