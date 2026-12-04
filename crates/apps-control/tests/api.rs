@@ -18,6 +18,9 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
+#[path = "common/storage.rs"]
+mod storage;
+
 /// A roll code with one repo whose `main` moves when a test pushes.
 #[derive(Default)]
 struct FakeCode {
@@ -12502,4 +12505,59 @@ async fn a_projects_audit_log_has_every_services_changes_and_its_own() {
     // Another project's listing has none of it.
     let (_, other) = call(&w.api, "GET", "/v1/apps/projects/elsewhere/activity", None).await;
     assert_eq!(other, json!([]));
+}
+
+/// A build's session for its project's layer cache (`layer_cache`) reads and writes that
+/// project's prefix and nothing else in the bucket: another project's layers are AccessDenied,
+/// read, written or listed, and so is a prefix that only starts like its own. A layer that isn't
+/// there is a 404 (BuildKit takes a 403 for an error). Emptying one project leaves the other's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layer_caches_session_reaches_only_its_own_projects_prefix() {
+    use apps_control::layer_cache::LayerCache;
+    use aws_sdk_s3::error::ProvideErrorMetadata;
+    let st = storage::start().await;
+    let cache = LayerCache::new(st.control(), st.s3.clone());
+    let (a, b) = (cache.grant("prj_a", Duration::from_secs(600)).await.unwrap(), cache.grant("prj_b", Duration::from_secs(600)).await.unwrap());
+    assert_eq!((a.bucket.as_str(), a.prefix.as_str(), a.endpoint.as_str()), (apps_control::layer_cache::BUCKET, "prj_a/", st.s3.as_str()));
+    assert!(!format!("{a:?}").contains(&a.secret_access_key) && !format!("{a:?}").contains(&a.session_token), "{a:?}");
+    let client = |g: &apps_control::layer_cache::Grant| {
+        let creds = aws_sdk_s3::config::Credentials::new(&g.access_key_id, &g.secret_access_key, Some(g.session_token.clone()), None, "test");
+        let conf = aws_sdk_s3::Config::builder().behavior_version(aws_sdk_s3::config::BehaviorVersion::latest()).region(aws_sdk_s3::config::Region::new(g.region.clone())).endpoint_url(&g.endpoint).credentials_provider(creds).force_path_style(true).build();
+        aws_sdk_s3::Client::from_conf(conf)
+    };
+    let (ca, cb) = (client(&a), client(&b));
+    let bucket = apps_control::layer_cache::BUCKET;
+    let code = |e: &dyn ProvideErrorMetadata| e.code().unwrap_or("?").to_string();
+    let put = |c: &aws_sdk_s3::Client, k: &str| {
+        let f = c.put_object().bucket(bucket).key(k).body(aws_sdk_s3::primitives::ByteStream::from_static(b"layer")).send();
+        async move { f.await.map(drop).map_err(|e| code(&e)) }
+    };
+    let get = |c: &aws_sdk_s3::Client, k: &str| {
+        let f = c.get_object().bucket(bucket).key(k).send();
+        async move { f.await.map(drop).map_err(|e| code(&e)) }
+    };
+    let list = |c: &aws_sdk_s3::Client, p: &str| {
+        let f = c.list_objects_v2().bucket(bucket).prefix(p).send();
+        async move { f.await.map(|o| o.contents().len()).map_err(|e| code(&e)) }
+    };
+    put(&ca, "prj_a/blobs/sha256:1").await.unwrap();
+    put(&cb, "prj_b/manifests/svc_b").await.unwrap();
+    get(&ca, "prj_a/blobs/sha256:1").await.unwrap();
+    assert_eq!(list(&ca, "prj_a/").await, Ok(1));
+    let missing = ca.head_object().bucket(bucket).key("prj_a/blobs/sha256:none").send().await.unwrap_err();
+    assert_eq!(missing.raw_response().map(|r| r.status().as_u16()), Some(404));
+    for (what, denied) in [
+        ("read", get(&ca, "prj_b/manifests/svc_b").await.map(|_| 0)),
+        ("written", put(&ca, "prj_b/manifests/svc_b").await.map(|_| 0)),
+        ("listed", list(&ca, "prj_b/").await),
+        ("listed whole", list(&ca, "").await),
+        ("a prefix that starts alike", put(&ca, "prj_ab/blobs/x").await.map(|_| 0)),
+        ("outside every prefix", put(&ca, "loose").await.map(|_| 0)),
+    ] {
+        assert_eq!(denied, Err("AccessDenied".to_string()), "{what}");
+    }
+    cache.purge("prj_a").await.unwrap();
+    assert!(cache.objects("prj_a").await.unwrap().is_empty());
+    assert_eq!(cache.objects("prj_b").await.unwrap().iter().map(|o| o.key.as_str()).collect::<Vec<_>>(), ["prj_b/manifests/svc_b"]);
+    assert_eq!(cache.projects().await.unwrap(), ["prj_b"]);
 }

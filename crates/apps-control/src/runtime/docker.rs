@@ -2153,19 +2153,26 @@ fn buildkitd_config() -> String {
     format!("[worker.oci]\n  gc = true\n  reservedSpace = \"1GB\"\n  maxUsedSpace = \"{BUILDER_CACHE}\"\n")
 }
 
+/// Where a builder's BuildKit reads the layer cache's session ([`hand_session`]): its AWS
+/// credentials file, in the builder's container.
+const LAYERS_SESSION: &str = "/run/roll-layers/credentials";
+
 /// The builder on a build's network, made once for `proxy` (BuildKit pulls base images and
 /// fetches URLs through it too), its cache bounded ([`buildkitd_config`]); one for an older
-/// proxy address, or made before its cache was bounded (no `env.ROLL_CACHE`), goes. `direct`:
-/// a host BuildKit dials itself, not through the proxy (the layer cache's relay), which a builder
-/// made without it is made again for.
-async fn isolated_builder(egress: &super::BuildEgress, direct: Option<&str>) -> anyhow::Result<()> {
+/// proxy address, or made before its cache was bounded (no `env.ROLL_CACHE`), goes. With the
+/// layer cache (`layers`), its BuildKit reads the session from [`LAYERS_SESSION`] and nothing
+/// else of AWS's (no config file, no metadata endpoint), and dials `direct` (the cache's relay)
+/// itself, not through the proxy; a builder made without those is made again.
+async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::RemoteLayers>) -> anyhow::Result<()> {
     let wanted = format!("env.HTTPS_PROXY={}", egress.proxy);
     let bounded = format!("env.ROLL_CACHE={BUILDER_CACHE}");
+    let direct = layers.and_then(|l| l.direct.as_deref());
     if let Ok(info) = docker(&["buildx", "inspect", &egress.builder]).await {
         // `Driver Options: … env.HTTPS_PROXY="http://…"`.
         if info.contains(&format!("env.HTTPS_PROXY=\"{}\"", egress.proxy))
             && info.contains(&format!("env.ROLL_CACHE=\"{BUILDER_CACHE}\""))
             && direct.is_none_or(|d| info.contains(&format!("env.NO_PROXY=\"{d}\"")))
+            && (layers.is_none() || info.contains(&format!("env.AWS_SHARED_CREDENTIALS_FILE=\"{LAYERS_SESSION}\"")))
         {
             return Ok(());
         }
@@ -2183,11 +2190,41 @@ async fn isolated_builder(egress: &super::BuildEgress, direct: Option<&str>) -> 
     if let Some(n) = &no_proxy {
         args.extend(["--driver-opt", n]);
     }
+    let session = format!("env.AWS_SHARED_CREDENTIALS_FILE={LAYERS_SESSION}");
+    if layers.is_some() {
+        args.extend(["--driver-opt", &session, "--driver-opt", "env.AWS_CONFIG_FILE=/dev/null", "--driver-opt", "env.AWS_EC2_METADATA_DISABLED=true"]);
+    }
     match docker(&args).await {
         Ok(_) => Ok(()),
         Err(e) if e.to_string().contains("existing instance") => Ok(()),
         Err(e) => Err(e.context("a build's builder")),
     }
+}
+
+/// The layer cache's session where `builder`'s BuildKit reads it ([`LAYERS_SESSION`], 0600 in its
+/// container, which no build step sees), through the container's stdin: never argv, a file on the
+/// host or the cache's attributes. Builds of one project on one builder share the file; each
+/// writes a session of that project's, and the newest stands.
+async fn hand_session(builder: &str, g: &crate::layer_cache::Grant) -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    // Its container runs from the first build on (`--bootstrap` starts it now).
+    docker(&["buildx", "inspect", "--bootstrap", builder]).await?;
+    let dir = LAYERS_SESSION.rsplit_once('/').map_or("/run", |(d, _)| d);
+    let script = format!("umask 077 && mkdir -p {dir} && cat > {dir}/.new.$$ && mv {dir}/.new.$$ {LAYERS_SESSION}");
+    let mut child = Command::new("docker")
+        .args(["exec", "-i", &format!("buildx_buildkit_{builder}0"), "sh", "-c", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let file = format!("[default]\naws_access_key_id = {}\naws_secret_access_key = {}\naws_session_token = {}\n", g.access_key_id, g.secret_access_key, g.session_token);
+    let mut stdin = child.stdin.take().expect("piped");
+    stdin.write_all(file.as_bytes()).await?;
+    drop(stdin);
+    let out = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output()).await??;
+    anyhow::ensure!(out.status.success(), "writing it in the builder: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(())
 }
 
 /// The metadata probe's script: data from the metadata endpoint by any cloud's way of asking (a
@@ -2359,16 +2396,18 @@ impl Builder for DockerBuilder {
             // variables every package manager reads, BuildKit pulls and fetches through it, and
             // the image is loaded into the daemon's after.
             Some(e) => {
-                isolated_builder(e, job.remote_layers.as_ref().and_then(|r| r.direct.as_deref())).await?;
+                isolated_builder(e, job.remote_layers.as_ref()).await?;
                 cmd.args(["buildx", "build", "--builder", &e.builder, "--load", "--progress", "plain", "--file"]).arg(&dockerfile);
                 for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
                     cmd.arg("--build-arg").arg(format!("{k}={}", e.proxy));
                 }
                 // The project's layers in roll storage, read first and written after (every
-                // layer, `mode=max`; a failed write fails nothing). The session reaches the CLI
-                // only in its environment (buildx hands it to BuildKit with the cache's
-                // attributes), never in argv.
+                // layer, `mode=max`; a failed write fails nothing). The session goes to BuildKit
+                // apart ([`hand_session`]), never in the cache's attributes, which BuildKit keeps
+                // in its builds' history, nor argv; the CLI reads no AWS credentials of its own
+                // (buildx would add them to those attributes).
                 if let Some(r) = &job.remote_layers {
+                    hand_session(&e.builder, &r.grant).await.context("the layer cache's session")?;
                     let g = &r.grant;
                     let at = |names: &str| format!("type=s3,endpoint_url={},use_path_style=true,region={},bucket={},prefix={},name={names}", g.endpoint, g.region, g.bucket, g.prefix);
                     for name in &r.import {
@@ -2377,7 +2416,7 @@ impl Builder for DockerBuilder {
                     if !r.export.is_empty() {
                         cmd.arg("--cache-to").arg(format!("{},mode=max,ignore-error=true", at(&r.export.join(";"))));
                     }
-                    cmd.env("AWS_ACCESS_KEY_ID", &g.access_key_id).env("AWS_SECRET_ACCESS_KEY", &g.secret_access_key).env("AWS_SESSION_TOKEN", &g.session_token);
+                    cmd.env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null").env("AWS_CONFIG_FILE", "/dev/null").env("AWS_EC2_METADATA_DISABLED", "true");
                 }
             }
             // Only where the runtime has no egress proxies (a remote daemon, macOS,
