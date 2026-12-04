@@ -1,7 +1,8 @@
 //! A note's session replay (docs/previews.md, "Feedback on the preview page"): what its reviewer's
 //! page looked like and what they did on it in about the minute before the note, as the page's
 //! own recorder (`recorder.js`) kept it: one full snapshot of the DOM, then its mutations,
-//! scrolls, pointer moves, clicks and viewport changes.
+//! scrolls, pointer moves, clicks and viewport changes. An open shadow root is a node of its own
+//! under its host (`r`), what's in it under it, cleaned as the rest is.
 //!
 //! The recorder masks what a person typed before anything leaves their browser. This reads what
 //! it sent as untrusted data all the same (a page's code shares the recorder's realm, and a
@@ -22,6 +23,10 @@ pub const MAX_EVENTS: usize = 20_000;
 pub const MAX_NODES: usize = 100_000;
 /// The longest attribute value kept (an inline image's `data:` URL is longer: dropped).
 const MAX_ATTR: usize = 16 << 10;
+/// The most shadow roots kept one inside another, and in all from a snapshot on (with the
+/// mutations after it): past either, a root is left out with everything in it.
+const MAX_SHADOW_DEPTH: u8 = 16;
+const MAX_SHADOWS: usize = 2_000;
 /// The most notes whose recording is kept, per preview: the oldest go.
 pub const KEPT: usize = 20;
 /// The most recordings waiting for their notes, per preview and owner (the team, or one share
@@ -83,6 +88,9 @@ struct Node {
     /// An SVG element.
     #[serde(default, skip_serializing_if = "is_zero")]
     s: u32,
+    /// Its parent's shadow root (nothing of its own: no `n`, `a` or `x`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    r: u32,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -99,6 +107,10 @@ struct Known {
     /// CSS (a `<style>`'s text): never masked.
     css: bool,
     field: Field,
+    /// A shadow root.
+    root: bool,
+    /// How many shadow roots it's in (a root counts itself).
+    depth: u8,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -185,12 +197,24 @@ fn text_of(under: &Known, text: &str) -> String {
     }
 }
 
-/// Reads one node in: what's kept of it (`None`: left out, with everything under it).
-fn node(mut n: Node, known: &mut HashMap<u32, Known>) -> Option<Node> {
-    // The document itself has no state; any other parent must be an element that was kept.
+/// Reads one node in: what's kept of it (`None`: left out, with everything under it). `shadows`:
+/// the shadow roots kept since the snapshot.
+fn node(mut n: Node, known: &mut HashMap<u32, Known>, shadows: &mut usize) -> Option<Node> {
+    // The document itself has no state; any other parent must be an element or a shadow root
+    // that was kept.
     let parent = if n.p == 0 { Known::default() } else { known.get(&n.p).copied().filter(|p| !p.text)? };
     if n.i == 0 {
         return None;
+    }
+    if n.r != 0 {
+        // A shadow root: an element's (not a `<style>`'s or a field's), nothing of its own, and
+        // not past the depth or the count. What's in it is read as the rest is, masked as its host.
+        if n.r != 1 || n.p == 0 || parent.root || parent.css || parent.field != Field::None || n.n.is_some() || n.x.is_some() || parent.depth >= MAX_SHADOW_DEPTH || *shadows >= MAX_SHADOWS {
+            return None;
+        }
+        *shadows += 1;
+        known.insert(n.i, Known { masked: parent.masked, root: true, depth: parent.depth + 1, ..Known::default() });
+        return Some(Node { b: 0, a: BTreeMap::new(), s: 0, ..n });
     }
     // An SVG element's name and its attributes' keep their case (`linearGradient`, `viewBox`);
     // an HTML element's are lowercase, as what's checked by is.
@@ -200,7 +224,7 @@ fn node(mut n: Node, known: &mut HashMap<u32, Known>) -> Option<Node> {
         if parent.field == Field::Textarea {
             return None;
         }
-        known.insert(n.i, Known { text: true, masked: parent.masked, css: parent.css, field: Field::None });
+        known.insert(n.i, Known { text: true, masked: parent.masked, css: parent.css, depth: parent.depth, ..Known::default() });
         return Some(Node { x: Some(text_of(&parent, &text)), a: BTreeMap::new(), s: 0, ..n });
     };
     // Nothing that runs, nor what only shows where nothing runs; never roll's own toolbar. No
@@ -218,6 +242,8 @@ fn node(mut n: Node, known: &mut HashMap<u32, Known>) -> Option<Node> {
         masked: parent.masked || editable || n.a.contains_key("data-roll-mask") || matches!(tag.as_str(), "textarea" | "select"),
         css: tag == "style",
         field: field_of(&tag, &n.a),
+        root: false,
+        depth: parent.depth,
     };
     known.insert(n.i, me);
     let a = std::mem::take(&mut n.a).into_iter().filter_map(|(k, v)| attr(&k, &v, &me).map(|v| (k, v))).collect();
@@ -245,6 +271,7 @@ pub fn clean(bytes: &[u8]) -> Result<String, String> {
     // The page's path only, as a note's is.
     rec.path = format!("/{}", rec.path.split(['?', '#']).next().unwrap_or("").trim_start_matches('/')).chars().filter(|c| !c.is_whitespace() && !c.is_control()).take(300).collect();
     let mut known: HashMap<u32, Known> = HashMap::new();
+    let mut shadows = 0usize;
     let mut seen = 0usize;
     let mut count = |n: usize| {
         seen += n;
@@ -255,16 +282,17 @@ pub fn clean(bytes: &[u8]) -> Result<String, String> {
             Event::Snap { nodes, .. } => {
                 count(nodes.len())?;
                 known.clear();
-                *nodes = std::mem::take(nodes).into_iter().filter_map(|n| node(n, &mut known)).collect();
+                shadows = 0;
+                *nodes = std::mem::take(nodes).into_iter().filter_map(|n| node(n, &mut known, &mut shadows)).collect();
             }
             Event::Mut { rm, add, attr: attrs, text, .. } => {
                 count(rm.len() + add.len() + attrs.len() + text.len())?;
                 // A node taken out and put back keeps what was known of it until it's added again.
-                *add = std::mem::take(add).into_iter().filter_map(|n| node(n, &mut known)).collect();
+                *add = std::mem::take(add).into_iter().filter_map(|n| node(n, &mut known, &mut shadows)).collect();
                 *attrs = std::mem::take(attrs)
                     .into_iter()
                     .filter_map(|(id, name, value)| {
-                        let of = known.get_mut(&id).filter(|k| !k.text)?;
+                        let of = known.get_mut(&id).filter(|k| !k.text && !k.root)?;
                         // An input that becomes a password field (or was one) stays one: a
                         // "show password" switch doesn't make its value a word to keep.
                         if name.eq_ignore_ascii_case("type") && of.field != Field::None && of.field != Field::Textarea {
@@ -340,6 +368,56 @@ mod tests {
             assert!(!out.contains(gone), "{gone} in {out}");
         }
         for kept in ["data:font/woff2;base64,d09GMgABAAAAAA", "https://cdn.example/hero.png", "data:image/png;base64,iVBORw0KGgo=", "url(\\\"#grad\\\")", "local(Far)", "color:red", "p{color:blue}"] {
+            assert!(out.contains(kept), "{kept} not in {out}");
+        }
+    }
+
+    /// A web component's shadow root is cleaned as the document is, in the snapshot and in one
+    /// attached later: no script, no handler, no `@import` in its CSS, a masked host's words
+    /// masked in it; and shadow roots nested past the depth are cut with what's in them.
+    #[test]
+    fn shadow_roots_are_cleaned_as_the_document_and_cut_past_their_depth() {
+        let inside = |root: u32, at: u32| {
+            serde_json::json!([
+                { "i": at, "p": root, "n": "style" }, { "i": at + 1, "p": at, "x": "@import url(https://evil.example/a.css); .card{padding:4px}" },
+                { "i": at + 2, "p": root, "n": "div", "a": { "class": "card", "onclick": "steal()" } },
+                { "i": at + 3, "p": at + 2, "n": "script" }, { "i": at + 4, "p": at + 3, "x": "steal()" },
+                { "i": at + 5, "p": at + 2, "n": "a", "a": { "href": "javascript:steal()" } },
+                { "i": at + 6, "p": at + 2, "x": "words" },
+            ])
+        };
+        let mut nodes = vec![
+            serde_json::json!({ "i": 1, "p": 0, "n": "html" }),
+            serde_json::json!({ "i": 2, "p": 1, "n": "body" }),
+            serde_json::json!({ "i": 3, "p": 2, "n": "x-card", "a": { "data-roll-mask": "" } }),
+            serde_json::json!({ "i": 4, "p": 3, "r": 1 }),
+        ];
+        nodes.extend(inside(4, 10).as_array().unwrap().iter().cloned());
+        // Shadow roots one inside another, one more than kept.
+        let (mut host, mut id) = (2u32, 100u32);
+        for depth in 1..=super::MAX_SHADOW_DEPTH as u32 + 1 {
+            nodes.push(serde_json::json!({ "i": id, "p": host, "n": "div" }));
+            nodes.push(serde_json::json!({ "i": id + 1, "p": id, "r": 1 }));
+            nodes.push(serde_json::json!({ "i": id + 2, "p": id + 1, "x": format!("depth {depth};") }));
+            (host, id) = (id + 3, id + 3);
+            nodes.push(serde_json::json!({ "i": host, "p": id - 2, "n": "span" }));
+            id += 1;
+        }
+        let mut later = vec![serde_json::json!({ "i": 50, "p": 2, "n": "x-late" }), serde_json::json!({ "i": 51, "p": 50, "r": 1 })];
+        later.extend(inside(51, 60).as_array().unwrap().iter().cloned());
+        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 10, "events": [
+            { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": nodes },
+            { "k": "mut", "t": 5, "add": later, "attr": [[51, "onclick", "steal()"], [62, "onmouseover", "steal()"]] },
+        ] });
+        let out = super::clean(rec.to_string().as_bytes()).unwrap();
+        for gone in ["script", "steal", "onclick", "onmouseover", "@import", "evil.example", "javascript", "depth 17;"] {
+            assert!(!out.contains(gone), "{gone} in {out}");
+        }
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let roots = |e: &serde_json::Value, key: &str| e[key].as_array().unwrap().iter().filter(|n| n["r"] == 1).count();
+        assert_eq!(roots(&v["events"][0], "nodes"), 1 + super::MAX_SHADOW_DEPTH as usize, "{out}");
+        assert_eq!(roots(&v["events"][1], "add"), 1, "{out}");
+        for kept in [".card{padding:4px}", "•••••", "words", "depth 16;"] {
             assert!(out.contains(kept), "{kept} not in {out}");
         }
     }
