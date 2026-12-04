@@ -2652,9 +2652,10 @@ impl apps_control::integrations::SecretSource for ForApps {
 
     /// The service's folder in each of the project's environments that has one, deleted through
     /// roll secrets' folder delete as `who`: the asker's grant (`caller_of`), or whoever deleted
-    /// the service at their rights now (`maker_caller`, audited as the purge acting for them).
-    /// Its syncs pause in the same write. Where they can't, or the project no longer stands for the
-    /// service, the folder stays and roll secrets' refusal (never a value) says why.
+    /// the service at their rights now (`Secrets::delete_folder_as_maker`, audited as the purge
+    /// `apps:purge:<id>` acting for them). Its syncs pause in the same write. Where they can't, or
+    /// the project no longer stands for the service, the folder stays and roll secrets' refusal
+    /// (never a value) says why.
     async fn delete_folders(&self, who: apps_control::integrations::Deleter<'_>, project: &str, service: &str) -> anyhow::Result<Vec<apps_control::integrations::FolderGone>> {
         use apps_control::integrations::{Deleter, FolderGone};
         let (secrets, ws) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
@@ -2687,7 +2688,12 @@ impl apps_control::integrations::SecretSource for ForApps {
             let caller = match by {
                 _ if !stands => Err(format!("project {project} doesn't stand for {service}, so nothing deletes its folder through it")),
                 By::Caller(c) => c,
-                By::Maker(m) => secrets.maker_caller(&m, &format!("apps-purge:{service}")).map_err(|e| e.to_string()),
+                By::Maker(m) => {
+                    let done = secrets.delete_folder_as_maker(&project, &folder, &m, &format!("apps:purge:{service}"))?;
+                    let deleted = done.deleted.into_iter().map(|environment| FolderGone { environment, kept: None });
+                    let kept = done.kept.into_iter().map(|k| FolderGone { kept: Some(format!("{}: {}", k.kept.name(), k.kept.why())), environment: k.environment });
+                    return Ok(deleted.chain(kept).collect());
+                }
                 By::Nobody => Err("roll apps doesn't know who deleted the service, so nobody's rights can delete its folder".to_string()),
             };
             let mut out = Vec::new();
