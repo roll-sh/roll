@@ -244,13 +244,13 @@ impl Search<'_, '_, '_> {
             for (op, w) in &outer_parts {
                 let pk = self.join_pathkeys(ex.jt, ex.set, op.set, &op.keys);
                 for ip in &inner_params {
-                    self.try_nestloop_w(ri, op, ip, pk.clone(), ex, Some(*w));
+                    self.try_nestloop_w(ri, op, ip, &pk, ex, Some(*w));
                     if let Some(m) = self.memoize_path(outer, op, ip, ex) {
-                        self.try_nestloop_w(ri, op, &Rc::new(m), pk.clone(), ex, Some(*w));
+                        self.try_nestloop_w(ri, op, &Rc::new(m), &pk, ex, Some(*w));
                     }
                 }
                 if let Some(m) = &matpath {
-                    self.try_nestloop_w(ri, op, m, pk.clone(), ex, Some(*w));
+                    self.try_nestloop_w(ri, op, m, &pk, ex, Some(*w));
                 }
             }
         }
