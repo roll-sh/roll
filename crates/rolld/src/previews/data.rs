@@ -2051,14 +2051,20 @@ mod tests {
             let e = req.extensions();
             axum::Json(serde_json::json!({ "operator": e.get::<roll_auth::Operator>().is_some(), "roll": e.get::<search_control::audit::InProcess>().is_some() }))
         };
-        let _ = routes.set(axum::Router::new().route("/v1/search/clusters/{c}", axum::routing::get(seen)));
         // Nothing listens on loopback here: an HTTP call would fail.
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let dead = l.local_addr().unwrap();
         drop(l);
-        let api = super::super::Api::new(dead).in_process(routes);
+        let api = super::super::Api::new(dead).in_process(routes.clone());
+        // Called before rolld has built its routes (as it starts): it waits for them rather than
+        // go over loopback.
+        let later = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let _ = routes.set(axum::Router::new().route("/v1/search/clusters/{c}", axum::routing::get(seen)));
+        });
         let v = api.get("/v1/search/clusters/srch_b").await.unwrap();
         assert_eq!(v, serde_json::json!({ "operator": true, "roll": true }));
+        later.await.unwrap();
         assert!(api.get("/v1/projects/prj_x").await.is_err(), "other products still go over loopback");
     }
 
