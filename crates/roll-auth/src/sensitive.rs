@@ -226,7 +226,7 @@ fn digits(b: &[u8]) -> impl Iterator<Item = u32> + '_ {
 fn luhn(b: &[u8]) -> bool {
     let d: Vec<u32> = digits(b).collect();
     let sum: u32 = d.iter().rev().enumerate().map(|(i, &x)| if i % 2 == 1 { if x * 2 > 9 { x * 2 - 9 } else { x * 2 } } else { x }).sum();
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 /// Groups of digits in a card number, at most (`4111 1111 1111 1111` is 4; a run of more is
@@ -332,7 +332,7 @@ fn ibans(b: &[u8], out: &mut Vec<Hit>) {
             if c.is_ascii_uppercase() || c.is_ascii_digit() {
                 chars.push(c);
                 j += 1;
-            } else if c == b' ' && chars.len() % 4 == 0 && j + 1 < b.len() && b[j + 1].is_ascii_alphanumeric() {
+            } else if c == b' ' && chars.len().is_multiple_of(4) && j + 1 < b.len() && b[j + 1].is_ascii_alphanumeric() {
                 j += 1;
             } else {
                 break;
