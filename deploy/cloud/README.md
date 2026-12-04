@@ -83,6 +83,12 @@
   kept it there, and the 60-minute wait ran out at 07:58. The runs queued behind it weren't hung:
   each deploy waits for the one before it, and their builds run 32-45 minutes. **This needs the
   user's AWS sign-in: the stack update (#1337, #1366).**
+- **Cancelled runs are mostly superseded ones** (2026-12-04: 11 between 03:12 and 05:27 UTC,
+  while 0de5e75b5, 0994fbcd0, 582cb5f8b and d2ce1b44a deployed on their own). A build or deploy
+  job waiting in its concurrency group is replaced by a newer merge's ("Canceling since a higher
+  priority waiting request for deploy-production exists"), never started, and the newest commit
+  deploys: that's the batching, not a fault, and it opens no issue. A job cancelled while it ran
+  (its timeout, or a person) does report, as "failed (cancelled while it ran …)" (#1811).
 - **When a deploy fails,** the workflow opens the issue "Production deploys are failing" (label
   `deploy-failure`) with why, or comments on the oldest open one (looked up through the REST
   list, not search, whose index lagged into a duplicate: #1679). A green deploy closes it only if
