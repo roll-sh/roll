@@ -19,6 +19,9 @@ const SINCE: &str = "unusual_since";
 /// A grant's family root, from inside a write or read: its grandparent, else its parent, else
 /// itself (exchanges go [`MAX_EXCHANGE_DEPTH`] deep).
 const ROOT: &str = "COALESCE((SELECT p.parent FROM grants g JOIN grants p ON p.id = g.parent WHERE g.id = ?1), (SELECT parent FROM grants WHERE id = ?1), ?1)";
+/// [`Store::unusual_passes`]: the keys passed, and the first one's approval and end.
+pub type Passes = (Vec<String>, Option<(String, i64)>);
+
 const _: () = assert!(MAX_EXCHANGE_DEPTH == 2, "ROOT walks two levels up");
 
 /// Whether an audit row is a grant's own request that ran: allowed, or run on a person's approval
@@ -87,8 +90,8 @@ impl Store {
     }
 
     /// The passes a person gave `grant` today among `keys` ([`crate::unusual::Finding::pass`]),
-    /// with the approval of the first.
-    pub fn unusual_passes(&self, grant: &str, keys: &[String]) -> Result<(Vec<String>, Option<(String, i64)>)> {
+    /// with the approval of the first and until when.
+    pub fn unusual_passes(&self, grant: &str, keys: &[String]) -> Result<Passes> {
         let mut found = Vec::new();
         let mut first = None;
         for k in keys {
@@ -102,7 +105,7 @@ impl Store {
 
     /// Claim telling `what` about `grant` on `day`: true for one caller on any node.
     pub fn tell_unusual(&self, grant: &str, what: What, day: i64) -> Result<bool> {
-        Ok(self.db.write(|c| Ok::<_, Error>(c.execute("INSERT INTO unusual_told (grant_id, what, day) VALUES (?, ?, ?) ON CONFLICT (grant_id, what, day) DO NOTHING", params![grant, what.as_str(), day])? == 1))?)
+        self.db.write(|c| Ok::<_, Error>(c.execute("INSERT INTO unusual_told (grant_id, what, day) VALUES (?, ?, ?) ON CONFLICT (grant_id, what, day) DO NOTHING", params![grant, what.as_str(), day])? == 1))
     }
 
     /// Days past every window: counts older than the window, and what was told before yesterday.

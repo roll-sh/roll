@@ -219,10 +219,13 @@ impl Pattern {
     }
 }
 
+/// A grant's month as a node read it: when, and what it has counted since.
+type Kept = (i64, Arc<Mutex<Pattern>>);
+
 /// Grants' months on this node, each read again after [`FRESH_MS`], and what was told today.
 #[derive(Default)]
 pub struct Patterns {
-    kept: Mutex<HashMap<String, (i64, Arc<Mutex<Pattern>>)>>,
+    kept: Mutex<HashMap<String, Kept>>,
     told: Mutex<HashSet<(String, What, i64)>>,
 }
 
