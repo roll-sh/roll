@@ -7686,15 +7686,16 @@ impl HashJoinNode {
 
     /// EXPLAIN ANALYZE of a merge join: the join read an outer row with keys `k` (None: the
     /// outer side's end), for what ExecMergeJoin's walk of the two sorted inputs has its
-    /// inner plan return (`mergesim::Run`, started here over the inner rows). Only a join
-    /// whose join clauses are all merge clauses.
+    /// inner plan return (`mergesim::Run`, started here over the inner rows). `l`: the
+    /// outer row, for a join filter's verdict on its pairs.
     #[inline(never)]
-    fn merge_reads(&mut self, k: Option<&[Value]>, ctx: &ExecCtx) -> Result<()> {
+    fn merge_reads(&mut self, k: Option<&[Value]>, l: Option<&[Value]>, ctx: &ExecCtx) -> Result<()> {
         use super::mergesim::{Flags, Run};
         let Some(mut m) = self.msim.take() else { return Ok(()) };
         if m.run.is_none() {
             let (Some(t), Some(instr)) = (self.table.as_ref(), ctx.instr.borrow().clone()) else { return Ok(()) };
-            if self.cond.is_some() || self.level != super::pipe::ALL || self.batching.is_some() {
+            // (A volatile join filter is asked once a pair, by the join alone.)
+            if self.cond.as_ref().is_some_and(Expr::is_volatile) || self.level != super::pipe::ALL || self.batching.is_some() {
                 return Ok(());
             }
             let types = crate::sql::paths::analyzejoins::col_types(&self.right_plan);
@@ -7714,13 +7715,22 @@ impl HashJoinNode {
                 fill_outer: matches!(self.kind, JoinKind::Left | JoinKind::Anti),
                 anti,
                 single_match,
-                skip_mark_restore: single_match || anti,
+                // (final_cost_mergejoin: only when every join clause is a merge clause.)
+                skip_mark_restore: (single_match || anti) && self.cond.is_none(),
                 extra_marks: m.material,
             };
             let inner_key = Arc::as_ptr(&self.right_plan) as usize;
             m.run = Some(Run::new(self.merge_keys(), ikeys, lens, flags, inner_key, instr, ctx));
         }
-        if m.run.as_mut().unwrap().outer(k, ctx)? && k.is_some() {
+        let more = {
+            let (t, keep, cond) = (self.table.as_ref(), self.keep.as_deref(), self.cond.as_ref());
+            let mut qual = |j: usize| match (cond, t, l) {
+                (Some(c), Some(t), Some(l)) => eval_bool(c, &super::pipe::joined(l, t.inner(j), keep, 0), ctx),
+                _ => Ok(true),
+            };
+            m.run.as_mut().unwrap().outer(k, &mut qual, ctx)?
+        };
+        if more && k.is_some() {
             self.msim = Some(m);
         }
         Ok(())
@@ -8297,7 +8307,7 @@ impl HashJoinNode {
                             k.push(super::pipe::norm(eval(e, &l, ctx)?, *n));
                         }
                         if self.msim.is_some() {
-                            self.merge_reads(Some(&k), ctx)?;
+                            self.merge_reads(Some(&k), Some(&l[..]), ctx)?;
                         }
                         if self.merge
                             && matches!(self.kind, JoinKind::Inner | JoinKind::Semi)
@@ -8333,7 +8343,7 @@ impl HashJoinNode {
                         if self.next_batch(ctx)? {
                             continue;
                         }
-                        self.merge_reads(None, ctx)?;
+                        self.merge_reads(None, None, ctx)?;
                         return Ok(None);
                     }
                 }
@@ -8356,7 +8366,8 @@ impl HashJoinNode {
                 *matched = true;
                 self.matched[j] = true;
                 if let Some(r) = self.msim.as_mut().and_then(|m| m.run.as_mut()) {
-                    r.joined(ctx)?;
+                    let (keep, cond) = (self.keep.as_deref(), self.cond.as_ref());
+                    r.joined(&mut |j| cond.map_or(Ok(true), |c| eval_bool(c, &super::pipe::joined(&l[..], t.inner(j), keep, 0), ctx)), ctx)?;
                 }
                 match self.kind {
                     JoinKind::Semi => {
@@ -8373,6 +8384,14 @@ impl HashJoinNode {
             let Some((l, _, _, matched)) = self.cur.take() else {
                 continue;
             };
+            // (A merge join's walk under EXPLAIN ANALYZE passes the pairs its filter left.)
+            if self.cond.is_some()
+                && let Some(r) = self.msim.as_mut().and_then(|m| m.run.as_mut())
+                && let (Some(t), Some(c)) = (self.table.as_ref(), self.cond.as_ref())
+            {
+                let keep = self.keep.as_deref();
+                r.rest(&mut |j| eval_bool(c, &super::pipe::joined(&l[..], t.inner(j), keep, 0), ctx), ctx)?;
+            }
             if !matched {
                 match self.kind {
                     JoinKind::Left | JoinKind::Full => {
@@ -8601,16 +8620,23 @@ impl RightSemiNode {
         for c in 0..span.1 {
             let j = built.cand(span, c);
             if emitted[j] {
+                // (ExecHashJoin tries a right anti join's hashed row that matched before
+                // again, a right semi join's not: under EXPLAIN ANALYZE its filter's
+                // rejections of those pairs are counted with the others.)
+                if self.anti
+                    && ctx.instrumented()
+                    && let Some(c) = &self.cond
+                    && !eval_bool(c, &concat_rows(&built.rows[j], r), ctx)?
+                {
+                    ctx.filtered(self.key);
+                }
                 continue;
             }
             if let Some(c) = &self.cond
                 && !eval_bool(c, &concat_rows(&built.rows[j], r), ctx)?
             {
-                // (InstrCountFiltered1. Not a right anti join's: ExecHashJoin tries a hashed
-                // row that matched before again, which this loop doesn't.)
-                if !self.anti {
-                    ctx.filtered(self.key);
-                }
+                // (InstrCountFiltered1.)
+                ctx.filtered(self.key);
                 continue;
             }
             emitted[j] = true;

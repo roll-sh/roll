@@ -6120,7 +6120,8 @@ impl Search<'_, '_, '_> {
             && !self.general
             && ip.req & op.set != 0
             && matches!(ip.node, JNode::Scan { .. } | JNode::Join { .. });
-        let sourced = self.general
+        let sourced = param_join
+            && self.general
             && matches!(ex.jt, Jt::Inner | Jt::Left)
             && op.req & ip.set == 0
             && req_all & self.param_source_rels(ex.set) != 0;
