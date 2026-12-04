@@ -3096,18 +3096,33 @@ service's: "Notes on every preview", below).
   - **Recorded on the page**, by roll's own recorder (`recorder.js`, no library, put into the
     button's script): one full snapshot of the DOM, then its mutations, scrolls, pointer moves
     (one each 80 ms at most), clicks and viewport changes. It keeps two segments in memory, each
-    starting with a snapshot: a new one starts after 30 s of activity or 1 MiB, and the one
-    before the last goes, so a recording is about the last minute and 2 MiB at most. A page
-    whose snapshot alone is past 900 KiB isn't recorded.
+    starting with a snapshot: a new one starts after 30 s of activity or 640 KiB of events, and
+    the one before the last goes, so a recording is about the last minute and 2 MiB at most. A
+    page whose snapshot alone is past 1.25 MiB isn't recorded (one that is with its fonts is
+    recorded without them).
   - **Never what a person typed.** An input's, a textarea's and an editable region's value is as
     many dots (64 at most); a select's options and anything under `[data-roll-mask]` too, with
     what such a region says of itself (`alt`, `title`, `aria-label`) and no picture of its own.
     A password field's value is never read at all, not for its length, and a field that was
     ever one stays one (a "show password" switch). A button's label stays.
   - **Nothing that runs, nothing of roll's.** No `<script>` or `<noscript>`, no `on…` handler,
-    no `javascript:` URL, no `srcdoc`, and none of roll's toolbar. A stylesheet the page can
-    read is kept as its rules (the player can't ask a private preview for it), its URLs made
-    whole.
+    no `javascript:` URL, no `srcdoc`, and none of roll's toolbar.
+  - **Styles and fonts go in the recording**, so a replay loads no stylesheet and no font: it
+    plays under the dashboard's own policy (`style-src 'self' 'unsafe-inline'`, `font-src 'self'
+    data:`, which its `about:srcdoc` frame inherits), and a preview that's asleep, private or
+    deleted plays styled. Every stylesheet is a `<style>` of its rules (a `<link>`'s too; no
+    `<link>` is kept), with its `@import`s' rules in their place (in `@media`, `@supports` or
+    `@layer` as imported), its relative URLs made whole, and a `<style>`'s changed text sent
+    again as its rules. Another host's stylesheet the page can't read is fetched where that host
+    allows it (CORS, no cookies), or recorded as skipped (`data-roll-skipped="unreadable"`). A
+    `@font-face` keeps the first font it names as a `data:` URL (fetched once a page, the
+    families the page has loaded a face of, Latin faces first) and its `local()` ones; a font
+    not kept (not a font, refused, past its budget) is left out, so its text falls back to a
+    system font, and the `<style>` says so (`data-roll-dropped="2 fonts"`). Budgets, inside
+    the 2 MiB: CSS 256 KiB a stylesheet with its imports and 384 KiB a snapshot (past either:
+    `data-roll-skipped="too big"`); fonts 96 KiB each and 256 KiB in all (about a third more
+    as base64). The first snapshot waits for the fonts, 3 s at most; a stylesheet added later
+    is sent once it and its fonts have loaded.
   - **Sent only with the note.** The recording is taken when the note's form opens (time spent
     writing isn't in it) and stays in the page. On Send it goes to the preview's own host
     (`POST /__roll/recording`, from the page's own origin, the visitor's cookie the credential,
@@ -3134,7 +3149,13 @@ service's: "Notes on every preview", below).
     shape (anything else a 400; 20,000 events and 100,000 nodes at most), and cleaned before
     it's kept (`recording::clean`): masked again by the recorder's own rules, and everything
     active left out again, whatever the recorder did. A page's code shares the recorder's
-    realm, and a fork's preview's is a stranger's.
+    realm, and a fork's preview's is a stranger's. Its CSS (`<style>` text, `style=`) is read
+    as a browser reads it (comments, strings, escapes: `@\69mport` is `@import`) and keeps no
+    `@import`, no `expression()`, no `behavior` or `-moz-binding`, and no URL but an `https:`
+    one, a `data:` image or a place in the document (`url(#id)`); in a `@font-face`, only a
+    `data:` font (`font/woff2`, `woff`, `ttf`, `otf`, `sfnt`, `collection`) of 128 KiB at most.
+    A `<style>`'s text past 640 KiB is kept empty, and no `<link>` is kept
+    (`recording::css`).
   - **Kept sealed**, with the deployment key, bound to its preview and its row (gzip first: a
     DOM packs well), the latest 20 notes' per preview. With no key nothing is kept and the
     page's script doesn't record. It goes with the note: resolving the note deletes it (by
@@ -3148,18 +3169,21 @@ service's: "Notes on every preview", below).
     DOM for a player, up to megabytes of a page's own words, and nothing an agent acts on.
   - **Played where nothing runs.** The note's thread on the sheet has "What they did on the
     page before it": the DOM rebuilt in a frame with `sandbox` and no `allow-scripts`, whose
-    policy allows no script and nothing loaded but images, styles and fonts from the preview's
-    own origin (`origin` is roll's word for the service, never the recording's), so the
-    viewer's address reaches no other host. The player trusts neither the recorder nor roll's
+    policy allows no script, nothing loaded but images from the preview's own origin (`origin`
+    is roll's word for the service, never the recording's), so the viewer's address reaches no
+    other host, styles only inline and fonts only as `data:`. The player trusts neither the recorder nor roll's
     cleaning: it makes each node through the DOM (never from markup), never makes a script, a
-    `meta`, a `base` or a frame (a frame, a video and a canvas are boxes of their size), drops
+    `meta`, a `base`, a `link` or a frame (a frame, a video and a canvas are boxes of their size), drops
     every handler, form target and URL that isn't the preview's own origin's, and takes no
     pointer and no focus. Play and pause, a scrubber, and the pointer and clicks drawn over it;
     it opens on the note's moment. With reduced motion there's no Play: the note's moment, and
     the scrubber to step through. A private preview answers the frame nothing (its cookie is
     the visitor's, not roll's), so pictures there are boxes of their size.
-  - **Not recorded:** shadow roots, canvases' pixels, frames' documents, and rules added through
-    the CSSOM between two snapshots. Not on roll apps' hosts (their proxy keeps no recordings).
+  - **Not recorded:** shadow roots, canvases' pixels, frames' documents, rules added through
+    the CSSOM between two snapshots, `document.adoptedStyleSheets`, and a font a page first
+    loads after a snapshot (the next snapshot has it). Not on roll apps' hosts (their proxy
+    keeps no recordings). A recording made before styles were inlined names its stylesheets by
+    `<link>`, which the player never makes: it plays unstyled.
   `a_notes_session_replay_is_kept_sealed_and_masked_for_its_readers`,
   `preview-replay.test.tsx`.
 - The open notes reach the pull request (Vercel's comments): the preview's own comment, updated

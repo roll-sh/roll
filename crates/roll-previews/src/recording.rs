@@ -6,8 +6,11 @@
 //! The recorder masks what a person typed before anything leaves their browser. This reads what
 //! it sent as untrusted data all the same (a page's code shares the recorder's realm, and a
 //! fork's preview's code is a stranger's): parsed by shape, bounded by the bytes present, masked
-//! again by the same rules, and with everything active left out, before it's kept. The player
-//! (`apps/dashboard/src/lib/preview-recording.ts`) trusts neither.
+//! again by the same rules, and with everything active left out, before it's kept: its CSS too
+//! ([`css`]), which the recorder inlines with its fonts so a replay loads no stylesheet. The
+//! player (`apps/dashboard/src/lib/preview-recording.ts`) trusts neither.
+
+mod css;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -151,6 +154,9 @@ fn attr(name: &str, value: &str, of: &Known) -> Option<String> {
     if !name_ok(&name, 64) || name.starts_with("on") || name == "srcdoc" || value.len() > MAX_ATTR || runs(value) {
         return None;
     }
+    if name == "style" {
+        return Some(css::inline(value));
+    }
     if name == "value" {
         return match of.field {
             Field::Password => None,
@@ -166,6 +172,17 @@ fn attr(name: &str, value: &str, of: &Known) -> Option<String> {
         };
     }
     Some(value.to_string())
+}
+
+/// A text node's text as it's kept, by what it's under: CSS cleaned, a masked region's masked.
+fn text_of(under: &Known, text: &str) -> String {
+    if under.css {
+        css::sheet(text)
+    } else if under.masked {
+        mask(text)
+    } else {
+        text.to_string()
+    }
 }
 
 /// Reads one node in: what's kept of it (`None`: left out, with everything under it).
@@ -184,14 +201,15 @@ fn node(mut n: Node, known: &mut HashMap<u32, Known>) -> Option<Node> {
             return None;
         }
         known.insert(n.i, Known { text: true, masked: parent.masked, css: parent.css, field: Field::None });
-        return Some(Node { x: Some(if parent.masked && !parent.css { mask(&text) } else { text }), a: BTreeMap::new(), s: 0, ..n });
+        return Some(Node { x: Some(text_of(&parent, &text)), a: BTreeMap::new(), s: 0, ..n });
     };
-    // Nothing that runs, nor what only shows where nothing runs; never roll's own toolbar.
+    // Nothing that runs, nor what only shows where nothing runs; never roll's own toolbar. No
+    // link: a replay loads no stylesheet (the recorder inlines them) and nothing else a link names.
     let svg = n.s == 1;
     if !svg {
         n.a = std::mem::take(&mut n.a).into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect();
     }
-    if !name_ok(&tag, 64) || matches!(tag.as_str(), "script" | "noscript") || n.a.contains_key("data-roll-feedback") {
+    if !name_ok(&tag, 64) || matches!(tag.as_str(), "script" | "noscript" | "link") || n.a.contains_key("data-roll-feedback") {
         return None;
     }
     let editable = n.a.get("contenteditable").is_some_and(|v| !v.trim().eq_ignore_ascii_case("false"));
@@ -263,7 +281,7 @@ pub fn clean(bytes: &[u8]) -> Result<String, String> {
                         }
                     })
                     .collect();
-                *text = std::mem::take(text).into_iter().filter_map(|(id, value)| known.get(&id).filter(|k| k.text).map(|k| (id, if k.masked && !k.css { mask(&value) } else { value }))).collect();
+                *text = std::mem::take(text).into_iter().filter_map(|(id, value)| known.get(&id).filter(|k| k.text).map(|k| (id, text_of(k, &value)))).collect();
             }
             Event::Scroll { .. } | Event::Move { .. } | Event::Click { .. } | Event::Size { .. } => {}
         }
@@ -290,4 +308,39 @@ pub fn unpack(packed: &str) -> Option<String> {
     let mut json = String::new();
     flate2::read::GzDecoder::new(gz.as_slice()).take(MOST as u64 + 1).read_to_string(&mut json).ok()?;
     (json.len() <= MOST).then_some(json)
+}
+
+#[cfg(test)]
+mod tests {
+    /// A recording's CSS is the page's own words: kept as rules, with `data:` fonts and `https:`
+    /// images, and nothing that loads another stylesheet, a font from anywhere, or runs; however
+    /// it's spelled, in the snapshot, a mutation and a `style=` attribute.
+    #[test]
+    fn inlined_css_keeps_data_fonts_and_https_images_and_nothing_else() {
+        let sheet = concat!(
+            r#"@import url("https://evil.example/a.css"); @\69mport "/b.css"; @IM/**/PORT "/c.css";"#,
+            r#"@font-face{font-family:Own;src:url("data:font/woff2;base64,d09GMgABAAAAAA") format("woff2")}"#,
+            r#"@font-face{font-family:Far;src:url(https://fonts.evil.example/far.woff2) format("woff2"),local(Far)}"#,
+            r#"@font-face{font-family:Odd;src:url(data:application/x-evil;base64,AAAA)}"#,
+            r#".hero{background:url("https://cdn.example/hero.png") no-repeat}.dot{background:url(data:image/png;base64,iVBORw0KGgo=)}"#,
+            r#".bad{background:u\72l(javascript:alert(1));width:EXPRESSION(alert(1));-moz-BINDING:url(https://evil.example/x.xml#x);cursor:url(http://evil.example/c.cur),auto}"#,
+            r#"svg{fill:url(#grad)}"#,
+        );
+        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 10, "events": [
+            { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": [
+                { "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "head" },
+                { "i": 3, "p": 2, "n": "style" }, { "i": 4, "p": 3, "x": sheet },
+                { "i": 5, "p": 2, "n": "link", "a": { "rel": "stylesheet", "href": "https://web.preview.example/app.css" } },
+                { "i": 6, "p": 1, "n": "body", "a": { "style": "background:url(javascript:alert(1));color:red" } },
+            ] },
+            { "k": "mut", "t": 5, "text": [[4, "@import url(https://evil.example/later.css); p{color:blue}"]] },
+        ] });
+        let out = super::clean(rec.to_string().as_bytes()).unwrap();
+        for gone in ["@import", "69mport", "evil.example", "javascript", "EXPRESSION", "BINDING", "x-evil", "\"link\"", "app.css"] {
+            assert!(!out.contains(gone), "{gone} in {out}");
+        }
+        for kept in ["data:font/woff2;base64,d09GMgABAAAAAA", "https://cdn.example/hero.png", "data:image/png;base64,iVBORw0KGgo=", "url(\\\"#grad\\\")", "local(Far)", "color:red", "p{color:blue}"] {
+            assert!(out.contains(kept), "{kept} not in {out}");
+        }
+    }
 }
