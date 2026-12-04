@@ -446,6 +446,15 @@ fn slot(
     Some((values, numbers))
 }
 
+/// `slot`'s values alone (no copy of its numbers made).
+fn slot_vals(s: &ColStats, kind: i16, fmt: &FormatCtx) -> Option<Arc<Vec<Value>>> {
+    let sl = s.slots.iter().find(|x| x.kind == kind)?;
+    match &sl.values {
+        Some((ty, vals)) => slot_values(sl, ty, vals, fmt),
+        None => Some(Arc::default()),
+    }
+}
+
 thread_local! {
     /// Statistics slots' values parsed lately, of types whose input reads the settings
     /// (dates and times; every estimate of a clause over a column parses its histogram or
@@ -1668,8 +1677,10 @@ impl Est<'_> {
             }
         };
         let (mut mcv_sel, mut sumcommon) = (0.0, 0.0);
-        if let Some((vals, nums)) = slot(s, 1, self.fmt) {
-            for (x, n) in vals.iter().zip(&nums) {
+        if let Some(vals) = slot_vals(s, 1, self.fmt) {
+            let nums = s.slots.iter().find(|x| x.kind == 1).and_then(|x| x.numbers.as_deref()).unwrap_or(&[]);
+            for (x, n) in vals.iter().zip(nums) {
+                let n = *n as f64;
                 if holds(x) {
                     mcv_sel += n;
                 }
@@ -1832,24 +1843,28 @@ impl Est<'_> {
     pub fn var_range(&self, v: &VarRef) -> Option<(Value, Value)> {
         let s = v.stats(self.cat)?;
         let mut range: Option<(Value, Value)> = None;
-        if let Some((vals, _)) = slot(s, 2, self.fmt)
+        if let Some(vals) = slot_vals(s, 2, self.fmt)
             && let (Some(a), Some(b)) = (vals.first(), vals.last())
         {
             range = Some((a.clone(), b.clone()));
         }
-        if let Some((vals, _)) = slot(s, 1, self.fmt) {
-            for x in vals.iter().cloned() {
+        if let Some(vals) = slot_vals(s, 1, self.fmt) {
+            // (The least and the greatest by reference: two values copied, not the list.)
+            let ty = v.ty();
+            let mut ends: Option<(&Value, &Value)> = range.as_ref().map(|(lo, hi)| (lo, hi));
+            for x in vals.iter() {
                 if x.is_null() {
                     continue;
                 }
-                range = Some(match range {
-                    None => (x.clone(), x.clone()),
+                ends = Some(match ends {
+                    None => (x, x),
                     Some((lo, hi)) => (
-                        if cmp_as(&x, &lo, v.ty()).is_lt() { x.clone() } else { lo },
-                        if cmp_as(&x, &hi, v.ty()).is_gt() { x } else { hi },
+                        if cmp_as(x, lo, ty).is_lt() { x } else { lo },
+                        if cmp_as(x, hi, ty).is_gt() { x } else { hi },
                     ),
                 });
             }
+            return ends.map(|(lo, hi)| (lo.clone(), hi.clone()));
         }
         range
     }

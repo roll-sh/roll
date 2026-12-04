@@ -6559,7 +6559,11 @@ impl Search<'_, '_, '_> {
             return r;
         }
         let r = self.scansel_of(c, outer_is_a);
-        self.scansels.borrow_mut().insert((c, outer_is_a), r);
+        // (The other way round it is the same four, the sides swapped: mergejoinscansel's
+        // one cache entry a clause, read either way.)
+        let mut kept = self.scansels.borrow_mut();
+        kept.insert((c, outer_is_a), r);
+        kept.entry((c, !outer_is_a)).or_insert((r.2, r.3, r.0, r.1));
         r
     }
 

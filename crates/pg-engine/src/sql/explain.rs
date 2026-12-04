@@ -16409,9 +16409,24 @@ impl Builder<'_, '_> {
                 _ => copy(b),
             }
         };
-        let (lu, ru) = (unsorted(&l), unsorted(&r));
-        let unsorted_parts = lu.node.partial.is_some() || ru.node.partial.is_some();
-        let (mut lg, mut rg) = (copy(&l), copy(&r));
+        // (Whether `unsorted` of a side has a partial plan, without the copy.)
+        let unsorted_partial = |b: &Built| match &b.node.presort {
+            Some(p)
+                if meta.method == Some(super::plan::JoinMethod::Merge)
+                    && matches!(b.node.node_type, "Sort" | "Gather Merge") =>
+            {
+                p.0.partial.is_some()
+            }
+            _ => b.node.partial.is_some(),
+        };
+        let unsorted_parts = unsorted_partial(&l) || unsorted_partial(&r);
+        // (The sides as gathered: copies only where a partial plan makes them differ from
+        // the sides themselves. A copy is the side's whole tree, at every join above it.)
+        let (mut lg, mut rg) = match (parts && !lateral) || (lateral && l.node.partial.is_some()) {
+            true => (copy(&l), copy(&r)),
+            false => (Built::passthrough(ExNode::new(""), Vec::new()), Built::passthrough(ExNode::new(""), Vec::new())),
+        };
+        let gathered_copies = (parts && !lateral) || (lateral && l.node.partial.is_some());
         let mut lateral_gathered = false;
         if parts && !lateral {
             // (A join's inputs gathered as their relations' cheapest paths: in no order.)
@@ -16436,12 +16451,14 @@ impl Builder<'_, '_> {
         let lkey = l.node.key;
         // (An input read in the order the query wants: the join keeps that order.)
         let ordered_input = !l.node.wanted_order.is_empty() || !r.node.wanted_order.is_empty();
-        let (lgath, rgath) = (parallel::has_gather(&lg.node), parallel::has_gather(&rg.node));
+        // (Without copies the gathered sides are the sides.)
+        let (lgn, rgn) = if gathered_copies { (&lg.node, &rg.node) } else { (&l.node, &r.node) };
+        let (lgath, rgath) = (parallel::has_gather(lgn), parallel::has_gather(rgn));
         // (A merge join reads its sides in its keys' order: a side gathered in no order
         // isn't one it can read without a sort.)
         let merge_unordered = meta.method == Some(super::plan::JoinMethod::Merge)
-            && ((lgath && !lg.node.order.starts_with(&l.node.order))
-                || (rgath && !rg.node.order.starts_with(&r.node.order)));
+            && ((lgath && !lgn.order.starts_with(&l.node.order))
+                || (rgath && !rgn.order.starts_with(&r.node.order)));
         let nl_inner_gathered = |p: &ExNode| -> bool {
             if !p.title.ends_with("Nested Loop") && !p.title.contains("Nested Loop ") {
                 return false;
@@ -16469,7 +16486,7 @@ impl Builder<'_, '_> {
                 kind,
                 JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Semi | JoinKind::Anti
             ))
-        .then_some((lu, ru));
+        .then(|| (unsorted(&l), unsorted(&r)));
         // (A nested loop keeps its outer side's order: that side's partial plan sorted in
         // the query's order under a Gather Merge, generate_useful_gather_paths at its
         // relation, makes a path in that order; either side outside for an inner join.)
@@ -16650,6 +16667,8 @@ impl Builder<'_, '_> {
                 b1.node.partial = None;
             }
             if (lgath || rgath) && !merge_unordered {
+                // (`parts`, or a gathered LATERAL outer side: the copies were made.)
+                debug_assert!(gathered_copies);
                 let mut b2 = self.join_built(at, kind, left, right, lg, rg, cond, hash, params, meta);
                 if b2.node.subplans.is_empty() {
                     b2.node.subplans = b1.node.subplans.clone();

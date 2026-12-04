@@ -3758,6 +3758,20 @@ impl TxnState {
         Some(row.map(|(k, v)| (k.to_vec(), v)))
     }
 
+    /// `end_snap` for `scan`'s view (the transaction's own, with all its writes): None also
+    /// when a write of ours is in the range.
+    pub fn end_now(&self, start: &[u8], end: &[u8], last: bool) -> Option<Option<(Vec<u8>, Bytes)>> {
+        let range = (Bound::Included(start), Bound::Excluded(end));
+        if self.runs.is_some()
+            || self.writes.range::<[u8], _>(range).next().is_some()
+            || !self.own_excluded(start, end, LATEST).is_empty()
+        {
+            return None;
+        }
+        let row = self.db.store.end_kept(start, end, self.snapshot_ts, last)?;
+        Some(row.map(|(k, v)| (k.to_vec(), v)))
+    }
+
     /// `it` (a forward `scan_snap` at snapshot `s`) over [start, end) instead, its store
     /// sources keeping their places (`storage::Scan::reseek`): the next of ascending lookups
     /// reads on in the blocks the last one read. False: not such a scan (spilled writes, range
