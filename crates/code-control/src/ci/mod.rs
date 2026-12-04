@@ -479,7 +479,7 @@ impl Code {
         }
         // Now and then, off the run's path: nothing reuses a pass older than the longest
         // `reuse_hours`, and a check keeps its newest few hundred of each class.
-        if KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % PRUNE_EVERY == 0
+        if KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(PRUNE_EVERY)
             && let Some(code) = self.me.upgrade()
         {
             let (repo, name) = (job.repo.id.clone(), name.to_string());

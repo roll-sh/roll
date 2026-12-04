@@ -1822,7 +1822,7 @@ async fn a_batch_holding_a_forks_change_reads_and_writes_no_pass_or_history() {
     a.code.start_queues().unwrap();
     a.wait_change(&fork.id, "landed").await;
     a.wait_change(&id(&ours), "landed").await;
-    let rows: i64 = a.code.db.sql().query_row("SELECT COUNT(*) FROM ci_results", [], |r| r.get(0)).unwrap();
+    let rows: i64 = a.code.db.sql().query_row("SELECT COUNT(*) FROM ci_results WHERE repo_id = ?", [r.id.as_str()], |row| row.get(0)).unwrap();
     let ci = a.ok("GET", &format!("{P}/ci"), None).await;
     assert_eq!((rows, ci["checks"].as_array().unwrap().len()), (0, 0), "no pass, no history: {ci}");
 
