@@ -1244,6 +1244,7 @@ impl Store {
         db.ensure_schema(crate::sinks::SCHEMA)?;
         crate::sinks::migrate(&db)?;
         db.ensure_schema(crate::event_subs::SCHEMA)?;
+        db.ensure_schema(crate::events_key::SCHEMA)?;
         db.ensure_schema(crate::upstreams::SCHEMA)?;
         db.ensure_schema(crate::recordings::SCHEMA)?;
         db.ensure_schema(elevations::SCHEMA)?;

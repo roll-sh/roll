@@ -9,6 +9,12 @@
 //! Both answer any origin (`Access-Control-Allow-Origin: *`, as the card's discovery rules require:
 //! a browser-based client or a crawler reads them, and they hold nothing per caller), with an
 //! `ETag` of their bytes and a 304 for a matching `If-None-Match`. Never `/v1/mcp` itself.
+//!
+//! The card's remote also carries MCP Events' webhook signing keys (SEP-3415, "Server identity":
+//! `extensionsInfo["io.modelcontextprotocol/events"].webhooks.signingKeys`, a JWK Set of Ed25519
+//! keys), so a receiver checks a delivery's `v1a,` against the origin it connects to. They rotate
+//! (roll_access::events_key), so the card is rebuilt from the store at most every [`KEYS_EVERY`]
+//! and its `ETag` changes with them; a key is on the card days before it signs.
 
 use axum::Router;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -16,15 +22,21 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use sha2::Digest;
 use serde_json::{Value, json};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 pub const CARD_TYPE: &str = "application/mcp-server-card+json";
 const CATALOG_TYPE: &str = "application/ai-catalog+json";
 const SCHEMA: &str = "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json";
+/// How long the card is served as built before the signing keys are read again: a key is
+/// published two days before it signs, so a card this old still names it.
+pub const KEYS_EVERY: Duration = Duration::from_secs(30);
 
-/// The card for a daemon whose API is at `api_url` and dashboard at `web_url`.
-pub fn card(api_url: &str, web_url: &str) -> Value {
+/// The card for a daemon whose API is at `api_url` and dashboard at `web_url`, with MCP Events'
+/// webhook signing keys (a JWK Set) when roll signs deliveries with one.
+pub fn card(api_url: &str, web_url: &str, signing_keys: Option<Value>) -> Value {
     let api = api_url.trim_end_matches('/');
-    json!({
+    let mut card = json!({
         "$schema": SCHEMA,
         "name": "sh.roll/roll",
         "version": env!("CARGO_PKG_VERSION"),
@@ -46,7 +58,12 @@ pub fn card(api_url: &str, web_url: &str) -> Value {
             }],
             "supportedProtocolVersions": crate::supported_versions(),
         }],
-    })
+    });
+    // On the remote for `/v1/mcp`, served from that same origin (the SEP's rule).
+    if let Some(keys) = signing_keys {
+        card["remotes"][0]["extensionsInfo"] = json!({ "io.modelcontextprotocol/events": { "webhooks": { "signingKeys": keys } } });
+    }
+    card
 }
 
 /// The AI Catalog for the API's domain: one entry, roll's card.
@@ -82,7 +99,8 @@ impl Doc {
         let mut res = if fresh { StatusCode::NOT_MODIFIED.into_response() } else { ([(header::CONTENT_TYPE, HeaderValue::from_static(self.kind))], self.body.clone()).into_response() };
         let h = res.headers_mut();
         h.insert(header::ETAG, self.etag.clone());
-        // The same for everyone, and it changes only with an upgrade.
+        // The same for everyone; it changes with an upgrade or a signing key's rotation, which
+        // publishes the next key two days before it signs.
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
         cors(h);
         res
@@ -104,10 +122,46 @@ async fn preflight() -> Response {
     res
 }
 
-/// The card's and the catalog's routes: public, merged in front of the gate.
-pub fn routes(api_url: &str, web_url: &str) -> Router {
-    let (card, catalog) = (Doc::new(&card(api_url, web_url), CARD_TYPE), Doc::new(&catalog(api_url), CATALOG_TYPE));
+/// The card as served: built once without a store, or from the store's signing keys and kept
+/// [`KEYS_EVERY`], so a request (a 304 too) is a lock and a tag compare.
+struct Live {
+    api: String,
+    web: String,
+    access: Option<Arc<roll_access::Access>>,
+    built: RwLock<Option<(Instant, Doc)>>,
+}
+
+impl Live {
+    async fn doc(self: &Arc<Self>) -> Doc {
+        if let Some((at, doc)) = self.built.read().unwrap_or_else(|p| p.into_inner()).as_ref()
+            && (self.access.is_none() || at.elapsed() < KEYS_EVERY)
+        {
+            return doc.clone();
+        }
+        let keys = match self.access.clone() {
+            None => Ok(None),
+            Some(a) => tokio::task::spawn_blocking(move || a.events_signing_keys()).await.unwrap_or_else(|e| Err(roll_access::Error::Internal(e.to_string()))),
+        };
+        let mut built = self.built.write().unwrap_or_else(|p| p.into_inner());
+        let doc = match (keys, built.take()) {
+            (Ok(keys), _) => Doc::new(&card(&self.api, &self.web, keys), CARD_TYPE),
+            // The store failed a moment: the card as it was, read again after a while.
+            (Err(e), was) => {
+                tracing::warn!(error = %e, "reading MCP Events' signing keys for the server card");
+                was.map_or_else(|| Doc::new(&card(&self.api, &self.web, None), CARD_TYPE), |(_, d)| d)
+            }
+        };
+        *built = Some((Instant::now(), doc.clone()));
+        doc
+    }
+}
+
+/// The card's and the catalog's routes: public, merged in front of the gate. `access` holds MCP
+/// Events' signing keys (rolld's; none in tests of the card alone).
+pub fn routes(api_url: &str, web_url: &str, access: Option<Arc<roll_access::Access>>) -> Router {
+    let live = Arc::new(Live { api: api_url.to_string(), web: web_url.to_string(), access, built: RwLock::new(None) });
+    let catalog = Doc::new(&catalog(api_url), CATALOG_TYPE);
     Router::new()
-        .route("/v1/mcp/server-card", get(move |h: HeaderMap| async move { card.answer(&h) }).options(preflight))
+        .route("/v1/mcp/server-card", get(move |h: HeaderMap| async move { live.doc().await.answer(&h) }).options(preflight))
         .route("/.well-known/ai-catalog.json", get(move |h: HeaderMap| async move { catalog.answer(&h) }).options(preflight))
 }
