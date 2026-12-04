@@ -6,6 +6,7 @@ import {
   connectLanding,
   gatewayApi,
   landingNotice,
+  registryUrl,
   withoutLanding,
   type ConnectOutcome,
   type OfferedItem,
@@ -14,7 +15,7 @@ import {
 } from "@/lib/mcp-gateway-api";
 import { workspaceApi, type WorkspaceProject } from "@/lib/workspace-api";
 import { manages } from "@/lib/workspace-members";
-import { btn, ErrorNote, Panel } from "../ui";
+import { btn, CopyButton, ErrorNote, Panel, useCopy } from "../ui";
 import { ActionChip, RegisterUpstream, UpstreamReview, type UpstreamHome } from "./mcp-upstream-admin";
 import { relative, usePoll } from "./shell";
 
@@ -88,6 +89,7 @@ export function McpServers({ admin }: { admin: boolean }) {
           Other MCP servers behind roll&apos;s. Their tools are listed to your agents beside roll&apos;s own, named after the server, and
           every call goes through your tokens&apos; rules, approvals and the audit log.
         </p>
+        {upstreams.length > 0 && <RegistryUrl />}
         {notice && (
           <p role="status" className="rise flex items-start gap-2 border-b border-line px-5 py-3 text-[13px]">
             {notice.ok ? <Check className="mt-0.5 size-4 shrink-0 text-ok" strokeWidth={1.5} /> : <Info className="mt-0.5 size-4 shrink-0 text-muted" strokeWidth={1.5} />}
@@ -121,6 +123,23 @@ export function McpServers({ admin }: { admin: boolean }) {
           ))}
         </ul>
       </Panel>
+    </div>
+  );
+}
+
+/** Where a person's clients read the servers they reach as an MCP Registry, with their roll token. */
+function RegistryUrl() {
+  const { copied, copy } = useCopy();
+  const url = registryUrl();
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line px-5 py-2.5 text-[12px]">
+      <span className="text-muted">Use as your MCP registry in Copilot or VS Code</span>
+      <span className="flex min-w-0 items-center gap-1 rounded-lg border border-line bg-bg px-2 py-1">
+        <code title={url} className="truncate font-mono text-[11px] text-muted">
+          {url}
+        </code>
+        <CopyButton id="registry" text={url} copied={copied} onCopy={copy} />
+      </span>
     </div>
   );
 }

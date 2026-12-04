@@ -473,8 +473,10 @@ Three ways, as the best products offer (the steps for each, and a sidecar agent:
   Install the driver with `tokenRequests[0].audience=<the API's URL>`, then the provider
   (`sdk/csi-provider/chart`, or `deploy/provider.yaml`): a DaemonSet that writes `roll.sock` into
   the driver's provider directory. It needs no Kubernetes permissions. A pod's token goes only to
-  an `https://` API (`-allow-http` for a cluster-local rolld), and `-api` (the chart's `apis`) pins
-  which APIs SecretProviderClasses may name; a mount, login and read together, takes 30 s at most.
+  an `https://` API (`-allow-http` for a cluster-local rolld). Which API is the provider's own
+  `-api` (required; the chart's `apiUrl` and `apis`): a class leaves `api` out or picks one of
+  them, never another URL; and only a token for roll's audience is sent (`-audience`, else the
+  API's URL), never one the driver minted for another provider (AWS's, Azure's, Vault's); a mount, login and read together, takes 30 s at most.
   `format: dotenv` quotes each value as every `.env` roll writes is ("Quoting" under `roll run`:
   the provider's Go port of `dotenv_value`, checked against the same table of cases), so a pod
   that sources the mounted file gets each value back, a certificate's line breaks included, and
