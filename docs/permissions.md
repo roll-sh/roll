@@ -1497,7 +1497,9 @@ type Approval = {
 - A product's second pair of eyes is a person's too: a catalogue row marked `session_only` (roll
   secrets' change-request review) is decided only from a person's signed-in session. Every token
   (their own, `roll login`'s `rlo_…`, an agent's, a workload's) gets 403 `needs_session` with the
-  dashboard page to do it in (`url`, which `roll` prints); the operator's token is unchanged.
+  dashboard page to do it in (`url`, which `roll` prints); the operator's token is unchanged. A call
+  through roll's MCP server is refused too, even on the person's own session: an agent would be
+  acting through their open session.
 - An approval not decided in its wait expires: 10 minutes, or what the policy says
   (`approval_wait_minutes`, 1 to 1,440, as Stripe's confirmations wait a day for agents nobody is
   watching), or an approval rule covering the request (`wait_minutes`; the shortest of those that
