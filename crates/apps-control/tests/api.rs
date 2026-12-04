@@ -1868,6 +1868,12 @@ async fn instances_are_replaced_on_a_schedule_one_at_a_time() {
     let second = running(&env);
     w.fake.age(&id, Duration::from_secs(7 * 3600));
     w.restart().await;
+    // The new process owns nothing yet: its keeper takes the service (it has a floor) on its
+    // first pass, as rolld's does at start, and only the owner loads live state.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !w.apps.owns(&id) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let creates = Fake::count(&w.fake.counts.creates);
     w.apps.load_live(&id, "production").await.unwrap();
     assert_eq!(running(&call(&w.api, "GET", &base, None).await.1), second, "adopted");
