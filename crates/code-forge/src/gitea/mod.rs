@@ -9,7 +9,7 @@ mod api;
 mod http;
 mod webhook;
 
-pub use webhook::{delivery_id, event_name, parse, parse_all, verify};
+pub use webhook::{delivery_id, event_name, parse, parse_all, repository_id, verify};
 
 use crate::draft::{ChangeDraft, DraftState, WorkItemDraft};
 use crate::error::ForgeError;
@@ -176,8 +176,12 @@ impl Forge for Client {
 
     /// The token itself, as the password; the name is ignored by both products (checked against
     /// Gitea 28.4 and Forgejo 17), so no call is spent finding the account's.
-    async fn git_credentials(&self, _repo: &RepoPath) -> Result<GitCredentials> {
-        Ok(GitCredentials { username: "roll".into(), password: self.token.clone() })
+    async fn git_credentials(&self, _repo: &RepoPath) -> Result<Option<GitCredentials>> {
+        Ok(Some(GitCredentials { username: "roll".into(), password: self.token.clone() }))
+    }
+
+    async fn change(&self, repo: &RepoPath, number: u64) -> Result<ChangeDraft> {
+        Client::change(self, repo, number).await
     }
 
     async fn branch_protected(&self, repo: &RepoPath, branch: &str) -> Result<Option<bool>> {

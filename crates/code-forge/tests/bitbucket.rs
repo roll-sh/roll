@@ -203,9 +203,9 @@ async fn a_repository_is_read_listed_and_found_by_uuid() {
 #[tokio::test]
 async fn git_authenticates_with_each_tokens_own_username() {
     let m = Mock::start().await;
-    let git = m.client(access_token()).git_credentials(&repo()).await.unwrap();
+    let git = m.client(access_token()).git_credentials(&repo()).await.unwrap().unwrap();
     assert_eq!((git.username.as_str(), git.password.expose()), ("x-token-auth", "ATCTT3xFfGN0-access"));
-    let git = m.client(api_token()).git_credentials(&repo()).await.unwrap();
+    let git = m.client(api_token()).git_credentials(&repo()).await.unwrap().unwrap();
     assert_eq!((git.username.as_str(), git.password.expose()), ("x-bitbucket-api-token-auth", "ATATT3xFfGF0-api"));
     for shown in [format!("{git:?}"), format!("{:?}", api_token()), format!("{:?}", m.client(api_token()))] {
         assert!(!shown.contains("ATATT3xFfGF0-api"), "{shown}");
@@ -460,7 +460,7 @@ fn deliveries_are_verified_by_their_signature() {
     let sha1 = vec![("X-Hub-Signature".to_string(), "sha1=0123".to_string())];
     assert!(bitbucket::verify(&Headers(&sha1), body, "It's a Secret to Everybody").is_err());
     assert!(bitbucket::verify(&Headers(&[]), body, "It's a Secret to Everybody").is_err());
-    assert_eq!(bitbucket::delivery_id(&Headers(&headers("repo:push"))), Some("afe4a6ae-6d8a-4e0b-9b6b-0b6f6b0e4b3c"));
+    assert_eq!(bitbucket::delivery_id(&Headers(&headers("repo:push")), b"").as_deref(), Some("afe4a6ae-6d8a-4e0b-9b6b-0b6f6b0e4b3c"));
 }
 
 #[test]

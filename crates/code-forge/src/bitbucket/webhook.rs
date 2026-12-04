@@ -27,8 +27,14 @@ pub const HOOK_EVENTS: [&str; 9] = [
 ];
 
 /// The delivery's id, for de-duplication: `X-Request-UUID`.
-pub fn delivery_id<'a>(headers: &Headers<'a>) -> Option<&'a str> {
-    headers.get("X-Request-UUID").map(str::trim).filter(|s| !s.is_empty())
+pub fn delivery_id(headers: &Headers, _body: &[u8]) -> Option<String> {
+    headers.get("X-Request-UUID").map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// The repository a delivery is about: its `{uuid}`, as [`crate::RemoteRepo::id`] has it.
+pub fn repository_id(_headers: &Headers, body: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    v["repository"]["uuid"].as_str().map(str::to_owned)
 }
 
 /// Check `X-Hub-Signature` against `secret`, in constant time. A hook without a secret sends no

@@ -187,6 +187,7 @@ fn mr(number: u64, branch: &str, sha: &str, fork: Option<&str>) -> ChangeDraft {
         url: Some(format!("https://gitlab.example/acme/app/-/merge_requests/{number}")),
         author: Some("ada".into()),
         fork: fork.map(str::to_string),
+        outside: false,
         head_clone_url: None,
         labels: vec![],
     }

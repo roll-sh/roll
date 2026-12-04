@@ -78,11 +78,12 @@ only. An open local daemon (no `ROLL_CODE_TOKEN`) allows them by default.
 | GitLab | `https://gitlab.com`, or your server | a personal, group or project access token (`scheme: access`), or an OAuth token (`oauth`) | `api` | yes | yes | yes |
 | Bitbucket Cloud | `https://bitbucket.org` | an access token (`access`), or an API token with your email as `username` (`api`); `workspace` | repositories read and write, pull requests read and write, webhooks | no (removed from Bitbucket Cloud) | yes | yes |
 | Gitea, Forgejo, Codeberg | your server (`https://codeberg.org` for Codeberg) | an access token | `write:repository`, `write:issue` | yes | yes | yes |
-| Azure DevOps | `https://dev.azure.com` | a personal access token | Code (read, write and status), Service Hooks (read, write) | no | yes | yes |
+| Azure DevOps | `https://dev.azure.com/<organization>` | a personal access token (`pat`), or a Microsoft Entra token (`entra`) | Code (read, write and status), Service Hooks (read, write) | no | yes | yes |
 | Any git remote | the remote's URL | none, or a username and token sent as HTTP Basic | push access to the default branch | no | no (polled) | no |
 
-The host modules (`crates/code-forge/src/<host>/`) document their own details in
-`docs/code/hosts/<host>.md`.
+Each host's own details (token scopes, what its webhooks send, what it can't do) are in
+[gitlab.md](hosts/gitlab.md), [bitbucket.md](hosts/bitbucket.md), [gitea.md](hosts/gitea.md)
+and [azure.md](hosts/azure.md).
 
 ### What roll needs from a host
 

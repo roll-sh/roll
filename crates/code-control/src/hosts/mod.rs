@@ -349,7 +349,7 @@ pub(crate) fn forge_error(e: code_forge::ForgeError) -> Error {
     match e {
         F::NotFound => Error::NotFound("the repository on the host (or the credentials can't see it)".into()),
         F::Unauthorized => Error::Unprocessable("the host refused the credentials".into()),
-        F::Unavailable(_) | F::Unsupported { .. } | F::Invalid(_) => Error::Unprocessable(e.to_string()),
+        F::Unsupported { .. } | F::Invalid(_) => Error::Unprocessable(e.to_string()),
         F::Refused { .. } => Error::Unprocessable(e.to_string()),
         F::RateLimited { .. } | F::Transient(_) => Error::Internal(anyhow::Error::new(e)),
     }
@@ -541,7 +541,7 @@ pub fn kinds() -> serde_json::Value {
                 "connect": if k == HostKind::GitHub { "app" } else if k == HostKind::Git { "remote" } else { "token" },
                 "default_base_url": k.default_base_url(),
                 "needs_base_url": k.default_base_url().is_none() && k != HostKind::Git,
-                "needs_username": k.needs_username(),
+                "needs_workspace": k.needs_workspace(),
                 "features": code_forge::features(k),
             })
         })

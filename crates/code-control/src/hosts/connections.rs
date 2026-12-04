@@ -184,19 +184,16 @@ impl Code {
                 _ => "a plain git remote's login goes with the repo (source.git when creating it)".into(),
             }));
         }
-        if !code_forge::available(kind) && self.hosts.connector.read().is_none() {
-            return Err(Error::Unprocessable(format!("roll can't connect to {} yet", kind.display())));
-        }
         let base = match s("base_url").or(kind.default_base_url()) {
             Some(b) => self.check_host_url(b)?.as_str().trim_end_matches('/').to_string(),
-            None => return Err(Error::Invalid(format!("{} needs base_url: your server's address", kind.display()))),
+            None => return Err(Error::Invalid(format!("{} needs base_url: {}", kind.display(), if kind == HostKind::Azure { "https://dev.azure.com/<organization>" } else { "your server's address" }))),
         };
         let token = s("token").ok_or_else(|| Error::Invalid("token is required".into()))?;
         let username = s("username").map(str::to_string);
         let scheme = s("scheme").map(|v| v.to_ascii_lowercase()).filter(|v| v.len() <= 20);
         let workspace = s("workspace").map(|v| v.chars().take(200).collect::<String>());
-        if kind.needs_username() && username.is_none() {
-            return Err(Error::Invalid(format!("{} needs username next to the token", kind.display())));
+        if kind.needs_workspace() && workspace.is_none() {
+            return Err(Error::Invalid(format!("{} needs workspace: the one whose repositories it reaches", kind.display())));
         }
         let label = s("label").map(|l| l.chars().take(100).collect::<String>());
         let sealer = sealer(self)?;

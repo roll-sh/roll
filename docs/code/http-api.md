@@ -1317,7 +1317,7 @@ DevOps, or any git remote. docs/code/hosts.md says what connecting does.
 
 ```
 GET    /v1/code/hosts → {hosts: [{kind, name, available /* this server can connect to it */, connect: "app" | "token" | "remote",
-                                  default_base_url: string | null, needs_base_url, needs_username,
+                                  default_base_url: string | null, needs_base_url, needs_workspace,
                                   features: {issues, changes, hooks, statuses, listing}}]}   anyone
 
 # An owner's connections to hosts: who manages the owner (Code::manages: its own token or sign-in,
@@ -1326,11 +1326,12 @@ GET    /v1/code/hosts → {hosts: [{kind, name, available /* this server can con
 Connection = {id /* hc_… */, kind, base_url, scheme: string | null, username: string | null, workspace: string | null,
               label: string | null, created_by: string | null, created_at, repos: string[] /* owner/name connected through it (in lists) */}
 GET    /v1/code/owners/{owner}/hosts → {connections: Connection[]}
-POST   /v1/code/owners/{owner}/hosts {kind, base_url? /* default the host's public one; required for gitea */, token,
-       scheme? /* how the host takes the token, its own words: gitlab access | oauth, bitbucket access | api */,
-       username? /* or email: required for bitbucket */, workspace? /* bitbucket */, label?} → 201 Connection
-       made only once the host takes the token (one page of the repositories it reaches); 422 the host refused it, or roll
-       can't connect to that host yet; 400 github (roll's App) or git (a plain remote's login goes with the repo)
+POST   /v1/code/owners/{owner}/hosts {kind, base_url? /* default the host's public one; required for gitea, and for azure
+       (https://dev.azure.com/<organization>) */, token,
+       scheme? /* how the host takes the token, its own words: gitlab access | oauth, bitbucket access | api, azure pat | entra */,
+       username? /* a bitbucket API token's account email */, workspace? /* required for bitbucket */, label?} → 201 Connection
+       made only once the host takes the token (one page of the repositories it reaches); 422 the host refused it;
+       400 github (roll's App) or git (a plain remote's login goes with the repo), or what the host needs is missing
 DELETE /v1/code/owners/{owner}/hosts/{id} → 204   the token is forgotten; repos connected through it stay, disconnected
        (remote.connected false, the mirror paused) until connected again
 GET    /v1/code/owners/{owner}/hosts/{id}/repos?search=&cursor=&limit= → {repos: [{path, id, description, private, archived,

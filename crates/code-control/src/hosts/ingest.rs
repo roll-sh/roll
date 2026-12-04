@@ -196,14 +196,15 @@ async fn changeset_for(code: &Code, side: &dyn Side, r: &RepoRow, sha: &str) -> 
     code.store.changeset_of_git(&r.id, &oid)?.ok_or_else(|| Error::NotFound(format!("commit {sha}")))
 }
 
-/// A merge request's head: what fetching it brought in is the fork's when it's a fork's (MCP's
-/// lockdown), every commit of it, not just the head.
+/// A merge request's head: what fetching it brought in is outside code when it's a fork's (or
+/// otherwise outside, [`ChangeDraft::outside`]: MCP's lockdown), every commit of it, not just
+/// the head.
 async fn change_changeset(code: &Code, side: &dyn Side, r: &RepoRow, d: &ChangeDraft) -> Result<ChangesetId> {
     let oid = oid_hex(&d.head_sha).ok_or_else(|| Error::Invalid(format!("bad commit id {}", d.head_sha)))?;
     if code.store.changeset_of_git(&r.id, &oid)?.is_none() {
         let ep = side.change_endpoint(code, d).await?;
         let new = ensure_commits_from(code, side.git(), r, &ep, std::slice::from_ref(&d.head_sha)).await?;
-        if d.fork.is_some() {
+        if d.fork.is_some() || d.outside {
             code.db.mark_outside(&r.id, &new)?;
         }
     }
@@ -315,7 +316,9 @@ pub(crate) async fn upsert_change(code: &Code, side: &dyn Side, r: &RepoRow, d: 
     if d.base_ref != r.default_branch {
         return Ok(());
     }
-    let same_repo = d.fork.is_none();
+    // A fork's, or outside code pushed to the repository itself (AGit flow), is someone's who may
+    // not be able to push: untrusted, and it adopts no branch.
+    let same_repo = d.fork.is_none() && !d.outside;
     let existing = match change_by_number(code, &r.id, d.number)? {
         Some(id) => code.db.change(&id)?,
         None if same_repo => code.db.change_by_branch(&r.id, &d.head_ref)?,

@@ -188,6 +188,7 @@ impl PullRequest {
             url: self.links.html(),
             author: self.author.as_ref().and_then(Account::id),
             fork,
+            outside: false,
             head_clone_url,
             // Bitbucket pull requests have no labels.
             labels: Vec::new(),

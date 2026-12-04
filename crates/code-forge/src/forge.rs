@@ -137,8 +137,8 @@ pub struct Login {
     /// `PRIVATE-TOKEN`, or `oauth`, a Bearer; Bitbucket: `access` or `api`). `None`: the host's
     /// usual kind of token.
     pub scheme: Option<String>,
-    /// The account's username or email, where the host needs one next to the token
-    /// ([`HostKind::needs_username`]).
+    /// The account's username or email, where the host needs one next to the token (a
+    /// Bitbucket API token's email).
     pub username: Option<String>,
     pub token: Secret,
     /// The host's grouping a connection is to, where the host needs one (Bitbucket's workspace).

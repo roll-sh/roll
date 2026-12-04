@@ -91,6 +91,11 @@ struct Envelope {
     resource: Value,
 }
 
+/// The repository a delivery is about: its GUID, as [`crate::RemoteRepo::id`] has it.
+pub fn repository_id(_headers: &Headers, body: &[u8]) -> Option<String> {
+    delivery(body).and_then(|d| d.repository_id)
+}
+
 /// The delivery's unique id, the same on every retry of it: the event's `id` (as
 /// [`delivery`] gives it).
 pub fn delivery_id(_headers: &Headers, body: &[u8]) -> Option<String> {

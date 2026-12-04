@@ -121,7 +121,8 @@ export interface HostInfo {
   connect: "app" | "token" | "remote";
   default_base_url: string | null;
   needs_base_url: boolean;
-  needs_username: boolean;
+  /** Bitbucket: the workspace a connection reaches. */
+  needs_workspace: boolean;
   features: HostFeatures;
 }
 

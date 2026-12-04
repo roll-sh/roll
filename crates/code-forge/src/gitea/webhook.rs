@@ -46,6 +46,12 @@ pub fn verify(headers: &Headers, body: &[u8], secret: &str) -> Result<()> {
 /// The delivery's unique id (`X-Forgejo-Delivery`, else `X-Gitea-Delivery`: the same UUID),
 /// for de-duplicating. The host's retries and a redelivery from the hook's page keep it; the
 /// body has no id of its own.
+/// The repository a delivery is about: its numeric id, as [`crate::RemoteRepo::id`] has it.
+pub fn repository_id(_headers: &Headers, body: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    v["repository"]["id"].as_u64().map(|id| id.to_string())
+}
+
 pub fn delivery_id(headers: &Headers, _body: &[u8]) -> Option<String> {
     headers.get("X-Forgejo-Delivery").or_else(|| headers.get("X-Gitea-Delivery")).map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned)
 }

@@ -16,7 +16,7 @@ mod api;
 mod model;
 mod webhook;
 
-pub use webhook::{delivery_id, parse, parse_all, sign, verify, HOOK_EVENTS};
+pub use webhook::{delivery_id, parse, parse_all, repository_id, sign, verify, HOOK_EVENTS};
 
 use crate::draft::ChangeDraft;
 use crate::error::ForgeError;
@@ -283,8 +283,12 @@ impl Forge for Client {
         Ok(Page { items: rows.iter().map(|r| r.remote(None)).collect(), next: self.follow(next) })
     }
 
-    async fn git_credentials(&self, _repo: &RepoPath) -> Result<GitCredentials> {
-        Ok(GitCredentials { username: self.credentials.git_username().into(), password: self.credentials.token().clone() })
+    async fn git_credentials(&self, _repo: &RepoPath) -> Result<Option<GitCredentials>> {
+        Ok(Some(GitCredentials { username: self.credentials.git_username().into(), password: self.credentials.token().clone() }))
+    }
+
+    async fn change(&self, repo: &RepoPath, number: u64) -> Result<ChangeDraft> {
+        Client::change(self, repo, number).await
     }
 
     async fn branch_protected(&self, repo: &RepoPath, branch: &str) -> Result<Option<bool>> {

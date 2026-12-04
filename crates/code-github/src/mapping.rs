@@ -61,6 +61,7 @@ pub fn pull_request_draft(pr: &PullRequest) -> ChangeDraft {
         head_clone_url: head_repo.and_then(|r| r.clone_url.clone()),
         labels: pr.labels.iter().map(|l| l.name.clone()).collect(),
         fork,
+        outside: false,
     }
 }
 

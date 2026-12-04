@@ -72,6 +72,12 @@ GET /v1/code/github/me/repos                                                    
 GET /v1/code/github/callback                                                    a person's GitHub authorization: GitHub's redirect, in a browser
 GET /v1/code/github/setup                                                       GitHub's redirect after an App install, in a browser
 POST /v1/code/github/webhook                                                    GitHub's own deliveries, signed by GitHub
+GET /v1/code/hosts                                                              the dashboard's connect flow: which hosts roll connects to
+POST /v1/code/hosts/hooks/{repo}                                                a host's own deliveries, verified with the repo's secret
+GET /v1/code/owners/{owner}/hosts                                               a person's: an owner's host connections (their tokens)
+POST /v1/code/owners/{owner}/hosts                                              a credential: a host token, a person's to give
+DELETE /v1/code/owners/{owner}/hosts/{id}                                       a person's: an owner's host connections (their tokens)
+GET /v1/code/owners/{owner}/hosts/{id}/repos                                    a person's: the picker for connecting a repo with their token
 GET /v1/code/health                                                             the operator's health probe
 GET /v1/code/linear/oauth/callback                                              a person's: connecting Linear is OAuth in a browser
 POST /v1/code/linear/webhook                                                    Linear's own deliveries, signed by Linear

@@ -1030,7 +1030,7 @@ code, and a plain git remote through `code_forge::git`.
 | a webhook that doesn't verify is refused before it's read; one delivered twice is handled once; removing the connection disconnects the repo and its hook | `hosts.rs::a_webhook_must_verify_and_counts_once` |
 | a check becomes a commit status, retried while the host is down; a landing is mirrored as a fast-forward and its merge request commented on and closed | `hosts.rs::a_landing_is_mirrored_and_reported_through_an_outage` |
 | a plain git remote: its `HEAD` is the default branch, imported, then a push on it is brought in by the reconcile (no webhooks) | `hosts.rs::a_plain_remote_is_imported_and_polled` |
-| a plain remote's clone URL from its path, bad paths refused; deliveries known by their id or their body; hosts not wired in say so | `code-forge/src/git.rs::a_path_becomes_the_clone_url`, `code-forge/src/connect.rs::a_delivery_is_known_by_its_id_or_its_body`, `code-forge/src/connect.rs::hosts_not_wired_in_say_so` |
+| a plain remote's clone URL from its path, bad paths refused; deliveries known by their id or their body; a login becomes each host's client | `code-forge/src/git.rs::a_path_becomes_the_clone_url`, `code-forge/src/connect.rs::a_delivery_is_known_by_its_id_or_its_body`, `code-forge/src/connect.rs::a_login_becomes_each_hosts_client` |
 
 ## Webhooks and commit statuses (`code-control/tests/webhooks.rs`)
 
