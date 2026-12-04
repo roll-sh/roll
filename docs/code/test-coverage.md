@@ -2129,7 +2129,7 @@ holding a tiny ACP agent that answers `initialize`.
 | --- | --- | --- |
 | landing throughput: 40,000 changes, 64 agents, hot-file overlap (release; `pnpm test:code --stress` runs it) | `code-store/tests/throughput.rs::land_40k_merges` | 2026-10-22, 16-core host shared with other builds (load 6–11): tmpfs 883–911 merges/s, real disk (SATA SSD RAID 0) 448–496 merges/s, with every landing fsynced before it's acknowledged (architecture.md, "Landing") |
 | first codebase-index build of a 50,000-file repo, streamed and committed 200 files at a time (release, `CODE_INDEX_SCALE_N=50000`, run under a 2 GB memory limit) | `index_scale.rs::a_big_first_build_is_streamed_and_bounded` | 120 s (417 files/s) on real disk; peak RSS grew 51 MB (207 → 258 MB); 500,000 symbols, 12.4 M trigram postings. `pnpm test:code` runs 600 files |
-| a check cold (a container of its own) against warm (a runner), interleaved; docs/code/ci.md, "Measured" | `code-preview/tests/docker.rs::measure_cold_and_warm` (ignored) | 2026-12-04, ai-server at load 50–62: first output 874 → 314 ms (medians); 20 checks on successive changesets 34.9 → 10.4 s |
+| a check cold (a container of its own) against warm (a runner), interleaved; docs/code/ci.md, "Measured" | `code-preview/tests/docker.rs::measure_cold_and_warm` (ignored) | 2026-12-04, ai-server at load 45–51: first output 612 → 120 ms (medians); 20 checks on successive changesets 38.6 → 8.2 s |
 | 2,000 changes through the merge queue with 2% culprits (`CODE_QUEUE_N`) | `queue.rs::throughput_with_culprits` | every other change lands once, in order, on a linear main |
 
 ## Not covered by automated tests
