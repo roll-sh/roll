@@ -10635,6 +10635,115 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Bulk writes, round 35: a bulk DELETE's scan reads its rows in place; the remaining DELETE by part, the index files' dead runs designed (agent 351)
+
+`cand/a351-10`: one code commit on origin's `64d598436d` and this section, measured on `cdd0d646a4`
+and on `2f8e3a6346` (`cand/a351-9` landed); the commits since (agent 362's index builds and
+hashed aggregation) touch none of its code. BENCH
+"Bulk writes, round 35" has the tables.
+
+**Where the DELETE goes now** (plain dist on `cand/a351-9`, `prof4.sh`, G user instructions, 4.40 in
+all):
+- **The statement's thread: 2.12.**
+  - Reading 1M rows from two sources: 0.90, `zip_rows` 0.43 of it.
+  - The filter: 0.27.
+  - The deletion entries: 0.47 (`SstWriter::add_from` for the runs 0.21).
+  - Row locks: 0.14.
+  - The rest: about 0.34.
+- **The background: 2.28.**
+  - Marking the two index files: 0.81.
+  - The rewrite: about 1.0 (LZ4 0.44, its writer 0.29, its filter 0.14, `Out::row` 0.09).
+  - The rest: about 0.45.
+
+No single part of the statement is above a fifth of it.
+
+**Built** (meaning and stored bytes unchanged):
+- `ScanNode::each_keyed`, a bulk DELETE's scan, borrows each row from the store's batch instead of
+  moving the 104-byte `RowBatch` out and back for every row. The filter is decided on the stored
+  values by the scan's kernel, made once before the loop (`kfilter_made`), with no
+  `filter_kernel` call a row. Only a row that way can't decide is taken out for `emit`, as before.
+- `StoredCmps::passes_ints` calls its general fallback (a row with another value than an
+  integer) out of line (`passes_other`, cold). Inlined, the fallback had given it a 568-byte stack
+  frame, set up for every row.
+- `sst::varint_len`, the size of a varint in every writer's block-size estimate (`raw1`,
+  three a row), returns 1 at once below 128. That is the case for nearly every key and value
+  length.
+
+**Results** (plain dist, lane C; b13 = `cdd0d646a4`, cand/a351-9 before it landed, n30 = the
+candidate on it; b14 / n31 on `2f8e3a6346`, its rebase):
+- **The bulk script.**
+  - The DELETE with its compaction: 4.409 → 4.182 G (−5.1%), the same in six runs an arm. The
+    statement's thread 2.12 → 1.91 G: the filter 0.27 → 0.17, the scan 0.90 → 0.81.
+  - The UPDATE: 12.175 → 12.153 (−0.2%). The count after: level.
+  - Every other step of the whole script level or lower (index builds −1.2/−1.3%, the loads
+    −0.5%). The whole script 67.727 → 67.189 (−0.8%).
+  - Rows, sums, ctid hashes and the script's peak: equal.
+  - The DELETE statement at like load (0.2–1.5 foreign cores): 0.47–0.51 s against 0.50–0.59 s.
+- **TPC-H SF 0.1:** the 22 plans equal to the text and the costs. The 22 once, three runs an arm
+  interleaved: 12.1558 → 12.1572 (+0.01%). Hashes equal.
+- **On `2f8e3a6346`** (b14 / n31, both orders): the same, DELETE 4.409 → 4.182 and UPDATE
+  12.177 → 12.155. TPC-H's 22, three runs an arm interleaved: 12.0990 → 12.0932 (−0.05%),
+  hashes and plans equal.
+
+Verification:
+- Debug: `stored_filters`, `big_tables bulk_delete`, `crash_bulk kill_` and `crash_random
+  power_cut_at_every_point`, all ok.
+- `tools/quick-check.sh` (`QC_CHECKED=1`, `QC_TESTS="big_tables crash_bulk storage_linked_gc
+  disk_full"`) on the candidate on `64d598436d`: 491 tests in 26 binaries, the checked build too,
+  crash seeds 1-3 and both power-cut tests, regress 51,148 / 51,150, isolation 1,647 / 1,648,
+  pg_dump_tap 14,609: all ok (and on `2f8e3a6346` before the rebase).
+
+**The index files' dead runs: designed, not built** (the coordinator's item 2; a format change, so the user's view
+too). A bulk DELETE's compaction marks every deleted index entry in the index's L1 file:
+- What it does: it finds each key's block, decompresses it, seeks and sets a bit. That is 0.81 G
+  here, about 1,600 instructions an entry.
+- The design: keep the deletion runs themselves as the file's dead list (`SstMeta.dead_runs`,
+  at most 4) and apply them when a block loads (`block_with`, where dead-entry sets apply now).
+  An entry is dropped when a run holds a deletion of its key at or after its version. The filtered
+  block is cached as now.
+- Format: one manifest field and manifest format 6, which builds reading 5 refuse, as
+  `DEAD_FORMAT` did for dead-entry sets. No block or footer change: the runs are the commit's
+  run files, fsynced before the commit was acknowledged.
+- Costs:
+  - about +3–5k instructions for each cold load of such a file's block (+10–20%)
+  - nothing on cached blocks
+  - 4–6 MB of run files here until the files are written again, against 250 KB of sets
+- Crash: one atomic manifest write attaches the runs, as a set is named today, and the orphan
+  cleanup keeps the files a list names.
+- Compaction:
+  - merges apply the runs through `block_with`
+  - block copies skip a block a run has keys in
+  - the reclaim counts the runs' entries as dead
+- Saves: about −0.8 G of the DELETE (4.2 → about 3.4 G plain).
+- Sites:
+  - `block_with`
+  - `raw_block`'s callers
+  - `Copies` / `copy_blocks`
+  - `reclaimable`, `live_entries`, `deletions_due`
+  - `SstReader::open`
+  - `write_manifest`
+  - the orphan cleanup
+  - `mark_dead`
+
+**The rewrite after LZ4** (the coordinator's item 3, numbers only): about 1.0 G for 750,000 rows.
+- LZ4: 0.44. `lz4_flex` has no faster setting at equal bytes.
+- The writer: 0.29. This candidate's `varint_len` takes a part.
+- The filter: 0.14. Carrying the base L1 file's filter isn't safe on its own: a kept row whose
+  newest version is in an L0 base file may be a key the L1 file never had, and the filter would
+  then miss it. The safe form copies the L1 file's filter and sets bits for the rows kept from L0.
+  It saves the bits of rows kept from L1 only: a third here (250,000 of 750,000), about −0.05 G.
+  Dropped with the coordinator (`cand/a351-11`, approved as the plain carry before the false
+  negative was seen): about 1% of the step, for a filter that keeps the deleted keys and a carry
+  path of its own.
+- `Out::row`: 0.09.
+
+About 0.1 G is left there at equal bytes.
+
+**Left:**
+- The dead runs, if approved (−0.8 G).
+- The scan's two sources (`zip_rows` 0.43 G, 285 instructions an entry).
+- The deletion runs' writer (0.21 G).
+
 ## Bulk writes, round 34: the bulk DELETE's rewrite written with LZ4; cand/a351-8's shipped pair (agent 351)
 
 `cand/a351-9`: one code commit on origin's `81ea4461b1` and this section, measured on `c46873e1fd`

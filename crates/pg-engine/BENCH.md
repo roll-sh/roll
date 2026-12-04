@@ -2062,6 +2062,48 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Bulk writes, round 35: a bulk DELETE's scan reads its rows in place (2026-12-04, agent 351)
+
+HANDOFF "Bulk writes, round 35" has what changed and why. Lane C, `~/.cache/a351/bench`. Plain dist
+builds:
+- **b13**: `cdd0d646a4` (cand/a351-9 before it landed), sha256 `dbbd3a26...`.
+- **n30**: the candidate on it, `fc68f2e5...`.
+- **b14**: origin's `2f8e3a6346`, `8511caa9...`.
+- **n31**: the candidate handed in, `dec0216b...`.
+
+### The bulk script (both orders)
+
+| | b13 | n30 | % | b14 | n31 | % |
+|---|---:|---:|---:|---:|---:|---:|
+| UPDATE half | 12.175-12.176 | 12.153-12.154 | -0.18 | 12.177 | 12.155 | -0.18 |
+| **DELETE a quarter, with its compaction** | **4.409** | **4.182** | **-5.15** | **4.409** | **4.182** | **-5.15** |
+| of it the statement's thread (profile) | 2.12 | 1.91 | -10 | | | |
+| count after | 0.347-0.348 | 0.347-0.348 | | 0.349 | 0.349 | |
+| the whole script (one run an arm) | 67.727 | 67.189 | -0.79 | | | |
+
+Six runs of the DELETE an arm on b13 / n30 (both orders, two holds): 4.409 and 4.182 every time.
+The DELETE statement at like foreign load (0.2-1.5 cores): n30 0.47-0.51 s, b13 0.50-0.59 s.
+The whole script's other steps, b13 / n30: copy_in -0.5%, create_index -1.2%, create_unique_index
+-1.3%, insert_select -0.7%, copy_pk -0.5%, copy_sx -0.5%, the rest level. Rows, sums, ctid hashes
+and the script's peak are equal.
+
+TPC-H SF 0.1's 22 once, three runs an arm interleaved, hashes equal, plans 22 / 22 equal:
+- b13 12.1478 / 12.1539 / 12.1656 against n30 12.1560 / 12.1637 / 12.1519 (+0.01%).
+- b14 12.1097 / 12.0922 / 12.0952 against n31 12.0900 / 12.0942 / 12.0953 (-0.05%).
+
+### The DELETE by part (prof4, G)
+
+| | b13 statement | n30 statement |
+|---|---:|---:|
+| reading the rows (two sources) | 0.90 | 0.81 |
+| the filter | 0.27 | 0.17 |
+| the deletion entries | 0.47 | 0.45 |
+| row locks | 0.14 | 0.14 |
+| the rest | 0.34 | 0.34 |
+
+The background, on b13: marking the index files 0.81; the rewrite about 1.0 (LZ4 0.44, the writer
+0.29, the filter 0.14, `Out::row` 0.09); the rest about 0.45.
+
 ## Bulk writes, round 34: the bulk DELETE's rewrite written with LZ4 (2026-12-03, agent 351)
 
 HANDOFF "Bulk writes, round 34" has what changed and why. Lane C, `~/.cache/a351/bench` (`dpair.sh`,
