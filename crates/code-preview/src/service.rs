@@ -1,25 +1,28 @@
 //! What triggers checks and previews.
 //!
-//! - **Changes**: every new head of an open change runs the repo's checks against that head.
+//! - **Changes**: every new head of an open change runs the repo's checks against that head, as
+//!   roll CI decides them (`code_control::ci`, docs/code/ci-decisions.md: skipped when nothing
+//!   they read changed, a pass on the same inputs reused, left to a later stage by history).
 //!   Results land on the change, and a result for a head the change has moved past is dropped.
 //!   With `[preview] auto`, the change also gets a preview, which sleeps until visited.
 //! - **Post-merge**: landings on a repo's default branch run its checks on the new head. While a
 //!   run is going, later landings coalesce into one more run on the latest head, so a repo
 //!   landing thousands of changes an hour runs checks back to back, not thousands of times. A
-//!   failure opens one `broken-main` work item (P0) for an agent to pick up. The item closes
-//!   itself when checks pass again, unless an agent already claimed it.
+//!   tree the merge queue (or a change's head) already passed isn't run again. A failure opens
+//!   one `broken-main` work item (P0) for an agent to pick up. The item closes itself when checks
+//!   pass again, unless an agent already claimed it.
 //! - A change that lands or closes loses its preview (and its data branches).
 
 use crate::config::{FILE, RollToml};
-use futures::future::join_all;
 use code_control::Code;
+use code_control::ci::{Job, Stage};
 use code_control::broken::Source;
 use code_control::Runner;
 use code_control::cluster::RepoOwnership;
 use code_control::model::{Change, ChangeState, Check, CheckStatus, RepoRow};
 use code_store::{ChangesetId, Landed};
 use parking_lot::Mutex;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -194,8 +197,8 @@ impl Service {
         if !self.code.owns_repo(&c.repo_id) {
             return;
         }
-        let body = json!({ "name": k.name, "status": k.status.as_str(), "source": "runner", "url": k.url, "summary": k.summary, "head": head });
-        match self.code.report_check(&c, &body) {
+        let k = Check { source: "runner".into(), ..k.clone() };
+        match self.code.put_check(&c, Some(head), &k) {
             // The change moved on while the check ran: its result is for an old head.
             Ok(_) | Err(code_control::Error::Conflict(_)) => {}
             Err(e) => warn!(change = %id, check = %k.name, error = %e, "recording a check"),
@@ -206,16 +209,9 @@ impl Service {
         let Some(c) = self.current(id, head) else { return Ok(()) };
         let r = self.code.repo_by_id(&c.repo_id)?;
         let cs = self.code.store.resolve_or_404(&r.id, head)?;
-        // Most trees have no roll.toml: don't materialize them.
-        if self.code.store.entry(&r.id, &cs, FILE)?.is_none() {
-            return Ok(());
-        }
-        let tree = self.code.checkout(&r.id, &cs).await?;
-        self.check_change_in(&r, &c, head, tree.path()).await
-    }
-
-    async fn check_change_in(self: &Arc<Self>, r: &RepoRow, c: &Change, head: &str, dir: &std::path::Path) -> anyhow::Result<()> {
-        if let Ok(Some(RollToml { preview: Some(p), .. })) = RollToml::load(dir)
+        // Most trees have no roll.toml.
+        let Some(file) = self.code.store.read_file(&r.id, &cs, FILE).await? else { return Ok(()) };
+        if let Ok(RollToml { preview: Some(p), .. }) = RollToml::parse(&String::from_utf8_lossy(&file.data))
             && p.auto
             && self.code.previews.read().is_some()
         {
@@ -227,29 +223,12 @@ impl Service {
                 }
             });
         }
-        let plan = self.runner.plan(r, dir).await?;
-        for k in &plan {
-            self.report(&c.id, head, k);
-        }
-        // The runner's slots bound how many actually run at once.
-        let runs = plan.into_iter().filter(|k| k.status == CheckStatus::Queued).map(|k| {
-            let this = self.clone();
-            let (r, c, dir, head) = (r.clone(), c.clone(), dir.to_path_buf(), head.to_string());
-            async move {
-                // Revised or landed while queued: this head doesn't matter any more.
-                if this.current(&c.id, &head).is_none() {
-                    return;
-                }
-                let running = Check { status: CheckStatus::Running, ..k.clone() };
-                this.report(&c.id, &head, &running);
-                let done = match this.runner.run(&r, Some(&c), &dir, &k).await {
-                    Ok(done) => done,
-                    Err(e) => Check { status: CheckStatus::Failure, summary: Some(format!("the runner failed: {e:#}")), ..k },
-                };
-                this.report(&c.id, &head, &done);
-            }
-        });
-        join_all(runs).await;
+        let settings = self.code.settings(&r).await;
+        // A fork's head (approved to run) neither reads nor keeps passes.
+        let job = Job { repo: &r, settings: &settings, stage: Stage::Change, cs, trusted: c.trusted && !c.outside, change: Some(&c), base: None, only: None };
+        let live = || self.current(&c.id, head).is_some();
+        let report = |k: &Check| self.report(&c.id, head, k);
+        self.code.ci_check(&job, &*self.runner, &live, &report).await?;
         Ok(())
     }
 
@@ -296,29 +275,11 @@ impl Service {
     }
 
     async fn check_main(&self, repo_id: &str, cs: ChangesetId) -> anyhow::Result<()> {
-        if self.code.store.entry(repo_id, &cs, FILE)?.is_none() {
-            return Ok(());
-        }
         let r = self.code.repo_by_id(repo_id)?;
-        let tree = self.code.checkout(repo_id, &cs).await?;
-        let dir = tree.path().to_path_buf();
-        let plan = self.runner.plan(&r, &dir).await;
-        let results = match plan {
-            Ok(plan) => {
-                let runs = plan.into_iter().map(|k| {
-                    let (r, dir) = (&r, &dir);
-                    async move {
-                        if k.status != CheckStatus::Queued {
-                            return k;
-                        }
-                        match self.runner.run(r, None, dir, &k).await {
-                            Ok(done) => done,
-                            Err(e) => Check { status: CheckStatus::Failure, summary: Some(format!("the runner failed: {e:#}")), ..k },
-                        }
-                    }
-                });
-                join_all(runs).await
-            }
+        let settings = self.code.settings(&r).await;
+        let job = Job { repo: &r, settings: &settings, stage: Stage::Main, cs, trusted: true, change: None, base: None, only: None };
+        let results = match self.code.ci_check(&job, &*self.runner, &|| true, &|_| {}).await {
+            Ok(results) => results,
             Err(e) => vec![Check {
                 name: FILE.into(),
                 status: CheckStatus::Failure,
@@ -327,9 +288,9 @@ impl Service {
                 summary: Some(format!("{e:#}")),
                 started_at: None,
                 finished_at: None,
+                decision: None,
             }],
         };
-        drop(tree);
         self.after_main(&r, &cs, &results).await
     }
 

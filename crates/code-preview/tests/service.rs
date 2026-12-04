@@ -35,7 +35,7 @@ impl Runner for FakeRunner {
         if read(dir, "roll.toml").contains("broken-config") {
             anyhow::bail!("roll.toml: unknown key `broken-config`");
         }
-        Ok(vec![Check { name: "test".into(), status: CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None }])
+        Ok(vec![Check { name: "test".into(), status: CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: None }])
     }
 
     async fn run(&self, _repo: &RepoRow, change: Option<&Change>, dir: &Path, check: &Check) -> anyhow::Result<Check> {

@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS checks (
     summary TEXT,
     started_at INTEGER,
     finished_at INTEGER,
+    decision TEXT,
     PRIMARY KEY (change_id, name)
 );
 CREATE TABLE IF NOT EXISTS work_items (
@@ -368,7 +369,7 @@ fn json(v: &impl serde::Serialize) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "null".into())
 }
 
-/// A `checks` row: `name, status, source, url, summary, started_at, finished_at`.
+/// A `checks` row: `name, status, source, url, summary, started_at, finished_at, decision`.
 fn check_row(r: &Row<'_>) -> code_sql::Result<Check> {
     Ok(Check {
         name: r.get(0)?,
@@ -378,6 +379,7 @@ fn check_row(r: &Row<'_>) -> code_sql::Result<Check> {
         summary: r.get(4)?,
         started_at: r.get(5)?,
         finished_at: r.get(6)?,
+        decision: r.get::<_, Option<String>>(7)?.and_then(|d| serde_json::from_str(&d).ok()),
     })
 }
 
@@ -483,6 +485,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("review_apps", "secret_sealed", "INTEGER NOT NULL DEFAULT 0"),
     ("repo_webhooks", "url_sealed", "INTEGER NOT NULL DEFAULT 0"),
     ("review_apps", "url_sealed", "INTEGER NOT NULL DEFAULT 0"),
+    // Databases from before roll CI said what it decided for a check.
+    ("checks", "decision", "TEXT"),
     // Databases from before an owner's provider key could be a roll secrets reference.
     ("owner_review_providers", "key_ref", "TEXT"),
     ("owner_review_providers", "key_maker", "TEXT"),
@@ -500,6 +504,7 @@ impl Db {
             crate::leaks::SCHEMA,
             crate::github::SCHEMA,
             crate::broken::SCHEMA,
+            crate::ci::SCHEMA,
             crate::mcp::SCHEMA,
             crate::agents::SCHEMA,
             crate::agents::share::SCHEMA,
@@ -776,6 +781,9 @@ impl Db {
             c.execute("DELETE FROM change_revisions WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM review_requests WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM changes WHERE repo_id = ?", [id])?;
+            c.execute("DELETE FROM ci_results WHERE repo_id = ?", [id])?;
+            c.execute("DELETE FROM ci_history WHERE repo_id = ?", [id])?;
+            c.execute("DELETE FROM ci_counters WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM reviews WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM review_threads WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM review_comments WHERE repo_id = ?", [id])?;
@@ -1073,7 +1081,7 @@ impl Db {
 
     pub fn checks(&self, change_id: &str) -> Result<Vec<Check>> {
         Ok(self.sql.query(
-            "SELECT name, status, source, url, summary, started_at, finished_at FROM checks WHERE change_id = ? ORDER BY name",
+            "SELECT name, status, source, url, summary, started_at, finished_at, decision FROM checks WHERE change_id = ? ORDER BY name",
             [change_id],
             check_row,
         )?)
@@ -1091,17 +1099,20 @@ impl Db {
             {
                 return Ok(None);
             }
+            // A report without a decision (an external status) clears the runner's: it's another
+            // source's result now.
+            let decision = ch.decision.as_ref().map(|d| serde_json::to_string(d).unwrap_or_default());
             c.execute(
-                "INSERT INTO checks (change_id, name, status, source, url, summary, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+                "INSERT INTO checks (change_id, name, status, source, url, summary, started_at, finished_at, decision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (change_id, name) DO UPDATE SET status = excluded.status, source = excluded.source, \
                  url = COALESCE(excluded.url, checks.url), summary = COALESCE(excluded.summary, checks.summary), \
-                 started_at = COALESCE(checks.started_at, excluded.started_at), finished_at = excluded.finished_at",
-                params![change_id, ch.name, ch.status.as_str(), ch.source, ch.url, ch.summary, ch.started_at, ch.finished_at],
+                 started_at = COALESCE(checks.started_at, excluded.started_at), finished_at = excluded.finished_at, decision = excluded.decision",
+                params![change_id, ch.name, ch.status.as_str(), ch.source, ch.url, ch.summary, ch.started_at, ch.finished_at, decision],
             )?;
             let mut p = crate::webhooks::Promises::default();
             if let Some((_, repo)) = &current {
                 let row = c.query_row(
-                    "SELECT name, status, source, url, summary, started_at, finished_at FROM checks WHERE change_id = ? AND name = ?",
+                    "SELECT name, status, source, url, summary, started_at, finished_at, decision FROM checks WHERE change_id = ? AND name = ?",
                     params![change_id, ch.name],
                     check_row,
                 )?;

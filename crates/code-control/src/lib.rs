@@ -6,6 +6,7 @@ pub mod agents;
 pub mod ai;
 pub mod api;
 pub mod broken;
+pub mod ci;
 pub mod chatops;
 pub mod checkout;
 pub mod cluster;

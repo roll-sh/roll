@@ -17,13 +17,13 @@
 //! restart re-tests whatever was in flight; a batch that was landing when the process died is
 //! recognized as landed if its tip is on the default branch.
 
+use crate::ci::{Job, Stage};
 use crate::db::{EntryRow, now};
 use crate::model::*;
 use crate::service::short_ref;
 use crate::settings::{FILE, Settings};
 use crate::{Caller, Code, Error, Result, cs_id, new_id, webhooks};
 use code_store::{ChangesetId, Conflict, Expect, LandError};
-use futures::future::join_all;
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -82,6 +82,22 @@ pub struct Queues {
 #[derive(Clone, Debug, Default)]
 pub struct TestResult {
     pub checks: Vec<Check>,
+}
+
+/// How a tree is tested, for roll CI's decisions ([`crate::ci`]): its stage, the head a batch is
+/// built on (its paths are every member's), and whether all of its code is trusted.
+#[derive(Clone, Copy, Debug)]
+pub struct Under {
+    pub stage: Stage,
+    pub base: Option<ChangesetId>,
+    pub trusted: bool,
+}
+
+impl Under {
+    /// A head of the default branch (a batch's base, bisecting a broken main).
+    pub fn main() -> Under {
+        Under { stage: Stage::Main, base: None, trusted: true }
+    }
 }
 
 impl TestResult {
@@ -199,7 +215,9 @@ impl Code {
                 .change_checks(&r.required_checks)
                 .into_iter()
                 .filter_map(|name| match c.checks.iter().find(|k| k.name == name) {
-                    Some(k) if matches!(k.status, CheckStatus::Success | CheckStatus::Skipped) => None,
+                    // A skip counts only because the paths it reads are untouched; a check left to
+                    // the queue hasn't passed anything yet.
+                    Some(k) if k.satisfied() => None,
                     Some(k) => Some(format!("{name} ({})", k.status.as_str())),
                     None => Some(format!("{name} (not run)")),
                 })
@@ -770,7 +788,9 @@ impl Code {
         }
         self.emit_queue(&r);
 
-        let result = self.test_at(&r, &settings, &tip, None, Some(w)).await?;
+        // A batch holding a fork's change neither reads nor keeps passes.
+        let under = Under { stage: Stage::Queue, base: head, trusted: members.iter().all(|m| m.change.trusted && !m.change.outside) };
+        let result = self.test_at(&r, &settings, &tip, None, Some(w), under).await?;
         if self.restart_if_dirty(&r, &members, w)? {
             return Ok(true);
         }
@@ -802,7 +822,7 @@ impl Code {
                 v.tip = Some(cs_id(&members[mid - 1].tip));
             }
             self.emit_queue(&r);
-            let result = self.test_at(&r, &settings, &members[mid - 1].tip, None, Some(w)).await?;
+            let result = self.test_at(&r, &settings, &members[mid - 1].tip, None, Some(w), under).await?;
             if self.restart_if_dirty(&r, &members, w)? {
                 return Ok(true);
             }
@@ -944,8 +964,10 @@ impl Code {
 
     // ── testing trees ──
 
-    /// Run checks on `cs`: the queue's required checks (or, with `only`, just those). Without
-    /// a runner (or a `roll.toml` and an explicit list) there's nothing to run: a pass.
+    /// Run checks on `cs`: the queue's required checks (or, with `only`, just those), as roll
+    /// CI decides them ([`Code::ci_check`]: a check whose paths didn't change is skipped, a pass
+    /// on the same inputs stands). Without a runner (or a `roll.toml` and an explicit list)
+    /// there's nothing to run: a pass.
     pub async fn test_at(
         &self,
         r: &RepoRow,
@@ -953,34 +975,44 @@ impl Code {
         cs: &ChangesetId,
         only: Option<&BTreeSet<String>>,
         progress: Option<&Worker>,
+        under: Under,
     ) -> anyhow::Result<TestResult> {
         let Some(runner) = self.runner.read().clone() else { return Ok(TestResult::default()) };
         let required: Option<BTreeSet<String>> = match only {
             Some(only) => Some(only.clone()),
             None => settings.queue.checks.as_ref().map(|c| c.iter().cloned().collect()),
         };
-        // Most trees have no roll.toml: don't materialize them for nothing.
-        if self.store.entry(&r.id, cs, FILE)?.is_none() && required.as_ref().is_none_or(|r| r.is_empty()) {
-            return Ok(TestResult::default());
-        }
-        let tree = self.checkout(&r.id, cs).await?;
-        self.run_planned(r, settings, tree.path(), required.as_ref(), progress, &*runner).await
-    }
-
-    async fn run_planned(
-        &self,
-        r: &RepoRow,
-        settings: &Settings,
-        dir: &std::path::Path,
-        required: Option<&BTreeSet<String>>,
-        progress: Option<&Worker>,
-        runner: &dyn crate::Runner,
-    ) -> anyhow::Result<TestResult> {
-        let plan = runner.plan(r, dir).await?;
-        // A broken roll.toml shows up as an already failed check: it always counts.
-        let mut checks: Vec<Check> =
-            plan.into_iter().filter(|k| k.status != CheckStatus::Queued || required.is_none_or(|r| r.contains(&k.name))).collect();
-        if let Some(required) = required {
+        let set_view = |checks: &[Check]| {
+            if let Some(w) = progress
+                && let Some(v) = w.view.lock().as_mut()
+            {
+                v.checks = checks.to_vec();
+            }
+        };
+        let running: Mutex<Vec<Check>> = Mutex::new(Vec::new());
+        let report = |k: &Check| {
+            let mut all = running.lock();
+            match all.iter_mut().find(|x| x.name == k.name) {
+                Some(slot) => *slot = k.clone(),
+                None => all.push(k.clone()),
+            }
+            set_view(&all);
+        };
+        let job = Job { repo: r, settings, stage: under.stage, cs: *cs, trusted: under.trusted, change: None, base: under.base, only: required.as_ref() };
+        let timeout = Duration::from_secs(settings.queue.timeout_s);
+        let mut checks = match tokio::time::timeout(timeout, self.ci_check(&job, &*runner, &|| true, &report)).await {
+            Ok(checks) => checks?,
+            Err(_) => {
+                let mut all = running.lock().clone();
+                for k in all.iter_mut().filter(|k| !k.status.finished()) {
+                    k.status = CheckStatus::Failure;
+                    k.summary = Some(format!("the merge queue's timeout ({}s) ran out", settings.queue.timeout_s));
+                    k.finished_at = Some(now());
+                }
+                all
+            }
+        };
+        if let Some(required) = &required {
             let missing: Vec<String> = required.iter().filter(|n| !checks.iter().any(|k| &k.name == *n)).cloned().collect();
             for name in missing {
                 checks.push(Check {
@@ -991,43 +1023,11 @@ impl Code {
                     summary: Some(format!("required by the merge queue, but {FILE} doesn't declare it")),
                     started_at: None,
                     finished_at: Some(now()),
+                    decision: None,
                 });
             }
         }
-        let set_view = |checks: &[Check]| {
-            if let Some(w) = progress
-                && let Some(v) = w.view.lock().as_mut()
-            {
-                v.checks = checks.to_vec();
-            }
-        };
         set_view(&checks);
-        let running = Arc::new(Mutex::new(checks.clone()));
-        let set_view = &set_view;
-        let runs = checks.iter().filter(|k| k.status == CheckStatus::Queued).cloned().map(|k| {
-            let running = running.clone();
-            async move {
-                let done = match runner.run(r, None, dir, &k).await {
-                    Ok(done) => done,
-                    Err(e) => Check { status: CheckStatus::Failure, summary: Some(format!("the runner failed: {e:#}")), ..k.clone() },
-                };
-                let mut all = running.lock();
-                if let Some(slot) = all.iter_mut().find(|x| x.name == done.name) {
-                    *slot = done;
-                }
-                set_view(&all);
-            }
-        });
-        let timeout = Duration::from_secs(settings.queue.timeout_s);
-        if tokio::time::timeout(timeout, join_all(runs)).await.is_err() {
-            let mut all = running.lock();
-            for k in all.iter_mut().filter(|k| !k.status.finished()) {
-                k.status = CheckStatus::Failure;
-                k.summary = Some(format!("the merge queue's timeout ({}s) ran out", settings.queue.timeout_s));
-                k.finished_at = Some(now());
-            }
-        }
-        let checks = running.lock().clone();
         Ok(TestResult { checks })
     }
 
@@ -1052,7 +1052,7 @@ impl Code {
         let base_failed = match self.baselines.get(&key) {
             Some(b) => b,
             None => {
-                let b = Arc::new(self.test_at(r, settings, base, Some(&failed), None).await?.failed());
+                let b = Arc::new(self.test_at(r, settings, base, Some(&failed), None, Under::main()).await?.failed());
                 if b.is_empty() {
                     self.db.set_last_green(&r.id, &cs_id(base))?;
                 }

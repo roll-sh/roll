@@ -1,0 +1,249 @@
+# roll CI: deciding what runs
+
+roll CI decides before it runs. Every check on every head gets one decision, and the reason is
+recorded on the check:
+
+| Decision | Status | When |
+| --- | --- | --- |
+| `run` | the run's own | Something the check reads changed, or nothing settled it. |
+| `skipped` | `skipped` | Nothing under its `paths` changed, or a check it `needs` didn't pass. |
+| `reused` | `success` | A pass on the same inputs stands for it. |
+| `tested_tree` | `success` | This exact tree already passed it: the merge queue's batch, or a change's head. |
+| `deferred` | `skipped` | History says it won't fail here, and a later stage runs it before (or right after) the tree lands. |
+
+A `run` can also be `retried`: it failed, its history says it's flaky, and it ran once more.
+
+The cheapest check is one that provably didn't need to run. Rules come first. A small history
+model orders, retries and defers. Results are reused only when the inputs are provably the same.
+
+This page is the design. [ci.md](ci.md) covers how checks run (runners, isolation, the pool).
+The `roll.toml` keys are listed in [README.md](README.md#rolltoml).
+
+## The rules
+
+```toml
+[checks.build]
+image = "rust:1"
+run = "cargo build"
+paths = ["crates/**", "/Cargo.lock", "/Cargo.toml"]
+
+[checks.test]
+image = "rust:1"
+run = "cargo test"
+paths = ["crates/**", "/Cargo.lock", "/Cargo.toml"]
+needs = ["build"]
+
+[checks.e2e]
+image = "node:22"
+run = "pnpm e2e"
+reuse = false        # reads the network: never take a pass from another run
+
+[ci]
+select = "auto"      # let history leave a check to a later stage (default "all")
+reuse_hours = 24     # how long a pass may stand for another run (1-168)
+```
+
+- `paths`: what the check reads, as gitignore-style patterns (like `[preview] watch`). The check
+  runs only when one of them changed. With no `paths`, the check always runs. A pattern without a
+  `/` matches at any depth: `Cargo.lock` means every `Cargo.lock`, and `/Cargo.lock` means only the
+  root one.
+- `needs`: checks that run first. If one of them fails, this check is skipped. `needs` must not
+  form a cycle.
+- `reuse`: whether a pass on the same inputs may stand for a run. Default: `true`.
+
+The rules are always read from `roll.toml` at the head of the default branch, never from the
+change under test. This means a change can't loosen the rules it is checked against. Two more
+rules make this safe:
+
+- A change that edits `roll.toml` runs every check, with no skips and no reuse.
+- A check that the default branch doesn't declare yet always runs.
+
+What a check runs (`image`, `run`, `env` and the rest) still comes from the tree under test,
+because that is what runs.
+
+## Affected only
+
+A check whose `paths` match nothing that changed is skipped. Its reason names the patterns and
+the base, for example "skipped: nothing under crates/**, /Cargo.lock changed since its merge base
+cs_4f1a…". What changed depends on the stage:
+
+- **A change**: the paths it changes since its merge base with the default branch, the same paths
+  reviews read (`Code::change_paths`).
+- **The merge queue's batch**: the paths between the head the batch is built on and its tip. These
+  are the union of every member's changes.
+- **The default branch**: everything since the last head where this check passed. roll stores that
+  head's inputs per check. When they're unchanged, the check is skipped: "nothing under crates/**
+  changed since cs_…, where it passed on main". roll compares against the last pass, not the last
+  run, so a check that is failing on main is never skipped.
+
+A skipped check counts as passed for whatever requires it (`required_checks`,
+`[queue] require_change_checks`), because the rule says its inputs are untouched. A deferred check
+doesn't count as passed (see below).
+
+## Never testing a tested tree
+
+Every changeset has a git tree id, derived when it is created. A tree id hashes everything under
+it: file names, modes and contents. Two changesets with the same root tree id have the same files,
+byte for byte (SHA-1, as git: a collision would need a deliberately built pair of trees in one
+repo).
+
+Every clean pass on a trusted head is stored with the tree it ran on. When the default branch
+lands a tree that already passed a check, the post-merge run takes that pass and doesn't run the
+check. The reason reads "passed on this exact tree at cs_… (the merge queue's batch)". This covers:
+
+- **A merge queue batch.** The queue tests the batch's tip, then moves the default branch to that
+  same changeset (`Store::advance`), so the post-merge run's tree is the tested one. Before this
+  change, every landed batch ran its checks again after landing. That was one full redundant run
+  per batch.
+- **A change landed on an up-to-date default branch.** Landing it fast-forwards to its head, or
+  rebases it into an identical tree. Its head's passes stand.
+- **The queue itself.** A one-change batch whose change was already tested on the current head has
+  the same tree as that head. The queue takes the change's passes instead of testing again.
+
+Checks the queue doesn't run (`[queue] checks` names fewer than every check) still run after
+landing, unless something else settles them.
+
+A head whose checks are all settled is never checked out. roll reads `roll.toml` from the store,
+the tree ids of a few directories, and a handful of rows. On a queue repo, the post-merge run of a
+landed batch costs no work tree at all.
+
+## Reusing a result
+
+A pass is stored under the identity of the check's inputs, and any later run with the same
+identity takes it. The identity is a SHA-256 of:
+
+1. The check's name, and its own `[checks.<name>]` table in the tree under test, with keys sorted.
+   Changing its image, command, timeout or env changes the identity.
+2. Its `paths` rule from the default branch.
+3. For each pattern, the git id of the fixed directory or file the pattern sits under
+   (`crates/**` → the tree `crates`, `/Cargo.lock` → that blob). A missing directory or file
+   counts too.
+4. The root tree id, if the check has no `paths` or one of its patterns can match anywhere
+   (`*.md`, `Cargo.lock` without the leading `/`).
+
+This is sound because every file a pattern can match lies under that pattern's fixed prefix, and a
+directory's tree id changes whenever anything under it changes. If the ids match, the files the
+check reads match. Finding the ids takes a few tree reads per pattern, which the store caches. roll
+never reads the whole tree or scans history.
+
+What the identity doesn't cover is the `paths` contract itself. A check that reads files outside
+its `paths`, the network, or a moving image tag (`rust:1`) can pass on inputs that later fail.
+Three things limit this:
+
+- Passes expire after `[ci] reuse_hours` (default 24).
+- Only passes are reused. Failures always run again.
+- `reuse = false` opts a check out of reuse entirely. That includes the tested-tree rule, so the
+  check runs after landing too.
+
+Trust has limits as well:
+
+- A pass is stored only from a trusted head: a change by someone with write access, a queue batch
+  with no fork's change in it, or the default branch.
+- An untrusted head (a fork's pull request, approved to run) neither reads nor writes passes or
+  history.
+- Passes never leave their repo.
+- A pass that needed a flaky retry isn't stored.
+
+The decision names where the pass came from (`from`, the changeset, and `stage`), so a person can
+look at that run.
+
+## History
+
+roll keeps a few running statistics for each check in each repo, counted from trusted runs only:
+
+- `runs`, `failures`
+- `flakes`: how often it failed and then passed on the same inputs, either on a retry or on a
+  later run with the same identity
+- `mean_ms`: an exponential average of its run time
+- for each path prefix a change touched (a file's first two directories), how often it ran and
+  failed
+
+Counts are halved once a check passes 400 runs, so the statistics describe roughly its last 200
+to 400 runs and old history fades. `GET /v1/code/repos/{owner}/{repo}/ci` shows them.
+
+History never decides alone. Each use below is a fixed rule over these numbers, and its outcome
+is written into the decision's reason.
+
+### Ordering
+
+Checks that run on a head are started in order of failures found per second: (failures + 1) /
+(runs + 2), divided by the mean run time in seconds. A check with no history ranks as one that
+fails half the time and takes a minute, so a new check isn't left last. A check that `needs`
+another always waits for it.
+
+### Retrying a flaky failure
+
+When a check fails, roll runs it once more if its history says it's flaky:
+
+- it failed and then passed on the same inputs at least twice, and
+- that happened in at least a quarter of its failures.
+
+A retry that passes makes the check `success` with `retried: true`. Its summary begins "flaky: it
+failed, then passed on a retry", followed by the reason. A retry that fails leaves the failure,
+marked as retried. A check is never retried twice.
+
+### Deferring
+
+Deferring is off unless the repo opts in with `[ci] select = "auto"`. On a change's head, a check
+that would run is left to a later stage only if every condition below holds:
+
+1. The change is trusted.
+2. No rule requires the check of the change: it isn't in `required_checks`, and
+   `[queue] require_change_checks` doesn't cover it.
+3. A later stage will run it:
+   - on a `queue` repo, the check is one of the batch's checks (`[queue] checks`, or every check),
+     so the queue tests it before the tree lands;
+   - on a `post_merge` repo, `[main] auto_revert = true`, so the post-merge run tests it right
+     after landing, and a change that breaks it is bisected and reverted.
+4. The history allows it. Read this decision tree top to bottom; the first match wins:
+
+   1. Fewer than 50 runs → run (not enough history).
+   2. It fails more than 2% of runs → run.
+   3. The paths the change touches aren't known → run.
+   4. A prefix the change touches has been seen with this check fewer than 5 times → run (new
+      ground).
+   5. With a prefix the change touches, it failed more than 2% of the time → run.
+   6. Otherwise → defer.
+
+A deferred check is `skipped`, with `decision.kind = "deferred"` and `stage` set to `queue` or
+`main`. The reason gives the numbers, for example "deferred to the merge queue, which tests it
+before it lands: it failed 1 of its last 212 runs, and changes under crates/code-store (0 of 37)
+didn't fail it". When a check runs, its reason says which condition kept it from being deferred.
+
+A deferred check never counts as passed. The merge queue and post-merge runs never defer anything,
+so deferring can never be why an untested tree lands on a `queue` repo. The queue runs every batch
+check on the tip. A check is skipped there only if its paths didn't change since the batch's base,
+which is a tested head of the default branch, or reused if the same inputs passed.
+
+## Where decisions show
+
+- **On the check**: every runner check has `decision: {kind, reason, from?, stage?, retried?}` in
+  the API (`Check` in [http-api.md](http-api.md)), in the `check` and `change` events, and in
+  webhooks. A settled check's `summary` is its reason.
+- **On GitHub**: the check run's title says what was decided ("test: skipped", "test: this tree
+  already passed", "test: deferred to the merge queue"). A check that ran has its reason in the
+  output's text.
+- **Counters**: `GET /v1/code/repos/{owner}/{repo}/ci` counts runs per repo since counting began:
+  `ran`, and the runs avoided by each decision (`skipped`, `reused`, `tested_tree`, `deferred`),
+  plus `retried`. `saved_ms` adds up each avoided run's average run time, so the saving is a
+  number, not a claim.
+
+Decisions are roll's own. `POST /v1/code/changes/{id}/checks` (external CI) can't set one, and a
+check reported that way has none.
+
+## Measured
+
+The merge queue's throughput test (`code-control/tests/queue.rs::throughput_with_culprits`) is
+one `ci` check that reads everything, plus a `docs` check (`paths = ["docs/**"]`) that the
+changes never touch. Before decisions, every batch ran both checks. With decisions, `docs` is
+skipped in every batch, and in a repo running post-merge checks, each landed batch's tree is taken
+from the queue's pass instead of running again. The numbers are in the pull request that added
+this page.
+
+## What's not here yet
+
+- Rule suggestions from the code index and history (a `roll.toml` patch a person or an agent
+  opens as a change), and a model's short diagnosis on a failed check, through roll's model
+  features (`crates/code-review`, `code-control/src/ai/`). Both are planned as advisory only:
+  model output never decides what runs or lands.
+- Fail-fast across a head's checks (stopping the rest once a required one fails).

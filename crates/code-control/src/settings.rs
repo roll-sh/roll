@@ -15,6 +15,15 @@
 //! [secrets]
 //! unstored_credentials = "block" # a credential roll secrets doesn't hold blocks (default: "warn")
 //! project = "shop"               # the `roll` CLI's suggestion for teammates (roll-cli secrets/repo.rs)
+//!
+//! [checks.test]                # what roll CI decides with (docs/code/ci-decisions.md)
+//! paths = ["crates/**", "/Cargo.lock"] # runs only when one of these changed (default: always)
+//! needs = ["build"]            # runs after build, and not at all when build failed
+//! reuse = false                # never take a pass from another run (default: true)
+//!
+//! [ci]
+//! select = "auto"              # leave checks history says won't fail to a later stage
+//! reuse_hours = 24             # how long a pass may stand for another run (1-168)
 //! ```
 //!
 //! code-preview validates the whole file (strictly) and calls [`parse`] for these tables. The
@@ -76,8 +85,57 @@ pub struct Settings {
     pub secrets_environment: Option<String>,
     /// Names of the `[checks.*]` tables.
     pub declared_checks: Vec<String>,
+    /// What roll CI decides with: each check's `paths`, `needs` and `reuse`, and `[ci]`.
+    pub ci: CiSettings,
     /// Why `roll.toml` couldn't be read (the defaults apply meanwhile).
     pub error: Option<String>,
+}
+
+/// `[ci] select`: whether history may leave a check to a later stage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Select {
+    /// Every affected check runs on every revision.
+    #[default]
+    All,
+    /// A check history says is very unlikely to fail for a change is left to the merge queue's
+    /// batch or the post-merge run (docs/code/ci-decisions.md, "Deferring").
+    Auto,
+}
+
+/// How roll CI treats one check, from the default branch's `[checks.<name>]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckRule {
+    /// What it reads (gitignore-style patterns, as `[preview] watch`); empty: everything.
+    pub paths: Vec<String>,
+    /// Checks that run before it; it's skipped when one of them failed.
+    pub needs: Vec<String>,
+    /// Whether a pass on the same inputs may stand for a run.
+    pub reuse: bool,
+}
+
+impl Default for CheckRule {
+    fn default() -> Self {
+        CheckRule { paths: Vec::new(), needs: Vec::new(), reuse: true }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CiSettings {
+    pub select: Select,
+    pub reuse_hours: u32,
+    /// Every declared check's rule (the defaults for one with no CI keys).
+    pub checks: std::collections::BTreeMap<String, CheckRule>,
+}
+
+pub const DEFAULT_REUSE_HOURS: u32 = 24;
+pub const MAX_REUSE_HOURS: u32 = 168;
+/// The most `paths` patterns a check lists (as `[preview] watch`).
+pub const MAX_PATHS: usize = 50;
+
+impl Default for CiSettings {
+    fn default() -> Self {
+        CiSettings { select: Select::All, reuse_hours: DEFAULT_REUSE_HOURS, checks: Default::default() }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -87,6 +145,14 @@ struct RawFile {
     queue: Option<RawQueue>,
     main: Option<RawMain>,
     secrets: Option<RawSecrets>,
+    ci: Option<RawCi>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawCi {
+    select: Option<String>,
+    reuse_hours: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -135,7 +201,65 @@ pub fn parse(text: &str) -> Result<Settings, String> {
     let main = raw.main.map(main).unwrap_or_default();
     let secrets = raw.secrets.map(secrets).transpose()?.unwrap_or_default();
     let secrets_environment = raw.checks.values().find_map(|c| c.get("secrets")?.as_str().map(str::to_string));
-    Ok(Settings { queue, main, secrets, secrets_environment, declared_checks: raw.checks.keys().cloned().collect(), ..Settings::default() })
+    let ci = ci(&raw.checks, raw.ci)?;
+    Ok(Settings { queue, main, secrets, secrets_environment, declared_checks: raw.checks.keys().cloned().collect(), ci, ..Settings::default() })
+}
+
+/// Whether `p` is a `paths` pattern roll keeps: 1 to 200 characters, no control characters, and
+/// no negation (narrow the list instead).
+pub fn path_pattern_ok(p: &str) -> bool {
+    (1..=200).contains(&p.len()) && !p.starts_with('!') && !p.chars().any(char::is_control) && crate::review::pattern::Pattern::new(p).is_some()
+}
+
+/// Validate the CI keys of every `[checks.*]` table (`paths`, `needs`, `reuse`; the rest are
+/// the runner's) and `[ci]`.
+pub fn ci(checks: &toml::Table, raw: Option<RawCi>) -> Result<CiSettings, String> {
+    let mut rules = std::collections::BTreeMap::new();
+    for (name, table) in checks {
+        let at = format!("[checks.{name}]");
+        let strings = |key: &str| -> Result<Vec<String>, String> {
+            match table.get(key) {
+                None => Ok(Vec::new()),
+                Some(toml::Value::Array(a)) => a.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(|| format!("{FILE} {at}: {key} is a list of strings"))).collect(),
+                Some(_) => Err(format!("{FILE} {at}: {key} is a list of strings")),
+            }
+        };
+        let paths = strings("paths")?;
+        if paths.len() > MAX_PATHS || !paths.iter().all(|p| path_pattern_ok(p)) {
+            return Err(format!("{FILE} {at}: paths is at most {MAX_PATHS} path patterns (gitignore-style, no !negation)"));
+        }
+        let needs = strings("needs")?;
+        if let Some(bad) = needs.iter().find(|n| *n == name || !checks.contains_key(n.as_str())) {
+            return Err(format!("{FILE} {at}: needs names {bad:?}, which isn't another [checks.*] table"));
+        }
+        let reuse = match table.get("reuse") {
+            None => true,
+            Some(toml::Value::Boolean(b)) => *b,
+            Some(_) => return Err(format!("{FILE} {at}: reuse is true or false")),
+        };
+        rules.insert(name.clone(), CheckRule { paths, needs, reuse });
+    }
+    // `needs` must order the checks: no cycles.
+    let mut done = std::collections::BTreeSet::new();
+    while done.len() < rules.len() {
+        let ready: Vec<String> = rules.iter().filter(|(n, r)| !done.contains(*n) && r.needs.iter().all(|x| done.contains(x))).map(|(n, _)| n.clone()).collect();
+        if ready.is_empty() {
+            let left: Vec<&str> = rules.keys().filter(|n| !done.contains(*n)).map(String::as_str).collect();
+            return Err(format!("{FILE}: needs goes round in a circle between {}", left.join(", ")));
+        }
+        done.extend(ready);
+    }
+    let raw = raw.unwrap_or(RawCi { select: None, reuse_hours: None });
+    let select = match raw.select.as_deref() {
+        None | Some("all") => Select::All,
+        Some("auto") => Select::Auto,
+        Some(_) => return Err(format!("{FILE} [ci]: select is \"all\" or \"auto\"")),
+    };
+    let reuse_hours = raw.reuse_hours.unwrap_or(DEFAULT_REUSE_HOURS as i64);
+    if !(1..=MAX_REUSE_HOURS as i64).contains(&reuse_hours) {
+        return Err(format!("{FILE} [ci]: reuse_hours must be 1-{MAX_REUSE_HOURS}"));
+    }
+    Ok(CiSettings { select, reuse_hours: reuse_hours as u32, checks: rules })
 }
 
 /// Validate `[queue]` (code-preview's strict parser hands it here).
@@ -234,6 +358,14 @@ mod tests {
             ("[main]\nrevert = true\n", "revert"),
             ("[secrets]\nunstored_credentials = \"deny\"\n", "unstored_credentials"),
             ("[queue]\nchecks = [\"\"]\n", "check name"),
+            ("[checks.a]\npaths = \"src\"\n", "paths"),
+            ("[checks.a]\npaths = [\"!src/**\"]\n", "paths"),
+            ("[checks.a]\nneeds = [\"b\"]\n", "needs"),
+            ("[checks.a]\nneeds = [\"b\"]\n[checks.b]\nneeds = [\"a\"]\n", "circle"),
+            ("[checks.a]\nreuse = 1\n", "reuse"),
+            ("[ci]\nselect = \"some\"\n", "select"),
+            ("[ci]\nreuse_hours = 0\n", "reuse_hours"),
+            ("[ci]\nbogus = 1\n", "bogus"),
             ("not toml", "roll.toml"),
         ] {
             let e = parse(text).unwrap_err();

@@ -46,7 +46,7 @@ impl Code {
         let (mut lo, mut hi) = (0usize, chain.len());
         while hi - lo > 1 {
             let mid = (lo + hi) / 2;
-            let result: TestResult = self.test_at(r, &settings, &chain[mid - 1], Some(failing), None).await?;
+            let result: TestResult = self.test_at(r, &settings, &chain[mid - 1], Some(failing), None, crate::queue::Under::main()).await?;
             if result.failed().is_disjoint(failing) {
                 lo = mid;
             } else {

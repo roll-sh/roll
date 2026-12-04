@@ -245,6 +245,67 @@ pub struct Check {
     pub summary: Option<String>,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
+    /// What roll CI decided for a runner check, and why (docs/code/ci-decisions.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<Decision>,
+}
+
+impl Check {
+    /// Whether it counts for a rule that requires it: passed, or skipped because the paths it
+    /// reads didn't change. A check left to a later stage hasn't passed anything yet.
+    pub fn satisfied(&self) -> bool {
+        match self.status {
+            CheckStatus::Success => true,
+            CheckStatus::Skipped => !self.decision.as_ref().is_some_and(|d| d.kind == DecisionKind::Deferred),
+            _ => false,
+        }
+    }
+}
+
+/// roll CI's decision for one check on one head.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Decision {
+    pub kind: DecisionKind,
+    /// Why, for people and agents ("skipped: nothing under crates/** changed since …").
+    pub reason: String,
+    /// `reused`: the changeset whose pass stands for this run (`cs_…`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// `deferred`: the stage that runs it instead (`queue` or `main`); `reused`: the stage the
+    /// pass came from (`change`, `queue` or `main`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// It failed once and ran again, its history saying it's flaky.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retried: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionKind {
+    /// It runs (the reason says what made it).
+    Run,
+    /// Nothing it reads changed, or a check it needs failed.
+    Skipped,
+    /// A pass on the same inputs stands for it.
+    Reused,
+    /// This exact tree already passed it (the merge queue's batch, or a change's head).
+    TestedTree,
+    /// Left to a later stage that runs before (the merge queue) or right after (post-merge,
+    /// with auto-revert) the tree lands.
+    Deferred,
+}
+
+impl DecisionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DecisionKind::Run => "run",
+            DecisionKind::Skipped => "skipped",
+            DecisionKind::Reused => "reused",
+            DecisionKind::TestedTree => "tested_tree",
+            DecisionKind::Deferred => "deferred",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

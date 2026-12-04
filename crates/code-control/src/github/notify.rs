@@ -5,7 +5,7 @@
 //! that came from GitHub.
 
 use super::{Hub, Link, link_of, mark, set_mark};
-use crate::model::{Change, ChangeState, Check, CheckStatus, Preview, PreviewState, RepoRow, WorkItem, WorkState};
+use crate::model::{Change, ChangeState, Check, CheckStatus, DecisionKind, Preview, PreviewState, RepoRow, WorkItem, WorkState};
 use crate::{Code, Result};
 use code_github::model::{CheckAction, CheckConclusion, CheckOutput, CheckRunRequest, CheckStatus as GhStatus};
 use code_sql::Value as SqlValue;
@@ -196,7 +196,20 @@ pub(super) async fn check_run(code: &Code, hub: &Hub, c: &Change, check: &Check)
     };
     let ts = |t: Option<i64>| t.and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
     let details = check.url.clone().unwrap_or_else(|| format!("{}/changes/{}", code.web_url(&r), c.number));
-    let output = check.summary.as_ref().map(|s| CheckOutput { title: check.name.clone(), summary: s.clone(), text: None });
+    // roll CI's decision: in the title, and its reason under the output of a check that ran.
+    let title = match &check.decision {
+        Some(d) => match d.kind {
+            DecisionKind::Run if d.retried => format!("{}: retried once (flaky)", check.name),
+            DecisionKind::Run => check.name.clone(),
+            DecisionKind::Skipped => format!("{}: skipped", check.name),
+            DecisionKind::Reused => format!("{}: reused a pass on the same inputs", check.name),
+            DecisionKind::TestedTree => format!("{}: this tree already passed", check.name),
+            DecisionKind::Deferred => format!("{}: deferred to {}", check.name, if d.stage.as_deref() == Some("queue") { "the merge queue" } else { "the post-merge run" }),
+        },
+        None => check.name.clone(),
+    };
+    let text = check.decision.as_ref().filter(|d| d.kind == DecisionKind::Run).map(|d| d.reason.clone());
+    let output = check.summary.as_ref().map(|s| CheckOutput { title, summary: s.clone(), text });
     let key = format!("check-run:{}:{}:{sha}", c.id, check.name);
     let gh = |e: code_github::Error| crate::Error::Internal(e.into());
     match mark(code, &key)?.and_then(|v| v.parse::<u64>().ok()) {

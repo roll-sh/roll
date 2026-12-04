@@ -61,6 +61,7 @@ impl Runner for QueueRunner {
                 summary: None,
                 started_at: None,
                 finished_at: None,
+                decision: None,
             })
             .collect())
     }

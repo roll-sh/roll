@@ -1072,14 +1072,28 @@ impl Code {
             summary: s("summary").map(|v| v.chars().take(4000).collect()),
             started_at: (status != CheckStatus::Queued).then_some(t),
             finished_at: status.finished().then_some(t),
+            // Decisions are roll CI's own (`put_check`); a reported check carries none.
+            decision: None,
         };
         // `head`: the changeset the check ran on. Without it the check counts for whatever the
         // change is now, which is fine for a status that doesn't outlive a revision.
         let head = s("head").map(|h| self.store.resolve(&c.repo_id, h).ok().flatten().map(|cs| cs_id(&cs)).unwrap_or_else(|| h.to_string()));
-        let Some(mut promised) = self.db.upsert_check(&c.id, head.as_deref(), &check)? else {
+        self.put_check(c, head.as_deref(), &check)
+    }
+
+    /// Record a check as roll's runner decided and ran it (its decision kept), while the change
+    /// is still at `head`: a conflict otherwise.
+    pub fn put_check(&self, c: &Change, head: Option<&str>, check: &Check) -> Result<Change> {
+        let mut check = check.clone();
+        if let Some(s) = &check.summary
+            && s.chars().count() > 4000
+        {
+            check.summary = Some(s.chars().take(4000).collect());
+        }
+        let Some(mut promised) = self.db.upsert_check(&c.id, head, &check)? else {
             return Err(Error::Conflict(format!("change {} moved past {}; report the check for its current head", c.number, head.unwrap_or_default())));
         };
-        let check = self.db.checks(&c.id)?.into_iter().find(|k| k.name == name).unwrap_or(check);
+        let check = self.db.checks(&c.id)?.into_iter().find(|k| k.name == check.name).unwrap_or(check);
         self.emit_kept(&mut promised, &c.repo_id, "check", json!({ "change": c.id, "check": check }));
         let c = self.change_or_404(&c.id)?;
         self.emit_change_kept(&mut promised, &c);

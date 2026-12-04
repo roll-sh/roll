@@ -1,0 +1,614 @@
+//! roll CI's deciding half (docs/code/ci-decisions.md). Before anything runs, every check on a
+//! head is decided: run it, skip it (nothing it reads changed, or a check it needs failed), take
+//! a pass on the same inputs instead (reuse; on the very same tree, the tested-tree rule), or
+//! leave it to a later stage (`[ci] select = "auto"`, from its history). The decision and its
+//! reason go on the check.
+//!
+//! - The rules (`paths`, `needs`, `reuse`, `[ci]`) are the default branch's head's
+//!   ([`Code::settings`]), never the head's under test. A head that changes `roll.toml` runs
+//!   every check, and a check the default branch doesn't declare yet always runs.
+//! - Inputs are named by git tree ids, which hash everything under them (names, modes and
+//!   contents): two trees with the same root id are the same files, and a check whose `paths`
+//!   all sit under fixed directories (`crates/**`, `/Cargo.lock`) has the same inputs wherever
+//!   those directories' ids are equal. Finding them reads a few tree objects per pattern, never
+//!   the whole tree or the history.
+//! - Untrusted heads (a fork's change, a queue batch holding one) neither read nor write passes
+//!   or history: a result is only ever taken from roll's own runs of trusted code.
+//! - A check is left to a later stage only when that stage still runs it before the tree lands
+//!   (the merge queue's batch) or right after, with the change reverted if it breaks it
+//!   (post-merge with `[main] auto_revert`); never a check a rule requires of the change.
+//! - The tree is checked out only when something runs: a head whose checks are all settled
+//!   (a landed batch's tree, a docs-only change) costs a few metadata reads.
+
+pub mod history;
+mod store;
+
+pub use history::Stats;
+pub use store::{Counters, SCHEMA};
+
+use crate::db::now;
+use crate::model::{Change, Check, CheckStatus, Decision, DecisionKind, LandPolicy, RepoRow};
+use crate::review::pattern::{Pattern, any_match};
+use crate::settings::{CheckRule, FILE, Select, Settings};
+use crate::{Code, Runner, cs_id};
+use code_store::ChangesetId;
+use futures::future::join_all;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
+use tracing::warn;
+
+/// Where a head is being checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// A change's head (paths since its merge base).
+    Change,
+    /// The merge queue's batch (paths since the head it's built on: every member's).
+    Queue,
+    /// The default branch after a landing (and bisecting it).
+    Main,
+}
+
+impl Stage {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Stage::Change => "change",
+            Stage::Queue => "queue",
+            Stage::Main => "main",
+        }
+    }
+}
+
+fn stage_said(stage: &str) -> &'static str {
+    match stage {
+        "queue" => "the merge queue's batch",
+        "main" => "the default branch",
+        _ => "a change's head",
+    }
+}
+
+/// One head to check.
+pub struct Job<'a> {
+    pub repo: &'a RepoRow,
+    /// The repo's settings, from its default branch.
+    pub settings: &'a Settings,
+    pub stage: Stage,
+    pub cs: ChangesetId,
+    /// Whether passes and history may be read and written for it.
+    pub trusted: bool,
+    /// The change, at [`Stage::Change`] (its checks get `ROLL_CHANGE`).
+    pub change: Option<&'a Change>,
+    /// At [`Stage::Queue`]: the head the batch is built on.
+    pub base: Option<ChangesetId>,
+    /// Only these checks (the merge queue's); planned checks outside it are dropped.
+    pub only: Option<&'a BTreeSet<String>>,
+}
+
+/// One check, decided.
+struct Decided {
+    check: Check,
+    /// Its inputs (trusted heads only).
+    key: Option<String>,
+    rank: f64,
+}
+
+/// What a head's decisions read once.
+struct Ctx {
+    tree: String,
+    specs: BTreeMap<String, String>,
+    /// Paths changed (change: since its merge base; queue: since the batch's base).
+    touched: Option<Vec<String>>,
+    since: String,
+    stats: BTreeMap<String, Stats>,
+}
+
+/// What a head's runs share.
+struct Shared<'a> {
+    job: &'a Job<'a>,
+    runner: &'a dyn Runner,
+    dir: &'a std::path::Path,
+    live: &'a (dyn Fn() -> bool + Sync),
+    report: &'a (dyn Fn(&Check) + Sync),
+    /// The prefixes a change touches, for its checks' history.
+    prefixes: &'a [String],
+    counters: parking_lot::Mutex<Counters>,
+}
+
+fn short(cs: &str) -> String {
+    cs.chars().take(15).collect()
+}
+
+fn ago(at: i64) -> String {
+    let s = (now() - at).max(0);
+    match s {
+        0..60 => "just now".into(),
+        60..7200 => format!("{} minutes ago", s / 60),
+        _ => format!("{} hours ago", s / 3600),
+    }
+}
+
+fn listed(paths: &[String]) -> String {
+    let shown: Vec<&str> = paths.iter().take(3).map(String::as_str).collect();
+    let more = if paths.len() > 3 { format!(" and {} more", paths.len() - 3) } else { String::new() };
+    format!("{}{more}", shown.join(", "))
+}
+
+/// The directory or file every path `pattern` matches lies under (`crates/**` → `crates`,
+/// `/Cargo.lock` → `Cargo.lock`), or `None` when it can match anywhere (`*.md`, `Cargo.lock`
+/// without a leading `/`).
+pub fn literal_prefix(pattern: &str) -> Option<String> {
+    let raw = pattern.trim().trim_end_matches('/');
+    let anchored = raw.starts_with('/') || raw.contains('/');
+    if !anchored {
+        return None;
+    }
+    let fixed: Vec<&str> = raw.trim_start_matches('/').split('/').filter(|s| !s.is_empty()).take_while(|s| !s.contains(['*', '?', '[', '\\'])).collect();
+    (!fixed.is_empty()).then(|| fixed.join("/"))
+}
+
+/// `v` as JSON with every object's keys sorted: the same table always hashes the same.
+fn canonical(v: &Value) -> String {
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys.iter().map(|k| format!("{}:{}", Value::String((*k).clone()), canonical(&m[*k]))).collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(a) => format!("[{}]", a.iter().map(canonical).collect::<Vec<_>>().join(",")),
+        other => other.to_string(),
+    }
+}
+
+fn finished(name: &str, status: CheckStatus, decision: Decision) -> Check {
+    let t = now();
+    Check {
+        name: name.into(),
+        status,
+        source: "runner".into(),
+        url: None,
+        summary: Some(decision.reason.clone()),
+        started_at: Some(t),
+        finished_at: Some(t),
+        decision: Some(decision),
+    }
+}
+
+fn queued(name: &str, decision: Decision) -> Check {
+    Check { name: name.into(), status: CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: Some(decision) }
+}
+
+fn decision(kind: DecisionKind, reason: String) -> Decision {
+    Decision { kind, reason, from: None, stage: None, retried: false }
+}
+
+impl Code {
+    /// Decide, then run what must run, for one head: `report` hears every check as it's decided,
+    /// starts and finishes; `live` says whether the head still matters (a change revised while
+    /// its checks waited). Returns every check's final state (a broken `roll.toml` as a failed
+    /// check). Without a `roll.toml` in the tree, nothing.
+    pub async fn ci_check(&self, job: &Job<'_>, runner: &dyn Runner, live: &(dyn Fn() -> bool + Sync), report: &(dyn Fn(&Check) + Sync)) -> anyhow::Result<Vec<Check>> {
+        let repo = &job.repo.id;
+        let text = match self.store.read_file(repo, &job.cs, FILE).await? {
+            None => return Ok(Vec::new()),
+            Some(f) if f.mode == code_store::Mode::Regular => Some(String::from_utf8_lossy(&f.data).into_owned()),
+            Some(_) => None,
+        };
+        // The checks the tree declares, with their tables, when its roll.toml is one the runner
+        // takes; otherwise the runner's plan says what's wrong with it.
+        let table: Option<toml::Table> = text.as_deref().filter(|t| runner.validate(t).is_none()).and_then(|t| t.parse::<toml::Table>().ok());
+        let mut decided: BTreeMap<String, Decided> = BTreeMap::new();
+        let mut stats = BTreeMap::new();
+        let mut prefixes = Vec::new();
+        if let Some(table) = &table {
+            let checks = table.get("checks").and_then(|c| c.as_table()).cloned().unwrap_or_default();
+            let specs = checks.iter().map(|(n, t)| (n.clone(), canonical(&serde_json::to_value(t).unwrap_or(Value::Null)))).collect();
+            let ctx = self.ci_context(job, specs);
+            for name in checks.keys().filter(|n| job.only.is_none_or(|o| o.contains(*n))) {
+                decided.insert(name.clone(), self.decide(job, &ctx, name));
+            }
+            if job.stage == Stage::Change {
+                prefixes = history::prefixes_of(ctx.touched.as_deref().unwrap_or_default());
+            }
+            stats = ctx.stats;
+        }
+        let mut counters = Counters::default();
+        if table.is_some() && decided.values().all(|d| d.check.status != CheckStatus::Queued) {
+            // Every check is settled: the tree is never checked out.
+            let mut out = Vec::new();
+            for d in decided.into_values() {
+                report(&d.check);
+                self.ci_settled(job, &d, &stats, &mut counters);
+                out.push(d.check);
+            }
+            self.ci_count(repo, &counters);
+            return Ok(out);
+        }
+        let tree = self.checkout(repo, &job.cs).await?;
+        let plan = runner.plan(job.repo, tree.path()).await?;
+        let mut out = Vec::new();
+        let mut runs = Vec::new();
+        for k in plan {
+            if k.status != CheckStatus::Queued {
+                report(&k);
+                out.push(k);
+                continue;
+            }
+            if job.only.is_some_and(|o| !o.contains(&k.name)) {
+                continue;
+            }
+            match decided.remove(&k.name) {
+                Some(d) if d.check.status == CheckStatus::Queued => runs.push(d),
+                Some(d) => {
+                    report(&d.check);
+                    self.ci_settled(job, &d, &stats, &mut counters);
+                    out.push(d.check);
+                }
+                None => runs.push(Decided { check: queued(&k.name, decision(DecisionKind::Run, "runs: the runner planned it".into())), key: None, rank: 0.0 }),
+            }
+        }
+        // Likely and quick failures first: the runner's slots are taken in this order.
+        runs.sort_by(|a, b| b.rank.total_cmp(&a.rank).then_with(|| a.check.name.cmp(&b.check.name)));
+        for d in &runs {
+            report(&d.check);
+        }
+        // `needs` only waits for checks that run here: one settled (skipped, reused, deferred)
+        // or not planned has nothing to wait for.
+        let names: BTreeSet<String> = runs.iter().map(|d| d.check.name.clone()).collect();
+        // Finished runs: name → passed.
+        let (tx, rx) = tokio::sync::watch::channel(BTreeMap::<String, bool>::new());
+        let shared = Shared { job, runner, dir: tree.path(), live, report, prefixes: &prefixes, counters: parking_lot::Mutex::new(counters) };
+        let futs = runs.into_iter().map(|d| {
+            let (tx, mut rx, names, stats, shared) = (&tx, rx.clone(), &names, &stats, &shared);
+            async move {
+                let name = d.check.name.clone();
+                let needs: Vec<String> = job.settings.ci.checks.get(&name).map(|r| r.needs.iter().filter(|n| names.contains(*n)).cloned().collect()).unwrap_or_default();
+                let done = rx.wait_for(|m| needs.iter().all(|n| m.contains_key(n))).await.map(|m| m.clone()).unwrap_or_default();
+                let result = match needs.iter().find(|n| done.get(*n) == Some(&false)) {
+                    Some(n) => {
+                        let k = finished(&name, CheckStatus::Skipped, decision(DecisionKind::Skipped, format!("skipped: it needs {n}, which didn't pass")));
+                        report(&k);
+                        shared.counters.lock().skipped += 1;
+                        k
+                    }
+                    None => self.ci_run(shared, d, stats.get(&name)).await,
+                };
+                tx.send_modify(|m| {
+                    m.insert(name, result.status == CheckStatus::Success);
+                });
+                result
+            }
+        });
+        out.extend(join_all(futs).await);
+        let counters = shared.counters.into_inner();
+        drop(tree);
+        self.ci_count(repo, &counters);
+        Ok(out)
+    }
+
+    /// Run one check (and once more when it failed and its history says it's flaky), then keep
+    /// what it says: history, a pass to reuse, the default branch's last pass.
+    async fn ci_run(&self, shared: &Shared<'_>, d: Decided, stats: Option<&Stats>) -> Check {
+        let Shared { job, runner, dir, live, report, prefixes, ref counters } = *shared;
+        let k = d.check;
+        let run_once = |k: Check| async move {
+            report(&Check { status: CheckStatus::Running, started_at: Some(now()), ..k.clone() });
+            let t0 = Instant::now();
+            let done = match runner.run(job.repo, job.change, dir, &k).await {
+                Ok(done) => done,
+                Err(e) => Check { status: CheckStatus::Failure, summary: Some(format!("the runner failed: {e:#}")), finished_at: Some(now()), ..k.clone() },
+            };
+            (Check { decision: k.decision.clone(), ..done }, t0.elapsed().as_millis() as u64)
+        };
+        // Revised or landed while it waited: this head doesn't matter any more.
+        if !live() {
+            return Check { status: CheckStatus::Cancelled, ..k };
+        }
+        let (mut done, ms) = run_once(k.clone()).await;
+        counters.lock().ran += 1;
+        self.ci_learn(job, &done, ms, prefixes, d.key.as_deref());
+        if done.status == CheckStatus::Failure
+            && live()
+            && let Some(why) = stats.and_then(Stats::flaky)
+        {
+            let (again, ms) = run_once(k.clone()).await;
+            {
+                let mut n = counters.lock();
+                n.ran += 1;
+                n.retried += 1;
+            }
+            self.ci_learn(job, &again, ms, prefixes, d.key.as_deref());
+            let line = if again.status == CheckStatus::Success {
+                format!("flaky: it failed, then passed on a retry ({why})")
+            } else {
+                format!("failed twice: retried once because {why}")
+            };
+            let mut dec = again.decision.clone().unwrap_or_else(|| decision(DecisionKind::Run, String::new()));
+            dec.retried = true;
+            dec.reason = format!("{}; {line}", dec.reason);
+            let summary = match again.summary.as_deref() {
+                Some(s) if !s.is_empty() => format!("{line}\n\n{s}"),
+                _ => line,
+            };
+            done = Check { summary: Some(summary), decision: Some(dec), ..again };
+        }
+        report(&done);
+        // A clean pass of a check the default branch knows may stand for the same inputs later.
+        if done.status == CheckStatus::Success
+            && let Some(key) = d.key.as_deref()
+            && let Some(rule) = job.settings.ci.checks.get(&done.name)
+        {
+            let retried = done.decision.as_ref().is_some_and(|d| d.retried);
+            if rule.reuse && !retried {
+                self.ci_keep_pass(job, &done.name, key);
+            }
+            self.ci_main_pass(job, &done.name, key);
+        }
+        done
+    }
+
+    /// A check decided without running: counted, and on the default branch a pass taken from
+    /// elsewhere is its last pass too.
+    fn ci_settled(&self, job: &Job<'_>, decided: &Decided, stats: &BTreeMap<String, Stats>, n: &mut Counters) {
+        let k = &decided.check;
+        let Some(d) = &k.decision else { return };
+        let avoided = stats.get(&k.name).map_or(0, |s| s.mean_ms);
+        match d.kind {
+            DecisionKind::Run => return,
+            DecisionKind::Skipped => n.skipped += 1,
+            DecisionKind::Reused => n.reused += 1,
+            DecisionKind::TestedTree => n.tested_tree += 1,
+            DecisionKind::Deferred => n.deferred += 1,
+        }
+        n.saved_ms += avoided;
+        if k.status == CheckStatus::Success
+            && let Some(key) = &decided.key
+        {
+            self.ci_main_pass(job, &k.name, key);
+        }
+    }
+
+    fn ci_count(&self, repo: &str, n: &Counters) {
+        if let Err(e) = self.db.add_ci_counters(repo, n) {
+            warn!(repo, error = %e, "counting CI decisions");
+        }
+    }
+
+    /// Count a run in the check's history (trusted heads only: a fork's runs can't make a check
+    /// look safe to leave for later).
+    fn ci_learn(&self, job: &Job<'_>, k: &Check, ms: u64, prefixes: &[String], key: Option<&str>) {
+        if !job.trusted || !matches!(k.status, CheckStatus::Success | CheckStatus::Failure) {
+            return;
+        }
+        let passed = k.status == CheckStatus::Success;
+        if let Err(e) = self.db.update_ci_stats(&job.repo.id, &k.name, |s| s.record(passed, ms, prefixes, key)) {
+            warn!(repo = %job.repo.id, check = %k.name, error = %e, "recording a check's history");
+        }
+    }
+
+    fn ci_keep_pass(&self, job: &Job<'_>, name: &str, key: &str) {
+        let Ok((_, tree)) = self.store.derive_git(&job.repo.id, &job.cs) else { return };
+        let pass = store::Pass { tree: tree.hex(), changeset: cs_id(&job.cs), stage: job.stage.as_str().into(), at: now() };
+        // Nothing reuses a pass older than the longest `reuse_hours`.
+        let oldest = now() - i64::from(crate::settings::MAX_REUSE_HOURS) * 3600;
+        if let Err(e) = self.db.put_ci_pass(&job.repo.id, name, key, &pass, oldest) {
+            warn!(repo = %job.repo.id, check = %name, error = %e, "keeping a pass");
+        }
+    }
+
+    fn ci_main_pass(&self, job: &Job<'_>, name: &str, key: &str) {
+        if job.stage != Stage::Main {
+            return;
+        }
+        let cs = cs_id(&job.cs);
+        let key = key.to_string();
+        if let Err(e) = self.db.update_ci_stats(&job.repo.id, name, |s| {
+            s.main_key = Some(key.clone());
+            s.main_cs = Some(cs.clone());
+        }) {
+            warn!(repo = %job.repo.id, check = %name, error = %e, "recording the default branch's pass");
+        }
+    }
+
+    fn ci_context(&self, job: &Job<'_>, specs: BTreeMap<String, String>) -> Ctx {
+        let repo = &job.repo.id;
+        let tree = self.store.derive_git(repo, &job.cs).map(|(_, t)| t.hex()).unwrap_or_default();
+        let (touched, since) = match job.stage {
+            Stage::Change => match self.merge_base(job.repo, &job.cs) {
+                Ok(mb) => (
+                    self.change_paths(job.repo, &job.cs).ok(),
+                    mb.map(|m| format!("its merge base {}", short(&cs_id(&m)))).unwrap_or_else(|| format!("it left {}", job.repo.default_branch)),
+                ),
+                Err(_) => (None, String::new()),
+            },
+            Stage::Queue => match job.base {
+                Some(b) => (
+                    self.store.compare(repo, &b, &job.cs).ok().map(|d| d.into_iter().map(|f| f.path.as_str().to_string()).collect()),
+                    format!("the batch's base {}", short(&cs_id(&b))),
+                ),
+                None => (None, String::new()),
+            },
+            Stage::Main => (None, String::new()),
+        };
+        let stats = self.db.ci_stats(repo).unwrap_or_default();
+        Ctx { tree, specs, touched, since, stats }
+    }
+
+    /// The identity of what a check reads at `cs`: its table in the tree's `roll.toml`, its
+    /// `paths` rule, and the git ids of the fixed directories or files those patterns lie under
+    /// (the root tree when one can match anywhere, or there's no rule).
+    fn ci_inputs(&self, job: &Job<'_>, ctx: &Ctx, name: &str, rule: &CheckRule) -> anyhow::Result<String> {
+        let mut h = Sha256::new();
+        h.update(b"roll-ci-inputs-1\0");
+        h.update(name.as_bytes());
+        h.update(b"\0");
+        h.update(ctx.specs.get(name).map(String::as_str).unwrap_or("").as_bytes());
+        h.update(b"\0");
+        let mut paths = rule.paths.clone();
+        paths.sort();
+        if paths.is_empty() || paths.iter().any(|p| literal_prefix(p).is_none()) {
+            h.update(b"tree ");
+            h.update(ctx.tree.as_bytes());
+        }
+        for p in &paths {
+            h.update(p.as_bytes());
+            h.update(b"\0");
+            if let Some(at) = literal_prefix(p) {
+                match self.store.entry(&job.repo.id, &job.cs, &at)? {
+                    Some(e) => {
+                        h.update(&e.mode);
+                        h.update(b" ");
+                        h.update(e.oid.hex().as_bytes());
+                    }
+                    None => h.update(b"-"),
+                }
+                h.update(b"\0");
+            }
+        }
+        Ok(hex::encode(h.finalize()))
+    }
+
+    fn decide(&self, job: &Job<'_>, ctx: &Ctx, name: &str) -> Decided {
+        let stats = ctx.stats.get(name).cloned().unwrap_or_default();
+        let brief = stats.brief().map(|b| format!(" ({b})")).unwrap_or_default();
+        let run = |reason: String, key: Option<String>| Decided { check: queued(name, decision(DecisionKind::Run, format!("{reason}{brief}"))), key, rank: stats.rank() };
+        let Some(rule) = job.settings.ci.checks.get(name) else {
+            let key = if job.trusted { self.ci_inputs(job, ctx, name, &CheckRule::default()).ok() } else { None };
+            return run(format!("runs: {} doesn't declare it yet", job.repo.default_branch), key);
+        };
+        let key = if job.trusted {
+            match self.ci_inputs(job, ctx, name, rule) {
+                Ok(k) => Some(k),
+                Err(e) => {
+                    warn!(repo = %job.repo.id, check = name, error = %format!("{e:#}"), "naming a check's inputs");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let patterns: Vec<Pattern> = rule.paths.iter().filter_map(|p| Pattern::new(p)).collect();
+        // Affected only: what changed since the change left the default branch, or since the
+        // batch's base (every member's paths).
+        let mut why = match (job.stage, &ctx.touched) {
+            (Stage::Main, _) => "no pass of it on these inputs yet".to_string(),
+            (_, None) => "the paths that changed couldn't be read".to_string(),
+            (_, Some(t)) if t.iter().any(|p| p == FILE) => return run(format!("runs: {FILE} changed, so every check runs"), key),
+            (_, Some(t)) if !patterns.is_empty() => match t.iter().find(|p| any_match(&patterns, p)) {
+                Some(p) => format!("{p} changed"),
+                None => {
+                    let reason = format!("skipped: nothing under {} changed since {}", listed(&rule.paths), ctx.since);
+                    return Decided { check: finished(name, CheckStatus::Skipped, decision(DecisionKind::Skipped, reason)), key, rank: 0.0 };
+                }
+            },
+            (_, Some(_)) => "it has no paths rule, so it always runs".to_string(),
+        };
+        // The same inputs passed already: the same tree, or the same files under its paths.
+        if let Some(k) = &key {
+            let fresh = now() - i64::from(job.settings.ci.reuse_hours) * 3600;
+            if rule.reuse
+                && let Ok(Some(p)) = self.db.ci_pass(&job.repo.id, name, k, fresh)
+            {
+                let (kind, reason) = if p.tree == ctx.tree {
+                    (DecisionKind::TestedTree, format!("passed on this exact tree at {} ({}), {}", short(&p.changeset), stage_said(&p.stage), ago(p.at)))
+                } else {
+                    (DecisionKind::Reused, format!("reused: passed on the same inputs ({} and its spec) at {} ({}), {}", listed(&rule.paths), short(&p.changeset), stage_said(&p.stage), ago(p.at)))
+                };
+                let d = Decision { kind, reason, from: Some(p.changeset), stage: Some(p.stage), retried: false };
+                return Decided { check: finished(name, CheckStatus::Success, d), key, rank: 0.0 };
+            }
+            if job.stage == Stage::Main
+                && !patterns.is_empty()
+                && stats.main_key.as_deref() == Some(k.as_str())
+            {
+                let from = stats.main_cs.clone().unwrap_or_default();
+                let reason = format!("skipped: nothing under {} changed since {}, where it passed on {}", listed(&rule.paths), short(&from), job.repo.default_branch);
+                let d = Decision { kind: DecisionKind::Skipped, reason, from: Some(from), stage: Some("main".into()), retried: false };
+                return Decided { check: finished(name, CheckStatus::Skipped, d), key, rank: 0.0 };
+            }
+        }
+        // History: leave it to a later stage that still runs before (or right after) it lands.
+        if job.stage == Stage::Change && job.settings.ci.select == Select::Auto && job.trusted {
+            let required = job.settings.change_checks(&job.repo.required_checks).iter().any(|c| c == name);
+            let later = match job.repo.land_policy {
+                LandPolicy::Queue if job.settings.batch_checks().iter().any(|c| c == name) => Some(("queue", "the merge queue, which tests it before it lands")),
+                LandPolicy::PostMerge if job.settings.main.auto_revert => Some(("main", "the post-merge run, which reverts a change that breaks it")),
+                _ => None,
+            };
+            match (required, later) {
+                (true, _) => why.push_str("; required of every change, so never deferred"),
+                (false, None) => why.push_str("; no later stage would run it before it matters, so never deferred"),
+                (false, Some((stage, said))) => {
+                    let touched = history::prefixes_of(ctx.touched.as_deref().unwrap_or_default());
+                    match stats.defer(&touched) {
+                        Ok(because) => {
+                            let d = Decision { kind: DecisionKind::Deferred, reason: format!("deferred to {said}: {because}"), from: None, stage: Some(stage.into()), retried: false };
+                            return Decided { check: finished(name, CheckStatus::Skipped, d), key, rank: 0.0 };
+                        }
+                        Err(not) => why.push_str(&format!("; not deferred: {not}")),
+                    }
+                }
+            }
+        }
+        run(format!("runs: {why}"), key)
+    }
+
+    /// `GET …/ci`: what the repo's decisions saved, each check's history and the rules in force.
+    pub fn ci_view(&self, r: &RepoRow, settings: &Settings) -> crate::Result<Value> {
+        let counters = self.db.ci_counters(&r.id)?;
+        let checks: Vec<Value> = self
+            .db
+            .ci_stats(&r.id)?
+            .into_iter()
+            .map(|(name, s)| {
+                let mut prefixes: Vec<(&String, &[u32; 2])> = s.prefixes.iter().collect();
+                prefixes.sort_by(|a, b| b.1[1].cmp(&a.1[1]).then(b.1[0].cmp(&a.1[0])));
+                json!({
+                    "name": name,
+                    "runs": s.runs,
+                    "failures": s.failures,
+                    "flakes": s.flakes,
+                    "mean_ms": s.mean_ms,
+                    "flaky": s.flaky().is_some(),
+                    "last_main_pass": s.main_cs,
+                    "prefixes": prefixes.iter().take(20).map(|(p, [runs, failures])| json!({ "prefix": p, "runs": runs, "failures": failures })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let rules: serde_json::Map<String, Value> = settings
+            .ci
+            .checks
+            .iter()
+            .map(|(n, r)| (n.clone(), json!({ "paths": r.paths, "needs": r.needs, "reuse": r.reuse })))
+            .collect();
+        Ok(json!({
+            "repo": r.full_name(),
+            "counters": counters,
+            "checks": checks,
+            "rules": {
+                "select": match settings.ci.select { Select::All => "all", Select::Auto => "auto" },
+                "reuse_hours": settings.ci.reuse_hours,
+                "checks": rules,
+            },
+            "error": settings.error,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_prefixes_bound_what_a_pattern_matches() {
+        assert_eq!(literal_prefix("crates/**").as_deref(), Some("crates"));
+        assert_eq!(literal_prefix("/Cargo.lock").as_deref(), Some("Cargo.lock"));
+        assert_eq!(literal_prefix("docs/*.md").as_deref(), Some("docs"));
+        assert_eq!(literal_prefix("apps/web/"), Some("apps/web".into()));
+        assert_eq!(literal_prefix("Cargo.lock"), None, "no / matches at any depth");
+        assert_eq!(literal_prefix("*.md"), None);
+        assert_eq!(literal_prefix("**/x"), None);
+        assert_eq!(canonical(&json!({ "b": [1, { "d": 1, "c": 2 }], "a": "x" })), r#"{"a":"x","b":[1,{"c":2,"d":1}]}"#);
+    }
+}

@@ -5,6 +5,9 @@
 //! image = "rust:1"
 //! run = "cargo test"
 //! timeout = 900          # seconds, default 600
+//! paths = ["crates/**", "/Cargo.lock"] # roll CI: runs only when these change (code_control::settings)
+//! needs = ["build"]      # after build; skipped when build failed
+//! reuse = true           # a pass on the same inputs may stand for a run
 //!
 //! [preview]
 //! image = "node:22"
@@ -29,7 +32,7 @@
 //! Parsing is strict (unknown keys are errors), and every error names the key at fault, because
 //! it ends up as the summary of a failed check or preview.
 
-use code_control::settings::{MainSettings, QueueSettings, RawMain, RawQueue, RawSecrets};
+use code_control::settings::{MainSettings, QueueSettings, RawCi, RawMain, RawQueue, RawSecrets};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -225,6 +228,8 @@ struct RawFile {
     /// roll apps' section (`apps_control::config`): read there; here only its
     /// `previews.screenshots`, roll previews'.
     app: Option<toml::Table>,
+    /// roll CI's decisions (`code_control::settings::ci`).
+    ci: Option<RawCi>,
 }
 
 #[derive(Deserialize)]
@@ -238,6 +243,13 @@ struct RawCheck {
     #[serde(default)]
     env: BTreeMap<String, String>,
     secrets: Option<String>,
+    /// roll CI's keys, checked by `code_control::settings::ci` (read from the default branch).
+    #[serde(rename = "paths")]
+    _paths: Option<toml::Value>,
+    #[serde(rename = "needs")]
+    _needs: Option<toml::Value>,
+    #[serde(rename = "reuse")]
+    _reuse: Option<toml::Value>,
 }
 
 #[derive(Deserialize)]
@@ -375,6 +387,9 @@ impl RollToml {
         }
         let main = raw.main.map(code_control::settings::main).unwrap_or_default();
         raw.secrets.map(code_control::settings::secrets).transpose()?;
+        let tables: toml::Table = toml::from_str(text).map_err(|e| format!("{FILE}: {}", e.to_string().trim()))?;
+        let check_tables = tables.get("checks").and_then(|c| c.as_table()).cloned().unwrap_or_default();
+        code_control::settings::ci(&check_tables, raw.ci)?;
         // roll apps' `[app.previews.screenshots]`, the rest of `[app]` left to roll apps.
         let app_screenshots = match raw.app.as_ref().and_then(|a| a.get("previews")).and_then(|p| p.get("screenshots")) {
             None => None,
