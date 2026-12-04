@@ -8371,6 +8371,7 @@ dependencies = [
  "code-preview",
  "code-sql",
  "code-store",
+ "cssparser",
  "flate2",
  "futures",
  "getrandom 0.4.3",
