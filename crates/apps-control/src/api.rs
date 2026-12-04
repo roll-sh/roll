@@ -1261,7 +1261,7 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
 
 /// A deploy's answer, with what moving the environment's variables into roll secrets did on the
 /// way (`variables_move`), when there's something to say.
-fn with_move<T: serde::Serialize>(d: &T, moved: Option<Value>) -> Result<Value> {
+fn with_move<T: serde::Serialize>(d: &T, moved: Option<Value>) -> crate::Result<Value> {
     let mut v = serde_json::to_value(d).map_err(|e| Error::Internal(e.to_string()))?;
     if let (Some(m), Some(o)) = (moved, v.as_object_mut()) {
         o.insert("variables_move".into(), m);

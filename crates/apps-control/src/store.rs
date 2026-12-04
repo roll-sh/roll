@@ -96,7 +96,7 @@ CREATE TABLE IF NOT EXISTS trace_ingest (
     PRIMARY KEY (service, env)
 ) WITHOUT ROWID;
 -- Where an environment's variables live once they move into roll secrets, the service's own folder
--- (docs/apps/README.md, "roll secrets as the env store"): `requested` (a change request opened as
+-- (docs/apps/README.md, roll secrets as the env store): `requested` (a change request opened as
 -- the person who deployed, waiting), `moved` (written: the moved rows are marked and read from the
 -- folder, kept until a deploy resolves from it), `folder` (confirmed: the rows are gone, and new
 -- plain variables are written there) or `declined` (its request ended unapplied: roll apps' own,
