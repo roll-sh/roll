@@ -223,7 +223,7 @@ pub(super) fn start_poll(code: &Arc<Code>) {
             let Some(code) = me.upgrade() else { return };
             let Ok(now) = code.db.sql().now_ms() else { continue };
             polls = polls.wrapping_add(1);
-            if polls % SWEEP_EVERY == 0
+            if polls.is_multiple_of(SWEEP_EVERY)
                 && let Err(e) = sweep(&code, now)
             {
                 tracing::warn!(error = %e, "sweeping hosts' old deliveries");
