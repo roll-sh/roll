@@ -1816,6 +1816,14 @@ impl Store {
         }
     }
 
+    /// The first row of [start, end) visible at `ts`, or (`last`) the last, as stored, when a
+    /// kept hot range holds the range (None: it doesn't; scan instead): one row read where
+    /// `scan_raw` would copy the range (an index's least or greatest entry, the planner's
+    /// get_actual_variable_range).
+    pub fn end_kept(&self, start: &[u8], end: &[u8], ts: u64, last: bool) -> Option<Option<(Bytes, Bytes)>> {
+        self.hot.end(start, end, ts, last)
+    }
+
     /// `first_with` (values as stored) for a lookup a scan would otherwise make: the hot
     /// ranges as `scan_raw` reads them, the probe counted toward keeping its range hot as a
     /// scan is.

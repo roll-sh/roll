@@ -128,6 +128,17 @@ impl Chains {
             .collect()
     }
 
+    /// `visible`'s first row, or (`last`) its last: one row read, none of the others copied.
+    fn end(&self, start: &[u8], end: &[u8], ts: u64, last: bool) -> Option<(Bytes, Bytes)> {
+        let range = (Bound::Included(start), Bound::Excluded(end));
+        let mut rows = self.keys.range::<[u8], _>(range);
+        let row = |(k, chain): (&Bytes, &Vec<(u64, Option<Bytes>)>)| {
+            let (_, v) = newest(chain, ts)?;
+            Some((k.clone(), v.clone()?))
+        };
+        if last { rows.rev().find_map(row) } else { rows.find_map(row) }
+    }
+
     fn too_big(&self) -> bool {
         self.keys.len() > MAX_KEYS || self.bytes > MAX_BYTES
     }
@@ -210,6 +221,19 @@ impl Hot {
         let mut c = range.lock();
         c.idle = 0;
         Some(c.visible(start, end, ts))
+    }
+
+    /// `scan`'s first row, or (`last`) its last, when a kept range holds [start, end): Some(None)
+    /// when no row of it is visible at `ts`.
+    pub(super) fn end(&self, start: &[u8], end: &[u8], ts: u64, last: bool) -> Option<Option<(Bytes, Bytes)>> {
+        if !self.any.load(Ordering::Acquire) {
+            return None;
+        }
+        let p = covering(start, end)?;
+        let range = self.ranges.read().get(&p)?.clone();
+        let mut c = range.lock();
+        c.idle = 0;
+        Some(c.end(start, end, ts, last))
     }
 
     /// `scan`, of the rows whose stored value `keep` takes (a filter's comparisons over
