@@ -26,6 +26,7 @@ use axum::http::{Extensions, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use roll_access::upstreams::{self, HookAudit, Upstream};
+use roll_auth::sensitive::At;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -112,21 +113,25 @@ fn without_credentials(text: &str) -> String {
 
 /// What a hook is shown of a call's arguments or answer: credentials taken out; for arguments,
 /// secret-named fields too (as the audit log keeps them, `roll_access::redact::secret_name`);
-/// for an answer, the bytes of a picture or a resource's blob (`data`, `blob`, and
-/// `upstream_blob` as the gateway answers one) as their size alone (a hook reads text, and so
-/// does a recording: `recording.rs`).
+/// for an answer, the bytes of a picture, a sound or a resource's blob, where a content block
+/// carries them ([`At`]), as their size alone (a hook reads text, and so does a recording:
+/// `recording.rs`). A field named `data` anywhere else is text, shown like any other.
 pub(super) fn shown(v: &Value, arguments: bool) -> Value {
+    shown_at(v, arguments, if arguments { At::Inside } else { At::Top })
+}
+
+fn shown_at(v: &Value, arguments: bool, at: At) -> Value {
     match v {
         Value::String(s) => Value::String(without_credentials(s)),
-        Value::Array(a) => Value::Array(a.iter().map(|x| shown(x, arguments)).collect()),
+        Value::Array(a) => Value::Array(a.iter().map(|x| shown_at(x, arguments, at.item())).collect()),
         Value::Object(o) => Value::Object(
             o.iter()
                 .map(|(k, x)| {
                     let kept = match x {
                         Value::Null => Value::Null,
                         _ if arguments && roll_access::redact::secret_name(k, "mcp") => Value::String(roll_access::redact::REDACTED.into()),
-                        Value::String(s) if !arguments && (k == "data" || k == "blob" || k == "upstream_blob") => json!({ "bytes": s.len() }),
-                        x => shown(x, arguments),
+                        Value::String(s) if at.bytes(o, k) => json!({ "bytes": s.len() }),
+                        x => shown_at(x, arguments, at.child(k)),
                     };
                     (k.clone(), kept)
                 })
@@ -176,9 +181,13 @@ fn verdict(answer: &Value, phase: Phase) -> Result<Verdict, String> {
     }
 }
 
-/// Every span in `v`'s strings (never its keys, nor a picture's or a blob's bytes) replaced with
-/// [`REDACTED`]: how many replacements, in how many strings.
+/// Every span in `v`'s strings (never its keys, nor the bytes a content block carries: [`At`])
+/// replaced with [`REDACTED`]: how many replacements, in how many strings.
 fn redact(v: &mut Value, spans: &[String]) -> (usize, usize) {
+    redact_at(v, spans, At::Top)
+}
+
+fn redact_at(v: &mut Value, spans: &[String], at: At) -> (usize, usize) {
     match v {
         Value::String(s) => {
             let mut n = 0;
@@ -191,8 +200,11 @@ fn redact(v: &mut Value, spans: &[String]) -> (usize, usize) {
             }
             (n, usize::from(n > 0))
         }
-        Value::Array(a) => a.iter_mut().map(|x| redact(x, spans)).fold((0, 0), |(a, b), (c, d)| (a + c, b + d)),
-        Value::Object(o) => o.iter_mut().filter(|(k, _)| *k != "data" && *k != "blob").map(|(_, x)| redact(x, spans)).fold((0, 0), |(a, b), (c, d)| (a + c, b + d)),
+        Value::Array(a) => a.iter_mut().map(|x| redact_at(x, spans, at.item())).fold((0, 0), |(a, b), (c, d)| (a + c, b + d)),
+        Value::Object(o) => {
+            let bytes: Vec<String> = o.keys().filter(|k| at.bytes(o, k)).cloned().collect();
+            o.iter_mut().filter(|(k, _)| !bytes.contains(k)).map(|(k, x)| redact_at(x, spans, at.child(k))).fold((0, 0), |(a, b), (c, d)| (a + c, b + d))
+        }
         _ => (0, 0),
     }
 }
@@ -413,6 +425,9 @@ mod tests {
         // What a hook is shown: credentials out, a secret-named argument out, bytes as their size.
         let key = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
         assert_eq!(shown(&json!({ "body": format!("token {key}"), "api_key": "x" }), true), json!({ "body": "token [redacted: a GitHub token]", "api_key": "[redacted]" }));
-        assert_eq!(shown(&json!({ "data": "AAAA" }), false), json!({ "data": { "bytes": 4 } }));
+        assert_eq!(
+            shown(&json!({ "content": [{ "type": "audio", "data": "AAAA" }], "contents": [{ "uri": "a:b", "blob": "AA" }], "structuredContent": { "data": "text" } }), false),
+            json!({ "content": [{ "type": "audio", "data": { "bytes": 4 } }], "contents": [{ "uri": "a:b", "blob": { "bytes": 2 } }], "structuredContent": { "data": "text" } })
+        );
     }
 }

@@ -1188,7 +1188,7 @@ const CARD: &str = "4111 1111 1111 1111";
 struct Moody {
     /// `""` answers, `"error"` answers a tool error, `"down"` a 500, `"busy"` a 429 with
     /// `Retry-After`, `"big"` 300 KiB of text, `"card"` a card number in its text and its
-    /// structured answer.
+    /// structured answer, `"data"` its text in structured fields named `data`.
     mood: &'static str,
     calls: usize,
 }
@@ -1208,6 +1208,7 @@ async fn moody(axum::extract::State(m): axum::extract::State<Arc<Mutex<Moody>>>,
                 "error" => done(json!({ "content": [{ "type": "text", "text": "no such issue" }], "isError": true })),
                 "big" => done(json!({ "content": [{ "type": "text", "text": "found ".repeat(50 << 10) }] })),
                 "card" => done(json!({ "content": [{ "type": "text", "text": format!("paid with {CARD}") }], "structuredContent": { "card": CARD.replace(' ', "") } })),
+                "data" => done(json!({ "content": [{ "type": "text", "text": "ok" }], "structuredContent": { "data": [{ "note": "found it" }], "summary": { "data": "found" } } })),
                 _ => done(json!({ "content": [{ "type": "text", "text": "found" }] })),
             }
         }
@@ -2209,6 +2210,17 @@ async fn an_upstreams_hook_allows_refuses_or_redacts_its_calls_and_fails_closed(
     mode("redact");
     let (s, redacted) = d.http(OPERATOR, Method::POST, &call, Some(json!({}))).await;
     assert_eq!((s, redacted["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some(roll_mcp::gateway::REDACTED)), "{redacted}");
+    // A field named `data` in the structured answer is text: the hook reads it, and its spans are
+    // redacted there too (only a content block's picture, sound or blob is bytes).
+    fake.lock().unwrap().mood = "data";
+    hooked.lock().unwrap().seen.clear();
+    let (s, redacted) = d.http(OPERATOR, Method::POST, &call, Some(json!({}))).await;
+    let r = roll_mcp::gateway::REDACTED;
+    assert_eq!(s, StatusCode::OK, "{redacted}");
+    assert_eq!(redacted["upstream_structured"], json!({ "data": [{ "note": format!("{r} it") }], "summary": { "data": r } }), "{redacted}");
+    let after: Value = serde_json::from_str(&hooked.lock().unwrap().seen.last().unwrap().1).unwrap();
+    assert_eq!(after["answer"]["structuredContent"]["summary"]["data"], "found", "the hook sees a text field named data: {after}");
+    fake.lock().unwrap().mood = "";
 
     // A hook that answers too late, or answers a 500, refuses the call: it fails closed, and
     // says so in roll's words.
@@ -2220,7 +2232,7 @@ async fn an_upstreams_hook_allows_refuses_or_redacts_its_calls_and_fails_closed(
         assert_eq!(sent(), reached, "{m}");
     }
     let stats = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await.1["stats"].clone();
-    assert_eq!(["hook_denied", "hook_failed", "hook_redacted"].map(|k| stats[k].as_u64()), [Some(2), Some(2), Some(1)], "{stats}");
+    assert_eq!(["hook_denied", "hook_failed", "hook_redacted"].map(|k| stats[k].as_u64()), [Some(2), Some(2), Some(2)], "{stats}");
     assert!(stats["last_hook_failure"]["text"].as_str().is_some_and(|t| t.contains("HTTP 500")), "{stats}");
 
     // Each refusal and redaction is in the audit log as the hook's, never with the content.
