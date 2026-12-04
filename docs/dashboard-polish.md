@@ -528,18 +528,24 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **What else every page carries**, after the product clients (below): by source over Home's
-   first load, React's DOM (202 KiB minified), Base UI (79), the router (58) and seroval (23,
-   hydration) are the framework. What's ours: `agents-api` (21) with its automations, Linear and
-   integrations clients (12), for the agents row's live state: its stream decoders are most of it,
-   and the file is the agents thread's, regenerated with its fixtures; `search-api` (7) plus its
-   relevance tooling (5) for `workspace-resources`' clusters, which waits on #1683 (it edits
-   `search-api.ts`); `queues-api` (4), whose call layer would have to move with its two calls.
-   `provider-logos` (12 on Home, for three marks) stays: the three are 5 of it and the file is
-   generated. A bundle keeps a module whole, so each needs the part the shell uses in a file of its
-   own; `SHELL_PARTS_ONLY` in the conventions test lists the modules split so far. Measure with
-   `tools/srctop.cjs` over the chunks the manifest says the shell and Home load
-   (`review-1204/closure.mjs`).
+1. **What blocks the main thread while a page starts.** Today's work took 100 KiB minified off
+   every page (839 → 739; Home 958 → 850), but bytes are only half of it: what a person feels is
+   the time before the first click answers. Measure the long tasks (`PerformanceObserver`
+   `longtask`, Chromium at 4× CPU slowdown) from navigation to idle on Home, a product page and the
+   agents popup's first open, name the code in each (a profile's bottom-up view), and cut the
+   largest: work that could wait for idle, a store built twice, a list rendered whole.
+2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
+   `workspace-resources` lists clusters through `searchApi` (7 KiB) and brings its relevance
+   tooling (`search-analytics` → `search-relevance`, 5). Same split as `storage-buckets.ts`; add the
+   file to `SHELL_PARTS_ONLY`.
+3. **A replay with nothing in the console**, once previews' #1812 lands (the player drops its own
+   `<base>`, which `base-uri 'self'` refuses): drive `review-1204/csp-replay.mjs` against main and
+   tell previews if anything else trips the policy.
+4. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+   decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
+   `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
+   the three marks shown are 5 of it, and the file is generated). Measure with `tools/srctop.cjs`
+   over the chunks the manifest says the shell and Home load (`review-1204/closure.mjs`).
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
@@ -713,6 +719,12 @@ Looked at and fixed on 2026-12-02:
   OAuth consent, sign-in, shares, a blob, the previews tab) and the replay showed no violation
   against the server enforcing it. The player's own `<base>` is refused by `base-uri 'self'`
   (one console line per replay; the player makes every URL absolute itself, so nothing changes).
+- The end-of-phase look (2026-12-04, a rolld from main at #1788 with today's access, MCP gateway,
+  previews and secrets UI): the sweep at 390 and 1440 px and axe in both themes over 30 pages found
+  nothing new. The MCP connect panel gave Claude Code all 680 tools (~93k tokens of an agent's
+  context) by default, against what the user asked for on 2026-11-30 ("we need search tools"); the
+  MCP thread is making every client start in search mode (feat/mcp-connect-search). A test now
+  runs start.ts's middleware: every answer refuses framing, a page holds to its enforced policy.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
