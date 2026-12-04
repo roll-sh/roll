@@ -137,4 +137,13 @@ SELECT b.id, s.x FROM a361n_b b, (SELECT 7 AS x, count(*) AS n FROM a361n_c WHER
 -- read, or over a join: still aggregated
 EXPLAIN (COSTS OFF) SELECT s.m FROM (SELECT count(*) AS n, max(e) AS m FROM a361n_c) s;
 EXPLAIN (COSTS OFF) SELECT 1 FROM (SELECT count(*) FROM a361n_c c JOIN a361n_e e ON e.id = c.e) s;
-DROP TABLE a361n_f, a361n_o, a361n_x, a361n_b, a361n_c, a361n_d, a361n_e, a361n_h;
+-- TPC-H q11's shape at the default work_mem: 30,517 groups of sum(numeric * int) past hash_mem (five batches),
+-- its HAVING over an InitPlan folded into the node
+CREATE TABLE a361n_ps (pk int NOT NULL, sk int NOT NULL, qty int, cost numeric(15,2));
+INSERT INTO a361n_ps SELECT ((i::bigint * 7919) % 30517 + 1)::int, i % 405, ((i::bigint * 31) % 9999 + 1)::int,
+    ((i::bigint * 104729) % 99901 + 100)::numeric / 100 FROM generate_series(1, 32400) i;
+ANALYZE a361n_ps;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT pk, sum(cost * qty) AS value FROM a361n_ps GROUP BY pk
+HAVING sum(cost * qty) > (SELECT sum(cost * qty) * 0.0001 FROM a361n_ps) ORDER BY value DESC;
+DROP TABLE a361n_f, a361n_o, a361n_x, a361n_b, a361n_c, a361n_d, a361n_e, a361n_h, a361n_ps;
