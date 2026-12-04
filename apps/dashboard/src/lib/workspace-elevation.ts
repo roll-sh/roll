@@ -64,6 +64,21 @@ export function askFromLink(search: string, choices: { roles: ElevationRole[]; l
   };
 }
 
+/**
+ * What a confirm link (`access_request`'s and `roll access elevations`' `confirm_url`:
+ * `?confirm=apr_…`) opens, once the person's elevations on the project have loaded: that
+ * unconfirmed ask's Confirm, or one quiet line when it isn't theirs to confirm here any more
+ * (confirmed, lapsed after 15 minutes, withdrawn, or someone else's). `null`: the link names none.
+ */
+export function confirmFromLink(search: string, list: Pick<Elevation, "id" | "state">[]): { confirm: string } | { note: string } | null {
+  const id = new URLSearchParams(search).get("confirm");
+  if (!id) return null;
+  const e = list.find((x) => x.id === id);
+  if (e?.state === "unconfirmed") return { confirm: e.id };
+  if (e?.state === "pending" || e?.state === "active") return { note: `That request is confirmed already: it's ${e.state === "pending" ? "waiting for its approvers" : "active"}.` };
+  return { note: "That request isn't waiting for you to confirm: it may have lapsed (after 15 minutes), been withdrawn, or not be yours." };
+}
+
 /** Approvals still needed, over every gate ("2 more approvals"). */
 export function approvalsNeeded(e: Pick<Elevation, "gates">): number {
   return e.gates.reduce((n, g) => n + Math.max(0, g.approvals - g.approved), 0);
