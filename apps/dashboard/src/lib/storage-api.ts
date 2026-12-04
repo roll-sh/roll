@@ -6,7 +6,10 @@
 
 import { ROLL_API } from "./roll-api";
 import { agoMs as since } from "./time";
+import { bucketPath as bucket, bucketsApi } from "./storage-buckets";
 import { accountQuery, assertSessionLive, clearSession, getSession, storageCall as call, storageHeaders, StorageError } from "./storage-session";
+
+export { bucketsApi } from "./storage-buckets";
 
 export interface StoragePricing {
   usd_per_gb_month: number;
@@ -571,7 +574,6 @@ export interface StorageUsageAll {
   buckets: StorageUsage[];
 }
 
-const bucket = (name: string) => `/v1/storage/buckets/${encodeURIComponent(name)}`;
 const role = (name: string) => `/v1/storage/roles/${encodeURIComponent(name)}`;
 const q = (params: Record<string, string | number | undefined | null>) => {
   const s = new URLSearchParams();
@@ -583,10 +585,8 @@ const q = (params: Record<string, string | number | undefined | null>) => {
 export const storageApi = {
   info: () => call<StorageInfo>("GET", "/v1/storage"),
 
-  buckets: () => call<Bucket[]>("GET", "/v1/storage/buckets"),
+  ...bucketsApi,
   bucket: (name: string) => call<Bucket>("GET", bucket(name)),
-  createBucket: (name: string, opts: { public?: boolean; recover_days?: number; object_lock?: boolean } = {}) =>
-    call<Bucket>("POST", "/v1/storage/buckets", { name, ...opts }),
   updateBucket: (name: string, patch: BucketPatch) => call<Bucket>("PATCH", bucket(name), patch),
   deleteBucket: (name: string, force = false) =>
     call<{ deleted: string }>("DELETE", `${bucket(name)}${force ? "?force=true" : ""}`),
@@ -628,7 +628,6 @@ export const storageApi = {
   restore: (name: string, key: string, deleted_at: number) =>
     call<ObjectInfo>("POST", `${bucket(name)}/trash/restore`, { key, deleted_at }),
 
-  usage: (name: string, days = 30) => call<StorageUsage>("GET", `${bucket(name)}/usage?days=${days}`),
   usageAll: (days = 30) => call<StorageUsageAll>("GET", `/v1/storage/usage?days=${days}`),
 
   keys: () => call<AccessKey[]>("GET", "/v1/storage/keys"),

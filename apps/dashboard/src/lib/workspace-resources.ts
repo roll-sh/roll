@@ -5,16 +5,20 @@
  * the same rate carried to its end.
  */
 
-import { gatewayApi, type Upstream } from "./mcp-gateway-api";
+import type { Upstream } from "./mcp-gateway-api";
+import { upstreamsApi } from "./mcp-upstreams";
 import type { Service } from "./apps-api";
 import { deployStatus, hostOf, instanceStateLabel, instanceTone, mainEnvironment, PRODUCTION, servicesApi, sourceLabel } from "./apps-services";
 import { codeApi, type Repo } from "./code-api";
-import { DIALECT_LABEL, nosqlApi, type NosqlDb } from "./nosql-api";
-import { redisApi, type RedisDb } from "./redis-api";
+import type { NosqlDb } from "./nosql-api";
+import { DIALECT_LABEL, nosqlDatabasesApi } from "./nosql-databases";
+import type { RedisDb } from "./redis-api";
+import { redisDatabasesApi } from "./redis-databases";
 import { formatCount, searchApi, type SearchCluster } from "./search-api";
 import { api, call, formatBytes, maskUri, streams, type Product, type Project as PgProject, type StreamInfo } from "./roll-api";
 import { qapi, type VHost } from "./queues-api";
-import { storageApi, type Bucket } from "./storage-api";
+import type { Bucket } from "./storage-api";
+import { bucketsApi } from "./storage-buckets";
 import { RESOURCE_KINDS, type PlacedResource, type ResourceKind } from "./workspace-api";
 
 export type ResourceState = "online" | "idle" | "starting" | "failed" | "missing";
@@ -421,17 +425,17 @@ export async function loadInventory(): Promise<Inventory> {
   const kinds = new Set(RESOURCE_KINDS.filter((k) => on(k) && k !== "mcp_upstream"));
   const lists = await Promise.all([
     on("postgres") ? api.projects().then((l) => l.map(pg), () => []) : [],
-    on("redis") ? redisApi.list().then((l) => l.map(redis), () => []) : [],
+    on("redis") ? redisDatabasesApi.list().then((l) => l.map(redis), () => []) : [],
     on("stream") ? streams.list().then((l) => l.map(stream), () => []) : [],
-    on("bucket") ? storageApi.buckets().then((l) => l.map(bucket), () => []) : [],
-    on("nosql") ? nosqlApi.list().then((l) => l.map(nosql), () => []) : [],
+    on("bucket") ? bucketsApi.buckets().then((l) => l.map(bucket), () => []) : [],
+    on("nosql") ? nosqlDatabasesApi.list().then((l) => l.map(nosql), () => []) : [],
     on("search") ? searchApi.list().then((l) => l.map(search), () => []) : [],
     on("queue") ? qapi.vhosts().then((l) => l.map(vhost), () => []) : [],
     on("tasks") ? call<{ tenants: string[] }>("GET", "/_roll/tenants").then((t) => t.tenants.map(tenant), () => []) : [],
     on("repo") ? codeApi.repos().then((l) => l.map(repo), () => []) : [],
     on("service") ? servicesApi.services().then((l) => l.map(service), () => []) : [],
     // Only a project's upstreams are its resources: the deployment's stay the operator's registry.
-    gatewayApi.upstreams().then((l) => l.filter((u) => u.project).map(mcpUpstream), () => []),
+    upstreamsApi.upstreams().then((l) => l.filter((u) => u.project).map(mcpUpstream), () => []),
   ]);
   return { views: new Map(lists.flat().map((v) => [resourceKey(v), v])), kinds };
 }
@@ -479,13 +483,13 @@ export async function createResource(kind: ResourceKind, name: string, projectId
     case "postgres":
       return (await api.createProject(name)).id;
     case "redis":
-      return (await redisApi.create(name, {})).id;
+      return (await redisDatabasesApi.create(name, {})).id;
     case "stream":
       return (await streams.create(name)).id;
     case "bucket":
-      return (await storageApi.createBucket(name)).name;
+      return (await bucketsApi.createBucket(name)).name;
     case "nosql":
-      return (await nosqlApi.create({ name })).id;
+      return (await nosqlDatabasesApi.create({ name })).id;
     case "search":
       return (await searchApi.create(name, {}, projectId)).id;
     case "queue":
@@ -535,13 +539,13 @@ export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month):
     case "postgres":
       return (await api.usage(ref, days)).total_usd;
     case "redis":
-      return (await redisApi.usage(ref, days)).cost.total_usd;
+      return (await redisDatabasesApi.usage(ref, days)).cost.total_usd;
     case "nosql":
-      return (await nosqlApi.usage(ref, days)).cost.total_usd;
+      return (await nosqlDatabasesApi.usage(ref, days)).cost.total_usd;
     case "search":
       return (await searchApi.usage(ref, days)).cost.total_usd;
     case "bucket":
-      return (await storageApi.usage(ref, days)).cost.total_usd;
+      return (await bucketsApi.usage(ref, days)).cost.total_usd;
     case "stream": {
       // Streams estimate a month from recent traffic; the part of it this month has used.
       const u = await streams.usage(ref, days * 24);

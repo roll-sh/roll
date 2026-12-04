@@ -250,8 +250,13 @@ impl CodeBuild {
     }
 
     /// The service's repository's URI, made if it's missing.
+    /// The service's own ECR repository, `<repo>/<service>`.
+    fn repository_name(&self, service: &str) -> String {
+        format!("{}/{}", self.cfg.ecr_repo, service.strip_prefix("svc_").unwrap_or(service))
+    }
+
     async fn repository(&self, service: &str) -> anyhow::Result<String> {
-        let name = format!("{}/{}", self.cfg.ecr_repo, service.strip_prefix("svc_").unwrap_or(service));
+        let name = self.repository_name(service);
         let made = self
             .ecr
             .create_repository()
@@ -503,6 +508,17 @@ impl Builder for CodeBuild {
         }
         if let Err(e) = self.ecr.batch_delete_image().repository_name(repo).image_ids(id).send().await {
             warn!(image, error = %aws_sdk_ecr::error::DisplayErrorContext(e), "apps: BatchDeleteImage");
+        }
+    }
+
+    /// Its repository, with every image and its build cache (`force`): nothing of it is pulled
+    /// again.
+    async fn forget_service(&self, service: &str) {
+        let name = self.repository_name(service);
+        if let Err(e) = self.ecr.delete_repository().repository_name(&name).force(true).send().await
+            && !matches!(e.as_service_error(), Some(aws_sdk_ecr::operation::delete_repository::DeleteRepositoryError::RepositoryNotFoundException(_)))
+        {
+            warn!(repository = %name, error = %aws_sdk_ecr::error::DisplayErrorContext(e), "apps: DeleteRepository");
         }
     }
 }

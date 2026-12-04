@@ -29,6 +29,20 @@ pub const APPROVAL_HEADER: &str = "x-roll-approval";
 /// person's approval of an `ask`, so the owner, which doesn't ask again, knows it was approved
 /// rather than allowed (an older owner reads no grant there and decides again: it fails closed).
 const ASKED: &str = ":asked";
+/// Last in a forward's signed decision: the node that decided it decided an agent's call (a call
+/// through roll's MCP server), so the owner holds it by the policy's agent rules too and tells its
+/// product so ([`roll_auth::AgentCall`]). An older owner reads no grant there and decides again.
+const AGENT: &str = ":agent";
+
+/// A forward's signed decision for `grant`: whether it's this grant's, passed on an approval, and
+/// was an agent's.
+fn decided_for(d: Option<&str>, grant: &str) -> (bool, bool, bool) {
+    let Some(d) = d else { return (false, false, false) };
+    let (d, agent) = d.strip_suffix(AGENT).map_or((d, false), |d| (d, true));
+    let (d, asked) = d.strip_suffix(ASKED).map_or((d, false), |d| (d, true));
+    let ours = d == grant;
+    (ours, ours && asked, ours && agent)
+}
 /// Names the workspace project a create goes in.
 pub const PROJECT_HEADER: &str = "x-roll-project";
 
@@ -202,6 +216,42 @@ pub(crate) fn client_changed(access: &Access, g: &crate::store::Grant, approval:
     r
 }
 
+/// 401 `suspended` (docs/permissions.md, "Suspending a grant"). No `invalid_token` challenge:
+/// signing in again wouldn't help, a person resumes it.
+fn suspended(g: &crate::store::Grant) -> Response {
+    let s = g.suspended.as_ref();
+    deny(StatusCode::UNAUTHORIZED, "suspended", "this token is suspended: it's refused until someone resumes it (its page, or roll token resume)".into(), json!({ "suspended_at": s.map(|s| s.at), "why": s.map(|s| s.why.as_str()) }))
+}
+
+/// A held request's grant read again once its approval is decided: the gate's refusal when the
+/// grant, or an ancestor it was exchanged from, is no longer honoured (suspended, revoked, expired
+/// while the request waited). An approval never lets through what the gate would refuse now. A
+/// person's session isn't a stored grant: its standing is its person's, read on the next request.
+async fn still_honoured(ctx: &Ctx) -> Result<(), Box<Response>> {
+    if ctx.grant.kind == "session" {
+        return Ok(());
+    }
+    let (a, id) = (ctx.access.clone(), ctx.grant.id.clone());
+    let now = code_sql::now_ms();
+    let found = blocking(move || {
+        let g = a.store.get(&id)?;
+        let lineage = a.store.lineage_holds(&g, now)?;
+        Ok::<_, crate::Error>((g, lineage))
+    })
+    .await;
+    let refused = match found {
+        Err(crate::Error::NotFound(_)) => Some(invalid_token(&ctx.access)),
+        Err(e) => return Err(Box::new(e.into_response())),
+        Ok((g, lineage)) => match ctx.access.standing(&g, now) {
+            crate::Standing::Honoured | crate::Standing::ClientChanged if lineage => None,
+            crate::Standing::Suspended => Some(suspended(&g)),
+            crate::Standing::ClientNotAllowed => Some(invalid_token_because(&ctx.access, CLIENT_NOT_ALLOWED)),
+            _ => Some(invalid_token(&ctx.access)),
+        },
+    };
+    refused.map_or(Ok(()), |r| Err(Box::new(r)))
+}
+
 fn invalid_token_because(access: &Access, why: &str) -> Response {
     let mut r = deny(StatusCode::UNAUTHORIZED, "invalid_token", why.into(), json!({}));
     let meta = format!("Bearer error=\"invalid_token\", resource_metadata=\"{}/.well-known/oauth-protected-resource/v1/mcp\"", access.config.api_url.trim_end_matches('/'));
@@ -212,8 +262,9 @@ fn invalid_token_because(access: &Access, why: &str) -> Response {
 }
 
 /// A request's DPoP proof (its one `DPoP` header) for a token bound to `jkt`: for this method and
-/// URL (roll's public API URL and the path), this token, that key, and a `jti` not seen before.
-fn dpop_ok(access: &Access, req: &Request, token: &str, jkt: &str) -> Result<(), &'static str> {
+/// URL (roll's public API URL and the path), this token and that key. Its `jti` is remembered
+/// later ([`remember_proof`]), once the grant's own request limit has counted it.
+fn dpop_ok(access: &Access, req: &Request, token: &str, jkt: &str) -> Result<crate::dpop::Proof, &'static str> {
     let proof = crate::dpop::header(req.headers()).ok_or("a DPoP-bound token needs one DPoP proof (the DPoP header) with each request")?;
     let path = req.extensions().get::<axum::extract::OriginalUri>().map_or_else(|| req.uri().path(), |u| u.path());
     let htu = format!("{}{path}", access.config.api_url.trim_end_matches('/'));
@@ -222,7 +273,20 @@ fn dpop_ok(access: &Access, req: &Request, token: &str, jkt: &str) -> Result<(),
     if !roll_auth::constant_eq(p.jkt.as_bytes(), jkt.as_bytes()) {
         return Err("the DPoP proof's key isn't the one this token is bound to");
     }
-    access.dpop_seen.first(&crate::dpop::ath(token), &p, now)
+    Ok(p)
+}
+
+/// A checked proof's `jti`, new for this token, remembered in its family's share of the node's
+/// replay cache (the token and those exchanged from it: one tenant fills only its own share).
+async fn remember_proof(access: &Arc<Access>, grant: &Grant, token: &str, p: &crate::dpop::Proof) -> Result<(), &'static str> {
+    let family = match crate::store::parent_of(grant) {
+        None => grant.id.clone(),
+        Some(_) => {
+            let (a, g) = (access.clone(), grant.clone());
+            tokio::task::spawn_blocking(move || a.store.family_root(&g)).await.unwrap_or_else(|_| grant.id.clone())
+        }
+    };
+    access.dpop_seen.first(&family, &crate::dpop::ath(token), p, code_sql::now_ms() / 1000)
 }
 
 /// A 401 for a DPoP-bound token (RFC 9449 7.1): `invalid_token` sent as Bearer, or
@@ -536,10 +600,7 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
             crate::Standing::ClientNotAllowed => return invalid_token_because(&access, CLIENT_NOT_ALLOWED),
             // Kept whole and refused (docs/permissions.md, "Suspending a grant"), before any rule.
             // No `invalid_token` challenge: signing in again wouldn't help, a person resumes it.
-            crate::Standing::Suspended => {
-                let s = g.suspended.as_ref();
-                return deny(StatusCode::UNAUTHORIZED, "suspended", "this token is suspended: it's refused until someone resumes it (its page, or roll token resume)".into(), json!({ "suspended_at": s.map(|s| s.at), "why": s.map(|s| s.why.as_str()) }));
-            }
+            crate::Standing::Suspended => return suspended(&g),
             // Held for its person (docs/permissions.md, "When a client changes"): answered once a
             // bound token's proof has passed, below.
             crate::Standing::ClientChanged => g,
@@ -568,16 +629,16 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     // fresh proof by that key for this very request, checked before anything is decided; a
     // failure is a 401, never another answer. roll's own calls for it (an MCP tool's, a hop
     // another node decided) were checked where the request came in.
+    let mut proof = None;
     if acting.is_none() {
-        let inner = req.extensions().get::<McpCall>().is_some() || req.extensions().get::<roll_cluster::Forwarded>().and_then(|f| f.decided.as_deref()).is_some_and(|d| d.strip_suffix(ASKED).unwrap_or(d) == grant.id.as_str());
+        let inner = req.extensions().get::<McpCall>().is_some() || decided_for(req.extensions().get::<roll_cluster::Forwarded>().and_then(|f| f.decided.as_deref()), &grant.id).0;
         match (&grant.dpop_jkt, roll_auth::dpop_bound(req.headers()).is_some()) {
             (Some(_), false) => return dpop_refused(&access, "invalid_token", "this token is bound to a DPoP key: send it as Authorization: DPoP <token>, with a DPoP proof"),
             (None, true) => return invalid_token_because(&access, "this token isn't bound to a DPoP key: send it as Authorization: Bearer <token>"),
-            (Some(jkt), true) if !inner => {
-                if let Err(why) = dpop_ok(&access, &req, &token, jkt) {
-                    return dpop_refused(&access, "invalid_dpop_proof", why);
-                }
-            }
+            (Some(jkt), true) if !inner => match dpop_ok(&access, &req, &token, jkt) {
+                Ok(p) => proof = Some(p),
+                Err(why) => return dpop_refused(&access, "invalid_dpop_proof", why),
+            },
             _ => {}
         }
     }
@@ -604,8 +665,7 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     // Forwarded by a node that decided it for this grant already (a signed hop to an owner): a
     // person isn't asked twice, and the first node logs it. Everything else is decided again.
     let decided = req.extensions().get::<roll_cluster::Forwarded>().and_then(|f| f.decided.as_deref());
-    let decided_before = decided.is_some_and(|d| d.strip_suffix(ASKED).unwrap_or(d) == grant.id.as_str());
-    let approved_before = decided.and_then(|d| d.strip_suffix(ASKED)) == Some(grant.id.as_str());
+    let (decided_before, approved_before, agent_before) = decided_for(decided, &grant.id);
     // A token for roll's MCP server (an MCP client's, RFC 8707) works there and in the calls that
     // server makes for it (or a hop another node decided), never on the API directly: what the
     // server adds (lockdown, the credential guard, a read-only connection URL) can't be stepped
@@ -629,6 +689,13 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
             crate::rate::Verdict::Over { retry_after } => return rate_limited(rate, retry_after),
             crate::rate::Verdict::Allowed { remaining, reset } => limit = Some((rate, remaining, reset)),
         }
+    }
+    // A proof's `jti` is remembered after the grant's own limit counted the request: a flood is
+    // its own grant's to pay for first, and fills only its family's share of the replay cache.
+    if let Some(p) = &proof
+        && let Err(why) = remember_proof(&access, &grant, &token, p).await
+    {
+        return dpop_refused(&access, "invalid_dpop_proof", why);
     }
     let mut ctx = Ctx { access: access.clone(), grant, started, ip, mcp: req.extensions().get::<McpCall>().cloned(), method: req.method().as_str().to_string(), route, args: None, list_prefix: None, about: None, client: None, session: false, by: None, person: false, row_id: None };
     ctx.client = match ctx.mcp.as_ref().and_then(|m| m.client.clone()) {
@@ -707,7 +774,7 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
         None => None,
     };
     let within = elevated.as_ref().map(|s| s.grant.clone());
-    judge(ctx, req, next, Judge { session: false, as_user, decided_before, approved_before, limit, person, within, elevated }).await
+    judge(ctx, req, next, Judge { session: false, as_user, decided_before, approved_before, agent_before, limit, person, within, elevated }).await
 }
 
 /// How [`judge`] decides: for a token (a person's acts `within` their session), or for a person's
@@ -718,6 +785,8 @@ struct Judge {
     decided_before: bool,
     /// The node that decided it let it through on a person's approval of an `ask` ([`ASKED`]).
     approved_before: bool,
+    /// The node that decided it decided an agent's call ([`AGENT`]).
+    agent_before: bool,
     limit: Option<(u32, u32, std::time::Duration)>,
     person: Option<roll_auth::SignedIn>,
     within: Option<roll_auth::Grant>,
@@ -764,7 +833,7 @@ async fn decide_session(access: Arc<Access>, req: Request, next: Next) -> Respon
     let by = crate::audit::By::of(&req, &person);
     let client = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).and_then(client_name);
     let ctx = Ctx { access: access.clone(), grant: stored, started: Instant::now(), ip, mcp: None, method, route, args: None, list_prefix: None, about: None, client, session: true, by, person: true, row_id: None };
-    judge(ctx, req, next, Judge { session: true, as_user: true, decided_before: false, approved_before: false, limit: None, person: Some(person), within: None, elevated: Some(elevated) }).await
+    judge(ctx, req, next, Judge { session: true, as_user: true, decided_before: false, approved_before: false, agent_before: false, limit: None, person: Some(person), within: None, elevated: Some(elevated) }).await
 }
 
 /// A refusal for a person's session or their token's session: a project they aren't a member of
@@ -825,7 +894,7 @@ async fn elevation_offer(access: &Arc<Access>, ctx: &Ctx, person: Option<&roll_a
 
 /// The decision itself, once the grant is known: the route's row, the resource, the rules.
 async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
-    let Judge { session, as_user, decided_before, approved_before, limit, person, mut within, elevated } = j;
+    let Judge { session, as_user, decided_before, approved_before, agent_before, limit, person, mut within, elevated } = j;
     let access = ctx.access.clone();
     ctx.person = as_user;
     // A nested service (storage) sees its path without the prefix: the original has it.
@@ -894,7 +963,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // session is a person, never an agent). roll's unattended work for the grant (a webhook
     // delivery, a completion, `roll_find`'s lookups) is held too; a quiet probe whose answer
     // reaches nobody (the credential guard's scan) isn't.
-    let agent = !session && ctx.mcp.as_ref().is_some_and(|m| !m.quiet || m.unattended);
+    // So is a forward of a call the first node decided as an agent's.
+    let agent = !session && (agent_before || ctx.mcp.as_ref().is_some_and(|m| !m.quiet || m.unattended));
     // The guardrails (the policy's `never`): everyone's, admins' tokens too unless they're exempt.
     let guard = crate::guardrails::Guard::new(&policy, agent, policy.exempt_admins && person.as_ref().is_some_and(|p| p.admin));
     let now = code_sql::now_ms();
@@ -911,6 +981,12 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             }
         }
     };
+    // A person's own call (a review of someone else's change request): their session decides it,
+    // never a token, whoever holds it (their own, `roll login`'s, an agent's, a workload's).
+    if let Some(only) = row.session_only.filter(|_| !session) {
+        ctx.audit(Some(row), None, None, "deny", None, StatusCode::FORBIDDEN);
+        return deny(StatusCode::FORBIDDEN, "needs_session", format!("{} needs your signed-in session", only.what), json!({ "url": only.url(access.web_url(), &params) }));
+    }
     // The resource as the path names it, for a refusal that answers as if it didn't exist.
     let named: Option<String> = match row.target {
         Tgt::Param(names, _) => Some(names.iter().filter_map(|n| params.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str())).collect::<Vec<_>>().join("/")),
@@ -1572,7 +1648,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // owner skips asking either way, and only this says which it was.
     if !session {
         let approved = outcome == Outcome::Ask && (!decided_before || approved_before);
-        let decision = if approved { format!("{}{ASKED}", ctx.grant.id) } else { ctx.grant.id.to_string() };
+        let decision = format!("{}{}{}", ctx.grant.id, if approved { ASKED } else { "" }, if agent { AGENT } else { "" });
         parts.extensions.insert(roll_cluster::Decided(decision));
     } else if let Some(by) = &ctx.by {
         // A person's change is logged here: the owner it's sent on to writes no second row.
@@ -1595,6 +1671,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let capable: Vec<Action> = row.capable.iter().copied().filter(|a| action == *a || scope.outcome(&target, *a) == Outcome::Allow).collect();
     if !capable.is_empty() {
         parts.extensions.insert(roll_auth::Capable(capable));
+    }
+    if agent {
+        parts.extensions.insert(roll_auth::AgentCall);
     }
     // A route that answers only the indices the grant reaches of its resource: which they are, as
     // the gate decided it (the resource's project and all), the token's held within the person's
@@ -2174,6 +2253,9 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     };
     let max = if ctx.mcp.as_ref().is_some_and(|m| m.elicits) { std::time::Duration::ZERO } else { access.config.approval_wait };
     let decided = wait(access, &approval.id, max).await.map_err(|e| Box::new(e.into_response()))?;
+    // Suspended or revoked while it waited (an incident's cut-off): refused as the gate would
+    // refuse it now, whatever a person decided.
+    still_honoured(ctx).await?;
     let url = format!("{}/dashboard/access/approvals?id={}", access.config.web_url.trim_end_matches('/'), decided.id);
     match decided.state.as_str() {
         "approved" => {

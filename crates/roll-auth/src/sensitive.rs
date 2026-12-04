@@ -7,7 +7,8 @@
 //!   SSA's rules, each id's check digit), so nothing a text says can talk a detector out of a
 //!   finding, and the same text always finds the same.
 //! - **Text only.** [`scan`] and [`mask`] read a JSON value's strings; a picture's or a blob's
-//!   bytes ([`BYTES_KEYS`]) aren't scanned, and are counted as `unscanned`. Object keys are names,
+//!   bytes (where a content block carries them: [`At`]) aren't scanned, and are counted as
+//!   `unscanned`; a key named `data` anywhere else is text like any other. Object keys are names,
 //!   never scanned.
 //! - **Kinds and counts, never values.** A [`Findings`] holds how many of each kind were found;
 //!   [`mask`] writes each value as roll's own words (`[card ••••1234]`, `[iban ••••]`).
@@ -75,9 +76,61 @@ impl Kind {
 /// Distinct email addresses in one answer that make it a finding.
 pub const BULK_EMAILS: usize = 20;
 
-/// Keys whose string is bytes (a picture's, a resource's blob, as MCP and roll's gateway write
-/// them), never text: counted as unscanned.
-pub const BYTES_KEYS: [&str; 4] = ["data", "blob", "upstream_data", "upstream_blob"];
+/// Where a value sits in an MCP answer, or in roll's gateway envelope of one: the one rule for
+/// which strings are bytes (a picture's, a sound's, a resource's blob), never text. Only a
+/// content block's (`content[]`, the envelope's `blocks[]`: an `image` or `audio` block's `data`,
+/// the envelope's `upstream_data`, an embedded resource's `resource.blob`) and a resource's
+/// contents' (`contents[]`: `blob`, the envelope's `upstream_blob`). A key named `data` or `blob`
+/// anywhere else (structured content, arguments) is text: scanned, masked, shown to a hook and
+/// redacted like any other. Shared by this module, the gateway's hooks and its recordings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum At {
+    /// The answer itself.
+    Top,
+    /// The answer's `content` or `blocks`.
+    Blocks,
+    /// The answer's `contents`.
+    ContentsList,
+    /// One content block.
+    Block,
+    /// A resource's contents (an item of `contents`, or an embedded resource's `resource`).
+    Contents,
+    /// Anywhere else: text.
+    Inside,
+}
+
+impl At {
+    /// Where the value of `key` sits, in an object here.
+    pub fn child(self, key: &str) -> At {
+        match (self, key) {
+            (At::Top, "content" | "blocks") => At::Blocks,
+            (At::Top, "contents") => At::ContentsList,
+            (At::Block, "resource") => At::Contents,
+            _ => At::Inside,
+        }
+    }
+
+    /// Where an item sits, in an array here.
+    pub fn item(self) -> At {
+        match self {
+            At::Blocks => At::Block,
+            At::ContentsList => At::Contents,
+            _ => At::Inside,
+        }
+    }
+
+    /// Whether `o[key]` (`o` an object here) is bytes, never text.
+    pub fn bytes(self, o: &serde_json::Map<String, Value>, key: &str) -> bool {
+        if !o.get(key).is_some_and(Value::is_string) {
+            return false;
+        }
+        match self {
+            At::Block => matches!(o.get("type").and_then(Value::as_str), Some("image" | "audio")) && matches!(key, "data" | "upstream_data"),
+            At::Contents => matches!(key, "blob" | "upstream_blob"),
+            _ => false,
+        }
+    }
+}
 
 /// One value found in a text: its kind and where it is (byte offsets).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,7 +184,7 @@ pub fn find(text: &str) -> Vec<Hit> {
 pub fn scan(v: &Value) -> Findings {
     let mut f = Findings::default();
     let mut addresses = HashSet::new();
-    walk(v, &mut |s| {
+    walk(v, At::Top, &mut |s| {
         for h in find(s) {
             match h.kind {
                 Kind::Email => {
@@ -153,7 +206,7 @@ pub fn mask(v: &mut Value, kinds: &[Kind]) -> Findings {
     let found = scan(v);
     let masked: Vec<Kind> = kinds.iter().copied().filter(|k| found.counts.contains_key(k)).collect();
     if !masked.is_empty() {
-        walk_mut(v, &mut |s| {
+        walk_mut(v, At::Top, &mut |s| {
             let hits: Vec<Hit> = find(s).into_iter().filter(|h| masked.contains(&h.kind)).collect();
             if hits.is_empty() {
                 return;
@@ -172,15 +225,16 @@ pub fn mask(v: &mut Value, kinds: &[Kind]) -> Findings {
     found
 }
 
-fn walk(v: &Value, f: &mut dyn FnMut(&str), unscanned: &mut usize) {
+fn walk(v: &Value, at: At, f: &mut dyn FnMut(&str), unscanned: &mut usize) {
     match v {
         Value::String(s) => f(s),
-        Value::Array(a) => a.iter().for_each(|x| walk(x, f, unscanned)),
+        Value::Array(a) => a.iter().for_each(|x| walk(x, at.item(), f, unscanned)),
         Value::Object(o) => {
             for (k, x) in o {
-                match x {
-                    Value::String(_) if BYTES_KEYS.contains(&k.as_str()) => *unscanned += 1,
-                    x => walk(x, f, unscanned),
+                if at.bytes(o, k) {
+                    *unscanned += 1;
+                } else {
+                    walk(x, at.child(k), f, unscanned);
                 }
             }
         }
@@ -188,14 +242,15 @@ fn walk(v: &Value, f: &mut dyn FnMut(&str), unscanned: &mut usize) {
     }
 }
 
-fn walk_mut(v: &mut Value, f: &mut dyn FnMut(&mut String)) {
+fn walk_mut(v: &mut Value, at: At, f: &mut dyn FnMut(&mut String)) {
     match v {
         Value::String(s) => f(s),
-        Value::Array(a) => a.iter_mut().for_each(|x| walk_mut(x, f)),
+        Value::Array(a) => a.iter_mut().for_each(|x| walk_mut(x, at.item(), f)),
         Value::Object(o) => {
+            let bytes: Vec<String> = o.keys().filter(|k| at.bytes(o, k)).cloned().collect();
             for (k, x) in o.iter_mut() {
-                if !(x.is_string() && BYTES_KEYS.contains(&k.as_str())) {
-                    walk_mut(x, f);
+                if !bytes.contains(k) {
+                    walk_mut(x, at.child(k), f);
                 }
             }
         }
@@ -611,15 +666,16 @@ mod tests {
     fn a_value_is_scanned_as_text_and_masked_as_rolls_words() {
         let mut v = json!({
             "content": [{ "type": "text", "text": "card 4111 1111 1111 1111, iban DE89370400440532013000" }, { "type": "image", "data": "NDExMTExMTExMTExMTExMQ==" }],
-            "structuredContent": { "ssn": "536-22-1847", "4111111111111111": "a key is a name" },
+            "structuredContent": { "ssn": "536-22-1847", "4111111111111111": "a key is a name", "data": [{ "type": "image", "data": "DE89370400440532013000" }] },
         });
         let found = scan(&v);
-        assert_eq!((found.counts_json(), found.unscanned), (json!({ "card": 1, "iban": 1, "ssn": 1 }), 1));
+        assert_eq!((found.counts_json(), found.unscanned), (json!({ "card": 1, "iban": 2, "ssn": 1 }), 1), "a `data` key outside a content block is text");
         let before = v.clone();
         assert_eq!(mask(&mut v, &[]), found);
         assert_eq!(v, before, "nothing masked unless asked");
         mask(&mut v, &[Kind::Card, Kind::Iban]);
         assert_eq!(v["content"][0]["text"], "card [card ••••1111], iban [iban ••••]");
+        assert_eq!(v["structuredContent"]["data"][0]["data"], "[iban ••••]");
         assert_eq!((&v["structuredContent"]["ssn"], &v["content"][1]["data"]), (&json!("536-22-1847"), &before["content"][1]["data"]));
         assert!(scan(&v).counts.keys().eq([&Kind::Ssn]));
     }
