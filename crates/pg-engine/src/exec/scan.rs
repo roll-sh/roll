@@ -40,7 +40,7 @@ pub(crate) fn row_data(bytes: &[u8]) -> Result<&[u8]> {
 
 /// `row_data` stepping over the header's numbers without reading them (None: not a row
 /// with a header, or a truncated one).
-fn row_data_fast(bytes: &[u8]) -> Option<&[u8]> {
+pub(crate) fn row_data_fast(bytes: &[u8]) -> Option<&[u8]> {
     let n = match *bytes.first()? {
         ROW_HEADER | ROW_HEADER_EXT => 1,
         ROW_HEADER_TID | ROW_HEADER_TID_EXT => 3,
@@ -4518,17 +4518,21 @@ impl ScanNode {
             self.rb.advance();
         }
         loop {
-            let Some((k, v)) = self.rb.peek() else {
+            if self.rb.remaining() == 0 {
                 if !self.refill(ctx)? {
                     return Ok(false);
                 }
                 continue;
-            };
-            let skip = self.only.as_ref().is_some_and(|o| o.as_slice() != k)
-                || self.sample.as_mut().is_some_and(|s| !s.keep(k, v));
-            if skip {
-                self.rb.advance();
-                continue;
+            }
+            // (The row looked at only for a key asked for or a sample: the caller peeks at it.)
+            if self.only.is_some() || self.sample.is_some() {
+                let (k, v) = self.rb.peek().expect("a row");
+                let skip = self.only.as_ref().is_some_and(|o| o.as_slice() != k)
+                    || self.sample.as_mut().is_some_and(|s| !s.keep(k, v));
+                if skip {
+                    self.rb.advance();
+                    continue;
+                }
             }
             self.held = true;
             return Ok(true);
@@ -4582,7 +4586,10 @@ impl ScanNode {
                 return self.next_plain(ctx);
             }
             if self.tid_order {
-                self.heap_mode(ctx);
+                // (Decided once: a streamed scan's mode doesn't change.)
+                if !self.streamed {
+                    self.heap_mode(ctx);
+                }
                 if self.streamed {
                     return self.next_plain(ctx);
                 }

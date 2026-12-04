@@ -172,6 +172,22 @@ pub fn encode_index_value(out: &mut Vec<u8>, v: &Value, desc: bool, nulls_first:
     }
 }
 
+/// `encode_index_value` of a non-NULL integer `v` (int2 / int4 / int8, as `Value::Int8` of
+/// it): its tag and its 8 bytes, all of them inverted for a descending column. In line, for
+/// a bulk DELETE's index keys made from the stored rows (`exec::dml::BulkDels`).
+#[inline(always)]
+pub fn encode_index_int(out: &mut Vec<u8>, v: i64, desc: bool) {
+    let mut b = [0u8; 9];
+    b[0] = INT;
+    b[1..].copy_from_slice(&((v as u64) ^ (1 << 63)).to_be_bytes());
+    if desc {
+        for x in &mut b {
+            *x = !*x;
+        }
+    }
+    out.extend_from_slice(&b);
+}
+
 /// How an index column's strings are keyed when its collation doesn't sort by bytes (ICU)
 /// or is nondeterministic: by the collation's sort keys, which compare as the collation
 /// does (`varstr_cmp`), then, deterministic, by their bytes. Index key format 2.

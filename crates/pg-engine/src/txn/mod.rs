@@ -4381,6 +4381,14 @@ impl TxnState {
         self.db.locks.mark_rows_modified(keys, self.id, holder);
     }
 
+    /// `rows_modified`, each key with whether `lock_rows_compact` locked it
+    /// (`LockManager::mark_rows_modified_compact`).
+    pub fn rows_modified_compact<'k>(&mut self, keys: impl IntoIterator<Item = (&'k [u8], bool)>) {
+        let holder = self.holder();
+        self.table_used = true;
+        self.db.locks.mark_rows_modified_compact(keys, self.id, holder);
+    }
+
     /// `lock_row` of a bulk statement's next rows `keys` of a table, in their order, in one
     /// trip to the lock manager where nothing can conflict: past the transaction's first row
     /// locks, those its compact set takes at once (`LockManager::lock_rows_compact`). Returns

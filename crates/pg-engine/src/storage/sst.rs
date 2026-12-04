@@ -1139,9 +1139,35 @@ impl SstWriter {
             key.extend_from_slice(version);
             return self.add_from(&key, None, None);
         }
-        // (`put2` of the key and no value: its version the block's, `F_TS`.)
+        // (`put2` of the key and no value: its version the block's, `F_TS`. Its helpers in
+        // line: `common_prefix` and `put_varint` were calls of their own here, as they aren't
+        // in `add_from`. The key's bytes copied as before: a loop of pushes cost more than the
+        // call to memcpy.)
+        #[inline(always)]
+        fn prefix(a: &[u8], b: &[u8]) -> usize {
+            let n = a.len().min(b.len());
+            let mut i = 0;
+            while i + 8 <= n {
+                let x = u64::from_le_bytes(a[i..i + 8].try_into().unwrap()) ^ u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+                if x != 0 {
+                    return i + (x.trailing_zeros() / 8) as usize;
+                }
+                i += 8;
+            }
+            while i < n && a[i] == b[i] {
+                i += 1;
+            }
+            i
+        }
+        #[inline(always)]
+        fn varint(out: &mut Vec<u8>, v: usize) {
+            match v < 0x80 {
+                true => out.push(v as u8),
+                false => put_varint(out, v as u64),
+            }
+        }
         let restart = self.block_entries.is_multiple_of(1 << self.rlog);
-        let common = if restart { 0 } else { common_prefix(&self.prev_key[..ul], ukey) };
+        let common = if restart { 0 } else { prefix(&self.prev_key[..ul], ukey) };
         debug_assert!(common < ul, "deletions in key order, each key once");
         self.raw1 += varint_len(common) + varint_len(klen - common) + 1 + klen - common;
         let b = &mut self.b2;
@@ -1153,8 +1179,8 @@ impl SstWriter {
             b.rends.push(b.rkeys.len() as u32);
         }
         let share = if restart { 0 } else { common };
-        put_varint(&mut self.block, share as u64);
-        put_varint(&mut self.block, ((ul - share) << 2 | F_TS) as u64);
+        varint(&mut self.block, share);
+        varint(&mut self.block, (ul - share) << 2 | F_TS);
         self.block.push(0);
         self.block.extend_from_slice(&ukey[share..]);
         b.odd = true;
