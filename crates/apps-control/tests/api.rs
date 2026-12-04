@@ -1676,9 +1676,17 @@ async fn a_landing_just_before_a_service_is_made_deploys_it_once() {
             svc
         }
     };
-    // The landing follower is past its first look (it starts from the head then).
+    // The landing follower is past its first look (it starts from the head then, so a push
+    // before it would never be read).
     let a = made("a").await;
     let a = a["id"].as_str().unwrap().to_string();
+    for _ in 0..1000 {
+        if w.apps.store.get_state("landings").unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(w.apps.store.get_state("landings").unwrap().is_some(), "the landing follower never took its first look");
     w.code.push("f0f0f0f0f0f0", "warm", &[]);
     get_until(&w.api, &deploys(&a), |d| d.as_array().is_some_and(|d| d.iter().any(|x| x["revision"] == "f0f0f0f0f0f0"))).await;
     // Landed, the service made, and only then the landing read.
