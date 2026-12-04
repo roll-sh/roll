@@ -444,8 +444,8 @@ type Run = {
   /** A gradual rollout (README "Gradual rollouts"): increasing percents 1–99 (at most five; []
    *  switches at once, the default), each for step_s (1–3600, default 120); a step whose 5xx
    *  share reaches error_pct (1–100, default 5) of 20+ requests, and beats the old one's, rolls
-   *  back; one that saw fewer than 20 by step_s goes on until it has (at most 10 × step_s, then
-   *  it passes unjudged). Web services only; refused with a volume. manual: each step, once it passes, holds
+   *  back; one that saw fewer than 20 by step_s goes on until it has (at most 3 × step_s, then
+   *  it passes unjudged; one no request came to ends at step_s). Web services only; refused with a volume. manual: each step, once it passes, holds
    *  its split until a person says (`…/deploys/{dep}/rollout`), still judged while it waits. */
   rollout: { steps: number[]; step_s: number; error_pct: number; manual?: boolean; slo_burn?: number /* with run.slo: a step fails when the new deployment spends its budget this many times as fast as it lasts (1–1000, default 14.4) */; p95_pct?: number /* a step fails when the new deployment's p95 response time is more than this many percent above the old one's, with 20 requests on each side (1–1000, off unless set) */; overlap?: false /* the old instances stop (draining for drain_s) before the new ones start, so two never run at once (a bot, a scheduler); a web service's requests wait for the new one; no steps with it */; checks?: boolean /* the environment's browser checks run against the new deployment's own URL before it takes any requests (it starts at 0%); one that fails rolls it back */ };
   /** The app speaks HTTP/2 without TLS (a gRPC server): the proxy and health checks use h2c,

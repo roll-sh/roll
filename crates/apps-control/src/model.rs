@@ -1649,8 +1649,9 @@ impl Rollout {
     /// until it has, for at most [`Self::LONGEST_STEP`] times `step_s`.
     pub const MIN_REQUESTS: u64 = 20;
     /// How many times its `step_s` a step waits for [`Self::MIN_REQUESTS`] at most; past that it
-    /// passes unjudged (a service too quiet to judge still deploys), and its log says so.
-    pub const LONGEST_STEP: u32 = 10;
+    /// passes unjudged (a service too quiet to judge still deploys), and its log says so. A step
+    /// that no request came to at all ends at `step_s`.
+    pub const LONGEST_STEP: u32 = 3;
 }
 
 /// Metric and log alerts (Railway's monitors): each 0 (or none) is off. Judged every minute

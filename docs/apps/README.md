@@ -2750,8 +2750,9 @@ spread out). The proxy counts each deployment's answers and 5xx while a canary r
 rollout reads them every quarter of a step (5 s at most), and a step fails when the new
 deployment answered `error_pct` (default 5) or more of at least 20 requests with a 5xx and more
 often than the old one did (a step that saw fewer than 20 by `step_s` goes on until it has, for
-at most ten times `step_s`: a 1 s step that got too few requests is no pass; past that it
-passes unjudged, so a service too quiet to judge still deploys, and its log says so), or, with `run.slo`, spent the objective's error budget
+at most three times `step_s`: a 1 s step that got too few requests is no pass; past that it
+passes unjudged, so a service too quiet to judge still deploys, and its log says so; a step no
+request came to at all, to either deployment, ends at `step_s`), or, with `run.slo`, spent the objective's error budget
 `rollout.slo_burn` (default 14.4, the fast burn alert's) times as fast as it lasts (Argo
 Rollouts' analysis: a 99.9% objective fails a step at 1.44% of 5xx, well before the 5% rule;
 `judge_tests`), or, with `rollout.p95_pct`, answered more slowly than the old one by more

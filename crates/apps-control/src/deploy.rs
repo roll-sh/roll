@@ -1698,9 +1698,11 @@ impl Apps {
                     sys.line(format!("canary: rolled back at {share}%: {why}"));
                     anyhow::bail!("rolled back at {share}% of requests: {why}");
                 }
-                // Too few requests to judge by is no pass: it goes on until there are enough.
+                // Too few requests to judge by is no pass: it goes on until there are enough. A
+                // step no request came to at all has nothing to protect and ends at `step_s`.
                 let now = tokio::time::Instant::now();
-                if now >= until && (new.requests >= crate::model::Rollout::MIN_REQUESTS || now >= longest) {
+                let idle = new.requests == 0 && old.requests == 0;
+                if now >= until && (new.requests >= crate::model::Rollout::MIN_REQUESTS || idle || now >= longest) {
                     break;
                 }
                 if now >= until && !said_short {
