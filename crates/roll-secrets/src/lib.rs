@@ -185,6 +185,16 @@ CREATE TABLE IF NOT EXISTS secrets (
 CREATE INDEX IF NOT EXISTS secrets_project ON secrets (project_id);
 -- The keys linked to something, by project (public certificates' keys and their checks).
 CREATE INDEX IF NOT EXISTS secrets_linked ON secrets (project_id) WHERE link IS NOT NULL;
+-- The projects with a key linked to a product's resource, by link kind and ref: a product's
+-- change to it (a password reset, a restore) marks their syncs due (syncs::due_for_source) by key,
+-- not by scanning every project's secrets. Written in each link's write; gone only at the
+-- project's purge, so a row it no longer needs only marks its syncs due once more.
+CREATE TABLE IF NOT EXISTS link_refs (
+    link_kind TEXT NOT NULL,
+    link_ref TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    PRIMARY KEY (link_kind, link_ref, project_id)
+) WITHOUT ROWID;
 -- The same value elsewhere in a project (insights' exposed_in), and a key in every project (find).
 CREATE INDEX IF NOT EXISTS secrets_fp ON secrets (project_id, fp);
 CREATE INDEX IF NOT EXISTS secrets_key ON secrets (key, project_id);
@@ -578,6 +588,12 @@ impl Secrets {
         db.add_column("syncs", "checked_at", "INTEGER")?;
         // What a certificate sync's target calls what it pushed (syncs.rs).
         db.add_column("syncs", "remote_id", "TEXT")?;
+        // A push's claim (syncs.rs, `Claim`): its generation fences what it records; a push that
+        // lost its claim after sending counts in `lost`, and the next push sends everything again
+        // until one records having seen it (`lost_seen`).
+        db.add_column("syncs", "generation", "INTEGER NOT NULL DEFAULT 0")?;
+        db.add_column("syncs", "lost", "INTEGER NOT NULL DEFAULT 0")?;
+        db.add_column("syncs", "lost_seen", "INTEGER NOT NULL DEFAULT 0")?;
         // Syncs a change marked due (checked_at NULL), found every couple of seconds (syncs.rs).
         db.ensure_schema("CREATE INDEX IF NOT EXISTS syncs_due ON syncs (retry_at) WHERE checked_at IS NULL;")?;
         db.add_column("leases", "path", "TEXT")?;
@@ -646,6 +662,16 @@ impl Secrets {
         // `updated_by` was read until then (readers fall back to it too, for an older node's write).
         db.add_column("secrets", "linked_by", "TEXT")?;
         db.migrate("secrets-linked-by", |c| c.execute_batch("UPDATE secrets SET linked_by = updated_by WHERE link IS NOT NULL AND linked_by IS NULL"))?;
+        // link_refs from the links made before it (syncs::due_for_source).
+        db.migrate("secrets-link-refs", |c| {
+            let links: Vec<(String, String)> = c.query("SELECT project_id, link FROM secrets WHERE link IS NOT NULL", code_sql::params![], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for (project, link) in links {
+                if let Some((kind, r#ref)) = write::link_ref(&link) {
+                    c.execute("INSERT INTO link_refs (link_kind, link_ref, project_id) VALUES (?, ?, ?) ON CONFLICT (link_kind, link_ref, project_id) DO NOTHING", code_sql::params![kind, r#ref, project])?;
+                }
+            }
+            Ok(())
+        })?;
         db.add_column("leases", "revoke_error", "TEXT")?;
         // Who a dynamic lease was issued to (the caller's principal; `consumer` is a name it chose):
         // a reader may end its own leases, not another's.
@@ -810,6 +836,9 @@ impl Secrets {
         db.add_column("identities", "disabled_why", "TEXT")?;
         db.add_column("syncs", "paused_at", "INTEGER")?;
         db.add_column("syncs", "paused_why", "TEXT")?;
+        // A target's URLs (deploy hooks', chats'), sealed (syncs.rs, `open_urls`): `target` keeps
+        // them by host only.
+        db.add_column("syncs", "urls", "BLOB")?;
         db.add_column("shares", "env_id", "TEXT")?;
         db.add_column("shares", "path", "TEXT")?;
         db.add_column("shares", "key", "TEXT")?;

@@ -926,7 +926,9 @@ async fn revoke(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::
         // A grant revokes itself, or tokens it covers.
         may_touch(&a, &g, &target).await?;
     }
-    Ok(Json(json!(blocking(a, move |a| a.store.revoke(&id)).await?)))
+    let g = blocking(a.clone(), move |a| a.store.revoke(&id)).await?;
+    a.ended_cards(&g);
+    Ok(Json(json!(g)))
 }
 
 #[derive(Deserialize)]
@@ -954,7 +956,13 @@ impl Access {
             return Err(Error::BadRequest("say why (the incident): it's on every revoked token".into()));
         }
         let (w, a2) = (why.clone(), self.clone());
-        let revoked = tokio::task::spawn_blocking(move || a2.store.revoke_many(&ids, &w)).await.map_err(|e| Error::Internal(e.to_string()))??;
+        let revoked = tokio::task::spawn_blocking(move || {
+            let revoked = a2.store.revoke_many(&ids, &w)?;
+            revoked.iter().for_each(|g| a2.ended_cards(g));
+            Ok::<_, Error>(revoked)
+        })
+        .await
+        .map_err(|e| Error::Internal(e.to_string()))??;
         let at = code_sql::now_ms();
         for g in &revoked {
             self.store.audit(&crate::store::AuditEvent {

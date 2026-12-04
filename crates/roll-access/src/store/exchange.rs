@@ -25,8 +25,44 @@ pub fn parent_of(g: &Grant) -> Option<&str> {
     g.created_by.strip_prefix(EXCHANGED)
 }
 
-/// Every child of `parent`, and theirs, revoked with why, their secrets gone, inside a write.
+/// What an approval ended with its token says (its card, the approvals list).
+pub const ENDED_REVOKED: &str = "its token was revoked while it waited: a revoked token's request never runs";
+pub const ENDED_SUSPENDED: &str = "its token was suspended while it waited: a suspended token's request never runs, whoever approves it";
+
+/// The pending approvals of grant `root` and of every token exchanged from it, expired with
+/// `why` (shown on their cards), inside the write that revokes or suspends it: an approver can't
+/// let through what the gate refuses now (docs/permissions.md, "Suspending a grant"). The gate
+/// reads the grant again after an approval anyway; this ends the cards. A client's change is its
+/// person's consent, not a request: it's left. The approvals ended.
+pub(crate) fn end_approvals(c: &code_sql::Conn<'_>, root: &str, now: i64, why: &str) -> Result<usize> {
+    let (mut level, mut n) = (vec![root.to_string()], 0);
+    for depth in 0..=MAX_EXCHANGE_DEPTH {
+        for id in &level {
+            n += c.execute(
+                "UPDATE approvals SET state = 'expired', reason = ?, decided_at = ?, decided_by = 'roll', decided_seq = (SELECT COALESCE(MAX(decided_seq), 0) + 1 FROM approvals) \
+                 WHERE grant_id = ? AND state = 'pending' AND method <> ?",
+                params![why, now, id, crate::client_change::CLIENT_CHANGED],
+            )?;
+        }
+        if depth == MAX_EXCHANGE_DEPTH {
+            break;
+        }
+        let mut next = Vec::new();
+        for p in &level {
+            next.extend(c.query("SELECT id FROM grants WHERE parent = ?", [p.as_str()], |r| r.get::<_, String>(0))?);
+        }
+        if next.is_empty() {
+            break;
+        }
+        level = next;
+    }
+    Ok(n)
+}
+
+/// Every child of `parent`, and theirs, revoked with why, their secrets gone, inside a write; the
+/// pending approvals of `parent` and of each of them ended ([`end_approvals`]).
 pub(crate) fn revoke_children(c: &code_sql::Conn<'_>, parent: &str, now: i64, why: &str) -> Result<usize> {
+    end_approvals(c, parent, now, ENDED_REVOKED)?;
     let mut level = vec![parent.to_string()];
     let mut n = 0;
     for _ in 0..MAX_EXCHANGE_DEPTH {
@@ -136,6 +172,20 @@ impl Store {
             }
             Ok(out)
         })
+    }
+
+    /// The token `g` was exchanged from first (itself, if it wasn't): its family's name, which
+    /// shares one bound of DPoP proofs on a node (`crate::dpop`). An ancestor gone is the last
+    /// one found.
+    pub fn family_root(&self, g: &Grant) -> String {
+        let mut root = g.id.clone();
+        let mut at = parent_of(g).map(str::to_string);
+        for _ in 0..MAX_EXCHANGE_DEPTH {
+            let Some(p) = at.take() else { break };
+            root = p;
+            at = self.get(&root).ok().and_then(|g| parent_of(&g).map(str::to_string));
+        }
+        root
     }
 
     pub fn lineage_holds(&self, g: &Grant, now: i64) -> Result<bool> {

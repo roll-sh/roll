@@ -57,6 +57,9 @@ struct FakeInstance {
     started_at: Option<i64>,
 }
 
+/// A build's layer cache as the fake saw it: its prefix and the manifests it writes.
+pub type BuiltLayers = (String, Vec<String>);
+
 #[derive(Default)]
 pub struct Counts {
     pub creates: AtomicU64,
@@ -94,6 +97,8 @@ pub struct Fake {
     pub build_networks: Mutex<Vec<Option<String>>>,
     /// Each build's CPUs and memory (`build.size`), in order.
     pub build_sizes: Mutex<Vec<(f64, u32)>>,
+    /// Each build's layer cache in roll storage, in order.
+    pub build_layers: Mutex<Vec<Option<BuiltLayers>>>,
     /// Each build's context's files (paths under it), in order.
     pub build_trees: Mutex<Vec<Vec<String>>>,
     /// Each build's small files' contents by path (at most 4 KiB each), in order.
@@ -281,23 +286,25 @@ impl Fake {
         self.crash(name);
     }
 
-    /// The process ends by itself with `code` (0: done with its work).
+    /// The process ends by itself with `code` (0: done with its work). Only `code` is said: a
+    /// waiter never reads a crash's 137 first.
     pub fn exit(&self, name: &str, code: i32) {
-        self.crash(name);
-        if let Some(i) = self.instances.lock().get_mut(name) {
-            i.exited.send_replace(Some(code));
-        }
+        self.end(name, code);
     }
 
     /// The process dies on its own (killed, out of memory): its port stops answering.
     pub fn crash(&self, name: &str) {
+        self.end(name, 137);
+    }
+
+    fn end(&self, name: &str, code: i32) {
         if let Some(i) = self.instances.lock().get_mut(name) {
             if let Some(s) = i.server.take() {
                 s.abort();
             }
             i.killed.cancel();
             i.state = FakeState::Stopped;
-            i.exited.send_replace(Some(137));
+            i.exited.send_replace(Some(code));
         }
     }
 
@@ -1218,6 +1225,7 @@ impl Builder for Fake {
         self.build_vars.lock().push(job.env.iter().map(|(k, _)| k.clone()).collect());
         self.build_networks.lock().push(job.egress.as_ref().map(|e| e.network.clone()));
         self.build_sizes.lock().push((job.cpu, job.memory_mb));
+        self.build_layers.lock().push(job.remote_layers.as_ref().map(|r| (r.grant.prefix.clone(), r.export.clone())));
         let (mut seen, mut contents) = (Vec::new(), std::collections::HashMap::new());
         let mut stack = vec![job.context.clone()];
         while let Some(d) = stack.pop() {
@@ -1245,6 +1253,10 @@ impl Builder for Fake {
     }
 
     fn shares_caches(&self) -> bool {
+        true
+    }
+
+    fn takes_remote_layers(&self) -> bool {
         true
     }
 }

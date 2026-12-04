@@ -60,8 +60,10 @@ impl Store {
                 return Err(Error::Conflict("the token is already suspended".into()));
             }
             c.execute("UPDATE grants SET suspended_at = ?, suspended_why = ?, suspended_by = ?, suspended_note = ? WHERE id = ?", params![now, why, by, note, id])?;
+            end_approvals(c, id, now, ENDED_SUSPENDED)?;
             Ok(())
         })?;
+        self.db.notify_after_commit(crate::APPROVALS_CHANNEL);
         self.get(id)
     }
 
@@ -135,9 +137,11 @@ impl Store {
             )?;
             for id in &ids {
                 c.execute("UPDATE grants SET suspended_at = ?, suspended_why = ?, suspended_by = 'roll', suspended_note = NULL WHERE id = ? AND suspended_at IS NULL", params![now, SUSPENDED_OFFBOARDED, id])?;
+                end_approvals(c, id, now, ENDED_SUSPENDED)?;
             }
             Ok::<_, Error>(ids)
         })?;
+        self.db.notify_after_commit(crate::APPROVALS_CHANNEL);
         ids.iter().map(|id| self.get(id)).collect()
     }
 
@@ -163,6 +167,7 @@ impl Store {
                 let at = reviewed_at.unwrap_or(created_at).max(since) + every_ms;
                 if now > at + grace_ms {
                     c.execute("UPDATE grants SET suspended_at = ?, suspended_why = ?, suspended_by = 'roll', suspended_note = NULL WHERE id = ?", params![now, SUSPENDED_REVIEW, id])?;
+                    end_approvals(c, &id, now, ENDED_SUSPENDED)?;
                     missed.push(id);
                 } else if now >= at && told != Some(at) {
                     c.execute("UPDATE grants SET review_told = ? WHERE id = ?", params![at, id])?;
@@ -171,6 +176,9 @@ impl Store {
             }
             Ok::<_, Error>((due, missed))
         })?;
+        if !missed.is_empty() {
+            self.db.notify_after_commit(crate::APPROVALS_CHANNEL);
+        }
         Ok(Reviewed { due: due.iter().map(|id| self.get(id)).collect::<Result<_>>()?, suspended: missed.iter().map(|id| self.get(id)).collect::<Result<_>>()? })
     }
 }

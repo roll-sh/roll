@@ -1619,7 +1619,9 @@ whoever reads the whole project; under a policy that keeps `leaks.rotate` manage
 within two weeks: links' certificates are replaced by roll, a CSR's only by whoever asked; `key` is
 its names, `path` its CA), `kubernetes_unscoped` (a Kubernetes cluster registered before namespace
 allowlists, `key` its name: a link to it may name any namespace and make cluster-wide roles until a
-project admin sets its namespaces; ["Kubernetes service-account tokens"](#kubernetes-service-account-tokens)), `operator_made` (a sync, a workload identity, a folder shared with
+project admin sets its namespaces; ["Kubernetes service-account tokens"](#kubernetes-service-account-tokens)), `sync_stopped` (serious: a sync whose maker may no longer push
+it, gone or no longer allowed to make it, `key` its id: its target keeps what it had until someone
+who may makes it again), `operator_made` (a sync, a workload identity, a folder shared with
 another project (`key` the project), an open secret request or share link, a gateway, a live ACME
 binding, or a live placeholder, made as the operator account: "made by the
 operator account: re-save to bind it to a person"; or a personal value the operator account was
@@ -3617,10 +3619,14 @@ listener or a hostname keeps serving it; what the target calls it is the sync's 
   Certificates group; `syncs ls` shows `remote_id`). `keys` names one key of that folder, its own (not imported
   or inherited), linked `managed` to one of the project's CAs or public certificates: any other key, more than one, a
   `prefix` or a dynamic link is refused when the sync is made, and checked again before each push.
-  Which field the key links doesn't matter: the push takes every part of its credential.
+  Which field the key links doesn't matter: the push takes every part of its credential, which
+  every key linked to the same certificate shares. So it's refused (400 when it's made, an error at
+  each push) when any of those keys is `sensitive`: a sync on `TLS_CERT` would otherwise send a
+  sensitive `TLS_KEY`'s private key out of roll. A key the resolver refuses is never pushed, a
+  forced `…/run` included.
 - **Who.** Making one needs `admin` on the folder, as any sync, and `reveal` too: it sends a
   private key out of roll. Like every sync it pushes as its maker's access now (`sync:<id>`), so a
-  maker who can no longer reveal the key stops it.
+  maker who can no longer reveal the key, or make the sync, stops it.
 - **Never an untrusted environment.** An ephemeral environment that isn't trusted (a fork's
   preview) can't have one: code nobody vetted never sends a private key out.
 - **The private key** goes only into the request to the target, over TLS. It's never in the audit
@@ -4133,7 +4139,8 @@ it, and leaves out dynamic keys and what doesn't resolve instead of failing the 
     request's values hide it, when it's sensitive now or the request makes it so (a promote, a new
     key). A backup carries its name, not its value.
   - Checks, sandboxes (a terminal), previews, syncs (a target its maker chose and may read back:
-    the key is "not synced" and the target keeps what it had) and CI's workload identities don't
+    the key is "not synced" and the target keeps what it had; a certificate sync whose credential a
+    sensitive key holds is refused, a forced `…/run` too) and CI's workload identities don't
     get it.
   - Nor does another roll product's reference that a person or a token chose
     (`Secrets::bind_ref`, then `resolve_as`: search's snapshot repositories). Whoever may write
@@ -6297,6 +6304,11 @@ A sync is `{id: "syn_…", environment, path, kind, target, keys, prefix, status
 last_synced_at, error, remote_id?}` (`remote_id`: a certificate kind's, what the target calls the
 certificate):
 
+- **As whom.** Its maker's access now (`sync:<id>`), checked before every push: they must still
+  `reveal` the folder and still be allowed to make the sync (`admin`, or `reveal` for a product's
+  own kind), as an export is read only while its maker may still share the folder. A maker who's
+  gone, or demoted (an admin made developer), stops it: "make the sync again", and Health lists it
+  (`sync_stopped`).
 - **What it pushes.** The folder's effective values (own, imported, inherited from a base),
   resolved, as `roll run` gets them. `keys` limits it to some keys (default: all); `prefix` is put
   in front of every name at the target (`prefix: "APP_"` pushes `DB_URL` as `APP_DB_URL`). Personal
@@ -6309,7 +6321,11 @@ certificate):
   rest, least recently checked first, each node claiming a batch of its own. Either compares the
   sync's environment `digest` (the hash `roll run --watch` polls) with the sync's
   `last_digest`. A sync whose digest moved is claimed with a compare-and-swap on its
-  `running_until` (5 minutes), so two nodes never push one sync at once. A new sync first pushes
+  `running_until` (5 minutes), so two nodes never push one sync at once. Each claim is a new
+  `generation`, and a push records its outcome only while the sync still has it: one that outlived
+  its hold and was overtaken never overwrites the newer push's record. Its values may still have
+  reached the target after the newer one's, so it counts as `lost`, the sync is due at once, and
+  the next push sends every key again. A new sync first pushes
   within seconds. `POST …/syncs/{id}/run` pushes now, every key, whatever the digest says. The
   2-second pass takes only the syncs a change marked; a credential changed where roll doesn't see
   it (SQL, a product's own automation) reaches syncs at the next 30 s sweep, through the digest.
@@ -6331,6 +6347,15 @@ certificate):
   again after 5 minutes. Deleting a sync leaves what it pushed at the target (a certificate sync
   can remove its certificate: "Getting certificates where TLS terminates"). Deleting its
   environment or project deletes the sync.
+- **Deleting its folder stops it.** Its next push would find the folder empty and remove every name
+  it pushed at the target (roll apps deletes a service's folder with the service, say). So deleting
+  a folder pauses the syncs of that folder and those under it, in the same write, with a
+  `paused_why` that says so. What they pushed stays at the target. Resuming one (`PATCH
+  …/syncs/{id}`) pushes the folder as it is then, removing at the target what's gone; deleting the
+  sync leaves the target as it is.
+- **URLs in a target** (a deploy hook's, a chat's webhook: often credentials themselves) are kept
+  sealed with the project's data key, bound to the sync, and the stored target names them by host
+  only. A sync made before that has them sealed the next time it's read or pushed.
 - **A product's own kinds** (`SyncTarget::internal`: `search-inference`) are made by that
   product's route (`Secrets::create_product_sync`), never `POST …/syncs` (400), and aren't offered
   in `GET …/syncs`'s `kinds`; they're listed, run and deleted like any sync. The product checks its
@@ -6967,11 +6992,11 @@ request's answer acts as), else the principal (a consumer, a sync); never a toke
 a person. A person's session and their own tokens are one approver, so one admin can't meet
 `approvals: 2` alone, approve their own request with their own token, or approve twice (a second
 review replaces the first); two admin accounts are two approvers, and one can review the other's
-request. A token made without a person (the deployment's own token made it, or a token that one
-made) is its own approver: on a server without sign-in those tokens are how people are told
-apart, so counting them as one would make every approval a bypass there. Whoever holds
-`ROLL_ADMIN_TOKEN` could mint several to meet `approvals: N`, but they can apply with bypass
-anyway. The same goes for agents: a request a person's MCP connection or
+request. **A review needs a person's signed-in session** (or the operator's own token): any
+other token, a person's own, `roll login`'s, an agent's MCP connection or a workload's, gets 403
+`needs_session` from roll-access's gate with the dashboard page to review it in (`url`; `roll
+secrets requests approve` prints it), so no agent approves what it holds a token for. The same
+goes for agents' requests: a request a person's MCP connection or
 token proposes is theirs, so **another person approves it**; the one who connected the agent can't
 (an admin can apply it with bypass, audited). There's no self-approval setting. Requests and
 reviews from before this keep no `person`: a review is read as who its `by` is now (a person's
@@ -8213,7 +8238,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/reach?path=&key=` | | `Reach` (a project admin's): tokens and identities that reach it, syncs, live leases and attributed shares, projects it's shared with, folders that import it, readers in 30 days, `frozen` |
 | `POST /environments/{env}/reach/cut-off?path=&key=` | `{why, tokens?, identities?, leases?, placeholders?, shares?, syncs?, backups?, freeze?}` | `CutOff`: what was cut, what was left to the operator (`skipped`: tokens reaching beyond the project) and what failed, with why (a project admin's; idempotent) |
 | `DELETE /environments/{env}/reach/cut-off?path=` | | 204: the folder's freeze lifted (a project admin's; 404 when it isn't frozen) |
-| `GET /environments/{env}/digest?path=&since=&wait=` | | `{digest}` (read: changes when the values would; a rule limited to some keys gets the digest of those keys alone, which no other key's write moves; a live link counts its value's keyed fingerprint as the product answers, read at most every 10 s, and at once when roll rotates it or the product's own password, reset or restore route changes it). With `since` (a digest the caller has) and `wait` (seconds, at most 25), a long poll: it answers as soon as the digest differs, else with the same one when `wait` runs out (at most 32 held per caller, an admin's session counting as its person and not as the one `operator`, and 4096 per node; past that it answers at once); `roll run --watch`, `roll secrets render --watch` and every runtime client's watch (TypeScript, Go, Python, Java, .NET and Ruby) use it (and roll apps' redeploys in process, through `SecretSource::wait_digest`: one held poll per environment), so a change to the project's own values reaches them in a second or two (a live link's product-side change, or another project's shared folder, within about 10 s) |
+| `GET /environments/{env}/digest?path=&since=&wait=` | | `{digest}` (read: changes when the values would; a rule limited to some keys gets the digest of those keys alone, which no other key's write moves; a live link counts its value's keyed fingerprint as the product answers, read at most every 10 s, and at once when roll rotates it or the product's own password, reset or restore route changes it). With `since` (a digest the caller has) and `wait` (seconds, at most 25), a long poll: it answers as soon as the digest differs, else with the same one when `wait` runs out (at most 32 held per caller, an admin's session counting as its person and not as the one `operator`, and each login of a workload identity on its own; at most 512 per workload identity, so a fleet on one identity still holds its polls; and 4096 per node; past that it answers at once); `roll run --watch`, `roll secrets render --watch` and every runtime client's watch (TypeScript, Go, Python, Java, .NET and Ruby) use it (and roll apps' redeploys in process, through `SecretSource::wait_digest`: one held poll per environment), so a change to the project's own values reaches them in a second or two (a live link's product-side change, or another project's shared folder, within about 10 s) |
 | `POST /environments/{env}/resolve` | `{path?, consumer, seal_to?, seal_version?, untrusted?, dynamic?, codes?, placeholders?, placeholder_minutes?, maker?}` | `Values` or `{sealed, context, problems, leases, dynamic, linked, followed, placeholders}` (`placeholders: true`: each key bound to hosts is an `rlph_…` placeholder in `values`, named in `placeholders`, for 1 to 43,200 minutes (default 1,440); refused for a workload identity's login; `maker`: who made the consumer, who must reveal here; not a sensitive key's for a reader that couldn't read it unless its binding has `untrusted`; not a key holding a reference, which is left out as a problem; `dynamic: false`: a consumer that can't renew leases, such as a preview's service, gets no dynamic credential; those keys are left out, named in `dynamic`; a key linked to a resource the ephemeral environment branched is left out and named in `followed`, in the clear beside a sealed box: names only) |
 | `GET /environments/{env}/changes?before=&limit=` | | `Change[]` newest first (without the changes that only wrote another person's personal values; `keys` never counts those) |
 | `POST /environments/{env}/changes` | `Batch` | 201 `Applied` |
