@@ -26,7 +26,9 @@ case "${1:-}" in
     [ -n "$why" ] || why=$(tail -n 80 "$log" 2>/dev/null || echo "no log")
     body=$(mktemp)
     {
-      echo "The deploy of \`$commit\` failed and production still runs the previous build: $run"
+      how=""
+      [ "${JOB_STATUS:-}" != cancelled ] || how=" (cancelled while it ran: its timeout, or a person)"
+      echo "The deploy of \`$commit\` failed$how and production still runs the previous build: $run"
       echo
       echo '```'
       # An issue body holds 65,536 characters.

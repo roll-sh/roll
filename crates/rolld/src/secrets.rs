@@ -191,6 +191,13 @@ impl Api {
         answer(router, req).await
     }
 
+    /// `method path` as the operator, on the routes as they are (roll's own work): its status and
+    /// JSON answer, whatever the status. For async callers (roll apps' layer cache).
+    pub(crate) async fn call_async(&self, method: Method, path: &str, body: Option<Json>) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
+        let (router, req) = request(&self.0, method, path, "application/json", body.map_or(Body::empty(), |b| Body::from(b.to_string())), roll_own)?;
+        answer(router, req).await
+    }
+
     /// Ask a product to rotate a resource's own credential (`POST path`) as `who`, waiting `limit`
     /// at most: [`rotation_answer`] of its answer. The operator goes as [`Api::call_status`]; a
     /// person or a grant through rolld's gate, as roll's own work for them

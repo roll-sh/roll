@@ -78,6 +78,50 @@ pub struct AppsArgs {
     /// clients' addresses (AWS NLB's client IP preservation), or every client is the balancer.
     #[arg(id = "apps_ssh_proxy_from", long = "apps-ssh-proxy-from", env = "ROLL_APPS_SSH_PROXY_FROM", value_delimiter = ',')]
     pub ssh_proxy_from: Vec<String>,
+    /// Where Docker builds keep their layers (docs/apps/README.md, "A layer cache every node
+    /// reads"): `auto` reads and writes each project's in roll storage on a fleet whose nodes run
+    /// storage, else only each builder's own; `remote` and `local` choose.
+    #[arg(id = "apps_build_layers", long = "apps-build-layers", env = "ROLL_APPS_BUILD_LAYERS", value_enum, default_value_t = BuildLayers::Auto)]
+    pub build_layers: BuildLayers,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum BuildLayers {
+    /// In roll storage on a fleet (several nodes) that runs it; each builder's own on one node.
+    #[default]
+    Auto,
+    /// In roll storage whenever this node runs it.
+    Remote,
+    /// Each builder's own only.
+    Local,
+}
+
+/// roll storage's control routes, in process as roll's own work in the operator's account (on a
+/// fleet they reach the metadata's owner): the layer cache's bucket, role, sessions and deletes.
+struct StorageRoutes(crate::secrets::Api);
+
+#[async_trait::async_trait]
+impl apps_control::layer_cache::StorageControl for StorageRoutes {
+    async fn call(&self, method: &str, path: &str, body: Option<serde_json::Value>) -> anyhow::Result<(u16, serde_json::Value)> {
+        let method = axum::http::Method::from_bytes(method.as_bytes())?;
+        let (status, v) = self.0.call_async(method, path, body).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok((status.as_u16(), v))
+    }
+}
+
+/// The layer cache's endpoint for this node's builds: its own S3 listener on loopback (every node
+/// running storage answers there), or None when builds keep only their builders' layers.
+fn layer_cache_endpoint(choice: BuildLayers, storage_here: bool, single: bool, listeners: &[(&'static str, std::net::SocketAddr)]) -> Option<String> {
+    let wanted = match choice {
+        BuildLayers::Local => false,
+        BuildLayers::Remote => true,
+        BuildLayers::Auto => !single,
+    };
+    let s3 = listeners.iter().find(|(n, _)| *n == "s3").map(|(_, a)| *a)?;
+    (wanted && storage_here).then(|| {
+        let ip = if s3.ip().is_unspecified() { std::net::IpAddr::from([127, 0, 0, 1]) } else { s3.ip() };
+        format!("http://{}", std::net::SocketAddr::new(ip, s3.port()))
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -1432,6 +1476,7 @@ pub async fn start(
     search_guard: Option<Arc<crate::secrets::SearchGuard>>,
     open: bool,
     listeners: &[(&'static str, std::net::SocketAddr)],
+    storage_here: bool,
 ) -> anyhow::Result<AppsNode> {
     let a = &args.apps;
     let single = cluster.backend_name() == "memory";
@@ -1555,6 +1600,7 @@ pub async fn start(
     let access_slot = Arc::new(std::sync::OnceLock::new());
     // Swept for relays out once apps is up.
     let relays_of = postgres.clone();
+    let products_for_layers = products.clone();
     let deps = Deps {
         runtime,
         builder,
@@ -1581,6 +1627,10 @@ pub async fn start(
         workspace: Some(workspace),
     };
     let apps = Apps::new(cfg, store, deps);
+    if let Some(endpoint) = layer_cache_endpoint(a.build_layers, storage_here, single, listeners).filter(|_| on_docker) {
+        info!(endpoint, "apps: builds read and write their project's layers in roll storage");
+        apps.set_layer_cache(apps_control::layer_cache::LayerCache::new(Arc::new(StorageRoutes(products_for_layers)), endpoint));
+    }
     apps.set_dns_writer(Arc::new(CloudflareDns));
     // The issuers whose CI tokens open a preview (roll previews' `bypass_issuers`): their keys
     // through the guarded client roll secrets' identities use, as roll previews' runtime's are.
