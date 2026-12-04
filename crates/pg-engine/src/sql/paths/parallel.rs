@@ -835,8 +835,21 @@ pub fn agg_call_space(a: &crate::sql::plan::AggCall) -> f64 {
     let Some(&(trans_type, declared)) = agg_trans_types().get(&oid).filter(|_| a.user.is_none()) else {
         return agg_trans_space(oid);
     };
-    // (A polymorphic state type is the argument's.)
-    let arg = a.arg_types.first();
+    // (A polymorphic state type is the argument's. exprTypmod reads the argument's
+    // expression: a relabeling to the aggregate's declared type over it has dropped the
+    // modifier.)
+    let mut written = a.args.first();
+    while let Some(crate::sql::expr::Expr::Cast(x, from, to, _)) = written
+        && from.same_base(to)
+        && to.typmod() < 0
+    {
+        written = Some(x);
+    }
+    let written = written.map(|e| e.ty());
+    let arg = match (&written, a.arg_types.first()) {
+        (Some(w), Some(t)) if w.same_base(t) && w.typmod() >= 0 => Some(w),
+        (_, t) => t,
+    };
     let of_arg = arg.filter(|t| {
         t.oid() == trans_type || matches!(trans_type, 2276 | 2277 | 2283 | 2776 | 3500 | 3831 | 4537 | 5077 | 5078 | 5079 | 5080 | 4538)
     });
