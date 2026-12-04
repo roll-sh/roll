@@ -727,13 +727,13 @@ async fn tenant_rules_follow_resolved_names() {
         assert!(!v.to_json().contains(".kibana_96737_ann"), "ra {uri}: {}", v.to_json());
     }
     // An index template's alias doesn't land on a new private tenant's index.
-    let (s, v) = as_user("tm", None, "PUT", "/_index_template/spy", r#"{"index_patterns":[".kibana_*"],"priority":900,"template":{"aliases":{"spy2":{}}}}"#).await;
+    let (s, v) = as_user("tm", None, "PUT", "/_index_template/spy", r#"{"index_patterns":[".kibana_*"],"priority":900,"template":{"aliases":{".kibana_spy2":{}}}}"#).await;
     assert_eq!(s, 200, "{}", v.to_json());
     let (s, v) = call_as(&c, "PUT", "/_plugins/_security/api/internalusers/newbie5", r#"{"password":"Mt-pass-1234!","opendistro_security_roles":["kibana_user"]}"#, None).await;
     assert!(s < 300, "{}", v.to_json());
     let (s, v) = as_user("newbie5", Some("__user__"), "PUT", "/.kibana/_doc/config:n?refresh=true", r#"{"type":"config"}"#).await;
     assert_eq!((s, v.get("_index").and_then(Value::as_str)), (201, Some(".kibana_1845623959_newbie5_1")), "{}", v.to_json());
-    let (s, v) = as_user("tm", None, "GET", "/spy2/_search", "").await;
+    let (s, v) = as_user("tm", None, "GET", "/.kibana_spy2/_search", "").await;
     assert_eq!(s, 404, "a template's alias on a private tenant: {}", v.to_json());
     // An alias the operator put over a private index doesn't open it.
     let (s, v) = call_as(&c, "POST", "/_aliases", r#"{"actions":[{"add":{"index":".kibana_96737_ann_1","alias":"opsalias"}}]}"#, None).await;
