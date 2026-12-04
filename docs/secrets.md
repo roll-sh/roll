@@ -120,6 +120,13 @@ behave alike in these places:
   `Authorization`: fetch and Go's and Python's clients drop it there, .NET's on every redirect, and
   Java's and Ruby's follow none. No client cuts an answer short: the Go, Python, Java, .NET and
   Ruby clients fail on one over 16 MiB.
+- **No answer is the client's own error, and a read is tried again.** A network failure or a
+  timeout is the client's error type (`SecretsError`, `*secrets.Error`, `RollSecretsException`)
+  with status 0 and the code `io` or `timeout`, the transport's error as its cause, named by its
+  kind only (never the URL's token or a value), so `except SecretsError: use_cached()` holds in an
+  outage. A read (a GET) that got no answer or a 5xx is tried again `retries` times (2 by default,
+  0 for none; Go's `Retries`: 0 is the default, negative none) after 250 ms and then 500 ms, with
+  jitter; never a write, and never a 4xx.
 - **Printed, a `Values` names its keys only.** Go's `String`/`GoString`/`Format`/`LogValue`,
   Python's `__repr__`, Java's `toString`, .NET's and Ruby's `inspect`, and TypeScript's
   `toString`, `toJSON` and `util.inspect` say `Values{keys: […], problems: n, leases: n}`, so a
@@ -5896,7 +5903,15 @@ with no keys left, a new restore takes the project over. In order:
    (or pinned keys), audience, subject and the shared-issuer rule (a GitHub identity for `repo:*`
    is refused), its address list, and a scope within what the restorer may grant; a sync passes
    roll secrets' policy as making it would, and its names' `template` and `keep_removed` the checks
-   making it runs (a certificate sync has neither). An admin enables or resumes each
+   making it runs (a certificate sync has neither). A sync comes back with no names: the archive's
+   `made` and stamps are its claim, never roll's record, so its first push sends every key, a
+   GitHub sync touches only names it creates again (its old ones show as not synced, "…exists and
+   roll didn't make it", until they're deleted on GitHub), and names the archive's sync had pushed
+   that the folder no longer has stay at the target. A certificate sync comes back with no
+   `remote_id` either: a restore takes only `admin`, not `reveal`, so a forged archive's id would
+   point the folder's own credential at any certificate it reaches (another team's) to replace or
+   delete. Its first push after resuming imports a new certificate; the old one stays at the target
+   until someone removes it or it expires. Nothing an archive carries grants authority. An admin enables or resumes each
    (`PATCH …/identities/{id}`, `PATCH …/syncs/{id}`) and becomes its maker then, so a restored
    workload acts only at the rights of a person who chose to turn it on. Enabling any identity runs
    the same checks again, so one written before a rule existed stays off. A machine identity comes
@@ -8395,7 +8410,7 @@ isn't in the workspace is 404.
 | `POST /audit/sinks` | `{url, from_start?, format?, token?}` (an HTTPS endpoint, or on the canvas `bucket:<name>`, `search:<cluster>/<index>` or `stream:<id>/<topic>`; `format` `splunk`, `datadog` or `bearer` takes an HTTPS endpoint and its `token`, sealed) | 201 `Sink & {secret}` (shown once; a `Sink` names its `format`, never its token) |
 | `DELETE /audit/sinks/{id}` | | 204 |
 | `GET /v1/secrets/findings` | | `{project, project_name, findings: Finding[]}[]`: every project's findings the caller may read, projects with none left out |
-| `GET /health?code=` | | `Finding[]`, worst first: every standard environment's findings the caller may read (`read` on the project). A `Finding` is `{issue, level: "critical" \| "serious" \| "warning", environment, path, key, detail, owner?, decoy?, leak?: {found, first_at, last_at, rotatable}, dismissed?: {reason, comment?, by, at}}` ("Health") |
+| `GET /health?code=` | | `Finding[]`, worst first: every standard environment's findings the caller may read (`read` on the project). A `Finding` is `{issue, level: "critical" \| "serious" \| "warning", environment, path, key, detail, owner?, decoy?, leak?: {found, first_at, last_at, rotatable}, dismissed?: {reason, comment?, by, at}, version?}` (`version`: the key's when the finding was made, on a finding about one stored key; the dashboard's fixes send it as `if_version`, so a key changed since isn't overwritten) ("Health") |
 | `POST /health/dismiss` | `{issue, environment, path, key, reason: "revoked" \| "false_positive" \| "used_in_tests" \| "wont_fix", comment?}` (the finding as `…/health` lists it; `comment` one line, at most 500 characters) | `{reason, comment?, by, at}` (`write` where it is, `admin` of the project for one with no environment; 404 for a finding the caller doesn't see now; audited as `health.dismiss`) |
 | `POST /health/reopen` | `{issue, environment, path, key}` | 204 (the same rights; 404 when it isn't dismissed; audited as `health.reopen`) |
 | `POST /leaks` | `{candidates: string[], leaked?: boolean}` (at most 20,000; `leaked`: the text was published, so what it matches is a leak, answered as in "When a value leaks": it rotates a managed key only where the caller may `write`, and a live link's resource only where it's an `admin`; 400 with the guard header); header `X-Roll-Guard: 1` from a credential guard (roll MCP's check of what a tool call would write), audited as `secrets.guard` instead of `secrets.scan`; rolld keeps the header only on a request roll MCP's guard tool makes in process, and removes anyone else's | `{index, key, environment, path, not_rotated?}[]`: candidates that are values the caller may reveal (`read` on the project); `not_rotated`, on a `leaked` report under `leaks.rotate = managed`: why this key wasn't rotated (the right `…/rotate` needs, and where) |

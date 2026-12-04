@@ -1,4 +1,5 @@
 import { Check, Copy, Network, Plus, Trash2 } from "lucide-react";
+import { copySecret } from "@/lib/clipboard";
 import { useState } from "react";
 import type { Gateway } from "@/lib/secrets-api";
 import { useSecrets } from "./secrets-page";
@@ -52,7 +53,7 @@ export function Gateways() {
       (e) => (setDeleting(null), setError(errorText(e))),
     );
   const copy = (text: string) =>
-    navigator.clipboard.writeText(text).then(() => {
+    copySecret(text).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     });

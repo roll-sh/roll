@@ -16,6 +16,7 @@ import type { AgentsServices } from "@/lib/agents-services";
 import { setAgentsView } from "@/lib/agents-surface";
 import { desktop } from "@/lib/desktop";
 import { DEFAULT_OWNER_SETTINGS, RESTORABLE, type NotifyMode, type OwnerSettings } from "@/lib/owner-settings";
+import { formatUsd } from "@/lib/roll-api";
 import { INTEGRATION_SETTINGS, IntegrationsSection } from "./integrations";
 import { LINEAR_SETTINGS, LinearSettingsSection } from "./linear-settings";
 import { ShareLinks } from "./share";
@@ -24,7 +25,6 @@ import { GATEWAY_SETTINGS, GatewaySection } from "./gateway/section";
 import { DefaultsRows } from "./machine-settings";
 import { SaveState, SettingRow, SettingsPage, SettingsSection, useSearching, type Setting, type SettingsElsewhere } from "./settings-ui";
 import { MachineIcon } from "./identity";
-import { dollars } from "./sandbox";
 import { Segmented, Select, Switch } from "./ui";
 import { useAgents } from "./use-agents";
 import { useEscapeLayer } from "./escape-layers";
@@ -213,8 +213,8 @@ export function OwnerSettingsPanel({ onClose, elsewhere }: { onClose: () => void
         ids={machines.map((m) => `machine.${m.id}`)}
         action={
           spend && (
-            <span className="font-mono text-[11.5px] text-subtle" title="Sandboxes' running time and cost this month (UTC), deleted ones included">
-              Sandboxes this month: {spend.hours.toFixed(1)} h · {dollars(spend.usd)}
+            <span className="font-mono text-[11.5px] text-subtle" title="Sandboxes' running time and what they were charged this month (UTC), deleted ones included">
+              Sandboxes this month: {spend.hours.toFixed(1)} h · {formatUsd(spend.usd)}
             </span>
           )
         }

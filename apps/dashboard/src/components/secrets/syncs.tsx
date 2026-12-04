@@ -1,4 +1,5 @@
 import { Check, Copy, Plus, RefreshCw, Send } from "lucide-react";
+import { copySecret } from "@/lib/clipboard";
 import { useState } from "react";
 import { FOLDER_PATH, SECRET_KEY, type NewSync, type Sync, type SyncKind, type SyncPreview } from "@/lib/secrets-api";
 import { useSecrets } from "./secrets-page";
@@ -221,7 +222,7 @@ function SigningSecret({ id, secret, onDone }: { id: string; secret: string; onD
         <button
           className={button}
           onClick={() => {
-            void navigator.clipboard?.writeText(secret);
+            void copySecret(secret).catch(() => {});
             setCopied(true);
             setTimeout(() => setCopied(false), 1200);
           }}

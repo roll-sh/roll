@@ -28,7 +28,7 @@ pub async fn setup(home: &Path, sandboxes: &mut SandboxConfig, secret_key: Optio
     let fargate = Fargate::new(cfg).await?;
     if matches!(sandboxes.backend, Some(BackendConfig::Fargate)) {
         let key = secret_key.ok_or_else(|| anyhow::anyhow!("ROLL_SANDBOX_BACKEND=fargate needs ROLL_SECRET_KEY (it seals what a sandbox starts with)"))?;
-        sandboxes.backend = Some(BackendConfig::External(ExternalBackend(Arc::new(FargateSandboxes::new(fargate.clone(), key)?))));
+        sandboxes.backend = Some(BackendConfig::External(ExternalBackend(Arc::new(FargateSandboxes::new(fargate.clone(), key, sandboxes.rates)?))));
     }
     info!(%cluster, subnets, "roll code: checks, previews and sandboxes run as Fargate tasks");
     Ok(fargate)

@@ -1,7 +1,7 @@
 import { CircleCheck, Dices, EyeOff, FileSearch, RotateCcw, RotateCw, ShieldCheck } from "lucide-react";
 import { useState } from "react";
 import { Link } from "@/components/link";
-import { needsApproval, secretsPolicyReport, type DismissReason, type Finding, type Guardrails, type Op, type SecretsApi, type SetSecret } from "@/lib/secrets-api";
+import { needsApproval, secretsPolicyReport, type DismissReason, type Finding, type Guardrails, type Op, type SecretsApi, type SetSecret, type Written } from "@/lib/secrets-api";
 import { decoyUse } from "@/lib/secrets-decoy";
 import { generateValue } from "@/lib/secrets-generate";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../agents/ui/menu";
@@ -79,12 +79,22 @@ export function HealthView() {
       setBusy(null);
     }
   };
+  // A fix's outcome, here instead of every finding computed again: the fixed ones go, and the same
+  // keys' other findings carry their new version (none when it isn't known, so no stale check).
+  const settle = (fixed: Finding[], versions: Map<string, number | undefined>) => {
+    const gone = new Set(fixed.map(rowKey));
+    const update = (list: Finding[] | null) => list?.filter((x) => !gone.has(rowKey(x))).map((x) => (versions.has(keyOf(x)) ? { ...x, version: versions.get(keyOf(x)) } : x));
+    const b = update(base.data);
+    if (b) base.set(b);
+    const c = update(coded.data);
+    if (c) coded.set(c);
+  };
   const fix = async (f: Finding, body: SetSecret, what: string) => {
     setError(null);
     try {
-      const asked = await write(api, f, body, what);
-      setNote(asked ? `${f.key} in ${f.environment}: a change request is open (the environment is protected)` : `${f.key} in ${f.environment}: ${what}`);
-      found.reload();
+      const written = await write(api, f, { ...body, if_version: f.version }, what);
+      setNote(written === "asked" ? `${f.key} in ${f.environment}: a change request is open (the environment is protected)` : `${f.key} in ${f.environment}: ${what}`);
+      if (written !== "asked") settle([f], new Map([[keyOf(f), written.secret?.version]]));
       reloadEnvs();
     } catch (e) {
       setError(errorText(e));
@@ -106,18 +116,18 @@ export function HealthView() {
   // Every weak key of one environment, a new random value each: one change, or one request.
   const fixAll = async (env: string, rows: Finding[]) => {
     setError(null);
-    const ops: Op[] = rows.map((f) => ({ op: "set", key: f.key, path: f.path, value: fresh(f) }));
+    const ops: Op[] = rows.map((f) => ({ op: "set", key: f.key, path: f.path, value: fresh(f), if_version: f.version }));
     const message = `new random values for ${rows.length} weak ${rows.length === 1 ? "key" : "keys"} (from Health)`;
     try {
       try {
         await api.batch(env, { path: "/", message, ops });
         setNote(`${name(env)}: ${rows.length} weak ${rows.length === 1 ? "key has" : "keys have"} new values`);
+        settle(rows, new Map(rows.map((f) => [keyOf(f), undefined])));
       } catch (e) {
         if (!needsApproval(e)) throw e;
         await api.openRequest(env, { path: "/", message, ops });
         setNote(`${name(env)}: a change request is open for ${rows.length} new ${rows.length === 1 ? "value" : "values"} (the environment is protected)`);
       }
-      found.reload();
       reloadEnvs();
     } catch (e) {
       setError(errorText(e));
@@ -366,17 +376,23 @@ function Rotations() {
   );
 }
 
-/** Set one finding's key (a change request where the environment is protected). True: one was opened. */
-async function write(api: SecretsApi, f: Finding, body: SetSecret, what: string): Promise<boolean> {
+/**
+ * Set one finding's key, checked against the version Health saw (`if_version`: a key someone
+ * changed since isn't overwritten), or open a change request where the environment is protected
+ * (`"asked"`).
+ */
+async function write(api: SecretsApi, f: Finding, body: SetSecret, what: string): Promise<Written | "asked"> {
   try {
-    await api.set(f.environment, f.key, { ...body, message: `${what} (from Health)` }, f.path);
-    return false;
+    return await api.set(f.environment, f.key, { ...body, message: `${what} (from Health)` }, f.path);
   } catch (e) {
     if (!needsApproval(e)) throw e;
     await api.openRequest(f.environment, { path: f.path, message: `${what} (from Health)`, ops: [{ op: "set", key: f.key, ...body }] });
-    return true;
+    return "asked";
   }
 }
+
+/** One stored key, whatever its findings. */
+const keyOf = (f: Finding) => `${f.environment}\u0000${f.path}\u0000${f.key}`;
 
 /** A new expiry date for a key whose value was renewed outside roll. */
 function NewDate({ onSet }: { onSet: (at: number) => void }) {
