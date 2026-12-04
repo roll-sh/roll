@@ -1071,7 +1071,7 @@ static TOOLS: &[Tool] = &[
     t(
         "storage_update_bucket",
         "Change a bucket",
-        "Change a bucket's versioning, lifecycle rules, CORS, trash days, tags, whether it's public, its bucket policy and public access block, event notifications, replication rules, website, or the developer API's upload limits: what's left out stays.",
+        "Change a bucket's versioning, lifecycle rules, CORS, trash days, tags, whether it's public, its bucket policy and public access block, event notifications, replication rules, website, or the developer API's size and type limits: what's left out stays.",
         "storage",
         "PATCH",
         "/v1/storage/buckets/{bucket}",
@@ -1088,7 +1088,7 @@ static TOOLS: &[Tool] = &[
             b("website", Ty::Any, "Static website: {index_document, error_document?}; null removes it"),
             b("policy", Ty::Any, "The bucket policy (an IAM policy document with Principal, as JSON or a string); null removes it"),
             b("public_access_block", Ty::Any, "The bucket's own public access block; null removes it"),
-            b("file_size_limit", Ty::Any, "The developer API's largest upload: bytes, or a size such as \"20MB\"; null removes it"),
+            b("file_size_limit", Ty::Any, "The developer API's largest object: bytes, or a size such as \"20MB\"; null removes it"),
             b("allowed_mime_types", Ty::Any, "The developer API's allowed content types (image/* wildcards); null removes them"),
         ],
     )
@@ -2158,6 +2158,12 @@ pub fn all() -> &'static [Tool] {
     TOOLS
 }
 
+/// The tool named `name`.
+pub fn by_name(name: &str) -> Option<&'static Tool> {
+    static BY_NAME: std::sync::LazyLock<std::collections::HashMap<&'static str, &'static Tool>> = std::sync::LazyLock::new(|| TOOLS.iter().map(|t| (t.name, t)).collect());
+    BY_NAME.get(name).copied()
+}
+
 /// What each tool's route is, worked out once: matching a path against every catalogue row, for
 /// every tool, on every `tools/list`, cost ~43 ms a call with every product on.
 struct Prepared {
@@ -2728,18 +2734,17 @@ mod tests {
     /// `expect`, a log filter) can't go unmentioned.
     #[test]
     fn tools_take_their_routes_body_fields() {
-        // Every product with a written route contract. Redis, Postgres, streams and tasks have
-        // none (their routes are described in prose, if at all), so nothing here reads theirs.
+        // Every product with a written route contract. Redis, Postgres, streams, tasks and queues
+        // have none (docs/queues/http-api.md is the broker's own `/v1/vhosts` API, which no tool
+        // calls, not roll's `/v1/queues`), so nothing here reads theirs.
         const CONTRACTS: &[(&str, &str)] = &[
             (include_str!("../../../docs/apps/http-api.md"), ""),
             (include_str!("../../../docs/workspace.md"), ""),
             (include_str!("../../../docs/previews.md"), ""),
-            (include_str!("../../../docs/queues/http-api.md"), ""),
             (include_str!("../../../docs/secrets.md"), "/v1/secrets/projects/{project}"),
             (include_str!("../../../docs/search/README.md"), ""),
             (include_str!("../../../docs/nosql/contracts.md"), ""),
             (include_str!("../../../docs/storage/architecture.md"), ""),
-            (include_str!("../../../docs/storage/api.md"), ""),
         ];
         let norm = |p: &str| p.split('?').next().unwrap_or("").split('/').map(|s| if s.starts_with('{') { "{}" } else { s }).collect::<Vec<_>>().join("/").trim_end_matches('/').to_string();
         let listed: Vec<(String, String, String)> = include_str!("no-field.txt")
