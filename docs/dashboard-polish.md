@@ -528,22 +528,17 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Search's cost that follows use** (#1604) once it lands, against Vercel's usage pages. Then, in
-   the files it edits: search's cluster list's id line, cut on a phone like storage's was (#1689),
-   and the cluster page's `<pre>` that scrolls sideways but takes no focus (axe
-   `scrollable-region-focusable`).
-2. **A full Content-Security-Policy for the dashboard.** Framing is refused now (#1752); the rest
-   of a CSP is defence in depth against a script that gets in: `script-src` with a nonce for the
-   server-rendered pages' inline scripts (TanStack Start's hydration), `connect-src` naming the API
-   origins (`VITE_ROLL_API`, rolld's product endpoints), `img-src` for avatars and previews' shots,
-   `object-src 'none'`, `base-uri 'self'`. Start with `Content-Security-Policy-Report-Only` and the
-   pages' own reports (`dashboard/client-errors.ts` takes reports) before enforcing.
-3. **What else every page carries**, now that motion is gone: by source over Home's first load,
+1. **Enforce the Content-Security-Policy.** It's reported now (#1784), with no violation on the
+   main pages. Before switching `content-security-policy-report-only` to enforcing, drive what the
+   first pass didn't: Redis's data browser (it fetches a database's REST URL), previews' replay
+   frame, a public share, sign-in's OAuth hops, and `vite dev` (its own inline scripts may need the
+   policy off there).
+2. **What else every page carries**, now that motion is gone: by source over Home's first load,
    React's DOM (202 KiB minified), Base UI (79), the router (58) and seroval (23, hydration) are the
    framework. What's ours: `access-api` (24), `agents-api` (21) and `apps-api` (21) whole for a
    call or two each, the agents client's automations, Linear and integrations clients (12), and
-   `search-api`'s relevance tooling (`search-analytics` → `search-relevance`, 5; waits on #1683 and
-   #1604, which edit those files). Measure with `tools/srctop.cjs` and `tools/srcdiff.cjs`.
+   `search-api`'s relevance tooling (`search-analytics` → `search-relevance`, 5; waits on #1683,
+   which edits those files). Measure with `tools/srctop.cjs` and `tools/srcdiff.cjs`.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
@@ -675,6 +670,17 @@ Looked at and fixed on 2026-12-02:
   `/dashboard/access` inside its frame). Every answer now says `frame-ancestors 'none'` and
   `X-Frame-Options: DENY` (the same page is refused), `nosniff`, and a referrer policy that keeps
   a page's path from the sites it links to (#1752).
+- A full Content-Security-Policy, reported but not enforced yet: scripts only with a nonce made per
+  request (TanStack puts it on its inline scripts through the router's `ssr.nonce`, and
+  'strict-dynamic' lets what they load run), `connect-src` this origin, rolld's API and the product
+  endpoints it hands out next to it, `object-src 'none'`, `base-uri` and `form-action 'self'`. Every
+  main page, the agents popup and New project, dark and light: no violation, and with the policy
+  enforced through a proxy every page rendered (#1784).
+- Search's cost that follows use (#1604): its usage table, the cluster's Usage tab and the spend
+  cap read well and pass the sweep and axe. The same tiny cost read "$0.0000" in the list (free)
+  and "<$0.0001" on the cluster's page; the shared `formatUsd` says "<$0.0001" for anything under
+  four places now, everywhere. The cluster list's id line wraps on a phone, and the cluster's
+  Quickstart `<pre>`, which scrolls sideways, takes focus so a keyboard can scroll it (#1786).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

@@ -38,6 +38,7 @@ pub mod runtime;
 pub mod schema;
 pub mod settings;
 pub mod store;
+pub mod subset;
 pub mod visit;
 pub mod visual;
 

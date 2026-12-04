@@ -924,6 +924,9 @@ impl Secrets {
             None if key.is_spki_of(&cert) => "acme:certificate-key".to_string(),
             None => return Err(Problem::unauthorized("the request isn't signed with the certificate's key")),
         };
+        // Kept for the CRL and OCSP: the one given, else a revocation with the certificate's own key
+        // is its key's compromise as far as anyone can tell.
+        let reason: Option<i64> = p.get("reason").and_then(serde_json::Value::as_u64).map(|r| r as i64).or((by == "acme:certificate-key").then_some(1));
         let (project, ca_name, _, _) = self.ca_of(None, req.ca)?;
         let caller = Secrets::acme_caller(&by, &req.ip);
         let now = self.db.now_ms()?;
@@ -933,7 +936,7 @@ impl Secrets {
                 None => Ok::<_, Error>(None),
                 Some(Some(_)) => Ok(Some(false)),
                 Some(None) => {
-                    c.execute("UPDATE ca_certs SET revoked_at = ?, revoked_by = ? WHERE ca_id = ? AND serial = ?", params![now, by, req.ca, serial])?;
+                    c.execute("UPDATE ca_certs SET revoked_at = ?, revoked_by = ?, reason = ? WHERE ca_id = ? AND serial = ?", params![now, by, reason, req.ca, serial])?;
                     audit::record(c, self.keys()?, &project, &caller, "ca.revoke", None, None, &[], &format!("{ca_name} revoked {serial} over ACME (binding {binding})"), now)?;
                     Ok(Some(true))
                 }
