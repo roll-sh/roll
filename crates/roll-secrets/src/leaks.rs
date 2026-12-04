@@ -1093,10 +1093,10 @@ impl Secrets {
         // Issuing and revoking: outside any write, each claimed above.
         for (holder, env, env_id, path, key, cred) in rotate {
             // What other environments hold too (a public certificate) is taken back at its source
-            // only for a reporter who could link it; roll code's own finds always.
+            // only for a reporter who may reveal it in each of them; roll code's own finds always.
             let revoke = match whence {
                 Whence::Code { .. } => true,
-                Whence::Report { by } | Whence::Breakglass { by, .. } => self.may_link_key(&holder, &env, &path, &key, by).unwrap_or(false),
+                Whence::Report { by } | Whence::Breakglass { by, .. } => self.may_revoke_for(&holder, &env, &path, &key, by).unwrap_or(false),
             };
             let outcome = self.rotate_leaked(&holder, &env, &path, &key, &leaks, revoke).map(|_| ());
             let state = if outcome.is_ok() { "rotated" } else { "failed" };

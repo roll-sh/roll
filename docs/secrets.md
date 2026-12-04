@@ -3985,8 +3985,8 @@ the names with dns-01, renews them, and keys link to the result.
   certificate until the new one is in, within minutes.
   - The `secret.leaked` event says `revoking: [serial]`, and the linked keys' `rotation.succeeded`,
     once they move to the new certificate, says `revoked: <serial>`.
-  - The revocation is sent only for a reporter who could link the certificate (`reveal` and `write`
-    on the whole project), and for roll code's own finds: a key other environments serve is
+  - The revocation is sent only for a reporter who may `reveal` the key in every environment that
+    links the certificate, and for roll code's own finds: a key other environments serve is
     otherwise taken back from them by whoever can read one copy. Otherwise it's **held**: the key
     is still renewed, the revocation waits for an admin (`held` in the list, health's
     `revoke_failing` saying an admin revokes it), and their `…/revoke` sends it.
