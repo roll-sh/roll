@@ -863,34 +863,57 @@ async fn insights(State(s): S, Who(c): Who, Path((project, env)): Path<(String, 
     Ok(ok(blocking(s, move |s| s.insights(&project, &env, &path_of(&q), &c)).await?))
 }
 
-/// Long polls held at once: by caller (`Caller::did`), and on this node. Past either, a poll answers at once
-/// (watchers then ask again after their interval).
-static HELD: std::sync::LazyLock<std::sync::Mutex<HashMap<String, usize>>> = std::sync::LazyLock::new(Default::default);
+/// Long polls held at once: by caller (`Caller::poll_counted_as`: each workload identity login on
+/// its own), by workload identity (all its logins together), and on this node. Past any, a poll
+/// answers at once (watchers then ask again after their interval).
+#[derive(Default)]
+struct Holding {
+    callers: HashMap<String, usize>,
+    identities: HashMap<String, usize>,
+    total: usize,
+}
+static HELD: std::sync::LazyLock<std::sync::Mutex<Holding>> = std::sync::LazyLock::new(Default::default);
 const HELD_PER_CALLER: usize = 32;
+/// A fleet on one identity (its pods, functions, CSI mounts): many logins, one ceiling.
+const HELD_PER_IDENTITY: usize = 512;
 const HELD_PER_NODE: usize = 4096;
 
-/// One held poll, counted until it's dropped.
-struct Held(String);
+/// One held poll, counted until it's dropped: its caller, and its identity if it's a login.
+struct Held(String, Option<String>);
 
 impl Held {
-    fn take(who: &str) -> Option<Held> {
+    fn take((who, identity): (&str, Option<&str>)) -> Option<Held> {
         let mut m = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        if m.values().sum::<usize>() >= HELD_PER_NODE || m.get(who).copied().unwrap_or(0) >= HELD_PER_CALLER {
+        let full = m.total >= HELD_PER_NODE
+            || m.callers.get(who).copied().unwrap_or(0) >= HELD_PER_CALLER
+            || identity.is_some_and(|i| m.identities.get(i).copied().unwrap_or(0) >= HELD_PER_IDENTITY);
+        if full {
             return None;
         }
-        *m.entry(who.to_string()).or_default() += 1;
-        Some(Held(who.to_string()))
+        m.total += 1;
+        *m.callers.entry(who.to_string()).or_default() += 1;
+        if let Some(i) = identity {
+            *m.identities.entry(i.to_string()).or_default() += 1;
+        }
+        Some(Held(who.to_string(), identity.map(str::to_string)))
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let mut m = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(n) = m.get_mut(&self.0) {
-            *n -= 1;
-            if *n == 0 {
-                m.remove(&self.0);
+        fn down(m: &mut HashMap<String, usize>, k: &str) {
+            if let Some(n) = m.get_mut(k) {
+                *n -= 1;
+                if *n == 0 {
+                    m.remove(k);
+                }
             }
+        }
+        let mut m = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        m.total -= 1;
+        down(&mut m.callers, &self.0);
+        if let Some(i) = &self.1 {
+            down(&mut m.identities, i);
         }
     }
 }
@@ -908,8 +931,9 @@ async fn digest(State(s): S, Who(c): Who, Path((project, env)): Path<(String, St
 /// when `wait` runs out (`GET …/digest?since=&wait=`, and roll apps' redeploys in process). It
 /// reads the project's change counter each second (cheap) and works the digest out again only
 /// when that moved (one reader per node and project, `subscribe`), or every 10 s (what the counter
-/// can't see: a live link's value, a folder another project shares). At most 32 held per caller (an admin's session counts as its person) and 4096 per node; past that it answers
-/// at once.
+/// can't see: a live link's value, a folder another project shares). At most 32 held per caller
+/// (an admin's session counts as its person, each login of a workload identity on its own), 512
+/// per workload identity and 4096 per node; past that it answers at once.
 pub async fn wait_digest(s: Arc<Secrets>, project: String, env: String, path: String, since: Option<String>, wait: u64, c: Caller) -> crate::Result<String> {
     let wait = wait.min(25);
     let read = |s: Arc<Secrets>| {
@@ -920,9 +944,10 @@ pub async fn wait_digest(s: Arc<Secrets>, project: String, env: String, path: St
     if wait == 0 || since.as_deref() != Some(d.as_str()) {
         return Ok(d);
     }
-    // By who it is (`Caller::did`), not the principal: every admin's session is `operator`
-    // there, and would share the deployment's token's 32.
-    let Some(_held) = Held::take(c.did()) else { return Ok(d) };
+    // By who it is (`Caller::poll_counted_as`), not the principal: every admin's session is
+    // `operator` there and would share the deployment's token's 32, and every login of an
+    // identity is `identity:<id>` and would share one fleet's.
+    let Some(_held) = Held::take(c.poll_counted_as()) else { return Ok(d) };
     let first = {
         let project = project.clone();
         blocking(s.clone(), move |s| s.change_marker(&project)).await?
