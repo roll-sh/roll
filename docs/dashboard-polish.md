@@ -528,14 +528,19 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **What else every page carries**, after the access client (below): by source over Home's first
-   load, React's DOM (202 KiB minified), Base UI (79), the router (58) and seroval (23, hydration)
-   are the framework. What's ours: `agents-api` (21) with its automations, Linear and integrations
-   clients (12) for the agents row's live state; `provider-logos` (12) for the three marks on Home's "Connect an
-   agent"; `search-api`'s relevance tooling (`search-analytics` → `search-relevance`, 5; waits on
-   #1683, which edits those files). A bundle keeps a module whole, so each needs the part the shell
-   uses in a file of its own, as `access-approvals.ts` and `apps-services.ts` are. Measure with `tools/srctop.cjs` over the
-   chunks the manifest says the shell and Home load (`review-1204/closure.mjs`).
+1. **What else every page carries**, after the product clients (below): by source over Home's
+   first load, React's DOM (202 KiB minified), Base UI (79), the router (58) and seroval (23,
+   hydration) are the framework. What's ours: `agents-api` (21) with its automations, Linear and
+   integrations clients (12), for the agents row's live state: its stream decoders are most of it,
+   and the file is the agents thread's, regenerated with its fixtures; `search-api` (7) plus its
+   relevance tooling (5) for `workspace-resources`' clusters, which waits on #1683 (it edits
+   `search-api.ts`); `queues-api` (4), whose call layer would have to move with its two calls; the
+   sidebar's elevation panel (10) and `accounts-api` (10, the session and the re-auth dialog).
+   `provider-logos` (12 on Home, for three marks) stays: the three are 5 of it and the file is
+   generated. A bundle keeps a module whole, so each needs the part the shell uses in a file of its
+   own; `WHOLE_CLIENTS` in the conventions test lists the clients split so far. Measure with
+   `tools/srctop.cjs` over the chunks the manifest says the shell and Home load
+   (`review-1204/closure.mjs`).
 2. **Enforce the Content-Security-Policy.** It's reported (#1784), with no violation on any page,
    the extra pages (Redis's data browser, a public share, sign-in's hops) or `vite dev`, and every
    page renders with it enforced. Enforcing waits on previews' session replays: their frame loads
@@ -695,6 +700,12 @@ Looked at and fixed on 2026-12-02:
   calls and the cards' labels are `apps-services.ts` now (re-exported from `apps-api`, and still in
   `appsApi`). 22 KiB minified less on every page (7 gzipped); the shell-imports test names the apps
   client as well.
+- `workspace-resources.ts` lists every product's resources for the sidebar, Home and the canvas,
+  so it brought storage's, NoSQL's, Redis's and the MCP gateway's clients whole for a list, a
+  create and a usage each. Those calls are `storage-buckets.ts`, `nosql-databases.ts`,
+  `redis-databases.ts` and `mcp-upstreams.ts` (re-exported, and still in each client's object).
+  33 KiB minified less on every page (11 gzipped): since the morning, 839 → 759 KiB on every page
+  and 958 → 870 on Home. The shell-imports test reads the clients from one list, `WHOLE_CLIENTS`.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
