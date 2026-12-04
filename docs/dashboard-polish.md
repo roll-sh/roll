@@ -529,10 +529,10 @@ means a different structure, not a label.
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The flows other threads added today, driven, not only looked at**: a secrets change request
-   from ask to approve, a certificate sync, an MCP upstream's recorded calls and its sensitive-data
-   marks, a preview's subset and a mention, apps' MySQL. The seeded rolld has none of these, so
-   each needs its data made first (or the product's own harness): what a person sees at each step,
-   against Linear's and Vercel's, at 390 and 1440 px.
+   is done (below); next a certificate sync, an MCP upstream's recorded calls and its
+   sensitive-data marks, a preview's subset and a mention, apps' MySQL. The seeded rolld has none
+   of these, so each needs its data made first (or the product's own harness): what a person sees
+   at each step, against Linear's and Vercel's, at 390 and 1440 px.
 2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
    `workspace-resources` lists clusters through `searchApi` (7 KiB) and brings its relevance
    tooling (`search-analytics` → `search-relevance`, 5). Same split as `storage-buckets.ts`; add the
@@ -777,6 +777,18 @@ Looked at and fixed on 2026-12-02:
   suggestions were a box of rows with no name above an empty state ("No secrets in shop yet"),
   read as the page's first thing; they're a section headed "Link what's on the canvas" with a
   count now. (The sweep's two "clipped" fields on a service's settings are `sr-only` checkboxes.)
+- A secrets change request driven from asking to applying (`review-1204/change-request.mjs`):
+  Production said "Protected: writes open a change request (1 approval)" and its empty state
+  "Writes here open a change request", while the write went straight in. Since #688 a new
+  project's production is protected with `approvals: 0`, and whoever may write there writes at
+  once; the dashboard still counted 0 as 1 (`Math.max(1, …)`). It says so now ("checks, sandboxes
+  and previews never reach it; writes apply at once"), and the protect switch's tooltip follows
+  the environment's own approvals. With one approval asked for: the offer said "Production is
+  protected. production is protected: open a change request." (the server's reason repeating the
+  heading; a folder gate's reason, which names its approvers, still shows); a request's added key
+  read "now ••••••••", a hidden value that isn't there ("not set" now, in Compare too); and a
+  request an admin applied without its approvals read like any applied one ("without approval"
+  now, the reason being in the audit log).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

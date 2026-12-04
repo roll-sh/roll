@@ -219,7 +219,11 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
       </span>
     ) : env.protected ? (
       <span className="flex items-center gap-1">
-        <Lock className="size-3.5" /> Protected: writes open a change request ({Math.max(1, env.approvals)} {env.approvals > 1 ? "approvals" : "approval"})
+        {/* With no approvals asked for (a new project's production), whoever may write here writes at once (docs/secrets.md, "Protected environments and approvals"). */}
+        <Lock className="size-3.5" />{" "}
+        {env.approvals > 0
+          ? `Protected: writes open a change request (${env.approvals} ${env.approvals > 1 ? "approvals" : "approval"})`
+          : "Protected: checks, sandboxes and previews never reach it; writes apply at once"}
       </span>
     ) : null;
   // The folders' line, in the compact bar: only where there's something on it.
@@ -481,7 +485,7 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
                 install
               >
                 Add one, paste a .env file, or link a resource so its connection string and credentials stay correct when it changes.{" "}
-                {env.protected ? "Writes here open a change request and apply once it's approved," : "Writes here apply at once,"} each one a change you can roll back.
+                {env.protected && env.approvals > 0 ? "Writes here open a change request and apply once it's approved," : "Writes here apply at once,"} each one a change you can roll back.
                 {standard.length > 1 && " Compare promotes keys from another environment."} From the CLI:
               </Teach>
             ) : (
