@@ -622,6 +622,20 @@ async fn every_control_plane_route_needs_the_operator_token() {
         unreviewed.is_empty(),
         "methods decided only by a prefix row that nobody looked at: give each its own catalogue row (a GET whose answer holds a credential is reveal; changing what production runs is deploy), or add its `METHOD route` line to crates/roll-access/src/prefix-reviewed.txt: {unreviewed:#?}"
     );
+    // A line naming no method a prefix row decides here is stale: it would pass, unread, whatever
+    // route of that name is added later (or a method a row of its own stops deciding).
+    let decided: std::collections::HashSet<(String, String)> = methods
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(h, r, _)| h == "api" && !public.contains(r))
+        .flat_map(|(_, r, served)| {
+            let list: Vec<String> = if served == "*" { ["GET", "POST", "PUT", "PATCH", "DELETE"].map(String::from).to_vec() } else { served.split(',').map(String::from).collect() };
+            list.into_iter().filter(|m| roll_access::catalog::method_by_prefix(m, r)).map(|m| (m, r.clone())).collect::<Vec<_>>()
+        })
+        .collect();
+    let stale: Vec<String> = roll_access::catalog::prefix_reviewed_routes().filter(|(m, r)| !decided.contains(&(m.to_string(), r.to_string()))).map(|(m, r)| format!("{m} {r}")).collect();
+    assert!(stale.is_empty(), "prefix-reviewed.txt lines that name no method a prefix row decides (no such route, or it has its own row now): remove them: {stale:#?}");
     // A token with every action on everything works where the operator's does.
     let made: serde_json::Value = http
         .post(format!("{api}/v1/access/tokens"))

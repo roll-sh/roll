@@ -803,6 +803,12 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   cluster, a copy of its indices: it also needs `write` on the parent, as
   `POST /v1/search/clusters/{id}/branches` does there, so a token whose rules name one project
   can't branch a cluster outside it.
+- An app preset index (`POST /v1/search/clusters/{id}/indices/{index}/preset`) is `write` on that
+  index, though it also makes a cluster-level object Elasticsearch keeps behind
+  `manage_search_application`: the search application `<index>-search` and its alias. Its name
+  comes from the index, a name already taken is refused, and it reads only that index, so a grant
+  on the index reaches nothing it didn't. Changing or deleting the application afterwards goes
+  through the console, which is `admin`.
 - The search console (`POST /v1/search/clusters/{id}/request`, any method and path as the
   cluster's owner) is `admin` at the gate. The gate decides who may; the cluster's IP allowlist
   then decides from where, as for a request to its endpoint (search asks it itself, for the

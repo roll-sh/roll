@@ -857,6 +857,7 @@ fn shard_query_knn(qctx: &QueryCtx, t: &Target, src: &SearchSource, knn: &[Query
             if b.clauses.len() == 1 { b.clauses[0].query.clone() } else { arc(b) }
         }
     };
+    highlight::check_clauses(qctx, &main)?;
     shard_query_main(qctx, t, main)
 }
 
@@ -1517,7 +1518,14 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
         }
         for hq in qs {
             let (parsed, _) = crate::query::parse_query(hq, None, &[])?;
-            qctx.to_query(&parsed)?;
+            match qctx.to_query(&parsed) {
+                // A browser key's highlight query past the clause cap: its highlights are
+                // dropped when the hits are fetched (`highlight_skipped`), not the search.
+                Err(e) if e.kind == "too_many_nested_clauses" && qctx.browser().is_some() => {}
+                r => {
+                    r?;
+                }
+            }
         }
     }
     if let Some(e) = window {
@@ -4308,6 +4316,7 @@ pub async fn search(ctx: &Ctx<'_>) -> EsResult<Reply> {
         let mut out = crate::json::raw::with_enabled(raw, || run(ctx, req.clone()))?;
         analytics_record(ctx, watch, &req, &out);
         let mut v = render_take(&mut out, &req);
+        highlight::note_skipped(ctx, &mut v);
         if let Some(p) = out.partial_aggs.take() {
             crate::remote::links::attach_partial(&mut v, &p)?;
         }
@@ -4329,6 +4338,7 @@ pub async fn search(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let out = run(ctx, req.clone())?;
     analytics_record(ctx, watch, &req, &out);
     let mut v = render(&out, &req);
+    highlight::note_skipped(ctx, &mut v);
     crate::opensearch::add_reduce_phases(ctx, &out, &req, &mut v)?;
     pipeline.transform_response(&mut v, &mut rc)?;
     crate::opensearch::add_search_extras(&out, &req, phase_took, &mut v);
@@ -4684,7 +4694,12 @@ pub async fn msearch(ctx: &Ctx<'_>) -> EsResult<Reply> {
     // such accounting.
     let mut held = (ctx.cluster.dialect != crate::cluster::Dialect::OpenSearch)
         .then(|| crate::breaker::Reservation::new(ctx.cluster.breakers.request(ctx.cluster, &ctx.state())));
+    let security = crate::xpack::security::dls::ReadSecurity::of(ctx);
     for ((mut req, body), watch) in reqs.into_iter().zip(watches) {
+        // A browser key's highlighting limits hold per search: nothing carries over.
+        if let Some(s) = &security {
+            s.begin_search();
+        }
         // Each search is authorized as a search request of its own: one on a point in time
         // against the point in time's indices (its own stay empty, or `run` refuses them).
         let authorized = match &req.source.pit {
@@ -4716,6 +4731,7 @@ pub async fn msearch(ctx: &Ctx<'_>) -> EsResult<Reply> {
             let mut rreq = req.clone();
             rreq.source.seq_no_primary_term = None;
             let mut v = render(&out, &rreq);
+            highlight::note_skipped(ctx, &mut v);
             if let Value::Obj(m) = &mut v {
                 m.insert("status".into(), Value::from(200i64));
             }
