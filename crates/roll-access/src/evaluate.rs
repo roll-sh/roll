@@ -1389,6 +1389,51 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             Err(e) => return e.into_response(),
         }
     }
+    // Unusual behaviour (docs/permissions.md, "Unusual behaviour"): a token's or agent's first use
+    // in its month of a product, an action or an upstream tool, or a spike against its own days,
+    // is an alert; with the policy's `unusual: ask` it asks a person first, as the flow guard does.
+    // It only ever turns an allow into an ask: a guardrail's refusal above wins. A person's
+    // session, roll's quiet probes and a hop's owner (decided for already) aren't held, and roll's
+    // own work for a grant is told about but never asks.
+    let mut unusual: Option<(String, Vec<String>)> = None;
+    let held = !session && !decided_before && !matches!(row.target, Tgt::AnyGrant) && ctx.mcp.as_ref().is_none_or(|m| !m.quiet || m.unattended);
+    if held && (outcome == Outcome::Allow || flow.is_some()) {
+        let tool = crate::unusual::tool_of(row.route, own.1.as_deref());
+        let asks = policy.unusual == crate::unusual::Unusual::Ask && outcome == Outcome::Allow && !ctx.grant.read_only && ctx.mcp.as_ref().is_none_or(|m| !m.unattended);
+        let mut found = access.unusual(&ctx.grant.id, row.product, own.0, tool.as_deref(), now, false).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, grant = %ctx.grant.id, "reading a grant's month for unusual behaviour");
+            Vec::new()
+        });
+        // Read again before asking anyone: another node's count, or a person's yes, may be newer.
+        if asks && !found.is_empty() {
+            found = access.unusual(&ctx.grant.id, row.product, own.0, tool.as_deref(), now, true).await.unwrap_or(found);
+        }
+        if !found.is_empty() {
+            access.tell_unusual(&ctx.grant, &found, asks, now);
+        }
+        let mut goes_on = outcome == Outcome::Allow;
+        if asks && !found.is_empty() {
+            let keys: Vec<String> = found.iter().map(crate::unusual::Finding::pass).collect();
+            let (a, g, k) = (access.clone(), ctx.grant.id.clone(), keys.clone());
+            match blocking(move || a.store.unusual_passes(&g, &k)).await {
+                // A person let it through today: allowed, their approval named.
+                Ok((passes, Some((apr, until)))) if passes.len() == keys.len() => {
+                    let (a, id) = (access.clone(), apr.clone());
+                    let by = blocking(move || a.store.approval(&id)).await.map(|a| approvers(&a)).unwrap_or_default();
+                    passed = Some(roll_auth::Approved { id: apr.into(), by, until: Some(until) });
+                }
+                Ok(_) => {
+                    outcome = Outcome::Ask;
+                    goes_on = false;
+                    unusual = Some((crate::unusual::why(&found), keys));
+                }
+                Err(e) => return e.into_response(),
+            }
+        }
+        if goes_on {
+            access.unusual_used(&ctx.grant.id, row.product, own.0, tool.as_deref(), now);
+        }
+    }
     let mut approved: Option<roll_auth::Approved> = None;
     let mut approved_rule: Option<roll_auth::scope::Rule> = None;
     match outcome {
@@ -1532,7 +1577,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 let via = ctx.mcp.as_ref().map(|m| format!(", tool {}", m.tool)).unwrap_or_default();
                 format!("{action} {p} {id}{at}{also} ({} {}{via})", ctx.method, row.route)
             });
-            let asked = Asked { headers: &parts.headers, path: original.path(), body: &bytes, request_hash, args: ctx.args.clone(), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(rule)), &unmet), flow: flow.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))) };
+            let asked = Asked { headers: &parts.headers, path: original.path(), body: &bytes, request_hash, args: ctx.args.clone(), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(rule)), &unmet), flow: flow.clone(), unusual: unusual.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))) };
             match ask(&ctx, row, action, resource.clone(), asked).await {
                 Ok(a) => {
                     // What the person approved reaches the product too, for this request alone: a
@@ -1746,6 +1791,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         // the approval named all the same.
         let decision = match approved.as_ref().is_some_and(|a| a.until.is_none()) {
             true if flow.is_some() => crate::flow::ASKED,
+            true if unusual.is_some() => crate::unusual::ASKED,
             true => "ask",
             false => "allow",
         };
@@ -2101,6 +2147,9 @@ struct Asked<'a> {
     /// The flow guard asks (crate::flow): why, and the destination its approval lets through for
     /// the guard's hour.
     flow: Option<(String, String)>,
+    /// Unusual for its grant (crate::unusual): why, and what its approval lets through for the
+    /// rest of the day.
+    unusual: Option<(String, Vec<String>)>,
     /// The rule that asked (a pending approval's audit row names it).
     rule: Option<crate::decided::Decided>,
     /// Over a daily quota: the quota in words and as JSON (crate::store::Over).
@@ -2122,7 +2171,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     if ctx.mcp.as_ref().is_some_and(|m| m.quiet || m.unattended) {
         return Err(Box::new(deny(StatusCode::FORBIDDEN, "would_ask", "this would ask a person, and roll's own work for a connection never does".into(), json!({}))));
     }
-    let Asked { headers, path, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary: lent_summary, also, rule: req_rule, flow, quota } = req;
+    let Asked { headers, path, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary: lent_summary, also, rule: req_rule, flow, unusual, quota } = req;
     let access = &ctx.access;
     let mut existing = headers.get(APPROVAL_HEADER).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string());
     // The same request again (a client retrying after the person opened the approval, an agent
@@ -2153,7 +2202,9 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
             // Every place an approval shows (the page, a chat card, an email) says the guard asked.
             let summary = if flow.is_some() { format!("flow guard: {summary}") } else { summary };
             let summary = if quota.is_some() { format!("over quota: {summary}") } else { summary };
+            let summary = if unusual.is_some() { format!("unusual: {summary}") } else { summary };
             let why = flow.as_ref().map(|(w, _)| w.clone());
+            let unusual_why = unusual.as_ref().map(|(w, _)| w.clone());
             let a = access.clone();
             let grant = ctx.grant.clone();
             let (product, method, route, path, tool) =
@@ -2180,6 +2231,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
                     wait_ms,
                     also: also.as_ref(),
                     flow: why.as_deref(),
+                    unusual: unusual_why.as_deref(),
                 })
             })
             .await
@@ -2196,9 +2248,19 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     match decided.state.as_str() {
         "approved" => {
             let (a, id, g, h) = (access.clone(), decided.id.clone(), ctx.grant.id.clone(), decided.request_hash.clone());
-            // A flow guard's yes lets this destination through for the guard's hour too.
-            let pass = flow.as_ref().map(|(_, key)| (key.clone(), code_sql::now_ms() + crate::flow::WINDOW_MS));
-            if blocking(move || a.store.consume(&id, &g, &h, pass.as_ref().map(|(k, u)| (k.as_str(), *u)))).await.map_err(|e| Box::new(e.into_response()))? {
+            // A flow guard's yes lets this destination through for the guard's hour too; an unusual
+            // request's lets the same through for the rest of the day.
+            let now = code_sql::now_ms();
+            let passes: Vec<(String, i64)> = flow
+                .iter()
+                .map(|(_, key)| (key.clone(), now + crate::flow::WINDOW_MS))
+                .chain(unusual.iter().flat_map(|(_, keys)| keys.iter().map(|k| (k.clone(), crate::store::resets_at(now)))))
+                .collect();
+            let consumed = blocking(move || {
+                let passes: Vec<(&str, &str, i64)> = passes.iter().map(|(k, u)| (g.as_str(), k.as_str(), *u)).collect();
+                a.store.consume(&id, &g, &h, &passes)
+            });
+            if consumed.await.map_err(|e| Box::new(e.into_response()))? {
                 Ok(decided)
             } else {
                 Err(Box::new(deny(StatusCode::FORBIDDEN, "approval_used", format!("{} was already used", decided.id), json!({ "approval": decided.id }))))
@@ -2210,9 +2272,19 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
             Err(Box::new(deny(StatusCode::FORBIDDEN, "denied", format!("a person denied this request{why}"), json!({ "approval": decided.id }))))
         }
         "pending" => {
-            let decision = if flow.is_some() { crate::flow::ASKED } else { "ask" };
+            let decision = if flow.is_some() {
+                crate::flow::ASKED
+            } else if unusual.is_some() {
+                crate::unusual::ASKED
+            } else {
+                "ask"
+            };
             ctx.audit_decided(Some(row), Some(action), resource, decision, Some(&decided.id), StatusCode::FORBIDDEN, req_rule);
             let guard = flow.as_ref().map(|(why, _)| format!("roll's flow guard asks: {why}. ")).unwrap_or_default();
+            let guard = match &unusual {
+                Some((why, _)) => format!("{guard}roll asks because this is {why}. "),
+                None => guard,
+            };
             let guard = match &quota {
                 Some((words, _)) => format!("{guard}this token is {words}, so it asks. "),
                 None => guard,
@@ -2220,6 +2292,9 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
             let mut extra = json!({ "approval": decided.id, "url": url });
             if let Some((why, _)) = &flow {
                 extra["flow"] = json!(why);
+            }
+            if let Some((why, _)) = &unusual {
+                extra["unusual"] = json!(why);
             }
             if let Some((_, q)) = &quota {
                 extra["quota"] = q.clone();

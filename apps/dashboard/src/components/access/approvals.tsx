@@ -162,6 +162,11 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
               <b className="font-medium text-fg">Flow guard:</b> {a.flow}. Approving lets this destination through for an hour.
             </p>
           )}
+          {a.unusual && (
+            <p className="mt-1 text-[12px] text-subtle">
+              <b className="font-medium text-fg">Unusual:</b> {a.unusual}. Approving lets it through for the rest of the day.
+            </p>
+          )}
           {changed ? (
             <p className="mt-1 text-[13px]">
               <span className="text-muted">Approve to keep the connection with the client as it is now, or deny to revoke it.</span>

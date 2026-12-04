@@ -4,7 +4,10 @@
  * and reviews. Change both together.
  */
 
+import { upstreamsApi } from "./mcp-upstreams";
 import { call } from "./roll-api";
+
+export { upstreamsApi } from "./mcp-upstreams";
 
 export type UpstreamAuth = "shared" | "oauth";
 /**
@@ -427,11 +430,7 @@ export interface NewUpstream {
 const at = (id: string) => `/v1/mcp/upstreams/${encodeURIComponent(id)}`;
 
 export const gatewayApi = {
-  /** The upstreams the caller reaches: every one for the operator; for a person, the deployment's
-   *  `oauth` ones and their projects' (only `project`'s, when it's given).
-   *  A rolld from before `tools` was answered (a tab open across a deploy) lists none. */
-  upstreams: async (project?: string) =>
-    (await call<Upstream[]>("GET", project ? `/v1/mcp/upstreams?project=${encodeURIComponent(project)}` : "/v1/mcp/upstreams")).map((u): Upstream => ({ ...u, tools: u.tools ?? [] })),
+  ...upstreamsApi,
   /** rolld's answer to a registration has no `tools` (nothing is pinned yet): it's `[]` here. */
   register: async (u: NewUpstream): Promise<Upstream> => {
     const made = await call<Upstream>("POST", "/v1/mcp/upstreams", u);

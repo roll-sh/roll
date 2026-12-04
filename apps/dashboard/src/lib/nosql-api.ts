@@ -4,7 +4,10 @@
  * pages share (formatting, connection snippets, the branch tree).
  */
 
+import { nosqlDatabasesApi, nosqlDb as db } from "./nosql-databases";
 import { call } from "./roll-api";
+
+export { DIALECT_LABEL, nosqlDatabasesApi } from "./nosql-databases";
 
 export type Dialect = "scylla" | "cassandra";
 
@@ -342,13 +345,11 @@ export interface NosqlActivity {
   warnings: unknown[];
 }
 
-const db = (id: string) => `/v1/nosql/databases/${encodeURIComponent(id)}`;
 
 export const nosqlApi = {
   info: () => call<NosqlInfo>("GET", "/v1/nosql"),
-  list: () => call<NosqlDb[]>("GET", "/v1/nosql/databases"),
+  ...nosqlDatabasesApi,
   get: (id: string) => call<NosqlDb>("GET", db(id)),
-  create: (req: CreateNosqlReq) => call<NosqlDb>("POST", "/v1/nosql/databases", req),
   update: (id: string, patch: PatchNosqlReq) => call<NosqlDb>("PATCH", db(id), patch),
   remove: (id: string) => call<{ deleted: string }>("DELETE", db(id)),
   branch: (id: string, req: BranchReq) => call<NosqlDb>("POST", `${db(id)}/branches`, req),
@@ -363,7 +364,6 @@ export const nosqlApi = {
   cql: (id: string, req: CqlReq) => call<CqlResult>("POST", `${db(id)}/cql`, req),
   /** Loads the database (wakes it) to read its schema. */
   schema: (id: string) => call<NosqlSchema>("GET", `${db(id)}/schema`),
-  usage: (id: string, days = 30) => call<NosqlUsage>("GET", `${db(id)}/usage?days=${days}`),
   activity: (id: string) => call<NosqlActivity>("GET", `${db(id)}/activity`),
   flush: (id: string) => call<{ flushed: boolean }>("POST", `${db(id)}/flush`, {}),
   compact: (id: string) => call<{ compacted_tables: number }>("POST", `${db(id)}/compact`, {}),
@@ -373,7 +373,6 @@ export const nosqlApi = {
 // ---------------------------------------------------------------------------------------------
 // Labels and formatting.
 
-export const DIALECT_LABEL: Record<Dialect, string> = { scylla: "ScyllaDB", cassandra: "Cassandra" };
 
 export const IDLE_OPTIONS = [
   { label: "1 min", value: 60 },
