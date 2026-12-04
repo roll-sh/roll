@@ -25160,6 +25160,100 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## Planning time of large join searches: the search's repeated work done once (agent 361)
+
+The second follow-up to "The join search PostgreSQL 18.6 makes": that change made roll search what it used to leave
+as written (more than eight relations, the genetic optimizer), at two to four times PostgreSQL's planning time.
+Asked: as fast as PostgreSQL without changing any plan. Reached: 1.7 to 3.9 times fewer instructions an EXPLAIN
+than before, every plan the same; not PostgreSQL's level in instructions yet (plain dist build: 1.4 to 2.0 times
+PostgreSQL's instructions where it was 3.3 to 6.4 times; in wall time the two large searches and the genetic
+optimizer are now at or under PostgreSQL's, the small ones still two times it). cand/a361-3, on cand/a361-2 (it
+shares `joinpath.rs` with it; nothing in it needs that change's behaviour).
+
+**How it was measured.** `~/.cache/a361/pinstr.sh`: user instructions of the server process (`perf stat -e
+instructions:u -p`, the backends PostgreSQL forks included) around K `EXPLAIN (COSTS OFF)` of one query in one
+session, a warm-up pass first, divided by K. Wall time by psql's `\timing` moved 30 to 50% between two runs of
+one binary on this machine at load 45 (the first two "pairs" read the change as slower); the instruction
+counts repeat within 1%. Six queries over the probe tables: nine and twelve relations in a chain (`chain9`,
+`chain12`, geqo off), ten and eight relations joined on one key (`star10`, `star8`: every pair joinable, 1,013
+and 247 join relations), seven with JOIN syntax and two LEFT JOINs (`snow7`), the twelve through GEQO
+(`geqo12`). Profiles: `pprof.sh` (`perf record -e instructions:u -c 4000003 --call-graph lbr` of the server).
+
+**What the profiles showed, and what changed** (`joinpath.rs`; all in the search, none in its results).
+
+- **Asked again for every pair of relations** (`SearchMemo`, live only while `Search::run` searches: nothing it
+  reads changes then). `ec_members` rebuilt the classes' member lists for every `crossing` (22% of `chain12`):
+  made once. `crossing(a, b)`, the clauses joining two relation sets, was worked out in `has_join_clause` and
+  again in `make_join_rel`: kept by pair (and `has_join_clause` asks its cheap test first). `clause_sel` ran
+  eqjoinsel, matching the two MCV lists, for every path that multiplies a clause's selectivity (18% of
+  `chain12`): kept per clause, as PostgreSQL keeps `norm_selec` in the RestrictInfo. Also once: a clause's
+  class (`clause_ec`), its inner side's bucket statistics per table size, the columns each clause reads
+  (`width_of`); `joins::hash_table_space` keeps its last eight answers (a hash path asked three times).
+- **Paths made to be thrown away.** Every candidate join path was built (its inputs cloned) and then offered to
+  add_path. Now its costs, rows and keys are compared first (`would_add`, `jpath_verdict`: add_path's own
+  comparison, shared with `add_jpath_rows`); a path add_path would turn away without first removing another is
+  not made. PostgreSQL does the like with add_path_precheck on a lower bound; here the final cost is known
+  by then, so the answer is exact and the lists are the same lists.
+- **Paths copied.** A join path held deep copies of its two input paths (`Rc::new(op.clone())`), and the lists
+  were cloned to walk them. `JRel`'s lists hold `Rc<JP>` now: an input is a reference. add_path compared two
+  paths by making a `Path` (with a `Vec<PathKey>` of expressions) of each, for every comparison: compared on
+  their own costs and keys now (`fuzzy_costs`, `cmp_gkeys`).
+- **Walked per candidate.** `enforced_of`, the clauses a path's scans check, walked the path's whole tree for
+  every nested loop candidate (9% of `star10`): a join keeps its list (`JNode::Join::enforced`). `rel_index`
+  scanned `rels` (1,013 of them in `star10`): a map by relation set (`rel_map`; the genetic optimizer's
+  truncation trims it). `join_pathkeys` of an unsorted outer side returns at once.
+
+**Measured.** Plain dist builds: **b2** = origin's `1208de4439`, **n3** = this change (on cand/a361-2's code; **n2**,
+that code alone, plans as b2 does). User instructions an EXPLAIN (`pinstr.sh`), and psql's `\timing` (the least of
+seven, the three servers in the same minutes at load 35; a round trip of `SELECT 1` is 0.1 ms on both):
+
+| | b2, M instr | n3, M instr | PostgreSQL 18.6, M instr | n3 / PostgreSQL | b2 ms | n3 ms | PostgreSQL ms |
+|---|---|---|---|---|---|---|---|
+| nine relations in a chain (`chain9`) | 26.07 | 11.08 (-57%) | 5.69 | 1.95x | 6.7 | 4.2 | 1.9 |
+| twelve in a chain, geqo off (`chain12`) | 108.08 | 31.48 (-71%) | 17.51 | 1.80x | 17.6 | 9.2 | 5.8 |
+| ten joined on one key (`star10`) | 3535.66 | 968.69 (-73%) | 691.35 | 1.40x | 457.3 | 131.6 | 217.7 |
+| eight joined on one key (`star8`) | 326.79 | 99.85 (-69%) | 70.06 | 1.43x | 41.3 | 20.9 | 21.4 |
+| seven, JOIN syntax with two LEFT JOINs (`snow7`) | 9.41 | 5.68 (-40%) | 2.85 | 1.99x | 3.4 | 2.5 | 1.1 |
+| twelve through GEQO (`geqo12`) | 804.70 | 206.75 (-74%) | 125.48 | 1.65x | 104.4 | 32.5 | 39.4 |
+
+In instructions n3 is 1.7 to 3.9 times under b2 and still 1.4 to 2.0 times over PostgreSQL. In wall time the ten
+relations on one key take 132 ms where PostgreSQL takes 218, the eight 21 against 21, the genetic optimizer's
+twelve 32 against 39 (roll runs its instructions at a higher rate there); the chains and the seven-relation query
+are 1.6 to 2.3 times PostgreSQL's. The wall figures are one sitting on a loaded machine: the instruction counts
+are the measure (they repeat within 1%).
+
+TPC-H SF1, n2 against n3, the 22 two passes each (n3 / n2 / n2 / n3): 70.703 -> 70.563 G user instructions
+(-0.20%), result hashes equal; the queries that join most gain what their planning lost: q08 -3.46%, q05 -1.44%,
+q07 -0.93%, q09 -0.58%; no query over +0.31%. Point select (five alternated pairs): by the state the load left,
+n2 37,509 and n3 36,333 user instructions a read with L0 empty, 40,535 and 39,155 with three L0 files; the two
+pairs whose arms met one state have n3 lower by 4.1% and 5.8%; one arm's cells in one state spread 5.5%, and a
+point select has no join. BENCH has the tables.
+
+**Plans.** The 104 EXPLAINs of "The join search PostgreSQL 18.6 makes" (`probes.sh`: nb, nb2, nb3, many, geqo,
+time) are PostgreSQL's as before, after every step; `a361_join_search` and the other goldens pass (quick-check);
+TPC-H's 22 EXPLAINs with costs are the base's line for line.
+
+**Gates.** `quick-check.sh` with `QC_CHECKED=1` on this head, on origin's `2f8e3a6346` (all ok: 462 tests in 15
+binaries in both builds, regress 51,148 / 51,150 with none newly differing, isolation 1,647 / 1,648, pg_dump
+14,609, clippy with no new warning). `crash-binary.py` on n3 (seed 1, 7 rounds): ok. TPC-H ran at 1.7-3.0 foreign
+cores on the servers' CPUs, the point select cells at 1.5-2.3 (over the 1.0 a counted pair may have: instructions
+only). The dist pair is on origin's `1208de4439`; the two commits origin gained since (a bulk DELETE's rewrite,
+`storage/`) touch no file of this.
+
+**Left: why it is not PostgreSQL's level, from the last profile** (`chain12`, flat): no function over 4%; malloc
+and free together 13%; the join methods' own cost arithmetic about 10%.
+
+- Allocation. A candidate still makes several small vectors before it is compared (its quals, a merge's keys
+  and clause lists, `Extra::restrict` per pair), and an accepted path allocates its node, its keys and its
+  `Rc`. PostgreSQL's lists are palloc'd in one context freed at the end. Fixed-capacity small vectors for the
+  clause lists and an arena for the search's paths are the next step.
+- `pair_setup` and the merge key lists (`outer_keys_for_merge`, `clauses_for_outer_keys`, `inner_keys_for`,
+  `side_ec`) are worked out per pair and per outer path from the clause expressions; PostgreSQL has them on the
+  RestrictInfo (left_ec / right_ec, outer_is_left).
+- The genetic optimizer builds each tour's join relations again (as PostgreSQL does), so it gains what the
+  search gains and no more: 2.1 times PostgreSQL's instructions.
+- Outside the search: binding and EXPLAIN's own tree are about 10% of a twelve-relation EXPLAIN.
+
 ## EXPLAIN ANALYZE's memory and storage lines as PostgreSQL 18.6 counts them: Hash, Memoize, Incremental Sort, tuplestores (agent 361)
 
 The coordinator's follow-up to "The join search PostgreSQL 18.6 makes": that section's "Found, not fixed" (a Hash's
