@@ -3,6 +3,7 @@ import { useState } from "react";
 import type { SshCa } from "@/lib/secrets-api";
 import { useSecrets } from "./secrets-page";
 import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Section, useLoad } from "./ui";
+import { copyText } from "@/lib/clipboard";
 
 const LOGIN = /^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$/;
 const DOMAIN = /^(?!-)[a-z0-9-]{1,63}(\.(?!-)[a-z0-9-]{1,63})*$/;
@@ -51,7 +52,7 @@ export function SshCas() {
       (e) => (setDeleting(null), setError(errorText(e))),
     );
   const copy = (c: SshCa, what: "key" | "hosts") => {
-    void navigator.clipboard?.writeText(what === "key" ? c.public_key : (c.known_hosts ?? ""));
+    void copyText(what === "key" ? c.public_key : (c.known_hosts ?? "")).catch(() => {});
     setCopied(`${c.id}:${what}`);
     setTimeout(() => setCopied(null), 1200);
   };

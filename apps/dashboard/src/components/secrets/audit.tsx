@@ -1,4 +1,5 @@
 import { Check, Copy, Download, Plus, Radio, ShieldAlert, ShieldCheck, Trash2 } from "lucide-react";
+import { copySecret } from "@/lib/clipboard";
 import { useEffect, useState } from "react";
 import type { AuditEntry, AuditFilter, AuditFormat, Sink, SinkFormat } from "@/lib/secrets-api";
 import { Picker, type PickerOption } from "../agents/ui/picker";
@@ -281,7 +282,7 @@ export function Streams() {
             <button
               className={button}
               onClick={() => {
-                void navigator.clipboard?.writeText(made.secret);
+                void copySecret(made.secret).catch(() => {});
                 setCopied(true);
                 setTimeout(() => setCopied(false), 1200);
               }}

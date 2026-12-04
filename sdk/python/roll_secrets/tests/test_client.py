@@ -36,6 +36,17 @@ class Printing(unittest.TestCase):
         self.assertIn("DB_PASSWORD", repr(v))
 
 
+class Unanswered(unittest.TestCase):
+    def test_no_answer_is_a_secrets_error_never_naming_the_token(self):
+        # Nothing listens on port 1: the connection is refused at once.
+        c = roll_secrets.Client("http://127.0.0.1:1", "rlt_fake_token", project="prj_a", retries=0)
+        with self.assertRaises(roll_secrets.SecretsError) as e:
+            c.values("staging")
+        self.assertEqual((e.exception.status, e.exception.code), (0, "io"))
+        self.assertIsNotNone(e.exception.__cause__)
+        self.assertNotIn("rlt_fake_token", str(e.exception))
+
+
 class SealedBoxes(unittest.TestCase):
     def test_a_box_sealed_by_roll_opens_only_for_its_context(self):
         self.assertEqual(roll_secrets.public_key(KEY), "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw")
