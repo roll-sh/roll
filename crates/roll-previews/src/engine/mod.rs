@@ -897,15 +897,17 @@ impl Engine {
 
     /// Why the project's own filters leave `c` out, when nothing its author chose does (no
     /// `[skip preview]`, `[preview]` or label, a branch the rules take, not a draft they skip,
-    /// previews not only on request): its author in `skip_authors`, or nothing it changes since its
-    /// merge base taken by `paths` and `ignore_paths`. `None` otherwise, or when what it changes
-    /// can't be read.
+    /// previews not only on request): its host-checked author (`verified_author`, a GitHub pull
+    /// request's login) in `skip_authors`, or nothing it changes since its merge base taken by
+    /// `paths` and `ignore_paths`. `None` otherwise, or when what it changes can't be read. An
+    /// author the change names itself (an API body's, a commit's) skips its preview but never
+    /// frees it from the rules: any writer can name a bot.
     pub(super) async fn left_out_by(&self, s: &Settings, c: &ChangeInfo) -> Option<String> {
         if !c.open || asks(c).is_some() || s.manual || (c.draft && !s.drafts) || !crate::glob::any(&s.branches, c.branch.as_deref().unwrap_or("*")) {
             return None;
         }
-        if crate::glob::any(&s.skip_authors, &c.author) {
-            return Some(format!("its author {} is in the project's skip_authors", c.author));
+        if let Some(a) = c.verified_author.as_deref().filter(|a| crate::glob::any(&s.skip_authors, a)) {
+            return Some(format!("its author {a} is in the project's skip_authors"));
         }
         if s.paths.is_empty() && s.ignore_paths.is_empty() {
             return None;
@@ -1394,6 +1396,7 @@ mod tests {
             trusted: true,
             approved: false,
             author: String::new(),
+            verified_author: None,
             github_pr: None,
             owner_id: String::new(),
         };
