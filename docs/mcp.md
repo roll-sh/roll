@@ -1773,7 +1773,7 @@ failing):
  "kind": "tool", "name": "search", "method": "tools/call",
  "arguments": {"q": "issues by [redacted: a GitHub token]"},
  "caller": {"grant": "grt_…", "person": "usr_…", "operator": false},
- "answer": null}
+ "answer": null, "own_sign_in": false}
 ```
 
 After the call `phase` is `after` and `answer` is what the upstream answered (its `content`,
@@ -1786,7 +1786,10 @@ It answers one of:
   answer is withheld);
 - `{"decision": "redact", "replace": [{"text": "…"}, …]}`, after the call only: every occurrence of
   each span in the answer's strings is replaced with roll's own `[redacted]` (at most 256 spans,
-  each 1 to 4,096 bytes). Keys, a picture's and a blob's bytes are left alone.
+  each 1 to 4,096 bytes). Keys are left alone, and so are the bytes a content block carries: an
+  `image` or `audio` block's `data`, a resource's `blob` (`roll_auth::sensitive::At`, the one rule
+  the hook, recordings and masking share). A field named `data` anywhere else (structured content)
+  is text: the hook is shown it and its spans are redacted.
 
 Decided 2026-12-03, each the safest choice:
 
@@ -1822,6 +1825,12 @@ Decided 2026-12-03, each the safest choice:
   audit log redacts them, every sensitive value found is masked (`[card ••••1234]`: [Sensitive data
   in the gateway](#sensitive-data-in-the-gateway)) whatever the upstream's own mask, and roll's or
   the upstream's credential is never in what it's sent.
+- **A person's own sign-in is theirs.** A call made with a person's own credential at an `oauth`
+  upstream (their mail, their GitHub) is shown with `arguments` and `answer` as their sizes only
+  (`{"bytes": n}`) and `own_sign_in: true`. Its hook may allow or deny it; a `redact` for it is
+  the hook failing (it saw nothing to redact). Why: a hook belongs to whoever manages the
+  upstream (a project's admin), who otherwise would read every person's mail through it; a
+  decision by caller, tool and size still lets them stop a call.
 - **It can only narrow.** `allow`, `deny` or `redact`: it never adds text (a span becomes roll's
   `[redacted]`, never the hook's words), never changes the arguments sent, never adds a tool, and
   reaches nothing the gate didn't already allow. It runs after the gate, limits and pins.
@@ -1847,7 +1856,10 @@ Its tests: `crates/roll-mcp/tests/gateway.rs`
 (`an_upstreams_hook_allows_refuses_or_redacts_its_calls_and_fails_closed`: allow, a deny before
 the call that never reaches the upstream, a redact after, a timeout and a 500 each refusing, the
 signature verified with the shown secret, a credential in the arguments arriving redacted, a token
-refused; `a_hook_on_a_private_address_is_refused`), against a fake hook on loopback.
+refused, a field named `data` in structured content shown and redacted as text;
+`a_hook_on_a_private_address_is_refused`; a person's own sign-in shown as sizes, its redact
+failing, its record metadata only, in `a_person_signs_in_to_an_upstream_and_its_tools_run_as_them`),
+against a fake hook on loopback.
 
 ### Recording an upstream's calls
 
@@ -1871,7 +1883,7 @@ A record is one call that got as far as being sent (a hook's refusal before it i
 call's row in the audit log, when one was written: a token's call, a person's, the operator's
 through `/v1/mcp`; the operator's own token calling the route directly writes none), its size and
 what was cut. Its content is `{arguments, answer}`: what was sent, and the route's own answer,
-envelope and all.
+envelope and all. A call made with a person's own sign-in keeps no content (below).
 
 Decided 2026-12-03, each the safest choice:
 
@@ -1881,10 +1893,16 @@ Decided 2026-12-03, each the safest choice:
   word. Turning it on or off is audited (`mcp.recording.on`, `mcp.recording.off`, source
   `gateway`). Turning it off keeps nothing more; what was kept stays until it expires, and
   removing the upstream removes every record of it.
+- **A person's own sign-in is kept as metadata only.** A call made with a person's own credential
+  at an `oauth` upstream is recorded as its tool, caller, outcome, duration and audit row, with
+  content `{withheld: "…"}`: never its arguments or its answer. Why: reading a record is `reveal`
+  on the upstream, which a project's admins hold, and a person's mail or repositories read through
+  their own sign-in are theirs, not the project's. The call still has its audit row.
 - **The credential guard runs first.** What a record keeps went through the credential detector
   a hook's request does ([Credentials kept out of what agents write](#credentials-kept-out-of-what-agents-write):
   each one found is `[redacted: <kind>]`), arguments with a secret's name are redacted as the
-  audit log keeps them, and a picture's or a blob's bytes are kept as their size. roll's and the
+  audit log keeps them, and the bytes a content block carries (a picture's, a sound's, a
+  resource's blob) are kept as their size; a field named `data` elsewhere is text. roll's and the
   upstream's own credential never are in a call's arguments or answer, so never in a record. With
   [masking](#sensitive-data-in-the-gateway) on, the answer was masked before it's kept, and the
   arguments are kept masked the same way.
@@ -1983,8 +2001,9 @@ Decided 2026-12-03, each the safest choice:
 - **Marking feeds the existing flow guard as `private`.** There's no new decision path: the flow
   guard's rules, policy (`flow_guard`) and approvals decide, as for any other private read.
 - **Text only.** The detectors read the parsed text of what was sent and answered (each string,
-  never an object's keys); a picture's or a blob's bytes aren't scanned and are counted as
-  `unscanned`.
+  never an object's keys); the bytes a content block carries (an `image` or `audio` block's
+  `data`, a resource's `blob`) aren't scanned and are counted as `unscanned`. A field named `data`
+  anywhere else is text, scanned and masked like any other.
 - **No model judges.** Each kind is a format and its check digit: deterministic, so the same text
   always finds the same, and nothing in an answer can talk a detector out of a finding (a model
   reading the upstream's text could be prompt-injected by it).

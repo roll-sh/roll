@@ -283,7 +283,10 @@ impl Gateway {
             "own_sign_in": c.person,
         });
         let decided = match self.ask_hook(&url, &secret, &body).await.and_then(|v| verdict(&v, phase)) {
-            Ok(Verdict::Redact(_)) if c.person => Err("it answered redact for a call made with a person's own sign-in, which it's shown as sizes only: it may allow or deny it".to_string()),
+            Ok(Verdict::Redact(_)) if c.person => {
+                let why = "it answered redact for a call made with a person's own sign-in, which it's shown as sizes only: it may allow or deny it";
+                return Err(Box::new(self.hook_refusal(c, phase, Err(why.into()), started)));
+            }
             Ok(v) => v,
             Err(why) => return Err(Box::new(self.hook_refusal(c, phase, Err(why), started))),
         };
