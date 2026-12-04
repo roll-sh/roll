@@ -2,9 +2,10 @@
 //! each moved to the changeset a job needs by applying the diff from where it was
 //! ([`code_store::Store::checkout_delta`]) instead of writing the whole tree every time.
 //!
-//! A job leases a tree for as long as it runs (runners copy the tree into their containers, so
-//! nothing writes to it). When every tree of a repo is busy, the job gets a throwaway full
-//! checkout. Any trouble moving a tree (or a tree that was never written) means a fresh
+//! A job leases a tree only while it reads or copies it (`code_control::Tree::checkout`: a
+//! runner copies it into its sandbox, then lets go before the check runs), so a few trees serve
+//! many checks; nothing ever writes to a leased tree. When every tree of a repo is busy, the job
+//! gets a throwaway full checkout. Any trouble moving a tree (or a tree that was never written) means a fresh
 //! materialize. Trees live under `<home>/code/worktrees/<repo>/<n>`. Leases are in-memory
 //! locks, so none outlive the process; what a tree holds isn't recorded either, so on startup
 //! [`Code::clean_worktrees`] removes every tree and throwaway checkout a previous process left

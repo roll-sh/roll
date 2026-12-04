@@ -40,13 +40,13 @@ pub async fn docker_with_env(args: &[&str], env: &[(String, String)]) -> anyhow:
 }
 
 /// Variables the docker CLI reads itself: a job's must not reach its environment.
-fn docker_reads(k: &str) -> bool {
+pub(crate) fn docker_reads(k: &str) -> bool {
     let u = k.to_ascii_uppercase();
     ["DOCKER_", "XDG_", "LD_", "SSL_"].iter().any(|p| u.starts_with(p)) || ["PATH", "HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "TMPDIR"].contains(&u.as_str())
 }
 
 /// An env file only this user reads, removed when dropped. Env files hold one line per value.
-fn private_env_file(env: &[(String, String)]) -> anyhow::Result<tempfile::NamedTempFile> {
+pub(crate) fn private_env_file(env: &[(String, String)]) -> anyhow::Result<tempfile::NamedTempFile> {
     use std::io::Write;
     let mut f = tempfile::Builder::new().prefix("roll-env-").tempfile()?;
     for (k, v) in env {
@@ -97,8 +97,109 @@ pub async fn remove_leftovers(kind: &str) {
     }
 }
 
+/// How check containers (single-use ones and runners) are hardened, as the agents' Docker
+/// sandboxes are (`code_control::agents::sandbox::docker`): an init, no new privileges, every
+/// capability dropped (some added back if the operator says so), a process limit, gVisor's
+/// `runsc` when Docker has it, and a bridge network of their own with traffic between its
+/// containers off.
+#[derive(Clone, Debug)]
+pub struct Hardening {
+    /// `None`: `runsc` when Docker has it, else Docker's default. `Some("")`: Docker's default.
+    pub runtime: Option<String>,
+    pub cap_add: Vec<String>,
+    pub network: String,
+}
+
+impl Default for Hardening {
+    fn default() -> Hardening {
+        Hardening { runtime: None, cap_add: Vec::new(), network: CHECKS_NETWORK.into() }
+    }
+}
+
+/// The network checks join (unless a preview's own network is theirs).
+pub const CHECKS_NETWORK: &str = "roll-code-checks";
+
+static HARDENING: std::sync::OnceLock<Hardening> = std::sync::OnceLock::new();
+static RUNTIME: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
+static NETWORK: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
+impl Hardening {
+    /// `ROLL_CODE_RUNNER_RUNTIME` (`auto`, `default` or a runtime's name) and
+    /// `ROLL_CODE_RUNNER_CAP_ADD` (capabilities, comma-separated).
+    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Hardening> {
+        let runtime = match get("ROLL_CODE_RUNNER_RUNTIME").map(|v| v.trim().to_string()).as_deref() {
+            None | Some("") | Some("auto") => None,
+            Some("default") | Some("runc") => Some(String::new()),
+            Some(r) if r.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) => Some(r.to_string()),
+            Some(r) => bail!("ROLL_CODE_RUNNER_RUNTIME is auto, default or a runtime's name, not {r:?}"),
+        };
+        let mut cap_add = Vec::new();
+        for c in get("ROLL_CODE_RUNNER_CAP_ADD").unwrap_or_default().split(',').map(str::trim).filter(|c| !c.is_empty()) {
+            let c = c.to_ascii_uppercase();
+            let c = c.strip_prefix("CAP_").unwrap_or(&c).to_string();
+            if c == "ALL" || !c.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') {
+                bail!("ROLL_CODE_RUNNER_CAP_ADD names capabilities (CHOWN,SETUID…), not {c:?}");
+            }
+            cap_add.push(c);
+        }
+        Ok(Hardening { runtime, cap_add, ..Hardening::default() })
+    }
+
+    /// Use this for every check container this process makes (once, at startup).
+    pub fn install(self) {
+        let _ = HARDENING.set(self);
+    }
+
+    pub fn current() -> &'static Hardening {
+        HARDENING.get_or_init(Hardening::default)
+    }
+
+    /// The `docker create`/`run` arguments, the checks' network made if it isn't there.
+    /// `network`: false when the container joins a network of its own.
+    pub async fn args(&self, network: bool) -> anyhow::Result<Vec<String>> {
+        let mut a: Vec<String> = ["--init", "--security-opt", "no-new-privileges", "--cap-drop", "ALL"].map(String::from).to_vec();
+        for c in &self.cap_add {
+            a.extend(["--cap-add".into(), c.clone()]);
+        }
+        let runtime = match &self.runtime {
+            Some(r) if r.is_empty() => None,
+            Some(r) => Some(r.clone()),
+            None => RUNTIME
+                .get_or_init(|| async {
+                    let runtimes = docker(&["info", "--format", "{{json .Runtimes}}"]).await.unwrap_or_default();
+                    runtimes.contains("\"runsc\"").then(|| "runsc".to_string())
+                })
+                .await
+                .clone(),
+        };
+        if let Some(r) = runtime {
+            a.extend(["--runtime".into(), r]);
+        }
+        if network {
+            let n = self.network.clone();
+            NETWORK
+                .get_or_try_init(|| async move {
+                    if docker(&["network", "inspect", "-f", "{{.Name}}", &n]).await.is_ok() {
+                        return Ok(());
+                    }
+                    let mut args = vec!["network".to_string(), "create".into(), "--driver".into(), "bridge".into(), "--opt".into(), "com.docker.network.bridge.enable_icc=false".into(), "--label".into(), format!("{LABEL}=network")];
+                    args.push(n.clone());
+                    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+                    match docker(&argv).await {
+                        Ok(_) => Ok(()),
+                        Err(e) if e.to_string().contains("already exists") => Ok(()),
+                        Err(e) => Err(e),
+                    }
+                })
+                .await?;
+            a.extend(["--network".into(), self.network.clone()]);
+        }
+        Ok(a)
+    }
+}
+
 /// Make a cache volume (once): world-writable, so an image that runs as another user can use it.
-async fn ensure_cache(name: &str) -> anyhow::Result<()> {
+pub(crate) async fn ensure_cache(name: &str) -> anyhow::Result<()> {
     if docker(&["volume", "inspect", name]).await.is_ok() {
         return Ok(());
     }
@@ -110,7 +211,9 @@ async fn ensure_cache(name: &str) -> anyhow::Result<()> {
     let argv: Vec<&str> = labels.iter().map(String::as_str).collect();
     docker(&argv).await?;
     let mount = format!("{name}:/c");
-    let helper = format!("{name}-init");
+    // Its own name: two runners of a repo may make the volume at once (making it twice is
+    // harmless).
+    let helper = format!("{name}-init-{}", random_suffix());
     let r = docker(&["run", "--rm", "--name", &helper, "-v", &mount, "alpine:3", "chmod", "1777", "/c"]).await;
     if r.is_err() {
         remove(&helper).await;
@@ -251,14 +354,24 @@ pub struct Tail {
     buf: VecDeque<u8>,
     cap: usize,
     dropped: bool,
+    /// When the first output came.
+    first: Option<std::time::Instant>,
 }
 
 impl Tail {
     pub fn new(cap: usize) -> Tail {
-        Tail { buf: VecDeque::with_capacity(cap.min(64 << 10)), cap, dropped: false }
+        Tail { buf: VecDeque::with_capacity(cap.min(64 << 10)), cap, dropped: false, first: None }
+    }
+
+    /// When the first output came, if any did.
+    pub fn first(&self) -> Option<std::time::Instant> {
+        self.first
     }
 
     pub fn push(&mut self, data: &[u8]) {
+        if self.first.is_none() && !data.is_empty() {
+            self.first = Some(std::time::Instant::now());
+        }
         let data = if data.len() > self.cap {
             self.dropped = true;
             &data[data.len() - self.cap..]
@@ -341,6 +454,9 @@ impl Isolation for Docker {
                 }
                 args.extend(["--workdir".into(), workdir.into(), "--add-host".into(), "host.docker.internal:host-gateway".into()]);
             }
+        }
+        if job.kind == Kind::Check {
+            args.extend(Hardening::current().args(job.network.is_none()).await?);
         }
         args.extend(limits(job.memory_mb, job.cpus));
         let mut env: Vec<(String, String)> = Vec::new();
@@ -448,6 +564,10 @@ impl Isolation for Docker {
 
     async fn drop_cache(&self, name: &str) {
         let _ = docker(&["volume", "rm", "-f", name]).await;
+    }
+
+    async fn oom_killed(&self, name: &str) -> bool {
+        docker(&["inspect", "-f", "{{.State.OOMKilled}}", name]).await.is_ok_and(|s| s == "true")
     }
 }
 

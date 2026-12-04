@@ -1,0 +1,54 @@
+{
+ "action": "created",
+ "issue": {
+  "id": 12,
+  "number": 2,
+  "title": "an issue",
+  "body": "ib",
+  "state": "open",
+  "html_url": "http://127.0.0.1:41871/rolladmin/c/issues/2",
+  "updated_at": "2026-12-04T14:23:34Z",
+  "pull_request": null,
+  "user": {
+   "id": 1,
+   "login": "rolladmin",
+   "username": "rolladmin"
+  },
+  "labels": []
+ },
+ "comment": {
+  "id": 24,
+  "html_url": "http://127.0.0.1:41871/rolladmin/c/issues/2#issuecomment-24",
+  "pull_request_url": "",
+  "issue_url": "http://127.0.0.1:41871/rolladmin/c/issues/2",
+  "body": "on issue",
+  "updated_at": "2026-12-04T14:23:34Z",
+  "user": {
+   "id": 1,
+   "login": "rolladmin",
+   "username": "rolladmin"
+  }
+ },
+ "repository": {
+  "id": 8,
+  "name": "c",
+  "full_name": "rolladmin/c",
+  "private": false,
+  "fork": false,
+  "archived": false,
+  "html_url": "http://127.0.0.1:41871/rolladmin/c",
+  "clone_url": "http://127.0.0.1:41871/rolladmin/c.git",
+  "default_branch": "main",
+  "owner": {
+   "id": 1,
+   "login": "rolladmin",
+   "username": "rolladmin"
+  }
+ },
+ "sender": {
+  "id": 1,
+  "login": "rolladmin",
+  "username": "rolladmin"
+ },
+ "is_pull": false
+}

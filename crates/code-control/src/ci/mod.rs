@@ -17,8 +17,8 @@
 //! - A check is left to a later stage only when that stage still runs it before the tree lands
 //!   (the merge queue's batch) or right after, with the change reverted if it breaks it
 //!   (post-merge with `[main] auto_revert`); never a check a rule requires of the change.
-//! - The tree is checked out only when something runs: a head whose checks are all settled
-//!   (a landed batch's tree, a docs-only change) costs a few metadata reads.
+//! - The runner is asked only when something runs: a head whose checks are all settled (a landed
+//!   batch's tree, a docs-only change) costs a few metadata reads, and no plan, sync or sandbox.
 
 mod assist;
 pub mod history;
@@ -108,7 +108,7 @@ struct Ctx {
 struct Shared<'a> {
     job: &'a Job<'a>,
     runner: &'a dyn Runner,
-    dir: &'a std::path::Path,
+    tree: &'a crate::Tree<'a>,
     live: &'a (dyn Fn() -> bool + Sync),
     report: &'a (dyn Fn(&Check) + Sync),
     /// The prefixes a change touches, for its checks' history.
@@ -244,7 +244,7 @@ impl Code {
         }
         let mut counters = Counters::default();
         if !decided.is_empty() && decided.values().all(|d| d.check.status != CheckStatus::Queued) {
-            // Every check is settled: the tree is never checked out.
+            // Every check is settled: the runner isn't asked at all.
             let mut out = Vec::new();
             for d in decided.into_values() {
                 report(&d.check);
@@ -254,8 +254,8 @@ impl Code {
             self.ci_count(repo, &counters);
             return Ok(out);
         }
-        let tree = self.checkout(repo, &job.cs).await?;
-        let plan = runner.plan(job.repo, tree.path()).await?;
+        let tree = crate::Tree { code: self, repo, cs: job.cs };
+        let plan = runner.plan(job.repo, &tree).await?;
         let mut out = Vec::new();
         let mut runs = Vec::new();
         for k in plan {
@@ -287,7 +287,7 @@ impl Code {
         let names: BTreeSet<String> = runs.iter().map(|d| d.check.name.clone()).collect();
         // Finished runs: name → passed.
         let (tx, rx) = tokio::sync::watch::channel(BTreeMap::<String, bool>::new());
-        let shared = Shared { job, runner, dir: tree.path(), live, report, prefixes: &prefixes, specs: &specs, counters: parking_lot::Mutex::new(counters) };
+        let shared = Shared { job, runner, tree: &tree, live, report, prefixes: &prefixes, specs: &specs, counters: parking_lot::Mutex::new(counters) };
         let futs = runs.into_iter().map(|d| {
             let (tx, mut rx, names, stats, shared) = (&tx, rx.clone(), &names, &stats, &shared);
             async move {
@@ -311,7 +311,6 @@ impl Code {
         });
         out.extend(join_all(futs).await);
         let counters = shared.counters.into_inner();
-        drop(tree);
         self.ci_count(repo, &counters);
         Ok(out)
     }
@@ -319,16 +318,21 @@ impl Code {
     /// Run one check (and once more when it failed and its history says it's flaky), then keep
     /// what it says: history, a pass to reuse, the default branch's last pass.
     async fn ci_run(&self, shared: &Shared<'_>, d: Decided, stats: Option<&Stats>) -> Check {
-        let Shared { job, runner, dir, live, report, prefixes, specs, ref counters } = *shared;
+        let Shared { job, runner, tree, live, report, prefixes, specs, ref counters } = *shared;
         let k = d.check;
         let run_once = |k: Check| async move {
             report(&Check { status: CheckStatus::Running, started_at: Some(now()), ..k.clone() });
             let t0 = Instant::now();
-            let done = match runner.run(job.repo, job.change, dir, &k).await {
-                Ok(done) => done,
-                Err(e) => Check { status: CheckStatus::Failure, summary: Some(format!("the runner failed: {e:#}")), finished_at: Some(now()), ..k.clone() },
+            // History keeps the check's own run time when the runner measured it (not the wait
+            // for room or the sync, which say nothing of the check).
+            let (done, ms) = match runner.run(job.repo, job.change, tree, &k).await {
+                Ok(ran) => {
+                    let ms = ran.timings.as_ref().map_or(t0.elapsed(), |t| t.run).as_millis() as u64;
+                    (ran.check, ms)
+                }
+                Err(e) => (Check { status: CheckStatus::Failure, summary: Some(format!("the runner failed: {e:#}")), finished_at: Some(now()), ..k.clone() }, t0.elapsed().as_millis() as u64),
             };
-            (Check { decision: k.decision.clone(), ..done }, t0.elapsed().as_millis() as u64)
+            (Check { decision: k.decision.clone(), ..done }, ms)
         };
         // Revised or landed while it waited: this head doesn't matter any more.
         if !live() {

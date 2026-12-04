@@ -2293,8 +2293,8 @@ struct Failing;
 
 #[async_trait::async_trait]
 impl code_control::Runner for Failing {
-    async fn plan(&self, _: &code_control::model::RepoRow, dir: &std::path::Path) -> anyhow::Result<Vec<code_control::model::Check>> {
-        let text = std::fs::read_to_string(dir.join("roll.toml")).unwrap_or_default();
+    async fn plan(&self, _: &code_control::model::RepoRow, tree: &code_control::Tree<'_>) -> anyhow::Result<Vec<code_control::model::Check>> {
+        let text = String::from_utf8_lossy(&tree.read("roll.toml").await?.unwrap_or_default()).into_owned();
         Ok(text
             .lines()
             .filter_map(|l| l.trim().strip_prefix("[checks.").and_then(|r| r.strip_suffix(']')))
@@ -2312,8 +2312,8 @@ impl code_control::Runner for Failing {
             .collect())
     }
 
-    async fn run(&self, _: &code_control::model::RepoRow, _: Option<&code_control::model::Change>, _: &std::path::Path, k: &code_control::model::Check) -> anyhow::Result<code_control::model::Check> {
-        Ok(code_control::model::Check { status: code_control::model::CheckStatus::Failure, summary: Some("error[E0425]: cannot find value `n` in src/parse.rs".into()), ..k.clone() })
+    async fn run(&self, _: &code_control::model::RepoRow, _: Option<&code_control::model::Change>, _: &code_control::Tree<'_>, k: &code_control::model::Check) -> anyhow::Result<code_control::Ran> {
+        Ok(code_control::Ran::from(code_control::model::Check { status: code_control::model::CheckStatus::Failure, summary: Some("error[E0425]: cannot find value `n` in src/parse.rs".into()), ..k.clone() }))
     }
 }
 

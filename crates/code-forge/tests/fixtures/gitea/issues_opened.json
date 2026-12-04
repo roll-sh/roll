@@ -1,0 +1,42 @@
+{
+ "action": "opened",
+ "number": 3,
+ "issue": {
+  "id": 13,
+  "number": 3,
+  "title": "by alice",
+  "body": "x",
+  "state": "open",
+  "html_url": "http://127.0.0.1:41871/rolladmin/c/issues/3",
+  "updated_at": "2026-12-04T14:23:34Z",
+  "pull_request": null,
+  "user": {
+   "id": 2,
+   "login": "alice",
+   "username": "alice"
+  },
+  "labels": []
+ },
+ "repository": {
+  "id": 8,
+  "name": "c",
+  "full_name": "rolladmin/c",
+  "private": false,
+  "fork": false,
+  "archived": false,
+  "html_url": "http://127.0.0.1:41871/rolladmin/c",
+  "clone_url": "http://127.0.0.1:41871/rolladmin/c.git",
+  "default_branch": "main",
+  "owner": {
+   "id": 1,
+   "login": "rolladmin",
+   "username": "rolladmin"
+  }
+ },
+ "sender": {
+  "id": 2,
+  "login": "alice",
+  "username": "alice"
+ },
+ "commit_id": ""
+}

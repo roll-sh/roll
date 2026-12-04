@@ -183,8 +183,9 @@ struct Args {
     /// "Egress").
     #[arg(long, env = "ROLL_PREVIEWS_NETWORKS", default_value = "10.253.0.0/16")]
     previews_networks: roll_net::subnets::Pool,
-    /// roll code checks running at once from this node (each in its own container or Fargate
-    /// task; `ROLL_CODE_RUNNER`, see `isolation.rs`).
+    /// roll code checks running at once from this node on Fargate (each its own task;
+    /// `ROLL_CODE_RUNNER`, see `isolation.rs`). On Docker, checks run in warm runners bounded by
+    /// `ROLL_CODE_NODE_CPUS` and `ROLL_CODE_NODE_MEMORY_MB` instead (docs/code/ci.md).
     #[arg(long, env = "ROLL_CODE_RUNNER_CONCURRENCY", default_value_t = 2)]
     code_runner_concurrency: usize,
     /// roll code event streams (`/events`, MCP) one caller may hold open: a token, or an
@@ -1337,7 +1338,20 @@ async fn start_code(
         Some(data),
         isolation.clone(),
     );
-    let runner = code_preview::CheckRunner::new(isolation.clone(), args.code_runner_concurrency).with_secrets(std::sync::Arc::new(secrets.clone()));
+    // On Docker, checks share warm runners (ROLL_CODE_RUNNER_*, ROLL_CODE_NODE_*;
+    // docs/code/ci.md); on Fargate each is a task of its own.
+    let runner = match isolation.name() {
+        "docker" => {
+            let get = |k: &str| std::env::var(k).ok();
+            code_preview::docker::Hardening::from_env(get)?.install();
+            let config = code_preview::PoolConfig::from_env(get)?;
+            info!(runner_cpus = config.runner.cpus(), runner_memory_mb = config.runner.memory_mb, node_cpus = config.node.cpus(), node_memory_mb = config.node.memory_mb, "roll code: checks in warm runners");
+            let pool = code_preview::Pool::new(std::sync::Arc::new(code_preview::pool::docker::DockerRunners::new()), config);
+            code_preview::CheckRunner::pooled(isolation.clone(), pool)
+        }
+        _ => code_preview::CheckRunner::new(isolation.clone(), args.code_runner_concurrency),
+    }
+    .with_secrets(std::sync::Arc::new(secrets.clone()));
     code.set_secret_env(std::sync::Arc::new(secrets));
     let checks = code_preview::start(&code, std::sync::Arc::new(runner), previews.clone());
     Ok(CodeNode { code, previews, isolation, _checks: checks })

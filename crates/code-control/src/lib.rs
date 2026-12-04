@@ -13,6 +13,7 @@ pub mod cluster;
 pub mod db;
 mod documents;
 pub mod ext;
+pub mod pricing;
 pub mod git;
 pub mod kept;
 pub mod leaks;
@@ -33,7 +34,7 @@ pub mod streams;
 pub mod trackers;
 pub mod webhooks;
 
-pub use ext::{Asker, CredentialValue, FoundLeak, GrantReach, PreviewBackend, PushScan, Refused, Reread, Revealed, Runner, SecretEnv, SecretsAsker, StoreCredential, StoreTarget, StoredCredential};
+pub use ext::{Asker, CredentialValue, FoundLeak, GrantReach, PreviewBackend, PushScan, Ran, Refused, Reread, Revealed, Runner, SecretEnv, Timings, Tree, SecretsAsker, StoreCredential, StoreTarget, StoredCredential};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
 
 use axum::Json;

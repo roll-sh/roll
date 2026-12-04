@@ -88,8 +88,13 @@ impl Service {
                         Err(RecvError::Closed) => return,
                     },
                     Some(o) = ownership.recv() => {
-                        if let RepoOwnership::Acquired(repo) = o {
-                            this.resume_repo(&repo);
+                        match o {
+                            RepoOwnership::Acquired(repo) => this.resume_repo(&repo),
+                            // A repo's runners live only on its owner.
+                            RepoOwnership::Lost(repo) => {
+                                let runner = this.runner.clone();
+                                tokio::spawn(async move { runner.drop_repo(&repo).await });
+                            }
                         }
                     }
                 }

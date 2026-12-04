@@ -1,4 +1,5 @@
 import { Check, Copy, KeyRound, Plus, Send } from "lucide-react";
+import { copySecret } from "@/lib/clipboard";
 import { useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { ROLL_API } from "@/lib/roll-api";
@@ -63,7 +64,7 @@ function Tokens() {
             <button
               className={button}
               onClick={() => {
-                void navigator.clipboard?.writeText(made.token);
+                void copySecret(made.token).catch(() => {});
                 setCopied(true);
                 setTimeout(() => setCopied(false), 1200);
               }}

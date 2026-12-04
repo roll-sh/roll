@@ -18,6 +18,7 @@ import { formatCount, searchApi, type SearchCluster } from "./search-api";
 import { api, call, formatBytes, maskUri, streams, type Product, type Project as PgProject, type StreamInfo } from "./roll-api";
 import { qapi, type VHost } from "./queues-api";
 import type { Bucket } from "./storage-api";
+import { groupDigits } from "./digits";
 import { bucketsApi } from "./storage-buckets";
 import { RESOURCE_KINDS, type PlacedResource, type ResourceKind } from "./workspace-api";
 
@@ -189,7 +190,7 @@ function bucket(b: Bucket): ResourceView {
     href: `/dashboard/storage/${encodeURIComponent(b.name)}`,
     facts: [
       ["region", b.region],
-      ["objects", b.objects.toLocaleString("en-US")],
+      ["objects", groupDigits(b.objects)],
       ["size", formatBytes(b.bytes)],
       // S3 reports a bucket that never had versioning as no status at all: that's "off", not "null".
       ["versioning", b.versioning ? String(b.versioning).toLowerCase() : "off"],
@@ -510,7 +511,7 @@ export async function createResource(kind: ResourceKind, name: string, projectId
 // ── this month's spend ──
 
 /** Dollars as a bill shows them: cents, and whole dollars from $1,000. */
-export const usd = (n: number) => (n >= 1000 ? `$${Math.round(n).toLocaleString("en-US")}` : `$${n.toFixed(2)}`);
+export const usd = (n: number) => (n >= 1000 ? `$${groupDigits(Math.round(n))}` : `$${n.toFixed(2)}`);
 
 export interface Month {
   /** Days of the month so far, today included. */
@@ -520,10 +521,20 @@ export interface Month {
   end: string;
 }
 
+// The month is asked for on every render of the sidebar, Home and the canvas: one answer a day, and
+// its name from a list (it was `toLocaleString` with options: a date formatter built every call,
+// and the first one loads the locale's data, about 30 ms of every page's start).
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+let lastMonth: { day: string; month: Month } | null = null;
+
 export function monthOf(now: Date): Month {
+  const day = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
+  if (lastMonth?.day === day) return lastMonth.month;
   const days = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-  const label = now.toLocaleString("en-US", { month: "long" });
-  return { elapsed: now.getDate(), days, label, end: `${label.slice(0, 3)} ${days}` };
+  const label = MONTHS[now.getMonth()];
+  const month = { elapsed: now.getDate(), days, label, end: `${label.slice(0, 3)} ${days}` };
+  lastMonth = { day, month };
+  return month;
 }
 
 /** The month's total at the rate so far. */

@@ -466,7 +466,17 @@
         "backend": "agent37",
         "size": "2cpu-4gb",
         "status": "running",
-        "hourly_cents": 3
+        "hourly": {
+          "markup_percent": 20,
+          "running": {
+            "cost_usd": 0.007014,
+            "price_usd": 0.008416
+          },
+          "stopped": {
+            "cost_usd": 0.000986,
+            "price_usd": 0.001184
+          }
+        }
       },
       "appearance": {
         "color": "violet",

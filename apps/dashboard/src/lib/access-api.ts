@@ -316,6 +316,8 @@ export type Alert = {
   /** unusual: what was new (a product, an action, an upstream tool) or a spike, and whether it asked. */
   unusual?: "product" | "action" | "tool" | "spike";
   asks?: boolean;
+  /** sink_partial: the audit sink whose collector took a batch only in part. */
+  sink?: string;
 };
 
 /** An alert in one sentence, and the token it's about (for a link), if any. */
@@ -338,6 +340,8 @@ export function describeAlert(a: Alert): { text: string; grant: string | null } 
       return { text: `"${a.name}" was suspended: ${SUSPENDED_WHY[a.why as Suspension["why"]] ?? a.why}.`, grant };
     case "unusual":
       return { text: `"${a.name}" did something unusual for it: ${a.why}${a.asks ? ", so it asked a person" : ""}.`, grant };
+    case "sink_partial":
+      return { text: `An audit sink's collector took a batch only in part (${a.why}): roll moved past it, as OTLP says, so those rows aren't in the collector.`, grant: null };
     case "agent_feedback":
       return { text: `Feedback from ${a.connection ? `"${a.connection}"` : "an agent"}${a.tool ? ` on ${a.tool}` : ""}: ${a.title} — ${a.text}${a.description ? ` (expected: ${a.description})` : ""}`, grant };
     default:
@@ -350,14 +354,14 @@ export interface Checkup {
   grant: { id: string; name: string; kind: Grant["kind"]; last_used_at: number | null; expires_at: number | null; created_at: number; sponsor?: string | null; suspended?: Suspension | null };
   /** Most serious first. */
   findings: {
-    kind: "suspended" | "pending" | "unapproved" | "review_due" | "everything" | "never_expires" | "secret_client" | "unused" | "narrower" | "roams" | "no_sponsor";
+    kind: "suspended" | "pending" | "unapproved" | "review_due" | "everything" | "never_expires" | "refused_identity" | "secret_client" | "unused" | "narrower" | "roams" | "no_sponsor";
     why: string;
     fix: "approve" | "tighten" | "expire" | "revoke" | "limit_addresses" | "rotate_client" | "resume" | "confirm" | "sponsor";
   }[];
 }
 
 /** Checkup findings, most serious first. */
-const FINDING_ORDER: Checkup["findings"][number]["kind"][] = ["suspended", "pending", "unapproved", "review_due", "everything", "never_expires", "secret_client", "unused", "roams", "narrower", "no_sponsor"];
+const FINDING_ORDER: Checkup["findings"][number]["kind"][] = ["suspended", "pending", "unapproved", "review_due", "everything", "never_expires", "refused_identity", "secret_client", "unused", "roams", "narrower", "no_sponsor"];
 
 /** The checkup's tokens, the most serious first (by each one's worst finding, then how many). */
 export function byConcern(list: Checkup[]): Checkup[] {
@@ -972,7 +976,8 @@ export interface AuditSink {
   url: string;
   /** An `otlp` sink's collector headers, by name (their values are sealed and never returned). */
   headers: string[];
-  status: "new" | "ok" | "error";
+  /** `partial`: the collector took the last batch only in part (`error` says what it rejected). */
+  status: "new" | "ok" | "partial" | "error";
   error: string | null;
   /** When the last row it was sent happened. */
   cursor_at: number;

@@ -4,6 +4,7 @@ import { matchesTerms, splitFilter, wordsMatch } from "@/lib/log-where";
 import { btn } from "../ui";
 import { LogBar, LogView } from "./shared";
 import { TraceWaterfall } from "./metrics";
+import { SearchLogsLink } from "./search-logs";
 import { usePageVisible } from "./live";
 
 const MAX_LINES = 5000;
@@ -11,6 +12,7 @@ const MAX_LINES = 5000;
 /** The environment's runtime log, live: every instance's stdout and stderr, filterable, pausable. */
 export function RuntimeLogs({
   service,
+  project,
   env,
   onGroup,
   retentionDays = 7,
@@ -19,6 +21,8 @@ export function RuntimeLogs({
   onSearch,
 }: {
   service: string;
+  /** The service's project: its search drain, if any, links to Discover. */
+  project?: string;
   env: string;
   onGroup?: () => void;
   retentionDays?: number;
@@ -257,6 +261,7 @@ export function RuntimeLogs({
               ))}
             </select>
           )}
+          {project && !requests && <SearchLogsLink project={project} service={service} env={env} deployment={deployment || undefined} />}
           {instances.length > 1 && (
             <select value={instance} onChange={(e) => setInstance(e.target.value)} className="h-8 rounded-lg border border-line bg-panel px-2 font-mono text-[12px] outline-none" aria-label="Instance">
               <option value="">every instance</option>

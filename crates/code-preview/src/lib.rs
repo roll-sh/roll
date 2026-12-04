@@ -5,13 +5,15 @@
 //!
 //! Customer code runs through an [`Isolation`]: Docker on this host, or its own Fargate task
 //! ([`fargate`]) on the fleet, where the agents' sandboxes run as Fargate tasks too
-//! ([`sandbox`]). docs/cloud/README.md, "Isolated work".
+//! ([`sandbox`]). docs/cloud/README.md, "Isolated work". On Docker, checks run in warm runners
+//! ([`pool`], docs/code/ci.md) instead of a container each.
 
 pub mod config;
 pub mod data;
 pub mod docker;
 pub mod fargate;
 pub mod isolation;
+pub mod pool;
 pub mod preview;
 pub mod runner;
 pub mod sandbox;
@@ -21,6 +23,7 @@ pub use config::RollToml;
 pub use data::{DataBranch, DataBranches, RollData};
 pub use fargate::{Fargate, FargateConfig};
 pub use isolation::{Isolation, Job, Kind};
+pub use pool::{Pool, PoolConfig};
 pub use preview::{PreviewConfig, Previews, route};
 pub use runner::CheckRunner;
 pub use service::Service;

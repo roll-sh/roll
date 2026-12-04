@@ -133,12 +133,15 @@ function RegistryUrl() {
   const url = registryUrl();
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line px-5 py-2.5 text-[12px]">
-      <span className="text-muted">Use as your MCP registry in Copilot or VS Code</span>
+      <span className="text-muted">MCP registry for clients that sign in with a roll token</span>
       <span className="flex min-w-0 items-center gap-1 rounded-lg border border-line bg-bg px-2 py-1">
         <code title={url} className="truncate font-mono text-[11px] text-muted">
           {url}
         </code>
         <CopyButton id="registry" text={url} copied={copied} onCopy={copy} />
+      </span>
+      <span className="basis-full text-subtle">
+        Copilot and VS Code read a registry without signing in, so for them use the allowlist <code className="font-mono">roll mcp policy export</code> writes.
       </span>
     </div>
   );

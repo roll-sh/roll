@@ -127,6 +127,10 @@ pub trait Isolation: Send + Sync {
     fn reach(&self, url: &str) -> String;
     /// Drop a job cache ([`Job::cache`]); nothing where caches aren't kept.
     async fn drop_cache(&self, _name: &str) {}
+    /// Whether a finished job's container was killed for its memory limit.
+    async fn oom_killed(&self, _name: &str) -> bool {
+        false
+    }
     /// A running job's output as it comes, after its last `tail` lines: `None` where it can't be
     /// followed (the caller reads [`Isolation::logs_tail`] again instead). Dropping the receiver
     /// stops following.

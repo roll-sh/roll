@@ -3561,6 +3561,7 @@ impl Runtime {
             env: Default::default(),
             // A seed's variables come from the preview (`job.env`), not a secrets environment.
             secrets: None,
+            fresh: true,
         };
         // Held to what the preview's services reach: on its own network under Roll only, the
         // listed hosts through its egress proxy (a fork's migrations can't post its data out).
@@ -3580,6 +3581,7 @@ impl Runtime {
         match out.result {
             Outcome::Exited(code) => Ok((code, out.log)),
             Outcome::TimedOut => Ok((124, format!("timed out after {}s\n{}", job.seed.timeout_s, out.log))),
+            Outcome::OutOfMemory => Ok((137, format!("ran out of memory ({} MiB)\n{}", job.seed.memory_mb, out.log))),
             Outcome::Error(e) => Err(anyhow::anyhow!(e)),
         }
     }
