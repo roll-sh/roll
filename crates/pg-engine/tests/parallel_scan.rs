@@ -488,7 +488,8 @@ fn probe_keys_read_from_an_index_inner() {
     s.query("VACUUM bigk").unwrap();
     let blocks = || pg_engine::exec::parscan::KEYED_BLOCK_PASSED.load(Relaxed);
     let col_rows = || pg_engine::exec::parscan::COL_ROWS.load(Relaxed);
-    let (b0, st0) = (blocks(), keyed_stats(&mut s));
+    let passed_cols = || pg_engine::exec::parscan::PASSED_COL_ROWS.load(Relaxed);
+    let (b0, pc0, st0) = (blocks(), passed_cols(), keyed_stats(&mut s));
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
     let serial2 = run(&mut s);
     let st1 = keyed_stats(&mut s);
@@ -514,6 +515,9 @@ fn probe_keys_read_from_an_index_inner() {
     }
     if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
         assert!(blocks() > b0 + 3 * 300_000, "rows passed over by key columns: {}", blocks() - b0);
+        // (The rows the batch filter passed, sent on as rows: decoded from the blocks' columns,
+        // `run_rows_passed`, the same rows serial and parallel.)
+        assert!(passed_cols() > pc0, "rows the filter passed decoded from the columns");
     }
     // Rows changed since: moved to a key of the table's and away from one, deleted, added.
     s.query(
