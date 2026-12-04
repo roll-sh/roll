@@ -1,0 +1,44 @@
+{
+ "ref": "refs/heads/feature",
+ "before": "0000000000000000000000000000000000000000",
+ "after": "01a22c39cc884b96a70d0fba8bb706effe1f0030",
+ "commits": [
+  {
+   "id": "01a22c39cc884b96a70d0fba8bb706effe1f0030",
+   "message": "add a\n",
+   "author": {
+    "name": "rolladmin",
+    "email": "rolladmin@example.invalid",
+    "username": "rolladmin"
+   },
+   "timestamp": "2026-12-04T14:21:10Z"
+  }
+ ],
+ "total_commits": 1,
+ "repository": {
+  "id": 4,
+  "name": "b",
+  "full_name": "rolladmin/b",
+  "private": false,
+  "fork": false,
+  "archived": false,
+  "html_url": "http://127.0.0.1:41871/rolladmin/b",
+  "clone_url": "http://127.0.0.1:41871/rolladmin/b.git",
+  "default_branch": "main",
+  "owner": {
+   "id": 1,
+   "login": "rolladmin",
+   "username": "rolladmin"
+  }
+ },
+ "pusher": {
+  "id": 1,
+  "login": "rolladmin",
+  "username": "rolladmin"
+ },
+ "sender": {
+  "id": 1,
+  "login": "rolladmin",
+  "username": "rolladmin"
+ }
+}

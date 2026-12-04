@@ -1,0 +1,94 @@
+{
+ "action": "synchronized",
+ "number": 1,
+ "pull_request": {
+  "id": 5,
+  "number": 1,
+  "title": "WIP: first",
+  "body": "b",
+  "state": "open",
+  "draft": true,
+  "merged": false,
+  "merged_at": null,
+  "html_url": "http://127.0.0.1:41872/rolladmin/c/pulls/1",
+  "updated_at": "2026-12-04T14:23:35Z",
+  "user": {
+   "id": 1,
+   "login": "rolladmin",
+   "username": "rolladmin"
+  },
+  "labels": [
+   {
+    "id": 3,
+    "name": "bug"
+   }
+  ],
+  "head": {
+   "label": "feature",
+   "ref": "feature",
+   "sha": "f0deff937d85e7b03293ad378dcaeee89ed9100e",
+   "repo_id": 7,
+   "repo": {
+    "id": 7,
+    "name": "c",
+    "full_name": "rolladmin/c",
+    "private": false,
+    "fork": false,
+    "archived": false,
+    "html_url": "http://127.0.0.1:41872/rolladmin/c",
+    "clone_url": "http://127.0.0.1:41872/rolladmin/c.git",
+    "default_branch": "main",
+    "owner": {
+     "id": 1,
+     "login": "rolladmin",
+     "username": "rolladmin"
+    }
+   }
+  },
+  "base": {
+   "label": "main",
+   "ref": "main",
+   "sha": "854494dcc1777ad667868db8ffe6e2b4f14c8aef",
+   "repo_id": 7,
+   "repo": {
+    "id": 7,
+    "name": "c",
+    "full_name": "rolladmin/c",
+    "private": false,
+    "fork": false,
+    "archived": false,
+    "html_url": "http://127.0.0.1:41872/rolladmin/c",
+    "clone_url": "http://127.0.0.1:41872/rolladmin/c.git",
+    "default_branch": "main",
+    "owner": {
+     "id": 1,
+     "login": "rolladmin",
+     "username": "rolladmin"
+    }
+   }
+  }
+ },
+ "repository": {
+  "id": 7,
+  "name": "c",
+  "full_name": "rolladmin/c",
+  "private": false,
+  "fork": false,
+  "archived": false,
+  "html_url": "http://127.0.0.1:41872/rolladmin/c",
+  "clone_url": "http://127.0.0.1:41872/rolladmin/c.git",
+  "default_branch": "main",
+  "owner": {
+   "id": 1,
+   "login": "rolladmin",
+   "username": "rolladmin"
+  }
+ },
+ "sender": {
+  "id": 1,
+  "login": "rolladmin",
+  "username": "rolladmin"
+ },
+ "commit_id": "",
+ "review": null
+}
