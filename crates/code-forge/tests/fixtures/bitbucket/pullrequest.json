@@ -1,0 +1,34 @@
+{
+  "actor": {"display_name": "Grace Hopper", "type": "user", "uuid": "{0bd36fb4-9d6e-4b54-87e1-2e05e1d2f1f9}", "account_id": "557058:7a4f0f9c-0e64-4d16-9d1b-4ef1a2b8c3d4", "nickname": "grace"},
+  "pullrequest": {
+    "id": 7,
+    "title": "Title of pull request",
+    "description": "Description of pull request",
+    "state": "OPEN",
+    "draft": true,
+    "author": {"display_name": "Grace Hopper", "type": "user", "uuid": "{0bd36fb4-9d6e-4b54-87e1-2e05e1d2f1f9}", "account_id": "557058:7a4f0f9c-0e64-4d16-9d1b-4ef1a2b8c3d4", "nickname": "grace"},
+    "source": {
+      "branch": {"name": "branch2"},
+      "commit": {"hash": "d3022fc0ca3d"},
+      "repository": {"type": "repository", "uuid": "{5c1f2f43-3a07-4b46-a5e4-1b54a5cd5a51}", "full_name": "grace/widgets", "name": "widgets",
+        "links": {"html": {"href": "https://bitbucket.org/grace/widgets"}}}
+    },
+    "destination": {
+      "branch": {"name": "main"},
+      "commit": {"hash": "ce5965ddd289"},
+      "repository": {"type": "repository", "uuid": "{673a6070-3421-46c9-9d48-90745f7bfe8e}", "full_name": "acme/widgets", "name": "widgets",
+        "links": {"html": {"href": "https://bitbucket.org/acme/widgets"}}}
+    },
+    "merge_commit": null,
+    "participants": [],
+    "reviewers": [],
+    "close_source_branch": false,
+    "closed_by": null,
+    "reason": "",
+    "created_on": "2015-04-06T15:23:38.179678+00:00",
+    "updated_on": "2015-04-06T15:23:38.205705+00:00",
+    "links": {"self": {"href": "https://api.bitbucket.org/2.0/repositories/acme/widgets/pullrequests/7"}, "html": {"href": "https://bitbucket.org/acme/widgets/pull-requests/7"}}
+  },
+  "repository": {"type": "repository", "uuid": "{673a6070-3421-46c9-9d48-90745f7bfe8e}", "full_name": "acme/widgets", "name": "widgets", "scm": "git", "is_private": true,
+    "links": {"html": {"href": "https://bitbucket.org/acme/widgets"}}}
+}

@@ -377,13 +377,14 @@ export const AgentsCanvas = memo(forwardRef<
     };
     shape();
     // The prompt bar mounts (once there's a machine) and grows after the canvas: the room above it
-    // changes with it.
+    // changes with it. Looked for four times a second until it's there, not every frame: with no
+    // machine it never comes, and a frame loop would run for as long as the canvas is open.
     const bar = new ResizeObserver(shape);
-    let find = 0;
+    let find: ReturnType<typeof setTimeout> | undefined;
     const attach = () => {
       const el = keepClear?.current;
       if (el) bar.observe(el);
-      else find = requestAnimationFrame(attach);
+      else find = setTimeout(attach, 250);
     };
     attach();
     const ro = new ResizeObserver(() => {
@@ -398,7 +399,7 @@ export const AgentsCanvas = memo(forwardRef<
     return () => {
       ro.disconnect();
       bar.disconnect();
-      cancelAnimationFrame(find);
+      clearTimeout(find);
       clearTimeout(t);
     };
     // The prompt bar's element is there for the canvas's lifetime.

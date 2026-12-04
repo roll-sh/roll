@@ -1,0 +1,58 @@
+{
+  "id": "a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1",
+  "eventType": "git.pullrequest.updated",
+  "publisherId": "tfs",
+  "scope": "all",
+  "resource": {
+    "repository": {
+      "id": "c2c2c2c2-dddd-eeee-ffff-a3a3a3a3a3a3",
+      "name": "Fabrikam",
+      "url": "https://dev.azure.com/fabrikam/DefaultCollection/_apis/repos/git/repositories/c2c2c2c2-dddd-eeee-ffff-a3a3a3a3a3a3",
+      "project": {
+        "id": "d3d3d3d3-eeee-ffff-aaaa-b4b4b4b4b4b4",
+        "name": "Fabrikam",
+        "url": "https://dev.azure.com/fabrikam/DefaultCollection/_apis/projects/d3d3d3d3-eeee-ffff-aaaa-b4b4b4b4b4b4",
+        "state": "wellFormed"
+      },
+      "defaultBranch": "refs/heads/main",
+      "remoteUrl": "https://dev.azure.com/fabrikam/DefaultCollection/_git/Fabrikam"
+    },
+    "pullRequestId": 1,
+    "status": "completed",
+    "createdBy": {
+      "id": "22cc22cc-dd33-ee44-ff55-66aa66aa66aa",
+      "displayName": "Jamal Hartnett",
+      "uniqueName": "fabrikamfiber4@hotmail.com"
+    },
+    "creationDate": "2024-06-17T16:55:46.589889Z",
+    "closedDate": "2024-06-30T18:59:12.3660573Z",
+    "title": "my first pull request",
+    "description": " - test2\r\n",
+    "sourceRefName": "refs/heads/mytopic",
+    "targetRefName": "refs/heads/main",
+    "mergeStatus": "succeeded",
+    "mergeId": "f5f5f5f5-aaaa-bbbb-cccc-d6d6d6d6d6d6",
+    "lastMergeSourceCommit": {
+      "commitId": "5555ffff566aa6bbbbbcc77ddddddd888888dddd",
+      "url": "https://dev.azure.com/fabrikam/DefaultCollection/_apis/git/repositories/c2c2c2c2-dddd-eeee-ffff-a3a3a3a3a3a3/commits/5555ffff566aa6bbbbbcc77ddddddd888888dddd"
+    },
+    "lastMergeTargetCommit": {
+      "commitId": "6666aaaa677bb7cccccdd88eeeeeee999999eeee",
+      "url": "https://dev.azure.com/fabrikam/DefaultCollection/_apis/git/repositories/c2c2c2c2-dddd-eeee-ffff-a3a3a3a3a3a3/commits/6666aaaa677bb7cccccdd88eeeeeee999999eeee"
+    },
+    "lastMergeCommit": {
+      "commitId": "4444eeee455ff5aaaaabb66ccccccccc7777cccc",
+      "url": "https://dev.azure.com/fabrikam/DefaultCollection/_apis/git/repositories/c2c2c2c2-dddd-eeee-ffff-a3a3a3a3a3a3/commits/4444eeee455ff5aaaaabb66ccccccccc7777cccc"
+    },
+    "reviewers": [],
+    "commits": [
+      {
+        "commitId": "4444eeee455ff5aaaaabb66ccccccccc7777cccc",
+        "url": "https://dev.azure.com/fabrikam/DefaultCollection/_apis/git/repositories/c2c2c2c2-dddd-eeee-ffff-a3a3a3a3a3a3/commits/4444eeee455ff5aaaaabb66ccccccccc7777cccc"
+      }
+    ],
+    "url": "https://dev.azure.com/fabrikam/DefaultCollection/_apis/repos/git/repositories/c2c2c2c2-dddd-eeee-ffff-a3a3a3a3a3a3/pullRequests/1"
+  },
+  "resourceVersion": "2.0",
+  "createdDate": "2024-09-19T13:03:27.2813828Z"
+}
