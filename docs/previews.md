@@ -3294,17 +3294,23 @@ service's: "Notes on every preview", below).
 - People are told by mail (Vercel's comment notifications; `note_mail`, on unless turned off):
   a new note goes to the change's author, a reply to the note's author, and a resolve to the
   note's author ("bob resolved your note"), each to their own address through roll's accounts
-  (`Accounts::mail_user`, never an address a caller names), and only while they may open the
-  project's previews (as a share link's maker must). Never to a guest (no account), nor to
-  whoever wrote it. roll code tells previews of each review as it's made
+  (`Accounts::mail_user_with`, never an address a caller names), and only while their own role
+  in the project opens its previews (being roll's admin isn't a role in the project). Never to a
+  guest (no account), nor to whoever wrote it. A note's or a reply's author is told only when
+  roll recorded them as one of its people (`notes::Comment::person`: a review a person made in
+  roll, a note a signed-in person said in roll), never by a name that only looks like a handle: a
+  review mirrored from GitHub carries a GitHub login, and a roll account that happens to have
+  that name is nobody in its thread. roll code tells previews of each review as it's made
   (`PreviewBackend::reviewed`, after its event); previews keeps what to send (`note_tells`, once
   per review and person) and its loop sends it, each claimed first so one node does, tried
   again after 1 and 5 minutes when it couldn't go. GitHub tells a mirrored pull request's
   people already; this is for a roll-only change. `a_notes_people_are_told_by_mail`.
 - **Mentions** (Vercel's comments). `@handle` in a note's or a reply's words names a person: a
-  roll account whose role on the preview's project opens its previews (an admin or owner, a
-  developer whose environments take in `preview`; never a viewer), the check a share link's maker
-  passes (`Visitors::mentionable`). Each one mentioned is mailed ("carol mentioned you in a
+  roll account whose own role on the preview's project opens its previews (the project's admin or
+  owner, a developer whose environments take in `preview`; never a viewer, and never roll's own
+  admins by being admins: a project's developer can't mail them, or learn their handles from the
+  event, with `@ops-alice`) (`Visitors::mentionable`). A review mirrored from GitHub mentions
+  nobody: its `@`s are GitHub's. Each one mentioned is mailed ("carol mentioned you in a
   note"), and the `note` event's `mentions` names them. Only a note's own words count (not the
   page's errors or requests under it), only an `@` that starts a word (`ada@example.com` names
   nobody), and only its first 10 handles (`notes::MENTIONS_MAX`); the rest stay text. A handle
@@ -3318,14 +3324,32 @@ service's: "Notes on every preview", below).
   in the accent colour, as text: a note is never rendered as HTML.
 - **The whole thread.** A reply mails everyone in its note's thread: the note's author,
   everyone who replied under it, and everyone mentioned in the note or a reply (from the team:
-  a guest's words name nobody), plus whom the reply itself mentions. Never the person replying,
+  a guest's words name nobody), plus whom the reply itself mentions. Its people are the ones roll
+  recorded writing in it and whom their words name; a mirrored GitHub review's login and its `@`s
+  are nobody's. Never the person replying,
   and each person once a reply (`note_tells` is keyed by review and person). A resolve still
   tells the note's author only. A guest's reply tells the note's author only, never the thread.
   Membership is checked again when each mail goes (`Visitors::mail`), so someone removed from the
   project, or whose role no longer opens previews, stops getting mail at once, whatever the
-  thread said when it was queued. There is no per-person mute or unsubscribe yet: `note_mail` is
-  the project's one switch. `mentions_and_replies_mail_the_thread`,
-  `notes::tests::mentions_are_handles_after_an_at_the_first_ten_once_each`.
+  thread said when it was queued. `mentions_and_replies_mail_the_thread`,
+  `notes::tests::mentions_are_handles_after_an_at_the_first_ten_once_each`,
+  `rolld previews::team_access_tests::an_admin_who_isnt_a_member_isnt_mentionable`.
+- **Your own mail** (Vercel's and Netlify's per-person comment settings). `note_mail` is the
+  project's switch; each person also has their own, in every project (`GET`/`PUT
+  /v1/previews/mail/me`, the dashboard's Account page): `all` (the default), `threads` (replies
+  in threads they're in and mentions, no new notes on their changes and branches) or `off`. It
+  only narrows what the project sends. Each tell keeps why it's sent (`note_tells.why`: author,
+  thread or mention, a mention standing over a change's author) and the setting is read when it
+  goes, so changing it holds back what's queued. Every mail carries its person's one-click
+  unsubscribe link (RFC 8058, as Gmail's and Yahoo's sender rules ask): `List-Unsubscribe:
+  <…/v1/previews/unsubscribe?t=…>` with `List-Unsubscribe-Post: List-Unsubscribe=One-Click`,
+  and the link in the text. Its token is the person's account, the one thing it does
+  (`previews-note-mail`) and an end 90 days on, signed with HMAC-SHA256 under the store's key
+  (sealed with the deployment key, the same on every node): no session, nothing looked up before
+  the signature checks, and it only turns that person's previews mail `off`. A GET shows a page
+  with a button and never acts (mail scanners open links); the POST acts. Its route is public at
+  rolld's gate; `/v1/previews/mail/me` is a person's session's only (roll-access's
+  `OPERATOR_ONLY`: no token sets someone's mail). `a_persons_own_mail_setting_and_one_click_unsubscribe`.
 - Notes as Slack threads (Vercel's comments in Slack), both ways, through roll code's chat ops
   (docs/code/chatops.md): the "Preview notes as Slack threads" automation template (trigger
   `code` on `review` events, step `slack.note` with a channel) posts each new note as a message
@@ -3443,6 +3467,10 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews?project=&state=&notes=` | | `Preview[]`, newest first, light (`Preview::light`): each with `notes: {open, unanswered}` when it has open notes (counted for all rows in one read; `notes=open`: only those with any, `notes=unanswered`: only those with one nobody answered; 400 for another word), and every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
 | `POST /v1/previews` | `{project, repo, branch? , change?}` | 201 `Preview` (or 200 with the project's existing one). 404 unless the repo is on the project's canvas and the project stands for it (`Workspace::trusts`, as for the previews it makes itself: a preview builds and runs the repo). 409 when the change's preview is another project's (a change has one; it's never handed to another project); 400 when `X-Roll-Project` (the project roll-access decided the create on) names another project than the body |
 | `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "note" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head; `note` is a note or a reply said on the preview's pages (a branch's, main's or a Git URL service's own, in the write that keeps it; a change's, as roll code takes its review, once a review), `data: {head, id, reply_to: string \| null, path: string \| null, branch: string \| null, by, outside, note, mentions: string[]}`: `id` the note's or reply's (a change's: its review's), `reply_to` the note a reply answers, `path` its page, `note` its words on one line, cut to 280 characters (`…` where cut), `mentions` the handles it mentions that name someone who can open the project's previews (at most 10; never one that names nobody, and none from outside the team); `outside` a share link's guest's, a reader's who can't push, or any on a fork's preview, which roll MCP's lockdown withholds (`note`, `path`, a guest's name). Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
+| `GET /v1/previews/mail/me` | | `{note_mail: "all" \| "threads" \| "off"}`: the signed-in person's own setting for the mail about notes, in every project ("Your own mail"); 400 for the operator (no person). Never a token's (403) |
+| `PUT /v1/previews/mail/me` | `{note_mail: "all" \| "threads" \| "off"}` | `{note_mail}`: what of the mail about notes reaches the caller from now on, queued mail too |
+| `GET /v1/previews/unsubscribe?t=` | | An HTML page that asks (it never acts); 400 for a link roll didn't sign or that expired. Public: the token is the credential |
+| `POST /v1/previews/unsubscribe?t=` | (`List-Unsubscribe=One-Click`, not read) | An HTML page: the link's person's previews mail is `off` now (RFC 8058); 400 for a bad or expired link |
 | `GET /v1/previews/{id}` | | `Preview` |
 | `DELETE /v1/previews/{id}` | | 202 `Preview` (`desired: "deleted"`) |
 | `POST /v1/previews/{id}/refresh` | | `Preview`: redeploy now |

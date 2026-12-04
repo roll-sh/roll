@@ -72,6 +72,7 @@ impl Apps {
     pub async fn backup_volume(self: &Arc<Self>, service: &str, env: &str) -> Result<Backup> {
         let (volume, kept) = self.volume_of(service, env).await?;
         let objects = self.backup_store()?;
+        self.dump_before_backup(service, env).await;
         let at = code_sql::now_ms();
         let key = format!("{}{at}.tar", prefix(service, env));
         let tar = self.deps.runtime.read_volume(&volume).await.map_err(|e| Error::Internal(format!("reading the volume: {e:#}")))?;
@@ -81,6 +82,27 @@ impl Apps {
             let _ = objects.delete(&format!("{}{}.tar", prefix(service, env), old.id)).await;
         }
         Ok(Backup { id: at.to_string(), at, size })
+    }
+
+    /// A template's consistent copy written beside its files before they're backed up (MySQL's
+    /// dump: files copied while mysqld writes can disagree), from a running instance. One that
+    /// fails is said in the environment's log, and the files are backed up all the same.
+    async fn dump_before_backup(self: &Arc<Self>, service: &str, env: &str) {
+        let sid = service.to_string();
+        let Some(t) = self.db(move |s| s.service(&sid)).await.ok().and_then(|s| s.template).and_then(|t| crate::template::Template::parse(&t).ok()) else { return };
+        let log = self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System);
+        let Some(inst) = self.live(service, env).instances().into_iter().find(|i| i.state() == crate::model::InstanceState::Running) else {
+            log.line("no instance is running to dump the database: the backup has its files and the last dump");
+            return;
+        };
+        match self.deps.runtime.exec_output(&inst.name, t.before_backup(), std::time::Duration::from_secs(1800), 4096).await {
+            Ok(o) if o.code == Some(0) => log.line("database dumped beside its files for the backup"),
+            Ok(o) => {
+                let why: String = String::from_utf8_lossy(&o.stderr).trim().chars().take(300).collect();
+                log.line(format!("the database's dump before the backup failed ({}): {why}; the backup has its files and the last dump", o.code.map_or("timed out".to_string(), |c| format!("exit {c}"))));
+            }
+            Err(e) => log.line(format!("the database's dump before the backup didn't run: {e:#}; the backup has its files and the last dump")),
+        }
     }
 
     /// The volume's last backup before it goes (its environment or service deleted): taken after

@@ -2,6 +2,7 @@ import { Building2, Check, Copy, Fingerprint, KeyRound, LoaderCircle, Monitor, S
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { accountsApi, peopleCsv, activityText, phishingResistant, sessionMethod, refreshSession, useSession, findPeople, dormant, DORMANT_DAYS, type AccountPolicy, type Activity, type Invite, type NetworkPolicy, type Passkey, type PasskeyPolicy, type SshKey, type Provider, type ResetRequest, type Session, type User, type PeopleFilter } from "@/lib/accounts-api";
 import { appsApi, type SshInfo } from "@/lib/apps-api";
+import { previewsApi, type NoteMail } from "@/lib/previews-api";
 import { creationOptions, credentialJSON, passkeyProblem, passkeysSupported } from "@/lib/webauthn";
 import { Link } from "./link";
 import { GitHubMark, GoogleMark } from "./agents/brand-icons";
@@ -81,6 +82,7 @@ export function AccountPage() {
           <Passkeys />
           <SshKeys />
           <Sessions />
+          <PreviewMail />
           <RecentActivity me={user.id} />
           <YourData handle={user.handle} />
           <DeleteAccount user={user} />
@@ -828,6 +830,59 @@ const browser = (ua: string) => {
   const os = /Mac OS X/.test(ua) ? "macOS" : /Windows/.test(ua) ? "Windows" : /Android/.test(ua) ? "Android" : /iPhone|iPad/.test(ua) ? "iOS" : /Linux/.test(ua) ? "Linux" : "";
   return os ? `${name} on ${os}` : name;
 };
+
+const NOTE_MAIL: { value: NoteMail; label: string; note: string }[] = [
+  { value: "all", label: "All", note: "New notes on your previews, replies in threads you're in, and mentions." },
+  { value: "threads", label: "Threads and mentions", note: "Only replies in threads you're in, and notes that mention you." },
+  { value: "off", label: "Off", note: "No mail about notes. Every mail's unsubscribe link sets this too." },
+];
+
+/** Your own previews mail (docs/previews.md, "Your own mail"): what of the mail about notes reaches you, in every project. */
+function PreviewMail() {
+  const [mail, setMail] = useState<NoteMail | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    previewsApi.myMail().then(
+      (m) => setMail(m.note_mail),
+      (e: unknown) => setError(errorText(e)),
+    );
+  }, []);
+  const choose = async (value: NoteMail) => {
+    setBusy(true);
+    setError(null);
+    try {
+      setMail((await previewsApi.setMyMail(value)).note_mail);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Section title="Preview notes mail" lead="What of roll previews' mail about notes and replies reaches you, in every project. A project's own setting can still turn it off for everyone.">
+      <div className={`${card} p-4`}>
+        <div role="radiogroup" aria-label="Preview notes mail" className="flex flex-wrap gap-1.5">
+          {NOTE_MAIL.map((o) => (
+            <button
+              key={o.value}
+              role="radio"
+              aria-checked={mail === o.value}
+              disabled={busy || mail === null}
+              onClick={() => void choose(o.value)}
+              className={`${btn} ${mail === o.value ? "border-accent/60 text-fg" : "text-muted"}`}
+            >
+              {mail === o.value && <Check size={12} strokeWidth={1.5} />}
+              {o.label}
+            </button>
+          ))}
+        </div>
+        <p className="mt-2 text-[12px] text-muted">{NOTE_MAIL.find((o) => o.value === mail)?.note ?? "\u00a0"}</p>
+        {error && <p className="mt-1 text-[12px] text-danger">{error}</p>}
+      </div>
+    </Section>
+  );
+}
 
 /** Your data (docs/accounts.md, "Your data"): everything roll keeps about you, as a file. */
 function YourData({ handle }: { handle: string }) {

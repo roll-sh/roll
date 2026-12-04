@@ -6,7 +6,7 @@
 //! Comments' threads). This reads those shapes and nothing else, so ordinary reviews never show on
 //! the page.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// How much of a note or a reply a `note` event carries ([`NoteEvent`]), in characters.
 pub const EVENT_EXCERPT: usize = 280;
@@ -135,6 +135,9 @@ pub struct Note {
     /// The work item it was made on its change's repo (`POST …/notes/{note}/work`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work: Option<NoteWork>,
+    /// roll recorded its author as one of its people ([`Comment::person`]): mail may reach them.
+    #[serde(skip)]
+    pub person: bool,
 }
 
 impl Note {
@@ -301,9 +304,86 @@ pub struct Reply {
     /// Written by someone outside the team.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub outside: bool,
+    /// roll recorded its author as one of its people ([`Comment::person`]): mail may reach them.
+    #[serde(skip)]
+    pub person: bool,
 }
 
 pub const MAX_REPLIES: usize = 20;
+
+/// Why a person is mailed about a note or a reply (`note_tells.why`): what their own previews
+/// mail setting ([`NoteMail`]) weighs when it goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// A new note on their change, or on the branch they last pushed.
+    Author,
+    /// A reply to their note, its resolve, or a reply in a thread they wrote in or were named in.
+    Thread,
+    /// The note or the reply mentions them.
+    Mention,
+}
+
+impl Why {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Why::Author => "author",
+            Why::Thread => "thread",
+            Why::Mention => "mention",
+        }
+    }
+
+    /// A kept one's (an unknown word is a thread's: what every tell was before `why`).
+    pub fn parse(s: &str) -> Why {
+        match s {
+            "author" => Why::Author,
+            "mention" => Why::Mention,
+            _ => Why::Thread,
+        }
+    }
+}
+
+/// A person's own setting for previews' mail about notes (`GET`/`PUT /v1/previews/mail/me`,
+/// docs/previews.md, "Your own mail"): it narrows what the project's `note_mail` sends them,
+/// never widens it, in every project.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoteMail {
+    /// Everything the project's `note_mail` sends.
+    #[default]
+    All,
+    /// Only threads they're in and mentions: no new notes on their changes and branches.
+    Threads,
+    /// None.
+    Off,
+}
+
+impl NoteMail {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NoteMail::All => "all",
+            NoteMail::Threads => "threads",
+            NoteMail::Off => "off",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<NoteMail> {
+        Some(match s {
+            "all" => NoteMail::All,
+            "threads" => NoteMail::Threads,
+            "off" => NoteMail::Off,
+            _ => return None,
+        })
+    }
+
+    /// Whether mail told for `why` reaches them.
+    pub fn wants(self, why: Why) -> bool {
+        match self {
+            NoteMail::All => true,
+            NoteMail::Threads => why != Why::Author,
+            NoteMail::Off => false,
+        }
+    }
+}
 
 /// The reply a resolve leaves on the note (roll's Resolve, [`crate::Engine::resolve_note`]).
 pub const RESOLVED: &str = "Resolved.";
@@ -536,6 +616,11 @@ pub struct Comment {
     pub at: i64,
     /// Its author can't push to the repo (the review's own mark), or it's a share link's guest's.
     pub outside: bool,
+    /// roll recorded `by` as one of its people's handles: a review a person made in roll, or a
+    /// note a signed-in person said in roll. Never a GitHub login (a mirrored review's), an agent's
+    /// or an app's name, a guest or the operator: a name that only looks like a handle is mailed
+    /// nothing and mentions nobody.
+    pub person: bool,
 }
 
 /// The notes in a change's comment reviews, each with its replies (a reply to anything else
@@ -548,10 +633,10 @@ pub fn thread(comments: impl IntoIterator<Item = Comment>) -> Vec<Note> {
             let outside = c.outside || c.by.starts_with("guest:");
             // Its steps aren't taken from outside the team (a reader's could click anything).
             let seen = if outside { Seen { steps: Vec::new(), ..Seen::of(&c.body) } } else { Seen::of(&c.body) };
-            notes.push(Note { id: c.id, path, selector, note, by: c.by, at: c.at, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen, outside, work: None });
+            notes.push(Note { id: c.id, path, selector, note, by: c.by, at: c.at, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen, outside, work: None, person: c.person });
         } else if let Some((to, note)) = parse_reply(&c.body) {
             let outside = c.outside || c.by.starts_with("guest:");
-            replies.push((to, Reply { id: c.id, note, by: c.by, at: c.at, outside }));
+            replies.push((to, Reply { id: c.id, note, by: c.by, at: c.at, outside, person: c.person }));
         }
     }
     replies.sort_by_key(|(_, r)| r.at);

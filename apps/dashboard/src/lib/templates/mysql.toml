@@ -1,0 +1,6 @@
+# MySQL 8.4 on a volume, reachable only on the project's network (mysql.<env>.internal:3306). Its
+# passwords are made when it is, sealed, and never shown; link it from an app for DATABASE_URL and
+# MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD and MYSQL_DATABASE. It stays up, and its volume
+# is backed up daily with a dump beside the files (docs/apps/README.md, "MySQL").
+[apps.mysql]
+template = "mysql"
