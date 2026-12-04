@@ -582,6 +582,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/secrets/audit/key/rotate", "the audit log's digest key signs every project's digests: rotating or pulling it is the operator's"),
     ("/v1/secrets/policy", "roll secrets' guardrails are floors for every project: reading and setting them is the operator's (or an admin account's)"),
     ("/v1/secrets/policy/report", "every project's distance from roll secrets' guardrails, and every grant past them: the operator's (or an admin account's)"),
+    ("/v1/previews/mail/me", "a person's own previews mail settings are their session's (rolld's gate sees it), never a token's"),
     ("/v1/previews/{id}/visit", "a browser session in a team-access preview is a signed-in person's (rolld's gate sees their session), never a token's"),
     ("/v1/apps/services/{id}/environments/{env}/visit", "a browser session in a sign-in-gated environment is a signed-in person's (rolld's gate sees their session), never a token's"),
     ("/v1/apps/services/{id}/github", "roll's GitHub App installations span tenants: connecting a service to one (its tokens fetch any repository the installation sees) is the operator's, as connecting a repo is roll code's admin token's"),
@@ -2348,6 +2349,9 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/apps/services/{id}/environments/{env}/forms/{form}/submissions/{sub}", "apps", D, one(PG, "service")).env(EnvFrom::Param("env")),
     // `copy_from` copies another environment's values into this one: reveal there too.
     row("PATCH", "/v1/apps/services/{id}/environments/{env}/variables", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).copies_from(CopyFrom::Body("copy_from")),
+    // Moves the environment's variables into the service's roll secrets folder, as the caller (roll
+    // secrets decides the write by their grant): a change to them, as setting them is.
+    row("POST", "/v1/apps/services/{id}/environments/{env}/variables/move", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")),
     // What its last week says about its settings: settings and usage, never a value.
     row("GET", "/v1/apps/services/{id}/environments/{env}/advice", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     // What the next deploy changes: names of variables and settings, never a value.

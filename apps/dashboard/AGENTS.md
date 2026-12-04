@@ -79,7 +79,8 @@ tanstack.com/start before relying on what you remember.
   (`dashboard/client-errors.ts`, `lib/client-errors.ts`: bounded, one log line). Give every method a route doesn't serve
   an `ANY` handler (405), or it falls through to the page renderer.
 - `src/start.ts` holds the request middleware (CSRF for server functions, the trailing-slash 308,
-  a `Content-Security-Policy-Report-Only` with a fresh nonce per page). The nonce reaches TanStack's
+  a Content-Security-Policy with a fresh nonce per page, enforced; `ROLL_DASHBOARD_CSP=report-only`
+  only reports it). The nonce reaches TanStack's
   inline scripts through `getRouter`'s `ssr.nonce` (`getGlobalStartContext()`): an inline script of
   the app's own needs it too, and a new origin the browser fetches goes in the policy's `connect-src`.
 

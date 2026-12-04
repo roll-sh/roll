@@ -22,7 +22,7 @@ pub mod user;
 pub mod webhook;
 
 pub use auth::{AppAuth, InstallationToken};
-pub use client::{ActionsKey, BranchProtection, ClientOptions, GitCredentials, GitHub, ListPage, RateLimit, impatiently, seal_secret};
+pub use client::{ActionsKey, BranchProtection, OrgVisibility, SecretsAt, ClientOptions, GitCredentials, GitHub, ListPage, RateLimit, impatiently, seal_secret};
 pub use config::AppConfig;
 pub use mapping::{ChangeDraft, DraftState, PrState, PushCommit, PushDraft, WorkItemDraft};
 pub use mirror::{

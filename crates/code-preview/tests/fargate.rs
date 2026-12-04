@@ -462,6 +462,7 @@ fn repo() -> RepoRow {
         import: None,
         created_at: 0,
         updated_at: 0,
+        preview_rules: Default::default(),
     }
 }
 

@@ -594,6 +594,10 @@ impl Secrets {
         db.add_column("syncs", "generation", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("syncs", "lost", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("syncs", "lost_seen", "INTEGER NOT NULL DEFAULT 0")?;
+        // A sync's names at the target (`{{prefix}}{{key}}` when NULL), and whether a key removed
+        // in roll stays at the target (syncs.rs).
+        db.add_column("syncs", "template", "TEXT")?;
+        db.add_column("syncs", "keep_removed", "INTEGER NOT NULL DEFAULT 0")?;
         // Syncs a change marked due (checked_at NULL), found every couple of seconds (syncs.rs).
         db.ensure_schema("CREATE INDEX IF NOT EXISTS syncs_due ON syncs (retry_at) WHERE checked_at IS NULL;")?;
         db.add_column("leases", "path", "TEXT")?;
