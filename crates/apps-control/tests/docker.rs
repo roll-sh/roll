@@ -2569,6 +2569,67 @@ async fn plain_ssh_rsync_and_scp_reach_a_real_instance() {
     delete_for_good(&w.api, &id).await;
 }
 
+/// Traffic between services on real Docker: a worker calls a web service by name over the
+/// project's network, and the counter in the web instance's sandbox (nftables in its network
+/// namespace) shows that edge's connections and bytes each way; nothing else is counted. The
+/// counter goes with its instance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_between_two_services_are_counted_on_their_edge() {
+    use apps_control::runtime::docker::docker;
+    let Some(w) = docker_world_netns(Some(true)).await else { return };
+    let make = |name: &str, run: Value| {
+        let api = w.api.clone();
+        let body = json!({ "project": w.project, "name": name, "source": {"kind": "image", "image": "busybox:1.37"}, "run": run });
+        async move {
+            let (st, svc) = call(&api, "POST", "/v1/apps/services", Some(body), "application/json", None).await;
+            assert_eq!(st, StatusCode::CREATED, "{svc}");
+            let id = svc["id"].as_str().unwrap().to_string();
+            let dep = svc["environments"][0]["latest"]["id"].as_str().unwrap().to_string();
+            for _ in 0..1200 {
+                let (_, x) = call(&api, "GET", &format!("/v1/apps/services/{id}/environments/production/deploys/{dep}"), None, "application/json", None).await;
+                if x["status"] == "active" {
+                    break;
+                }
+                assert!(!["failed", "canceled"].contains(&x["status"].as_str().unwrap_or("")), "{x}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            id
+        }
+    };
+    let api = make("api", json!({"port": 8080, "min_instances": 1, "start": "mkdir -p /s && echo hello > /s/index.html && exec httpd -f -p 8080 -h /s", "memory_mb": 256, "cpu": 0.25})).await;
+    let web = make("web", json!({"type": "worker", "start": "while :; do wget -q -O /dev/null http://api:8080/ || true; sleep 1; done", "memory_mb": 256, "cpu": 0.25})).await;
+    let counters = docker(&["ps", "-q", "--filter", &format!("label=sh.roll.apps={api}"), "--filter", "label=sh.roll.apps.role=flows"]).await.unwrap();
+    assert!(!counters.is_empty(), "the web instance's sandbox has its counter");
+    let traffic = format!("/v1/apps/projects/{}/traffic", w.project);
+    let mut t = Value::Null;
+    for _ in 0..60 {
+        w.apps.sample_flows().await;
+        w.apps.flush_meters(true).await;
+        t = call(&w.api, "GET", &traffic, None, "application/json", None).await.1;
+        if t["edges"][0]["conns"].as_u64().is_some_and(|n| n >= 3) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let edges = t["edges"].as_array().cloned().unwrap_or_default();
+    assert_eq!(edges.len(), 1, "one edge, web to api, and nothing of rolld's own: {t}");
+    let e = &edges[0];
+    assert_eq!((e["from"].as_str(), e["to"].as_str(), e["environment"].as_str(), e["resets"].as_u64()), (Some(web.as_str()), Some(api.as_str()), Some("production"), Some(0)), "{t}");
+    // Each call: its request (some 80 bytes of HTTP in a few packets' headers) and the answer
+    // (a page of six bytes and its headers).
+    let (conns, sent, got) = (e["conns"].as_u64().unwrap(), e["bytes_in"].as_u64().unwrap(), e["bytes_out"].as_u64().unwrap());
+    assert!(conns >= 3 && sent >= conns * 200 && got >= conns * 200, "{t}");
+    eprintln!("MEASURED web → api: {conns} connections, {sent} bytes sent, {got} bytes back");
+    let net = apps_control::network_name(&w.project, "production");
+    for id in [&web, &api] {
+        assert_eq!(delete_for_good(&w.api, id).await.0, StatusCode::NO_CONTENT);
+    }
+    let left = docker(&["ps", "-aq", "--filter", &format!("label=sh.roll.apps={api}")]).await.unwrap();
+    assert!(left.is_empty(), "the instance, its sandbox and its counter are gone: {left}");
+    let _ = docker(&["network", "rm", &net]).await;
+    w.apps.shutdown().await;
+}
+
 /// A project's layers in roll storage reach a builder that never built it (another node's, or one
 /// made again): its first build there reads them from the cache, its steps CACHED, where the same
 /// first build without the cache runs them all. Measured, each on a builder made for it:
