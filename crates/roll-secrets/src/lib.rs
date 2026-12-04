@@ -183,6 +183,8 @@ CREATE TABLE IF NOT EXISTS secrets (
     UNIQUE (env_id, path, key, owner)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS secrets_project ON secrets (project_id);
+-- The keys linked to something, by project (public certificates' keys and their checks).
+CREATE INDEX IF NOT EXISTS secrets_linked ON secrets (project_id) WHERE link IS NOT NULL;
 -- The same value elsewhere in a project (insights' exposed_in), and a key in every project (find).
 CREATE INDEX IF NOT EXISTS secrets_fp ON secrets (project_id, fp);
 CREATE INDEX IF NOT EXISTS secrets_key ON secrets (key, project_id);
@@ -739,6 +741,8 @@ impl Secrets {
         db.add_column("saas_rotators", "retire_original", "INTEGER NOT NULL DEFAULT 0")?;
         db.ensure_schema(transit::SCHEMA)?;
         db.ensure_schema(pki::SCHEMA)?;
+        // A revocation's RFC 5280 reason code, for the CRL and OCSP (acme/mod.rs's revokeCert).
+        db.add_column("ca_certs", "reason", "INTEGER")?;
         // An intermediate CA (pki.rs): its CSR while it's pending, then the certificates above it.
         db.add_column("cas", "csr", "TEXT")?;
         db.add_column("cas", "chain", "TEXT")?;
@@ -749,11 +753,14 @@ impl Secrets {
         db.add_column("cas", "acme_preauthorize", "INTEGER")?;
         db.ensure_schema(ssh::SCHEMA)?;
         db.ensure_schema(public_certs::SCHEMA)?;
+        // A leak's revocation held for an admin (public_certs.rs): why; the job doesn't send it.
+        db.add_column("public_cert_revocations", "held", "TEXT")?;
         // The certificate a renewal replaced, the renewals asked for, and the sweep's marks
         // (public_certs.rs).
         for (column, decl) in public_certs::ADDED {
             db.add_column("public_certs", column, decl)?;
         }
+        db.ensure_schema(public_certs::INDEXES)?;
         // Route 53 claims are by hosted zone and name: a same-named zone in another account is
         // another record set (public_certs.rs).
         db.migrate("secrets-public-cert-dns-claims-by-zone", |c| c.execute_batch("DROP TABLE IF EXISTS public_cert_dns_claims"))?;

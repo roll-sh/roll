@@ -533,6 +533,8 @@ async fn accept(hub: Arc<Gateways>, id: String, req: Request, guard: Guard) -> R
     // and a session would be checked once and then outlive a sign-out) nor the operator's token
     // (make the gateway its token instead). A grant is looked up again on every stream.
     // A session or the operator's token is a credential this link refuses (403); no credential is a 401.
+    // A person's session reaches here as a session grant (the route takes people's tokens): no.
+    let grant = grant.filter(|g| g.kind != roll_auth::GrantKind::Session);
     if grant.is_none() {
         let status = if operator || user.is_some() { StatusCode::FORBIDDEN } else { StatusCode::UNAUTHORIZED };
         return refuse(status, "a gateway connects with its own token or a workload identity's login, never a session or the operator's token");
