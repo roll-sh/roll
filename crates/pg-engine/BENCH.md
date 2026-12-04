@@ -2062,6 +2062,33 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Bulk writes, round 36: two sources merged by their user keys once; the deletion runs written without their keys made whole (2026-12-04, agent 351)
+
+HANDOFF "Bulk writes, round 36" has what changed and why. Lane C, `~/.cache/a351/bench`. Plain dist
+builds:
+- **b15**: `4cbf018a9e` (cand/a351-10 before it landed), sha256 `dfb6e070...`.
+- **n32**: the candidate on it, `de966789...`.
+- **b16**: origin's `ca62a3a28d`, `640d34b8...`.
+- **n33**: the candidate handed in, `9b6bd942...`.
+
+| | b15 | n32 | % | b16 | n33 | % |
+|---|---:|---:|---:|---:|---:|---:|
+| UPDATE half | 12.155 | 12.156 | 0.0 | 12.155-12.156 | 12.155 | 0.0 |
+| **DELETE a quarter, with its compaction** | **4.182** | **4.083-4.084** | **-2.4** | **4.182** | **4.084** | **-2.3** |
+| of it the statement's thread (profile) | 1.92 | 1.82 | -5.2 | | | |
+| `zip_rows` (profile) | 0.426 | 0.346 | -19 | | | |
+| the deletion runs' writing (profile) | 0.232 | 0.150 | -35 | | | |
+| count after | 0.341 | 0.341 | | 0.341 | 0.341 | |
+| the whole script (three runs an arm) | 65.703 | 65.628 | -0.11 | | | |
+| TPC-H's 22 once (three runs an arm) | 11.9551 | 11.9566 | +0.01 | 11.8155 | 11.8162 | +0.01 |
+| range_scan_100 an operation (two runs) | 298,964 | 294,165 | | 294,596 | 294,478 | -0.04 |
+| secondary_lookup | 231,011 | 230,011 | | 229,653 | 229,937 | +0.12 |
+| point_select | 43,507 | 41,504 | | 42,656 | 42,792 | +0.32 |
+
+`CREATE INDEX` in the whole script varies on both builds (b15 2.210-2.235, n32 2.217-2.233: a
+parallel build). Every other step is level. Rows, sums, ctid hashes, the peak, TPC-H's hashes and
+its 22 plans are equal.
+
 ## Bulk writes, round 35: a bulk DELETE's scan reads its rows in place (2026-12-04, agent 351)
 
 HANDOFF "Bulk writes, round 35" has what changed and why. Lane C, `~/.cache/a351/bench`. Plain dist

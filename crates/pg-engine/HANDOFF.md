@@ -10635,6 +10635,88 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Bulk writes, round 36: two sources merged by their user keys once; the deletion runs written without their keys made whole (agent 351)
+
+`cand/a351-12`: one code commit on origin's `8c8db0165f` and this section, measured on `4cbf018a9e`
+and on `ca62a3a28d` (`cand/a351-10` landed); the commits since (aggregation, parallel scans,
+`RowBatch`) touch none of its code.
+BENCH "Bulk writes, round 36" has the tables.
+
+**Built** (meaning and stored bytes unchanged):
+- **`sst::zip_rows` with two sides** (a bulk DELETE's scan of a table's L1 file under an UPDATE's
+  L0 file, which take turns at every row; 0.43 G of the statement's 2.0, 285 instructions an
+  entry).
+  - Before, each row compared the sides' whole keys to choose one. Then it compared every side's
+    head with the key taken, a word at a time, to pass that key's older versions: three to four
+    comparisons of 17-byte keys a row, about a quarter of the function.
+  - Now, when the two heads' keys are as long, their user keys are compared once. That says which
+    side to take (on equal user keys the newer version, as the whole keys order them) and whether
+    the other side holds the same key.
+  - The other side is stepped past that key's versions only when it holds it. An entry sharing
+    fewer bytes than the key with the one before is another key, so it isn't compared.
+  - The side taken isn't looked at again: its own loop ends only off the key.
+  - Keys of other lengths, and three or four sides, go the way they went.
+- **`SstWriter::add_deletion`** (a bulk DELETE's runs of deletions, `spill::Runs::write_deletes`,
+  0.21 G).
+  - Each key used to be assembled with its version, then `add` copied it whole as the key before
+    and went through its values' and filter's cases.
+  - Now `add_deletion(user_key, version)` writes the same entry for a run sharing one version: the
+    key before keeps its version, and only the user key is copied. Restarts, the block's version
+    (`F_TS`) and the size estimate are as `put2` makes them.
+  - The first entry of a block, other versions, keys past 32 bytes, and writers with a filter or
+    column blocks take `add`'s way. The non-index runs of rows keep their filter, so they go that
+    way too, with the key on the stack as before.
+
+Tests:
+- `storage::sst::tests::add_deletion_writes_what_add_writes`: runs of index entries and of rows,
+  keys of 8 to 40 bytes, several blocks, the same file byte for byte.
+- `storage::tests::interleaved_sources_read_as_the_model`:
+  - the setup: an UPDATE's L0 file over a table's L1 file; keys on both sides, on one side alone,
+    deleted, a byte longer; a third source over both; a snapshot from before
+  - the check: read every way against the model (scans both ways, point reads, batches of 1, 3 and
+    64)
+
+**Results** (plain dist, lane C; b15 = `4cbf018a9e`, cand/a351-10 before it landed, n32 = the
+candidate on it; b16 / n33 on `ca62a3a28d`, its rebase):
+- **The bulk script.**
+  - The DELETE with its compaction: 4.182 → 4.083 G (−2.4%), the same in five runs an arm.
+  - The statement's thread: 1.92 → 1.82 G. `zip_rows` 0.426 → 0.346 (−19%); the deletion runs'
+    writing 0.232 → 0.150 (`add_from` and `put_deletes_sorted` before, `add_deletion` and
+    `put_deletes_sorted` after).
+  - The UPDATE and the count after it: level. The whole script: −0.11%.
+  - `CREATE INDEX` varies from run to run on both builds (b15 2.210-2.235, n32 2.217-2.233: its
+    build is parallel). Every other step is level.
+  - Rows, sums, ctid hashes and the peak: equal.
+- **TPC-H SF 0.1:** the 22 plans equal to the text and the costs. The 22 once, three runs an arm
+  interleaved: 11.9551 → 11.9566 (+0.01%). Hashes equal.
+- **The bench client's OLTP reads** (40,000 operations, two runs an arm, both orders): level.
+  - On `ca62a3a28d`: range_scan_100 294,596 → 294,478, secondary_lookup 229,653 → 229,937,
+    point_select 42,656 → 42,792.
+  - On `4cbf018a9e`: range_scan_100 read −1.6% and point_select −4%. Those are within the
+    cells' spread, and the second pair has them level.
+- **On `ca62a3a28d`** (b16 / n33, both orders): DELETE 4.182 → 4.084, the UPDATE (12.155) and
+  the count (0.341) level, results equal. TPC-H's 22: 11.8155 → 11.8162 (+0.01%), hashes and
+  plans equal.
+
+Verification:
+- Debug: the store's unit tests (`storage::`, 78), `big_tables bulk_delete`, `crash_bulk kill_`.
+- `tools/crash-binary.py --kinds rewrite,...` on n33, 8 seeds (`--power drop` 6, `--power keep` 2),
+  3-4 rounds each: all ok. In seed 4 the rewrite went in before the kill, and its LZ4 file was
+  read after the later cuts.
+- `tools/quick-check.sh` (`QC_CHECKED=1`, `QC_TESTS="big_tables crash_bulk storage_linked_gc
+  disk_full"`) on the candidate on `8c8db0165f`: 454 tests in 21 binaries, the checked build too,
+  crash seeds 1-3 and both power-cut tests, regress 51,148 / 51,150, isolation 1,647 / 1,648,
+  pg_dump_tap 14,609: all ok (and on `ca62a3a28d` before the rebase).
+
+**Left:**
+- The index files' dead runs: designed, waiting for the user (−0.8 G).
+- What's left on the statement (1.82 G):
+  - reading the rows from two sources (0.73 with `zip_rows` 0.35)
+  - the deletion entries (0.37)
+  - the filter (0.17)
+  - row locks (0.14)
+  - the rest (0.41)
+
 ## Bulk writes, round 35: a bulk DELETE's scan reads its rows in place; the remaining DELETE by part, the index files' dead runs designed (agent 351)
 
 `cand/a351-10`: one code commit on origin's `64d598436d` and this section, measured on `cdd0d646a4`
