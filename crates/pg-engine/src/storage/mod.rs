@@ -1329,7 +1329,8 @@ impl Store {
     /// 750,000 rows) and its blocks are cheaper to read. No compaction copies its blocks (a
     /// file without a dictionary isn't one a compressing store's outputs copy from:
     /// `Copies::new`, `SstWriter::can_copy_from`), so whichever compaction next takes it
-    /// writes its rows with zstd again.
+    /// writes its rows with zstd again. In a store writing column blocks its blocks of rows
+    /// are column blocks too (`SstWriter::colblocks`: format 5, no dictionary).
     pub(super) fn rewrite_writer(&self, id: u64) -> Result<SstWriter> {
         let codec = if self.opts.compress { sst::Codec::Lz4 } else { sst::Codec::None };
         let mut w = SstWriter::create_with(&self.dir, id, codec, self.opts.format >= 2)?;

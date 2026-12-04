@@ -146,4 +146,33 @@ ANALYZE a361n_ps;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
 SELECT pk, sum(cost * qty) AS value FROM a361n_ps GROUP BY pk
 HAVING sum(cost * qty) > (SELECT sum(cost * qty) * 0.0001 FROM a361n_ps) ORDER BY value DESC;
+-- a hash right anti join's filter counted on hashed rows matched before too (ExecHashJoin tries them again)
+SET enable_mergejoin = off;
+SET enable_nestloop = off;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT count(*) FROM a361n_x x WHERE NOT EXISTS (SELECT 1 FROM a361n_b b WHERE b.a = x.w AND b.d > x.id);
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT count(*) FROM a361n_e e WHERE NOT EXISTS (SELECT 1 FROM a361n_b b WHERE b.d = e.id AND b.a % 3 <> e.g);
+RESET enable_mergejoin;
+RESET enable_nestloop;
+-- merge joins with a join filter: the inner side returns what the walk asks of it, the pairs the
+-- filter rejects passed over (inner, left, semi and anti joins, a join of a table with itself, under a LIMIT)
+SET enable_hashjoin = off;
+SET enable_nestloop = off;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT count(*) FROM a361n_c c JOIN a361n_b b ON b.a = c.e AND b.d <> c.id;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT count(*) FROM a361n_c c LEFT JOIN a361n_b b ON b.a = c.e AND b.d <> c.id;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT count(*) FROM a361n_c c WHERE EXISTS (SELECT 1 FROM a361n_b b WHERE b.a = c.e AND b.d <> c.id);
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT count(*) FROM a361n_c c WHERE NOT EXISTS (SELECT 1 FROM a361n_b b WHERE b.a = c.e AND b.d <> c.id);
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT count(*) FROM a361n_c c JOIN a361n_c c2 ON c2.e = c.e AND c2.id < c.id;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT * FROM a361n_c c JOIN a361n_b b ON b.a = c.e AND b.d <> c.id LIMIT 7;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT count(*) FROM a361n_x x JOIN a361n_b b ON b.id = x.id AND b.d > x.w;
+RESET enable_hashjoin;
+RESET enable_nestloop;
 DROP TABLE a361n_f, a361n_o, a361n_x, a361n_b, a361n_c, a361n_d, a361n_e, a361n_h, a361n_ps;

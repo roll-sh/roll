@@ -567,13 +567,13 @@ mod tests {
         let iev = |_: usize| Eval::Matchable;
         let mut w = Walk::new(inner.len(), Flags::default());
         let mut cmp = |i: usize| Some(1).cmp(&inner[i]);
-        assert!(w.outer(Some(Eval::Matchable), &iev, &mut cmp, &mut |_| {}));
+        assert!(w.outer(Some(Eval::Matchable), &iev, &mut cmp, &mut |_| true, &mut |_| {}));
         assert_eq!(w.reads.inner, 5);
-        w.joined(&iev, &mut cmp, &mut |_| {});
+        w.joined(&iev, &mut cmp, &mut |_| true, &mut |_| {});
         assert_eq!(w.reads.inner, 5);
-        w.joined(&iev, &mut cmp, &mut |_| {});
+        w.joined(&iev, &mut cmp, &mut |_| true, &mut |_| {});
         assert_eq!(w.reads.inner, 6);
-        w.rest(&iev, &mut cmp, &mut |_| {});
+        w.rest(&iev, &mut cmp, &mut |_| true, &mut |_| {});
         assert_eq!(w.reads.inner, 9);
     }
 

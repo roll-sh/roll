@@ -701,10 +701,18 @@ impl SstWriter {
     }
 
     /// Write its blocks of a table's rows as column blocks where they fit one (format 5,
-    /// `storage::colblock`): an L1 writer (one with a dictionary) of a store that has them
-    /// switched on, before its first entry.
+    /// `storage::colblock`): an L1 writer of a store that has them switched on, before its
+    /// first entry. A zstd one with a dictionary (a compaction's), or one of LZ4 or none (a
+    /// bulk DELETE's rewrite, `Store::rewrite_writer`; a store that doesn't compress): its
+    /// file is format 5 with a dictionary's offset and length 0, which no compressing store's
+    /// compaction copies blocks of (`Copies::new`, `can_copy_from`). Not a file of plain
+    /// blocks (`plain_blocks`: L0's, a transaction's runs).
     pub(crate) fn colblocks(&mut self) {
-        if self.entries == 0 && self.v2 && self.dict.is_some() {
+        let l1 = match self.codec {
+            Codec::Zstd => self.dict.is_some(),
+            Codec::Lz4 | Codec::None => self.block_target.is_none(),
+        };
+        if self.entries == 0 && self.v2 && l1 {
             self.colblocks = true;
         }
     }
@@ -1819,6 +1827,32 @@ fn head(b: &[u8], pos: &mut usize) -> (usize, usize, usize) {
     (shared, unshared, v(b, pos))
 }
 
+/// `head` for a seek's walk (`Block::seek_from`): an entry whose shared and unshared counts
+/// take a byte each and whose value field one or two (a row's: its length) read from one
+/// 4-byte word, its bytes tested together; any other as `head` reads it. (A point read's
+/// seek walks up to 15 entries before the one it wants: `head`'s bytes read and tested one
+/// at a time were about half of the walk, TPC-H q20's row fetches.)
+#[inline(always)]
+fn head_word(b: &[u8], pos: &mut usize) -> (usize, usize, usize) {
+    let p = *pos;
+    if let Some(w) = b.get(p..p + 4) {
+        let w = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        if w & 0x8080 == 0 {
+            let (shared, us, x) = ((w & 0xff) as usize, (w >> 8 & 0xff) as usize, w >> 16 & 0xff);
+            if x < 0x80 {
+                *pos = p + 3;
+                return (shared, us, x as usize);
+            }
+            let y = w >> 24;
+            if y < 0x80 {
+                *pos = p + 4;
+                return (shared, us, (x & 0x7f) as usize | (y as usize) << 7);
+            }
+        }
+    }
+    head(b, pos)
+}
+
 /// The number of a checked block's varint at `at` and its length in bytes (`head`'s numbers
 /// of three bytes or more).
 #[cold]
@@ -2120,7 +2154,7 @@ impl Block {
         let mut m = 0;
         for i in r << self.rlog..end {
             let at = (p, v);
-            let (shared, us, vf) = head(b, &mut p);
+            let (shared, us, vf) = head_word(b, &mut p);
             let unshared = us >> 2;
             // (Most entries of a block of rows: keys alike but for their row id's last byte. An
             // entry sharing `m` bytes whose next byte is below `key`'s is below `key`, sharing
@@ -2683,6 +2717,8 @@ impl Block {
                 i += 1;
                 continue;
             }
+            // (Not `move_key`: in this walk its words cost more than the `memcpy` call they save,
+            // `run_wanted` +9% in q06's profile: q06 +2.9%, q15 +3.1%, q04 / q05 +1.6%.)
             match b.get(p..p + 16) {
                 Some(w) if ukn <= 16 => kb[shared..shared + 16].copy_from_slice(w),
                 _ => kb[shared..nk].copy_from_slice(&b[p..p + ukn]),
@@ -2853,10 +2889,7 @@ impl Block {
                 i += 1;
                 continue;
             }
-            match b.get(p..p + 16) {
-                Some(w) if ukn <= 16 => kb[shared..shared + 16].copy_from_slice(w),
-                _ => kb[shared..nk].copy_from_slice(&b[p..p + ukn]),
-            }
+            move_key(&mut kb, shared, b, p, ukn);
             pend = false;
             kts0 = !u64::from_be_bytes(ever);
             kvis = if fts { own } else { kts0 <= ts };
@@ -3059,10 +3092,7 @@ impl Block {
                 break;
             }
             if short && nk <= KEY {
-                match b.get(p..p + 16) {
-                    Some(w) if ukn <= 16 => kb[shared..shared + 16].copy_from_slice(w),
-                    _ => kb[shared..nk].copy_from_slice(suffix),
-                }
+                move_key(&mut kb, shared, b, p, ukn);
                 // (Sharing up to `d` exactly, the key's byte there decides, unless equal.)
                 let mut hit = false;
                 if STOP
@@ -3999,6 +4029,33 @@ impl Overlay {
 /// with room for a 16-byte move past them.
 const ZK: usize = KEY + 8 + 16;
 
+/// Puts an entry's `n` key bytes of its own, `b[p..p + n]`, in `k` after the `shared` it shares.
+/// Up to 32 go as one or two 16-byte words, with the block's bytes after them where it has them
+/// (past the key's end, they are written over or never read). Words, not a fixed-length
+/// `copy_from_slice`: LLVM merged those with the copy of `n` bytes into one `memcpy` call with
+/// the length in a register, a libc call for every entry a run walked (0.97 a row in the bulk
+/// script's count after its DELETE, ~10 instructions in libc). The words' bounds are taken as
+/// `first_chunk`s of the tails, one compare each: ranges `p..p + 16` add a test for overflow.
+#[inline(always)]
+fn move_key(k: &mut [u8; ZK], shared: usize, b: &[u8], p: usize, n: usize) {
+    let src = b.get(p..).unwrap_or_default();
+    let dst = &mut k[shared..];
+    if n <= 16
+        && let (Some(s), Some(d)) = (src.first_chunk::<16>(), dst.first_chunk_mut::<16>())
+    {
+        d.copy_from_slice(&u128::from_ne_bytes(*s).to_ne_bytes());
+    } else if n <= 32
+        && let (Some(s), Some(d)) = (src.first_chunk::<32>(), dst.first_chunk_mut::<32>())
+    {
+        let (lo, hi) = s.split_at(16);
+        let (w0, w1) = (u128::from_ne_bytes(lo.try_into().unwrap()), u128::from_ne_bytes(hi.try_into().unwrap()));
+        d[..16].copy_from_slice(&w0.to_ne_bytes());
+        d[16..].copy_from_slice(&w1.to_ne_bytes());
+    } else {
+        dst[..n].copy_from_slice(&src[..n]);
+    }
+}
+
 /// One block's side of `zip_rows`: the entry it is on, decoded, its whole key in `k`.
 struct ZipSide<'a> {
     blk: &'a Block,
@@ -4069,10 +4126,7 @@ impl<'a> ZipSide<'a> {
             self.stuck = true;
             return false;
         }
-        match b.get(p..p + 16) {
-            Some(w) if unshared <= 16 => self.k[shared..shared + 16].copy_from_slice(w),
-            _ => self.k[shared..shared + unshared].copy_from_slice(&b[p..p + unshared]),
-        }
+        move_key(&mut self.k, shared, b, p, unshared);
         if us & F_TS != 0 {
             self.k[klen - 8..klen].copy_from_slice(&self.blk.ts);
         }

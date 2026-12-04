@@ -2915,6 +2915,8 @@ pub struct AggNode {
     /// The input a run of a plain aggregation read, for a rescan (ExecReScanAgg) to read
     /// again.
     spent: Option<BoxNode>,
+    /// `partial_run` refused this node's input (`partial_run`).
+    no_parts: std::cell::Cell<bool>,
     /// Whether its input was offered to `nodes::whole_scan` (once: the node it gave stays).
     whole_tried: std::cell::Cell<bool>,
 }
@@ -2936,6 +2938,7 @@ impl AggNode {
             split: std::cell::OnceCell::new(),
             stream: None,
             spent: None,
+            no_parts: std::cell::Cell::new(false),
             whole_tried: std::cell::Cell::new(false),
         }
     }
@@ -3172,6 +3175,18 @@ impl AggNode {
     /// every key and aggregate can be: kernels for the keys and arguments, exact
     /// aggregates without DISTINCT, ORDER BY, FILTER or direct arguments.
     fn partial_run(&self, input: &mut BoxNode, colls: &[Option<KeyNorm>], seq: bool, streamed: bool, ctx: &ExecCtx) -> Result<bool> {
+        // (Refused once, refused again: a rescanned input (a correlated SubPlan's, run per
+        // outer row: TPC-H q20's 8,332 runs) is the node that refused, its scan started. The
+        // keys and aggregates were compiled again for each run, 1.3% of q20.)
+        if self.no_parts.get() {
+            return Ok(false);
+        }
+        let r = self.partial_run_once(input, colls, seq, streamed, ctx)?;
+        self.no_parts.set(!r);
+        Ok(r)
+    }
+
+    fn partial_run_once(&self, input: &mut BoxNode, colls: &[Option<KeyNorm>], seq: bool, streamed: bool, ctx: &ExecCtx) -> Result<bool> {
         use super::kernel::compile;
         if ctx.instrumented() || self.split(ctx) {
             return Ok(false);

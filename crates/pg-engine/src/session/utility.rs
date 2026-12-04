@@ -952,7 +952,7 @@ impl Session {
         // EXPLAIN EXECUTE takes the plan EXECUTE would (and counts it); otherwise parameter
         // values make a custom plan, unless a generic one is asked for.
         let (bq, generic) = if prepared.is_some() {
-            let (bq, custom) = self.planned_as(&p, &q, &values, false)?;
+            let (bq, custom) = self.planned_as(&p, q, &values, false)?;
             (bq, !custom)
         } else {
             let generic = o.generic_plan
@@ -965,9 +965,9 @@ impl Session {
                     == Some("force_generic_plan");
             self.infer_params = o.generic_plan;
             let bq = if !generic && !values.is_empty() && !p.param_types.is_empty() {
-                self.bound_custom(&p, &q, &values, false)
+                self.bound_custom(&p, q, &values, false)
             } else {
-                self.bound_as(&p, &q, &values, declare)
+                self.bound_as(&p, q, &values, declare)
             };
             self.infer_params = false;
             (bq?, generic)
