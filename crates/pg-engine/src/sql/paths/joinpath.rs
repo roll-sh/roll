@@ -863,6 +863,8 @@ struct SearchMemo {
     ec_leaves: std::cell::RefCell<Option<Rc<hashbrown::HashMap<usize, (u32, Vec<u8>)>>>>,
     /// `query_keys`.
     qkeys: std::cell::RefCell<Option<Rc<[GKey]>>>,
+    /// By class: the leaves of each mergeable equality with a side in it (`merge_leaves`).
+    ec_merge: std::cell::RefCell<Option<Rc<hashbrown::HashMap<usize, Vec<u32>>>>>,
 }
 
 impl SearchMemo {
@@ -871,6 +873,7 @@ impl SearchMemo {
         self.sides.borrow_mut().clear();
         *self.ec_leaves.borrow_mut() = None;
         *self.qkeys.borrow_mut() = None;
+        *self.ec_merge.borrow_mut() = None;
         *self.members.borrow_mut() = None;
         self.crossing.borrow_mut().clear();
         self.sel.borrow_mut().clear();
@@ -1516,6 +1519,30 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
         let m = Rc::new(m);
         if on {
             *self.memo.ec_leaves.borrow_mut() = Some(m.clone());
+        }
+        m
+    }
+
+    /// By class: the relations (`Clause::leaves`) of each mergeable equality with a side in
+    /// the class, for pathkeys_useful_for_merging; made once while the search runs.
+    fn merge_leaves(&self) -> Rc<hashbrown::HashMap<usize, Vec<u32>>> {
+        let on = self.memo.on.get();
+        if on && let Some(m) = self.memo.ec_merge.borrow().as_ref() {
+            return m.clone();
+        }
+        let mut m: hashbrown::HashMap<usize, Vec<u32>> = hashbrown::HashMap::new();
+        for (i, c) in self.clauses.iter().enumerate() {
+            if !c.mergeable || c.eq.is_none() {
+                continue;
+            }
+            let (a, b) = self.clause_sides(i);
+            for ec in [a, b.filter(|_| b != a)].into_iter().flatten() {
+                m.entry(ec).or_default().push(c.leaves);
+            }
+        }
+        let m = Rc::new(m);
+        if on {
+            *self.memo.ec_merge.borrow_mut() = Some(m.clone());
         }
         m
     }
@@ -2224,18 +2251,7 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
     fn width_of(&self, set: u32) -> u32 {
         // (The columns each clause and PlaceHolderVar reads, once: every column of the set
         // asks about all of them.)
-        let fresh = || {
-            Rc::new(Reads {
-                clauses_of: Reads::by_column(self.clauses.iter().map(|c| c.expr.columns())),
-                phvs_of: Reads::by_column(self.phvs.iter().map(|p| p.expr.columns())),
-            })
-        };
-        // (While the search runs they stay as they are: made once.)
-        let reads = if self.memo.on.get() {
-            self.memo.reads.borrow_mut().get_or_insert_with(fresh).clone()
-        } else {
-            fresh()
-        };
+        let reads = self.reads_now();
         let reads = &*reads;
         let mut w = 0;
         for (l, leaf) in self.leaves.iter().enumerate() {
@@ -2262,7 +2278,28 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
     /// Column `g` is needed above relation `set`: by the group's consumers or a clause
     /// reaching outside the set (or a PlaceHolderVar evaluated above it).
     fn needed_above(&self, g: usize, set: u32) -> bool {
+        // (While the search runs, the clauses' reads are known: `width_of`.)
+        if self.memo.on.get() {
+            let reads = self.reads_now();
+            return self.needed_above_in(g, set, Some(&reads));
+        }
         self.needed_above_in(g, set, None)
+    }
+
+    /// The columns each clause and PlaceHolderVar reads, by column (while the search runs
+    /// they stay as they are: made once).
+    fn reads_now(&self) -> Rc<Reads> {
+        let fresh = || {
+            Rc::new(Reads {
+                clauses_of: Reads::by_column(self.clauses.iter().map(|c| c.expr.columns())),
+                phvs_of: Reads::by_column(self.phvs.iter().map(|p| p.expr.columns())),
+            })
+        };
+        if self.memo.on.get() {
+            self.memo.reads.borrow_mut().get_or_insert_with(fresh).clone()
+        } else {
+            fresh()
+        }
     }
 
     /// `needed_above`, with the columns the clauses and PlaceHolderVars read when known.
@@ -5407,17 +5444,13 @@ impl Search<'_, '_, '_> {
             .take_while(|(a, b)| a == b)
             .count();
         let mut merging = 0;
+        let merges = self.merge_leaves();
         for k in outer_keys {
             // (pathkeys_useful_for_merging: a class with members still to join, or a
             // mergeable clause between the rel and the rest on that class, as an outer
             // join's clause is.)
             let useful = mask(k.ec) & !set != 0
-                || self.clauses.iter().enumerate().any(|(i, c)| {
-                    c.mergeable && c.leaves & set != 0 && c.leaves & !set != 0 && c.eq.is_some() && {
-                        let (a, b) = self.clause_sides(i);
-                        a == Some(k.ec) || b == Some(k.ec)
-                    }
-                });
+                || merges.get(&k.ec).is_some_and(|ls| ls.iter().any(|&l| l & set != 0 && l & !set != 0));
             let right_desc = q.iter().find(|x| x.ec == k.ec).is_some_and(|x| x.desc);
             if !useful || k.desc != right_desc {
                 break;
@@ -5729,13 +5762,33 @@ impl Search<'_, '_, '_> {
         // Each of the outer side's cheapest_parameterized_paths with each of the inner
         // side's (a pair parameterized by relations outside the join only when those may
         // parameterize it: param_source_rels).
-        let opaths = self.cheapest_parameterized(outer);
-        let ipaths = self.cheapest_parameterized(inner);
-        for op in &opaths {
+        // (set_cheapest's cheapest_parameterized_paths of each side: the cheapest
+        // unparameterized path, then the parameterized ones; by place, the lists not copied.)
+        let on = self.rels[outer].param.len();
+        let inn = self.rels[inner].param.len();
+        let ot0 = cheapest_of(&self.rels[outer].paths, false).cloned();
+        let it0 = cheapest_of(&self.rels[inner].paths, false).cloned();
+        for oi in 0..=on {
+            let op = match oi {
+                0 => match &ot0 {
+                    Some(p) => p.clone(),
+                    None => continue,
+                },
+                _ => self.rels[outer].param[oi - 1].clone(),
+            };
+            let op = &op;
             if op.req & iset != 0 {
                 continue;
             }
-            for ip in &ipaths {
+            for ii in 0..=inn {
+                let ip = match ii {
+                    0 => match &it0 {
+                        Some(p) => p.clone(),
+                        None => continue,
+                    },
+                    _ => self.rels[inner].param[ii - 1].clone(),
+                };
+                let ip = &ip;
                 if ip.req & oset != 0 {
                     continue;
                 }
@@ -5769,16 +5822,6 @@ impl Search<'_, '_, '_> {
                     .then(a.total.total_cmp(&b.total))
             })
             .cloned()
-    }
-
-    /// set_cheapest's cheapest_parameterized_paths: the cheapest unparameterized path (if
-    /// any), then the cheapest path for each parameterization.
-    fn cheapest_parameterized(&self, r: usize) -> smallvec::SmallVec<[Rc<JP>; 8]> {
-        cheapest_of(&self.rels[r].paths, false)
-            .into_iter()
-            .chain(self.rels[r].param.iter())
-            .cloned()
-            .collect()
     }
 
     /// get_memoize_path: a Memoize over parameterized inner path `ip` (cached on the
