@@ -26179,6 +26179,49 @@ entries: their values are made from the key, so `run_rows` reads and copies each
 any of this round's code sees them. A fill that hands the probe the entry's key columns in
 place (`run_ios_ahead` reads nothing else) would leave the 85% it turns away uncopied.
 
+## Point selects in l0probe: the cold first read a cell of its own, autovacuum off; the row path's next items measured and dropped (agent 352)
+
+**What changed** (`tools/bench/l0probe.sh`; cand/a352-11; no engine code).
+
+- **The cold first read.** `none point` was the first read after the server's start on 3.2 M rows (scale 32,
+  the default cache). It read blocks from the files into the cache and decompressed them: ZSTD + HUF were 7.1% of
+  its profile, 0.0% in every later cell. So it ran ~37.4 k instructions a read against ~34.8 k warm, and wandered run
+  to run: the "noisy first point cell" of the earlier rounds' BENCH tables. Now the first L0P_SECS seconds of point
+  selects after the start are a cell of their own, `none point_cold` (ZSTD + HUF 18.6% of it, ~45-47 k a read).
+  Then L0P_WARM seconds (10) of point selects run unmeasured before `none`'s reads.
+- **Autovacuum off** on the pgbench tables and `fill`. After `l0_30`'s updates it ran inside the reads' window now and
+  then: `catalog::heapsim::Heap::prune_with` / `vacuum_frz` in that cell's profile, absent from the others. That made
+  the L0 point cell read ~34.8 k or ~38 k (38,558 in one run here; 37,753 in "Range reads, round 3"'s first pair).
+- The reads are `run` / `cell` functions now; the `R` lines are as before, with `point_cold` the only new cell.
+
+**Measured** (n39 = cand/a352-10's build, b40 = origin's `802e070bc`; lane B; four runs: one under `L0P_PROF`, then
+n39 / b40 / n39): `none point` 34,174 / 34,142 / 34,121 / 34,142 (before the change 36,822 to 37,847 in this round's
+runs); `l0_30 point` 34,793 / 34,809 / 34,863 / 34,787; `l0mem point` 34,908 to 34,974; `point_cold` 44,499 to 46,852
+(the cold cell, as noisy as before: it is the cache filling). The range cells read as before (1,000-row `none`
+1,728.3 k to 1,729.0 k for n39, against 1,728.5 k before the change); sums equal; no `prune_with` in any profile.
+
+**The row path's next items, measured and dropped** (no build).
+
+- **Derived index blocks mixed with another source's entries** (left by "Range reads, round 3"; a row at a time
+  there): under 1% in every gate state. l0probe under `L0P_PROF` on n39: `Block::read` + `RowBatch::push_copy`, the
+  row-at-a-time path such entries take, are at most 0.4% + 0.1% of every range read in none / `l0_30` / `l0mem`, and
+  `run_rows_derived` is 13.1-14.5% in all three (the index's entries go in runs with L0 files and the memtable too).
+  lsm-states b gained what a did with "Range reads, round 3" (-5.8%). The bulk script reads no index range (its
+  UPDATE / DELETE filter on `id % k`; the rest are sequential scans and writes).
+- **`next_raw_ref` on the point select**: 0.3% of it. The warm point select (~34.8 k instructions) spends ~12% in
+  storage (`Block::seek` 5.5%, `SstReader::find_block` 4.0%, `point::file_get` 1.4%, `block_with` 0.8%,
+  `Block::read` 0.6%, `l0_30`); the rest is the session and the protocol (`pgstat::report` 2.8%, `Session::run_query`
+  2.2%, `TxnState`'s drop 1.7%, `finish_txn` 1.6%, `message_loop` 1.6%, `dispatch` 1.5%, mimalloc ~3.5%).
+- **Files searched without the key**: uprobes on n39 over each point cell (`l0probe.sh` counting them, a local copy).
+  A point select makes 2.0 `find_block`, 2.0 `Block::seek`, 2.0 `block_with`, 1.0 `Store::get_with`; `file_get` 1.0
+  with nothing above the last level, 1.99 with the L0 files (`l0_30`: 336,597 for 168,985 reads), but `find_block`
+  only 2.008: the L0 file holds the accounts' key range, and its filter turns the lookup away before a block search.
+  The whole L0 cost is 34,127 -> 34,794 (+2.0%), the filter's probe and the overlay; no file is searched that a skip
+  could save.
+
+**Left.** The point select's storage is already its fast forms (`find_block` over 8-byte words in two levels,
+`seek_from` comparing tails); the rest of the cell is the session's per-statement work, outside storage.
+
 ## Range reads, round 3: a block run takes an index's derived entries (agent 352)
 
 BENCH "Range reads, round 3" has the tables. The clean state's range read (`tools/bench/l0probe.sh`, manifest
