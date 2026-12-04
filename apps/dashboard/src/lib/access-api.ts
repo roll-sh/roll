@@ -289,7 +289,7 @@ export type Activity = {
 export type Alert = {
   seq: number;
   at: number;
-  kind: "tool_failing" | "decoy_used" | "token_revoked" | "secret_revoked" | "checkup_finding" | "review_due" | "suspended" | string;
+  kind: "tool_failing" | "decoy_used" | "token_revoked" | "secret_revoked" | "checkup_finding" | "review_due" | "suspended" | "unusual" | string;
   tool?: string;
   calls?: number;
   failed?: number;
@@ -313,6 +313,9 @@ export type Alert = {
   title?: string;
   text?: string;
   description?: string | null;
+  /** unusual: what was new (a product, an action, an upstream tool) or a spike, and whether it asked. */
+  unusual?: "product" | "action" | "tool" | "spike";
+  asks?: boolean;
 };
 
 /** An alert in one sentence, and the token it's about (for a link), if any. */
@@ -333,6 +336,8 @@ export function describeAlert(a: Alert): { text: string; grant: string | null } 
       return { text: `"${a.name}" is due for its access review: confirm it still needs what it has${a.suspends_at ? `, by ${new Date(a.suspends_at).toISOString().slice(0, 10)}` : ""}, or it's suspended.`, grant };
     case "suspended":
       return { text: `"${a.name}" was suspended: ${SUSPENDED_WHY[a.why as Suspension["why"]] ?? a.why}.`, grant };
+    case "unusual":
+      return { text: `"${a.name}" did something unusual for it: ${a.why}${a.asks ? ", so it asked a person" : ""}.`, grant };
     case "agent_feedback":
       return { text: `Feedback from ${a.connection ? `"${a.connection}"` : "an agent"}${a.tool ? ` on ${a.tool}` : ""}: ${a.title} — ${a.text}${a.description ? ` (expected: ${a.description})` : ""}`, grant };
     default:
@@ -388,7 +393,7 @@ export interface Tightened {
 /** A proposed change a what-if replays (`POST /v1/access/simulate`): a token's new rules, the policy's guardrails, agents' asks or flow guard, or an upstream tool's pin. */
 export type SimulateChange =
   | { token: string; rules: Rule[] }
-  | { policy: { never?: Never[]; agents_ask?: AskRule[]; flow_guard?: FlowGuard } }
+  | { policy: { never?: Never[]; agents_ask?: AskRule[]; flow_guard?: FlowGuard; unusual?: Unusual } }
   | { upstream: { id: string; tool: string; action?: Action; constraints?: boolean } };
 
 /** One recent request whose decision the change would change; `may`: it turns on what the audit log didn't keep (a body, a path's environment, a call's arguments). Never a value. */
@@ -450,8 +455,8 @@ export function rememberChoices(a: Pick<Approval, "product" | "scope_path">): ty
 }
 
 /** Whether approving it can be remembered: it's about one resource, and roll's policy doesn't ask several people for it. */
-export const rememberable = (a: Pick<Approval, "resource" | "gates"> & { method?: string; args?: unknown; product?: string; scope_path?: string | null; scope_key?: string | null; route?: string; flow?: string }) =>
-  Boolean(a.resource && !a.resource.startsWith("new in ")) && !a.gates?.length && !accessRequest(a) && !elevationRequest(a) && !clientChange(a) && !lendsWholeEnvironment(a) && !a.flow;
+export const rememberable = (a: Pick<Approval, "resource" | "gates"> & { method?: string; args?: unknown; product?: string; scope_path?: string | null; scope_key?: string | null; route?: string; flow?: string; unusual?: string }) =>
+  Boolean(a.resource && !a.resource.startsWith("new in ")) && !a.gates?.length && !accessRequest(a) && !elevationRequest(a) && !clientChange(a) && !lendsWholeEnvironment(a) && !a.flow && !a.unusual;
 
 /** A person's time-boxed elevation (method `ELEVATE`, docs/members-v1-1.md): its role, length and reason. Never remembered. */
 export function elevationRequest(a: { method?: string; args?: unknown }): { role: string; for: string; reason: string } | null {
@@ -548,6 +553,8 @@ export interface Approval {
   also?: Rule | null;
   /** The flow guard asked (its rules allow it), and why: approving lets that destination through for an hour, and it can't be remembered. */
   flow?: string;
+  /** Asked because it's unusual for its token (its rules allow it), and why: approving lets it through for the rest of the day, and it can't be remembered. */
+  unusual?: string;
   id: string;
   grant_id: string;
   grant_name: string;
@@ -755,6 +762,11 @@ export interface Policy {
    * text and private data in the last hour, asks a person ("ask", left out), is refused, or goes on.
    */
   flow_guard?: FlowGuard;
+  /**
+   * Unusual behaviour: a token's first use in 30 days of a product, an action or an upstream tool,
+   * or a spike against its own month, is an alert ("alert", left out), and asks a person first ("ask").
+   */
+  unusual?: Unusual;
   /** Guardrails: what nobody may do, whatever their token or role allows (only the operator's own token passes). */
   never?: Never[];
   /** Admins pass the guardrails too (off: they bind admins). Only the operator's own token turns it on. */
@@ -794,6 +806,7 @@ export function describeNever(n: Never): string {
 }
 
 export type FlowGuard = "ask" | "refuse" | "off";
+export type Unusual = "alert" | "ask";
 
 /** One of the policy's `agents_ask`: a product (or "*"), its actions and environments (all when left out). */
 export interface AskRule {
