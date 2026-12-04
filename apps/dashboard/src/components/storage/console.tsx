@@ -26,7 +26,7 @@ import {
   type StorageAccount,
 } from "@/lib/storage-session";
 import { AppShell } from "../app-shell";
-import { useMarkState } from "../mark-state";
+import { useMarkActions } from "../mark-state";
 import { btn, EmptyPanel, ErrorNote, input, panel, primary } from "../ui";
 import { Field } from "./shared";
 
@@ -206,7 +206,7 @@ export function StorageSignIn() {
   const navigate = useNavigate();
   const session = useConsoleSession();
   const ended = useSyncExternalStore(subscribe, sessionEnded, () => false);
-  const { setState, play } = useMarkState();
+  const { setState, play } = useMarkActions();
   const [account, setAccountField] = useState("");
   const [user, setUser] = useState("");
   const [password, setPassword] = useState("");

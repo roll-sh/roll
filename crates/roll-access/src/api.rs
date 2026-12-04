@@ -559,7 +559,12 @@ pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<Vec<Value>> {
         } else {
             false
         };
-        let machine = machines.get(&g.id).map(|c| crate::checkup::Machine { secret: !c.signs_with_key && c.trusts.is_none(), last_sign_in: c.last_sign_in });
+        let machine = machines.get(&g.id).map(|c| crate::checkup::Machine {
+            secret: !c.signs_with_key && c.trusts.is_none(),
+            last_sign_in: c.last_sign_in,
+            // The rule a sign-in meets (client_credentials.rs), never a copy of it.
+            refused: c.trusts.as_ref().and_then(|i| roll_oidc::check_identity(&i.issuer, &i.subject, &i.claims).err()),
+        });
         // A sponsored grant past its review's due date (the policy's `reviews`).
         let review_due = policy.reviews.as_ref().is_some_and(|r| g.sponsor.is_some() && g.sponsorable() && now >= crate::store::review_due_at(&g, r.every_ms(), r.since.unwrap_or(0)));
         let seen = crate::checkup::Seen { networks: counts.get(&g.id).copied().unwrap_or(0), narrower, machine, review_due };

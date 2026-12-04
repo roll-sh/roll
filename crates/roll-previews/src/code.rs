@@ -157,9 +157,11 @@ impl CodeSource {
         Arc::new(CodeSource { code, nudge, specs: Mutex::new(HashMap::new()), work_changed, repos_changed, pushes })
     }
 
+    /// The repo a project's canvas (or a preview's record) names, renamed since or not: the canvas
+    /// keeps the name it was given ([`Code::find_repo_following`]).
     fn repo(&self, full: &str) -> anyhow::Result<RepoRow> {
         let (owner, name) = full.split_once('/').ok_or_else(|| anyhow::anyhow!("{full:?} isn't owner/name"))?;
-        Ok(self.code.find_repo(owner, name)?)
+        Ok(self.code.find_repo_following(owner, name)?)
     }
 
     /// A project's own event (`kind`: `budget`, `masking`) as `{<kind>: data, dashboard_url}`,
@@ -346,6 +348,7 @@ impl CodeSource {
                 }),
                 visual_change: p.visual_change.as_ref().map(|v| code_control::model::PreviewVisualChange { since: v.since.clone(), percent: v.percent, phone_percent: v.phone_percent }),
                 browser_checks_rule: p.browser_checks_rule.clone(),
+                browser_checks_read: p.browser_checks_read,
                 open_notes: match s.notes {
                     crate::settings::NotesRule::Off => None,
                     rule => p.open_notes.map(|(open, outside)| code_control::model::PreviewOpenNotes { required: rule == crate::settings::NotesRule::Required, open, outside }),
@@ -439,7 +442,9 @@ impl Source for CodeSource {
         let mut out = Vec::new();
         for state in [ChangeState::Open, ChangeState::Queued, ChangeState::Conflict] {
             for c in self.code.db.changes(&r.id, Some(state), 1000)? {
-                out.push(self.info(&r, &c));
+                // By the name it was asked by (the canvas's, a renamed repo's old one): the
+                // project's previews are matched to its canvas by it.
+                out.push(ChangeInfo { repo: repo.to_string(), ..self.info(&r, &c) });
             }
         }
         Ok(out)
@@ -643,6 +648,10 @@ impl Source for CodeSource {
 
     async fn hold(&self, project: &str, repos: &[String], rules: &[String]) -> anyhow::Result<()> {
         Ok(self.code.report_preview_rules(project, repos, rules)?)
+    }
+
+    async fn left_out(&self, project: &str, change: &str, left: Option<(&str, &str)>) -> anyhow::Result<()> {
+        Ok(self.code.report_left_out(change, project, left)?)
     }
 
     async fn held_projects(&self) -> anyhow::Result<Vec<String>> {

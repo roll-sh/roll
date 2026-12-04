@@ -2787,6 +2787,7 @@ mod tests {
                 credentials: &credentials,
                 aws: aws.as_ref(),
                 cloud_token: None,
+                owned: &Default::default(),
             };
             t.push(&target, &p)
         })
@@ -3266,7 +3267,7 @@ mod tests {
                 let values = BTreeMap::from([("THEIRS".to_string(), Value::new("v-123".to_string()))]);
                 let creds = BTreeMap::from([("AZURE_SECRET".to_string(), Value::new("fake-client-secret".to_string()))]);
                 let changed = vec!["THEIRS".to_string()];
-                let p = Push { sync: "syn_1", project: "prj_1", resources: &BTreeSet::new(), environment: "production", path: "/", digest: "d", at: 0, values: &values, changed: &changed, removed: &[], secret: None, credentials: &creds, aws: None, cloud_token: None };
+                let p = Push { sync: "syn_1", project: "prj_1", resources: &BTreeSet::new(), environment: "production", path: "/", digest: "d", at: 0, values: &values, changed: &changed, removed: &[], secret: None, credentials: &creds, aws: None, cloud_token: None, owned: &Default::default() };
                 AzureAppConfig(guarded(&base)).push(&t, &p)
             }
         })

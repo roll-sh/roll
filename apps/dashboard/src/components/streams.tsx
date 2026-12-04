@@ -19,7 +19,7 @@ import { operatorHeaders } from "@/lib/code-token";
 import { streamSse } from "@/lib/sse";
 import { AppShell } from "./app-shell";
 import { Connecting, pressable } from "./ui";
-import { useMarkState } from "./mark-state";
+import { useMarkActions } from "./mark-state";
 import { confirmAction } from "@/components/confirm-dialog";
 
 const POLL_MS = 2500;
@@ -79,7 +79,7 @@ function pickStream(list: StreamInfo[] | null, id: string | null) {
 }
 
 export function Streams() {
-  const { play, setState } = useMarkState();
+  const { play, setState } = useMarkActions();
   const [info, setInfo] = useState<KafkaInfo | null>(null);
   const [offline, setOffline] = useState(false);
   const [list, setList] = useState<StreamInfo[] | null>(null);
@@ -546,7 +546,7 @@ function ConnectPanel({ detail, busy, run, onSecret }: { detail: StreamDetail; b
 }
 
 function TopicView({ streamId, name, busy, run }: { streamId: string; name: string; busy: string | null; run: Run }) {
-  const { play } = useMarkState();
+  const { play } = useMarkActions();
   const [topic, setTopic] = useState<TopicDetail | null>(null);
   const [records, setRecords] = useState<StreamRecord[]>([]);
   const [live, setLive] = useState(true);

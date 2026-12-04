@@ -431,7 +431,7 @@ fn item_lists<'a>(v: &'a mut Value, items: Option<&str>, id_field: &str) -> Vec<
         (None, Value::Object(o)) => o
             .values_mut()
             .filter_map(|x| match x {
-                Value::Array(l) if l.iter().any(|i| i.get(id_field).is_some()) => Some(l),
+                Value::Array(l) if l.iter().any(|i| catalog::list_item_id(i, id_field).is_some()) => Some(l),
                 _ => None,
             })
             .collect(),
@@ -2446,7 +2446,7 @@ async fn post_process(
             // the credentials of only the ones it may reveal. Projects' trust is read once.
             let memo = std::cell::RefCell::new(crate::TrustMemo::default());
             let resource = |item: &Value| {
-                let id = item.get(id_field).and_then(Value::as_str)?;
+                let id = catalog::list_item_id(item, id_field).and_then(Value::as_str)?;
                 let named = prefix.as_ref().map(|p| format!("{p}/{id}"));
                 let id = named.as_deref().unwrap_or(id);
                 // A project is listed to a grant that reaches any part of it (a rule limited to its
