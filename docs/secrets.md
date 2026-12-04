@@ -5900,7 +5900,11 @@ with no keys left, a new restore takes the project over. In order:
    `made` and stamps are its claim, never roll's record, so its first push sends every key, a
    GitHub sync touches only names it creates again (its old ones show as not synced, "…exists and
    roll didn't make it", until they're deleted on GitHub), and names the archive's sync had pushed
-   that the folder no longer has stay at the target. An admin enables or resumes each
+   that the folder no longer has stay at the target. A certificate sync comes back with no
+   `remote_id` either: a restore takes only `admin`, not `reveal`, so a forged archive's id would
+   point the folder's own credential at any certificate it reaches (another team's) to replace or
+   delete. Its first push after resuming imports a new certificate; the old one stays at the target
+   until someone removes it or it expires. Nothing an archive carries grants authority. An admin enables or resumes each
    (`PATCH …/identities/{id}`, `PATCH …/syncs/{id}`) and becomes its maker then, so a restored
    workload acts only at the rights of a person who chose to turn it on. Enabling any identity runs
    the same checks again, so one written before a rule existed stays off. A machine identity comes

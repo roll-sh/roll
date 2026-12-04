@@ -7575,15 +7575,28 @@ async fn a_project_backs_up_sealed_to_a_key_and_restores_into_another() {
     // restored sync makes no such claim, so the token stays theirs once it's resumed.
     archive["syncs"][0]["columns"]["made"] = json!("[\"NPM_TOKEN\"]");
     archive["syncs"][0]["columns"]["state"] = json!("{\"NPM_TOKEN\":\"fake-stamp\"}");
+    // And a certificate sync naming a certificate to replace (another team's, say): it isn't kept.
+    let mut cert_sync = archive["syncs"][0].clone();
+    cert_sync["id"] = json!("syn_fakecert");
+    for (column, v) in [("kind", json!("fake-cert")), ("keys", json!("[\"TLS_CERT\"]")), ("prefix", json!("")), ("remote_id", json!("arn:fake:other-team"))] {
+        cert_sync["columns"][column] = v;
+    }
+    archive["syncs"].as_array_mut().unwrap().push(cert_sync);
 
     let (_, other) = api.call(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "restored" }))).await;
     let to = |p: &str| format!("/v1/secrets/projects/{}{p}", other["id"].as_str().unwrap());
     let r = api.ok(Method::POST, &to("/restore"), Some(archive.clone())).await;
-    assert_eq!((r["secrets"].as_u64(), r["registrations"].as_u64(), r["identities"].as_u64(), r["syncs"].as_u64()), (Some(3), Some(1), Some(1), Some(1)), "{r}");
+    assert_eq!((r["secrets"].as_u64(), r["registrations"].as_u64(), r["identities"].as_u64(), r["syncs"].as_u64()), (Some(3), Some(1), Some(1), Some(2)), "{r}");
     let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert!(warnings.len() == 2 && warnings.iter().any(|w| w.contains("any-repo") && w.contains("signs for everyone")), "{r}");
+    let restored_sync = |kind: &'static str| {
+        let to = &to;
+        let api = &api;
+        async move { api.ok(Method::GET, &to("/syncs"), None).await["syncs"].as_array().unwrap().iter().find(|s| s["kind"] == kind).unwrap().clone() }
+    };
+    assert_eq!(restored_sync("fake-cert").await["remote_id"], Value::Null, "no certificate to replace");
     assert!(warnings.iter().any(|w| w.contains("racks: its machines don't come back") && w.contains("new bootstrap token (1 was live at the backup)")), "{r}");
-    let sid = api.ok(Method::GET, &to("/syncs"), None).await["syncs"][0]["id"].as_str().unwrap().to_string();
+    let sid = restored_sync("fake").await["id"].as_str().unwrap().to_string();
     for (key, value) in [("PLATFORM_TOKEN", "fake-platform-token"), ("NPM_TOKEN", "fake-npm-token")] {
         api.ok(Method::PUT, &to(&format!("/environments/staging/secrets/{key}")), Some(json!({ "value": value }))).await;
     }
@@ -7592,7 +7605,7 @@ async fn a_project_backs_up_sealed_to_a_key_and_restores_into_another() {
     api.secrets.sweep().unwrap();
     let pushed: Vec<Pushed> = api.sync.pushes.lock().unwrap()[before..].to_vec();
     assert!(!pushed.is_empty() && pushed.iter().all(|p| !p.0.contains_key("NPM_TOKEN")), "resumed, and never the owner's: {pushed:?}");
-    let s = api.ok(Method::GET, &to("/syncs"), None).await["syncs"][0].clone();
+    let s = restored_sync("fake").await;
     assert!(s["error"].as_str().unwrap().contains("NPM_TOKEN: a secret of that name exists and roll didn't make it"), "{s}");
     // The CA came back with its key, under the restorer: a certificate issued after the restore
     // chains to the same CA certificate.

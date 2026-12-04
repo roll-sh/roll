@@ -837,13 +837,16 @@ impl Secrets {
                 }
                 let why = if r.without_credential { crate::syncs::NO_CREDENTIAL } else { RESTORED };
                 let id = names::new_id(SYNCS.prefix, SYNCS.len);
-                // No names: what it made at its target and pushed there (`made`, the stamps an older
-                // sync's count as made) is an archive's claim, and a project admin writes the
-                // archive. A GitHub sync then touches only names it makes again (syncs.rs, `Owned`).
+                // Nothing at its target: what it made and pushed there (`made`, the stamps an older
+                // sync's count as made) and the certificate it replaces (`remote_id`) are an
+                // archive's claim, and an admin who can't read the folder's credential writes the
+                // archive. A GitHub sync then touches only names it makes again (syncs.rs,
+                // `Owned`), and a certificate sync imports a new certificate.
                 let extra = [
                     ("env_id", Cell::Text(env.id)),
                     ("made", Cell::Text("[]".into())),
                     ("state", Cell::Text("{}".into())),
+                    ("remote_id", Cell::Null),
                     ("status", Cell::Text("pending".into())),
                     ("running_until", Cell::Int(0)),
                     ("retry_at", Cell::Int(0)),
