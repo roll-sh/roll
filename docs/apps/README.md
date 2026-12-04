@@ -334,6 +334,9 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
       `roll-link-<port>` relay isn't on a build's network), and still isn't.
     - The remote build cache reaches a build only at a public `ROLL_APPS_OTLP_URL` on 443 or 80.
       The loopback default never reached one.
+    - With the layer cache on, the build network has its relay to this node's S3 listener
+      ("A layer cache every node reads"), so a step reaches roll storage's S3 API there. It
+      answers only signed requests, and no step holds a session.
     - Docker without egress proxies (a remote daemon, macOS, `ROLL_APPS_LINK_RELAY=0`) builds on
       the daemon's BuildKit as before. rolld warns at start, and it can't build a closed
       environment.
@@ -423,6 +426,54 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   are), shared by the services that build from it, each node metering the services it owns, each
   hour once (marked in the same write, so a restart or a takeover never counts it twice).
   `api.rs::builds_share_a_remote_cache_for_turborepo_and_nx`.
+- **A layer cache every node reads** (Railway's and Render's shared build caches, Cloud Build's
+  cache; `layer_cache.rs`): a Docker build reads and writes its project's BuildKit layers in roll
+  storage (`--cache-from` and `--cache-to type=s3,mode=max`). A project's first build on another
+  node, after a takeover or on a builder made again then starts from what its builds made on any
+  node. `ROLL_APPS_BUILD_LAYERS` decides: `auto` (the default) turns it on for a fleet whose nodes
+  run roll storage, `remote` turns it on whenever this node runs storage, and `local` turns it
+  off. A single node keeps only its builders' own caches, as before. CodeBuild already shares its
+  layers in the service's registry.
+  - **Where the layers are**: in one bucket roll owns, `roll-apps-build-layers`, in the
+    operator's account. It's made once; a tenant's bucket of that name is never used. Each
+    project has its own prefix (`<project>/blobs/`, `<project>/manifests/`) and never shares
+    layers with another project, so a poisoned layer can't reach another tenant. A build reads
+    its environment's manifest, then its service's. A lasting environment's build writes both; a
+    preview's writes only its own.
+  - **Who can read them**: each build gets its own session from roll storage's role sessions. The
+    role, `roll-apps-build-layers`, can write that bucket only. A session policy narrows each
+    session to its project's prefix: read, write, multipart uploads, and listing under the
+    prefix (so a missing layer is a 404, not a 403). The session lasts the node's build timeout
+    plus 15 minutes. BuildKit reads it from a 0600 AWS credentials file in the builder's
+    container, written through `docker exec`'s stdin before each build. The CLI reads no AWS
+    credentials of its own (buildx would add them to the cache's attributes). So the session is
+    never in argv, a build argument, a log or those attributes: BuildKit keeps the attributes in
+    every build's history (`history.db`), where the first version's session turned up. A closed
+    environment's build (a fork's) gets no session: its code would write layers that trusted
+    builds run, and could read what trusted builds made with their secrets.
+  - **How a build reaches them**: the builders' network has no route out. The endpoint is this
+    node's S3 listener on loopback. A relay on the build network answers for it
+    (`roll-layers-<home>`, one per rolld, through a link's socket as links reach loopback), and
+    BuildKit dials the relay directly (`NO_PROXY`), not through the proxy. A public endpoint
+    would go through the proxy.
+  - **Bounds**: once an hour, on the node that owns the project's first service:
+    1. What no build wrote or touched for a week goes. BuildKit touches every layer it exports.
+    2. Past 5 GiB (the local cache's bound), everything older than two hours before the newest
+       manifest goes.
+    3. If that's still too much, the whole prefix goes.
+
+    Manifests go before layers, so a build never reads a manifest whose layers are gone. A
+    project's prefix goes with its last service (purged or moved away), through storage's own
+    delete path, and the hourly pass empties the prefix of any project with no service left.
+    What a cache holds is metered hourly as `stored_gb_hours` (`layers`), shared by the
+    project's services.
+  - BuildKit's S3 cache works with roll storage as it is: path-style requests, SigV4 with a
+    session token, HEAD, multipart uploads and its touch of what exists. Nothing was missing, so
+    no registry fallback was needed.
+
+  `api.rs::a_layer_caches_session_reaches_only_its_own_projects_prefix`,
+  `api.rs::a_closed_build_never_gets_the_layer_cache`,
+  `docker.rs::a_fresh_builder_reads_the_projects_layers_from_roll_storage`.
 - **Next.js across instances and after sleep** (Vercel's ISR and Data Cache, OpenNext's on
   Netlify): a Next 16 server's generated image gets roll's adapter in `/opt/roll-next` and
   `NEXT_ADAPTER_PATH` in every stage (`apps_build::next_cache`; Next runs an adapter's
@@ -2030,7 +2081,7 @@ The product name is `apps`; the actions are `read`, `write`, `deploy`, `delete`,
   | memory | $0.000004 per GB-second resident ($10.4 per GB-month) |
   | egress | $0.05 per GB |
   | builds | $0.005 per build minute (×2 medium, ×4 large on the fleet) |
-  | stored | $0.10 per GB-month: logs past a week (an environment keeping them 30 or 90 days) and build and Next.js caches, metered hourly as `stored_gb_hours` |
+  | stored | $0.10 per GB-month: logs past a week (an environment keeping them 30 or 90 days) and build, layer and Next.js caches, metered hourly as `stored_gb_hours` |
   | requests | free |
 
   An idle service costs $0.00: it is stopped, and a stopped instance meters nothing. A
@@ -6782,6 +6833,22 @@ row is `roll up` of a two-file Node app against a real rolld, timed with curl ov
   took 6.06 ms each cold and 2.10 ms cached, median of five alternating pairs, 61–71% faster in
   all five. Against a real pg-control, resolving a link is a network call, so the saving is
   larger.
+- **A layer cache every node reads** (`docker.rs::a_fresh_builder_reads_the_projects_layers_from_roll_storage`,
+  real Docker, debug build, roll storage in process, ai-server at load 32–38, two runs,
+  2026-12-04). A python:3.13-slim app with one `pip install`, built first on a new builder (a
+  new node):
+
+  | Cache | Run 1 | Run 2 |
+  | --- | --- | --- |
+  | none | 16.5 s | 12.2 s |
+  | writing it, empty | 15.0 s | 13.7 s |
+  | warm in roll storage | 5.8 s | 5.7 s |
+  | again on that builder | 1.9 s | 1.9 s |
+
+  The warm build was 2.1–2.8× faster. Its base image's layers came from roll storage too, not
+  from Docker Hub. Writing the cache (48 MB) cost no more than the spread between runs. A run of
+  the first version, which handed the session over differently, measured 20.9, 20.3, 9.4 and
+  1.9 s at load 37–47.
 
 ## Builds in detail (apps-build)
 

@@ -12561,3 +12561,26 @@ async fn a_layer_caches_session_reaches_only_its_own_projects_prefix() {
     assert_eq!(cache.objects("prj_b").await.unwrap().iter().map(|o| o.key.as_str()).collect::<Vec<_>>(), ["prj_b/manifests/svc_b"]);
     assert_eq!(cache.projects().await.unwrap(), ["prj_b"]);
 }
+
+/// With the layer cache on (`layer_cache`), an open environment's build reads and writes its
+/// project's layers (a preview only its own manifest); a closed one's (a fork's) gets none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_build_never_gets_the_layer_cache() {
+    let w = world().await;
+    let st = storage::start().await;
+    w.apps.set_layer_cache(apps_control::layer_cache::LayerCache::new(st.control(), st.s3.clone()));
+    let (st_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    assert_eq!(st_, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let prefix = format!("{}/", w.project);
+    assert_eq!(w.fake.build_layers.lock().last().cloned().flatten(), Some((prefix, vec![format!("{id}.production"), id.clone()])));
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    assert_eq!(call(&w.api, "PUT", &env, Some(json!({"egress": {"mode": "roll"}}))).await.0, StatusCode::OK);
+    // Built again (not the same inputs' image reused), on its project's closed network.
+    let (st_, d) = call(&w.api, "POST", &format!("{env}/deploys"), Some(json!({"closed": true, "no_cache": true}))).await;
+    assert_eq!(st_, StatusCode::ACCEPTED, "{d}");
+    settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
+    assert_eq!(w.fake.build_networks.lock().last().cloned().flatten(), Some(format!("roll-apps-build-{}", w.project.strip_prefix("prj_").unwrap_or(&w.project))));
+    assert_eq!(w.fake.build_layers.lock().last().cloned(), Some(None), "a closed build reads and writes no layers of the project's");
+}
