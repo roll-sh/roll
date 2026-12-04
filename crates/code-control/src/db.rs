@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS checks (
     started_at INTEGER,
     finished_at INTEGER,
     decision TEXT,
+    diagnosis TEXT,
     PRIMARY KEY (change_id, name)
 );
 CREATE TABLE IF NOT EXISTS work_items (
@@ -369,7 +370,7 @@ fn json(v: &impl serde::Serialize) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "null".into())
 }
 
-/// A `checks` row: `name, status, source, url, summary, started_at, finished_at, decision`.
+/// A `checks` row: `name, status, source, url, summary, started_at, finished_at, decision, diagnosis`.
 fn check_row(r: &Row<'_>) -> code_sql::Result<Check> {
     Ok(Check {
         name: r.get(0)?,
@@ -380,6 +381,7 @@ fn check_row(r: &Row<'_>) -> code_sql::Result<Check> {
         started_at: r.get(5)?,
         finished_at: r.get(6)?,
         decision: r.get::<_, Option<String>>(7)?.and_then(|d| serde_json::from_str(&d).ok()),
+        diagnosis: r.get::<_, Option<String>>(8)?.and_then(|d| serde_json::from_str(&d).ok()),
     })
 }
 
@@ -487,6 +489,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("review_apps", "url_sealed", "INTEGER NOT NULL DEFAULT 0"),
     // Databases from before roll CI said what it decided for a check.
     ("checks", "decision", "TEXT"),
+    ("checks", "diagnosis", "TEXT"),
     // Databases from before an owner's provider key could be a roll secrets reference.
     ("owner_review_providers", "key_ref", "TEXT"),
     ("owner_review_providers", "key_maker", "TEXT"),
@@ -1081,7 +1084,7 @@ impl Db {
 
     pub fn checks(&self, change_id: &str) -> Result<Vec<Check>> {
         Ok(self.sql.query(
-            "SELECT name, status, source, url, summary, started_at, finished_at, decision FROM checks WHERE change_id = ? ORDER BY name",
+            "SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM checks WHERE change_id = ? ORDER BY name",
             [change_id],
             check_row,
         )?)
@@ -1106,19 +1109,42 @@ impl Db {
                 "INSERT INTO checks (change_id, name, status, source, url, summary, started_at, finished_at, decision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (change_id, name) DO UPDATE SET status = excluded.status, source = excluded.source, \
                  url = COALESCE(excluded.url, checks.url), summary = COALESCE(excluded.summary, checks.summary), \
-                 started_at = COALESCE(checks.started_at, excluded.started_at), finished_at = excluded.finished_at, decision = excluded.decision",
+                 started_at = COALESCE(checks.started_at, excluded.started_at), finished_at = excluded.finished_at, decision = excluded.decision, \
+                 diagnosis = NULL",
                 params![change_id, ch.name, ch.status.as_str(), ch.source, ch.url, ch.summary, ch.started_at, ch.finished_at, decision],
             )?;
             let mut p = crate::webhooks::Promises::default();
             if let Some((_, repo)) = &current {
                 let row = c.query_row(
-                    "SELECT name, status, source, url, summary, started_at, finished_at, decision FROM checks WHERE change_id = ? AND name = ?",
+                    "SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM checks WHERE change_id = ? AND name = ?",
                     params![change_id, ch.name],
                     check_row,
                 )?;
                 p.promise(c, repo, "check", change_id, Some(&json!({ "change": change_id, "check": row })))?;
                 p.promise(c, repo, "change", change_id, None)?;
             }
+            Ok(Some(p))
+        })
+    }
+
+    /// Keep a model's read of a failed check, while the change is still at `head` and the check
+    /// still failed there: promises the `check` event. `None` when it moved on.
+    pub fn set_check_diagnosis(&self, change_id: &str, head: &str, name: &str, d: &crate::model::Diagnosis) -> Result<Option<crate::webhooks::Promises>> {
+        let text = serde_json::to_string(d).unwrap_or_default();
+        self.write(|c| {
+            let repo: Option<String> = c.query_row("SELECT repo_id FROM changes WHERE id = ? AND head = ?", params![change_id, head], |r| r.get(0)).optional()?;
+            let Some(repo) = repo else { return Ok(None) };
+            let n = c.execute("UPDATE checks SET diagnosis = ? WHERE change_id = ? AND name = ? AND status = 'failure'", params![text, change_id, name])?;
+            if n == 0 {
+                return Ok(None);
+            }
+            let row = c.query_row(
+                "SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM checks WHERE change_id = ? AND name = ?",
+                params![change_id, name],
+                check_row,
+            )?;
+            let mut p = crate::webhooks::Promises::default();
+            p.promise(c, &repo, "check", change_id, Some(&json!({ "change": change_id, "check": row })))?;
             Ok(Some(p))
         })
     }

@@ -20,6 +20,7 @@
 //! - The tree is checked out only when something runs: a head whose checks are all settled
 //!   (a landed batch's tree, a docs-only change) costs a few metadata reads.
 
+mod assist;
 pub mod history;
 mod store;
 
@@ -112,6 +113,8 @@ struct Shared<'a> {
     report: &'a (dyn Fn(&Check) + Sync),
     /// The prefixes a change touches, for its checks' history.
     prefixes: &'a [String],
+    /// Each check's table in the tree's roll.toml (for a failure's diagnosis).
+    specs: &'a BTreeMap<String, String>,
     counters: parking_lot::Mutex<Counters>,
 }
 
@@ -172,11 +175,23 @@ fn finished(name: &str, status: CheckStatus, decision: Decision) -> Check {
         started_at: Some(t),
         finished_at: Some(t),
         decision: Some(decision),
+        diagnosis: None,
     }
 }
 
 fn queued(name: &str, decision: Decision) -> Check {
-    Check { name: name.into(), status: CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: Some(decision) }
+    Check { name: name.into(), status: CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: Some(decision), diagnosis: None }
+}
+
+/// The largest `roll.toml` read (as the runner's parser).
+const ROLL_TOML_BYTES: u64 = 64 << 10;
+
+/// A tree's `roll.toml`, as the store holds it.
+pub enum RollTomlAt {
+    None,
+    Text(String),
+    /// Not a regular file, or too big to be one roll reads.
+    Unreadable,
 }
 
 fn decision(kind: DecisionKind, reason: String) -> Decision {
@@ -184,16 +199,28 @@ fn decision(kind: DecisionKind, reason: String) -> Decision {
 }
 
 impl Code {
+    /// `cs`'s `roll.toml`, its size checked before it's read: a pushed tree is hostile.
+    pub async fn roll_toml_at(&self, repo: &str, cs: &ChangesetId) -> anyhow::Result<RollTomlAt> {
+        let Some(e) = self.store.entry(repo, cs, FILE)? else { return Ok(RollTomlAt::None) };
+        if e.file_mode() != Some(code_store::Mode::Regular) || self.store.blob_size(repo, &e.oid)?.is_none_or(|n| n > ROLL_TOML_BYTES) {
+            return Ok(RollTomlAt::Unreadable);
+        }
+        Ok(match self.store.read_file(repo, cs, FILE).await? {
+            Some(f) => RollTomlAt::Text(String::from_utf8_lossy(&f.data).into_owned()),
+            None => RollTomlAt::None,
+        })
+    }
+
     /// Decide, then run what must run, for one head: `report` hears every check as it's decided,
     /// starts and finishes; `live` says whether the head still matters (a change revised while
     /// its checks waited). Returns every check's final state (a broken `roll.toml` as a failed
     /// check). Without a `roll.toml` in the tree, nothing.
     pub async fn ci_check(&self, job: &Job<'_>, runner: &dyn Runner, live: &(dyn Fn() -> bool + Sync), report: &(dyn Fn(&Check) + Sync)) -> anyhow::Result<Vec<Check>> {
         let repo = &job.repo.id;
-        let text = match self.store.read_file(repo, &job.cs, FILE).await? {
-            None => return Ok(Vec::new()),
-            Some(f) if f.mode == code_store::Mode::Regular => Some(String::from_utf8_lossy(&f.data).into_owned()),
-            Some(_) => None,
+        let text = match self.roll_toml_at(repo, &job.cs).await? {
+            RollTomlAt::None => return Ok(Vec::new()),
+            RollTomlAt::Text(t) => Some(t),
+            RollTomlAt::Unreadable => None,
         };
         // The checks the tree declares, with their tables, when its roll.toml is one the runner
         // takes; otherwise the runner's plan says what's wrong with it.
@@ -201,6 +228,7 @@ impl Code {
         let mut decided: BTreeMap<String, Decided> = BTreeMap::new();
         let mut stats = BTreeMap::new();
         let mut prefixes = Vec::new();
+        let mut specs = BTreeMap::new();
         if let Some(table) = &table {
             let checks = table.get("checks").and_then(|c| c.as_table()).cloned().unwrap_or_default();
             let specs = checks.iter().map(|(n, t)| (n.clone(), canonical(&serde_json::to_value(t).unwrap_or(Value::Null)))).collect();
@@ -212,6 +240,7 @@ impl Code {
                 prefixes = history::prefixes_of(ctx.touched.as_deref().unwrap_or_default());
             }
             stats = ctx.stats;
+            specs = ctx.specs;
         }
         let mut counters = Counters::default();
         if !decided.is_empty() && decided.values().all(|d| d.check.status != CheckStatus::Queued) {
@@ -258,7 +287,7 @@ impl Code {
         let names: BTreeSet<String> = runs.iter().map(|d| d.check.name.clone()).collect();
         // Finished runs: name → passed.
         let (tx, rx) = tokio::sync::watch::channel(BTreeMap::<String, bool>::new());
-        let shared = Shared { job, runner, dir: tree.path(), live, report, prefixes: &prefixes, counters: parking_lot::Mutex::new(counters) };
+        let shared = Shared { job, runner, dir: tree.path(), live, report, prefixes: &prefixes, specs: &specs, counters: parking_lot::Mutex::new(counters) };
         let futs = runs.into_iter().map(|d| {
             let (tx, mut rx, names, stats, shared) = (&tx, rx.clone(), &names, &stats, &shared);
             async move {
@@ -290,7 +319,7 @@ impl Code {
     /// Run one check (and once more when it failed and its history says it's flaky), then keep
     /// what it says: history, a pass to reuse, the default branch's last pass.
     async fn ci_run(&self, shared: &Shared<'_>, d: Decided, stats: Option<&Stats>) -> Check {
-        let Shared { job, runner, dir, live, report, prefixes, ref counters } = *shared;
+        let Shared { job, runner, dir, live, report, prefixes, specs, ref counters } = *shared;
         let k = d.check;
         let run_once = |k: Check| async move {
             report(&Check { status: CheckStatus::Running, started_at: Some(now()), ..k.clone() });
@@ -334,6 +363,13 @@ impl Code {
             done = Check { summary: Some(summary), decision: Some(dec), ..again };
         }
         report(&done);
+        // A failure of a trusted change's head: a model's read of it, when the owner wants one.
+        if done.status == CheckStatus::Failure
+            && job.trusted
+            && let Some(c) = job.change
+        {
+            self.ci_explain_later(job.repo, c, job.cs, &done, specs.get(&done.name).cloned().unwrap_or_default());
+        }
         // A clean pass of a check the default branch knows may stand for the same inputs later.
         if done.status == CheckStatus::Success
             && let Some(key) = d.key.as_deref()

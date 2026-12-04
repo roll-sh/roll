@@ -15,7 +15,7 @@
 
 use crate::config::{FILE, RollToml};
 use code_control::Code;
-use code_control::ci::{Job, Stage};
+use code_control::ci::{Job, RollTomlAt, Stage};
 use code_control::broken::Source;
 use code_control::Runner;
 use code_control::cluster::RepoOwnership;
@@ -210,8 +210,12 @@ impl Service {
         let r = self.code.repo_by_id(&c.repo_id)?;
         let cs = self.code.store.resolve_or_404(&r.id, head)?;
         // Most trees have no roll.toml.
-        let Some(file) = self.code.store.read_file(&r.id, &cs, FILE).await? else { return Ok(()) };
-        if let Ok(RollToml { preview: Some(p), .. }) = RollToml::parse(&String::from_utf8_lossy(&file.data))
+        let text = match self.code.roll_toml_at(&r.id, &cs).await? {
+            RollTomlAt::None => return Ok(()),
+            RollTomlAt::Text(t) => t,
+            RollTomlAt::Unreadable => String::new(),
+        };
+        if let Ok(RollToml { preview: Some(p), .. }) = RollToml::parse(&text)
             && p.auto
             && self.code.previews.read().is_some()
         {
@@ -289,6 +293,7 @@ impl Service {
                 started_at: None,
                 finished_at: None,
                 decision: None,
+                diagnosis: None,
             }],
         };
         self.after_main(&r, &cs, &results).await

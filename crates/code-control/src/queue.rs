@@ -1024,6 +1024,7 @@ impl Code {
                     started_at: None,
                     finished_at: Some(now()),
                     decision: None,
+                    diagnosis: None,
                 });
             }
         }

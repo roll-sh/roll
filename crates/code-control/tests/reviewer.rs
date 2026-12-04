@@ -2287,3 +2287,96 @@ async fn a_review_reads_the_changes_preview_results() {
     let now = ok(&t.a, "GET", &format!("/v1/code/changes/{id}"), None).await;
     assert_eq!(now["preview"]["environment"]["visual_review"]["state"], "changed", "advice only");
 }
+
+/// Plans every `[checks.*]` in roll.toml; every run fails with a compiler error.
+struct Failing;
+
+#[async_trait::async_trait]
+impl code_control::Runner for Failing {
+    async fn plan(&self, _: &code_control::model::RepoRow, dir: &std::path::Path) -> anyhow::Result<Vec<code_control::model::Check>> {
+        let text = std::fs::read_to_string(dir.join("roll.toml")).unwrap_or_default();
+        Ok(text
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("[checks.").and_then(|r| r.strip_suffix(']')))
+            .map(|name| code_control::model::Check {
+                name: name.into(),
+                status: code_control::model::CheckStatus::Queued,
+                source: "runner".into(),
+                url: None,
+                summary: None,
+                started_at: None,
+                finished_at: None,
+                decision: None,
+                diagnosis: None,
+            })
+            .collect())
+    }
+
+    async fn run(&self, _: &code_control::model::RepoRow, _: Option<&code_control::model::Change>, _: &std::path::Path, k: &code_control::model::Check) -> anyhow::Result<code_control::model::Check> {
+        Ok(code_control::model::Check { status: code_control::model::CheckStatus::Failure, summary: Some("error[E0425]: cannot find value `n` in src/parse.rs".into()), ..k.clone() })
+    }
+}
+
+const CI_TOML: &str = "[checks.test]\nimage = \"rust:1\"\nrun = \"cargo test\"\n";
+
+/// roll CI: with the owner's reviewer on, a failed check of a trusted change gets a model's read
+/// of it (from its output and the change's diff, bounded, metered as `ci_explain`): advice on the
+/// check, which still failed.
+#[tokio::test]
+async fn a_failed_check_gets_a_models_diagnosis() {
+    let t = setup(|_, _| {}).await;
+    ok(&t.a, "POST", "/v1/code/repos/acme/api/land", Some(json!({ "message": "ci", "files": { "roll.toml": { "content": CI_TOML } } }))).await;
+    ok(&t.a, "PATCH", "/v1/code/repos/acme/api/reviewer", Some(json!({ "enabled": true, "auto_review": false }))).await;
+    let look: Vec<Value> = (0..7).map(|i| json!({ "path": format!("src/{i}.rs"), "why": "maybe" })).collect();
+    t.m.set(move |s, _| {
+        s.system().starts_with("You read a failed CI check").then(|| reply(json!({ "what": "src/parse.rs doesn't compile", "cause": "`n` was renamed", "look_at": look.clone() }), json!({ "input_tokens": 50, "output_tokens": 9 })))
+    });
+    let c = ok(&t.a, "POST", "/v1/code/repos/acme/api/changes", Some(json!({ "title": "rename", "message": "rename", "files": { "src/parse.rs": { "content": "pub fn parse_header(s: &str) -> usize { n }\n" } } }))).await;
+    let c = t.a.code.change_or_404(c["id"].as_str().unwrap()).unwrap();
+    let r = t.a.code.find_repo("acme", "api").unwrap();
+    let cs = t.a.code.store.resolve(&r.id, &c.head).unwrap().unwrap();
+    let settings = t.a.code.settings(&r).await;
+    let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None };
+    let report = |k: &code_control::model::Check| {
+        t.a.code.put_check(&c, Some(&c.head), k).unwrap();
+    };
+    t.a.code.ci_check(&job, &Failing, &|| true, &report).await.unwrap();
+    let mut got = None;
+    for _ in 0..500 {
+        got = t.a.code.change_or_404(&c.id).unwrap().checks.into_iter().find_map(|k| k.diagnosis.map(|d| (k.status, d)));
+        if got.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (status, d) = got.expect("a diagnosis on the check");
+    assert_eq!(status, code_control::model::CheckStatus::Failure, "it advises; the check still failed");
+    assert_eq!((d.what.as_str(), d.cause.as_str(), d.look_at.len()), ("src/parse.rs doesn't compile", "`n` was renamed", 5));
+    let sent = t.m.messages().into_iter().find(|s| s.system().starts_with("You read a failed CI check")).unwrap();
+    assert!(sent.user().contains("cannot find value `n`") && sent.user().contains("+pub fn parse_header(s: &str) -> usize { n }"), "{}", sent.user());
+    let u = ok(&t.a, "GET", "/v1/code/owners/acme/usage", None).await;
+    assert_eq!(u["recent"][0]["kind"], "ci_explain", "{u}");
+}
+
+/// roll CI: a model suggests `paths` rules as the roll.toml they'd make, keeping only patterns roll
+/// takes whose fixed part exists; nothing is applied to the default branch.
+#[tokio::test]
+async fn paths_rules_are_suggested_as_a_roll_toml_to_open() {
+    let t = setup(|_, _| {}).await;
+    ok(&t.a, "POST", "/v1/code/repos/acme/api/land", Some(json!({ "message": "ci", "files": { "roll.toml": { "content": CI_TOML } } }))).await;
+    t.m.set(|s, _| {
+        s.system().starts_with("You help a repository run each CI check").then(|| {
+            let paths = json!(["src/**", "/Cargo.lock", "!src/gen/**", "nowhere/**"]);
+            reply(json!({ "checks": [{ "name": "test", "paths": paths, "why": "cargo reads src and the lock" }, { "name": "other", "paths": ["x"], "why": "?" }] }), json!({}))
+        })
+    });
+    let v = ok(&t.a, "POST", "/v1/code/repos/acme/api/ci/suggest", None).await;
+    assert_eq!(v["suggestions"], json!([{ "check": "test", "paths": ["src/**", "/Cargo.lock"], "why": "cargo reads src and the lock" }]), "{v}");
+    assert_eq!(v["files"]["roll.toml"]["content"], "[checks.test]\npaths = [\"src/**\", \"/Cargo.lock\"]\nimage = \"rust:1\"\nrun = \"cargo test\"\n");
+    let sent = t.m.messages().into_iter().find(|s| s.system().starts_with("You help")).unwrap();
+    assert!(sent.user().contains("src/parse.rs") && sent.user().contains("cargo test"), "{}", sent.user());
+    let r = t.a.code.find_repo("acme", "api").unwrap();
+    let head = t.a.code.head(&r).unwrap().unwrap();
+    let main = t.a.code.store.read_file(&r.id, &head, "roll.toml").await.unwrap().unwrap();
+    assert_eq!(&main.data[..], CI_TOML.as_bytes(), "nothing applied");
+}

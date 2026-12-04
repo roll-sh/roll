@@ -248,6 +248,29 @@ pub struct Check {
     /// What roll CI decided for a runner check, and why (docs/code/ci-decisions.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<Decision>,
+    /// A model's read of a failure (the owner's model features on): advice for people, never
+    /// what decides anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnosis: Option<Diagnosis>,
+}
+
+/// What a model made of a failed check, from its output's tail and the change's diff. Model
+/// output: untrusted data, bounded when it's kept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnosis {
+    /// What failed, in a sentence.
+    pub what: String,
+    /// The likely cause.
+    pub cause: String,
+    /// Where to look: paths with why.
+    pub look_at: Vec<LookAt>,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookAt {
+    pub path: String,
+    pub why: String,
 }
 
 impl Check {

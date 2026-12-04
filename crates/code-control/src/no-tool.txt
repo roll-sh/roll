@@ -99,6 +99,7 @@ DELETE /v1/code/repos/{owner}/{repo}                                            
 PATCH /v1/code/repos/{owner}/{repo}                                             an admin's: visibility, the default branch and landing settings
 POST /v1/code/repos/{owner}/{repo}/changesets                                   create_change and revise_change write files as a change; a bare changeset is git's (a push)
 GET /v1/code/repos/{owner}/{repo}/ci                                            counters and history for the dashboard: a check's own decision and its reason are on get_change
+POST /v1/code/repos/{owner}/{repo}/ci/suggest                                   no tool yet: a model's roll.toml for a person to open as a change (create_change opens it)
 GET /v1/code/repos/{owner}/{repo}/events                                        a stream: MCP answers results (get_change, queue_status; webhooks for the rest)
 GET /v1/code/repos/{owner}/{repo}/landings                                      an MCP Events feed (roll-mcp's code.landed): events/poll, events/stream and webhooks read it
 GET /v1/code/repos/{owner}/{repo}/leaks                                         an admin's: where secrets sit in the default branch

@@ -176,7 +176,9 @@ Check   = {name, status: "queued" | "running" | "success" | "failure" | "cancell
                        from?: string /* reused, tested_tree: the changeset whose pass stands (cs_…) */,
                        stage?: "change" | "queue" | "main" /* deferred: who runs it instead; reused: where the pass came from */,
                        retried?: true /* failed, flaky by its history, ran once more */}
-             /* roll CI's, on runner checks only (docs/code/ci-decisions.md); a reported check has none */}
+             /* roll CI's, on runner checks only (docs/code/ci-decisions.md); a reported check has none */,
+           diagnosis?: {what, cause, look_at: [{path, why}] /* 5 at most */, model}
+             /* a model's read of a failed runner check on a trusted change, with the owner's reviewer on: advice only */}
 Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | null,
            postgres: {project_id, branch_id} | null, redis: {db_id} | null, error: string | null, created_at,
            environment?: {id /* pv_… */, slug, state /* roll previews' Preview.state */,
@@ -297,6 +299,9 @@ POST /v1/code/repos/{owner}/{repo}/queue/pause → Queue    writers; the batch b
 POST /v1/code/repos/{owner}/{repo}/queue/resume → Queue
 GET  /v1/code/repos/{owner}/{repo}/audit → AuditEntry[]   writers; newest first, 200 at most
 GET  /v1/code/repos/{owner}/{repo}/ci → Ci                readable by whoever can read the repo
+POST /v1/code/repos/{owner}/{repo}/ci/suggest → {suggestions: [{check, paths, why}], files: {"roll.toml": {content}} | null, model, note}
+                                                          writers; a model's paths rules for checks without one, as a change's
+                                                          `files`; nothing applied. 422: no roll.toml, no model, past the cap
 
 Queue = {repo /* full name */, policy: "post_merge" | "queue",
          state: "idle" | "paused" | "testing" | "bisecting" | "landing", paused: bool,

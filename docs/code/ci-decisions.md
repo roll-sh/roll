@@ -215,6 +215,32 @@ so deferring can never be why an untested tree lands on a `queue` repo. The queu
 check on the tip. A check is skipped there only if its paths didn't change since the batch's base,
 which is a tested head of the default branch, or reused if the same inputs passed.
 
+## Model help
+
+A model helps in two places where rules can't decide. Both run through roll's own model plumbing
+(`Code::ask_model`). That means the owner's provider when they've set one, and otherwise the
+server's within the owner's monthly cap, metered on their account (`ci_explain`, `ci_suggest`).
+Both are bounded on the way in and on the way out. Model output is untrusted data: it informs
+people, and it never decides what runs or lands.
+
+- **Explaining a failure.** When a runner check fails on a trusted change, and the repo's reviewer
+  is on (`PATCH …/reviewer {"enabled": true}`, the owner's switch for roll's model features), roll
+  asks in the background for a diagnosis and puts it on the check as `diagnosis: {what, cause,
+  look_at: [{path, why}], model}`. The model reads the check's `roll.toml` table, the output tail
+  in the check's summary, and the change's diff since its merge base, up to 24 KiB. Files that
+  don't fit are named, not cut silently. The answer is clipped to a sentence, a short cause and
+  five places. It's kept only while the change is still at that head and the check still failed,
+  and a new run of the check clears it. On GitHub it appears under the check run's text, marked as
+  a model's read. A fork's change gets none, because its output is its author's text and its cost
+  would be the owner's.
+- **Suggesting rules.** `POST /v1/code/repos/{owner}/{repo}/ci/suggest` (writers) asks for `paths`
+  for the default branch's checks that have none. The model gets each check's image and command,
+  the path prefixes whose changes failed it (from its history), and an outline of the tree: the
+  root and each top-level directory, 300 entries at most. roll keeps only patterns it accepts whose
+  fixed part exists at the head. It writes them into `roll.toml` and returns the file as a change's
+  `files`, after checking that the default branch would accept it. Nothing is applied: a person or
+  an agent opens it as a change, where its checks run like any other.
+
 ## Where decisions show
 
 - **On the check**: every runner check has `decision: {kind, reason, from?, stage?, retried?}` in
@@ -242,8 +268,8 @@ this page.
 
 ## What's not here yet
 
-- Rule suggestions from the code index and history (a `roll.toml` patch a person or an agent
-  opens as a change), and a model's short diagnosis on a failed check, through roll's model
-  features (`crates/code-review`, `code-control/src/ai/`). Both are planned as advisory only:
-  model output never decides what runs or lands.
-- Fail-fast across a head's checks (stopping the rest once a required one fails).
+- Suggestions read the tree's outline, not the code index's symbols and references
+  (`crates/code-index`). The index would let a suggestion follow a check's imports across
+  directories.
+- Fail-fast across a head's checks: stopping the rest once a required one fails.
+- A page for this in the dashboard. `GET …/ci` and each check's `decision` are what it would show.

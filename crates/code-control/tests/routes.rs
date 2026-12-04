@@ -170,6 +170,7 @@ fn writes() -> Vec<(&'static str, String)> {
         repo("POST", "/work"),
         repo("POST", "/work/claim"),
         repo("POST", "/statuses/main"),
+        repo("POST", "/ci/suggest"),
         repo("GET", "/audit"),
         change("PATCH", ""),
         change("POST", "/enqueue"),

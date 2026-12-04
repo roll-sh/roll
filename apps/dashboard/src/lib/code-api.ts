@@ -382,6 +382,24 @@ export interface Check {
   finished_at: number | null;
   /** What roll CI decided for a runner check, and why (docs/code/ci-decisions.md). */
   decision?: CheckDecision;
+  /** A model's read of a failed check (the owner's model features on): advice, never a verdict. */
+  diagnosis?: CheckDiagnosis;
+}
+
+export interface CheckDiagnosis {
+  what: string;
+  cause: string;
+  look_at: { path: string; why: string }[];
+  model: string;
+}
+
+/** `POST …/ci/suggest`: a model's `paths` rules, as the roll.toml they'd make. Nothing is applied. */
+export interface CiSuggestion {
+  suggestions: { check: string; paths: string[]; why: string }[];
+  /** A change's `files` input (`roll.toml`); null when nothing usable came back. */
+  files: Record<string, { content: string }> | null;
+  model: string | null;
+  note: string;
 }
 
 export type DecisionKind = "run" | "skipped" | "reused" | "tested_tree" | "deferred";
@@ -1591,6 +1609,7 @@ export function createCodeApi(
     dequeue: (id: string) => call<Change>("DELETE", `${ch(id)}/enqueue`),
     queue: (repo: string) => call<Queue>("GET", `${rp(repo)}/queue`),
     ci: (repo: string) => call<CiView>("GET", `${rp(repo)}/ci`),
+    ciSuggest: (repo: string) => call<CiSuggestion>("POST", `${rp(repo)}/ci/suggest`),
     pauseQueue: (repo: string) => call<Queue>("POST", `${rp(repo)}/queue/pause`),
     resumeQueue: (repo: string) => call<Queue>("POST", `${rp(repo)}/queue/resume`),
     audit: (repo: string) => call<AuditEntry[]>("GET", `${rp(repo)}/audit`),

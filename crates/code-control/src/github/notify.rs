@@ -208,7 +208,12 @@ pub(super) async fn check_run(code: &Code, hub: &Hub, c: &Change, check: &Check)
         },
         None => check.name.clone(),
     };
-    let text = check.decision.as_ref().filter(|d| d.kind == DecisionKind::Run).map(|d| d.reason.clone());
+    let mut text: Vec<String> = check.decision.iter().filter(|d| d.kind == DecisionKind::Run).map(|d| d.reason.clone()).collect();
+    if let Some(d) = &check.diagnosis {
+        let look: Vec<String> = d.look_at.iter().map(|l| format!("- `{}`: {}", l.path, l.why)).collect();
+        text.push(format!("**A model's read ({}), not a verdict:** {} {}\n\n{}", d.model, d.what, d.cause, look.join("\n")));
+    }
+    let text = (!text.is_empty()).then(|| text.join("\n\n"));
     let output = check.summary.as_ref().map(|s| CheckOutput { title, summary: s.clone(), text });
     let key = format!("check-run:{}:{}:{sha}", c.id, check.name);
     let gh = |e: code_github::Error| crate::Error::Internal(e.into());

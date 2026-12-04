@@ -1074,6 +1074,7 @@ impl Code {
             finished_at: status.finished().then_some(t),
             // Decisions are roll CI's own (`put_check`); a reported check carries none.
             decision: None,
+            diagnosis: None,
         };
         // `head`: the changeset the check ran on. Without it the check counts for whatever the
         // change is now, which is fine for a status that doesn't outlive a revision.
