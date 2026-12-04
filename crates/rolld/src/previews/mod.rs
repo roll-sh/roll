@@ -65,18 +65,27 @@ impl roll_previews::ports::Visitors for AccountsVisitors {
         self.accounts.session_live(user, session).unwrap_or(false) && self.maker_reaches(user, project)
     }
 
-    /// To the person's own address (roll's accounts), while they may open the project's previews.
-    fn mail(&self, handle: &str, project: &str, subject: &str, text: &str) -> anyhow::Result<bool> {
-        let Some(user) = self.accounts.user_by_handle(handle)? else { return Ok(false) };
-        if !self.accounts.mail_available() || !self.maker_reaches(&user, project) {
+    fn account(&self, handle: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.accounts.user_by_handle(handle)?)
+    }
+
+    /// To the person's own address (roll's accounts), while their own role in the project opens
+    /// its previews, with their one-click unsubscribe link (RFC 8058) in the headers.
+    fn mail(&self, user: &str, project: &str, subject: &str, text: &str, unsubscribe: Option<&str>) -> anyhow::Result<bool> {
+        if !self.accounts.mail_available() || !self.on_the_project(user, project) {
             return Ok(false);
         }
-        tokio::runtime::Handle::current().block_on(self.accounts.mail_user(&user, subject, text))?;
+        let list = unsubscribe.map(|url| format!("<{url}>"));
+        let headers: Vec<(&str, &str)> = match &list {
+            Some(l) => vec![("List-Unsubscribe", l.as_str()), ("List-Unsubscribe-Post", "List-Unsubscribe=One-Click")],
+            None => Vec::new(),
+        };
+        tokio::runtime::Handle::current().block_on(self.accounts.mail_user_with(user, subject, text, &headers))?;
         Ok(true)
     }
 
     fn mentionable(&self, handle: &str, project: &str) -> bool {
-        self.accounts.user_by_handle(handle).ok().flatten().is_some_and(|user| self.maker_reaches(&user, project))
+        self.accounts.user_by_handle(handle).ok().flatten().is_some_and(|user| self.on_the_project(&user, project))
     }
 
     /// A share link's maker: an account that still signs in (not disabled or deleted) and is an
@@ -87,6 +96,25 @@ impl roll_previews::ports::Visitors for AccountsVisitors {
             _ => false,
         }
     }
+}
+
+impl AccountsVisitors {
+    /// Whether `user` is on `project` for a note's mail and mentions ([`member_opens`]). A failed
+    /// lookup is a no.
+    fn on_the_project(&self, user: &str, project: &str) -> bool {
+        match (self.accounts.user(user), self.workspace.memberships_of(user)) {
+            (Ok(u), Ok(m)) => member_opens(&u, &m, project),
+            _ => false,
+        }
+    }
+}
+
+/// Whom a note's mail and `@mentions` reach on `project`: an account that still signs in whose own
+/// memberships open the project's previews ([`opens_team_previews`]). Being roll's admin isn't a
+/// role in the project: a tenant's note never mails roll's own admins, nor learns who they are
+/// from its `note` event's `mentions`.
+fn member_opens(u: &roll_accounts::User, memberships: &[roll_auth::roles::Membership], project: &str) -> bool {
+    !u.disabled && opens_team_previews(memberships, project)
 }
 
 /// Whether a person's roles (docs/members.md) let them open a team-access preview of `project`:
@@ -113,6 +141,29 @@ mod team_access_tests {
         assert!(opens(m(Role::Developer, Some(&["preview"]))));
         assert!(opens(m(Role::Admin, None)) && opens(m(Role::Owner, None)));
         assert!(!super::opens_team_previews(&m(Role::Owner, None), "prj_b"), "another project");
+    }
+
+    /// A tenant's `@ops-alice` reaches nobody who isn't the project's: roll's admin with no role in
+    /// it is neither mentioned nor mailed, while a member is, until their account is disabled.
+    #[test]
+    fn an_admin_who_isnt_a_member_isnt_mentionable() {
+        let user = |admin, disabled| roll_accounts::User {
+            id: "usr_a".into(),
+            email: "a@example.com".into(),
+            handle: "ops-alice".into(),
+            name: "Alice".into(),
+            admin,
+            disabled,
+            created_at: 0,
+            last_active_at: None,
+            totp: false,
+            passkeys: 0,
+            identities: Vec::new(),
+        };
+        let developer = [Membership { project: "prj_a".into(), role: Role::Developer, environments: None }];
+        assert!(!super::member_opens(&user(true, false), &[], "prj_a"), "roll's admin, no role in the project");
+        assert!(super::member_opens(&user(false, false), &developer, "prj_a"));
+        assert!(!super::member_opens(&user(false, true), &developer, "prj_a"), "a disabled account");
     }
 }
 
@@ -212,6 +263,8 @@ pub fn start(
     let engine = roll_previews::Engine::new(
         {
             let mut c = roll_previews::engine::Config { domain, port: Some(args.api.port()), mail: Some(format!("127.0.0.1:{}", args.previews_smtp.port())), otlp: Some(format!("127.0.0.1:{}", args.api.port())), ..Default::default() };
+            // Where a mail's one-click unsubscribe link reaches rolld (as roll apps' does).
+            c.api_url = Some(args.code_public_url.clone().unwrap_or_else(|| format!("http://{}:{}", args.public_host, args.api.port())).trim_end_matches('/').to_string());
             // A masked base serves new branches this long (0: each masks its own copy), a week at most.
             if let Some(h) = std::env::var("ROLL_PREVIEWS_MASK_BASE_HOURS").ok().and_then(|v| v.parse::<u64>().ok()) {
                 c.mask_base_for = std::time::Duration::from_secs(h.min(168) * 3600);

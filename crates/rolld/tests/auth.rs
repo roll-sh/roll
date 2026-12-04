@@ -564,6 +564,7 @@ async fn every_control_plane_route_needs_the_operator_token() {
         ("/v1/apps/hooks", "apps' deploy hooks: the secret in the URL"),
         ("/v1/previews/hooks", "previews' deploy hooks: the secret in the URL"),
         ("/v1/apps/unsubscribe", "a mail's one-click unsubscribe link: its signed token is the credential"),
+        ("/v1/previews/unsubscribe", "a note mail's one-click unsubscribe link: its signed token is the credential"),
         ("/v1/code/names", "public name lookups"),
         ("/v1/apps/hooks", "deploy hooks: the secret in the URL"),
         ("/v1/accounts", "people's accounts: sign-in, sessions and invites are a person's, never a token's"),
