@@ -524,7 +524,7 @@ function TrafficLabel({ line, x, y }: { line: TrafficLine; x: number; y: number 
       className="group absolute z-[1] -translate-x-1/2 -translate-y-1/2 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
       style={{ left: x, top: y }}
     >
-      <span className={`block rounded-full border border-line-2 bg-sheet px-1.5 font-mono text-[10px] leading-4 tabular-nums shadow-card ${line.resets ? "text-danger" : "text-muted"}`}>{rate}</span>
+      <span className={`block rounded-full border border-line-2 bg-sheet px-1.5 font-mono whitespace-nowrap text-[10px] leading-4 tabular-nums shadow-card ${line.resets ? "text-danger" : "text-muted"}`}>{rate}</span>
       <div role="tooltip" className="pointer-events-none absolute top-full left-1/2 mt-1.5 w-max -translate-x-1/2 scale-95 rounded-lg border border-line-2 bg-sheet px-2.5 py-2 opacity-0 shadow-pop inset-shadow-highlight transition-[opacity,scale] duration-150 ease-out group-hover:scale-100 group-hover:opacity-100 group-focus-visible:scale-100 group-focus-visible:opacity-100 motion-reduce:transition-none">
         <p className="mb-1 text-[11px] text-muted">{line.declared ? "Last 5 minutes" : "Last 5 minutes, no link between them"}</p>
         <dl className="grid grid-cols-[auto_auto] gap-x-4 gap-y-0.5 text-[12px]">
