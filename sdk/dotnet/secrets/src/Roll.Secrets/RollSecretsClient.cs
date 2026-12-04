@@ -37,6 +37,7 @@ public sealed class RollSecretsClient : IDisposable
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
     private readonly TimeSpan _timeout;
+    private readonly int _retries;
     private readonly TimeSpan _cacheTtl;
     private readonly int _cacheSize;
     private readonly TimeProvider _clock;
@@ -86,6 +87,7 @@ public sealed class RollSecretsClient : IDisposable
             throw new ArgumentOutOfRangeException(nameof(o.Timeout), "Timeout must be positive");
         }
         _timeout = o.Timeout;
+        _retries = Math.Max(0, o.Retries);
         _cacheTtl = o.CacheTtl;
         _cacheSize = Math.Max(0, o.CacheSize);
         _clock = o.TimeProvider ?? TimeProvider.System;
@@ -110,7 +112,25 @@ public sealed class RollSecretsClient : IDisposable
 
     // Requests.
 
+    /// <summary><see cref="SendOnceAsync"/>, a read tried again <c>Retries</c> times when roll didn't answer or answered 5xx.</summary>
     private async Task<Answer> SendAsync(string? token, HttpMethod method, string path, byte[]? body, string? ifNoneMatch, TimeSpan wait, CancellationToken ct)
+    {
+        bool read = method == HttpMethod.Get;
+        for (int n = 0; ; n++)
+        {
+            try
+            {
+                return await SendOnceAsync(token, method, path, body, ifNoneMatch, wait, ct).ConfigureAwait(false);
+            }
+            catch (RollSecretsException e) when (read && n < _retries && (e.Status >= 500 || (e.Status == 0 && e.Code is "io" or "timeout")))
+            {
+                // tried again below
+            }
+            await Task.Delay(TimeSpan.FromMilliseconds(250.0 * (1 << n) * (0.5 + Random.Shared.NextDouble())), ct).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<Answer> SendOnceAsync(string? token, HttpMethod method, string path, byte[]? body, string? ifNoneMatch, TimeSpan wait, CancellationToken ct)
     {
         using var req = new HttpRequestMessage(method, _api + path);
         if (!string.IsNullOrEmpty(token))

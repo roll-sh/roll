@@ -52,6 +52,10 @@ type Client struct {
 	CacheSize int
 	// Now is the clock CacheTTL is measured with (for tests); time.Now when nil.
 	Now func() time.Time
+	// Retries is how many times a read (a GET) is tried again when roll didn't answer or answered
+	// 5xx, after 250 ms and then 500 ms (with jitter), as every roll client does; never a write, and
+	// never a 4xx. Zero: the default, 2; negative: none.
+	Retries int
 
 	once    sync.Mutex
 	project string
@@ -161,16 +165,74 @@ type Lease struct {
 }
 
 // Error is an answer that wasn't a success: its status, roll's code (`forbidden`, `unresolved`…)
-// and message. It never holds a value.
+// and message. It never holds a value. No answer at all (the network, a timeout) is Status 0 with
+// the code `io` or `timeout` and the transport's error in Err, as in the other clients; a context
+// the caller cancelled stays its own error.
 type Error struct {
 	Status  int
 	Code    string
 	Message string
 	// RetryAfter is a 429's Retry-After, when it gave one in seconds.
 	RetryAfter time.Duration
+	// Err is the transport's error, when roll didn't answer.
+	Err error
 }
 
 func (e *Error) Error() string { return e.Message }
+
+// Unwrap is the transport's error, when roll didn't answer.
+func (e *Error) Unwrap() error { return e.Err }
+
+// unanswered is a request that got no answer as an *Error, named by its kind only (never the URL
+// or a token).
+func unanswered(err error) *Error {
+	var t interface{ Timeout() bool }
+	if errors.As(err, &t) && t.Timeout() {
+		return &Error{Code: "timeout", Message: "roll secrets didn't answer in time", Err: err}
+	}
+	inner := err
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		inner = ue.Err
+	}
+	return &Error{Code: "io", Message: fmt.Sprintf("roll secrets didn't answer: %T", inner), Err: err}
+}
+
+const retryWait = 250 * time.Millisecond
+
+// do sends req, a read tried again Retries times when roll didn't answer or answered 5xx.
+func (c *Client) do(req *http.Request) (*http.Response, error) {
+	h := c.HTTP
+	if h == nil {
+		h = http.DefaultClient
+	}
+	tries := c.Retries
+	if tries == 0 {
+		tries = 2
+	}
+	read := req.Method == http.MethodGet
+	for n := 0; ; n++ {
+		last := !read || n >= tries
+		res, err := h.Do(req)
+		switch {
+		case err != nil && req.Context().Err() != nil:
+			return nil, err
+		case err != nil && last:
+			return nil, unanswered(err)
+		case err == nil && (res.StatusCode < 500 || last):
+			return res, nil
+		case err == nil:
+			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
+			res.Body.Close()
+		}
+		wait := time.Duration(float64(retryWait<<n) * (0.5 + rand.Float64()))
+		select {
+		case <-time.After(wait):
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		}
+	}
+}
 
 // New is a client for api with token.
 func New(api, token string) *Client {
@@ -221,11 +283,7 @@ func (c *Client) send(ctx context.Context, token, method, path string, body, out
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	h := c.HTTP
-	if h == nil {
-		h = http.DefaultClient
-	}
-	res, err := h.Do(req)
+	res, err := c.do(req)
 	if err != nil {
 		return err
 	}
@@ -827,11 +885,7 @@ func (c *Client) revalidate(ctx context.Context, token, path string, hit cached,
 	if ok && hit.digest != "" {
 		req.Header.Set("If-None-Match", `"`+hit.digest+`"`)
 	}
-	h := c.HTTP
-	if h == nil {
-		h = http.DefaultClient
-	}
-	res, err := h.Do(req)
+	res, err := c.do(req)
 	if err != nil {
 		return nil, err
 	}

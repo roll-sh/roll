@@ -1,4 +1,5 @@
 import { ArrowLeft, Clock, Copy, CornerDownRight, Dices, Download, Folder, FolderPlus, Globe, History, Import as ImportIcon, Inbox, Link2, Lock, MoreHorizontal, Pencil, Plus, RotateCw, Search, Send, ShieldAlert, SlidersHorizontal, Trash2, Upload, User, Users } from "lucide-react";
+import { copyText } from "@/lib/clipboard";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { canRotate, needsApproval, SECRET_KEY, TAG, type Batch, type Environment, type ExportFormat, type Import, type KeyInsight, type Op, type Secret, type SecretType } from "@/lib/secrets-api";
@@ -950,7 +951,7 @@ function SecretRow({
                       onClick={() => {
                         const ref = rollRef(env.slug, path, s.key) ?? "";
                         // No clipboard on a page that isn't https: then the note shows it to copy.
-                        const copy = navigator.clipboard?.writeText(ref) ?? Promise.reject(new Error("no clipboard"));
+                        const copy = copyText(ref);
                         copy.then(
                           () => onCopied(`Copied ${ref}: in an env file, roll run --env-file reads it`),
                           () => onCopied(`${ref}: in an env file, roll run --env-file reads it`),

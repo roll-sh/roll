@@ -1,4 +1,5 @@
 import { Check, Copy, KeyRound, Pencil, Plus, RotateCw, Trash2 } from "lucide-react";
+import { copySecret } from "@/lib/clipboard";
 import { useState } from "react";
 import type { Rotator } from "@/lib/secrets-api";
 import { useSecrets } from "./secrets-page";
@@ -93,7 +94,7 @@ export function Rotators() {
             <button
               className={button}
               onClick={() => {
-                void navigator.clipboard?.writeText(made.secret);
+                void copySecret(made.secret).catch(() => {});
                 setCopied(true);
                 setTimeout(() => setCopied(false), 1200);
               }}
