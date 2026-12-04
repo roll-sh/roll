@@ -26341,6 +26341,93 @@ prefix. (3) Storage's ~80 instructions a row in each of the two range reads (`ru
 `fill_batch_rows`): the index's entries are made into rows of a batch only for `fetch_dense_ref` to read their data
 keys back.
 
+## Analytic CPU, round 27: a block run's key bytes without a memcpy call; "Range reads, round 3"'s "Left" items dropped (agent 352)
+
+BENCH "Analytic CPU, round 27" has the tables. Agent 362's profile of the bulk script's count after its DELETE (a
+fully compacted table, a plain sequential scan; roll 0.284 G against pgrust's 0.203-0.210, a bare `count(*)` 0.139
+G against 0.089) put ~127 instructions a row in the block walk and ~20 in copying keys.
+
+**Why.** `Block::run_rows_to` (and `run_wanted`, `run_counted`, `ZipSide::next`) moved an entry's own key bytes into
+the run's key buffer as a fixed 16-byte `copy_from_slice` when they fit, and as a copy of their length when not. LLVM
+merged the two copies into one `memcpy` call with the length in a register, so every entry walked called libc: 0.97
+calls a row in that count (uprobes on the call), ~10 instructions each in libc plus the call's moves and the
+registers reloaded after it. The "fixed" move was never inlined.
+
+**What changed** (`storage/sst.rs`; cand/a352-10).
+
+- `sst::move_key`: up to 32 key bytes move as one or two `u128` words (loaded from the block, stored at `shared` in
+  the key buffer; past the key's end they are written over or never read), the rest as before. The words' bounds are
+  `first_chunk`s of `b[p..]` and `k[shared..]` (`k` typed `[u8; ZK]`): one compare each. The first form (n35) indexed
+  `b[p..p + 16]` and `k[shared..shared + 16]` and tested `shared + 16 <= k.len()`: each range adds a test for
+  overflow, and with them the 16-byte path took 15 instructions of its own against the base's 5, as many as the call
+  saved (exact counts below: level).
+- Used by `run_rows_to`, `run_counted` and `ZipSide::next`. `run_wanted` (the dense bitmaps' keyed walk) keeps its
+  move: with the words its profile in q06 rose 9% (q06 +2.9%, q15 +3.1%, q04 / q05 +1.6%), more than the call they
+  save there.
+
+**Measured** (plain dist, `tools/dist.sh`; **b40** = origin's `802e070bc`, **n39** = this change on it (`4448d71bc`);
+user instructions; sums, ctid hashes and query hashes equal in every run):
+
+- The bulk script's table after its DELETE (agent 362's, a kept data dir; lane C, B / N / N / B): `count(*)` 139.21 ->
+  134.55 M (**-3.35%**), `count(*), sum(c)` 283.83 -> 279.17 M (**-1.65%**).
+- The bulk script by step (B / N / N / B): count_after 0.284 -> 0.279 G (**-1.8%**), every other step within 0.4% but
+  `create_index` (2.248 -> 2.194 G, -2.4%, within its spread: 2.164-2.261 G over this round's 16 passes, the base
+  alone the same range); the whole script 65.570 -> 65.520 G (-0.08%).
+- TPC-H SF1 (lane C, B / N / N / B): the 22 68.30 -> 68.03 G (**-0.40%**): q17 -3.1%, q10 -1.0%, q12 -0.8%, q21
+  -0.8%, q01 -0.6%; the dense bitmaps level (q04 / q05 / q06 / q15 within 0.02%); worst q14 +0.17% (+0.36 / -0.02%).
+- `tools/bench/l0probe.sh` (lane B; none / an L0 file over the ranges / the memtable too, each phase's manifest
+  checked): 1,000-row -0.45 / -0.41 / -0.47%, 100-row -0.56 / -0.62 / -0.57%, point select +1.28 (the noisy first
+  cell, as in every run) / +0.01 / +0.04%.
+- `tools/bench/lsm-states.sh oltp` (states a / b): range1k -0.40 / -0.40%, range100 -0.60 / -0.51%, point -0.13 /
+  +0.62%, point_simple -0.20 / -1.00%.
+- Intel PT (exact) on one `count(*)` of that table, n36 (the form with `run_wanted` too) against b34: 138.60 -> 133.94
+  M; the libc share 10.57 -> 3.15 M.
+
+**The forms before, and why they're not here.**
+
+- **n35** (words, ranges indexed; `925a09793`): the count 139.19 -> 139.20 M, the bulk script level. Intel PT on one
+  `count(*)` (exact): 138.599 -> 138.588 M; libc 10.57 -> 3.15 M (the call gone, 10.2 a row), `run_rows_to` 102.21 ->
+  109.55 M (+10.1 a row: the bounds tests above).
+- **n36** (words, `first_chunk` bounds, `run_wanted` too; `82430ce07`): PT 133.94 M (-3.4%); count(*) 139.22 ->
+  134.53 M, count + sum 283.81 -> 279.17 M (-1.6%), count_after -1.8%; the 22 -0.17%, but q06 +2.88%, q15 +3.1%,
+  q04 +1.65%, q05 +1.6% (`run_wanted` 14.98 -> 16.39 G over 20 runs of q06, libc -0.5 G), q17 -3.0%, q13 -0.8%.
+- **A keyless walk** (`2892923d06`, on `b33`): for scans that read no key (`RowBatch::push_nokey`, `FillRows::plain`)
+  the run pushed values alone. +3.2% on the count in its pair against `b33` (160.1 -> 165.3 M); the walk still
+  builds every key for the next entry's shared prefix, and the merged `memcpy` stayed in it.
+- **32-byte moves** (`f047779c0`): a second fixed arm for keys of 17-32 bytes, merged into the same call. count 139.2
+  -> 141.8 M (+1.8%), count_after 0.284 -> 0.286 G.
+
+**"Range reads, round 3"'s "Left" items, dropped** ((a) is its item 3, measured as plain pairs on
+their own parents; (b) is item 2 and (c) item 1, judged from profiles and the gates' states):
+
+- **(a) Long keys compared with the run's stop** (`783ded470` against `2f8e3a634`): l0probe 1,000-row +0.46 / +0.50
+  / +0.48%, 100-row +0.16 to +0.36%, lsm-states 1,000-row +0.5%, q20's lookup shape +0.69%, the 22 +0.02%. A run over
+  a handful of long keys pays the general path's variable-length copies and its setup, more than the row-at-a-time
+  path for so few rows.
+- **(a) `sst::KEY` 48** (`cdaa3d695` against `64d598436`): the 22 -0.17% (q16 / q17 / q18 about -1%), lookups level,
+  but range reads +0.26 to +0.76% in every l0probe cell and lsm-states 1,000-row +0.6%: the 48-byte fixed move taxes
+  every row of every run. The first read of this pair showed the 22 at -2.2% with q01 -15%: the arm sat on
+  `64d598436` (with agent 360's partial-aggregation commits), the base on `2f8e3a634`. Profiling q01 found it; the
+  numbers above are against the arm's own parent.
+- **(b) `fetch_dense_ref`'s unused keys**: the 1,000-row read spends ~182 instructions a row in the entries' derived
+  run (34-byte keys, the general path) and ~126 in the table rows' runs; the keys `fetch_dense_ref` ignores are at
+  most ~1% of the read. (`RowBatch::get`, 151 a row in the plain profile, is inlined in the PGO build.)
+- **(c) Derived blocks with another source's entries**: only when an index's entries have newer versions in L0 or the
+  memtable; no gate state has that (l0probe's `l0_30` updates table rows, not index keys).
+
+**Checks.** The moves are exercised by every storage test that reads a block: `storage::` (lib), `parallel_scan`,
+`heap_order_scan`, `big_tables`, `index_key_format`, `toast_storage` (verify profile, on each form).
+`tools/quick-check.sh` with `QC_CHECKED=1` and `QC_TESTS="parallel_scan crash_bulk storage_linked_gc crash_ctids
+big_tables heap_order_scan pk_clustered stored_filters disk_full index_key_format"` on `4448d71bc` (on `802e070bc`):
+29 test binaries, clippy 16 warnings, none new in a changed file, tests 477 passed in 25 binaries, crash seeds 1-3 x 2
+rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_point`, checked 477 passed
+(verify-checked), regress 51,148 / 51,150 (0 newly differing), isolation 1,647 / 1,648, pg_dump 14,609 passed.
+`tools/crash-binary.py` seeds 1-3 and `--power drop` seed 1 against n39: ok.
+
+**Left.** (1) `run_wanted`'s merged call (above): its words need a form that costs less than the call there. (2) The
+count's walk is ~144 instructions a row in `run_rows_to` (n36, Intel PT) for an 8-byte value: varint decodes of shared / unshared /
+value length, the visibility test, the batch push (32 key bytes and a 16-byte entry a row).
+
 ## Analytic CPU, round 26: q10's groups in key order by their bytes; q14 on format 4 ranked by owner (`cand/a362-7`, agent 362)
 
 `cand/a362-7`: one code commit on origin's `f069a3817c` and this section; BENCH "Analytic CPU, round

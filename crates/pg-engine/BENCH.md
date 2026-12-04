@@ -3416,6 +3416,103 @@ resolve under 5% at this load.
 
 The plans are PostgreSQL's in all three. b1 planned none of them (more than eight items: the tree as written).
 
+## Analytic CPU, round 27: a block run's key bytes without a memcpy call (2026-12-04, agent 352)
+
+HANDOFF "Analytic CPU, round 27" has what it means. Plain dist builds (`tools/dist.sh`): **b40** = origin's
+`802e070bc`, **n39** = the change on it (`4448d71bc`). User instructions; sums, ctid hashes and query hashes equal in
+every run.
+
+### The bulk script's table after its DELETE (agent 362's kept data dir; lane C, B / N / N / B; M a query)
+
+| query | b40 | b40 | n39 | n39 |
+|---|---:|---:|---:|---:|
+| `SELECT count(*) FROM bulk` | 139.213 | 139.209 | 134.547 | 134.555 (-3.35%) |
+| `SELECT count(*), sum(c) FROM bulk` | 283.834 | 283.831 | 279.159 | 279.176 (-1.65%) |
+
+Intel PT, one `count(*)` (exact; `perf record -e intel_pt//u -p` attached inside one psql session after a
+`pg_sleep`, so its connection thread is traced): b34 (`60b941902`) 138,598,859; n35 (words, ranges indexed)
+138,588,225, of it `run_rows_to` 102.21 -> 109.55 M and libc 10.57 -> 3.15 M; n36 (words, `first_chunk` bounds,
+`run_wanted` too) 133,937,800.
+
+### The bulk script by step (lane C, B / N / N / B; G, the two passes averaged)
+
+| step | b40 | n39 | |
+|---|---:|---:|---:|
+| copy_in | 6.293 | 6.293 | +0.00% |
+| create_index | 2.248 | 2.194 | -2.40% |
+| create_unique_index | 1.636 | 1.629 | -0.40% |
+| copy_out | 2.263 | 2.257 | -0.27% |
+| insert_select | 4.381 | 4.375 | -0.14% |
+| update_half | 12.155 | 12.149 | -0.05% |
+| delete_quarter | 4.083 | 4.085 | +0.04% |
+| vacuum | 1.335 | 1.331 | -0.30% |
+| analyze | 0.422 | 0.419 | -0.71% |
+| count_after | 0.284 | 0.279 | -1.76% |
+| truncate | 0.004 | 0.004 | +0.00% |
+| drop_table | 0.004 | 0.004 | +0.00% |
+| copy_pk | 17.843 | 17.850 | +0.04% |
+| copy_sx | 12.635 | 12.633 | -0.01% |
+| checkpoint | 0.000 | 0.001 | |
+
+`create_index` took 2.164-2.261 G over this round's 16 passes in all builds (the base alone 2.164-2.261): within its
+spread.
+
+### TPC-H SF1 (lane C, B / N / N / B; G user instructions, the two passes of each averaged)
+
+| query | b40 | n39 | |
+|---|---:|---:|---:|
+| q01 | 6.1465 | 6.1096 | -0.60% |
+| q02 | 1.6405 | 1.6390 | -0.09% |
+| q03 | 3.4871 | 3.4769 | -0.29% |
+| q04 | 0.9597 | 0.9596 | -0.00% |
+| q05 | 1.8419 | 1.8419 | +0.00% |
+| q06 | 2.7631 | 2.7633 | +0.01% |
+| q07 | 2.2922 | 2.2911 | -0.05% |
+| q08 | 1.0690 | 1.0678 | -0.12% |
+| q09 | 7.2092 | 7.2031 | -0.08% |
+| q10 | 4.4346 | 4.3922 | -0.96% |
+| q11 | 0.5883 | 0.5881 | -0.03% |
+| q12 | 5.7621 | 5.7161 | -0.80% |
+| q13 | 3.8060 | 3.7866 | -0.51% |
+| q14 | 1.3269 | 1.3292 | +0.17% |
+| q15 | 1.0767 | 1.0768 | +0.01% |
+| q16 | 1.9835 | 1.9845 | +0.05% |
+| q17 | 1.3701 | 1.3274 | -3.11% |
+| q18 | 14.2108 | 14.1860 | -0.17% |
+| q19 | 0.3756 | 0.3744 | -0.32% |
+| q20 | 0.5948 | 0.5932 | -0.27% |
+| q21 | 4.8947 | 4.8572 | -0.77% |
+| q22 | 0.4670 | 0.4650 | -0.43% |
+| the 22 | 68.300 | 68.029 | -0.40% |
+
+With `run_wanted` on the words too (n36 against b34, `60b941902`): q06 +2.88%, q15 +3.10%, q04 +1.65%, q05 +1.60%
+(`run_wanted` 14.98 -> 16.39 G over 20 runs of q06, libc -0.5 G), the 22 -0.17%.
+
+### `tools/bench/l0probe.sh` (lane B; each phase's manifest checked)
+
+| phase | read | b40 | n39 |
+|---|---|---:|---:|
+| none | point | 36,889 | 37,363 (+1.28%) |
+| none | range100 | 274,011 | 272,476 (-0.56%) |
+| none | range1k | 1,736,282 | 1,728,456 (-0.45%) |
+| l0_30 | point | 34,793 | 34,796 (+0.01%) |
+| l0_30 | range100 | 281,050 | 279,314 (-0.62%) |
+| l0_30 | range1k | 1,777,759 | 1,770,398 (-0.41%) |
+| l0mem | point | 34,943 | 34,958 (+0.04%) |
+| l0mem | range100 | 286,898 | 285,259 (-0.57%) |
+| l0mem | range1k | 1,822,254 | 1,813,626 (-0.47%) |
+
+The first point cell is the noisy one in every run (round 22, round 3 of the range reads).
+
+### `tools/bench/lsm-states.sh oltp` (lane A, scale 10)
+
+| read | b40 a | b40 b | n39 a | n39 b |
+|---|---:|---:|---:|---:|
+| point_simple | 39,493 | 40,258 | 39,414 (-0.2%) | 39,854 (-1.0%) |
+| point | 34,484 | 34,641 | 34,439 (-0.1%) | 34,855 (+0.6%) |
+| range100 | 275,040 | 277,332 | 273,390 (-0.6%) | 275,911 (-0.5%) |
+| range1k | 1,730,742 | 1,733,947 | 1,723,776 (-0.4%) | 1,726,997 (-0.4%) |
+
 ## Analytic CPU, round 26: q10's groups in key order by their bytes (2026-12-04, agent 362)
 
 HANDOFF "Analytic CPU, round 26" has what changed and why, and q14's profile on format 4 by owner.
