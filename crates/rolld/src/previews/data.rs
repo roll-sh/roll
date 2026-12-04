@@ -52,8 +52,9 @@ impl Su {
                 let results = c.query_internal_after(ep, &quiet_first(), sql).await.map_err(|e| anyhow::anyhow!("{e}"))?;
                 Ok(json!({ "results": results }))
             }
+            // In pg-control's order: the session as the superuser (at connect there), then the rest.
             #[cfg(test)]
-            Su::Route => api.post(&format!("/v1/endpoints/{}/query", seg(ep)), json!({ "sql": format!("{} {sql}", quiet_first()) })).await,
+            Su::Route => api.post(&format!("/v1/endpoints/{}/query", seg(ep)), json!({ "sql": format!("{NO_TRIGGERS}{} {sql}", quiet_first()) })).await,
         }
     }
 }
