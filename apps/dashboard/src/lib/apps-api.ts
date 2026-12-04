@@ -407,6 +407,8 @@ export interface Service {
   source: Source;
   build: Build;
   run: Run;
+  /** The template it was made from: `mysql` is MySQL on a volume, private for good, and a link to it gives `DATABASE_URL`. */
+  template?: ServiceTemplate;
   /** The private registry login its image pulls with (the password is never returned). */
   registry: { server: string; username: string } | null;
   /** A private Git repository's login, bound to the source URL's host (the password is never returned). */
@@ -429,6 +431,8 @@ export interface ProjectImport {
     string,
     {
       source: { kind: "repo"; repo: string; root: string | null } | { kind: "git"; url: string; root: string | null } | { kind: "image"; image: string } | { kind: "upload"; root: string };
+      /** `[apps.<name>] template`: made with it (its image is `source`). */
+      template?: ServiceTemplate | null;
       branch: string | null;
       run: Partial<Run>;
       /** Its `[apps.<name>.build]`: builder (and a buildpacks one's images), dockerfile, target (a stage), install, build, start, output. */
@@ -448,10 +452,15 @@ export interface ProjectImport {
   databases: Record<string, { kind: "postgres" | "redis" | "bucket" | "stream" | "nosql" | "search" }>;
 }
 
+/** A database roll runs as a service (docs/apps/README.md, "MySQL"). */
+export type ServiceTemplate = "mysql";
+
 export interface NewService {
   project: string;
   name: string;
   source: Source;
+  /** Its image, run settings and generated, sealed variables filled in (what the request gives wins). */
+  template?: ServiceTemplate;
   build?: Partial<Build>;
   run?: Partial<Run>;
   /** Production's variables, set before its first deploy. */

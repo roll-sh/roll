@@ -301,12 +301,16 @@ pub enum AppsCmd {
         target: Target,
     },
     /// Make a service from a repo (`--repo owner/name`), a Git URL (`--git
-    /// https://github.com/owner/name`; a private one with `--git-username` and its token on stdin)
-    /// or an image (`--image`).
+    /// https://github.com/owner/name`; a private one with `--git-username` and its token on stdin),
+    /// an image (`--image`) or a template (`--template mysql`: MySQL 8.4 on a volume, private,
+    /// its passwords generated and sealed; link it for `DATABASE_URL`).
     Create {
         name: String,
         #[arg(long, short = 'p')]
         project: String,
+        /// A database roll runs as a service: `mysql`.
+        #[arg(long, conflicts_with_all = ["repo", "git", "image", "kind", "schedule", "timezone"])]
+        template: Option<String>,
         #[arg(long, conflicts_with_all = ["image", "git"])]
         repo: Option<String>,
         /// A Git repository's URL: each new commit on its branch deploys.
@@ -3320,6 +3324,7 @@ fn plan_lines(f: &ProjectFile, services: &std::collections::BTreeMap<String, Val
         let from = match (a.repo.as_ref().or(a.git.as_ref()), &a.image, &a.root) {
             (Some(r), _, root) => format!("{} {r}{}", entry_kind(a), root.as_ref().map(|d| format!(" at {d}")).unwrap_or_default()),
             (None, Some(i), _) => format!("image {i}"),
+            (None, None, _) if a.template.is_some() => format!("template {}", a.template.as_deref().unwrap_or_default()),
             (None, None, r) => format!("from {}", r.as_deref().unwrap_or(".")),
         };
         let have = services.get(n);
@@ -3569,6 +3574,10 @@ async fn up_all(api: &Api, json_out: bool, dir: &Path, u: &Up) -> anyhow::Result
                 let source = entry_source(a);
                 let made_links: Vec<Value> = db_links(a).iter().map(|l| json!({ "kind": f.databases[l].kind, "ref": dbs[&(f.databases[l].kind.clone(), l.clone())] })).collect();
                 let mut body = json!({ "project": project, "name": n, "source": source, "links": made_links });
+                // A template (MySQL) fills in its run settings and generated, sealed variables.
+                if let Some(t) = &a.template {
+                    body["template"] = json!(t);
+                }
                 // Production follows it from the first deploy (not the default branch's head first).
                 if let Some(b) = &a.branch {
                     body["branch"] = json!(b);
@@ -4000,6 +4009,11 @@ fn state_word(state: &str, kind: &str) -> String {
 fn print_service(v: &Value) {
     let kind = s(&v["run"]["type"]);
     println!("{:<16} {:<7} {}", s(&v["name"]), kind, s(&v["id"]));
+    // A database made from a template: where its project reaches it, and how an app gets its URL.
+    if v["template"] == "mysql" {
+        let n = s(&v["name"]);
+        println!("  MySQL, private: {n}.<env>.internal:3306 (`roll apps link service {n} -s <app>` gives an app DATABASE_URL)");
+    }
     for e in v["environments"].as_array().into_iter().flatten() {
         let latest = match e["latest"]["status"].as_str() {
             Some(st) if st != "active" => format!("  (latest deploy {st})"),
@@ -4509,8 +4523,9 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             svc
         }
-        AppsCmd::Create { name, project, repo, git, git_username, branch, root, image, kind, port, schedule, timezone } => {
+        AppsCmd::Create { name, project, template, repo, git, git_username, branch, root, image, kind, port, schedule, timezone } => {
             let source = match (repo, git, image) {
+                _ if template.is_some() => Value::Null,
                 (Some(r), None, None) => json!({ "kind": "repo", "repo": r, "root": root }),
                 (None, Some(u), None) => json!({ "kind": "git", "url": u, "root": root }),
                 (None, None, Some(i)) => json!({ "kind": "image", "image": i }),
@@ -4532,6 +4547,9 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             let project = project_id(api, &project).await?;
             let mut body = json!({ "project": project, "name": name, "source": source, "run": run });
+            if let Some(t) = template {
+                body["template"] = json!(t);
+            }
             if let Some(user) = git_username {
                 body["git_login"] = json!({ "username": user, "password": secret_from_stdin("the token")? });
             }
