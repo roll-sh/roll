@@ -4020,6 +4020,21 @@ impl Apps {
         }
         let (sid, e) = (svc.id.clone(), env.name.clone());
         let (links, own_data, branches) = self.db(move |s| Ok((s.links_minted(&sid)?, s.env_data(&sid, &e)?, s.env_branches(&sid, &e)?))).await?;
+        // A closed environment's keys bound to hosts come as placeholders its egress proxy swaps.
+        let mut secret_notice = None;
+        let resolved = match env.egress.closed() {
+            true => self.deps.secrets.resolve_closed(&svc.project, &env.name, &svc.id, env.egress_by.as_deref(), mint).await.map(|c| {
+                secret_notice = c.notice;
+                c.vars
+            }),
+            false => self.deps.secrets.resolve(&svc.project, &env.name, &svc.id).await,
+        };
+        // Links whose keys are in the service's folder (docs/apps/links-in-secrets.md): roll
+        // secrets reads them, so roll apps doesn't.
+        let in_secrets: BTreeSet<(LinkKind, String)> = match &resolved {
+            Ok(vs) => vs.iter().filter(|s| s.folder).filter_map(|s| s.link.as_ref()).filter_map(|(k, r)| Some((LinkKind::parse(k).ok()?, r.clone()))).collect(),
+            Err(_) => BTreeSet::new(),
+        };
         let mut branch_notices = Vec::new();
         // A Postgres link's parts, each with the URL it was read from.
         let mut derived: BTreeMap<String, String> = BTreeMap::new();
@@ -4027,6 +4042,9 @@ impl Apps {
         // branch or left out, so roll secrets' links to them are left out too.
         let own_links: BTreeSet<(&'static str, String)> = links.iter().filter(|l| l.0 != LinkKind::Service).map(|l| (l.0.as_str(), l.1.clone())).collect();
         for (kind, r, prefix, minted) in links {
+            if in_secrets.contains(&(kind, r.clone())) {
+                continue;
+            }
             // A preview (an ephemeral environment) never gets a resource's production variables:
             // roll previews sets the branched ones itself, by name; another service's URLs stay.
             if env.ephemeral && kind != LinkKind::Service {
@@ -4068,16 +4086,12 @@ impl Apps {
         }
         let mut sensitive = BTreeSet::new();
         let (mut from_secrets, mut plain_secrets, mut in_folder) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        // A closed environment's keys bound to hosts come as placeholders its egress proxy swaps.
+        // A Postgres link's URL in the service's folder, and the parts roll apps made of it: a
+        // link's as much as apps' own link variables are.
+        let mut folder_linked: BTreeSet<String> = BTreeSet::new();
         let mut notices = branch_notices;
+        notices.extend(secret_notice);
         let mut placeholders = BTreeMap::new();
-        let resolved = match env.egress.closed() {
-            true => self.deps.secrets.resolve_closed(&svc.project, &env.name, &svc.id, env.egress_by.as_deref(), mint).await.map(|c| {
-                notices.extend(c.notice);
-                c.vars
-            }),
-            false => self.deps.secrets.resolve(&svc.project, &env.name, &svc.id).await,
-        };
         match resolved {
             Ok(secrets) => {
                 let mut parents = Vec::new();
@@ -4105,6 +4119,25 @@ impl Apps {
                     }
                     // A linked resource's address, rewritten for the container as apps' own links.
                     let v = if s.link.is_some() { self.deps.runtime.reach(&s.value) } else { s.value };
+                    // A Postgres link's URL moved into the folder: its parts as the link gave them
+                    // (`PGHOST`…), from the URL the instance reaches.
+                    if s.folder
+                        && let Some(prefix) = s.name.strip_suffix("DATABASE_URL")
+                        && s.link.as_ref().is_some_and(|(k, _)| k == LinkKind::Postgres.as_str())
+                    {
+                        let mut parts = vec![("DATABASE_URL".to_string(), v.clone())];
+                        for k in integrations::pg_parts(LinkKind::Postgres, &mut parts) {
+                            derived.insert(format!("{prefix}{k}"), s.name.clone());
+                        }
+                        folder_linked.insert(s.name.clone());
+                        for (k, pv) in parts.into_iter().filter(|(k, _)| k != "DATABASE_URL") {
+                            let k = format!("{prefix}{k}");
+                            vars.insert(k.clone(), (pv, "secret"));
+                            from_secrets.insert(k.clone());
+                            in_folder.insert(k.clone());
+                            folder_linked.insert(k);
+                        }
+                    }
                     vars.insert(s.name, (v, "secret"));
                 }
                 if !parents.is_empty() {
@@ -4290,7 +4323,7 @@ impl Apps {
         // A part the service's own variable of the same name replaced isn't one; and when its URL
         // was replaced (the service's own, roll secrets'), its parts would name another database
         // than the URL the instance gets: left out.
-        let link_set = |vars: &BTreeMap<String, (String, &'static str)>, k: &str| vars.get(k).is_some_and(|(_, s)| *s == "link");
+        let link_set = |vars: &BTreeMap<String, (String, &'static str)>, k: &str| vars.get(k).is_some_and(|(_, s)| *s == "link" || (*s == "secret" && folder_linked.contains(k)));
         let gone: Vec<String> = derived.iter().filter(|(_, url)| !link_set(&vars, url)).map(|(k, _)| k.clone()).collect();
         for k in &gone {
             if link_set(&vars, k) {
@@ -4516,7 +4549,23 @@ impl Apps {
         let store = self.db(move |s| s.env_store(&sid, &e)).await?;
         let log = self.logs.sink(format!("env:{}/{env}", svc.id), crate::logs::Stream::System);
         match store {
-            Some(s) if s.state == St::Folder || s.state == St::Moved => return Ok((!auto).then(|| json!({ "state": s.state.as_str(), "folder": folder, "moved": s.names }))),
+            Some(s) if s.state == St::Folder || s.state == St::Moved => {
+                // Its links follow where they aren't yet (moved before links could be).
+                let links = self.move_links(&svc, &row, who, None, by.clone()).await?;
+                if auto {
+                    return Ok(links);
+                }
+                let mut a = json!({ "state": s.state.as_str(), "folder": folder, "moved": s.names });
+                if let Some(l) = links {
+                    a["links"] = l["links"].clone();
+                    for k in ["request", "refused"] {
+                        if !l[k].is_null() {
+                            a[k] = l[k].clone();
+                        }
+                    }
+                }
+                return Ok(Some(a));
+            }
             Some(s) if s.state == St::Declined && auto => return Ok(None),
             Some(s) if s.state == St::Requested => {
                 let id = s.request.clone().unwrap_or_default();
@@ -4582,10 +4631,14 @@ impl Apps {
             };
             match why {
                 Some(why) => kept.push(json!({ "name": name, "why": why })),
-                None => set.push(integrations::FolderVar { sensitive: sealed.contains(&name), name, value }),
+                None => set.push(integrations::FolderVar { sensitive: sealed.contains(&name), name, value, link: None }),
             }
         }
         let names: Vec<String> = set.iter().map(|v| v.name.clone()).collect();
+        // Its links' keys go in the same change (docs/apps/links-in-secrets.md).
+        let links = self.link_keys(&svc, &row, None).await?;
+        let link_names: Vec<String> = links.iter().map(|v| v.name.clone()).collect();
+        set.extend(links);
         let by_name = by.clone().unwrap_or_else(|| "operator".to_string());
         let wrote = if set.is_empty() {
             Ok(FolderWrite::Applied { seq: 0 })
@@ -4596,17 +4649,20 @@ impl Apps {
             Ok(FolderWrite::Applied { seq }) => {
                 let (sid, e, n, b) = (svc.id.clone(), env.to_string(), names.clone(), by_name.clone());
                 self.db(move |s| s.start_move(&sid, &e, &n, (seq > 0).then_some(seq), None, &b)).await?;
-                self.audit("variables.moved", service, env, by.clone(), json!({ "folder": folder, "names": names, "seq": seq })).await;
+                self.audit("variables.moved", service, env, by.clone(), json!({ "folder": folder, "names": names, "links": link_names, "seq": seq })).await;
                 log.line(format!("variables: {} moved into roll secrets' {folder}; roll apps keeps its copies until a deploy resolves from there", if names.is_empty() { "none to move, so new ones go".to_string() } else { names.join(", ") }));
-                json!({ "state": "moved", "folder": folder, "moved": names, "kept": kept, "seq": seq })
+                if !link_names.is_empty() {
+                    log.line(format!("links: {} are roll secrets' links in {folder} now", link_names.join(", ")));
+                }
+                json!({ "state": "moved", "folder": folder, "moved": names, "links": link_names, "kept": kept, "seq": seq })
             }
             Ok(FolderWrite::Requested { id }) => {
                 let (sid, e, n, b, r) = (svc.id.clone(), env.to_string(), names.clone(), by_name.clone(), id.clone());
                 self.db(move |s| s.start_move(&sid, &e, &n, None, Some(&r), &b)).await?;
-                self.audit("variables.move_requested", service, env, by.clone(), json!({ "folder": folder, "names": names, "request": id })).await;
+                self.audit("variables.move_requested", service, env, by.clone(), json!({ "folder": folder, "names": names, "links": link_names, "request": id })).await;
                 let message = format!("{env} needs approval for changes to {folder}: roll secrets' change request {id} is open, and the variables stay in roll apps until it's applied");
                 log.line(format!("variables: {message}"));
-                json!({ "state": "requested", "folder": folder, "request": id, "moved": names, "kept": kept, "message": message })
+                json!({ "state": "requested", "folder": folder, "request": id, "moved": names, "links": link_names, "kept": kept, "message": message })
             }
             Err(e) => {
                 let why = format!("{e:#}");
@@ -4736,7 +4792,7 @@ impl Apps {
                 let Some(who) = who else {
                     return Err(Error::BadRequest(format!("{env}'s variables live in roll secrets' {folder}: set them as a person or token who may write there")));
                 };
-                let vars = to_folder.iter().map(|k| integrations::FolderVar { name: k.clone(), value: set[k].clone(), sensitive: seal.contains(k) }).collect();
+                let vars = to_folder.iter().map(|k| integrations::FolderVar { name: k.clone(), value: set[k].clone(), sensitive: seal.contains(k), link: None }).collect();
                 match self.deps.secrets.write_folder(who, &svc_row.project, env, service, vars, unset_folder.clone(), &format!("{}'s variables, set through roll apps", svc_row.name)).await {
                     Ok(integrations::FolderWrite::Applied { .. }) => {}
                     Ok(integrations::FolderWrite::Requested { id }) => request = Some(id),
@@ -4954,6 +5010,127 @@ impl Apps {
         }
         if let Some(m) = minted {
             self.revoke_link(service, kind, r#ref, &m.kept).await;
+        }
+        Ok(())
+    }
+
+    /// The keys `svc`'s links put in `env`'s own folder that aren't there yet
+    /// (docs/apps/links-in-secrets.md): Postgres's `DATABASE_URL` and Redis's URLs, each roll
+    /// secrets' live link to the resource's field, never inherited by an environment based on
+    /// `env` (a preview). None in a preview's environment or one with data of its own (their
+    /// branches come through roll apps), none for a link with credentials of its own (they stay
+    /// roll apps' until roll secrets issues them per environment), and none for a name roll
+    /// secrets holds for the service already (it wins over the link, as it did).
+    async fn link_keys(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, only: Option<(LinkKind, &str)>) -> Result<Vec<integrations::FolderVar>> {
+        if env.ephemeral {
+            return Ok(Vec::new());
+        }
+        let (sid, e) = (svc.id.clone(), env.name.clone());
+        let (links, own_data) = self.db(move |s| Ok((s.links_minted(&sid)?, s.env_data(&sid, &e)?))).await?;
+        let links: Vec<_> = links.into_iter().filter(|(k, r, _, m)| m.is_none() && matches!(k, LinkKind::Postgres | LinkKind::Redis) && only.is_none_or(|(ok, or)| ok == *k && or == r)).collect();
+        if own_data || links.is_empty() {
+            return Ok(Vec::new());
+        }
+        let held: BTreeSet<String> = self.deps.secrets.service_keys(&svc.project, &env.name, &svc.id).await.map_err(|e| Error::Internal(format!("roll secrets' keys for {} couldn't be listed: {e:#}", env.name)))?.into_iter().map(|k| k.name).collect();
+        let mut out = Vec::new();
+        for (kind, r, prefix, _) in links {
+            // Redis's REST pair only where the database has one (as the link gives it).
+            let names: Vec<String> = match kind {
+                LinkKind::Redis => self.link_vars(svc, kind, &r, &env.name).await.map(|v| v.into_iter().map(|(k, _)| k).collect()).unwrap_or_else(|_| vec!["REDIS_URL".into()]),
+                _ => vec!["DATABASE_URL".into()],
+            };
+            for name in names {
+                let Some(field) = link_field(kind, &name) else { continue };
+                let name = format!("{prefix}{name}");
+                if !held.contains(&name) {
+                    out.push(integrations::FolderVar { name, value: String::new(), sensitive: false, link: Some(integrations::FolderLink { kind, r#ref: r.clone(), field: field.into() }) });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `env`'s link keys ([`Apps::link_keys`]) written into the service's folder as `who`, one
+    /// change, where its variables live there already ([`Apps::move_variables`] moves both
+    /// together otherwise). None: nothing to write. Refused, the links stay roll apps' there
+    /// (deploys resolve them as before), and the answer says why.
+    async fn move_links(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, who: integrations::Asker<'_>, only: Option<(LinkKind, &str)>, by: Option<String>) -> Result<Option<Value>> {
+        use integrations::FolderWrite;
+        let keys = self.link_keys(svc, env, only).await?;
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        let names: Vec<String> = keys.iter().map(|k| k.name.clone()).collect();
+        let folder = crate::model::service_folder(&svc.id);
+        let log = self.logs.sink(format!("env:{}/{}", svc.id, env.name), crate::logs::Stream::System);
+        let answer = match self.deps.secrets.write_folder(who, &svc.project, &env.name, &svc.id, keys, Vec::new(), &format!("{}'s links, moved in from roll apps", svc.name)).await {
+            Ok(FolderWrite::Applied { seq }) => {
+                self.audit("variables.moved", &svc.id, &env.name, by, json!({ "folder": folder, "links": names, "seq": seq })).await;
+                log.line(format!("links: {} are roll secrets' links in {folder} now", names.join(", ")));
+                json!({ "state": "moved", "folder": folder, "links": names, "seq": seq })
+            }
+            Ok(FolderWrite::Requested { id }) => {
+                self.audit("variables.move_requested", &svc.id, &env.name, by, json!({ "folder": folder, "links": names, "request": id })).await;
+                log.line(format!("links: roll secrets' change request {id} would put {} in {folder}; roll apps resolves them until it's applied", names.join(", ")));
+                json!({ "state": "requested", "folder": folder, "links": names, "request": id })
+            }
+            Err(e) => {
+                let why = format!("{e:#}");
+                self.audit("variables.move_refused", &svc.id, &env.name, by, json!({ "folder": folder, "links": names, "why": why })).await;
+                log.line(format!("links: they stay roll apps': roll secrets refused putting them in {folder} ({why})"));
+                json!({ "state": "apps", "folder": folder, "links": names, "refused": why })
+            }
+        };
+        self.settings_changed();
+        Ok(Some(answer))
+    }
+
+    /// A new link's keys, in each environment whose variables live in the service's folder
+    /// already, as `who` (`PUT …/links/{kind}/{ref}`). Where roll secrets refuses or asks for an
+    /// approval, roll apps resolves the link there, as before; the environment's log says so.
+    pub async fn link_into_folders(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str, who: integrations::Asker<'_>, by: Option<String>) -> Result<()> {
+        use crate::store::EnvStoreState as St;
+        let kind = LinkKind::parse(kind)?;
+        let sid = service.to_string();
+        for env in self.db(move |s| s.environments(&sid)).await? {
+            let (sid, e) = (service.to_string(), env.name.clone());
+            if !self.db(move |s| s.env_store(&sid, &e)).await?.is_some_and(|s| matches!(s.state, St::Moved | St::Folder)) {
+                continue;
+            }
+            let (svc, row) = self.service_env(service, &env.name).await?;
+            self.move_links(&svc, &row, who, Some((kind, r#ref)), by.clone()).await?;
+        }
+        Ok(())
+    }
+
+    /// Before an unlink: the link's keys deleted from every environment's folder as `who`
+    /// (roll secrets revokes what it issued for them). Refused anywhere, the unlink is refused
+    /// (403), so no folder keeps reading a resource the service no longer links. An approval asked
+    /// for is said and doesn't hold the unlink: the keys go when it's applied.
+    pub async fn unlink_from_folders(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str, who: integrations::Asker<'_>, by: Option<String>) -> Result<()> {
+        use integrations::FolderWrite;
+        let kind = LinkKind::parse(kind)?;
+        let sid = service.to_string();
+        for env in self.db(move |s| s.environments(&sid)).await? {
+            if env.ephemeral {
+                continue;
+            }
+            let (svc, _) = self.service_env(service, &env.name).await?;
+            let Ok(keys) = self.deps.secrets.service_keys(&svc.project, &env.name, &svc.id).await else { continue };
+            let gone: Vec<String> = keys.into_iter().filter(|k| k.folder && k.link.as_ref().is_some_and(|(k, r)| *k == kind && r == r#ref)).map(|k| k.name).collect();
+            if gone.is_empty() {
+                continue;
+            }
+            let folder = crate::model::service_folder(&svc.id);
+            let log = self.logs.sink(format!("env:{}/{}", svc.id, env.name), crate::logs::Stream::System);
+            match self.deps.secrets.write_folder(who, &svc.project, &env.name, &svc.id, Vec::new(), gone.clone(), &format!("{}'s {} {ref} link, unlinked through roll apps", svc.name, kind.as_str())).await {
+                Ok(FolderWrite::Applied { .. }) => log.line(format!("links: {} deleted from {folder} (unlinked)", gone.join(", "))),
+                Ok(FolderWrite::Requested { id }) => log.line(format!("links: {} stay in {folder} until roll secrets' change request {id} is applied", gone.join(", "))),
+                Err(e) => {
+                    self.audit("variables.move_refused", service, &env.name, by.clone(), json!({ "folder": folder, "unlink": gone, "why": format!("{e:#}") })).await;
+                    return Err(Error::Forbidden(format!("{} {ref} stays linked: its keys in {}'s {folder} can't be deleted as you ({e:#})", kind.as_str(), env.name)));
+                }
+            }
         }
         Ok(())
     }
@@ -6282,6 +6459,16 @@ fn git_host(url: &str) -> Option<String> {
 /// A link's options from its body (roll secrets' link options): a search link's `indices` (its
 /// key's index names or patterns, `tenant-*`) and `access` (`read`, or `append`: create documents
 /// on exact names only; none: read and write documents). Search's provider checks them again.
+/// The roll secrets provider field a live link's variable reads (docs/apps/links-in-secrets.md).
+fn link_field(kind: LinkKind, name: &str) -> Option<&'static str> {
+    match (kind, name) {
+        (LinkKind::Postgres, "DATABASE_URL") | (LinkKind::Redis, "REDIS_URL") => Some("url"),
+        (LinkKind::Redis, "REDIS_REST_URL") => Some("rest_url"),
+        (LinkKind::Redis, "REDIS_REST_TOKEN") => Some("rest_token"),
+        _ => None,
+    }
+}
+
 fn link_options(kind: LinkKind, body: &Value) -> Result<integrations::LinkOptions> {
     let mut out = integrations::LinkOptions::new();
     let (indices, access) = (body.get("indices").filter(|v| !v.is_null()), body.get("access").filter(|v| !v.is_null()));

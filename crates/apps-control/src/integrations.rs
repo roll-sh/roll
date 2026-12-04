@@ -231,6 +231,13 @@ pub trait SecretSource: Send + Sync {
         anyhow::bail!("roll secrets isn't on this node")
     }
 
+    /// The keys `service` reads in `env` (the root's and its own folder's), no value read: what a
+    /// link's move leaves alone (a name roll secrets holds already wins over the link) and which
+    /// of the folder's an unlink deletes.
+    async fn service_keys(&self, _project: &str, _env: &str, _service: &str) -> anyhow::Result<Vec<ServiceKey>> {
+        Ok(Vec::new())
+    }
+
     /// Where a change request [`SecretSource::write_folder`] opened stands (read as roll apps).
     async fn folder_request(&self, _project: &str, _env: &str, _id: &str) -> anyhow::Result<RequestState> {
         anyhow::bail!("roll secrets isn't on this node")
@@ -721,12 +728,35 @@ pub struct FolderVar {
     pub value: String,
     /// A sealed variable: roll secrets' `sensitive` (runtimes read it, nothing shows it, for good).
     pub sensitive: bool,
+    /// A link's key (docs/apps/links-in-secrets.md): roll secrets' own live link to the resource's
+    /// field, read at each resolve, and never inherited by an environment based on this one
+    /// (`no-inherit`), so a preview never reads production's. `value` is unused.
+    pub link: Option<FolderLink>,
 }
 
 impl std::fmt::Debug for FolderVar {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FolderVar").field("name", &self.name).field("value", &"<redacted>").field("sensitive", &self.sensitive).finish()
+        f.debug_struct("FolderVar").field("name", &self.name).field("value", &"<redacted>").field("sensitive", &self.sensitive).field("link", &self.link).finish()
     }
+}
+
+/// A key a service reads in roll secrets ([`SecretSource::service_keys`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceKey {
+    pub name: String,
+    /// In the service's own folder (`/services/<id>`), not the environment's root.
+    pub folder: bool,
+    /// The resource it's linked to, when it's a link to one roll apps links too.
+    pub link: Option<(LinkKind, String)>,
+}
+
+/// Which resource field a link's key in a service's folder reads ([`FolderVar::link`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderLink {
+    pub kind: LinkKind,
+    pub r#ref: String,
+    /// The provider's field (`url`, `rest_url`…).
+    pub field: String,
 }
 
 /// What a write into a service's folder did.

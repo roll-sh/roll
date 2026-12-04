@@ -2631,7 +2631,15 @@ impl apps_control::integrations::SecretSource for ForApps {
                 message: Some(message.clone()),
                 ops: set
                     .iter()
-                    .map(|v| roll_secrets::Op::Set { key: v.name.clone(), value: Some(v.value.clone()), comment: None, tags: v.sensitive.then(|| vec![roll_secrets::names::SENSITIVE.to_string()]), kind: None, link: None, path: None, expires_at: None, if_version: None })
+                    .map(|v| match &v.link {
+                        // A link's key (docs/apps/links-in-secrets.md): roll secrets' own live link,
+                        // never inherited by an environment based on this one (a preview's).
+                        Some(l) => {
+                            let link = roll_secrets::Link { kind: l.kind.as_str().to_string(), r#ref: l.r#ref.clone(), field: l.field.clone(), mode: roll_secrets::links::Mode::Live, options: Default::default() };
+                            roll_secrets::Op::Set { key: v.name.clone(), value: None, comment: None, tags: Some(vec![roll_secrets::names::NO_INHERIT.to_string()]), kind: None, link: Some(Some(link)), path: None, expires_at: None, if_version: None }
+                        }
+                        None => roll_secrets::Op::Set { key: v.name.clone(), value: Some(v.value.clone()), comment: None, tags: v.sensitive.then(|| vec![roll_secrets::names::SENSITIVE.to_string()]), kind: None, link: None, path: None, expires_at: None, if_version: None },
+                    })
                     .chain(unset.iter().map(|k| roll_secrets::Op::Delete { key: k.clone(), kind: None, path: None, if_version: None }))
                     .collect(),
                 if_seq: None,
@@ -2646,6 +2654,27 @@ impl apps_control::integrations::SecretSource for ForApps {
                 Err(roll_secrets::Error::Conflict("approval_required", _)) => Ok(FolderWrite::Requested { id: secrets.open_request(&project, &env, batch(), &caller).map_err(|e| anyhow::anyhow!("{e}"))?.id }),
                 Err(e) => Err(anyhow::anyhow!("{e}")),
             }
+        })
+        .await?
+    }
+
+    /// The root's and the service's folder's keys as roll apps lists them (no value read).
+    async fn service_keys(&self, project: &str, env: &str, service: &str) -> anyhow::Result<Vec<apps_control::integrations::ServiceKey>> {
+        let Some((secrets, _)) = self.0.get().cloned() else { return Ok(Vec::new()) };
+        let (project, env, service) = (project.to_string(), env.to_string(), service.to_string());
+        tokio::task::spawn_blocking(move || {
+            let caller = roll_secrets::Caller::consumer("roll:apps");
+            let [root, folder] = service_paths(&service);
+            let mut out = Vec::new();
+            for (path, mine) in [(root, false), (folder, true)] {
+                let listed = match secrets.secrets(&project, &env, &path, &caller) {
+                    Ok(l) => l,
+                    Err(roll_secrets::Error::NotFound(_)) => Vec::new(),
+                    Err(e) => return Err(anyhow::anyhow!("{e}")),
+                };
+                out.extend(listed.into_iter().map(|s| apps_control::integrations::ServiceKey { name: s.key, folder: mine, link: s.link.and_then(|l| Some((apps_control::model::LinkKind::parse(&l.kind).ok()?, l.r#ref))) }));
+            }
+            Ok(out)
         })
         .await?
     }

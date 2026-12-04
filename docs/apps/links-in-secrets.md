@@ -64,10 +64,10 @@ resources.
    - **Postgres's rotation** is `live`: roll secrets' rotate already calls apps' rotation, which
      redeploys first, so nothing changes there.
    - **A managed key's rotation:** apps' "revoke only when nothing that may hold it runs" is
-     stronger than roll secrets' `grace_minutes`. We propose that apps' rotate calls roll secrets'
-     key rotate with a hold: the previous version isn't revoked until apps releases it. apps'
-     `revoke_pass` releases it instead of revoking it, and a hold that is never released ends at
-     the version's purge. This is open point B.
+     stronger than roll secrets' `grace_minutes`. apps' rotate calls roll secrets' key rotate with
+     the longest grace (7 days). Once nothing that may hold the old version runs, apps'
+     `revoke_pass` calls `Secrets::retire_previous_now`, which moves that version's retirement to
+     now. No hold is open-ended: the grace still ends it, and a leak's rotation ignores the grace.
 
 4. **The move happens as the caller, like #1805's variables.** `POST …/variables/move` and a
    deploy's on-the-way move also write the environment's link keys. The write is one change with
@@ -85,7 +85,7 @@ resources.
 ## What changes
 
 - **roll-secrets:** the `no-inherit` tag (`names.rs`, the base step of `view_in`, sticky like
-  `sensitive`) and the rotation hold (point B). Nothing else changes: links, providers, `followed`
+  `sensitive`) and `retire_previous_now` (point B). Nothing else changes: links, providers, `followed`
   and the move's change requests already exist.
 - **rolld:** `ForApps::write_folder` takes link ops (`FolderVar` with `link`). Unlinking and
   deleting a service delete link keys through it.
@@ -95,13 +95,15 @@ resources.
 - **Tests:** one flow in `rolld/tests/secrets.rs`. A linked Postgres's URL is in production's
   folder, and a preview based on production gets its branch's URL, never production's.
 
-## What roll secrets' owner must agree to
+## Decided with roll secrets' owner (2026-12-04)
 
-- **A.** The `no-inherit` tag: its name, its stickiness, and that it is filtered at the base step
-  only (imports keep their own rules). Or the path rule instead.
-- **B.** A rotation hold for managed keys, or confirmation that apps should pass a long
-  `grace_minutes` and revoke the previous version itself (is there a "revoke previous now"?).
-- **C.** apps writes linked keys into `/services/<id>` as the caller, under the same folder
-  ownership #1805 documented.
-- **Build order:** A first, with the flow test for Postgres and Redis (live, nothing minted).
-  Managed kinds and B follow in a second PR.
+- **A.** A `no-inherit` tag, not a path rule (roll secrets doesn't know apps' folder layout). It's
+  sticky, filtered in `view_in`'s base step only, and roll secrets builds it in its own PR
+  (`secrets-no-inherit`).
+- **B.** No open-ended hold. The grace (7 days at most) applies, plus
+  `Secrets::retire_previous_now(project, env, key, version, by)`, called by apps as the maker.
+  It's in the same roll secrets PR.
+- **C.** Agreed: apps writes link keys as the caller, and unlinking makes roll secrets revoke.
+
+Build order: this PR is Postgres and Redis (live, nothing minted) on top of A, with the flow
+test. Managed kinds, B's use and service delete come in the next one.

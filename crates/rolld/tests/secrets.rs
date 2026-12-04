@@ -1433,6 +1433,94 @@ async fn each_service_reads_its_own_folder_and_its_variables_move_there_as_the_c
     assert!(w.get("REGION").is_none() && w.get("LOG_LEVEL").is_none(), "{w}");
 }
 
+/// A service's links become roll secrets' own links in its folder (docs/apps/links-in-secrets.md):
+/// the move puts a linked Redis's (and, with Docker, a Postgres's) URL in production's
+/// `/services/<id>` as a live link that's never inherited (`no-inherit`), the service reads the
+/// same URL from there, and a preview based on production gets its branch's URL, never
+/// production's: a preview that branched nothing gets none. Unlinking deletes the folder's keys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_productions() {
+    let docker = std::env::var("ROLL_SECRETS_DOCKER").is_ok_and(|v| v == "1");
+    // With search: the harness reads every rolld's search address.
+    let r = &Rolld::start(if docker { "postgres,apps,redis,search" } else { "apps,redis,search" }, docker).await;
+    let project = Project::new(r).await.id;
+    let svc = r.post("/v1/apps/services", json!({ "project": project, "name": "web", "source": { "kind": "upload" } })).await;
+    let web = svc["id"].as_str().unwrap().to_string();
+    let env = |e: &str| format!("/v1/apps/services/{web}/environments/{e}");
+    r.call(reqwest::Method::PUT, &env("production"), Some(json!({}))).await;
+    let on_canvas = |kind: &'static str, id: String| {
+        let path = format!("/v1/workspace/projects/{project}/resources/{kind}/{id}");
+        async move { r.call(reqwest::Method::PUT, &path, Some(json!({ "x": 0, "y": 0 }))).await }
+    };
+    let cache = r.post("/v1/redis/databases", json!({ "name": "cache" })).await["id"].as_str().unwrap().to_string();
+    on_canvas("redis", cache.clone()).await;
+    r.call(reqwest::Method::PUT, &format!("/v1/apps/services/{web}/links/redis/{cache}"), Some(json!({}))).await;
+    let mut linked = vec![("redis", cache.clone(), "REDIS_URL")];
+    if docker {
+        let db = r.post("/v1/projects", json!({ "name": "shopdb" })).await["id"].as_str().unwrap().to_string();
+        on_canvas("postgres", db.clone()).await;
+        r.call(reqwest::Method::PUT, &format!("/v1/apps/services/{web}/links/postgres/{db}"), Some(json!({}))).await;
+        linked.push(("postgres", db, "DATABASE_URL"));
+    }
+    let values = |e: &str| {
+        let url = format!("{}/variables/values", env(e));
+        async move { r.get(&url).await }
+    };
+    let before = values("production").await;
+
+    let moved = r.post(&format!("{}/variables/move", env("production")), json!({})).await;
+    assert_eq!(moved["state"], "moved", "{moved}");
+    let secrets = format!("/v1/secrets/projects/{project}/environments");
+    let folder = r.get(&format!("{secrets}/production/secrets?path=/services/{web}")).await;
+    for (kind, id, name) in &linked {
+        let key = folder.as_array().unwrap().iter().find(|k| k["key"] == *name).unwrap_or_else(|| panic!("{name} is in production's folder: {folder}"));
+        assert_eq!((key["link"]["kind"].as_str(), key["link"]["ref"].as_str(), key["link"]["field"].as_str()), (Some(*kind), Some(id.as_str()), Some("url")), "{key}");
+        assert!(key["tags"].as_array().unwrap().iter().any(|t| t == "no-inherit"), "never inherited: {key}");
+    }
+    // The service reads the same URLs from there.
+    let after = values("production").await;
+    for (_, _, name) in &linked {
+        assert!(after[name].as_str().is_some_and(|v| !v.is_empty()) && after[name] == before[name], "{name}: {after}");
+    }
+    if docker {
+        assert_eq!(after["PGHOST"], before["PGHOST"], "the URL's parts come with it");
+    }
+
+    // A preview based on production, as roll previews makes it: its branches' URLs as its own
+    // keys, and what it branched named.
+    let preview = |name: &'static str, own: Vec<(&'static str, String)>, branched: Vec<(&'static str, String)>| {
+        let path = format!("{secrets}/{name}");
+        let body = json!({
+            "base": "production", "ttl_minutes": 60, "trusted": true, "replace": true,
+            "secrets": own.iter().map(|(k, v)| json!({ "op": "set", "key": k, "value": v })).collect::<Vec<_>>(),
+            "branches": branched.iter().map(|(k, p)| json!({ "kind": k, "parent": p })).collect::<Vec<_>>(),
+        });
+        let apps_env = env(name);
+        async move {
+            r.call(reqwest::Method::PUT, &path, Some(body)).await;
+            r.call(reqwest::Method::PUT, &apps_env, Some(json!({ "branch": null, "ephemeral": true }))).await;
+        }
+    };
+    let branch_url = |name: &str| if name == "REDIS_URL" { "redis://default:fake-branch-pass@127.0.0.1:1/0".to_string() } else { "postgres://branch_role:fake-branch-pass@127.0.0.1:1/main".to_string() };
+    preview("pv-1", linked.iter().map(|(_, _, n)| (*n, branch_url(n))).collect(), linked.iter().map(|(k, id, _)| (*k, id.clone())).collect()).await;
+    let v = values("pv-1").await;
+    for (_, _, name) in &linked {
+        assert_eq!(v[name].as_str(), Some(branch_url(name).as_str()), "{name} is the branch's: {v}");
+        assert_ne!(v[name], after[name], "never production's");
+    }
+    // One that branched nothing reads none of production's links either.
+    preview("pv-2", vec![], vec![]).await;
+    let v = values("pv-2").await;
+    for (_, _, name) in &linked {
+        assert!(v.get(name).is_none(), "{name} isn't inherited: {v}");
+    }
+
+    // Unlinking deletes its keys from the folder.
+    r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{web}/links/redis/{cache}"), None).await;
+    let folder = r.get(&format!("{secrets}/production/secrets?path=/services/{web}")).await;
+    assert!(!folder.as_array().unwrap().iter().any(|k| k["key"] == "REDIS_URL"), "{folder}");
+}
+
 /// A production deploy writes roll secrets as its caller (the env store): roll apps moves the
 /// environment's variables into the service's folder with the deploying token's grant, which the
 /// gate decided only as apps `deploy`. A token whose roll secrets rule there asks, only reads, or
