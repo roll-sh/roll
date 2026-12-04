@@ -381,6 +381,15 @@ frequent terms (doc freqs from their term dictionaries) and its budget is exact,
 reserves the larger of BP's phase and the writer's, which run one after the other
 (architecture.md, "Write path").
 
+The same on a skewed forced merge (round 3, `reservation_vs_rss_skewed`): 260,000 such documents
+in 24 segments (the first 200,000 in a few large ones, then 20 of 3,000) into one. The process
+grew by 89–95 MiB at its peak, and the merge reserved 129 MiB: 1.4×. BP reordered it
+(`merges.bp_skipped` 0). BP's estimate now sums each term's doc freqs across the merged term
+dictionaries, as BP itself does; on one segment of 4,000 documents and nine of 400 with the same
+50 terms it counted the 380,000 postings BP keeps exactly, where the per-segment count before
+gave 200,000. A 2^18 merge measured again with these changes: 120 MiB reserved, a 122–123 MiB
+peak (1.0×).
+
 Not measured yet: several tenants sharing one node's pool under load (the unit tests check the
 rule: `search_index::merge::budget`, two shards sharing a pool in `search-index/tests/shard.rs`,
 and two payers on one node in `search-server/tests/persist.rs`); and the reservation of a

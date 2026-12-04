@@ -170,8 +170,10 @@ server.
      partial file and gives back its threads and memory, and its segments sit out of natural
      merges while the shard's other merges go on. Each segment waits by its own count of failures
      (1 s, doubling up to 17 min), and the segments of one failed merge come back by bisection:
-     those failed fewer times than the most-failed first, or with no difference, the lower half.
-     The healthy ones merge without a bad one, which keeps failing and waits longer each time. Each failure logs one line and counts in `_stats` (`merges.failed` and
+     those failed fewer times than the most-failed first, or with no difference, the lower half;
+     a segment a whole wait past its deadline comes back anyway (so once merges stop failing,
+     everything merges again). The healthy ones merge without a bad one, which keeps failing and
+     waits longer each time. Each failure logs one line and counts in `_stats` (`merges.failed` and
      `merges.last_failure`, roll's own, shown only once a merge failed).
    - **`_forcemerge`** waits for one of the node's `max(1, cores / 8)` forced-merge slots
      (Elasticsearch's `force_merge` pool), handed out fairly by payer, only when there is
