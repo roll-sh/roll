@@ -543,6 +543,200 @@ Subquery Scan on s
                     ->  Seq Scan on a361n_e e
 -- EXPLAIN
 
-> DROP TABLE a361n_f, a361n_o, a361n_x, a361n_b, a361n_c, a361n_d, a361n_e, a361n_h
+> CREATE TABLE a361n_ps (pk int NOT NULL, sk int NOT NULL, qty int, cost numeric(15,2))
+-- CREATE TABLE
+
+> INSERT INTO a361n_ps SELECT ((i::bigint * 7919) % 30517 + 1)::int, i % 405, ((i::bigint * 31) % 9999 + 1)::int,
+>     ((i::bigint * 104729) % 99901 + 100)::numeric / 100 FROM generate_series(1, 32400) i
+-- INSERT 0 32400
+
+> ANALYZE a361n_ps
+-- ANALYZE
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT pk, sum(cost * qty) AS value FROM a361n_ps GROUP BY pk
+> HAVING sum(cost * qty) > (SELECT sum(cost * qty) * 0.0001 FROM a361n_ps) ORDER BY value DESC
+QUERY PLAN:text
+Sort (actual rows=846.00 loops=1)
+  Sort Key: (sum((a361n_ps.cost * (a361n_ps.qty)::numeric))) DESC
+  Sort Method: quicksort  Memory: 51kB
+  InitPlan 1
+    ->  Aggregate (actual rows=1.00 loops=1)
+          ->  Seq Scan on a361n_ps a361n_ps_1 (actual rows=32400.00 loops=1)
+  ->  HashAggregate (actual rows=846.00 loops=1)
+        Group Key: a361n_ps.pk
+        Filter: (sum((a361n_ps.cost * (a361n_ps.qty)::numeric)) > (InitPlan 1).col1)
+        Batches: 5  Memory Usage: 8241kB  Disk Usage: 664kB
+        Rows Removed by Filter: 29671
+        ->  Seq Scan on a361n_ps (actual rows=32400.00 loops=1)
+-- EXPLAIN
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT count(*) FROM a361n_x x WHERE NOT EXISTS (SELECT 1 FROM a361n_b b WHERE b.a = x.w AND b.d > x.id)
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Hash Anti Join (actual rows=1501.00 loops=1)
+        Hash Cond: (x.w = b.a)
+        Join Filter: (b.d > x.id)
+        Rows Removed by Join Filter: 5011
+        ->  Seq Scan on a361n_x x (actual rows=3000.00 loops=1)
+        ->  Hash (actual rows=20000.00 loops=1)
+              Buckets: 32768  Batches: 1  Memory Usage: 1038kB
+              ->  Seq Scan on a361n_b b (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT count(*) FROM a361n_e e WHERE NOT EXISTS (SELECT 1 FROM a361n_b b WHERE b.d = e.id AND b.a % 3 <> e.g)
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Hash Right Anti Join (actual rows=0.00 loops=1)
+        Hash Cond: (b.d = e.id)
+        Join Filter: ((b.a % 3) <> e.g)
+        ->  Seq Scan on a361n_b b (actual rows=20000.00 loops=1)
+        ->  Hash (actual rows=40.00 loops=1)
+              Buckets: 1024  Batches: 1  Memory Usage: 10kB
+              ->  Seq Scan on a361n_e e (actual rows=40.00 loops=1)
+-- EXPLAIN
+
+> RESET enable_mergejoin
+-- RESET
+
+> RESET enable_nestloop
+-- RESET
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT count(*) FROM a361n_c c JOIN a361n_b b ON b.a = c.e AND b.d <> c.id
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Merge Join (actual rows=2930.00 loops=1)
+        Merge Cond: (b.a = c.e)
+        Join Filter: (b.d <> c.id)
+        ->  Index Scan using a361n_b_a on a361n_b b (actual rows=391.00 loops=1)
+              Index Searches: 1
+        ->  Sort (actual rows=2928.00 loops=1)
+              Sort Key: c.e
+              Sort Method: quicksort  Memory: 32kB
+              ->  Seq Scan on a361n_c c (actual rows=300.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT count(*) FROM a361n_c c LEFT JOIN a361n_b b ON b.a = c.e AND b.d <> c.id
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Merge Left Join (actual rows=2937.00 loops=1)
+        Merge Cond: (c.e = b.a)
+        Join Filter: (b.d <> c.id)
+        ->  Sort (actual rows=300.00 loops=1)
+              Sort Key: c.e
+              Sort Method: quicksort  Memory: 32kB
+              ->  Seq Scan on a361n_c c (actual rows=300.00 loops=1)
+        ->  Sort (actual rows=2931.00 loops=1)
+              Sort Key: b.a
+              Sort Method: quicksort  Memory: 1237kB
+              ->  Seq Scan on a361n_b b (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT count(*) FROM a361n_c c WHERE EXISTS (SELECT 1 FROM a361n_b b WHERE b.a = c.e AND b.d <> c.id)
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Merge Semi Join (actual rows=293.00 loops=1)
+        Merge Cond: (c.e = b.a)
+        Join Filter: (b.d <> c.id)
+        ->  Sort (actual rows=300.00 loops=1)
+              Sort Key: c.e
+              Sort Method: quicksort  Memory: 32kB
+              ->  Seq Scan on a361n_c c (actual rows=300.00 loops=1)
+        ->  Sort (actual rows=381.00 loops=1)
+              Sort Key: b.a
+              Sort Method: quicksort  Memory: 1237kB
+              ->  Seq Scan on a361n_b b (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT count(*) FROM a361n_c c WHERE NOT EXISTS (SELECT 1 FROM a361n_b b WHERE b.a = c.e AND b.d <> c.id)
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Merge Anti Join (actual rows=7.00 loops=1)
+        Merge Cond: (c.e = b.a)
+        Join Filter: (b.d <> c.id)
+        ->  Sort (actual rows=300.00 loops=1)
+              Sort Key: c.e
+              Sort Method: quicksort  Memory: 32kB
+              ->  Seq Scan on a361n_c c (actual rows=300.00 loops=1)
+        ->  Sort (actual rows=381.00 loops=1)
+              Sort Key: b.a
+              Sort Method: quicksort  Memory: 1237kB
+              ->  Seq Scan on a361n_b b (actual rows=20000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT count(*) FROM a361n_c c JOIN a361n_c c2 ON c2.e = c.e AND c2.id < c.id
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Merge Join (actual rows=980.00 loops=1)
+        Merge Cond: (c.e = c2.e)
+        Join Filter: (c2.id < c.id)
+        Rows Removed by Join Filter: 1280
+        ->  Sort (actual rows=300.00 loops=1)
+              Sort Key: c.e
+              Sort Method: quicksort  Memory: 32kB
+              ->  Seq Scan on a361n_c c (actual rows=300.00 loops=1)
+        ->  Sort (actual rows=2254.00 loops=1)
+              Sort Key: c2.e
+              Sort Method: quicksort  Memory: 32kB
+              ->  Seq Scan on a361n_c c2 (actual rows=300.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT * FROM a361n_c c JOIN a361n_b b ON b.a = c.e AND b.d <> c.id LIMIT 7
+QUERY PLAN:text
+Limit (actual rows=7.00 loops=1)
+  ->  Merge Join (actual rows=7.00 loops=1)
+        Merge Cond: (b.a = c.e)
+        Join Filter: (b.d <> c.id)
+        ->  Index Scan using a361n_b_a on a361n_b b (actual rows=1.00 loops=1)
+              Index Searches: 1
+        ->  Sort (actual rows=14.00 loops=1)
+              Sort Key: c.e
+              Sort Method: quicksort  Memory: 32kB
+              ->  Seq Scan on a361n_c c (actual rows=300.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT count(*) FROM a361n_x x JOIN a361n_b b ON b.id = x.id AND b.d > x.w
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Merge Join (actual rows=2166.00 loops=1)
+        Merge Cond: (b.id = x.id)
+        Join Filter: (b.d > x.w)
+        Rows Removed by Join Filter: 834
+        ->  Index Scan using a361n_b_pkey on a361n_b b (actual rows=9001.00 loops=1)
+              Index Searches: 1
+        ->  Sort (actual rows=3000.00 loops=1)
+              Sort Key: x.id
+              Sort Method: quicksort  Memory: 167kB
+              ->  Seq Scan on a361n_x x (actual rows=3000.00 loops=1)
+-- EXPLAIN
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET enable_nestloop
+-- RESET
+
+> DROP TABLE a361n_f, a361n_o, a361n_x, a361n_b, a361n_c, a361n_d, a361n_e, a361n_h, a361n_ps
 -- DROP TABLE
 
