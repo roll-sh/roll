@@ -23,6 +23,9 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
             - { name: ROLL_API_URL, value: {{ .Values.roll.apiUrl | quote }} }
+            {{- if .Values.roll.insecureHttp }}
+            - { name: ROLL_INSECURE_HTTP, value: "1" }
+            {{- end }}
             - { name: ROLL_SYNC_EVERY, value: {{ .Values.roll.syncEvery | quote }} }
             - { name: ROLL_OPERATOR_NAMESPACES, value: {{ default (list .Release.Namespace) .Values.roll.namespaces | join "," | quote }} }
             {{- if .Values.roll.identity }}

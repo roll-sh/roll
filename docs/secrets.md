@@ -126,6 +126,28 @@ behave alike in these places:
   `InsecureHTTP`, `insecureHttp(true)`, `InsecureHttp`, or `ROLL_INSECURE_HTTP=1` in the
   environment (`roll`'s `--insecure-http`, the same variable). The CSI provider's `-allow-http`
   sets it; sandboxes get it with a plain-http API the operator configured.
+
+  **Upgrading:** anything pointed at a plain `http://` roll API on another machine (an in-cluster
+  `http://rolld.roll.svc:7070`, a LAN address) stops at its first request until it opts in. Per
+  component:
+
+  | Component | Opt-in |
+  | --- | --- |
+  | `roll` (the CLI, `roll run`, `roll agent up`) | `--insecure-http`, or `ROLL_INSECURE_HTTP=1` |
+  | TypeScript (`@roll/secrets`) | `insecureHttp: true`, or `ROLL_INSECURE_HTTP=1` |
+  | Go (`sdk/go/secrets`) | `Client.InsecureHTTP`, or `ROLL_INSECURE_HTTP=1` |
+  | Python (`roll_secrets`) | `insecure_http=True` (`Client`, `login_with_identity`), or `ROLL_INSECURE_HTTP=1` |
+  | Java | `Builder.insecureHttp(true)`, or `ROLL_INSECURE_HTTP=1` |
+  | .NET | `RollSecretsOptions.InsecureHttp`, or `ROLL_INSECURE_HTTP=1` |
+  | Ruby | `insecure_http: true`, or `ROLL_INSECURE_HTTP=1` |
+  | Kubernetes operator | the chart's `roll.insecureHttp=true`, or `ROLL_INSECURE_HTTP=1` in `deploy/operator.yaml` |
+  | Secrets Store CSI provider | `-allow-http` (as before), which sets it |
+  | AWS Lambda extension | `ROLL_INSECURE_HTTP=1` on the function |
+  | Terraform provider | `insecure_http = true`, or `ROLL_INSECURE_HTTP=1` |
+  | Ansible (`roll.secrets`) | `insecure_http: true` on the lookup or the module, or `ROLL_INSECURE_HTTP=1` |
+  | Sandboxes (roll code) | set by roll when the operator's API URL is `http://` |
+
+  `https://` and loopback (`localhost`, `127.0.0.0/8`, `::1`) need nothing.
 - **No answer is the client's own error, and a read is tried again.** A network failure or a
   timeout is the client's error type (`SecretsError`, `*secrets.Error`, `RollSecretsException`)
   with status 0 and the code `io` or `timeout`, the transport's error as its cause, named by its

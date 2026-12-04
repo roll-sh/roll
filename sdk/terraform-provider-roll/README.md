@@ -14,6 +14,8 @@ provider "roll" {
   # Or ROLL_API_URL, ROLL_TOKEN and ROLL_PROJECT, as the CLI reads them.
   api_url = "https://api.roll.example"
   project = "prj_…"
+  # insecure_http = true  # (or ROLL_INSECURE_HTTP=1) for a plain http:// API that isn't loopback,
+  #                       # such as an in-cluster rolld: the token then crosses that network in the clear.
 }
 
 resource "roll_secrets_environment" "production" {

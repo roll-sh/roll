@@ -859,13 +859,13 @@ def login(api: str, identity: str, oidc_token: str) -> Client:
     return login_with_identity(api, identity, lambda: oidc_token)
 
 
-def login_with_identity(api: str, identity: str, token_source: Callable[[], str], project: Optional[str] = None, timeout: float = 30.0, cache_ttl: float = 0.0) -> Client:
+def login_with_identity(api: str, identity: str, token_source: Callable[[], str], project: Optional[str] = None, timeout: float = 30.0, cache_ttl: float = 0.0, insecure_http: Optional[bool] = None) -> Client:
     """A client logged in as the workload identity ``identity``, as ``from_env`` makes one:
     ``token_source`` is called for a fresh OIDC token at each login (this first one, then before the
     roll token ends and when the server refuses it), so a token file that's replaced on disk keeps
     working. ``oidc_token_from_env`` is the source ``from_env`` uses. Raises ``SecretsError`` when
-    the first login fails."""
-    return _login_with_proof(api, identity, lambda: {"token": token_source().strip()}, project, timeout, cache_ttl)
+    the first login fails. ``insecure_http`` as ``Client``'s."""
+    return _login_with_proof(api, identity, lambda: {"token": token_source().strip()}, project, timeout, cache_ttl, insecure_http)
 
 
 def login_aws(api: str, identity: str, region: str = "", server_id: str = "") -> Client:
@@ -882,9 +882,9 @@ def _aws_proof(api: str, region: str, server_id: str, env: Callable[[str], str])
     return lambda: {"aws": aws_signed_request(_aws_credentials(env), region, server_id, time.time())}
 
 
-def _login_with_proof(api: str, identity: str, source: Callable[[], Dict[str, Any]], project: Optional[str] = None, timeout: float = 30.0, cache_ttl: float = 0.0) -> Client:
+def _login_with_proof(api: str, identity: str, source: Callable[[], Dict[str, Any]], project: Optional[str] = None, timeout: float = 30.0, cache_ttl: float = 0.0, insecure_http: Optional[bool] = None) -> Client:
     """A client logged in with what ``source`` gives at each login: an OIDC token or a signed AWS request."""
-    c = Client(api, "", project=project, timeout=timeout, cache_ttl=cache_ttl)
+    c = Client(api, "", project=project, timeout=timeout, cache_ttl=cache_ttl, insecure_http=insecure_http)
     c._login = _Relogin(identity, source)
     c._login.token(c, stale="")
     return c

@@ -5,7 +5,10 @@ package provider
 
 import (
 	"context"
+	"net"
+	"net/url"
 	"os"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/ephemeral"
@@ -23,9 +26,10 @@ func New(version string) func() provider.Provider {
 type rollProvider struct{ version string }
 
 type providerModel struct {
-	APIURL  types.String `tfsdk:"api_url"`
-	Token   types.String `tfsdk:"token"`
-	Project types.String `tfsdk:"project"`
+	APIURL       types.String `tfsdk:"api_url"`
+	Token        types.String `tfsdk:"token"`
+	Project      types.String `tfsdk:"project"`
+	InsecureHTTP types.Bool   `tfsdk:"insecure_http"`
 }
 
 func (p *rollProvider) Metadata(_ context.Context, _ provider.MetadataRequest, resp *provider.MetadataResponse) {
@@ -40,6 +44,7 @@ func (p *rollProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp 
 			"api_url": schema.StringAttribute{Optional: true, Description: "rolld's API, e.g. https://api.roll.example (ROLL_API_URL)."},
 			"token":   schema.StringAttribute{Optional: true, Sensitive: true, Description: "A roll token with a rule on the project, or the operator token (ROLL_TOKEN)."},
 			"project": schema.StringAttribute{Optional: true, Description: "The default project (prj_…) for resources that don't name one (ROLL_PROJECT)."},
+			"insecure_http": schema.BoolAttribute{Optional: true, Description: "Lets api_url be plain http:// on another machine, the token in the clear (an in-cluster rolld on a network you trust; ROLL_INSECURE_HTTP=1). Without it, only https:// or loopback."},
 		},
 	}
 }
@@ -59,6 +64,17 @@ func (p *rollProvider) Configure(ctx context.Context, req provider.ConfigureRequ
 	api, token := pick(m.APIURL, "ROLL_API_URL"), pick(m.Token, "ROLL_TOKEN")
 	if api == "" || token == "" {
 		resp.Diagnostics.AddError("roll isn't configured", "set api_url and token (or ROLL_API_URL and ROLL_TOKEN)")
+		return
+	}
+	insecure := m.InsecureHTTP.ValueBool()
+	if m.InsecureHTTP.IsNull() || m.InsecureHTTP.IsUnknown() {
+		switch strings.ToLower(strings.TrimSpace(os.Getenv("ROLL_INSECURE_HTTP"))) {
+		case "1", "true", "yes":
+			insecure = true
+		}
+	}
+	if !insecure && plainHTTPElsewhere(api) {
+		resp.Diagnostics.AddError("roll's API is plain http:// to another machine", api+": the token would cross the network in the clear. Use https://, or set insecure_http = true (ROLL_INSECURE_HTTP=1) on a network you trust")
 		return
 	}
 	c := newClient(api, token, pick(m.Project, "ROLL_PROJECT"))
@@ -84,6 +100,21 @@ func (p *rollProvider) DataSources(context.Context) []func() datasource.DataSour
 // EphemeralResources are read for one run and never written to the plan or the state.
 func (p *rollProvider) EphemeralResources(context.Context) []func() ephemeral.EphemeralResource {
 	return []func() ephemeral.EphemeralResource{newValuesEphemeral, newSearchKeyEphemeral}
+}
+
+// plainHTTPElsewhere is whether api is plain http:// to anything but this machine, as every roll
+// client decides it: a token sent there crosses the network in the clear.
+func plainHTTPElsewhere(api string) bool {
+	u, err := url.Parse(api)
+	if err != nil || !strings.EqualFold(u.Scheme, "http") {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip == nil || !ip.IsLoopback()
 }
 
 // project is a resource's own project, or the provider's.
