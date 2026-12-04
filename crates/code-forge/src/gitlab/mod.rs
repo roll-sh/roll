@@ -1,7 +1,7 @@
 //! GitLab: gitlab.com and self-managed instances, REST v4 (docs/code/hosts/gitlab.md).
 //!
 //! - [`Client`] is a [`crate::Forge`] for one instance and one token ([`Token`]).
-//! - [`verify`], [`parse`] and [`delivery_id`] read the project hook's deliveries.
+//! - [`verify`], [`parse`] / [`parse_all`] and [`delivery_id`] read the project hook's deliveries.
 //!
 //! A project is addressed by its full path (`group/subgroup/project`) or by its numeric id,
 //! which [`crate::RemoteRepo::id`] carries and which survives renames and moves: a
@@ -16,4 +16,4 @@ mod model;
 mod webhook;
 
 pub use client::{Client, Token};
-pub use webhook::{delivery_id, parse, signing_token, verify};
+pub use webhook::{delivery_id, parse, parse_all, signing_token, verify};

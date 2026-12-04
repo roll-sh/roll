@@ -88,6 +88,12 @@ pub fn parse(headers: &Headers, body: &[u8]) -> Result<Event> {
     })
 }
 
+/// Every event a delivery carries: GitLab sends one per delivery (a push of several branches
+/// is several deliveries).
+pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>> {
+    Ok(vec![parse(headers, body)?])
+}
+
 /// A delivery's id, the same on every retry of it, for de-duplication: `webhook-id` (GitLab
 /// 19.0 and later), else `Idempotency-Key` (17.4), else `X-Gitlab-Event-UUID`, which older
 /// GitLab sends once per event (roll has one hook per project, so one delivery per event).

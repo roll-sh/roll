@@ -190,6 +190,15 @@ impl Client {
         self.endpoint(&segments)
     }
 
+    /// One merge request by its `iid`, in full: the single-MR answer also carries the target's
+    /// sha (`diff_refs`, once GitLab has prepared it), and a fork's path and clone URL are
+    /// looked up.
+    pub async fn change(&self, repo: &RepoPath, number: u64) -> Result<ChangeDraft> {
+        let mr: MergeRequest = self.get(self.thread(repo, Thread::Change(number), &[])?).await?;
+        let source = if mr.is_fork() { self.source(mr.source_project_id).await? } else { None };
+        Ok(mr.draft(source))
+    }
+
     /// A fork's path and clone URL; `None` when the token can't see it.
     async fn source(&self, id: u64) -> Result<Option<Source>> {
         match self.get::<Project>(self.endpoint(&["projects", &id.to_string()])?).await {

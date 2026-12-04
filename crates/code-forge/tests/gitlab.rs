@@ -238,6 +238,21 @@ async fn merge_requests_read_states_drafts_and_forks() {
 }
 
 #[tokio::test]
+async fn one_merge_request_reads_in_full() {
+    let m = mock().await;
+    let mut full = mr(5, 99);
+    full["diff_refs"] = json!({"base_sha": "mb", "head_sha": "h", "start_sha": "target"});
+    m.on("GET", &format!("{PROJECT}/merge_requests/5"), vec![answer(200, full)]);
+    m.on("GET", "/api/v4/projects/99", vec![answer(200, project_json(99, "contrib/app"))]);
+
+    let change = client(&m).change(&repo(), 5).await.unwrap();
+    assert_eq!((change.number, change.base_sha.as_str(), change.author.as_deref()), (5, "target", Some("ada")));
+    assert_eq!(change.fork.as_deref(), Some("contrib/app"));
+    assert_eq!(change.head_clone_url.as_deref(), Some("https://gitlab.example.com/contrib/app.git"));
+    assert!(matches!(client(&m).change(&repo(), 6).await, Err(ForgeError::NotFound)));
+}
+
+#[tokio::test]
 async fn issues_skip_tasks_and_confidential_ones() {
     let m = mock().await;
     let issue = |iid: u64, state: &str, kind: &str| {
@@ -463,7 +478,9 @@ fn delivery(event: &str, body: &Value) -> Event {
     let headers = [("X-Gitlab-Event".to_string(), event.to_string()), ("X-Gitlab-Token".into(), "s3cret".into())];
     let body = serde_json::to_vec(body).unwrap();
     gitlab::verify(&Headers(&headers), &body, "s3cret").unwrap();
-    gitlab::parse(&Headers(&headers), &body).unwrap()
+    let mut all = gitlab::parse_all(&Headers(&headers), &body).unwrap();
+    assert_eq!(all.len(), 1, "GitLab sends one event per delivery");
+    all.remove(0)
 }
 
 #[test]
