@@ -183,6 +183,10 @@ impl roll_mcp::gateway::stdio::Apps for TestApps {
     fn serve(&self, service: String, env: String, req: Request<Body>) -> roll_mcp::gateway::stdio::BoxFuture<axum::response::Response> {
         Box::pin(apps_control::public::serve(self.apps.clone(), service, env, None, req))
     }
+    fn service_project(&self, service: String) -> roll_mcp::gateway::stdio::BoxFuture<Option<String>> {
+        let apps = self.apps.clone();
+        Box::pin(async move { apps.store.service(&service).ok().map(|s| s.project) })
+    }
 }
 
 fn test_apps(dir: &std::path::Path, workspace: Arc<roll_workspace::Workspace>, access: Arc<Access>) -> Arc<TestApps> {
@@ -2048,6 +2052,135 @@ async fn a_stdio_server_is_pinned_shared_and_in_a_project() {
     assert!(s == StatusCode::BAD_REQUEST && out["error"].as_str().unwrap().contains("roll:// reference"), "{out}");
     assert_eq!(d.http(OPERATOR, Method::GET, "/v1/mcp/upstreams", None).await.1, json!([]));
     assert_eq!(d.apps(Method::GET, &format!("/v1/apps/services?project={project}")).await.1.as_array().map_or(0, Vec::len), 0);
+}
+
+/// The bearer a tenant's own MCP server on roll apps takes (its `MCP_TOKEN`), and the credential
+/// its upstream sends.
+const SERVICE_KEY: &str = "service-mcp-key-0123456789abcdef-0123";
+
+impl Daemon {
+    /// One of roll apps' routes with a body, as the operator.
+    async fn apps_send(&self, method: Method, path: &str, content_type: &str, body: Vec<u8>) -> (StatusCode, Value) {
+        let apps = self.apps.as_ref().unwrap();
+        let req = Request::builder().method(method).uri(path).header("content-type", content_type).extension(roll_auth::Operator).body(Body::from(body)).unwrap();
+        let resp = apps.api.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        (status, serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+    }
+
+    /// A tenant's own Streamable-HTTP MCP server deployed as service `name` of `project`: not
+    /// public, taking [`SERVICE_KEY`] as its bearer. Its id, once its deployment is live.
+    async fn mcp_service(&self, project: &str, name: &str) -> String {
+        let (s, svc) = self.apps_post("/v1/apps/services", json!({ "project": project, "name": name, "source": { "kind": "upload" }, "run": { "type": "web", "port": 8080, "public": false } })).await;
+        assert_eq!(s, StatusCode::CREATED, "{svc}");
+        let id = svc["id"].as_str().unwrap().to_string();
+        let vars = json!({ "set": { "MCP_TOKEN": SERVICE_KEY }, "seal": ["MCP_TOKEN"] });
+        let (s, out) = self.apps_send(Method::PATCH, &format!("/v1/apps/services/{id}/environments/production/variables"), "application/json", vars.to_string().into_bytes()).await;
+        assert!(s.is_success(), "{out}");
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::write(tree.path().join("Dockerfile"), "FROM node:22-alpine\n# fake: mcp-http\nCMD [\"node\", \"server.js\"]\n").unwrap();
+        let mut bundle = Vec::new();
+        roll_fetch::pack(&mut bundle, &Default::default(), Some(tree.path()), roll_fetch::Limits::default()).unwrap();
+        let (s, out) = self.apps_send(Method::POST, &format!("/v1/apps/services/{id}/environments/production/deploys"), "application/gzip", bundle).await;
+        assert!(s.is_success(), "{out}");
+        for _ in 0..1000 {
+            let (_, deps) = self.apps(Method::GET, &format!("/v1/apps/services/{id}/environments/production/deploys")).await;
+            if deps.as_array().into_iter().flatten().any(|d| d["status"] == "active") {
+                return id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{name} wasn't deployed");
+    }
+
+    /// Register `name` on roll apps service `service` in `project`, as its admin `user`, with
+    /// [`SERVICE_KEY`] as its credential.
+    async fn service_upstream(&self, user: &str, name: &str, project: &str, service: &str) -> (StatusCode, Value) {
+        let body = json!({ "name": name, "service": service, "project": project, "credential": { "header": "Authorization", "scheme": "Bearer", "value": SERVICE_KEY } });
+        let (s, out, _) = self.person(user, Method::POST, "/v1/mcp/upstreams", Some(body)).await;
+        (s, out)
+    }
+}
+
+/// A Streamable-HTTP MCP server deployed as a roll apps service of the upstream's project
+/// (docs/mcp.md, "Upstreams"), with no public address: registered by its service in place of a
+/// URL, reached through apps' waking proxy with the upstream's credential, then reviewed, listed
+/// and called as any upstream. Its origin names the service, never an address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upstream_on_a_service_of_its_project_is_reached_privately() {
+    let d = Daemon::with_apps();
+    d.people.add("usr_ada", false);
+    let project = d.workspace.create("usr_ada", "shop", "", None).unwrap().id;
+    let service = d.mcp_service(&project, "tracker").await;
+    let (s, up) = d.service_upstream("usr_ada", "tracker", &project, &service).await;
+    assert_eq!(s, StatusCode::CREATED, "{up}");
+    let id = up["id"].as_str().unwrap().to_string();
+    assert_eq!((&up["origin"], &up["service"]), (&json!(format!("apps-service://{service}/production")), &json!({ "id": service, "environment": "production", "path": "/mcp" })), "{up}");
+    let (s, reviewed, _) = d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await;
+    assert_eq!((s, &reviewed["tools"][0]["name"]), (StatusCode::OK, &json!("echo")), "{reviewed}");
+    let (s, out, _) = d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/tools/echo/call"), Some(json!({ "arguments": { "text": "hello" } }))).await;
+    assert_eq!((s, &out["blocks"][0]["upstream_text"]), (StatusCode::OK, &json!("hello")), "{out}");
+    let fake = d.apps.as_ref().unwrap().fake.clone();
+    {
+        let seen = fake.mcp_bearers.lock();
+        assert!(!seen.is_empty() && seen.iter().all(|ok| *ok), "every request carried its credential: {seen:?}");
+    }
+    // Listed on roll's own MCP server as any upstream's tools, for a token of the project's.
+    let token = d.token(json!([{ "product": "mcp", "resources": "*", "actions": { "read": "allow" } }])).await;
+    assert_eq!(d.names(&token).await, ["tracker__echo"]);
+    assert!(!d.said.lock().unwrap().iter().any(|s| s.contains(SERVICE_KEY)), "its credential is never answered");
+}
+
+/// Only a service of the upstream's own project, which the caller may read: one in another
+/// project is refused, and so is a URL with it, a person's own sign-in, the deployment's (no
+/// project) or a token that may manage upstreams but not read the service. Nothing is registered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upstream_on_a_service_outside_its_project_is_refused() {
+    let d = Daemon::with_apps();
+    d.people.add("usr_ada", false);
+    let shop = d.workspace.create("usr_ada", "shop", "", None).unwrap().id;
+    let other = d.workspace.create("usr_ada", "other", "", None).unwrap().id;
+    let theirs = d.mcp_service(&other, "tracker").await;
+    let (s, out) = d.service_upstream("usr_ada", "tracker", &shop, &theirs).await;
+    assert!(s == StatusCode::BAD_REQUEST && out["error"].as_str().unwrap().contains("only a service of its own project"), "{s}: {out}");
+    let refused = [
+        (json!({ "name": "t", "service": theirs, "project": other, "url": "https://x.example/mcp" }), "one of url, service or stdio"),
+        (json!({ "name": "t", "service": theirs, "project": other, "auth": "oauth" }), "never each person's own sign-in"),
+        (json!({ "name": "t", "url": "https://x.example/mcp", "path": "/mcp", "project": other }), "path goes with service"),
+    ];
+    for (body, why) in refused {
+        let (s, out, _) = d.person("usr_ada", Method::POST, "/v1/mcp/upstreams", Some(body)).await;
+        assert!(s == StatusCode::BAD_REQUEST && out["error"].as_str().unwrap_or_default().contains(why), "{why}: {s} {out}");
+    }
+    let (s, out) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "t", "service": theirs }))).await;
+    assert!(s == StatusCode::BAD_REQUEST && out["error"].as_str().unwrap().contains("register it in the service's project"), "{out}");
+    let mcp_only = d.token(json!([{ "product": "mcp", "resources": "*", "actions": { "read": "allow", "admin": "allow" } }])).await;
+    let (s, out) = d.http(&mcp_only, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "t", "service": theirs, "project": other }))).await;
+    assert!(s == StatusCode::FORBIDDEN && out["error"].as_str().unwrap_or_default().contains("read on apps"), "{s}: {out}");
+    assert_eq!(d.http(OPERATOR, Method::GET, "/v1/mcp/upstreams", None).await.1, json!([]));
+}
+
+/// The project's trust is read again on every request: once the service moves to another project,
+/// nothing is sent to it, whatever was reviewed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upstream_whose_service_moved_out_is_refused() {
+    let d = Daemon::with_apps();
+    d.people.add("usr_ada", false);
+    let shop = d.workspace.create("usr_ada", "shop", "", None).unwrap().id;
+    let other = d.workspace.create("usr_ada", "other", "", None).unwrap().id;
+    let service = d.mcp_service(&shop, "tracker").await;
+    let (s, up) = d.service_upstream("usr_ada", "tracker", &shop, &service).await;
+    assert_eq!(s, StatusCode::CREATED, "{up}");
+    let id = up["id"].as_str().unwrap().to_string();
+    assert_eq!(d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::OK);
+    let call = || d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/tools/echo/call"), Some(json!({ "arguments": { "text": "hi" } })));
+    assert_eq!(call().await.0, StatusCode::OK);
+    let sent = d.apps.as_ref().unwrap().fake.mcp_bearers.lock().len();
+    let (s, moved) = d.apps_post(&format!("/v1/apps/services/{service}/move"), json!({ "project": other })).await;
+    assert!(s.is_success(), "{moved}");
+    let (s, out, _) = call().await;
+    assert!(s == StatusCode::BAD_GATEWAY && out["error"].as_str().unwrap_or_default().contains(&format!("isn't in project {shop}")), "{s}: {out}");
+    assert_eq!(d.apps.as_ref().unwrap().fake.mcp_bearers.lock().len(), sent, "nothing reached the service once it moved");
 }
 
 /// What the poisoned upstream lists: a plain tool, one whose description tells the model what to

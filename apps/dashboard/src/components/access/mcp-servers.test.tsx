@@ -41,9 +41,11 @@ const fake = vi.hoisted(() => ({
   leave: vi.fn(),
   register: vi.fn(),
   projects: vi.fn(),
+  services: vi.fn(),
 }));
 vi.mock("@/lib/mcp-gateway-api", async (orig) => ({ ...(await orig<typeof import("@/lib/mcp-gateway-api")>()), gatewayApi: fake, browser: { leave: fake.leave } }));
 vi.mock("@/lib/workspace-api", async (orig) => ({ ...(await orig<typeof import("@/lib/workspace-api")>()), workspaceApi: { projects: fake.projects } }));
+vi.mock("@/lib/apps-services", async (orig) => ({ ...(await orig<typeof import("@/lib/apps-services")>()), servicesApi: { services: fake.services } }));
 
 beforeEach(() => {
   for (const f of Object.values(fake)) f.mockReset();
@@ -111,6 +113,39 @@ describe("the MCP servers panel", () => {
     expect(await screen.findByRole("checkbox", { name: "Offer docs__search" })).not.toBeChecked();
     expect(fake.upstream).toHaveBeenCalledWith("mcpu_docs");
     expect(screen.getByRole("link", { name: "shop" })).toHaveAttribute("href", "/dashboard/projects/prj_shop");
+  });
+
+  it("registers one of the project's roll apps services as a server, by its id and path, with no URL", async () => {
+    const shop = { id: "prj_shop", name: "shop", description: "", icon: null, created_at: 0, role: "admin" as const, resources: [] };
+    fake.projects.mockResolvedValue([shop]);
+    fake.upstreams.mockResolvedValue([]);
+    fake.services.mockResolvedValue([
+      { id: "svc_worker", name: "worker", run: { type: "worker" } },
+      { id: "svc_tracker", name: "tracker", run: { type: "web" } },
+    ]);
+    const made: Upstream = { ...upstream("tracker", undefined), auth: "shared", oauth: null, origin: "apps-service://svc_tracker/production", reviewed_at: null, reviewed_by: null, tools: [], project: "prj_shop" };
+    fake.register.mockResolvedValue(made);
+    fake.upstream.mockResolvedValue({ ...made, reachable: true, error: null, tools: [], unpinned: [] });
+    window.history.replaceState(null, "", "/dashboard/access");
+    render(<McpServers admin={false} />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Add a server" }));
+    await userEvent.click(screen.getByRole("radio", { name: /A service in this project/ }));
+    expect(fake.services).toHaveBeenCalledWith("prj_shop");
+    // Only a web service has an endpoint; no URL and no person's own sign-in for it.
+    await waitFor(() => expect(screen.getByRole("combobox", { name: /^Service/ })).toHaveValue("svc_tracker"));
+    expect(screen.queryByRole("option", { name: "worker" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/^URL/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("radio", { name: /Each person's own sign-in/ })).not.toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText(/^Name/), "tracker");
+    const path = screen.getByLabelText(/^Path/);
+    await userEvent.clear(path);
+    await userEvent.type(path, "/v1/mcp");
+    await userEvent.type(screen.getByLabelText(/^Value/), "key-1");
+    await userEvent.click(screen.getByRole("button", { name: "Add server" }));
+    await waitFor(() =>
+      expect(fake.register).toHaveBeenCalledWith({ name: "tracker", service: "svc_tracker", path: "/v1/mcp", credential: { header: "Authorization", scheme: "Bearer", value: "key-1" }, project: "prj_shop" }),
+    );
   });
 
   it("fills the register form from a known server, every field still editable, and sends nothing until Add", async () => {

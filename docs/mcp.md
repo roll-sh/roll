@@ -693,7 +693,8 @@ operator. A scoped token sent to it is still held to its rules.
 ## Gateway
 
 roll's MCP server can front other MCP servers, as Cloudflare's MCP Server Portals and Docker's MCP
-Gateway do: the operator registers an upstream MCP server (Streamable HTTP, or a stdio server
+Gateway do: the operator registers an upstream MCP server (Streamable HTTP at a URL, one deployed as a roll apps service of its project
+and reached privately: [Upstreams](#a-server-on-roll-apps), or a stdio server
 roll runs on roll apps: [stdio servers](#stdio-servers)), and `/v1/mcp` lists
 its tools beside roll's own, as `<upstream>__<tool>` (`github__create_issue`), and its prompts and
 resources beside roll's ([Prompts and resources](#prompts-and-resources)). An agent then holds
@@ -723,7 +724,7 @@ name one by its id or its name. A rule names a whole upstream, or some of its to
 | route | who | what |
 | --- | --- | --- |
 | `GET /v1/mcp/upstreams` | mcp read; a signed-in person | `?project=` keeps those at home in that project. The upstreams the caller's rules reach: `[{id, name, origin, auth, credential, oauth, protocol, reviewed_at, reviewed_by, created_at, created_by, limits, project}]`; `project` is the workspace project it's at home in, or `null` for the deployment's ([In a project](#in-a-project)); `limits` is `{calls_per_minute, per_caller_per_minute}`, each a number or `null` ([Limits and health](#limits-and-health)); `origin` is the URL's scheme, host and port (a path or query can hold a key, so neither is answered); `credential` is `{header, scheme}`, with `ref` when it's a `roll://` reference ([The credential](#the-credential)), or `null`, never a value; `oauth` (an `oauth` upstream's) is `{issuer, client_id, client, scopes}`, never a secret. A person who isn't an admin sees the deployment's `oauth` upstreams and their projects' upstreams their roles reach. For the person the request acts for, each `oauth` upstream carries `connection`: `{state, why, issuer, scopes, expires_at, connected_at, refreshed_at}` (`state` is `connected` or `reconnect`), or `null`. Each carries `tools`: what was pinned for it, `[{name, listed_as, action, resource_arg?}]` (never a definition: that's the reviewer's to read, below), so a person sees what connecting gives their agent: `name` is the tool's own at the upstream (what a rule names), `listed_as` what an agent lists it as (`<upstream>__<alias>` once [curated](#curating)), `resource_arg` the argument whose values a rule can name under it ([A tool's resource](#a-tools-resource)), and a hidden tool is in nobody's; a token is answered only the tools its rules reach |
-| `POST /v1/mcp/upstreams` | mcp admin; with `project`, admin there (a project admin) | `{name, url, credential?: {header?, scheme?, value}}`, or `{name, url, auth: "oauth", oauth?: {issuer?, client_id?, client_secret?, scopes?}}`, either with `limits?: {calls_per_minute?, per_caller_per_minute?}` and `project?` → 201 the upstream. Or `{name, stdio: {image \| package, args?, env?, hosts?}, credential?: {value}, project, limits?}`: a [stdio server](#stdio-servers) roll runs on roll apps in `project`, as the service `mcp-<name>` (the upstream then has `stdio`: what runs, `env`, `hosts`, and its `service`; its `origin` is `apps://<service>/mcp`, an environment of its own); 400 for one without a project, with a `url`, `oauth`, a version that isn't exact, an image that isn't pinned by digest, a key in its arguments, or a `roll://` credential. 403 for a token whose grant doesn't also allow `deploy` on apps' production in `project`. `name`: 1 to 32 lowercase letters, digits and `-`, not one of roll's own tool prefixes. `project` (`prj_…`) makes it that project's: at home there and on its canvas (404 for a project that isn't there, or isn't the caller's). `credential.value` is the operator's alone to set, or in a project its admin's in their own session (a token is refused it, 403), and so is an `oauth` upstream altogether. With `project`, `credential.value` may be a `roll://` reference into that project, bound as whoever registers it (a token too; 403 when they may not reveal it, 400 for one that isn't into the project, or with no project) |
+| `POST /v1/mcp/upstreams` | mcp admin; with `project`, admin there (a project admin) | `{name, url, credential?: {header?, scheme?, value}}`, or `{name, url, auth: "oauth", oauth?: {issuer?, client_id?, client_secret?, scopes?}}`, either with `limits?: {calls_per_minute?, per_caller_per_minute?}` and `project?` → 201 the upstream. Or `{name, stdio: {image \| package, args?, env?, hosts?}, credential?: {value}, project, limits?}`: a [stdio server](#stdio-servers) roll runs on roll apps in `project`, as the service `mcp-<name>` (the upstream then has `stdio`: what runs, `env`, `hosts`, and its `service`; its `origin` is `apps://<service>/mcp`, an environment of its own); 400 for one without a project, with a `url`, `oauth`, a version that isn't exact, an image that isn't pinned by digest, a key in its arguments, or a `roll://` credential. 403 for a token whose grant doesn't also allow `deploy` on apps' production in `project`. Or `{name, service, path?, credential?, project, limits?}`: an MCP server deployed as roll apps service `service` (`svc_…`) of `project`, with its endpoint on `path` (`/mcp` when left out), reached privately ([A server on roll apps](#a-server-on-roll-apps); the upstream then has `service`: `{id, environment, path}`, and its `origin` is `apps-service://<service>/production`); 400 for one with a `url` or `stdio`, `oauth`, no project, a path that isn't a plain absolute path, or a service that isn't that project's (roll apps keeps it in another, or the workspace doesn't trust it there), 403 for a token whose grant doesn't also allow `read` on that service. `name`: 1 to 32 lowercase letters, digits and `-`, not one of roll's own tool prefixes. `project` (`prj_…`) makes it that project's: at home there and on its canvas (404 for a project that isn't there, or isn't the caller's). `credential.value` is the operator's alone to set, or in a project its admin's in their own session (a token is refused it, 403), and so is an `oauth` upstream altogether. With `project`, `credential.value` may be a `roll://` reference into that project, bound as whoever registers it (a token too; 403 when they may not reveal it, 400 for one that isn't into the project, or with no project) |
 | `GET /v1/mcp/upstreams/{id}` | mcp read (the whole upstream); a project's member, for its upstream | the upstream, read again now: `reachable`, `error`, `tools` (each pinned tool: `name`, `listed_as`, `action`, `hash`, `state` `offered` or `held`, `held` `changed`, `gone` or `unreachable`, `pinned`, `curation` `{alias, description, hidden, action, resource_arg}`, `resource_args` (the arguments that can be marked as its resource) and, when it changed, `now` and `now_hash`; `state` is the pin against what the upstream lists, so a hidden tool says `offered` or `held` too and is offered to nobody) and `unpinned` (what it lists that isn't pinned: `{name, reason, now, now_hash, action}`); each tool, pinned or not, carries `findings` (`[{kind, field, span}]`, of what pinning it now would pin) and, when there are any, `findings_digest` ([Scanned before pinning](#scanned-before-pinning)); `prompts` and `resources` the same way for its pinned prompts and resources (`name`, `listed_as`, `hash`, `state`, `held`, `pinned`, `curation` `{alias, hidden}`, and `now`, `now_hash` when it changed), and `unpinned_prompts` and `unpinned_resources` beside them ([Prompts and resources](#prompts-and-resources)). With `admin` on it, `stats` too: `{window_minutes, calls, tool_errors, unreachable, limited, p50_ms, p95_ms, last_error_at, last_error}`, how its calls went on the node that answered ([Limits and health](#limits-and-health)) |
 | `PATCH /v1/mcp/upstreams/{id}` | mcp admin; a project admin, for its upstream | `{limits?: {calls_per_minute?, per_caller_per_minute?} \| null, stdio?}` → the upstream: how many calls of its tools roll lets through a minute. A limit left out stays as it is, `null` clears it, and `limits: null` clears both. 400 for a limit that isn't a whole number from 1 to 100,000. `stdio` (a stdio server's, whole, `env` as it was registered) deploys what it runs again: a new version, its arguments, its hosts ([stdio servers](#stdio-servers)), and for a token, `deploy` on apps' production in its project as well |
 | `POST /v1/mcp/upstreams/{id}/review` | mcp admin; a project admin, for its upstream | read what the upstream lists and pin it (its tools, prompts and resources) → the upstream as `GET` answers it, with `not_pinned`: `[{name, reason, findings, findings_digest}]`, the tools left out for their [findings](#scanned-before-pinning) (`reason` `unacknowledged` or `hidden_characters`). With `{"tools": {"<name>": "<hash>"}, "prompts": {…}, "resources": {…}, "acknowledge"?: {"<tool>": "<findings_digest>"}}`, exactly those, each only if it still hashes so (the `now_hash` a `GET` showed), and a kind left out pins none of it: one that moved in between is a 409 `moved` (`{tools, prompts, resources}` name what moved), and nothing is pinned. A named tool whose definition has findings needs its `acknowledge` entry (unless it's pinned unchanged): without it, or with another digest, a 409 `unacknowledged`, and one with hidden characters a 409 `hidden_characters` whatever is acknowledged; either names the tools (`tools: [{name, reason, findings, findings_digest}]`) and pins nothing. 400 for an `acknowledge` naming a tool `tools` doesn't |
@@ -760,6 +761,55 @@ upstreams are its members' ([In a project](#in-a-project)). A token made for rol
 server alone (an OAuth client's, RFC 8707) runs an upstream's tools through `/v1/mcp` only, never
 by calling these routes itself: lockdown, the credential guard, a read-only connection and the
 operator's inspector are that server's, and can't be stepped around.
+
+### A server on roll apps
+
+An MCP server the project deploys itself (a Streamable-HTTP server in its own image) runs as a
+roll apps service of the project, and needs no public URL to be an upstream: register it by the
+service in place of a URL, and the gateway reaches it privately, as Cloudflare's portals reach
+private MCP hosts through their tunnel.
+
+```sh
+roll mcp upstream add tracker --service svc_x --path /mcp --project prj_x --credential-stdin < key.txt
+```
+
+What was decided, and why (2026-12-04, safest):
+
+1. **Only a service of the upstream's own project.** `service` needs `project`, roll apps must
+   keep the service in that project (`services.project`, as the gate reads it), and the
+   workspace must trust it there (`Workspace::trusts`, kind `service`). Whoever registers it
+   must also read the service as a `GET` on it would decide: a token needs `read` on that apps
+   service (a person signed in is the project's admin, as the gate decided, as for a
+   [stdio server](#stdio-servers)). Why: a canvas proves nothing about who owns what's on it,
+   and an upstream must never be a way into another project's service.
+2. **Checked again on every request, never followed.** Before each message the gateway reads
+   both again: a service moved to another project, deleted, or no longer trusted there is
+   refused (502 `upstream_unreachable`, saying why) and nothing is sent. Why: a move is a
+   change of owner, and what was reviewed in one project isn't the next one's to call.
+3. **Dialled through roll apps, never at an address.** The gateway sends each message through
+   apps' waking proxy in process (`public::serve`, the path a stdio server's bridge takes),
+   to the service's `production` environment at `path`: it wakes a sleeping instance and reaches
+   a closed one through apps' ingress. No private address or hostname a tenant types is ever
+   dialled, the outbound client (and its `roll_net::PublicOnly`) stays for URLs, and its `url` is
+   `apps-service://<service>/production<path>`, which no one can register. The environment's own
+   gates (allow list, firewall, rate limit, private access) still apply, so a server meant only
+   for the gateway runs with `run.public: false` and no access gate.
+4. **Everything else is a URL upstream's.** `shared` only (one credential of the project's, a
+   value or a `roll://` reference, sent in the header it names; `oauth` is a 400: there's no
+   public authorization server to send a person to); reviews and pins, curation, argument
+   constraints, limits, hooks, recording, masking and the [registry](#private-registry) entry
+   (its remote is still roll's gateway URL) are the same code. A service and its path are fixed
+   at registration, as a URL is.
+5. **No bearer of the gateway's.** Unlike a stdio server, whose bridge is roll's and takes a
+   bearer roll makes, this server is the tenant's own code: it checks the credential the
+   upstream sends, or none. A project's other services on its private network reach it
+   directly anyway, as they reach each other, so a gateway-made bearer would protect only what
+   the server itself chooses to check. Set a credential for a server that should answer the
+   gateway alone.
+
+Its tests: `crates/roll-mcp/tests/gateway.rs` (`an_upstream_on_a_service_of_its_project_is_reached_privately`,
+`an_upstream_on_a_service_outside_its_project_is_refused`, `an_upstream_whose_service_moved_out_is_refused`)
+against roll apps in process with its fake runtime.
 
 ### In a project
 
@@ -2134,6 +2184,7 @@ its id or its name, and every command takes `--json`.
 | `roll mcp upstream add <name> <url>` | register a `shared` upstream. `--credential-stdin` reads its credential from stdin, with `--header H` and `--scheme S` (`""` sends the value alone) saying where it goes |
 | `roll mcp upstream add <name> <url> --auth oauth` | register one that takes each person's own sign-in, with `--issuer`, `--client-id`, `--client-secret-stdin` and `--scopes` when roll's client there was registered by hand |
 | `roll mcp upstream add <name> --stdio --project P --image IMAGE@sha256:…\|--package npm:N@V\|pypi:N==V [--arg A]… [--env NAME --credential-stdin] [--host H]…` | register a [stdio server](#stdio-servers) roll runs on roll apps in project `P`: the image or package, its arguments in order, the variable its credential is read into from stdin, and the hosts it may reach |
+| `roll mcp upstream add <name> --service SVC --project P [--path /mcp] [--credential-stdin]` | register an MCP server deployed as roll apps service `SVC` of project `P`, reached privately ([A server on roll apps](#a-server-on-roll-apps)); its credential as a URL upstream's |
 | `roll mcp upstream add --from ID [name] [url]` | start from a [known server](#known-servers) (`github`, `linear`, …): its name, URL and `--auth oauth` are filled in, and a name, URL or flag given wins. For GitHub, pass `--client-id` and `--client-secret-stdin` for the app you registered there |
 | `roll mcp upstream add … --project P` | register it in workspace project `P` (its admin may): its members reach it as their roles there allow ([In a project](#in-a-project)) |
 | `roll mcp upstream add … --project P --credential-ref roll://ENV/KEY` | its credential is that roll secret of `P`, read at each request as you may read it then ([The credential](#the-credential)); `--header` and `--scheme` as above |
@@ -2356,7 +2407,8 @@ routes above with the caller's own token:
 - **`roll mcp export|plan|apply`** (`crates/roll-cli/src/mcp_code.rs`): one JSON file (or TOML,
   when its name ends `.toml`).
 - **Terraform** (`sdk/terraform-provider-roll`, its README): `roll_mcp_upstream` (with `stdio`
-  for a [stdio server](#stdio-servers)), `roll_mcp_upstream_pins`, `roll_mcp_tool_curation`,
+  for a [stdio server](#stdio-servers), `service` and `service_path` for
+  [a server on roll apps](#a-server-on-roll-apps)), `roll_mcp_upstream_pins`, `roll_mcp_tool_curation`,
   `roll_mcp_upstream_hook`, `roll_mcp_upstream_recording` and `roll_mcp_upstream_mask`, each
   importable.
 
@@ -2389,7 +2441,7 @@ TRACKER_KEY=… roll mcp apply gateway.json       # one change at a time, stoppi
 ```
 
 An upstream is matched by name. A section it leaves out (`limits`, `tools`, `prompts`,
-`resources`, `hook`, `recording`, `mask`, `stdio`, `credential`) is left as roll has it; one that's
+`resources`, `hook`, `recording`, `mask`, `stdio`, `service`, `credential`) is left as roll has it; one that's
 there is made so (`"hook": null` takes a hook off, `"recording": null` stops recording, `"mask": []`
 masks nothing). Inside a tool, a
 curation field left out is none. `plan` prints each change, each refusal, the drift it can't fix
@@ -2443,7 +2495,8 @@ What was decided, and why (2026-12-03, the safest workable option each time):
    at all; a route's refusal stops the run at that change. Why: half a file applied is a gateway
    nobody described.
 7. **What registration fixes is never changed in place.** A different URL (origin), `auth`,
-   project, credential header or reference, or a stdio server's `env` is a refusal that says to
+   project, credential header or reference, a service or its path (`"service": {"id", "path"}`),
+   or a stdio server's `env` is a refusal that says to
    remove the upstream and add it again; Terraform registers it again (its pins go with the old
    one), as before. Why: roll has no route for it, and a new upstream is reviewed from nothing.
 8. **A review replaces every pin**, so a kind the file leaves out (no `prompts`) keeps what's

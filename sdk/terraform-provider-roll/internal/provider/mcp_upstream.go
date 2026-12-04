@@ -22,7 +22,8 @@ import (
 )
 
 // roll_mcp_upstream: another MCP server roll's gateway fronts (docs/mcp.md, "Upstreams"),
-// /v1/mcp/upstreams, or a stdio server roll runs on roll apps. roll changes only an upstream's
+// /v1/mcp/upstreams, a stdio server roll runs on roll apps, or an MCP server deployed as a roll
+// apps service of its project (reached privately). roll changes only an upstream's
 // limits and what a stdio server runs after it's registered, so everything else replaces it (its
 // pins go with it). Its pins, curation, hook, recording and mask are mcp_gateway.go's resources.
 type mcpUpstreamResource struct{ c *client }
@@ -41,6 +42,8 @@ type mcpUpstreamModel struct {
 	CallsPerMinute      types.Int64  `tfsdk:"calls_per_minute"`
 	PerCallerPerMinute  types.Int64  `tfsdk:"per_caller_per_minute"`
 	Stdio               *stdioModel  `tfsdk:"stdio"`
+	Service             types.String `tfsdk:"service"`
+	ServicePath         types.String `tfsdk:"service_path"`
 }
 
 // A stdio server roll runs on roll apps in the upstream's project (docs/mcp.md, "stdio servers").
@@ -132,7 +135,11 @@ func (r *mcpUpstreamResource) Schema(_ context.Context, _ resource.SchemaRequest
 		Attributes: map[string]schema.Attribute{
 			"id":     schema.StringAttribute{Computed: true, Description: "The upstream's id (mcpu_…), what a rule names.", PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"name":   schema.StringAttribute{Required: true, PlanModifiers: replace, Description: "1 to 32 lowercase letters, digits and -: its tools are listed as <name>__<tool>."},
-			"url":    schema.StringAttribute{Optional: true, PlanModifiers: []planmodifier.String{urlMoves}, Description: "Its MCP endpoint (https); none for a stdio server. Kept in the state, which roll's own answers never do: a hosted server's URL with a key in its path makes the state as private as that key."},
+			"service": schema.StringAttribute{Optional: true, PlanModifiers: replace,
+				Description: "An MCP server deployed as a roll apps service of project (svc_…), instead of a url: roll reaches it privately through roll apps, so it needs no public address. Only a service its project stands for, checked at every request; registering it with a token also takes read on that apps service."},
+			"service_path": schema.StringAttribute{Optional: true, Computed: true, PlanModifiers: append(replace, stringplanmodifier.UseStateForUnknown()),
+				Description: "With service: the path its MCP endpoint is on (/mcp when left out)."},
+			"url":    schema.StringAttribute{Optional: true, PlanModifiers: []planmodifier.String{urlMoves}, Description: "Its MCP endpoint (https); none for a stdio server or a service. Kept in the state, which roll's own answers never do: a hosted server's URL with a key in its path makes the state as private as that key."},
 			"origin": schema.StringAttribute{Computed: true, Description: "The URL's scheme, host and port, as roll answers it.", PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"auth": schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("shared"), PlanModifiers: replace, Validators: []validator.String{stringvalidator.OneOf("shared", "oauth")},
 				Description: "shared (the default): one credential of the operator's, or none. oauth: each person signs in there with their own account (roll finds its authorization server and registers itself; a client registered by hand isn't in Terraform yet)."},
@@ -167,8 +174,22 @@ func (r *mcpUpstreamResource) ValidateConfig(ctx context.Context, req resource.V
 		return
 	}
 	versionGoesWith(&resp.Diagnostics, "credential_wo", m.CredentialWO, m.CredentialWOVersion)
-	if m.Stdio == nil && m.URL.IsNull() {
-		resp.Diagnostics.AddAttributeError(path.Root("url"), "where is it?", "set url (its MCP endpoint), or stdio (a server roll runs on roll apps).")
+	if m.Stdio == nil && m.URL.IsNull() && m.Service.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("url"), "where is it?", "set url (its MCP endpoint), service (a roll apps service of project), or stdio (a server roll runs on roll apps).")
+	}
+	if !m.ServicePath.IsNull() && m.Service.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("service_path"), "service_path goes with service", "a url holds its own path.")
+	}
+	if !m.Service.IsNull() {
+		if !m.URL.IsNull() || m.Stdio != nil {
+			resp.Diagnostics.AddAttributeError(path.Root("service"), "an upstream is one of url, service or stdio", "drop url and stdio.")
+		}
+		if m.Project.IsNull() {
+			resp.Diagnostics.AddAttributeError(path.Root("project"), "a service upstream is its project's", "set project to the service's project.")
+		}
+		if m.Auth.ValueString() == "oauth" {
+			resp.Diagnostics.AddAttributeError(path.Root("auth"), "a service upstream is shared", "roll reaches it privately with its project's credential: drop auth.")
+		}
 	}
 	if m.Stdio != nil {
 		if !m.URL.IsNull() {
@@ -226,6 +247,10 @@ type upstreamJSON struct {
 		Hosts   []string `json:"hosts"`
 		Service string   `json:"service"`
 	} `json:"stdio"`
+	Service *struct {
+		ID   string `json:"id"`
+		Path string `json:"path"`
+	} `json:"service"`
 	Hook *struct {
 		Origin string `json:"origin"`
 	} `json:"hook"`
@@ -260,6 +285,10 @@ func (m *mcpUpstreamModel) fill(u *upstreamJSON) {
 		// A stdio server's credential is its variable's: no header, no scheme.
 		m.CredentialHeader, m.CredentialScheme = types.StringNull(), types.StringNull()
 	}
+	m.Service, m.ServicePath = types.StringNull(), types.StringNull()
+	if s := u.Service; s != nil {
+		m.Service, m.ServicePath = types.StringValue(s.ID), types.StringValue(s.Path)
+	}
 	// roll answers none while its project is deleted (restorable): it stays the state's then, so
 	// the plan doesn't register it again elsewhere. Another project (its home moved) replaces it.
 	if u.Project != nil || m.Project.IsUnknown() {
@@ -283,9 +312,15 @@ func (r *mcpUpstreamResource) Create(ctx context.Context, req resource.CreateReq
 		return
 	}
 	body := map[string]any{"name": m.Name.ValueString(), "auth": m.Auth.ValueString()}
-	if m.Stdio != nil {
+	switch {
+	case m.Stdio != nil:
 		body["stdio"] = m.Stdio.body()
-	} else {
+	case !m.Service.IsNull():
+		body["service"] = m.Service.ValueString()
+		if !m.ServicePath.IsNull() && !m.ServicePath.IsUnknown() {
+			body["path"] = m.ServicePath.ValueString()
+		}
+	default:
 		body["url"] = m.URL.ValueString()
 	}
 	if !m.Project.IsNull() {

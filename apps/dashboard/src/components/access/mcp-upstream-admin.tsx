@@ -48,6 +48,8 @@ import {
   type SensitiveKind,
 } from "@/lib/mcp-gateway-api";
 import { KNOWN_SERVERS, knownServer } from "@/lib/mcp-catalogue";
+import { servicesApi } from "@/lib/apps-services";
+import type { Service } from "@/lib/apps-api";
 import { accountsApi, type SsoConnection } from "@/lib/accounts-api";
 import { ApiError } from "@/lib/roll-api";
 import { btn, Confirm, Connecting, ErrorNote, input, primary } from "../ui";
@@ -86,7 +88,8 @@ const DEPLOYMENT: UpstreamHome = { id: null, name: "The whole deployment" };
  * write-only: it's sent once, kept sealed, and never answered again, so the form forgets it as
  * soon as it's sent. `homes` are where the caller may register one, the first picked to start.
  * "Start from" fills the fields in from a server roll knows (`lib/mcp-catalogue.ts`); each stays
- * editable, nothing is sent before Add, and it's reviewed like any other.
+ * editable, nothing is sent before Add, and it's reviewed like any other. In a project, the server
+ * may instead be one of its roll apps services, reached privately (no URL; shared alone).
  */
 export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { homes?: UpstreamHome[]; onMade: (u: Upstream) => Promise<void>; onCancel: () => void }) {
   const [home, setHome] = useState<string | null>(homes[0]?.id ?? null);
@@ -101,6 +104,29 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { h
   const [clientSecret, setClientSecret] = useState("");
   const [scopes, setScopes] = useState("");
   const [own, setOwn] = useState(false);
+  // Where it is: a URL, or one of the project's roll apps services (reached privately).
+  const [source, setSource] = useState<"url" | "service">("url");
+  const [service, setService] = useState("");
+  const [path, setPath] = useState("/mcp");
+  const [services, setServices] = useState<Service[] | null>(null);
+  const onService = source === "service" && !!home;
+  useEffect(() => {
+    if (!onService || !home) return;
+    let live = true;
+    setServices(null);
+    servicesApi.services(home).then(
+      (all) => {
+        if (!live) return;
+        const web = all.filter((s) => s.run.type === "web");
+        setServices(web);
+        setService((now) => (web.some((s) => s.id === now) ? now : (web[0]?.id ?? "")));
+      },
+      () => live && setServices([]),
+    );
+    return () => {
+      live = false;
+    };
+  }, [onService, home]);
   const [from, setFrom] = useState("");
   const known = knownServer(from);
   const startFrom = (id: string) => {
@@ -119,7 +145,8 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { h
     setBusy(true);
     setError(null);
     try {
-      const made = await gatewayApi.register({ ...newUpstream({ name, url, auth, header, scheme, value, issuer, clientId, clientSecret, scopes }), ...(home ? { project: home } : {}) });
+      const where = onService ? { service, path } : {};
+      const made = await gatewayApi.register({ ...newUpstream({ name, url, auth: onService ? "shared" : auth, header, scheme, value, issuer, clientId, clientSecret, scopes, ...where }), ...(home ? { project: home } : {}) });
       setValue("");
       setClientSecret("");
       await onMade(made);
@@ -154,6 +181,28 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { h
           )}
         </Field>
       )}
+      {home && (
+        <fieldset className="space-y-2">
+          <legend className="text-[11px] text-subtle">Where it is</legend>
+          <div className="flex flex-wrap gap-2">
+            {(
+              [
+                ["url", "A URL", "A server on the internet, at its Streamable HTTP endpoint."],
+                ["service", "A service in this project", "One of the project's roll apps services, reached privately: it needs no public address."],
+              ] as const
+            ).map(([id, label, what]) => (
+              <label key={id} className={`flex min-w-56 flex-1 cursor-pointer gap-2 rounded-lg border px-3 py-2 transition-colors duration-150 ${source === id ? "border-line-2 bg-panel" : "border-line"}`}>
+                <input type="radio" name="upstream-source" checked={source === id} onChange={() => setSource(id)} className="mt-0.5" />
+                <span>
+                  <span className="block text-[13px] text-fg">{label}</span>
+                  <span className="block text-muted">{what}</span>
+                </span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+      )}
+      {!onService && (
       <Field
         label="Start from"
         hint={
@@ -178,14 +227,34 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { h
           ))}
         </select>
       </Field>
+      )}
       <div className="grid gap-3 @xl:grid-cols-[minmax(0,14rem)_minmax(0,1fr)]">
         <Field label="Name" hint="Its tools are listed as name__tool. Lowercase letters, digits and -.">
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="github" className={mono} spellCheck={false} autoComplete="off" autoFocus />
         </Field>
-        <Field label="URL" hint="Its Streamable HTTP endpoint. A key never goes in the URL: only its origin is shown after this.">
-          <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://mcp.example.com/mcp" className={mono} spellCheck={false} autoComplete="off" inputMode="url" />
-        </Field>
+        {onService ? (
+          <div className="grid gap-3 @xl:grid-cols-[minmax(0,1fr)_minmax(0,10rem)]">
+            <Field label="Service" hint={services && services.length === 0 ? "This project has no web service yet: deploy the server on roll apps first." : "Only while it stays in this project: roll checks at every call."}>
+              <select value={service} onChange={(e) => setService(e.target.value)} disabled={!services?.length} className={`${input} w-full text-[12px]`}>
+                {services === null && <option value="">Loading…</option>}
+                {services?.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Path" hint="Its MCP endpoint, in production.">
+              <input value={path} onChange={(e) => setPath(e.target.value)} placeholder="/mcp" className={mono} spellCheck={false} autoComplete="off" />
+            </Field>
+          </div>
+        ) : (
+          <Field label="URL" hint="Its Streamable HTTP endpoint. A key never goes in the URL: only its origin is shown after this.">
+            <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://mcp.example.com/mcp" className={mono} spellCheck={false} autoComplete="off" inputMode="url" />
+          </Field>
+        )}
       </div>
+      {!onService && (
       <fieldset className="space-y-2">
         <legend className="text-[11px] text-subtle">Whose credential a call carries</legend>
         <div className="flex flex-wrap gap-2">
@@ -205,7 +274,8 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { h
           ))}
         </div>
       </fieldset>
-      {auth === "shared" ? (
+      )}
+      {auth === "shared" || onService ? (
         <div className="grid gap-3 @xl:grid-cols-[minmax(0,12rem)_minmax(0,8rem)_minmax(0,1fr)]">
           <Field label="Header">
             <input value={header} onChange={(e) => setHeader(e.target.value)} className={mono} spellCheck={false} autoComplete="off" />
@@ -247,7 +317,7 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { h
         </div>
       )}
       <div className="flex items-center gap-2">
-        <button type="submit" disabled={busy || !nameOk || !url.trim()} className={primary}>
+        <button type="submit" disabled={busy || !nameOk || (onService ? !service : !url.trim())} className={primary}>
           {busy ? <span className="shimmer">Adding…</span> : "Add server"}
         </button>
         <button type="button" onClick={onCancel} className={btn}>

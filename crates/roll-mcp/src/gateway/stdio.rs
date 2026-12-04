@@ -44,6 +44,9 @@ pub trait Apps: Send + Sync + 'static {
     /// A request to a service's environment through apps' waking proxy (`public::serve`), which
     /// wakes it and reaches a closed instance through apps' ingress.
     fn serve(&self, service: String, env: String, req: Request) -> BoxFuture<Response>;
+    /// The project roll apps keeps a live service in (`services.project`, as the gate reads it),
+    /// or `None` when there's no such service (deleted, or never one).
+    fn service_project(&self, service: String) -> BoxFuture<Option<String>>;
 }
 
 /// What a stdio upstream's bridge bearer is sealed to: its id, apart from its credential's.
@@ -401,38 +404,46 @@ impl Gateway {
             if resp.status() == StatusCode::UNAUTHORIZED {
                 return Err(Failure::Unreachable("its bridge refused roll's token: change it (PATCH its stdio) to deploy it again with a new one".into()));
             }
-            let status = resp.status().as_u16();
-            let (head, body) = resp.into_parts();
-            let header = |k: &str| head.headers.get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
-            let session = header("mcp-session-id").filter(|s| !s.is_empty() && s.len() <= 512);
-            let retry_after = super::health::retry_after(header("retry-after").as_deref());
-            let content = header("content-type").unwrap_or_default().to_ascii_lowercase();
-            let sse = content.trim_start().starts_with("text/event-stream");
-            // roll apps' own page (not deployed yet, starting, a failed wake): said in roll's words.
-            if !content.starts_with("application/json") && !sse && status >= 400 {
-                let why = match status {
-                    404 => "it isn't deployed yet: its roll apps service is still building, or its build failed (read the service's deploys)".to_string(),
-                    503 => "roll apps is starting it: try again in a moment".to_string(),
-                    s => format!("roll apps answered HTTP {s} for it"),
-                };
-                return Err(Failure::Unreachable(why));
-            }
-            let Some(id) = msg.get("id") else { return Ok(Posted { status, session, retry_after, answer: None }) };
-            let mut body = body.into_data_stream();
-            let (mut buf, mut from) = (Vec::new(), 0);
-            while let Some(chunk) = body.next().await {
-                let c = chunk.map_err(|_| Failure::Unreachable("the connection failed".into()))?;
-                if buf.len() + c.len() > bounds.limit {
-                    return Err(Failure::Unreachable(format!("it answered more than the {} KiB roll reads", bounds.limit >> 10)));
-                }
-                buf.extend_from_slice(&c);
-                if sse && let Some(answer) = sse_answer(&buf, &mut from, id, false) {
-                    return Ok(Posted { status, session, retry_after, answer: Some(answer) });
-                }
-            }
-            let answer = if sse { sse_answer(&buf, &mut from, id, true) } else { serde_json::from_slice::<Value>(&buf).ok().filter(Value::is_object) };
-            Ok(Posted { status, session, retry_after, answer })
+            read_served(resp, msg, bounds, "it isn't deployed yet: its roll apps service is still building, or its build failed (read the service's deploys)").await
         };
         tokio::time::timeout(bounds.timeout.max(WAKE), read).await.unwrap_or_else(|_| Err(Failure::Unreachable("it timed out".into())))
     }
+}
+
+/// What a service answered through apps' waking proxy, read as a remote upstream's answer is: its
+/// status, session and `Retry-After`, and the answer to `msg`'s id from a JSON body or an event
+/// stream, at most `bounds.limit` bytes. roll apps' own page (`not_there` for its 404: nothing
+/// deployed, or the path isn't one) is said in roll's words.
+pub(super) async fn read_served(resp: Response, msg: &Value, bounds: Bounds, not_there: &str) -> Result<Posted, Failure> {
+    let status = resp.status().as_u16();
+    let (head, body) = resp.into_parts();
+    let header = |k: &str| head.headers.get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let session = header("mcp-session-id").filter(|s| !s.is_empty() && s.len() <= 512);
+    let retry_after = super::health::retry_after(header("retry-after").as_deref());
+    let content = header("content-type").unwrap_or_default().to_ascii_lowercase();
+    let sse = content.trim_start().starts_with("text/event-stream");
+    // roll apps' own page (not deployed yet, starting, a failed wake): said in roll's words.
+    if !content.starts_with("application/json") && !sse && status >= 400 {
+        let why = match status {
+            404 => not_there.to_string(),
+            503 => "roll apps is starting it: try again in a moment".to_string(),
+            s => format!("roll apps answered HTTP {s} for it"),
+        };
+        return Err(Failure::Unreachable(why));
+    }
+    let Some(id) = msg.get("id") else { return Ok(Posted { status, session, retry_after, answer: None }) };
+    let mut body = body.into_data_stream();
+    let (mut buf, mut from) = (Vec::new(), 0);
+    while let Some(chunk) = body.next().await {
+        let c = chunk.map_err(|_| Failure::Unreachable("the connection failed".into()))?;
+        if buf.len() + c.len() > bounds.limit {
+            return Err(Failure::Unreachable(format!("it answered more than the {} KiB roll reads", bounds.limit >> 10)));
+        }
+        buf.extend_from_slice(&c);
+        if sse && let Some(answer) = sse_answer(&buf, &mut from, id, false) {
+            return Ok(Posted { status, session, retry_after, answer: Some(answer) });
+        }
+    }
+    let answer = if sse { sse_answer(&buf, &mut from, id, true) } else { serde_json::from_slice::<Value>(&buf).ok().filter(Value::is_object) };
+    Ok(Posted { status, session, retry_after, answer })
 }
