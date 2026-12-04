@@ -759,11 +759,10 @@ pub enum Mcp {
         /// What people who can't push to a repo wrote never reaches the agent.
         #[arg(long)]
         lockdown: bool,
-        /// A search tool and two run tools instead of every tool (the default for clients with a
-        /// tool limit: VS Code, Cursor).
+        /// A search tool and two run tools instead of every tool (the default for every client).
         #[arg(long, conflicts_with = "all_tools")]
         search: bool,
-        /// Every tool, even for a client with a tool limit.
+        /// Every tool instead of search mode (a client with a tool limit is warned).
         #[arg(long)]
         all_tools: bool,
     },
@@ -803,7 +802,7 @@ pub enum Mcp {
         /// What people who can't push to a repo wrote never reaches the agent.
         #[arg(long)]
         lockdown: bool,
-        /// Every tool, even for a client with a tool limit (which get search mode otherwise).
+        /// Every tool instead of search mode, the default for every client.
         #[arg(long)]
         all_tools: bool,
     },
@@ -1924,10 +1923,11 @@ fn print_approval(a: &Value) {
 pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
     match cmd {
         Mcp::Config { client, with_token, toolsets, readonly, lockdown, search, all_tools } => {
-            let limit = tool_limit(client);
-            let search = search || (limit.is_some() && !all_tools);
-            if let (Some((why, _)), true, false) = (limit, search, json_out) {
-                eprintln!("search mode: {why}, and roll lists every product's tools (--all-tools for the whole list)");
+            // Search mode for every client: the whole list costs an agent tens of thousands of
+            // tokens of its context before it does anything (docs/mcp.md, "Toolsets").
+            let search = search || !all_tools;
+            if let (Some((why, _)), false, false) = (tool_limit(client), search, json_out) {
+                eprintln!("every tool: {why}, and roll lists more than that (leave out --all-tools for search mode)");
             }
             check_toolsets(&toolsets)?;
             println!("{}", config(client, &with_mode(&server(&api.base), &toolsets, readonly, search, lockdown), with_token.as_deref()));
@@ -1963,7 +1963,7 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
                 println!("no MCP client found here (Claude Code, Cursor, VS Code, Codex): roll mcp config <client> prints a config to add by hand");
             }
             for client in clients {
-                let search = tool_limit(client).is_some() && !all_tools;
+                let search = !all_tools;
                 let url = with_mode(&server(&api.base), &toolsets, readonly, search, lockdown);
                 match crate::mcp_install::install(&here, client, &url, dry_run) {
                     Ok(o) => println!("{}{o}", if dry_run { "would be " } else { "" }),
@@ -1972,7 +1972,7 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
             }
         }
         Mcp::Adopt { clients, dry_run, yes, project, move_credentials } => {
-            let url = |client: Client| with_mode(&server(&api.base), &[], false, tool_limit(client).is_some(), false);
+            let url = |_: Client| with_mode(&server(&api.base), &[], false, true, false);
             let a = crate::mcp_adopt::Adopt { clients, dry_run, yes, project, move_credentials };
             return crate::mcp_adopt::adopt(api, json_out, a, url).await;
         }
