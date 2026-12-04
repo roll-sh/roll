@@ -1635,6 +1635,12 @@ async fn a_project_admins_gateway_token_opens_its_link_through_the_gate() {
     let connect = r.http.get(format!("{}/v1/secrets/gateways/{gw}/connect", r.api)).bearer_auth(token).send().await.unwrap();
     let status = connect.status().as_u16();
     assert!(!matches!(status, 401 | 403), "{status} {}", connect.text().await.unwrap_or_default());
+    // The token is hers (made from her sign-in, never a session's child): offboarding her ends it
+    // at once, with nothing cached.
+    let her = session["user"]["id"].as_str().expect("her id");
+    r.call(reqwest::Method::PATCH, &format!("/v1/accounts/users/{her}"), Some(json!({ "disabled": true }))).await;
+    let after = r.http.get(format!("{}/v1/secrets/gateways/{gw}/connect", r.api)).bearer_auth(token).send().await.unwrap().status().as_u16();
+    assert!(matches!(after, 401 | 403), "a disabled person's gateway token still opens its link: {after}");
 }
 
 /// A machine with no platform identity (docs/secrets.md, "On a VM"): a bootstrap token, exchanged
