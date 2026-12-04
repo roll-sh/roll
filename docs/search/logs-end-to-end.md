@@ -259,19 +259,25 @@ by signed webhook and roll code's chat installs from search's own outbox.
 What README's item 33 (slice 3) built, and why it's shaped so:
 
 - **Live.** Discover's Live follows a KQL or DQL view as documents arrive, newest at the top,
-  the last 500 kept, like Vercel's live logs and Kibana's Logs stream. Each poll is one small
-  search (at most 100 documents) of the view's query from 10 s before the newest document shown,
-  merged by `_index/_id`. A drain or a shipper (roll apps, Filebeat, Vector) writes a batch after
-  its lines' own times, so a strict `search_after` cursor past the newest time would skip late
-  lines; the overlap catches them. The interval is 1.5 s while documents arrive, slower when
-  quiet (to 10 s) or failing (to 30 s), nothing while the tab is hidden, and Live stops after 15
-  quiet minutes so a forgotten tab doesn't keep the cluster awake. The rows hold still while
-  someone reads them (the pointer on them, the newest scrolled away, a document open, Pause) and
-  count what came meanwhile.
+  the last 500 kept, like Vercel's live logs and Kibana's Logs stream. A poll reads the view's
+  query from 10 s before the newest document shown to `now+30s` on the cluster's clock, 100 at a
+  time, reading on page by page while pages come back full (at most 4), merged by `_index/_id`.
+  A drain or a shipper (roll apps, Filebeat, Vector) writes a batch after its lines' own times,
+  so a strict `search_after` cursor past the newest time would skip late lines; the overlap
+  catches them, as long as it's read to its start. When it can't be (a burst, a long pause), the
+  lines not read are a gap row where they're missing, with the range one click away, never rows
+  that look contiguous. The interval is 1.5 s while documents arrive, slower when quiet (to
+  10 s) or failing (to 30 s), nothing while the tab is hidden or Live is paused. Live stops after
+  15 quiet minutes and asks "Still watching?" after an hour, so a forgotten tab doesn't keep the
+  cluster awake; the bar says it does. The rows hold still while someone reads them (the pointer
+  or the keyboard on them, the newest scrolled away, a document open) and count what came
+  meanwhile.
 - **Export.** CSV or NDJSON of the view's documents, its visible columns and the time in UTC, at
   most 100,000 rows, paged with `search_after` through the same search route Discover uses, so
-  the caller's read access decides. The range is pinned when it starts. The browser writes the
-  file page by page where it can (a save picker), and never holds more than the cap.
+  the caller's read access decides. The range is pinned on the cluster's clock when it starts,
+  and pages start at their edge inclusively, so ties at an edge are neither skipped nor written
+  twice. The browser writes the file page by page where it can (a save picker), and never holds
+  more than 200 MB where it can't.
 - **From an app.** A roll apps service's Logs tab links to Discover on its search drain's data
   stream, filtered to the service, environment and deployment, in Live mode.
 
