@@ -8335,6 +8335,8 @@ async fn a_sync_made_from_an_admins_session_acts_as_them_and_stops_when_theyre_d
     let listed = api.ok(Method::GET, &at("/syncs"), None).await;
     let theirs = listed["syncs"].as_array().unwrap().iter().find(|x| x["id"] == cats["id"]).unwrap().clone();
     assert!(theirs["error"].as_str().unwrap_or_default().contains("may no longer admin"), "{theirs}");
+    let health = api.ok(Method::GET, &at("/health"), None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "sync_stopped" && f["key"] == cats["id"]), "{health}");
 }
 
 /// An answer as the request's page makes it: each value sealed to the request's public key.
