@@ -45,7 +45,8 @@ pub struct Limits {
 pub struct Stats {
     /// Its tables as rules name them (a partitioned table once, its partitions' rows summed).
     pub tables: Vec<Table>,
-    /// Its foreign keys, between those tables.
+    /// Its foreign keys between those tables, and the relations the database doesn't declare
+    /// (`crate::settings::Relation`) as keys.
     pub keys: Vec<Key>,
     pub limits: Option<Limits>,
 }

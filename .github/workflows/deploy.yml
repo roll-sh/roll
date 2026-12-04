@@ -75,10 +75,13 @@ jobs:
       - name: Memory after the build
         if: always()
         run: free -m
+      # Also a job cancelled while it ran (its timeout, or a person): a superseded job that only
+      # waited in its concurrency group never starts, so it never gets here.
       - name: Report the failure
-        if: failure()
+        if: failure() || cancelled()
         env:
           GH_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
         run: deploy/cloud/report.sh failed "$RUNNER_TEMP/deploy.log"
 
   deploy:
@@ -120,10 +123,13 @@ jobs:
             echo "nothing was deployed"
           fi
       # Loud: a failure stays visible as an open issue until a deploy goes out.
+      # Also a job cancelled while it ran (its timeout, or a person): a superseded job that only
+      # waited in its concurrency group never starts, so it never gets here.
       - name: Report the failure
-        if: failure()
+        if: failure() || cancelled()
         env:
           GH_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
         run: deploy/cloud/report.sh failed "$RUNNER_TEMP/deploy.log"
       - name: Close the failure issue
         if: success()

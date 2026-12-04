@@ -5,8 +5,9 @@
 //! The fakes act as AWS would: a build unzips its S3 source, resolves its `SECRETS_MANAGER`
 //! variables and fails if the tree has a `FAIL_BUILD` file; a task reads its environment file
 //! from the bucket (as ECS does with the execution role), then a web task answers HTTP on its
-//! "private address" (a loopback address of its own) with what its environment holds, and a
-//! job's task logs a line and exits with `FAKE_EXIT`.
+//! "private address" (a loopback address of its own) with what its environment holds (its
+//! `/healthz` with the status `FAKE_HEALTH` says, when it says one), and a job's task logs a line
+//! and exits with `FAKE_EXIT`. Each tag pushed to ECR has a digest of its own.
 
 use apps_control::integrations::{NoResources, NoSecrets, StaticDns};
 use apps_control::model::InstanceState;
@@ -49,6 +50,8 @@ struct Aws {
     /// Each build's buildspec, and the files of its source.
     specs: HashMap<String, (String, Vec<String>)>,
     repos: HashMap<String, Value>,
+    /// Each tag pushed to ECR and its digest: the first one's is `DIGEST`.
+    digests: HashMap<String, String>,
     secrets: HashMap<String, String>,
     /// Each secret's ARN (a new random suffix each time one is made, as AWS gives) and when it
     /// was made (s).
@@ -134,9 +137,37 @@ async fn aws(State(f): State<Fake>, method: Method, uri: axum::http::Uri, header
             let family = s("family");
             let mut d = req.clone();
             d["taskDefinitionArn"] = json!(format!("arn:aws:ecs:us-east-1:1:task-definition/{family}:1"));
+            d["revision"] = json!(1);
             d["status"] = json!("ACTIVE");
             f.aws.lock().defs.insert(family, d.clone());
             ok(json!({ "taskDefinition": d }))
+        }
+        // One revision a family here: `familyPrefix` is a prefix for families, the whole family's
+        // name for its revisions (as AWS reads them).
+        "ListTaskDefinitionFamilies" => {
+            let a = f.aws.lock();
+            let families: Vec<&String> = a.defs.iter().filter(|(k, d)| k.starts_with(&s("familyPrefix")) && d["status"] == "ACTIVE").map(|(k, _)| k).collect();
+            ok(json!({ "families": families }))
+        }
+        "ListTaskDefinitions" => {
+            let a = f.aws.lock();
+            let arns: Vec<&Value> = a.defs.get(&s("familyPrefix")).filter(|d| d["status"] == req["status"]).map(|d| &d["taskDefinitionArn"]).into_iter().collect();
+            ok(json!({ "taskDefinitionArns": arns }))
+        }
+        "DeregisterTaskDefinition" => {
+            let mut a = f.aws.lock();
+            let Some(d) = a.defs.values_mut().find(|d| d["taskDefinitionArn"] == req["taskDefinition"]) else { return err("ClientException", "no such task definition") };
+            d["status"] = json!("INACTIVE");
+            ok(json!({ "taskDefinition": d }))
+        }
+        "DeleteTaskDefinitions" => {
+            let mut a = f.aws.lock();
+            let mut deleted = Vec::new();
+            for arn in req["taskDefinitions"].as_array().into_iter().flatten() {
+                let Some(family) = a.defs.iter().find(|(_, d)| d["taskDefinitionArn"] == *arn && d["status"] == "INACTIVE").map(|(k, _)| k.clone()) else { return err("ClientException", "only an INACTIVE task definition can be deleted") };
+                deleted.push(a.defs.remove(&family).unwrap());
+            }
+            ok(json!({ "taskDefinitions": deleted, "failures": [] }))
         }
         "RunTask" => {
             let mut a = f.aws.lock();
@@ -215,7 +246,17 @@ async fn aws(State(f): State<Fake>, method: Method, uri: axum::http::Uri, header
             }
             ok(json!({ "repositories": repos }))
         }
-        "DescribeImages" => ok(json!({ "imageDetails": [{ "repositoryName": s("repositoryName"), "imageDigest": DIGEST, "imageTags": [req["imageIds"][0]["imageTag"]] }] })),
+        "DescribeImages" => {
+            let tag = req["imageIds"][0]["imageTag"].as_str().unwrap_or_default().to_string();
+            let mut a = f.aws.lock();
+            let n = a.digests.len();
+            let digest = a.digests.entry(tag.clone()).or_insert_with(|| if n == 0 { DIGEST.into() } else { format!("sha256:{n:064x}") }).clone();
+            ok(json!({ "imageDetails": [{ "repositoryName": s("repositoryName"), "imageDigest": digest, "imageTags": [tag] }] }))
+        }
+        "DeleteRepository" => match f.aws.lock().repos.remove(&s("repositoryName")) {
+            Some(r) => ok(json!({ "repository": r })),
+            None => err("RepositoryNotFoundException", "none"),
+        },
         "BatchDeleteImage" => ok(json!({ "imageIds": req["imageIds"], "failures": [] })),
         // Secrets Manager
         "CreateSecret" => {
@@ -374,9 +415,15 @@ async fn execute(f: Fake, arn: String, n: u32, req: Value) {
                 a.logs.insert(stream, vec![format!("listening on {p}")]);
             }
             let task = arn.clone();
-            let service = axum::Router::new().fallback(move || {
+            let health = env.get("FAKE_HEALTH").and_then(|c| c.parse::<u16>().ok()).map(|c| StatusCode::from_u16(c).unwrap());
+            let service = axum::Router::new().fallback(move |uri: axum::http::Uri| {
                 let (task, env) = (task.clone(), env.clone());
-                async move { axum::Json(json!({ "task": task, "env": env })) }
+                async move {
+                    match health {
+                        Some(code) if uri.path() == "/healthz" => code.into_response(),
+                        _ => axum::Json(json!({ "task": task, "env": env })).into_response(),
+                    }
+                }
             });
             let _ = axum::serve(l, service).await;
         }
@@ -892,4 +939,98 @@ async fn an_uploaded_image_is_pushed_by_codebuild() {
     let (spec, files) = w.fake.aws.lock().specs.values().find(|(s, _)| s.contains("docker load")).cloned().expect("a load run");
     assert_eq!(files, ["image.tar"], "only the archive goes up");
     assert!(spec.contains("docker push") && !spec.contains("nginx"), "{spec}");
+}
+
+/// What the service's task answers at its environment's host.
+async fn visit(w: &World, host: &str) -> (StatusCode, Value) {
+    let resp = w.public.clone().oneshot(Request::builder().uri("/").header("host", host).body(Body::empty()).unwrap()).await.unwrap();
+    (resp.status(), serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+}
+
+/// A deploy whose task fails its health check fails, and the task it would have replaced goes on
+/// serving; a rollback runs the earlier image again (nothing built, its variables back); deleting
+/// the service for good leaves nothing of it in AWS: no image, repository, task definition or
+/// secret.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_health_check_keeps_the_old_task_a_rollback_runs_the_old_image_and_a_delete_leaves_nothing() {
+    let w = world().await;
+    let pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----";
+    let run = json!({"port": 8080, "min_instances": 1, "health_path": "/healthz", "health_timeout_s": 2});
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "web", "source": {"kind": "upload"}, "run": run, "variables": {"VERSION": "1", "SIGNING_KEY": pem} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let short = id.trim_start_matches("svc_").to_string();
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    let set = |vars: Value| {
+        let (api, path) = (w.api.clone(), format!("{base}/variables"));
+        async move { assert_eq!(call(&api, "PATCH", &path, Some(json!({ "set": vars }))).await.0, StatusCode::OK) }
+    };
+    let d1 = upload(&w, &id, &[("index.html", "v1")]).await;
+    assert_eq!(d1["status"], "active", "{d1}");
+    set(json!({"VERSION": "2"})).await;
+    let d2 = upload(&w, &id, &[("index.html", "v2")]).await;
+    assert_eq!(d2["status"], "active", "{d2}");
+    assert_ne!(d1["image"], d2["image"], "each build is its own image");
+    let (_, env) = call(&w.api, "GET", &base, None).await;
+    let host = env["url"].as_str().unwrap().trim_start_matches("http://").split(':').next().unwrap().to_string();
+    let (st, before) = visit(&w, &host).await;
+    assert_eq!((st, &before["env"]["VERSION"]), (StatusCode::OK, &json!("2")), "{before}");
+    let task_status = |arn: &Value| w.fake.aws.lock().tasks.get(arn.as_str().unwrap()).map(|t| t["desiredStatus"].clone()).unwrap_or_default();
+
+    // A deploy whose task answers its health path 503: failed, its task stopped, the old one
+    // still serving, still what's live.
+    set(json!({"FAKE_HEALTH": "503"})).await;
+    let had: Vec<String> = w.fake.aws.lock().tasks.keys().cloned().collect();
+    let d3 = upload(&w, &id, &[("index.html", "v3")]).await;
+    assert_eq!(d3["status"], "failed", "{d3}");
+    assert!(d3["error"].as_str().unwrap_or_default().contains("health check"), "{d3}");
+    let tried: Vec<String> = w.fake.aws.lock().tasks.keys().filter(|t| !had.contains(t)).cloned().collect();
+    assert_eq!(tried.len(), 1, "one task for the new deployment: {tried:?}");
+    let new_task = tried[0].clone();
+    for _ in 0..200 {
+        if task_status(&json!(new_task)) == "STOPPED" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(task_status(&json!(new_task)), "STOPPED", "the failed deployment's task is stopped");
+    assert_eq!(task_status(&before["task"]), "RUNNING");
+    let (st, still) = visit(&w, &host).await;
+    assert_eq!((st, &still["task"], &still["env"]["VERSION"]), (StatusCode::OK, &before["task"], &json!("2")), "{still}");
+    assert_eq!(call(&w.api, "GET", &base, None).await.1["active"]["id"], d2["id"]);
+
+    // A rollback to d1: its image again, nothing built, its variables back (FAKE_HEALTH gone).
+    let builds = w.fake.calls("StartBuild").len();
+    let (st, rb) = call(&w.api, "POST", &format!("{base}/deploys/{}/rollback", d1["id"].as_str().unwrap()), None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{rb}");
+    let rb = settled(&w, &id, rb["id"].as_str().unwrap()).await;
+    assert_eq!((&rb["status"], &rb["image"]), (&json!("active"), &d1["image"]), "{rb}");
+    assert_eq!(w.fake.calls("StartBuild").len(), builds, "nothing built");
+    let (st, now) = visit(&w, &host).await;
+    assert_eq!(st, StatusCode::OK, "{now}");
+    assert_eq!((&now["env"]["VERSION"], now["env"].get("FAKE_HEALTH"), &now["env"]["SIGNING_KEY"]), (&json!("1"), None, &json!(pem)), "{now}");
+    let def = w.fake.aws.lock().tasks[now["task"].as_str().unwrap()]["taskDefinitionArn"].clone();
+    let image = w.fake.calls("RegisterTaskDefinition").into_iter().find(|d| def.as_str().unwrap().contains(d["family"].as_str().unwrap())).map(|d| d["containerDefinitions"][0]["image"].clone());
+    assert_eq!(image.as_ref(), Some(&d1["image"]), "the task runs d1's image");
+    assert_eq!(task_status(&before["task"]), "STOPPED", "d2's task drained");
+
+    // Deleted for good (a first delete keeps it for a restore): every image, the repository and
+    // its build cache, every task definition, every secret.
+    let ours = |k: &String| k.starts_with(&format!("roll-apps/vars/roll-cloud/{short}-"));
+    let families = || w.fake.aws.lock().defs.keys().filter(|f| f.starts_with(&format!("roll-apps-{short}-"))).count();
+    assert!(w.fake.aws.lock().secrets.keys().any(ours) && families() > 0 && w.fake.aws.lock().repos.contains_key(&format!("apps/{short}")));
+    for _ in 0..2 {
+        assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{id}"), None).await.0, StatusCode::NO_CONTENT);
+    }
+    let deleted: Vec<Value> = w.fake.calls("BatchDeleteImage").iter().map(|c| c["imageIds"][0]["imageDigest"].clone()).collect();
+    for d in [&d1, &d2, &d3] {
+        if let Some(image) = d["image"].as_str() {
+            assert!(deleted.contains(&json!(image.rsplit_once('@').unwrap().1)), "{image}'s tag is deleted: {deleted:?}");
+        }
+    }
+    assert!(w.fake.calls("DeleteRepository").iter().any(|c| c["repositoryName"] == format!("apps/{short}") && c["force"] == true), "the repository goes, build cache and all");
+    assert!(!w.fake.aws.lock().repos.contains_key(&format!("apps/{short}")));
+    assert_eq!(families(), 0, "every task definition deregistered and deleted");
+    assert!(!w.fake.aws.lock().secrets.keys().any(ours), "every deployment's secret deleted");
+    assert!(w.fake.aws.lock().tasks.values().all(|t| t["desiredStatus"] == "STOPPED"));
 }
