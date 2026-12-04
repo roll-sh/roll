@@ -23,11 +23,13 @@ pub use elevations::{CLAIM_MS, ELEVATE, ELEVATION_STATES, UNCONFIRMED_MS, ELEVAT
 mod sponsors;
 pub use sponsors::{Reviewed, review_due_at};
 mod quota;
+mod usage;
 pub use quota::{Over, Settled, day_of, resets_at, rule_key};
 pub use exchange::{CHILD_MAX_MS, EXCHANGED, MAX_EXCHANGE_DEPTH, MAX_LIVE_CHILDREN, parent_of};
-use exchange::revoke_children;
+pub(crate) use exchange::{end_approvals, revoke_children};
+pub use exchange::{ENDED_REVOKED, ENDED_SUSPENDED};
 pub use bootstrap::{BOOTSTRAP_MINUTES, BOOTSTRAP_PREFIX, ChainSecret, ChainState, Issued, MACHINE_HOURS, MACHINE_PREFIX, Machine, Presented};
-pub use machine::{CLIENT_SECRET_PREFIX, ClientKey, ListedClient, MachineClient, TrustedIdentity};
+pub use machine::{CLIENT_SECRET_PREFIX, ClientKey, ListedClient, MAX_TRUSTING, MachineClient, TrustedIdentity};
 pub use tasks::{McpTask, TASK_STALE_MS, TASK_TTL_MS, TASKS_PER_OWNER, TaskUpdate, iso};
 
 const SCHEMA: &str = "
@@ -686,6 +688,10 @@ pub struct Approval {
     /// as a rule (the rules allow it already).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow: Option<String>,
+    /// Asked because the request is unusual for its grant (crate::unusual), not by its rules: why.
+    /// Approving lets it through for the rest of the day; never remembered as a rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unusual: Option<String>,
     /// The fresh second factor each approver proved (`usr_…` → `passkey` | `totp`; docs/permissions.md,
     /// "A fresh second factor"). Never a code.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -694,6 +700,9 @@ pub struct Approval {
     /// not stored).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fresh_factor_required: bool,
+    /// Why it asked (docs/permissions.md, "Why it asked"): none on approvals made before roll kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_because: Option<crate::decided::AskedBecause>,
 }
 
 /// What deciding reads of an approval: state, expiry, approvers so far, grant, factors proved.
@@ -731,6 +740,10 @@ pub struct Ask<'a> {
     pub also: Option<&'a roll_auth::scope::Rule>,
     /// Why the flow guard asks, when it's the one asking ([`Approval::flow`]).
     pub flow: Option<&'a str>,
+    /// Why it's unusual, when that's what asks ([`Approval::unusual`]).
+    pub unusual: Option<&'a str>,
+    /// Why it asks ([`Approval::asked_because`]).
+    pub asked_because: crate::decided::AskedBecause,
 }
 
 /// An approved request runs within this long (and a decided one is shown this long).
@@ -941,14 +954,16 @@ fn write_audit(db: &Db, key: Option<&crate::audit_chain::AuditKey>, events: &[Au
             Ok(())
         })
     };
-    if insert(events).is_ok() {
-        return;
-    }
-    for e in events {
-        if let Err(err) = insert(std::slice::from_ref(e)) {
-            tracing::warn!(error = %err, id = %e.id, "writing an audit row");
+    if insert(events).is_err() {
+        for e in events {
+            if let Err(err) = insert(std::slice::from_ref(e)) {
+                tracing::warn!(error = %err, id = %e.id, "writing an audit row");
+            }
         }
     }
+    // Grants' months (crate::unusual), from the rows just written: in this writer, never on a
+    // request's own path.
+    usage::count(db, events);
 }
 
 /// The longest an old secret keeps working after a rotation (Stripe's limit too).
@@ -1140,7 +1155,7 @@ pub(crate) fn name_rules(c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<(
 }
 
 const APPROVAL_COLUMNS: &str =
-    "id, grant_id, grant_name, product, action, resource, method, route, path, summary, args, tool, state, reason, created_at, decided_at, decided_by, expires_at, request_hash, environment, scope_path, scope_index, approved_by, also, scope_key, flow, fresh_factors";
+    "id, grant_id, grant_name, product, action, resource, method, route, path, summary, args, tool, state, reason, created_at, decided_at, decided_by, expires_at, request_hash, environment, scope_path, scope_index, approved_by, also, scope_key, flow, fresh_factors, unusual, asked_because";
 
 fn approval_row(r: &code_sql::Row<'_>) -> code_sql::Result<Approval> {
     let args: Option<String> = r.get(10)?;
@@ -1174,6 +1189,8 @@ fn approval_row(r: &code_sql::Row<'_>) -> code_sql::Result<Approval> {
         flow: r.get(25)?,
         fresh_factors: r.get::<_, Option<String>>(26)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         fresh_factor_required: false,
+        unusual: r.get(27)?,
+        asked_because: r.get::<_, Option<String>>(28)?.and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
@@ -1296,7 +1313,8 @@ impl Store {
         // ...and the one secret key a lend's approval is about (`scope_key`).
         // ...and why the flow guard asked, when it did (`flow`).
         // ...and the fresh factor each approver proved, by approver (`fresh_factors`).
-        for col in ["environment", "scope_path", "scope_index", "approved_by", "also", "scope_key", "flow", "fresh_factors"] {
+        // ...and why it asked (`asked_because`, JSON).
+        for col in ["environment", "scope_path", "scope_index", "approved_by", "also", "scope_key", "flow", "fresh_factors", "asked_because"] {
             if !db.has_column("approvals", col)? {
                 db.add_column("approvals", col, "TEXT")?;
             }
@@ -1409,6 +1427,8 @@ impl Store {
         let key = audit_key.clone();
         std::thread::Builder::new().name("roll-access-audit".into()).spawn(move || audit_writer(writer, key, rx, pending)).map_err(|e| Error::Internal(e.to_string()))?;
         let store = Store { db, touched: Default::default(), audit_tx, audit_pending, audit_key };
+        // Grants' months for unusual behaviour (store/usage.rs).
+        store.start_usage()?;
         store.backfill_names()?;
         store.backfill_consented()?;
         Ok(store)
@@ -1617,6 +1637,7 @@ impl Store {
             let n = c.execute("UPDATE grants SET revoked_at = ?, revoked_why = ? WHERE id = ? AND kind = 'workload' AND revoked_at IS NULL", params![now, why, id])?;
             if n > 0 {
                 c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [id])?;
+                end_approvals(c, id, now, ENDED_REVOKED)?;
             }
             Ok::<_, Error>(n > 0)
         })
@@ -1629,6 +1650,7 @@ impl Store {
             let n = c.execute("UPDATE grants SET revoked_at = ?, revoked_why = ? WHERE id = ? AND decoy = 1 AND revoked_at IS NULL", params![now, why, id])?;
             if n > 0 {
                 c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [id])?;
+                end_approvals(c, id, now, ENDED_REVOKED)?;
             }
             Ok::<_, Error>(n > 0)
         })
@@ -1852,6 +1874,7 @@ impl Store {
             revoke_children(c, id, now, "the token it was made from was revoked")?;
             Ok(())
         })?;
+        self.db.notify_after_commit(crate::APPROVALS_CHANNEL);
         self.get(id)
     }
 
@@ -1877,6 +1900,7 @@ impl Store {
             }
             Ok(())
         })?;
+        self.db.notify_after_commit(crate::APPROVALS_CHANNEL);
         ids.iter().map(|id| self.get(id)).collect()
     }
 
@@ -1979,10 +2003,14 @@ impl Store {
             // A bootstrap token's or machine credential's: its whole chain, spent or not.
             let chain: Option<Option<String>> = c.query_row("SELECT chain FROM grants WHERE id = ?", [&id], |r| r.get(0)).optional()?;
             if let Some(chain) = chain.flatten() {
+                for link in c.query("SELECT id FROM grants WHERE chain = ? AND revoked_at IS NULL", [chain.as_str()], |r| r.get::<_, String>(0))? {
+                    end_approvals(c, &link, now, ENDED_REVOKED)?;
+                }
                 n += c.execute("UPDATE grants SET revoked_at = ?, revoked_why = ? WHERE chain = ? AND revoked_at IS NULL", params![now, why, chain])?;
             }
             Ok((n > 0).then_some(id))
         })?;
+        self.db.notify_after_commit(crate::APPROVALS_CHANNEL);
         id.map(|id| self.get(&id)).transpose()
     }
 
@@ -2315,19 +2343,19 @@ impl Store {
         Ok(a)
     }
 
-    /// Use an approved approval for the request it was made for: true once. A flow guard's
-    /// (`pass`: its destination and until when) lets that destination through for a while too,
+    /// Use an approved approval for the request it was made for: true once. A flow guard's or an
+    /// unusual request's (`passes`: whose, what, until when) lets the same through for a while too,
     /// in the same write.
-    pub fn consume(&self, id: &str, grant_id: &str, request_hash: &str, pass: Option<(&str, i64)>) -> Result<bool> {
+    pub fn consume(&self, id: &str, grant_id: &str, request_hash: &str, passes: &[(&str, &str, i64)]) -> Result<bool> {
         let n = self.db.write(|c| {
             let n = c.execute(
                 "UPDATE approvals SET state = 'used' WHERE id = ? AND grant_id = ? AND request_hash = ? AND state = 'approved' AND expires_at > ?",
                 params![id, grant_id, request_hash, code_sql::now_ms()],
             )?;
-            if let Some((target, until)) = pass.filter(|_| n == 1) {
+            for (whose, target, until) in passes.iter().filter(|_| n == 1) {
                 c.execute(
                     "INSERT INTO flow_passes (grant_id, target, until, approval) VALUES (?, ?, ?, ?) ON CONFLICT (grant_id, target) DO UPDATE SET until = excluded.until, approval = excluded.approval",
-                    params![grant_id, target, until, id],
+                    params![whose, target, until, id],
                 )?;
             }
             Ok::<_, Error>(n)
@@ -2663,7 +2691,7 @@ impl Store {
     pub fn used(&self, grant: &str, since: i64) -> Result<Vec<crate::tighten::Used>> {
         let rows = self.db.read(|c| {
             c.query(
-                "SELECT product, action, resource, COUNT(*), MAX(at) FROM audit WHERE grant_id = ? AND at >= ? AND (decision = 'allow' OR (decision IN ('ask', 'ask (flow guard)') AND approval IS NOT NULL AND status <> 403)) AND product IS NOT NULL AND action IS NOT NULL GROUP BY product, action, resource ORDER BY COUNT(*) DESC LIMIT 5000",
+                "SELECT product, action, resource, COUNT(*), MAX(at) FROM audit WHERE grant_id = ? AND at >= ? AND (decision = 'allow' OR (decision IN ('ask', 'ask (flow guard)', 'ask (unusual)') AND approval IS NOT NULL AND status <> 403)) AND product IS NOT NULL AND action IS NOT NULL GROUP BY product, action, resource ORDER BY COUNT(*) DESC LIMIT 5000",
                 params![grant, since],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)),
             )
@@ -2730,7 +2758,7 @@ impl Store {
     pub fn tools_used(&self, grant: &str, since: i64, limit: usize) -> Result<Vec<String>> {
         Ok(self.db.read(|c| {
             c.query(
-                "SELECT tool FROM audit WHERE grant_id = ? AND at >= ? AND tool IS NOT NULL AND tool NOT LIKE '%:%' AND tool NOT LIKE '%/%' AND (decision = 'allow' OR (decision IN ('ask', 'ask (flow guard)') AND approval IS NOT NULL AND status <> 403)) GROUP BY tool ORDER BY COUNT(*) DESC, tool LIMIT ?",
+                "SELECT tool FROM audit WHERE grant_id = ? AND at >= ? AND tool IS NOT NULL AND tool NOT LIKE '%:%' AND tool NOT LIKE '%/%' AND (decision = 'allow' OR (decision IN ('ask', 'ask (flow guard)', 'ask (unusual)') AND approval IS NOT NULL AND status <> 403)) GROUP BY tool ORDER BY COUNT(*) DESC, tool LIMIT ?",
                 params![grant, since, limit as i64],
                 |r| r.get::<_, String>(0),
             )
@@ -2755,7 +2783,7 @@ impl Store {
             match d.as_str() {
                 "allow" => e.0 += n,
                 "deny" => e.1 += n,
-                "ask" | crate::flow::ASKED => e.2 += n,
+                "ask" | crate::flow::ASKED | crate::unusual::ASKED => e.2 += n,
                 _ => {}
             }
         }
@@ -2769,6 +2797,7 @@ impl Store {
     pub fn prune(&self, days: i64) -> Result<()> {
         let now = code_sql::now_ms();
         self.prune_quotas(now)?;
+        self.prune_usage(now)?;
         // The audit log in bounded batches, oldest first: one huge delete would hold the write
         // lock (every grant, approval and audit write) for as long as it runs. A chained row goes
         // only where retention cut the chain, at a signed digest (`sweep_audit_chain`); rows from
@@ -3326,7 +3355,7 @@ fn insert_approval(c: &code_sql::Conn<'_>, id: &str, a: &Ask<'_>, now: i64) -> R
         return Err(Error::TooMany("this token has 50 approvals waiting: decide some first".into()));
     }
     c.execute(
-        &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL)"),
+        &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?)"),
         params![
             id,
             a.grant.id,
@@ -3348,7 +3377,9 @@ fn insert_approval(c: &code_sql::Conn<'_>, id: &str, a: &Ask<'_>, now: i64) -> R
             a.scope_index,
             a.also.and_then(|r| serde_json::to_string(r).ok()),
             a.scope_key,
-            a.flow
+            a.flow,
+            a.unusual,
+            serde_json::to_string(&a.asked_because).ok()
         ],
     )?;
     Ok(())

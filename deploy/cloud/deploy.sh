@@ -260,6 +260,17 @@ cmd_deploy() {
   # last deploy's leftovers would trip it during this one's bake.
   local current said="" waited=0 hosts=0 unhealthy since
   resets_count_health_checks && hosts=1
+  # On such a stack, also keep ECS from rebalancing the fleet across zones: each rebalance brings
+  # up an instance without a node and leaves another, which trips that alarm for most of an hour,
+  # in a bake (08d43db49, 2026-12-04) or while a deploy waits here (531d79b47). Zones may then stay
+  # uneven until the next roll places nodes by spread. Once the alarm leaves those health checks
+  # out, rebalancing goes back on. Neither starts a deployment.
+  local rebalancing=ENABLED
+  (( hosts )) && rebalancing=DISABLED
+  if [ "$(jq -r '.availabilityZoneRebalancing // "DISABLED"' <<<"$s")" != "$rebalancing" ]; then
+    log "zone rebalancing of $SERVICE: $rebalancing"
+    aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" --availability-zone-rebalancing "$rebalancing" >/dev/null
+  fi
   while :; do
     current=$(alarming)
     if [ -z "$current" ] && (( hosts )); then
@@ -409,7 +420,7 @@ cmd_status() {
     log "deploy-failure issue: $(gh issue list --label deploy-failure --state open --json number,url --jq '.[0].url // "none open"' 2>/dev/null || echo "gh can't say")"
   fi
   for name in "$SERVICE" "$CANARY"; do
-    service "$name" | jq -r '"\(.serviceName): \(.runningCount)/\(.desiredCount) running", (.deployments[] | "  \(.status) \(.rolloutState) \(.taskDefinition | split("/")[-1]) \(.runningCount)/\(.desiredCount)")'
+    service "$name" | jq -r '"\(.serviceName): \(.runningCount)/\(.desiredCount) running, zone rebalancing \(.availabilityZoneRebalancing // "DISABLED")",(.deployments[] | "  \(.status) \(.rolloutState) \(.taskDefinition | split("/")[-1]) \(.runningCount)/\(.desiredCount)")'
   done
   IFS=, read -r -a names <<<"$ALARMS"
   aws cloudwatch describe-alarms --alarm-names "${names[@]}" --query 'MetricAlarms[].[AlarmName, StateValue]' --output text

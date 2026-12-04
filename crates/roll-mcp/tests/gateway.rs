@@ -1180,11 +1180,15 @@ async fn a_rule_reaches_a_tool_only_within_its_argument_constraints() {
     assert_eq!(d.http(&token, Method::POST, &call, cents).await.1["code"].as_str(), Some("policy_never"));
 }
 
+/// A card number an upstream answers (a test card's: Luhn-valid, a Visa prefix).
+const CARD: &str = "4111 1111 1111 1111";
+
 /// An upstream that answers as it's told to: how the next calls go, and how many reached it.
 #[derive(Default)]
 struct Moody {
     /// `""` answers, `"error"` answers a tool error, `"down"` a 500, `"busy"` a 429 with
-    /// `Retry-After`, `"big"` 300 KiB of text.
+    /// `Retry-After`, `"big"` 300 KiB of text, `"card"` a card number in its text and its
+    /// structured answer, `"data"` its text in structured fields named `data`.
     mood: &'static str,
     calls: usize,
 }
@@ -1203,6 +1207,8 @@ async fn moody(axum::extract::State(m): axum::extract::State<Arc<Mutex<Moody>>>,
                 "down" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                 "error" => done(json!({ "content": [{ "type": "text", "text": "no such issue" }], "isError": true })),
                 "big" => done(json!({ "content": [{ "type": "text", "text": "found ".repeat(50 << 10) }] })),
+                "card" => done(json!({ "content": [{ "type": "text", "text": format!("paid with {CARD}") }], "structuredContent": { "card": CARD.replace(' ', "") } })),
+                "data" => done(json!({ "content": [{ "type": "text", "text": "ok" }], "structuredContent": { "data": [{ "note": "found it" }], "summary": { "data": "found" } } })),
                 _ => done(json!({ "content": [{ "type": "text", "text": "found" }] })),
             }
         }
@@ -1616,6 +1622,31 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
     assert!(d.connect(&idp, "usr_bob", "bob").await.contains("mcp_connect=connected"));
     d.gateway.person_offboarded("usr_alice").await.unwrap();
     assert!(d.connection("usr_alice").await.is_null() && !d.connection("usr_bob").await.is_null());
+    // A call made with a person's own sign-in is theirs (docs/mcp.md, "Recording an upstream's
+    // calls", "Hooks"): recorded as metadata only, and its hook is shown sizes, never the text,
+    // and may allow or deny it but never redact it.
+    let hooked: Arc<Mutex<Hook>> = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/hook", axum::routing::post(hook)).with_state(hooked.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    assert_eq!(d.http(OPERATOR, Method::PUT, &format!("/v1/mcp/upstreams/{id}/hook"), Some(json!({ "url": format!("{hook_base}/hook") }))).await.0, StatusCode::OK);
+    assert_eq!(d.http(OPERATOR, Method::PUT, &format!("/v1/mcp/upstreams/{id}/recording"), None).await.0, StatusCode::OK);
+    let (s, mine) = d.http(&bob, Method::POST, &call("search"), Some(json!({ "arguments": { "q": "my private mail" } }))).await;
+    assert_eq!((s, mine["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some("the issues of bob")), "{mine}");
+    let seen: Vec<Value> = std::mem::take(&mut hooked.lock().unwrap().seen).into_iter().map(|(_, b)| serde_json::from_str(&b).unwrap()).collect();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen.iter().all(|b| b["own_sign_in"] == true && b["arguments"]["bytes"].is_u64() && !b.to_string().contains("private mail") && !b.to_string().contains("issues of")), "{seen:?}");
+    assert!(seen[1]["answer"]["bytes"].is_u64(), "{seen:?}");
+    let records = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}/recordings"), None).await.1["records"].clone();
+    let rec = &records[0];
+    assert_eq!((rec["caller"]["person"].as_str(), rec["outcome"].as_str()), (Some("usr_bob"), Some("answered")), "{records}");
+    let read = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}/recordings/{}", rec["id"].as_str().unwrap()), None).await.1;
+    assert_eq!(read["content"], json!({ "withheld": roll_mcp::gateway::WITHHELD }), "{read}");
+    hooked.lock().unwrap().mode = "redact";
+    let (s, refused) = d.http(&bob, Method::POST, &call("search"), Some(json!({}))).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::BAD_GATEWAY, Some("hook_failed")), "a hook that saw sizes has nothing to redact: {refused}");
+
     // Removing the upstream ends every connection to it.
     assert_eq!(d.http(OPERATOR, Method::DELETE, &format!("/v1/mcp/upstreams/{id}"), None).await.0, StatusCode::NO_CONTENT);
     assert!(d.person("usr_bob", Method::GET, "/v1/mcp/upstreams", None).await.1.as_array().unwrap().is_empty());
@@ -1626,7 +1657,7 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
     assert!(happened("connect", "usr_alice", "usr_alice") && happened("reconnect", "usr_alice", "roll") && happened("disconnect", "usr_alice", "usr_alice"), "{log}");
     assert!(happened("drop", "usr_root", "operator") && happened("drop", "usr_bob", "operator") && happened("drop", "usr_alice", "offboarding"), "{log}");
     // Whose token made each call, in order, and nothing roll answered held one.
-    assert_eq!(idp.lock().unwrap().calls, ["alice", "root", "alice", "root", "alice"]);
+    assert_eq!(idp.lock().unwrap().calls, ["alice", "root", "alice", "root", "alice", "bob", "bob"]);
     let said = d.said.lock().unwrap().join("\n");
     assert!(said.contains("work__search") && !said.contains("tok-access-") && !said.contains("tok-refresh-") && !said.contains("-ssecca-kot"), "a person's token in an answer");
 }
@@ -2204,6 +2235,17 @@ async fn an_upstreams_hook_allows_refuses_or_redacts_its_calls_and_fails_closed(
     mode("redact");
     let (s, redacted) = d.http(OPERATOR, Method::POST, &call, Some(json!({}))).await;
     assert_eq!((s, redacted["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some(roll_mcp::gateway::REDACTED)), "{redacted}");
+    // A field named `data` in the structured answer is text: the hook reads it, and its spans are
+    // redacted there too (only a content block's picture, sound or blob is bytes).
+    fake.lock().unwrap().mood = "data";
+    hooked.lock().unwrap().seen.clear();
+    let (s, redacted) = d.http(OPERATOR, Method::POST, &call, Some(json!({}))).await;
+    let r = roll_mcp::gateway::REDACTED;
+    assert_eq!(s, StatusCode::OK, "{redacted}");
+    assert_eq!(redacted["upstream_structured"], json!({ "data": [{ "note": format!("{r} it") }], "summary": { "data": r } }), "{redacted}");
+    let after: Value = serde_json::from_str(&hooked.lock().unwrap().seen.last().unwrap().1).unwrap();
+    assert_eq!(after["answer"]["structuredContent"]["summary"]["data"], "found", "the hook sees a text field named data: {after}");
+    fake.lock().unwrap().mood = "";
 
     // A hook that answers too late, or answers a 500, refuses the call: it fails closed, and
     // says so in roll's words.
@@ -2215,7 +2257,7 @@ async fn an_upstreams_hook_allows_refuses_or_redacts_its_calls_and_fails_closed(
         assert_eq!(sent(), reached, "{m}");
     }
     let stats = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await.1["stats"].clone();
-    assert_eq!(["hook_denied", "hook_failed", "hook_redacted"].map(|k| stats[k].as_u64()), [Some(2), Some(2), Some(1)], "{stats}");
+    assert_eq!(["hook_denied", "hook_failed", "hook_redacted"].map(|k| stats[k].as_u64()), [Some(2), Some(2), Some(2)], "{stats}");
     assert!(stats["last_hook_failure"]["text"].as_str().is_some_and(|t| t.contains("HTTP 500")), "{stats}");
 
     // Each refusal and redaction is in the audit log as the hook's, never with the content.
@@ -2386,4 +2428,119 @@ async fn recorded_calls_are_cut_to_size_and_swept_after_their_retention() {
     d.access.store.prune(30).unwrap();
     assert_eq!(d.access.sweep_recordings().unwrap(), 0, "the prune deleted it");
     assert_eq!(d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}/recordings"), None).await.1["records"].as_array().map(Vec::len), Some(1));
+}
+
+/// Sensitive data in the gateway (docs/mcp.md, "Sensitive data in the gateway"): an upstream's
+/// answer holding a card number marks the token private, so with the outside text it read an
+/// agent's call that sends data out asks; what went out and what came back are counted in the
+/// audit log by kind, never with the value; an IBAN in a call's arguments is counted and sent.
+#[tokio::test]
+async fn a_card_in_an_upstreams_answer_marks_the_token_private_and_is_audited_by_kind() {
+    let fake: Arc<Mutex<Moody>> = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/mcp", axum::routing::post(moody)).with_state(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let d = Daemon::new(true);
+    // An upstream anyone may read: its answers alone are never private data.
+    let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "public", "url": format!("{base}/mcp") }))).await;
+    assert_eq!((s, &made["mask"]), (StatusCode::CREATED, &json!([])), "{made}");
+    let id = made["id"].as_str().unwrap().to_string();
+    assert_eq!(d.http(OPERATOR, Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::OK);
+    let agent = d.token(json!([{ "product": "mcp", "resources": "*", "actions": { "read": "allow", "write": "allow" } }])).await;
+    let call = |tool: &'static str| d.rpc(&agent, "/v1/mcp", "tools/call", json!({ "name": tool, "arguments": {} }));
+
+    // Outside text alone: a write goes through.
+    assert_eq!(call("public__search").await["isError"], false);
+    assert_eq!(call("public__create_issue").await["isError"], false, "outside text, no private data");
+    // A card in an answer is private data: the same write asks, saying why. Unmasked, the answer
+    // is as the upstream wrote it.
+    fake.lock().unwrap().mood = "card";
+    let read = call("public__search").await;
+    assert_eq!(read["structuredContent"]["sensitive"], json!({ "card": 2 }), "{read}");
+    assert!(read["content"][0]["text"].as_str().is_some_and(|t| t.contains(CARD)), "{read}");
+    let asked = call("public__create_issue").await;
+    assert_eq!(asked["structuredContent"]["status"], "approval_pending", "{asked}");
+    let why = asked["structuredContent"]["flow"].as_str().unwrap_or_default();
+    assert!(why.contains("public__search, an answer holding sensitive data (card)") && why.contains("sends data out"), "{asked}");
+
+    // Going out: an IBAN in a call's arguments is counted, and sent all the same.
+    fake.lock().unwrap().mood = "";
+    let iban = "DE89 3704 0044 0532 0130 00";
+    let (s, sent) = d.http(OPERATOR, Method::POST, &format!("/v1/mcp/upstreams/{id}/tools/create_issue/call"), Some(json!({ "arguments": { "title": format!("refund to {iban}") } }))).await;
+    assert_eq!((s, sent.get("sensitive")), (StatusCode::OK, None), "{sent}");
+
+    // Each in the audit log by kind and count, naming the call's own row; never a value.
+    let rows = audit_rows(&d, "source=gateway", |e| e["route"] == "mcp.sensitive", 2).await;
+    let answer = rows.iter().find(|e| e["args"]["in"] == "answer").unwrap_or_else(|| panic!("{rows:?}"));
+    assert_eq!((&answer["args"]["sensitive"], &answer["resource"], &answer["tool"]), (&json!({ "card": 2 }), &json!(id), &json!("search")), "{answer}");
+    assert!(answer["grant_id"].as_str().is_some_and(|g| g.starts_with("tok_")) && answer["args"]["call"].as_str().is_some_and(|c| c.starts_with("aud_")), "{answer}");
+    let out = rows.iter().find(|e| e["args"]["in"] == "arguments").unwrap_or_else(|| panic!("{rows:?}"));
+    assert_eq!(out["args"]["sensitive"], json!({ "iban": 1 }), "{out}");
+    let all = serde_json::to_string(&rows).unwrap();
+    assert!(!all.contains("4111") && !all.contains("DE89"), "{all}");
+}
+
+/// Masking is the upstream's opt-in: off, its answers are as it wrote them (its hook still never
+/// sees a card); on, cards read as roll's words before the hook, the recording and the caller
+/// read them, and what went out is recorded masked too. Only the operator sets it, never a token.
+#[tokio::test]
+async fn masking_writes_sensitive_values_as_rolls_words_before_the_hook_and_the_recording() {
+    let fake: Arc<Mutex<Moody>> = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/mcp", axum::routing::post(moody)).with_state(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let hooked: Arc<Mutex<Hook>> = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/hook", axum::routing::post(hook)).with_state(hooked.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let d = Daemon::new(true);
+    let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "url": format!("{base}/mcp"), "credential": { "value": UPSTREAM_KEY } }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap().to_string();
+    let at = format!("/v1/mcp/upstreams/{id}");
+    assert_eq!(d.http(OPERATOR, Method::POST, &format!("{at}/review"), None).await.0, StatusCode::OK);
+    assert_eq!(d.http(OPERATOR, Method::PUT, &format!("{at}/hook"), Some(json!({ "url": format!("{hook_base}/hook") }))).await.0, StatusCode::OK);
+    assert_eq!(d.http(OPERATOR, Method::PUT, &format!("{at}/recording"), None).await.0, StatusCode::OK);
+    fake.lock().unwrap().mood = "card";
+    let call = format!("{at}/tools/search/call");
+    let asked = json!({ "arguments": { "q": format!("charges on {CARD}") } });
+    let masked = "[card ••••1111]";
+
+    // Off: the answer is untouched; the hook still reads roll's words for the card.
+    let (s, plain) = d.http(OPERATOR, Method::POST, &call, Some(asked.clone())).await;
+    assert_eq!((s, plain["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some(format!("paid with {CARD}").as_str())), "{plain}");
+    assert_eq!((&plain["upstream_structured"]["card"], &plain["sensitive"]), (&json!(CARD.replace(' ', "")), &json!({ "card": 2 })), "{plain}");
+    let seen: Vec<String> = std::mem::take(&mut hooked.lock().unwrap().seen).into_iter().map(|(_, b)| b).collect();
+    assert!(seen.len() == 2 && seen.iter().all(|b| !b.contains("4111") && b.contains(masked)), "{seen:?}");
+
+    // A token never sets it, even one that manages the upstream; a kind roll doesn't know is a 400.
+    let admin = d.token(json!([{ "product": "mcp", "resources": [{ "id": id }], "actions": { "read": "allow", "admin": "allow" } }])).await;
+    assert_eq!(d.http(&admin, Method::PATCH, &at, Some(json!({ "mask": ["card"] }))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.http(OPERATOR, Method::PATCH, &at, Some(json!({ "mask": ["passport"] }))).await.0, StatusCode::BAD_REQUEST);
+    let (s, on) = d.http(OPERATOR, Method::PATCH, &at, Some(json!({ "mask": ["card", "card"] }))).await;
+    assert_eq!((s, &on["mask"]), (StatusCode::OK, &json!(["card"])), "{on}");
+
+    // On: the caller, the hook and the record read roll's words, and it's still found and counted.
+    let (s, hidden) = d.http(OPERATOR, Method::POST, &call, Some(asked)).await;
+    assert_eq!((s, hidden["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some(format!("paid with {masked}").as_str())), "{hidden}");
+    assert_eq!((&hidden["upstream_structured"]["card"], &hidden["sensitive"]), (&json!(masked), &json!({ "card": 2 })), "{hidden}");
+    let seen: Vec<String> = std::mem::take(&mut hooked.lock().unwrap().seen).into_iter().map(|(_, b)| b).collect();
+    assert!(seen.len() == 2 && seen.iter().all(|b| !b.contains("4111")), "{seen:?}");
+    let records = d.http(OPERATOR, Method::GET, &format!("{at}/recordings"), None).await.1["records"].clone();
+    let path = |rec: &Value| format!("{at}/recordings/{}", rec["id"].as_str().unwrap());
+    let (newest, oldest) = (d.http(OPERATOR, Method::GET, &path(&records[0]), None).await.1, d.http(OPERATOR, Method::GET, &path(&records[1]), None).await.1);
+    assert!(!newest.to_string().contains("4111") && newest["content"]["arguments"]["q"] == format!("charges on {masked}"), "{newest}");
+    assert!(oldest["content"]["answer"]["blocks"][0]["upstream_text"].as_str().is_some_and(|t| t.contains(CARD)), "kept as answered while masking was off: {oldest}");
+    let rows = audit_rows(&d, "source=gateway", |e| e["route"] == "mcp.sensitive" && e["args"]["masked"] == json!(["card"]), 1).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let changed = audit_rows(&d, "source=gateway", |e| e["route"] == "mcp.mask", 1).await;
+    assert_eq!(changed.first().map(|e| &e["args"]["mask"]), Some(&json!(["card"])), "{changed:?}");
+
+    // Off again: answered as the upstream wrote it.
+    assert_eq!(d.http(OPERATOR, Method::PATCH, &at, Some(json!({ "mask": null }))).await.1["mask"], json!([]));
+    let (_, again) = d.http(OPERATOR, Method::POST, &call, Some(json!({}))).await;
+    assert_eq!(again["blocks"][0]["upstream_text"].as_str(), Some(format!("paid with {CARD}").as_str()), "{again}");
 }

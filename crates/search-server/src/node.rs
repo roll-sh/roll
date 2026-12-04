@@ -153,6 +153,10 @@ pub struct NodeConfig {
     /// (`search_index::buffer::AnalysisBudget`); past it a document is refused with a 429
     /// `circuit_breaking_exception`. `None`: a quarter of `memory_budget`, or 1 GiB without one.
     pub max_analysis_bytes: Option<usize>,
+    /// Pool merge threads the node lends its persistent shards beside each merging shard's own
+    /// (`search_index::merge::budget`). `None`: half the processors; 0: every shard merges on one
+    /// thread, with no fan-out.
+    pub merge_threads: Option<usize>,
     /// Let idle and memory-budget unloads drop clusters whose documents live only in memory
     /// (a [`StoreProvider`] without [`StoreProvider::data`]): they lose every document and keep
     /// only their metadata. For tests and throwaway nodes. Off: such a cluster stays loaded
@@ -231,6 +235,7 @@ impl Default for NodeConfig {
             memory_budget: None,
             cache_memory: None,
             max_analysis_bytes: None,
+            merge_threads: None,
             unload_memory_only: false,
             snapshot_leftover_grace: search_es::api::snapshots::LEFTOVER_GRACE,
             sealer: None,
@@ -512,6 +517,9 @@ pub struct Node {
     /// Memory documents being inverted may add to every cluster's buffers at once
     /// (`NodeConfig::max_analysis_bytes`).
     analysis: Arc<search_index::buffer::AnalysisBudget>,
+    /// The extra merge threads every cluster's shards share, fairly by owner, then cluster, then
+    /// shard ([`search_index::merge::budget`]).
+    merges: Arc<search_index::merge::budget::MergeBudget>,
 }
 
 /// Holds a cluster's transition lock; drops the map entry when nobody else wants it.
@@ -1296,6 +1304,14 @@ impl Node {
             cache_memory,
             body_bytes: ByteBudget::new(cfg.max_in_flight_bytes.unwrap_or(usize::MAX)),
             analysis: search_index::buffer::AnalysisBudget::new(cfg.analysis_limit()),
+            merges: {
+                // Merges' memory: an eighth of the node's budget before extra merges wait (own
+                // and forced ones count, and are charged to their cluster's resident memory).
+                let mut l = search_index::merge::budget::MergeLimits::for_node();
+                l.pool = cfg.merge_threads.unwrap_or(l.pool);
+                l.memory = usize::try_from(node_limit / 8).unwrap_or(usize::MAX);
+                search_index::merge::budget::MergeBudget::new(l)
+            },
             reindex,
             catalog,
             stores,
@@ -1367,6 +1383,11 @@ impl Node {
     }
 
     /// Names of the loaded clusters.
+    /// The merge budget the node's persistent shards share.
+    pub fn merge_budget(&self) -> &Arc<search_index::merge::budget::MergeBudget> {
+        &self.merges
+    }
+
     pub fn loaded(&self) -> Vec<String> {
         let map = self.clusters.read();
         map.iter().filter(|(_, s)| s.initialized()).map(|(k, _)| k.clone()).collect()
@@ -1698,6 +1719,10 @@ impl Node {
                 data.set_lease_check(self.leases.get().and_then(|l| l.validity(&spec.name)));
                 data.set_verify_owner(verify_owner);
                 data.set_analysis_budget(self.analysis.clone());
+                // A cluster with no tenant (the operator's) is a tenant of its own; one with no
+                // payer counts toward its tenant.
+                let tenant = spec.owner.clone().unwrap_or_else(|| format!("cluster:{}", spec.name));
+                data.set_merge_budget(self.merges.clone(), spec.payer.clone().unwrap_or_else(|| tenant.clone()), tenant);
                 data.set_follow_config(self.cfg.follow);
                 cluster.engine = search_es::engine::Engine::with_storage(data.clone());
                 stats = data.recover(&cluster).await?;
@@ -2254,6 +2279,10 @@ impl Node {
                     Err(e) => tracing::warn!(cluster = &*l.name, error = %e, "committing a cluster over its memory budget failed"),
                 }
             }
+        }
+        // Their running merges' memory counts too, and an unload gives it back (it stops them).
+        for (l, r) in sizes.iter_mut() {
+            *r += persist::merge_bytes(&l.cluster);
         }
         let mut evicted = Vec::new();
         // One budget: what the clusters and the node's embedding model (its batches included)

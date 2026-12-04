@@ -829,6 +829,12 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                 v.extend([Text(&w.comment), Text(&w.tags), text(&w.link), text(&w.link_state), Text(&w.refs), Int(now), Text(by), int(w.expires_at), w.weak.map_or(Null, Text), text(&w.public), text(&w.linked_by)]);
             },
         );
+        // What each link names, for products' changes to it (syncs::due_for_source).
+        for w in &sets {
+            if let Some((kind, r#ref)) = w.link.as_deref().and_then(link_ref) {
+                c.execute("INSERT INTO link_refs (link_kind, link_ref, project_id) VALUES (?, ?, ?) ON CONFLICT (link_kind, link_ref, project_id) DO NOTHING", code_sql::params![kind, r#ref, project])?;
+            }
+        }
         steps.insert("INSERT INTO folders (env_id, path, created_at)", " ON CONFLICT (env_id, path) DO NOTHING", 3, &folders, |p, v| v.extend([Text(env_id), Text(p), Int(now)]));
         steps.insert(
             "INSERT INTO versions (secret_id, version, seq, project_id, env_id, path, key, owner, op, what, value, fp, comment, tags, link, at, by, expires_at)",
@@ -1916,6 +1922,12 @@ pub(crate) fn open_parts(dek: &Dek, project: &str, state: &Json) -> Result<BTree
 
 pub(crate) fn plural(n: usize, w: &str) -> String {
     format!("{n} {w}{}", if n == 1 { "" } else { "s" })
+}
+
+/// A stored link's kind and ref (`link_refs`).
+pub(crate) fn link_ref(link: &str) -> Option<(String, String)> {
+    let l: serde_json::Value = serde_json::from_str(link).ok()?;
+    Some((l.get("kind")?.as_str()?.to_string(), l.get("ref")?.as_str()?.to_string()))
 }
 
 #[cfg(test)]

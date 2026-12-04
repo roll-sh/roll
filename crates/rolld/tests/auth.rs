@@ -63,6 +63,14 @@ async fn status_of(r: reqwest::Response) -> u16 {
     status
 }
 
+
+/// Whether `route` is `prefix` or a route under it, by whole path segments: `/v1/apps/hooks`
+/// covers `/v1/apps/hooks/{id}`, never `/v1/apps/hooksets`; a `prefix` ending in `/` (`/t/`) is
+/// the routes under it.
+fn under(route: &str, prefix: &str) -> bool {
+    let p = prefix.trim_end_matches('/');
+    (route == p && !prefix.ends_with('/')) || route.strip_prefix(p).is_some_and(|rest| rest.starts_with('/'))
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_control_plane_route_needs_the_operator_token() {
     let home = tempfile::tempdir().unwrap();
@@ -564,8 +572,8 @@ async fn every_control_plane_route_needs_the_operator_token() {
         ("/v1/apps/hooks", "apps' deploy hooks: the secret in the URL"),
         ("/v1/previews/hooks", "previews' deploy hooks: the secret in the URL"),
         ("/v1/apps/unsubscribe", "a mail's one-click unsubscribe link: its signed token is the credential"),
+        ("/v1/previews/unsubscribe", "a note mail's one-click unsubscribe link: its signed token is the credential"),
         ("/v1/code/names", "public name lookups"),
-        ("/v1/apps/hooks", "deploy hooks: the secret in the URL"),
         ("/v1/accounts", "people's accounts: sign-in, sessions and invites are a person's, never a token's"),
         ("/v1/workspace/invites", "a person's own project invites: their session, never a token"),
         ("/v1/workspace/groups", "groups are the operator's and roll's admins' (a person's session lists its own); never a token's"),
@@ -584,10 +592,14 @@ async fn every_control_plane_route_needs_the_operator_token() {
         .lock()
         .unwrap()
         .iter()
-        .filter(|(h, r, class)| h == "api" && class == "none" && !UNSCOPED.iter().any(|(p, _)| r.starts_with(p)))
+        .filter(|(h, r, class)| h == "api" && class == "none" && !UNSCOPED.iter().any(|(p, _)| under(r, p)))
         .map(|(_, r, _)| r.clone())
         .collect();
     assert!(unscoped.is_empty(), "routes no scoped token can be classified for (add catalogue rows in roll-access): {unscoped:#?}");
+    // Each line still names a route rolld serves: a stale one would leave a route added under it
+    // later unclassified without a word.
+    let stale: Vec<_> = UNSCOPED.iter().filter(|(p, _)| !routes.iter().any(|(h, r, _)| h == "api" && under(r, p))).map(|(p, _)| *p).collect();
+    assert!(stale.is_empty(), "UNSCOPED lines that match no route rolld serves (remove them): {stale:?}");
     // roll-access reads a secret key (what `keys: [...]` rules reach) only from a path under
     // `…/secrets/{key}`: every secrets route naming a `{key}` is under it, or it says why its
     // `{key}` isn't a secret key here.
@@ -622,6 +634,20 @@ async fn every_control_plane_route_needs_the_operator_token() {
         unreviewed.is_empty(),
         "methods decided only by a prefix row that nobody looked at: give each its own catalogue row (a GET whose answer holds a credential is reveal; changing what production runs is deploy), or add its `METHOD route` line to crates/roll-access/src/prefix-reviewed.txt: {unreviewed:#?}"
     );
+    // A line naming no method a prefix row decides here is stale: it would pass, unread, whatever
+    // route of that name is added later (or a method a row of its own stops deciding).
+    let decided: std::collections::HashSet<(String, String)> = methods
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(h, r, _)| h == "api" && !public.contains(r))
+        .flat_map(|(_, r, served)| {
+            let list: Vec<String> = if served == "*" { ["GET", "POST", "PUT", "PATCH", "DELETE"].map(String::from).to_vec() } else { served.split(',').map(String::from).collect() };
+            list.into_iter().filter(|m| roll_access::catalog::method_by_prefix(m, r)).map(|m| (m, r.clone())).collect::<Vec<_>>()
+        })
+        .collect();
+    let stale: Vec<String> = roll_access::catalog::prefix_reviewed_routes().filter(|(m, r)| !decided.contains(&(m.to_string(), r.to_string()))).map(|(m, r)| format!("{m} {r}")).collect();
+    assert!(stale.is_empty(), "prefix-reviewed.txt lines that name no method a prefix row decides (no such route, or it has its own row now): remove them: {stale:#?}");
     // A token with every action on everything works where the operator's does.
     let made: serde_json::Value = http
         .post(format!("{api}/v1/access/tokens"))

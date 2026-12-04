@@ -421,7 +421,15 @@ pub fn service_of(repo: &str, p: &PreviewSpec) -> ServiceSpec {
 /// note's `at` is milliseconds, as every time of a preview is (the page's button, the dashboard
 /// and the CLI read it so).
 fn comment(r: code_control::review::Review) -> crate::notes::Comment {
-    crate::notes::Comment { id: r.id, body: r.body, by: r.reviewer.name, at: r.created_at * 1000, outside: r.outside }
+    let person = by_person(&r);
+    crate::notes::Comment { id: r.id, body: r.body, by: r.reviewer.name, at: r.created_at * 1000, outside: r.outside, person }
+}
+
+/// A review roll recorded as one of its people's: made in roll by a person (their handle). A
+/// review mirrored from GitHub names a GitHub login, and an agent's or an app's names no person,
+/// however much either looks like a handle.
+fn by_person(r: &code_control::review::Review) -> bool {
+    r.source == "roll" && r.reviewer.kind == code_control::review::ReviewerKind::User
 }
 
 #[async_trait]
@@ -633,8 +641,12 @@ impl Source for CodeSource {
         }
     }
 
-    async fn hold(&self, change: &str, rules: &[String]) -> anyhow::Result<()> {
-        Ok(self.code.report_preview_rules(change, rules)?)
+    async fn hold(&self, project: &str, repos: &[String], rules: &[String]) -> anyhow::Result<()> {
+        Ok(self.code.report_preview_rules(project, repos, rules)?)
+    }
+
+    async fn held_projects(&self) -> anyhow::Result<Vec<String>> {
+        Ok(self.code.preview_rule_projects()?)
     }
 
     fn nudges(&self) -> Option<broadcast::Receiver<()>> {
@@ -721,8 +733,9 @@ impl PreviewBackend for Backend {
         // A reply's note: whose it is.
         let note = code_control::review::preview_note::parse_reply(&review.body).and_then(|(note, _)| self.source.code.db.review(&note).ok().flatten());
         let note_path = note.as_ref().and_then(|n| code_control::review::preview_note::parse(&n.body)).map(|(path, _, _)| path);
-        let note_author = note.map(|n| n.reviewer.name);
-        if let Err(e) = engine.heard_review(&change.id, &review.id, &review.reviewer.name, &review.body, note_path.as_deref(), change_author, note_author.as_deref(), review.outside).await {
+        // Its author is told only when roll knows them as one of its people (not a GitHub login).
+        let note_author = note.filter(by_person).map(|n| n.reviewer.name);
+        if let Err(e) = engine.heard_review(&change.id, &review.id, &review.reviewer.name, review.source != "roll", &review.body, note_path.as_deref(), change_author, note_author.as_deref(), review.outside).await {
             tracing::warn!(change = %change.id, error = %e, "previews: a note's event and mail");
         }
         // A note or a reply: the project's `notes` rule counts it now (`roll/notes`, the blocker).

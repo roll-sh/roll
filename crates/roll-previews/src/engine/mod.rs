@@ -127,6 +127,9 @@ pub struct Config {
     /// How long a masked base serves new branches before the next one is made from the parent as
     /// it is then (`ROLL_PREVIEWS_MASK_BASE_HOURS`; zero: every masked branch masks its own copy).
     pub mask_base_for: Duration,
+    /// Where a person reaches rolld's API from their mail program (its public URL): the one-click
+    /// unsubscribe link in the mail about notes. `None`: mail goes without one.
+    pub api_url: Option<String>,
 }
 
 impl Default for Config {
@@ -144,6 +147,7 @@ impl Default for Config {
             routes_every: Duration::from_secs(60),
             new_errors_every: Duration::from_secs(300),
             mask_base_for: Duration::from_secs(24 * 3600),
+            api_url: None,
         }
     }
 }
@@ -206,6 +210,9 @@ const BASES_SWEPT_EVERY: Duration = Duration::from_secs(600);
 /// (main_on_change.rs), or the preview's own for replayed writes (replay.rs): its revision, and
 /// the copy's variables.
 type MainRun = (String, Vec<(String, String)>);
+
+/// The repos and the `required` rules last told roll code for a project.
+type HoldsTold = (Vec<String>, Vec<String>);
 
 pub struct Engine {
     pub cfg: Config,
@@ -312,7 +319,7 @@ pub struct Engine {
     secrets_told: Mutex<HashMap<String, Vec<String>>>,
     /// The `required` rules last told roll code per open change, by project
     /// ([`Source::hold`](crate::ports::Source::hold)).
-    holds_told: Mutex<HashMap<String, (String, Vec<String>)>>,
+    holds_told: Mutex<HashMap<String, HoldsTold>>,
     /// The rules' references last left out per preview, their writers unable to now (told once).
     refs_told: Mutex<HashMap<String, Vec<String>>>,
     /// Code run on roll's runtime on a copy of a preview's data, by (preview, service as it runs:
@@ -576,6 +583,18 @@ impl Engine {
                 self.want(project);
             }
         }
+        // Rules that hold changes for a project whose previews are off, or that's gone (told by
+        // this node or another, before a restart or the lease moving): let go.
+        match self.source.held_projects().await {
+            Ok(held) => {
+                for project in held.iter().filter(|p| !enabled.iter().any(|(e, _)| e == *p)) {
+                    // roll code still has them, whatever this node last told.
+                    self.holds_told.lock().remove(project);
+                    self.tell_holds(project, &[], None).await;
+                }
+            }
+            Err(e) => warn!(error = %e, "previews: reading which projects' rules hold changes"),
+        }
         let off = self.store.disabled_projects()?;
         if off.is_empty() {
             return Ok(());
@@ -618,6 +637,8 @@ impl Engine {
         match self.store.stored_settings(project)? {
             Some(s) if s.enabled => self.discover(project, &s).await?,
             Some(_) => {
+                // Its rules hold nothing any more, before its previews go.
+                self.tell_holds(project, &[], None).await;
                 for r in self.store.rows(Some(project))?.into_iter().filter(|r| r.desired == Desired::Active) {
                     self.mark_deleted(&r.id, "previews were turned off for the project")?;
                 }
@@ -681,6 +702,8 @@ impl Engine {
     /// soon as discovering becomes its job: what the last one still held in memory is gone.
     fn hand_over(&self) {
         *self.swept.lock() = None;
+        // Whatever this node told may be another's word by the time it discovers again.
+        self.holds_told.lock().clear();
         let wanted: Vec<String> = std::mem::take(&mut *self.discover_wanted.lock()).into_iter().collect();
         if !wanted.is_empty()
             && let Err(e) = self.store.want_discovery(&wanted)
@@ -1150,16 +1173,24 @@ pub(super) fn mask_digest(s: &Settings, res: &ResourceRow) -> String {
 }
 
 /// The rules a branch's data was made by (`kind:parent`'s): its masks, and where the project's
-/// rules make the Postgres resource a subset, the subset's rules too. A branch whose rules moved
-/// is made again, and one with a subset's rules is never reset in place: its rows are chosen anew.
+/// rules make the Postgres resource a subset, the subset's rules too; with either, its relations
+/// (what masks are carried along and a subset follows). A branch whose rules moved is made again,
+/// and one with a subset's rules is never reset in place: its rows are chosen anew.
 pub(super) fn rules_digest(s: &Settings, key: &str) -> String {
     let subset = key.strip_prefix("postgres:").is_some_and(|parent| s.mode_of(Kind::Postgres, parent) == Some(Mode::Subset));
-    if !subset {
-        return mask_digest_of(s.masking.get(key));
-    }
     let mut all = s.masking.get(key).cloned().unwrap_or_default();
-    all.insert("\0subset".into(), serde_json::to_string(&s.subset.get(key).cloned().unwrap_or_default()).unwrap_or_default());
+    if subset {
+        all.insert("\0subset".into(), serde_json::to_string(&s.subset.get(key).cloned().unwrap_or_default()).unwrap_or_default());
+    }
+    with_relations(&mut all, s.relations_of(key));
     mask_digest_of(Some(&all))
+}
+
+/// `rules` (a digest's, not empty) with `relations` in them too, where there are any.
+fn with_relations(rules: &mut BTreeMap<String, String>, relations: &[crate::settings::Relation]) {
+    if !rules.is_empty() && !relations.is_empty() {
+        rules.insert("\0relations".into(), serde_json::to_string(relations).unwrap_or_default());
+    }
 }
 
 pub(super) fn mask_digest_of(cols: Option<&BTreeMap<String, String>>) -> String {
@@ -1175,8 +1206,9 @@ pub(super) fn mask_digest_of(cols: Option<&BTreeMap<String, String>>) -> String 
 
 /// What a masked base is kept under: its rules, and the project whose salt masked it (two
 /// projects with one parent and the same rules don't share one: each masks with its own salt).
-pub(crate) fn mask_base_digest(project: &str, cols: &BTreeMap<String, String>) -> String {
-    let both: BTreeMap<String, String> = cols.iter().map(|(k, v)| (k.clone(), v.clone())).chain([(String::new(), project.to_string())]).collect();
+pub(crate) fn mask_base_digest(project: &str, cols: &BTreeMap<String, String>, relations: &[crate::settings::Relation]) -> String {
+    let mut both: BTreeMap<String, String> = cols.iter().map(|(k, v)| (k.clone(), v.clone())).chain([(String::new(), project.to_string())]).collect();
+    with_relations(&mut both, relations);
     mask_digest_of(Some(&both))
 }
 

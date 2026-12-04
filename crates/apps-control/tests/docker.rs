@@ -18,6 +18,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
+#[path = "common/storage.rs"]
+mod storage;
+
 /// Delete a service for good (a first delete only stops it, for a restore): what it made goes.
 async fn delete_for_good(r: &axum::Router, id: &str) -> (StatusCode, Value) {
     call(r, "DELETE", &format!("/v1/apps/services/{id}"), None, "application/json", None).await;
@@ -116,6 +119,15 @@ impl apps_control::integrations::Resources for LoopbackDb {
 fn median(mut v: Vec<Duration>) -> Duration {
     v.sort();
     v[v.len() / 2]
+}
+
+/// A measured median held to its ceiling, about 3× docs/apps/README.md's "Measured", so a slide
+/// fails rather than only prints. `ROLL_APPS_COLD_START_SLACK` multiplies every ceiling on a host
+/// too loaded to measure (`2` doubles them).
+fn within_ceiling(what: &str, measured: Duration, ceiling_ms: u64) {
+    let slack: f64 = std::env::var("ROLL_APPS_COLD_START_SLACK").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    let ceiling = Duration::from_secs_f64(ceiling_ms as f64 * slack / 1000.0);
+    assert!(measured <= ceiling, "{what}: median {} ms, over its ceiling of {} ms (README \"Measured\" ×3; ROLL_APPS_COLD_START_SLACK={slack})", measured.as_millis(), ceiling.as_millis());
 }
 
 struct World {
@@ -406,14 +418,17 @@ async fn a_static_site_builds_and_its_cold_starts_are_measured() {
     assert_eq!(delete_for_good(&api, &files).await.0, StatusCode::NO_CONTENT);
     // Idle: stopped, and nothing metered meanwhile.
     live.sleep().await;
+    let (cold_median, thaw_median) = (median(cold.clone()), median(thaw));
     eprintln!(
         "MEASURED first deploy (build + health check): {:.1} s; cold start from stopped: median {} ms (all {:?}); resume from suspended: median {} ms; warm: median {} ms",
         first_deploy.as_secs_f64(),
-        median(cold.clone()).as_millis(),
+        cold_median.as_millis(),
         cold.iter().map(|d| d.as_millis()).collect::<Vec<_>>(),
-        median(thaw).as_millis(),
+        thaw_median.as_millis(),
         median(warm).as_millis(),
     );
+    within_ceiling("a cold start from stopped", cold_median, 800);
+    within_ceiling("a resume from suspended", thaw_median, 45);
     // Its environment's network is a /24 of roll apps' own range, never one of Docker's pools.
     let net = apps_control::network_name(&project, "production");
     let subnet = apps_control::runtime::docker::docker(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}}{{end}}", &net]).await.unwrap();
@@ -576,6 +591,7 @@ async fn generated_node_python_and_go_images_build_and_answer() {
         cold.push(t);
     }
     eprintln!("MEASURED Node 22 cold start from stopped (node server.js, no npm): median {} ms (all {:?})", median(cold.clone()).as_millis(), cold.iter().map(|d| d.as_millis()).collect::<Vec<_>>());
+    within_ceiling("a Node 22 cold start from stopped", median(cold), 1100);
     // The last stage would exit at once: `build.target` builds the one that serves.
     let staged = "FROM busybox:1.37 AS web\nRUN mkdir /site && echo '<h1>the web stage</h1>' > /site/index.html\nCMD [\"sh\", \"-c\", \"httpd -f -p $PORT -h /site\"]\n\nFROM busybox:1.37\nCMD [\"false\"]\n";
     builds_and_answers(&w, "staged", &[("Dockerfile", staged)], "the web stage", json!({"builder": "dockerfile", "target": "web"})).await;
@@ -709,6 +725,67 @@ async fn a_volume_restores_from_its_tar_and_a_broken_one_changes_nothing() {
     rt.write_volume(&vol, Box::new(std::io::Cursor::new(tar))).await.unwrap();
     assert_eq!(sh("ls -A /data && cat /data/a/f"), ".hidden\na\none\n");
     rt.remove_volume(&vol).await;
+}
+
+/// MySQL from its template on real Docker (README, "MySQL"): it initializes on its volume and
+/// listens on the project's network only; a worker that links it runs a query with the link's
+/// variables; and a volume backup dumps the database beside its files first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mysql_template_answers_a_linked_service_on_docker() {
+    use apps_control::runtime::docker::{docker, docker_within};
+    let Some(w) = docker_world().await else { return };
+    let image = apps_build::templates::MYSQL_IMAGE;
+    // Pulled first: what's timed is its start, not the download.
+    docker_within(&["pull", "-q", image], Some(Duration::from_secs(900))).await.unwrap();
+    let t = Instant::now();
+    let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" })), "application/json", None).await;
+    assert_eq!(st, StatusCode::CREATED, "{db}");
+    let id = db["id"].as_str().unwrap().to_string();
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let dep = db["environments"][0]["latest"]["id"].as_str().unwrap().to_string();
+    let logs = |path: String| {
+        let api = w.api.clone();
+        async move { call(&api, "GET", &format!("{path}/logs?tail=200"), None, "application/json", None).await.1.as_array().into_iter().flatten().map(|l| l["text"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>().join("\n") }
+    };
+    for _ in 0..3000 {
+        let (_, x) = call(&w.api, "GET", &format!("{env}/deploys/{dep}"), None, "application/json", None).await;
+        if x["status"] == "active" {
+            break;
+        }
+        assert!(!["failed", "canceled"].contains(&x["status"].as_str().unwrap_or("")), "{x}\n{}", logs(env.clone()).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let started = t.elapsed();
+    // A worker of the same image (it has the client) that links it: the query over the network.
+    let start = r#"until MYSQL_PWD="$MYSQL_PASSWORD" mysql -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" -N -e "CREATE TABLE IF NOT EXISTS t (v INT); INSERT INTO t VALUES (42); SELECT CONCAT('answer=', SUM(v)) FROM t" "$MYSQL_DATABASE"; do sleep 1; done; echo "scheme=${DATABASE_URL%%://*}"; exec sleep 3600"#;
+    let (st, client) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "client", "source": {"kind": "image", "image": image}, "run": {"type": "worker", "start": start, "memory_mb": 256, "cpu": 0.5}, "links": [{"kind": "service", "ref": id}] })), "application/json", None).await;
+    assert_eq!(st, StatusCode::CREATED, "{client}");
+    let cid = client["id"].as_str().unwrap().to_string();
+    let cenv = format!("/v1/apps/services/{cid}/environments/production");
+    let mut out = String::new();
+    for _ in 0..1200 {
+        out = logs(cenv.clone()).await;
+        if out.contains("scheme=") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(out.contains("answer=42") && out.contains("scheme=mysql"), "the query went through the link: {out}");
+    let queried = t.elapsed();
+    // Never on the host's public side: no port of its own, only its private name.
+    let (_, e) = call(&w.api, "GET", &env, None, "application/json", None).await;
+    assert!(e["url"].is_null() && e["tcp"].is_null(), "{e}");
+    // A backup dumps it first.
+    let (st, b) = call(&w.api, "POST", &format!("{env}/volume/backups"), Some(json!({})), "application/json", None).await;
+    assert!(st.is_success(), "{b}");
+    let said = logs(env.clone()).await;
+    assert!(said.contains("database dumped beside its files"), "{said}");
+    eprintln!("MEASURED the MySQL template: live {} ms after it was made (first start, data directory initialized), a linked worker's query answered at {} ms", started.as_millis(), queried.as_millis());
+    for s in [&cid, &id] {
+        assert_eq!(delete_for_good(&w.api, s).await.0, StatusCode::NO_CONTENT);
+    }
+    let _ = docker(&["network", "rm", &apps_control::network_name(&w.project, "production")]).await;
+    w.apps.shutdown().await;
 }
 
 /// A small busybox site run as a container (a start command keeps it from being served as files): its id and host.
@@ -2236,6 +2313,7 @@ async fn a_build_reaches_public_hosts_and_nothing_of_the_hosts_or_a_private_netw
             layers: None,
             egress: Some(egress.clone()),
             priority: true,
+            remote_layers: None,
         }
     };
     // Each private address straight out (`-Y off`) and through the proxy, then a public one.
@@ -2489,4 +2567,127 @@ async fn plain_ssh_rsync_and_scp_reach_a_real_instance() {
     outlives_nothing(&user, "nohup sleep 998 & sleep 601", "99[8]|60[1]", "2").await;
     outlives_nothing(&user, "setsid sleep 304 & sleep 604", "30[4]|60[4]", "2").await;
     delete_for_good(&w.api, &id).await;
+}
+
+/// A project's layers in roll storage reach a builder that never built it (another node's, or one
+/// made again): its first build there reads them from the cache, its steps CACHED, where the same
+/// first build without the cache runs them all. Measured, each on a builder made for it:
+/// without the cache, writing it (empty), and reading it warm; then once more on the builder
+/// that's running (its own layers). The numbers go in docs/apps/README.md, "Measured".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_builder_reads_the_projects_layers_from_roll_storage() {
+    if std::env::var("ROLL_APPS_DOCKER").ok().as_deref() != Some("1") || !apps_control::runtime::docker::available().await {
+        eprintln!("skipped: set ROLL_APPS_DOCKER=1 with Docker running");
+        return;
+    }
+    use apps_control::layer_cache::LayerCache;
+    use apps_control::runtime::docker::docker;
+    use apps_control::runtime::{BuildJob, Builder, RemoteLayers, Runtime};
+    let st = storage::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Docker::new(dir.path().join("scratch")).with_link_ports(ANY_PORT);
+    let id = apps_control::model::random(10).to_lowercase();
+    let (project, service, tag) = (format!("prj_{id}"), format!("svc_{id}"), format!("roll-apps-{id}:1"));
+    struct Gone(String, String, std::path::PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let docker = |args: &[&str]| drop(std::process::Command::new("docker").args(args).output());
+            docker(&["image", "rm", &self.0]);
+            docker(&["buildx", "rm", "-f", &apps_control::runtime::docker::open_builder_name(&self.1)]);
+            drop_build_relay(&self.2);
+        }
+    }
+    let _gone = Gone(tag.clone(), project.clone(), dir.path().join("scratch"));
+    let egress = runtime.open_build_egress(&project).await.unwrap().expect("egress proxies with this Docker");
+    let cache = LayerCache::new(st.control(), st.s3.clone());
+    let tree = tempfile::tempdir().unwrap();
+    // A base image and a package download (through the build's proxy), as a small Python app's.
+    std::fs::write(tree.path().join("Dockerfile"), "FROM python:3.13-slim\nRUN pip install --no-cache-dir requests==2.32.3\nRUN python -c 'import requests; print(requests.__version__)' > /version\n").unwrap();
+    let builder = DockerBuilder::new(1);
+    let hub = apps_control::logs::LogHub::new(None);
+    let mut n = 0;
+    let mut build = async |remote: bool| -> (Duration, String, Vec<String>) {
+        let remote_layers = match remote {
+            true => {
+                let mut grant = cache.grant(&project, Duration::from_secs(900)).await.unwrap();
+                let (endpoint, direct) = runtime.reach_from_build(&egress, &grant.endpoint).await.unwrap();
+                grant.endpoint = endpoint;
+                let (import, export) = apps_control::deploy::layer_manifests(&service, "production", false);
+                Some(RemoteLayers { grant, direct, import, export })
+            }
+            false => None,
+        };
+        let secrets = remote_layers.as_ref().map(|r| r.grant.secrets()).unwrap_or_default();
+        let job = BuildJob {
+            service: service.clone(),
+            deployment: "dep_1".into(),
+            context: tree.path().to_path_buf(),
+            dockerfile: "Dockerfile".into(),
+            tag: tag.clone(),
+            cpu: 1.0,
+            memory_mb: 1024,
+            timeout: Duration::from_secs(600),
+            env: Vec::new(),
+            env_hash: String::new(),
+            own_dockerfile: true,
+            no_cache: false,
+            target: None,
+            layers: None,
+            egress: Some(egress.clone()),
+            priority: true,
+            remote_layers,
+        };
+        n += 1;
+        let key = format!("b{n}");
+        let began = Instant::now();
+        let built = builder.build(&job, &hub.sink(&key, apps_control::logs::Stream::Build), Default::default()).await;
+        let took = began.elapsed();
+        let log: String = hub.tail(&key, 2000, None).await.into_iter().map(|l| l.text + "\n").collect();
+        assert_eq!(built.ok().as_deref(), Some(tag.as_str()), "{log}");
+        // The session never shows in what BuildKit printed.
+        assert!(secrets.iter().all(|s| !log.contains(s.as_str())), "a credential in the build's log");
+        (took, log, secrets)
+    };
+    // Another node: a builder that never built this project, and no image of it.
+    let fresh = async || {
+        let _ = docker(&["buildx", "rm", "-f", &egress.builder]).await;
+        let _ = docker(&["image", "rm", &tag]).await;
+    };
+    let cached = |log: &str| log.lines().filter(|l| l.trim_end().ends_with(" CACHED")).count();
+    fresh().await;
+    let (none, log, _) = build(false).await;
+    assert!(cached(&log) == 0 && log.contains("Collecting requests"), "a new builder has nothing cached: {log}");
+    fresh().await;
+    let (writing, _, _) = build(true).await;
+    let held = cache.objects(&project).await.unwrap();
+    assert!(held.iter().any(|o| o.key == format!("{project}/manifests/{service}.production")) && held.iter().any(|o| o.key.starts_with(&format!("{project}/blobs/"))), "{held:?}");
+    fresh().await;
+    let (warm, log, secrets) = build(true).await;
+    // The download step's result comes from roll storage (its last step's layers too, pulled
+    // from there rather than run): nothing is fetched from the package index.
+    assert!(cached(&log) >= 1 && !log.contains("Collecting requests"), "the steps read from roll storage on a new builder: {log}");
+    // Nor in what BuildKit keeps of its builds (its history, which `buildx history` reads).
+    let kept = tempfile::tempdir().unwrap();
+    let history = kept.path().join("history.db");
+    docker(&["cp", &format!("buildx_buildkit_{}0:/var/lib/buildkit/history.db", egress.builder), &history.to_string_lossy()]).await.unwrap();
+    let history = std::fs::read(&history).unwrap();
+    assert!(!history.is_empty() && secrets.iter().all(|s| !history.windows(s.len()).any(|w| w == s.as_bytes())), "a credential in BuildKit's history");
+    // A later build's session is the one BuildKit uses: every earlier one revoked, its manifest
+    // is still written.
+    let manifest = format!("{project}/manifests/{service}");
+    let written = async || cache.objects(&project).await.unwrap().into_iter().find(|o| o.key == manifest).map(|o| o.modified).unwrap_or(0);
+    let before = written().await;
+    let (status, v) = st.control().call("POST", &format!("/v1/storage/roles/{}/revoke", apps_control::layer_cache::ROLE), None).await.unwrap();
+    assert_eq!(status, 200, "{v}");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (local, _, _) = build(true).await;
+    assert!(written().await > before, "the last build wrote its manifest with its own session");
+    let mb = held.iter().map(|o| o.size).sum::<u64>() as f64 / 1e6;
+    eprintln!(
+        "MEASURED a first build on a new builder: {:.1} s with no cache, {:.1} s writing the cache ({mb:.0} MB in roll storage), {:.1} s with the cache warm in roll storage; {:.1} s again on that builder",
+        none.as_secs_f64(),
+        writing.as_secs_f64(),
+        warm.as_secs_f64(),
+        local.as_secs_f64()
+    );
 }

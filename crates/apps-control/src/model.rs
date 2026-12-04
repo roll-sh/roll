@@ -2323,6 +2323,9 @@ pub struct Service {
     pub source: Source,
     pub build: Build,
     pub run: Run,
+    /// The template it was made from (`mysql`; docs/apps/README.md, "MySQL").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
     /// The private registry login its image pulls with (never the password).
     pub registry: Option<Registry>,
     /// The private Git repository login its source fetches with (never the password).

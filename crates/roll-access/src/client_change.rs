@@ -181,6 +181,8 @@ impl Access {
             wait_ms: WAIT_MS,
             also: None,
             flow: None,
+            asked_because: crate::decided::AskedBecause::only(crate::decided::AskKind::ClientChanged),
+            unusual: None,
         })?;
         if !new {
             return Ok(approval);

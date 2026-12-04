@@ -162,6 +162,7 @@ export type Problem = { key: string; problem: string };
 /** `plain`: keys that aren't credentials (tagged `plain`, and linked keys whose field is a host or a port): logs may show them; every other value is a secret. */
 /** `GET …/secrets/{key}/totp`: a TOTP key's code (a credential), valid until `expires_at` (ms: the end of its step). */
 export type Totp = { code: string; expires_at: number; period: number };
+/** Printed, logged or stringified (`console.log`, `util.inspect`, `JSON.stringify`, `String`), a `Values` the client returns names its keys only; read values through `values`. */
 export type Values = { values: Record<string, string>; problems: Problem[]; leases: string[]; dynamic: string[]; linked: string[]; links?: Linked[]; plain?: string[]; withheld?: string[]; sensitive?: string[]; followed?: Followed[]; placeholders?: Placeholder[]; digest?: string };
 /** What a watcher holds, for `POST …/values/delta`: its last answer's digest, basis and each key's stamp (`{}`: nothing held). */
 export type HeldValues = { digest?: string; basis?: string; stamps?: Record<string, string> };
@@ -545,7 +546,7 @@ export type DismissReason = "revoked" | "false_positive" | "used_in_tests" | "wo
 export type Dismissal = { reason: DismissReason; comment?: string; by: string; at: number };
 /** A finding as Health lists it: what `…/health/dismiss` and `…/health/reopen` name. */
 export type FindingRef = { issue: Finding["issue"]; environment: string; path: string; key: string };
-export type Finding = { issue: "leaked" | "decoy_used" | "production_unprotected" | "backup_left" | "off_policy" | "identity_refused" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "public_repo_no_leak_rotation" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; level: FindingLevel; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; leak?: LeakAlert; dismissed?: Dismissal };
+export type Finding = { issue: "leaked" | "decoy_used" | "production_unprotected" | "backup_left" | "off_policy" | "identity_refused" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "public_repo_no_leak_rotation" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "sync_stopped" | "stored_cloud_key" | "identity_by_name" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; level: FindingLevel; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; leak?: LeakAlert; dismissed?: Dismissal };
 /** roll secrets' policy (`GET`/`PUT /v1/secrets/policy`, the operator's or an admin account's): floors every project may only tighten; `null` is no floor. */
 export type Guardrails = { production_approvals: number | null; leaks_rotate: "managed" | null; sync_kinds: string[] | null; no_stored_cloud_keys: boolean; max_token_days: number | null; no_breakglass: boolean; updated_at: number | null; updated_by: string | null };
 /** One project's findings (`GET /v1/secrets/findings`). */

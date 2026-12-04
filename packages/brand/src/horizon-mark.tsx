@@ -67,10 +67,13 @@ export function HorizonMark({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const reducedMotion = useReducedMotion();
   const stateRef = useRef({ state, t0: 0 });
+  // Starts the frames again once they've stopped (at rest, or offscreen): set by the drawing effect.
+  const wakeRef = useRef<() => void>(() => {});
   const [drawn, setDrawn] = useState(false);
 
   useEffect(() => {
     stateRef.current = { state, t0: performance.now() / 1000 };
+    wakeRef.current();
   }, [state]);
 
   useEffect(() => {
@@ -115,6 +118,7 @@ export function HorizonMark({
     let dissolve = 0;
     let raf = 0;
     let frame = 0;
+    let visible = true;
     const k = (size / 100) * dpr;
 
     const draw = (ms: number) => {
@@ -194,8 +198,25 @@ export function HorizonMark({
       }
       ctx.globalAlpha = 1;
       if (frame === 1) setDrawn(true);
-      if (!reducedMotion) raf = requestAnimationFrame(draw);
+      raf = 0;
+      if (reducedMotion || !visible) return;
+      // Solid and still (not busy, the pointer away, the dissolve settled): this frame is the mark
+      // until something changes, so the frames stop rather than redraw it sixty times a second.
+      if (!busy && target === 0 && p < 0.002) {
+        if (dissolve !== 0) {
+          dissolve = 0;
+          raf = requestAnimationFrame(draw);
+        }
+        return;
+      }
+      raf = requestAnimationFrame(draw);
     };
+    const wake = () => {
+      if (raf || !visible) return;
+      ink = resolveColor(getComputedStyle(canvas).color);
+      raf = requestAnimationFrame(draw);
+    };
+    wakeRef.current = wake;
 
     const onMove = (e: PointerEvent) => {
       const rect = canvas.getBoundingClientRect();
@@ -203,6 +224,7 @@ export function HorizonMark({
       pointer.y = ((e.clientY - rect.top) / rect.height) * 100;
       const dist = Math.hypot(pointer.x - 50, pointer.y - 50) / 100;
       pointer.target = Math.max(0, Math.min(1, 1 - (dist - 0.35) / reach));
+      if (pointer.target > 0) wake();
     };
     const onLeave = () => (pointer.target = 0);
 
@@ -211,8 +233,30 @@ export function HorizonMark({
       window.addEventListener("pointermove", onMove, { passive: true });
       document.documentElement.addEventListener("pointerleave", onLeave);
     }
+    // A theme switch changes the ink: a still mark draws once in the new one.
+    const theme = new MutationObserver(() => wake());
+    theme.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme", "style"] });
+    const scheme = window.matchMedia?.("(prefers-color-scheme: dark)");
+    scheme?.addEventListener?.("change", wake);
+    // Offscreen, it waits (and draws where it is when it's back).
+    const io =
+      typeof IntersectionObserver === "undefined"
+        ? null
+        : new IntersectionObserver(([e]) => {
+            visible = e.isIntersecting;
+            if (visible) wake();
+            else {
+              cancelAnimationFrame(raf);
+              raf = 0;
+            }
+          });
+    io?.observe(canvas);
     return () => {
       cancelAnimationFrame(raf);
+      wakeRef.current = () => {};
+      theme.disconnect();
+      scheme?.removeEventListener?.("change", wake);
+      io?.disconnect();
       window.removeEventListener("pointermove", onMove);
       document.documentElement.removeEventListener("pointerleave", onLeave);
     };

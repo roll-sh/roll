@@ -45,6 +45,7 @@ import {
   type Grant,
   type Policy,
   type FlowGuard,
+  type Unusual,
   type McpClient,
   type Rule,
 } from "@/lib/access-api";
@@ -82,7 +83,7 @@ export function AccessOverview() {
         )}
         <ConnectPanel />
         <McpServers admin={me?.kind === "operator"} />
-        {me?.kind === "operator" && <PolicyPanel />}
+        {me?.kind === "operator" && <PolicyPanel removesGuardrails={!me.user} />}
         {me?.kind === "user" && (
           <p className="text-[12px] text-muted">
             Your tokens and connections act as you: they reach what your account does (roll code, agents, your projects and your search clusters), never
@@ -140,11 +141,11 @@ export function ConnectPanel({ token }: { token?: string }) {
   }, []);
   const cost = toolsetCost(costs.products, picked, readonly, search ? costs.search : undefined, costs.areas);
   const limit = CLIENT_TOOL_LIMIT[client];
-  // A client that can't take the whole list (VS Code, Cursor) gets search mode to start with,
-  // whenever the client is picked or the counts arrive; the checkbox still turns it off.
-  const whole = toolsetCost(costs.products, picked, readonly, undefined, costs.areas).tools;
+  // Every client starts in search mode (a tool that finds the others and tools that run them),
+  // whenever the client is picked or the counts arrive: the whole list costs an agent tens of
+  // thousands of tokens of its context before it does anything. The checkbox still turns it off.
   useEffect(() => {
-    if (costs.search) setSearch(Boolean(limit && whole > limit.tools));
+    if (costs.search) setSearch(true);
     // Only on a new client or new counts: a person's own choice of products stays theirs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, costs]);
@@ -892,7 +893,7 @@ const commitOnEnter = (e: KeyboardEvent<HTMLInputElement>) => {
   if (e.key === "Enter") e.currentTarget.blur();
 };
 
-function PolicyPanel() {
+function PolicyPanel({ removesGuardrails }: { removesGuardrails: boolean }) {
   const [p, setP] = useState<Policy | null>(null);
   const [days, setDays] = useState("");
   const [idle, setIdle] = useState("");
@@ -990,10 +991,16 @@ function PolicyPanel() {
             <option value="off">let it through</option>
           </select>
         </PolicyRow>
+        <PolicyRow title="Unusual behaviour" note="A token's first use in 30 days of a product, an action or an upstream tool, or a spike against its own month (after its first week). Always an alert.">
+          <select value={p.unusual ?? "alert"} onChange={(e) => void save({ ...p, unusual: e.target.value as Unusual })} aria-label="Unusual behaviour" className={input}>
+            <option value="alert">alert only</option>
+            <option value="ask">alert and ask a person</option>
+          </select>
+        </PolicyRow>
         <div className="space-y-2 px-5 py-3">
           <ApprovalRules rules={p.approval_rules ?? []} save={(approval_rules) => save({ ...p, approval_rules })} />
           <AgentAsks rules={p.agents_ask ?? []} save={(agents_ask) => save({ ...p, agents_ask })} />
-          <Guardrails list={p.never ?? []} save={(never) => save({ ...p, never })} />
+          <Guardrails list={p.never ?? []} save={(never) => save({ ...p, never })} removes={removesGuardrails} />
           <OAuthClients list={p.oauth_clients ?? []} save={(oauth_clients) => save({ ...p, oauth_clients })} />
         </div>
         {error && (
@@ -1091,9 +1098,9 @@ function AgentAsks({ rules, save }: { rules: AskRule[]; save: (next: AskRule[]) 
 /**
  * Guardrails (the policy's never): what nobody may do, whatever their token or role allows, as
  * AWS's control policies say it. Admins add them; only the operator's own token removes one, so
- * roll's answer (a 403) is shown when an admin tries.
+ * a signed-in admin isn't offered a Remove that would only be refused (`removes`).
  */
-function Guardrails({ list, save }: { list: Never[]; save: (next: Never[]) => Promise<void> }) {
+function Guardrails({ list, save, removes }: { list: Never[]; save: (next: Never[]) => Promise<void>; removes: boolean }) {
   const [adding, setAdding] = useState(false);
   const [product, setProduct] = useState("postgres");
   const [action, setAction] = useState<Action>("delete");
@@ -1117,9 +1124,11 @@ function Guardrails({ list, save }: { list: Never[]; save: (next: Never[]) => Pr
       {list.map((n, i) => (
         <span key={i} className="flex items-center gap-1 rounded-md border border-line px-2 py-0.5" title={n.reason}>
           {describeNever(n)}
-          <button onClick={() => void save(list.filter((_, j) => j !== i))} className="text-subtle hover:text-fg" aria-label={`Remove ${describeNever(n)}`}>
-            ×
-          </button>
+          {removes && (
+            <button onClick={() => void save(list.filter((_, j) => j !== i))} className="text-subtle hover:text-fg" aria-label={`Remove ${describeNever(n)}`}>
+              ×
+            </button>
+          )}
         </span>
       ))}
       {adding ? (

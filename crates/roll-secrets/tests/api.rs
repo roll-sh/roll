@@ -3475,6 +3475,21 @@ async fn a_sync_pushes_each_change_once_removes_deleted_keys_and_is_audited() {
     api.secrets.sweep().unwrap();
     let (values, changed, _) = pushes(3);
     assert_eq!((values["REF"].as_str(), changed), ("db.two/x", vec!["REF".to_string()]));
+
+    // Deleting a sync's folder stops the sync: what it pushed stays at the target (an empty folder
+    // would otherwise remove every name it pushed there), and it says why.
+    api.ok(Method::PUT, "/environments/staging/secrets/WEB_KEY?path=/services/web", Some(json!({ "value": "fake-web-value" }))).await;
+    let web = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "staging", "path": "/services/web", "kind": "fake", "target": { "name": "web" } }))).await;
+    api.secrets.sweep().unwrap();
+    let before = api.sync.pushes.lock().unwrap().len();
+    assert!(api.sync.pushes.lock().unwrap()[before - 1].0.contains_key("WEB_KEY"), "pushed once");
+    api.ok(Method::DELETE, "/environments/staging/folders?path=/services/web", None).await;
+    api.secrets.sweep_due_syncs().unwrap();
+    api.secrets.sweep().unwrap();
+    assert!(api.sync.pushes.lock().unwrap()[before..].iter().all(|(_, _, removed)| !removed.contains(&"WEB_KEY".to_string())), "nothing removed at the target");
+    let listed = api.ok(Method::GET, "/syncs", None).await;
+    let paused = listed["syncs"].as_array().unwrap().iter().find(|s| s["id"] == web["id"]).unwrap().clone();
+    assert!(paused["paused_why"].as_str().is_some_and(|w| w.contains("its folder /services/web was deleted")), "{paused}");
 }
 
 #[tokio::test]
@@ -3526,6 +3541,21 @@ async fn a_certificate_sync_pushes_a_pki_keys_certificate_on_issue_and_each_rota
         let line = key.lines().nth(1).unwrap();
         assert!(!everything.contains(line), "a private key in the audit or events");
     }
+
+    // A sensitive key's private key never leaves through a certificate sync: not through a sibling
+    // that shares its credential, nor through a forced run of a sync on the key itself.
+    let key_link = json!({ "kind": "pki", "ref": ca["id"], "field": "private_key", "mode": "managed", "options": { "names": "api.svc.internal", "rotate_days": 7 } });
+    api.ok(Method::PUT, "/environments/production/secrets/TLS_KEY", Some(json!({ "link": key_link }))).await;
+    let on_key = api.ok(Method::POST, "/syncs", Some(sync("production", json!(["TLS_KEY"])))).await;
+    api.ok(Method::PUT, "/environments/production/secrets/TLS_KEY", Some(json!({ "tags": ["sensitive"] }))).await;
+    let (s, e) = api.call(Method::POST, "/syncs", Some(sync("production", json!(["TLS_CERT"])))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().contains("TLS_KEY, which is sensitive"), "{s} {e}");
+    let pushed = pushes().len();
+    for sync in [id.as_str(), on_key["id"].as_str().unwrap()] {
+        api.call(Method::POST, &format!("/syncs/{sync}/run"), None).await;
+    }
+    assert_eq!(pushes().len(), pushed, "neither run sent the certificate");
+    api.ok(Method::DELETE, &format!("/syncs/{}", on_key["id"].as_str().unwrap()), None).await;
 
     // Deleting it with remove=true deletes the certificate at the target first; while the target
     // refuses (in use), the sync stays with its error.
@@ -7120,6 +7150,9 @@ async fn a_workload_logs_in_with_its_oidc_token_for_a_short_lived_scoped_token()
 
     let i = api.ok(Method::POST, "/identities", Some(identity("repo:acme/web:*"))).await;
     let id = i["id"].as_str().unwrap().to_string();
+    // It trusts acme/web by name only (no repository_owner_id): a warning naming the claim, not a refusal.
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "identity_by_name" && f["key"] == id.as_str() && f["level"] == "warning" && f["detail"].as_str().unwrap().contains("repository_owner_id")), "{health}");
 
     let claims = |sub: &str, git_ref: &str, exp: i64| json!({ "iss": ISSUER, "aud": "roll", "sub": sub, "ref": git_ref, "exp": exp, "iat": now });
     let login = |token: String| api.call(Method::POST, "/v1/secrets/login", Some(json!({ "identity": id, "token": token })));
@@ -8304,6 +8337,7 @@ async fn a_sync_made_from_an_admins_session_acts_as_them_and_stops_when_theyre_d
     let found = api.ok(Method::GET, "/health", None).await;
     let flagged: std::collections::BTreeSet<&str> = found.as_array().unwrap().iter().filter(|f| f["issue"] == "operator_made").map(|f| f["key"].as_str().unwrap()).collect();
     assert_eq!(flagged, std::collections::BTreeSet::from([old["id"].as_str().unwrap(), old_share["id"].as_str().unwrap()]), "{found}");
+
 }
 
 /// An answer as the request's page makes it: each value sealed to the request's public key.
@@ -9316,9 +9350,9 @@ async fn a_removed_group_members_token_sync_and_identity_stop() {
 }
 
 /// docs/members.md: what a member made runs at their rights as they are now. Demoted from admin to
-/// developer, their backup schedule and gateway stop (they're an admin's) while their identity and
-/// sync narrow to a developer's reach; demoted to viewer, the identity's logins and the sync stop
-/// too.
+/// developer, their backup schedule, gateway and sync stop (they're an admin's to make; the sync
+/// shows on Health) while their identity narrows to a developer's reach; demoted to viewer, the
+/// identity's logins stop too.
 #[tokio::test]
 async fn a_demoted_members_backup_gateway_identity_and_sync_stop_or_narrow() {
     let api = Api::new().await;
@@ -9389,7 +9423,9 @@ async fn a_demoted_members_backup_gateway_identity_and_sync_stop_or_narrow() {
     assert_eq!(s, StatusCode::OK, "staging reveal is a developer's: {l}");
     let narrowed = l["token"].as_str().unwrap().to_string();
     assert_eq!(api.req(Method::GET, "/environments/staging/values", None, Some(&narrowed)).await.0, StatusCode::OK);
-    assert!(api.sync.pushes.lock().unwrap().len() > pushed, "development is a developer's");
+    assert_eq!(api.sync.pushes.lock().unwrap().len(), pushed, "her sync stopped: making one is an admin's");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "sync_stopped" && f["detail"].as_str().unwrap().contains("may no longer admin")), "{health}");
 
     // A viewer: no values anywhere, so the identity doesn't log in, the token it gave reaches
     // nothing it can't, and the sync stops.

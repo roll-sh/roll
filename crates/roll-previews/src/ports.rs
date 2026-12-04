@@ -66,6 +66,20 @@ impl std::fmt::Display for Asleep {
 
 impl std::error::Error for Asleep {}
 
+/// What [`Brancher::subset_stats`] fails with when the settings name what the parent can't
+/// follow (a relation naming a column it doesn't have): the settings' to fix, said as a subset
+/// would fail.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// One data product's branches. Every method is idempotent: the engine may call it again after
 /// a crash, a timeout or a retry.
 #[async_trait]
@@ -78,10 +92,11 @@ pub trait Brancher: Send + Sync {
     async fn branch(&self, parent: &str, name: &str, mode: Mode) -> anyhow::Result<Branched>;
 
     /// Branch `parent` as `name` holding its structure and the rows `rules` choose, every
-    /// foreign key holding ([`Mode::Subset`]), or find the branch of `parent` already named `name`
+    /// foreign key holding and `relations` (the keys the database doesn't declare) followed as
+    /// foreign keys are ([`Mode::Subset`]), or find the branch of `parent` already named `name`
     /// and make its rows that subset again (a crash may have left it half copied). Only for a
     /// kind that [`Kind::has_subset_mode`].
-    async fn subset(&self, _parent: &str, _name: &str, _rules: &crate::settings::SubsetRule) -> anyhow::Result<Branched> {
+    async fn subset(&self, _parent: &str, _name: &str, _rules: &crate::settings::SubsetRule, _relations: &[crate::settings::Relation]) -> anyhow::Result<Branched> {
         anyhow::bail!("a {} branch can't be a subset", self.kind().as_str())
     }
 
@@ -210,8 +225,9 @@ pub trait Brancher: Send + Sync {
     /// policy, Postgres rewrites them in the branch (`crate::mask`), search rewrites the fields in
     /// the branch's documents. `kept` is what branching kept (a search branch's credentials).
     /// `salt` is the project's ([`crate::store::Store::mask_salt`]): what a rule that hashes is
-    /// keyed by. Products that can't, refuse.
-    async fn mask(&self, _parent: &str, _branch: &str, _kept: Option<&str>, _columns: &std::collections::BTreeMap<String, String>, _salt: &crate::mask::Salt) -> anyhow::Result<()> {
+    /// keyed by. `relations` are keys the database doesn't declare (Postgres carries a key's rule
+    /// along them as along its foreign keys). Products that can't, refuse.
+    async fn mask(&self, _parent: &str, _branch: &str, _kept: Option<&str>, _columns: &std::collections::BTreeMap<String, String>, _relations: &[crate::settings::Relation], _salt: &crate::mask::Salt) -> anyhow::Result<()> {
         anyhow::bail!("this product's branches can't mask columns")
     }
 
@@ -240,11 +256,12 @@ pub trait Brancher: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// What the parent's catalog says for a subset's estimate under `rules` ([`crate::subset`]):
-    /// its tables' and foreign keys' statistics, and the planner's estimate for each `where`,
-    /// never a scan of its rows. `None` from products without a subset mode. A parent that
-    /// sleeps isn't woken for it: [`Asleep`].
-    async fn subset_stats(&self, _parent: &str, _rules: &crate::settings::SubsetRule) -> anyhow::Result<Option<crate::subset::Stats>> {
+    /// What the parent's catalog says for a subset's estimate under `rules` and `relations`
+    /// ([`crate::subset`]): its tables' and foreign keys' statistics (each relation among the
+    /// keys), and the planner's estimate for each `where`, never a scan of its rows. `None` from
+    /// products without a subset mode. A parent that sleeps isn't woken for it: [`Asleep`]; a
+    /// relation the subset would refuse is [`Refused`].
+    async fn subset_stats(&self, _parent: &str, _rules: &crate::settings::SubsetRule, _relations: &[crate::settings::Relation]) -> anyhow::Result<Option<crate::subset::Stats>> {
         Ok(None)
     }
 
@@ -698,13 +715,21 @@ pub trait Source: Send + Sync {
     async fn report(&self, preview: &Preview, settings: &crate::Settings);
     /// The preview is gone; `teardown`: what the project's teardown said when it failed.
     async fn forget(&self, preview: &Preview, teardown: Option<&str>);
-    /// The project's rules that keep `change` from landing (`required`, [`Settings::required_rules`];
-    /// none: nothing does): they hold it whether it has a preview or not, so taking the preview
-    /// away never switches them off. Told once per change of them.
+    /// Project `project`'s rules that keep a change from landing (`required`,
+    /// [`Settings::required_rules`]; none: nothing does, as with previews off or the project
+    /// gone) on the repos it stands for (`repos`; any other repo it held is let go): they hold
+    /// every change of them from its first head, whether it has a preview or not, so taking the
+    /// preview away never switches them off. Each project tells only its own; a change is held
+    /// by every project's. Cheap to repeat.
     ///
     /// [`Settings::required_rules`]: crate::Settings::required_rules
-    async fn hold(&self, _change: &str, _rules: &[String]) -> anyhow::Result<()> {
+    async fn hold(&self, _project: &str, _repos: &[String], _rules: &[String]) -> anyhow::Result<()> {
         Ok(())
+    }
+    /// The projects whose rules [`Source::hold`] holds some repo's changes by: the sweep lets go
+    /// of those whose previews are off or whose project went, whichever node told them.
+    async fn held_projects(&self) -> anyhow::Result<Vec<String>> {
+        Ok(Vec::new())
     }
     /// What a Git URL service's preview (no roll code change) says on its repository: the
     /// `roll/preview` status and the pull request's comment, as a roll code change's preview
@@ -1440,17 +1465,25 @@ pub trait Visitors: Send + Sync {
     fn names_of(&self, _user: &str) -> anyhow::Result<Vec<String>> {
         Ok(Vec::new())
     }
-    /// Mail the person whose roll handle is `handle` about `project`'s preview, to their own
-    /// address, when they may still open its previews ([`Visitors::maker_reaches`]): `false`
-    /// when there's nobody to tell (no such account, no address, no longer on the project, mail
-    /// not set up). An error is worth trying again. Called off the async workers.
-    fn mail(&self, _handle: &str, _project: &str, _subject: &str, _text: &str) -> anyhow::Result<bool> {
+    /// The account (`usr_…`) roll handle `handle` names, if any: whose own settings a note's mail
+    /// reads. Called off the async workers.
+    fn account(&self, _handle: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+    /// Mail person `user` (`usr_…`) about `project`'s preview, to their own address, while their
+    /// own role in the project opens its previews (the check [`Visitors::mentionable`] makes;
+    /// being roll's admin isn't a role in it): `false` when there's nobody to tell (no address, no
+    /// longer on the project, mail not set up). `unsubscribe`: their one-click link (RFC 8058),
+    /// sent as `List-Unsubscribe` with `List-Unsubscribe-Post`. An error is worth trying again.
+    /// Called off the async workers.
+    fn mail(&self, _user: &str, _project: &str, _subject: &str, _text: &str, _unsubscribe: Option<&str>) -> anyhow::Result<bool> {
         Ok(false)
     }
-    /// Whether roll handle `handle` names a person who may open `project`'s previews now (the
-    /// check [`Visitors::mail`] makes): whom a note's `@handle` mentions. A handle nobody has and
-    /// one whose person isn't on the project get the same no, so a mention never says whether an
-    /// account exists. A failed lookup is a no. Called off the async workers.
+    /// Whether roll handle `handle` names a person whose own role in `project` opens its previews
+    /// now: whom a note's `@handle` mentions. Being roll's admin isn't a role in the project, so
+    /// a tenant's note never reaches roll's own admins. A handle nobody has and one whose person
+    /// isn't on the project get the same no, so a mention never says whether an account exists.
+    /// A failed lookup is a no. Called off the async workers.
     fn mentionable(&self, _handle: &str, _project: &str) -> bool {
         false
     }

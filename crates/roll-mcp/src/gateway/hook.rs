@@ -13,9 +13,14 @@
 //!   one of those decisions, or a body over [`BODY_MAX`]: the call is refused, saying the hook
 //!   failed, in roll's words. A hook's `reason` (at most [`REASON_MAX`] characters, escaped) is
 //!   its only text that reaches anyone, marked as outside text so lockdown withholds it.
-//! - **It sees no credential.** Arguments and answers go through the credential detector first
-//!   (`roll_auth::credentials`; arguments' secret-named fields too, as the audit log keeps them),
-//!   and roll's or the upstream's credential is never in what it's sent.
+//! - **It sees no credential and no sensitive value.** Arguments and answers go through the
+//!   credential detector first (`roll_auth::credentials`; arguments' secret-named fields too, as
+//!   the audit log keeps them), then every sensitive value found is masked
+//!   (`roll_auth::sensitive`), and roll's or the upstream's credential is never in what it's sent.
+//! - **A person's own sign-in is theirs.** A call made with a person's own upstream credential
+//!   (an `oauth` upstream: their mail, their GitHub) shows the hook its arguments and answer as
+//!   their sizes only (`own_sign_in: true`): it may allow or deny the call, never redact it (it saw
+//!   nothing to redact). Whoever owns the hook (a project's admin) never reads a person's mail.
 //! - **Delivery** is roll_net's: https only, public addresses only (`PublicOnly`, and
 //!   `literal_private_host` for addresses written out), no redirects, no proxy; signed as
 //!   Standard Webhooks, as MCP Events' deliveries are (`roll_access::event_subs::sign`).
@@ -25,6 +30,7 @@ use axum::http::{Extensions, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use roll_access::upstreams::{self, HookAudit, Upstream};
+use roll_auth::sensitive::At;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -79,6 +85,14 @@ pub(super) struct Call<'a> {
     /// `{argument, context}`.
     pub arguments: &'a Value,
     pub ext: &'a Extensions,
+    /// Made with a person's own sign-in at the upstream (its `oauth` lane): its hook sees sizes
+    /// only, and its record keeps only that it happened (`recording.rs`).
+    pub person: bool,
+}
+
+/// What a hook or a record is shown of a person's own call's arguments or answer: its size.
+pub(super) fn sized(v: &Value) -> Value {
+    json!({ "bytes": v.to_string().len() })
 }
 
 /// A new hook's signing secret: `whsec_` and the base64 of 32 random bytes (Standard Webhooks).
@@ -111,21 +125,25 @@ fn without_credentials(text: &str) -> String {
 
 /// What a hook is shown of a call's arguments or answer: credentials taken out; for arguments,
 /// secret-named fields too (as the audit log keeps them, `roll_access::redact::secret_name`);
-/// for an answer, the bytes of a picture or a resource's blob (`data`, `blob`, and
-/// `upstream_blob` as the gateway answers one) as their size alone (a hook reads text, and so
-/// does a recording: `recording.rs`).
+/// for an answer, the bytes of a picture, a sound or a resource's blob, where a content block
+/// carries them ([`At`]), as their size alone (a hook reads text, and so does a recording:
+/// `recording.rs`). A field named `data` anywhere else is text, shown like any other.
 pub(super) fn shown(v: &Value, arguments: bool) -> Value {
+    shown_at(v, arguments, if arguments { At::Inside } else { At::Top })
+}
+
+fn shown_at(v: &Value, arguments: bool, at: At) -> Value {
     match v {
         Value::String(s) => Value::String(without_credentials(s)),
-        Value::Array(a) => Value::Array(a.iter().map(|x| shown(x, arguments)).collect()),
+        Value::Array(a) => Value::Array(a.iter().map(|x| shown_at(x, arguments, at.item())).collect()),
         Value::Object(o) => Value::Object(
             o.iter()
                 .map(|(k, x)| {
                     let kept = match x {
                         Value::Null => Value::Null,
                         _ if arguments && roll_access::redact::secret_name(k, "mcp") => Value::String(roll_access::redact::REDACTED.into()),
-                        Value::String(s) if !arguments && (k == "data" || k == "blob" || k == "upstream_blob") => json!({ "bytes": s.len() }),
-                        x => shown(x, arguments),
+                        Value::String(s) if at.bytes(o, k) => json!({ "bytes": s.len() }),
+                        x => shown_at(x, arguments, at.child(k)),
                     };
                     (k.clone(), kept)
                 })
@@ -133,6 +151,14 @@ pub(super) fn shown(v: &Value, arguments: bool) -> Value {
         ),
         other => other.clone(),
     }
+}
+
+/// What a hook is shown, with every sensitive value found masked whatever the upstream's own
+/// mask (docs/mcp.md, "Sensitive data in the gateway"): a hook never sees a card, an IBAN, an
+/// SSN, a national id or a bulk list of addresses.
+fn unseen(mut v: Value) -> Value {
+    roll_auth::sensitive::mask(&mut v, &roll_auth::sensitive::Kind::ALL);
+    v
 }
 
 /// Who a call is for: the grant the gate decided it for, and the person, when it's one's. The
@@ -167,9 +193,13 @@ fn verdict(answer: &Value, phase: Phase) -> Result<Verdict, String> {
     }
 }
 
-/// Every span in `v`'s strings (never its keys, nor a picture's or a blob's bytes) replaced with
-/// [`REDACTED`]: how many replacements, in how many strings.
+/// Every span in `v`'s strings (never its keys, nor the bytes a content block carries: [`At`])
+/// replaced with [`REDACTED`]: how many replacements, in how many strings.
 fn redact(v: &mut Value, spans: &[String]) -> (usize, usize) {
+    redact_at(v, spans, At::Top)
+}
+
+fn redact_at(v: &mut Value, spans: &[String], at: At) -> (usize, usize) {
     match v {
         Value::String(s) => {
             let mut n = 0;
@@ -182,8 +212,11 @@ fn redact(v: &mut Value, spans: &[String]) -> (usize, usize) {
             }
             (n, usize::from(n > 0))
         }
-        Value::Array(a) => a.iter_mut().map(|x| redact(x, spans)).fold((0, 0), |(a, b), (c, d)| (a + c, b + d)),
-        Value::Object(o) => o.iter_mut().filter(|(k, _)| *k != "data" && *k != "blob").map(|(_, x)| redact(x, spans)).fold((0, 0), |(a, b), (c, d)| (a + c, b + d)),
+        Value::Array(a) => a.iter_mut().map(|x| redact_at(x, spans, at.item())).fold((0, 0), |(a, b), (c, d)| (a + c, b + d)),
+        Value::Object(o) => {
+            let bytes: Vec<String> = o.keys().filter(|k| at.bytes(o, k)).cloned().collect();
+            o.iter_mut().filter(|(k, _)| !bytes.contains(k)).map(|(k, x)| redact_at(x, spans, at.child(k))).fold((0, 0), |(a, b), (c, d)| (a + c, b + d))
+        }
         _ => (0, 0),
     }
 }
@@ -244,11 +277,16 @@ impl Gateway {
             "kind": c.kind,
             "name": c.name,
             "method": c.method,
-            "arguments": shown(c.arguments, true),
+            "arguments": if c.person { sized(c.arguments) } else { unseen(shown(c.arguments, true)) },
             "caller": caller(c.ext),
-            "answer": answer.as_deref().map(|a| shown(a, false)),
+            "answer": answer.as_deref().map(|a| if c.person { sized(a) } else { unseen(shown(a, false)) }),
+            "own_sign_in": c.person,
         });
         let decided = match self.ask_hook(&url, &secret, &body).await.and_then(|v| verdict(&v, phase)) {
+            Ok(Verdict::Redact(_)) if c.person => {
+                let why = "it answered redact for a call made with a person's own sign-in, which it's shown as sizes only: it may allow or deny it";
+                return Err(Box::new(self.hook_refusal(c, phase, Err(why.into()), started)));
+            }
             Ok(v) => v,
             Err(why) => return Err(Box::new(self.hook_refusal(c, phase, Err(why), started))),
         };
@@ -404,6 +442,9 @@ mod tests {
         // What a hook is shown: credentials out, a secret-named argument out, bytes as their size.
         let key = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
         assert_eq!(shown(&json!({ "body": format!("token {key}"), "api_key": "x" }), true), json!({ "body": "token [redacted: a GitHub token]", "api_key": "[redacted]" }));
-        assert_eq!(shown(&json!({ "data": "AAAA" }), false), json!({ "data": { "bytes": 4 } }));
+        assert_eq!(
+            shown(&json!({ "content": [{ "type": "audio", "data": "AAAA" }], "contents": [{ "uri": "a:b", "blob": "AA" }], "structuredContent": { "data": "text" } }), false),
+            json!({ "content": [{ "type": "audio", "data": { "bytes": 4 } }], "contents": [{ "uri": "a:b", "blob": { "bytes": 2 } }], "structuredContent": { "data": "text" } })
+        );
     }
 }

@@ -40,6 +40,7 @@ pub mod lockdown;
 pub mod mcp;
 pub mod roles;
 pub mod scope;
+pub mod sensitive;
 pub mod totp;
 
 pub use audit::{Actor, Audit, AuditLog, AuditRow, AuditTo, EventOutcome, McpConnection, ProductEvent};
@@ -141,6 +142,13 @@ pub struct ActAs(pub Arc<str>);
 /// allowed networks: such a request has no address, so a company that limits them takes none).
 #[derive(Clone, Debug)]
 pub struct ActAsPerson(pub Arc<str>);
+
+/// On a request the gate decided as an agent's (a call through roll's MCP server, held by the
+/// policy's agent rules: `agents_ask`, an agents-only `never`): what a product does later for it on
+/// another product's resources (roll apps' rollback with its data) is decided, and made, as an
+/// agent's too.
+#[derive(Clone, Copy, Debug)]
+pub struct AgentCall;
 
 impl ActAsPerson {
     /// How the person is named where a grant's id goes otherwise (a signed hop's acting slot,

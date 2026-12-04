@@ -18,6 +18,9 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
+#[path = "common/storage.rs"]
+mod storage;
+
 /// A roll code with one repo whose `main` moves when a test pushes.
 #[derive(Default)]
 struct FakeCode {
@@ -200,6 +203,10 @@ static REWOUND: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// While set, a rewind waits (10 s at most) once it has said it began (`REWINDING`).
 static REWIND_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static REWINDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// While set, a held rewind never returns (rolld died in it: whether the product rewound is
+/// unknown); `REWIND_DIED` says one did.
+static REWIND_DIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REWIND_DIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[async_trait]
 impl apps_control::integrations::Resources for FakeResources {
@@ -219,6 +226,10 @@ impl apps_control::integrations::Resources for FakeResources {
     async fn rewind(&self, who: &apps_control::integrations::Acting, p: &apps_control::model::RestorePoint, backup: &str) -> anyhow::Result<String> {
         REWINDING.store(true, Ordering::SeqCst);
         for _ in 0..1000 {
+            if REWIND_DIES.load(Ordering::SeqCst) {
+                REWIND_DIED.store(true, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
             if !REWIND_HOLD.load(Ordering::SeqCst) {
                 break;
             }
@@ -2536,6 +2547,64 @@ async fn a_custom_domain_routes_once_its_dns_points_at_roll() {
 /// A link puts its resource's variables (or credentials it made for itself, once, revoked when it
 /// goes) in the service's environment (prefixed when asked; a Postgres URL's parts too),
 /// and a running instance has them; a resource that doesn't exist can't be linked.
+/// MySQL from its template (README, "MySQL"): a private TCP image service on a volume that never
+/// sleeps, its passwords generated and sealed, which can't be made public. A service that links it
+/// gets `DATABASE_URL` and its parts, read at each deploy, so a new password is in the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mysql_template_makes_a_private_database_a_link_reaches() {
+    let w = world().await;
+    let (st, e) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "open", "template": "mysql", "run": {"public": true} }))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{db}");
+    let id = db["id"].as_str().unwrap().to_string();
+    assert_eq!(db["template"], "mysql");
+    assert_eq!(db["source"]["image"].as_str(), Some(apps_build::templates::MYSQL_IMAGE), "pinned by digest: {db}");
+    let run = &db["run"];
+    assert_eq!((&run["port"], &run["tcp"], &run["public"], &run["min_instances"], &run["max_instances"]), (&json!(3306), &json!(true), &json!(false), &json!(1), &json!(1)), "{run}");
+    assert_eq!((&run["volume"]["mount"], &run["volume"]["backups"]["every_hours"]), (&json!("/var/lib/mysql"), &json!(24)), "{run}");
+    settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await;
+    assert!(env["url"].is_null() && env["tcp"].is_null(), "on the project's network only: {env}");
+    // Made and sealed: listed by name, never a value.
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    let (_, listed) = call(&w.api, "GET", &format!("{base}/variables"), None).await;
+    for n in ["MYSQL_ROOT_PASSWORD", "MYSQL_PASSWORD", "MYSQL_USER", "MYSQL_DATABASE"] {
+        assert!(listed["vars"].as_array().unwrap().iter().any(|x| x["name"] == n && x["sealed"] == true), "{n}: {listed}");
+    }
+    let (_, values) = call(&w.api, "GET", &format!("{base}/variables/values"), None).await;
+    assert!(values.get("MYSQL_PASSWORD").is_none() && values.get("MYSQL_ROOT_PASSWORD").is_none(), "{values}");
+    // Never public, whoever asks.
+    let (st, e) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"public": true}}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    // A linked service gets the database's URL and its parts.
+    let (app, _) = image_service(&w, "blog", json!({"port": 80})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    let (st, l) = call(&w.api, "PUT", &format!("/v1/apps/services/{app_id}/links/service/{id}"), Some(json!({}))).await;
+    assert_eq!((st, &l["vars"]), (StatusCode::OK, &json!(["DATABASE_URL", "MYSQL_HOST", "MYSQL_PORT", "MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_DATABASE"])), "{l}");
+    let app_base = format!("/v1/apps/services/{app_id}/environments/production");
+    let (_, v) = call(&w.api, "GET", &format!("{app_base}/variables/values"), None).await;
+    let password = v["MYSQL_PASSWORD"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    assert_eq!(password.len(), 32, "generated");
+    assert_eq!(v["DATABASE_URL"], format!("mysql://app:{password}@db.production.internal:3306/app"), "{v}");
+    assert_eq!((&v["MYSQL_HOST"], &v["MYSQL_PORT"], &v["MYSQL_DATABASE"]), (&json!("db.production.internal"), &json!("3306"), &json!("app")), "{v}");
+    // A password set anew on the database is what the next deploy reads.
+    call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"set": {"MYSQL_PASSWORD": "rotated-0123456789"}}))).await;
+    call(&w.api, "PATCH", &format!("{app_base}/variables"), Some(json!({"set": {"FAKE_ECHO": "DATABASE_URL"}}))).await;
+    let (_, r) = call(&w.api, "POST", &format!("{app_base}/redeploy"), Some(json!({}))).await;
+    settled(&w, &app_id, "production", r["id"].as_str().unwrap()).await;
+    let (st, body) = visit_deployment(&w, &host(&app["environments"][0]["url"]), r["id"].as_str().unwrap()).await;
+    assert_eq!((st, &body["vars"]["DATABASE_URL"]), (StatusCode::OK, &json!("mysql://app:rotated-0123456789@db.production.internal:3306/app")), "{body}");
+    // roll.toml names it the same way, and exports it back as the template.
+    let (st, imp) = call(&w.api, "POST", "/v1/apps/import", Some(json!({ "roll_toml": "[apps.db]\ntemplate = \"mysql\"\n[apps.blog]\nimage = \"ghost:6\"\nlinks = [\"db\"]\n" }))).await;
+    assert_eq!(st, StatusCode::OK, "{imp}");
+    assert_eq!((&imp["apps"]["db"]["template"], &imp["apps"]["db"]["source"]["image"], &imp["apps"]["blog"]["links"][0]["kind"]), (&json!("mysql"), &json!(apps_build::templates::MYSQL_IMAGE), &json!("service")), "{imp}");
+    let (st, out) = call(&w.api, "POST", &format!("/v1/apps/projects/{}/export", w.project), Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    let file = apps_build::project::parse_project(out["roll_toml"].as_str().unwrap()).unwrap();
+    assert_eq!((file.apps["db"].template.as_deref(), file.apps["db"].image.as_deref(), file.apps["blog"].links.as_slice()), (Some("mysql"), None, &["db".to_string()][..]), "{}", out["roll_toml"]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_puts_its_variables_in_the_instances() {
     let w = world().await;
@@ -7641,10 +7710,12 @@ fn lsn_timeline(kind: apps_control::model::LinkKind) -> Option<u32> {
 /// run), is refused before anything changes when the caller lacks the right on one or another
 /// service uses one too, and otherwise stops what writes (maintenance, paused, schedules off; deploys and a resume refused
 /// meanwhile), rewinds each database as the caller, rolls the image back and starts again what
-/// it stopped, each step in the audit log.
+/// it stopped, each step in the audit log. rolld dying midway through a rewind, the next process
+/// drives it on from its last kept step: that rewind asked again under the backup name it kept,
+/// one image rollback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rollback_with_its_data_rewinds_each_database_as_the_caller() {
-    let w = world().await;
+    let mut w = world().await;
     let (svc, d1) = image_service(&w, "rewinds", json!({"port": 80})).await;
     let id = svc["id"].as_str().unwrap().to_string();
     let base = format!("/v1/apps/services/{id}/environments/production");
@@ -7704,7 +7775,21 @@ async fn a_rollback_with_its_data_rewinds_each_database_as_the_caller() {
         let (st, e) = call(&w.api, method, &path, Some(body.clone())).await;
         assert!(st == StatusCode::CONFLICT && e["error"].as_str().unwrap().contains("rollback with its data"), "{method} {path} {body}: {st} {e}");
     }
+    // rolld dies in the first rewind, its backup's name kept, the database still pending; a new
+    // process on the same store takes it from there.
+    REWIND_DIES.store(true, Ordering::SeqCst);
+    for _ in 0..1000 {
+        if REWIND_DIED.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(REWIND_DIED.load(Ordering::SeqCst));
+    let (left, _) = w.apps.store.data_rollback(r["id"].as_str().unwrap()).unwrap().unwrap();
+    assert_eq!((left.databases[0].state.as_str(), left.databases[0].backup.clone()), ("pending", Some(format!("before-{}", r["id"].as_str().unwrap()))));
+    REWIND_DIES.store(false, Ordering::SeqCst);
     REWIND_HOLD.store(false, Ordering::SeqCst);
+    w.restart().await;
     let mut done = Value::Null;
     for _ in 0..1000 {
         done = call(&w.api, "GET", &format!("{base}/data-rollback"), None).await.1;
@@ -7723,6 +7808,8 @@ async fn a_rollback_with_its_data_rewinds_each_database_as_the_caller() {
     let live = w.apps.store.deployment(env.active.as_deref().unwrap()).unwrap();
     assert_eq!((env.maintenance, live.rollback_of.as_deref(), Some(live.id.as_str())), (None, d1["id"].as_str(), done["deployment"].as_str()));
     assert!(!env.paused && w.apps.store.scheduled(&id, "production").unwrap(), "what it stopped runs again");
+    let rollbacks = w.apps.store.deployments(&id, "production", 100, None).unwrap().into_iter().filter(|x| x.rollback_of.as_deref() == d1["id"].as_str()).count();
+    assert_eq!(rollbacks, 1, "one image rollback");
     let (_, act) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
     let steps: Vec<&str> = act.as_array().unwrap().iter().rev().filter_map(|e| e["kind"].as_str()).filter(|k| k.starts_with("audit.data_rollback.")).collect();
     assert_eq!(steps, ["audit.data_rollback.started", "audit.data_rollback.maintenance", "audit.data_rollback.rewound", "audit.data_rollback.rewound", "audit.data_rollback.deploying", "audit.data_rollback.done"], "{act}");
@@ -12589,4 +12676,82 @@ async fn a_projects_audit_log_has_every_services_changes_and_its_own() {
     // Another project's listing has none of it.
     let (_, other) = call(&w.api, "GET", "/v1/apps/projects/elsewhere/activity", None).await;
     assert_eq!(other, json!([]));
+}
+
+/// A build's session for its project's layer cache (`layer_cache`) reads and writes that
+/// project's prefix and nothing else in the bucket: another project's layers are AccessDenied,
+/// read, written or listed, and so is a prefix that only starts like its own. A layer that isn't
+/// there is a 404 (BuildKit takes a 403 for an error). Emptying one project leaves the other's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layer_caches_session_reaches_only_its_own_projects_prefix() {
+    use apps_control::layer_cache::LayerCache;
+    use aws_sdk_s3::error::ProvideErrorMetadata;
+    let st = storage::start().await;
+    let cache = LayerCache::new(st.control(), st.s3.clone());
+    let (a, b) = (cache.grant("prj_a", Duration::from_secs(600)).await.unwrap(), cache.grant("prj_b", Duration::from_secs(600)).await.unwrap());
+    assert_eq!((a.bucket.as_str(), a.prefix.as_str(), a.endpoint.as_str()), (apps_control::layer_cache::BUCKET, "prj_a/", st.s3.as_str()));
+    assert!(!format!("{a:?}").contains(&a.secret_access_key) && !format!("{a:?}").contains(&a.session_token), "{a:?}");
+    let client = |g: &apps_control::layer_cache::Grant| {
+        let creds = aws_sdk_s3::config::Credentials::new(&g.access_key_id, &g.secret_access_key, Some(g.session_token.clone()), None, "test");
+        let conf = aws_sdk_s3::Config::builder().behavior_version(aws_sdk_s3::config::BehaviorVersion::latest()).region(aws_sdk_s3::config::Region::new(g.region.clone())).endpoint_url(&g.endpoint).credentials_provider(creds).force_path_style(true).build();
+        aws_sdk_s3::Client::from_conf(conf)
+    };
+    let (ca, cb) = (client(&a), client(&b));
+    let bucket = apps_control::layer_cache::BUCKET;
+    let code = |e: &dyn ProvideErrorMetadata| e.code().unwrap_or("?").to_string();
+    let put = |c: &aws_sdk_s3::Client, k: &str| {
+        let f = c.put_object().bucket(bucket).key(k).body(aws_sdk_s3::primitives::ByteStream::from_static(b"layer")).send();
+        async move { f.await.map(drop).map_err(|e| code(&e)) }
+    };
+    let get = |c: &aws_sdk_s3::Client, k: &str| {
+        let f = c.get_object().bucket(bucket).key(k).send();
+        async move { f.await.map(drop).map_err(|e| code(&e)) }
+    };
+    let list = |c: &aws_sdk_s3::Client, p: &str| {
+        let f = c.list_objects_v2().bucket(bucket).prefix(p).send();
+        async move { f.await.map(|o| o.contents().len()).map_err(|e| code(&e)) }
+    };
+    put(&ca, "prj_a/blobs/sha256:1").await.unwrap();
+    put(&cb, "prj_b/manifests/svc_b").await.unwrap();
+    get(&ca, "prj_a/blobs/sha256:1").await.unwrap();
+    assert_eq!(list(&ca, "prj_a/").await, Ok(1));
+    let missing = ca.head_object().bucket(bucket).key("prj_a/blobs/sha256:none").send().await.unwrap_err();
+    assert_eq!(missing.raw_response().map(|r| r.status().as_u16()), Some(404));
+    for (what, denied) in [
+        ("read", get(&ca, "prj_b/manifests/svc_b").await.map(|_| 0)),
+        ("written", put(&ca, "prj_b/manifests/svc_b").await.map(|_| 0)),
+        ("listed", list(&ca, "prj_b/").await),
+        ("listed whole", list(&ca, "").await),
+        ("a prefix that starts alike", put(&ca, "prj_ab/blobs/x").await.map(|_| 0)),
+        ("outside every prefix", put(&ca, "loose").await.map(|_| 0)),
+    ] {
+        assert_eq!(denied, Err("AccessDenied".to_string()), "{what}");
+    }
+    cache.purge("prj_a").await.unwrap();
+    assert!(cache.objects("prj_a").await.unwrap().is_empty());
+    assert_eq!(cache.objects("prj_b").await.unwrap().iter().map(|o| o.key.as_str()).collect::<Vec<_>>(), ["prj_b/manifests/svc_b"]);
+    assert_eq!(cache.projects().await.unwrap(), ["prj_b"]);
+}
+
+/// With the layer cache on (`layer_cache`), an open environment's build reads and writes its
+/// project's layers (a preview only its own manifest); a closed one's (a fork's) gets none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_build_never_gets_the_layer_cache() {
+    let w = world().await;
+    let st = storage::start().await;
+    w.apps.set_layer_cache(apps_control::layer_cache::LayerCache::new(st.control(), st.s3.clone()));
+    let (st_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    assert_eq!(st_, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let prefix = format!("{}/", w.project);
+    assert_eq!(w.fake.build_layers.lock().last().cloned().flatten(), Some((prefix, vec![format!("{id}.production"), id.clone()])));
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    assert_eq!(call(&w.api, "PUT", &env, Some(json!({"egress": {"mode": "roll"}}))).await.0, StatusCode::OK);
+    // Built again (not the same inputs' image reused), on its project's closed network.
+    let (st_, d) = call(&w.api, "POST", &format!("{env}/deploys"), Some(json!({"closed": true, "no_cache": true}))).await;
+    assert_eq!(st_, StatusCode::ACCEPTED, "{d}");
+    settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
+    assert_eq!(w.fake.build_networks.lock().last().cloned().flatten(), Some(format!("roll-apps-build-{}", w.project.strip_prefix("prj_").unwrap_or(&w.project))));
+    assert_eq!(w.fake.build_layers.lock().last().cloned(), Some(None), "a closed build reads and writes no layers of the project's");
 }

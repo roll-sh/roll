@@ -86,12 +86,22 @@ pub enum Issue {
     /// in. Re-saving it from a person's session binds it to them. `key` is the sync's or the
     /// identity's id (the identity's `environment` and `path` are empty).
     OperatorMade,
+    /// A sync whose maker may no longer push it (gone, or no longer allowed to make it: an admin
+    /// made developer), so it stopped: its target keeps what it had. `key` is the sync's id,
+    /// `detail` why. Making it again from someone who may resumes it.
+    SyncStopped,
     /// A sync that signs in to AWS, Google or Azure with a cloud key stored in roll where it could
     /// sign in without one (the project's AWS role, workload identity federation, a federated
     /// credential: docs/secrets.md, "Syncing without a cloud key"). A recommendation: the key
     /// works, but it can leak, expire and needs rotating. `key` is the sync's id, `detail` what to
     /// use instead.
     StoredCloudKey,
+    /// An enabled GitHub Actions identity that trusts repositories by name only: neither its
+    /// subject nor its claims pin `repository_owner_id` or `repository_id` to a number
+    /// ([`roll_oidc::github_names_only`]). Names are reused (an owner renamed or deleted, then
+    /// registered again by someone else); the numbers never are. A warning, never a refusal at
+    /// login. `key` is its id, `environment` and `path` empty, `detail` the claim to add.
+    IdentityByName,
     /// Its value stops working outside roll within two weeks (a credential a vendor ends by
     /// itself, such as a GitLab token, that roll hasn't rotated by then), or a SaaS rotator's
     /// registered credential does (`credential_expires_at`; `key` its name, `environment` empty).
@@ -123,7 +133,7 @@ impl Issue {
     pub fn level(self) -> Level {
         match self {
             Issue::Leaked | Issue::DecoyUsed => Level::Critical,
-            Issue::Expired | Issue::Missing | Issue::Exposed | Issue::Public => Level::Serious,
+            Issue::Expired | Issue::Missing | Issue::Exposed | Issue::Public | Issue::SyncStopped => Level::Serious,
             _ => Level::Warning,
         }
     }
@@ -581,6 +591,19 @@ impl Secrets {
                 out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail, owner: None, decoy: None, leak: None, dismissed: None });
             }
         }
+        // Syncs whose maker may no longer push them (their last push said so).
+        let stopped: Vec<(String, String, String, String, String)> = self.db.read(|c| {
+            c.query(
+                "SELECT e.slug, s.path, s.id, s.kind, s.error FROM syncs s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.project_id = ? AND s.status = 'error' AND s.error LIKE '%make the sync again%' ORDER BY s.id",
+                [project],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+        })?;
+        for (env, path, id, kind, why) in stopped {
+            if caller.allows(Action::Read, &Scope::at(project, &env, &path)) {
+                out.push(Finding { issue: Issue::SyncStopped, environment: env, path, key: id, detail: format!("{kind} sync stopped: {why}"), owner: None, decoy: None, leak: None, dismissed: None });
+            }
+        }
         // Syncs that keep a cloud key where they could sign in without one.
         let all: Vec<(String, String, String, String, String)> = self.db.read(|c| {
             c.query("SELECT e.slug, s.path, s.id, s.kind, s.target FROM syncs s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.project_id = ? ORDER BY s.id", [project], |r| {
@@ -602,6 +625,9 @@ impl Secrets {
         if caller.allows(Action::Read, &Scope::whole(project)) {
             for (id, detail) in self.refused_identities(project)? {
                 out.push(Finding { issue: Issue::IdentityRefused, environment: String::new(), path: String::new(), key: id, detail, owner: None, decoy: None, leak: None, dismissed: None });
+            }
+            for (id, detail) in self.identities_by_name(project)? {
+                out.push(Finding { issue: Issue::IdentityByName, environment: String::new(), path: String::new(), key: id, detail, owner: None, decoy: None, leak: None, dismissed: None });
             }
             for (env, path, id, name) in identities {
                 out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail: format!("identity {name} made by the operator account: make it again (or set its pinned keys again) from a person's session to bind it to them"), owner: None, decoy: None, leak: None, dismissed: None });

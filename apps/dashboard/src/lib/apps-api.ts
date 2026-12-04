@@ -5,7 +5,10 @@
 
 import { operatorHeaders, withSession } from "./code-token";
 import { readDotenv } from "./dotenv";
-import { ApiError, apiHeaders, call, callPage, onApiStatus, ROLL_API } from "./roll-api";
+import { deployStatus, enc, env, PRODUCTION, qs, servicesApi, svc } from "./apps-services";
+import { ApiError, apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
+
+export { deployStatus, hostOf, instanceStateLabel, instanceTone, mainEnvironment, PRODUCTION, servicesApi, sourceLabel } from "./apps-services";
 import { followScreen, streamSse, type ScreenHandlers } from "./sse";
 
 // ── shapes (docs/apps/http-api.md) ──
@@ -404,6 +407,8 @@ export interface Service {
   source: Source;
   build: Build;
   run: Run;
+  /** The template it was made from: `mysql` is MySQL on a volume, private for good, and a link to it gives `DATABASE_URL`. */
+  template?: ServiceTemplate;
   /** The private registry login its image pulls with (the password is never returned). */
   registry: { server: string; username: string } | null;
   /** A private Git repository's login, bound to the source URL's host (the password is never returned). */
@@ -426,6 +431,8 @@ export interface ProjectImport {
     string,
     {
       source: { kind: "repo"; repo: string; root: string | null } | { kind: "git"; url: string; root: string | null } | { kind: "image"; image: string } | { kind: "upload"; root: string };
+      /** `[apps.<name>] template`: made with it (its image is `source`). */
+      template?: ServiceTemplate | null;
       branch: string | null;
       run: Partial<Run>;
       /** Its `[apps.<name>.build]`: builder (and a buildpacks one's images), dockerfile, target (a stage), install, build, start, output. */
@@ -445,10 +452,15 @@ export interface ProjectImport {
   databases: Record<string, { kind: "postgres" | "redis" | "bucket" | "stream" | "nosql" | "search" }>;
 }
 
+/** A database roll runs as a service (docs/apps/README.md, "MySQL"). */
+export type ServiceTemplate = "mysql";
+
 export interface NewService {
   project: string;
   name: string;
   source: Source;
+  /** Its image, run settings and generated, sealed variables filled in (what the request gives wins). */
+  template?: ServiceTemplate;
   build?: Partial<Build>;
   run?: Partial<Run>;
   /** Production's variables, set before its first deploy. */
@@ -2081,15 +2093,7 @@ export interface Job {
 
 // ── routes ──
 
-export const PRODUCTION = "production";
-
-const enc = encodeURIComponent;
-const svc = (id: string) => `/v1/apps/services/${enc(id)}`;
-const env = (id: string, e: string) => `${svc(id)}/environments/${enc(e)}`;
 const dep = (id: string, e: string, d: string) => `${env(id, e)}/deploys/${enc(d)}`;
-
-/** Services read in one answer (`GET /v1/apps/services?limit=`). */
-const SERVICES_PAGE = 200;
 
 /** Why roll apps refused, where a page acts on it (docs/apps/http-api.md, "Error codes": the
  *  same list, and apps-control's `Code`). A refusal with none says all it has in its status. */
@@ -2129,11 +2133,6 @@ function refusal(res: Response, data: { error?: string; code?: unknown } | null)
   return new ApiError(data?.error ?? `${res.status} ${res.statusText}`.trim(), res.status, typeof data?.code === "string" ? data.code : undefined);
 }
 
-function qs(q: Record<string, string | number | boolean | undefined>) {
-  const p = Object.entries(q).filter(([, v]) => v !== undefined && v !== false);
-  return p.length ? `?${p.map(([k, v]) => `${k}=${enc(v === true ? "1" : String(v))}`).join("&")}` : "";
-}
-
 export interface LogQuery {
   tail?: number;
   /** Runtime logs only: unix ms. */
@@ -2141,6 +2140,7 @@ export interface LogQuery {
 }
 
 export const appsApi = {
+  ...servicesApi,
   overview: () => call<Overview>("GET", "/v1/apps"),
   plan: (req: PlanRequest) => call<Plan>("POST", "/v1/apps/plan", req),
   quote: (run: Partial<Run>) => call<Quote>("POST", "/v1/apps/quote", { run }),
@@ -2173,20 +2173,6 @@ export const appsApi = {
   /** A roll.toml or Compose file read as a project (nothing made). */
   importProject: (file: ImportFile | { repo: string; revision?: string } | { git: string; branch?: string }) => call<ProjectImport>("POST", "/v1/apps/import", file),
 
-  /** Every service (a project's, or all of them), read a page at a time: no one answer holds
-   *  them all. The next page starts where roll says (`X-Roll-Next-After`), never where this
-   *  one's rows end (a scoped token's pages hold only the services it reads). */
-  services: async (project?: string) => {
-    const all: Service[] = [];
-    for (let after: string | undefined; ; ) {
-      const { page, next } = await callPage<Service[]>(`/v1/apps/services${qs({ project, limit: SERVICES_PAGE, after })}`);
-      all.push(...page);
-      // A roll from before it said where the next page starts ends on a short page.
-      const follows = next ?? (page.length === SERVICES_PAGE ? page[page.length - 1].id : undefined);
-      if (!follows || follows === after) return all;
-      after = follows;
-    }
-  },
   /** Makes the service and places its card; a repo or an image source deploys to production at once. */
   create: (body: NewService) => call<Service>("POST", "/v1/apps/services", body),
   service: (id: string) => call<Service>("GET", svc(id)),
@@ -2211,8 +2197,6 @@ export const appsApi = {
   activity: (id: string, all = false, before?: number) => call<AppEvent[]>("GET", `${svc(id)}/activity${qs({ all: all || undefined, before })}`),
   /** A project's audit log: its own changes and every service's, newest first. */
   projectActivity: (project: string, q: ProjectActivityQuery = {}) => call<AppEvent[]>("GET", `/v1/apps/projects/${enc(project)}/activity${qs(q)}`),
-  link: (id: string, kind: LinkKind, ref: string, prefix?: string) =>
-    call<Link>("PUT", `${svc(id)}/links/${kind}/${enc(ref)}`, prefix ? { prefix } : {}),
   unlink: (id: string, kind: LinkKind, ref: string) => call<null>("DELETE", `${svc(id)}/links/${kind}/${enc(ref)}`),
   /** A new credential for the link, its environments redeployed with it; the old one is revoked once nothing runs with it. */
   rotateLink: (id: string, kind: LinkKind, ref: string, environment?: string) =>
@@ -2436,7 +2420,6 @@ export const appsApi = {
   /** The environment's merged profile (`run.profiling`): one deployment's, or all. */
   profiles: (id: string, e: string, type: ProfileType = "cpu", minutes = 60, deployment?: string) => call<Profiles>("GET", `${env(id, e)}/profiles${qs({ type, minutes, deployment })}`),
   trace: (id: string, e: string, trace: string) => call<{ trace: string; spans: Span[] }>("GET", `${env(id, e)}/traces/${enc(trace)}`),
-  usage: (id: string, e: string, days = 30) => call<Usage>("GET", `${env(id, e)}/usage${qs({ days })}`),
 
   runs: (id: string, e: string) => call<CronRun[]>("GET", `${env(id, e)}/runs`),
   runNow: (id: string, e: string) => call<CronRun>("POST", `${env(id, e)}/runs`),
@@ -2597,19 +2580,6 @@ export function followLog(
 
 export type Tone = "busy" | "ok" | "error" | "muted";
 
-const DEPLOY: Record<DeployStatus, { label: string; tone: Tone }> = {
-  queued: { label: "Queued", tone: "busy" },
-  building: { label: "Building", tone: "busy" },
-  deploying: { label: "Deploying", tone: "busy" },
-  active: { label: "Active", tone: "ok" },
-  inactive: { label: "Inactive", tone: "muted" },
-  failed: { label: "Failed", tone: "error" },
-  canceled: { label: "Canceled", tone: "muted" },
-  superseded: { label: "Superseded", tone: "muted" },
-  removed: { label: "Removed", tone: "muted" },
-  ready: { label: "Ready, no traffic", tone: "muted" },
-};
-
 /** A deployment's own URL (`<id>--<slug>`), from its environment's: a web service's built deployment runs there, whatever is live. */
 export function deploymentUrl(envUrl: string | null | undefined, deployment: string): string | null {
   if (!envUrl) return null;
@@ -2621,8 +2591,6 @@ export function deploymentUrl(envUrl: string | null | undefined, deployment: str
     return null;
   }
 }
-
-export const deployStatus = (s: DeployStatus) => DEPLOY[s];
 
 const STEP_LABEL: Record<string, string> = { build: "Build", release_wait: "Waiting for release", pre_deploy: "Pre-deploy", rollout: "Rollout", live: "Live", failed: "Failed" };
 
@@ -2650,36 +2618,7 @@ const RUN: Record<RunStatus, { label: string; tone: Tone }> = {
 export const runStatus = (s: RunStatus) => RUN[s];
 
 /** Still on its way: queued, building or rolling out. */
-export const isPending = (s: DeployStatus) => DEPLOY[s].tone === "busy";
-
-const INSTANCE: Record<InstanceState, string> = {
-  none: "Not deployed",
-  stopped: "Asleep",
-  suspended: "Suspended",
-  waking: "Waking",
-  running: "Running",
-  crashed: "Crashed",
-  deploying: "Deploying…",
-};
-
-export const instanceStateLabel = (s: InstanceState) => INSTANCE[s];
-
-/** The canvas's state for an instance state: busy ones are `starting` (the accent), asleep is `idle`. */
-export function instanceTone(s: InstanceState): "online" | "starting" | "idle" | "failed" {
-  switch (s) {
-    case "running":
-      return "online";
-    case "waking":
-    case "deploying":
-      return "starting";
-    case "crashed":
-      return "failed";
-    case "stopped":
-    case "suspended":
-    case "none":
-      return "idle";
-  }
-}
+export const isPending = (s: DeployStatus) => deployStatus(s).tone === "busy";
 
 export const TRIGGER_LABEL: Record<DeployTrigger, string> = {
   push: "Push",
@@ -2689,19 +2628,6 @@ export const TRIGGER_LABEL: Record<DeployTrigger, string> = {
   api: "API",
   settings: "Redeploy",
   promote: "Promote",
-};
-
-/** The environment a service's card and page show first: production, else the oldest. */
-export const mainEnvironment = (s: Pick<Service, "environments">) =>
-  s.environments.find((e) => e.name === PRODUCTION) ?? s.environments[0] ?? null;
-
-export const hostOf = (url: string | null | undefined) => {
-  if (!url) return "";
-  try {
-    return new URL(url).host;
-  } catch {
-    return url;
-  }
 };
 
 export const shortSha = (sha: string | null | undefined) => (sha ? sha.slice(0, 7) : "");
@@ -2773,19 +2699,6 @@ export function readProvenance(envelope: ProvenanceEnvelope): Provenance | null 
     finishedOn: text(obj(run.metadata).finishedOn),
     signatures: envelope.signatures?.length ?? 0,
   };
-}
-
-export function sourceLabel(s: Source) {
-  switch (s.kind) {
-    case "repo":
-      return s.root ? `${s.repo} · ${s.root}` : s.repo;
-    case "image":
-      return s.image;
-    case "upload":
-      return "roll up";
-    case "git":
-      return s.root ? `${s.url} · ${s.root}` : s.url;
-  }
 }
 
 /** `412 ms`, `3.2 s`, `2m 10s`. */

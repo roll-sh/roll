@@ -345,7 +345,7 @@ impl Access {
             self.web_url(),
             a.id,
         );
-        for u in who.iter().take(20) {
+        for u in who.iter().take(crate::MAX_DECIDERS_MAILED) {
             self.tell(Some(u), None, subject.clone(), text.clone());
         }
     }

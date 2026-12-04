@@ -1,6 +1,7 @@
 import { Hand } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { accessApi, approvableTogether, approvalWhere, productName, RISKY, type Approval } from "@/lib/access-api";
+import type { Approval } from "@/lib/access-api";
+import { approvableTogether, approvalsApi, approvalWhere, askedBecause, productName, RISKY } from "@/lib/access-approvals";
 import { Link } from "../link";
 import { usePending } from "./use-access";
 
@@ -92,7 +93,7 @@ function Together({ group, onDecided }: { group: { grant_name: string; ids: stri
     const errors: string[] = [];
     for (const id of group.ids) {
       try {
-        await accessApi.approve(id);
+        await approvalsApi.approve(id);
         done.push(id);
       } catch (e) {
         errors.push(e instanceof Error ? e.message : String(e));
@@ -125,7 +126,7 @@ function Waiting({ a, onDecided }: { a: Approval; onDecided: () => void }) {
     setBusy(true);
     setError(null);
     try {
-      await (approve ? accessApi.approve(a.id) : accessApi.deny(a.id));
+      await (approve ? approvalsApi.approve(a.id) : approvalsApi.deny(a.id));
       onDecided();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -146,6 +147,7 @@ function Waiting({ a, onDecided }: { a: Approval; onDecided: () => void }) {
         {a.resource ?? `${a.method} ${a.route}`}
         {where && ` · ${where}`}
       </p>
+      {a.asked_because && <p className="truncate text-[11px] text-subtle">{askedBecause(a.asked_because.kind)}</p>}
       <div className="flex items-center gap-1.5">
         {review ? (
           <Link href={`/dashboard/access/approvals?id=${encodeURIComponent(a.id)}`} className="rounded-md border border-fg/30 px-2 py-0.5 text-fg hover:border-fg/60">

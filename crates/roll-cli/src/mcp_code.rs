@@ -1,6 +1,6 @@
 //! `roll mcp export|plan|apply`: the MCP gateway as a file (docs/mcp.md, "As code"). One JSON (or
-//! TOML) file describes upstreams, their pins, curation, argument constraints, hooks and
-//! recording. `plan` reads what roll has and prints what `apply` would change; `apply` makes those
+//! TOML) file describes upstreams, their pins, curation, argument constraints, hooks,
+//! recording and masking. `plan` reads what roll has and prints what `apply` would change; `apply` makes those
 //! changes through the gateway's own routes, one by one, and stops at the first refusal.
 //!
 //! What was decided (docs/mcp.md, "As code"): a pin names the hash a person reviewed, and nothing
@@ -27,7 +27,7 @@ pub struct Gateway {
 }
 
 /// One upstream. A section left out (`limits`, `tools`, `prompts`, `resources`, `hook`,
-/// `recording`, `stdio`, `credential`) is left as roll has it; one that's there is made so.
+/// `recording`, `mask`, `stdio`, `credential`) is left as roll has it; one that's there is made so.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpstreamSpec {
@@ -72,6 +72,10 @@ pub struct UpstreamSpec {
     /// `{retention_days}`, or `null` for none.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub recording: Option<Option<RecordingSpec>>,
+    /// The kinds of sensitive data masked in its answers (`card`, `iban`, `email`, `ssn`,
+    /// `national_id`); `[]` for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<Vec<String>>,
     /// Remove it (with `--yes`): nothing else removes an upstream.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removed: bool,
@@ -623,6 +627,14 @@ fn plan_existing(spec: &UpstreamSpec, view: &Value, p: &mut Planned) {
         (Some(None), Some(_)) => p.steps.push(Step { said: format!("stop recording {}'s calls (what was kept stays until it expires)", line(name)), run: Run::Call { method: Method::DELETE, path: format!("{}/recording", at(&id)), body: None } }),
         _ => {}
     }
+    if let Some(mask) = &spec.mask {
+        let wanted: BTreeSet<&str> = mask.iter().map(String::as_str).collect();
+        let now: BTreeSet<&str> = view["mask"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if wanted != now {
+            let said = if wanted.is_empty() { format!("mask nothing in {}'s answers", line(name)) } else { format!("mask {} in {}'s answers", line(&mask.join(", ")), line(name)) };
+            p.steps.push(Step { said, run: Run::Call { method: Method::PATCH, path: at(&id), body: Some(json!({ "mask": wanted })) } });
+        }
+    }
 }
 
 /// What roll has: every upstream the caller reaches, by name.
@@ -674,7 +686,7 @@ fn print_plan(plans: &[Planned], others: &[String]) {
             any = true;
         }
         if p.new && p.refused.is_empty() {
-            println!("  (then {}'s pins, curation, hook and recording, as the file says: checked once it's registered)", line(&p.name));
+            println!("  (then {}'s pins, curation, hook, recording and mask, as the file says: checked once it's registered)", line(&p.name));
         }
         for n in &p.notes {
             println!("  note: {n}");
@@ -866,6 +878,7 @@ fn exported(view: &Value) -> UpstreamSpec {
         resources: Some(items("resources")),
         hook: Some(view["hook"]["origin"].as_str().map(|o| HookSpec { url: o.to_string() })),
         recording: Some(view["recording"]["retention_days"].as_u64().map(|d| RecordingSpec { retention_days: d })),
+        mask: Some(view["mask"].as_array().into_iter().flatten().filter_map(text).collect()),
         removed: false,
     }
 }

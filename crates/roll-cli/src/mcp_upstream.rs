@@ -81,6 +81,20 @@ pub enum Upstream {
         #[arg(long)]
         off: bool,
     },
+    /// The kinds of sensitive data roll masks in the upstream's answers before its hook, its
+    /// recording or a model reads them (docs/mcp.md, "Sensitive data in the gateway"): `card`,
+    /// `iban`, `email`, `ssn`, `national_id`. Every kind is still found, counted and marked
+    /// private, masked or not. Without a flag, what it masks.
+    Mask {
+        /// Its id (mcpu_…) or name.
+        upstream: String,
+        /// The kinds to mask, comma-separated (replacing what it masked).
+        #[arg(long, value_delimiter = ',', conflicts_with = "off")]
+        kinds: Vec<String>,
+        /// Mask nothing.
+        #[arg(long)]
+        off: bool,
+    },
     /// The upstream's recorded calls (docs/mcp.md, "Recording an upstream's calls"): who called
     /// what and how it went, newest first. `--show REC` prints one record with what it sent and
     /// what it answered (reading it takes `reveal`, and is audited). `--on` records its calls from
@@ -522,6 +536,12 @@ fn print_row(r: &Row<'_>, say: &dyn Fn(String)) {
     }
 }
 
+/// The kinds an upstream masks, as a list for a line, or `None` when it masks none.
+fn mask_text(mask: &Value) -> Option<String> {
+    let kinds: Vec<String> = mask.as_array()?.iter().map(cell).collect();
+    (!kinds.is_empty()).then(|| kinds.join(", "))
+}
+
 /// An upstream's limits in words.
 fn limits_text(l: &Value) -> String {
     let said: Vec<String> = [("calls_per_minute", "in all"), ("per_caller_per_minute", "from each caller")].into_iter().filter_map(|(k, whose)| Some(format!("{} calls a minute {whose}", l[k].as_u64()?))).collect();
@@ -575,6 +595,9 @@ fn print_upstream(d: &Value) {
     }
     if let Some(r) = d["recording"].as_object() {
         println!("recording: its calls, kept {} days", cell(&r["retention_days"]));
+    }
+    if let Some(kinds) = mask_text(&d["mask"]) {
+        println!("mask: {kinds} in its answers");
     }
     if d["stats"].is_object() {
         print_stats(&d["stats"]);
@@ -1113,6 +1136,21 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
             if let Some(secret) = secret {
                 // A secret roll made, shown this once: verify each request's webhook-signature with it.
                 println!("signing secret (shown once; requests carry webhook-id, webhook-timestamp and webhook-signature): {}", line(&secret));
+            }
+        }
+        Upstream::Mask { upstream, kinds, off } => {
+            let up = match (kinds.is_empty(), off) {
+                (false, _) => api.call(reqwest::Method::PATCH, &at(&upstream), Some(json!({ "mask": kinds }))).await?,
+                (true, true) => api.call(reqwest::Method::PATCH, &at(&upstream), Some(json!({ "mask": null }))).await?,
+                (true, false) => find(api, &upstream).await?,
+            };
+            if json_out {
+                println!("{}", json_text(&json!({ "upstream": up["id"], "name": up["name"], "mask": up["mask"] })));
+                return Ok(());
+            }
+            match mask_text(&up["mask"]) {
+                Some(kinds) => println!("{}: masks {kinds} in its answers (every kind is still found and marked private)", cell(&up["name"])),
+                None => println!("{}: masks nothing (sensitive data in its answers is found and marked private, and left as it is)", cell(&up["name"])),
             }
         }
         Upstream::Recordings { upstream, show, on, retention_days, off, limit } => recordings(api, json_out, &upstream, show, (on || retention_days.is_some(), retention_days, off), limit).await?,

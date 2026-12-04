@@ -1,7 +1,7 @@
 import { Bell, Hand } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ELEVATION_REACH_APPROVER } from "@/lib/workspace-elevation";
-import { accessApi, accessRequest, clientChange, elevationRequest, approversText, parseApprovers, approvalWhere, deciderName, forLabel, gateProgress, productName, rememberChoices, RISKY, rememberable, wholeEnvironment, type Approval, type ChatTarget, type FactorProof, type Remember } from "@/lib/access-api";
+import { accessApi, accessRequest, clientChange, elevationRequest, approversText, parseApprovers, approvalWhere, askedBecauseText, deciderName, forLabel, gateProgress, productName, rememberChoices, RISKY, rememberable, wholeEnvironment, type Approval, type ChatTarget, type FactorProof, type Remember } from "@/lib/access-api";
 import { credentialJSON, passkeyProblem, requestOptions } from "@/lib/webauthn";
 import { createIntegrationsApi, type ChatInstall } from "@/lib/integrations-api";
 import { call } from "@/lib/roll-api";
@@ -55,8 +55,11 @@ export function Approvals({ focus }: { focus?: string }) {
               {decided.map((a) => (
                 <li key={a.id} className="flex items-center gap-3 px-5 py-2.5 text-[12px]">
                   <span className={`w-16 shrink-0 ${a.state === "denied" ? "text-danger" : a.state === "expired" ? "text-subtle" : "text-ok"}`}>{a.state}</span>
-                  <span className="min-w-0 flex-1 truncate text-muted">{a.summary}</span>
-                  <span className="shrink-0 text-subtle">
+                  <span className="min-w-0 flex-1 truncate text-muted" title={a.state === "expired" && a.reason ? a.reason : undefined}>
+                    {a.summary}
+                    {a.state === "expired" && a.reason && <span className="text-subtle"> · {a.reason}</span>}
+                  </span>
+                  <span className="max-w-[45%] shrink-0 truncate text-subtle">
                     {a.grant_name} · {relative(a.decided_at ?? a.created_at)}
                   </span>
                 </li>
@@ -119,7 +122,7 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
   return (
     <article className={`rise rounded-xl border bg-panel p-5 ${focused ? "border-accent/60" : "border-line"}`}>
       <div className="flex flex-wrap items-start gap-3">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 max-sm:basis-full">
           {changed ? (
             <>
               <p className="text-[12px] text-subtle">
@@ -159,6 +162,11 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
               <b className="font-medium text-fg">Flow guard:</b> {a.flow}. Approving lets this destination through for an hour.
             </p>
           )}
+          {a.unusual && (
+            <p className="mt-1 text-[12px] text-subtle">
+              <b className="font-medium text-fg">Unusual:</b> {a.unusual}. Approving lets it through for the rest of the day.
+            </p>
+          )}
           {changed ? (
             <p className="mt-1 text-[13px]">
               <span className="text-muted">Approve to keep the connection with the client as it is now, or deny to revoke it.</span>
@@ -182,6 +190,7 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
               {a.method} {a.route} · asked {relative(a.created_at)} · expires {relative(a.expires_at)}
             </p>
           )}
+          {a.asked_because && !changed && !elevationRequest(a) && !accessRequest(a) && !a.flow && <AskedBecause a={a} />}
           {a.fresh_factor_required && <p className="mt-1 text-[12px] text-subtle">Approving this takes your passkey, or a code from your authenticator app, for this request only.</p>}
           {gateProgress(a) && (
             <p className="mt-1 text-[12px] text-accent">
@@ -190,7 +199,7 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
             </p>
           )}
         </div>
-        <div className="flex shrink-0 gap-2">
+        <div className="flex shrink-0 flex-wrap gap-2">
           {rememberable(a) && (
             <select
               value={remember}
@@ -252,6 +261,17 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
       )}
       <ErrorNote error={error} />
     </article>
+  );
+}
+
+/** Why it asked (the rule, the policy's agents_ask, a spent quota), and the rule that did: the mail says the why in fixed words only. */
+function AskedBecause({ a }: { a: Approval }) {
+  const { because, rule } = askedBecauseText(a.asked_because!);
+  return (
+    <p className="mt-1 text-[12px] break-words text-subtle">
+      <span className="text-muted">{because}.</span>
+      {rule && <span> {rule}</span>}
+    </p>
   );
 }
 

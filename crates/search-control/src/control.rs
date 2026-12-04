@@ -27,6 +27,7 @@
 
 use crate::meter::{Meter, MeterHooks, engine_figures, index_figures, now_ms};
 use crate::pricing::{Cost, Pricing};
+pub mod app_preset;
 mod browser_keys;
 pub use browser_keys::{NewBrowserKey, Revoked};
 
@@ -663,6 +664,8 @@ pub fn spec_for(c: &SearchCluster) -> ClusterSpec {
     spec.spend_capped = crate::spend::capped_reason(c);
     // What node-wide fairness and the crawler's site limits count by: its tenant.
     spec.owner = c.tenant();
+    // Merge fairness's top level: the person it counts toward, so one person's projects share.
+    spec.payer = c.counted_toward().map(str::to_string);
     // Only until its first load has marked what it inherited: a branch made before marking
     // existed, or one already marked, runs its jobs as its own.
     spec.branch_of = c.parent_id.clone().filter(|_| c.inherit_pending);

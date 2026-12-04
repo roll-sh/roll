@@ -528,17 +528,21 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Enforce the Content-Security-Policy.** It's reported now (#1784), with no violation on the
-   main pages. Before switching `content-security-policy-report-only` to enforcing, drive what the
-   first pass didn't: Redis's data browser (it fetches a database's REST URL), previews' replay
-   frame, a public share, sign-in's OAuth hops, and `vite dev` (its own inline scripts may need the
-   policy off there).
-2. **What else every page carries**, now that motion is gone: by source over Home's first load,
-   React's DOM (202 KiB minified), Base UI (79), the router (58) and seroval (23, hydration) are the
-   framework. What's ours: `access-api` (24), `agents-api` (21) and `apps-api` (21) whole for a
-   call or two each, the agents client's automations, Linear and integrations clients (12), and
-   `search-api`'s relevance tooling (`search-analytics` → `search-relevance`, 5; waits on #1683,
-   which edits those files). Measure with `tools/srctop.cjs` and `tools/srcdiff.cjs`.
+1. **What blocks the main thread while a page starts.** At rest it's done (below); what's left
+   is load. Today's work took 100 KiB minified off every page (839 → 739; Home 958 → 850), but
+   bytes are only half of it: what a person feels is the time before the first click answers. Measure the long tasks (`PerformanceObserver`
+   `longtask`, Chromium at 4× CPU slowdown) from navigation to idle on Home, a product page and the
+   agents popup's first open, name the code in each (a profile's bottom-up view), and cut the
+   largest: work that could wait for idle, a store built twice, a list rendered whole.
+2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
+   `workspace-resources` lists clusters through `searchApi` (7 KiB) and brings its relevance
+   tooling (`search-analytics` → `search-relevance`, 5). Same split as `storage-buckets.ts`; add the
+   file to `SHELL_PARTS_ONLY`.
+3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+   decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
+   `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
+   the three marks shown are 5 of it, and the file is generated). Measure with `tools/srctop.cjs`
+   over the chunks the manifest says the shell and Home load (`review-1204/closure.mjs`).
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
@@ -681,6 +685,54 @@ Looked at and fixed on 2026-12-02:
   and "<$0.0001" on the cluster's page; the shared `formatUsd` says "<$0.0001" for anything under
   four places now, everywhere. The cluster list's id line wraps on a phone, and the cluster's
   Quickstart `<pre>`, which scrolls sideways, takes focus so a keyboard can scroll it (#1786).
+- The access client was on every page for the shell's waiting approvals and elevations: a bundle
+  keeps a module whole, so their seven calls brought all 27 KiB of `access-api.ts`. They're
+  `access-approvals.ts` now (re-exported from `access-api`), and Home's "Connect an agent" loads its
+  choices with the client on the first hover or open. Every page is 25 KiB minified lighter (10
+  gzipped), Home 33 (12); the shell-imports test covers Home too and names the access client.
+- The apps client was on every page too, for the services and usage the sidebar, Home and the
+  canvas list (`workspace-resources.ts`) and the link a staged card makes on Deploy: those three
+  calls and the cards' labels are `apps-services.ts` now (re-exported from `apps-api`, and still in
+  `appsApi`). 22 KiB minified less on every page (7 gzipped); the shell-imports test names the apps
+  client as well.
+- `workspace-resources.ts` lists every product's resources for the sidebar, Home and the canvas,
+  so it brought storage's, NoSQL's, Redis's and the MCP gateway's clients whole for a list, a
+  create and a usage each. Those calls are `storage-buckets.ts`, `nosql-databases.ts`,
+  `redis-databases.ts` and `mcp-upstreams.ts` (re-exported, and still in each client's object).
+  33 KiB minified less on every page (11 gzipped): since the morning, 839 → 759 KiB on every page
+  and 958 → 870 on Home. The shell-imports test reads the clients from one list, `WHOLE_CLIENTS`.
+- The sidebar carried a project's whole elevation panel (its request sheet and policy form) for
+  two small notes, and the shell the whole accounts client for who's signed in and the re-auth
+  dialog. The notes are `elevation-notes.tsx`; the session store, `useSession` and signing out are
+  `accounts-session.ts`; the re-auth dialog loads the client when a change first asks for a proof.
+  20 KiB minified less on every page (7 gzipped): 739 KiB on every page, 850 on Home. The list is
+  `SHELL_PARTS_ONLY` now (it holds the elevation panel too).
+- The Content-Security-Policy is enforced (it was reported since #1784; `ROLL_DASHBOARD_CSP=report-only`
+  steps back, read per request), with `frame-ancestors 'none'` in it. Previews' session replays
+  were the one thing it would have broken: their frame loaded the preview's stylesheets and fonts
+  by URL. Since #1797 a replay carries its styles and fonts inline, and a note's replay plays
+  styled under the enforced policy (a recording stubbed in the browser: its `<style>` rules, a
+  `data:` font, an `https:` picture). The 26 page runs, the extra pages (Redis's data browser,
+  OAuth consent, sign-in, shares, a blob, the previews tab) and the replay showed no violation
+  against the server enforcing it. The player's own `<base>` is refused by `base-uri 'self'`
+  (one console line per replay; the player makes every URL absolute itself, so nothing changes).
+- The end-of-phase look (2026-12-04, a rolld from main at #1788 with today's access, MCP gateway,
+  previews and secrets UI): the sweep at 390 and 1440 px and axe in both themes over 30 pages found
+  nothing new. The MCP connect panel gave Claude Code all 680 tools (~93k tokens of an agent's
+  context) by default, against what the user asked for on 2026-11-30 ("we need search tools"); the
+  MCP thread is making every client start in search mode (feat/mcp-connect-search). A test now
+  runs start.ts's middleware: every answer refuses framing, a page holds to its enforced policy.
+- Every tab kept a core busy for nothing: the Horizon mark queued its next frame whatever it
+  showed, so each one on a page (the sidebar's, Home's prompt) redrew 60 times a second forever,
+  solid, still and offscreen; DotField did the same behind heroes and empty states, and a chart
+  that isn't live (queue depth, connections) after it had eased to its data. They stop once
+  still now and wake on what changes them (a state, the pointer near, a click, new samples, a
+  resize, a theme switch), and the mark and the field wait offscreen (#1814). Main-thread time
+  over 10 s at rest: Home 966 → 6 ms, storage 581 → 25, a project 1,048 → 34, tasks 1,471 → 138,
+  queues 3,009 → 1,157 (its live rates chart pulses its newest point on purpose). The globe
+  (`RollMark`) keeps breathing at rest, by design, and already waits offscreen.
+- With #1810 and previews' #1812 on main, a note's replay plays styled under the enforced policy
+  with nothing in the console.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

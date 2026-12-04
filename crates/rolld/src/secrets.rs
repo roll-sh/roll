@@ -147,6 +147,11 @@ impl Api {
         let _ = self.0.set(router);
     }
 
+    /// Where every product's routes (no gate) will be, for another of rolld's callers.
+    pub fn routes(&self) -> Arc<OnceLock<axum::Router>> {
+        self.0.clone()
+    }
+
     /// The same routes behind rolld's gate, set once rolld has built it.
     pub fn set_gated(&self, router: axum::Router) {
         let _ = self.1.set(router);
@@ -171,7 +176,30 @@ impl Api {
             A::Grant(id) => request(&self.1, Method::POST, path, "application/json", content, |e| {
                 e.insert(roll_auth::ActAs(id.as_str().into()));
             })?,
+            // An agent's: held by the policy's agent rules as its own call would be, and never
+            // waiting on a person (nobody is asked mid-rollback: `unattended`).
+            A::Agent(id) => request(&self.1, Method::POST, path, "application/json", content, |e| {
+                e.insert(roll_auth::ActAs(id.as_str().into()));
+                e.insert(roll_access::evaluate::McpCall {
+                    tool: "apps_rollback".into(),
+                    args: std::sync::Arc::new(serde_json::json!({ "restore": path })),
+                    ip: None,
+                    elicits: false,
+                    client: None,
+                    connection: None,
+                    quiet: false,
+                    unattended: true,
+                    egress: false,
+                });
+            })?,
         };
+        answer(router, req).await
+    }
+
+    /// `method path` as the operator, on the routes as they are (roll's own work): its status and
+    /// JSON answer, whatever the status. For async callers (roll apps' layer cache).
+    pub(crate) async fn call_async(&self, method: Method, path: &str, body: Option<Json>) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
+        let (router, req) = request(&self.0, method, path, "application/json", body.map_or(Body::empty(), |b| Body::from(b.to_string())), roll_own)?;
         answer(router, req).await
     }
 

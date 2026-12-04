@@ -966,15 +966,19 @@ pub enum Acting {
     Person(String),
     /// A roll-access grant (`tok_…`), as its rules are.
     Grant(String),
+    /// A grant's agent: asked through roll's MCP server (`roll_auth::AgentCall`), so the policy's
+    /// agent rules hold what's done for it too, as they held the request.
+    Agent(String),
 }
 
 impl Acting {
-    /// As it's kept: `operator`, `usr_…`, `token:tok_…`.
+    /// As it's kept: `operator`, `usr_…`, `token:tok_…`, `agent:tok_…`.
     pub fn as_kept(&self) -> String {
         match self {
             Acting::Operator => "operator".into(),
             Acting::Person(u) => u.clone(),
             Acting::Grant(g) => format!("token:{g}"),
+            Acting::Agent(g) => format!("agent:{g}"),
         }
     }
 
@@ -982,6 +986,7 @@ impl Acting {
         match s {
             "operator" => Some(Acting::Operator),
             u if u.starts_with("usr_") => Some(Acting::Person(u.into())),
+            a if a.starts_with("agent:") => a.strip_prefix("agent:").map(|g| Acting::Agent(g.into())),
             t => t.strip_prefix("token:").map(|g| Acting::Grant(g.into())),
         }
     }

@@ -65,9 +65,13 @@ pub trait Fetch {
 /// identity of theirs names one tenant in its subject, literally, or anyone's job could log in as
 /// it. (issuer, subject prefix, whether the tenant is `owner/name`, the shape to show.) A prefix of
 /// "" means the whole subject is literal (Google's `sub` is an account's number).
-/// GitHub Actions' issuer.
-const GITHUB_ACTIONS: &str = "https://token.actions.githubusercontent.com";
-
+///
+/// Each is shared because one issuer URL signs every tenant's jobs: GitHub Actions' signs every
+/// repository's workflows, GitLab.com's every project's pipelines on gitlab.com, Terraform Cloud's
+/// (app.terraform.io) every organization's runs, Buildkite's every organization's agents, and
+/// Google's every account's ID tokens. Issuers one per organization or workspace, but shared by
+/// everything in it (Azure Pipelines, Entra, CircleCI, Bitbucket Pipelines), are in
+/// [`open_to_others`].
 pub const SHARED: &[(&str, &str, bool, &str)] = &[
     (GITHUB_ACTIONS, "repo:", true, "repo:<owner>/<repo>:… (GitHub Actions' sub)"),
     ("https://gitlab.com", "project_path:", true, "project_path:<group>/<project>:… (GitLab CI's sub)"),
@@ -75,6 +79,9 @@ pub const SHARED: &[(&str, &str, bool, &str)] = &[
     ("https://agent.buildkite.com", "organization:", false, "organization:<org>:… (Buildkite's sub)"),
     ("https://accounts.google.com", "", false, "the service account's numeric id, exactly (Google's sub)"),
 ];
+
+/// GitHub Actions' issuer.
+const GITHUB_ACTIONS: &str = "https://token.actions.githubusercontent.com";
 
 /// Whether `subject` names one tenant of a shared issuer literally.
 pub fn pinned(subject: &str, prefix: &str, owner_name: bool) -> bool {
@@ -95,6 +102,16 @@ const ENTRA: (&str, &str) = ("https://login.microsoftonline.com/", "/v2.0");
 /// Entra's v1.0 issuer (`https://sts.windows.net/<tenant>/`): an Azure VM's managed identity's
 /// tokens from IMDS, for every app and identity in the tenant too.
 const ENTRA_V1: &str = "https://sts.windows.net/";
+/// CircleCI's issuer: one per organization (`https://oidc.circleci.com/org/<organization id>`),
+/// signing for every project in it. Its `sub` is `org/<org id>/project/<project id>/user/<user
+/// id>[/vcs-origin/…/vcs-ref/…]`, or `org:<org id>:project:<project id>:user:…` in its v3 tokens,
+/// so an identity names one project there.
+const CIRCLECI: &str = "https://oidc.circleci.com/org/";
+/// Bitbucket Pipelines' issuer: one per workspace
+/// (`https://api.bitbucket.org/2.0/workspaces/<workspace>/pipelines-config/identity/oidc`), signing
+/// for every repository in it. Its `sub` is `{<repository uuid>}[:{<environment uuid>}]:{<step
+/// uuid>}`, so an identity names one repository's UUID first (`{…}:*`, AWS's per-repository rule).
+const BITBUCKET: (&str, &str) = ("https://api.bitbucket.org/2.0/workspaces/", "/pipelines-config/identity/oidc");
 
 /// Why an identity for `issuer` with `subject` would let other tenants in, if it would: a shared
 /// issuer's subject must name one tenant literally. Not optional: every identity is checked.
@@ -103,27 +120,63 @@ const ENTRA_V1: &str = "https://sts.windows.net/";
 /// pipeline, any app. So the subject names one pipeline or service connection (`p://` or `sc://`
 /// with an organization, a project and a name), or one Entra subject exactly.
 pub fn open_to_others(issuer: &str, subject: &str) -> Option<&'static str> {
-    // As a token's `iss` is compared (trailing slashes trimmed, `verify`), so a spelling of a
-    // shared issuer that verifies its tokens is that issuer here too: `…githubusercontent.com/`,
-    // `…/v2.0/`, and Google's scheme-less `accounts.google.com`, which its ID tokens also carry.
-    let issuer = issuer.trim().trim_end_matches('/');
-    let issuer = if issuer == "accounts.google.com" { "https://accounts.google.com" } else { issuer };
-    // GitHub's customized issuer for an enterprise (`…githubusercontent.com/<enterprise slug>`)
-    // signs for every repository in it: GitHub Actions' rule holds there too.
-    let issuer = match issuer.strip_prefix(GITHUB_ACTIONS).and_then(|r| r.strip_prefix('/')) {
-        Some(slug) if !slug.is_empty() && !slug.contains('/') => GITHUB_ACTIONS,
-        _ => issuer,
-    };
+    let issuer = canonical(issuer);
     if let Some(org) = issuer.strip_prefix(AZURE_DEVOPS) {
         let named = |prefix: &str| subject.strip_prefix(prefix).is_some_and(|r| r.splitn(3, '/').filter(|p| !p.is_empty()).count() == 3);
         let one = !org.is_empty() && !subject.contains('*') && (named("p://") || named("sc://"));
         return (!one).then_some("p://<organization>/<project>/<pipeline> or sc://<organization>/<project>/<service connection>, exactly (Azure Pipelines' sub)");
+    }
+    if issuer.strip_prefix(CIRCLECI).is_some_and(|org| !org.is_empty() && !org.contains('/')) {
+        // `org`, the org id, `project`, the project id: one project, literally, either spelling.
+        let named = |sep: char| {
+            let mut parts = subject.splitn(5, sep);
+            let mut take = || parts.next().filter(|p| !p.is_empty() && !p.contains('*'));
+            take() == Some("org") && take().is_some() && take() == Some("project") && take().is_some()
+        };
+        return (!(named('/') || named(':'))).then_some("org/<organization id>/project/<project id>/… or org:<organization id>:project:<project id>:… (CircleCI's sub)");
+    }
+    if issuer.strip_prefix(BITBUCKET.0).and_then(|r| r.strip_suffix(BITBUCKET.1)).is_some_and(|ws| !ws.is_empty() && !ws.contains('/')) {
+        let repo = subject.strip_prefix('{').and_then(|r| r.split_once('}')).filter(|(uuid, rest)| !uuid.is_empty() && !uuid.contains('*') && (rest.is_empty() || rest.starts_with(':')));
+        return repo.is_none().then_some("{<repository uuid>}:… (Bitbucket Pipelines' sub)");
     }
     let v1 = issuer.strip_prefix(ENTRA_V1).map(|t| t.trim_end_matches('/')).is_some_and(|t| !t.is_empty() && !t.contains('/'));
     if (v1 || issuer.strip_prefix(ENTRA.0).and_then(|r| r.strip_suffix(ENTRA.1)).is_some_and(|t| !t.is_empty() && !t.contains('/'))) && subject.contains('*') {
         return Some("the token's sub exactly (Microsoft Entra's: an Azure DevOps service connection's /eid1/…/sc/<organization id>/<connection id>)");
     }
     SHARED.iter().find(|(i, ..)| *i == issuer).filter(|(_, prefix, owner_name, _)| !pinned(subject, prefix, *owner_name)).map(|(.., shape)| *shape)
+}
+
+/// The issuer a spelling stands for. As a token's `iss` is compared (trailing slashes trimmed,
+/// `verify`), so a spelling of a shared issuer that verifies its tokens is that issuer here too:
+/// `…githubusercontent.com/`, `…/v2.0/`, and Google's scheme-less `accounts.google.com`, which its
+/// ID tokens also carry. GitHub's customized issuer for an enterprise
+/// (`…githubusercontent.com/<enterprise slug>`) signs for every repository in it, so it's GitHub
+/// Actions' too.
+fn canonical(issuer: &str) -> &str {
+    let issuer = issuer.trim().trim_end_matches('/');
+    let issuer = if issuer == "accounts.google.com" { "https://accounts.google.com" } else { issuer };
+    match issuer.strip_prefix(GITHUB_ACTIONS).and_then(|r| r.strip_prefix('/')) {
+        Some(slug) if !slug.is_empty() && !slug.contains('/') => GITHUB_ACTIONS,
+        _ => issuer,
+    }
+}
+
+/// The claims that pin a GitHub Actions identity to a repository by number.
+pub const GITHUB_ID_CLAIMS: [&str; 2] = ["repository_owner_id", "repository_id"];
+
+/// Whether a GitHub Actions identity trusts repositories by name only: neither its subject (a
+/// customized one, `…:repository_owner_id:<n>:…`) nor its claims pin one of
+/// [`GITHUB_ID_CLAIMS`] to a number. Names are reused (an owner renamed or deleted, then
+/// registered again by someone else, whose workflows would log in); the numbers never are. A
+/// warning for whoever reviews the identity, never a refusal: the subject already names one repo.
+pub fn github_names_only(issuer: &str, subject: &str, claims: &BTreeMap<String, String>) -> bool {
+    if canonical(issuer) != GITHUB_ACTIONS {
+        return false;
+    }
+    let number = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+    let parts: Vec<&str> = subject.split(':').collect();
+    let pinned = |key: &str| parts.windows(2).any(|w| w[0] == key && number(w[1])) || claims.iter().any(|(k, v)| k.strip_prefix('/').unwrap_or(k) == key && number(v));
+    !GITHUB_ID_CLAIMS.iter().any(|k| pinned(k))
 }
 
 /// The longest token taken.
@@ -596,8 +649,12 @@ impl Keys {
             Ok(keys) => {
                 let keys = Arc::new(keys);
                 let mut cache = self.cache.lock().unwrap();
-                if cache.len() >= MAX_CACHED {
-                    cache.clear();
+                // Full: the issuer fetched longest ago goes, not everyone's keys (a tenant with many
+                // issuers would otherwise make every login fetch again).
+                if cache.len() >= MAX_CACHED && !cache.contains_key(issuer)
+                    && let Some(oldest) = cache.iter().min_by_key(|(_, c)| c.fetched).map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest);
                 }
                 cache.insert(issuer.to_string(), Cached { keys: keys.clone(), fetched: Instant::now() });
                 self.failed.lock().unwrap().remove(issuer);
@@ -605,8 +662,10 @@ impl Keys {
             }
             Err(e) => {
                 let mut failed = self.failed.lock().unwrap();
-                if failed.len() >= MAX_CACHED {
-                    failed.clear();
+                if failed.len() >= MAX_CACHED && !failed.contains_key(issuer)
+                    && let Some(oldest) = failed.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone())
+                {
+                    failed.remove(&oldest);
                 }
                 failed.insert(issuer.to_string(), Instant::now());
                 drop(failed);
@@ -625,7 +684,13 @@ impl Keys {
     /// issuer's published keys, or with `pinned` (a JWKS) when the identity carries its own: the
     /// workload policy (RS256 or ES256, one audience, 60 s of leeway, a day's lifetime at most).
     pub fn verify(&self, get: Option<&dyn Fetch>, pinned: Option<&str>, jwt: &Jwt<'_>, issuer: &str, audience: &str, now_s: i64) -> Result<()> {
-        let policy = Policy { issuer, exact_issuer: false, audiences: &[audience], algs: &[Alg::Rs256, Alg::Es256], leeway_s: LEEWAY_S, max_lifetime_s: Some(LIFETIME_MAX_S), require_iat: false, audience_claim: "aud" };
+        self.verify_any(get, pinned, jwt, issuer, &[audience], now_s)
+    }
+
+    /// [`Keys::verify`], for a token whose `aud` holds any one of `audiences` (spellings of one
+    /// audience: an authorization server's issuer with or without its `/`, or its token endpoint).
+    pub fn verify_any(&self, get: Option<&dyn Fetch>, pinned: Option<&str>, jwt: &Jwt<'_>, issuer: &str, audiences: &[&str], now_s: i64) -> Result<()> {
+        let policy = Policy { issuer, exact_issuer: false, audiences, algs: &[Alg::Rs256, Alg::Es256], leeway_s: LEEWAY_S, max_lifetime_s: Some(LIFETIME_MAX_S), require_iat: false, audience_claim: "aud" };
         // Identities keep their issuer without a trailing `/`; Entra's v1 tokens (an Azure VM's
         // managed identity, `https://sts.windows.net/<tenant>/`) carry one. Checked before any
         // fetch, so a token from elsewhere never makes roll reach an issuer.
@@ -911,6 +976,29 @@ mod tests {
         // An enterprise's own issuer signs for all its repositories.
         assert!(open_to_others("https://token.actions.githubusercontent.com/acme-corp", "repo:*").is_some());
         assert!(open_to_others("https://token.actions.githubusercontent.com/acme-corp/", "repo:acme/web:ref:refs/heads/main").is_none());
+    }
+
+    /// CircleCI: one issuer per organization, shared by its projects; the subject names one.
+    #[test]
+    fn a_circleci_identity_names_one_project() {
+        let org = "00000000-0000-0000-0000-0000000c1c1e";
+        let iss = format!("https://oidc.circleci.com/org/{org}");
+        assert!(open_to_others(&iss, &format!("org/{org}/project/00000000-0000-0000-0000-00000000f00d/user/*")).is_none());
+        assert!(open_to_others(&iss, &format!("org:{org}:project:00000000-0000-0000-0000-00000000f00d:*")).is_none());
+        for open in [format!("org/{org}/project/*"), format!("org/{org}/*"), format!("org:{org}:project::user:x"), "*".into()] {
+            assert!(open_to_others(&iss, &open).is_some(), "{open}");
+        }
+    }
+
+    /// Bitbucket Pipelines: one issuer per workspace, shared by its repositories; the subject
+    /// starts with one repository's UUID.
+    #[test]
+    fn a_bitbucket_identity_names_one_repository() {
+        let iss = "https://api.bitbucket.org/2.0/workspaces/acme-example/pipelines-config/identity/oidc";
+        assert!(open_to_others(iss, "{00000000-0000-0000-0000-0000000b0b0b}:*").is_none());
+        for open in ["{*}:*", "*", "{00000000-0000-0000-0000-0000000b0b0b}*", "{}:*"] {
+            assert!(open_to_others(iss, open).is_some(), "{open}");
+        }
     }
 
     #[test]

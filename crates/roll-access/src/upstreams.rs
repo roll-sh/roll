@@ -184,7 +184,10 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     // kept this many days (NULL: off), since when and by whom.
     db.add_column("mcp_upstreams", "rec_days", "INTEGER")?;
     db.add_column("mcp_upstreams", "rec_at", "INTEGER")?;
-    db.add_column("mcp_upstreams", "rec_by", "TEXT")
+    db.add_column("mcp_upstreams", "rec_by", "TEXT")?;
+    // The kinds of sensitive data masked in its answers (docs/mcp.md, "Sensitive data in the
+    // gateway"), comma-separated: NULL masks none.
+    db.add_column("mcp_upstreams", "sensitive_mask", "TEXT")
 }
 
 /// How an upstream takes its callers.
@@ -390,6 +393,14 @@ pub struct Upstream {
     pub hook: Option<HookView>,
     /// Its calls recorded (docs/mcp.md, "Recording an upstream's calls"), or `None`: off.
     pub recording: Option<crate::recordings::RecordingView>,
+    /// The kinds of sensitive data masked in its answers before anyone reads them (docs/mcp.md,
+    /// "Sensitive data in the gateway"): `[]` masks none, and every kind is still found and marked.
+    #[serde(serialize_with = "kinds")]
+    pub mask: Vec<roll_auth::sensitive::Kind>,
+}
+
+fn kinds<S: serde::Serializer>(k: &[roll_auth::sensitive::Kind], s: S) -> std::result::Result<S::Ok, S::Error> {
+    s.collect_seq(k.iter().map(|k| k.as_str()))
 }
 
 /// An upstream's hook as an answer shows it: its origin (a path can hold a key, as an upstream's
@@ -436,6 +447,28 @@ pub struct HookAudit<'a> {
     pub grant_name: Option<&'a str>,
     pub user: Option<&'a str>,
     pub duration_ms: i64,
+}
+
+/// What the gateway found in one call of an upstream (docs/mcp.md, "Sensitive data in the
+/// gateway"), for its audit row ([`Access::sensitive_audit`]): kinds and counts, never a value.
+pub struct SensitiveAudit<'a> {
+    pub upstream: &'a str,
+    /// The tool, prompt or resource, by the upstream's own name.
+    pub name: &'a str,
+    pub method: &'a str,
+    /// `arguments` (what went out to the upstream) or `answer` (what came back).
+    pub found_in: &'a str,
+    /// `{kind: count}`.
+    pub counts: Value,
+    /// Strings of bytes (pictures, blobs) that weren't scanned.
+    pub unscanned: usize,
+    /// The kinds masked in it (an answer's, with masking on).
+    pub masked: Vec<&'static str>,
+    /// The call's own audit row, when one is written ([`roll_auth::AuditRow`]).
+    pub call: Option<&'a str>,
+    pub grant_id: Option<&'a str>,
+    pub grant_name: Option<&'a str>,
+    pub user: Option<&'a str>,
 }
 
 /// The operator's limits on calls of an upstream's tools (docs/mcp.md, "Limits and health"), each
@@ -849,7 +882,7 @@ fn curation_at(r: &code_sql::Row<'_>, from: usize) -> code_sql::Result<Curation>
     })
 }
 
-const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project, cred_ref, stdio, ema_connection, ema_issuer, hook_url, hook_at, hook_by, rec_days, rec_at, rec_by";
+const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project, cred_ref, stdio, ema_connection, ema_issuer, hook_url, hook_at, hook_by, rec_days, rec_at, rec_by, sensitive_mask";
 
 fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
     let header: Option<String> = r.get(3)?;
@@ -893,7 +926,14 @@ fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
             (Some(days), Some(set_at), Some(set_by)) => Some(crate::recordings::RecordingView { retention_days: days.clamp(1, i64::from(crate::recordings::RETENTION_MAX)) as u32, set_at, set_by }),
             _ => None,
         },
+        mask: r.get::<_, Option<String>>(28)?.map(|m| mask_kinds(&m)).unwrap_or_default(),
     })
+}
+
+/// The kinds a stored mask names, in [`roll_auth::sensitive::Kind::ALL`]'s order (one that doesn't
+/// read is dropped: a mask only ever narrows what's answered, so the rest still hold).
+fn mask_kinds(stored: &str) -> Vec<roll_auth::sensitive::Kind> {
+    roll_auth::sensitive::Kind::ALL.into_iter().filter(|k| stored.split(',').any(|s| s == k.as_str())).collect()
 }
 
 /// A stored limit: a row that holds something else is the strictest one, never none.
@@ -1127,6 +1167,56 @@ impl Access {
             Ok(Upstream { limits, ..up })
         })?;
         Ok(Upstream { project: self.upstream_home(id)?, ..up })
+    }
+
+    /// Set the kinds of sensitive data masked in an upstream's answers (`[]`: none), by id: the
+    /// upstream as it is then. Audited (`mcp.mask`, source `gateway`), with the kinds.
+    pub fn mask_upstream(&self, id: &str, mask: &[roll_auth::sensitive::Kind], by: &str) -> Result<Upstream> {
+        let stored = (!mask.is_empty()).then(|| mask.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(","));
+        let n = self.store.db.write(|c| Ok::<_, Error>(c.execute("UPDATE mcp_upstreams SET sensitive_mask = ? WHERE id = ?", params![stored, id])?))?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("no upstream {id}")));
+        }
+        let kinds: Vec<&str> = mask.iter().map(|k| k.as_str()).collect();
+        self.store.audit(&self.recording_row("mcp.mask", id, None, by, serde_json::json!({ "mask": kinds })));
+        self.upstream(id)?.ok_or_else(|| Error::NotFound(format!("no upstream {id}")))
+    }
+
+    /// Sensitive data found in one call of an upstream ([`SensitiveAudit`]): a row of its own
+    /// beside the call's (source `gateway`, route `mcp.sensitive`, decision `allow`: it never
+    /// decides the call), naming the call's row. `args` are `{in, sensitive: {kind: count},
+    /// unscanned, masked, call}`: never a value.
+    pub fn sensitive_audit(&self, e: SensitiveAudit<'_>) {
+        let mut args = serde_json::json!({ "in": e.found_in, "sensitive": e.counts, "unscanned": e.unscanned, "masked": e.masked });
+        if let Some(call) = e.call {
+            args["call"] = call.into();
+        }
+        let event = crate::store::AuditEvent {
+            id: new_id("aud"),
+            at: code_sql::now_ms(),
+            grant_id: e.grant_id.map(str::to_string),
+            grant_name: e.grant_name.map(str::to_string),
+            source: "gateway".into(),
+            tool: Some(e.name.to_string()),
+            method: e.method.to_string(),
+            route: "mcp.sensitive".into(),
+            product: Some("mcp".into()),
+            action: None,
+            resource: Some(e.upstream.to_string()),
+            decision: "allow".into(),
+            approval: None,
+            status: 200,
+            args: Some(args),
+            ip: None,
+            duration_ms: 0,
+            client: None,
+            connection: None,
+            rule: None,
+            user: e.user.map(str::to_string),
+        };
+        if let Some(event) = self.store.queue_audit(event) {
+            self.store.audit(&event);
+        }
     }
 
     /// Set an upstream's hook (its URL and its secret, sealed to [`hook_bound`]), or take it off
