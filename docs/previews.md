@@ -5008,7 +5008,7 @@ through `setProperty` or `cssText` (#1844), the replay CSS cleaner's output read
 `cssparser` (Firefox's tokenizer) over tricky and generated CSS (#1849), and the twenty-fourth
 review's fixes (#1863). Then a canvas that follows a repo's rename: an event under the new name
 reaches the project at once, and roll code's own preview call makes the project's preview, not
-roll code's (#PRNUM; roll secrets' repo bindings still go by name, which is roll secrets' to
+roll code's (#1870; roll secrets' repo bindings still go by name, which is roll secrets' to
 follow).
 
 1. **A twenty-fifth review**: everything since the twenty-fourth (#1844 on), and the product
