@@ -1092,7 +1092,13 @@ impl Secrets {
         }
         // Issuing and revoking: outside any write, each claimed above.
         for (holder, env, env_id, path, key, cred) in rotate {
-            let outcome = self.rotate_leaked(&holder, &env, &path, &key, &leaks).map(|_| ());
+            // What other environments hold too (a public certificate) is taken back at its source
+            // only for a reporter who could link it; roll code's own finds always.
+            let revoke = match whence {
+                Whence::Code { .. } => true,
+                Whence::Report { by } | Whence::Breakglass { by, .. } => self.may_link_key(&holder, &env, &path, &key, by).unwrap_or(false),
+            };
+            let outcome = self.rotate_leaked(&holder, &env, &path, &key, &leaks, revoke).map(|_| ());
             let state = if outcome.is_ok() { "rotated" } else { "failed" };
             if let Err(e) = self.db.write(|c| c.execute("UPDATE leak_rotations SET state = ?, at = ? WHERE env_id = ? AND credential = ?", params![state, now, env_id, cred])) {
                 tracing::warn!(project = %holder, env = %env, %key, "keeping a leak rotation's outcome failed: {e}");
@@ -1215,7 +1221,8 @@ impl Secrets {
                 }
             });
         };
-        let outcome = self.rotate_leaked(&project, &slug, &path, &key, &Caller::consumer(LEAKS)).map(|_| ());
+        // A live link's resource: nothing another environment holds is revoked at a source.
+        let outcome = self.rotate_leaked(&project, &slug, &path, &key, &Caller::consumer(LEAKS), true).map(|_| ());
         if let Err(e) = &outcome {
             tracing::warn!(%project, "rotating a leaked live link's resource failed: {e}");
         }

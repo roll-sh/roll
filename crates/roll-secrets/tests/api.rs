@@ -10457,9 +10457,28 @@ async fn public_certificates_are_ordered_in_the_background_renewed_and_a_failed_
     assert!(s == StatusCode::CONFLICT && e.to_string().contains("confirm_required"), "{s} {e}");
     let mut confirmed = link("private_key");
     confirmed["confirm"] = json!(id);
+    // Linking it takes reveal and write on the whole project, as a CA's link does: an admin of
+    // staging alone never reads production's key, whatever it confirms.
+    let staging_admin = api.token(json!({ "name": "staging", "environments": ["staging"], "actions": ["read", "reveal", "write", "admin"] }));
+    let (s, e) = api.req(Method::PUT, "/environments/staging/secrets/TLS_KEY", Some(confirmed.clone()), Some(&staging_admin)).await;
+    assert!(s == StatusCode::FORBIDDEN && e.to_string().contains("on the whole project"), "{s} {e}");
     api.ok(Method::PUT, "/environments/staging/secrets/TLS_KEY", Some(confirmed)).await;
     let health = api.ok(Method::GET, "/health", None).await;
     assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "exposed" && f["environment"] == "production" && f["key"] == "TLS_KEY" && f["detail"].as_str().unwrap().contains("staging")), "{health}");
+    // Nor revokes it at the CA by reporting staging's copy leaked: it renews, and the revocation
+    // of the certificate production serves waits for an admin, who sends it.
+    api.ok(Method::PATCH, "", Some(json!({ "leaks": { "rotate": "managed" } }))).await;
+    let revoked = ca.revoked.lock().unwrap().len();
+    let key = api.values("staging", "/").await["values"]["TLS_KEY"].clone();
+    api.req(Method::POST, "/leaks", Some(json!({ "candidates": [key], "leaked": true })), Some(&staging_admin)).await;
+    assert_eq!(ca.revoked.lock().unwrap().len(), revoked, "held, not sent");
+    let held = api.ok(Method::GET, "/public-certs", None).await[0]["revocations"][0].clone();
+    assert_eq!(held["state"], "held", "{held}");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "revoke_failing" && f["detail"].as_str().unwrap().contains("an admin revokes it")), "{health}");
+    // Sent before the renewal it asks for (which the week's cap may refuse).
+    api.call(Method::POST, &format!("/public-certs/{id}/revoke"), Some(json!({ "serial": "current", "reason": "keyCompromise" }))).await;
+    assert_eq!(ca.revoked.lock().unwrap().len(), revoked + 1, "an admin's revoke sends the held one");
 }
 
 /// Route 53 proves a public certificate's names as one of the project's AWS roles (#945: a session

@@ -739,6 +739,8 @@ impl Secrets {
         db.add_column("saas_rotators", "retire_original", "INTEGER NOT NULL DEFAULT 0")?;
         db.ensure_schema(transit::SCHEMA)?;
         db.ensure_schema(pki::SCHEMA)?;
+        // A revocation's RFC 5280 reason code, for the CRL and OCSP (acme/mod.rs's revokeCert).
+        db.add_column("ca_certs", "reason", "INTEGER")?;
         // An intermediate CA (pki.rs): its CSR while it's pending, then the certificates above it.
         db.add_column("cas", "csr", "TEXT")?;
         db.add_column("cas", "chain", "TEXT")?;
@@ -749,6 +751,8 @@ impl Secrets {
         db.add_column("cas", "acme_preauthorize", "INTEGER")?;
         db.ensure_schema(ssh::SCHEMA)?;
         db.ensure_schema(public_certs::SCHEMA)?;
+        // A leak's revocation held for an admin (public_certs.rs): why; the job doesn't send it.
+        db.add_column("public_cert_revocations", "held", "TEXT")?;
         // The certificate a renewal replaced, the renewals asked for, and the sweep's marks
         // (public_certs.rs).
         for (column, decl) in public_certs::ADDED {
