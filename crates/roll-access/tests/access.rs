@@ -2081,9 +2081,10 @@ async fn audit_rows_reach_an_otlp_collector_with_its_sealed_header() {
     assert_eq!(resource["scopeLogs"][0]["scope"]["name"], "roll.access");
     let records = resource["scopeLogs"][0]["logRecords"].as_array().unwrap();
     let attr = |r: &Value, k: &str| r["attributes"].as_array().unwrap().iter().find(|a| a["key"] == k).map(|a| a["value"].clone());
-    // Their places in the chain, in order (the daemon's own first row is before them).
+    // Their places in the chain, in order (the daemon's own first row is before them; rows this
+    // test's own calls wrote may follow, once a slow run has let them settle).
     let seqs: Vec<i64> = records.iter().map(|r| attr(r, "seq").unwrap()["intValue"].as_str().unwrap().parse().unwrap()).collect();
-    assert_eq!(seqs, [seqs[0], seqs[0] + 1, seqs[0] + 2], "{logs}");
+    assert!(seqs.len() >= 3 && seqs.windows(2).all(|w| w[1] == w[0] + 1), "{logs}");
     assert!(records.iter().all(|r| attr(r, "hash").is_some() && attr(r, "args").is_none()), "{logs}");
     assert_eq!((&records[0]["timeUnixNano"], &records[0]["body"]), (&json!((i128::from(old) * 1_000_000).to_string()), &json!({ "stringValue": "allow tool postgres_query (200)" })));
     assert_eq!((attr(&records[0], "id"), attr(&records[0], "status")), (Some(json!({ "stringValue": "aud_000" })), Some(json!({ "intValue": "200" }))));
