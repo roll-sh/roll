@@ -6837,18 +6837,18 @@ row is `roll up` of a two-file Node app against a real rolld, timed with curl ov
   all five. Against a real pg-control, resolving a link is a network call, so the saving is
   larger.
 - **A layer cache every node reads** (`docker.rs::a_fresh_builder_reads_the_projects_layers_from_roll_storage`,
-  real Docker, debug build, roll storage in process, ai-server at load 32–38, two runs,
+  real Docker, debug build, roll storage in process, ai-server at load 32–38, three runs,
   2026-12-04). A python:3.13-slim app with one `pip install`, built first on a new builder (a
   new node):
 
-  | Cache | Run 1 | Run 2 |
-  | --- | --- | --- |
-  | none | 16.5 s | 12.2 s |
-  | writing it, empty | 15.0 s | 13.7 s |
-  | warm in roll storage | 5.8 s | 5.7 s |
-  | again on that builder | 1.9 s | 1.9 s |
+  | Cache | Run 1 | Run 2 | Run 3 |
+  | --- | --- | --- | --- |
+  | none | 16.5 s | 12.2 s | 11.4 s |
+  | writing it, empty | 15.0 s | 13.7 s | 13.2 s |
+  | warm in roll storage | 5.8 s | 5.7 s | 5.6 s |
+  | again on that builder | 1.9 s | 1.9 s | 1.9 s |
 
-  The warm build was 2.1–2.8× faster. Its base image's layers came from roll storage too, not
+  The warm build was 2.0–2.8× faster. Its base image's layers came from roll storage too, not
   from Docker Hub. Writing the cache (48 MB) cost no more than the spread between runs. A run of
   the first version, which handed the session over differently, measured 20.9, 20.3, 9.4 and
   1.9 s at load 37–47.
