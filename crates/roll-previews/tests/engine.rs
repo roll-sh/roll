@@ -2456,6 +2456,17 @@ async fn a_persons_own_mail_setting_and_one_click_unsubscribe() {
     assert_eq!(call("POST", path, "List-Unsubscribe=One-Click", None).await.unwrap().status(), 200);
     e.engine.post_note(&x.id, &reply("@dan thanks"), "ada").await.unwrap();
     assert_eq!(to(&sent().await), ["usr_carol"], "dan unsubscribed; carol, untouched by his link, still hears");
+
+    // dan turns his mail back on: the link, made before that, stops (a forwarded mail can't turn
+    // it off again), and the next mail carries a new one.
+    assert_eq!(call("PUT", "/v1/previews/mail/me", r#"{"note_mail":"all"}"#, Some("dan")).await.unwrap().status(), 200);
+    assert_eq!(call("POST", path, "List-Unsubscribe=One-Click", None).await.unwrap().status(), 400, "a link from before his change");
+    e.engine.post_note(&x.id, &reply("@dan back on?"), "ada").await.unwrap();
+    let mail = sent().await;
+    assert_eq!(to(&mail), ["usr_carol", "usr_dan"], "his mail is still on: {mail:?}");
+    let fresh = mail[1].1.clone().unwrap();
+    assert_ne!(fresh, link);
+    assert_eq!(call("POST", fresh.strip_prefix("https://roll.example").unwrap(), "List-Unsubscribe=One-Click", None).await.unwrap().status(), 200);
 }
 
 /// A guest's note through a share link that takes notes: on the change as `guest:<name>`, its
