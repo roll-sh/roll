@@ -5,7 +5,8 @@ import { flushSync } from "react-dom";
 import type { EndpointProfile, Machine } from "@/lib/agents-api";
 import { NewSandboxGatewayNotice } from "./gateway/machine";
 import { KIND_LABEL } from "@/lib/agents-endpoints";
-import { formatHourly, type SandboxSize } from "@/lib/sandboxes-api";
+import { breakdown, formatHourly, formatRate, providerOf, type SandboxOffer } from "@/lib/sandboxes-api";
+import type { SandboxPrice } from "@/lib/agents-api";
 import { SandboxesProblem } from "./sandbox";
 import { Connecting, CopyButton, primary, useCopy } from "../ui";
 import { useAutomationsStore } from "./automations/shared";
@@ -162,7 +163,7 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
     });
   };
 
-  const lead = "A machine roll hosts for you, with Claude Code and Codex installed. It runs while its agents work, sleeps when they're idle (not billed asleep) and wakes when one needs it. Log the providers in from the canvas, or give it API keys.";
+  const lead = "A machine roll hosts for you, with Claude Code and Codex installed. It runs while its agents work, sleeps when they're idle and wakes when one needs it. Log the providers in from the canvas, or give it API keys.";
   if (pending)
     return (
       <Path icon={<Cloud className="size-4 text-muted" />} title="Rent a sandbox" lead={`${pending.machine.name} is on the canvas, starting up.`} page="applying">
@@ -223,6 +224,7 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
             <SizeOption key={s.name} size={s} checked={s.name === chosen?.name} onChange={() => setSize(s.name)} />
           ))}
         </fieldset>
+        {chosen && <PriceNote price={chosen.hourly} backend={list.backend} />}
         <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Name (optional)" aria-label="Sandbox name" className={`${field} w-full`} />
         {showKeys ? (
           <div className="space-y-1.5" role="group" aria-label="Provider API keys">
@@ -276,7 +278,7 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
         <NewSandboxGatewayNotice backend={list.backend} />
         <div className="flex items-center gap-2">
           <button type="submit" className={primary} disabled={busy || full || !chosen}>
-            {busy ? <span className="shimmer">Renting…</span> : `Rent for ${formatHourly(chosen?.hourly_cents ?? 0)}`}
+            {busy ? <span className="shimmer">Renting…</span> : `Rent for ${formatHourly(chosen?.hourly)}`}
           </button>
           <span className="text-[11.5px] text-subtle">
             {used} of {list.max} in use
@@ -339,7 +341,35 @@ function Applying({ pending: { machine, profile, state }, onDone }: { pending: {
   );
 }
 
-export function SizeOption({ size, checked, onChange }: { size: SandboxSize; checked: boolean; onChange: () => void }) {
+/**
+ * What the chosen size's hour is made of, under the sizes: the provider's cost and roll's markup,
+ * and what it costs asleep. The number on the button is the one people check this against.
+ */
+export function PriceNote({ price, backend }: { price: SandboxPrice; backend: string | null }) {
+  const parts = breakdown(price);
+  const mono = "font-mono text-muted";
+  return (
+    <p className="text-[11.5px] text-subtle" aria-label="Price breakdown">
+      {parts ? (
+        <>
+          <span className={mono}>{formatRate(price.running.price_usd)}</span> an hour: {providerOf(backend)} <span className={mono}>{parts.cost}</span> plus roll&apos;s{" "}
+          {price.markup_percent}% (<span className={mono}>{parts.markup}</span>).{" "}
+          {price.stopped.price_usd > 0 ? (
+            <>
+              Asleep, <span className={mono}>{formatRate(price.stopped.price_usd)}</span> an hour for its disk.
+            </>
+          ) : (
+            "Asleep, nothing."
+          )}
+        </>
+      ) : (
+        "Free: this server doesn't charge for its sandboxes."
+      )}
+    </p>
+  );
+}
+
+export function SizeOption({ size, checked, onChange }: { size: SandboxOffer; checked: boolean; onChange: () => void }) {
   return (
     <label
       className={`flex min-w-0 cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2 text-[12.5px] transition-colors duration-150 has-focus-visible:outline-2 has-focus-visible:outline-accent/70 ${checked ? "border-accent/45 bg-accent/[0.06]" : "border-line hover:border-line-2 hover:bg-fg/[0.03]"}`}
@@ -355,7 +385,14 @@ export function SizeOption({ size, checked, onChange }: { size: SandboxSize; che
           {size.cpu} vCPU · {size.memory_gb} GB · {size.disk_gb} GB disk
         </span>
       </span>
-      <span className="shrink-0 font-mono text-[11.5px]">{formatHourly(size.hourly_cents)}</span>
+      <span className="shrink-0 text-right">
+        <span className="block font-mono text-[11.5px]">{formatHourly(size.hourly)}</span>
+        {size.hourly.running.price_usd > 0 && (
+          <span className="block font-mono text-[10.5px] text-subtle">
+            {formatRate(size.hourly.running.cost_usd)} + {size.hourly.markup_percent}%
+          </span>
+        )}
+      </span>
     </label>
   );
 }

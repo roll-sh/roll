@@ -1113,6 +1113,10 @@ pub enum AuditCmd {
         /// digests it signed.
         #[arg(long, requires = "file")]
         jwks: Vec<std::path::PathBuf>,
+        /// With `--file`: exit 0 even when the last rows aren't signed by a digest yet. They're
+        /// still reported as unsigned: the file alone can't vouch for them (compare a sink's copy).
+        #[arg(long, requires = "file")]
+        allow_unsigned_tail: bool,
     },
     /// The key that signs the digests (the operator's).
     Key {
@@ -2799,9 +2803,9 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
     }
     // An export is checked on this machine, against keys saved earlier. A `prj_…` id needs no
     // server; a name is looked up.
-    if let Secrets::Audit { cmd: Some(AuditCmd::Verify { file: Some(file), jwks, .. }), .. } = &cmd {
+    if let Secrets::Audit { cmd: Some(AuditCmd::Verify { file: Some(file), jwks, allow_unsigned_tail, .. }), .. } = &cmd {
         let given = args.resolve().project.context("which project's log is it? pass -p (a prj_… id needs no server)")?;
-        return verify_audit_file(&project(api, Some(&given)).await?, file, jwks, json_out);
+        return verify_audit_file(&project(api, Some(&given)).await?, file, jwks, *allow_unsigned_tail, json_out);
     }
     // A key pair is this machine's, not a project's.
     if let Secrets::Keygen { out } = &cmd {
@@ -4576,6 +4580,9 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             if json_out {
                 return print(&r);
             }
+            if r["resumed"] == true {
+                println!("Resumed a restore of this backup that had stopped part-way: what it wrote is kept.");
+            }
             println!(
                 "Restored {} environments, {} keys and {} registrations into {}",
                 r["environments"], r["secrets"], r["registrations"], c.project
@@ -5162,7 +5169,9 @@ pub(crate) fn parse_time(t: &str) -> anyhow::Result<i64> {
 
 /// `audit verify --file`: an export of `project`'s log, its chain and digests checked here against
 /// roll's public keys as saved in `jwks` (the digest JWKS, and an issuer JWKS for legacy digests).
-fn verify_audit_file(project: &str, file: &std::path::Path, jwks: &[std::path::PathBuf], json_out: bool) -> anyhow::Result<()> {
+/// Rows after the last signed digest are chained but unsigned: whoever holds the file could rewrite
+/// them and their hashes. They're named, and fail it unless `allow_unsigned_tail`.
+fn verify_audit_file(project: &str, file: &std::path::Path, jwks: &[std::path::PathBuf], allow_unsigned_tail: bool, json_out: bool) -> anyhow::Result<()> {
     use roll_secrets_chain::{Keys, Signed, Walk};
     let text = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
     let mut rows = vec![];
@@ -5209,12 +5218,31 @@ fn verify_audit_file(project: &str, file: &std::path::Path, jwks: &[std::path::P
     }
     let skipped = walk.skipped;
     let v = walk.finish();
+    let unsigned = match (v.through, v.head) {
+        (Some(through), Some(head)) if head > through => Some((through + 1, head)),
+        (None, Some(head)) => Some((v.from.unwrap_or(1), head)),
+        _ => None,
+    };
+    let mut out = serde_json::to_value(&v)?;
+    if let Some((first, last)) = unsigned {
+        out["unsigned"] = json!({ "from": first, "to": last });
+    }
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&v)?);
+        println!("{}", serde_json::to_string_pretty(&out)?);
     } else if skipped > 0 {
         println!("{skipped} rows before the first digest in the file weren't checked");
     }
-    report_verification(&serde_json::to_value(&v)?, json_out)
+    report_verification(&out, json_out)?;
+    if let Some((first, last)) = unsigned {
+        let what = format!("rows #{first}–#{last} aren't signed by a digest yet: the file alone can't vouch for them, so compare them with a sink's copy of the log");
+        if !allow_unsigned_tail {
+            bail!("{what} (--allow-unsigned-tail accepts them unchecked)");
+        }
+        if !json_out {
+            println!("{what}");
+        }
+    }
+    Ok(())
 }
 
 /// A verification's answer, as a line; an error (a failed exit) when the log is broken.
