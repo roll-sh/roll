@@ -132,6 +132,7 @@ public final class RollSecrets {
         private HttpClient http;
         private Duration timeout = Duration.ofSeconds(30);
         private int retries = 2;
+        private Boolean insecureHttp;
         private Duration cacheTtl = Duration.ZERO;
         private int cacheSize;
         private Clock clock = Clock.systemUTC();
@@ -202,6 +203,16 @@ public final class RollSecrets {
             return this;
         }
 
+        /**
+         * Lets the API be plain {@code http://} on another machine, the token in the clear (a
+         * network you trust; default: {@code ROLL_INSECURE_HTTP=1}). Without it, only
+         * {@code https://} or loopback: {@link #build} refuses anything else (400, {@code config}).
+         */
+        public Builder insecureHttp(boolean insecureHttp) {
+            this.insecureHttp = insecureHttp;
+            return this;
+        }
+
         /** Each request's timeout (default 30 s); a long poll gets its wait on top. */
         public Builder timeout(Duration timeout) {
             this.timeout = Objects.requireNonNull(timeout);
@@ -242,6 +253,11 @@ public final class RollSecrets {
             if (api == null || api.isBlank()) {
                 throw new RollSecretsException(400, "config", "set api, or ROLL_API_URL");
             }
+            String allow = env.apply("ROLL_INSECURE_HTTP");
+            boolean insecure = insecureHttp != null ? insecureHttp : allow != null && List.of("1", "true", "yes").contains(allow.trim().toLowerCase(java.util.Locale.ROOT));
+            if (!insecure && plainHttpElsewhere(api)) {
+                throw new RollSecretsException(400, "config", api + " is plain http:// to another machine: the token would cross the network in the clear. Use https://, or insecureHttp (ROLL_INSECURE_HTTP=1) on a network you trust");
+            }
             if (token == null && identity == null) {
                 throw new RollSecretsException(400, "config", "set a token (ROLL_TOKEN), or an identity (ROLL_IDENTITY) for a workload identity");
             }
@@ -251,6 +267,24 @@ public final class RollSecrets {
             }
             return new RollSecrets(this);
         }
+    }
+
+    /**
+     * Whether {@code api} is plain {@code http://} to anything but this machine: a token sent there
+     * crosses the network in the clear. Read from the URL alone (no name is looked up).
+     */
+    static boolean plainHttpElsewhere(String api) {
+        URI u;
+        try {
+            u = URI.create(api.trim());
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        if (u.getScheme() == null || !u.getScheme().equalsIgnoreCase("http")) {
+            return false;
+        }
+        String host = u.getHost() == null ? "" : u.getHost().toLowerCase(java.util.Locale.ROOT).replaceAll("^\\[|\\]$", "");
+        return !(host.equals("localhost") || host.equals("::1") || host.equals("0:0:0:0:0:0:0:1") || host.matches("127\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}"));
     }
 
     // Requests.

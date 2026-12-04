@@ -57,6 +57,13 @@ public sealed class RollSecretsOptions
     public int Retries { get; set; } = 2;
 
     /// <summary>
+    /// Lets the API be plain <c>http://</c> on another machine, the token in the clear (a network
+    /// you trust). Null (the default): <c>ROLL_INSECURE_HTTP=1</c> says. Without it, only
+    /// <c>https://</c> or loopback: the client refuses anything else (400, <c>config</c>).
+    /// </summary>
+    public bool? InsecureHttp { get; set; }
+
+    /// <summary>
     /// Keep <see cref="RollSecretsClient.ValuesAsync(string, ValuesOptions, CancellationToken)"/> answers this long and answer from memory
     /// meanwhile; after that, ask again with the answer's digest and every key's stamp
     /// (<c>…/values/delta</c>): an unchanged folder costs what a 304 does, and a changed one only

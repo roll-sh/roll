@@ -29,6 +29,12 @@ export type ClientOptions = {
    * a write, and never a 4xx.
    */
   retries?: number;
+  /**
+   * Talk to a plain `http://` API on another machine, the token in the clear (a network you trust,
+   * local development; when unset, `ROLL_INSECURE_HTTP=1` in the environment). Without it, only `https://` or
+   * loopback: anything else throws `SecretsError` (400, `config`), as every roll client does.
+   */
+  insecureHttp?: boolean;
 };
 
 export type WatchOptions = {
@@ -59,6 +65,28 @@ const qs = (q: Record<string, string | undefined>) => {
     .map(([k, v]) => `${enc(k)}=${enc(v as string)}`);
   return parts.length ? `?${parts.join("&")}` : "";
 };
+
+/** Whether `api` is plain `http://` to anything but this machine: a token sent there crosses the network in the clear. */
+export function plainHttpElsewhere(api: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(api);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "http:") return false;
+  const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return !(host === "localhost" || host === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host));
+}
+
+/** `api` as a client may use it: refused when it's plain http:// elsewhere and `insecure` isn't set. */
+function checkedApi(api: string, insecure?: boolean): string {
+  insecure ??= ["1", "true", "yes"].includes(processEnv("ROLL_INSECURE_HTTP").toLowerCase());
+  if (!insecure && plainHttpElsewhere(api)) {
+    throw new SecretsError(`${api} is plain http:// to another machine: the token would cross the network in the clear. Use https://, or set insecureHttp (ROLL_INSECURE_HTTP=1) on a network you trust`, 400, "config");
+  }
+  return api;
+}
 
 /** A request that got no answer as a `SecretsError` (status 0, `timeout` or `io`); an abort the caller asked for stays as it is. */
 function unanswered(e: unknown, signal?: AbortSignal | null): unknown {
@@ -200,7 +228,7 @@ function relogin(base: string, identity: string, source: TokenSource, doFetch: t
  */
 export async function loginWithIdentity(options: LoginOptions): Promise<SecretsClient> {
   const { identity, tokenSource, ...rest } = options;
-  const login = relogin(options.api.replace(/\/+$/, ""), identity, tokenSource, options.fetch ?? fetch);
+  const login = relogin(checkedApi(options.api, options.insecureHttp).replace(/\/+$/, ""), identity, tokenSource, options.fetch ?? fetch);
   await login.renew();
   return makeClient({ ...rest, token: "", project: options.project ?? login.project() ?? undefined }, login);
 }
@@ -250,10 +278,11 @@ export async function fromEnv(options: { getenv?: Getenv; fetch?: typeof fetch; 
   const api = env("ROLL_API_URL");
   if (!api) throw new Error("ROLL_API_URL isn't set");
   const project = env("ROLL_PROJECT") || undefined;
+  const insecureHttp = ["1", "true", "yes"].includes((env("ROLL_INSECURE_HTTP") ?? "").toLowerCase());
   const token = env("ROLL_TOKEN");
-  if (token) return createClient({ api, token, project, fetch: options.fetch, cacheTtlMs: options.cacheTtlMs });
+  if (token) return createClient({ api, token, project, fetch: options.fetch, cacheTtlMs: options.cacheTtlMs, insecureHttp });
   const identity = env("ROLL_IDENTITY");
-  if (identity) return loginWithIdentity({ api, identity, tokenSource: () => oidcTokenFromEnv(api, env, fetchFn), project, fetch: options.fetch, cacheTtlMs: options.cacheTtlMs });
+  if (identity) return loginWithIdentity({ api, identity, tokenSource: () => oidcTokenFromEnv(api, env, fetchFn), project, fetch: options.fetch, cacheTtlMs: options.cacheTtlMs, insecureHttp });
   throw new Error("set ROLL_TOKEN, or ROLL_IDENTITY for a workload identity");
 }
 
@@ -271,7 +300,7 @@ export function createClient(options: ClientOptions) {
 type Held = { last: { values: Values; digest: string; basis?: string; stamps: Record<string, string> } | null; off: boolean };
 
 function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) {
-  const base = options.api.replace(/\/+$/, "");
+  const base = checkedApi(options.api, options.insecureHttp).replace(/\/+$/, "");
   const rawFetch = options.fetch ?? fetch;
   const retries = Math.max(0, options.retries ?? 2);
   const doFetch = ((url: string, init: RequestInit) => fetchRetrying(rawFetch, retries, url, init)) as typeof fetch;

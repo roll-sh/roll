@@ -174,15 +174,23 @@ async fn refuse_protected(api: &Api, project: &str, at: &At) -> anyhow::Result<(
         return Ok(());
     }
     let e = api.get(&format!("/v1/secrets/projects/{}/environments/{}", enc(project), enc(&at.env))).await.with_context(|| format!("checking whether {} (from roll.toml) is protected", at.env))?;
-    if e["protected"] == true || e["trusted"] == true {
-        let by = at.repo.as_ref().and_then(|r| r.pattern.as_deref()).map(|p| format!(" for branch {p}")).unwrap_or_default();
-        bail!(
-            "roll.toml's [secrets] chooses {env}{by}, which is protected: a repo never chooses a protected environment, even approved. Choose it yourself: -e {env}, ROLL_ENV={env}, or roll secrets setup -p {} -e {env}",
-            at.label.as_deref().unwrap_or(project),
-            env = at.env
-        );
+    match repo_refusal(project, at, &e) {
+        Some(why) => bail!("{why}"),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// Why a repo can't choose `at`'s environment, as `e` (its record) is now: it's protected.
+fn repo_refusal(project: &str, at: &At, e: &Value) -> Option<String> {
+    if at.from.1 != Source::Repo || !(e["protected"] == true || e["trusted"] == true) {
+        return None;
+    }
+    let by = at.repo.as_ref().and_then(|r| r.pattern.as_deref()).map(|p| format!(" for branch {p}")).unwrap_or_default();
+    Some(format!(
+        "roll.toml's [secrets] chooses {env}{by}, which is protected: a repo never chooses a protected environment, even approved. Choose it yourself: -e {env}, ROLL_ENV={env}, or roll secrets setup -p {} -e {env}",
+        at.label.as_deref().unwrap_or(project),
+        env = at.env
+    ))
 }
 
 /// Resolve, say what the repo suggests when it isn't used, find the project, and refuse a
@@ -8119,6 +8127,23 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                     }
                     let which = moved(c, &last, &now);
                     last = now.clone();
+                    // A repo-chosen environment that became protected while this ran: its values
+                    // stop reaching the command, as a new `roll run` would refuse them.
+                    if at.from.1 == Source::Repo {
+                        match c.api.get(&format!("/v1/secrets/projects/{}/environments/{}", enc(&c.project), enc(&at.env))).await {
+                            Ok(e) => {
+                                if let Some(why) = repo_refusal(&c.project, at, &e) {
+                                    stop(&mut run.child).await;
+                                    run.drain().await;
+                                    bail!("{why} (it became protected while this ran: the command was stopped)");
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("roll run: {which} changed, but couldn't check whether {} is protected ({e}); keeping the running command", at.env);
+                                continue;
+                            }
+                        }
+                    }
                     match run_env(c, at, r, &mut held).await {
                         Ok((next, next_leases, next_follow)) => {
                             eprintln!("roll run: {which} changed, restarting {}", r.command[0]);

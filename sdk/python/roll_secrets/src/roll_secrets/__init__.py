@@ -82,6 +82,27 @@ def _unanswered(e: BaseException) -> SecretsError:
 _RETRY = 0.25
 
 
+def plain_http_elsewhere(api: str) -> bool:
+    """Whether ``api`` is plain ``http://`` to anything but this machine: a token sent there
+    crosses the network in the clear."""
+    u = urllib.parse.urlsplit(api)
+    if u.scheme.lower() != "http":
+        return False
+    host = (u.hostname or "").lower()
+    if host == "localhost":
+        return False
+    try:
+        import ipaddress
+
+        return not ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return True
+
+
+def _insecure_from_env() -> bool:
+    return (os.environ.get("ROLL_INSECURE_HTTP") or "").strip().lower() in ("1", "true", "yes")
+
+
 def _failure(e: urllib.error.HTTPError) -> SecretsError:
     """An answer that wasn't a success as a ``SecretsError``: roll's message and code, or the status."""
     try:
@@ -299,7 +320,7 @@ class Client:
         # Never the token.
         return f"Client(api={self.api!r}, project={self.project!r})"
 
-    def __init__(self, api: str, token: str, project: Optional[str] = None, timeout: float = 30.0, cache_ttl: float = 0.0, clock: Callable[[], float] = time.monotonic, cache_size: int = 0, retries: int = 2):
+    def __init__(self, api: str, token: str, project: Optional[str] = None, timeout: float = 30.0, cache_ttl: float = 0.0, clock: Callable[[], float] = time.monotonic, cache_size: int = 0, retries: int = 2, insecure_http: Optional[bool] = None):
         """``cache_ttl`` (seconds) keeps ``values`` answers that long and answers from memory
         meanwhile; after that it asks again with the answer's digest and every key's stamp
         (``…/values/delta``): an unchanged folder costs what a 304 does, and a changed one only its
@@ -307,7 +328,12 @@ class Client:
         folders are kept (past it, the one read longest ago goes; 0: no cap). ``clock`` is for
         tests. ``retries``: how many times a read (a GET) is tried again when roll didn't answer or
         answered 5xx, after 0.25 s and then 0.5 s (with jitter), as every roll client does; never a
-        write, and never a 4xx."""
+        write, and never a 4xx. ``insecure_http`` lets ``api`` be plain ``http://`` on another
+        machine, the token in the clear (a network you trust; default: ROLL_INSECURE_HTTP=1);
+        without it only ``https://`` or loopback, else ``SecretsError`` (400, ``config``)."""
+        self.insecure_http = _insecure_from_env() if insecure_http is None else insecure_http
+        if not self.insecure_http and plain_http_elsewhere(api):
+            raise SecretsError(f"{api} is plain http:// to another machine: the token would cross the network in the clear. Use https://, or insecure_http=True (ROLL_INSECURE_HTTP=1) on a network you trust", 400, "config")
         self.api = api.rstrip("/")
         self.token = token
         self.project = project
@@ -886,7 +912,7 @@ class _Relogin:
             refused = stale == c.token
             if refused or ending:
                 try:
-                    r = Client(c.api, "", timeout=c.timeout)._send("", "POST", "/v1/secrets/login", {"identity": self.identity, **self.source()})
+                    r = Client(c.api, "", timeout=c.timeout, insecure_http=c.insecure_http)._send("", "POST", "/v1/secrets/login", {"identity": self.identity, **self.source()})
                 except Exception:
                     # Renewing early that fails keeps the token it has until it really ends.
                     if refused or time.time() >= self.expires:

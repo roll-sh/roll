@@ -65,7 +65,7 @@ fn b64() -> base64::engine::GeneralPurpose {
     base64::engine::general_purpose::URL_SAFE_NO_PAD
 }
 
-/// Write `values` for `header` to `file`: a new file beside it, 0600, renamed over the old one.
+/// Write `values` for `header` to `file`: a new file beside it, 0600 (owner-only on Windows), renamed over the old one.
 pub fn write(file: &Path, secret: &str, header: Header, values: &Map<String, Value>) -> anyhow::Result<()> {
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 12];
@@ -81,6 +81,9 @@ pub fn write(file: &Path, secret: &str, header: Header, values: &Map<String, Val
         use std::os::unix::fs::PermissionsExt;
         tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
+    // On Windows, owner-only before anything is in it, as every other private file `roll` writes.
+    #[cfg(windows)]
+    crate::sys::acl::private(tmp.as_file()).with_context(|| format!("making {} private", tmp.path().display()))?;
     std::io::Write::write_all(&mut tmp, &serde_json::to_vec(&out)?)?;
     tmp.persist(file).with_context(|| format!("writing {}", file.display()))?;
     Ok(())
