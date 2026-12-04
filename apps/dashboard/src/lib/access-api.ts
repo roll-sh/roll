@@ -5,10 +5,10 @@
  */
 
 import { withSession } from "./code-token";
-import { approvalPath as approval, approvalsApi, isRoot, PRODUCT_NAMES, productName, query } from "./access-approvals";
+import { approvalPath as approval, approvalsApi, askedBecause, isRoot, PRODUCT_NAMES, productName, query } from "./access-approvals";
 import { apiHeaders, call, ROLL_API } from "./roll-api";
 
-export { approvableTogether, approvalsApi, approvalWhere, productName, RISKY } from "./access-approvals";
+export { approvableTogether, approvalsApi, approvalWhere, askedBecause, productName, RISKY } from "./access-approvals";
 
 export const ACTIONS = ["read", "write", "delete", "reveal", "deploy", "admin", "scan"] as const;
 export type Action = (typeof ACTIONS)[number];
@@ -589,6 +589,22 @@ export interface Approval {
   fresh_factor_required?: boolean;
   /** The fresh factor each approver proved (`usr_…` → how), never a code. */
   fresh_factors?: Record<string, "passkey" | "totp">;
+  /** Why it asked (docs/permissions.md, "Why it asked"); none on approvals made before roll kept it. */
+  asked_because?: AskedBecause;
+}
+
+/** What made an approval ask. Two-person rules and a fresh factor are what deciding it takes (`gates`, `fresh_factor_required`), never why it asked. */
+export type AskKind = "rule" | "ask_otherwise" | "agents_ask" | "over_quota" | "flow_guard" | "unusual" | "access_request" | "client_changed" | "elevation";
+
+/** Why an approval asked, and the rule that asked (or allowed what the policy then asked about), when one did. */
+export interface AskedBecause {
+  kind: AskKind;
+  rule?: DecidedBy;
+}
+
+/** "Asked because one of the token's rules asks a person for this", and the rule that did, for the approvals page. */
+export function askedBecauseText(b: AskedBecause): { because: string; rule: string | null } {
+  return { because: askedBecause(b.kind), rule: b.rule && b.kind !== "ask_otherwise" ? decidedByText(b.rule) : null };
 }
 
 /** A fresh second factor bound to one approval: a passkey assertion for `startFactor`'s challenge, or an authenticator code. */
@@ -951,7 +967,11 @@ export function reachWhy(l: ReachLine): string {
 /** Where the audit log streams to (a SIEM): signed batches of new rows, in order. */
 export interface AuditSink {
   id: string;
+  /** `webhook`: roll's signed batches; `otlp`: OTLP/HTTP logs, a log record a row. */
+  kind: "webhook" | "otlp";
   url: string;
+  /** An `otlp` sink's collector headers, by name (their values are sealed and never returned). */
+  headers: string[];
   status: "new" | "ok" | "error";
   error: string | null;
   /** When the last row it was sent happened. */
@@ -1275,7 +1295,9 @@ export const accessApi = {
   },
   /** The operator's rules for every token: at most `max_days`, and whether every token expires. */
   sinks: () => call<AuditSink[]>("GET", "/v1/access/audit/sinks"),
-  addSink: (url: string, from_start = false) => call<{ sink: AuditSink; secret: string }>("POST", "/v1/access/audit/sinks", { url, from_start }),
+  /** A webhook's answer has its signing secret, shown once; an `otlp` sink's has none. */
+  addSink: (url: string, from_start = false, otlp?: { headers: Record<string, string> }) =>
+    call<{ sink: AuditSink; secret: string | null }>("POST", "/v1/access/audit/sinks", otlp ? { kind: "otlp", url, from_start, headers: otlp.headers } : { url, from_start }),
   retrySink: (id: string) => call<null>("POST", `/v1/access/audit/sinks/${encodeURIComponent(id)}/retry`),
   removeSink: (id: string) => call<null>("DELETE", `/v1/access/audit/sinks/${encodeURIComponent(id)}`),
   policy: () => call<Policy>("GET", "/v1/access/policy"),

@@ -5,8 +5,11 @@ import (
 	"net/http"
 	"net/url"
 
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/mapplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
@@ -29,6 +32,8 @@ type syncModel struct {
 	Target        types.Map    `tfsdk:"target"`
 	Keys          types.List   `tfsdk:"keys"`
 	Prefix        types.String `tfsdk:"prefix"`
+	Template      types.String `tfsdk:"template"`
+	KeepRemoved   types.Bool   `tfsdk:"keep_removed"`
 	SigningSecret types.String `tfsdk:"signing_secret"`
 }
 
@@ -52,9 +57,35 @@ func (r *syncResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				PlanModifiers: []planmodifier.Map{mapplanmodifier.RequiresReplace()}},
 			"keys": schema.ListAttribute{Optional: true, ElementType: types.StringType, Description: "Only these keys (all when left out).",
 				PlanModifiers: []planmodifier.List{listplanmodifier.RequiresReplace()}},
-			"prefix":         schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString(""), PlanModifiers: replace, Description: "Only keys starting with it."},
+			"prefix":   schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString(""), PlanModifiers: replace, Description: "Put in front of every name at the target."},
+			"template": schema.StringAttribute{Optional: true, PlanModifiers: replace, Description: "How a key is named at the target, beyond prefix: {{key}} once, with {{prefix}}, {{environment}} or {{ENVIRONMENT}} (`{{ENVIRONMENT}}__{{key}}`)."},
+			"keep_removed": schema.BoolAttribute{Optional: true, Computed: true, Default: booldefault.StaticBool(false), PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplace()},
+				Description: "A key removed in roll stays at the target instead of being deleted there."},
 			"signing_secret": schema.StringAttribute{Computed: true, Sensitive: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}, Description: "A signed kind's (webhook) signing secret, shown once when it's made."},
 		},
+	}
+}
+
+var _ resource.ResourceWithValidateConfig = (*syncResource)(nil)
+
+// ValidateConfig refuses a GitHub organization's secrets for anything but the repos it lists: an
+// org secret reaches only the project's own repos (roll answers 400 too).
+func (r *syncResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var m syncModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() || m.Kind.ValueString() != "github" || m.Target.IsNull() || m.Target.IsUnknown() {
+		return
+	}
+	target := map[string]string{}
+	resp.Diagnostics.Append(m.Target.ElementsAs(ctx, &target, false)...)
+	if target["org"] == "" {
+		return
+	}
+	if v := target["visibility"]; v != "" && v != "selected" {
+		resp.Diagnostics.AddAttributeError(path.Root("target").AtMapKey("visibility"), "an org secret reaches only the project's own repos", "list them in repos: visibility is selected (all and private would reach other teams' workflows)")
+	}
+	if target["repos"] == "" {
+		resp.Diagnostics.AddAttributeError(path.Root("target").AtMapKey("repos"), "an org secret reaches only the project's own repos", "list them in repos")
 	}
 }
 
@@ -84,6 +115,12 @@ func (r *syncResource) Create(ctx context.Context, req resource.CreateRequest, r
 	body := map[string]any{"environment": m.Environment.ValueString(), "path": m.Path.ValueString(), "kind": m.Kind.ValueString(), "target": target, "prefix": m.Prefix.ValueString()}
 	if keys := stringList(ctx, m.Keys, &resp.Diagnostics); keys != nil {
 		body["keys"] = keys
+	}
+	if !m.Template.IsNull() && m.Template.ValueString() != "" {
+		body["template"] = m.Template.ValueString()
+	}
+	if m.KeepRemoved.ValueBool() {
+		body["keep_removed"] = true
 	}
 	if resp.Diagnostics.HasError() {
 		return

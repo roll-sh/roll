@@ -1,6 +1,5 @@
 import { Fingerprint, LoaderCircle, Mail } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { accountsApi } from "@/lib/accounts-api";
 import { onReauthRequired } from "@/lib/reauth";
 import { Dialog } from "./agents/ui/dialog";
 import { credentialJSON, passkeyProblem, passkeysSupported, requestOptions } from "@/lib/webauthn";
@@ -10,6 +9,9 @@ const primary = "h-8 rounded-lg bg-fg px-3.5 text-[12.5px] font-medium text-bg t
 const field = "h-8 w-full rounded-lg border border-line-2 bg-canvas px-2.5 font-mono text-[12.5px] tracking-[0.15em] outline-none transition-colors focus:border-accent/60";
 
 type Pending = { resolve: () => void; reject: (e: Error) => void };
+
+/** The accounts client, loaded when a change first asks for a proof: the shell mounts this dialog on every page. */
+const accounts = () => import("@/lib/accounts-api").then((m) => m.accountsApi);
 type Methods = ("totp" | "passkey" | "email")[];
 
 /**
@@ -35,7 +37,7 @@ export function ReauthDialog() {
           setChallenge(null);
           setCode("");
           setError(null);
-          accountsApi.reauthInfo().then(
+          accounts().then((a) => a.reauthInfo()).then(
             (i) => setMethods(i.methods.filter((m) => m !== "passkey" || passkeysSupported())),
             () => setMethods([]),
           );
@@ -66,7 +68,7 @@ export function ReauthDialog() {
   };
   const passkey = () =>
     step(async () => {
-      const o = await accountsApi.reauthPasskeyOptions();
+      const o = await (await accounts()).reauthPasskeyOptions();
       let used: PublicKeyCredential | null;
       try {
         used = (await navigator.credentials.get({ publicKey: requestOptions(o.publicKey) })) as PublicKeyCredential | null;
@@ -74,10 +76,10 @@ export function ReauthDialog() {
         throw new Error(passkeyProblem(e));
       }
       if (!used) throw new Error("No passkey was used.");
-      await accountsApi.reauth({ id: o.id, credential: credentialJSON(used) });
+      await (await accounts()).reauth({ id: o.id, credential: credentialJSON(used) });
     }, true);
-  const emailCode = () => step(async () => setChallenge((await accountsApi.reauthEmail()).challenge), false);
-  const submitCode = () => step(() => accountsApi.reauth(challenge ? { challenge, code } : { code }), true);
+  const emailCode = () => step(async () => setChallenge((await (await accounts()).reauthEmail()).challenge), false);
+  const submitCode = () => step(async () => (await accounts()).reauth(challenge ? { challenge, code } : { code }), true);
   const app = methods?.includes("totp") && !challenge;
   return (
     <Dialog

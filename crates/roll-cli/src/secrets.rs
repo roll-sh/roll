@@ -1152,6 +1152,13 @@ pub enum Syncs {
         /// Prepend this to every name at the target.
         #[arg(long)]
         prefix: Option<String>,
+        /// Name keys at the target by this template instead: `{{key}}` once, with `{{prefix}}`,
+        /// `{{environment}}` or `{{ENVIRONMENT}}` (`--template '{{ENVIRONMENT}}__{{key}}'`).
+        #[arg(long)]
+        template: Option<String>,
+        /// Keep a key removed here at the target instead of deleting it there.
+        #[arg(long)]
+        keep_removed: bool,
         /// Only say what it would push (names), without adding it.
         #[arg(long)]
         preview: bool,
@@ -5792,7 +5799,7 @@ async fn syncs(c: &Client<'_>, cmd: Syncs, json_out: bool) -> anyhow::Result<()>
             let kinds: Vec<String> = v["kinds"].as_array().into_iter().flatten().map(|k| s(&k["kind"])).collect();
             eprintln!("Kinds: {}", kinds.join(", "));
         }
-        Syncs::Add { kind, target, keys, prefix, preview } => {
+        Syncs::Add { kind, target, keys, prefix, template, keep_removed, preview } => {
             let mut t = serde_json::Map::new();
             for kv in target {
                 let (k, v) = kv.split_once('=').with_context(|| format!("{kv}: --target is name=value"))?;
@@ -5804,6 +5811,12 @@ async fn syncs(c: &Client<'_>, cmd: Syncs, json_out: bool) -> anyhow::Result<()>
             }
             if let Some(p) = prefix {
                 body["prefix"] = json!(p);
+            }
+            if let Some(t) = template {
+                body["template"] = json!(t);
+            }
+            if keep_removed {
+                body["keep_removed"] = json!(true);
             }
             if preview {
                 let v = c.call(Method::POST, &format!("{base}/preview"), Some(body)).await?;

@@ -18,6 +18,9 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
+#[path = "common/storage.rs"]
+mod storage;
+
 /// A roll code with one repo whose `main` moves when a test pushes.
 #[derive(Default)]
 struct FakeCode {
@@ -2544,6 +2547,64 @@ async fn a_custom_domain_routes_once_its_dns_points_at_roll() {
 /// A link puts its resource's variables (or credentials it made for itself, once, revoked when it
 /// goes) in the service's environment (prefixed when asked; a Postgres URL's parts too),
 /// and a running instance has them; a resource that doesn't exist can't be linked.
+/// MySQL from its template (README, "MySQL"): a private TCP image service on a volume that never
+/// sleeps, its passwords generated and sealed, which can't be made public. A service that links it
+/// gets `DATABASE_URL` and its parts, read at each deploy, so a new password is in the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mysql_template_makes_a_private_database_a_link_reaches() {
+    let w = world().await;
+    let (st, e) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "open", "template": "mysql", "run": {"public": true} }))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{db}");
+    let id = db["id"].as_str().unwrap().to_string();
+    assert_eq!(db["template"], "mysql");
+    assert_eq!(db["source"]["image"].as_str(), Some(apps_build::templates::MYSQL_IMAGE), "pinned by digest: {db}");
+    let run = &db["run"];
+    assert_eq!((&run["port"], &run["tcp"], &run["public"], &run["min_instances"], &run["max_instances"]), (&json!(3306), &json!(true), &json!(false), &json!(1), &json!(1)), "{run}");
+    assert_eq!((&run["volume"]["mount"], &run["volume"]["backups"]["every_hours"]), (&json!("/var/lib/mysql"), &json!(24)), "{run}");
+    settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await;
+    assert!(env["url"].is_null() && env["tcp"].is_null(), "on the project's network only: {env}");
+    // Made and sealed: listed by name, never a value.
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    let (_, listed) = call(&w.api, "GET", &format!("{base}/variables"), None).await;
+    for n in ["MYSQL_ROOT_PASSWORD", "MYSQL_PASSWORD", "MYSQL_USER", "MYSQL_DATABASE"] {
+        assert!(listed["vars"].as_array().unwrap().iter().any(|x| x["name"] == n && x["sealed"] == true), "{n}: {listed}");
+    }
+    let (_, values) = call(&w.api, "GET", &format!("{base}/variables/values"), None).await;
+    assert!(values.get("MYSQL_PASSWORD").is_none() && values.get("MYSQL_ROOT_PASSWORD").is_none(), "{values}");
+    // Never public, whoever asks.
+    let (st, e) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"public": true}}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    // A linked service gets the database's URL and its parts.
+    let (app, _) = image_service(&w, "blog", json!({"port": 80})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    let (st, l) = call(&w.api, "PUT", &format!("/v1/apps/services/{app_id}/links/service/{id}"), Some(json!({}))).await;
+    assert_eq!((st, &l["vars"]), (StatusCode::OK, &json!(["DATABASE_URL", "MYSQL_HOST", "MYSQL_PORT", "MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_DATABASE"])), "{l}");
+    let app_base = format!("/v1/apps/services/{app_id}/environments/production");
+    let (_, v) = call(&w.api, "GET", &format!("{app_base}/variables/values"), None).await;
+    let password = v["MYSQL_PASSWORD"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    assert_eq!(password.len(), 32, "generated");
+    assert_eq!(v["DATABASE_URL"], format!("mysql://app:{password}@db.production.internal:3306/app"), "{v}");
+    assert_eq!((&v["MYSQL_HOST"], &v["MYSQL_PORT"], &v["MYSQL_DATABASE"]), (&json!("db.production.internal"), &json!("3306"), &json!("app")), "{v}");
+    // A password set anew on the database is what the next deploy reads.
+    call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"set": {"MYSQL_PASSWORD": "rotated-0123456789"}}))).await;
+    call(&w.api, "PATCH", &format!("{app_base}/variables"), Some(json!({"set": {"FAKE_ECHO": "DATABASE_URL"}}))).await;
+    let (_, r) = call(&w.api, "POST", &format!("{app_base}/redeploy"), Some(json!({}))).await;
+    settled(&w, &app_id, "production", r["id"].as_str().unwrap()).await;
+    let (st, body) = visit_deployment(&w, &host(&app["environments"][0]["url"]), r["id"].as_str().unwrap()).await;
+    assert_eq!((st, &body["vars"]["DATABASE_URL"]), (StatusCode::OK, &json!("mysql://app:rotated-0123456789@db.production.internal:3306/app")), "{body}");
+    // roll.toml names it the same way, and exports it back as the template.
+    let (st, imp) = call(&w.api, "POST", "/v1/apps/import", Some(json!({ "roll_toml": "[apps.db]\ntemplate = \"mysql\"\n[apps.blog]\nimage = \"ghost:6\"\nlinks = [\"db\"]\n" }))).await;
+    assert_eq!(st, StatusCode::OK, "{imp}");
+    assert_eq!((&imp["apps"]["db"]["template"], &imp["apps"]["db"]["source"]["image"], &imp["apps"]["blog"]["links"][0]["kind"]), (&json!("mysql"), &json!(apps_build::templates::MYSQL_IMAGE), &json!("service")), "{imp}");
+    let (st, out) = call(&w.api, "POST", &format!("/v1/apps/projects/{}/export", w.project), Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    let file = apps_build::project::parse_project(out["roll_toml"].as_str().unwrap()).unwrap();
+    assert_eq!((file.apps["db"].template.as_deref(), file.apps["db"].image.as_deref(), file.apps["blog"].links.as_slice()), (Some("mysql"), None, &["db".to_string()][..]), "{}", out["roll_toml"]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_puts_its_variables_in_the_instances() {
     let w = world().await;
@@ -2831,7 +2892,7 @@ async fn an_environment_with_its_own_data_gets_a_branch_of_each_database() {
             "fake"
         }
         async fn resolve(&self, _: &str, _: &str, _: &str) -> anyhow::Result<Vec<apps_control::integrations::SecretVar>> {
-            let var = |name: &str, value: &str, kind: &str, r: &str| apps_control::integrations::SecretVar { binding: None, name: name.into(), value: value.into(), link: Some((kind.into(), r.into())), sensitive: false, plain: false };
+            let var = |name: &str, value: &str, kind: &str, r: &str| apps_control::integrations::SecretVar { folder: false, binding: None, name: name.into(), value: value.into(), link: Some((kind.into(), r.into())), sensitive: false, plain: false };
             Ok(vec![var("PG_URL", "postgres://app:pw@db.roll.test:5432/main", "postgres", "main"), var("BUCKET_URL", "s3://assets", "bucket", "assets")])
         }
         async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> bool {
@@ -8959,6 +9020,93 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
     assert!(failed.contains("OTHER") && failed.contains("didn't resolve"), "{failed}");
 }
 
+/// roll secrets as the env store, roll apps' side: a deploy asks to move the environment's
+/// variables into the service's folder; where that needs approval it waits on the change request
+/// with roll apps' copies in use; once applied they're read from the folder, a deploy resolving
+/// from it confirms the move and drops roll apps' copies, and a plain variable set after that
+/// goes to the folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn variables_move_into_the_services_folder_and_a_deploy_from_it_drops_roll_apps_copies() {
+    use apps_control::integrations::{FolderVar, FolderWrite, RequestState, SecretVar};
+    struct Folder;
+    static KEYS: Mutex<Vec<(String, String, bool)>> = Mutex::new(Vec::new());
+    static ASKED: Mutex<Vec<(String, String, bool)>> = Mutex::new(Vec::new());
+    static APPROVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    #[async_trait]
+    impl apps_control::integrations::SecretSource for Folder {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        async fn resolve(&self, _: &str, _: &str, _: &str) -> anyhow::Result<Vec<SecretVar>> {
+            Ok(KEYS.lock().iter().map(|(name, value, sensitive)| SecretVar { name: name.clone(), value: value.clone(), link: None, sensitive: *sensitive, plain: false, binding: None, folder: true }).collect())
+        }
+        async fn folder_available(&self, _: &str, _: &str, _: &str) -> bool {
+            true
+        }
+        // Production is protected: the first write opens a request, which is applied by hand.
+        async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, set: Vec<FolderVar>, _: Vec<String>, _: &str) -> anyhow::Result<FolderWrite> {
+            let set = set.into_iter().map(|v| (v.name, v.value, v.sensitive));
+            if ASKED.lock().is_empty() && KEYS.lock().is_empty() {
+                ASKED.lock().extend(set);
+                return Ok(FolderWrite::Requested { id: "req_1".into() });
+            }
+            KEYS.lock().extend(set);
+            Ok(FolderWrite::Applied { seq: 2 })
+        }
+        async fn folder_request(&self, _: &str, _: &str, id: &str) -> anyhow::Result<RequestState> {
+            assert_eq!(id, "req_1");
+            if !APPROVED.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(RequestState::Open);
+            }
+            KEYS.lock().extend(ASKED.lock().drain(..));
+            Ok(RequestState::Applied)
+        }
+    }
+    let w = world_full(|_| {}, false, |d| d.secrets = Arc::new(Folder)).await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    let vars = format!("{base}/variables");
+    call(&w.api, "PATCH", &vars, Some(json!({"set": {"LOG_LEVEL": "debug", "API_KEY": "fake-key", "GREETING": "${{ LOG_LEVEL }}"}, "seal": ["API_KEY"]}))).await;
+    let source = |l: &Value, n: &str| l["vars"].as_array().unwrap().iter().find(|v| v["name"] == n).map(|v| (v["source"].as_str().unwrap().to_string(), v["path"].as_str().map(str::to_string)));
+    let deploy = || async {
+        let (st, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+        assert_eq!(settled(&w, &id, "production", d["id"].as_str().unwrap()).await["status"], "active");
+        d
+    };
+
+    // Asked: a request, and roll apps' copies stay in use.
+    let d = deploy().await;
+    assert_eq!(d["variables_move"]["state"], "requested", "{d}");
+    assert_eq!(*ASKED.lock(), [("API_KEY".to_string(), "fake-key".to_string(), true), ("LOG_LEVEL".to_string(), "debug".to_string(), false)]);
+    let (_, l) = call(&w.api, "GET", &vars, None).await;
+    assert_eq!((l["store"]["state"].as_str(), l["store"]["request"].as_str()), (Some("requested"), Some("req_1")), "{l}");
+    assert_eq!(source(&l, "LOG_LEVEL"), Some(("service".into(), None)), "{l}");
+    // Still open: asked again by the next deploy, nothing changes.
+    assert_eq!(deploy().await["variables_move"]["state"], "requested");
+
+    // Applied: read from the folder; that deploy resolved from it, so roll apps' copies are gone.
+    APPROVED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let d = deploy().await;
+    assert_eq!(d["variables_move"]["state"], "moved", "{d}");
+    let (_, l) = call(&w.api, "GET", &vars, None).await;
+    assert_eq!(l["store"]["state"], "folder", "{l}");
+    let folder = format!("/services/{id}");
+    assert_eq!(source(&l, "LOG_LEVEL"), Some(("secret".into(), Some(folder.clone()))), "{l}");
+    assert_eq!(source(&l, "GREETING"), Some(("reference".into(), None)), "the reference stays roll apps': {l}");
+    assert!(l["vars"].as_array().unwrap().iter().any(|v| v["name"] == "API_KEY" && v["sealed"] == true), "{l}");
+    // Its pending changes name the moved ones as gone from roll apps (names only).
+    assert!(!call(&w.api, "GET", &format!("{base}/pending"), None).await.1.to_string().contains("fake-key"));
+
+    // A plain variable set now goes to the folder; a reference still stays roll apps'.
+    let (st, l) = call(&w.api, "PATCH", &vars, Some(json!({"set": {"REGION": "eu", "WHERE": "${{ REGION }}"}}))).await;
+    assert_eq!(st, StatusCode::OK, "{l}");
+    assert!(KEYS.lock().iter().any(|(k, v, _)| k == "REGION" && v == "eu"));
+    assert!(!KEYS.lock().iter().any(|(k, _, _)| k == "WHERE"));
+    assert_eq!(source(&l, "REGION"), Some(("secret".into(), Some(folder))), "{l}");
+}
+
 /// Project secrets in an environment's values are shown only to whom roll secrets would show
 /// them: otherwise the reveal is a 403 naming them, never a partial answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8991,8 +9139,8 @@ async fn secret_values_are_revealed_only_as_roll_secrets_allows() {
                 n => format!("s3cret-{n}"),
             };
             Ok(vec![
-                apps_control::integrations::SecretVar { binding: None, name: "DB_PASSWORD".into(), value: pw, link: None, sensitive: false, plain: false },
-                apps_control::integrations::SecretVar { binding: None, name: "SIGNING_KEY".into(), value: "only-for-runtimes".into(), link: None, sensitive: true, plain: false },
+                apps_control::integrations::SecretVar { folder: false, binding: None, name: "DB_PASSWORD".into(), value: pw, link: None, sensitive: false, plain: false },
+                apps_control::integrations::SecretVar { folder: false, binding: None, name: "SIGNING_KEY".into(), value: "only-for-runtimes".into(), link: None, sensitive: true, plain: false },
             ])
         }
         async fn may_reveal(&self, who: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, _: apps_control::integrations::Reveal<'_>) -> bool {
@@ -10798,7 +10946,7 @@ async fn a_private_git_url_fetches_with_its_login() {
         }
         async fn resolve(&self, _: &str, env: &str, _: &str) -> anyhow::Result<Vec<apps_control::integrations::SecretVar>> {
             assert_eq!(env, "production");
-            Ok(vec![apps_control::integrations::SecretVar { binding: None, name: "GIT_TOKEN".into(), value: TOKEN.lock().clone(), link: None, sensitive: true, plain: false }])
+            Ok(vec![apps_control::integrations::SecretVar { folder: false, binding: None, name: "GIT_TOKEN".into(), value: TOKEN.lock().clone(), link: None, sensitive: true, plain: false }])
         }
         async fn bind_ref_runtime(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, reference: &str, runtime_env: &str) -> anyhow::Result<String> {
             assert_eq!(runtime_env, "production");
@@ -11878,7 +12026,7 @@ impl apps_control::integrations::SecretSource for FakeVault {
         "fake vault"
     }
     async fn resolve(&self, _project: &str, _env: &str, _service: &str) -> anyhow::Result<Vec<apps_control::integrations::SecretVar>> {
-        Ok(vec![apps_control::integrations::SecretVar { binding: None, name: "STRIPE_KEY".into(), value: "sk_live_real".into(), sensitive: true, link: None, plain: false }])
+        Ok(vec![apps_control::integrations::SecretVar { folder: false, binding: None, name: "STRIPE_KEY".into(), value: "sk_live_real".into(), sensitive: true, link: None, plain: false }])
     }
     /// As roll secrets does: each placeholder made is new random text (and a record), made only
     /// when asked to mint; otherwise a marker with its binding.
@@ -11892,7 +12040,7 @@ impl apps_control::integrations::SecretSource for FakeVault {
             }
             false => "rlph_(made at deploy)".to_string(),
         };
-        Ok(apps_control::integrations::ClosedSecrets { vars: vec![apps_control::integrations::SecretVar { binding: Some("api.stripe.com".into()), name: "STRIPE_KEY".into(), value, sensitive: false, link: None, plain: false }], notice: None })
+        Ok(apps_control::integrations::ClosedSecrets { vars: vec![apps_control::integrations::SecretVar { folder: false, binding: Some("api.stripe.com".into()), name: "STRIPE_KEY".into(), value, sensitive: false, link: None, plain: false }], notice: None })
     }
     async fn intercept(&self, project: &str, env: &str, _hosts: &[String]) -> anyhow::Result<Option<apps_control::integrations::Intercept>> {
         self.0.lock().push(format!("intercept {project}/{env}"));
@@ -12528,4 +12676,82 @@ async fn a_projects_audit_log_has_every_services_changes_and_its_own() {
     // Another project's listing has none of it.
     let (_, other) = call(&w.api, "GET", "/v1/apps/projects/elsewhere/activity", None).await;
     assert_eq!(other, json!([]));
+}
+
+/// A build's session for its project's layer cache (`layer_cache`) reads and writes that
+/// project's prefix and nothing else in the bucket: another project's layers are AccessDenied,
+/// read, written or listed, and so is a prefix that only starts like its own. A layer that isn't
+/// there is a 404 (BuildKit takes a 403 for an error). Emptying one project leaves the other's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layer_caches_session_reaches_only_its_own_projects_prefix() {
+    use apps_control::layer_cache::LayerCache;
+    use aws_sdk_s3::error::ProvideErrorMetadata;
+    let st = storage::start().await;
+    let cache = LayerCache::new(st.control(), st.s3.clone());
+    let (a, b) = (cache.grant("prj_a", Duration::from_secs(600)).await.unwrap(), cache.grant("prj_b", Duration::from_secs(600)).await.unwrap());
+    assert_eq!((a.bucket.as_str(), a.prefix.as_str(), a.endpoint.as_str()), (apps_control::layer_cache::BUCKET, "prj_a/", st.s3.as_str()));
+    assert!(!format!("{a:?}").contains(&a.secret_access_key) && !format!("{a:?}").contains(&a.session_token), "{a:?}");
+    let client = |g: &apps_control::layer_cache::Grant| {
+        let creds = aws_sdk_s3::config::Credentials::new(&g.access_key_id, &g.secret_access_key, Some(g.session_token.clone()), None, "test");
+        let conf = aws_sdk_s3::Config::builder().behavior_version(aws_sdk_s3::config::BehaviorVersion::latest()).region(aws_sdk_s3::config::Region::new(g.region.clone())).endpoint_url(&g.endpoint).credentials_provider(creds).force_path_style(true).build();
+        aws_sdk_s3::Client::from_conf(conf)
+    };
+    let (ca, cb) = (client(&a), client(&b));
+    let bucket = apps_control::layer_cache::BUCKET;
+    let code = |e: &dyn ProvideErrorMetadata| e.code().unwrap_or("?").to_string();
+    let put = |c: &aws_sdk_s3::Client, k: &str| {
+        let f = c.put_object().bucket(bucket).key(k).body(aws_sdk_s3::primitives::ByteStream::from_static(b"layer")).send();
+        async move { f.await.map(drop).map_err(|e| code(&e)) }
+    };
+    let get = |c: &aws_sdk_s3::Client, k: &str| {
+        let f = c.get_object().bucket(bucket).key(k).send();
+        async move { f.await.map(drop).map_err(|e| code(&e)) }
+    };
+    let list = |c: &aws_sdk_s3::Client, p: &str| {
+        let f = c.list_objects_v2().bucket(bucket).prefix(p).send();
+        async move { f.await.map(|o| o.contents().len()).map_err(|e| code(&e)) }
+    };
+    put(&ca, "prj_a/blobs/sha256:1").await.unwrap();
+    put(&cb, "prj_b/manifests/svc_b").await.unwrap();
+    get(&ca, "prj_a/blobs/sha256:1").await.unwrap();
+    assert_eq!(list(&ca, "prj_a/").await, Ok(1));
+    let missing = ca.head_object().bucket(bucket).key("prj_a/blobs/sha256:none").send().await.unwrap_err();
+    assert_eq!(missing.raw_response().map(|r| r.status().as_u16()), Some(404));
+    for (what, denied) in [
+        ("read", get(&ca, "prj_b/manifests/svc_b").await.map(|_| 0)),
+        ("written", put(&ca, "prj_b/manifests/svc_b").await.map(|_| 0)),
+        ("listed", list(&ca, "prj_b/").await),
+        ("listed whole", list(&ca, "").await),
+        ("a prefix that starts alike", put(&ca, "prj_ab/blobs/x").await.map(|_| 0)),
+        ("outside every prefix", put(&ca, "loose").await.map(|_| 0)),
+    ] {
+        assert_eq!(denied, Err("AccessDenied".to_string()), "{what}");
+    }
+    cache.purge("prj_a").await.unwrap();
+    assert!(cache.objects("prj_a").await.unwrap().is_empty());
+    assert_eq!(cache.objects("prj_b").await.unwrap().iter().map(|o| o.key.as_str()).collect::<Vec<_>>(), ["prj_b/manifests/svc_b"]);
+    assert_eq!(cache.projects().await.unwrap(), ["prj_b"]);
+}
+
+/// With the layer cache on (`layer_cache`), an open environment's build reads and writes its
+/// project's layers (a preview only its own manifest); a closed one's (a fork's) gets none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_build_never_gets_the_layer_cache() {
+    let w = world().await;
+    let st = storage::start().await;
+    w.apps.set_layer_cache(apps_control::layer_cache::LayerCache::new(st.control(), st.s3.clone()));
+    let (st_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    assert_eq!(st_, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let prefix = format!("{}/", w.project);
+    assert_eq!(w.fake.build_layers.lock().last().cloned().flatten(), Some((prefix, vec![format!("{id}.production"), id.clone()])));
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    assert_eq!(call(&w.api, "PUT", &env, Some(json!({"egress": {"mode": "roll"}}))).await.0, StatusCode::OK);
+    // Built again (not the same inputs' image reused), on its project's closed network.
+    let (st_, d) = call(&w.api, "POST", &format!("{env}/deploys"), Some(json!({"closed": true, "no_cache": true}))).await;
+    assert_eq!(st_, StatusCode::ACCEPTED, "{d}");
+    settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
+    assert_eq!(w.fake.build_networks.lock().last().cloned().flatten(), Some(format!("roll-apps-build-{}", w.project.strip_prefix("prj_").unwrap_or(&w.project))));
+    assert_eq!(w.fake.build_layers.lock().last().cloned(), Some(None), "a closed build reads and writes no layers of the project's");
 }

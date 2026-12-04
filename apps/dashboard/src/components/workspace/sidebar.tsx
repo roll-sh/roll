@@ -1,4 +1,3 @@
-import { RollLogo } from "@roll/brand";
 import { Bot, House, Plus, Search } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
 import type { ReactNode } from "react";
@@ -8,9 +7,9 @@ import { hideAgents, showAgents, useAgentsSurface } from "@/lib/agents-surface";
 import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
 import { loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
 import { Skeleton } from "../loading";
-import { useMarkState } from "../mark-state";
+import { MarkLogo } from "../mark-state";
 import { AccountMenu } from "./account";
-import { ActiveElevations, ElevationOfferNote } from "./elevation";
+import { ActiveElevations, ElevationOfferNote } from "./elevation-notes";
 import { liveThreads, SidebarAgents, threadsOf, useAgents } from "./agents";
 import { openNewProject } from "./new-project-open";
 import { ProjectIcon } from "./project-icon";
@@ -27,7 +26,6 @@ const row =
  */
 export function Sidebar({ onSearch }: { onSearch: () => void }) {
   const ws = useWorkspace();
-  const { state } = useMarkState();
   const pathname = useLocation({ select: (l) => l.pathname });
   const { open: agentsOpen } = useAgentsSurface();
   const month = monthOf(new Date());
@@ -38,7 +36,7 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
     <div className="flex h-full flex-col px-2.5 pt-3 pb-2.5">
       <div className="flex items-center gap-2 px-1.5 pb-2.5">
         <Link href="/dashboard" aria-label="roll home" className="py-0.5">
-          <RollLogo state={state} size={17} />
+          <MarkLogo size={17} />
         </Link>
       </div>
 

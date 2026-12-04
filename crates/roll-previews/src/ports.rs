@@ -715,13 +715,21 @@ pub trait Source: Send + Sync {
     async fn report(&self, preview: &Preview, settings: &crate::Settings);
     /// The preview is gone; `teardown`: what the project's teardown said when it failed.
     async fn forget(&self, preview: &Preview, teardown: Option<&str>);
-    /// The project's rules that keep `change` from landing (`required`, [`Settings::required_rules`];
-    /// none: nothing does): they hold it whether it has a preview or not, so taking the preview
-    /// away never switches them off. Told once per change of them.
+    /// Project `project`'s rules that keep a change from landing (`required`,
+    /// [`Settings::required_rules`]; none: nothing does, as with previews off or the project
+    /// gone) on the repos it stands for (`repos`; any other repo it held is let go): they hold
+    /// every change of them from its first head, whether it has a preview or not, so taking the
+    /// preview away never switches them off. Each project tells only its own; a change is held
+    /// by every project's. Cheap to repeat.
     ///
     /// [`Settings::required_rules`]: crate::Settings::required_rules
-    async fn hold(&self, _change: &str, _rules: &[String]) -> anyhow::Result<()> {
+    async fn hold(&self, _project: &str, _repos: &[String], _rules: &[String]) -> anyhow::Result<()> {
         Ok(())
+    }
+    /// The projects whose rules [`Source::hold`] holds some repo's changes by: the sweep lets go
+    /// of those whose previews are off or whose project went, whichever node told them.
+    async fn held_projects(&self) -> anyhow::Result<Vec<String>> {
+        Ok(Vec::new())
     }
     /// What a Git URL service's preview (no roll code change) says on its repository: the
     /// `roll/preview` status and the pull request's comment, as a roll code change's preview
@@ -1457,17 +1465,25 @@ pub trait Visitors: Send + Sync {
     fn names_of(&self, _user: &str) -> anyhow::Result<Vec<String>> {
         Ok(Vec::new())
     }
-    /// Mail the person whose roll handle is `handle` about `project`'s preview, to their own
-    /// address, when they may still open its previews ([`Visitors::maker_reaches`]): `false`
-    /// when there's nobody to tell (no such account, no address, no longer on the project, mail
-    /// not set up). An error is worth trying again. Called off the async workers.
-    fn mail(&self, _handle: &str, _project: &str, _subject: &str, _text: &str) -> anyhow::Result<bool> {
+    /// The account (`usr_…`) roll handle `handle` names, if any: whose own settings a note's mail
+    /// reads. Called off the async workers.
+    fn account(&self, _handle: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+    /// Mail person `user` (`usr_…`) about `project`'s preview, to their own address, while their
+    /// own role in the project opens its previews (the check [`Visitors::mentionable`] makes;
+    /// being roll's admin isn't a role in it): `false` when there's nobody to tell (no address, no
+    /// longer on the project, mail not set up). `unsubscribe`: their one-click link (RFC 8058),
+    /// sent as `List-Unsubscribe` with `List-Unsubscribe-Post`. An error is worth trying again.
+    /// Called off the async workers.
+    fn mail(&self, _user: &str, _project: &str, _subject: &str, _text: &str, _unsubscribe: Option<&str>) -> anyhow::Result<bool> {
         Ok(false)
     }
-    /// Whether roll handle `handle` names a person who may open `project`'s previews now (the
-    /// check [`Visitors::mail`] makes): whom a note's `@handle` mentions. A handle nobody has and
-    /// one whose person isn't on the project get the same no, so a mention never says whether an
-    /// account exists. A failed lookup is a no. Called off the async workers.
+    /// Whether roll handle `handle` names a person whose own role in `project` opens its previews
+    /// now: whom a note's `@handle` mentions. Being roll's admin isn't a role in the project, so
+    /// a tenant's note never reaches roll's own admins. A handle nobody has and one whose person
+    /// isn't on the project get the same no, so a mention never says whether an account exists.
+    /// A failed lookup is a no. Called off the async workers.
     fn mentionable(&self, _handle: &str, _project: &str) -> bool {
         false
     }

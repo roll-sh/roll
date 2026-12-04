@@ -309,6 +309,14 @@ fn elevation_hint(refusal: &Value) -> Option<String> {
     Some(format!("\nYou may ask for it for a while: roll access request -p {project} --role {role}{env} --for 1h --reason \"…\""))
 }
 
+/// A person's own call a token can't make (`needs_session`: reviewing a change request): the
+/// dashboard page where they make it, signed in.
+fn session_hint(refusal: &Value) -> Option<String> {
+    let url = refusal["url"].as_str().filter(|_| refusal["code"] == "needs_session")?;
+    let ok = (url.starts_with("https://") || url.starts_with("http://")) && url.len() <= 500 && !url.chars().any(char::is_control);
+    ok.then(|| format!("\nDo it signed in, in the dashboard: {url}"))
+}
+
 impl std::fmt::Display for ApiStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
@@ -499,7 +507,7 @@ impl Api {
                 None if text.trim().is_empty() => status.to_string(),
                 None => format!("{status}: {}", text.trim()),
             };
-            if let Some(hint) = elevation_hint(&value) {
+            if let Some(hint) = elevation_hint(&value).or_else(|| session_hint(&value)) {
                 message.push_str(&hint);
             }
             return Ok(Err(ApiStatus { status, message, code: value["code"].as_str().map(str::to_string) }));

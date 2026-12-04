@@ -100,11 +100,27 @@ fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
 
 // ── github ──
 
+/// Where a GitHub sync writes: a repo (its Actions secrets, one of its environments', or its
+/// Dependabot secrets) or an organization (its Actions or Dependabot secrets, with the
+/// repositories that may use them).
 struct GitHubTarget {
-    /// The GitHub repo, `owner/name`.
-    repo: String,
+    /// The GitHub repo, `owner/name` (`None`: an organization's secrets).
+    repo: Option<String>,
+    /// A GitHub organization's secrets instead of a repo's.
+    org: Option<String>,
     /// A GitHub environment's secrets instead of the repo's.
     environment: Option<String>,
+    /// Dependabot's secrets instead of Actions'.
+    dependabot: bool,
+    /// An organization's repositories that may use its secrets, by name: always `selected`, and
+    /// only the project's own repos (at a push, those still trusted on its canvas).
+    repos: Vec<String>,
+}
+
+impl GitHubTarget {
+    fn label(&self) -> String {
+        self.repo.clone().or_else(|| self.org.clone()).unwrap_or_default()
+    }
 }
 
 struct GitHubSync {
@@ -120,32 +136,100 @@ impl GitHubSync {
         self.github.as_ref().map_err(|why| bad(why.clone()))
     }
 
-    /// The target, and the App installation of the roll repo on the project's canvas whose
-    /// GitHub repo it is: a project writes only into its own repos, never another tenant's
-    /// that the App happens to reach.
-    fn resolve(&self, resources: &Resources, t: &Json) -> Result<(GitHubTarget, u64)> {
+    /// The target, and the App installation of a roll repo on the project's canvas whose GitHub
+    /// repo it is (or, for an organization's secrets, that's in the organization, as is every
+    /// selected repository): a project writes only through its own repos, never another
+    /// tenant's that the App happens to reach. `resources` are the project's trusted ones
+    /// (`Secrets::members`: `Workspace::trusts`). `strict` (making the sync): a listed repository
+    /// that isn't one is refused; at a push, it's left out of the secrets' repositories instead.
+    fn resolve(&self, resources: &Resources, t: &Json, strict: bool) -> Result<(GitHubTarget, u64)> {
         self.github()?;
-        let [repo, environment] = target("github", t, [("repo", true), ("environment", false)])?;
-        let t = GitHubTarget { repo: repo.unwrap_or_default(), environment };
+        let mut rest = t.clone();
+        let repos = rest.as_object_mut().and_then(|m| m.remove("repos"));
+        let [repo, org, environment, secrets, visibility] = target("github", &rest, [("repo", false), ("org", false), ("environment", false), ("secrets", false), ("visibility", false)])?;
+        let repos: Vec<String> = match repos {
+            Some(Json::Array(a)) => a.into_iter().map(|v| v.as_str().map(|s| s.trim().to_string())).collect::<Option<_>>().unwrap_or_default(),
+            Some(Json::String(s)) => s.split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
+            None | Some(Json::Null) => vec![],
+            Some(_) => return Err(bad("repos lists the organization's repositories that may use the secrets")),
+        };
+        let dependabot = match secrets.as_deref() {
+            None | Some("actions") => false,
+            Some("dependabot") => true,
+            Some(_) => return Err(bad("secrets is actions (the default) or dependabot")),
+        };
+        let mut t = GitHubTarget { repo, org, environment, dependabot, repos };
         let ok = |s: &str| !s.is_empty() && s.len() <= 100 && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
-        if !t.repo.split_once('/').is_some_and(|(o, n)| ok(o) && ok(n)) {
-            return Err(bad("repo is the GitHub repo's owner/name"));
+        match (&t.repo, &t.org) {
+            (Some(repo), None) => {
+                if !repo.split_once('/').is_some_and(|(o, n)| ok(o) && ok(n)) {
+                    return Err(bad("repo is the GitHub repo's owner/name"));
+                }
+                if visibility.is_some() || !t.repos.is_empty() {
+                    return Err(bad("visibility and repos are an organization's secrets': a repo's are its own"));
+                }
+            }
+            (None, Some(org)) => {
+                if !ok(org) {
+                    return Err(bad("org is a GitHub organization's login"));
+                }
+                if t.environment.is_some() {
+                    return Err(bad("environment is a repo's: an organization's secrets have none"));
+                }
+                // Never `all` or `private`: those reach repos of the organization that aren't the
+                // project's (other teams' workflows), and a canvas proves nothing about them.
+                if visibility.as_deref().is_some_and(|v| v != "selected") {
+                    return Err(bad("an org secret reaches only the project's own repos: list them in `repos` (visibility is selected)"));
+                }
+                if t.repos.is_empty() || t.repos.len() > 100 {
+                    return Err(bad("an org secret reaches only the project's own repos: list them in `repos` (1–100)"));
+                }
+                if t.repos.iter().any(|r| !ok(r.rsplit('/').next().unwrap_or_default()) || r.split_once('/').is_some_and(|(o, _)| !o.eq_ignore_ascii_case(org))) {
+                    return Err(bad(format!("repos are repositories of {org}, by name")));
+                }
+            }
+            _ => return Err(bad("a github target names a repo (owner/name) or an org, one of them")),
         }
         if t.environment.as_ref().is_some_and(|e| e.is_empty() || e.len() > 255 || e.contains('/')) {
             return Err(bad("environment is a GitHub environment's name"));
         }
+        if t.dependabot && t.environment.is_some() {
+            return Err(bad("Dependabot's secrets have no environment"));
+        }
+        // The project's own repos on GitHub, with their installations.
+        let mut canvas: Vec<(String, u64)> = vec![];
         for (_, r) in resources.iter().filter(|(k, _)| k == "repo") {
             let path = format!("/v1/code/repos/{}", r.split('/').map(|p| urlencoding::encode(p).into_owned()).collect::<Vec<_>>().join("/"));
             let Ok(repo) = self.api.call(Method::GET, &path, None) else { continue };
             let g = &repo["github"];
-            let name = format!("{}/{}", g["owner"].as_str().unwrap_or_default(), g["repo"].as_str().unwrap_or_default());
-            if let Some(installation) = g["installation_id"].as_u64()
-                && name.eq_ignore_ascii_case(&t.repo)
-            {
-                return Ok((t, installation));
+            if let Some(installation) = g["installation_id"].as_u64() {
+                canvas.push((format!("{}/{}", g["owner"].as_str().unwrap_or_default(), g["repo"].as_str().unwrap_or_default()), installation));
             }
         }
-        Err(bad(format!("{} isn't the GitHub repo of a roll repo on this project's canvas", t.repo)))
+        match (&t.repo, &t.org) {
+            (Some(repo), _) => match canvas.iter().find(|(name, _)| name.eq_ignore_ascii_case(repo)) {
+                Some((_, installation)) => Ok((t, *installation)),
+                None => Err(bad(format!("{repo} isn't the GitHub repo of a roll repo on this project's canvas"))),
+            },
+            (None, Some(org)) => {
+                let in_org: Vec<&(String, u64)> = canvas.iter().filter(|(name, _)| name.split_once('/').is_some_and(|(o, _)| o.eq_ignore_ascii_case(org))).collect();
+                let Some((_, installation)) = in_org.first() else {
+                    return Err(bad(format!("no roll repo on this project's canvas is in the GitHub organization {org}")));
+                };
+                let trusted = |r: &String| {
+                    let name = r.rsplit('/').next().unwrap_or_default();
+                    in_org.iter().any(|(full, _)| full.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+                };
+                if strict && let Some(r) = t.repos.iter().find(|r| !trusted(r)) {
+                    return Err(bad(format!("{r} isn't the GitHub repo of a roll repo on this project's canvas: an org secret reaches only the project's own repos")));
+                }
+                // At a push: a repo dropped from the canvas, or no longer trusted, leaves the list.
+                let installation = *installation;
+                t.repos.retain(|r| trusted(r));
+                Ok((t, installation))
+            }
+            (None, None) => unreachable!("checked"),
+        }
     }
 }
 
@@ -164,40 +248,73 @@ impl SyncTarget for GitHubSync {
         "github"
     }
     fn label(&self) -> &str {
-        "GitHub Actions secrets"
+        "GitHub Actions and Dependabot secrets"
     }
     fn fields(&self) -> &[SyncField] {
         const F: &[SyncField] = &[
-            SyncField { name: "repo", label: "Repository", required: true, placeholder: "acme/web" },
-            SyncField { name: "environment", label: "GitHub environment (optional)", required: false, placeholder: "production" },
+            SyncField { name: "repo", label: "Repository (or an org below)", required: false, placeholder: "acme/web" },
+            SyncField { name: "org", label: "Organization (its own secrets, instead of a repo's)", required: false, placeholder: "acme" },
+            SyncField { name: "environment", label: "GitHub environment (optional, a repo's)", required: false, placeholder: "production" },
+            SyncField { name: "secrets", label: "Secrets (actions or dependabot)", required: false, placeholder: "actions" },
+            SyncField { name: "repos", label: "The org's repos that get them (the project's own)", required: false, placeholder: "web, api" },
         ];
         F
     }
+    fn refuses(&self, name: &str) -> Option<String> {
+        github_name(name).err().map(|e| e.to_string())
+    }
     fn check(&self, _: &str, resources: &Resources, t: &Json) -> Result<()> {
-        self.resolve(resources, t).map(|_| ())
+        self.resolve(resources, t, true).map(|_| ())
     }
     fn push(&self, t: &Json, p: &Push<'_>) -> Result<()> {
-        let (t, installation) = self.resolve(p.resources, t)?;
+        let (t, installation) = self.resolve(p.resources, t, false)?;
         let gh = self.github()?;
-        let (owner, repo) = t.repo.split_once('/').expect("checked");
-        let env = t.environment.as_deref();
-        let at = |what: String| Error::Link(format!("github {}: {what}", t.repo));
+        let what = t.label();
+        let at = |why: String| Error::Link(format!("github {what}: {why}"));
         for name in p.changed {
             github_name(name)?;
             if p.values.get(name).is_some_and(|v| v.expose().len() > GITHUB_VALUE_MAX) {
                 return Err(bad(format!("{name} is longer than GitHub's 48 KB")));
             }
         }
+        let place = match (&t.repo, &t.org) {
+            (Some(repo), _) => {
+                let (owner, repo) = repo.split_once('/').expect("checked");
+                match t.dependabot {
+                    true => code_github::SecretsAt::RepoDependabot { owner, repo },
+                    false => code_github::SecretsAt::Repo { owner, repo, environment: t.environment.as_deref() },
+                }
+            }
+            (None, Some(org)) => code_github::SecretsAt::Org { org, dependabot: t.dependabot },
+            (None, None) => unreachable!("checked"),
+        };
         block_on(async {
+            // An organization's selected repositories (the project's own, trusted now), by the ids
+            // GitHub takes.
+            let mut ids = vec![];
+            if let Some(org) = &t.org {
+                for r in &t.repos {
+                    let name = r.rsplit('/').next().unwrap_or_default();
+                    ids.push(gh.repository(installation, org, name).await.map_err(|e| at(format!("{name}: {e}")))?.id);
+                }
+            }
+            let visibility = t.org.as_ref().map(|_| code_github::OrgVisibility { visibility: "selected", repository_ids: &ids });
             if !p.changed.is_empty() {
-                let key = gh.actions_public_key(installation, owner, repo, env).await.map_err(|e| at(format!("the secrets key: {e}")))?;
+                let key = gh.secrets_public_key(installation, &place).await.map_err(|e| at(format!("the secrets key: {e}")))?;
                 for name in p.changed {
                     let Some(v) = p.values.get(name) else { continue };
-                    gh.put_actions_secret(installation, owner, repo, env, &key, name, v.expose()).await.map_err(|e| at(format!("{name}: {e}")))?;
+                    gh.put_secret(installation, &place, &key, name, v.expose(), visibility).await.map_err(|e| at(format!("{name}: {e}")))?;
+                }
+            }
+            // The rest of an organization's names take the list as it is now, so a repo that
+            // left the canvas loses every one of them at this push, not only the changed ones.
+            if t.org.is_some() {
+                for name in p.values.keys().filter(|n| !p.changed.contains(n)) {
+                    gh.set_secret_repositories(installation, &place, name, &ids).await.map_err(|e| at(format!("{name}'s repositories: {e}")))?;
                 }
             }
             for name in p.removed {
-                gh.delete_actions_secret(installation, owner, repo, env, name).await.map_err(|e| at(format!("deleting {name}: {e}")))?;
+                gh.delete_secret(installation, &place, name).await.map_err(|e| at(format!("deleting {name}: {e}")))?;
             }
             Ok(())
         })
@@ -814,5 +931,100 @@ mod cluster_ca_tests {
         assert_eq!(own.unwrap(), (200, b"{}".to_vec()));
         assert!(with_other.is_err(), "another CA");
         assert!(with_roots.is_err(), "the system roots");
+    }
+}
+
+#[cfg(test)]
+mod github_org {
+    use super::*;
+    use axum::extract::{Path, State};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Mutex;
+
+    /// Every request GitHub got: method, path and JSON body.
+    type Seen = Arc<Mutex<Vec<(String, String, Json)>>>;
+
+    /// GitHub as an organization's App installation sees it: a token for the installation, the
+    /// organization's secrets key, its repositories `web` (id 1) and `api` (id 2), and every write
+    /// kept.
+    async fn github() -> (String, Seen) {
+        async fn any(State(seen): State<Seen>, method: Method, uri: axum::http::Uri, body: axum::body::Bytes) -> (axum::http::StatusCode, axum::Json<Json>) {
+            use base64::Engine as _;
+            let path = uri.path().to_string();
+            seen.lock().unwrap().push((method.to_string(), path.clone(), serde_json::from_slice(&body).unwrap_or(Json::Null)));
+            let ok = axum::http::StatusCode::OK;
+            match path.as_str() {
+                p if p.ends_with("/access_tokens") => (axum::http::StatusCode::CREATED, axum::Json(json!({ "token": "ghs_fake", "expires_at": "2030-01-01T00:00:00Z" }))),
+                p if p.ends_with("/public-key") => (ok, axum::Json(json!({ "key_id": "fake-key-1", "key": base64::engine::general_purpose::STANDARD.encode([9u8; 32]) }))),
+                "/repos/acme/web" => (ok, axum::Json(json!({ "id": 1, "name": "web", "full_name": "acme/web" }))),
+                "/repos/acme/api" => (ok, axum::Json(json!({ "id": 2, "name": "api", "full_name": "acme/api" }))),
+                _ => (axum::http::StatusCode::NO_CONTENT, axum::Json(Json::Null)),
+            }
+        }
+        let seen: Seen = Default::default();
+        let app = axum::Router::new().fallback(any).with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, seen)
+    }
+
+    /// An organization's secrets reach only the project's own repos: `all` and `private` are
+    /// refused, a listed repo off the canvas is refused when the sync is made, and one that left it
+    /// since is dropped from every secret's repositories at the next push, never pushed to.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_org_secret_reaches_only_the_projects_trusted_repos() {
+        use rsa::pkcs1::EncodeRsaPrivateKey;
+        let (base, seen) = github().await;
+        // roll code's repos `team/web` and `team/api` are acme/web and acme/api, installation 7.
+        let api = Api::default();
+        api.set(axum::Router::new().route(
+            "/v1/code/repos/{owner}/{name}",
+            axum::routing::get(|Path((_, name)): Path<(String, String)>| async move { axum::Json(json!({ "github": { "owner": "acme", "repo": name, "installation_id": 7 } })) }),
+        ));
+        // A key made now: the repository holds none.
+        let pem = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap().to_pkcs1_pem(rsa::pkcs1::LineEnding::LF).unwrap().to_string();
+        let mut config = code_github::AppConfig::new(1, pem, "whsec_fake", "roll-fake");
+        config.api_base = base;
+        let sync = GitHubSync { api, github: GitHub::new(config).map_err(|e| e.to_string()) };
+        let repo = |r: &str| ("repo".to_string(), r.to_string());
+        let (both, web_only): (Resources, Resources) = (BTreeSet::from([repo("team/web"), repo("team/api")]), BTreeSet::from([repo("team/web")]));
+        let target = json!({ "org": "acme", "repos": ["web", "api"] });
+        tokio::task::spawn_blocking(move || {
+            for wide in ["all", "private"] {
+                let e = sync.check("prj_1", &both, &json!({ "org": "acme", "visibility": wide })).unwrap_err().to_string();
+                assert!(e.contains("an org secret reaches only the project's own repos: list them in `repos`"), "{e}");
+            }
+            sync.check("prj_1", &both, &target).unwrap();
+            assert!(sync.check("prj_1", &web_only, &target).unwrap_err().to_string().contains("api isn't the GitHub repo"));
+            // `api` left the canvas since: the changed name and the unchanged one get `web` alone.
+            let values = BTreeMap::from([("NEW".to_string(), Value::new("fake-new")), ("STAY".to_string(), Value::new("fake-stay"))]);
+            let (changed, none) = (vec!["NEW".to_string()], vec![]);
+            let p = Push {
+                sync: "syn_1",
+                project: "prj_1",
+                resources: &web_only,
+                environment: "production",
+                path: "/",
+                digest: "d",
+                at: 0,
+                values: &values,
+                changed: &changed,
+                removed: &none,
+                secret: None,
+                credentials: &BTreeMap::new(),
+                aws: None,
+                cloud_token: None,
+            };
+            sync.push(&target, &p).unwrap();
+        })
+        .await
+        .unwrap();
+        let seen = seen.lock().unwrap().clone();
+        let put = seen.iter().find(|s| s.1 == "/orgs/acme/actions/secrets/NEW").unwrap();
+        assert_eq!((&put.2["visibility"], &put.2["selected_repository_ids"]), (&json!("selected"), &json!([1])), "{put:?}");
+        let stay = seen.iter().find(|s| s.1 == "/orgs/acme/actions/secrets/STAY/repositories").unwrap();
+        assert_eq!(stay.2["selected_repository_ids"], json!([1]));
+        assert!(!seen.iter().any(|s| s.1 == "/repos/acme/api"), "never looked up, never pushed to");
     }
 }

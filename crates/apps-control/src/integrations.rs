@@ -196,11 +196,44 @@ pub trait SecretSource: Send + Sync {
         Ok(None)
     }
 
+    /// [`SecretSource::digest`] of what `service` reads: the environment's root and its own
+    /// folder (`/services/<id>`). The root's alone while the folder holds nothing, so a service
+    /// that never used one keeps the digest its deployments went live with.
+    async fn digest_for(&self, project: &str, env: &str, _service: &str) -> anyhow::Result<Option<String>> {
+        self.digest(project, env).await
+    }
+
     /// The digest once it differs from `since`, or as it is after `wait` (at most 25 s): roll
     /// secrets long-polls it, so a redeploy can follow a change within a second or two. By
     /// default, the digest at once.
     async fn wait_digest(&self, project: &str, env: &str, _since: &str, _wait: std::time::Duration) -> anyhow::Result<Option<String>> {
         self.digest(project, env).await
+    }
+
+    /// [`SecretSource::wait_digest`] of [`SecretSource::digest_for`]: either folder moving wakes it.
+    async fn wait_digest_for(&self, project: &str, env: &str, _service: &str, since: &str, wait: std::time::Duration) -> anyhow::Result<Option<String>> {
+        self.wait_digest(project, env, since, wait).await
+    }
+
+    /// Whether `service`'s variables in `env` can live in roll secrets: roll secrets is on, has
+    /// the project's `env`, and the project stands for the service. No: they stay roll apps' own.
+    async fn folder_available(&self, _project: &str, _env: &str, _service: &str) -> bool {
+        false
+    }
+
+    /// Write `set` and delete `unset` in `service`'s own folder of `env` (`/services/<id>`), as
+    /// one change made as `who` (their grant: never the operator for them), so it's audited as
+    /// theirs and approved wherever a protected environment or a folder policy asks (then a change
+    /// request is opened as them, [`FolderWrite::Requested`]). An error says why in words that
+    /// hold no value.
+    #[allow(clippy::too_many_arguments)]
+    async fn write_folder(&self, _who: Asker<'_>, _project: &str, _env: &str, _service: &str, _set: Vec<FolderVar>, _unset: Vec<String>, _message: &str) -> anyhow::Result<FolderWrite> {
+        anyhow::bail!("roll secrets isn't on this node")
+    }
+
+    /// Where a change request [`SecretSource::write_folder`] opened stands (read as roll apps).
+    async fn folder_request(&self, _project: &str, _env: &str, _id: &str) -> anyhow::Result<RequestState> {
+        anyhow::bail!("roll secrets isn't on this node")
     }
 
     /// A variable's `roll://ENV[/folder…]/KEY` value (`env`'s own) for `service`: read as the
@@ -636,6 +669,10 @@ pub struct SecretVar {
     /// A closed environment's placeholder: the hosts it's bound to (sorted, `,` between). What
     /// decides whether a deployment is stale, never the placeholder's text (a new one each time).
     pub binding: Option<String>,
+    /// From the service's own folder (`/services/<id>`, [`crate::model::service_folder`]), not
+    /// the environment's root: where the listing says it comes from, and the folder a reveal of it
+    /// asks about.
+    pub folder: bool,
 }
 
 impl std::fmt::Debug for SecretVar {
@@ -647,6 +684,7 @@ impl std::fmt::Debug for SecretVar {
             .field("sensitive", &self.sensitive)
             .field("plain", &self.plain)
             .field("binding", &self.binding)
+            .field("folder", &self.folder)
             .finish()
     }
 }
@@ -665,12 +703,49 @@ pub struct Asker<'a> {
 /// What a reveal would show of the variables roll secrets gave ([`SecretSource::may_reveal`]).
 #[derive(Clone, Copy, Default)]
 pub struct Reveal<'a> {
-    /// Keys of the environment's secrets (at its root, as the service reads them).
+    /// Keys of the environment's secrets at its root, as the service reads them.
     pub keys: &'a [String],
+    /// Keys of the service's own folder (`/services/<id>`), as the service reads them.
+    pub folder_keys: &'a [String],
     /// `roll://` references the service's own variables hold.
     pub refs: &'a [String],
     /// Sensitive values too: a shell or a job's output shows the container's environment.
     pub sensitive: bool,
+}
+
+/// One variable written into a service's own folder ([`SecretSource::write_folder`]). Its `Debug`
+/// never shows the value.
+#[derive(Clone)]
+pub struct FolderVar {
+    pub name: String,
+    pub value: String,
+    /// A sealed variable: roll secrets' `sensitive` (runtimes read it, nothing shows it, for good).
+    pub sensitive: bool,
+}
+
+impl std::fmt::Debug for FolderVar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FolderVar").field("name", &self.name).field("value", &"<redacted>").field("sensitive", &self.sensitive).finish()
+    }
+}
+
+/// What a write into a service's folder did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FolderWrite {
+    /// Written, as roll secrets' change `seq`.
+    Applied { seq: i64 },
+    /// The environment (or a folder policy) asks for approval: a change request (`req_…`) was
+    /// opened as the writer, and nothing changes until it's applied.
+    Requested { id: String },
+}
+
+/// Where a change request a folder write opened stands ([`SecretSource::folder_request`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestState {
+    Applied,
+    Open,
+    /// Closed or declined: nothing of it was written.
+    Ended,
 }
 
 /// No project secrets (until roll secrets is on this node): services use their own variables.
@@ -891,15 +966,19 @@ pub enum Acting {
     Person(String),
     /// A roll-access grant (`tok_…`), as its rules are.
     Grant(String),
+    /// A grant's agent: asked through roll's MCP server (`roll_auth::AgentCall`), so the policy's
+    /// agent rules hold what's done for it too, as they held the request.
+    Agent(String),
 }
 
 impl Acting {
-    /// As it's kept: `operator`, `usr_…`, `token:tok_…`.
+    /// As it's kept: `operator`, `usr_…`, `token:tok_…`, `agent:tok_…`.
     pub fn as_kept(&self) -> String {
         match self {
             Acting::Operator => "operator".into(),
             Acting::Person(u) => u.clone(),
             Acting::Grant(g) => format!("token:{g}"),
+            Acting::Agent(g) => format!("agent:{g}"),
         }
     }
 
@@ -907,6 +986,7 @@ impl Acting {
         match s {
             "operator" => Some(Acting::Operator),
             u if u.starts_with("usr_") => Some(Acting::Person(u.into())),
+            a if a.starts_with("agent:") => a.strip_prefix("agent:").map(|g| Acting::Agent(g.into())),
             t => t.strip_prefix("token:").map(|g| Acting::Grant(g.into())),
         }
     }

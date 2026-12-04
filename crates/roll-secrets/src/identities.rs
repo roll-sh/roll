@@ -670,6 +670,24 @@ impl Secrets {
         Ok(rows.into_iter().filter_map(|(i, ..)| refused_now(&i).map(|(what, why)| (i.id, format!("{what} ({why})")))).collect())
     }
 
+    /// Enabled GitHub Actions identities that trust repositories by name only (health's
+    /// `identity_by_name`): (id, what to add). Ones refused anyway are `identity_refused` only.
+    pub(crate) fn identities_by_name(&self, project: &str) -> Result<Vec<(String, String)>> {
+        let rows = self.db.read(|c| c.query(&format!("SELECT {COLUMNS} FROM identities WHERE project_id = ? AND disabled_at IS NULL ORDER BY id"), [project], identity_row))?;
+        let by_name = |i: &Identity| i.kind == IdentityKind::Oidc && refused_now(i).is_none() && roll_oidc::github_names_only(&i.issuer, &i.subject, &i.claims);
+        Ok(rows
+            .into_iter()
+            .filter(|(i, ..)| by_name(i))
+            .map(|(i, ..)| {
+                let detail = format!(
+                    "identity {} trusts GitHub repositories by name only: if the owner is renamed or deleted, whoever registers the name next logs in. Add the claim repository_owner_id (the owner's numeric id, from the GitHub API) or repository_id to its claims, or to a customized subject",
+                    i.name
+                );
+                (i.id, detail)
+            })
+            .collect())
+    }
+
     /// `POST /v1/secrets/login` (public): an OIDC token or a signed `GetCallerIdentity` for
     /// `identity` in, a scoped token out.
     pub fn login(&self, identity: &str, proof: Proof, ip: Option<String>) -> Result<Login> {

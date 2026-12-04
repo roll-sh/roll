@@ -155,10 +155,11 @@ function SyncRow({ sync: s, kind, onChanged, onError }: { sync: Sync; kind?: Syn
           {s.environment}
           {s.path === "/" ? "" : `:${s.path}`}
         </span>
-        {(s.keys || s.prefix) && (
+        {(s.keys || s.prefix || s.template || s.keep_removed) && (
           <span className="text-[11px] text-subtle">
             {s.keys ? `${s.keys.length} ${s.keys.length === 1 ? "key" : "keys"}` : "all keys"}
-            {s.prefix ? <span className="font-mono"> · {s.prefix}*</span> : null}
+            {s.template ? <span className="font-mono"> · {s.template}</span> : s.prefix ? <span className="font-mono"> · {s.prefix}*</span> : null}
+            {s.keep_removed ? " · keeps removed" : null}
           </span>
         )}
         <span className="ml-auto flex items-center gap-2 text-right text-[11px] text-subtle">
@@ -245,16 +246,20 @@ function NewSyncForm({ kinds, onCreate, onCancel }: { kinds: SyncKind[]; onCreat
   const [path, setPath] = useState("/");
   const [keys, setKeys] = useState("");
   const [prefix, setPrefix] = useState("");
+  const [template, setTemplate] = useState("");
+  const [keepRemoved, setKeepRemoved] = useState(false);
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState<SyncPreview | string | null>(null);
   const kind = kinds.find((k) => k.kind === kindName);
   const keyList = keys.split(/[\s,]+/).filter(Boolean);
   const badKeys = keyList.filter((k) => !SECRET_KEY.test(k));
   const prefixOk = prefix === "" || /^[A-Za-z0-9_]{1,64}$/.test(prefix);
+  // `{{key}}` once; the server checks the rest (and the platform's own names).
+  const templateOk = template === "" || (template.length <= 128 && template.split("{{key}}").length === 2);
   // A certificate kind pushes one managed pki key: named alone, no prefix.
   const cert = !!kind?.certificate;
   const keysOk = cert ? keyList.length === 1 : true;
-  const ok = !!kind && !!env && FOLDER_PATH.test(path) && badKeys.length === 0 && keysOk && (cert || prefixOk) && kind.fields.every((f) => !f.required || (target[f.name] ?? "").trim() !== "");
+  const ok = !!kind && !!env && FOLDER_PATH.test(path) && badKeys.length === 0 && keysOk && (cert || (prefixOk && templateOk)) && kind.fields.every((f) => !f.required || (target[f.name] ?? "").trim() !== "");
 
   const draft = (): NewSync => {
     const t: Record<string, string> = {};
@@ -262,7 +267,16 @@ function NewSyncForm({ kinds, onCreate, onCancel }: { kinds: SyncKind[]; onCreat
       const v = (target[f.name] ?? "").trim();
       if (v) t[f.name] = v;
     }
-    return { environment: env, path, kind: kindName, target: t, ...(keyList.length && { keys: keyList }), ...(prefix && !cert && { prefix }) };
+    return {
+      environment: env,
+      path,
+      kind: kindName,
+      target: t,
+      ...(keyList.length && { keys: keyList }),
+      ...(prefix && !cert && { prefix }),
+      ...(template && !cert && { template }),
+      ...(keepRemoved && !cert && { keep_removed: true }),
+    };
   };
   return (
     <form
@@ -347,6 +361,14 @@ function NewSyncForm({ kinds, onCreate, onCancel }: { kinds: SyncKind[]; onCreat
           <label>
             <span className={label}>Prefix at the target (optional)</span>
             <input value={prefix} onChange={(e) => setPrefix(e.target.value)} placeholder="APP_" className={`${field} font-mono`} aria-invalid={!prefixOk} />
+          </label>
+          <label>
+            <span className={label}>Name template (optional)</span>
+            <input value={template} onChange={(e) => setTemplate(e.target.value)} placeholder="{{ENVIRONMENT}}__{{key}}" className={`${field} font-mono`} aria-invalid={!templateOk} />
+          </label>
+          <label className="flex items-center gap-2 self-end pb-1.5 text-[12.5px]">
+            <input type="checkbox" checked={keepRemoved} onChange={(e) => setKeepRemoved(e.target.checked)} />
+            Keep keys removed here at the target
           </label>
         </div>
       )}

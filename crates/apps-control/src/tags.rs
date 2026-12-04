@@ -173,7 +173,7 @@ impl Apps {
             };
             let asked = Instant::now();
             let got = tokio::select! {
-                r = self.deps.secrets.wait_digest(&svc.project, env, &since, Duration::from_secs(25)) => r,
+                r = self.deps.secrets.wait_digest_for(&svc.project, env, &svc.id, &since, Duration::from_secs(25)) => r,
                 _ = self.stop.cancelled() => return,
             };
             let wait = match got {

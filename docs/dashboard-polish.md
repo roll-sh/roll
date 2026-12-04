@@ -528,26 +528,23 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **What else every page carries**, after the product clients (below): by source over Home's
-   first load, React's DOM (202 KiB minified), Base UI (79), the router (58) and seroval (23,
-   hydration) are the framework. What's ours: `agents-api` (21) with its automations, Linear and
-   integrations clients (12), for the agents row's live state: its stream decoders are most of it,
-   and the file is the agents thread's, regenerated with its fixtures; `search-api` (7) plus its
-   relevance tooling (5) for `workspace-resources`' clusters, which waits on #1683 (it edits
-   `search-api.ts`); `queues-api` (4), whose call layer would have to move with its two calls; the
-   sidebar's elevation panel (10) and `accounts-api` (10, the session and the re-auth dialog).
-   `provider-logos` (12 on Home, for three marks) stays: the three are 5 of it and the file is
-   generated. A bundle keeps a module whole, so each needs the part the shell uses in a file of its
-   own; `WHOLE_CLIENTS` in the conventions test lists the clients split so far. Measure with
-   `tools/srctop.cjs` over the chunks the manifest says the shell and Home load
-   (`review-1204/closure.mjs`).
-2. **Enforce the Content-Security-Policy.** It's reported (#1784), with no violation on any page,
-   the extra pages (Redis's data browser, a public share, sign-in's hops) or `vite dev`, and every
-   page renders with it enforced. Enforcing waits on previews' session replays: their frame loads
-   the preview's own stylesheets and fonts, which `style-src`/`font-src 'self'` refuse; previews
-   offered to inline recorded styles. Then drive a note's replay with it enforced, merge main into
-   `feature/dashboard-csp-enforce` (enforced, `frame-ancestors` in the policy,
-   `ROLL_DASHBOARD_CSP=report-only` to step back) and land it.
+1. **What blocks the main thread while a page starts.** At rest it's done, and Home renders a
+   third less while it loads (both below). Next is the project canvas, which re-renders whole as
+   each card's data arrives. Today's work took 100 KiB minified off every page (839 → 739; Home
+   958 → 850), but bytes are only half of it: what a person feels is the time before the first
+   click answers. Measure the long tasks (`PerformanceObserver` `longtask`, Chromium at 4× CPU
+   slowdown) from navigation to idle on Home, a product page and the agents popup's first open,
+   name the code in each (a profile's bottom-up view; `review-1204/commits.mjs` counts React's
+   commits and what each one rendered), and cut the largest.
+2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
+   `workspace-resources` lists clusters through `searchApi` (7 KiB) and brings its relevance
+   tooling (`search-analytics` → `search-relevance`, 5). Same split as `storage-buckets.ts`; add the
+   file to `SHELL_PARTS_ONLY`.
+3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+   decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
+   `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
+   the three marks shown are 5 of it, and the file is generated). Measure with `tools/srctop.cjs`
+   over the chunks the manifest says the shell and Home load (`review-1204/closure.mjs`).
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
@@ -706,6 +703,47 @@ Looked at and fixed on 2026-12-02:
   `redis-databases.ts` and `mcp-upstreams.ts` (re-exported, and still in each client's object).
   33 KiB minified less on every page (11 gzipped): since the morning, 839 → 759 KiB on every page
   and 958 → 870 on Home. The shell-imports test reads the clients from one list, `WHOLE_CLIENTS`.
+- The sidebar carried a project's whole elevation panel (its request sheet and policy form) for
+  two small notes, and the shell the whole accounts client for who's signed in and the re-auth
+  dialog. The notes are `elevation-notes.tsx`; the session store, `useSession` and signing out are
+  `accounts-session.ts`; the re-auth dialog loads the client when a change first asks for a proof.
+  20 KiB minified less on every page (7 gzipped): 739 KiB on every page, 850 on Home. The list is
+  `SHELL_PARTS_ONLY` now (it holds the elevation panel too).
+- The Content-Security-Policy is enforced (it was reported since #1784; `ROLL_DASHBOARD_CSP=report-only`
+  steps back, read per request), with `frame-ancestors 'none'` in it. Previews' session replays
+  were the one thing it would have broken: their frame loaded the preview's stylesheets and fonts
+  by URL. Since #1797 a replay carries its styles and fonts inline, and a note's replay plays
+  styled under the enforced policy (a recording stubbed in the browser: its `<style>` rules, a
+  `data:` font, an `https:` picture). The 26 page runs, the extra pages (Redis's data browser,
+  OAuth consent, sign-in, shares, a blob, the previews tab) and the replay showed no violation
+  against the server enforcing it. The player's own `<base>` is refused by `base-uri 'self'`
+  (one console line per replay; the player makes every URL absolute itself, so nothing changes).
+- The end-of-phase look (2026-12-04, a rolld from main at #1788 with today's access, MCP gateway,
+  previews and secrets UI): the sweep at 390 and 1440 px and axe in both themes over 30 pages found
+  nothing new. The MCP connect panel gave Claude Code all 680 tools (~93k tokens of an agent's
+  context) by default, against what the user asked for on 2026-11-30 ("we need search tools"); the
+  MCP thread is making every client start in search mode (feat/mcp-connect-search). A test now
+  runs start.ts's middleware: every answer refuses framing, a page holds to its enforced policy.
+- Every tab kept a core busy for nothing: the Horizon mark queued its next frame whatever it
+  showed, so each one on a page (the sidebar's, Home's prompt) redrew 60 times a second forever,
+  solid, still and offscreen; DotField did the same behind heroes and empty states, and a chart
+  that isn't live (queue depth, connections) after it had eased to its data. They stop once
+  still now and wake on what changes them (a state, the pointer near, a click, new samples, a
+  resize, a theme switch), and the mark and the field wait offscreen (#1814). Main-thread time
+  over 10 s at rest: Home 966 → 6 ms, storage 581 → 25, a project 1,048 → 34, tasks 1,471 → 138,
+  queues 3,009 → 1,157 (its live rates chart pulses its newest point on purpose). The globe
+  (`RollMark`) keeps breathing at rest, by design, and already waits offscreen.
+- With #1810 and previews' #1812 on main, a note's replay plays styled under the enforced policy
+  with nothing in the console.
+- Loading Home was 21 React commits and 5,600 component renders (counted through the devtools
+  hook on an unminified build, `review-1204/commits.mjs`). Two causes were ours: the shell read the
+  marks' state to hand it to a 15 px logo, so each "thinking" hold and release re-rendered the whole
+  shell, and every `useMarkBusy` read the same context; and each placed resource's spend set the
+  store on its own, eight renders of Home for eight resources. The state and the actions are two
+  contexts now and only `MarkLogo`/`MarkHorizon` read the state; spend that arrives within 50 ms
+  is shown together. 15 commits and 3,700-3,900 renders. Left: TanStack's `Link`s re-render on
+  the router's own state changes during load, and the canvas re-renders whole as its cards' data
+  arrives.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

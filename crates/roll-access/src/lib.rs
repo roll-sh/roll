@@ -601,6 +601,37 @@ pub fn mail_name(name: &str) -> String {
     if kept.is_empty() { "(unnamed)".into() } else { kept }
 }
 
+/// Who is mailed about a new approval: the people who can decide it, at most
+/// [`MAX_DECIDERS_MAILED`], never the token's person when someone else must decide.
+/// - No gate (two-person rules, "Two-person approvals"): the token's person, who decides their own
+///   token's; a token with no person (the operator's, a workload's, a machine client's): `admins`.
+/// - Gates: each gate's named approvers that are people (`usr_…`), or `admins` for a gate naming
+///   nobody (it counts them); never the token's person, who never counts.
+pub(crate) fn deciders(gates: &[ApprovalRule], user: Option<&str>, admins: &[String]) -> Vec<String> {
+    let mut who: Vec<String> = if gates.is_empty() {
+        match user {
+            Some(u) => vec![u.to_string()],
+            None => admins.to_vec(),
+        }
+    } else {
+        gates
+            .iter()
+            .flat_map(|g| match &g.approvers {
+                Some(named) => named.iter().filter(|x| x.starts_with("usr_")).cloned().collect(),
+                None => admins.to_vec(),
+            })
+            .filter(|u| Some(u.as_str()) != user)
+            .collect()
+    };
+    who.sort();
+    who.dedup();
+    who.truncate(MAX_DECIDERS_MAILED);
+    who
+}
+
+/// The most people one approval's mail goes to, as an elevation's.
+const MAX_DECIDERS_MAILED: usize = 20;
+
 /// How often roll mails one person: `PER_HOUR` mails an hour, and one approval mail per token per
 /// `APPROVAL_EVERY_MS` (more waiting show on the approvals page).
 const MAIL_PER_HOUR: u32 = 20;
@@ -902,15 +933,17 @@ impl Access {
     /// gate resolves it; an `ask` is a no, and so is a route with no row of its own resource.
     /// What a product asks before it acts on another product's resources for someone, so a
     /// refusal comes before anything changes (roll apps' rollback with its data asks it of each
-    /// database's restore route). The call itself still goes through the gate. Decided by
-    /// [`Access::decide_as_gate`], so it can't drift from the gate; never cached.
-    pub async fn acting_may(self: &Arc<Self>, acting: &str, method: &str, path: &str, body: Option<&serde_json::Value>) -> bool {
+    /// database's restore route). `agent`: the request it acts for was an agent's (the gate put
+    /// [`roll_auth::AgentCall`] on it), so the policy's agent rules (`agents_ask`, an agents-only
+    /// `never`) hold this too, as they would the agent calling the route itself. The call itself
+    /// still goes through the gate. Decided by [`Access::decide_as_gate`] (as `/check` and the
+    /// simulator decide); never cached.
+    pub async fn acting_may(self: &Arc<Self>, acting: &str, agent: bool, method: &str, path: &str, body: Option<&serde_json::Value>) -> bool {
         // As the gate decides it (`decide_as_gate`): a person's session as it is now, or a stored
-        // grant with its standing, lineage, temporary rules and the policy's guardrails. An
-        // in-process call isn't an agent's (no MCP context).
+        // grant with its standing, lineage, temporary rules and the policy's guardrails.
         let subject = if acting.starts_with("usr_") { decide::Subject::Session(acting.to_string()) } else { decide::Subject::Grant(acting.to_string()) };
         let headers = axum::http::HeaderMap::new();
-        let req = decide::GateRequest { method, path, headers: &headers, body, agent: false };
+        let req = decide::GateRequest { method, path, headers: &headers, body, agent };
         matches!(self.decide_as_gate(subject, req, code_sql::now_ms()).await, Ok(d) if d.outcome == roll_auth::scope::Outcome::Allow)
     }
 
@@ -1578,29 +1611,15 @@ impl Access {
         });
     }
 
-    /// A new approval: posted to chat, when approvals go there, and mailed to the token's person
-    /// (they decide their own token's), in the background. The mail names the token, the product
-    /// and the action, never the resource or the request's arguments (a request can name anything,
-    /// and what an agent wrote stays on roll's page); one per token per ten minutes.
+    /// A new approval: posted to chat, when approvals go there, and mailed to whoever can decide it
+    /// ([`deciders`]), in the background. The mail names the token, the product, the action and why
+    /// it asked in roll's fixed words (`AskKind::words`), never the resource, the request's arguments
+    /// or the rule (a request can name anything, and a rule's text is anyone's); one per token per
+    /// ten minutes per person. A link, never a button: deciding stays in a signed-in session.
+    /// Elevations mail their own approvers, and a client's change its own person.
     pub fn announce(self: &Arc<Self>, a: &store::Approval, user: Option<&str>) {
-        if user.is_some() {
-            let name = mail_name(&a.grant_name);
-            let key = format!("approval:{}", a.grant_id);
-            self.tell(
-                user,
-                Some((&key, APPROVAL_EVERY_MS)),
-                format!("Your roll token \"{name}\" waits on your approval"),
-                format!(
-                    "Your roll token \"{name}\" ({}) asks to {} in {}. See what it asks and approve or deny it at {}/dashboard/access/approvals?id={}; it waits until it expires.\n\nNot something you're running? Revoke the token at {}/dashboard/access/tokens/{}\n",
-                    a.grant_id,
-                    a.action,
-                    a.product,
-                    self.web_url(),
-                    a.id,
-                    self.web_url(),
-                    a.grant_id,
-                ),
-            );
+        if a.method != client_change::CLIENT_CHANGED && a.method != store::ELEVATE {
+            self.mail_deciders(a, user);
         }
         let (Some(chat), Some((install, channel))) = (self.chat.get().cloned(), self.chat_target()) else { return };
         let (me, a) = (self.clone(), self.gated(a.clone()));
@@ -1610,6 +1629,53 @@ impl Access {
                     let _ = tokio::task::spawn_blocking(move || me.store.set_approval_chat(&a.id, &serde_json::json!({ "install": install, "channel": channel, "ts": ts }))).await;
                 }
                 Err(e) => tracing::warn!(error = %e, "posting an approval to chat"),
+            }
+        });
+    }
+
+    /// [`Access::announce`]'s mail: to each of [`deciders`], once per token per ten minutes each.
+    fn mail_deciders(self: &Arc<Self>, a: &store::Approval, user: Option<&str>) {
+        let (Some(people), Ok(rt)) = (self.people.get().cloned(), tokio::runtime::Handle::try_current()) else { return };
+        let gates = self.policy_now().gates(a);
+        let (me, a, user) = (self.clone(), a.clone(), user.map(str::to_string));
+        rt.spawn(async move {
+            // Admins only when they're who decides: a gate naming nobody counts them, and a token
+            // with no person and no gate is the operator's to decide, which the admins act as.
+            let admins = if gates.iter().any(|g| g.approvers.is_none()) || (gates.is_empty() && user.is_none()) {
+                people.admins().await.unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "listing admins to tell of an approval");
+                    Vec::new()
+                })
+            } else {
+                Vec::new()
+            };
+            let name = mail_name(&a.grant_name);
+            let because = a.asked_because.as_ref().map(|b| format!(" It asked because {}.", b.kind.words())).unwrap_or_default();
+            let url = format!("{}/dashboard/access/approvals?id={}", me.web_url(), a.id);
+            for to in deciders(&gates, user.as_deref(), &admins) {
+                let own = user.as_deref() == Some(to.as_str());
+                let (subject, text) = if own {
+                    (
+                        format!("Your roll token \"{name}\" waits on your approval"),
+                        format!(
+                            "Your roll token \"{name}\" ({}) asks to {} in {}.{because} See what it asks and approve or deny it at {url}; it waits until it expires.\n\nNot something you're running? Revoke the token at {}/dashboard/access/tokens/{}\n",
+                            a.grant_id,
+                            a.action,
+                            a.product,
+                            me.web_url(),
+                            a.grant_id,
+                        ),
+                    )
+                } else {
+                    (
+                        format!("roll token \"{name}\" waits on your approval"),
+                        format!(
+                            "roll token \"{name}\" ({}) asks to {} in {}.{because} You're one of the people who can decide it. Sign in to see what it asks, and approve or deny it, at {url}; it waits until it expires.\n",
+                            a.grant_id, a.action, a.product,
+                        ),
+                    )
+                };
+                me.tell(Some(&to), Some((&format!("approval:{}:{to}", a.grant_id), APPROVAL_EVERY_MS)), subject, text);
             }
         });
     }
@@ -1624,6 +1690,26 @@ impl Access {
             let (Some(i), Some(c), Some(ts)) = (at["install"].as_str(), at["channel"].as_str(), at["ts"].as_str()) else { return };
             if let Err(e) = chat.update(i.into(), c.into(), ts.into(), a).await {
                 tracing::warn!(error = %e, "editing an approval's chat card");
+            }
+        });
+    }
+
+    /// The approval cards a suspend or revoke of `g` ended ([`store::end_approvals`]: its pending
+    /// approvals and its exchanged children's, decided by roll at the moment it stopped), brought
+    /// up to date in chat, in the background.
+    pub fn ended_cards(self: &Arc<Self>, g: &store::Grant) {
+        let Some(at) = g.suspended.as_ref().map(|s| s.at).or(g.revoked_at) else { return };
+        if self.chat.get().is_none() {
+            return;
+        }
+        let (me, id) = (self.clone(), g.id.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut family = me.store.descendants(&id).unwrap_or_default();
+            family.push(id);
+            for a in me.store.approvals(Some("expired"), Some(&family), 500).unwrap_or_default() {
+                if a.decided_by.as_deref() == Some("roll") && a.decided_at == Some(at) {
+                    me.changed(&a);
+                }
             }
         });
     }

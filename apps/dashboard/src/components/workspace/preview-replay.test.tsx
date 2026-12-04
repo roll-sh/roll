@@ -88,7 +88,8 @@ it("plays a recording with everything active stripped, in a frame where nothing 
   expect([...doc.querySelectorAll("img")].map((i) => i.getAttribute("src"))).toEqual([null, null]);
   expect(doc.getElementById("pay")?.getAttribute("href")).toBe("#");
   expect(doc.querySelector("input")?.getAttribute("value")).toBe("•••••••");
-  expect(doc.querySelector("base")?.getAttribute("href")).toBe(`${ORIGIN}/checkout`);
+  // No `<base>` (the dashboard's `base-uri 'self'` refuses one): URLs are resolved as they're set.
+  expect(doc.querySelector("base")).toBeNull();
   // It opens on the note's moment, and the scrubber goes back to before the mutation.
   expect(screen.getByLabelText("Where in the replay")).toHaveValue("1000");
 });

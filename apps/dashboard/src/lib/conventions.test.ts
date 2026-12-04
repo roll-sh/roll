@@ -198,13 +198,17 @@ it("server functions live in src/lib, and loaders import them on demand", () => 
  * dialog that opens (components/agents/popup-frame.tsx, ui/dialog.tsx's crossfade), never in a
  * page's first load. Static imports only; `import type` and `import()` don't count.
  */
-/** Product clients the shell and Home use only a part of, kept in a file of its own. */
-const WHOLE_CLIENTS = ["access-api", "apps-api", "storage-api", "nosql-api", "redis-api", "mcp-gateway-api"];
+/** Modules the shell and Home use only a part of, that part kept in a file of its own. */
+const SHELL_PARTS_ONLY = [
+  ...["access-api", "accounts-api", "apps-api", "storage-api", "nosql-api", "redis-api", "mcp-gateway-api"].map((c) => `lib/${c}.ts`),
+  "components/workspace/elevation.tsx", // the sidebar's part: elevation-notes.tsx
+];
 
 // Every page loads the app shell's static imports first, and Home is the page most visits start
 // on; a bundle keeps a module whole, so what they import is all of it. These stay out: the motion
 // library, and the product clients whose few calls the shell makes are in a file of their own
-// (`WHOLE_CLIENTS`: access, apps, storage, NoSQL, Redis, the MCP gateway).
+// (`SHELL_PARTS_ONLY`: access, accounts, apps, storage, NoSQL, Redis, the MCP gateway, a project's elevation
+// panel).
 it("nothing every page or Home loads imports the motion library or a whole product client", () => {
   const src = fileURLToPath(new URL("..", import.meta.url));
   const resolve = (from: string, spec: string): string | null => {
@@ -228,7 +232,7 @@ it("nothing every page or Home loads imports the motion library or a whole produ
     const text = readFileSync(file, "utf8");
     for (const [, spec] of text.matchAll(/^import(?!\s+type\b)[^;]*?from\s+"([^"]+)";/gm)) {
       const next = resolve(file, spec);
-      if (spec === "motion/react" || spec === "motion" || spec === "framer-motion" || (next && WHOLE_CLIENTS.some((c) => next === join(src, `lib/${c}.ts`)))) {
+      if (spec === "motion/react" || spec === "motion" || spec === "framer-motion" || (next && SHELL_PARTS_ONLY.some((m) => next === join(src, m)))) {
         const chain = [];
         for (let f = file; f; f = from.get(f)!) chain.unshift(relative(src, f));
         found.push(`${chain.join(" → ")} → ${spec}`);

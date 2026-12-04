@@ -767,9 +767,11 @@ resource "roll_secrets_token" "deploy" {
   expires_at   = "2030-01-01T00:00:00Z"
 }
 resource "roll_secrets_sync" "deploys" {
-  environment = roll_secrets_environment.production.slug
-  kind        = "webhook"
-  target      = { url = "https://hooks.example/roll" }
+  environment  = roll_secrets_environment.production.slug
+  kind         = "webhook"
+  target       = { url = "https://hooks.example/roll" }
+  template     = "{{ENVIRONMENT}}__{{key}}"
+  keep_removed = true
 }
 `, srv.URL, srv.URL)
 	set := func(id, value string) {
@@ -795,6 +797,11 @@ resource "roll_secrets_sync" "deploys" {
 					func(*terraform.State) error {
 						f.mu.Lock()
 						defer f.mu.Unlock()
+						for _, s := range f.syncs {
+							if s["template"] != "{{ENVIRONMENT}}__{{key}}" || s["keep_removed"] != true {
+								return fmt.Errorf("the sync: %v", s)
+							}
+						}
 						rule := f.tokens["tok_1"]["rules"].([]any)[0].(map[string]any)
 						if fmt.Sprint(rule["resources"], rule["environments"], rule["paths"], rule["keys"], rule["actions"]) != "[map[project:prj_a]] [production] [/api] [STRIPE_KEY] map[read:allow reveal:allow]" || f.tokens["tok_1"]["expires_at"] != float64(1893456000000) {
 							return fmt.Errorf("the token's rule: %v", f.tokens["tok_1"])

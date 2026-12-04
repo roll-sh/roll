@@ -578,6 +578,17 @@ async fn blockers_keep_changes_out_of_the_queue() {
     a.code.report_environment(&id(&c), Some(&preview("accepted", Some("someone-else")))).unwrap();
     let c = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
     assert_eq!(c["blockers"], json!([]));
+    // Pushed again: an acceptance of an earlier head doesn't free this one until it's compared.
+    let mut pushed = preview("accepted", Some("someone-else"));
+    let e = pushed.environment.as_mut().unwrap();
+    e.head = c["head"].as_str().map(Into::into);
+    e.visual_review.as_mut().unwrap().head = Some("cs_earlier".into());
+    a.code.report_environment(&id(&c), Some(&pushed)).unwrap();
+    assert_eq!(kinds(&a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await), ["visual"], "accepted at an earlier head");
+    pushed.environment.as_mut().unwrap().visual_review.as_mut().unwrap().head = c["head"].as_str().map(Into::into);
+    a.code.report_environment(&id(&c), Some(&pushed)).unwrap();
+    assert_eq!(a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await["blockers"], json!([]), "accepted at its head");
+    a.code.report_environment(&id(&c), Some(&preview("accepted", Some("someone-else")))).unwrap();
     // Required regressions against main's preview wait the same way: its author's acceptance
     // doesn't count, someone else's does.
     let regressed = |by: Option<&str>| {

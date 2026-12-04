@@ -5,7 +5,7 @@
  * with the access pages. It re-exports all of this, so a page reads both from there.
  */
 
-import type { Action, Approval, ApprovalState, Elevation, ElevationAsk, ElevationState, FactorProof, Remember } from "./access-api";
+import type { Action, Approval, ApprovalState, AskKind, Elevation, ElevationAsk, ElevationState, FactorProof, Remember } from "./access-api";
 import { call } from "./roll-api";
 
 export const approvalPath = (id: string) => `/v1/access/approvals/${encodeURIComponent(id)}`;
@@ -87,3 +87,19 @@ export const PRODUCT_NAMES: Record<string, string> = {
 };
 
 export const productName = (p: string) => PRODUCT_NAMES[p] ?? p;
+
+/** The same fixed words roll's mail uses (`AskKind::words`). */
+const ASKED_BECAUSE: Record<AskKind, string> = {
+  rule: "one of the token's rules asks a person for this",
+  ask_otherwise: "the token's rules don't allow it, and the token asks a person for anything else",
+  agents_ask: "roll's policy asks a person first when an agent does this",
+  over_quota: "the token used its daily quota for this",
+  flow_guard: "roll's flow guard holds an agent's call that sends data out after it read outside text and private data",
+  unusual: "this is unusual for the token, and roll's policy asks a person first then",
+  access_request: "the token asks for one more rule for a while",
+  client_changed: "the connection's client changed since it was consented to",
+  elevation: "a person asks for a role for a while",
+};
+
+/** "Asked because …", in the fixed words roll's mail uses, for the header's waiting list and the approvals page. */
+export const askedBecause = (kind: AskKind) => `Asked because ${ASKED_BECAUSE[kind] ?? kind}`;

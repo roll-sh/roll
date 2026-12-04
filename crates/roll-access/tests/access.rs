@@ -1816,12 +1816,12 @@ impl roll_access::sinks::SinkTransport for FakeSink {
     fn open(&self, id: &str, sealed: &str) -> Result<String, String> {
         sealed.strip_prefix(&format!("{id}|")).map(str::to_string).ok_or_else(|| "sealed for another sink".into())
     }
-    fn post(&self, _url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<(), String>> {
+    fn post(&self, _url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<Vec<u8>, String>> {
         let failing = self.fail.load(std::sync::atomic::Ordering::SeqCst);
         if !failing {
             self.sent.lock().unwrap().push((headers, body));
         }
-        Box::pin(async move { if failing { Err("siem.example answered 503".to_string()) } else { Ok(()) } })
+        Box::pin(async move { if failing { Err("siem.example answered 503".to_string()) } else { Ok(Vec::new()) } })
     }
 }
 
@@ -1984,15 +1984,115 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
     }
 }
 
-/// The audit log is a hash chain roll signs hourly (docs/permissions.md, "Tamper evidence"): a row
-/// edited or deleted in the database shows, and retention's cut doesn't.
+/// Posts as rolld's sink transport does with `ROLL_ACCESS_SINK_ALLOW_PRIVATE` (no redirects, 10 s,
+/// the answer read to 64 KiB), to the test's own collector on 127.0.0.1.
+struct Loopback(reqwest::Client);
+
+impl roll_access::sinks::SinkTransport for Loopback {
+    fn check(&self, url: &str) -> Result<(), String> {
+        if url.starts_with("http://127.0.0.1:") { Ok(()) } else { Err("a sink is on this machine here".into()) }
+    }
+    fn seal(&self, id: &str, secret: &str) -> Result<String, String> {
+        Ok(format!("{id}|{}", secret.chars().rev().collect::<String>()))
+    }
+    fn open(&self, id: &str, sealed: &str) -> Result<String, String> {
+        let rest = sealed.strip_prefix(&format!("{id}|")).ok_or("sealed for another sink")?;
+        Ok(rest.chars().rev().collect())
+    }
+    fn post(&self, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<Vec<u8>, String>> {
+        let mut req = self.0.post(url).body(body);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        Box::pin(async move {
+            let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
+            let status = resp.status();
+            let answer = resp.bytes().await.map_err(|e| e.to_string())?;
+            if status.is_success() { Ok(answer[..answer.len().min(64 << 10)].to_vec()) } else { Err(format!("answered {status}")) }
+        })
+    }
+}
+
+/// An audit sink of kind `otlp` (docs/permissions.md, "Audit sinks"): a collector gets OTLP/HTTP
+/// JSON logs, a record a row with its chain `seq` and `hash` and never its arguments, the hourly
+/// digest a record too, with its sealed header, which the sink's GET never shows; a 2xx whose
+/// `partialSuccess` rejected records fails, and the same batch goes again.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_audit_log_is_a_chain_roll_signs() {
+async fn audit_rows_reach_an_otlp_collector_with_its_sealed_header() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     let d = Daemon::with(50, |c| c.audit_key = roll_access::audit_chain::AuditKey::new("deployment-key-0123456789abcdef-0123"));
-    let store = &d.access.store;
-    let (hour, days90) = (3_600_000, 90 * 86_400_000);
-    let now = code_sql::now_ms();
-    let row = |n: i64, at: i64| roll_access::store::AuditEvent {
+    let got: Arc<std::sync::Mutex<Vec<Sent>>> = Default::default();
+    let reject = Arc::new(AtomicBool::new(true));
+    let (g, r) = (got.clone(), reject.clone());
+    let collector = Router::new().route(
+        "/v1/logs",
+        post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
+            g.lock().unwrap().push((headers.iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or_default().to_string())).collect(), body.to_vec()));
+            let rejected = if r.load(SeqCst) { json!({ "partialSuccess": { "rejectedLogRecords": "2", "errorMessage": "over quota" } }) } else { json!({}) };
+            axum::Json(rejected)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/logs", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(10)).no_proxy().build().unwrap();
+    let _ = d.access.sinks.set(Arc::new(Loopback(client)));
+
+    let add = |body: Value| d.call(OPERATOR, Method::POST, "/v1/access/audit/sinks", Some(body));
+    assert_eq!(add(json!({ "url": url, "headers": { "Authorization": "Bearer k" } })).await.0, StatusCode::BAD_REQUEST, "a webhook is signed instead");
+    assert_eq!(add(json!({ "kind": "otlp", "url": url, "headers": { "Content-Type": "text/plain" } })).await.0, StatusCode::BAD_REQUEST, "roll sets it");
+    let (s, made) = add(json!({ "kind": "otlp", "url": url, "from_start": true, "headers": { "Authorization": "Bearer otlp-key-1" } })).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    assert_eq!((&made["secret"], &made["sink"]["kind"], &made["sink"]["headers"]), (&Value::Null, &json!("otlp"), &json!(["authorization"])), "{made}");
+    let id = made["sink"]["id"].as_str().unwrap().to_string();
+    let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/audit/sinks", None).await;
+    assert!(!list.to_string().contains("otlp-key-1") && !made.to_string().contains("otlp-key-1"), "{list}");
+
+    // Two settled rows with arguments, then the hour's digest.
+    let old = code_sql::now_ms() - 60_000;
+    for n in 0..2 {
+        let mut row = audit_row(n, old + n);
+        row.args = Some(json!({ "sql": "select 'arg-value-1'" }));
+        d.access.store.audit(&row);
+    }
+    let days90 = 90 * 86_400_000;
+    assert!(d.access.store.sweep_audit_chain_at(old + 10, days90, days90).unwrap());
+
+    // Taken only in part: failed, kept, and sent again whole.
+    assert_eq!(d.access.sweep_sinks().await.unwrap(), (0, 1));
+    let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/audit/sinks", None).await;
+    assert_eq!((list[0]["status"].as_str(), list[0]["error"].as_str()), (Some("error"), Some("127.0.0.1 rejected 2 of 3 log records")), "{list}");
+    reject.store(false, SeqCst);
+    assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/audit/sinks/{id}/retry"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(d.access.sweep_sinks().await.unwrap(), (1, 0));
+    assert_eq!(d.access.sweep_sinks().await.unwrap(), (0, 0), "nothing twice");
+    let sent = got.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].1, sent[1].1, "the same batch again");
+
+    let (headers, body) = &sent[1];
+    let h = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+    assert_eq!((h("authorization"), h("content-type")), (Some("Bearer otlp-key-1"), Some("application/json")));
+    assert!(h("x-roll-signature-256").is_none() && h("x-roll-sink").is_none(), "the collector's key authenticates it");
+    assert!(!String::from_utf8_lossy(body).contains("arg-value-1"), "never arguments");
+    let logs: Value = serde_json::from_slice(body).unwrap();
+    let resource = &logs["resourceLogs"][0];
+    assert_eq!(resource["resource"]["attributes"], json!([{ "key": "service.name", "value": { "stringValue": "roll" } }]));
+    assert_eq!(resource["scopeLogs"][0]["scope"]["name"], "roll.access");
+    let records = resource["scopeLogs"][0]["logRecords"].as_array().unwrap();
+    let attr = |r: &Value, k: &str| r["attributes"].as_array().unwrap().iter().find(|a| a["key"] == k).map(|a| a["value"].clone());
+    // Their places in the chain, in order (the daemon's own first row is before them).
+    let seqs: Vec<i64> = records.iter().map(|r| attr(r, "seq").unwrap()["intValue"].as_str().unwrap().parse().unwrap()).collect();
+    assert_eq!(seqs, [seqs[0], seqs[0] + 1, seqs[0] + 2], "{logs}");
+    assert!(records.iter().all(|r| attr(r, "hash").is_some() && attr(r, "args").is_none()), "{logs}");
+    assert_eq!((&records[0]["timeUnixNano"], &records[0]["body"]), (&json!((i128::from(old) * 1_000_000).to_string()), &json!({ "stringValue": "allow tool postgres_query (200)" })));
+    assert_eq!((attr(&records[0], "id"), attr(&records[0], "status")), (Some(json!({ "stringValue": "aud_000" })), Some(json!({ "intValue": "200" }))));
+    assert!(attr(&records[2], "digest").is_some(), "the digest is a record too: {}", records[2]);
+}
+
+/// An MCP call's audit row, `aud_<n>` at `at`, as roll-access records one.
+fn audit_row(n: i64, at: i64) -> roll_access::store::AuditEvent {
+    roll_access::store::AuditEvent {
         id: format!("aud_{n:03}"),
         at,
         grant_id: Some("tok_1".into()),
@@ -2014,7 +2114,49 @@ async fn the_audit_log_is_a_chain_roll_signs() {
         user: None,
         connection: Some("conn_1".into()),
         rule: (n % 2 == 0).then_some(roll_access::decided::Decided::AskOtherwise),
-    };
+    }
+}
+
+/// rolld restarting keeps the audit log's chain: a store reopened on the same database with the
+/// deployment's key verifies what the last one wrote and chains on from its head; with another key
+/// nothing it signed is vouched for.
+#[test]
+fn the_audit_chain_verifies_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |secret: &str| roll_access::store::Store::with_audit_key(test_db(dir.path().join("access.db"), "access"), roll_access::audit_chain::AuditKey::new(secret)).unwrap();
+    let key = "deployment-key-0123456789abcdef-0123";
+    let now = code_sql::now_ms();
+    let (hour, days90) = (3_600_000, 90 * 86_400_000);
+    {
+        let store = open(key);
+        for n in 0..3 {
+            store.audit(&audit_row(n, now - hour + n));
+        }
+        assert!(store.sweep_audit_chain_at(now - hour + 10, days90, days90).unwrap());
+    }
+    let store = open(key);
+    let v = store.verify_audit_chain().unwrap();
+    assert!(v.ok && v.rows == 4 && v.digests == 1, "what the last process wrote: {v:?}");
+    for n in 10..13 {
+        store.audit(&audit_row(n, now + n));
+    }
+    assert!(store.sweep_audit_chain_at(now + 20, days90, days90).unwrap());
+    let v = store.verify_audit_chain().unwrap();
+    assert!(v.ok && v.rows == 8 && v.digests == 2 && v.through == Some(7), "chained on from its head: {v:?}");
+    drop(store);
+    let v = open("another-key-0123456789abcdef-01234567").verify_audit_chain().unwrap();
+    assert!(!v.ok && v.broken.is_some(), "another key vouches for nothing: {v:?}");
+}
+
+/// The audit log is a hash chain roll signs hourly (docs/permissions.md, "Tamper evidence"): a row
+/// edited or deleted in the database shows, and retention's cut doesn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_audit_log_is_a_chain_roll_signs() {
+    let d = Daemon::with(50, |c| c.audit_key = roll_access::audit_chain::AuditKey::new("deployment-key-0123456789abcdef-0123"));
+    let store = &d.access.store;
+    let (hour, days90) = (3_600_000, 90 * 86_400_000);
+    let now = code_sql::now_ms();
+    let row = audit_row;
     // Three spells of rows, the sweeper signing after each (its clock moved): #1-3, digest #4,
     // #5-7, digest #8, #9-11, digest #12.
     for (i, at) in [now - 3 * hour, now - 3 * hour / 2, now].into_iter().enumerate() {
@@ -2271,6 +2413,53 @@ async fn two_people_approve_what_the_policy_names() {
     let (s, e) = d.as_user("usr_alice", Method::POST, &format!("/v1/access/approvals/{apr}/approve"), Some(json!({}))).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{e}");
     assert_eq!(d.as_user("usr_bob", Method::POST, &format!("/v1/access/approvals/{apr}/approve"), Some(json!({}))).await.1["state"], "approved");
+}
+
+/// What `people` has been mailed, once `done` holds (mail goes out in the background).
+async fn mailed(people: &People, done: impl Fn(&[String]) -> bool) -> Vec<String> {
+    for _ in 0..100 {
+        if done(&people.1.lock().unwrap()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    people.1.lock().unwrap().clone()
+}
+
+/// A token with no person (the operator's) asks: nobody else can decide, so roll's admins are
+/// mailed, and the approval says which of its rules asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_personless_tokens_approval_mails_the_admins_and_names_the_rule_that_asked() {
+    let d = Daemon::new(0);
+    let (token, _) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }, { "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }]), json!({})).await;
+    let apr = d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.1["approval"].as_str().unwrap().to_string();
+    let told = mailed(&d.people, |m| m.iter().any(|m| m.starts_with("usr_root: "))).await;
+    assert_eq!(told, vec!["usr_root: roll token \"agent\" waits on your approval".to_string()]);
+    let (_, a) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{apr}"), None).await;
+    assert_eq!((a["asked_because"]["kind"].as_str(), a["asked_because"]["rule"]["kind"].as_str(), a["asked_because"]["rule"]["index"].as_u64()), (Some("rule"), Some("rule"), Some(1)), "{a}");
+}
+
+/// An approval the policy hands to named approvers mails them, never the person whose token asked
+/// (they don't count), and not the admins (someone named can decide).
+#[tokio::test(flavor = "multi_thread")]
+async fn named_approvers_are_mailed_and_the_requester_is_not() {
+    let d = Daemon::new(0);
+    for (u, h) in [("usr_alice", "alice"), ("usr_carol", "carol")] {
+        d.people.add(u, h);
+    }
+    let rules = json!([{ "product": "workspace", "actions": ["delete"], "approvals": 1, "approvers": ["usr_carol", "usr_alice", "operator"] }]);
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "approval_rules": rules }))).await.0, StatusCode::OK);
+    let rules = json!([{ "product": "workspace", "resources": "*", "actions": { "write": "allow", "delete": "ask" } }]);
+    let (_, made) = d.as_user("usr_alice", Method::POST, "/v1/access/tokens", Some(json!({ "name": "agent", "rules": rules }))).await;
+    let hers = made["token"].as_str().unwrap().to_string();
+    let (_, p) = d.call(&hers, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "scratch" }))).await;
+    let (_, asked) = d.call(&hers, Method::DELETE, &format!("/v1/workspace/projects/{}", p["id"].as_str().unwrap()), None).await;
+    assert!(asked["approval"].is_string(), "{asked}");
+    mailed(&d.people, |m| m.iter().any(|m| m.contains("waits on your approval"))).await;
+    // A moment more for a mail that shouldn't come.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let told: Vec<String> = d.people.1.lock().unwrap().iter().filter(|m| m.contains("waits on your approval")).cloned().collect();
+    assert_eq!(told, vec!["usr_carol: roll token \"agent\" waits on your approval".to_string()], "{told:?}");
 }
 
 /// Two approvers deciding one two-person request at the same moment both count: it ends approved,
@@ -4700,8 +4889,8 @@ async fn a_guardrail_refuses_everyone_but_the_operators_token() {
     refused(d.as_user("usr_root", Method::DELETE, "/v1/projects/prod-db", None).await);
     // A product's pre-check for acting on someone's behalf (`acting_may`) is held the same way,
     // the grant and an admin alike, so a guardrail can't leave work half done.
-    assert!(!d.access.acting_may(&grant, "DELETE", "/v1/projects/prod-db", None).await && !d.access.acting_may("usr_root", "DELETE", "/v1/projects/prod-db", None).await);
-    assert!(d.access.acting_may(&grant, "DELETE", "/v1/projects/pa", None).await, "outside production");
+    assert!(!d.access.acting_may(&grant, false, "DELETE", "/v1/projects/prod-db", None).await && !d.access.acting_may("usr_root", false, "DELETE", "/v1/projects/prod-db", None).await);
+    assert!(d.access.acting_may(&grant, false, "DELETE", "/v1/projects/pa", None).await, "outside production");
     let log = d.audit_until("/v1/access/audit?decision=deny", |l| l.to_string().matches("\"never\"").count() >= 3).await;
     let row = log.as_array().unwrap().iter().find(|r| r["grant_id"] == grant.as_str()).unwrap();
     assert_eq!((row["rule"]["kind"].as_str(), row["rule"]["index"].as_u64(), row["rule"]["allowed_by"]["kind"].as_str()), (Some("never"), Some(0), Some("rule")), "{row}");
@@ -4910,6 +5099,22 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     // A review decides for others: standing rules only (D16), for his session and his token.
     let review = format!("/v1/secrets/projects/{id}/environments/production/requests/req_1/review");
     assert_eq!(d.as_user("usr_bob", Method::POST, &review, Some(json!({ "verdict": "approve" }))).await.0, StatusCode::FORBIDDEN);
+    // Reviewing is a person's own call: the same admin's token, however much its rules allow, is
+    // refused, and told where to review it signed in.
+    let admin_rules = json!([{ "product": "secrets", "resources": "*", "actions": { "admin": "allow" } }]);
+    let (s, t) = d.as_user("usr_cy", Method::POST, "/v1/access/tokens", Some(json!({ "name": "cy-agent", "rules": admin_rules }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    let (s, refused) = d.call(t["token"].as_str().unwrap(), Method::POST, &review, Some(json!({ "verdict": "approve" }))).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{refused}");
+    assert!(refused["url"].as_str().is_some_and(|u| u.ends_with(&format!("/dashboard/projects/{id}/secrets?env=production&tab=requests"))), "{refused}");
+    // Nor through roll's MCP server on her own session: an agent would act through her open session.
+    let (cookie, csrf) = ("roll_session=rls_usr_cy".to_string(), roll_auth::csrf_token("rls_usr_cy"));
+    let mut req = Request::builder().method(Method::POST).uri(&review).header("content-type", "application/json").header("cookie", &cookie).header("x-roll-csrf", &csrf).body(Body::from(json!({ "verdict": "approve" }).to_string())).unwrap();
+    req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "secrets_review".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+    let resp = d.router.clone().oneshot(req).await.unwrap();
+    let (s, body) = (resp.status(), resp.into_body().collect().await.unwrap().to_bytes());
+    let via_mcp: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    assert_eq!((s, via_mcp["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{via_mcp}");
     assert_eq!(d.as_user("usr_cy", Method::POST, &review, Some(json!({ "verdict": "approve" }))).await.0, StatusCode::OK, "a standing admin reviews");
     // The grant: standing rules apart, and nothing past `until`.
     let now = d.access.session_at("usr_bob", None, until - 1).unwrap();
@@ -5406,6 +5611,66 @@ async fn a_sponsors_offboarding_suspends_what_they_sponsor() {
     assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
 }
 
+/// docs/permissions.md, "Suspending a grant": a request held for an approval is refused once its
+/// token is suspended or revoked while it waits, whoever approves it then; the approval ends with
+/// the token, and its card says why.
+#[tokio::test]
+async fn a_held_request_is_refused_once_its_token_is_suspended_or_revoked() {
+    for stop in ["suspend", "revoke"] {
+        let d = Daemon::new(5000);
+        let (token, id) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }]), json!({})).await;
+        let pending = || async {
+            for _ in 0..200 {
+                let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/approvals?state=pending", None).await;
+                if let Some(a) = list.as_array().and_then(|l| l.first()) {
+                    return a["id"].as_str().unwrap().to_string();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("no approval appeared");
+        };
+        let req = d.call(&token, Method::DELETE, "/v1/projects/pa", None);
+        let decide = async {
+            let approval = pending().await;
+            let stopped = match stop {
+                "suspend" => d.call(OPERATOR, Method::POST, &format!("/v1/access/tokens/{id}/suspend"), None).await,
+                _ => d.call(OPERATOR, Method::DELETE, &format!("/v1/access/tokens/{id}"), None).await,
+            };
+            assert_eq!(stopped.0, StatusCode::OK, "{stop}: {}", stopped.1);
+            // An approver clicks afterwards: nothing runs.
+            let approved = d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{approval}/approve"), None).await;
+            (approval, approved)
+        };
+        let ((s, out), (approval, (approved, _))) = tokio::join!(req, decide);
+        let code = if stop == "suspend" { "suspended" } else { "invalid_token" };
+        assert_eq!((s, out["code"].as_str()), (StatusCode::UNAUTHORIZED, Some(code)), "{stop}: {out}");
+        assert_eq!(approved, StatusCode::CONFLICT, "{stop}: the approval ended with its token");
+        let (_, a) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{approval}"), None).await;
+        assert_eq!(a["state"], "expired", "{a}");
+        assert!(a["reason"].as_str().is_some_and(|r| r.contains(if stop == "suspend" { "suspended" } else { "revoked" })), "{a}");
+    }
+}
+
+/// What a product asks before acting for an agent (roll apps' rollback with its data, asked
+/// through roll's MCP server, before it rewinds each database) meets the policy's agent rules, as
+/// the agent calling the restore route itself would: an agents-only `never` and `agents_ask`
+/// refuse it before anything changes, while the same token's own (non-agent) request passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn acting_for_an_agent_meets_the_agents_only_rules() {
+    let d = Daemon::new(50);
+    let (_, grant) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "allow" } }]), json!({})).await;
+    let restore = "/v1/projects/pa";
+    assert!(d.access.acting_may(&grant, true, "DELETE", restore, None).await, "no agent rule yet");
+    let never = json!({ "never": [{ "product": "postgres", "actions": ["delete"], "agents_only": true }] });
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(never)).await.0, StatusCode::OK);
+    assert!(!d.access.acting_may(&grant, true, "DELETE", restore, None).await, "an agents-only never holds an agent's rollback");
+    assert!(d.access.acting_may(&grant, false, "DELETE", restore, None).await, "the token's own request isn't an agent's");
+    let ask = json!({ "agents_ask": [{ "product": "postgres", "actions": ["delete"] }] });
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(ask)).await.0, StatusCode::OK);
+    assert!(!d.access.acting_may(&grant, true, "DELETE", restore, None).await, "agents_ask: an ask is a no");
+    assert!(d.access.acting_may(&grant, false, "DELETE", restore, None).await);
+}
+
 /// The `unusual` alerts on the operator's feed so far.
 async fn unusual_alerts(d: &Daemon, at_least: usize) -> Vec<Value> {
     let mut found = Vec::new();
@@ -5471,7 +5736,7 @@ async fn an_unusual_request_asks_when_the_policy_says() {
     assert!(out["unusual"].as_str().is_some_and(|w| w.contains("first write on postgres")), "{out}");
     let id = out["approval"].as_str().unwrap().to_string();
     let (s, approved) = d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{id}/approve"), None).await;
-    assert_eq!((s, approved["unusual"].is_string()), (StatusCode::OK, true), "{approved}");
+    assert_eq!((s, approved["unusual"].is_string(), approved["asked_because"]["kind"].as_str()), (StatusCode::OK, true, Some("unusual")), "{approved}");
     assert_eq!(d.send(&token, Method::POST, path, Some(write.clone()), &[("x-roll-approval", &id)]).await.0, StatusCode::OK);
     // The yes covers the rest of the day.
     assert_eq!(d.call(&token, Method::POST, path, Some(json!({ "sql": "insert into t values (2)" }))).await.0, StatusCode::OK);

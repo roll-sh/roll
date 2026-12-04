@@ -235,6 +235,11 @@ pub struct SecretSync {
     pub target: Json,
     pub keys: Option<Vec<String>>,
     pub prefix: String,
+    /// How a key is named at the target ([`render`]): `{{prefix}}{{key}}` when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    /// A key removed in roll (deleted, or left out of `keys`) stays at the target.
+    pub keep_removed: bool,
     /// `pending` (not pushed since it was made), `ok` or `error`.
     pub status: String,
     pub error: Option<String>,
@@ -315,6 +320,79 @@ pub struct NewSync {
     pub keys: Option<Vec<String>>,
     #[serde(default)]
     pub prefix: Option<String>,
+    /// How a key is named at the target, beyond `prefix`: `{{prefix}}_{{key}}`,
+    /// `{{environment}}__{{key}}` ([`check_template`]).
+    #[serde(default)]
+    pub template: Option<String>,
+    /// Keep a key removed in roll at the target instead of deleting it there.
+    #[serde(default)]
+    pub keep_removed: bool,
+}
+
+/// The template a sync without one names keys by: `prefix` then the key.
+pub const DEFAULT_TEMPLATE: &str = "{{prefix}}{{key}}";
+
+/// A key-name template's variables: the key, the sync's prefix, its environment's slug, and that
+/// slug upper-cased with `-` as `_` (`pr-1` → `PR_1`).
+const TEMPLATE_VARS: &[&str] = &["key", "prefix", "environment", "ENVIRONMENT"];
+
+/// A key-name template, checked: 1–128 characters, `{{key}}` exactly once, only
+/// [`TEMPLATE_VARS`] between braces, and literal text of `[A-Za-z0-9_.-/]` (each target checks its
+/// own names too, on create and at each push).
+pub fn check_template(t: &str) -> Result<()> {
+    let bad = |why: &str| Error::BadRequest(format!("template {why}: {{{{key}}}} once, with {{{{prefix}}}}, {{{{environment}}}} or {{{{ENVIRONMENT}}}} and A-Z a-z 0-9 _ . - / between them, 128 characters at most"));
+    if t.is_empty() || t.len() > 128 {
+        return Err(bad("is empty or too long"));
+    }
+    let (mut rest, mut keys) = (t, 0);
+    while let Some(open) = rest.find("{{") {
+        let literal = &rest[..open];
+        if !literal.chars().all(|c| c.is_ascii_alphanumeric() || "_.-/".contains(c)) {
+            return Err(bad(&format!("has {literal:?} outside braces")));
+        }
+        let close = rest[open..].find("}}").ok_or_else(|| bad("has an unclosed {{"))? + open;
+        let var = rest[open + 2..close].trim();
+        if !TEMPLATE_VARS.contains(&var) {
+            return Err(bad(&format!("names {var:?}")));
+        }
+        keys += usize::from(var == "key");
+        rest = &rest[close + 2..];
+    }
+    if !rest.chars().all(|c| c.is_ascii_alphanumeric() || "_.-/".contains(c)) {
+        return Err(bad(&format!("has {rest:?} outside braces")));
+    }
+    if keys != 1 {
+        return Err(bad("doesn't name {{key}} exactly once"));
+    }
+    Ok(())
+}
+
+/// `key`'s name at the target under template `t` (checked: [`check_template`]).
+pub fn render(t: &str, prefix: &str, environment: &str, key: &str) -> String {
+    let upper = environment.to_ascii_uppercase().replace('-', "_");
+    let mut out = String::with_capacity(t.len() + key.len());
+    let mut rest = t;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let Some(close) = rest[open..].find("}}").map(|c| c + open) else { break };
+        out.push_str(match rest[open + 2..close].trim() {
+            "key" => key,
+            "prefix" => prefix,
+            "environment" => environment,
+            "ENVIRONMENT" => &upper,
+            _ => "",
+        });
+        rest = &rest[close + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether a key's name says its value is a credential (`*_TOKEN`, `*_SECRET`, `*_PASSWORD`…, not
+/// `*_URL` or `*_ID`): what a target that can store a value it never gives back (Vercel's
+/// `sensitive`) treats as one by default.
+pub fn credential_name(name: &str) -> bool {
+    crate::strength::credential_key(name)
 }
 
 /// `PATCH …/syncs/{id}`.
@@ -344,7 +422,7 @@ struct Row {
     sealed: Option<Vec<u8>>,
 }
 
-const COLUMNS: &str = "s.id, e.slug, s.path, s.kind, s.target, s.keys, s.prefix, s.secret, s.status, s.error, s.last_digest, s.state, s.last_synced_at, s.created_at, s.created_by, s.project_id, s.paused_at, s.paused_why, s.remote_id";
+const COLUMNS: &str = "s.id, e.slug, s.path, s.kind, s.target, s.keys, s.prefix, s.secret, s.status, s.error, s.last_digest, s.state, s.last_synced_at, s.created_at, s.created_by, s.project_id, s.paused_at, s.paused_why, s.remote_id, s.template, s.keep_removed";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
     let state: BTreeMap<String, String> = from_json(&r.get::<_, String>(11)?);
@@ -358,6 +436,8 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
             target: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
             keys: r.get::<_, Option<String>>(5)?.and_then(|k| serde_json::from_str(&k).ok()),
             prefix: r.get(6)?,
+            template: r.get(19)?,
+            keep_removed: r.get::<_, i64>(20)? != 0,
             status: r.get(8)?,
             error: r.get(9)?,
             last_digest: r.get(10)?,
@@ -381,6 +461,33 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
 /// The associated data of a sync's signing secret.
 pub(crate) fn secret_aad(project: &str, id: &str) -> String {
     format!("roll-secrets:sync:{project}:{id}")
+}
+
+/// The associated data of a sync's target's URLs (`syncs.urls`).
+pub(crate) fn urls_aad(project: &str, id: &str) -> String {
+    format!("roll-secrets:sync-urls:{project}:{id}")
+}
+
+/// Whether a target's URL is shown by host only (`mask_target`): a token's backup restores it so.
+fn is_masked(u: &str) -> bool {
+    u.ends_with("/…")
+}
+
+/// A target's URLs (a deploy hook's or a chat's, often credentials themselves), taken out to be
+/// sealed: each left by host only in `target`. URLs already by host only stay.
+fn take_urls(target: &mut Json) -> BTreeMap<String, String> {
+    let mut urls = BTreeMap::new();
+    if let Some(o) = target.as_object_mut() {
+        for (k, v) in o.iter_mut() {
+            if (k == "url" || k.ends_with("_url"))
+                && let Some(u) = v.as_str().filter(|u| !is_masked(u))
+            {
+                urls.insert(k.clone(), u.to_string());
+                *v = Json::String(format!("https://{}/…", names::url_host(u)));
+            }
+        }
+    }
+    urls
 }
 
 /// What a name was when it was pushed: the secret, its version, fingerprint and link (no value).
@@ -479,7 +586,14 @@ impl Secrets {
         target.check(project, &self.members(project)?, &n.target)?;
         if target.certificate() {
             self.certificate_key(project, &n.environment, &path, &n.keys, n.prefix.as_deref(), &n.kind, caller)?;
+            if n.template.is_some() {
+                return Err(Error::BadRequest(format!("a {} sync has no template: it pushes a certificate, not names", n.kind)));
+            }
         }
+        if let Some(t) = &n.template {
+            check_template(t)?;
+        }
+        let template = n.template.as_deref().unwrap_or(DEFAULT_TEMPLATE);
         let creds: BTreeSet<String> = target.credentials(&n.target).into_iter().collect();
         let others: Vec<(String, Json)> = self.db.read(|c| {
             c.query("SELECT s.kind, s.target FROM syncs s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.project_id = ? AND e.slug = ? AND s.path = ?", params![project, n.environment, path], |x| {
@@ -489,7 +603,7 @@ impl Secrets {
         let all_creds: BTreeSet<String> = others.iter().filter_map(|(k, t)| self.syncs.get(k).ok().map(|tg| tg.credentials(t))).flatten().chain(creds.iter().cloned()).collect();
         let have: BTreeSet<String> = self.view(project, &n.environment, &path, caller, true, Action::Read)?.into_iter().filter(|e| e.row.owner.is_empty()).map(|e| e.row.key).collect();
         let prefix = n.prefix.clone().unwrap_or_default();
-        let names: Vec<String> = have.iter().filter(|k| !all_creds.contains(*k) && n.keys.as_ref().is_none_or(|ks| ks.contains(k))).map(|k| format!("{prefix}{k}")).collect();
+        let names: Vec<String> = have.iter().filter(|k| !all_creds.contains(*k) && n.keys.as_ref().is_none_or(|ks| ks.contains(k))).map(|k| render(template, &prefix, &n.environment, k)).collect();
         if let Some(why) = names.iter().find_map(|n| target.refuses(n)) {
             return Err(Error::BadRequest(why));
         }
@@ -548,9 +662,16 @@ impl Secrets {
         if prefix.len() > 64 || !prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Err(Error::BadRequest("prefix is at most 64 characters of [A-Za-z0-9_]".into()));
         }
+        if let Some(t) = &n.template {
+            check_template(t)?;
+        }
+        let template = n.template.clone().filter(|t| t != DEFAULT_TEMPLATE);
         target.check(project, &self.members(project)?, &n.target)?;
         if target.certificate() {
             self.certificate_key(project, &n.environment, &path, &keys, Some(&prefix), &n.kind, caller)?;
+            if template.is_some() || n.keep_removed {
+                return Err(Error::BadRequest(format!("a {} sync has no template or keep_removed: it pushes one certificate", n.kind)));
+            }
         }
         let federation = target.federation(&n.target);
         if target.aws_role(&n.target).is_some() || federation.is_some() {
@@ -571,13 +692,18 @@ impl Secrets {
             Some(ks) => ks.clone(),
             None => self.view(project, &n.environment, &path, caller, true, Action::Read)?.into_iter().filter(|e| e.row.owner.is_empty()).map(|e| e.row.key).collect(),
         };
-        if let Some(why) = wanted.iter().filter(|k| !creds.contains(*k)).find_map(|k| target.refuses(&format!("{prefix}{k}"))) {
+        let named = template.as_deref().unwrap_or(DEFAULT_TEMPLATE);
+        if let Some(why) = wanted.iter().filter(|k| !creds.contains(*k)).find_map(|k| target.refuses(&render(named, &prefix, &n.environment, k))) {
             return Err(Error::BadRequest(why));
         }
         let by = self.maker_of(caller)?;
         let id = names::new_id("syn", 16);
         let secret = target.signed().then(|| Value::new(names::new_id("whsec", 40)));
         let sealed = secret.as_ref().map(|s| dek.seal(&secret_aad(project, &id), s));
+        // Its URLs sealed with the project's key, bound to the sync; the target keeps their hosts.
+        let mut stored = n.target.clone();
+        let urls = take_urls(&mut stored);
+        let urls = (!urls.is_empty()).then(|| dek.seal(&urls_aad(project, &id), &Value::new(json(&urls))));
         let now = self.db.now_ms()?;
         // A product's own syncs aren't a project's choice: roll secrets' policy covers the rest.
         let stored_cloud_key = target.stored_cloud_key(&n.target);
@@ -591,9 +717,9 @@ impl Secrets {
                 return Err(Error::Conflict("conflict", format!("a project has at most {PER_PROJECT} syncs")));
             }
             c.execute(
-                "INSERT INTO syncs (id, project_id, env_id, path, kind, target, keys, prefix, secret, status, error, last_digest, state, last_synced_at, running_until, retry_at, created_at, created_by)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, '{}', NULL, 0, 0, ?, ?)",
-                params![id, project, env.id, path, n.kind, json(&n.target), keys.as_ref().map(json), prefix, sealed, now, by],
+                "INSERT INTO syncs (id, project_id, env_id, path, kind, target, keys, prefix, secret, status, error, last_digest, state, last_synced_at, running_until, retry_at, created_at, created_by, urls, template, keep_removed)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, '{}', NULL, 0, 0, ?, ?, ?, ?, ?)",
+                params![id, project, env.id, path, n.kind, json(&stored), keys.as_ref().map(json), prefix, sealed, now, by, urls, template, i64::from(n.keep_removed)],
             )?;
             audit::record(c, self.keys()?, project, caller, "sync.create", Some(&n.environment), Some(&path), keys.as_deref().unwrap_or_default(), &format!("created {} sync {id}", n.kind), now)
         })?;
@@ -605,6 +731,8 @@ impl Secrets {
             target: n.target,
             keys,
             prefix,
+            template,
+            keep_removed: n.keep_removed,
             status: "pending".into(),
             error: None,
             last_digest: None,
@@ -622,9 +750,38 @@ impl Secrets {
     }
 
     fn sync_row(&self, project: &str, id: &str) -> Result<Row> {
-        self.db
+        let mut r = self
+            .db
             .read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM syncs s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.id = ? AND s.project_id = ?"), [id, project], row).optional())?
-            .ok_or_else(|| Error::NotFound(format!("no sync {id}")))
+            .ok_or_else(|| Error::NotFound(format!("no sync {id}")))?;
+        self.open_urls(&mut r)?;
+        Ok(r)
+    }
+
+    /// A sync's target with its URLs: opened from `urls`. A sync made before they were sealed has
+    /// them in `target`: they're sealed now (once), and stay in `r` as they were.
+    fn open_urls(&self, r: &mut Row) -> Result<()> {
+        let urls: Option<Vec<u8>> = self.db.read(|c| c.query_row("SELECT urls FROM syncs WHERE id = ?", [&r.info.id], |x| x.get(0)).optional())?.flatten();
+        let dek = self.project(&r.project)?;
+        match urls {
+            Some(ct) => {
+                let opened: BTreeMap<String, String> = serde_json::from_str(dek.open(&urls_aad(&r.project, &r.info.id), &ct)?.expose()).unwrap_or_default();
+                if let Some(o) = r.info.target.as_object_mut() {
+                    for (k, u) in opened {
+                        o.insert(k, Json::String(u));
+                    }
+                }
+            }
+            None => {
+                let mut stored = r.info.target.clone();
+                let urls = take_urls(&mut stored);
+                if !urls.is_empty() {
+                    let sealed = dek.seal(&urls_aad(&r.project, &r.info.id), &Value::new(json(&urls)));
+                    self.db.write(|c| c.execute("UPDATE syncs SET urls = ?, target = ? WHERE id = ? AND urls IS NULL", params![sealed, json(&stored), r.info.id]))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Delete a sync. What it pushed stays at the target, unless `remove` (certificate kinds only):
@@ -838,7 +995,7 @@ impl Secrets {
                 let rows = c.query(
                     &format!("SELECT {COLUMNS}, s.checked_at, CASE WHEN s.lost > s.lost_seen THEN 1 ELSE 0 END FROM syncs s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.paused_at IS NULL AND {live} AND s.running_until <= ? AND s.retry_at <= ? AND COALESCE(s.checked_at, 0) < ?{marked} ORDER BY COALESCE(s.checked_at, 0), s.id LIMIT {CLAIM}"),
                     params![now, now, now],
-                    |r| Ok((row(r)?, r.get::<_, Option<i64>>(19)?, r.get::<_, i64>(20)? != 0)),
+                    |r| Ok((row(r)?, r.get::<_, Option<i64>>(21)?, r.get::<_, i64>(22)? != 0)),
                 )?;
                 for (r, ..) in &rows {
                     c.execute("UPDATE syncs SET checked_at = ? WHERE id = ?", params![now, r.info.id])?;
@@ -886,7 +1043,12 @@ impl Secrets {
     }
 
     /// Push a claimed sync and record what happened. `true`: it pushed.
-    fn push_sync(&self, r: Row, claim: Claim, digest: Option<String>, force: bool) -> bool {
+    fn push_sync(&self, mut r: Row, claim: Claim, digest: Option<String>, force: bool) -> bool {
+        // Its target's URLs, opened (sealed at rest).
+        if let Err(e) = self.open_urls(&mut r) {
+            tracing::warn!(project = %r.project, sync = %r.info.id, "a sync's target couldn't be opened: {e}");
+            return false;
+        }
         // Within what its maker may do. Not a runtime: a sync's target is one its maker chose and
         // may read back (a webhook sealed to their key, a cluster of theirs), so sensitive keys
         // stay out (named under "not synced"; the target keeps what it had). And only while they
@@ -972,7 +1134,8 @@ impl Secrets {
         let all_creds: BTreeSet<String> = others.iter().filter_map(|(k, t)| self.syncs.get(k).ok().map(|tg| tg.credentials(t))).flatten().chain(creds.iter().cloned()).collect();
         let all: Vec<_> = self.view(project, env, path, caller, true, Action::Reveal)?.into_iter().filter(|e| e.row.owner.is_empty()).collect();
         let entries: Vec<_> = all.iter().filter(|e| !all_creds.contains(&e.row.key) && r.info.keys.as_ref().is_none_or(|k| k.contains(&e.row.key))).collect();
-        let name = |k: &str| format!("{}{k}", r.info.prefix);
+        let template = r.info.template.as_deref().unwrap_or(DEFAULT_TEMPLATE);
+        let name = |k: &str| render(template, &r.info.prefix, env, k);
         let mut stamps: BTreeMap<String, String> = entries.iter().map(|e| (name(&e.row.key), stamp(e))).collect();
         let mut values = BTreeMap::new();
         let mut problems = vec![];
@@ -1007,7 +1170,9 @@ impl Secrets {
             }
         }
         let changed: Vec<String> = stamps.iter().filter(|(n, s)| !skipped.contains(*n) && (force || full || r.state.get(*n) != Some(s))).map(|(n, _)| n.clone()).collect();
-        let removed: Vec<String> = r.state.keys().filter(|n| !stamps.contains_key(*n)).cloned().collect();
+        // Gone from roll: deleted at the target, unless the sync keeps removed names (they leave
+        // its stamps either way, so a key that comes back is pushed again).
+        let removed: Vec<String> = if r.info.keep_removed { vec![] } else { r.state.keys().filter(|n| !stamps.contains_key(*n)).cloned().collect() };
         let state = stamps;
         let problems = (!problems.is_empty()).then(|| clip(format!("not synced: {}", problems.join("; "))));
         // A certificate's key the resolver refused (a sensitive one) is never pushed, a forced
@@ -1059,7 +1224,9 @@ impl Secrets {
         };
         let summary = if removed.is_empty() { summary } else { format!("{summary}, removed {}", removed.len()) };
         // The audit log names roll's keys, not the target's names.
-        let keys = changed.iter().chain(&removed).map(|n| n.strip_prefix(r.info.prefix.as_str()).unwrap_or(n).to_string()).collect();
+        // A removed name's key is gone from the folder: the name stands for it.
+        let by_name: BTreeMap<String, &str> = entries.iter().map(|e| (name(&e.row.key), e.row.key.as_str())).collect();
+        let keys = changed.iter().chain(&removed).map(|n| by_name.get(n).map_or_else(|| n.clone(), |k| k.to_string())).collect();
         Ok(Outcome { digest, state, keys, summary, problems, remote })
     }
 
@@ -1190,8 +1357,9 @@ fn managed_pki(e: &crate::read::Entry, kind: &str) -> Result<()> {
 /// A live link's resource changed its credential: the syncs of projects that link it check their
 /// digests next (in the transaction that records the change).
 pub(crate) fn due_for_source(c: &code_sql::Conn<'_>, kind: &str, r#ref: &str) -> code_sql::Result<usize> {
+    // The projects linked to it, by key (link_refs), in the caller's one write.
     c.execute(
-        "UPDATE syncs SET checked_at = NULL WHERE checked_at IS NOT NULL AND project_id IN (SELECT DISTINCT project_id FROM secrets WHERE link LIKE ? AND link LIKE ?)",
-        params![format!("%\"kind\":\"{kind}\"%"), format!("%\"ref\":\"{ref}\"%", ref = r#ref)],
+        "UPDATE syncs SET checked_at = NULL WHERE checked_at IS NOT NULL AND project_id IN (SELECT project_id FROM link_refs WHERE link_kind = ? AND link_ref = ?)",
+        params![kind, r#ref],
     )
 }
