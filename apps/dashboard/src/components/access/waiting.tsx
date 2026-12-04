@@ -1,6 +1,6 @@
 import { Hand } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { accessApi, approvableTogether, approvalWhere, productName, RISKY, type Approval } from "@/lib/access-api";
+import { accessApi, approvableTogether, approvalWhere, askedBecauseText, productName, RISKY, type Approval } from "@/lib/access-api";
 import { Link } from "../link";
 import { usePending } from "./use-access";
 
@@ -146,6 +146,7 @@ function Waiting({ a, onDecided }: { a: Approval; onDecided: () => void }) {
         {a.resource ?? `${a.method} ${a.route}`}
         {where && ` · ${where}`}
       </p>
+      {a.asked_because && <p className="truncate text-[11px] text-subtle">{askedBecauseText(a.asked_because).because}</p>}
       <div className="flex items-center gap-1.5">
         {review ? (
           <Link href={`/dashboard/access/approvals?id=${encodeURIComponent(a.id)}`} className="rounded-md border border-fg/30 px-2 py-0.5 text-fg hover:border-fg/60">

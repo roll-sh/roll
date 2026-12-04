@@ -589,6 +589,34 @@ export interface Approval {
   fresh_factor_required?: boolean;
   /** The fresh factor each approver proved (`usr_…` → how), never a code. */
   fresh_factors?: Record<string, "passkey" | "totp">;
+  /** Why it asked (docs/permissions.md, "Why it asked"); none on approvals made before roll kept it. */
+  asked_because?: AskedBecause;
+}
+
+/** What made an approval ask. Two-person rules and a fresh factor are what deciding it takes (`gates`, `fresh_factor_required`), never why it asked. */
+export type AskKind = "rule" | "ask_otherwise" | "agents_ask" | "over_quota" | "flow_guard" | "access_request" | "client_changed" | "elevation";
+
+/** Why an approval asked, and the rule that asked (or allowed what the policy then asked about), when one did. */
+export interface AskedBecause {
+  kind: AskKind;
+  rule?: DecidedBy;
+}
+
+/** The same fixed words roll's mail uses (`AskKind::words`). */
+const ASKED_BECAUSE: Record<AskKind, string> = {
+  rule: "one of the token's rules asks a person for this",
+  ask_otherwise: "the token's rules don't allow it, and the token asks a person for anything else",
+  agents_ask: "roll's policy asks a person first when an agent does this",
+  over_quota: "the token used its daily quota for this",
+  flow_guard: "roll's flow guard holds an agent's call that sends data out after it read outside text and private data",
+  access_request: "the token asks for one more rule for a while",
+  client_changed: "the connection's client changed since it was consented to",
+  elevation: "a person asks for a role for a while",
+};
+
+/** "Asked because one of the token's rules asks a person for this", and the rule that did, for the approvals page. */
+export function askedBecauseText(b: AskedBecause): { because: string; rule: string | null } {
+  return { because: `Asked because ${ASKED_BECAUSE[b.kind] ?? b.kind}`, rule: b.rule && b.kind !== "ask_otherwise" ? decidedByText(b.rule) : null };
 }
 
 /** A fresh second factor bound to one approval: a passkey assertion for `startFactor`'s challenge, or an authenticator code. */
