@@ -19,6 +19,7 @@ import {
   recordedText,
   RETENTION_DEFAULT,
   retentionProblem,
+  SENSITIVE_KINDS,
   NO_LIMITS,
   offeredKeys,
   refusedRow,
@@ -44,6 +45,7 @@ import {
   type UpstreamStats,
   type RecordedContent,
   type RecordingList,
+  type SensitiveKind,
 } from "@/lib/mcp-gateway-api";
 import { KNOWN_SERVERS, knownServer } from "@/lib/mcp-catalogue";
 import { accountsApi, type SsoConnection } from "@/lib/accounts-api";
@@ -433,6 +435,7 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
       )}
       <Health upstream={upstream} limits={detail.limits ?? NO_LIMITS} stats={detail.stats} onLimited={(limits) => setDetail((d) => d && { ...d, limits })} />
       <Hook upstream={upstream} hook={detail.hook ?? null} stats={detail.stats} onChanged={(hook) => setDetail((d) => d && { ...d, hook })} />
+      <Mask upstream={upstream} mask={detail.mask ?? []} onChanged={(mask) => setDetail((d) => d && { ...d, mask })} />
       {rows.length === 0 ? (
         detail.reachable && <p className="text-subtle">It lists no tools, prompts or resources.</p>
       ) : (
@@ -837,6 +840,71 @@ function Hook({ upstream, hook, stats, onChanged }: { upstream: Upstream; hook: 
         <span className="min-w-0 basis-full text-subtle sm:basis-auto">
           {problem ?? "It may allow, refuse or redact a call, never widen one. One that doesn't answer in 2 s, or answers otherwise, refuses the call."}
         </span>
+        <ErrorNote error={error} />
+      </form>
+    </section>
+  );
+}
+
+/**
+ * What's masked in one upstream's answers (docs/mcp.md, "Sensitive data in the gateway"): the
+ * kinds of sensitive data written as roll's words before its hook, its recording or a model reads
+ * them. Every kind is found and marks the token private whether it's masked or not.
+ */
+function Mask({ upstream, mask, onChanged }: { upstream: Upstream; mask: SensitiveKind[]; onChanged: (m: SensitiveKind[]) => void }) {
+  const [picked, setPicked] = useState<ReadonlySet<SensitiveKind>>(() => new Set(mask));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const changed = SENSITIVE_KINDS.some(({ kind }) => picked.has(kind) !== mask.includes(kind));
+  const save = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const up = await gatewayApi.setMask(
+        upstream.id,
+        SENSITIVE_KINDS.filter(({ kind }) => picked.has(kind)).map(({ kind }) => kind),
+      );
+      onChanged(up.mask ?? []);
+    } catch (e) {
+      setError(said(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const named = SENSITIVE_KINDS.filter(({ kind }) => mask.includes(kind)).map(({ label }) => label);
+  return (
+    <section aria-label={`${upstream.name}'s masking`} className="space-y-2">
+      <p className="text-muted">
+        {named.length ? `Masked in its answers before its hook, its recording or a model reads them: ${named.join(", ")}.` : "Nothing is masked in its answers."} Sensitive
+        data it answers is still found, counted in the audit log, and marks the token private for the flow guard.
+      </p>
+      <form
+        className="flex flex-wrap items-center gap-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void save();
+        }}
+      >
+        {SENSITIVE_KINDS.map(({ kind, label, masked }) => (
+          <label key={kind} className="flex items-center gap-1.5 text-muted">
+            <input
+              type="checkbox"
+              checked={picked.has(kind)}
+              onChange={(e) =>
+                setPicked((p) => {
+                  const next = new Set(p);
+                  if (e.target.checked) next.add(kind);
+                  else next.delete(kind);
+                  return next;
+                })
+              }
+            />
+            {label} <span className="font-mono text-[12px] text-subtle">{masked}</span>
+          </label>
+        ))}
+        <button type="submit" disabled={busy || !changed} className={btn}>
+          {busy ? <span className="shimmer">Saving…</span> : "Save masking"}
+        </button>
         <ErrorNote error={error} />
       </form>
     </section>

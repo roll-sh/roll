@@ -39,7 +39,7 @@ pub struct Simulate {
     pub token: Option<String>,
     #[serde(default)]
     pub rules: Option<Scope>,
-    /// A policy change: any of `never`, `agents_ask`, `flow_guard`, each replacing the policy's.
+    /// A policy change: any of `never`, `agents_ask`, `flow_guard`, `unusual`, each replacing the policy's.
     #[serde(default)]
     pub policy: Option<PolicyChange>,
     /// An upstream tool's pin: its action, or that its constraint sets change.
@@ -60,6 +60,8 @@ pub struct PolicyChange {
     pub agents_ask: Option<Vec<crate::AskRule>>,
     #[serde(default)]
     pub flow_guard: Option<crate::flow::FlowGuard>,
+    #[serde(default)]
+    pub unusual: Option<crate::unusual::Unusual>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -161,8 +163,8 @@ impl Access {
                 Change::Token { id: g.id, rules }
             }
             (None, None, Some(p), None) => {
-                if p.never.is_none() && p.agents_ask.is_none() && p.flow_guard.is_none() {
-                    return Err(Error::BadRequest("policy names never, agents_ask or flow_guard: what would replace the policy's".into()));
+                if p.never.is_none() && p.agents_ask.is_none() && p.flow_guard.is_none() && p.unusual.is_none() {
+                    return Err(Error::BadRequest("policy names never, agents_ask, flow_guard or unusual: what would replace the policy's".into()));
                 }
                 if let Some(n) = p.never {
                     proposed.never = n;
@@ -172,6 +174,9 @@ impl Access {
                 }
                 if let Some(f) = p.flow_guard {
                     proposed.flow_guard = f;
+                }
+                if let Some(u) = p.unusual {
+                    proposed.unusual = u;
                 }
                 if let Some(problem) = proposed.problems() {
                     return Err(Error::BadRequest(problem));
@@ -215,8 +220,8 @@ impl Access {
             Change::Token { id, rules } => Some((id.as_str(), rules)),
             _ => None,
         };
-        let was_with = With { policy: &current, quotas: false, rules_of: None };
-        let new_with = With { policy: &proposed, quotas: false, rules_of };
+        let was_with = With { policy: &current, quotas: false, unusual: false, rules_of: None };
+        let new_with = With { policy: &proposed, quotas: false, unusual: false, rules_of };
         let mut held_was: HashMap<String, std::result::Result<Held, Decision>> = HashMap::new();
         let mut held_new: HashMap<String, std::result::Result<Held, Decision>> = HashMap::new();
         let (mut changed, mut gained, mut lost, mut may, mut skipped) = (Vec::new(), 0usize, 0usize, 0usize, 0usize);
@@ -283,7 +288,10 @@ impl Access {
             // The flow guard reads what the token had read in the hour before: an agent's call that
             // could send data out is `may` when the guard changes.
             let flow = agent && current.flow_guard != proposed.flow_guard && was.outcome == Outcome::Allow && would.outcome == Outcome::Allow && new_action != Action::Read;
-            let would_be = if unsure || flow {
+            // Whether a token's request was unusual then reads its month before it, which no row
+            // keeps: one the rules allow is `may` when `unusual` changes. A person's never is.
+            let unusual = row.grant.is_some() && current.unusual != proposed.unusual && was.outcome == Outcome::Allow && would.outcome == Outcome::Allow;
+            let would_be = if unsure || flow || unusual {
                 may += 1;
                 json!("may")
             } else if was.outcome != would.outcome {

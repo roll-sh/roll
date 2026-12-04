@@ -66,6 +66,10 @@ const cached = createClient({ api: process.env.ROLL_API_URL!, token: process.env
 // issued, those keys are left out and named in `dynamic`, and the answer can be kept.
 const { values: plain, dynamic } = await secrets.values("staging", { dynamic: false });
 
+// The values as text, as `roll secrets export` writes them: dotenv, shell, json, yaml, docker or
+// kubernetes. Never kept by `cacheTtlMs`.
+const dotenv = await secrets.export("staging", "dotenv", { path: "/api" });
+
 // One key's writes (`PUT`/`DELETE …/secrets/{key}`). A set replaces a link the key had; a
 // delete of a key that isn't there is `{deleted: false}`. A protected environment, or a folder
 // that needs approval, throws `SecretsError` with the code `approval_required` (open a change
@@ -116,6 +120,10 @@ behave alike in these places:
   `Authorization`: fetch and Go's and Python's clients drop it there, .NET's on every redirect, and
   Java's and Ruby's follow none. No client cuts an answer short: the Go, Python, Java, .NET and
   Ruby clients fail on one over 16 MiB.
+- **Printed, a `Values` names its keys only.** Go's `String`/`GoString`/`Format`/`LogValue`,
+  Python's `__repr__`, Java's `toString`, .NET's and Ruby's `inspect`, and TypeScript's
+  `toString`, `toJSON` and `util.inspect` say `Values{keys: […], problems: n, leases: n}`, so a
+  logged or stringified answer never carries a value; the values are read through `values`.
 
 
 - **Go:** `Values(…, secrets.WithoutDynamic(), secrets.Unresolved())`, `Export`, `Set`, `Delete`,

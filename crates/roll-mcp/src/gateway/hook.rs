@@ -13,9 +13,10 @@
 //!   one of those decisions, or a body over [`BODY_MAX`]: the call is refused, saying the hook
 //!   failed, in roll's words. A hook's `reason` (at most [`REASON_MAX`] characters, escaped) is
 //!   its only text that reaches anyone, marked as outside text so lockdown withholds it.
-//! - **It sees no credential.** Arguments and answers go through the credential detector first
-//!   (`roll_auth::credentials`; arguments' secret-named fields too, as the audit log keeps them),
-//!   and roll's or the upstream's credential is never in what it's sent.
+//! - **It sees no credential and no sensitive value.** Arguments and answers go through the
+//!   credential detector first (`roll_auth::credentials`; arguments' secret-named fields too, as
+//!   the audit log keeps them), then every sensitive value found is masked
+//!   (`roll_auth::sensitive`), and roll's or the upstream's credential is never in what it's sent.
 //! - **Delivery** is roll_net's: https only, public addresses only (`PublicOnly`, and
 //!   `literal_private_host` for addresses written out), no redirects, no proxy; signed as
 //!   Standard Webhooks, as MCP Events' deliveries are (`roll_access::event_subs::sign`).
@@ -135,6 +136,14 @@ pub(super) fn shown(v: &Value, arguments: bool) -> Value {
     }
 }
 
+/// What a hook is shown, with every sensitive value found masked whatever the upstream's own
+/// mask (docs/mcp.md, "Sensitive data in the gateway"): a hook never sees a card, an IBAN, an
+/// SSN, a national id or a bulk list of addresses.
+fn unseen(mut v: Value) -> Value {
+    roll_auth::sensitive::mask(&mut v, &roll_auth::sensitive::Kind::ALL);
+    v
+}
+
 /// Who a call is for: the grant the gate decided it for, and the person, when it's one's. The
 /// operator's own token is neither.
 fn caller(ext: &Extensions) -> Value {
@@ -244,9 +253,9 @@ impl Gateway {
             "kind": c.kind,
             "name": c.name,
             "method": c.method,
-            "arguments": shown(c.arguments, true),
+            "arguments": unseen(shown(c.arguments, true)),
             "caller": caller(c.ext),
-            "answer": answer.as_deref().map(|a| shown(a, false)),
+            "answer": answer.as_deref().map(|a| unseen(shown(a, false))),
         });
         let decided = match self.ask_hook(&url, &secret, &body).await.and_then(|v| verdict(&v, phase)) {
             Ok(v) => v,
