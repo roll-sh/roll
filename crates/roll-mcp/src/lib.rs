@@ -372,6 +372,17 @@ fn toolsets(uri: &axum::http::Uri, headers: &HeaderMap) -> Result<Option<Vec<Str
     Ok((!names.is_empty()).then_some(names))
 }
 
+/// The one upstream a connection asked for (`?upstream=<name>`), if it did. A name that isn't
+/// one's shape is an error; one that names no upstream the caller reaches lists none of the
+/// gateway's tools, the same as one it can't see.
+fn one_upstream(uri: &axum::http::Uri) -> Result<Option<String>, String> {
+    let Some(name) = uri.query().and_then(|q| url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "upstream").map(|(_, v)| v.into_owned())) else { return Ok(None) };
+    match roll_access::upstreams::name_problem(&name) {
+        Some(why) => Err(format!("upstream: {why}")),
+        None => Ok(Some(name)),
+    }
+}
+
 /// Whether a connection asked to be read-only (`?readonly=1|true`, or `X-MCP-Readonly: 1|true`):
 /// read-only when either asks. A value that isn't one of those, or a key spelled another way
 /// (`read_only`, `readOnly`), is an error, so a typo never means "not read-only".
@@ -411,6 +422,16 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
         Ok(t) => t,
         Err(e) => return http_error(StatusCode::BAD_REQUEST, &e),
     };
+    // One upstream's connection (`?upstream=<name>`, what the private registry's entries point
+    // at): the gateway's toolset, with only that upstream's tools, prompts and resources.
+    let one = match one_upstream(&uri) {
+        Ok(one) => one,
+        Err(e) => return http_error(StatusCode::BAD_REQUEST, &e),
+    };
+    if one.is_some() && toolsets.is_some() {
+        return http_error(StatusCode::BAD_REQUEST, "upstream= is one upstream's connection: toolsets don't go with it");
+    }
+    let toolsets = if one.is_some() { Some(vec!["mcp".to_string()]) } else { toolsets };
     let readonly = match readonly(&uri, &headers) {
         Ok(r) => r,
         Err(e) => return http_error(StatusCode::BAD_REQUEST, &e),
@@ -561,6 +582,13 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     // for (the gate signed them in: their token's person), once they've connected.
     let person = ext.get::<roll_auth::SignedIn>();
     let (upstream, items) = offered(&m, wants_tools, person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
+    let (upstream, items) = match &one {
+        Some(name) => {
+            let prefix = format!("{name}{}", roll_access::upstreams::SEPARATOR);
+            (Arc::new(upstream.iter().filter(|o| o.name.starts_with(&prefix)).cloned().collect()), Arc::new(items.iter().filter(|i| i.server == *name).cloned().collect()))
+        }
+        None => (upstream, items),
+    };
     // Whether to tell the model about them: asked of the registry alone as a connection opens.
     let opens = messages.iter().any(|m| matches!(m["method"].as_str(), Some("initialize" | "server/discover")));
     let fronts = match &m.config.gateway {
