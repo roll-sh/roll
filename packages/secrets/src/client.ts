@@ -23,6 +23,12 @@ export type ClientOptions = {
   cacheSize?: number;
   /** For tests: the clock (ms) the cache's TTL is measured with; `Date.now` by default. */
   now?: () => number;
+  /**
+   * How many times a read (a GET) is tried again when roll didn't answer or answered 5xx, after
+   * 250 ms and then 500 ms (with jitter), as every roll client does: 2 by default, 0 for none. Never
+   * a write, and never a 4xx.
+   */
+  retries?: number;
 };
 
 export type WatchOptions = {
@@ -53,6 +59,37 @@ const qs = (q: Record<string, string | undefined>) => {
     .map(([k, v]) => `${enc(k)}=${enc(v as string)}`);
   return parts.length ? `?${parts.join("&")}` : "";
 };
+
+/** A request that got no answer as a `SecretsError` (status 0, `timeout` or `io`); an abort the caller asked for stays as it is. */
+function unanswered(e: unknown, signal?: AbortSignal | null): unknown {
+  if (e instanceof SecretsError || signal?.aborted || (e instanceof Error && e.name === "AbortError")) return e;
+  const timeout = e instanceof Error && e.name === "TimeoutError";
+  return new SecretsError(timeout ? "roll secrets didn't answer in time" : `roll secrets didn't answer: ${e instanceof Error ? e.message : "unknown error"}`, 0, timeout ? "timeout" : "io", null, e);
+}
+
+const RETRY_MS = 250;
+
+/** `doFetch` with a read tried again `retries` times when roll didn't answer or answered 5xx (`ClientOptions.retries`). */
+async function fetchRetrying(doFetch: typeof fetch, retries: number, url: string, init: RequestInit): Promise<Response> {
+  const read = (init.method ?? "GET") === "GET";
+  for (let n = 0; ; n++) {
+    let res: Response;
+    try {
+      res = await doFetch(url, init);
+    } catch (e) {
+      const err = unanswered(e, init.signal);
+      if (!read || n >= retries || !(err instanceof SecretsError)) throw err;
+      await new Promise((r) => setTimeout(r, RETRY_MS * 2 ** n * (0.5 + Math.random())));
+      continue;
+    }
+    if (read && res.status >= 500 && n < retries) {
+      await res.body?.cancel().catch(() => {});
+      await new Promise((r) => setTimeout(r, RETRY_MS * 2 ** n * (0.5 + Math.random())));
+      continue;
+    }
+    return res;
+  }
+}
 
 /** An answer that isn't 2xx as a `SecretsError`: roll's message and code, or the status. */
 function failure(res: Response, text: string): SecretsError {
@@ -120,6 +157,8 @@ function relogin(base: string, identity: string, source: TokenSource, doFetch: t
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ identity, token: oidc }),
       cache: "no-store",
+    }).catch((e: unknown) => {
+      throw unanswered(e);
     });
     const text = await res.text();
     if (!res.ok) throw failure(res, text);
@@ -233,7 +272,9 @@ type Held = { last: { values: Values; digest: string; basis?: string; stamps: Re
 
 function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) {
   const base = options.api.replace(/\/+$/, "");
-  const doFetch = options.fetch ?? fetch;
+  const rawFetch = options.fetch ?? fetch;
+  const retries = Math.max(0, options.retries ?? 2);
+  const doFetch = ((url: string, init: RequestInit) => fetchRetrying(rawFetch, retries, url, init)) as typeof fetch;
   let project: Promise<string> | null = options.project ? Promise.resolve(options.project) : null;
 
   /** `send` with the client's token; a logged-in client's that the server refuses is renewed, then tried once more. */

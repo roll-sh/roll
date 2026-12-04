@@ -6,6 +6,7 @@
  */
 
 import { HorizonMark } from "@roll/brand";
+import { copySecret } from "@/lib/clipboard";
 import { Check, Copy, KeyRound, LockOpen } from "lucide-react";
 import { useEffect, useState } from "react";
 import { PublicShell } from "@/components/repo/public-header";
@@ -83,7 +84,7 @@ export function SharePage({ id, peek, now }: { id: string; peek: SharePeek; now:
               <button
                 className={quietBtn}
                 onClick={() => {
-                  void navigator.clipboard?.writeText(opened.value);
+                  void copySecret(opened.value).catch(() => {});
                   setCopied(true);
                   setTimeout(() => setCopied(false), 1200);
                 }}
