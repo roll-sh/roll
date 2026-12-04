@@ -6104,10 +6104,11 @@ impl Store {
     }
 
     /// What `service`'s peers sent it since `since_minute`, summed by (environment, peer): its
-    /// minutes, and the hours they were rolled up into.
+    /// minutes, and the hours they were rolled up into that begin at or after it (the hour
+    /// `since_minute` falls in also holds minutes before it, so it counts only as minutes).
     pub fn traffic_to(&self, service: &str, since_minute: i64) -> Result<Vec<(String, String, [u64; 4])>> {
         let mut by: std::collections::BTreeMap<(String, String), [u64; 4]> = std::collections::BTreeMap::new();
-        for (table, unit, since) in [("traffic_metrics", "minute", since_minute), ("traffic_metrics_hourly", "hour", since_minute / 60)] {
+        for (table, unit, since) in [("traffic_metrics", "minute", since_minute), ("traffic_metrics_hourly", "hour", (since_minute + 59).div_euclid(60))] {
             let rows = self.db.query(
                 &format!("SELECT env, peer, SUM(conns), SUM(bytes_in), SUM(bytes_out), SUM(resets) FROM {table} WHERE service = ? AND {unit} >= ? GROUP BY env, peer"),
                 params![service, since],
@@ -7827,6 +7828,22 @@ mod tests {
         assert!(s.queue_deliveries(&[], &held, &[], 2, 4).unwrap());
         s.defer_held(3, i64::MAX).unwrap();
         assert_eq!(s.held_alerts(code_sql::now_ms(), 1).unwrap(), [(4, "svc_b".to_string(), "production".to_string())]);
+    }
+
+    /// Traffic since a minute counts the hours rolled up wholly after it, never the hour it
+    /// falls in (its minutes before `since` would count too).
+    #[test]
+    fn traffic_since_a_minute_counts_no_hour_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
+        let row = |minute: i64| crate::flows::TrafficRow { minute, peer: "svc_a".into(), conns: 1, bytes_in: 0, bytes_out: 0, resets: 0 };
+        // 10:00 and 10:30 rolled up into hour 10, 11:00 into hour 11; 11:30 still a minute.
+        s.put_traffic_minutes("svc_b", "production", &[row(600), row(630), row(660), row(690)]).unwrap();
+        s.prune_metrics(690).unwrap();
+        let conns = |since: i64| s.traffic_to("svc_b", since).unwrap().first().map_or(0, |(_, _, n)| n[0]);
+        assert_eq!((conns(659), conns(660), conns(600)), (2, 2, 4), "since 10:59: hour 11 and 11:30");
+        assert_eq!(conns(661), 1, "hour 11 holds 11:00, before 11:01");
     }
 
     /// A landing matched by the deploy already in flight, then a newer landing, then both read

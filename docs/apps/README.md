@@ -2272,7 +2272,8 @@ netfilter state takes `CAP_NET_ADMIN` there. So each web instance's network sand
 `<instance>-flows` (`runtime/flows.rs`): a container in the sandbox's network namespace with
 `NET_ADMIN` and no other capability (as root, which `nft` needs; read-only root, 32 MiB, a tenth
 of a CPU, no logs), from the WireGuard image roll already pins for private networks (its nftables
-1.1). It loads one table and then every 10 s writes its counters as `nft -j` JSON into a directory
+1.1). It's made and started in the background once its instance is made, so a new instance
+never waits for it. It loads one table and then every 10 s writes its counters as `nft -j` JSON into a directory
 of rolld's (`<home>/apps/flows/<instance>/`, `0733` under a `0700` one), renamed into place:
 - The table counts per peer address, in sets the kernel keeps (at most 4,096 addresses a set; a
   new peer past that isn't counted and its packets pass): TCP SYNs in (connections), bytes in to
