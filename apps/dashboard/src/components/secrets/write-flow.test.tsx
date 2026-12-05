@@ -19,7 +19,7 @@ const fn = (key: keyof SecretsApi) => api[key] as unknown as Mock;
 const ctx = { project: { id: "prj_1", name: "shop" }, api, envs: [] as Environment[], standard: [] as Environment[], previews: [], reloadEnvs: vi.fn(), historyDays: null, validityChecks: "off" as const, search: {}, go: vi.fn(), resourceName: () => "", required: [], serious: 0, reloadRequired: vi.fn() };
 vi.mock("./secrets-page", () => ({ useSecrets: () => ctx, secretsHref: () => "/" }));
 
-const environment = (slug: string, isProtected: boolean): Environment => ({ id: `env_${slug}`, slug, name: slug[0].toUpperCase() + slug.slice(1), position: 0, kind: "standard", base: null, labels: {}, expires_at: null, protected: isProtected, approvals: 1, approvers: [], created_at: 0, secrets: 1, max_age_days: null, notify: null, trusted: false });
+const environment = (slug: string, isProtected: boolean): Environment => ({ id: `env_${slug}`, slug, name: slug[0].toUpperCase() + slug.slice(1), position: 0, kind: "standard", base: null, labels: {}, expires_at: null, protected: isProtected, approvals: 1, approvers: [], created_at: 0, secrets: 1, max_age_days: null, notify: null, trusted: false, approval_ttl_days: 7 });
 const secret: Secret = { id: "sec_1", key: "DATABASE_URL", path: "/", type: "shared", version: 3, comment: "", tags: [], link: null, fp: "f1", references: [], updated_at: 0, updated_by: "ann", source: { kind: "own" }, overridden: false, expires_at: null };
 
 beforeEach(() => {

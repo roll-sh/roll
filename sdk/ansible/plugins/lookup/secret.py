@@ -46,6 +46,14 @@ options:
     type: str
     env:
       - name: ROLL_API_URL
+  insecure_http:
+    description:
+      - Allow a plain C(http://) O(api_url) that isn't loopback, such as an in-cluster rolld. The
+        token then crosses that network in the clear.
+      - Without it, only C(https://) or loopback.
+    type: bool
+    env:
+      - name: ROLL_INSECURE_HTTP
   token:
     description: A roll token (C(rlt_...)) with C(read) and C(reveal) on the environment.
     type: str
@@ -147,7 +155,7 @@ _CLIENTS = {}
 
 
 def _client(o):
-    settings = (o["api_url"], o["token"], o["project"], o["identity"], o["oidc_token"], o["oidc_token_file"], o["cache_ttl"], o["timeout"])
+    settings = (o["api_url"], o["token"], o["project"], o["identity"], o["oidc_token"], o["oidc_token_file"], o["cache_ttl"], o["timeout"], o["insecure_http"])
     c = _CLIENTS.get(settings)
     if c is None:
         c = connect(*settings)
@@ -160,7 +168,7 @@ class LookupModule(LookupBase):
         if not HAS_ROLL_SECRETS:
             raise AnsibleLookupError("roll.secrets.secret needs the roll_secrets Python client (pip install roll-secrets): %s" % ROLL_SECRETS_IMPORT_ERROR)
         self.set_options(var_options=variables, direct=kwargs)
-        names = ("environment", "path", "project", "api_url", "token", "identity", "oidc_token", "oidc_token_file")
+        names = ("environment", "path", "project", "api_url", "insecure_http", "token", "identity", "oidc_token", "oidc_token_file")
         names += ("as_dict", "dynamic", "cache_ttl", "timeout")
         o = {k: self.get_option(k) for k in names}
         if not o["environment"]:

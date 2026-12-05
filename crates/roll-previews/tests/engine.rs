@@ -370,11 +370,21 @@ async fn a_renamed_repo_stays_held_by_its_projects_rules() {
     }
     assert_eq!(held_by(&code, &repo, &c.id).await, ["visual"], "renamed, the project's rule still holds it");
     assert_eq!(store.row(&p.id).unwrap().desired, Desired::Active, "and its preview stays");
+
+    // Its old name can't be taken while the rules stand (the canvas would follow it to the new
+    // repo and let go of this one's changes), by a new repo or by renaming another.
+    let taken = |r: code_control::Result<code_control::model::RepoRow>| matches!(r, Err(code_control::Error::Conflict(m)) if m.contains("acme/site's old name"));
+    assert!(taken(code.create_repo(&admin, &json!({ "owner": "acme", "name": "web" })).await), "no new repo takes the old name");
+    code.create_repo(&admin, &json!({ "owner": "acme", "name": "blog" })).await.unwrap();
+    assert!(taken(code.update_repo(&admin, "acme", "blog", &json!({ "name": "Web" })).await), "nor a rename");
+    assert_eq!(held_by(&code, &repo, &c.id).await, ["visual"]);
 }
 
-/// A change the project's own filters leave out (`ignore_paths`) has no preview coming, so the
-/// project's `required` rules don't hold it, as a build step that ignores a commit passes. What
-/// its author chose (`[skip preview]`) still holds. Real roll code in process, as above.
+/// A change the project's own filters leave out (`ignore_paths`, `skip_authors`) has no preview
+/// coming, so the project's `required` rules don't hold it, as a build step that ignores a commit
+/// passes. What its author chose (`[skip preview]`) still holds, and so does an author the change
+/// names itself: only a login GitHub checked (its pull request's) is in `skip_authors` for the
+/// rules. Real roll code in process, as above.
 #[tokio::test]
 async fn a_change_the_projects_filters_leave_out_isnt_held() {
     let dir = tempfile::tempdir().unwrap();
@@ -382,11 +392,16 @@ async fn a_change_the_projects_filters_leave_out_isnt_held() {
     let admin = code_control::Caller::Admin;
     let docs = code.create_change(&repo, &admin, &json!({ "title": "docs", "message": "docs", "author": "ada", "files": { "docs/guide.md": { "content": "guide" } } }), None).await.unwrap();
     let skipped = code.create_change(&repo, &admin, &json!({ "title": "more docs [skip preview]", "message": "more", "author": "ada", "files": { "docs/more.md": { "content": "more" } } }), None).await.unwrap();
+    // A bot's name in an API body (any writer's token can send one), and a bot's pull request as
+    // GitHub's sync records it (its `user.login`).
+    let named = code.create_change(&repo, &admin, &json!({ "title": "bump", "message": "bump", "author": "dependabot[bot]", "files": { "app.js": { "content": "1" } } }), None).await.unwrap();
+    let bot = code.create_change(&repo, &admin, &json!({ "title": "bump 2", "message": "bump", "author": "renovate[bot]", "files": { "app.js": { "content": "2" } } }), None).await.unwrap();
+    code.db.sql().execute("UPDATE changes SET github_pr = 7, github_author = 'renovate[bot]' WHERE id = ?", code_sql::params![bot.id]).unwrap();
     let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
     let shop = ws.create("", "shop", "", None).unwrap();
     ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
     let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
-    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true, "notes": "required", "ignore_paths": ["docs/**"] })).unwrap()).unwrap();
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true, "notes": "required", "ignore_paths": ["docs/**"], "skip_authors": ["*[bot]"] })).unwrap()).unwrap();
     let source = roll_previews::code::CodeSource::new(code.clone());
     let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
     let engine = roll_previews::Engine::new(config, store.clone(), ws, source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
@@ -395,6 +410,9 @@ async fn a_change_the_projects_filters_leave_out_isnt_held() {
     assert!(store.row_by_change(&docs.id).unwrap().is_none(), "no preview of it");
     assert!(held_by(&code, &repo, &docs.id).await.is_empty(), "left out by the project's ignore_paths, it isn't held");
     assert_eq!(held_by(&code, &repo, &skipped.id).await, ["notes"], "skipped by its author, it is");
+    assert!(store.row_by_change(&named.id).unwrap().is_none(), "skip_authors skips the preview of a change that names a bot");
+    assert_eq!(held_by(&code, &repo, &named.id).await, ["notes"], "but a name the change gave itself frees it from no rule");
+    assert!(held_by(&code, &repo, &bot.id).await.is_empty(), "a bot GitHub says opened it is left out");
 
     // Pushed again with code that runs: held from that head on, until its preview passes it.
     let now = code.change_or_404(&docs.id).unwrap();
@@ -2446,6 +2464,13 @@ async fn mentions_and_replies_mail_the_thread() {
     let guest = "**Feedback on the preview** · `/`\n\n@fay this is broken";
     e.engine.heard_review("chg_m", "rv_g", "guest:Eve", false, guest, None, "carol", None, true).await.unwrap();
     assert_eq!(to(&sent().await), ["carol"]);
+    // A member whose role opens the previews is the team for notes though roll code says they
+    // can't push (`outside`); a reader who isn't one (a viewer, a public repo's) mails nobody.
+    let member = "**Feedback on the preview** · `/`\n\n@erin can you look";
+    e.engine.heard_review("chg_m", "rv_f", "fay", false, member, None, "carol", None, true).await.unwrap();
+    assert_eq!(to(&sent().await), ["carol", "erin"]);
+    e.engine.heard_review("chg_m", "rv_v", "vic", false, member, None, "carol", None, true).await.unwrap();
+    assert!(sent().await.is_empty(), "a reader outside the project's people mails nobody");
 }
 
 /// A person's own previews mail setting (`PUT /v1/previews/mail/me`) narrows what reaches them,

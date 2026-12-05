@@ -698,9 +698,14 @@ impl Apps {
                 if !self.deps.cluster.owns(&key) && self.deps.cluster.preferred(&key).is_none_or(|n| n.id == self.deps.cluster.node_id()) {
                     let _ = self.deps.cluster.lease(&key).await;
                 }
-                if self.owns(&svc.id)
-                    && let Err(e) = self.purge_service(&svc.id).await
-                {
+                if !self.owns(&svc.id) {
+                    continue;
+                }
+                // Its folders go as whoever deleted it, at their rights now.
+                let sid = svc.id.clone();
+                let by = self.db(move |s| s.deleted_by(&sid)).await.ok().flatten();
+                let who = by.as_deref().map_or(crate::integrations::Deleter::Nobody, crate::integrations::Deleter::Maker);
+                if let Err(e) = self.purge_service(&svc.id, who, None).await {
                     warn!(service = %svc.id, deleted_at = at, error = %e, "apps: deleting a deleted service for good failed");
                 }
             }
@@ -1670,8 +1675,11 @@ impl Apps {
             live.take_served();
             self.step(service, id, &format!("canary_{share}")).await;
             sys.line(format!("canary: the new deployment takes {share}% of requests for {} s", r.step_s));
-            let until = tokio::time::Instant::now() + Duration::from_secs(r.step_s as u64);
+            let began = tokio::time::Instant::now();
+            let until = began + Duration::from_secs(r.step_s as u64);
+            let longest = began + Duration::from_secs(r.step_s as u64 * crate::model::Rollout::LONGEST_STEP as u64);
             let (mut new, mut old) = (crate::live::Served::default(), crate::live::Served::default());
+            let mut said_short = false;
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(every) => {}
@@ -1695,11 +1703,28 @@ impl Apps {
                     sys.line(format!("canary: rolled back at {share}%: {why}"));
                     anyhow::bail!("rolled back at {share}% of requests: {why}");
                 }
-                if tokio::time::Instant::now() >= until {
+                // Too few requests to judge by is no pass: it goes on until there are enough. A
+                // step no request came to at all has nothing to protect and ends at `step_s`.
+                let now = tokio::time::Instant::now();
+                let idle = new.requests == 0 && old.requests == 0;
+                if now >= until && (new.requests >= crate::model::Rollout::MIN_REQUESTS || idle || now >= longest) {
                     break;
                 }
+                if now >= until && !said_short {
+                    said_short = true;
+                    sys.line(format!(
+                        "canary: {} requests to the new deployment so far, {} are needed to judge the step: it goes on until there are (at most {} s)",
+                        new.requests,
+                        crate::model::Rollout::MIN_REQUESTS,
+                        r.step_s * crate::model::Rollout::LONGEST_STEP
+                    ));
+                }
             }
-            sys.line(format!("canary: {share}% passed ({} requests, {:.1}% 5xx)", new.requests, new.error_pct()));
+            if new.requests < crate::model::Rollout::MIN_REQUESTS {
+                sys.line(format!("canary: {share}% passed unjudged: only {} requests reached the new deployment in {} s", new.requests, began.elapsed().as_secs()));
+            } else {
+                sys.line(format!("canary: {share}% passed ({} requests, {:.1}% 5xx)", new.requests, new.error_pct()));
+            }
             if !r.manual {
                 continue;
             }
@@ -2886,9 +2911,9 @@ impl Apps {
 
     /// Its instances' events since the last tick: scaling (with why) and crashes (with their
     /// reason).
-    async fn record_notes(self: &Arc<Self>, l: &crate::live::EnvLive) {
+    async fn record_notes(self: &Arc<Self>, l: &crate::live::EnvLive, all: bool) {
         let live = l.template().map(|t| t.deployment.clone());
-        for n in l.take_notes() {
+        for n in l.take_notes(all) {
             // A new deployment's instance failing its start is its deploy's failure (said as
             // `deploy.failed`), not an instance of what's live crashing.
             if n.kind == "instance.crashed" && live.as_deref() != Some(n.deployment.as_str()) {
@@ -3222,6 +3247,10 @@ impl Apps {
             tokio::select! {
                 _ = every.tick() => {}
                 _ = self.stop.cancelled() => {
+                    // A scale run still open is recorded as far as it got.
+                    for l in self.lives().into_iter().filter(|l| self.owns(&l.service)) {
+                        self.record_notes(&l, true).await;
+                    }
                     self.flush_meters(true).await;
                     return;
                 }
@@ -3230,7 +3259,7 @@ impl Apps {
             // Each environment's tick on its own task: one waiting for a cold start to finish
             // doesn't hold up the others.
             for l in self.lives().into_iter().filter(|l| self.owns(&l.service)) {
-                self.record_notes(&l).await;
+                self.record_notes(&l, false).await;
                 self.note_crash_loop(&l).await;
                 if l.ticking.swap(true, Ordering::SeqCst) {
                     continue;
@@ -3278,6 +3307,13 @@ impl Apps {
                 tokio::spawn(async move {
                     this.run_github_events().await;
                     this.github_running.store(false, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+            if n.is_multiple_of(crate::flows::EVERY_S) && !self.sampling_flows.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let this = self.clone();
+                tokio::spawn(async move {
+                    this.sample_flows().await;
+                    this.sampling_flows.store(false, std::sync::atomic::Ordering::SeqCst);
                 });
             }
             if n.is_multiple_of(10) && !self.scaling.swap(true, std::sync::atomic::Ordering::SeqCst) {

@@ -111,7 +111,12 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
     `preview_bypass`; on a queue repo the queue's own bypass).
   - **What the project's own filters leave out isn't held.** A change the project's filters
     leave out has no preview coming: its author in `skip_authors` (a dependency bot), or nothing
-    it changes since its merge base taken by `paths` and `ignore_paths` (a README). Holding it
+    it changes since its merge base taken by `paths` and `ignore_paths` (a README). For the
+    rules, an author counts only when the host checked it: a GitHub pull request's `user.login`
+    as roll code's GitHub sync records it (`github_author`, never roll's own App). A change's
+    own `author` is its word (an API body's `author`, which any writer's or agent's token sets;
+    a pushed commit's author name), so `skip_authors` still skips its preview but its rules hold
+    it, as for `[skip preview]`. Holding it
     would hold every such change forever, so roll previews tells roll code, at the change's head,
     that the project left it out and why (`Code::report_left_out`, kept by project in
     `preview_hold.left_out`), and that project's rules don't hold it at that head; another
@@ -607,7 +612,9 @@ database's or a stream's lease, storage's metadata owner) wherever the reconcile
 search's routes are called in process instead, through rolld's product routes, as roll's own
 work (the operator, marked `search_control::audit::InProcess`, which no request from the wire
 carries): search audits them as `roll`, and no cluster's IP allowlist has to let loopback
-through for them (`data.rs::search_is_called_in_process_as_roll`).
+through for them (`data.rs::search_is_called_in_process_as_roll`). They never fall back to
+loopback: one made while rolld is still building its routes waits for them (up to 30 s, then
+fails saying so).
 
 | Kind | Branch | Reset | Sleeping cost | Notes |
 | --- | --- | --- | --- | --- |
@@ -3225,14 +3232,21 @@ service's: "Notes on every preview", below).
   - **Shadow roots** (a web component's: Lit, Stencil, Shoelace; rrweb records them too): an
     open shadow root is a node of its own under its host (`{i, p, r: 1}`), its DOM under it and
     heard by the same `MutationObserver`, its `<style>`s inline as the document's are and its
-    `adoptedStyleSheets` as `<style data-roll-adopted>`s last in it, in the same budgets (a sheet
-    many roots adopt is a copy in each, each counted). One attached after the snapshot is heard
+    `adoptedStyleSheets` as `<style data-roll-adopted>`s last in it, in the same budgets. A sheet
+    many roots adopt (Lit and Shoelace adopt one a component class into every instance; rrweb
+    sends each constructed sheet once too) has its text once, in the first root sent with it,
+    counted once; every other root's `<style>` is empty and names that one
+    (`data-roll-same="<id>"`), and the player copies its text into each. A change to it is sent
+    once, and every copy follows. When the root with the text goes, the next root sent with the
+    sheet has it; a copy whose root went keeps the text it had and is made again, naming
+    whichever has it now, when the sheet changes. One attached after the snapshot is heard
     through `Element.prototype.attachShadow` (wrapped as `CSSStyleSheet` is, put back when the
     recorder stops) and sent whole at the next flush; `ShadowRoot`'s `adoptedStyleSheets` setter
     is wrapped as the document's. Scrolls, typing and a stylesheet's load in one are heard on
     the root itself (`scroll`, `change` and `load` don't leave it). Masking crosses into it: a
     masked host's words are masked in its shadow root, a node slotted into a masked region is
-    masked by its slot, and a field in it is dots as any other. **A closed shadow root isn't
+    masked by its slot (one walk up the composed tree, through each slot a node shows in: slots
+    nested in slots cost their depth), and a field in it is dots as any other. **A closed shadow root isn't
     recorded:** the recorder shares the page's realm, so keeping one would mean holding it in a
     `WeakMap` or `Map` whose methods the page may have replaced before the recorder ran, handing
     the root to whatever script did; and a closed root is the component's say that nothing
@@ -3273,7 +3287,11 @@ service's: "Notes on every preview", below).
     (`recording::css`). A shadow root's nodes are read the same way, masked as its host; roots
     nested past 16 and past 2,000 from a snapshot on (with its mutations) are left out with
     everything in them, and a shadow root is an element's only (never a `<style>`'s or a
-    field's) and carries nothing of its own.
+    field's) and carries nothing of its own. `data-roll-same` is kept only on a `<style>`, as it's
+    made (never set later), naming a `<style>` already kept that has its own text: at most
+    10,000 from a snapshot on, and 32 MiB copied in all (each copy at its sheet's size then, and
+    again at each later change of the sheet). Past either a copy is an empty `<style>`, and a
+    change that would pass it isn't kept.
   - **Kept sealed**, with the deployment key, bound to its preview and its row (gzip first: a
     DOM packs well), the latest 20 notes' per preview. With no key nothing is kept and the
     page's script doesn't record. It goes with the note: resolving the note deletes it (by
@@ -3385,8 +3403,10 @@ service's: "Notes on every preview", below).
   that names nobody, and one whose person isn't on the project, get the same answer: plain text,
   no mail, nothing in the event and no error, so a mention never says whether an account
   exists. Words from outside the team mention nobody: a share link's guest isn't the project's,
-  and neither is a reader who can't push; a guest's note still mails whom it always did (the
-  change's author, the branch's person). The dashboard's note and reply boxes suggest the
+  and neither is a reader who can't push, unless the project made them one of its own (their
+  role opens its previews: they're the team for notes, and their notes mention and mail as a
+  writer's, though roll code still marks their words `outside` for verdicts and MCP's lockdown);
+  a guest's note still mails whom it always did (the change's author, the branch's person). The dashboard's note and reply boxes suggest the
   project's members who can open previews as `@` is typed (`GET
   /v1/workspace/projects/{id}/members`, filtered by role), and show a member's `@handle` in a note
   in the accent colour, as text: a note is never rendered as HTML.
@@ -4986,7 +5006,10 @@ cleaner, the unsubscribe link or a relation's equality; it found two landing-rul
 hold that never ended. Landed from it: a required `browser` rule held until the head's checks are
 read, a renamed repo keeping its projects' rules, and a change the project's own filters leave out
 (`ignore_paths`, `paths`, `skip_authors`) no longer held while an author's own skip still is
-(#1830); replays keeping the styles an app adds after the snapshot (`insertRule`, adopted sheets)
+(#1830; a twenty-fourth review found `skip_authors` matching an author the change names itself,
+which any writer sets, and a renamed repo's old name free to take, which moved its rules to the
+new repo: since then only a login GitHub checked releases the rules, and the old name can't be
+taken while they stand); replays keeping the styles an app adds after the snapshot (`insertRule`, adopted sheets)
 and an unsubscribe link refused once its person changes the setting again, one-click over HTTPS
 only (#1831); and roll search called in process, which needed nothing of roll search's #1656 after
 all (#1825, replacing #1668). Then replays recording web components' open shadow roots (their

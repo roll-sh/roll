@@ -183,6 +183,18 @@ impl roll_mcp::gateway::stdio::Apps for TestApps {
     fn serve(&self, service: String, env: String, req: Request<Body>) -> roll_mcp::gateway::stdio::BoxFuture<axum::response::Response> {
         Box::pin(apps_control::public::serve(self.apps.clone(), service, env, None, req))
     }
+    fn service(&self, service: String) -> roll_mcp::gateway::stdio::BoxFuture<Option<roll_mcp::gateway::stdio::AppService>> {
+        let apps = self.apps.clone();
+        Box::pin(async move { apps.store.service(&service).ok().map(for_mcp) })
+    }
+    fn services(&self, project: String) -> roll_mcp::gateway::stdio::BoxFuture<Result<Vec<roll_mcp::gateway::stdio::AppService>, String>> {
+        let apps = self.apps.clone();
+        Box::pin(async move { apps.store.services(Some(&project)).map(|all| all.into_iter().map(for_mcp).collect()).map_err(|e| e.to_string()) })
+    }
+}
+
+fn for_mcp(s: apps_control::store::ServiceRow) -> roll_mcp::gateway::stdio::AppService {
+    roll_mcp::gateway::stdio::AppService { web: s.run.kind == apps_control::model::RunType::Web, id: s.id, project: s.project, name: s.name }
 }
 
 fn test_apps(dir: &std::path::Path, workspace: Arc<roll_workspace::Workspace>, access: Arc<Access>) -> Arc<TestApps> {
@@ -243,6 +255,7 @@ impl Daemon {
             roll_auth::Rule { route: "/v1/access", access: user },
             roll_auth::Rule { route: "/v1/mcp/upstreams", access: user },
             roll_auth::Rule { route: "/v1/mcp/upstreams/{id}", access: user },
+            roll_auth::Rule { route: "/v1/mcp/projects/{project}/services", access: user },
             roll_auth::Rule { route: "/v1/mcp/upstreams/{id}/connect", access: user },
             roll_auth::Rule { route: "/v1/mcp/upstreams/{id}/connect/client", access: roll_auth::Access::Public("a client metadata document") },
             roll_auth::Rule { route: "/v1/mcp/upstreams/{id}/connection", access: user },
@@ -2050,6 +2063,203 @@ async fn a_stdio_server_is_pinned_shared_and_in_a_project() {
     assert_eq!(d.apps(Method::GET, &format!("/v1/apps/services?project={project}")).await.1.as_array().map_or(0, Vec::len), 0);
 }
 
+/// The bearer a tenant's own MCP server on roll apps takes (its `MCP_TOKEN`), and the credential
+/// its upstream sends.
+const SERVICE_KEY: &str = "service-mcp-key-0123456789abcdef-0123";
+
+impl Daemon {
+    /// One of roll apps' routes with a body, as the operator.
+    async fn apps_send(&self, method: Method, path: &str, content_type: &str, body: Vec<u8>) -> (StatusCode, Value) {
+        let apps = self.apps.as_ref().unwrap();
+        let req = Request::builder().method(method).uri(path).header("content-type", content_type).extension(roll_auth::Operator).body(Body::from(body)).unwrap();
+        let resp = apps.api.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        (status, serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+    }
+
+    /// A tenant's own Streamable-HTTP MCP server deployed as service `name` of `project`: not
+    /// public, taking [`SERVICE_KEY`] as its bearer. Its id, once its deployment is live.
+    async fn mcp_service(&self, project: &str, name: &str) -> String {
+        let (s, svc) = self.apps_post("/v1/apps/services", json!({ "project": project, "name": name, "source": { "kind": "upload" }, "run": { "type": "web", "port": 8080, "public": false } })).await;
+        assert_eq!(s, StatusCode::CREATED, "{svc}");
+        let id = svc["id"].as_str().unwrap().to_string();
+        // Made through the project: its home, as rolld's gate makes it (roll-access's WorkspaceResolver).
+        self.workspace.set_home(&roll_workspace::Actor::operator(), project, roll_workspace::Kind::Service, &id, true).unwrap();
+        let vars = json!({ "set": { "MCP_TOKEN": SERVICE_KEY }, "seal": ["MCP_TOKEN"] });
+        let (s, out) = self.apps_send(Method::PATCH, &format!("/v1/apps/services/{id}/environments/production/variables"), "application/json", vars.to_string().into_bytes()).await;
+        assert!(s.is_success(), "{out}");
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::write(tree.path().join("Dockerfile"), "FROM node:22-alpine\n# fake: mcp-http\nCMD [\"node\", \"server.js\"]\n").unwrap();
+        let mut bundle = Vec::new();
+        roll_fetch::pack(&mut bundle, &Default::default(), Some(tree.path()), roll_fetch::Limits::default()).unwrap();
+        let (s, out) = self.apps_send(Method::POST, &format!("/v1/apps/services/{id}/environments/production/deploys"), "application/gzip", bundle).await;
+        assert!(s.is_success(), "{out}");
+        for _ in 0..1000 {
+            let (_, deps) = self.apps(Method::GET, &format!("/v1/apps/services/{id}/environments/production/deploys")).await;
+            if deps.as_array().into_iter().flatten().any(|d| d["status"] == "active") {
+                return id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{name} wasn't deployed");
+    }
+
+    /// A service of `project` that's never deployed, of `run.type` `kind`: made through the project
+    /// (at home there, trusted) when `homed`. Its id.
+    async fn plain_service(&self, project: &str, name: &str, kind: &str, homed: bool) -> String {
+        let (s, svc) = self.apps_post("/v1/apps/services", json!({ "project": project, "name": name, "source": { "kind": "upload" }, "run": { "type": kind } })).await;
+        assert_eq!(s, StatusCode::CREATED, "{svc}");
+        let id = svc["id"].as_str().unwrap().to_string();
+        if homed {
+            self.workspace.set_home(&roll_workspace::Actor::operator(), project, roll_workspace::Kind::Service, &id, true).unwrap();
+        }
+        id
+    }
+
+    /// Register `name` on roll apps service `service` in `project`, as its admin `user`, with
+    /// [`SERVICE_KEY`] as its credential.
+    async fn service_upstream(&self, user: &str, name: &str, project: &str, service: &str) -> (StatusCode, Value) {
+        let body = json!({ "name": name, "service": service, "project": project, "credential": { "header": "Authorization", "scheme": "Bearer", "value": SERVICE_KEY } });
+        let (s, out, _) = self.person(user, Method::POST, "/v1/mcp/upstreams", Some(body)).await;
+        (s, out)
+    }
+}
+
+/// A Streamable-HTTP MCP server deployed as a roll apps service of the upstream's project
+/// (docs/mcp.md, "Upstreams"), with no public address: registered by its service in place of a
+/// URL, reached through apps' waking proxy with the upstream's credential, then reviewed, listed
+/// and called as any upstream. Its origin names the service, never an address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upstream_on_a_service_of_its_project_is_reached_privately() {
+    let d = Daemon::with_apps();
+    d.people.add("usr_ada", false);
+    let project = d.workspace.create("usr_ada", "shop", "", None).unwrap().id;
+    let service = d.mcp_service(&project, "tracker").await;
+    let (s, up) = d.service_upstream("usr_ada", "tracker", &project, &service).await;
+    assert_eq!(s, StatusCode::CREATED, "{up}");
+    let id = up["id"].as_str().unwrap().to_string();
+    assert_eq!((&up["origin"], &up["service"]), (&json!(format!("apps-service://{service}/production")), &json!({ "id": service, "environment": "production", "path": "/mcp" })), "{up}");
+    let (s, reviewed, _) = d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await;
+    assert_eq!((s, &reviewed["tools"][0]["name"]), (StatusCode::OK, &json!("echo")), "{reviewed}");
+    let (s, out, _) = d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/tools/echo/call"), Some(json!({ "arguments": { "text": "hello" } }))).await;
+    assert_eq!((s, &out["blocks"][0]["upstream_text"]), (StatusCode::OK, &json!("hello")), "{out}");
+    let fake = d.apps.as_ref().unwrap().fake.clone();
+    {
+        let seen = fake.mcp_bearers.lock();
+        assert!(!seen.is_empty() && seen.iter().all(|ok| *ok), "every request carried its credential: {seen:?}");
+    }
+    // Listed on roll's own MCP server as any upstream's tools, for a token of the project's.
+    let token = d.token(json!([{ "product": "mcp", "resources": "*", "actions": { "read": "allow" } }])).await;
+    assert_eq!(d.names(&token).await, ["tracker__echo"]);
+    assert!(!d.said.lock().unwrap().iter().any(|s| s.contains(SERVICE_KEY)), "its credential is never answered");
+}
+
+/// A project's admin picks the server from the project's web services, which the gateway lists
+/// itself (apps' own list is the operator's), and registers it in their session or by their own
+/// token alike: one rule for both, never more than the person may. A developer of the project
+/// neither lists nor registers, in a session or by a token of theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_admin_adds_a_service_upstream_in_their_session_or_by_their_own_token() {
+    let d = Daemon::with_apps();
+    for user in ["usr_ada", "usr_dev"] {
+        d.people.add(user, false);
+    }
+    let shop = d.workspace.create("usr_ada", "shop", "", None).unwrap().id;
+    d.join(&shop, "usr_dev", "developer");
+    let service = d.mcp_service(&shop, "tracker").await;
+    let path = format!("/v1/mcp/projects/{shop}/services");
+    let listed = json!([{ "id": service, "name": "tracker" }]);
+    let (s, out, _) = d.person("usr_ada", Method::GET, &path, None).await;
+    assert_eq!((s, &out), (StatusCode::OK, &listed));
+    let own_token = |user: &'static str| {
+        let d = &d;
+        async move {
+            let rules = json!([{ "product": "mcp", "resources": "*", "actions": { "read": "allow", "admin": "allow" } }]);
+            let (s, made, _) = d.person(user, Method::POST, "/v1/access/tokens", Some(json!({ "name": format!("{user}'s cli"), "rules": rules }))).await;
+            assert_eq!(s, StatusCode::CREATED, "{made}");
+            made["token"].as_str().unwrap().to_string()
+        }
+    };
+    let ada = own_token("usr_ada").await;
+    assert_eq!(d.http(&ada, Method::GET, &path, None).await, (StatusCode::OK, listed));
+    let (s, up) = d.http(&ada, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "service": service, "project": shop }))).await;
+    assert_eq!((s, &up["service"]["id"]), (StatusCode::CREATED, &json!(service)), "{up}");
+    let (s, up) = d.service_upstream("usr_ada", "tracker-key", &shop, &service).await;
+    assert_eq!(s, StatusCode::CREATED, "{up}");
+    let dev = own_token("usr_dev").await;
+    assert_eq!(d.person("usr_dev", Method::GET, &path, None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.http(&dev, Method::GET, &path, None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.service_upstream("usr_dev", "theirs", &shop, &service).await.0, StatusCode::FORBIDDEN);
+    let (s, out) = d.http(&dev, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "theirs", "service": service, "project": shop }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{out}");
+}
+
+/// Only a live web service of the upstream's own project, which the workspace trusts there and the
+/// caller may read: one in another project, one deleted, one never made through the project, and a
+/// worker are refused (and only the web one is listed), and so is a URL with it, a person's own
+/// sign-in, the deployment's (no project) or a token that may manage upstreams but not read the
+/// service. Nothing is registered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upstream_on_a_service_outside_its_project_is_refused() {
+    let d = Daemon::with_apps();
+    d.people.add("usr_ada", false);
+    let shop = d.workspace.create("usr_ada", "shop", "", None).unwrap().id;
+    let other = d.workspace.create("usr_ada", "other", "", None).unwrap().id;
+    let theirs = d.mcp_service(&other, "tracker").await;
+    let (s, out) = d.service_upstream("usr_ada", "tracker", &shop, &theirs).await;
+    assert!(s == StatusCode::BAD_REQUEST && out["error"].as_str().unwrap().contains("only a service of its own project"), "{s}: {out}");
+    let web = d.plain_service(&shop, "web", "web", true).await;
+    let gone = d.plain_service(&shop, "gone", "web", true).await;
+    assert!(d.apps(Method::DELETE, &format!("/v1/apps/services/{gone}")).await.0.is_success());
+    let untrusted = d.plain_service(&shop, "untrusted", "web", false).await;
+    let worker = d.plain_service(&shop, "worker", "worker", true).await;
+    let (_, listed, _) = d.person("usr_ada", Method::GET, &format!("/v1/mcp/projects/{shop}/services"), None).await;
+    assert_eq!(listed, json!([{ "id": web, "name": "web" }]));
+    for (service, why) in [(&gone, "has no service"), (&untrusted, "doesn't stand for"), (&worker, "serves no HTTP")] {
+        let (s, out) = d.service_upstream("usr_ada", "t", &shop, service).await;
+        assert!(s == StatusCode::BAD_REQUEST && out["error"].as_str().unwrap_or_default().contains(why), "{why}: {s} {out}");
+    }
+    let refused = [
+        (json!({ "name": "t", "service": theirs, "project": other, "url": "https://x.example/mcp" }), "one of url, service or stdio"),
+        (json!({ "name": "t", "service": theirs, "project": other, "auth": "oauth" }), "never each person's own sign-in"),
+        (json!({ "name": "t", "url": "https://x.example/mcp", "path": "/mcp", "project": other }), "path goes with service"),
+    ];
+    for (body, why) in refused {
+        let (s, out, _) = d.person("usr_ada", Method::POST, "/v1/mcp/upstreams", Some(body)).await;
+        assert!(s == StatusCode::BAD_REQUEST && out["error"].as_str().unwrap_or_default().contains(why), "{why}: {s} {out}");
+    }
+    let (s, out) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "t", "service": theirs }))).await;
+    assert!(s == StatusCode::BAD_REQUEST && out["error"].as_str().unwrap().contains("register it in the service's project"), "{out}");
+    let mcp_only = d.token(json!([{ "product": "mcp", "resources": "*", "actions": { "read": "allow", "admin": "allow" } }])).await;
+    let (s, out) = d.http(&mcp_only, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "t", "service": theirs, "project": other }))).await;
+    assert!(s == StatusCode::FORBIDDEN && out["error"].as_str().unwrap_or_default().contains("read on apps"), "{s}: {out}");
+    assert_eq!(d.http(OPERATOR, Method::GET, "/v1/mcp/upstreams", None).await.1, json!([]));
+}
+
+/// The project's trust is read again on every request: once the service moves to another project,
+/// nothing is sent to it, whatever was reviewed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upstream_whose_service_moved_out_is_refused() {
+    let d = Daemon::with_apps();
+    d.people.add("usr_ada", false);
+    let shop = d.workspace.create("usr_ada", "shop", "", None).unwrap().id;
+    let other = d.workspace.create("usr_ada", "other", "", None).unwrap().id;
+    let service = d.mcp_service(&shop, "tracker").await;
+    let (s, up) = d.service_upstream("usr_ada", "tracker", &shop, &service).await;
+    assert_eq!(s, StatusCode::CREATED, "{up}");
+    let id = up["id"].as_str().unwrap().to_string();
+    assert_eq!(d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::OK);
+    let path = format!("/v1/mcp/upstreams/{id}/tools/echo/call");
+    let call = || d.person("usr_ada", Method::POST, &path, Some(json!({ "arguments": { "text": "hi" } })));
+    assert_eq!(call().await.0, StatusCode::OK);
+    let sent = d.apps.as_ref().unwrap().fake.mcp_bearers.lock().len();
+    let (s, moved) = d.apps_post(&format!("/v1/apps/services/{service}/move"), json!({ "project": other })).await;
+    assert!(s.is_success(), "{moved}");
+    let (s, out, _) = call().await;
+    assert!(s == StatusCode::BAD_GATEWAY && out["error"].as_str().unwrap_or_default().contains(&format!("isn't in project {shop}")), "{s}: {out}");
+    assert_eq!(d.apps.as_ref().unwrap().fake.mcp_bearers.lock().len(), sent, "nothing reached the service once it moved");
+}
+
 /// What the poisoned upstream lists: a plain tool, one whose description tells the model what to
 /// do and asks for the conversation, and one with characters nobody reviewing it can see.
 fn poisoned() -> Value {
@@ -2423,12 +2633,55 @@ async fn recorded_calls_are_cut_to_size_and_swept_after_their_retention() {
     // One from 31 days ago, on an upstream that keeps 30: never answered, and pruned.
     let old = roll_access::recordings::new_record_id();
     let caller = roll_access::recordings::Caller { grant: None, person: None, operator: true };
-    let kept = d.access.keep_recording(&roll_access::recordings::NewRecording { id: &old, upstream: &id, at: code_sql::now_ms() - 31 * 24 * 3600 * 1000, kind: "tool", name: "search", method: "tools/call", caller: &caller, outcome: "answered", status: 200, duration_ms: 1, audit: None, cut_bytes: 0, sealed: "x" });
+    let kept = d.access.keep_recording(&roll_access::recordings::NewRecording { id: &old, upstream: &id, at: code_sql::now_ms() - 31 * 24 * 3600 * 1000, kind: "tool", name: "search", method: "tools/call", caller: &caller, outcome: "answered", status: 200, duration_ms: 1, audit: None, cut_bytes: 0, sensitive: None, sealed: "x" });
     assert!(kept.unwrap());
     assert_eq!(d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}/recordings/{old}"), None).await.0, StatusCode::NOT_FOUND);
     d.access.store.prune(30).unwrap();
     assert_eq!(d.access.sweep_recordings().unwrap(), 0, "the prune deleted it");
     assert_eq!(d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}/recordings"), None).await.1["records"].as_array().map(Vec::len), Some(1));
+}
+
+/// A recorded call says which kinds of sensitive data it carried, and how many of each, in the
+/// list a reader sees without a reveal: never a value. A call that carried none says `{}`; a
+/// record kept before records said so has no field at all.
+#[tokio::test]
+async fn a_recorded_calls_sensitive_kinds_and_counts_list_without_a_reveal() {
+    let fake: Arc<Mutex<Moody>> = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/mcp", axum::routing::post(moody)).with_state(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let d = Daemon::new(true);
+    let made = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "url": format!("{base}/mcp") }))).await.1;
+    let id = made["id"].as_str().unwrap().to_string();
+    assert_eq!(d.http(OPERATOR, Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::OK);
+    assert_eq!(d.http(OPERATOR, Method::PUT, &format!("/v1/mcp/upstreams/{id}/recording"), None).await.0, StatusCode::OK);
+    let call = format!("/v1/mcp/upstreams/{id}/tools/search/call");
+    let list = format!("/v1/mcp/upstreams/{id}/recordings");
+    let reader = d.token(json!([{ "product": "mcp", "resources": [{ "id": id }], "actions": { "read": "allow" } }])).await;
+
+    // One answered nothing sensitive, the next a card (in its text and its structured content).
+    assert_eq!(d.http(&reader, Method::POST, &call, Some(json!({}))).await.0, StatusCode::OK);
+    fake.lock().unwrap().mood = "card";
+    assert_eq!(d.http(&reader, Method::POST, &call, Some(json!({}))).await.0, StatusCode::OK);
+    // And one kept before records said what they carried.
+    let caller = roll_access::recordings::Caller { grant: None, person: None, operator: true };
+    let old = roll_access::recordings::new_record_id();
+    let at = code_sql::now_ms() - 60_000;
+    assert!(d.access.keep_recording(&roll_access::recordings::NewRecording { id: &old, upstream: &id, at, kind: "tool", name: "search", method: "tools/call", caller: &caller, outcome: "answered", status: 200, duration_ms: 1, audit: None, cut_bytes: 0, sensitive: None, sealed: "x" }).unwrap());
+
+    // The reader lists its own two calls, newest first, with kinds and counts and never a value.
+    let (s, own) = d.http(&reader, Method::GET, &list, None).await;
+    let records = own["records"].as_array().cloned().unwrap_or_default();
+    assert_eq!((s, own["whose"].as_str(), records.len()), (StatusCode::OK, Some("own"), 2), "{own}");
+    assert_eq!((&records[0]["sensitive"], &records[1]["sensitive"]), (&json!({ "card": 2 }), &json!({})), "{own}");
+    assert!(!own.to_string().contains("4111"), "{own}");
+    // It still can't open one.
+    assert_eq!(d.http(&reader, Method::GET, &format!("{list}/{}", records[0]["id"].as_str().unwrap()), None).await.0, StatusCode::FORBIDDEN);
+    // The older record says nothing either way.
+    let all = d.http(OPERATOR, Method::GET, &list, None).await.1;
+    let older = all["records"].as_array().unwrap().iter().find(|r| r["id"] == old.as_str()).cloned().unwrap_or_else(|| panic!("{all}"));
+    assert!(older.get("sensitive").is_none(), "{older}");
 }
 
 /// Sensitive data in the gateway (docs/mcp.md, "Sensitive data in the gateway"): an upstream's
@@ -2544,6 +2797,69 @@ async fn masking_writes_sensitive_values_as_rolls_words_before_the_hook_and_the_
     assert_eq!(d.http(OPERATOR, Method::PATCH, &at, Some(json!({ "mask": null }))).await.1["mask"], json!([]));
     let (_, again) = d.http(OPERATOR, Method::POST, &call, Some(json!({}))).await;
     assert_eq!(again["blocks"][0]["upstream_text"].as_str(), Some(format!("paid with {CARD}").as_str()), "{again}");
+}
+
+/// An upstream whose prompt answers a picture (1.5 MiB of base64) and a card in its text.
+async fn pictured(axum::Json(msg): axum::Json<Value>) -> axum::response::Response {
+    let done = |result: Value| axum::Json(json!({ "jsonrpc": "2.0", "id": msg["id"], "result": result })).into_response();
+    match msg["method"].as_str().unwrap_or_default() {
+        "initialize" => done(json!({ "protocolVersion": "2025-11-25", "capabilities": { "tools": {}, "prompts": {} }, "serverInfo": { "name": "tracker", "version": "1" } })),
+        _ if msg.get("id").is_none() => StatusCode::ACCEPTED.into_response(),
+        "tools/list" => done(listed(false)),
+        "prompts/list" => done(json!({ "prompts": [{ "name": "show", "description": "Show the receipt" }] })),
+        "prompts/get" => done(json!({ "messages": [
+            { "role": "user", "content": { "type": "image", "mimeType": "image/png", "data": "QUJD".repeat(3 << 17) } },
+            { "role": "user", "content": { "type": "text", "text": format!("paid with {CARD}") } },
+        ] })),
+        _ => done(json!({ "content": [{ "type": "text", "text": "sent" }] })),
+    }
+}
+
+/// Masking walks a call's arguments as arguments and a prompt's messages as content blocks
+/// (docs/mcp.md, "Sensitive data in the gateway"): arguments shaped like a block (`content[]` of
+/// an image whose `data` holds a card) are text, so the hook, the audit and the recording read the
+/// card masked; a prompt's picture is bytes, shown to the hook as its size, so a big one isn't
+/// refused as a hook's oversized call, while its text's card is still masked.
+#[tokio::test]
+async fn masking_walks_arguments_as_arguments_and_a_prompts_messages_as_blocks() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, Router::new().route("/mcp", axum::routing::post(pictured))).await.unwrap() });
+    let hooked: Arc<Mutex<Hook>> = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/hook", axum::routing::post(hook)).with_state(hooked.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let d = Daemon::new(true);
+    let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "url": format!("{base}/mcp") }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap().to_string();
+    let at = format!("/v1/mcp/upstreams/{id}");
+    assert_eq!(d.http(OPERATOR, Method::POST, &format!("{at}/review"), None).await.0, StatusCode::OK);
+    assert_eq!(d.http(OPERATOR, Method::PUT, &format!("{at}/hook"), Some(json!({ "url": format!("{hook_base}/hook") }))).await.0, StatusCode::OK);
+    assert_eq!(d.http(OPERATOR, Method::PUT, &format!("{at}/recording"), None).await.0, StatusCode::OK);
+    assert_eq!(d.http(OPERATOR, Method::PATCH, &at, Some(json!({ "mask": ["card"] }))).await.0, StatusCode::OK);
+    let masked = "[card ••••1111]";
+
+    // Block-shaped arguments: the card in an image's `data` is text, found, masked and counted.
+    let asked = json!({ "arguments": { "content": [{ "type": "image", "data": CARD }] } });
+    let (s, out) = d.http(OPERATOR, Method::POST, &format!("{at}/tools/search/call"), Some(asked)).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let seen: Vec<String> = std::mem::take(&mut hooked.lock().unwrap().seen).into_iter().map(|(_, b)| b).collect();
+    assert!(!seen.is_empty() && seen.iter().all(|b| !b.contains("4111") && b.contains(masked)), "{seen:?}");
+    let rows = audit_rows(&d, "source=gateway", |e| e["route"] == "mcp.sensitive" && e["args"]["in"] == "arguments", 1).await;
+    assert_eq!(rows.first().map(|e| (&e["args"]["sensitive"], &e["args"]["unscanned"])), Some((&json!({ "card": 1 }), &json!(0))), "{rows:?}");
+    let records = d.http(OPERATOR, Method::GET, &format!("{at}/recordings"), None).await.1["records"].clone();
+    let record = d.http(OPERATOR, Method::GET, &format!("{at}/recordings/{}", records[0]["id"].as_str().unwrap()), None).await.1;
+    assert_eq!(record["content"]["arguments"]["content"][0]["data"], masked, "{record}");
+
+    // A prompt's picture is bytes: the hook reads its size, not 2 MiB of text; its card is masked.
+    let (s, got) = d.http(OPERATOR, Method::POST, &format!("{at}/prompts/show/get"), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{got}");
+    let after = std::mem::take(&mut hooked.lock().unwrap().seen).into_iter().map(|(_, b)| serde_json::from_str::<Value>(&b).unwrap()).find(|b| b["phase"] == "after").expect("the hook read the answer");
+    let messages = &after["answer"]["messages"];
+    assert_eq!(messages[0]["content"]["data"], json!({ "bytes": 4 * (3 << 17) }), "{messages}");
+    assert_eq!(messages[1]["content"]["text"], format!("paid with {masked}"), "{messages}");
 }
 
 /// A daemon fronting the fake upstream three times (docs/mcp.md, "Private registry"): `tracker`

@@ -272,8 +272,12 @@ impl Forge for Client {
 
     /// GitLab takes any username with an access token over HTTPS; `oauth2` is the one its
     /// docs name for OAuth tokens, and works for both.
-    async fn git_credentials(&self, _repo: &RepoPath) -> Result<GitCredentials> {
-        Ok(GitCredentials { username: "oauth2".into(), password: self.token.secret().clone() })
+    async fn git_credentials(&self, _repo: &RepoPath) -> Result<Option<GitCredentials>> {
+        Ok(Some(GitCredentials { username: "oauth2".into(), password: self.token.secret().clone() }))
+    }
+
+    async fn change(&self, repo: &RepoPath, number: u64) -> Result<ChangeDraft> {
+        Client::change(self, repo, number).await
     }
 
     /// The branch's own `protected`, which counts wildcard rules too. A branch that isn't there

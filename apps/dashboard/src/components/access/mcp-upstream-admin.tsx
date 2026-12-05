@@ -20,6 +20,7 @@ import {
   RETENTION_DEFAULT,
   retentionProblem,
   SENSITIVE_KINDS,
+  sensitiveCounts,
   NO_LIMITS,
   offeredKeys,
   refusedRow,
@@ -33,6 +34,7 @@ import {
   type CuratedTool,
   type FindingKind,
   type Limits,
+  type ProjectService,
   type ReviewKind,
   type ReviewRow,
   type ToolAction,
@@ -86,7 +88,8 @@ const DEPLOYMENT: UpstreamHome = { id: null, name: "The whole deployment" };
  * write-only: it's sent once, kept sealed, and never answered again, so the form forgets it as
  * soon as it's sent. `homes` are where the caller may register one, the first picked to start.
  * "Start from" fills the fields in from a server roll knows (`lib/mcp-catalogue.ts`); each stays
- * editable, nothing is sent before Add, and it's reviewed like any other.
+ * editable, nothing is sent before Add, and it's reviewed like any other. In a project, the server
+ * may instead be one of its roll apps services, reached privately (no URL; shared alone).
  */
 export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { homes?: UpstreamHome[]; onMade: (u: Upstream) => Promise<void>; onCancel: () => void }) {
   const [home, setHome] = useState<string | null>(homes[0]?.id ?? null);
@@ -101,6 +104,35 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { h
   const [clientSecret, setClientSecret] = useState("");
   const [scopes, setScopes] = useState("");
   const [own, setOwn] = useState(false);
+  // Where it is: a URL, or one of the project's roll apps services (reached privately).
+  const [source, setSource] = useState<"url" | "service">("url");
+  const [service, setService] = useState("");
+  const [path, setPath] = useState("/mcp");
+  const [services, setServices] = useState<ProjectService[] | null>(null);
+  const [servicesError, setServicesError] = useState<string | null>(null);
+  const onService = source === "service" && !!home;
+  useEffect(() => {
+    if (!onService || !home) return;
+    let live = true;
+    setServices(null);
+    setServicesError(null);
+    // The project's web services, as the gateway lists them for its admin.
+    gatewayApi.services(home).then(
+      (web) => {
+        if (!live) return;
+        setServices(web);
+        setService((now) => (web.some((s) => s.id === now) ? now : (web[0]?.id ?? "")));
+      },
+      (e: unknown) => {
+        if (!live) return;
+        setServices([]);
+        setServicesError(said(e));
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [onService, home]);
   const [from, setFrom] = useState("");
   const known = knownServer(from);
   const startFrom = (id: string) => {
@@ -119,7 +151,8 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { h
     setBusy(true);
     setError(null);
     try {
-      const made = await gatewayApi.register({ ...newUpstream({ name, url, auth, header, scheme, value, issuer, clientId, clientSecret, scopes }), ...(home ? { project: home } : {}) });
+      const where = onService ? { service, path } : {};
+      const made = await gatewayApi.register({ ...newUpstream({ name, url, auth: onService ? "shared" : auth, header, scheme, value, issuer, clientId, clientSecret, scopes, ...where }), ...(home ? { project: home } : {}) });
       setValue("");
       setClientSecret("");
       await onMade(made);
@@ -154,58 +187,112 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { h
           )}
         </Field>
       )}
-      <Field
-        label="Start from"
-        hint={
-          known ? (
-            <>
-              {known.about}{" "}
-              <a href={known.docs} target="_blank" rel="noreferrer" className="text-accent hover:underline">
-                {known.name}&apos;s MCP docs
-              </a>
-            </>
-          ) : (
-            "A server roll knows fills in its name, URL and sign-in. Every field stays yours to change, and it's reviewed like any other."
-          )
-        }
-      >
-        <select value={from} onChange={(e) => startFrom(e.target.value)} className={`${input} w-full text-[12px]`}>
-          <option value="">Nothing: type it in</option>
-          {KNOWN_SERVERS.map((k) => (
-            <option key={k.id} value={k.id}>
-              {k.name}
-            </option>
-          ))}
-        </select>
-      </Field>
+      {home && (
+        <fieldset className="space-y-2">
+          <legend className="text-[11px] text-subtle">Where it is</legend>
+          <div className="flex flex-wrap gap-2">
+            {(
+              [
+                ["url", "A URL", "A server on the internet, at its Streamable HTTP endpoint."],
+                ["service", "A service in this project", "One of the project's roll apps services, reached privately: it needs no public address."],
+              ] as const
+            ).map(([id, label, what]) => (
+              <label key={id} className={`flex min-w-56 flex-1 cursor-pointer gap-2 rounded-lg border px-3 py-2 transition-colors duration-150 ${source === id ? "border-line-2 bg-panel" : "border-line"}`}>
+                <input type="radio" name="upstream-source" checked={source === id} onChange={() => setSource(id)} className="mt-0.5" />
+                <span>
+                  <span className="block text-[13px] text-fg">{label}</span>
+                  <span className="block text-muted">{what}</span>
+                </span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+      )}
+      {!onService && (
+        <Field
+          label="Start from"
+          hint={
+            known ? (
+              <>
+                {known.about}{" "}
+                <a href={known.docs} target="_blank" rel="noreferrer" className="text-accent hover:underline">
+                  {known.name}&apos;s MCP docs
+                </a>
+              </>
+            ) : (
+              "A server roll knows fills in its name, URL and sign-in. Every field stays yours to change, and it's reviewed like any other."
+            )
+          }
+        >
+          <select value={from} onChange={(e) => startFrom(e.target.value)} className={`${input} w-full text-[12px]`}>
+            <option value="">Nothing: type it in</option>
+            {KNOWN_SERVERS.map((k) => (
+              <option key={k.id} value={k.id}>
+                {k.name}
+              </option>
+            ))}
+          </select>
+        </Field>
+      )}
       <div className="grid gap-3 @xl:grid-cols-[minmax(0,14rem)_minmax(0,1fr)]">
         <Field label="Name" hint="Its tools are listed as name__tool. Lowercase letters, digits and -.">
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="github" className={mono} spellCheck={false} autoComplete="off" autoFocus />
         </Field>
-        <Field label="URL" hint="Its Streamable HTTP endpoint. A key never goes in the URL: only its origin is shown after this.">
-          <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://mcp.example.com/mcp" className={mono} spellCheck={false} autoComplete="off" inputMode="url" />
-        </Field>
+        {onService ? (
+          <div className="grid gap-3 @xl:grid-cols-[minmax(0,1fr)_minmax(0,10rem)]">
+            <Field
+              label="Service"
+              hint={
+                servicesError ? (
+                  <span className="text-danger">The project's services didn't load: {servicesError}</span>
+                ) : services && services.length === 0 ? (
+                  "This project has no web service yet: deploy the server on roll apps first."
+                ) : (
+                  "Only while it stays in this project: roll checks at every call."
+                )
+              }
+            >
+              <select value={service} onChange={(e) => setService(e.target.value)} disabled={!services?.length} className={`${input} w-full text-[12px]`}>
+                {services === null && <option value="">Loading…</option>}
+                {services?.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Path" hint="Its MCP endpoint, in production.">
+              <input value={path} onChange={(e) => setPath(e.target.value)} placeholder="/mcp" className={mono} spellCheck={false} autoComplete="off" />
+            </Field>
+          </div>
+        ) : (
+          <Field label="URL" hint="Its Streamable HTTP endpoint. A key never goes in the URL: only its origin is shown after this.">
+            <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://mcp.example.com/mcp" className={mono} spellCheck={false} autoComplete="off" inputMode="url" />
+          </Field>
+        )}
       </div>
-      <fieldset className="space-y-2">
-        <legend className="text-[11px] text-subtle">Whose credential a call carries</legend>
-        <div className="flex flex-wrap gap-2">
-          {(
-            [
-              ["shared", "One shared credential", home ? "The project's, the same for every member who reaches it." : "Yours, the same for every caller. Its tools are for the operator's tokens."],
-              ["oauth", "Each person's own sign-in", "Everyone connects their own account there. roll holds no credential of its own."],
-            ] as const
-          ).map(([id, label, what]) => (
-            <label key={id} className={`flex min-w-56 flex-1 cursor-pointer gap-2 rounded-lg border px-3 py-2 transition-colors duration-150 ${auth === id ? "border-line-2 bg-panel" : "border-line"}`}>
-              <input type="radio" name="upstream-auth" checked={auth === id} onChange={() => setAuth(id)} className="mt-0.5" />
-              <span>
-                <span className="block text-[13px] text-fg">{label}</span>
-                <span className="block text-muted">{what}</span>
-              </span>
-            </label>
-          ))}
-        </div>
-      </fieldset>
-      {auth === "shared" ? (
+      {!onService && (
+      <fieldset   className="space-y-2">
+          <legend className="text-[11px] text-subtle">Whose credential a call carries</legend>
+          <div className="flex flex-wrap gap-2">
+            {(
+              [
+                ["shared", "One shared credential", home ? "The project's, the same for every member who reaches it." : "Yours, the same for every caller. Its tools are for the operator's tokens."],
+                ["oauth", "Each person's own sign-in", "Everyone connects their own account there. roll holds no credential of its own."],
+              ] as const
+            ).map(([id, label, what]) => (
+              <label key={id} className={`flex min-w-56 flex-1 cursor-pointer gap-2 rounded-lg border px-3 py-2 transition-colors duration-150 ${auth === id ? "border-line-2 bg-panel" : "border-line"}`}>
+                <input type="radio" name="upstream-auth" checked={auth === id} onChange={() => setAuth(id)} className="mt-0.5" />
+                <span>
+                  <span className="block text-[13px] text-fg">{label}</span>
+                  <span className="block text-muted">{what}</span>
+                </span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+      )}
+      {auth === "shared" || onService ? (
         <div className="grid gap-3 @xl:grid-cols-[minmax(0,12rem)_minmax(0,8rem)_minmax(0,1fr)]">
           <Field label="Header">
             <input value={header} onChange={(e) => setHeader(e.target.value)} className={mono} spellCheck={false} autoComplete="off" />
@@ -247,7 +334,7 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { h
         </div>
       )}
       <div className="flex items-center gap-2">
-        <button type="submit" disabled={busy || !nameOk || !url.trim()} className={primary}>
+        <button type="submit" disabled={busy || !nameOk || (onService ? !service : !url.trim())} className={primary}>
           {busy ? <span className="shimmer">Adding…</span> : "Add server"}
         </button>
         <button type="button" onClick={onCancel} className={btn}>
@@ -301,7 +388,8 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [removing, setRemoving] = useState(false);
-  const [tab, setTab] = useState<"review" | "recordings">("review");
+  // Review is its tools; Settings its limits, hook and masking; Recordings its recorded calls.
+  const [tab, setTab] = useState<"review" | "recordings" | "settings">("review");
 
   const take = (d: UpstreamDetail) => {
     setDetail(d);
@@ -407,7 +495,7 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
         </button>
       </div>
       <div role="tablist" aria-label={`${upstream.name}'s admin`} className="flex gap-1 border-b border-line">
-        {(["review", "recordings"] as const).map((t) => (
+        {(["review", "recordings", "settings"] as const).map((t) => (
           <button
             key={t}
             role="tab"
@@ -415,12 +503,18 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
             onClick={() => setTab(t)}
             className={`-mb-px border-b px-2 py-1 text-[12px] ${tab === t ? "border-accent text-fg" : "border-transparent text-subtle hover:text-muted"}`}
           >
-            {t === "review" ? "Review" : "Recordings"}
+            {t === "review" ? "Review" : t === "recordings" ? "Recordings" : "Settings"}
           </button>
         ))}
       </div>
       {tab === "recordings" ? (
         <Recordings upstream={upstream} recording={detail.recording ?? null} onChanged={(recording) => setDetail((d) => d && { ...d, recording })} />
+      ) : tab === "settings" ? (
+        <>
+          <Health upstream={upstream} limits={detail.limits ?? NO_LIMITS} stats={detail.stats} onLimited={(limits) => setDetail((d) => d && { ...d, limits })} />
+          <Hook upstream={upstream} hook={detail.hook ?? null} stats={detail.stats} onChanged={(hook) => setDetail((d) => d && { ...d, hook })} />
+          <Mask upstream={upstream} mask={detail.mask ?? []} onChanged={(mask) => setDetail((d) => d && { ...d, mask })} />
+        </>
       ) : (
         <>
       {!detail.reachable && (
@@ -433,9 +527,6 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
           {note}
         </p>
       )}
-      <Health upstream={upstream} limits={detail.limits ?? NO_LIMITS} stats={detail.stats} onLimited={(limits) => setDetail((d) => d && { ...d, limits })} />
-      <Hook upstream={upstream} hook={detail.hook ?? null} stats={detail.stats} onChanged={(hook) => setDetail((d) => d && { ...d, hook })} />
-      <Mask upstream={upstream} mask={detail.mask ?? []} onChanged={(mask) => setDetail((d) => d && { ...d, mask })} />
       {rows.length === 0 ? (
         detail.reachable && <p className="text-subtle">It lists no tools, prompts or resources.</p>
       ) : (
@@ -645,6 +736,11 @@ function Recordings({ upstream, recording, onChanged }: { upstream: Upstream; re
                 {bytes(r.bytes)}
                 {r.cut_bytes > 0 && `, ${bytes(r.cut_bytes)} cut`}
               </span>
+              {sensitiveCounts(r.sensitive) && (
+                <span title="Sensitive data found in what it sent and answered, by kind: never a value" className="font-mono text-muted tabular-nums">
+                  {sensitiveCounts(r.sensitive)}
+                </span>
+              )}
               <button onClick={() => void read(r.id)} disabled={busy} className={`${btn} ml-auto`} aria-label={`Read record ${r.id}`}>
                 Read
               </button>
@@ -662,6 +758,7 @@ function Recordings({ upstream, recording, onChanged }: { upstream: Upstream; re
               </>
             )}
             {open.cut_bytes > 0 && `; ${bytes(open.cut_bytes)} cut past what a record keeps`}
+            {sensitiveCounts(open.sensitive) && `; it carried ${sensitiveCounts(open.sensitive)}`}
           </p>
           <h5 className="text-[11px] text-subtle">What it sent (credentials taken out)</h5>
           <pre className="max-h-64 overflow-auto font-mono text-[12px] break-all whitespace-pre-wrap text-fg">{recordedText(open.content.arguments)}</pre>

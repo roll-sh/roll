@@ -20,8 +20,10 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,6 +58,10 @@ type Client struct {
 	// 5xx, after 250 ms and then 500 ms (with jitter), as every roll client does; never a write, and
 	// never a 4xx. Zero: the default, 2; negative: none.
 	Retries int
+	// InsecureHTTP lets API be plain http:// on another machine, the token in the clear (a network
+	// you trust; ROLL_INSECURE_HTTP=1 in the environment does too). Without it, only https:// or
+	// loopback: any request is an *Error (400, `config`), as every roll client does.
+	InsecureHTTP bool
 
 	once    sync.Mutex
 	project string
@@ -200,8 +206,34 @@ func unanswered(err error) *Error {
 
 const retryWait = 250 * time.Millisecond
 
+// PlainHTTPElsewhere is whether api is plain http:// to anything but this machine: a token sent
+// there crosses the network in the clear.
+func PlainHTTPElsewhere(api string) bool {
+	u, err := url.Parse(api)
+	if err != nil || !strings.EqualFold(u.Scheme, "http") {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip == nil || !ip.IsLoopback()
+}
+
+func insecureFromEnv() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ROLL_INSECURE_HTTP"))) {
+	case "1", "true", "yes":
+		return true
+	}
+	return false
+}
+
 // do sends req, a read tried again Retries times when roll didn't answer or answered 5xx.
 func (c *Client) do(req *http.Request) (*http.Response, error) {
+	if !c.InsecureHTTP && PlainHTTPElsewhere(c.API) && !insecureFromEnv() {
+		return nil, &Error{Status: 400, Code: "config", Message: c.API + " is plain http:// to another machine: the token would cross the network in the clear. Use https://, or InsecureHTTP (ROLL_INSECURE_HTTP=1) on a network you trust"}
+	}
 	h := c.HTTP
 	if h == nil {
 		h = http.DefaultClient

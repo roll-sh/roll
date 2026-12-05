@@ -1,6 +1,6 @@
 {
   "dialect": "opensearch",
-  "description": "OpenSearch Security: what OpenSearch Dashboards' security plugin reads (dashboardsinfo, tenantinfo; OpenSearch 3.9.0). roll has no multitenancy (one .kibana per cluster), so its three tenancy flags are false where the reference's demo configuration has them true: masked",
+  "description": "OpenSearch Security: what OpenSearch Dashboards' security plugin reads (dashboardsinfo, tenantinfo; OpenSearch 3.9.0)",
   "steps": [
     {
       "req": "PUT /_plugins/_security/api/internalusers/esm-kbn1",
@@ -21,11 +21,6 @@
     },
     {
       "req": "GET /_plugins/_security/dashboardsinfo",
-      "mask": [
-        "opensearch_dashboards_mt_enabled",
-        "multitenancy_enabled",
-        "private_tenant_enabled"
-      ],
       "status": 200,
       "response": {
         "user_name": "admin",
@@ -50,11 +45,6 @@
     },
     {
       "req": "POST /_opendistro/_security/kibanainfo",
-      "mask": [
-        "opensearch_dashboards_mt_enabled",
-        "multitenancy_enabled",
-        "private_tenant_enabled"
-      ],
       "status": 200,
       "response": {
         "user_name": "admin",
@@ -82,11 +72,6 @@
       "headers": {
         "Authorization": "Basic ZXNtLWtibjE6RXNtLXBhc3MtMTIzNCE="
       },
-      "mask": [
-        "opensearch_dashboards_mt_enabled",
-        "multitenancy_enabled",
-        "private_tenant_enabled"
-      ],
       "status": 200,
       "response": {
         "user_name": "esm-kbn1",

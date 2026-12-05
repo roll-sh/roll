@@ -526,7 +526,13 @@ pub struct Note {
     pub kind: &'static str,
     pub deployment: String,
     pub data: serde_json::Value,
+    /// When it happened (a run of scaling: its last step).
+    at: Instant,
 }
+
+/// A scale step this soon after the last one the same way joins its run: the run is one event,
+/// recorded once this has passed since its last step ([`EnvLive::take_notes`]).
+pub const SCALE_RUN: Duration = Duration::from_secs(5);
 
 /// A firewall's answer: in, a 403, or in under a rule's own limit (its bucket, 1 + its index).
 #[derive(Debug, PartialEq)]
@@ -719,6 +725,8 @@ pub struct EnvLive {
     pub meter: Mutex<Meter>,
     /// The minutes of the routes its objective names ([`crate::metrics::RouteMeter`]).
     pub route_meter: Mutex<crate::metrics::RouteMeter>,
+    /// What the project's other services sent its instances ([`crate::flows`]).
+    pub flows: Mutex<crate::flows::FlowMeter>,
     over_since: Mutex<Option<Instant>>,
     /// A tick is running (the reaper never runs two of one environment at once).
     pub ticking: std::sync::atomic::AtomicBool,
@@ -792,6 +800,7 @@ impl EnvLive {
             log,
             meter: Mutex::new(Meter::default()),
             route_meter: Mutex::new(Default::default()),
+            flows: Mutex::new(Default::default()),
             over_since: Mutex::new(None),
             ticking: std::sync::atomic::AtomicBool::new(false),
             answering: std::sync::atomic::AtomicBool::new(false),
@@ -816,6 +825,11 @@ impl EnvLive {
 
     pub fn instances(&self) -> Vec<Arc<Inst>> {
         self.insts.lock().clone()
+    }
+
+    /// Whether this process made instance `name` (not one it adopted from an earlier one).
+    pub fn made_here(&self, name: &str) -> bool {
+        self.mine.lock().contains(name)
     }
 
     /// Whether its template, its canary's or one of its instances read its variables after
@@ -1627,7 +1641,7 @@ impl EnvLive {
         if n.len() >= 100 {
             n.remove(0);
         }
-        n.push(Note { kind, deployment: deployment.to_string(), data });
+        n.push(Note { kind, deployment: deployment.to_string(), data, at: Instant::now() });
     }
 
     /// Scaled from `from` to `to` instances, and why: a note.
@@ -1637,21 +1651,31 @@ impl EnvLive {
     }
 
     /// The notes since the last time, a run of scaling the same way made one (from where it
-    /// started to where it ended, the last reason).
-    pub fn take_notes(&self) -> Vec<Note> {
-        let notes = std::mem::take(&mut *self.notes.lock());
+    /// started to where it ended, the last reason). A run whose last step is under
+    /// [`SCALE_RUN`] old may go on: it stays for a later call, unless `all` (the reaper stops).
+    pub fn take_notes(&self, all: bool) -> Vec<Note> {
+        let mut notes = self.notes.lock();
         let mut out: Vec<Note> = Vec::with_capacity(notes.len());
-        for n in notes {
+        for n in notes.drain(..) {
             if let Some(last) = out.last_mut()
                 && last.kind == n.kind
                 && last.kind.starts_with("scale.")
                 && last.deployment == n.deployment
+                && n.at.duration_since(last.at) < SCALE_RUN
             {
                 last.data["to"] = n.data["to"].clone();
                 last.data["reason"] = n.data["reason"].clone();
+                last.at = n.at;
                 continue;
             }
             out.push(n);
+        }
+        if !all
+            && let Some(last) = out.last()
+            && last.kind.starts_with("scale.")
+            && last.at.elapsed() < SCALE_RUN
+        {
+            notes.extend(out.pop());
         }
         out
     }

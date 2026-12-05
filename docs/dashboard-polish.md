@@ -528,20 +528,63 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The flows other threads added today, driven, not only looked at**: a secrets change request
-   is done (below); next a certificate sync, an MCP upstream's recorded calls and its
-   sensitive-data marks, a preview's subset and a mention, apps' MySQL. The seeded rolld has none
-   of these, so each needs its data made first (or the product's own harness): what a person sees
-   at each step, against Linear's and Vercel's, at 390 and 1440 px.
-2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
-   `workspace-resources` lists clusters through `searchApi` (7 KiB) and brings its relevance
-   tooling (`search-analytics` → `search-relevance`, 5). Same split as `storage-buckets.ts`; add the
-   file to `SHELL_PARTS_ONLY`.
+1. **Apps' traffic between services (#1824), driven**: it's drawn on the canvas only from running
+   services, so it needs two deployed services calling each other (apps' Docker harness,
+   `pnpm test:apps --docker`'s fixtures) rather than the seeded rolld, at 390 and 1440 px.
+2. **The next review against Linear and Vercel**: the scans first (`review-1203/sweep.mjs` and
+   `a11y.mjs` in both schemes), then by hand whatever other threads land after 2026-12-05 04:00.
 3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
    the three marks shown are 5 of it, and the file is generated). Measure with `tools/srctop.cjs`
    over the chunks the manifest says the shell and Home load (`review-1204/closure.mjs`).
+
+Looked at and fixed on 2026-12-05, driving the last of the 12-04 flows on real daemons (previews'
+own `scripts/preview-cost.sh` kept running, people signed in through a mail outbox):
+- A preview's notes: a project developer who can't push to the repo got `@` suggestions that
+  mentioned nobody (no mail, plain text). Previews counts such a member's words for mentions in
+  #1878; the dashboard shows a mention as roll mails it (a member's words, never a guest's; never a
+  viewer's handle).
+- A restore point put a search branch back without its credentials (the preview failed with
+  "reset it"): previews' bug, fixed in #1878.
+- Preview rules: the subset, relations and masks fields grew when they were taken in on blur,
+  so a click on "Estimate its size" right after typing landed nowhere. They keep the typed
+  height. "About 1 rows" says row; the estimate's 409 names the row ("shop-db is asleep"), not
+  roll's ref.
+- Search's client was on Home (not on every page, as Next said: the entry's chunks never had it).
+  `workspace-resources` listed clusters through `searchApi`, which brought the whole client and its
+  relevance tooling. The three calls the canvas makes and `formatCount` are `search-clusters.ts`,
+  and `search-api` is in `SHELL_PARTS_ONLY` (#1882). Home's closure went from 879 to 864 KiB (305
+  to 300 gzipped), measured on `vite build --manifest` of each.
+- MCP's #1875, driven on a rolld from main with it (the fake upstream sending a card): a recorded
+  call's row says `card ×1` without a reveal, an older record says nothing, and the Settings tab
+  holds health, limits, hook and masking. Both tabs hold at 390 px. Nothing to change.
+- The sweep and axe over every page in both schemes, on main with this week's work (#1884): the
+  secrets keys' `role="table"` carried `aria-multiselectable` and the select-all checkbox (axe
+  critical; the table holds rows only now), `text-faint` and `text-danger/80` text under 4.5:1 on
+  secrets (older, shown by new data), and connection strings and the enterprise audience cut
+  with no way to read them whole (on hover now). Both scans clean after.
+- Secrets' bulk Move, by hand (#1892): moving onto a folder that already had one of the keys
+  closed the bar, cleared the selection and moved nothing (its question was taken for done); it
+  asks "Replace and move" now, tested. A folder whose keys are all in folders below said
+  "Staging has no secrets yet" beside a tab saying 4; it names the folders. On a phone a change
+  request hid a set value's dots, so "after" read nearly empty beside "now not set".
+- A certificate sync end to end, on secrets' `ROLL_SECRETS_SYNC_FAKE` (a66d0cf703) with a fake
+  Cloudflare (`review-1205/fake-cloudflare.mjs`): Create, the first push, Run now, a refused token
+  and Delete with "also remove it" all reached the fake as they would Cloudflare. A new sync's row
+  said "pending · never synced" after its push had worked until the page was reloaded; it reads
+  again while one is pending. A refusal showed only "403 Forbidden 10000"; it says whose
+  credential was refused and what it needs. "error 5m ago" was the last success's time; it says
+  "last synced".
+- Apps, by hand (#1896): on a phone a variable's value was cut to "pr…" beside its name while a
+  roll secrets one wrapped; it takes its own line now. Its mask drew a value's length (4 to 12
+  dots); apps changed it to one mask for every set value.
+- Search's app preset, by hand (#1897): after "Create index" the list said "No indices yet" beside
+  "catalog is ready" until the panel closed; it's listed at once. Its request ran off a phone's
+  edge; it wraps.
+- A certificate sync's form: its preview said "It would push 1 name"; it says the key's
+  certificate, private key and chain go. Two keys say "One key only" instead of only greying the
+  buttons.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
@@ -789,6 +832,24 @@ Looked at and fixed on 2026-12-02:
   read "now ••••••••", a hidden value that isn't there ("not set" now, in Compare too); and a
   request an admin applied without its approvals read like any applied one ("without approval"
   now, the reason being in the audit log).
+- An MCP upstream's recorded calls and sensitive-data masking, driven (`review-1204/mcp-record.mjs`,
+  `mcp-read.mjs`; a fake upstream answering with a card number, a rolld on a fresh home with
+  `ROLL_SECRET_KEY`): added, pinned, Card numbers masked, recording on, `tracker__search` called
+  through `/v1/mcp`. The agent read `[card ••••4242]`, and the record reads well (what was sent with
+  credentials taken out, the answer, its audit row). Two things went to the MCP thread rather than
+  into the dashboard: a record's row can't say it carried sensitive data (the list has no counts;
+  opening one is an audited reveal), and a pinned server's Review tab holds its limits, hook and
+  masking above the tools it's for. Without `ROLL_SECRET_KEY`, adding a server says so plainly.
+- Apps' MySQL (#1800) is a template, and the canvas offered templates only while it was empty: a
+  project with anything on it had no way to MySQL from Add (typing "mysql" said "Nothing
+  matches"), where Railway's New lists its databases whatever the canvas holds. The Add menu offers
+  the templates in both places now, and a database one (MySQL, `database: true` in
+  `lib/templates.ts`) among Databases and storage, opening its deploy page. That page said "What it
+  asks is asked below" over a template that asks nothing; it says it asks below if it needs
+  anything. Driven to the plan, not applied (it pulls MySQL's image).
+- The change request again at 390 px (`WIDTH=390` on `change-request.mjs`): the offer's message
+  field shared its row with the two buttons and showed "added PH"; on a phone it takes the row now
+  and the buttons go under it. The request, its "not set", and the bypass dialog read well there.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

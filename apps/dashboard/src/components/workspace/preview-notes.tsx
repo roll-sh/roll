@@ -118,7 +118,7 @@ function NoteRow({ note: n, project, open, onOpen }: { note: ProjectNote; projec
       <div className="pointer-events-none relative px-3 py-2.5">
         <div className="flex items-center gap-2 text-[13px]">
           <span className="min-w-0 truncate font-medium text-soft">
-            <MentionText text={first} project={n.outside ? undefined : project} />
+            <MentionText text={first} project={project} by={n.outside ? n.by : undefined} />
           </span>
           {n.unanswered && (
             <span className="shrink-0 rounded border border-accent/40 px-1 text-[10.5px] text-accent" title="Nobody but its author has said anything under it yet">
