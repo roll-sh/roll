@@ -175,11 +175,14 @@ impl HostLogin {
         let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{}", self.password));
         vec![
             ("GIT_TERMINAL_PROMPT", "0".into()),
-            ("GIT_CONFIG_COUNT", "2".into()),
+            ("GIT_CONFIG_COUNT", "3".into()),
             ("GIT_CONFIG_KEY_0", "http.extraHeader".into()),
             ("GIT_CONFIG_VALUE_0", format!("Authorization: Basic {basic}")),
             ("GIT_CONFIG_KEY_1", "core.hooksPath".into()),
             ("GIT_CONFIG_VALUE_1", "/dev/null".into()),
+            // The header never follows a redirect to another host.
+            ("GIT_CONFIG_KEY_2", "http.followRedirects".into()),
+            ("GIT_CONFIG_VALUE_2", "false".into()),
         ]
     }
 
@@ -210,7 +213,8 @@ impl HostLogin {
 pub(super) async fn open(login: &HostLogin, base_url: &str, path: &str, head: &str, base: &str, title: &str, body: &str) -> anyhow::Result<(u64, String)> {
     let http = reqwest::Client::builder().user_agent("roll").timeout(std::time::Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none()).build()?;
     let forge = code_forge::connect(login.kind, http, base_url, Some(login.forge_login(path)))?;
-    let new = NewChange { title: title.into(), body: body.into(), head: head.into(), base: base.into(), draft: false };
+    // roll's own words (the fallback's note), through the same body every host's comment takes.
+    let new = NewChange { title: title.into(), body: code_forge::body::Body::new().roll(body), head: head.into(), base: base.into(), draft: false };
     let made = forge.open_change(&RepoPath(path.to_string()), &new).await.with_context(|| format!("opening the merge request on {}", login.kind.display()))?;
     Ok((made.number, made.url.unwrap_or_default()))
 }

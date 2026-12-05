@@ -241,16 +241,15 @@ impl Forge for Client {
             return Err(ForgeError::Invalid("the host's /user has no login".into()));
         }
         let mut forgejo = self.api.clone();
-        let product = match forgejo.path_segments_mut() {
-            Ok(mut p) => {
-                p.pop_if_empty().pop().pop().extend(["api", "forgejo", "v1", "version"]);
-                drop(p);
-                match self.send(Method::GET, forgejo, None).await {
-                    Ok(_) => Some("forgejo"),
-                    Err(ForgeError::NotFound) => Some("gitea"),
-                    Err(_) => None,
-                }
-            }
+        let built = forgejo.path_segments_mut().map(|mut p| {
+            p.pop_if_empty().pop().pop().extend(["api", "forgejo", "v1", "version"]);
+        });
+        let product = match built {
+            Ok(()) => match self.send(Method::GET, forgejo, None).await {
+                Ok(_) => Some("forgejo"),
+                Err(ForgeError::NotFound) => Some("gitea"),
+                Err(_) => None,
+            },
             Err(()) => None,
         };
         Ok(crate::forge::Me { name: me.login.clone(), id: (me.id > 0).then(|| me.id.to_string()), product: product.map(str::to_string) })

@@ -14,9 +14,10 @@
 //!   lines. Every character a host or a markdown parser may take as a line break is one (`\n`);
 //!   the top-level code blocks are lifted out and written again inside fences roll makes (at
 //!   column 0, longer than any run of backticks in them, a plain info string), so nothing in
-//!   them can close them; and every other line whose first visible character is `/` or `<` gets
-//!   a backslash before it (it still shows). No recognising of the prose's own fences beyond
-//!   that: a line that isn't in a code block roll wrote is escaped, whatever it looks like.
+//!   them can close them; and every other line whose first visible character is `/`, `<`, `` ` ``
+//!   or `~` gets a backslash before it (it still shows), so none starts a quick action, an HTML
+//!   block or a fence. No recognising of the prose's own fences beyond that: a line that isn't in
+//!   a code block roll wrote is escaped, whatever it looks like.
 //!
 //! What that stops, host by host:
 //!
@@ -198,7 +199,7 @@ fn prose(kind: HostKind, s: &str, out: &mut String) {
     }
     let mut first = true;
     let mut i = 1;
-    let mut push_line = |out: &mut String, line: &str, first: &mut bool| {
+    let push_line = |out: &mut String, line: &str, first: &mut bool| {
         if !*first {
             out.push('\n');
         }
@@ -249,11 +250,13 @@ fn info_of(info: &str) -> String {
     word.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-')).take(40).collect()
 }
 
-/// A line of prose: a backslash before a first visible `/` or `<`, then its words.
+/// A line of prose: a backslash before a first visible `/` (a quick action), `<` (an HTML block
+/// that swallows what follows) or `` ` `` and `~` (a fence that would: once a line is escaped, what
+/// the prose's parse called the inside of an HTML block can read as a fence), then its words.
 fn escaped(kind: HostKind, line: &str) -> String {
     let lead = line.find(|c: char| !(c == ' ' || c == '\t' || c.is_whitespace() || matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}'))).unwrap_or(line.len());
     let rest = &line[lead..];
-    let line = if rest.starts_with('/') || rest.starts_with('<') { format!("{}\\{rest}", &line[..lead]) } else { line.to_string() };
+    let line = if rest.starts_with(['/', '<', '`', '~']) { format!("{}\\{rest}", &line[..lead]) } else { line.to_string() };
     words(kind, &line)
 }
 

@@ -42,6 +42,9 @@ served under a sub-path such as `https://example.com/git`. roll speaks to the AP
   therefore reads every page of an incremental sync before it moves its cursor.
 - **Pull requests can't be listed by update time.** roll finds the pull requests updated since
   its last sync through the issues list, then reads each one.
+- **No webhook for a dismissed review.** roll reads each person's verdict from the pull request's
+  reviews (every page) at the pull request's next event and at each reconcile, so a dismissed
+  approval stops deciding in roll within a reconcile at most.
 - **No resolving conversations over the API.** roll's line comments are reviews holding one comment
   each (a reply is another on the same lines, which the host shows as the same conversation), but
   resolving one is only in the web UI, so a thread resolved in roll stays open here. The hook's
@@ -57,7 +60,10 @@ served under a sub-path such as `https://example.com/git`. roll speaks to the AP
 Create the token as an account that **administers the repository**: the repository's owner, an
 organization owner, or a team member with admin access to it. Managing webhooks needs admin
 access. So does asking whether *another* person can push: an account without admin access can
-ask only about itself, and the host answers 403.
+ask only about itself, and the host answers 403. So does taking roll's approval back: the host has
+no withdrawing a review, only a dismissal, which needs admin access; without it roll's approval
+of an older head stays on the pull request, and the change and the repo's link say so until it's
+taken back.
 
 On Gitea or Forgejo, go to **Settings → Applications → Generate New Token** (on Codeberg,
 <https://codeberg.org/user/settings/applications>). Choose these scopes:

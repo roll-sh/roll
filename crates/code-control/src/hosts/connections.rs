@@ -39,9 +39,17 @@ pub struct Connection {
     /// Why the host can't say who the token is, when it can't: until it can, comments and verdicts
     /// on its repos aren't read as anyone's (no `@roll` commands, no host approvals).
     pub account_note: Option<String>,
+    /// The host's stable id for the account, where it has one: what roll's own is told by.
+    #[serde(skip)]
+    pub account_id: Option<String>,
+    /// Which product the host is, where one kind is several: `gitea` or `forgejo`.
+    pub product: Option<String>,
+    /// When the host was last asked who the token is (`None`: not yet).
+    #[serde(skip)]
+    pub learned_at: Option<i64>,
 }
 
-const COLS: &str = "id, owner_id, kind, base_url, scheme, username, workspace, label, created_by, created_at, account, account_note";
+const COLS: &str = "id, owner_id, kind, base_url, scheme, username, workspace, label, created_by, created_at, account, account_note, account_id, product, learned_at";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Option<Connection>> {
     let Some(kind) = HostKind::parse(&r.get::<_, String>(2)?) else { return Ok(None) };
@@ -58,6 +66,9 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Option<Connection>> {
         created_at: r.get(9)?,
         account: r.get(10)?,
         account_note: r.get(11)?,
+        account_id: r.get(12)?,
+        product: r.get(13)?,
+        learned_at: r.get(14)?,
     }))
 }
 
@@ -95,12 +106,15 @@ pub(crate) fn login(code: &Code, id: &str, owner_id: &str) -> Result<Login> {
 }
 
 /// What the host said the connection's token acts as (`Ok`), or why it can't say (`Err`).
-pub(crate) fn set_account(code: &Code, id: &str, account: std::result::Result<&str, &str>) -> Result<()> {
-    let (account, note) = match account {
-        Ok(a) => (Some(a.chars().take(200).collect::<String>()), None),
-        Err(why) => (None, Some(why.to_string())),
+pub(crate) fn set_account(code: &Code, id: &str, account: std::result::Result<&code_forge::Me, &str>) -> Result<()> {
+    let (name, account_id, product, note) = match account {
+        Ok(me) => (Some(me.name.chars().take(200).collect::<String>()), me.id.clone(), me.product.clone(), None),
+        Err(why) => (None, None, None, Some(why.to_string())),
     };
-    code.db.sql().execute("UPDATE host_connections SET account = ?, account_note = ? WHERE id = ?", params![account, note, id])?;
+    code.db.sql().execute(
+        "UPDATE host_connections SET account = ?, account_id = ?, product = COALESCE(?, product), account_note = ?, learned_at = ? WHERE id = ?",
+        params![name, account_id, product, note, crate::db::now(), id],
+    )?;
     Ok(())
 }
 
@@ -233,10 +247,10 @@ impl Code {
         })?;
         // Who it acts as, so what roll writes there is recognised when it comes back. A host that
         // can't answer now is asked again when it's needed; one that can't say at all is noted.
-        let (account, account_note) = match forge.whoami().await {
-            Ok(a) => (Some(a.chars().take(200).collect::<String>()), None),
-            Err(code_forge::ForgeError::Transient(_) | code_forge::ForgeError::RateLimited { .. }) => (None, None),
-            Err(e) => (None, Some(never_note(&e))),
+        let (me, account_note, learned_at) = match forge.whoami().await {
+            Ok(me) => (Some(me), None, Some(crate::db::now())),
+            Err(code_forge::ForgeError::Transient(_) | code_forge::ForgeError::RateLimited { .. }) => (None, None, None),
+            Err(e) => (None, Some(never_note(&e)), Some(crate::db::now())),
         };
         let c = Connection {
             id: new_id("hc"),
@@ -249,14 +263,18 @@ impl Code {
             label,
             created_by: caller.identity(),
             created_at: crate::db::now(),
-            account,
+            account: me.as_ref().map(|m| m.name.chars().take(200).collect()),
             account_note,
+            account_id: me.as_ref().and_then(|m| m.id.clone()),
+            product: me.and_then(|m| m.product),
+            learned_at,
         };
         let sealed = sealer.seal(&token_scope(&c.id), token);
         self.db.write(|db| {
             db.execute(
-                "INSERT INTO host_connections (id, owner_id, kind, base_url, scheme, username, workspace, token, label, created_by, created_at, account, account_note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![c.id, c.owner_id, c.kind.as_str(), c.base_url, c.scheme, c.username, c.workspace, sealed, c.label, c.created_by, c.created_at, c.account, c.account_note],
+                "INSERT INTO host_connections (id, owner_id, kind, base_url, scheme, username, workspace, token, label, created_by, created_at, account, account_note, account_id, product, learned_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![c.id, c.owner_id, c.kind.as_str(), c.base_url, c.scheme, c.username, c.workspace, sealed, c.label, c.created_by, c.created_at, c.account, c.account_note, c.account_id, c.product, c.learned_at],
             )?;
             Ok(())
         })?;

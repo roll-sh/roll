@@ -21,8 +21,13 @@ pub(crate) struct HostSide {
     pub forge: Arc<dyn Forge>,
     pub remote: Remote,
     pub git: code_git::Client,
-    /// The account roll's credentials act as on the host, once known ([`super::trust::account`]).
+    /// The account roll's credentials act as on the host, once known ([`super::trust::account`]),
+    /// and the host's stable id for it where it has one.
     pub account: Option<String>,
+    pub account_id: Option<String>,
+    /// What the host said when it was last asked who the token is: learned (an account, or a
+    /// note that it can't say), so it isn't asked again.
+    pub learned: Option<std::result::Result<(), String>>,
 }
 
 impl HostSide {
@@ -33,11 +38,26 @@ impl HostSide {
         // Where git goes is the host's answer, so the tenant's: never a private address written
         // as a literal (the guarded resolver never sees one).
         code.check_host_url(&remote.clone_url)?;
-        let account = match remote.connection.as_deref() {
-            Some(id) => super::connections::get(code, id)?.and_then(|c| c.account),
+        let conn = match remote.connection.as_deref() {
+            Some(id) => super::connections::get(code, id)?,
             None => None,
         };
-        Ok(HostSide { forge, remote, git, account })
+        let learned = conn.as_ref().filter(|c| c.learned_at.is_some()).map(|c| match &c.account_note {
+            Some(note) => Err(note.clone()),
+            None => Ok(()),
+        });
+        // Which product the host is (Gitea or Forgejo) is the connection's: the repo's link says it too.
+        let product = conn.as_ref().and_then(|c| c.product.clone());
+        if product.is_some() && product != remote.product {
+            update_remote(code, &r.id, |rm| rm.product = product.clone())?;
+        }
+        Ok(HostSide { forge, remote, git, account: conn.as_ref().and_then(|c| c.account.clone()), account_id: conn.and_then(|c| c.account_id), learned })
+    }
+
+    /// The host said who roll's account is.
+    pub(crate) fn knows(&mut self, me: &code_forge::Me) {
+        self.account = Some(me.name.clone());
+        self.account_id = me.id.clone();
     }
 }
 
@@ -66,7 +86,7 @@ impl Side for HostSide {
 
     /// roll's own account opened it (an agent's fallback, chat ops): nobody the host vouches for.
     fn opener(&self, d: &ChangeDraft) -> Option<Option<String>> {
-        d.author.clone().map(|a| (!super::trust::is_ours(self, &a)).then_some(a))
+        d.author.clone().map(|a| (!super::trust::is_ours(self, &a, None)).then_some(a))
     }
 
     fn pause(&self, code: &Code, repo_id: &str, why: String) -> Result<()> {
@@ -143,8 +163,8 @@ async fn import(code: &Arc<Code>, repo_id: &str) -> Result<bool> {
     // import is done ([`super::inbox`] leaves it pending till then).
     let mut side = HostSide::of(code, &r)?;
     hook(code, &r, &side).await;
-    if let super::trust::Account::Known(a) = super::trust::account(code, &side).await? {
-        side.account = Some(a);
+    if let super::trust::Account::Known(me) = super::trust::account(code, &side).await? {
+        side.knows(&me);
     }
     // Merge requests and issues under the repo's lock, so a delivery about one waits for them.
     let lock = code.hosts.lock(repo_id);
@@ -368,7 +388,7 @@ pub(crate) async fn handle(code: &Arc<Code>, r: &RepoRow, events: Vec<Event>) ->
     let mut read_words = true;
     if side.account.is_none() && events.iter().any(|e| words(e) || matches!(e, Event::Change(_))) {
         match super::trust::account(code, &side).await? {
-            super::trust::Account::Known(a) => side.account = Some(a),
+            super::trust::Account::Known(me) => side.knows(&me),
             super::trust::Account::Later(why) if events.iter().any(words) => {
                 return Err(Error::Internal(anyhow::anyhow!("the host didn't say which account is roll's yet ({why}); the delivery is tried again")));
             }
@@ -411,7 +431,7 @@ pub(crate) async fn handle(code: &Arc<Code>, r: &RepoRow, events: Vec<Event>) ->
 async fn comment(code: &Arc<Code>, side: &HostSide, r: &RepoRow, cm: CommentDraft) -> Result<()> {
     let Thread::Change(number) = cm.on else { return Ok(()) };
     let Some(author) = cm.author.as_deref().map(str::trim).filter(|a| !a.is_empty()) else { return Ok(()) };
-    if super::trust::is_ours(side, author) || code_forge::body::said_by_roll(&cm.body) {
+    if super::trust::is_ours(side, author, cm.author_id.as_deref()) || code_forge::body::said_by_roll(&cm.body) {
         return Ok(());
     }
     // An edit changes the words roll keeps, and never runs anything (as on GitHub).
@@ -596,8 +616,8 @@ pub(crate) async fn reconcile(code: &Arc<Code>, repo_id: &str) -> Result<Reconci
     }
     let r = code.repo_by_id(repo_id)?;
     let mut side = HostSide::of(code, &r)?;
-    if let super::trust::Account::Known(a) = super::trust::account(code, &side).await? {
-        side.account = Some(a);
+    if let super::trust::Account::Known(me) = super::trust::account(code, &side).await? {
+        side.knows(&me);
     }
     if side.remote.hook_id.is_some() && crate::github::mark(code, &format!("host-hook:{repo_id}"))?.as_deref() != Some(HOOK_VERSION) {
         hook(code, &r, &side).await;

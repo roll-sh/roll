@@ -84,7 +84,7 @@ fn emit_thread(code: &Code, r: &RepoRow, id: &str) -> Result<()> {
 /// and its key retired); one taken back with nothing said leaves nothing.
 pub(crate) async fn review(code: &Code, side: &HostSide, r: &RepoRow, d: ReviewDraft) -> Result<()> {
     let Some(author) = d.author.as_deref().map(str::trim).filter(|a| !a.is_empty()) else { return Ok(()) };
-    if trust::is_ours(side, author) {
+    if trust::is_ours(side, author, d.author_id.as_deref()) {
         return Ok(());
     }
     let Some(c) = change_for(code, r, d.change)? else { return Ok(()) };
@@ -231,7 +231,7 @@ fn open_thread(code: &Code, r: &RepoRow, c: &Change, source: &str, by: &Reviewer
 /// A thread resolved or reopened on the host, by someone who can push; the state the host has is
 /// kept (`host-resolved:`), so it isn't sent back.
 pub(crate) async fn resolved(code: &Code, side: &HostSide, r: &RepoRow, thread: &str, resolved: bool, by: Option<&str>) -> Result<()> {
-    if by.is_some_and(|b| trust::is_ours(side, b)) {
+    if by.is_some_and(|b| trust::is_ours(side, b, None)) {
         return Ok(());
     }
     let source = side.remote.kind.as_str();

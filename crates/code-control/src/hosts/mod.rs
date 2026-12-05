@@ -48,6 +48,9 @@ CREATE TABLE IF NOT EXISTS host_connections (
     token TEXT NOT NULL,
     account TEXT,
     account_note TEXT,
+    account_id TEXT,
+    product TEXT,
+    learned_at INTEGER,
     label TEXT,
     created_by TEXT,
     created_at INTEGER NOT NULL
@@ -135,6 +138,10 @@ pub struct Remote {
     /// (`#12: roll's approval on Gitea could not be withdrawn: …`); gone once it's done.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// Which product the host is, where one kind is several (`gitea` or `forgejo`), as its
+    /// connection learned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product: Option<String>,
     /// GitHub only: the App installation the repo goes through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installation_id: Option<u64>,
@@ -189,6 +196,7 @@ pub(crate) fn remote_view(code: &Code, r: &RepoRow) -> Option<Remote> {
         hook_id: None,
         catching_up: None,
         notes: Vec::new(),
+        product: None,
         installation_id: Some(link.installation_id),
     })
 }
@@ -522,6 +530,7 @@ pub(crate) async fn prepare(code: &Code, owner_id: &str, source: &serde_json::Va
         hook_id: None,
         catching_up: None,
         notes: Vec::new(),
+        product: None,
         installation_id: None,
     };
     Ok(Prepared { kind, default_branch, private: repo.private, remote, login: if kind == HostKind::Git { login } else { None } })

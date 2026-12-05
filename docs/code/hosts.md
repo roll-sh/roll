@@ -76,10 +76,12 @@ host can do it. The table below says what each host can't.
   each person's latest replacing the last, and comments on lines become threads. A verdict decides
   only when its author can push. Anyone else's approval is kept as a comment. A verdict is of the
   head the host says it reviewed: one of an older head is stale after a push, and one whose head
-  the host doesn't name, or roll can't place, decides nothing. When a review roll posted stops
-  deciding in roll (dismissed, or followed by a request for changes), roll's account takes its
+  the host doesn't name, or roll can't place, decides nothing. roll's account approves only a head
+  a roll review approved, and only while it's the change's head: after a push, or when that review
+  stops deciding in roll (dismissed, or followed by a request for changes), roll's account takes its
   approval back on the host (GitLab unapproves, Gitea dismisses roll's own review, Bitbucket and
-  Azure withdraw).
+  Azure withdraw). A withdrawal the host refuses is tried again from the delivery queue and, until
+  it's done, shown on the change (a `host_verdict` notice) and on the repo's link (`remote.notes`).
 - **roll's comments.** Landing a merge request's change comments on it and closes it. A finished
   issue is commented on and closed. A change's preview keeps one comment on the merge request
   up to date (edited, not added again), with the same text GitHub gets. The preview's statuses
@@ -103,31 +105,52 @@ connection whose host can say replaces it.
 
 ### What roll writes
 
-Everything roll posts on a host as its account goes through one place (`code_forge::body`), so
-nothing in it acts there as roll's account, whoever's words it carries:
+Everything roll posts on a host as its account (comments, edits, line threads, replies, review
+text, merge request descriptions) is built from parts by one builder (`code_forge::body`), so
+nothing in it can act there as roll's account, whoever's words it carries. Recognising someone
+else's markdown is a game a recogniser loses, so the builder doesn't: it decides by where a part
+came from.
 
-- **GitLab** runs a quick action (`/merge`, `/approve`, `/close`, …) on a line that starts with
-  `/`, outside code blocks, quote blocks, HTML blocks and inline code, as the comment's author,
-  when the comment is made or edited. roll puts a backslash before such a slash (it still reads
-  `/`); code blocks are left alone, since GitLab ignores them.
-- **Gitea and Forgejo** close or reopen an issue that a pull request comment names after a keyword
-  (`closes #12`), when the comment's author may. roll escapes every `#` before a number, so its
-  comments make no issue references at all.
+- **roll's own words and structure** are written as they are.
+- **A tenant's value inside roll's line** (a branch, a path, a name) has every line break turned
+  into a space, so it never starts a line.
+- **Prose** (a model's or an agent's text, a person's words relayed from roll, a preview's pages,
+  anything from a tree) is its own block between blank lines. Every character a host or a markdown
+  parser may take as a line break becomes one (`\r`, form feed, vertical tab, NEL, U+2028,
+  U+2029). Its top-level code blocks are written again inside fences roll makes: at column 0,
+  longer than any run of backticks in the code, with a plain info string (GitLab's
+  `suggestion:-n+m` kept), so nothing in them can close them. Every other line whose first visible
+  character is `/`, `<`, `` ` `` or `~` gets a backslash before it (it still reads as it was): no
+  line roll posts can start a GitLab quick action outside a code block roll fenced, and none can
+  open an HTML block (`<!--`, `<pre>`, `<script>`) or a fence that swallows what follows.
+
+What that stops, host by host:
+
+- **GitLab** runs a quick action (`/merge`, `/approve`, `/close`, …) on a line of a top-level
+  paragraph starting with `/`, as the comment's author, when a comment or description is made or
+  edited (after deleting every `\r`). No line of a body roll renders starts with `/` outside a code
+  block roll fenced. A property test throws thousands of hostile bodies at the builder and parses
+  the result as GitLab does.
+- **Gitea and Forgejo** close or reopen an issue that a pull request comment names right after a
+  keyword, when the comment's author may: `closes #12`, `fixes: !3`, `resolves owner/repo#4`, a
+  link or an issue URL (the keyword, an optional `:`, exactly one space, the reference). The
+  keywords are the instance's to configure, so roll breaks the pair itself: a zero-width space
+  after any word's single space before a reference.
 - **Bitbucket Cloud** acts on nothing in a comment: smart commits (Jira) are read from commit
   messages only.
 - **Azure DevOps** acts on nothing in a comment: `#123` and `!123` only link work items and pull
   requests, and work items change state only from commit messages and a completed pull request's
-  settings.
-- **Mentions.** `@all`, `@here`, `@everyone` and `@channel` never notify anyone (GitLab's `@all`
-  would notify every member). Text that isn't a person's own words in roll (a model's output, an
-  agent's, a file path, a preview's pages, a signature naming a roll user) mentions nobody: roll
-  puts a zero-width space after its `@`.
-- **A mark** at its end: an HTML comment on GitLab, Gitea and GitHub, which keep it and don't show
-  it, and a markdown link reference definition on Bitbucket and Azure DevOps, which show HTML
-  comments as text (a definition nothing uses shows nothing). A comment carrying the mark is never
-  read as anyone's command or note, whoever posted it, so two roll deployments on one repository
-  can't answer each other. `@roll` inside code (a block or an inline span) isn't a command either:
-  roll's answers quote commands that way.
+  description.
+- **Mentions.** Every `@` followed by a name in prose and values gets a zero-width space after
+  it, so roll pings nobody (GitLab's `@all` would notify every member), a signature naming a roll
+  user included.
+- **A mark** comes first, so a host that cuts a long comment keeps it: an HTML comment on GitLab,
+  Gitea and GitHub, which keep it and don't show it, and a markdown link reference definition on
+  Bitbucket and Azure DevOps, which show HTML comments as text (a definition nothing uses shows
+  nothing). A comment carrying the mark is never read as anyone's command or note, whoever posted
+  it, so two roll deployments on one repository can't answer each other. `@roll` inside code (a
+  code block or an inline span, as comrak parses them, the same parser the builder uses) isn't a
+  command either: roll's answers quote commands that way.
 
 ### Who counts as inside
 

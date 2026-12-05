@@ -147,6 +147,10 @@ export interface Remote {
   hook_id: string | null;
   /** Set while roll is still reading the host's merge requests and issues, a budget a look. */
   catching_up: string | null;
+  /** What roll couldn't do on the host that a person should know, by merge request ("#12: …"). */
+  notes?: string[];
+  /** Which product a gitea-kind host is, as its connection learned; absent when unknown. */
+  product?: "gitea" | "forgejo";
   installation_id?: number;
 }
 
@@ -165,6 +169,8 @@ export interface HostConnection {
   account: string | null;
   /** Why the host can't say who the token is, when it can't: its comments and approvals aren't read. */
   account_note: string | null;
+  /** Which product a gitea-kind host is (Gitea or Forgejo); null when unknown. */
+  product: "gitea" | "forgejo" | null;
   /** `owner/name` of the repos connected through it. */
   repos: string[];
 }
@@ -393,6 +399,7 @@ export interface Blocker {
     | "secret_leak"
     | "secret_missing"
     | "secret_unstored"
+    | "host_verdict"
     | (string & {});
   message: string;
   /** `secret_leak`, `secret_missing`: the roll secrets key, and the environments it's about. */

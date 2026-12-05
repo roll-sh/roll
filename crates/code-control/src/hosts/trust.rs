@@ -28,7 +28,7 @@ pub(crate) type Vouched = parking_lot::Mutex<std::collections::HashMap<(String, 
 /// roll, not a person).
 pub(crate) async fn inside(code: &Code, side: &HostSide, repo_id: &str, author: Option<&str>, author_id: Option<&str>, outside: bool) -> bool {
     let Some(author) = author.map(str::trim).filter(|a| !a.is_empty()) else { return false };
-    if is_ours(side, author) {
+    if is_ours(side, author, author_id) {
         return false;
     }
     if !outside {
@@ -70,9 +70,14 @@ pub(crate) fn forget(code: &Code, repo_id: &str) {
     code.hosts.vouched.lock().retain(|(repo, _), _| repo != repo_id);
 }
 
-/// `who` is the account roll acts as on this repo's host.
-pub(crate) fn is_ours(side: &HostSide, who: &str) -> bool {
-    side.account.as_deref().is_some_and(|me| me.eq_ignore_ascii_case(who.trim()))
+/// `who` (with the host's id for them, `who_id`, where it says) is the account roll acts as on this
+/// repo's host: by id where both are known (a renamed account keeps its id, and its old name can be
+/// someone else's), else by name.
+pub(crate) fn is_ours(side: &HostSide, who: &str, who_id: Option<&str>) -> bool {
+    match (side.account_id.as_deref(), who_id.map(str::trim).filter(|i| !i.is_empty())) {
+        (Some(mine), Some(theirs)) => mine == theirs,
+        _ => side.account.as_deref().is_some_and(|me| me.eq_ignore_ascii_case(who.trim())),
+    }
 }
 
 /// Whether this is the first time a command in comment `comment` of the repo is taken up: marked
@@ -89,7 +94,7 @@ pub(crate) fn first_command(code: &Code, repo_id: &str, comment: &str) -> Result
 
 /// What a connection's host said about the account its token acts as.
 pub(crate) enum Account {
-    Known(String),
+    Known(code_forge::Me),
     /// The host didn't answer now (down, rate limited): ask again.
     Later(String),
     /// The host can't say (it has no such call, or refuses it for this token): roll can't tell its
@@ -101,8 +106,10 @@ pub(crate) enum Account {
 /// it's needed (connections made before roll asked) and kept on the connection; a host that can't
 /// say is noted there too. A plain git remote has no connection and nothing to read: `Never`.
 pub(crate) async fn account(code: &Code, side: &HostSide) -> Result<Account> {
-    if let Some(a) = &side.account {
-        return Ok(Account::Known(a.clone()));
+    match (&side.learned, &side.account) {
+        (Some(Ok(())), Some(a)) => return Ok(Account::Known(code_forge::Me { name: a.clone(), id: side.account_id.clone(), product: None })),
+        (Some(Err(note)), _) => return Ok(Account::Never(note.clone())),
+        _ => {}
     }
     let Some(conn) = side.remote.connection.as_deref() else { return Ok(Account::Never("a plain git remote has no account".into())) };
     match side.forge.whoami().await {
