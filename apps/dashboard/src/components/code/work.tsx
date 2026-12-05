@@ -2,6 +2,7 @@ import { Bot, GitPullRequest, Plus, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { codeApi, type Repo, type WorkItem, type WorkState } from "@/lib/code-api";
+import { HOSTS, remoteHost } from "@/lib/hosts";
 import { Picker } from "../agents/ui/picker";
 import { ago, btn, Connecting, input, panel, primary } from "../ui";
 import { Field, formatLease, SourceBadge, useNow, type Run } from "./shared";
@@ -52,7 +53,8 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
         <p className="max-w-2xl text-[13px] text-muted">
           Agents pull the highest-priority open item with{" "}
           <span className="font-mono text-[12px] text-fg">POST …/work/claim</span> and hold a lease while they work; an
-          expired lease puts the item back. {repo.github && "GitHub issues sync in both directions."}
+          expired lease puts the item back.{" "}
+          {repo.remote && HOSTS[repo.remote.kind]?.issues && `Issues on ${remoteHost(repo.remote)} sync in both directions.`}
         </p>
         <button onClick={() => setCreating((c) => !c)} className={primary}>
           <Plus className="size-3.5" /> New work item

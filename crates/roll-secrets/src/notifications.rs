@@ -303,6 +303,10 @@ impl Secrets {
     /// delivered. Returns (delivered, failed).
     pub fn sweep_notifications(&self) -> Result<(usize, usize)> {
         let Some(notifier) = self.notifier.get().cloned() else { return Ok((0, 0)) };
+        // Change requests' approvers, mailed once each (requests.rs).
+        if let Err(e) = self.send_request_mails(&*notifier) {
+            tracing::warn!("mailing change requests' approvers: {e}");
+        }
         let now = self.db.now_ms()?;
         type Due = (String, String, String, String, Option<String>, String, Option<String>, Option<String>, i64, i64);
         let due: Vec<Due> = self.db.read(|c| {

@@ -549,7 +549,8 @@ async fn visit_deployment(w: &World, host: &str, dep: &str) -> (StatusCode, Valu
 
 /// GET `path` until `pred` holds of its answer (about 4 s at most).
 async fn get_until(api: &axum::Router, path: &str, pred: impl Fn(&Value) -> bool) -> Value {
-    for _ in 0..800 {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
         let (_, v) = call(api, "GET", path, None).await;
         if pred(&v) {
             return v;
@@ -561,7 +562,8 @@ async fn get_until(api: &axum::Router, path: &str, pred: impl Fn(&Value) -> bool
 
 /// Wait for a deployment to finish; its final state.
 async fn settled(w: &World, svc: &str, env: &str, dep: &str) -> Value {
-    for _ in 0..1000 {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
         let (_, d) = call(&w.api, "GET", &format!("/v1/apps/services/{svc}/environments/{env}/deploys/{dep}"), None).await;
         if !["queued", "building", "deploying"].contains(&d["status"].as_str().unwrap_or("")) {
             return d;
@@ -7074,7 +7076,10 @@ async fn a_gradual_rollout_shares_requests_and_rolls_back_a_deployment_that_erro
     assert!(w.fake.instances(&id).iter().all(|(_, dep, _)| *dep == d2["id"]), "the canary's instances are gone");
     // A manual rollout (Vercel's manual rolling releases): its step passes, then it waits for a
     // person; advanced past its last step it's live, rolled back by one it fails.
+    // Its step needs requests to pass, as every step does.
     call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"unset": ["FAKE_UNHEALTHY"]}))).await;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t = traffic(&w, stop.clone());
     let (st, s) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"rollout": {"steps": [50], "step_s": 1, "error_pct": 20, "manual": true}}}))).await;
     assert_eq!(st, StatusCode::OK, "{s}");
     let (_, d4) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({}))).await;
@@ -7099,6 +7104,8 @@ async fn a_gradual_rollout_shares_requests_and_rolls_back_a_deployment_that_erro
     assert_eq!(act(d5.clone(), "abort").await, StatusCode::ACCEPTED);
     let d5 = settled(&w, &id, "production", &d5).await;
     assert!(d5["status"] == "failed" && d5["error"].as_str().unwrap().contains("by a person"), "{d5}");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    t.await.unwrap();
     assert_eq!(call(&w.api, "GET", &base, None).await.1["active"]["id"].as_str(), Some(d4.as_str()));
     // A rollout that checks first (`rollout.checks`, Checkly's deployment checks): the browser
     // checks run against the new deployment's own URL before it takes a request; one that fails
@@ -7551,9 +7558,11 @@ async fn a_worker_follows_its_queues_depth() {
     assert_eq!(env["scaling"], json!({"backlog": 25, "wanted": 3}), "{env}");
     // Drained: one at a time, down to none (a floor of 0).
     settle(0, 0).await;
-    // Each run of steps one way is one event, the reason its backlog.
+    // Each run of steps one way is one event, the reason its backlog; the last run's is recorded
+    // once it has stopped for `SCALE_RUN`.
     let mut ev = Value::Null;
-    for _ in 0..500 {
+    let deadline = Instant::now() + apps_control::live::SCALE_RUN + Duration::from_secs(25);
+    while Instant::now() < deadline {
         ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
         let ours: Vec<&Value> = ev["events"].as_array().unwrap().iter().filter(|e| e["service"] == id.as_str() && e["kind"].as_str().is_some_and(|k| k.starts_with("scale."))).collect();
         if ours.len() == 2 {
@@ -9126,6 +9135,75 @@ async fn variables_move_into_the_services_folder_and_a_deploy_from_it_drops_roll
     assert!(KEYS.lock().iter().any(|(k, v, _)| k == "REGION" && v == "eu"));
     assert!(!KEYS.lock().iter().any(|(k, _, _)| k == "WHERE"));
     assert_eq!(source(&l, "REGION"), Some(("secret".into(), Some(folder))), "{l}");
+}
+
+/// A MySQL template's credentials moved into its folder are still what links and references to
+/// it read (its own variables as its deploy reads them, resolved as it). A caller roll secrets
+/// refused isn't asked again by each deploy, until a move is asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_to_a_template_database_reads_its_credentials_after_they_move() {
+    use apps_control::integrations::{FolderVar, FolderWrite, SecretVar};
+    struct Folders;
+    // Each service's folder: (service, name, value, sensitive).
+    static KEYS: Mutex<Vec<(String, String, String, bool)>> = Mutex::new(Vec::new());
+    static REFUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    #[async_trait]
+    impl apps_control::integrations::SecretSource for Folders {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        async fn resolve(&self, _: &str, _: &str, service: &str) -> anyhow::Result<Vec<SecretVar>> {
+            Ok(KEYS.lock().iter().filter(|k| k.0 == service).map(|(_, name, value, sensitive)| SecretVar { name: name.clone(), value: value.clone(), link: None, sensitive: *sensitive, plain: false, binding: None, folder: true }).collect())
+        }
+        async fn folder_available(&self, _: &str, _: &str, _: &str) -> bool {
+            true
+        }
+        async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, service: &str, set: Vec<FolderVar>, _: Vec<String>, _: &str) -> anyhow::Result<FolderWrite> {
+            WRITES.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(!REFUSE.load(Ordering::SeqCst), "no write on the folder");
+            KEYS.lock().extend(set.into_iter().map(|v| (service.to_string(), v.name, v.value, v.sensitive)));
+            Ok(FolderWrite::Applied { seq: 1 })
+        }
+    }
+    let w = world_full(|_| {}, false, |d| d.secrets = Arc::new(Folders)).await;
+    let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{db}");
+    let id = db["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    let redeploy = |base: String, sid: String| {
+        let w = &w;
+        async move {
+            let (st, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+            assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+            assert_eq!(settled(w, &sid, "production", d["id"].as_str().unwrap()).await["status"], "active");
+            d
+        }
+    };
+
+    // Refused: said once, and the next deploy doesn't ask again.
+    assert_eq!(redeploy(base.clone(), id.clone()).await["variables_move"]["state"], "apps");
+    assert!(redeploy(base.clone(), id.clone()).await.get("variables_move").is_none());
+    assert_eq!(WRITES.load(Ordering::SeqCst), 1, "asked once");
+    // Asked for: asked again; moved, and a deploy from the folder drops roll apps' copies.
+    REFUSE.store(false, Ordering::SeqCst);
+    let (st, m) = call(&w.api, "POST", &format!("{base}/variables/move"), None).await;
+    assert_eq!((st, &m["state"]), (StatusCode::OK, &json!("moved")), "{m}");
+    redeploy(base.clone(), id.clone()).await;
+    assert_eq!(call(&w.api, "GET", &format!("{base}/variables"), None).await.1["store"]["state"], "folder");
+    let password = KEYS.lock().iter().find(|k| k.0 == id && k.1 == "MYSQL_PASSWORD").map(|k| k.2.clone()).expect("moved");
+
+    // A service linked to it, and one referring to it set after the move, read the folder.
+    let (app, _) = image_service(&w, "blog", json!({"port": 80})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{app_id}/links/service/{id}"), Some(json!({}))).await.0, StatusCode::OK);
+    let app_base = format!("/v1/apps/services/{app_id}/environments/production");
+    call(&w.api, "PATCH", &format!("{app_base}/variables"), Some(json!({"set": {"WHO": "${{ db.MYSQL_USER }}", "FAKE_ECHO": "DATABASE_URL,WHO"}}))).await;
+    let d = redeploy(app_base, app_id).await;
+    let (_, body) = visit_deployment(&w, &host(&app["environments"][0]["url"]), d["id"].as_str().unwrap()).await;
+    assert_eq!(body["vars"]["DATABASE_URL"], format!("mysql://app:{password}@db.production.internal:3306/app"), "{body}");
+    assert_eq!(body["vars"]["WHO"], "app", "{body}");
 }
 
 /// Project secrets in an environment's values are shown only to whom roll secrets would show

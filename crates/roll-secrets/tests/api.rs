@@ -2664,7 +2664,7 @@ async fn protected_environments_take_change_requests_that_another_principal_appr
     assert!(s == StatusCode::CONFLICT && e["code"] == "approval_required" && e["error"].as_str().unwrap().contains("/payments"), "{e}");
     api.ok(Method::PUT, "/environments/staging/secrets/OTHER", Some(json!({ "value": "free" }))).await;
     let r = api.ok(Method::POST, "/environments/staging/requests", Some(json!({ "path": "/payments/eu", "ops": [{ "op": "set", "key": "STRIPE", "value": "sk_1" }] }))).await;
-    assert_eq!(r["gates"], json!([{ "path": "/payments", "approvals": 1, "approved": 0 }]));
+    assert_eq!(r["gates"], json!([{ "path": "/payments", "approvals": 1, "approval_ttl_days": 7, "approved": 0 }]));
     let id = r["id"].as_str().unwrap();
     let (s, r) = api.req(Method::POST, &format!("/environments/staging/requests/{id}/review"), Some(json!({ "verdict": "approve" })), Some(&reviewer)).await;
     assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("approved")));
@@ -9273,13 +9273,44 @@ async fn members_reach_secrets_by_their_role() {
     let (s, r) = api.signed_in("bob", false, Method::POST, &at("/environments/production/requests"), Some(json!({ "ops": [{ "op": "set", "key": "KEY", "value": "new" }] }))).await;
     assert!(s.is_success(), "{r}");
     let id = r["id"].as_str().unwrap().to_string();
+    // Its approvers are mailed, once each: the project's owner and admin, never its author. It
+    // waits on cat, not on bob.
+    let mails = Arc::new(FakeNotifier::default());
+    api.secrets.set_notifier(mails.clone());
+    for _ in 0..2 {
+        api.secrets.sweep_notifications().unwrap();
+    }
+    let mut to: Vec<String> = mails.mails.lock().unwrap().iter().map(|m| m.0.clone()).collect();
+    to.sort();
+    assert_eq!(to, ["usr_ada", "usr_cat"], "{:?}", mails.mails.lock().unwrap());
+    let request = at(&format!("/environments/production/requests/{id}"));
+    assert_eq!(api.signed_in("cat", false, Method::GET, &request, None).await.1["waiting_on_you"], true);
+    assert_eq!(api.signed_in("bob", false, Method::GET, &request, None).await.1["waiting_on_you"], false);
     assert_eq!(api.signed_in("vic", false, Method::POST, &at(&format!("/environments/production/requests/{id}/review")), Some(json!({ "verdict": "approve" }))).await.0, StatusCode::FORBIDDEN);
-    let (s, r) = api.signed_in("cat", false, Method::POST, &at(&format!("/environments/production/requests/{id}/review")), Some(json!({ "verdict": "approve" }))).await;
+    // A reject is a review like any other: she may change her mind.
+    let review = |verdict: &'static str| {
+        let (api, path) = (&api, at(&format!("/environments/production/requests/{id}/review")));
+        async move { api.signed_in("cat", false, Method::POST, &path, Some(json!({ "verdict": verdict }))).await }
+    };
+    assert_eq!(review("reject").await.1["state"], "rejected");
+    let (s, r) = review("approve").await;
     assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("approved")), "{r}");
+    // An approval older than the environment's approval_ttl_days (7) doesn't count when it's applied.
+    let mut old = r["reviews"].clone();
+    old[0]["at"] = json!(old[0]["at"].as_i64().unwrap() - 8 * 86_400_000);
+    api.db.write(|c| c.execute("UPDATE requests SET reviews = ? WHERE id = ?", code_sql::params![old.to_string(), id.as_str()])).unwrap();
+    let (s, e) = api.as_ada(Method::POST, &at(&format!("/environments/production/requests/{id}/apply")), None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("approval_required")), "{e}");
+    assert_eq!(review("approve").await.1["state"], "approved");
     // Cat leaves the project before it's applied: her approval no longer counts.
     assert_eq!(api.signed_in("cat", false, Method::DELETE, &format!("/v1/workspace/projects/{team}/members/me"), None).await.0, StatusCode::NO_CONTENT);
     let (s, e) = api.as_ada(Method::POST, &at(&format!("/environments/production/requests/{id}/apply")), None).await;
     assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("approval_required")), "{e}");
+    // With a bypass list, only those on it apply without approval: not the owner, who isn't.
+    let (s, e) = api.as_ada(Method::PUT, &at("/environments/production/policy"), Some(json!({ "protected": true, "approvals": 1, "bypass": ["usr_cat"] }))).await;
+    assert!(s.is_success() && e["bypass"] == json!(["usr_cat"]), "{e}");
+    let (s, e) = api.as_ada(Method::POST, &at(&format!("/environments/production/requests/{id}/apply")), Some(json!({ "bypass": true, "reason": "a fake outage" }))).await;
+    assert!(s == StatusCode::FORBIDDEN && e["error"].as_str().unwrap().contains("bypass list"), "{s} {e}");
     // A project bob isn't in is a 404 for him, as the workspace answers.
     assert_eq!(get("bob", format!("/v1/secrets/projects/{}/environments/development/secrets", api.project)).await.0, StatusCode::NOT_FOUND);
 }

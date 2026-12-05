@@ -4434,22 +4434,28 @@ impl Apps {
         unresolved
     }
 
-    /// What another service of `project` offers a reference in `env`: its own variables, and
-    /// `PORT`, `ROLL_PRIVATE_HOST` and `ROLL_PUBLIC_URL`, and which of them are sealed. None: no
-    /// such service or environment.
+    /// What another service of `project` offers a reference in `env`: its own variables (as its
+    /// deploy reads them, [`Apps::own_values`]), and `PORT`, `ROLL_PRIVATE_HOST` and
+    /// `ROLL_PUBLIC_URL`, and which of them are sealed. None: no such service or environment.
     async fn service_values(self: &Arc<Self>, project: &str, name: &str, env: &str) -> Option<ServiceValues> {
         let (p, n, e) = (project.to_string(), name.to_string(), env.to_string());
-        let (svc, row, own, sealed) = self
+        let (svc, row) = self
             .db(move |s| {
                 let Some(svc) = s.services(Some(&p))?.into_iter().find(|x| x.name == n) else { return Ok(None) };
                 let row = s.environment(&svc.id, &e)?;
-                let own = s.variables(&svc.id, &e)?;
-                let sealed = s.sealed_variables(&svc.id, &e)?;
-                Ok(Some((svc, row, own, sealed)))
+                Ok(Some((svc, row)))
             })
             .await
             .ok()
             .flatten()?;
+        let (own, sealed) = match self.own_values(&svc, Some(&row)).await {
+            Ok(v) => v,
+            Err(e) => {
+                // Said where it's read: the reference names nothing, and the deploy's log says so.
+                tracing::warn!(service = %svc.id, env, error = %e, "apps: a referenced service's variables couldn't be read from roll secrets");
+                return None;
+            }
+        };
         let mut out: HashMap<String, String> = own.into_iter().collect();
         let port = match row.active.clone() {
             Some(a) => self.db(move |s| s.deployment(&a)).await.ok().and_then(|d| d.run.port),
@@ -4461,6 +4467,36 @@ impl Apps {
             out.insert("ROLL_PUBLIC_URL".into(), self.url(&row.slug));
         }
         Some((out, sealed))
+    }
+
+    /// `svc`'s own variables in `row`'s environment as its own deploy reads them: its roll secrets
+    /// folder (`/services/<id>`, through the same resolve as the service itself, audited as it),
+    /// then roll apps' own rows over it. What another service reads of it (a template's link, a
+    /// `${{ svc.NAME }}`): once its variables move, roll apps' rows no longer hold them. Never the
+    /// environment's root (the reader gets that itself), never a closed environment's key bound to
+    /// hosts (a placeholder only its own instances may swap). And which are sealed: roll apps'
+    /// sealed ones and the folder's `sensitive` keys.
+    async fn own_values(self: &Arc<Self>, svc: &ServiceRow, row: Option<&EnvRow>) -> anyhow::Result<(BTreeMap<String, String>, BTreeSet<String>)> {
+        let Some(row) = row else { return Ok(Default::default()) };
+        let (sid, e) = (svc.id.clone(), row.name.clone());
+        let (own, own_sealed) = self.db(move |s| Ok((s.variables(&sid, &e)?, s.sealed_variables(&sid, &e)?))).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let folder = match row.egress.closed() {
+            true => self.deps.secrets.resolve_closed(&svc.project, &row.name, &svc.id, row.egress_by.as_deref(), false).await?.vars,
+            false => self.deps.secrets.resolve(&svc.project, &row.name, &svc.id).await?,
+        };
+        let (mut out, mut sealed) = (BTreeMap::new(), BTreeSet::new());
+        for s in folder.into_iter().filter(|s| s.folder && s.binding.is_none()) {
+            if s.sensitive {
+                sealed.insert(s.name.clone());
+            }
+            out.insert(s.name, s.value);
+        }
+        for (k, v) in own {
+            sealed.remove(&k);
+            out.insert(k, v);
+        }
+        sealed.extend(own_sealed);
+        Ok((out, sealed))
     }
 
     /// Before values with references are stored: every other service they name is the
@@ -4581,15 +4617,16 @@ impl Apps {
     /// grant, never the operator's for them, so it's audited as theirs and approved wherever a
     /// protected environment or a folder policy asks (a change request opened as them: the
     /// variables stay as they are until it's applied). What can't move stays roll apps' own, each
-    /// with why: a reference (`${{ … }}`, `roll://`), a file, a runtime-only one, and one another
-    /// service's `${{ <this>.NAME }}` reads (a deploy never reads a sibling's folder). Refused, the
-    /// variables stay untouched, and the answer says why (in words that hold no value). Once
-    /// written they're read from the folder; the old sealed copies go when an instance's
-    /// variables resolve from it ([`Store::confirm_move`]).
+    /// with why: a reference (`${{ … }}`, `roll://`), a file, a runtime-only one. Another
+    /// service's `${{ <this>.NAME }}` and a link to a template's database read the folder too
+    /// ([`Apps::own_values`]). Refused, the variables stay untouched, and the answer says why (in
+    /// words that hold no value). Once written they're read from the folder; the old sealed copies
+    /// go when an instance's variables resolve from it ([`Store::confirm_move`]).
     ///
     /// `auto`: a deploy asking, which goes on whatever this says: nothing to say is None, an
-    /// environment roll secrets doesn't hold stays roll apps' own quietly, and a request that
-    /// ended unapplied isn't asked again.
+    /// environment roll secrets doesn't hold stays roll apps' own quietly, a request that ended
+    /// unapplied isn't asked again, and neither is a caller roll secrets refused, until the
+    /// variables change or a move is asked for ([`Store::refused_move`]).
     pub async fn move_variables(self: &Arc<Self>, service: &str, env: &str, who: integrations::Asker<'_>, by: Option<String>, auto: bool) -> Result<Option<Value>> {
         use crate::store::EnvStoreState as St;
         use integrations::{FolderWrite, RequestState};
@@ -4601,6 +4638,8 @@ impl Apps {
         let (sid, e) = (svc.id.clone(), env.to_string());
         let store = self.db(move |s| s.env_store(&sid, &e)).await?;
         let log = self.logs.sink(format!("env:{}/{env}", svc.id), crate::logs::Stream::System);
+        // Who asks, as a refusal is kept: the token's grant, else the person, else the operator.
+        let caller = who.grant.map(|g| g.id.to_string()).or_else(|| who.user.map(|u| u.user.clone())).unwrap_or_else(|| "operator".to_string());
         match store {
             Some(s) if s.state == St::Folder || s.state == St::Moved => {
                 // Its links follow where they aren't yet (moved before links could be).
@@ -4648,26 +4687,21 @@ impl Apps {
             }
             _ => {}
         }
+        // Refused this caller before, with the variables as they are: a deploy doesn't ask again
+        // (an audit row and a log line each time); asking for it does, and clears every refusal.
+        let (sid, e, c) = (svc.id.clone(), env.to_string(), caller.clone());
+        if auto && self.db(move |s| s.refused_move(&sid, &e, &c)).await? {
+            return Ok(None);
+        }
+        if !auto {
+            let (sid, e) = (svc.id.clone(), env.to_string());
+            self.db(move |s| s.clear_move_refusals(&sid, &e)).await?;
+        }
         if !self.deps.secrets.folder_available(&svc.project, env, &svc.id).await {
             return if auto { Ok(None) } else { Err(Error::Conflict(format!("roll secrets doesn't hold {env} for {} here, so its variables stay in roll apps", svc.name))) };
         }
-        let (sid, e, project, me) = (svc.id.clone(), env.to_string(), svc.project.clone(), svc.name.clone());
-        let (own, sealed, files, runtime, read_by) = self
-            .db(move |s| {
-                // Another service's `${{ <this>.NAME }}`: it reads roll apps' copy, never this folder.
-                let mut read_by: BTreeMap<String, String> = BTreeMap::new();
-                for o in s.services(Some(&project))?.into_iter().filter(|o| o.id != sid) {
-                    for (_, v) in s.variables(&o.id, &e).unwrap_or_default() {
-                        for (r, _) in refs::refs(&v) {
-                            if r.service == Some(me.as_str()) {
-                                read_by.entry(r.var.to_string()).or_insert_with(|| o.name.clone());
-                            }
-                        }
-                    }
-                }
-                Ok((s.variables(&sid, &e)?, s.sealed_variables(&sid, &e)?, s.variable_files(&sid, &e)?, s.runtime_only(&sid, &e)?, read_by))
-            })
-            .await?;
+        let (sid, e) = (svc.id.clone(), env.to_string());
+        let (own, sealed, files, runtime) = self.db(move |s| Ok((s.variables(&sid, &e)?, s.sealed_variables(&sid, &e)?, s.variable_files(&sid, &e)?, s.runtime_only(&sid, &e)?))).await?;
         let mut kept = Vec::new();
         let mut set = Vec::new();
         for (name, value) in own {
@@ -4680,7 +4714,7 @@ impl Apps {
             } else if runtime.contains(&name) {
                 Some("kept from builds (runtime only)".to_string())
             } else {
-                read_by.get(&name).map(|o| format!("{o} reads it (${{{{ {}.{name} }}}}), and another service never reads this one's folder", svc.name))
+                None
             };
             match why {
                 Some(why) => kept.push(json!({ "name": name, "why": why })),
@@ -4723,6 +4757,8 @@ impl Apps {
             }
             Err(e) => {
                 let why = format!("{e:#}");
+                let (sid, e) = (svc.id.clone(), env.to_string());
+                self.db(move |s| s.refuse_move(&sid, &e, &caller)).await?;
                 self.audit("variables.move_refused", service, env, by.clone(), json!({ "folder": folder, "why": why })).await;
                 let message = format!("the variables stay in roll apps, untouched: roll secrets refused moving them into {folder} ({why})");
                 log.line(format!("variables: {message}"));
@@ -5032,11 +5068,11 @@ impl Apps {
         // Checked at each read: a service moved to another project stops being reachable.
         anyhow::ensure!(target.project == service.project && target.id != service.id, "no service {ref} in this project");
         anyhow::ensure!(target.run.kind == RunType::Web, "{} isn't a web service: only a web service has URLs", target.name);
-        // A database made from a template (MySQL): its credentials in this environment, read now.
+        // A database made from a template (MySQL): its credentials in this environment, read now,
+        // as its own deploy reads them (from its folder once they moved).
         if let Some(t) = target.template.as_deref().and_then(|t| template::Template::parse(t).ok()) {
-            let (tid, e) = (target.id.clone(), env.to_string());
-            let own = self.db(move |s| s.variables(&tid, &e)).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             anyhow::ensure!(row.is_some(), "{} has no {env} environment", target.name);
+            let (own, _) = self.own_values(&target, row.as_ref()).await?;
             let port = target.run.port.unwrap_or(3306);
             return t.link_vars(&format!("{}.{env}.internal", target.name), port, &own).map_err(|e| anyhow::anyhow!("{}: {e}", target.name));
         }
