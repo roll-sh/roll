@@ -488,22 +488,38 @@ shard), indexes 2M documents, force-merges it to one segment, probes a top-10 `m
 
 The same index answered the probe in 1.9–8.3 ms at p50 with nothing writing, before each arm.
 
+After review round 1 (2026-12-05), one interleaved pair of D on one load window, `main`
+(`abe71fd5d9`) and the reviewed fix (`fcbbcca11c`), in the order run:
+
+| arm | build | probe p50 | p90 | p99 | `took` p99 | docs/s during the probe | docs/s preloading (no probe) | load |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| D | before | 17.6 ms | 330 ms | 701 ms | 444 ms | 78,974 | 60,238 | 64 → 61 |
+| D | the fix | 20.3 ms | 74.6 ms | 315 ms | 44 ms | 31,360 | 65,023 | 55 → 69 |
+| D | before | 22.7 ms | 356 ms | 1,111 ms | 657 ms | 33,523 | 45,244 | 69 → 73 |
+| D | the fix | 16.7 ms | 44.5 ms | 88.1 ms | 37 ms | 53,963 | 31,713 | 73 → 64 |
+
 - **At 20,000 docs/s** the probe's p90 fell from 173 ms to 12–13 ms and its p99 from 392 ms to
   31–34 ms: the same as with refreshes switched off (arm B), so nothing the refresh did is left
   in a search. The size ceiling's 91 ms p50 was the case where every search paid a refresh (one
   probe a second); at 5 probes a second, one in five paid it, which is the p90.
-- **At full speed** the fix cut the p90 from 360–367 ms to 97 ms and the p99 from 0.76–1.24 s to
-  0.31 s; the server's own time stayed at 36–49 ms at p99. What is left is CPU: 8 bulk handlers,
+- **At full speed** the fix cut the p90 from 330–367 ms to 45–97 ms and the p99 from 0.70–1.24 s
+  to 0.09–0.32 s; the server's own time stayed at 36–49 ms at p99, against 444–800 ms before. What is left is CPU: 8 bulk handlers,
   bulk preparation on the pool, up to 4 merges and 4–6 foreign cores on 8 CPUs.
   Elasticsearch shares the CPU the same way; the pools only stop searches from queueing.
-- **Bulk throughput** is within this host's noise: 18,546–18,791 docs/s paced (the target was
-  20,000; the clients' pacing is the limit) in every arm, and 35,000–52,000 at full speed against
-  39,700–41,100 before, under loads of 64–189. Every bulk returned 200, and `_count` matched the
+- **Bulk throughput.** Paced, 18,546–18,791 docs/s in every arm (the target was 20,000; the
+  clients' pacing is the limit). At full speed these runs can't tell: one build's own runs
+  spread 2.4× on this host (`main` indexed 33,523 and 78,974 docs/s in the interleaved pair,
+  45,244 and 60,238 preloading), and the fix's fell inside the same range (31,360–53,963 during
+  the probe, 31,713–65,023 preloading; 35,293 and 52,436 in the first runs). A cost or gain
+  smaller than that spread isn't ruled out. Every bulk returned 200, and `_count` matched the
   acknowledged documents in every arm.
-- **Guards:** `search-es`'s `a_searched_shard_refreshes_off_the_search_path` (a write is
-  published with no search asking; a search during a running refresh doesn't wait for it), and
-  `search-server/tests/fairness.rs` (a tenant's own searches are served within about one bulk's
-  time while 24 of its bulk connections fill the node's slots).
+- **Guards** (each fails on `main`, `abe71fd5d9`):
+  - `search-es`'s `engine::refresh_tests`: `a_searched_shard_refreshes_off_the_search_path` (a
+    write is published with no search asking; a search during a running refresh doesn't wait
+    for it), `a_refresh_that_panics_is_tried_again`, and `a_periodic_refresh_busts_the_request_cache`
+    (on `main` a cached size-0 search kept its count from before a periodic refresh).
+  - `search-server/tests/fairness.rs`'s `searches_never_wait_behind_the_nodes_writes`: 5 tenants
+    indexing on 2 slots; on `main` a search waited 1.15 s, where one bulk alone took 245 ms.
 
 Not measured: several shards and tenants on one node, and a sliced search (`function_score`,
 several shards) whose slices queue on the search pool behind bulk preparation
