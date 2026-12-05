@@ -2269,6 +2269,7 @@ dependencies = [
  "hyper-util",
  "object_store",
  "parking_lot",
+ "percent-encoding",
  "pg-control",
  "pg-storage",
  "redis-control",
