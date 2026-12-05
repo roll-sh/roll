@@ -524,6 +524,12 @@ Three ways, as the best products offer (the steps for each, and a sidecar agent:
   `-api` (required; the chart's `apiUrl` and `apis`): a class leaves `api` out or picks one of
   them, never another URL; and only a token for roll's audience is sent (`-audience`, else the
   API's URL), never one the driver minted for another provider (AWS's, Azure's, Vault's); a mount, login and read together, takes 30 s at most.
+  No call follows a redirect (the Go client's rule): a proxy answering 307 or 308 fails the mount,
+  and the pod's token goes nowhere else. The driver's tokens are bound to their pod, so every pod
+  logs in once (its rotation polls and other volumes reuse that login for 5 minutes), and logins
+  are capped at 120 a minute per identity and 240 per client address: a rollout of more pods than
+  that a minute behind one identity, or a cluster behind one NAT address, waits on 429s while
+  kubelet retries the mounts.
   `format: dotenv` quotes each value as every `.env` roll writes is ("Quoting" under `roll run`:
   the provider's Go port of `dotenv_value`, checked against the same table of cases), so a pod
   that sources the mounted file gets each value back, a certificate's line breaks included, and
@@ -538,8 +544,15 @@ Three ways, as the best products offer (the steps for each, and a sidecar agent:
   Secret as it was. Its status says what happened. Outside the operator's own namespaces a
   RollSecret logs in as a service account of its own namespace (`spec.serviceAccountName`, a
   10-minute token the operator requests), so creating a RollSecret never reaches what the
-  operator's identity, or another team's, reaches. `spec.rolloutRestart` names the Deployments,
-  StatefulSets and DaemonSets that read the Secret: a change restarts them (`kubectl rollout
+  operator's identity, or another team's, reaches. The operator may request a token for any
+  service account, so it logs in as one only when the service account opts in: its
+  `roll.sh/rollsecrets` annotation names the RollSecret, or is `*`. `create rollsecrets` in a
+  namespace means "may act, through roll, as the service accounts there that opted in"; only
+  whoever may edit a service account opts it in, and the annotation is read on every pass. A
+  RollSecret whose service account hasn't opted in stops syncing, its Secret as it was: its
+  `Ready` condition is `False` (reason `ServiceAccountNotOptedIn`), `status.error` names the
+  annotation, and a Warning event says it (the operator's README, "Upgrading").
+  `spec.rolloutRestart` names the Deployments, StatefulSets and DaemonSets that read the Secret: a change restarts them (`kubectl rollout
   restart`'s annotation), each one that opts in with a `roll.sh/restart-on` annotation naming the
   RollSecret (so a RollSecret's author can't restart a workload that didn't ask). One that couldn't
   be restarted waits in `status.pendingRestarts` and is tried again on every pass.
