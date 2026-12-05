@@ -10,7 +10,7 @@
  * back.
  */
 
-import { ApiError } from "./code-api";
+import { ApiError } from "./code-call";
 import { getToken, requestSignIn, withSession } from "./code-token";
 import { array, decode, int, literal, nullable, num, obj, str, withDefault, type Decoder } from "./decode";
 import { machineD, sandboxPriceD, type Machine, type Millis, type SandboxPrice, type SandboxStatus, type StopReason } from "./agents-api";

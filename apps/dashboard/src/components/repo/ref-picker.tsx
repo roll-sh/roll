@@ -1,7 +1,8 @@
 import { useNavigate } from "@tanstack/react-router";
 import { ChevronDown, GitBranch } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { codeApi, shortId, type Ref } from "@/lib/code-api";
+import { codeApi, type Ref } from "@/lib/code-api";
+import { shortId } from "@/lib/code-names";
 import { Connecting, useDismiss, walkArrows } from "../ui";
 
 /** Switch the page to another ref, keeping the section and path. `to` builds the URL for a rev. */

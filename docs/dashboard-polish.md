@@ -331,6 +331,11 @@ asked. Typing lists the pages of the products this rolld runs, every project and
 every resource (with its project), each matched by the start of any word ("shop sec", "cache"), from
 the workspace store the sidebar already holds, so nothing is fetched. ↑ ↓ pick, Enter opens, and the
 last row still asks roll. The input is a combobox over a listbox, so a screen reader follows the pick.
+Since 2026-12-05 it also lists a project's other pages ("shop logs", "shop settings", which opens
+the settings sheet through `?settings=general`), the access pages ("new token", "audit") and the
+shell's actions (New project, Agent settings, Sign out), as Linear's lists its commands. A tie
+shows actions first (a verb wants the action), and a project's other pages after the resources (a
+project's name shows its cards). Escape closes it whether or not places are listed.
 
 **Enter submits** (2026-11-30). In New token and New service, Enter in a field did nothing: their
 inputs had no form. New token's fields are a form now (its rules builder stays outside, so its
@@ -528,19 +533,25 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The next sweep and axe pass** once more threads land: `review-1203/sweep.mjs`, `a11y.mjs` in
-   both schemes, then by hand what they changed.
-2. **The code client off every page**: the shell reaches `code-api.ts` (10 KiB minified) for four
-   calls (`info`, `owners`, `repos`, `createOwner`: `code/sign-in.tsx`, `agents/use-connection.ts`,
-   `workspace-resources.ts`, the sidebar's account). Its call layer lives inside `createCodeApi`, so
-   the split (as `storage-buckets.ts`) moves that layer into a module of its own first: code
-   hosting's file, mid-change in their hosts wave, so with them once it settles. `hosts.ts` (4.5 KiB,
-   reached for `hostName`) the same.
-3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+1. **The sweep and axe pass, then by hand what other threads changed since 09:00**: search's
+   cluster tabs grouped by job (#1949), secrets' rotators testing a new value and TOTP verify
+   (#1937), SSH keys added with proof of possession (#1933), a preview replay's frames and
+   canvases (#1929). Needs a rolld from main (`build-rolld-paced.sh`: three readings over 70 GB,
+   load under 48, stopped under 55).
+2. **A sheet opened before its code arrives**: the canvas's Add sheets and project settings load
+   on demand (warmed 3 s after the canvas is up), and until then the Inspector slides in empty
+   (`Suspense fallback={null}`). On a slow connection a click shows a blank panel for as long as
+   the chunk takes. Give them the sheet's own header and a skeleton as the fallback.
+3. **⌘K and secrets' environments**: "production" finds nothing. The workspace store doesn't hold
+   a project's environments, and ⌘K fetches nothing to search; the secrets canvas panel has them
+   once it has loaded, so the store could keep the names it last saw.
+4. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
-   the three marks shown are 5 of it, and the file is generated). Measure with `tools/srctop.cjs`
-   over the chunks the manifest says the shell and Home load (`review-1204/closure.mjs`).
+   the three marks shown are 5 of it, and the file is generated), `hosts.ts` on Home (4.6, for
+   `hostName`; with the hosts thread once #1905 lands). Measure with `tools/srctop.cjs` over the
+   chunks the manifest says a route loads (`review-1204/closure.mjs`; a route's key is
+   `src/routes/…?tsr-split=component`, so `routes/dashboard/index\.tsx` is Home).
 
 Looked at and fixed on 2026-12-05, driving the last of the 12-04 flows on real daemons (previews'
 own `scripts/preview-cost.sh` kept running, people signed in through a mail outbox):
@@ -598,6 +609,13 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   before any click. Project settings and the new MCP server sheet load when first opened, and the
   link kinds (`LINKABLE`) are a module of their own instead of the variables editor: 117 chunks,
   1,169 KiB (409 gzipped). Every page's shell and Home held steady (734 KiB minified; 869 raw).
+- The project canvas again, by source (`tools/srctop.cjs` over a `--sourcemap` build): the Add
+  menu's two sheets were in its first load. New service (its builds, the import panel, and through
+  it search's, storage's, NoSQL's and Redis's clients for an import's links) and Add a repository
+  (the picker, code hosting's connections). They load 3 s after the canvas is up, once the browser
+  is idle (`useWarm`), or on first opening: 118 chunks, 1,178 KiB (415 gzipped) became 94, 1,019
+  KiB (356); Home is unchanged. Driven: both open from the dock and `?add=repo`, and both are fetched at 6.6 s with no
+  click.
 - By hand after the 06:00 sweep: code hosting's connections, on a real Forgejo 11 on loopback
   (`ROLL_CODE_HOSTS_ALLOW_PRIVATE=1`, `review-1205/hosts.mjs`): connecting works, the token never
   shows again, and a home without `ROLL_SECRET_KEY` is told so. A dead end after connecting (no way
@@ -632,6 +650,23 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
 - A certificate sync's form: its preview said "It would push 1 name"; it says the key's
   certificate, private key and chain go. Two keys say "One key only" instead of only greying the
   buttons.
+- roll code's client was on every page, not only through the shell's four calls: the code routes'
+  loaders (`codeApi.prefetch`) and the changeset and commit pages' titles (`firstLine`,
+  `shortId`) sit in the entry, which only splits a route's component. Its call layer is
+  `code-call.ts`; the shell's calls and the loaders' early GETs are `code-shell.ts`; short ids
+  and first lines are `code-names.ts`; GitHub's calls in the agents' new project load the client
+  when first asked. `code-api` is in `SHELL_PARTS_ONLY` and out of the route definitions' allowed
+  imports. The entry every page loads went from 448 KiB (144 gzipped) to 438 (141): code-api's
+  9.6 KiB minified out, 1.2 KiB of the small modules in; Home's closure from 874 KiB (305) to 866
+  (303). Measured by source (`tools/srctop.cjs` over a `--sourcemap` build), not by chunk name: on
+  main the client sat inside the entry's own chunk. `hosts.ts` (4.6 KiB) is still on Home.
+- ⌘K, against Linear's command menu: it knew pages, projects, a project's secrets and resources,
+  so "new", "settings", "token", "sign out" and "shop logs" found nothing. It lists a project's
+  own pages, the access pages and the shell's actions now (#1948). Escape did nothing while places
+  were listed (the dialog's Escape waits on an expanded combobox), so the palette couldn't be left
+  by keyboard once something matched; it closes now. The other comboboxes in dialogs (secrets'
+  and apps' references, the agents' palettes and pickers) each handle Escape themselves. The
+  harness's alternating empty answers were that bug, not the search.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who

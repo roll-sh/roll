@@ -1,6 +1,6 @@
 /** Loading the agents went wrong or is slow: how long to wait, and what to tell the person. */
 
-import { ApiError } from "./code-api";
+import { ApiError } from "./code-call";
 import { ROLL_API } from "./roll-api";
 
 /** How long "Connecting…" waits before it says what it's waiting on. */

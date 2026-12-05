@@ -25,7 +25,9 @@ import {
   type ThreadId,
   type WorkItemRef,
 } from "./agents-api";
-import { ApiError, codeApi, type GithubMe, type GithubRepoChoice, type GithubRepoList, type Repo, type RepoImport } from "./code-api";
+import type { GithubMe, GithubRepoChoice, GithubRepoList, Repo, RepoImport } from "./code-api";
+import { ApiError } from "./code-call";
+import { codeShell } from "./code-shell";
 import { checkEndpoint, ENDPOINT_LIMITS } from "./agents-endpoints";
 import type { AutomationsApi } from "./automations-api";
 import type { GatewayApi } from "./agents-gateway-api";
@@ -211,10 +213,13 @@ export function memorySettings(): OwnerDoc {
 /** How often an import from GitHub is checked on while it runs. */
 const IMPORT_POLL_MS = 1000;
 
+// GitHub is asked only when someone opens it, so the whole code client loads then, not with every page.
+const code = () => import("./code-api").then((m) => m.codeApi);
+
 export function httpServices(
   api: AgentsApi = agentsApi,
   sandboxes: SandboxesApi = sandboxesApi,
-  repos: (owner: string) => Promise<Repo[]> = (owner) => codeApi.repos(owner),
+  repos: (owner: string) => Promise<Repo[]> = (owner) => codeShell.repos(owner),
 ): AgentsServices {
   return {
     sandboxes,
@@ -225,11 +230,12 @@ export function httpServices(
         .sort((a, b) => b.updated_at - a.updated_at),
     createProject: api.createProject,
     github: {
-      me: codeApi.githubMe,
-      connect: codeApi.githubAuthorize,
-      disconnect: codeApi.githubDisconnect,
-      repos: codeApi.githubRepos,
+      me: async (owner) => (await code()).githubMe(owner),
+      connect: async (owner, returnTo) => (await code()).githubAuthorize(owner, returnTo),
+      disconnect: async (owner) => (await code()).githubDisconnect(owner),
+      repos: async (owner, q) => (await code()).githubRepos(owner, q),
       import: async (owner, r, progress) => {
+        const codeApi = await code();
         let repo = await codeApi.createRepo({
           owner,
           name: r.name,
