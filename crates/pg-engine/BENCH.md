@@ -3754,9 +3754,9 @@ resolve under 5% at this load.
 
 The plans are PostgreSQL's in all three. b1 planned none of them (more than eight items: the tree as written).
 
-## Analytic CPU, round 27: a block run's key bytes without a memcpy call (2026-12-04, agent 352)
+## Range reads, block run key moves: a block run's key bytes without a memcpy call (2026-12-04, agent 352)
 
-HANDOFF "Analytic CPU, round 27" has what it means. Plain dist builds (`tools/dist.sh`): **b40** = origin's
+HANDOFF "Range reads, block run key moves" has what it means. Plain dist builds (`tools/dist.sh`): **b40** = origin's
 `802e070bc`, **n39** = the change on it (`4448d71bc`). User instructions; sums, ctid hashes and query hashes equal in
 every run.
 
@@ -4199,6 +4199,66 @@ Level within the lanes' load (the pairs cross; b3's first 1,000-row cell is the 
 reordered heap through a sequential scan.
 
 `tools/crash-binary.py` on n3 (seed 1, 7 rounds): ok.
+
+## Index-only counts of a modelled heap in the workers (2026-12-05, agent 352)
+
+HANDOFF "Index-only counts of a modelled heap in the workers" has what it means. Plain dist builds (`tools/dist.sh`):
+**b46** = origin's `643b19381`, **n46** = the change on it (`3f4fe941f`). User instructions; sums and hashes equal in
+every run.
+
+### `SELECT count(*) FROM part` (TPC-H SF1, lane C, warm; M a run, 10 runs under perf stat, B / N / N / B)
+
+| b46 | b46 | n46 | n46 | |
+|---:|---:|---:|---:|---:|
+| 563.346 | 563.355 | 237.454 | 237.340 | -57.9% |
+
+### The probe table's counters (`t_pkey`: idx_scan, idx_tup_read, idx_tup_fetch after each statement; 18.6 in my own container)
+
+| after | PostgreSQL 18.6 | b46 | n46 |
+|---|---|---|---|
+| a parallel `count(*)`, VACUUMed | 1 / 200,000 / 0 | 1 / 200,000 / 200,000 | 1 / 200,000 / 0 |
+| UPDATE of 200 rows, EXPLAIN ANALYZE (Heap Fetches 11,816 / 3,939 / 3,939) | 2 / 400,200 / 11,616 | 2 / 400,000 / 400,000 | 2 / 400,000 / 200,000 |
+| `count(*)` | 3 / 600,200 / 23,232 | 3 / 600,000 / 600,000 | 3 / 600,000 / 211,616 |
+| EXPLAIN ANALYZE (Heap Fetches 11,616 / 3,872 / 3,872) | 4 / 800,200 / 34,848 | 4 / 800,000 / 800,000 | 4 / 800,000 / 411,616 |
+
+The EXPLAIN ANALYZE scans go the row path in both builds (every row a fetch: cand/a352-14).
+
+### TPC-H SF1, the 22 (lane C, B / N / N / B; G user instructions, the two passes averaged; hashes equal)
+
+| work_mem | b46 | n46 | |
+|---|---:|---:|---:|
+| default | 67.708 | 67.696 | -0.02% |
+| 256 kB | 118.920 | 118.892 | -0.02% |
+| 64 kB | 145.967 | 145.975 | +0.00% |
+
+### The bulk script by step (B / N / N / B)
+
+The whole script 64.594 -> 64.569 G (-0.04%), every step within 0.02% but `create_index` (2.227 -> 2.199 G, -1.3%, in
+its spread); checks, sums and ctid hashes equal.
+
+### `tools/bench/l0probe.sh` (lane B, B / N / N / B; each phase's manifest checked)
+
+| phase | read | b46 | n46 |
+|---|---|---:|---:|
+| none | point_cold | 46,008 / 41,171 | 46,750 / 47,597 (+8.22%) |
+| none | point | 33,331 / 33,377 | 33,363 / 33,333 (-0.02%) |
+| none | range100 | 265,255 / 265,333 | 265,452 / 265,782 (+0.12%) |
+| none | range1k | 1,666,569 / 1,666,642 | 1,668,934 / 1,668,747 (+0.13%) |
+| l0_30 | point | 34,100 / 33,988 | 34,027 / 34,121 (+0.09%) |
+| l0_30 | range100 | 272,291 / 272,334 | 272,833 / 272,389 (+0.11%) |
+| l0_30 | range1k | 1,706,965 / 1,707,279 | 1,709,355 / 1,709,181 (+0.13%) |
+| l0mem | point | 34,129 / 34,124 | 34,136 / 34,159 (+0.06%) |
+| l0mem | range100 | 277,933 / 278,099 | 278,365 / 278,237 (+0.10%) |
+| l0mem | range1k | 1,751,513 / 1,751,404 | 1,753,687 / 1,753,507 (+0.12%) |
+
+### `tools/bench/lsm-states.sh oltp` (lane A, scale 10)
+
+| read | b46 a | b46 b | n46 a | n46 b |
+|---|---:|---:|---:|---:|
+| point_simple | 38,414 | 38,904 | 38,410 (-0.0%) | 39,372 (+1.2%) |
+| point | 33,478 | 33,814 | 33,866 (+1.2%) | 33,840 (+0.1%) |
+| range100 | 266,514 | 269,375 | 266,247 (-0.1%) | 269,368 (-0.0%) |
+| range1k | 1,661,153 | 1,664,754 | 1,663,300 (+0.1%) | 1,666,500 (+0.1%) |
 
 ## Point selects: a block index's long runs of one word (2026-12-04, agent 352)
 

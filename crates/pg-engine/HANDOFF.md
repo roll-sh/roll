@@ -26988,9 +26988,9 @@ prefix. (3) Storage's ~80 instructions a row in each of the two range reads (`ru
 `fill_batch_rows`): the index's entries are made into rows of a batch only for `fetch_dense_ref` to read their data
 keys back.
 
-## Analytic CPU, round 27: a block run's key bytes without a memcpy call; "Range reads, round 3"'s "Left" items dropped (agent 352)
+## Range reads, block run key moves: a block run's key bytes without a memcpy call; "Range reads, round 3"'s "Left" items dropped (agent 352)
 
-BENCH "Analytic CPU, round 27" has the tables. Agent 362's profile of the bulk script's count after its DELETE (a
+BENCH "Range reads, block run key moves" has the tables. Agent 362's profile of the bulk script's count after its DELETE (a
 fully compacted table, a plain sequential scan; roll 0.284 G against pgrust's 0.203-0.210, a bare `count(*)` 0.139
 G against 0.089) put ~127 instructions a row in the block walk and ~20 in copying keys.
 
@@ -27284,6 +27284,97 @@ either way (plain dist, one binary with a run-time switch, one run each; lane C 
 into further: on cand/a360 the nested loop under q11's aggregate is read through `Ahead`, whose rows are made from
 the outer row and the batch's values, which may be where the saving went. Dropped, not handed in (`wip/a360-work`, commit "a projection's input
 rows of the columns it reads").
+
+## Index-only counts of a modelled heap in the workers, each entry taken as PostgreSQL takes it; the row path's next items dropped (agent 352)
+
+BENCH "Index-only counts of a modelled heap in the workers" has the tables. `SELECT count(*) FROM part` (TPC-H SF1,
+200,000 rows, its heap modelled) cost 563.4 M instructions a run, 2,817 a row: a Parallel Index Only Scan on
+`part_pkey`, Heap Fetches 0, whose rows came a row at a time (`ScanNode::next` / `emit`, `AggNode::run`, a `Value`
+made and dropped a row, `fetch_dense_ref`, `note_fetch`, `count_row`). The same count by a sequential scan: 56.5 M
+(on `8a3f298f8`).
+
+**Why.** `ScanNode::start_parallel_index`, the batch path of a full index scan, refused every table whose heap is
+modelled (`heap_modelled_or_kept`: its rows' heap order and pages are the model's), and `index_only_columns` refused
+them too (`is_estimated`): an index-only scan of a table under the model's size fetched and decoded every entry's
+row, for the model's bookkeeping, where PostgreSQL reads an all-visible page's entries from the index alone.
+
+**What changed** (`exec/scan.rs`, `exec/parscan.rs`, `exec/sizing.rs`, `catalog/heapsim.rs`; cand/a352-13).
+
+- `start_parallel_index` takes an aggregation's index-only scan of a modelled heap (a partial aggregation right
+  above, no pipeline stages between: the entries' order isn't seen; not under EXPLAIN ANALYZE, an outer scan's rerun,
+  or for rows): its chunks read the entries alone (`IndexChunk`, `fetch` None, `index_only_columns_of(…, modelled)`).
+- Each chunk takes each batch of its entries through the model (`sizing::IosVis`, `Fetcher::index_only`), as
+  PostgreSQL's index-only scan takes each tuple: an entry on a page the visibility map marks all-visible is read from
+  the index alone (idx_tup_read +1, no fetch); one on a page that isn't is a heap fetch (idx_tup_fetch +1, its page
+  reached as the row path's fetch reaches it: pruned as heap_page_prune_opt prunes it, the dead tuples reclaimed
+  counted). The page is the one of the version the scan's snapshot sees (`Heap::locate_seen`; where that version is on
+  another page than the newest and the model no longer links back to it, `far_prev` being kept only while the newest
+  may abort, the newest's page, which its update made not all-visible too). Each page's bit is read as its entries are
+  taken: while every page is all-visible (`VisWatch`), with no lock; after any page's bit is cleared, under the model's
+  write lock a batch (waited for: `Fetcher::fetch` only tries it, and another worker reading the model turns it
+  away; in a first form the prunes left undone moved where the test's later updates put their versions).
+- The scan counts its fetches and the reclaimed dead tuples at its end (`ScanNode::count_ios_vis`), and its rows'
+  idx_tup_read and blocks as before (`count_read`: no fetch per row on this path). It marks its ranges' dead entries at
+  its end (`Kills::done`), as the row path has marked every entry it passed by then.
+- **Model edits** (heap model: `sizing`, `heapsim`): `Fetcher::index_only`, `IosVis`, `IosCounts`, `Heap::locate_seen`
+  (all new); `Fetcher::fetch`, `fetched`, `fetched_at`, the prune and VM code unchanged.
+- A test's hold of the chunks before their first entries (`parscan::pause_index_only` / `resume_index_only`: one
+  atomic load a batch when not held).
+
+**Measured** (plain dist, `tools/dist.sh`; **b46** = origin's `643b19381`, **n46** = this change on it (`3f4fe941f`,
+the candidate's code before its rebase onto `f7b00d188`, which changed no file of it); B / N / N / B; sums and hashes
+equal in every run):
+
+- `SELECT count(*) FROM part` (TPC-H SF1, warm, 10 runs under perf stat): 563.35 M -> 237.40 M a run (**-57.9%**; 2,817
+  -> 1,187 a row). Of what is left, the parallel scan's per-row partial aggregation (`parscan::partial_row` 25%, the
+  entries' values decoded 11%, allocation ~15%), as an index-only scan of a table not modelled has it.
+- The probe table (200,000 rows, `t_pkey`; 18.6 in my own container): a parallel `count(*)` after VACUUM idx_tup_read
+  +200,000 / idx_tup_fetch +0 (18.6: the same; the base +200,000 / +200,000); after an UPDATE of 200 rows and an
+  EXPLAIN ANALYZE, +200,000 / +11,616 (18.6: +200,000 / +11,616; the base +200,000 / +200,000). EXPLAIN ANALYZE's Heap
+  Fetches and idx_scan as the base's.
+- TPC-H SF1, the 22 (lane C): default work_mem 67.708 -> 67.696 G (-0.02%), 256 kB 118.920 -> 118.892 G (-0.02%), 64 kB
+  145.967 -> 145.975 G (+0.00%); every query within 0.2%, hashes equal: the plans are the same.
+- The bulk script by step: level (the whole 64.594 -> 64.569 G, -0.04%; `create_index` -1.3%, in its spread).
+- `tools/bench/l0probe.sh` (lane B): point -0.02 / +0.09 / +0.06% (none / L0 / memtable); range100 +0.12 / +0.11 /
+  +0.10%, range1k +0.13 / +0.13 / +0.12% (no index-only scan in them: index scans the row path takes, code this
+  change doesn't touch; a plain build's layout); `point_cold` +8.2% (the cache filling: 46.0 k and 41.2 k in the base's
+  two runs).
+- `tools/bench/lsm-states.sh oltp` (states a / b): range1k +0.13 / +0.10%, range100 -0.10 / -0.00%, point +1.16 /
+  +0.08%, point_simple -0.01 / +1.20% (one run each).
+
+**pg_stat counters that still differ from 18.6** (pre-existing; cand/a352-14 fixes them):
+
+- An index-only scan that goes the row path (a non-aggregating one, EXPLAIN ANALYZE's, one of a table not modelled
+  that the batch path doesn't take, and this one's rows before this change) counts every row as a heap fetch
+  (`count_index_tuple`: idx_tup_fetch +1 a row); 18.6 counts only the entries on pages that aren't all-visible whose
+  tuple it finds. On the probe table (200,000 rows, all-visible): roll 200,000 against 18.6's 0 a scan.
+- idx_tup_read leaves out the entries no version the scan sees is behind: the dead versions' entries 18.6 reads once
+  before kill_prior_tuple marks them (+200 after the probe's UPDATE of 200 rows), and the new entries of updates made
+  after the snapshot that weren't HOT (+84 in the test's concurrent phase). Both paths.
+- EXPLAIN ANALYZE's Heap Fetches of a parallel index-only scan: roll shows a third of 18.6's (3,939 against 11,816 on
+  the probe after its UPDATE): the per-worker figure, not the sum. Serial scans' match.
+
+**Measured and dropped** (no build): `Block::seek`'s libc copies on today's head (Intel PT, a warm point select: 763
+instructions a seek; the restart compare's `memcmp` 11, the shared prefix's `memcpy` at the stop entry 9.3, the
+word's `memcpy` 13.9, and 12.2 in `Block::read`'s tail copy: ~46 in libc a seek and ~25 of moves around the calls,
+~140 of a point select's ~34.8 k, 0.4%). The stop entry's two copies alone are ~30 a seek.
+
+**Checks.** `parallel_scan::modelled_index_only_counts` (the probe table, its counts and counters 18.6's, recorded
+there): a parallel `count(*)` after VACUUM through this path (idx_scan +1, idx_tup_read +200,000, idx_tup_fetch +0);
+after an UPDATE of 200 rows and an EXPLAIN ANALYZE, +1 / +200,000 / +11,616; and with another session updating 100 rows
+after the scan's snapshot and before it reads an entry (its chunks held, `pause_index_only`; 18.6: a cursor's scan
+declared before the UPDATE and read after it), +1 / +200,000 / +4,888, the count its snapshot's (200,000). The
+storage and executor tests (`parallel_scan`, `big_tables`, `heap_order_scan`, `pk_clustered`, `exec::` lib, verify
+profile). `tools/quick-check.sh` with `QC_CHECKED=1` and `QC_TESTS="parallel_scan crash_bulk storage_linked_gc
+crash_ctids big_tables heap_order_scan pk_clustered stored_filters disk_full index_key_format storage_format
+storage_read_once"` on `d32935164` (the candidate's code, on `f7b00d188`): clippy 16 warnings, none new in a changed
+file, tests 485 passed in 19 binaries, checked 485 passed (verify-checked), regress 51,148 / 51,150 (0 newly
+differing), isolation 1,647 / 1,648, pg_dump 14,609 passed; on `3f4fe941f` (on `643b19381`, before the rebase onto
+`f7b00d188`, whose changes are the planner's and other executor nodes') the same, 484 tests. `tools/crash-binary.py`
+seeds 1-3 and `--power drop` seed 1 against n46 (`3f4fe941f`): ok.
+
+**Left.** (1) cand/a352-14 (above). (2) Other aggregating scans of a modelled heap still go a row at a time where a
+heap order or fetch is seen (an index scan fetching rows, a bitmap scan).
 
 ## Point selects: a block index's long runs of one word, searched by the next 8 bytes; `Block::seek` measured (agent 352)
 
