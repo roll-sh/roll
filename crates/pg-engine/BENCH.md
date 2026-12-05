@@ -4618,7 +4618,32 @@ Reads (user instructions a read; each a run, in the order run). Select-only, 8 c
 b9 38,272 (52.9k tps, 1.6 foreign cores), n14 37,448 (59.5k, 1.1), n14 37,588 (51.0k, 1.6), b9
 39,762 (21.7k, 2.9). The 100-row range, lane B: n14 283,014 (6.9k tps, 2.9), b9 296,796 (3.4k,
 3.3), b9 305,812 (6.6k, 2.9), n14 278,987 (10.5k, 2.4). `tools/crash-binary.py` on n14 (seed
-3632): ok. The merged-profile PGO pair follows (the change adds `run_rows_proj` and `rows_of`).
+3632): ok.
+
+**The merged-profile PGO pair** (the change adds `run_rows_proj` and `rows_of`), after the three
+rounds were rebuilt as straight commits on origin's `5bad7b8226` (the train replays a candidate's
+commits one by one; the branches were handed in as `cand/a362-13`, `-14`, `-15` and landed as
+`975ac624cb`..`07ca513eca`): **pB5** rounds 27 and 28 on it (`3d4722dee9`, sha256
+`774ab7c1c964...`), **pN5** round 29 on that (`9bc57a7559`, sha256 `fe35138c0567...`), each
+built with the two profiles merged (`~/.cache/a362/keep/tb5-3d4722dee9.profdata`,
+`tn5-9bc57a7559.profdata`). The same data, lane C, 2026-12-05 13:21 and 13:23 UTC, the second
+with pN5 first; 2.2-2.9 foreign cores:
+
+| query | pB5 | pN5 | % | pB5 (pN5 first) | pN5 | % |
+|---|---:|---:|---:|---:|---:|---:|
+| q07 | 1.983 | 1.985 | +0.11 | 1.989 | 1.984 | -0.26 |
+| q10 | 4.042 | 4.032 | -0.24 | 4.042 | 4.030 | -0.30 |
+| q11 | 0.504 | 0.506 | +0.53 | 0.503 | 0.506 | +0.61 |
+| q12 | 5.630 | 5.642 | +0.20 | 5.631 | 5.642 | +0.20 |
+| q13 | 3.169 | 3.152 | -0.53 | 3.169 | 3.131 | -1.20 |
+| q14 | 0.932 | 0.878 | -5.77 | 0.933 | 0.879 | -5.78 |
+| the other 16, each | | | -0.27 to +0.06 | | | -0.20 to +0.04 |
+| the 22 | 60.930 | 60.848 | -0.13 | 60.956 | 60.826 | -0.21 |
+
+Hashes equal. q14 on a PGO build 0.88 G: 1.29x pgrust's 0.68 (1.72x before round 27). q11
+(+0.003 G) and q12 (+0.011 G) rise in both orders here and in neither plain pair (q11 +0.32 /
+-0.32%, q12 -0.01 / -0.00%): under what two PGO builds of one commit differ by a cell
+(HANDOFF's machine rules: read a PGO cell under about 2% as the builds' spread).
 
 q14 by part, before and after (b9 twelve runs, 3,086 samples; n14 twelve runs, 2,900; self shares
 by sampled address, G a run; a sample is 0.0003 G):

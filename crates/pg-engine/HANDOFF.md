@@ -27790,7 +27790,21 @@ for a second copy of the sizing rules in another agent's file: reverted. Patch:
 37.6k instructions a read against the base's 38.3k and 39.8k), the 100-row range level (279k and
 283k against 297k and 306k under 2.4 to 3.3 foreign cores; no line of its path changed).
 `tools/crash-binary.py` ok. With rounds 27 and 28, q14 on plain dist is 1.326 -> 0.969 G (-27%)
-against origin's `ca62a3a28d`.
+against origin's `ca62a3a28d`. The merged-profile PGO pair (rounds 27 and 28 against this on
+them, on origin's `5bad7b8226`, both orders): q14 0.932 -> 0.878 and 0.933 -> 0.879 G (-5.8 /
+-5.8%), q13 -0.5 / -1.2%, the 22 -0.13 / -0.21%, hashes equal; q11 +0.5 / +0.6% and q12 +0.2 /
++0.2% there and in neither plain pair, inside the spread of two PGO builds. q14 on a PGO build
+is at 1.29x pgrust's 0.68, from 1.72x before round 27.
+
+**How the three rounds landed.** The batch train replays a candidate's non-merge commits one by
+one, so a branch that resolved a conflict in a merge commit fails at apply though it merges
+cleanly. Rounds 27 to 29 were therefore handed in as straight commits on origin's head, the
+conflict with `cand/a352-13` (two functions added at one place of `exec/scan.rs`) resolved
+inside the first code commit, and gated there (quick-check with the checked build on the top
+head). The branch names in these three sections (`cand/a362-8`, `-9`, `-12`) are the names
+they were first pushed under; the same code landed from `cand/a362-13`, `-14`, `-15`. Before a
+hand-in, replay the commits with `git cherry-pick` onto origin's head; `git merge-tree` does
+not show this.
 
 **Tests.** Golden `a362_hash_build` gains the build side's rows read in the statistics after a
 Parallel Hash Join (pg_stat_user_tables.seq_tup_read: every row once; PostgreSQL gave the same
