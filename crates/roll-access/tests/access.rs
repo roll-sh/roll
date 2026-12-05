@@ -269,6 +269,7 @@ fn postgres() -> Router {
         .route("/v1/secrets/projects/{project}/environments/{env}/values", get(|| async { axum::Json(json!({})) }))
         .route("/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/totp", get(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/secrets/projects/{project}/environments/{env}/requests/{id}/review", axum::routing::post(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
+        .route("/v1/secrets/projects/{project}/environments/{env}/policy", axum::routing::put(|| async { axum::Json(json!({})) }))
         .route("/v1/secrets/projects/{project}/environments/{env}/promote", axum::routing::post(|| async { axum::Json(json!({})) }))
         .route("/v1/secrets/projects/{project}/environments/{env}/resolve", axum::routing::post(|| async { axum::Json(json!({})) }))
         .route("/v1/secrets/projects/{project}/environments/{env}/diff", axum::routing::post(|| async { axum::Json(json!({})) }))
@@ -5136,6 +5137,15 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     let via_mcp: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     assert_eq!((s, via_mcp["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{via_mcp}");
     assert_eq!(d.as_user("usr_cy", Method::POST, &review, Some(json!({ "verdict": "approve" }))).await.0, StatusCode::OK, "a standing admin reviews");
+    // Who must approve production's changes decides for others too: his elevation doesn't drop
+    // its approvals (then write, then put them back), the same admin's token is told to sign in,
+    // and a standing admin's session does it.
+    let protection = format!("/v1/secrets/projects/{id}/environments/production/policy");
+    let unguarded = json!({ "protected": true, "approvals": 0 });
+    assert_eq!(d.as_user("usr_bob", Method::PUT, &protection, Some(unguarded.clone())).await.0, StatusCode::FORBIDDEN, "an elevated admin");
+    let (s, refused) = d.call(t["token"].as_str().unwrap(), Method::PUT, &protection, Some(unguarded.clone())).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{refused}");
+    assert_eq!(d.as_user("usr_cy", Method::PUT, &protection, Some(unguarded)).await.0, StatusCode::OK, "a standing admin's session");
     // The grant: standing rules apart, and nothing past `until`.
     let now = d.access.session_at("usr_bob", None, until - 1).unwrap();
     assert!(now.grant.scope.0.len() > now.standing.0.len() && !now.elevations.is_empty());

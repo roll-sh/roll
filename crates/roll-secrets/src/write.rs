@@ -1728,6 +1728,11 @@ impl Secrets {
         let reason = match (r.bypass, &r.reason) {
             (true, why) => {
                 caller.need(Action::Admin, &Scope::env(project, slug))?;
+                // As applying a change request without approval: it decides for the approvers.
+                if !self.standing_allows(caller, Action::Admin, &Scope::env(project, slug))? {
+                    return Err(Error::Forbidden("rolling back without approval takes an admin's own role here: a time-boxed elevation does the work, never decides for others".into()));
+                }
+                self.needs_session(caller, project, slug, "rolling back without approval")?;
                 Some(names::bypass_reason(why.as_deref())?)
             }
             (false, Some(_)) => return Err(Error::BadRequest("reason goes with bypass".into())),
