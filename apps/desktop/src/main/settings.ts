@@ -8,8 +8,6 @@ import { dirname } from "node:path";
 import { httpOrigin } from "./policy.ts";
 
 export const DEFAULT_URL = "https://roll.sh/app";
-/** The default before the canvas got its own window; first runs wrote it into settings.json. */
-const OLD_DEFAULT_URL = "https://roll.sh/dashboard/agents";
 
 export interface Settings {
   /**
@@ -61,7 +59,7 @@ export function parseSettings(raw: unknown, warnings: string[] = []): Settings {
   const s = structuredClone(defaults);
   const url = raw.url;
   if (url !== undefined) {
-    if (typeof url === "string" && httpOrigin(url)) s.url = url === OLD_DEFAULT_URL ? DEFAULT_URL : url;
+    if (typeof url === "string" && httpOrigin(url)) s.url = url;
     else warnings.push("settings.url: not an http(s) URL");
   }
   const api = raw.api;

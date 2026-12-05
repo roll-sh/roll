@@ -27,14 +27,6 @@ describe("settings", () => {
     expect(s.warnings).toEqual([]);
   });
 
-  it("moves the main window off the old default (the canvas, which has its own window now)", () => {
-    const file = join(dir, "settings.json");
-    writeFileSync(file, JSON.stringify({ ...defaults, url: "https://roll.sh/dashboard/agents" }));
-    expect(loadSettings(file, {}).url).toBe(DEFAULT_URL);
-    // Any other choice is the user's own.
-    expect(parseSettings({ url: "https://roll.sh/app/code" }).url).toBe("https://roll.sh/app/code");
-  });
-
   it("reads a self-hosted server and derives the API from its origin", () => {
     const file = join(dir, "settings.json");
     writeFileSync(file, JSON.stringify({ url: "https://code.example.com/app/agents", closeToTray: false }));
