@@ -572,6 +572,13 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   asks "Replace and move" now, tested. A folder whose keys are all in folders below said
   "Staging has no secrets yet" beside a tab saying 4; it names the folders. On a phone a change
   request hid a set value's dots, so "after" read nearly empty beside "now not set".
+- The sweep and axe at 09:00 (after secrets' #1915 and apps' review-16 batch), the sweep now also
+  catching text an `overflow: hidden` box cuts with no ellipsis (#1930): search's usage table cut
+  its last two columns on a phone (it scrolls now), `Stats` broke an address inside its port (an
+  address figure is smaller on a phone), secrets' transit endpoint ran out of its panel, and
+  NoSQL's host id was cut with no title (not transient after all). #1915's CA revocation reasons,
+  driven: nothing to change. An axe contrast hit on Storage was a `rise` fade read mid-animation;
+  the axe script runs with reduced motion now.
 - The project page's first load, measured on `vite build --manifest` (#1916): 140 chunks, 1,402 KiB
   (480 gzipped), with apps' domains, roll MCP's upstream review and the whole access client in it
   before any click. Project settings and the new MCP server sheet load when first opened, and the
