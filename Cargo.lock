@@ -2174,6 +2174,7 @@ dependencies = [
  "bytes",
  "chrono",
  "comrak",
+ "entities",
  "hex",
  "hmac 0.12.1",
  "reqwest",
