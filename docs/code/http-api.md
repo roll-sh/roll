@@ -1336,7 +1336,10 @@ GET    /v1/code/hosts → {hosts: [{kind, name, available /* this server can con
 # or the admin); writes are 401 anonymous and 403 to agent tokens, review apps and other owners;
 # reads are 404 to them. Tokens are sealed with ROLL_SECRET_KEY (422 without it) and never answered.
 Connection = {id /* hc_… */, kind, base_url, scheme: string | null, username: string | null, workspace: string | null,
-              label: string | null, created_by: string | null, created_at, repos: string[] /* owner/name connected through it (in lists) */}
+              label: string | null, created_by: string | null, created_at,
+              account: string | null /* who the token acts as on the host, as its records name them (GitLab's and Gitea's
+                                        username, Bitbucket's {uuid}, Azure's unique name); null until the host says */,
+              repos: string[] /* owner/name connected through it (in lists) */}
 GET    /v1/code/owners/{owner}/hosts → {connections: Connection[]}
 POST   /v1/code/owners/{owner}/hosts {kind, base_url? /* default the host's public one; required for gitea, and for azure
        (https://dev.azure.com/<organization>) */, token,

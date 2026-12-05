@@ -161,6 +161,8 @@ export interface HostConnection {
   label: string | null;
   created_by: string | null;
   created_at: number;
+  /** Who the token acts as on the host, as its records name them; null until the host says. */
+  account: string | null;
   /** `owner/name` of the repos connected through it. */
   repos: string[];
 }

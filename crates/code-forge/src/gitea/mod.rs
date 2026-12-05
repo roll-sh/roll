@@ -339,15 +339,15 @@ impl Forge for Client {
 
     /// The host's review: approved, changes requested, or nothing (a review that only comments
     /// leaves the verdict as it was; the host has no taking one back but a writer's dismissal).
-    async fn set_verdict(&self, repo: &RepoPath, number: u64, head: &str, verdict: Verdict, body: &str) -> Result<()> {
+    async fn set_verdict(&self, repo: &RepoPath, number: u64, head: &str, verdict: Verdict, body: &str) -> Result<bool> {
         let event = match verdict {
             Verdict::Approve => "APPROVED",
             Verdict::RequestChanges => "REQUEST_CHANGES",
-            Verdict::Comment => return Ok(()),
+            Verdict::Comment => return Ok(false),
         };
         let url = self.repo_url(repo, &["pulls", &number.to_string(), "reviews"], &[])?;
         self.send(Method::POST, url, Some(&json!({ "event": event, "body": body, "commit_id": head }))).await?;
-        Ok(())
+        Ok(true)
     }
 
     async fn set_issue_state(&self, repo: &RepoPath, number: u64, state: DraftState) -> Result<()> {

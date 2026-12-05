@@ -267,7 +267,8 @@ fn pr_and_commit(code: &Code, c: &Change) -> Result<Option<(RepoRow, Link, u64, 
     Ok(Some((r, l, pr, commit.hex())))
 }
 
-fn signed(author: &Reviewer, body: &str) -> String {
+/// What roll posts for someone's review or comment on a host: theirs, signed.
+pub(crate) fn signed(author: &Reviewer, body: &str) -> String {
     let who = match author.kind {
         ReviewerKind::Roll => "roll's reviewer".to_string(),
         _ => author.display(),

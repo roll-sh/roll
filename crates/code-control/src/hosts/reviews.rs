@@ -1,0 +1,394 @@
+//! Reviews both ways for repos on hosts other than GitHub (docs/code/reviews.md, "External
+//! reviewers"; GitHub's are `github/reviews.rs`). One record, `review/`, whoever wrote it:
+//!
+//! - In: a host's verdicts (GitLab's approvals, Gitea's and Forgejo's reviews, Bitbucket's
+//!   approvals and requests for changes, Azure's votes) become the change's reviews, keyed by the
+//!   host's `(source, external_id)`, so a redelivery changes nothing and a person's next verdict
+//!   replaces the last. A verdict decides only when its author can push ([`super::trust`]);
+//!   anyone else's is kept as a comment. Comments on lines (GitLab's diff notes, Bitbucket's
+//!   inline comments) become threads, and replies in a thread roll knows (Azure's too) land in it.
+//! - Out: reviews and threads made in roll on a change from a merge request are posted to it as
+//!   roll's account: inline threads where the host positions comments, a conversation comment for
+//!   the review's text, and the verdict where the host has one for the account. Resolving in roll
+//!   resolves on the host where it can (not Gitea's: no API). All through the delivery queue
+//!   ([`super::outbox`]), with marks so each part goes once.
+//!
+//! roll's own account's verdicts and comments coming back are recognised and never counted.
+
+use super::outbox::{say, will_say};
+use crate::github::outbox::Failure;
+use super::sync::HostSide;
+use super::trust;
+use crate::model::{Change, RepoRow};
+use crate::review::{Origin, Reviewer, Thread, Verdict};
+use crate::{Code, Error, Result, cs_id, new_id};
+use code_forge::event::{CommentDraft, ReviewDraft};
+use code_forge::{ForgeError, Position, Side};
+use code_sql::{OptionalExtension, params};
+
+fn change_for(code: &Code, r: &RepoRow, number: u64) -> Result<Option<Change>> {
+    match super::ingest::change_by_number(code, &r.id, number)? {
+        Some(id) => Ok(Some(code.change_or_404(&id)?)),
+        None => Ok(None),
+    }
+}
+
+/// The revision a host's commit is of the change (0 when it isn't one of its heads), and its
+/// changeset.
+fn revision_of(code: &Code, r: &RepoRow, c: &Change, sha: Option<&str>) -> Result<(u64, Option<String>)> {
+    let Some(sha) = sha else { return Ok((c.revision, Some(c.head.clone()))) };
+    let Some(oid) = code_git::ObjectId::from_hex(sha.as_bytes()) else { return Ok((0, None)) };
+    let Some(cs) = code.store.changeset_of_git(&r.id, &code_store::Oid(oid.0))? else { return Ok((0, None)) };
+    let id = cs_id(&cs);
+    if id == c.head {
+        return Ok((c.revision, Some(id)));
+    }
+    let rev: Option<i64> = code
+        .db
+        .sql()
+        .query_row("SELECT revision FROM change_revisions WHERE change_id = ? AND head = ? ORDER BY revision DESC LIMIT 1", params![c.id, id], |r| r.get(0))
+        .optional()?;
+    Ok((rev.map(|r| r as u64).unwrap_or(0), Some(id)))
+}
+
+fn emit_thread(code: &Code, r: &RepoRow, id: &str) -> Result<()> {
+    if let Some(th) = code.db.thread(id)? {
+        code.emit(&r.id, "thread", serde_json::to_value(&th).unwrap_or_default());
+    }
+    Ok(())
+}
+
+// ── in ──
+
+/// A verdict from the host. A person's next verdict replaces their last (the last is dismissed,
+/// and its key retired); one taken back with nothing said leaves nothing.
+pub(crate) async fn review(code: &Code, side: &HostSide, r: &RepoRow, d: ReviewDraft) -> Result<()> {
+    let Some(author) = d.author.as_deref().map(str::trim).filter(|a| !a.is_empty()) else { return Ok(()) };
+    if trust::is_ours(side, author) {
+        return Ok(());
+    }
+    let Some(c) = change_for(code, r, d.change)? else { return Ok(()) };
+    let source = side.remote.kind.as_str();
+    let inside = trust::inside(code, side, &r.id, Some(author), d.outside).await;
+    let mut verdict = match d.verdict {
+        code_forge::Verdict::Approve => Verdict::Approve,
+        code_forge::Verdict::RequestChanges => Verdict::RequestChanges,
+        code_forge::Verdict::Comment => Verdict::Comment,
+    };
+    // Only people who can push decide, as on GitHub; everyone else's verdict is a comment.
+    if !inside {
+        verdict = Verdict::Comment;
+    }
+    let (revision, head) = revision_of(code, r, &c, d.head.as_deref())?;
+    let head = head.unwrap_or_else(|| c.head.clone());
+    let existing = code.db.review_by_external(&r.id, source, &d.id)?;
+    if let Some(v) = &existing {
+        if !v.dismissed && v.verdict == verdict && v.body == d.body && v.head == head {
+            return Ok(());
+        }
+        // Retired: a later verdict takes its key.
+        code.db.set_review_external(&v.id, &format!("{}#{}", d.id, v.id), v.url.as_deref())?;
+        if !v.dismissed {
+            code.db.dismiss_review(&v.id, &format!("@{author}"), &format!("replaced on {}", side.remote.kind.display()))?;
+        }
+    }
+    if verdict == Verdict::Comment && d.body.trim().is_empty() {
+        if let Some(v) = existing.and_then(|v| code.db.review(&v.id).ok().flatten()) {
+            code.emit(&r.id, "review", serde_json::to_value(&v).unwrap_or_default());
+            code.emit_change(&code.change_or_404(&c.id)?);
+        }
+        return Ok(());
+    }
+    let reviewer = Reviewer::user(author);
+    let mut promised = code.db.insert_review(&crate::review::store::NewReview {
+        id: &new_id("rv"),
+        change_id: &c.id,
+        repo_id: &r.id,
+        revision,
+        head: &head,
+        reviewer: &reviewer,
+        verdict,
+        body: &d.body,
+        source,
+        external_id: Some(&d.id),
+        url: d.url.as_deref(),
+        outside: !inside,
+    })?;
+    if head == c.head {
+        code.db.finish_review_requests(&c.id, &reviewer, Some(&c.head))?;
+    }
+    if let Some(v) = code.db.review_by_external(&r.id, source, &d.id)? {
+        code.emit_kept(&mut promised, &r.id, "review", serde_json::to_value(&v).unwrap_or_default());
+    }
+    code.emit_change(&code.change_or_404(&c.id)?);
+    Ok(())
+}
+
+/// A comment on lines, or a reply in a thread roll keeps: into that thread, running its `@roll`
+/// command. `false` when it's neither (a comment in the conversation).
+pub(crate) async fn comment(code: &Code, side: &HostSide, r: &RepoRow, cm: &CommentDraft, author: &str) -> Result<bool> {
+    let code_forge::Thread::Change(number) = cm.on else { return Ok(false) };
+    let source = side.remote.kind.as_str();
+    // The thread it's in: by the host's thread id, or (Bitbucket's replies name the comment they
+    // answer) by that comment's.
+    let known = match cm.thread.as_deref() {
+        Some(t) => match code.db.thread_by_external(&r.id, source, t)? {
+            Some(th) => Some(th),
+            None => match code.db.comment_by_external(&r.id, source, t)? {
+                Some(x) => code.db.thread(&x.thread)?,
+                None => None,
+            },
+        },
+        None => None,
+    };
+    if known.is_none() && cm.at.is_none() {
+        return Ok(false);
+    }
+    let Some(c) = change_for(code, r, number)? else { return Ok(true) };
+    // A redelivery.
+    if code.db.comment_by_external(&r.id, source, &cm.id)?.is_some() {
+        return Ok(true);
+    }
+    let by = Reviewer::user(author);
+    let inside = trust::inside(code, side, &r.id, Some(author), cm.outside).await;
+    let th = match (known, &cm.at) {
+        (Some(th), _) => code.reply(r, &c, &th, &by, &cm.body, &Origin { source, external_id: Some(&cm.id), outside: !inside, validate: false })?,
+        (None, Some(at)) => {
+            let key = cm.thread.clone().unwrap_or_else(|| cm.id.clone());
+            let th = open_thread(code, r, &c, source, &by, at, &key, &cm.id, &cm.body, !inside)?;
+            code.emit(&r.id, "thread", serde_json::to_value(&th).unwrap_or_default());
+            code.emit_change(&code.change_or_404(&c.id)?);
+            th
+        }
+        (None, None) => return Ok(false),
+    };
+    super::commands::in_thread(code, r, &c.id, &th, &by, &cm.body, std::future::ready(inside)).await?;
+    Ok(true)
+}
+
+/// A thread for a host's comment on lines, keyed by the host's thread id (`key`).
+#[allow(clippy::too_many_arguments)]
+fn open_thread(code: &Code, r: &RepoRow, c: &Change, source: &str, by: &Reviewer, at: &Position, key: &str, comment: &str, body: &str, outside: bool) -> Result<Thread> {
+    let id = new_id("th");
+    let line = at.line.max(1);
+    code.db.insert_thread(&crate::review::store::NewThread {
+        id: &id,
+        change_id: &c.id,
+        repo_id: &r.id,
+        review_id: None,
+        path: &at.path,
+        side: if at.side == Side::Old { "old" } else { "new" },
+        line,
+        start_line: at.start_line.clamp(1, line),
+        revision: c.revision,
+        at: &c.head,
+        source,
+        external_id: Some(key),
+    })?;
+    code.db.insert_comment(&new_id("cm"), &id, &r.id, by, body, source, Some(comment), outside)?;
+    code.db.thread(&id)?.ok_or_else(|| Error::NotFound(format!("thread {id}")))
+}
+
+/// A thread resolved or reopened on the host, by someone who can push; the state the host has is
+/// kept (`host-resolved:`), so it isn't sent back.
+pub(crate) async fn resolved(code: &Code, side: &HostSide, r: &RepoRow, thread: &str, resolved: bool, by: Option<&str>) -> Result<()> {
+    if by.is_some_and(|b| trust::is_ours(side, b)) {
+        return Ok(());
+    }
+    let source = side.remote.kind.as_str();
+    let Some(th) = code.db.thread_by_external(&r.id, source, thread)? else { return Ok(()) };
+    if !trust::inside(code, side, &r.id, by, true).await {
+        return Ok(());
+    }
+    let who = by.map(|b| format!("@{b}")).unwrap_or_else(|| source.to_string());
+    code.db.write(|c| {
+        crate::github::set_mark_in(c, &format!("host-resolved:{}", th.id), if resolved { "1" } else { "0" })?;
+        crate::db::Db::thread_resolved_in(c, &th.id, resolved.then_some(who.as_str()))
+    })?;
+    emit_thread(code, r, &th.id)?;
+    if let Ok(c) = code.change_or_404(&th.change) {
+        code.emit_change(&c);
+    }
+    Ok(())
+}
+
+// ── out ──
+
+fn wrap(e: Error) -> Failure {
+    Failure::transient(e.to_string())
+}
+
+fn done(code: &Code, key: &str) -> Result<bool, Failure> {
+    Ok(crate::github::mark(code, key).map_err(wrap)?.is_some_and(|v| v != "pending"))
+}
+
+fn set_done(code: &Code, key: &str, value: &str) -> Result<(), Failure> {
+    crate::github::set_mark(code, key, value).map_err(wrap)
+}
+
+/// The change's merge request number and the git commit of its head.
+fn number_and_head(code: &Code, r: &RepoRow, c: &Change) -> Option<(u64, String)> {
+    let number = c.github_pr?;
+    let cs = code.store.resolve(&r.id, &c.head).ok().flatten()?;
+    let (commit, _) = code.store.derive_git(&r.id, &cs).ok()?;
+    Some((number, commit.hex()))
+}
+
+fn position(th: &Thread) -> Position {
+    Position { path: th.path.clone(), side: if th.side == "old" { Side::Old } else { Side::New }, line: th.line, start_line: th.start_line }
+}
+
+/// A host that can't take a thread on these lines (its diff doesn't have them, or it has no line
+/// comments): the comment goes in the conversation, naming its file and line.
+fn flat(th: &Thread, body: &str) -> String {
+    let side = if th.side == "old" { " (before)" } else { "" };
+    format!("**`{}`, line {}{side}**\n\n{body}", th.path, th.line)
+}
+
+/// A refusal that means "not on these lines here", not "try again".
+fn not_here(e: &ForgeError) -> bool {
+    matches!(e, ForgeError::Refused { status: 400 | 404 | 409 | 422, .. } | ForgeError::Unsupported { .. } | ForgeError::Invalid(_))
+}
+
+/// roll's first comment of a thread: a thread on the host's lines, or the conversation when it
+/// can't be there.
+async fn start(code: &Code, side: &HostSide, r: &RepoRow, number: u64, head: &str, th: &Thread, first: &crate::review::Comment) -> Result<(), Failure> {
+    let body = crate::github::reviews::signed(&first.author, &first.body);
+    will_say(code, &r.id, &body)?;
+    match side.forge.start_thread(&side.remote.repo_path(), number, head, &position(th), &body).await {
+        Ok(id) => {
+            code.db.set_thread_external(&th.id, &id).map_err(|e| wrap(e.into()))?;
+            code.db.set_comment_external(&first.id, &id).map_err(|e| wrap(e.into()))?;
+        }
+        Err(e) if not_here(&e) => {
+            say(code, side, &r.id, code_forge::Thread::Change(number), &flat(th, &body)).await?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+/// A review made in roll, posted once: its threads, its text, and the verdict as roll's account
+/// (never for a review from outside the repo).
+pub(crate) async fn post_review(code: &Code, side: &HostSide, r: &RepoRow, id: &str) -> Result<(), Failure> {
+    let Some(v) = code.db.review(id).map_err(|e| wrap(e.into()))? else { return Ok(()) };
+    if v.source != "roll" || v.external_id.is_some() || v.dismissed {
+        return Ok(());
+    }
+    let key = format!("host-review:{id}");
+    if done(code, &key)? {
+        return Ok(());
+    }
+    let c = code.change_or_404(&v.change).map_err(wrap)?;
+    let Some((number, head)) = number_and_head(code, r, &c) else { return Ok(()) };
+    let threads: Vec<Thread> =
+        code.db.threads(&c.id).map_err(|e| wrap(e.into()))?.into_iter().filter(|t| t.review.as_deref() == Some(id) && t.external_id.is_none() && !t.outdated).collect();
+    for th in &threads {
+        let Some(first) = th.comments.first() else { continue };
+        let k = format!("host-comment:{}", first.id);
+        if !done(code, &k)? {
+            start(code, side, r, number, &head, th, first).await?;
+            set_done(code, &k, "done")?;
+        }
+    }
+    let body = crate::github::reviews::signed(&v.reviewer, &v.body);
+    let decided = matches!(v.verdict, Verdict::Approve | Verdict::RequestChanges);
+    let verdict_key = format!("{key}:verdict");
+    let mut kept = false;
+    if decided && !v.outside && !done(code, &verdict_key)? {
+        let to = if v.verdict == Verdict::Approve { code_forge::Verdict::Approve } else { code_forge::Verdict::RequestChanges };
+        match side.forge.set_verdict(&side.remote.repo_path(), number, &head, to, &body).await {
+            Ok(k) => kept = k,
+            // The host won't take it from roll's account (its own merge request, a host without
+            // requests for changes): the text says it.
+            Err(e) if not_here(&e) || matches!(e, ForgeError::Unauthorized | ForgeError::Refused { .. }) => {
+                tracing::info!(review = %id, error = %e, "the host took no verdict from roll's account; said in a comment");
+            }
+            Err(e) => return Err(e.into()),
+        }
+        set_done(code, &verdict_key, if kept { "kept" } else { "done" })?;
+    } else if crate::github::mark(code, &verdict_key).map_err(wrap)?.as_deref() == Some("kept") {
+        kept = true;
+    }
+    let said_key = format!("{key}:said");
+    if !kept && !done(code, &said_key)? && (decided || !v.body.trim().is_empty()) {
+        let lead = match v.verdict {
+            Verdict::Approve => "**Approved** in roll\n\n",
+            Verdict::RequestChanges => "**Changes requested** in roll\n\n",
+            Verdict::Comment => "",
+        };
+        let made = say(code, side, &r.id, code_forge::Thread::Change(number), &format!("{lead}{body}")).await?;
+        code.db.set_review_external(&v.id, &made, None).map_err(|e| wrap(e.into()))?;
+        set_done(code, &said_key, "done")?;
+    }
+    set_done(code, &key, "done")
+}
+
+/// Comments made in roll in a thread on a merge request's change: a new thread starts one on the
+/// host, a reply answers in it; then its resolution.
+pub(crate) async fn post_thread(code: &Code, side: &HostSide, r: &RepoRow, id: &str) -> Result<(), Failure> {
+    let Some(th) = code.db.thread(id).map_err(|e| wrap(e.into()))? else { return Ok(()) };
+    let c = code.change_or_404(&th.change).map_err(wrap)?;
+    let Some((number, head)) = number_and_head(code, r, &c) else { return Ok(()) };
+    // A thread opened as part of a roll review goes with the review.
+    if th.external_id.is_none() && th.review.is_some() {
+        return Ok(());
+    }
+    for cm in th.comments.iter().filter(|cm| cm.source == "roll" && cm.external_id.is_none()) {
+        let k = format!("host-comment:{}", cm.id);
+        if done(code, &k)? {
+            continue;
+        }
+        let current = code.db.thread(&th.id).map_err(|e| wrap(e.into()))?.unwrap_or_else(|| th.clone());
+        match &current.external_id {
+            Some(root) => {
+                let body = crate::github::reviews::signed(&cm.author, &cm.body);
+                will_say(code, &r.id, &body)?;
+                match side.forge.reply(&side.remote.repo_path(), number, root, &body).await {
+                    Ok(made) => code.db.set_comment_external(&cm.id, &made).map_err(|e| wrap(e.into()))?,
+                    Err(e) if not_here(&e) => {
+                        say(code, side, &r.id, code_forge::Thread::Change(number), &flat(&current, &body)).await?;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            None if current.outdated => {}
+            None => start(code, side, r, number, &head, &current, cm).await?,
+        }
+        set_done(code, &k, "done")?;
+    }
+    sync_resolution(code, side, number, &th.id).await
+}
+
+/// A thread resolved or reopened in roll: the same on the host, where it can. The state the host
+/// has is kept (`host-resolved:<thread>`), so nothing is sent twice or echoed back.
+async fn sync_resolution(code: &Code, side: &HostSide, number: u64, thread: &str) -> Result<(), Failure> {
+    let Some(th) = code.db.thread(thread).map_err(|e| wrap(e.into()))? else { return Ok(()) };
+    let Some(root) = th.external_id.clone() else { return Ok(()) };
+    let key = format!("host-resolved:{}", th.id);
+    let found = code
+        .db
+        .sql()
+        .query_row(
+            "SELECT resolved_at IS NOT NULL, (SELECT value FROM github_marks WHERE key = ?) FROM review_threads WHERE id = ?",
+            params![key, th.id],
+            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .map_err(|e| wrap(e.into()))?;
+    let Some((resolved, have)) = found else { return Ok(()) };
+    let want = if resolved { "1" } else { "0" };
+    match have.as_deref() {
+        Some(have) if have == want => return Ok(()),
+        // Never resolved anywhere: threads start open.
+        None if !resolved => return Ok(()),
+        _ => {}
+    }
+    match side.forge.resolve_thread(&side.remote.repo_path(), number, &root, resolved).await {
+        Ok(()) => {}
+        // Gitea and Forgejo have no API for it: the thread stays as people leave it there.
+        Err(ForgeError::Unsupported { .. }) => {}
+        Err(e) => return Err(e.into()),
+    }
+    set_done(code, &key, want)
+}

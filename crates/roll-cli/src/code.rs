@@ -15,6 +15,7 @@ use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Component, Path};
 
 mod fallback;
+mod host_login;
 mod ops;
 mod review;
 mod reviewer;
@@ -236,7 +237,7 @@ pub enum Code {
         /// chg_… or owner/repo#number
         change: String,
     },
-    /// What `land` and `change create` queued on GitHub while roll was unreachable (each lands
+    /// What `land` and `change create` queued on a repo's host while roll was unreachable (each lands
     /// through roll, or opens its change, once roll is back).
     Queued,
     /// Search a repository's code (default branch).
@@ -1136,7 +1137,7 @@ fn land_result(json_out: bool, status: StatusCode, v: &Value) -> anyhow::Result<
 
 pub async fn run(api: &Api, json_out: bool, cmd: Code) -> anyhow::Result<()> {
     let c = Client { api, retry_after: Default::default() };
-    // What was queued on GitHub while roll was down goes through roll now, if it's back.
+    // What was queued on a host while roll was down goes through roll now, if it's back.
     fallback::replay(&c).await;
     let out = match cmd {
         Code::Owners { cmd: None } => {

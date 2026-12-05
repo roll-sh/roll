@@ -46,7 +46,7 @@ pub(super) struct Links {
 }
 
 impl Links {
-    fn html(&self) -> Option<String> {
+    pub(super) fn html(&self) -> Option<String> {
         self.html.as_ref().map(|h| h.href.clone()).filter(|h| !h.is_empty())
     }
 }

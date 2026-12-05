@@ -624,7 +624,7 @@ impl Forge for Client {
 
     /// The credentials' own vote: 10 approved, -5 waiting for the author (changes requested), 0
     /// none. Votes go by the identity's id, from the organization's connection data.
-    async fn set_verdict(&self, repo: &RepoPath, number: u64, _head: &str, verdict: Verdict, _body: &str) -> Result<()> {
+    async fn set_verdict(&self, repo: &RepoPath, number: u64, _head: &str, verdict: Verdict, _body: &str) -> Result<bool> {
         let a = self.at(repo)?;
         let me = self.connection_data().await?;
         let id = me["authenticatedUser"]["id"].as_str().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')).map(str::to_owned);
@@ -636,7 +636,7 @@ impl Forge for Client {
         };
         let url = self.repo_url(&a, &["pullRequests", &number.to_string(), "reviewers", &id], &[]);
         self.send(Method::PUT, url, Some(&json!({ "vote": vote }))).await?;
-        Ok(())
+        Ok(false)
     }
 
     /// Abandon it. Abandoning an abandoned one is fine; a completed one stays completed.

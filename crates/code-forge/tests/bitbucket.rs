@@ -9,7 +9,8 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use code_forge::bitbucket::{self, Client, Credentials, HOOK_EVENTS};
 use code_forge::{
-    ChangeState, CommitState, CommitStatus, Event, Forge, ForgeError, Headers, HookSpec, NewChange, PageRequest, PushDraft, RepoPath, Secret, Thread, MAX_BODY,
+    ChangeState, CommitState, CommitStatus, Event, Forge, ForgeError, Headers, HookSpec, NewChange, PageRequest, Position, PushDraft, RepoPath, Secret, Side,
+    Thread, Verdict, MAX_BODY,
 };
 use code_forge::event::RepositoryChange;
 use serde_json::{json, Value};
@@ -330,6 +331,26 @@ async fn pull_requests_are_opened_once_declined_and_commented_on() {
     let seen = m.take();
     assert_eq!((seen[0].body.clone(), seen[1].method.as_str(), seen[1].body.clone()), (json!({ "content": { "raw": "hi" } }), "PUT", json!({ "content": { "raw": "bye" } })));
 
+    // roll's review: an inline comment on the new or old side, a reply to it, resolving it, and
+    // the verdict (an approval takes back a request for changes first).
+    m.on("POST", "/repositories/acme/widgets/pullrequests/9/comments", 201, json!({ "id": 21, "content": { "raw": "x" } }));
+    let at = Position { path: "src/app.rs".into(), side: Side::Old, line: 4, start_line: 4 };
+    assert_eq!(c.start_thread(&repo(), 9, FULL, &at, "gone?").await.unwrap(), "21");
+    c.reply(&repo(), 9, "21", "yes").await.unwrap();
+    m.on("POST", "/repositories/acme/widgets/pullrequests/9/comments/21/resolve", 200, json!({}));
+    c.resolve_thread(&repo(), 9, "21", true).await.unwrap();
+    m.on("POST", "/repositories/acme/widgets/pullrequests/9/approve", 200, json!({}));
+    assert!(!c.set_verdict(&repo(), 9, FULL, Verdict::Approve, "ok").await.unwrap());
+    let seen = m.take();
+    assert_eq!(seen[0].body, json!({ "content": { "raw": "gone?" }, "inline": { "path": "src/app.rs", "from": 4 } }));
+    assert_eq!(seen[1].body, json!({ "content": { "raw": "yes" }, "parent": { "id": 21 } }));
+    assert_eq!((seen[2].method.as_str(), seen[2].path.as_str()), ("POST", "/2.0/repositories/acme/widgets/pullrequests/9/comments/21/resolve"));
+    let verdict: Vec<(String, String)> = seen[3..].iter().map(|s| (s.method.clone(), s.path.rsplit('/').next().unwrap().to_string())).collect();
+    assert_eq!(verdict, [("DELETE".to_string(), "request-changes".to_string()), ("POST".into(), "approve".into())]);
+    m.on("GET", "/user", 200, json!({ "uuid": "{11111111-2222-3333-4444-555555555555}", "account_id": "557058:abc" }));
+    assert_eq!(c.whoami().await.unwrap(), "{11111111-2222-3333-4444-555555555555}");
+    m.take();
+
     // No issue tracker: answered before any request.
     assert!(matches!(c.comment(&repo(), Thread::Issue(1), "x").await, Err(ForgeError::Unsupported { .. })));
     assert!(matches!(c.issues(&repo(), None, PageRequest::default()).await, Err(ForgeError::Unsupported { .. })));
@@ -508,6 +529,22 @@ fn pull_request_events_carry_its_state_now() {
     let Event::Comment(c) = parse("pullrequest:comment_created", "comment") else { panic!() };
     assert_eq!((c.id.as_str(), c.on, c.body.as_str(), c.outside), ("17", Thread::Change(7), "@roll retry", true));
     assert_eq!(c.author.as_deref(), Some("{0bd36fb4-9d6e-4b54-87e1-2e05e1d2f1f9}"));
+    // Atlassian's sample is an inline reply: its lines, and the comment it answers.
+    assert_eq!(c.at, Some(Position { path: "path/to/file".into(), side: Side::New, line: 10, start_line: 10 }));
+    assert_eq!(c.thread.as_deref(), Some("16"));
+    let mut conversation: Value = serde_json::from_slice(&fixture("comment")).unwrap();
+    conversation["comment"].as_object_mut().unwrap().retain(|k, _| k != "inline" && k != "parent");
+    let Event::Comment(c) = bitbucket::parse(&Headers(&headers("pullrequest:comment_created")), &serde_json::to_vec(&conversation).unwrap()).unwrap() else { panic!() };
+    assert_eq!((c.at, c.thread), (None, None));
+    let resolved = parse("pullrequest:comment_resolved", "comment");
+    assert!(matches!(resolved, Event::Resolved { change: 7, ref thread, resolved: true, .. } if thread == "17"), "{resolved:?}");
+
+    // Approvals and requests for changes: the actor's verdict now, named after them.
+    for (key, want) in [("pullrequest:approved", Verdict::Approve), ("pullrequest:changes_request_created", Verdict::RequestChanges), ("pullrequest:unapproved", Verdict::Comment)] {
+        let Event::Review(r) = parse(key, "comment") else { panic!("{key}") };
+        assert_eq!((r.change, r.verdict, r.outside), (7, want, true), "{key}");
+        assert_eq!(r.id, format!("verdict:{}", r.author.clone().unwrap()));
+    }
 }
 
 #[test]
@@ -521,7 +558,7 @@ fn repository_events_and_everything_else() {
     assert_eq!(parse("repo:deleted", "repo_deleted"), Event::Repository(RepositoryChange::Deleted));
 
     // The issue tracker is gone (2026-08-20), and roll doesn't subscribe to these.
-    for key in ["issue:created", "pullrequest:approved", "repo:commit_status_updated"] {
+    for key in ["issue:created", "repo:commit_status_updated"] {
         assert_eq!(parse(key, "comment"), Event::Ignored(key.into()));
     }
     assert!(matches!(bitbucket::parse(&Headers(&[]), b"{}"), Err(ForgeError::Invalid(_))));

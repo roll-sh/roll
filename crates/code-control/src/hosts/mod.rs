@@ -19,6 +19,7 @@ pub(crate) mod inbox;
 pub(crate) mod ingest;
 pub(crate) mod mirror;
 pub(crate) mod outbox;
+pub(crate) mod reviews;
 pub(crate) mod sync;
 pub(crate) mod trust;
 

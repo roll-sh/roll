@@ -354,8 +354,9 @@ pub trait Forge: Send + Sync {
 
     /// The credentials' own verdict on merge request `number` (whose head roll knows as `head`):
     /// an approval, a request for changes, or ([`Verdict::Comment`]) neither any more. `body`
-    /// goes with it where the host keeps a review's text; the caller says it elsewhere too.
-    async fn set_verdict(&self, _repo: &RepoPath, _number: u64, _head: &str, _verdict: Verdict, _body: &str) -> Result<()> {
+    /// goes with it where the host keeps a review's text: whether it did (else the caller says it
+    /// in a comment).
+    async fn set_verdict(&self, _repo: &RepoPath, _number: u64, _head: &str, _verdict: Verdict, _body: &str) -> Result<bool> {
         unsupported("reviews", self.kind())
     }
 

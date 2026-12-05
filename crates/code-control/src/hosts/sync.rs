@@ -157,6 +157,10 @@ async fn import(code: &Arc<Code>, repo_id: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// What roll's hooks ask hosts for, as a version: a hook made with an older list is brought up to
+/// date by the next reconcile (Bitbucket's approvals and resolved comments came with 2).
+const HOOK_VERSION: &str = "2";
+
 /// Make sure roll's webhook is on the repository, where the host has them and roll has a public
 /// address; without one roll polls ([`super::Options::poll_every`]).
 pub(crate) async fn hook(code: &Code, r: &RepoRow, side: &HostSide) {
@@ -171,6 +175,7 @@ pub(crate) async fn hook(code: &Code, r: &RepoRow, side: &HostSide) {
     match made.await {
         Ok(id) => {
             let _ = update_remote(code, &r.id, |rm| rm.hook_id = Some(id.clone()));
+            let _ = crate::github::set_mark(code, &format!("host-hook:{}", r.id), HOOK_VERSION);
         }
         Err(e) => tracing::warn!(repo = %r.full_name(), error = %e, "making roll's webhook on the host; polling instead"),
     }
@@ -340,13 +345,15 @@ async fn listings(code: &Code, side: &HostSide, r: &RepoRow, since: Option<Strin
 /// is done ([`super::inbox`] keeps deliveries until then).
 pub(crate) async fn handle(code: &Arc<Code>, r: &RepoRow, events: Vec<Event>) -> Result<()> {
     let mut side = HostSide::of(code, r)?;
-    if side.account.is_none() && events.iter().any(|e| matches!(e, Event::Comment(_) | Event::Change(_))) {
+    if side.account.is_none() && events.iter().any(|e| matches!(e, Event::Comment(_) | Event::Change(_) | Event::Review(_) | Event::Resolved { .. })) {
         side.account = super::trust::account(code, &side).await?;
     }
     for event in events {
         match event {
             Event::Ping | Event::Ignored(_) => {}
             Event::Comment(cm) => comment(code, &side, r, cm).await?,
+            Event::Review(d) => super::reviews::review(code, &side, r, d).await?,
+            Event::Resolved { thread, resolved, by, .. } => super::reviews::resolved(code, &side, r, &thread, resolved, by.as_deref()).await?,
             Event::Push(p) => push(code, &side, r, &p).await?,
             Event::Change(d) => change(code, &side, r, d).await?,
             Event::Issue(d) => {
@@ -361,13 +368,17 @@ pub(crate) async fn handle(code: &Arc<Code>, r: &RepoRow, events: Vec<Event>) ->
     Ok(())
 }
 
-/// A comment on the host. In a merge request's conversation, `@roll …` from someone the host
-/// vouches can push runs and is answered there; comments on issues are ignored, as on GitHub.
-/// roll's own, coming back, are never commands.
+/// A comment on the host. On lines, or in a thread roll keeps, it goes in the thread
+/// ([`super::reviews::comment`]). In a merge request's conversation, `@roll …` from someone the
+/// host vouches can push runs and is answered there; comments on issues are ignored, as on
+/// GitHub. roll's own, coming back, are never anything.
 async fn comment(code: &Arc<Code>, side: &HostSide, r: &RepoRow, cm: CommentDraft) -> Result<()> {
     let Thread::Change(number) = cm.on else { return Ok(()) };
     let Some(author) = cm.author.as_deref().map(str::trim).filter(|a| !a.is_empty()) else { return Ok(()) };
     if super::trust::is_ours(side, author) || super::outbox::said_by_roll(code, &r.id, &cm.body)? {
+        return Ok(());
+    }
+    if super::reviews::comment(code, side, r, &cm, author).await? {
         return Ok(());
     }
     let by = crate::review::Reviewer::user(author);
@@ -509,6 +520,9 @@ pub(crate) async fn reconcile(code: &Arc<Code>, repo_id: &str) -> Result<Reconci
     let r = code.repo_by_id(repo_id)?;
     let mut side = HostSide::of(code, &r)?;
     side.account = super::trust::account(code, &side).await?;
+    if side.remote.hook_id.is_some() && crate::github::mark(code, &format!("host-hook:{repo_id}"))?.as_deref() != Some(HOOK_VERSION) {
+        hook(code, &r, &side).await;
+    }
     let mut failed = 0;
     for p in ingest::stale_refs(code, &side, &r).await? {
         match push(code, &side, &r, &p).await {

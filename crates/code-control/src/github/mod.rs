@@ -22,7 +22,7 @@ pub(crate) mod outbox;
 pub mod people;
 pub(crate) mod push_scan;
 mod reconcile;
-mod reviews;
+pub(crate) mod reviews;
 pub(crate) mod sync;
 mod verdict;
 

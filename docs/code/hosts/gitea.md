@@ -42,6 +42,11 @@ served under a sub-path such as `https://example.com/git`. roll speaks to the AP
   therefore reads every page of an incremental sync before it moves its cursor.
 - **Pull requests can't be listed by update time.** roll finds the pull requests updated since
   its last sync through the issues list, then reads each one.
+- **No resolving conversations over the API.** roll's line comments are reviews holding one comment
+  each (a reply is another on the same lines, which the host shows as the same conversation), but
+  resolving one is only in the web UI, so a thread resolved in roll stays open here. The hook's
+  review deliveries don't carry their comments' lines, so line comments made here aren't read
+  into roll; approvals and requests for changes are.
 - **AGit-flow pull requests count as outside code.** People who can only read a repository can
   still propose a change with `git push origin HEAD:refs/for/main/<topic>`. Its head lives in the
   base repository with no branch of its own. roll treats it like a fork: it never runs the code

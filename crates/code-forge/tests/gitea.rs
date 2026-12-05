@@ -11,7 +11,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use code_forge::forge::{CommitState, CommitStatus, Forge, HookSpec, NewChange, PageRequest, RepoPath, Secret, Thread};
+use code_forge::forge::{CommitState, CommitStatus, Forge, HookSpec, NewChange, PageRequest, Position, RepoPath, Secret, Side, Thread, Verdict};
 use code_forge::gitea::{self, Client};
 use code_forge::{ChangeState, DraftState, Event, ForgeError, Headers, MAX_BODY, MAX_PAGE};
 use code_forge::event::RepositoryChange;
@@ -329,6 +329,30 @@ async fn issues_leave_out_pull_requests() {
     assert_eq!(s.query.get("since").map(String::as_str), Some("2026-11-30T00:00:00+01:00"));
 }
 
+/// roll's review: a line comment is a review holding it (a reply joins it on the same lines), the
+/// verdict is a review that keeps its text, and resolving has no API.
+#[tokio::test]
+async fn reviews_are_the_hosts_reviews() {
+    let m = mock().await;
+    let base = m.base();
+    m.on("POST /api/v1/repos/acme/app/pulls/4/reviews", 200, json!({"id": 31}));
+    m.on("GET /api/v1/repos/acme/app/pulls/4", 200, pull(4, repository(1, "acme/app", &base), "feature/x", &base));
+    m.on("GET /api/v1/user", 200, json!({"id": 3, "login": "roll-bot"}));
+    let c = client(&m);
+    let at = Position { path: "src/a b.rs".into(), side: Side::New, line: 9, start_line: 9 };
+    let thread = c.start_thread(&repo(), 4, "abc123", &at, "why?").await.unwrap();
+    assert_eq!(c.reply(&repo(), 4, &thread, "because").await.unwrap(), "31");
+    assert!(c.set_verdict(&repo(), 4, "abc123", Verdict::RequestChanges, "fix it").await.unwrap(), "the review keeps the text");
+    assert!(!c.set_verdict(&repo(), 4, "abc123", Verdict::Comment, "").await.unwrap());
+    assert!(matches!(c.resolve_thread(&repo(), 4, &thread, true).await, Err(ForgeError::Unsupported { .. })));
+    assert_eq!(c.whoami().await.unwrap(), "roll-bot");
+    let reviews: Vec<Value> = m.seen().into_iter().filter(|s| s.method == Method::POST).map(|s| s.body).collect();
+    assert_eq!(reviews[0], json!({"event": "COMMENT", "body": "", "commit_id": "abc123", "comments": [{"path": "src/a b.rs", "body": "why?", "new_position": 9}]}));
+    assert_eq!(reviews[1]["comments"], json!([{"path": "src/a b.rs", "body": "because", "new_position": 9}]));
+    assert_eq!(reviews[2], json!({"event": "REQUEST_CHANGES", "body": "fix it", "commit_id": "abc123"}));
+    assert_eq!(reviews.len(), 3, "taking a verdict back sends nothing");
+}
+
 #[tokio::test]
 async fn comments_issue_states_and_pull_requests_are_written_through_the_api() {
     let m = mock().await;
@@ -541,9 +565,15 @@ fn pull_requests_their_syncs_reviews_and_forks() {
     let Event::Change(merged) = receive("pull_request", "pull_request_merged.json", false) else { panic!() };
     assert_eq!(merged.state, ChangeState::Merged);
 
-    // A review's event is its own name; the pull request comes with it.
+    // A review's event is its own name; the pull request comes with it, then the reviewer's
+    // verdict.
     let Event::Change(approved) = receive("pull_request_approved", "pull_request_approved.json", true) else { panic!() };
     assert_eq!((approved.number, approved.state), (1, ChangeState::Open));
+    let body = fixture("pull_request_approved.json");
+    let all = gitea::parse_all(&Headers(&delivery("pull_request_approved", &body, "hook-secret", true)), &body).unwrap();
+    let Some(Event::Review(r)) = all.get(1) else { panic!("{all:?}") };
+    assert_eq!((r.change, r.verdict, r.outside), (1, Verdict::Approve, true));
+    assert_eq!(r.id, format!("verdict:{}", r.author.clone().unwrap()));
 }
 
 #[test]

@@ -21,7 +21,7 @@ use serde_json::Value;
 
 /// Delivery targets for hosts: `hs_<repo id>` (three characters, like GitHub's `gh_`).
 pub(crate) const PREFIX: &str = "hs_";
-const KINDS: [&str; 4] = ["change", "work", "check", "preview"];
+const KINDS: [&str; 6] = ["change", "work", "check", "preview", "review", "thread"];
 
 pub(crate) fn target(repo_id: &str) -> String {
     format!("{PREFIX}{repo_id}")
@@ -37,6 +37,10 @@ pub(crate) enum Job {
     IssueClosed { work: String },
     /// A check on a merge request's change: its commit status on the change's head.
     Status { change: String, name: String },
+    /// A review made in roll on a merge request's change ([`super::reviews::post_review`]).
+    Review { review: String },
+    /// Comments and the resolution of a thread on a merge request's change.
+    Thread { thread: String },
     /// A merge request's preview: its comment, kept edited, and its commit statuses.
     Preview { change: String },
     /// roll's answer to an `@roll` command in merge request `number`'s conversation.
@@ -59,6 +63,8 @@ impl Job {
             Job::Status { .. } => "status",
             Job::Answer { .. } => "answer",
             Job::Preview { .. } => "preview",
+            Job::Review { .. } => "review",
+            Job::Thread { .. } => "thread",
             Job::PushScan { .. } => "push_scan",
         }
     }
@@ -102,6 +108,16 @@ pub(crate) fn queue(c: &Conn<'_>, r: &RepoRow, kind: &str, data: &Value) -> code
             {
                 Some(Job::IssueClosed { work: id })
             }
+            _ => None,
+        },
+        "review" => match (s(&data["id"]), s(&data["change"])) {
+            (Some(id), Some(change)) if data["source"] == "roll" && data["dismissed"] != true && from_host(c, &change)? && !done(c, &format!("host-review:{id}"))? => {
+                Some(Job::Review { review: id })
+            }
+            _ => None,
+        },
+        "thread" => match (s(&data["id"]), s(&data["change"])) {
+            (Some(id), Some(change)) if from_host(c, &change)? => Some(Job::Thread { thread: id }),
             _ => None,
         },
         "preview" => match s(&data["change"]) {
@@ -155,9 +171,14 @@ pub(crate) fn said_by_roll(code: &Code, repo_id: &str, body: &str) -> crate::Res
     Ok(crate::github::mark(code, &said_key(repo_id, body))?.is_some())
 }
 
+/// roll is about to write `body` on the repo's host ([`said_by_roll`]).
+pub(crate) fn will_say(code: &Code, repo_id: &str, body: &str) -> Result<(), Failure> {
+    crate::github::set_mark(code, &said_key(repo_id, body), "1").map_err(|e| Failure::transient(e.to_string()))
+}
+
 /// Comment on the host as roll: marked first ([`said_by_roll`]).
 pub(crate) async fn say(code: &Code, side: &HostSide, repo_id: &str, on: Thread, body: &str) -> Result<String, Failure> {
-    crate::github::set_mark(code, &said_key(repo_id, body), "1").map_err(|e| Failure::transient(e.to_string()))?;
+    will_say(code, repo_id, body)?;
     Ok(side.forge.comment(&side.remote.repo_path(), on, body).await?)
 }
 
@@ -251,6 +272,8 @@ pub(crate) async fn send(code: &Code, d: &DeliveryRow) -> Result<(), Failure> {
             let c = code.change_or_404(&change).map_err(wrap)?;
             preview(code, &side, &r, &c).await
         }
+        Job::Review { review } => super::reviews::post_review(code, &side, &r, &review).await,
+        Job::Thread { thread } => super::reviews::post_thread(code, &side, &r, &thread).await,
         Job::Answer { number, body } => {
             say(code, &side, &r.id, Thread::Change(number), &body).await?;
             Ok(())

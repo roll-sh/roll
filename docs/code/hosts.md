@@ -53,7 +53,84 @@ The rules are the same for every host. They are described in
 - **Either side down.** What roll tells the host goes through the durable delivery queue and is
   retried for as long as the host is down. Only the host's refusals (4xx) count towards giving
   up. Webhook deliveries are kept until they're handled. A missed one is picked up by the next
-  reconcile.
+  reconcile (merge requests, issues and branches; a missed comment or verdict isn't read again).
+
+## Working on the host
+
+People who work on the host's merge requests get what GitHub's pull requests get, wherever the
+host can do it. The table below says what each host can't.
+
+- **`@roll` commands.** A comment in a merge request's conversation that mentions `@roll` runs
+  the command, as in a roll thread or on GitHub ([reviews.md](reviews.md), "Commands"), and roll
+  answers in the conversation. It runs only for someone the host says can push (see "Who counts
+  as inside" below). On a merge request from a fork, roll answers that a writer must approve its
+  head first (`approve-run`), and runs nothing until then. Comments on issues aren't commands.
+- **Reviews, both ways.** A review made in roll (a person's, an agent's or roll's reviewer's) on
+  a change from a merge request is posted as roll's account. Its comments on lines become threads
+  on the merge request's diff, its text one conversation comment, and its approval or request for
+  changes the host's own, where the host has them for the account. A line the host's diff doesn't
+  have goes in the conversation, naming its file and line. Replies and resolving in roll follow.
+  In the other direction, the host's verdicts become reviews in roll (`source` the host's kind),
+  each person's latest replacing the last, and comments on lines become threads. A verdict decides
+  only when its author can push. Anyone else's approval is kept as a comment.
+- **roll's comments.** Landing a merge request's change comments on it and closes it. A finished
+  issue is commented on and closed. A change's preview keeps one comment on the merge request
+  up to date (edited, not added again), with the same text GitHub gets. The preview's statuses
+  (`roll/preview`, `roll/visual`, `roll/speed`, `roll/regressions`, `roll/browser-checks`,
+  `roll/notes`) go on its head, where the host has statuses.
+
+### roll's own account
+
+A connection's token acts as an account on the host: a project or group access token's bot, an
+Azure service principal, or a person. When a connection is made, roll asks the host which account
+that is and keeps it (`account` on the connection; a connection made earlier learns it on first
+use). Everything roll writes on the host is written as that account, so roll recognises it when
+it comes back. Its comments are never commands, its approvals are never reviews, and a merge
+request it opened (an agent's, or the CLI's while roll was down) has no host-checked author (roll
+previews' `skip_authors` doesn't trust it). Every comment roll writes is also marked in roll before
+it's sent, so it's recognised even when a webhook brings it back before the host answered, or
+when the host can't say who the token is.
+
+### Who counts as inside
+
+A comment's or a verdict's author counts as inside only when the host says they can push to the
+repository. Most hosts' webhooks don't say that, so roll asks the host (`Forge::can_push`). An
+error, or a host that can't answer, counts as outside. The answer is kept for a minute per
+repository and account, and is dropped when the repository is renamed, moved or deleted. So when
+someone loses push access, their commands and approvals stop counting within a minute.
+
+- **GitLab**: a member with the Developer role or above, directly or through a group.
+- **Bitbucket**: write or admin permission on the repository. Reading others' permissions needs
+  the token to have repository admin.
+- **Gitea, Forgejo**: the collaborator permission API. Asking about others needs an admin token.
+- **Azure DevOps** can't answer: its permissions are evaluated only for the caller. Nobody counts
+  as inside there, so `@roll` commands in Azure comments never run, and Azure votes are shown in
+  roll but never decide. Use roll to review and command on an Azure-connected repo.
+
+### What each host can do
+
+| | GitLab | Bitbucket | Gitea, Forgejo | Azure DevOps |
+| --- | --- | --- | --- | --- |
+| `@roll` commands | yes | yes | yes | no (who can push is unknown) |
+| roll's line comments | diff discussions | inline comments | a review per comment | threads on the file |
+| roll's verdict | approval (requesting changes is said in the text) | approval, request for changes | the review's own | vote (approve, wait for author) |
+| resolving from roll | yes | yes | no (no API for it) | yes (`fixed`) |
+| the host's verdicts in roll | approvals | approvals, requests for changes | approving and requesting changes | votes (never decide) |
+| the host's line comments in roll | diff notes and their replies | inline comments and replies | no (deliveries don't carry the lines) | replies in roll's threads only |
+| resolving on the host, in roll | no (no event for it) | yes | no | no |
+
+Bitbucket shows HTML as text, so roll's preview comment there has its folded parts unfolded.
+
+## When roll is down
+
+`roll code land` and `roll code change create` on a connected repo work while roll can't be
+reached, as for GitHub ([architecture.md](architecture.md), "When roll is down"): the CLI pushes a
+branch of its own to the host and opens a merge request from it with the user's own login on that
+machine, then lands it through roll once roll is back. The login comes from where the user's
+tools keep it: `GITLAB_TOKEN` or `glab` for GitLab, `tea` for Gitea and Forgejo, and git's
+credential helper for the host otherwise (what `git push` there would use). roll never asks for a
+token and never stores one; the login goes to the host only. A plain git remote has no merge
+requests, so it has no fallback.
 
 ## Connections
 
@@ -116,5 +193,8 @@ reading the v0 ref advertisement in `code-git`'s client.
   dispatched by kind).
 - `crates/code-control/src/hosts/`: connections (`connections.rs`), the host-neutral ingest
   that GitHub's App uses too (`ingest.rs`), the mirror loop (`mirror.rs`), the engine
-  (`sync.rs`: import, events, reconcile), webhooks (`inbox.rs`) and outbound (`outbox.rs`, the
-  `hs_<repo>` deliveries).
+  (`sync.rs`: import, events, reconcile), webhooks (`inbox.rs`), outbound (`outbox.rs`, the
+  `hs_<repo>` deliveries), who counts as inside and roll's own account (`trust.rs`), reviews both
+  ways (`reviews.rs`), and the `@roll` commands every host shares, GitHub's too (`commands.rs`).
+- `crates/roll-cli/src/code/host_login.rs`: the user's own login for a host, for the CLI's
+  fallback while roll is down (`fallback.rs`).

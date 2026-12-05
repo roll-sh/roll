@@ -428,7 +428,7 @@ impl Forge for Client {
     }
 
     /// An approval or a request for changes, each one per person; `Comment` takes back both.
-    async fn set_verdict(&self, repo: &RepoPath, number: u64, _head: &str, verdict: Verdict, _body: &str) -> Result<()> {
+    async fn set_verdict(&self, repo: &RepoPath, number: u64, _head: &str, verdict: Verdict, _body: &str) -> Result<bool> {
         let n = number.to_string();
         let url = |what: &str| self.repo_url(repo, &["pullrequests", &n, what]);
         let gone = |r: Result<bytes::Bytes>| match r {
@@ -449,7 +449,7 @@ impl Forge for Client {
                 gone(self.call(Method::DELETE, url("request-changes")?, None).await)?;
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Bitbucket calls closing without merging "declining".

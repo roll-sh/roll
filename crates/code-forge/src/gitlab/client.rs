@@ -458,14 +458,14 @@ impl Forge for Client {
 
     /// GitLab's verdict is an approval, of `head` only; it has no request for changes over REST.
     /// Taking back one that isn't there is fine.
-    async fn set_verdict(&self, repo: &RepoPath, number: u64, head: &str, verdict: Verdict, _body: &str) -> Result<()> {
+    async fn set_verdict(&self, repo: &RepoPath, number: u64, head: &str, verdict: Verdict, _body: &str) -> Result<bool> {
         match verdict {
             Verdict::Approve => {
                 self.call(Method::POST, self.thread(repo, Thread::Change(number), &["approve"])?, Some(&json!({ "sha": head }))).await?;
-                Ok(())
+                Ok(false)
             }
             Verdict::Comment => match self.call(Method::POST, self.thread(repo, Thread::Change(number), &["unapprove"])?, None).await {
-                Ok(_) | Err(ForgeError::NotFound) => Ok(()),
+                Ok(_) | Err(ForgeError::NotFound) => Ok(false),
                 Err(e) => Err(e),
             },
             Verdict::RequestChanges => Err(ForgeError::Unsupported { what: "requesting changes", host: HostKind::GitLab }),

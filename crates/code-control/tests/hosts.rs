@@ -156,6 +156,30 @@ impl Forge for Conn {
         Ok(BOT.into())
     }
 
+    async fn start_thread(&self, _: &RepoPath, number: u64, _: &str, at: &code_forge::Position, body: &str) -> code_forge::Result<String> {
+        self.allowed()?;
+        self.host.calls.lock().push(format!("thread {number} {}:{} {:?} {body}", at.path, at.line, at.side));
+        Ok("t1".into())
+    }
+
+    async fn reply(&self, _: &RepoPath, number: u64, thread: &str, body: &str) -> code_forge::Result<String> {
+        self.allowed()?;
+        self.host.calls.lock().push(format!("reply {number} {thread} {body}"));
+        Ok("r1".into())
+    }
+
+    async fn resolve_thread(&self, _: &RepoPath, number: u64, thread: &str, resolved: bool) -> code_forge::Result<()> {
+        self.allowed()?;
+        self.host.calls.lock().push(format!("resolve {number} {thread} {resolved}"));
+        Ok(())
+    }
+
+    async fn set_verdict(&self, _: &RepoPath, number: u64, _: &str, v: code_forge::Verdict, _: &str) -> code_forge::Result<bool> {
+        self.allowed()?;
+        self.host.calls.lock().push(format!("verdict {number} {v:?}"));
+        Ok(false)
+    }
+
     async fn set_issue_state(&self, _: &RepoPath, number: u64, state: DraftState) -> code_forge::Result<()> {
         self.allowed()?;
         self.host.calls.lock().push(format!("issue {number} {state:?}"));
@@ -213,6 +237,20 @@ impl Connector for Wire {
                 sender: Some("ada".into()),
             })]);
         }
+        if let Some(r) = v.get("review") {
+            let verdict = if r["verdict"] == "approve" { code_forge::Verdict::Approve } else { code_forge::Verdict::Comment };
+            let who = r["author"].as_str().unwrap_or_default().to_string();
+            return Ok(vec![Event::Review(code_forge::ReviewDraft {
+                change: r["on"].as_u64().unwrap_or(0),
+                id: format!("approval:{who}"),
+                author: Some(who),
+                verdict,
+                body: String::new(),
+                outside: true,
+                head: None,
+                url: None,
+            })]);
+        }
         if let Some(c) = v.get("comment") {
             return Ok(vec![Event::Comment(code_forge::event::CommentDraft {
                 id: c["id"].as_str().unwrap_or("n1").into(),
@@ -221,6 +259,8 @@ impl Connector for Wire {
                 author: c["author"].as_str().map(str::to_string),
                 outside: true,
                 url: None,
+                at: c["line"].as_u64().map(|line| code_forge::Position { path: c["path"].as_str().unwrap_or_default().into(), side: code_forge::Side::New, line, start_line: line }),
+                thread: c["thread"].as_str().map(str::to_string),
             })]);
         }
         let n = v["change"].as_u64().unwrap_or(0);
@@ -712,4 +752,51 @@ async fn commands_from_comments_run_for_people_who_can_push() {
     a.ok("POST", &format!("/v1/code/changes/{c6}/approve-run"), None).await;
     assert_eq!(deliver(&a, &repo_id, &secret, "n6", say(6, "ada", "@roll pause")).await, 200);
     until("the fork's pause", || async { a.code.db.ai_paused(&c6).unwrap() }).await;
+}
+
+/// Reviews both ways: roll's review goes to the merge request (its inline thread on its lines,
+/// its text, its approval as roll's account), and a reply on the host lands in roll's thread; a
+/// host approval decides only from someone the host says can push, and roll's own never comes
+/// back as one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reviews_go_both_ways_and_only_writers_approvals_decide() {
+    let Setup { host, a, repo_id, .. } = connected().await;
+    let secret = host.hook_secret.lock().clone().unwrap();
+    host.members.lock().push("ada".into());
+    let changes = a.ok("GET", "/v1/code/repos/acme/app/changes", None).await;
+    let c5 = changes.as_array().unwrap().iter().find(|c| c["origin"]["number"] == 5).unwrap()["id"].as_str().unwrap().to_string();
+
+    a.ok("POST", &format!("/v1/code/changes/{c5}/reviews"), Some(json!({ "verdict": "approve", "body": "Ship it", "comments": [{ "path": "feature.txt", "line": 1, "body": "nice" }] }))).await;
+    until("the review on the host", || async { host.calls().iter().any(|c| c == "verdict 5 Approve") }).await;
+    let calls = host.calls();
+    assert!(calls.iter().any(|c| c.starts_with("thread 5 feature.txt:1 New nice")), "{calls:?}");
+    until("the review's text", || async { host.said.lock().iter().any(|b| b.starts_with("**Approved** in roll") && b.contains("Ship it")) }).await;
+
+    // A reply on the host lands in roll's thread; roll's reply goes back into the host's.
+    let reply = json!({ "comment": { "id": "n7", "on": 5, "author": "ada", "body": "thanks", "thread": "t1" } });
+    assert_eq!(deliver(&a, &repo_id, &secret, "c1", reply).await, 200);
+    let thread = || async {
+        let threads = a.ok("GET", &format!("/v1/code/changes/{c5}/threads"), None).await;
+        threads.as_array().unwrap().iter().find(|t| t["path"] == "feature.txt").cloned().unwrap_or_default()
+    };
+    until("the host's reply in roll", || async { thread().await["comments"].as_array().is_some_and(|c| c.len() == 2) }).await;
+    let th = thread().await;
+    a.ok("POST", &format!("/v1/code/threads/{}/comments", th["id"].as_str().unwrap()), Some(json!({ "body": "you're welcome" }))).await;
+    until("roll's reply on the host", || async { host.calls().iter().any(|c| c.starts_with("reply 5 t1") && c.contains("you're welcome")) }).await;
+
+    // Approvals from the host: an outsider's is kept as a comment, a writer's decides, roll's own
+    // account's isn't a review at all.
+    for (id, who) in [("v1", "eve"), ("v2", "ada"), ("v3", BOT)] {
+        assert_eq!(deliver(&a, &repo_id, &secret, id, json!({ "review": { "on": 5, "author": who, "verdict": "approve" } })).await, 200);
+    }
+    until("the host's reviews", || async {
+        let all = a.ok("GET", &format!("/v1/code/changes/{c5}/reviews"), None).await;
+        all.as_array().unwrap().iter().filter(|r| r["source"] == "gitlab").count() == 2
+    })
+    .await;
+    let all = a.ok("GET", &format!("/v1/code/changes/{c5}/reviews"), None).await;
+    let by = |who: &str| all.as_array().unwrap().iter().find(|r| r["reviewer"]["name"] == who).cloned().unwrap_or_default();
+    assert_eq!((by("eve")["verdict"].as_str(), by("eve")["outside"].as_bool()), (Some("comment"), Some(true)));
+    assert_eq!((by("ada")["verdict"].as_str(), by("ada")["outside"].as_bool()), (Some("approve"), Some(false)));
+    assert!(by(BOT).is_null(), "roll's own approval came back as a review");
 }
