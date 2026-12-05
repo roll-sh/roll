@@ -90,6 +90,7 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{E}/requests/{{id}}/review"), post(review))
         .route(&format!("{E}/requests/{{id}}/apply"), post(apply_request))
         .route(&format!("{E}/requests/{{id}}/close"), post(close_request))
+        .route(&format!("{E}/requests/{{id}}/reopen"), post(reopen_request))
         .route(&format!("{P}/links"), get(links))
         .route(&format!("{P}/leases"), get(leases))
         .route(&format!("{P}/leases/{{id}}"), axum::routing::delete(revoke_lease))
@@ -529,7 +530,7 @@ async fn folder_policies(State(s): S, Who(c): Who, Path((project, env)): Path<(S
 }
 
 async fn set_folder_policy(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, Query(q): Q, b: Bytes) -> crate::Result<Response> {
-    let p: crate::folder_policy::SetFolderPolicy = if b.is_empty() { crate::folder_policy::SetFolderPolicy { approvals: None, approvers: None } } else { body(&b)? };
+    let p: crate::folder_policy::SetFolderPolicy = if b.is_empty() { crate::folder_policy::SetFolderPolicy { approvals: None, approvers: None, approval_ttl_days: None } } else { body(&b)? };
     Ok(ok(blocking(s, move |s| s.set_folder_policy(&project, &env, &path_of(&q), p, &c)).await?))
 }
 
@@ -1279,6 +1280,10 @@ async fn apply_request(State(s): S, Who(c): Who, Path((project, env, id)): Path<
 
 async fn close_request(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>) -> crate::Result<Response> {
     Ok(ok(blocking(s, move |s| s.close_request(&project, &env, &id, &c)).await?))
+}
+
+async fn reopen_request(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>) -> crate::Result<Response> {
+    Ok(ok(blocking(s, move |s| s.reopen_request(&project, &env, &id, &c)).await?))
 }
 
 async fn links(State(s): S, Who(c): Who, Path(project): Path<String>) -> crate::Result<Response> {

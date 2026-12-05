@@ -50,6 +50,7 @@ export function repo(over: Partial<Repo> = {}): Repo {
     required_checks: [],
     clone_url: "https://roll.sh/acme/web.git",
     web_url: "https://roll.sh/acme/web",
+    remote: null,
     github: null,
     import: null,
     languages: {},

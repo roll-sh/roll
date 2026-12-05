@@ -1,8 +1,8 @@
 import { useReducedMotion } from "@roll/brand";
 import { MousePointer2, Pause, Play } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { type NoteRecording, Stage, isShell, shell } from "@/lib/preview-recording";
-import { noteRecording } from "@/lib/previews-api";
+import { type NoteRecording, type Pictures, Stage, isShell, shell } from "@/lib/preview-recording";
+import { notePicture, noteRecording } from "@/lib/previews-api";
 import { errorText } from "./previews-common";
 import { Connecting } from "../ui";
 
@@ -55,7 +55,23 @@ function Replay({ previewId, note }: { previewId: string; note: string }) {
   }, [previewId, note]);
   if (error) return <p className="mt-1 text-subtle">{error}</p>;
   if (!data) return <div className="mt-1 text-muted"><Connecting shape="lines" rows={2} label="Reading the replay…" /></div>;
-  return <Player data={data} />;
+  return <Player data={data} previewId={previewId} note={note} />;
+}
+
+/** The pictures roll serves a replay (`pictures`), as `data:` URLs by their URL in the recording,
+ * four asked at a time; one roll serves none of is left out. */
+async function readPictures(previewId: string, note: string, urls: string[], live: () => boolean): Promise<Map<string, string>> {
+  const got = new Map<string, string>();
+  let next = 0;
+  const worker = async () => {
+    while (live() && next < urls.length) {
+      const n = next++;
+      const picture = await notePicture(previewId, note, n).catch(() => null);
+      if (picture) got.set(urls[n], picture);
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  return got;
 }
 
 /**
@@ -64,11 +80,13 @@ function Replay({ previewId, note }: { previewId: string; note: string }) {
  * makes every node), with the pointer and clicks drawn over it. The frame takes no pointer and
  * no focus: it's a picture of the page, not the page.
  */
-function Player({ data }: { data: NoteRecording }) {
+function Player({ data, previewId, note }: { data: NoteRecording; previewId: string; note: string }) {
   const reduced = useReducedMotion();
   const frame = useRef<HTMLIFrameElement>(null);
   const wrap = useRef<HTMLDivElement>(null);
   const stage = useRef<Stage | null>(null);
+  const pictures = useRef<Pictures | undefined>(undefined);
+  const at = useRef(0);
   const seen = useRef(true);
   const [view, setView] = useState<View | null>(null);
   const [playing, setPlaying] = useState(false);
@@ -81,6 +99,7 @@ function Player({ data }: { data: NoteRecording }) {
     const s = stage.current;
     if (!s) return;
     s.seek(s.start + time);
+    at.current = time;
     setView({ time, width: s.width, height: s.height, pointer: s.pointer, click: s.click });
   }, []);
 
@@ -88,7 +107,7 @@ function Player({ data }: { data: NoteRecording }) {
   const build = useCallback(() => {
     const doc = frame.current?.contentDocument;
     if (!doc || !isShell(doc, data.origin)) return;
-    const s = new Stage(doc, data.recording, data.origin);
+    const s = new Stage(doc, data.recording, data.origin, pictures.current);
     stage.current = s;
     setLength(s.end - s.start);
     setEmpty(s.empty);
@@ -98,6 +117,25 @@ function Player({ data }: { data: NoteRecording }) {
   useEffect(() => {
     if (frame.current?.contentDocument?.readyState === "complete") build();
   }, [build]);
+
+  // The page's own pictures, from roll (a private preview's host answers the frame nothing):
+  // once they're here, the moment shown is made again with them.
+  useEffect(() => {
+    const urls = Array.isArray(data.recording.pictures) ? data.recording.pictures.filter((u) => typeof u === "string") : [];
+    if (!urls.length) return;
+    let live = true;
+    void readPictures(previewId, note, urls, () => live).then((got) => {
+      if (!live || !got.size) return;
+      pictures.current = got;
+      if (stage.current) {
+        stage.current.show(got);
+        go(at.current);
+      }
+    });
+    return () => {
+      live = false;
+    };
+  }, [data, previewId, note, go]);
 
   // The player's width, to fit the recorded viewport in.
   useEffect(() => {

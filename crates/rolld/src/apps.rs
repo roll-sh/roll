@@ -1801,10 +1801,23 @@ impl roll_mcp::gateway::stdio::Apps for ForMcp {
         Box::pin(apps_control::public::serve(self.apps.clone(), service, env, None, req))
     }
 
-    fn service_project(&self, service: String) -> roll_mcp::gateway::stdio::BoxFuture<Option<String>> {
+    fn service(&self, service: String) -> roll_mcp::gateway::stdio::BoxFuture<Option<roll_mcp::gateway::stdio::AppService>> {
         let apps = self.apps.clone();
-        Box::pin(async move { tokio::task::spawn_blocking(move || apps.store.service(&service).ok().map(|s| s.project)).await.ok().flatten() })
+        Box::pin(async move { tokio::task::spawn_blocking(move || apps.store.service(&service).ok().map(for_mcp)).await.ok().flatten() })
     }
+
+    fn services(&self, project: String) -> roll_mcp::gateway::stdio::BoxFuture<Result<Vec<roll_mcp::gateway::stdio::AppService>, String>> {
+        let apps = self.apps.clone();
+        Box::pin(async move {
+            let read = tokio::task::spawn_blocking(move || apps.store.services(Some(&project)).map(|all| all.into_iter().map(for_mcp).collect()));
+            read.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+        })
+    }
+}
+
+/// A service as the MCP gateway reads it for an upstream on one.
+fn for_mcp(s: apps_control::store::ServiceRow) -> roll_mcp::gateway::stdio::AppService {
+    roll_mcp::gateway::stdio::AppService { web: s.run.kind == apps_control::model::RunType::Web, id: s.id, project: s.project, name: s.name }
 }
 
 /// roll apps' email to a project's people: roll-accounts' mailer, to each account's own address.

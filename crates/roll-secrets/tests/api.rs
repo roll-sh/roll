@@ -2664,7 +2664,7 @@ async fn protected_environments_take_change_requests_that_another_principal_appr
     assert!(s == StatusCode::CONFLICT && e["code"] == "approval_required" && e["error"].as_str().unwrap().contains("/payments"), "{e}");
     api.ok(Method::PUT, "/environments/staging/secrets/OTHER", Some(json!({ "value": "free" }))).await;
     let r = api.ok(Method::POST, "/environments/staging/requests", Some(json!({ "path": "/payments/eu", "ops": [{ "op": "set", "key": "STRIPE", "value": "sk_1" }] }))).await;
-    assert_eq!(r["gates"], json!([{ "path": "/payments", "approvals": 1, "approved": 0 }]));
+    assert_eq!(r["gates"], json!([{ "path": "/payments", "approvals": 1, "approval_ttl_days": 7, "approved": 0 }]));
     let id = r["id"].as_str().unwrap();
     let (s, r) = api.req(Method::POST, &format!("/environments/staging/requests/{id}/review"), Some(json!({ "verdict": "approve" })), Some(&reviewer)).await;
     assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("approved")));
@@ -3533,6 +3533,42 @@ async fn a_sync_pushes_each_change_once_removes_deleted_keys_and_is_audited() {
     let listed = api.ok(Method::GET, "/syncs", None).await;
     let paused = listed["syncs"].as_array().unwrap().iter().find(|s| s["id"] == web["id"]).unwrap().clone();
     assert!(paused["paused_why"].as_str().is_some_and(|w| w.contains("its folder /services/web was deleted")), "{paused}");
+}
+
+/// roll apps' purge of a service's folder (`Secrets::delete_folder_as_maker`): deleted where
+/// whoever deleted the service may delete it now, as the folder-delete route does it (a sync on it
+/// pauses, the audit entry names the purge); kept where they may not, or where it needs a change
+/// request, and the answer names which, with no value.
+#[tokio::test]
+async fn a_folder_deleted_as_its_maker_goes_only_where_they_may_now() {
+    use roll_secrets::Action;
+    let api = Api::new().await;
+    for env in ["staging", "production"] {
+        api.ok(Method::PUT, &format!("/environments/{env}/secrets/WEB_KEY?path=/services/web"), Some(json!({ "value": "fake-web-value" }))).await;
+    }
+    let sync = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "staging", "path": "/services/web", "kind": "fake", "target": { "name": "web" } }))).await;
+    let (_, id) = api.gate.grant("purger", roll_secrets::access::rule(&api.project, Some(vec!["staging".into()]), None, &[Action::Read, Action::Delete]), None);
+    let done = api.secrets.delete_folder_as_maker(&api.project, "/services/web", &format!("token:{id}"), "apps:purge:svc_web").unwrap();
+    assert_eq!(done.deleted, ["staging"], "{done:?}");
+    assert!(matches!(&done.kept[..], [k] if k.environment == "production" && k.kept.name() == "forbidden"), "{done:?}");
+    assert!(!format!("{done:?}").contains("fake-web-value"), "never a value: {done:?}");
+    let listed = api.ok(Method::GET, "/syncs", None).await;
+    let paused = listed["syncs"].as_array().unwrap().iter().find(|s| s["id"] == sync["id"]).unwrap().clone();
+    assert!(paused["paused_why"].as_str().is_some_and(|w| w.contains("its folder /services/web was deleted")), "{paused}");
+    let audit = api.ok(Method::GET, "/audit?env=staging", None).await;
+    assert!(audit.as_array().unwrap().iter().any(|r| r["action"] == "folder.delete" && r["actor"] == "apps:purge:svc_web"), "{audit}");
+    // A maker that's gone keeps it; a protected environment keeps it for a change request.
+    let gone = api.secrets.delete_folder_as_maker(&api.project, "/services/web", "usr_gone", "apps:purge:svc_web").unwrap();
+    assert!(gone.deleted.is_empty() && gone.kept.iter().map(|k| (k.environment.as_str(), k.kept.name())).eq([("production", "forbidden")]), "{gone:?}");
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
+    let held = api.secrets.delete_folder_as_maker(&api.project, "/services/web", "operator", "apps:purge:svc_web").unwrap();
+    assert!(held.deleted.is_empty() && held.kept.iter().map(|k| (k.environment.as_str(), k.kept.name())).eq([("production", "approval_required")]), "{held:?}");
+    assert_eq!(api.values("production", "/services/web").await["values"]["WEB_KEY"], "fake-web-value");
+    // Nowhere left to delete it: nothing to say.
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": false }))).await;
+    let rest = api.secrets.delete_folder_as_maker(&api.project, "/services/web", "operator", "apps:purge:svc_web").unwrap();
+    assert_eq!(rest.deleted, ["production"]);
+    assert_eq!(api.secrets.delete_folder_as_maker(&api.project, "/services/web", "operator", "apps:purge:svc_web").unwrap(), roll_secrets::FolderDeleted::default());
 }
 
 #[tokio::test]
@@ -6332,6 +6368,29 @@ async fn a_sensitive_keys_value_reaches_only_roll_s_runtimes() {
     let got = tokio::task::spawn_blocking(move || s.values(&p, "production", "/payments", true, Some("app:web"), &roll_secrets::Caller::consumer("app:web")).unwrap()).await.unwrap();
     assert_eq!(got.values["PAYMENTS_KEY"].expose(), "sk_live_sensitive");
     assert_eq!(api.ok(Method::GET, "/audit?action=secrets.reveal", None).await.as_array().unwrap().len(), reveals, "nothing revealed to move it");
+
+    // 64th review: a move needs `reveal` where the key is (write and delete never add up to
+    // reading it).
+    api.set("production", "PLAIN_KEY", "fake-plain").await;
+    let writer = api.token(json!({ "name": "pusher", "actions": ["read", "write", "delete"] }));
+    let (s, e) = api.req(Method::POST, "/environments/production/changes", Some(json!({ "ops": [{ "op": "move", "key": "PLAIN_KEY", "to": "/ci" }] })), Some(&writer)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{e}");
+    // …and a decoy's move answers as any key's: a probe whose second op fails can't tell one.
+    api.ok(Method::POST, "/environments/production/decoys", Some(json!({ "key": "LEGACY_DEPLOY_TOKEN", "kind": "rlt" }))).await;
+    let probe = |k: &str| json!({ "ops": [{ "op": "move", "key": k, "to": "/probe" }, { "op": "delete", "key": "NO_SUCH_KEY_X" }] });
+    let decoy = api.call(Method::POST, "/environments/production/changes", Some(probe("LEGACY_DEPLOY_TOKEN"))).await;
+    assert_eq!(decoy, api.call(Method::POST, "/environments/production/changes", Some(probe("PLAIN_KEY"))).await, "a decoy's move answers as any key's");
+    // …and an approved move moves what was approved: its source changed since, it's stale.
+    api.ok(Method::PUT, "/environments/staging/folder-policies?path=/payments", Some(json!({ "approvals": 1 }))).await;
+    api.ok(Method::PUT, "/environments/staging/secrets/DB_URL?path=/tmp", Some(json!({ "value": "fake-approved" }))).await;
+    let r = api.ok(Method::POST, "/environments/staging/requests", Some(json!({ "path": "/tmp", "ops": [{ "op": "move", "key": "DB_URL", "to": "/payments" }] }))).await;
+    let id = r["id"].as_str().unwrap().to_string();
+    let reviewer = api.token(json!({ "name": "lead", "actions": ["read", "admin", "write"] }));
+    let (s, r) = api.req(Method::POST, &format!("/environments/staging/requests/{id}/review"), Some(json!({ "verdict": "approve" })), Some(&reviewer)).await;
+    assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("approved")), "{r}");
+    api.ok(Method::PUT, "/environments/staging/secrets/DB_URL?path=/tmp", Some(json!({ "value": "fake-swapped" }))).await;
+    let (s, e) = api.call(Method::POST, &format!("/environments/staging/requests/{id}/apply"), None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("stale")), "{e}");
 }
 
 #[tokio::test]
@@ -9214,13 +9273,44 @@ async fn members_reach_secrets_by_their_role() {
     let (s, r) = api.signed_in("bob", false, Method::POST, &at("/environments/production/requests"), Some(json!({ "ops": [{ "op": "set", "key": "KEY", "value": "new" }] }))).await;
     assert!(s.is_success(), "{r}");
     let id = r["id"].as_str().unwrap().to_string();
+    // Its approvers are mailed, once each: the project's owner and admin, never its author. It
+    // waits on cat, not on bob.
+    let mails = Arc::new(FakeNotifier::default());
+    api.secrets.set_notifier(mails.clone());
+    for _ in 0..2 {
+        api.secrets.sweep_notifications().unwrap();
+    }
+    let mut to: Vec<String> = mails.mails.lock().unwrap().iter().map(|m| m.0.clone()).collect();
+    to.sort();
+    assert_eq!(to, ["usr_ada", "usr_cat"], "{:?}", mails.mails.lock().unwrap());
+    let request = at(&format!("/environments/production/requests/{id}"));
+    assert_eq!(api.signed_in("cat", false, Method::GET, &request, None).await.1["waiting_on_you"], true);
+    assert_eq!(api.signed_in("bob", false, Method::GET, &request, None).await.1["waiting_on_you"], false);
     assert_eq!(api.signed_in("vic", false, Method::POST, &at(&format!("/environments/production/requests/{id}/review")), Some(json!({ "verdict": "approve" }))).await.0, StatusCode::FORBIDDEN);
-    let (s, r) = api.signed_in("cat", false, Method::POST, &at(&format!("/environments/production/requests/{id}/review")), Some(json!({ "verdict": "approve" }))).await;
+    // A reject is a review like any other: she may change her mind.
+    let review = |verdict: &'static str| {
+        let (api, path) = (&api, at(&format!("/environments/production/requests/{id}/review")));
+        async move { api.signed_in("cat", false, Method::POST, &path, Some(json!({ "verdict": verdict }))).await }
+    };
+    assert_eq!(review("reject").await.1["state"], "rejected");
+    let (s, r) = review("approve").await;
     assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("approved")), "{r}");
+    // An approval older than the environment's approval_ttl_days (7) doesn't count when it's applied.
+    let mut old = r["reviews"].clone();
+    old[0]["at"] = json!(old[0]["at"].as_i64().unwrap() - 8 * 86_400_000);
+    api.db.write(|c| c.execute("UPDATE requests SET reviews = ? WHERE id = ?", code_sql::params![old.to_string(), id.as_str()])).unwrap();
+    let (s, e) = api.as_ada(Method::POST, &at(&format!("/environments/production/requests/{id}/apply")), None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("approval_required")), "{e}");
+    assert_eq!(review("approve").await.1["state"], "approved");
     // Cat leaves the project before it's applied: her approval no longer counts.
     assert_eq!(api.signed_in("cat", false, Method::DELETE, &format!("/v1/workspace/projects/{team}/members/me"), None).await.0, StatusCode::NO_CONTENT);
     let (s, e) = api.as_ada(Method::POST, &at(&format!("/environments/production/requests/{id}/apply")), None).await;
     assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("approval_required")), "{e}");
+    // With a bypass list, only those on it apply without approval: not the owner, who isn't.
+    let (s, e) = api.as_ada(Method::PUT, &at("/environments/production/policy"), Some(json!({ "protected": true, "approvals": 1, "bypass": ["usr_cat"] }))).await;
+    assert!(s.is_success() && e["bypass"] == json!(["usr_cat"]), "{e}");
+    let (s, e) = api.as_ada(Method::POST, &at(&format!("/environments/production/requests/{id}/apply")), Some(json!({ "bypass": true, "reason": "a fake outage" }))).await;
+    assert!(s == StatusCode::FORBIDDEN && e["error"].as_str().unwrap().contains("bypass list"), "{s} {e}");
     // A project bob isn't in is a 404 for him, as the workspace answers.
     assert_eq!(get("bob", format!("/v1/secrets/projects/{}/environments/development/secrets", api.project)).await.0, StatusCode::NOT_FOUND);
 }

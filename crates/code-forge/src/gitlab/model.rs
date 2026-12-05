@@ -256,6 +256,7 @@ impl MergeRequest {
             url: self.web_url.clone(),
             author: self.author.as_ref().and_then(|u| u.username.clone()),
             fork,
+            outside: false,
             head_clone_url,
             labels: self.labels.clone(),
         }
@@ -414,6 +415,7 @@ impl MergeRequestHook {
             fork: fork.then(|| {
                 source.and_then(|s| s.path_with_namespace.clone()).unwrap_or_else(|| a.source_project_id.to_string())
             }),
+            outside: false,
             head_clone_url: fork.then(|| source.and_then(|s| s.git_http_url.clone())).flatten(),
             labels: a.labels.into_iter().map(|l| l.title).collect(),
             title: a.title,

@@ -774,10 +774,9 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                 if overrides > 0 {
                     return Err(Error::Conflict("personal_overrides", format!("{} has {overrides} personal override(s) in {from}: they're their owners' values and stay there, so it isn't moved; they delete theirs first", item.key)));
                 }
-                let decoy: i64 = c.query_row("SELECT COUNT(*) FROM decoys WHERE secret_id = ? AND ended_at IS NULL", [src.id.as_str()], |r| r.get(0))?;
-                if decoy > 0 {
-                    return Err(Error::Conflict("decoy", format!("{} is a decoy: it's watched where it is, so it isn't moved", item.key)));
-                }
+                // A decoy moves as any key does (nothing here may tell one apart: `Caller::sees_decoys`
+                // guards every read of them): its row keeps its id, and its `decoys` row follows it
+                // below, so it stays a decoy where it goes.
                 // The same row under its new folder, one version on: its value sealed again for that
                 // version here, never leaving the server.
                 let version = src.version + 1;
@@ -975,9 +974,13 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
             }
         }
         steps.insert("INSERT INTO folders (env_id, path, created_at)", " ON CONFLICT (env_id, path) DO NOTHING", 3, &folders, |p, v| v.extend([Text(env_id), Text(p), Int(now)]));
-        // A moved key's history goes with it: its versions are read where it is now.
+        // A moved key's history goes with it: its versions are read where it is now. A decoy's
+        // record follows it too (a no-op for every other key).
         for (id, to) in &moved {
             steps.push("UPDATE versions SET path = ? WHERE secret_id = ?".into(), vec![Text(to), Text(id)]);
+        }
+        for (id, to) in &moved {
+            steps.push("UPDATE decoys SET path = ? WHERE secret_id = ?".into(), vec![Text(to), Text(id)]);
         }
         steps.insert(
             "INSERT INTO versions (secret_id, version, seq, project_id, env_id, path, key, owner, op, what, value, fp, comment, tags, link, at, by, expires_at)",
@@ -1535,7 +1538,7 @@ impl Secrets {
                 .filter(|i| {
                     let action = if matches!(i.action, ItemAction::Delete) { Action::Delete } else { Action::Write };
                     let from_ok = match &i.action {
-                        ItemAction::Move { from, .. } => caller.allows(Action::Delete, &Scope::at(project, env, from).key(&i.key)),
+                        ItemAction::Move { from, .. } => [Action::Reveal, Action::Delete].into_iter().all(|a| caller.allows(a, &Scope::at(project, env, from).key(&i.key))),
                         _ => true,
                     };
                     !caller.allows(action, &Scope::at(project, env, &i.path).key(&i.key)) || !from_ok
@@ -1553,7 +1556,10 @@ impl Secrets {
                 // Taken from one folder and written in another: write and delete where it is, write
                 // where it goes.
                 ItemAction::Move { from, replace } => {
+                    // Moving a value copies it where it goes: as a reveal then a set would, it needs
+                    // `reveal` where it is, so write and delete never add up to reading it.
                     let there = Scope::at(project, env, from).key(&i.key);
+                    caller.need(Action::Reveal, &there)?;
                     caller.need(Action::Write, &there)?;
                     caller.need(Action::Delete, &there)?;
                     caller.need(Action::Write, &at)?;
@@ -1733,6 +1739,7 @@ impl Secrets {
                     return Err(Error::Forbidden("rolling back without approval takes an admin's own role here: a time-boxed elevation does the work, never decides for others".into()));
                 }
                 self.needs_session(caller, project, slug, "rolling back without approval")?;
+                self.on_bypass_list(project, slug, caller)?;
                 Some(names::bypass_reason(why.as_deref())?)
             }
             (false, Some(_)) => return Err(Error::BadRequest("reason goes with bypass".into())),

@@ -5681,6 +5681,80 @@ async fn a_held_request_is_refused_once_its_token_is_suspended_or_revoked() {
     }
 }
 
+/// docs/permissions.md, "Suspending a grant": a held request is decided again as the gate would
+/// decide it once its approval comes. Its person disabled while it waited (an admin's token, kim's),
+/// a `never` added, or its rules narrowed: refused as the gate would refuse it now, whoever
+/// approved. And disabling a person ends their own tokens' pending approvals, its card saying why.
+#[tokio::test]
+async fn a_held_request_is_decided_again_after_its_wait() {
+    for change in ["disabled", "never", "narrowed"] {
+        let d = Daemon::new(5000);
+        let rules = json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask", "read": "allow" } }]);
+        let (token, id) = if change == "disabled" {
+            d.people.add("usr_kim", "kim");
+            d.people.set_admin("usr_kim", true);
+            let (s, made) = d.as_user("usr_kim", Method::POST, "/v1/access/tokens", Some(json!({ "name": "kim's", "rules": rules }))).await;
+            assert_eq!(s, StatusCode::CREATED, "{made}");
+            (made["token"].as_str().unwrap().to_string(), made["grant"]["id"].as_str().unwrap().to_string())
+        } else {
+            d.token(rules, json!({})).await
+        };
+        let pending = |n: usize| {
+            let d = &d;
+            async move {
+                for _ in 0..200 {
+                    let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/approvals?state=pending", None).await;
+                    let ids: Vec<String> = list.as_array().into_iter().flatten().map(|a| a["id"].as_str().unwrap().to_string()).collect();
+                    if ids.len() >= n {
+                        return ids;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                panic!("no approval appeared");
+            }
+        };
+        let req = d.call(&token, Method::DELETE, "/v1/projects/pa", None);
+        let decide = async {
+            let approval = pending(1).await.remove(0);
+            let changed = match change {
+                "disabled" => {
+                    d.people.remove("usr_kim");
+                    (StatusCode::OK, Value::Null)
+                }
+                "never" => d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": [{ "product": "postgres", "actions": ["delete"] }] }))).await,
+                _ => d.call(OPERATOR, Method::PATCH, &format!("/v1/access/tokens/{id}"), Some(json!({ "rules": [{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }] }))).await,
+            };
+            assert_eq!(changed.0, StatusCode::OK, "{change}: {}", changed.1);
+            let approved = d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{approval}/approve"), None).await;
+            assert_eq!(approved.0, StatusCode::OK, "{change}: {}", approved.1);
+        };
+        let ((s, out), ()) = tokio::join!(req, decide);
+        let want = match change {
+            "disabled" => (StatusCode::UNAUTHORIZED, "invalid_token"),
+            "never" => (StatusCode::FORBIDDEN, "policy_never"),
+            _ => (StatusCode::FORBIDDEN, "forbidden"),
+        };
+        assert_eq!((s, out["code"].as_str().unwrap_or_default()), want, "{change}: {out}");
+        if change != "disabled" {
+            continue;
+        }
+        // kim's next held request, then kim offboarded: the approval ends with them.
+        d.people.add("usr_kim", "kim");
+        d.people.set_admin("usr_kim", true);
+        let req = d.call(&token, Method::DELETE, "/v1/projects/pb", None);
+        let offboard = async {
+            let approval = pending(1).await.remove(0);
+            d.people.remove("usr_kim");
+            assert_eq!(d.access.person_offboarded("usr_kim").unwrap(), 1);
+            let (_, a) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{approval}"), None).await;
+            assert_eq!(a["state"], "expired", "{a}");
+            assert!(a["reason"].as_str().is_some_and(|r| r.contains("can't sign in")), "{a}");
+        };
+        let ((s, _), ()) = tokio::join!(req, offboard);
+        assert_ne!(s, StatusCode::OK);
+    }
+}
+
 /// What a product asks before acting for an agent (roll apps' rollback with its data, asked
 /// through roll's MCP server, before it rewinds each database) meets the policy's agent rules, as
 /// the agent calling the restore route itself would: an agents-only `never` and `agents_ask`

@@ -75,7 +75,7 @@ pub struct Features {
 }
 
 /// A secret that doesn't print: a token, a webhook secret.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Secret(String);
 
 impl Secret {
@@ -127,6 +127,22 @@ pub struct RemoteRepo {
     /// The credentials can push to it. `None` where the host doesn't say.
     pub can_push: Option<bool>,
     pub archived: bool,
+}
+
+/// What someone gave roll for a host. Each host module reads what it needs and refuses what it
+/// can't use.
+#[derive(Clone, Debug, Default)]
+pub struct Login {
+    /// How the host takes the token, in the host module's words (GitLab: `access`, sent as
+    /// `PRIVATE-TOKEN`, or `oauth`, a Bearer; Bitbucket: `access` or `api`). `None`: the host's
+    /// usual kind of token.
+    pub scheme: Option<String>,
+    /// The account's username or email, where the host needs one next to the token (a
+    /// Bitbucket API token's email).
+    pub username: Option<String>,
+    pub token: Secret,
+    /// The host's grouping a connection is to, where the host needs one (Bitbucket's workspace).
+    pub workspace: Option<String>,
 }
 
 /// What git sends as HTTP Basic for a fetch or a push. Short-lived where the host mints them.
@@ -209,7 +225,8 @@ pub trait Forge: Send + Sync {
     fn kind(&self) -> HostKind;
     fn features(&self) -> Features;
 
-    /// The repository as the host has it now.
+    /// The repository as the host has it now. `repo` may be its path or the host's id for it
+    /// ([`RemoteRepo::id`]): a rename or a move changes the path, never the id.
     async fn repository(&self, repo: &RepoPath) -> Result<RemoteRepo>;
 
     /// The repositories the credentials reach, for the picker.
@@ -217,8 +234,9 @@ pub trait Forge: Send + Sync {
         unsupported("repository listing", self.kind())
     }
 
-    /// What git authenticates with to fetch from and push to `repo`.
-    async fn git_credentials(&self, repo: &RepoPath) -> Result<GitCredentials>;
+    /// What git authenticates with to fetch from and push to `repo`; `None` reads it anonymously
+    /// (a plain remote given no login). Every host with an API answers `Some`.
+    async fn git_credentials(&self, repo: &RepoPath) -> Result<Option<GitCredentials>>;
 
     /// Whether only some people may push to `branch`. `None` where the host doesn't say.
     async fn branch_protected(&self, _repo: &RepoPath, _branch: &str) -> Result<Option<bool>> {
@@ -249,6 +267,12 @@ pub trait Forge: Send + Sync {
 
     /// Merge requests, the same way as [`Forge::issues`].
     async fn changes(&self, _repo: &RepoPath, _since: Option<&str>, _page: PageRequest) -> Result<Page<ChangeDraft>> {
+        unsupported("merge requests", self.kind())
+    }
+
+    /// One merge request as the host has it now: for a delivery's partial draft (a short or
+    /// missing head sha).
+    async fn change(&self, _repo: &RepoPath, _number: u64) -> Result<ChangeDraft> {
         unsupported("merge requests", self.kind())
     }
 

@@ -89,6 +89,7 @@ POST /v1/previews/{id}/notes/{note}/screen                                     a
 POST /v1/previews/{id}/notes/{note}/requests                                   a person's call (their own requests through roll, attached to their own note by roll's window)
 GET /v1/previews/{id}/notes/{note}/recording                                   the dashboard's (a note's session replay: a page's DOM for its sandboxed player, megabytes of a page's own words)
 POST /v1/previews/{id}/notes/{note}/recording                                  a person's call (their own session replay, attached to their own note by roll's window)
+GET /v1/previews/{id}/notes/{note}/recording/pictures/{n}                      the dashboard's (a session replay's picture, for its sandboxed player)
 POST /v1/previews/{id}/notes/{note}/draft                                      a person's call (the draft their own note was posted from, claimed by roll's window so their page lets go of the text)
 GET /v1/previews/{id}/drafts/{draft}                                           the dashboard's (a note a person hasn't posted yet, read by roll's window from the token their page handed it)
 POST /v1/projects/{id}/branches/{branch}/app-role                              answers or sets a credential
@@ -164,6 +165,7 @@ PUT /v1/secrets/projects/{project}/environments/{env}/folder-policies          a
 PUT /v1/secrets/projects/{project}/environments/{env}/policy                   a person's call: an environment's protection and approvers
 DELETE /v1/secrets/projects/{project}/environments/{env}/reach/cut-off         a person's call (approving, accepting, cutting off)
 POST /v1/secrets/projects/{project}/environments/{env}/reach/cut-off           a person's call (approving, accepting, cutting off)
+POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/reopen    no tool yet (asking the reviewers again after a reject is the author's, from the request page or the CLI)
 POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/review    a person's call (reviewing what someone sent): only their signed-in session, every token gets needs_session
 GET /v1/secrets/projects/{project}/environments/{env}/requests/{id}/values     answers or sets a credential (a request's values)
 POST /v1/secrets/projects/{project}/environments/{env}/resolve                 answers or sets a credential (resolved values)
@@ -272,6 +274,7 @@ GET /v1/apps/services/{id}/environments/{env}/deploys/{dep}/image              a
 GET /v1/mcp/registry/{api}/servers                                             the private MCP registry, for clients' settings (Copilot's and VS Code's registry URL), not an agent's step: mcp_list_upstreams is the tool
 GET /v1/mcp/registry/{api}/servers/{name}/versions                             the private MCP registry, for clients' settings (Copilot's and VS Code's registry URL), not an agent's step: mcp_list_upstreams is the tool
 GET /v1/mcp/registry/{api}/servers/{name}/versions/{version}                   the private MCP registry, for clients' settings (Copilot's and VS Code's registry URL), not an agent's step: mcp_list_upstreams is the tool
+GET /v1/mcp/projects/{project}/services                                        the dashboard's picker for registering an upstream on a roll apps service, which is a person's call (POST /v1/mcp/upstreams has no tool either)
 POST /v1/mcp/upstreams                                                         a person's call (it decides what every agent is offered), and it sets a credential (the upstream's)
 GET /v1/mcp/upstreams/{id}                                                     the operator's (an upstream's definitions, read to review them: text from outside roll)
 PATCH /v1/mcp/upstreams/{id}                                                   a person's call (how many calls of an upstream every caller gets, and what's masked in its answers, is the operator's to say)

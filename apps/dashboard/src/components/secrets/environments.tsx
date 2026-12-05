@@ -125,7 +125,7 @@ export function EnvironmentsView() {
 
 /** Approvers by role in the project (`role:<role>`, docs/members.md). */
 const ROLE_APPROVERS: PickerOption[] = [
-  { id: "role:admin", label: "Admins", hint: "role:admin", group: "Roles" },
+  { id: "role:admin", label: "Admins and owners", hint: "role:admin", group: "Roles" },
   { id: "role:owner", label: "Owners", hint: "role:owner", group: "Roles" },
 ];
 
@@ -134,10 +134,18 @@ function EnvRow({ env: e, first, last, onMove, onDelete, onError }: { env: Envir
   const [renaming, setRenaming] = useState(false);
   const [approvals, setApprovals] = useState(String(Math.max(1, e.approvals)));
   const [list, setApprovers] = useState<string[]>(e.approvers);
+  const [ttl, setTtl] = useState(String(e.approval_ttl_days ?? 7));
+  const [bypass, setBypass] = useState<string[]>(e.bypass ?? []);
   const { dir, me } = usePeople();
-  const policy = (p: { protected: boolean; approvals?: number; approvers?: string[] }) => api.policy(e.slug, p).then(reloadEnvs, (err) => onError(errorText(err)));
+  const policy = (p: { protected: boolean; approvals?: number; approvers?: string[]; approval_ttl_days?: number; bypass?: string[] | null }) =>
+    api.policy(e.slug, p).then(reloadEnvs, (err) => onError(errorText(err)));
   const n = Number(approvals);
-  const policyChanged = e.protected && (n !== Math.max(1, e.approvals) || list.join(",") !== e.approvers.join(","));
+  const days = Number(ttl);
+  const daysOk = Number.isInteger(days) && days >= 1 && days <= 30;
+  const policyChanged =
+    e.protected && (n !== Math.max(1, e.approvals) || list.join(",") !== e.approvers.join(",") || days !== (e.approval_ttl_days ?? 7) || bypass.join(",") !== (e.bypass ?? []).join(","));
+  // Empty: the standing admins may apply without approval, as before a list.
+  const save = () => policy({ protected: true, approvals: n, approvers: list, approval_ttl_days: days, bypass: bypass.length ? bypass : null });
   return (
     <div className="px-3 py-2.5">
       <div className="flex flex-wrap items-center gap-2">
@@ -181,7 +189,7 @@ function EnvRow({ env: e, first, last, onMove, onDelete, onError }: { env: Envir
       {e.protected && (
         <div
           className="mt-2 flex flex-wrap items-end gap-2 pl-12"
-          onKeyDown={enterSubmits(policyChanged && Number.isInteger(n) && n >= 1, () => policy({ protected: true, approvals: n, approvers: list }))}
+          onKeyDown={enterSubmits(policyChanged && Number.isInteger(n) && n >= 1 && daysOk, save)}
         >
           <label>
             <span className={label}>Approvals</span>
@@ -191,7 +199,15 @@ function EnvRow({ env: e, first, last, onMove, onDelete, onError }: { env: Envir
             <span className={label}>Approvers (empty: anyone with admin)</span>
             <Picker label="Approvers" placeholder="Anyone with admin" searchPlaceholder="A person, a role, a token…" multiple value={list} onChange={setApprovers} options={[...ROLE_APPROVERS, ...actorOptions(dir, me)]} custom />
           </div>
-          <button className={button} disabled={!policyChanged || !Number.isInteger(n) || n < 1} onClick={() => policy({ protected: true, approvals: n, approvers: list })}>
+          <label title="An approval older than this doesn't count when the request is applied (1–30 days)">
+            <span className={label}>Approvals last (days)</span>
+            <input value={ttl} onChange={(ev) => setTtl(ev.target.value)} inputMode="numeric" className={`${sized} h-7 w-16 font-mono`} />
+          </label>
+          <div className="min-w-48 flex-1">
+            <span className={label}>May apply without approval (empty: anyone with admin)</span>
+            <Picker label="May apply without approval" placeholder="Anyone with admin" searchPlaceholder="A person or a role…" multiple value={bypass} onChange={setBypass} options={[...ROLE_APPROVERS, ...actorOptions(dir, me)]} custom />
+          </div>
+          <button className={button} disabled={!policyChanged || !Number.isInteger(n) || n < 1 || !daysOk} onClick={save}>
             Save policy
           </button>
         </div>

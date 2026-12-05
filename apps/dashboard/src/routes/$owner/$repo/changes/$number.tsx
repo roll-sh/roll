@@ -4,7 +4,7 @@ import { DiffViewer } from "@/components/code/diff";
 import { PreviewEnvironmentView } from "@/components/code/preview-environment";
 import { ReviewStatusView, ReviewTimeline } from "@/components/code/review";
 import { SearchForm } from "@/components/code/search";
-import { BlockerList, ChangeStateBadge, CheckIcon, ChecksSummary, GitHubMark, QueuePill } from "@/components/code/shared";
+import { BlockerList, ChangeStateBadge, changeOrigin, CheckIcon, ChecksSummary, OriginLink, QueuePill } from "@/components/code/shared";
 import { Link } from "@/components/link";
 import { KeysTarget } from "@/components/repo/finder";
 import { changeHref, changesetHref } from "@/components/repo/paths";
@@ -55,11 +55,7 @@ function ChangeView() {
           <span className="font-mono text-[11px] text-subtle">
             {shortId(c.base)} → {shortId(c.head)}
           </span>
-          {c.github_url && (
-            <a href={c.github_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12px] hover:text-fg">
-              <GitHubMark className="size-3" /> #{c.github_pr}
-            </a>
-          )}
+          {changeOrigin(c) && <OriginLink origin={changeOrigin(c)!} className="text-[12px]" iconClassName="size-3" />}
         </div>
       </header>
 

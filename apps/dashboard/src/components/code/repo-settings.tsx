@@ -1,12 +1,14 @@
 import { GitMerge, MessagesSquare, ScrollText, SlidersHorizontal, Sparkles, Webhook, type LucideIcon } from "lucide-react";
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { codeApi, validRepoName, type AuditEntry, type CodeInfo, type LandPolicy, type Queue, type Repo, type Visibility } from "@/lib/code-api";
+import { remoteHost } from "@/lib/hosts";
 import { auditLabel, canWrite } from "@/lib/queue";
 import { Picker } from "../agents/ui/picker";
 import { ago, btn, Confirm, Connecting, input, SaveBar } from "../ui";
 import { ReviewSettingsPanel } from "./review-settings";
 import { LearningsPanel, ReviewerPanel } from "./reviewer-settings";
-import { GitHubMark, MirrorDot, Protection, Segmented, Sheet, type Run } from "./shared";
+import { RemoteSheet } from "./remote-panel";
+import { Segmented, Sheet, type Run } from "./shared";
 import { CiStatusesPanel, WebhooksPanel } from "./webhooks";
 
 /**
@@ -94,7 +96,7 @@ export function SettingsTab({
           <div className={pair}>
             <GeneralSettings repo={repo} busy={busy} run={run} onRenamed={onRenamed} />
             <div className="min-w-0 space-y-4">
-              <GithubSheet repo={repo} />
+              <RemoteSheet repo={repo} manage={writer} onChanged={() => void run("reconnect", async () => {})} />
               <DeleteSheet repo={repo} busy={busy} run={run} onDeleted={onDeleted} />
             </div>
           </div>
@@ -382,51 +384,6 @@ function QueueSettings({ repo, tick }: { repo: Repo; tick: number }) {
   );
 }
 
-function GithubSheet({ repo }: { repo: Repo }) {
-  const gh = repo.github;
-  if (!gh) {
-    return (
-      <Sheet title="GitHub">
-        <p className="px-5 py-4 text-[12.5px] leading-relaxed text-muted">
-          Kept on roll, not connected to GitHub. Clone it from <span className="font-mono text-[12px] break-all text-fg">{repo.clone_url}</span>.
-        </p>
-      </Sheet>
-    );
-  }
-  return (
-    <Sheet title="GitHub">
-      <Facts
-        rows={[
-          [
-            "Repository",
-            <a key="r" href={gh.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 text-accent hover:underline">
-              <GitHubMark className="size-3.5" /> {gh.owner}/{gh.repo}
-            </a>,
-          ],
-          ["Installation", <span key="i" className="font-mono text-[12px]">{gh.installation_id}</span>],
-          [repo.default_branch, <Protection key="p" value={gh.default_branch_protected} />],
-          [
-            "Mirror",
-            <span key="m" className="inline-flex items-center gap-1.5">
-              <MirrorDot state={gh.mirror.state} />
-              {gh.mirror.state === "ok" ? "in sync" : gh.mirror.state}
-              {gh.mirror.last_push_at && <span className="text-subtle">· pushed {ago(gh.mirror.last_push_at)}</span>}
-            </span>,
-          ],
-        ]}
-      />
-      {gh.mirror.error && <p className="border-t border-line px-5 py-3 text-[12px] text-danger">{gh.mirror.error}</p>}
-      {gh.default_branch_protected !== true && (
-        <p className="border-t border-line px-5 py-3 text-[12px] leading-relaxed text-muted">
-          roll is the landing authority for this repository and mirrors to GitHub in batches. Protect{" "}
-          <span className="font-mono">{repo.default_branch}</span> on GitHub so only the roll App can push — direct pushes are
-          ingested, but they race the lander and can make a mirror push fail.
-        </p>
-      )}
-    </Sheet>
-  );
-}
-
 function DeleteSheet({ repo, busy, run, onDeleted }: { repo: Repo; busy: string | null; run: Run; onDeleted: () => void }) {
   const [deleting, setDeleting] = useState(false);
   return (
@@ -444,12 +401,12 @@ function DeleteSheet({ repo, busy, run, onDeleted }: { repo: Repo; busy: string 
             }}
           >
             Deletes <span className="font-mono text-fg">{repo.name}</span>, its history, changes, work items and previews from
-            roll.{repo.github ? " The GitHub repository is left as it is." : " This can't be undone."}
+            roll.{repo.remote ? ` The repository on ${remoteHost(repo.remote)} is left as it is.` : " This can't be undone."}
           </Confirm>
         ) : (
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="min-w-0 text-[12.5px] leading-relaxed text-muted">
-              Its history, changes, work items and previews go with it.{repo.github ? " The GitHub repository stays." : ""}
+              Its history, changes, work items and previews go with it.{repo.remote ? ` The repository on ${remoteHost(repo.remote)} stays.` : ""}
             </p>
             <button onClick={() => setDeleting(true)} className={`${btn} shrink-0 hover:border-danger/50 hover:text-danger`}>
               Delete repository

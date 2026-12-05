@@ -1429,6 +1429,9 @@ static ROWS: &[Row] = &[
     // rule on every upstream, as before; the route homes and places it itself.
     row("GET", "/v1/mcp/upstreams", "mcp", R, list_of(crate::upstreams::KIND, "id")).filters_index(),
     row("POST", "/v1/mcp/upstreams", "mcp", ADMIN, Tgt::Create { project: None, place: None, id_field: "id" }).project_in_body("project"),
+    // The web services an upstream may be registered on in a project: decided as registering one
+    // there is (a create in the project), never a read of apps' own list.
+    row("GET", "/v1/mcp/projects/{project}/services", "mcp", ADMIN, Tgt::Create { project: Some("project"), place: None, id_field: "id" }),
     row("GET", "/v1/mcp/upstreams/{id}", "mcp", R, one(&["id"], crate::upstreams::KIND)),
     // Its limits (how many calls a minute roll lets through to it): the operator's, like a review.
     row("PATCH", "/v1/mcp/upstreams/{id}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
@@ -2556,6 +2559,8 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/repos/{owner}/{repo}/queue/pause", "code", ADMIN, one(REPO, "repo")),
     row("POST", "/v1/code/repos/{owner}/{repo}/queue/resume", "code", ADMIN, one(REPO, "repo")),
     row("*", "/v1/code/repos/{owner}/{repo}/webhooks", "code", ADMIN, one(REPO, "repo")),
+    // Connecting a repo to its host again: the owner's connection (its token) or a remote's login.
+    row("PUT", "/v1/code/repos/{owner}/{repo}/remote", "code", ADMIN, one(REPO, "repo")),
     row("*", "/v1/code/repos/{owner}/{repo}/webhooks/", "code", ADMIN, one(REPO, "repo")),
     row("PATCH", "/v1/code/repos/{owner}/{repo}/reviewer", "code", ADMIN, one(REPO, "repo")),
     row("PATCH", "/v1/code/repos/{owner}/{repo}/review-settings", "code", ADMIN, one(REPO, "repo")),
@@ -2584,6 +2589,8 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/review-apps/{id}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}/", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/github", "code", R, Tgt::Product),
+    // The hosts roll code connects to and what each can do: static, nobody's.
+    row("GET", "/v1/code/hosts", "code", R, Tgt::Product),
     row("GET", "/v1/code/github/installations", "code", ADMIN, Tgt::Product),
     // A person's own GitHub authorization for an owner (roll code checks the owner is the caller's
     // to manage): who it is and what it reaches are reads; starting one, and dropping it, connect
