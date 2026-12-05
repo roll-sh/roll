@@ -24,6 +24,21 @@ EXPLAIN SELECT m.g, m.name, sum(n.f) FROM a361j_n n JOIN a361j_m m ON m.g = n.g 
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT n.g, sum(n.f) FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g;
 SELECT x.g, sum(x.f), avg(x.f), stddev(x.f) FROM (SELECT n.d, n.t, n.f, m.region, n.v, n.g FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3) x GROUP BY x.g;
 SELECT n.g, sum(n.f), md5(string_agg(n.id::text, ',')) FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g LIMIT 5;
+-- a plain run executes the tree shown (the sorted one, not the join group's cheapest): the float sums are those of
+-- the nested loop's row order, and a LIMIT stops the grouping and the scans below it (a merge join's too)
+SELECT m.g, sum(n.f), avg(n.f), stddev(n.f) FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3 GROUP BY m.g LIMIT 3;
+SELECT n.g, sum(n.f) FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g LIMIT 3;
+SELECT count(*), sum(s) FROM (SELECT n.g, sum(n.f) s FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g) q;
+EXPLAIN SELECT m.g, sum(n.f) FROM a361j_n n JOIN a361j_m m ON m.g = n.g GROUP BY m.g LIMIT 3;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT m.g, sum(n.f) FROM a361j_n n JOIN a361j_m m ON m.g = n.g GROUP BY m.g LIMIT 3;
+SELECT m.g, sum(n.f), stddev(n.f) FROM a361j_n n JOIN a361j_m m ON m.g = n.g GROUP BY m.g LIMIT 3;
+-- DISTINCT over the join: a Unique over the nested loop in the key's order, against the hash join sorted
+EXPLAIN SELECT DISTINCT n.g FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3;
+EXPLAIN SELECT DISTINCT m.g FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3;
+EXPLAIN SELECT DISTINCT n.g FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3 LIMIT 3;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT DISTINCT n.g FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3;
+SELECT DISTINCT n.g FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3 LIMIT 5;
+SELECT count(*), sum(g) FROM (SELECT DISTINCT n.g FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3) s;
 SET enable_nestloop = off;
 SET enable_mergejoin = off;
 EXPLAIN SELECT n.g, sum(n.f) FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g;

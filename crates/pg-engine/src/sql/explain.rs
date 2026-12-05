@@ -7,7 +7,7 @@
 
 mod parallel;
 mod overexplain;
-pub use parallel::analyzed_plan;
+pub use parallel::{analyzed_plan, ordered_plan};
 pub(crate) mod pwagg;
 
 use super::binder::ast::{const_str, inner, with_pos};
@@ -8875,12 +8875,61 @@ impl Builder<'_, '_> {
                     // (A semi join's side made unique is sorted whole, its input's order
                     // unused: create_unique_path costs cost_sort without pathkeys and
                     // create_unique_plan sorts.)
-                    for o in c.node.order.iter().filter(|_| !semi_unique) {
-                        let base = presorted_name(o);
-                        if names.contains(&base) && !ord.iter().any(|k| presorted_name(k) == base) {
-                            ord.push(o.clone());
-                        } else {
-                            break;
+                    // (A key of the input's order by its own name, or by the name of a column
+                    // equal to it in every row, `ExNode::order_eq`: a join's other side's.)
+                    let keys_in_order = |node: &ExNode| -> Vec<String> {
+                        let mut out: Vec<String> = Vec::new();
+                        for (oi, o) in node.order.iter().enumerate() {
+                            let own = Some(o).filter(|o| names.contains(&presorted_name(o)));
+                            let eq = || node.order_eq.get(oi).and_then(|e| e.iter().find(|x| names.contains(&presorted_name(x))));
+                            match own.or_else(eq) {
+                                Some(k) if !out.iter().any(|x| presorted_name(x) == presorted_name(k)) => out.push(k.clone()),
+                                _ => break,
+                            }
+                        }
+                        out
+                    };
+                    if !semi_unique {
+                        ord = keys_in_order(&c.node);
+                    }
+                    // (create_distinct_paths reads every path of the input relation: a join
+                    // group's tree that comes in the keys' order (`JoinMeta::ord_alt`, kept by
+                    // the search for the DISTINCT) under the Unique as it is, when that costs
+                    // less than the cheapest tree sorted. The hashed form stays over the
+                    // cheapest.)
+                    let mut sorted_tree: Option<ExNode> = None;
+                    if !semi_unique && ord.is_empty() {
+                        let cols: Vec<Expr> = (0..c.exported.len()).map(|i| Expr::Col(i, DataType::Unknown)).collect();
+                        let mut limit = costs::sort_cost(c.node.total_cost, c.node.rows, c.node.width, None).1;
+                        let inc = crate::sql::paths::Gucs::read(self.ctx).incremental_sort;
+                        for a in self.ord_alt_nodes(input, &cols, &[], &c) {
+                            // (In the order of all the keys as it is; of the first of them
+                            // under an Incremental Sort, costed as the node below is.)
+                            let pre = keys_in_order(&a);
+                            let total = if pre.len() == names.len() {
+                                a.total_cost
+                            } else if !pre.is_empty() && inc {
+                                let pre_cols: Vec<ColInfo> = pre
+                                    .iter()
+                                    .filter_map(|k| named.iter().find(|x| x.1 == presorted_name(k)).map(|x| x.0))
+                                    .filter_map(|i| a.cols.get(i).cloned())
+                                    .collect();
+                                let ng = if pre_cols.len() < pre.len() || pre_cols.iter().any(|x| x.var.is_none()) {
+                                    a.rows.clamp(1.0, costs::DEFAULT_NUM_DISTINCT)
+                                } else {
+                                    self.num_groups(&pre_cols, a.rows)
+                                };
+                                costs::incremental_sort_cost(a.startup_cost, a.total_cost, a.rows, a.width, ng, None).1
+                            } else {
+                                continue;
+                            };
+                            if total < limit && parallel::disabled_nodes(&a) <= parallel::disabled_nodes(&c.node) {
+                                limit = total;
+                                sorted_tree = Some(a);
+                            }
+                        }
+                        if let Some(a) = &sorted_tree {
+                            ord = keys_in_order(a);
                         }
                     }
                     // An append relation whose members all come in an order the keys
@@ -8922,7 +8971,7 @@ impl Builder<'_, '_> {
                     ord.extend(rest);
                     let g = crate::sql::paths::Gucs::read(self.ctx);
                     let merged_none = merged.is_none();
-                    let mut input_node = merged.unwrap_or_else(|| c.node.clone());
+                    let mut input_node = merged.or(sorted_tree).unwrap_or_else(|| c.node.clone());
                     if physical {
                         input_node.output = exact_out.clone();
                     }
