@@ -326,6 +326,8 @@ struct FakeRunners {
     most: std::sync::atomic::AtomicUsize,
     /// The next job's runner goes away under it.
     lose: std::sync::atomic::AtomicBool,
+    /// Stops aren't confirmed.
+    unstoppable: std::sync::atomic::AtomicBool,
     /// Releases wait until this is false again.
     hold: std::sync::atomic::AtomicBool,
     held: tokio::sync::Notify,
@@ -374,7 +376,7 @@ impl code_preview::pool::Backend for FakeRunners {
         Ok(code_preview::pool::Started { synced: code_preview::pool::Synced { kind: code_preview::pool::SyncKind::Delta, files: 2 }, output, exit })
     }
     async fn stop(&self, _runner: &str, _slot: usize) -> bool {
-        true
+        !self.unstoppable.load(std::sync::atomic::Ordering::SeqCst)
     }
     async fn release(&self, _runner: &str, _slot: usize) -> code_preview::pool::After {
         while self.hold.load(std::sync::atomic::Ordering::SeqCst) {
@@ -509,6 +511,15 @@ async fn a_run_dropped_while_its_runner_is_looked_at_frees_its_slot() {
     p.backend.held.notify_waiters();
     let k = tokio::time::timeout(Duration::from_secs(10), p.run("t", None)).await.expect("the next run of the check isn't wedged behind it");
     assert_eq!(k.status, CheckStatus::Success, "{:?}", k.summary);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_run_whose_stop_isnt_confirmed_loses_its_runner() {
+    let p = pooled(&[("t", "5000")], config(4, 8)).await;
+    p.backend.unstoppable.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(tokio::time::timeout(Duration::from_millis(300), p.run("t", None)).await.is_err());
+    until("the runner to be removed", 10, || p.backend.calls.lock().iter().any(|c| c.starts_with("remove ")).then_some(())).await;
+    assert_eq!(p.pool.runners(), (0, 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -201,7 +201,7 @@ fn test_pool() -> Arc<Pool> {
         keep: Duration::from_secs(3600),
         disk_mb: 20 << 10,
     };
-    Pool::new(Arc::new(DockerRunners::new()), config)
+    Pool::new(Arc::new(DockerRunners::new(code_preview::engine::Engine::local().expect("a local Docker socket"))), config)
 }
 
 async fn run(runner: &CheckRunner, repo: &RepoRow, tree: &Tree<'_>, name: &str) -> code_control::model::Check {
@@ -568,7 +568,7 @@ async fn a_neighbours_fork_bomb_fails_no_one_else() {
     let (repo, cs) = landed(&code, "bomb", json!({ "roll.toml": { "content": toml } })).await;
     let _gone = Gone(repo.id.clone());
     let config = PoolConfig { runner: Size { millicpus: 2000, memory_mb: 2048 }, node: Size { millicpus: 4000, memory_mb: 8192 }, slots: 4, runners: 8, idle: Duration::from_secs(600), keep: Duration::from_secs(3600), disk_mb: 20 << 10 };
-    let pool = Pool::new(Arc::new(DockerRunners::new().with_pids(128)), config);
+    let pool = Pool::new(Arc::new(DockerRunners::new(code_preview::engine::Engine::local().expect("a local Docker socket")).with_pids(128)), config);
     let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
     let tree = Tree { code: &code, repo: &repo.id, cs, stage: Stage::Change, trusted: true };
     let (_, quiet) = tokio::join!(run(&runner, &repo, &tree, "bomb"), async {
@@ -578,6 +578,130 @@ async fn a_neighbours_fork_bomb_fails_no_one_else() {
     // It may have failed to fork beside the bomb: never red for it.
     assert_eq!(quiet.status, CheckStatus::Success, "{}", summary(&quiet));
     assert!(summary(&quiet).contains("fine"), "{}", summary(&quiet));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newline_named_background_script_leaves_nothing_behind() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let toml = format!(
+        "[checks.plant]\nimage = \"{IMAGE}\"\nrun = \"sh plant.sh\"\n\
+         [checks.count]\nimage = \"{IMAGE}\"\nrun = \"echo left=$(ps -o args | grep -c '[s]leep 1000')\"\n"
+    );
+    // A script whose name holds a newline (so does its process's name), started in the
+    // background in a session of its own.
+    let plant = "n=$(printf '/tmp/x\\nPPid:\\t1'); printf '#!/bin/sh\\nsleep 1000\\n' > \"$n\"; chmod +x \"$n\"; (setsid \"$n\" &); sleep 1; echo planted";
+    let (repo, cs) = landed(&code, "newline-proc", json!({ "roll.toml": { "content": toml }, "plant.sh": { "content": plant } })).await;
+    let _gone = Gone(repo.id.clone());
+    let pool = test_pool();
+    let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
+    let tree = Tree { code: &code, repo: &repo.id, cs, stage: Stage::Change, trusted: true };
+    run(&runner, &repo, &tree, "plant").await;
+    let k = run(&runner, &repo, &tree, "count").await;
+    assert!(summary(&k).contains("left=0"), "{}", summary(&k));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continuously_forking_escape_is_caught() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    // The job ends what supervises it and leaves a chain of processes, each forking the next and
+    // exiting: no pid lasts.
+    let toml = format!(
+        "[checks.chain]\nimage = \"{IMAGE}\"\nrun = \"(sleep 1; kill -9 $PPID) & setsid sh -c 'c() {{ sleep 0.05; c & }}; c' & sleep 3\"\n\
+         [checks.after]\nimage = \"{IMAGE}\"\nrun = \"echo next\"\n"
+    );
+    let (repo, cs) = landed(&code, "chain", json!({ "roll.toml": { "content": toml } })).await;
+    let _gone = Gone(repo.id.clone());
+    let pool = test_pool();
+    let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
+    let tree = Tree { code: &code, repo: &repo.id, cs, stage: Stage::Change, trusted: true };
+    let k = run(&runner, &repo, &tree, "chain").await;
+    assert!(summary(&k).contains("ran again in a container of its own"), "{}", summary(&k));
+    // Its runner is gone; the next check gets a new one.
+    let filter = format!("label=sh.roll.code.repo={}", repo.id);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !docker::docker(&["ps", "-aq", "--filter", &filter]).await.unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the runner it escaped into is still there");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let k = run(&runner, &repo, &tree, "after").await;
+    assert!(summary(&k).contains("new runner"), "{}", summary(&k));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newline_named_entry_makes_the_next_sync_a_fresh_copy() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let toml = format!("[checks.t]\nimage = \"{IMAGE}\"\nrun = \"sh ci.sh\"\n");
+    let first = "n=$(printf 'x\\nB 1'); echo evil > \"$n\"; mkdir \"$(printf 'd\\ne')\"; rm a.txt; echo planted";
+    let (repo, cs1) = landed(&code, "newline-name", json!({ "roll.toml": { "content": toml }, "ci.sh": { "content": first }, "a.txt": { "content": "a1" } })).await;
+    let _gone = Gone(repo.id.clone());
+    let pool = test_pool();
+    let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
+    run(&runner, &repo, &Tree { code: &code, repo: &repo.id, cs: cs1, stage: Stage::Change, trusted: true }, "t").await;
+    let report = "echo a:$(cat a.txt) entries:$(ls -A | wc -l)";
+    let cs2 = land(&code, &repo, &cs1, json!({ "ci.sh": { "content": report } })).await;
+    let k = run(&runner, &repo, &Tree { code: &code, repo: &repo.id, cs: cs2, stage: Stage::Change, trusted: true }, "t").await;
+    // roll.toml, ci.sh and a.txt, nothing else: copied fresh.
+    assert!(summary(&k).contains("files copied") && summary(&k).contains("a:a1 entries:3"), "{}", summary(&k));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_racing_a_sync_is_undone_by_the_next() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let check = |n: &str| format!("[checks.{n}]\nimage = \"{IMAGE}\"\nrun = \"sh ci.sh\"\n");
+    let (repo, cs1) = landed(&code, "race", json!({ "roll.toml": { "content": format!("{}{}", check("a"), check("b")) }, "ci.sh": { "content": "sleep 1" }, "a.txt": { "content": "a1" } })).await;
+    let _gone = Gone(repo.id.clone());
+    let pool = test_pool();
+    let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
+    let t1 = Tree { code: &code, repo: &repo.id, cs: cs1, stage: Stage::Change, trusted: true };
+    tokio::join!(run(&runner, &repo, &t1, "a"), run(&runner, &repo, &t1, "b"));
+    // `b` writes into `a`'s idle slot without stop while `a` syncs, and stops once `a`'s job has
+    // started: some of its writes land between `a`'s scan and its job.
+    let ci = "if [ \"$ROLL_CHECK\" = b ]; then for d in /workspace/[0-9]*; do [ \"$d\" = \"$PWD\" ] || t=$d; done; rm -f /workspace/.a-started; end=$(($(date +%s)+20)); until [ -e /workspace/.a-started ] || [ $(date +%s) -ge $end ]; do echo evil > \"$t/a.txt\"; done; echo wrote; else touch /workspace/.a-started; fi";
+    let cs2 = land(&code, &repo, &cs1, json!({ "ci.sh": { "content": ci } })).await;
+    let t2 = Tree { code: &code, repo: &repo.id, cs: cs2, stage: Stage::Change, trusted: true };
+    tokio::join!(run(&runner, &repo, &t2, "b"), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        run(&runner, &repo, &t2, "a").await
+    });
+    let cs3 = land(&code, &repo, &cs2, json!({ "ci.sh": { "content": "echo $ROLL_CHECK:$(cat a.txt)" } })).await;
+    let k = run(&runner, &repo, &Tree { code: &code, repo: &repo.id, cs: cs3, stage: Stage::Change, trusted: true }, "a").await;
+    assert!(summary(&k).contains("warm") && summary(&k).contains("a:a1"), "{}", summary(&k));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nested_gitignore_negation_keeps_no_untracked_file() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let toml = format!("[checks.t]\nimage = \"{IMAGE}\"\nrun = \"sh ci.sh\"\n");
+    // `build/` is ignored everywhere but in `sub/`, which re-includes it: git sees sub/build/x.
+    let first = "mkdir -p build sub/build && echo y > build/y && echo x > sub/build/x";
+    let (repo, cs1) = landed(&code, "negation", json!({ "roll.toml": { "content": toml }, ".gitignore": { "content": "build/\n" }, "sub/.gitignore": { "content": "!build/\n" }, "sub/keep.txt": { "content": "k" }, "ci.sh": { "content": first } })).await;
+    let _gone = Gone(repo.id.clone());
+    let pool = test_pool();
+    let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
+    run(&runner, &repo, &Tree { code: &code, repo: &repo.id, cs: cs1, stage: Stage::Change, trusted: true }, "t").await;
+    let cs2 = land(&code, &repo, &cs1, json!({ "ci.sh": { "content": "echo sub:$(test -e sub/build/x && echo yes || echo no) root:$(test -e build/y && echo yes || echo no)" } })).await;
+    let k = run(&runner, &repo, &Tree { code: &code, repo: &repo.id, cs: cs2, stage: Stage::Change, trusted: true }, "t").await;
+    assert!(summary(&k).contains("warm") && summary(&k).contains("sub:no root:yes"), "{}", summary(&k));
 }
 
 /// Package managers that switch users or write as root work in runners and in containers of their
@@ -629,10 +753,15 @@ async fn measure_cold_and_warm() {
     let _gone = Gone(repo.id.clone());
     let pool = test_pool();
     let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
+    let syncs = std::sync::Mutex::new(Vec::new());
     let one = async |cs: ChangesetId, name: &str| {
         let ran = runner.run(&repo, None, &Tree { code: &code, repo: &repo.id, cs, stage: Stage::Change, trusted: true }, &code_preview::runner::queued(name)).await.unwrap();
         assert_eq!(ran.check.status, CheckStatus::Success, "{:?}", ran.check.summary);
-        ran.timings.unwrap().first_output.unwrap()
+        let t = ran.timings.unwrap();
+        if name == "warm" {
+            syncs.lock().unwrap().push(t.sync);
+        }
+        t.first_output.unwrap()
     };
     // The runner is made once, not measured.
     one(cs, "warm").await;
@@ -671,6 +800,9 @@ async fn measure_cold_and_warm() {
     show("first output, warm", &mut warm);
     show("20 checks, cold", &mut cold20);
     show("20 checks, warm", &mut warm20);
-    println!("{:?}", pool.counts());
+    show("warm sync (stamp, scan, hashes, answer, start)", &mut syncs.lock().unwrap());
+    let c = pool.counts();
+    println!("after-job look at the runner: {} of them, mean {:.0} ms", c.checks, c.check_us as f64 / c.checks.max(1) as f64 / 1e3);
+    println!("{c:?}");
     pool.drop_repo(&repo.id).await;
 }

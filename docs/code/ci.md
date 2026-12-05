@@ -48,9 +48,10 @@ Running a check in a slot:
    that starts the check.
 2. **Run.** The check runs as `sh -c <run>` in its slot. Its output streams into its summary.
 3. **Release.** Whatever the check left running is ended. Then, before the check's result
-   counts, a second exec reads the runner from the kernel's side (`/proc` and the cgroup's
-   counters). If a process runs outside every live check's tree, or the runner hit its memory or
-   process limit, the check may not be reported as it ended (see [Lost jobs](#lost-jobs)).
+   counts, the host freezes the runner and reads its processes and execs through the Engine API
+   (see [Trust](#trust)), and an exec reads the cgroup's counters. If a process runs outside every
+   live check's tree, or the runner hit its memory or process limit, the check may not be
+   reported as it ended (see [Lost jobs](#lost-jobs)).
 
 A check's summary says how it ran: `passed in 12.0s, warm, 3 files synced`. Possible notes:
 
@@ -88,14 +89,22 @@ first output (`code_control::Timings`).
   more output than a scan should have), or a directory on the way is a symlink or a file, the
   slot is emptied and copied fresh.
 
-How changes are found: **nothing a job can write is believed.** roll keeps each slot's
-changeset, the time its last sync ended, its prunes and its job's process on the host, never in
-the runner. It persists them under `<home>/code/runners` for a restarted node. Every sync starts
-with a scan, in the same exec, for what changed in the slot since that time, by ctime. A job
-can't set ctime back. So a job that edits a tracked file and backdates it, or writes into a
-neighbouring slot while it's idle, is caught by the next sync of that slot. The scan also lists
-every entry of each directory that changed, so a deleted tracked file shows up as missing.
-Ignored directories the repo doesn't track are skipped by later scans.
+How changes are found: **nothing a job can write is believed** (see [Trust](#trust) for where
+each rule lives). roll keeps each slot's changeset, the time its last sync started, and its
+prunes on the host. They are persisted under `<home>/code/runners` for a restarted node. Every
+sync runs in the job's own exec, before the job starts:
+
+1. It takes a new stamp first.
+2. It lists every entry of the slot with its ctime, which no job can set back.
+3. The host flags whatever changed since its own stamp from the last sync.
+4. Changed files the slot tracks are hashed in the runner and compared with the changeset's
+   bytes. A file that's byte for byte the same keeps its mtime, so builds stay incremental.
+5. Everything else that changed is written again or removed.
+
+This catches a job that edits a tracked file and backdates it, or writes into a neighbouring
+slot while it's idle, or a write that lands while a sync is running: the next sync of that slot
+sees it. Ignored directories the repo doesn't track are skipped by later scans, but only when no
+`.gitignore` in the tree re-includes anything (`!build`).
 
 A full copy is made in three cases:
 
@@ -114,32 +123,30 @@ leased only while it's read) or from the store's blobs.
 
 ## Trust
 
-- **Two stages.** A runner and its cache belong to one stage, and nothing crosses between them:
-  - `change`: a change's checks on its head, before anything decided it may land.
-  - `landing`: everything that decides or guards the default branch. That covers merge queue
-    batch tips, their baselines and bisects, post-merge runs on the default branch, and finding
-    the culprit of a red one.
+Each claim below names the one function that enforces it, so it can be checked there.
 
-  A landing runner and its cache are only ever written by trees the repo's own landing rules
-  admitted. A file a change's check left in `target/`, or put in the cache, can never make a
-  landing's check pass.
-- **Within a stage, writers share.** Checks of one key share ignored files, the cache, and the
-  runner while they run. So a repo's writers can influence each other's change-stage checks
-  through that shared state, the same way they can on any persistent CI runner (GitHub Actions'
-  caches give a branch's writers the same trust). Tracked files are always exactly the
-  changeset's. A check that must share nothing at all says `fresh = true`.
-- **Code from outside the repo** runs only after a writer's `approve-run`, one head at a time, as
-  before. That's a fork's pull request (`trusted: false`). Any tree holding such code always gets
-  a single-use container of its own: no runner, no cache, no tree anyone else uses. That covers
-  the fork's own head, and a merge queue batch, bisect step or baseline that includes it. The
-  caller says so on the tree it hands the runner (`code_control::Tree::trusted`); nothing infers
-  it.
-- **Secrets.** A check that names `secrets` shares runners only with checks of the same repo and
-  the same environment: the environment is part of the key. Values reach the check by name, in
-  the environment of the `docker exec` that starts it, never on a command line. They are masked
-  in its output.
-- **`fresh = true`.** A check that sets it gets a container of its own every run, as before
-  runners existed:
+**What runs where**
+
+- **Code from outside the repo never reaches a runner or a cache.** That's a fork's pull request
+  (`trusted: false`), run only after a writer's `approve-run`, one head at a time. A tree holding
+  such code always gets a single-use container with no cache. That covers the fork's own head,
+  and a merge queue batch, bisect step or baseline that includes it. The caller says so on the
+  tree (`code_control::Tree::trusted`); nothing infers it.
+  - Set in `Code::test_at` (`queue.rs`: `trusted(n)` over the batch's members) and in
+    `Service::check_change`.
+  - Obeyed in `CheckRunner::run` (`pooled` is `None` unless `tree.trusted`).
+- **Two stages share nothing.** A runner and its cache belong to one stage. Nothing a change's
+  check writes, in `target/` or in the cache, can reach what decides a landing.
+  - `change`: a change's checks on its head.
+  - `landing`: merge queue batch tips, their baselines and bisects, post-merge runs on the
+    default branch, and finding the culprit of a red one.
+  - Enforced by `pool::Key::stage` (part of the key in `Pool::step`) and by
+    `pool::docker::cache_volume` (the cache's name holds the stage).
+- **Within a stage, a repo's writers share.** Checks of one key share ignored files, the cache,
+  and the runner while they run. A repo's writers can therefore influence each other's
+  change-stage checks through that shared state, as on any persistent CI runner. Tracked files
+  are always exactly the changeset's (below). `fresh = true` shares nothing: `CheckRunner::run`
+  sends such a check to `CheckRunner::alone`.
 
   ```toml
   [checks.release]
@@ -148,21 +155,93 @@ leased only while it's read) or from the store's blobs.
   fresh = true
   ```
 
-- **Hardening.** Runners and roll CI's single-use check containers get:
-  - an init,
-  - no new privileges,
-  - a process limit,
-  - memory without swap and a CPU limit,
-  - gVisor's `runsc` when Docker has it (`ROLL_CODE_RUNNER_RUNTIME`),
-  - a bridge network of their own (`roll-code-checks`) with traffic between its containers off,
-  - only the capabilities a check needs. They keep `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`,
-    `SETUID`, `SETGID` and `KILL`: package managers running as root need them (`apt-get`
-    switches user, `apk` and `dpkg` `chown`). They drop the rest of Docker's default set, which
-    CI never needs: `NET_RAW`, `MKNOD`, `SYS_CHROOT`, `SETFCAP`, `SETPCAP`, `AUDIT_WRITE` and
-    `NET_BIND_SERVICE`.
+- **Secrets.** The roll secrets environment is part of a runner's key (`pool::Key::secrets`). A
+  check with secrets shares a runner only with checks of the same repo, stage, image and
+  environment. Values reach the check by name, in the environment of the `docker exec` that
+  starts it, never on a command line (`pool::docker::exec`, `--env NAME`). They are masked in its
+  output (`runner::mask`).
+- **The dependency cache is not per secrets environment.** It is per repo and stage
+  (`pool::docker::cache_volume`), so a check without secrets shares it with checks of the same
+  repo and stage that have them. That adds no exposure:
+  - A change-stage check's own `roll.toml` can already name any environment that isn't
+    protected, and get its values outright.
+  - Protected environments never reach checks at all (`SecretEnv::for_repo` refuses them).
 
-  `ROLL_CODE_RUNNER_CAPS` replaces the kept list (`none` keeps nothing). roll previews' seed runs
-  start through the same code with the flags they always had.
+  A check that must not share a cache with anything says `fresh = true`.
+
+**What "this slot is exactly the changeset" rests on**
+
+- **The host holds the slot's state, never the runner.** Changeset, stamp and prunes are in
+  `pool::docker::Slot`, persisted by `DockerRunners::persist` (one writer at a time, through its
+  own temporary file). Nothing is read back from a file in the container.
+- **The stamp is taken before anything is looked at.** It's the first thing the job's exec does
+  (`RUN` in `pool/docker.rs`). Whatever is written in the slot after that, by anyone, has a ctime
+  at least as new, and the next sync flags it (`sync::Scan::flag`). A sync that can't take its
+  stamp is refused before any job starts; only the second exec, a fresh copy, starts the job.
+- **The scan is read strictly on the host.** Every entry is listed with no filtering in the
+  runner (`RUN`: `find -print0 | xargs`). The listing comes in counted batches: kernel fields per
+  line, then the names ending in NUL. `sync::parse_scan` rejects all of the following, and the
+  slot is copied fresh:
+  - a count that doesn't match,
+  - a line that doesn't parse,
+  - a name with a control character (a newline included) or that isn't a plain relative path,
+  - a scan that failed or was cut off.
+- **A changed file is kept only when it's byte for byte the changeset's.** The runner hashes it
+  and the host compares the hash with the store's bytes (`sync::hash_candidates`, then
+  `sync::delta`'s `same`). Anything else that changed is written again or removed (`sync::delta`,
+  `sync::sort_untracked`).
+- **Name prunes only when nothing re-includes.** A directory name skipped everywhere
+  (`node_modules`) comes from the root `.gitignore`. It's dropped when any `.gitignore` in the
+  tree has a `!` (`sync::root_prunes`).
+- **Syncs never write outside their slot.** Every directory on the way is checked to be a real
+  directory before anything is removed or written (`Plan::set_checks`, `RUN`'s check list). Tar
+  entries replace what they overwrite.
+
+**What "this runner is clean" rests on**
+
+- **The host looks at every runner after every job, before the job's result counts.** It freezes
+  the runner (`docker pause`, a few milliseconds) and reads, through the Engine API, its processes
+  as host pid and parent pid only, plus each exec's host pid (`DockerRunners::verify`; the client
+  is `engine.rs`). A frozen runner can't fork or exit while it's read, so a process that forks
+  and exits continuously is still in the snapshot. Names never enter it.
+- **A process is accounted for only in two ways** (`pool::docker::strays`):
+  - it's the runner's own init or the shell under it, recorded when the runner started
+    (`DockerRunners::note_own`);
+  - it descends, by parent pid, from the exec of a job the host holds live (its token in the
+    exec's arguments), or of one of roll's own scripts.
+
+  Anything else — a process orphaned under the init, a parent not in the listing, a job's exec
+  still running after its end, an answer that doesn't parse as numbers — and the runner is lost.
+- **A lost runner takes its stage with it.** Every runner of that repo and stage is removed, and
+  their cache is dropped, since a stray may have written it (`Pool::drop_stage`). Their checks
+  end as lost and run again alone.
+- **The in-container kill is only the first try.** At a job's end, and on a timeout, its tree is
+  stopped and killed from inside, with parents read from `/proc/<pid>/status` (`TREE` in
+  `pool/docker.rs`). A kill that fails ends the job unclean (exit 214, no end line), and a
+  timeout's kill that isn't confirmed loses the runner. That holds on the normal path
+  (`Pool::run`) and when a caller drops a run (`Held::drop`). Neither makes a result count: only
+  `verify` does.
+
+**Hardening.** Runners and roll CI's single-use check containers get the following
+(`docker::Hardening::args`):
+
+- an init,
+- no new privileges,
+- a process limit,
+- memory without swap and a CPU limit,
+- gVisor's `runsc` when Docker has it (`ROLL_CODE_RUNNER_RUNTIME`),
+- a bridge network of their own (`roll-code-checks`) with traffic between its containers off,
+- only the capabilities a check needs:
+  - kept: `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `SETUID`, `SETGID` and `KILL`. Package
+    managers running as root need them: `apt-get` switches user, and `apk` and `dpkg` `chown`.
+  - dropped: the rest of Docker's default set, which CI never needs (`NET_RAW`, `MKNOD`,
+    `SYS_CHROOT`, `SETFCAP`, `SETPCAP`, `AUDIT_WRITE`, `NET_BIND_SERVICE`).
+
+`ROLL_CODE_RUNNER_CAPS` replaces the kept list (`none` keeps nothing). roll previews' seed runs
+and preview jobs start through the same code with the flags they always had (`Job::hardened`
+false).
+
+Warm runners need Docker's local socket. Without it, every check gets a container of its own.
 
 ## Lost jobs
 
@@ -210,7 +289,8 @@ in the tree is stopped first, until no new process appears, then killed.
   there (`Code::owns_repo`). When a node loses a repo, it removes the repo's runners.
 
 The pool exposes counters (`Pool::counts`: runners made, woken, slept, removed, lost jobs, warm
-starts, syncs by kind, files synced), as `Code::checkout_counts` does for work trees.
+starts, syncs by kind, files synced, after-job looks and their time), as `Code::checkout_counts`
+does for work trees.
 
 ## Limits and settings
 
