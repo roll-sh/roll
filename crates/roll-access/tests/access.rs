@@ -2081,10 +2081,13 @@ async fn audit_rows_reach_an_otlp_collector_with_its_sealed_header() {
     let days90 = 90 * 86_400_000;
     assert!(d.access.store.sweep_audit_chain_at(old + 10, days90, days90).unwrap());
 
-    // Taken only in part: never again (OTLP's rule), past it, and said so.
+    // Taken only in part: never again (OTLP's rule), past it, and said so. On the chain a batch is
+    // every committed row in `seq` order (the daemon's own rows too), with no wait to settle.
     assert_eq!(d.access.sweep_sinks().await.unwrap(), (1, 0));
+    let batch: Value = serde_json::from_slice(&got.lock().unwrap()[0].1).unwrap();
+    let n = batch["resourceLogs"][0]["scopeLogs"][0]["logRecords"].as_array().unwrap().len();
     let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/audit/sinks", None).await;
-    assert_eq!((list[0]["status"].as_str(), list[0]["error"].as_str()), (Some("partial"), Some("127.0.0.1 rejected 2 of 3 log records: over quota")), "{list}");
+    assert_eq!((list[0]["status"].as_str(), list[0]["error"].as_str()), (Some("partial"), Some(format!("127.0.0.1 rejected 2 of {n} log records: over quota").as_str())), "{list}");
     assert_eq!(d.access.sweep_sinks().await.unwrap(), (0, 0), "nothing twice");
     let (_, feed) = d.call(OPERATOR, Method::GET, "/v1/access/alerts?after=0", None).await;
     assert!(feed["events"].as_array().unwrap().iter().any(|e| e["kind"] == "sink_partial" && e["sink"] == id.as_str()), "{feed}");
@@ -2102,14 +2105,14 @@ async fn audit_rows_reach_an_otlp_collector_with_its_sealed_header() {
     assert_eq!(resource["scopeLogs"][0]["scope"]["name"], "roll.access");
     let records = resource["scopeLogs"][0]["logRecords"].as_array().unwrap();
     let attr = |r: &Value, k: &str| r["attributes"].as_array().unwrap().iter().find(|a| a["key"] == k).map(|a| a["value"].clone());
-    // Their places in the chain, in order (the daemon's own first row is before them; rows this
-    // test's own calls wrote may follow, once a slow run has let them settle).
+    // Their places in the chain, in order (the daemon's own rows among them).
     let seqs: Vec<i64> = records.iter().map(|r| attr(r, "seq").unwrap()["intValue"].as_str().unwrap().parse().unwrap()).collect();
     assert!(seqs.len() >= 3 && seqs.windows(2).all(|w| w[1] == w[0] + 1), "{logs}");
     assert!(records.iter().all(|r| attr(r, "hash").is_some() && attr(r, "args").is_none()), "{logs}");
-    assert_eq!((&records[0]["timeUnixNano"], &records[0]["body"]), (&json!((i128::from(old) * 1_000_000).to_string()), &json!({ "stringValue": "allow tool postgres_query (200)" })));
-    assert_eq!((attr(&records[0], "id"), attr(&records[0], "status")), (Some(json!({ "stringValue": "aud_000" })), Some(json!({ "intValue": "200" }))));
-    assert!(attr(&records[2], "digest").is_some(), "the digest is a record too: {}", records[2]);
+    let first = records.iter().find(|r| attr(r, "id") == Some(json!({ "stringValue": "aud_000" }))).unwrap();
+    assert_eq!((&first["timeUnixNano"], &first["body"]), (&json!((i128::from(old) * 1_000_000).to_string()), &json!({ "stringValue": "allow tool postgres_query (200)" })));
+    assert_eq!(attr(first, "status"), Some(json!({ "intValue": "200" })));
+    assert!(records.iter().any(|r| attr(r, "digest").is_some()), "the digest is a record too: {logs}");
 
     // A refused batch is held, with the collector's words, and the last partial is still said.
     let sink = || async { d.call(OPERATOR, Method::GET, "/v1/access/audit/sinks", None).await.1[0].clone() };
