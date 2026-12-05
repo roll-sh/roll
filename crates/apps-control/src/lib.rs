@@ -5473,8 +5473,11 @@ impl Apps {
     /// `change`, a change of several store calls (each through [`Apps::db`], here or in what it
     /// calls), with `p`'s entries: the first write any of them makes commits them. A change that
     /// wrote nothing (a statement that matched no row) has none.
+    ///
+    /// The change runs boxed: the scope wraps whole request paths (a hook's deploy), and in a
+    /// debug build their poll frames stacked under it overflow a worker's stack.
     pub(crate) async fn audit_scope<T>(self: &Arc<Self>, p: Arc<audit::Pending>, change: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-        AUDIT.scope(p, change).await
+        AUDIT.scope(p, Box::pin(change)).await
     }
 
     /// [`Apps::audit_scope`] for one entry: `change` commits it with its first write.
