@@ -186,8 +186,9 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
               <span className="font-mono text-[11px] text-subtle"> · asked {relative(a.created_at)} · expires {relative(a.expires_at)}</span>
             </p>
           ) : (
-            <p className="mt-1 font-mono text-[11px] text-subtle">
-              {a.method} {a.route} · asked {relative(a.created_at)} · expires {relative(a.expires_at)}
+            <p className="mt-1 font-mono text-[11px] [overflow-wrap:anywhere] text-subtle">
+              {a.method} {a.path}
+              {a.query ? `?${a.query}` : ""} · asked {relative(a.created_at)} · expires {relative(a.expires_at)}
             </p>
           )}
           {a.asked_because && !changed && !elevationRequest(a) && !accessRequest(a) && !a.flow && <AskedBecause a={a} />}

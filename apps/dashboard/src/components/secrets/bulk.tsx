@@ -82,7 +82,11 @@ export function BulkBar({ env, path, picked, onWrite, onDone, onClear, onNote }:
       if (!confirmed) {
         const there = new Set((await api.secrets(env.slug, dest).catch(() => [])).filter((s) => s.source.kind === "own" && s.type === "shared").map((s) => s.key));
         const clash = shared.filter((s) => there.has(s.key)).map((s) => s.key);
-        if (clash.length) return void setReplace(clash);
+        // Asked first: `false` keeps the form (and the selection) for "Replace and move".
+        if (clash.length) {
+          setReplace(clash);
+          return false;
+        }
       }
       const ops: Op[] = shared.map((s): Op => ({ op: "move", key: s.key, path, to: dest, if_version: s.version, replace: confirmed || undefined }));
       const what = `moved ${plural(shared.length, "key")} from ${path} to ${dest}`;

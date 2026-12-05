@@ -78,11 +78,13 @@ pub const BULK_EMAILS: usize = 20;
 
 /// Where a value sits in an MCP answer, or in roll's gateway envelope of one: the one rule for
 /// which strings are bytes (a picture's, a sound's, a resource's blob), never text. Only a
-/// content block's (`content[]`, the envelope's `blocks[]`: an `image` or `audio` block's `data`,
-/// the envelope's `upstream_data`, an embedded resource's `resource.blob`) and a resource's
-/// contents' (`contents[]`: `blob`, the envelope's `upstream_blob`). A key named `data` or `blob`
-/// anywhere else (structured content, arguments) is text: scanned, masked, shown to a hook and
-/// redacted like any other. Shared by this module, the gateway's hooks and its recordings.
+/// content block's (`content[]`, the envelope's `blocks[]`, a prompt's `messages[].content`: an
+/// `image` or `audio` block's `data`, the envelope's `upstream_data`, an embedded resource's
+/// `resource.blob`) and a resource's contents' (`contents[]`: `blob`, the envelope's
+/// `upstream_blob`). A key named `data` or `blob` anywhere else (structured content) is text:
+/// scanned, masked, shown to a hook and redacted like any other. A call's arguments aren't an
+/// answer: they're walked from [`At::Inside`], so no shape in them is ever taken for a block.
+/// Shared by this module, the gateway's hooks and its recordings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum At {
     /// The answer itself.
@@ -91,6 +93,12 @@ pub enum At {
     Blocks,
     /// The answer's `contents`.
     ContentsList,
+    /// A prompt's `messages`.
+    Messages,
+    /// One prompt message.
+    Message,
+    /// A prompt message's `content`: one content block (or a list of them).
+    MessageContent,
     /// One content block.
     Block,
     /// A resource's contents (an item of `contents`, or an embedded resource's `resource`).
@@ -105,7 +113,9 @@ impl At {
         match (self, key) {
             (At::Top, "content" | "blocks") => At::Blocks,
             (At::Top, "contents") => At::ContentsList,
-            (At::Block, "resource") => At::Contents,
+            (At::Top, "messages") => At::Messages,
+            (At::Message, "content") => At::MessageContent,
+            (At::Block | At::MessageContent, "resource") => At::Contents,
             _ => At::Inside,
         }
     }
@@ -113,8 +123,9 @@ impl At {
     /// Where an item sits, in an array here.
     pub fn item(self) -> At {
         match self {
-            At::Blocks => At::Block,
+            At::Blocks | At::MessageContent => At::Block,
             At::ContentsList => At::Contents,
+            At::Messages => At::Message,
             _ => At::Inside,
         }
     }
@@ -125,7 +136,7 @@ impl At {
             return false;
         }
         match self {
-            At::Block => matches!(o.get("type").and_then(Value::as_str), Some("image" | "audio")) && matches!(key, "data" | "upstream_data"),
+            At::Block | At::MessageContent => matches!(o.get("type").and_then(Value::as_str), Some("image" | "audio")) && matches!(key, "data" | "upstream_data"),
             At::Contents => matches!(key, "blob" | "upstream_blob"),
             _ => false,
         }
@@ -180,11 +191,17 @@ pub fn find(text: &str) -> Vec<Hit> {
     out
 }
 
-/// What `v`'s strings hold.
+/// What an answer's strings hold.
 pub fn scan(v: &Value) -> Findings {
+    scan_at(v, At::Top)
+}
+
+/// What `v`'s strings hold, `v` sitting `at` ([`At::Top`] for an answer, [`At::Inside`] for a
+/// call's arguments).
+pub fn scan_at(v: &Value, at: At) -> Findings {
     let mut f = Findings::default();
     let mut addresses = HashSet::new();
-    walk(v, At::Top, &mut |s| {
+    walk(v, at, &mut |s| {
         for h in find(s) {
             match h.kind {
                 Kind::Email => {
@@ -200,13 +217,18 @@ pub fn scan(v: &Value) -> Findings {
     f
 }
 
-/// `v` with every value of `kinds` that's a finding written as roll's words (emails only when
-/// they're in bulk), and what it held before.
+/// An answer with every value of `kinds` that's a finding written as roll's words (emails only
+/// when they're in bulk), and what it held before.
 pub fn mask(v: &mut Value, kinds: &[Kind]) -> Findings {
-    let found = scan(v);
+    mask_at(v, kinds, At::Top)
+}
+
+/// [`mask`] for `v` sitting `at` ([`At::Inside`] for a call's arguments).
+pub fn mask_at(v: &mut Value, kinds: &[Kind], at: At) -> Findings {
+    let found = scan_at(v, at);
     let masked: Vec<Kind> = kinds.iter().copied().filter(|k| found.counts.contains_key(k)).collect();
     if !masked.is_empty() {
-        walk_mut(v, At::Top, &mut |s| {
+        walk_mut(v, at, &mut |s| {
             let hits: Vec<Hit> = find(s).into_iter().filter(|h| masked.contains(&h.kind)).collect();
             if hits.is_empty() {
                 return;

@@ -21,6 +21,7 @@ const repo = (full: string, source: Repo["source"] = "native"): Repo => {
     required_checks: [],
     clone_url: `https://roll.test/${full}.git`,
     web_url: `https://roll.test/${full}`,
+    remote: null,
     github: null,
     import: null,
     languages: {},

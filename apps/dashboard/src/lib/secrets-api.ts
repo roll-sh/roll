@@ -145,9 +145,9 @@ export function secretsApi(project: string) {
     /** What deleting `env` would do: its secrets, the window, whether it needs a confirm or a change request, and what breaks. */
     environmentDeletion: (env: string) => req<EnvironmentDeletion>("GET", `${E(env)}/deletion`),
     /** `notify_url`: where opened change requests are announced (null stops it, absent keeps it). */
-    policy: (env: string, p: { protected: boolean; approvals?: number; approvers?: string[]; notify_url?: string | null }) => req<Environment>("PUT", `${E(env)}/policy`, p),
+    policy: (env: string, p: { protected: boolean; approvals?: number; approvers?: string[]; notify_url?: string | null; approval_ttl_days?: number | null; bypass?: string[] | null }) => req<Environment>("PUT", `${E(env)}/policy`, p),
     folderPolicies: (env: string) => req<FolderPolicy[]>("GET", `${E(env)}/folder-policies`),
-    setFolderPolicy: (env: string, path: string, p: { approvals?: number; approvers?: string[] } = {}) => req<FolderPolicy>("PUT", `${E(env)}/folder-policies${qs({ path })}`, p),
+    setFolderPolicy: (env: string, path: string, p: { approvals?: number; approvers?: string[]; approval_ttl_days?: number } = {}) => req<FolderPolicy>("PUT", `${E(env)}/folder-policies${qs({ path })}`, p),
     deleteFolderPolicy: (env: string, path: string) => req<null>("DELETE", `${E(env)}/folder-policies${qs({ path })}`),
     /** Destroys older versions' values of a key (all but the current one by default). */
     /** Binds a key to hosts (an admin's): its value then reaches placeholder-taking consumers only through roll's proxy, only in
@@ -244,6 +244,7 @@ export function secretsApi(project: string) {
     /** `bypassReason`: apply without its approvals (an admin's), audited with the reason. */
     apply: (env: string, id: string, bypassReason?: string) => req<ChangeRequest>("POST", `${E(env)}/requests/${enc(id)}/apply`, bypassReason === undefined ? {} : { bypass: true, reason: bypassReason }),
     close: (env: string, id: string) => req<ChangeRequest>("POST", `${E(env)}/requests/${enc(id)}/close`),
+    reopen: (env: string, id: string) => req<ChangeRequest>("POST", `${E(env)}/requests/${enc(id)}/reopen`),
 
     links: () => req<LinkTarget[]>("GET", `${P}/links`),
     leases: () => req<Lease[]>("GET", `${P}/leases`),

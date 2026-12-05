@@ -100,6 +100,11 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/owners/{owner}", get(get_owner).patch(update_owner))
         .route("/v1/code/owners/{owner}/tokens", post(create_token).get(list_tokens))
         .route("/v1/code/owners/{owner}/tokens/{id}", axum::routing::delete(revoke_token))
+        .route("/v1/code/owners/{owner}/hosts", get(list_host_connections).post(create_host_connection))
+        .route("/v1/code/owners/{owner}/hosts/{id}", axum::routing::delete(delete_host_connection))
+        .route("/v1/code/owners/{owner}/hosts/{id}/repos", get(host_connection_repos))
+        .route("/v1/code/hosts", get(host_kinds))
+        .route("/v1/code/hosts/hooks/{repo}", post(host_webhook).layer(axum::extract::DefaultBodyLimit::max(25 << 20)))
         .route("/v1/code/repos", get(list_repos).post(create_repo))
         .route("/v1/code/search", get(search_documents))
         .route("/v1/code/documents/{id}", get(get_document))
@@ -114,6 +119,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route(&repo("/blame/{rev}/{*path}"), get(blame))
         .route(&repo("/leaks"), get(scan_leaks))
         .route(&repo("/webhooks"), get(list_webhooks).post(create_webhook))
+        .route(&repo("/remote"), axum::routing::put(reconnect_repo))
         .route(&repo("/webhooks/{id}"), get(get_webhook).patch(update_webhook).delete(delete_webhook))
         .route(&repo("/webhooks/{id}/ping"), post(ping_webhook))
         .route(&repo("/webhooks/{id}/deliveries"), get(webhook_deliveries))
@@ -317,6 +323,40 @@ async fn revoke_token(State(code): S, caller: Caller, Path((owner, id)): Path<(S
     Ok(StatusCode::NO_CONTENT)
 }
 
+// ── hosts (docs/code/hosts.md) ──
+
+async fn host_kinds() -> Json<Value> {
+    Json(crate::hosts::kinds())
+}
+
+async fn list_host_connections(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result<Json<Value>> {
+    Ok(Json(code.host_connections(&caller, &owner)?))
+}
+
+async fn create_host_connection(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<crate::hosts::connections::Connection>)> {
+    Ok((StatusCode::CREATED, Json(code.create_host_connection(&caller, &owner, &b).await?)))
+}
+
+async fn delete_host_connection(State(code): S, caller: Caller, Path((owner, id)): Path<(String, String)>) -> Result<StatusCode> {
+    code.delete_host_connection(&caller, &owner, &id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn host_connection_repos(
+    State(code): S,
+    caller: Caller,
+    Path((owner, id)): Path<(String, String)>,
+    Q(q): Q<std::collections::HashMap<String, String>>,
+) -> Result<Json<Value>> {
+    Ok(Json(code.host_connection_repos(&caller, &owner, &id, &q).await?))
+}
+
+/// A host's webhook for one connected repo: verified with that repo's secret, not a roll token
+/// (Azure DevOps sends its own `Authorization`).
+async fn host_webhook(State(code): S, Path(repo): Path<String>, headers: axum::http::HeaderMap, body: axum::body::Bytes) -> Result<StatusCode> {
+    crate::hosts::inbox::webhook(code, repo, headers, body).await
+}
+
 // ── repos ──
 
 #[derive(Deserialize)]
@@ -350,6 +390,13 @@ async fn get_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(Str
 
 async fn update_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Body(b): Body) -> Result<Json<Repo>> {
     let r = code.update_repo(&caller, &owner, &repo, &b).await?;
+    Ok(Json(code.repo_view(&r).await?))
+}
+
+/// Connect a repo to its host again: another of the owner's connections (a rotated token, another
+/// account), or a plain remote's new login.
+async fn reconnect_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Body(b): Body) -> Result<Json<Repo>> {
+    let r = code.reconnect_repo(&caller, &owner, &repo, &b).await?;
     Ok(Json(code.repo_view(&r).await?))
 }
 

@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { ChangeStateIcon, ChecksSummary, SourceBadge } from "@/components/code/shared";
+import { ChangeStateIcon, ChecksSummary, changeOrigin, OriginBadge } from "@/components/code/shared";
 import { Link } from "@/components/link";
 import { changeHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
@@ -67,7 +67,7 @@ function Changes() {
                 <div className="min-w-0 flex-1">
                   <p className="flex items-center gap-2 text-[14px] font-medium">
                     <span className="truncate">{c.title}</span>
-                    {c.github_pr != null && <SourceBadge source={`github#${c.github_pr}`} url={null} />}
+                    {changeOrigin(c) && <OriginBadge origin={changeOrigin(c)!} />}
                   </p>
                   <p className="mt-0.5 truncate text-[12px] text-subtle">
                     <span className="font-mono">#{c.number}</span> · {c.author} · {c.state === "landed" ? "landed" : "updated"}{" "}

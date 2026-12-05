@@ -680,6 +680,7 @@ mod tests {
         app: axum::Router,
         id: String,
         other: String,
+        rt: Arc<Runtime>,
     }
 
     fn pair() -> Pair {
@@ -716,7 +717,7 @@ mod tests {
         let engine = Engine::new(crate::engine::Config { domain: "preview.test".into(), ..Default::default() }, store.clone(), ws, Arc::new(NoCode::default()), Vec::new(), rt.clone(), Arc::new(NoSecrets), Box::new(|| false));
         rt.attach(&engine);
         let app = crate::api::router(engine.clone()).layer(axum::middleware::from_fn_with_state(rt.clone(), crate::runtime::route));
-        Pair { _dir: dir, db, store, engine, app, id, other }
+        Pair { _dir: dir, db, store, engine, app, id, other, rt }
     }
 
     /// A team reviewer's note on its way to roll: the page's button sends it to the preview's own
@@ -729,7 +730,7 @@ mod tests {
     /// preview's visitor keeps or reads one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_note_waits_on_the_previews_host_until_roll_has_it() {
-        let Pair { _dir, db, store, engine, app, id, other } = pair();
+        let Pair { _dir, db, store, engine, app, id, other, .. } = pair();
         let host = "web-pr1-shop.preview.test";
         let own = format!("http://{host}");
         // (status, x-roll-outside, body)
@@ -841,7 +842,7 @@ mod tests {
     /// resolved; the preview's teardown takes what's left.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_notes_session_replay_is_kept_sealed_and_masked_for_its_readers() {
-        let Pair { _dir, db, store, engine, app, id, other } = pair();
+        let Pair { _dir, db, store, engine, app, id, other, .. } = pair();
         let host = "web-pr1-shop.preview.test";
         // (status, x-roll-outside, body)
         let send = |req: Request<axum::body::Body>| {
@@ -1005,6 +1006,101 @@ mod tests {
         assert!(matches!(&refused, Some((429, _))), "{refused:?}");
         store.remove(&id).unwrap();
         assert!(!store.claim_recording(&id, &waiting, "team", "rev_1").unwrap(), "gone with the preview");
+    }
+
+    /// A private preview's session replay shows its page's own pictures (its host answers the
+    /// player's frame nothing): roll lists the ones it shows when it keeps it, and serves each to
+    /// whoever reads the note, read through roll's own way in. Only those: never one a masked
+    /// region held (not even asked of the service), another host's, roll's own `/__roll/` paths,
+    /// what isn't an image or is past the cap; nobody who can't read the note gets one, and a
+    /// resolved note's are gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_private_previews_replay_shows_its_own_pictures_to_its_readers() {
+        let Pair { _dir, store, engine, app, id, rt, .. } = pair();
+        let _ = store.sealer.set(Arc::new(Hex));
+        let host = "web-pr1-shop.preview.test";
+        // The service: what roll asked of it, and a picture, a page or a big file by path.
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        rt.pretend_running(&id, "web", upstream.local_addr().unwrap());
+        let asked = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let seen = asked.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = upstream.accept().await else { return };
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let path = String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap_or("").to_string();
+                    seen.lock().push(path.clone());
+                    let (kind, body) = match path.as_str() {
+                        "/hero.png" => ("image/png", b"\x89PNG hero".to_vec()),
+                        "/photo-640.webp" => ("image/webp; charset=binary", b"RIFF photo 640".to_vec()),
+                        "/big.png" => ("image/png", vec![b'x'; crate::ports::FETCH_MAX + 1]),
+                        _ => ("text/html", b"<script>steal()</script>".to_vec()),
+                    };
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                });
+            }
+        });
+        let send = |req: Request<axum::body::Body>| {
+            let app = app.clone();
+            async move {
+                let r = app.oneshot(req).await.unwrap();
+                let (status, kind) = (r.status().as_u16(), r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string());
+                (status, kind, axum::body::to_bytes(r.into_body(), 4 << 20).await.unwrap().to_vec())
+            }
+        };
+        let as_who = |mut req: Request<axum::body::Body>, who: &str| {
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            req
+        };
+        // What the page showed: a picture by a relative URL, one picked from a `srcset` by its
+        // width, one in a masked region, another host's, roll's own path, a page that isn't a
+        // picture, and one past the cap (a masked region's own `style=`: `recording.rs`'s test).
+        let own = format!("http://{host}");
+        let recording = serde_json::json!({ "v": 1, "path": "/shop/item", "at": 1000, "events": [
+            { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [
+                { "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "body" },
+                { "i": 3, "p": 2, "n": "img", "a": { "src": "../hero.png#top" } },
+                { "i": 4, "p": 2, "n": "img", "a": { "src": "/photo-3840.webp", "srcset": "/photo-320.webp 320w, /photo-640.webp 640w, /photo-3840.webp 3840w", "data-roll-box": "600x400" } },
+                { "i": 5, "p": 2, "n": "div", "a": { "data-roll-mask": "" } },
+                { "i": 6, "p": 5, "n": "img", "a": { "src": "/secret.png" } },
+                { "i": 8, "p": 2, "n": "img", "a": { "src": "https://cdn.example/far.png" } },
+                { "i": 9, "p": 2, "n": "img", "a": { "src": "/__roll/snapshot" } },
+            ] },
+            { "k": "mut", "t": 500, "add": [{ "i": 10, "p": 2, "n": "img", "a": { "src": "/page" } }], "attr": [[3, "src", "/big.png"], [6, "src", "/secret-2.png"]] },
+        ] });
+        let token = {
+            let cookie = format!("roll_access_{id}={}; roll_own_{id}=aaaaaaaaaaaaaaaaaaaaaaaa", store.access(&id).unwrap().unwrap().token);
+            let (status, _, body) = send(Request::post(crate::runtime::RECORDING_PATH).header(header::HOST, host).header(header::ORIGIN, &own).header(header::COOKIE, cookie).body(axum::body::Body::from(recording.to_string())).unwrap()).await;
+            assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["recording"].as_str().unwrap().to_string()
+        };
+        assert!(store.claim_recording(&id, &token, "team", "rev_1").unwrap());
+        // The replay lists its own pictures, the masked region's and the others' not among them.
+        let (status, _, body) = send(as_who(Request::get(format!("/v1/previews/{id}/notes/rev_1/recording")).body(axum::body::Body::empty()).unwrap(), "ada")).await;
+        assert_eq!(status, 200);
+        let got: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let listed: Vec<String> = serde_json::from_value(got["recording"]["pictures"].clone()).unwrap();
+        assert_eq!(listed, [format!("{own}/hero.png"), format!("{own}/photo-640.webp"), format!("{own}/page"), format!("{own}/big.png")], "{got}");
+        let picture = |n: &str, who: &str| send(as_who(Request::get(format!("/v1/previews/{id}/notes/rev_1/recording/pictures/{n}")).body(axum::body::Body::empty()).unwrap(), who));
+        // Whoever reads the note gets each picture, as an image, from the private preview.
+        assert_eq!(picture("0", "ada").await, (200, "image/png".to_string(), b"\x89PNG hero".to_vec()));
+        assert_eq!(picture("1", "ada").await, (200, "image/webp".to_string(), b"RIFF photo 640".to_vec()));
+        // Never a page (a document, a script) nor what's past the cap, nor one it doesn't list.
+        assert_eq!(picture("2", "ada").await.0, 404);
+        assert_eq!(picture("3", "ada").await.0, 404);
+        assert_eq!(picture("4", "ada").await.0, 404);
+        assert_eq!(picture("-1", "ada").await.0, 404);
+        // Nobody who can't read the note.
+        assert_eq!(picture("0", "bob").await.0, 404);
+        let asked_for = asked.lock().clone();
+        assert!(asked_for.iter().all(|p| !p.contains("secret") && !p.contains("__roll") && !p.contains("3840")), "{asked_for:?}");
+        // Resolved, the note keeps no replay, nor its pictures.
+        engine.resolve_note(&id, "rev_1", "ada").await.unwrap();
+        assert_eq!(picture("0", "ada").await.0, 404);
     }
 
     /// The toolbar's Review: someone in through roll (here the link's cookie) gets the page's own

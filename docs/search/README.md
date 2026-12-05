@@ -1979,8 +1979,6 @@ on the watchdog's machine, are folded in):
 - the fleet front's HTTP/2 limits (#1514's LOW-1) and the audit follow-ups in item 36 (refused
   reads coalesced, rolld's in-process calls attributed, a failed forward recorded): #1656, on
   `fix/search-h2-limits-audit`, waits for the user's OK to finish it with a new agent;
-- Discover's Logs link from an app keys on the drain's `cluster` and `stream` fields once apps'
-  #1826 is on main (it matches the drain's host until then);
 - what cost that follows use (#1604) leaves: the price and any free tier (the user's call),
   whether merge CPU is billed (the user's call), a cap per person across their clusters;
 - what the actions (#1619) leave: health alerts' PagerDuty and email targets, `roll://`
@@ -3024,15 +3022,14 @@ deterministic (#396).
      its output into a search cluster ([../apps/README.md](../apps/README.md), "Log drains"). It
      opens Discover on the drain's `logs-roll.apps-<namespace>`, filtered to the service
      (`roll.service_id`), the environment and the deployment picked there, the last 15 minutes,
-     live (`components/apps/search-logs.tsx`, `appLogsHref`). A drain's answer doesn't name its
-     cluster yet, so it's the project's search cluster whose address has the drain's host; nothing
-     is asked of a cluster (a search would wake a sleeping one). With no such cluster, or several
-     sharing the node's address, the link goes to the search page instead. roll apps is adding the
-     drain's `cluster` and `stream` to its answer; the link will read those.
+     live (`components/apps/search-logs.tsx`, `appLogsHref`), on the cluster and data stream the
+     drains name (`cluster` and `stream` in roll apps' answer, #1826); nothing is asked of a
+     cluster (a search would wake a sleeping one). Drains into more than one cluster, or into one
+     no longer on the project's canvas, link to the search page instead; drains into more than one
+     stream read `logs-roll.apps-*`.
 
    Left for later: `roll search` commands for saved searches, Kibana's disabled and pinned pills,
-   Discover on several clusters at once, the drains' answer naming their cluster and stream (roll
-   apps'), and a histogram that follows Live. Smaller items from review round 2:
+   Discover on several clusters at once, and a histogram that follows Live. Smaller items from review round 2:
    - Saved search names still accept a few invisible characters (soft hyphen, Hangul fillers,
      U+180E, U+2800, variation selectors, the tag block): widen `saved.rs`'s `invisible`.
    - The number chart is one tab stop per bar, marked only by its fill. Make it one focusable

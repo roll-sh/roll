@@ -131,6 +131,7 @@ async fn runner_reports_success_failure_and_timeouts() {
         land_policy: LandPolicy::PostMerge,
         required_checks: Vec::new(),
         github: None,
+        remote: None,
         import: None,
         created_at: 0,
         updated_at: 0,

@@ -44,9 +44,21 @@ pub trait Apps: Send + Sync + 'static {
     /// A request to a service's environment through apps' waking proxy (`public::serve`), which
     /// wakes it and reaches a closed instance through apps' ingress.
     fn serve(&self, service: String, env: String, req: Request) -> BoxFuture<Response>;
-    /// The project roll apps keeps a live service in (`services.project`, as the gate reads it),
-    /// or `None` when there's no such service (deleted, or never one).
-    fn service_project(&self, service: String) -> BoxFuture<Option<String>>;
+    /// A live service as roll apps keeps it (its project is `services.project`, as the gate reads
+    /// it), or `None` when there's no such service (deleted, or never one).
+    fn service(&self, service: String) -> BoxFuture<Option<AppService>>;
+    /// The live services roll apps keeps in `project`, in its order, or why they couldn't be read.
+    fn services(&self, project: String) -> BoxFuture<Result<Vec<AppService>, String>>;
+}
+
+/// A roll apps service, as the gateway reads it for an upstream on one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppService {
+    pub id: String,
+    pub project: String,
+    pub name: String,
+    /// It serves HTTP (`run.type` `web`): a worker or a cron job has no endpoint to reach.
+    pub web: bool,
 }
 
 /// What a stdio upstream's bridge bearer is sealed to: its id, apart from its credential's.
