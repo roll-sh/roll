@@ -1770,8 +1770,8 @@ async fn a_queue_timeout_before_any_check_fails_the_batch() {
     a.code.start_queues().unwrap();
     let x = a.wait_change(&id(&x), "open").await;
     assert_eq!(x["queue"]["state"], "ejected");
-    assert_eq!(x["queue"]["error"], "failed the queue's checks: timeout", "{x}");
-    assert!(x["queue"]["output"].as_str().unwrap().contains("ran out before its checks finished"), "{x}");
+    assert_eq!(x["queue"]["error"], "failed the queue's checks: ci", "{x}");
+    assert!(x["queue"]["output"].as_str().unwrap().contains("timeout (1s) ran out before it ran"), "{x}");
     assert_eq!(a.code.head(&r).unwrap().map(|h| code_control::cs_id(&h)).as_deref(), Some(head.as_str()), "nothing landed");
 }
 
