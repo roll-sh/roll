@@ -2,9 +2,12 @@
 //! HTTPS URL that receives new audit rows in order, in batches of up to 200, signed as every roll
 //! webhook is (roll code's: `X-Roll-Signature-256: sha256=` hex HMAC of `"{timestamp}.{body}"`,
 //! `X-Roll-Timestamp`, `X-Roll-Delivery`, which stays the same when a batch is sent again), plus
-//! `X-Roll-Sink`. Each sink keeps a cursor (the
-//! last row's time and id); the sweeper claims a sink in a write before delivering, so no two nodes
-//! send one batch, and a failed batch is held and sent again 5 minutes later (or when the
+//! `X-Roll-Sink`. Each sink keeps a cursor: with the chain on (`ROLL_SECRET_KEY`), the last row's
+//! `seq`, which follows commit order with no gaps (it's taken under the chain's claim), so a row
+//! written late (after a database failover, or by a node whose clock lags) is still sent; without
+//! it, the last row's time and id, and only rows [`SETTLE_MS`] old go. The sweeper claims a sink in
+//! a write before delivering, on the database's clock, so no two nodes send one batch whatever
+//! their clocks say, and a failed batch is held and sent again 5 minutes later (or when the
 //! receiver's `Retry-After` says, on a 429 or 503), whatever the receiver answered: only an admin
 //! skips one (`skip_sink`, audited), never roll on its own. Rows hold no secrets (their arguments
 //! are redacted when they're written).
@@ -57,8 +60,9 @@ const BATCH: i64 = 200;
 /// How long a claim holds, and how long a failed delivery waits.
 const HOLD_MS: i64 = 2 * 60_000;
 const RETRY_MS: i64 = 5 * 60_000;
-/// How old an audit row is before a sink gets it: rows are written just after their request, so a
-/// cursor past a newer row must not skip an older one still being written.
+/// How old an audit row is before a sink gets it, when the log isn't chained (its cursor is then a
+/// time and id): rows are written just after their request, so a cursor past a newer row must not
+/// skip an older one still being written. A chained log's cursor is `seq`, which needs none.
 pub const SETTLE_MS: i64 = 30_000;
 const SINKS_MAX: i64 = 10;
 /// A collector's headers: how many, and their bytes all told (names and values).
@@ -77,6 +81,10 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     // The end of the batch a failure holds (what an admin's skip moves past).
     db.add_column("audit_sinks", "held_at", "INTEGER")?;
     db.add_column("audit_sinks", "held_id", "TEXT")?;
+    // With the chain on: the last `seq` sent, and the end of a held batch. NULL until a sink is on
+    // the chain (made before it, or while it was off): its first sweep with the chain on moves it.
+    db.add_column("audit_sinks", "cursor_seq", "INTEGER")?;
+    db.add_column("audit_sinks", "held_seq", "INTEGER")?;
     Ok(())
 }
 
@@ -396,17 +404,24 @@ impl Access {
             (Some(t.seal(&headers_binding(&id), &plain).map_err(Error::Internal)?), Some(names))
         };
         let kind = n.kind.as_str();
-        let now = code_sql::now_ms();
+        let now = self.store.db.now_ms()?;
         let cursor_at = if n.from_start { 0 } else { now };
+        let chained = self.store.chained();
         let sink = self.store.db.write(|c| {
             let count: i64 = c.query_row("SELECT COUNT(*) FROM audit_sinks", (), |r| r.get(0))?;
             if count >= SINKS_MAX {
                 return Err(Error::Conflict(format!("at most {SINKS_MAX} audit sinks")));
             }
+            // On the chain: from its start, or from its head as committed now.
+            let cursor_seq: Option<i64> = match (chained, n.from_start) {
+                (false, _) => None,
+                (true, true) => Some(0),
+                (true, false) => Some(c.query_row("SELECT COALESCE(MAX(seq), 0) FROM audit_head WHERE id = ?", [crate::audit_chain::CHAIN], |r| r.get(0))?),
+            };
             c.execute(
-                "INSERT INTO audit_sinks (id, url, secret, cursor_at, cursor_id, status, error, delivered_at, running_until, retry_at, created_at, created_by, kind, headers, header_names) \
-                 VALUES (?, ?, ?, ?, '', 'new', NULL, NULL, 0, 0, ?, ?, ?, ?, ?)",
-                params![id, url, sealed, cursor_at, now, created_by, kind, sealed_headers, names],
+                "INSERT INTO audit_sinks (id, url, secret, cursor_at, cursor_id, status, error, delivered_at, running_until, retry_at, created_at, created_by, kind, headers, header_names, cursor_seq) \
+                 VALUES (?, ?, ?, ?, '', 'new', NULL, NULL, 0, 0, ?, ?, ?, ?, ?, ?)",
+                params![id, url, sealed, cursor_at, now, created_by, kind, sealed_headers, names, cursor_seq],
             )?;
             Ok(c.query_row(&format!("SELECT {COLUMNS} FROM audit_sinks WHERE id = ?"), [&id], sink_row)?)
         })?;
@@ -422,21 +437,30 @@ impl Access {
     /// An admin's call: move a failed sink past the batch it holds, which the receiver never gets
     /// (rolld's gate audits who). Never roll's own. How many rows were skipped.
     pub fn skip_sink(&self, id: &str) -> Result<i64> {
-        let now = code_sql::now_ms();
+        let now = self.store.db.now_ms()?;
         self.store.db.write(|c| {
             use code_sql::OptionalExtension as _;
-            type Held = (String, String, i64, Option<i64>, Option<String>, i64, String);
+            type Held = (String, i64, Option<i64>, Option<String>, i64, String, Option<i64>, Option<i64>);
             let row: Option<Held> = c
-                .query_row("SELECT status, error, running_until, held_at, held_id, cursor_at, cursor_id FROM audit_sinks WHERE id = ?", [id], |r| {
-                    Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                .query_row("SELECT status, running_until, held_at, held_id, cursor_at, cursor_id, cursor_seq, held_seq FROM audit_sinks WHERE id = ?", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
                 })
                 .optional()?;
-            let Some((status, _, running_until, held_at, held_id, at, last)) = row else { return Err(Error::NotFound(format!("no audit sink {id}"))) };
+            let Some((status, running_until, held_at, held_id, at, last, cursor_seq, held_seq)) = row else { return Err(Error::NotFound(format!("no audit sink {id}"))) };
             let (Some(held_at), Some(held_id), "error") = (held_at, held_id, status.as_str()) else {
                 return Err(Error::Conflict("this sink holds no failed batch".into()));
             };
             if running_until > now {
                 return Err(Error::Conflict("this sink is sending its batch now: wait for the answer".into()));
+            }
+            // On the chain: past the held batch's last `seq`.
+            if let (Some(from), Some(to)) = (cursor_seq, held_seq) {
+                let skipped: i64 = c.query_row("SELECT COUNT(*) FROM audit WHERE seq > ? AND seq <= ?", params![from, to], |r| r.get(0))?;
+                c.execute(
+                    "UPDATE audit_sinks SET cursor_seq = ?, cursor_at = ?, cursor_id = ?, status = 'ok', error = NULL, held_at = NULL, held_id = NULL, held_seq = NULL, retry_at = 0 WHERE id = ? AND cursor_seq = ?",
+                    params![to, held_at, held_id, id, from],
+                )?;
+                return Ok(skipped);
             }
             let skipped: i64 = c.query_row(
                 "SELECT COUNT(*) FROM audit WHERE (at > ? OR (at = ? AND id > ?)) AND (at < ? OR (at = ? AND id <= ?))",
@@ -470,49 +494,41 @@ impl Access {
         Ok((ok, failed))
     }
 
-    /// Each due sink's next batch; whether one sent a full batch (more may be waiting).
+    /// Each due sink's next batch; whether one sent a full batch (more may be waiting). Claims and
+    /// waits are on the database's clock: one clock for every node, whatever theirs say.
     async fn sweep_round(self: &Arc<Self>) -> Result<(usize, usize, bool)> {
         let Some(t) = self.sinks.get().cloned() else { return Ok((0, 0, false)) };
-        let now = code_sql::now_ms();
-        let settled = now - SETTLE_MS;
         let me = self.clone();
-        type Due = (String, String, String, i64, String, String, Option<String>);
-        let due: Vec<Due> = blocking(move || {
-            Ok(me.store.db.read(|c| {
+        type Due = (String, String, String, i64, String, String, Option<String>, Option<i64>);
+        let (now, due): (i64, Vec<Due>) = blocking(move || {
+            let now = me.store.db.now_ms()?;
+            let due = me.store.db.read(|c| {
                 c.query(
-                    "SELECT id, url, secret, cursor_at, cursor_id, kind, headers FROM audit_sinks WHERE running_until <= ? AND retry_at <= ? ORDER BY created_at LIMIT 100",
+                    "SELECT id, url, secret, cursor_at, cursor_id, kind, headers, cursor_seq FROM audit_sinks WHERE running_until <= ? AND retry_at <= ? ORDER BY created_at LIMIT 100",
                     params![now, now],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
                 )
-            })?)
+            })?;
+            Ok((now, due))
         })
         .await?;
+        let chained = self.store.chained();
         let (mut ok, mut failed, mut more) = (0, 0, false);
-        for (id, url, sealed, at, last, kind, sealed_headers) in due {
+        for (id, url, sealed, at, last, kind, sealed_headers, cursor_seq) in due {
             let hold = now + HOLD_MS;
             // Its batch, and a claim on it: a node that claimed it first (or moved its cursor) wins.
             let (me, id2, last2) = (self.clone(), id.clone(), last.clone());
-            let batch: Option<Vec<ChainRow>> = blocking(move || {
-                let rows = me.store.db.read(|c| {
-                    c.query(
-                        &format!("SELECT {AUDIT_COLUMNS}, {CHAIN_COLUMNS} FROM audit WHERE (at > ? OR (at = ? AND id > ?)) AND at <= ? ORDER BY at, id LIMIT ?"),
-                        params![at, at, last2, settled, BATCH],
-                        chain_row,
-                    )
-                })?;
-                if rows.is_empty() {
-                    return Ok(None);
+            let next: Next = blocking(move || me.next_batch(&id2, chained, cursor_seq, (at, &last2), now, hold)).await?;
+            let rows = match next {
+                Next::Rows(rows) => rows,
+                Next::OntoChain => {
+                    more = true;
+                    continue;
                 }
-                let claimed = me.store.db.write(|c| {
-                    Ok::<_, Error>(c.execute(
-                        "UPDATE audit_sinks SET running_until = ? WHERE id = ? AND running_until <= ? AND cursor_at = ? AND cursor_id = ?",
-                        params![hold, id2, now, at, last2],
-                    )?)
-                })?;
-                Ok((claimed == 1).then_some(rows))
-            })
-            .await?;
-            let Some(rows) = batch else { continue };
+                Next::Nothing => continue,
+            };
+            // On the chain, where the batch ends: the cursor after it.
+            let end_seq = if cursor_seq.is_some() && chained { rows.last().and_then(|r| r.seq) } else { None };
             let full = rows.len() as i64 == BATCH;
             let (end_at, end_id) = rows.last().map(|r| (r.event.at, r.event.id.clone())).unwrap_or((at, last));
             let otlp = SinkKind::parse(&kind) == SinkKind::Otlp;
@@ -569,26 +585,27 @@ impl Access {
                 Outcome::Taken(partial) => Ok(partial.as_ref().map(|(n, why)| (*n, why.chars().take(300).collect::<String>()))),
                 Outcome::Held(why, wait) => Err((why.chars().take(300).collect::<String>(), wait.unwrap_or(RETRY_MS))),
             };
-            let end = (end_at, end_id.clone());
+            let end = (end_at, end_id.clone(), end_seq);
             blocking(move || {
-                let done = code_sql::now_ms();
+                let done = me.store.db.now_ms()?;
                 me.store.db.write(|c| {
                     match &row {
-                        // Taken whole: past it, and a last partial is over.
+                        // Taken whole: past it, and a last partial is over. A cursor off the chain
+                        // has no `seq` (it moves onto the chain again when the chain is on).
                         Ok(None) => c.execute(
-                            "UPDATE audit_sinks SET cursor_at = ?, cursor_id = ?, status = 'ok', error = NULL, delivered_at = ?, running_until = 0, retry_at = 0, \
-                             last_partial_at = NULL, last_partial_rejected = NULL, held_at = NULL, held_id = NULL WHERE id = ? AND running_until = ?",
-                            params![end.0, end.1, done, id2, hold],
+                            "UPDATE audit_sinks SET cursor_at = ?, cursor_id = ?, cursor_seq = ?, status = 'ok', error = NULL, delivered_at = ?, running_until = 0, retry_at = 0, \
+                             last_partial_at = NULL, last_partial_rejected = NULL, held_at = NULL, held_id = NULL, held_seq = NULL WHERE id = ? AND running_until = ?",
+                            params![end.0, end.1, end.2, done, id2, hold],
                         )?,
                         // Taken in part: past it too, and kept until a batch is taken whole.
                         Ok(Some((n, why))) => c.execute(
-                            "UPDATE audit_sinks SET cursor_at = ?, cursor_id = ?, status = 'partial', error = ?, delivered_at = ?, running_until = 0, retry_at = 0, \
-                             last_partial_at = ?, last_partial_rejected = ?, held_at = NULL, held_id = NULL WHERE id = ? AND running_until = ?",
-                            params![end.0, end.1, why, done, done, n, id2, hold],
+                            "UPDATE audit_sinks SET cursor_at = ?, cursor_id = ?, cursor_seq = ?, status = 'partial', error = ?, delivered_at = ?, running_until = 0, retry_at = 0, \
+                             last_partial_at = ?, last_partial_rejected = ?, held_at = NULL, held_id = NULL, held_seq = NULL WHERE id = ? AND running_until = ?",
+                            params![end.0, end.1, end.2, why, done, done, n, id2, hold],
                         )?,
                         Err((why, wait)) => c.execute(
-                            "UPDATE audit_sinks SET status = 'error', error = ?, running_until = 0, retry_at = ?, held_at = ?, held_id = ? WHERE id = ? AND running_until = ?",
-                            params![why, done + wait, end.0, end.1, id2, hold],
+                            "UPDATE audit_sinks SET status = 'error', error = ?, running_until = 0, retry_at = ?, held_at = ?, held_id = ?, held_seq = ? WHERE id = ? AND running_until = ?",
+                            params![why, done + wait, end.0, end.1, end.2, id2, hold],
                         )?,
                     };
                     Ok::<_, Error>(())
@@ -618,4 +635,61 @@ impl Access {
         }
         Ok((ok, failed, more))
     }
+
+    /// A sink's next batch, claimed until `hold` (on the database's clock). On the chain
+    /// (`cursor_seq`): the rows after it in `seq` order, which is commit order with no gaps, so
+    /// nothing written late is passed. Off it: the rows after its time and id that are
+    /// [`SETTLE_MS`] old. A sink made before the chain was on sends the unchained rows it hasn't
+    /// yet, then moves onto the chain ([`Next::OntoChain`]).
+    fn next_batch(&self, id: &str, chained: bool, cursor_seq: Option<i64>, (at, last): (i64, &str), now: i64, hold: i64) -> Result<Next> {
+        let db = &self.store.db;
+        let rows = match (chained, cursor_seq) {
+            (true, Some(seq)) => db.read(|c| c.query(&format!("SELECT {AUDIT_COLUMNS}, {CHAIN_COLUMNS} FROM audit WHERE seq > ? ORDER BY seq LIMIT ?"), params![seq, BATCH], chain_row))?,
+            _ => {
+                let unchained = if chained { " AND seq IS NULL" } else { "" };
+                db.read(|c| {
+                    c.query(
+                        &format!("SELECT {AUDIT_COLUMNS}, {CHAIN_COLUMNS} FROM audit WHERE (at > ? OR (at = ? AND id > ?)) AND at <= ?{unchained} ORDER BY at, id LIMIT ?"),
+                        params![at, at, last, now - SETTLE_MS, BATCH],
+                        chain_row,
+                    )
+                })?
+            }
+        };
+        if rows.is_empty() {
+            if !chained || cursor_seq.is_some() {
+                return Ok(Next::Nothing);
+            }
+            // Onto the chain, once every unchained row past the old cursor went (one still
+            // settling waits): just before its first chained row past the old cursor (rows sent
+            // already that sorted after a late one may go again, never one lost), else at its head.
+            let moved = db.write(|c| {
+                Ok::<_, Error>(c.execute(
+                    "UPDATE audit_sinks SET cursor_seq = COALESCE((SELECT MIN(seq) - 1 FROM audit WHERE seq IS NOT NULL AND (at > ? OR (at = ? AND id > ?))), \
+                     (SELECT MAX(seq) FROM audit_head WHERE id = ?), 0) WHERE id = ? AND cursor_seq IS NULL AND cursor_at = ? AND cursor_id = ? \
+                     AND NOT EXISTS (SELECT 1 FROM audit WHERE seq IS NULL AND (at > ? OR (at = ? AND id > ?)))",
+                    params![at, at, last, crate::audit_chain::CHAIN, id, at, last, at, at, last],
+                )?)
+            })?;
+            return Ok(if moved == 1 { Next::OntoChain } else { Next::Nothing });
+        }
+        let claimed = db.write(|c| {
+            Ok::<_, Error>(match cursor_seq.filter(|_| chained) {
+                Some(seq) => c.execute("UPDATE audit_sinks SET running_until = ? WHERE id = ? AND running_until <= ? AND cursor_seq = ?", params![hold, id, now, seq])?,
+                None => c.execute(
+                    "UPDATE audit_sinks SET running_until = ? WHERE id = ? AND running_until <= ? AND cursor_at = ? AND cursor_id = ?",
+                    params![hold, id, now, at, last],
+                )?,
+            })
+        })?;
+        Ok(if claimed == 1 { Next::Rows(rows) } else { Next::Nothing })
+    }
+}
+
+/// What a sink sends next ([`Access::next_batch`]).
+enum Next {
+    Rows(Vec<ChainRow>),
+    /// Its cursor just moved onto the chain: its rows come next round.
+    OntoChain,
+    Nothing,
 }
