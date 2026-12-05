@@ -309,6 +309,9 @@ GET  /v1/code/repos/{owner}/{repo}/queue → Queue          readable by whoever 
 POST /v1/code/repos/{owner}/{repo}/queue/pause → Queue    writers; the batch being tested finishes
 POST /v1/code/repos/{owner}/{repo}/queue/resume → Queue
 GET  /v1/code/repos/{owner}/{repo}/audit → AuditEntry[]   writers; newest first, 200 at most
+POST /v1/code/repos/{owner}/{repo}/ci/reset → {repo, reset: true}
+                                                         managers (not agent tokens); throws away what roll CI
+                                                         keeps for the repo (docs/code/ci.md); audited `ci_reset`
 
 Queue = {repo /* full name */, policy: "post_merge" | "queue",
          state: "idle" | "paused" | "testing" | "bisecting" | "landing", paused: bool,

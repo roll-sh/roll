@@ -1610,6 +1610,8 @@ export function createCodeApi(
     dequeue: (id: string) => call<Change>("DELETE", `${ch(id)}/enqueue`),
     queue: (repo: string) => call<Queue>("GET", `${rp(repo)}/queue`),
     pauseQueue: (repo: string) => call<Queue>("POST", `${rp(repo)}/queue/pause`),
+    /** Throw away what roll CI keeps for the repo (its build outputs and caches): managers only. */
+    resetCi: (repo: string) => call<{ repo: string; reset: boolean }>("POST", `${rp(repo)}/ci/reset`),
     resumeQueue: (repo: string) => call<Queue>("POST", `${rp(repo)}/queue/resume`),
     audit: (repo: string) => call<AuditEntry[]>("GET", `${rp(repo)}/audit`),
     closeChange: (id: string) => call<Change>("POST", `${ch(id)}/close`),

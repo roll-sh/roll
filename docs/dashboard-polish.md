@@ -539,10 +539,13 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The next sweep and axe pass** once more threads land (`review-1203/sweep.mjs` and `a11y.mjs`,
-   both now over a search cluster's tabs; `axe-console.mjs` for the console's suggestions open;
+1. **The project canvas's Base UI**: 113 KiB of the canvas's 1,009 (its menus, the Inspector's
+   More menu, the dock's popovers and its sheets' dialogs). Which of them the canvas shows before
+   any click, and whether the rest can load on first open as the shell's dialogs do now.
+2. **The next sweep and axe pass** once more threads land (`review-1203/sweep.mjs` and `a11y.mjs`,
+   both over a search cluster's tabs; `axe-console.mjs` for the console's suggestions open;
    `axe-open.mjs` for ⌘K open, both schemes, desktop and phone), then by hand what they changed.
-2. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
    the three marks shown are 5 of it, and the file is generated), `hosts.ts` on Home (4.6, for
@@ -714,6 +717,32 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   hints; in light mode on a phone the Recent label and a suggestion pill over the page did too.
   Hints and the label are `text-muted`, the pills sit on the panel like the list. Clean in all
   eight runs after.
+- The sweep at 21:05 (after secrets' #1969 and apps' #1958): every page clean at both widths. Their
+  dashboard parts read right by hand (a sync's sensitive keys as a Health finding; a deployment
+  whose link credential is ending, with Redeploy). Home's "Secrets to fix" printed findings by
+  their ids ("exposed: also in development", and now `sync_holds_sensitive`); it says what Health
+  calls them ("Exposed", then the detail), from `lib/secrets-issues.ts`, a `Record` over every
+  issue, so a new one without a name doesn't compile. The hooks-order check timed out at load 50
+  parsing 400 files; it parses only files a top-level function could fail in (none today).
+- Home's first load after #1977 was 856 KiB (300 gzipped), and `@base-ui/react` the largest part
+  of what it loaded beyond the entry (79 KiB minified, the floating layer under it 13 more). Two
+  modules brought it: the shell's dialog (⌘K, a confirmation, signing in again, the keys list:
+  always mounted, closed) and Home's Connect an agent popover. The shell's dialogs load on their
+  first opening or once the page is idle (`components/lazy-dialogs.tsx`, `useKept` its own
+  `agents/ui/kept.ts`); Connect an agent is the same button until its popup's code is there
+  (`connect-agent-popover.tsx`), a press opens it as it arrives and keyboard focus moves onto it.
+  Home: 856 KiB (300 gzipped) became 734 (255); Storage 864 (299) became 790 (274), and every page
+  without dialogs of its own the same. `conventions.test.ts` fails a Base UI import the shell or
+  Home reaches, proved on the old ⌘K wiring. Driven on a production build (vite's dev server at
+  load 50 was too slow to time): ⌘K at once, `?`, Escape, Connect an agent pressed while its code
+  was held back 1.5 s (it opens as it arrives), by keyboard (focus kept; Enter opens).
+- The entry every page loads, by source (431 KiB after this): React DOM 202 KiB, TanStack Router
+  75, seroval (the server's data for hydration) 23, React 8; roll's own about 40, of which the
+  brand package was 16: the Horizon mark took `resolveColor` from the globe's engine, and
+  `@roll/brand` declared no `sideEffects`, so the dot field and the globe came with the barrel.
+  `resolveColor` is `packages/brand/src/color.ts` and the package is side-effect free: brand on
+  every page 16 KiB became 6.8, the entry 440 KiB (142 gzipped) became 431 (139), Home 734 (256)
+  became 729 (254). The marks, the globe on sign-in and the not-found page render as before.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who

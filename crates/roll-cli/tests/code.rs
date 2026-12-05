@@ -418,6 +418,7 @@ async fn merge_queue_commands() {
 
     // Pause and resume print the queue.
     assert!(e.ok(&["code", "queue", "pause", "acme/api"]).await.contains("paused"));
+    assert_eq!(e.ok(&["code", "ci", "reset", "acme/api"]).await.trim(), "reset what CI keeps for acme/api");
     let v = e.json(&["code", "queue", "resume", "acme/api"]).await;
     assert_eq!(v["paused"], false);
 

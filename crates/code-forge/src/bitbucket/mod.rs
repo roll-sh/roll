@@ -432,10 +432,12 @@ impl Forge for Client {
     /// An approval or a request for changes, each one per person; `Comment` takes back both.
     /// Each participant's verdict now, from the pull request itself (`participants`: one approval
     /// and one request for changes per person, the whole list in the one answer). It names no
-    /// head: the caller knows it from the verdict's event.
+    /// head: the caller knows it from the verdict's event. More verdicts than roll reads is
+    /// [`ForgeError::TooMany`], never the first of them: the caller takes a read for the whole
+    /// list, and dismisses what it doesn't name.
     async fn reviews(&self, repo: &RepoPath, number: u64) -> Result<Vec<crate::event::ReviewDraft>> {
         let pr: PullRequest = self.get(self.repo_url(repo, &["pullrequests", &number.to_string()])?).await?;
-        Ok(pr
+        let verdicts: Vec<crate::event::ReviewDraft> = pr
             .participants
             .iter()
             .filter_map(|p| {
@@ -457,8 +459,12 @@ impl Forge for Client {
                     url: pr.links.html(),
                 })
             })
-            .take(crate::MAX_PAGE)
-            .collect())
+            .take(crate::MAX_PAGE + 1)
+            .collect();
+        if verdicts.len() > crate::MAX_PAGE {
+            return Err(ForgeError::TooMany(format!("more than {} people's verdicts", crate::MAX_PAGE)));
+        }
+        Ok(verdicts)
     }
 
     async fn set_verdict(&self, repo: &RepoPath, number: u64, _head: &str, verdict: Verdict, _body: &crate::body::Body) -> Result<bool> {

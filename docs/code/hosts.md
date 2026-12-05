@@ -84,7 +84,11 @@ host can do it. The table below says what each host can't.
   made roll's as a whole (one per merge request at a time): every person's verdict in it applied,
   and any verdict from the host it doesn't list dismissed (a review deleted on the host stops
   deciding at the next read). A person's dismissal in roll stands until their verdict on the host
-  changes. A verdict decides only when its author can push. Anyone else's approval is kept as a
+  changes: one taken back there and given again is a new verdict (a read that no longer lists it
+  retires it; and where the host keeps one state per person, so the two read the same, the event
+  saying they asked for changes again does: the only use of an event's verdict, and it can only
+  add a block). More verdicts than roll reads on one merge request is "unknown", never the first
+  of them. A verdict decides only when its author can push. Anyone else's approval is kept as a
   comment. A verdict is of the head the host says it reviewed (Gitea names one per review);
   elsewhere, of the head its event named, else of the head roll last recorded for that person's
   verdict (which errs towards stale), else, for a request for changes, the change's head. One of an

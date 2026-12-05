@@ -305,9 +305,13 @@ async fn participants_verdicts_are_read_from_the_pull_request() {
         { "user": { "uuid": "{b}" }, "approved": false, "state": "changes_requested" },
         { "user": { "uuid": "{c}" }, "approved": false, "state": null }
     ]);
-    m.on("GET", "/repositories/acme/widgets/pullrequests/9", 200, pr);
+    m.on("GET", "/repositories/acme/widgets/pullrequests/9", 200, pr.clone());
     let now = c.reviews(&repo(), 9).await.unwrap();
     assert_eq!(now.iter().map(|d| (d.id.as_str(), d.verdict)).collect::<Vec<_>>(), [("verdict:{a}", Verdict::Approve), ("verdict:{b}", Verdict::RequestChanges)]);
+    // More verdicts than roll reads: too many, never the first hundred taken for all of them.
+    pr["participants"] = (0..=code_forge::MAX_PAGE).map(|n| json!({ "user": { "uuid": format!("{{u{n}}}") }, "approved": false, "state": "changes_requested" })).collect();
+    m.on("GET", "/repositories/acme/widgets/pullrequests/9", 200, pr);
+    assert!(matches!(c.reviews(&repo(), 9).await, Err(code_forge::ForgeError::TooMany(_))));
 }
 
 #[tokio::test]

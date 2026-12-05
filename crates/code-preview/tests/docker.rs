@@ -346,8 +346,13 @@ impl Drop for Ci {
 }
 
 fn ci() -> Ci {
+    ci_with(|_| {})
+}
+
+fn ci_with(tune: impl FnOnce(&mut PoolConfig)) -> Ci {
     let prefix = format!("roll-ci-test-{}", docker::random_suffix());
-    let config = PoolConfig { node: Size { millicpus: 4000, memory_mb: 8192 }, disk_mb: 20 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10 };
+    let mut config = PoolConfig { node: Size { millicpus: 4000, memory_mb: 8192 }, disk_mb: 20 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000 };
+    tune(&mut config);
     let pool = Pool::new(DockerBackend::with_prefix(Engine::local().expect("a local Docker socket"), &prefix), config);
     Ci { runner: CheckRunner::pooled(Arc::new(docker::Docker), pool.clone()), pool, prefix }
 }
@@ -663,6 +668,31 @@ async fn renamed_directories_promote_exactly_the_heads_tracked_files() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_landed_revert_starts_the_blessed_state_again() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let mut tree = files();
+    let (repo, cs0) = landed(&code, "reverted", Value::Object(tree.clone())).await;
+    let c = ci();
+    run_at(&c, &code, &repo, cs0, Stage::Landing, true, "t").await;
+    c.pool.settled().await;
+    assert_eq!(c.pool.counts().promoted, 1);
+    // A revert lands, in roll's own words (`Code::revert`): whatever the state carries may be the
+    // reverted change's (a cache entry, an output), so the next run starts from the head's tree.
+    let msg = format!("Revert \"more\"\n\nThis reverts {} (git 0000).\n", code_control::cs_id(&cs0));
+    let w = json!({ "message": msg, "base": code_control::cs_id(&cs0), "files": { "docs/b.md": { "content": "b\n" } } });
+    let l = code.land_api(&repo, &Caller::Admin, &serde_json::from_value(w).unwrap(), None, false).await.unwrap();
+    let cs1 = code.store.resolve_or_404(&repo.id, l["changeset"].as_str().unwrap()).unwrap();
+    tree.insert("docs/b.md".into(), json!({ "content": "b\n" }));
+    let k = run_at(&c, &code, &repo, cs1, Stage::Change, true, "t").await;
+    assert_eq!(seen(&k), clean(&tree, &[]), "{}", summary(&k));
+    assert_eq!(c.pool.counts().reverted, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_sparse_file_past_the_bound_isnt_promoted() {
     let _serial = SERIAL.lock().await;
     if !docker_or_skip().await {
@@ -680,7 +710,27 @@ async fn a_sparse_file_past_the_bound_isnt_promoted() {
     assert_eq!((c.pool.counts().promoted, c.pool.counts().too_big), (0, 1));
     let k = run_at(&c, &code, &repo, cs, Stage::Change, true, "t").await;
     assert!(!summary(&k).contains("\nbig"), "{}", summary(&k));
+    c.pool.settled().await;
     assert_eq!(runs_left(&c).await, "");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cache_of_too_many_entries_isnt_promoted() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let toml = format!("[checks.t]\nimage = \"{IMAGE}\"\nrun = \"ls /roll-cache | wc -l; for i in $(seq 1 300); do : > /roll-cache/e$i; done\"\n");
+    let (repo, cs) = landed(&code, "entries", json!({ "roll.toml": { "content": toml } })).await;
+    // Empty files: no bytes to speak of, but every one an inode.
+    let c = ci_with(|c| c.promote_max_entries = 200);
+    let k = run_at(&c, &code, &repo, cs, Stage::Landing, true, "t").await;
+    assert!(summary(&k).contains("not kept for the next runs: what it wrote (") && summary(&k).contains("entries) is past ROLL_CODE_RUNNER_PROMOTE_MAX_ENTRIES (200)"), "{}", summary(&k));
+    c.pool.settled().await;
+    assert_eq!((c.pool.counts().promoted, c.pool.counts().too_big), (0, 1));
+    let k = run_at(&c, &code, &repo, cs, Stage::Change, true, "t").await;
+    assert!(summary(&k).ends_with("\n\n0"), "{}", summary(&k));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -43,8 +43,9 @@
 //!   comment carrying it is never read as anyone's words, whoever posted it.
 //!
 //! Bitbucket Data Center escapes HTML and pings `@name` and `@"a name"` (both broken above);
-//! Jira keys and `#12` only become links. Bitbucket and Azure DevOps act on nothing in a comment (Bitbucket's smart commits and Azure's
-//! work item transitions read commit messages and descriptions); the same rendering goes there.
+//! Jira keys and `#12` only become links. Bitbucket and Azure DevOps act on nothing in a comment
+//! (Bitbucket's smart commits and Azure's work item transitions read commit messages and
+//! descriptions); the same rendering goes there.
 
 use crate::forge::HostKind;
 use comrak::nodes::NodeValue;

@@ -404,7 +404,12 @@ pub(crate) async fn handle(code: &Arc<Code>, r: &RepoRow, events: Vec<Event>) ->
             Event::Ping | Event::Ignored(_) => {}
             Event::Comment(cm) => comment(code, &side, r, cm).await?,
             Event::Review(d) => {
-                let hint = super::reviews::Hint { author: d.author.clone().unwrap_or_default(), author_id: d.author_id.clone(), head: d.head.clone() };
+                let hint = super::reviews::Hint {
+                    author: d.author.clone().unwrap_or_default(),
+                    author_id: d.author_id.clone(),
+                    head: d.head.clone(),
+                    asked_for_changes: d.verdict == code_forge::Verdict::RequestChanges,
+                };
                 match reads.iter_mut().find(|(n, _)| *n == d.change) {
                     Some((_, hints)) => hints.push(hint),
                     None => reads.push((d.change, vec![hint])),

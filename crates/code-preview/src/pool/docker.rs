@@ -60,20 +60,49 @@ done
 [ -z "$seal" ] || touch "$seal""#;
 
 /// The probe's container: a write, a whiteout seen, a directory renamed, and the options the
-/// kernel actually mounted with. It shows an option only when it differs from the module's
-/// default, so `metacopy` and `index` are off when said so or when the module's default is off;
-/// `redirect_dir=nofollow` is never a default, so it must be there. A kernel that ignores or
-/// rewrites them fails the probe, and the node runs cold.
+/// kernel actually mounted with. The kernel shows an option only when it differs from the overlay
+/// module's default, so each is in force when the mount says so or, when the mount says nothing,
+/// when the module's default is it: `metacopy` and `index` off when their parameters are `N`;
+/// `redirect_dir=nofollow` when both `redirect_dir` and `redirect_always_follow` are `N` (the
+/// kernel's default then). Its exit code says what failed ([`probe_failure`]).
 const PROBE: &str = r#"echo ok > /m/f && ! test -e /m/gone && mv /m/d /m/e && test -f /m/e/a || exit 2
 o=",$(grep ' /m ' /proc/self/mountinfo | sed 's/.* - //'),"
-case "$o" in *,redirect_dir=nofollow,*) ;; *) exit 4 ;; esac
+p=/sys/module/overlay/parameters
+case "$o" in
+  *,redirect_dir=nofollow,*) ;;
+  *,redirect_dir=*) exit 4 ;;
+  *) [ "$(cat $p/redirect_dir)" = N ] && [ "$(cat $p/redirect_always_follow)" = N ] || exit 4 ;;
+esac
 for k in metacopy index; do
-  case "$o" in *,$k=off,*) ;; *,$k=*) exit 5 ;; *) [ "$(cat /sys/module/overlay/parameters/$k)" = N ] || exit 5 ;; esac
+  case "$o" in *,$k=off,*) ;; *,$k=*) exit 5 ;; *) [ "$(cat $p/$k)" = N ] || exit 5 ;; esac
 done"#;
 
-/// The apparent size (bytes) of every file under the roots given: what copying them writes, a
-/// sparse file whole. Only numbers are printed, never a name.
-const APPARENT: &str = r#"set -o pipefail; find "$@" -type f -exec stat -c %s {} + | awk '{ s += $1 } END { printf "%.0f\n", s }'"#;
+/// What a failed probe means, for the log and [`super::Pool::cold_because`]: what an operator
+/// fixes.
+fn probe_failure(code: i64) -> String {
+    match code {
+        2 => "a write, a whiteout or a directory's rename through an overlay volume didn't behave as overlayfs does".into(),
+        4 => format!("the kernel didn't mount overlay volumes with redirect_dir=nofollow (asked: {MOUNT_OPTIONS})"),
+        5 => format!("the kernel didn't mount overlay volumes with metacopy=off and index=off (asked: {MOUNT_OPTIONS})"),
+        c => format!("the probe container exited with {c}"),
+    }
+}
+
+/// The apparent size (bytes) of every file under the roots given (what copying them writes, a
+/// sparse file whole) and how many entries they hold. Only numbers are printed, never a name.
+const APPARENT: &str = r#"set -o pipefail
+b=$(find "$@" -type f -exec stat -c %s {} + | awk '{ s += $1 } END { printf "%.0f", s }') || exit 1
+n=$(find "$@" | wc -l) || exit 1
+echo "$b $n""#;
+
+fn usage_of(out: &[u8]) -> anyhow::Result<super::Usage> {
+    let text = String::from_utf8_lossy(out);
+    let mut it = text.split_whitespace().map(str::parse::<u64>);
+    match (it.next(), it.next()) {
+        (Some(Ok(bytes)), Some(Ok(entries))) => Ok(super::Usage { bytes, entries }),
+        _ => anyhow::bail!("the store's usage didn't parse"),
+    }
+}
 
 /// Everything under the roots given (`-mindepth 1`, and `$1` more find arguments), each kind
 /// after its marker, NUL-separated, ending in `@end` ([`layers::parse_listing`]).
@@ -153,6 +182,16 @@ impl DockerBackend {
 
     fn ours(&self) -> String {
         format!("{LABEL}.ci={}", self.prefix)
+    }
+
+    /// Whether the store volume is there: maintenance (adopting, measuring) asks this first, so a
+    /// node that never ran a warm check gets no store or helper from it.
+    async fn has_store(&self) -> anyhow::Result<bool> {
+        match self.engine.volume_mountpoint(&self.store()).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.downcast_ref::<DockerError>().is_some_and(|d| d.status == 404) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// The store volume and the helper, made or started as needed.
@@ -339,14 +378,19 @@ impl DockerBackend {
     /// Make, start and wait for a throwaway helper container with `mounts`, running `script`
     /// (a probe, flattening), and remove it.
     async fn throwaway(&self, what: &str, mounts: Vec<Value>, script: &str) -> anyhow::Result<()> {
+        let code = self.throwaway_code(what, mounts, script).await?;
+        anyhow::ensure!(code == 0, "{what} exited with {code}");
+        Ok(())
+    }
+
+    /// [`DockerBackend::throwaway`]'s exit code.
+    async fn throwaway_code(&self, what: &str, mounts: Vec<Value>, script: &str) -> anyhow::Result<i64> {
         let name = format!("{}-{what}-{}", self.prefix, random_suffix());
         let config = json!({ "Image": HELPER_IMAGE, "Cmd": ["sh", "-c", script], "Labels": self.labels("ci"), "HostConfig": self.helper_host(mounts) });
         let r = async {
             self.engine.create(&name, &config).await?;
             self.engine.start(&name).await?;
-            let code = self.engine.wait(&name).await?;
-            anyhow::ensure!(code == 0, "{what} exited with {code}");
-            Ok(())
+            self.engine.wait(&name).await
         }
         .await;
         let _ = self.engine.remove(&name).await;
@@ -388,7 +432,8 @@ impl Backend for DockerBackend {
             self.apply(&format!("/s/runs/{id}/ws/up"), &["gone".to_string()], None).await?;
             let o = format!("lowerdir={root}/runs/{id}/l/ws,upperdir={root}/runs/{id}/ws/up,workdir={root}/runs/{id}/ws/work,{MOUNT_OPTIONS}");
             self.engine.volume_create(&probe, Some(json!({ "type": "overlay", "device": "overlay", "o": o })), self.labels("ci")).await?;
-            self.throwaway("probe", vec![volume(&probe, "/m", false)], PROBE).await?;
+            let code = self.throwaway_code("probe", vec![volume(&probe, "/m", false)], PROBE).await?;
+            anyhow::ensure!(code == 0, "{}", probe_failure(code));
             self.sh("test -f \"$1/ws/up/f\" && test -f \"$1/ws/up/e/a\"", &[dir.as_str()], 0)
                 .await
                 .map_err(|_| anyhow::anyhow!("a write or a directory's rename through an overlay volume didn't land whole in its upper layer"))?;
@@ -399,6 +444,13 @@ impl Backend for DockerBackend {
         let dir = format!("/s/runs/{id}");
         let _ = self.sh("rm -rf \"$1\"", &[dir.as_str()], 0).await;
         r
+    }
+
+    async fn prefetch(&self) -> anyhow::Result<()> {
+        if !self.engine.image_present(HELPER_IMAGE).await? {
+            self.engine.pull(HELPER_IMAGE).await?;
+        }
+        Ok(())
     }
 
     fn max_lowers(&self) -> usize {
@@ -424,10 +476,15 @@ impl Backend for DockerBackend {
         }
     }
 
-    async fn run(&self, job: &Job, fs: Fs<'_>, tail: Arc<Mutex<Tail>>) -> Finished {
+    async fn abort(&self, name: &str) {
+        if let Err(e) = self.engine.remove(name).await {
+            tracing::warn!(container = %name, error = %format!("{e:#}"), "roll CI: couldn't remove a dropped run's container");
+        }
+    }
+
+    async fn run(&self, name: &str, job: &Job, fs: Fs<'_>, tail: Arc<Mutex<Tail>>) -> Finished {
         let preparing = Instant::now();
         let failed = |c: Couldnt| Finished { end: End::Couldnt(c), prepare: preparing.elapsed(), run: Duration::ZERO };
-        let name = format!("roll-check-{}", random_suffix());
         let (mounts, tar) = match fs {
             Fs::Layered { run, lowers } => {
                 let [ws, cache] = self.run_volumes(run);
@@ -443,7 +500,7 @@ impl Backend for DockerBackend {
             Ok(c) => c,
             Err(e) => return failed(Couldnt::roll(format!("{e:#}"))),
         };
-        let id = match self.engine.create(&name, &config).await {
+        let id = match self.engine.create(name, &config).await {
             Ok(id) => id,
             Err(e) => return failed(Couldnt::roll(format!("creating its container: {e:#}"))),
         };
@@ -532,10 +589,9 @@ impl Backend for DockerBackend {
         layers::parse_listing(&out, &root).ok_or_else(|| anyhow::anyhow!("the run's layer holds names roll can't read"))
     }
 
-    async fn upper_bytes(&self, run: &str) -> anyhow::Result<u64> {
+    async fn upper_usage(&self, run: &str) -> anyhow::Result<super::Usage> {
         let (ws, cache) = (format!("{S}/runs/{run}/ws/up"), format!("{S}/runs/{run}/cache/up"));
-        let out = self.sh(APPARENT, &[ws.as_str(), cache.as_str()], 64).await?;
-        String::from_utf8_lossy(&out).trim().parse().map_err(|_| anyhow::anyhow!("the apparent size didn't parse"))
+        usage_of(&self.sh(APPARENT, &[ws.as_str(), cache.as_str()], 64).await?)
     }
 
     async fn list_merged(&self, run: &str, dirs: &[String]) -> anyhow::Result<Vec<Listed>> {
@@ -608,6 +664,11 @@ mkdir "$l"; mv "$r/ws/up" "$l/ws"; mv "$r/cache/up" "$l/cache"; rm -rf "$r"; tou
     }
 
     async fn layers(&self) -> anyhow::Result<Vec<String>> {
+        // No store yet (a node that never ran a warm check, as most of roll's own test daemons):
+        // nothing to adopt, and nothing made to find that out.
+        if !self.has_store().await? {
+            return Ok(Vec::new());
+        }
         let out = self.sh("cd /s/layers && for d in *; do [ -f \"$d/ok\" ] && printf '%s\\n' \"$d\"; done; true", &[], 1 << 20).await?;
         Ok(String::from_utf8_lossy(&out).lines().filter(|l| is_id(l)).map(str::to_string).collect())
     }
@@ -630,8 +691,11 @@ mkdir "$l"; mv "$r/ws/up" "$l/ws"; mv "$r/cache/up" "$l/cache"; rm -rf "$r"; tou
         }
     }
 
-    async fn usage_mb(&self) -> Option<u64> {
-        let out = self.sh(APPARENT, &["/s"], 64).await.ok()?;
-        String::from_utf8_lossy(&out).trim().parse::<u64>().ok().map(|b| b >> 20)
+    async fn usage(&self) -> Option<super::Usage> {
+        // Nothing to measure, and nothing made to measure it, where no warm check ran yet.
+        if !self.has_store().await.ok()? {
+            return Some(super::Usage::default());
+        }
+        usage_of(&self.sh(APPARENT, &["/s"], 64).await.ok()?).ok()
     }
 }
