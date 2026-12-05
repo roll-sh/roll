@@ -338,6 +338,8 @@ pub fn event_hooks(access: &Arc<Access>, secret_key: Option<&str>) {
 
 impl roll_access::sinks::SinkTransport for SinkPost {
     fn check(&self, url: &str) -> Result<(), String> {
+        // Its own words for a URL that doesn't parse; the rest are roll-otlp's ("a sink is …").
+        reqwest::Url::parse(url).map_err(|_| "the sink isn't a URL".to_string())?;
         roll_otlp::check_url(url, self.allow_private, "a sink").map(drop)
     }
 

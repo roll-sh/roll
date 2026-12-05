@@ -9,8 +9,10 @@
 //!   answered; an answer shows the URL's origin and path, never its query. URL and header rules,
 //!   the bounded POST and what a collector's answer means are `roll_otlp`'s, as roll-access's
 //!   audit sinks have them.
-//! - **Three streams**, each with a read position in the catalog (`search_export_streams`), so
-//!   nothing is sent twice or skipped across a restart or a takeover:
+//! - **Three streams**, each with a read position in the catalog (`search_export_streams`), so a
+//!   restart or a takeover picks up where the last batch taken ended. Delivery is at least once:
+//!   a node that stops between a send and recording it leaves the batch claimed, and it goes again
+//!   once the claim lapses ([`CLAIM_MS`]).
 //!   - `metrics`: each finished minute of the request metrics' minute ring (the catalog's, as
 //!     `GET …/metrics` reads it) once it's [`METRICS_SETTLE_S`] old, as OTLP delta sums
 //!     (`roll.search.requests` by kind and outcome) and histograms
@@ -18,15 +20,19 @@
 //!   - `slowlog`: the catalog's slow log rows after the last one sent, by row id (the order they
 //!     were written in), as log records with Elasticsearch's fields as attributes. The catalog
 //!     keeps a cluster's newest [`search_es::slowlog::MAX_ENTRIES`]: an export that falls further
-//!     behind than that skips what was dropped.
+//!     behind than that skips what was dropped (as does one more than a day behind on metrics,
+//!     past the minute ring's 24 hours).
 //!   - `audit`: the cluster's audit objects in object storage (search-server's `audit`), each
 //!     after the one before by its keys' time range, and within one by line, as log records.
 //!     The position is a watermark (every object whose newest entry is older was sent), the
 //!     objects past it already sent, and how far into the current one. An object written more
 //!     than [`AUDIT_SETTLE_MS`] after its newest entry (object storage refusing writes that
-//!     long) is past the watermark and isn't sent.
+//!     long) is past the watermark and isn't sent, nor are objects the audit log's retention
+//!     dropped first (7 days, 32 MiB a cluster). A cluster that isn't loaded here is listed at
+//!     most every [`AUDIT_IDLE_LIST_MS`] (a sleeping one writes few objects).
 //!
-//!   A new export, or a stream turned on, starts from now.
+//!   A new export, or a stream turned on, starts from now: a stream turned off and on again
+//!   skips what came in between.
 //! - **Delivery runs on the cluster's owner only** (the holder of its lease; on a single node,
 //!   that node), after each metering pass, in a worker of its own that the pass never awaits; a
 //!   request never sends (a test is queued for it: [`Control::test_export`]). A batch is claimed
@@ -36,12 +42,18 @@
 //! - **A collector that keeps failing** holds its batch and backs off, threefold from
 //!   `SearchConfig::alert_retry` up to six hours, or as its `Retry-After` asks on a 429 or 503;
 //!   the stream shows when it last delivered and its last error (the collector's own words,
-//!   short, with the headers' values taken out). A batch the collector took only in part
-//!   (`partialSuccess`) is never sent again (OTLP's rule): the stream shows how many records it
-//!   rejected.
-//! - **Whoever set it** must still read the cluster when it sends (asked on every pass, as health
-//!   alerts' makers are): a person who lost the cluster, or a revoked token, stops it until they
-//!   have it back.
+//!   short, with the headers' values taken out of the whole text first), and so does a batch
+//!   that can't be built (an audit object that won't read). A batch the collector took only in
+//!   part (`partialSuccess`) is never sent again (OTLP's rule): the stream shows how many records
+//!   it rejected. A batch the collector will never take (a 413, a 400) is the cluster admin's to
+//!   skip ([`Control::skip_export`]), as an audit sink's is the operator's; roll never skips one
+//!   on its own.
+//! - **One cluster gets at most [`CLUSTER_BUDGET`]** of a pass: a collector that's slow to answer
+//!   only delays its own cluster's streams to the next pass.
+//! - **Whoever set it** must still administer the cluster when it sends (setting it takes admin;
+//!   asked on every pass through [`Control::set_export_makers`]' hook, roll-access's answer now):
+//!   a person demoted or removed, or a revoked token, pauses it (each stream says so) until they
+//!   have it back. The operator's never pauses.
 
 use crate::control::{Control, ControlError, Result};
 use crate::store::SearchCluster;
@@ -68,8 +80,13 @@ pub const METRICS_SETTLE_S: i64 = 120;
 pub const AUDIT_SETTLE_MS: i64 = 10 * 60_000;
 /// The least time between test sends.
 const TEST_EVERY_MS: i64 = 30_000;
-/// Why a stream stopped: whoever set the export may no longer read the cluster.
-const MAKER_LOST: &str = "whoever set the export may no longer read the cluster";
+/// Why a stream is paused: whoever set the export may no longer administer the cluster.
+const MAKER_LOST: &str = "paused: whoever set the export may no longer administer the cluster";
+/// The most of a pass one cluster's export takes (a send times out after 10 s, so a pass runs
+/// at most this and one send over).
+pub const CLUSTER_BUDGET: Duration = Duration::from_secs(45);
+/// How often a cluster that isn't loaded here has its audit objects listed.
+pub const AUDIT_IDLE_LIST_MS: i64 = 10 * 60_000;
 
 /// The export's streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +124,11 @@ pub struct Exports {
     running: tokio::sync::Mutex<()>,
     /// Something was asked since the worker last looked (a test): it looks again before it stops.
     kick: std::sync::atomic::AtomicBool,
+    /// Whether an export's maker may still administer its cluster (rolld's, roll-access's answer
+    /// now).
+    makers: std::sync::OnceLock<crate::alerts::AlertMakers>,
+    /// When each sleeping cluster's audit objects were last listed here (unix ms), by id.
+    listed: parking_lot::Mutex<std::collections::HashMap<String, i64>>,
 }
 
 impl Exports {
@@ -115,7 +137,7 @@ impl Exports {
         if !allow_private {
             b = b.dns_resolver(roll_net::PublicOnly);
         }
-        Exports { http: b.build().expect("the exports' HTTP client"), allow_private, running: tokio::sync::Mutex::new(()), kick: std::sync::atomic::AtomicBool::new(false) }
+        Exports { http: b.build().expect("the exports' HTTP client"), allow_private, running: tokio::sync::Mutex::new(()), kick: std::sync::atomic::AtomicBool::new(false), makers: std::sync::OnceLock::new(), listed: Default::default() }
     }
 }
 
@@ -126,7 +148,8 @@ pub struct NewExport {
     /// The collector's base URL (`…/v1/metrics` and `…/v1/logs` are added).
     pub url: String,
     /// The collector's headers (`Authorization`, `DD-API-KEY`…): sealed, never answered. Absent
-    /// on a change: the ones it has stay.
+    /// on a change to the same collector (scheme, host and port): the ones it has stay; a change
+    /// to another collector must give them (`{}` for none), so a key is never sent elsewhere.
     pub headers: Option<BTreeMap<String, String>>,
     /// Which streams (default all three).
     pub streams: Option<Vec<String>>,
@@ -264,10 +287,17 @@ impl Control {
         let id = c.id.clone();
         let streams: Vec<StreamRow> = self.store.db().read(move |x| x.query(&format!("SELECT {STREAM_COLS} FROM search_export_streams WHERE cluster_id = ?1"), params![id], stream_row))?.into_iter().flatten().collect();
         let mut by = serde_json::Map::new();
+        let mut status = "ok";
         for s in e.streams.iter().filter_map(|t| streams.iter().find(|r| r.stream == *t)) {
             by.insert(s.stream.name().into(), s.to_value());
+            status = match (status, s.state.as_str()) {
+                ("paused", _) | (_, "paused") => "paused",
+                ("failing", _) | (_, "error") => "failing",
+                (st, _) => st,
+            };
         }
         Ok(json!({ "export": {
+            "status": status,
             "url": shown(&e.url),
             "headers": e.header_names,
             "streams": by,
@@ -318,7 +348,15 @@ impl Control {
         let (cid, made_by) = (c.id.clone(), made_by.to_string());
         let start_minute = now_s - now_s.rem_euclid(60) - 60;
         self.store.db().write(move |x| {
-            let had = x.query_row("SELECT 1 FROM search_exports WHERE cluster_id = ?1", params![cid], |_| Ok(())).optional()?.is_some();
+            let kept: Option<(String, Option<String>)> = x.query_row("SELECT url, headers FROM search_exports WHERE cluster_id = ?1", params![cid], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let had = kept.is_some();
+            // A key goes only to the collector it was given for: another one (scheme, host, port)
+            // needs its own headers in the same call.
+            if let (Some((was, Some(_))), None) = (&kept, &sealed)
+                && url::Url::parse(was).map(|w| w.origin()).ok() != url::Url::parse(&url).map(|u| u.origin()).ok()
+            {
+                return Err(invalid("[headers]: the export's headers were set for another collector (scheme, host or port): give the new one's in [headers], {} to send none"));
+            }
             match (&sealed, had) {
                 (Some((h, n)), true) => x.execute(
                     "UPDATE search_exports SET url = ?2, headers = ?3, header_names = ?4, streams = ?5, made_by = ?6, updated_at = ?7 WHERE cluster_id = ?1",
@@ -453,13 +491,29 @@ impl Control {
             None => Ok(Headers::default()),
             Some(sealed) => self.store.open_secret(&sealed_kind(&c.id), sealed).ok_or_else(|| "the collector's headers can't be opened".to_string()).and_then(|p| Headers::from_opened(&p)),
         };
-        let maker = self.maker_reads(&e.made_by, &c.id).await;
+        let maker = self.export_maker_may(&e.made_by, &c).await;
         if e.test_asked.is_some() {
             self.send_test(&c, &e, &headers, maker).await;
         }
+        // Paused while its maker may not administer the cluster; going again once they may.
+        let (cid, db_now) = (c.id.clone(), self.store.db().now_ms().unwrap_or(now_ms));
+        let noted = self.store.db().write(move |x| match maker {
+            true => x.execute("UPDATE search_export_streams SET state = 'ok', error = NULL WHERE cluster_id = ?1 AND state = 'paused'", params![cid]),
+            false => x.execute("UPDATE search_export_streams SET state = 'paused', error = ?2, error_at = ?3 WHERE cluster_id = ?1 AND state <> 'paused'", params![cid, MAKER_LOST, db_now]),
+        });
+        if let Err(err) = noted {
+            tracing::warn!(cluster = c.name, error = %err, "recording a search export's maker failed");
+        }
+        if !maker {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + CLUSTER_BUDGET;
         for s in e.streams.iter().copied() {
             for _ in 0..ROUNDS {
-                match self.run_stream(&c, &e, s, &headers, maker, now_ms).await {
+                if tokio::time::Instant::now() >= deadline {
+                    return;
+                }
+                match self.run_stream(&c, &e, s, &headers, now_ms).await {
                     Ok(true) => continue,
                     Ok(false) => break,
                     Err(err) => {
@@ -469,6 +523,62 @@ impl Control {
                 }
             }
         }
+    }
+
+    /// How an export's maker's rights are asked on every pass (rolld's: roll-access's `admin` on
+    /// the cluster now, a person's or a token's). Without it, a person's export sends only while
+    /// they own the cluster, and a token's never.
+    pub fn set_export_makers(&self, f: crate::alerts::AlertMakers) {
+        let _ = self.exports.makers.set(f);
+    }
+
+    /// Whether `made_by` may still administer cluster `c`: the operator always.
+    async fn export_maker_may(&self, made_by: &str, c: &SearchCluster) -> bool {
+        use crate::alerts::{Maker, OPERATOR_TOKEN};
+        if made_by == crate::remotes::OPERATOR {
+            return true;
+        }
+        match self.exports.makers.get() {
+            Some(f) => {
+                let (f, maker, id) = (f.clone(), made_by.to_string(), c.id.clone());
+                tokio::task::spawn_blocking(move || f(maker.strip_prefix(OPERATOR_TOKEN).map_or(Maker::Person(&maker), Maker::Token), &id)).await.unwrap_or(false)
+            }
+            None => !made_by.starts_with(OPERATOR_TOKEN) && c.owner.as_deref() == Some(made_by),
+        }
+    }
+
+    /// The cluster admin's call: moves stream `stream` of cluster `id`'s export past the batch it
+    /// holds (one a collector keeps refusing, an audit object that won't read), which the
+    /// collector never gets. Never roll's own. How many records were skipped (an audit object's
+    /// are unread: `null`).
+    pub async fn skip_export(&self, id: &str, stream: &str) -> Result<Value> {
+        let c = self.get(id).await?;
+        let s = Stream::parse(stream).ok_or_else(|| ControlError::NotFound(format!("an export has no stream {}", stream.chars().take(32).collect::<String>())))?;
+        let (cid, name) = (c.id.clone(), s.name());
+        let st = self.store.db().read(move |x| x.query_row(&format!("SELECT {STREAM_COLS} FROM search_export_streams WHERE cluster_id = ?1 AND signal = ?2"), params![cid, name], stream_row).optional())?.flatten();
+        let Some(st) = st else { return Err(ControlError::NotFound(format!("search cluster {id}'s export has no {name} stream"))) };
+        if st.state != "error" {
+            return Err(ControlError::Conflict(format!("the {name} stream holds no failed batch")));
+        }
+        let now = crate::meter::now_ms();
+        let (next, skipped) = match s {
+            Stream::Metrics => self.metrics_batch(&c, &st.cursor, now).await.map_err(ControlError::Internal)?.map(|b| (b.cursor, Some(b.records))),
+            Stream::Slowlog => self.slowlog_batch(&c, &st.cursor).await.map_err(ControlError::Internal)?.map(|b| (b.cursor, Some(b.records))),
+            Stream::Audit => self.audit_skip(&c, &st.cursor).await.map_err(ControlError::Internal)?.map(|cursor| (cursor, None)),
+        }
+        .ok_or_else(|| ControlError::Conflict(format!("the {name} stream holds no failed batch")))?;
+        let db_now = self.store.db().now_ms()?;
+        let (cid, old) = (c.id.clone(), st.cursor.clone());
+        let moved = self.store.db().write(move |x| {
+            x.execute(
+                "UPDATE search_export_streams SET cursor = ?3, state = 'ok', error = NULL, failures = 0, retry_at = 0 WHERE cluster_id = ?1 AND signal = ?2 AND cursor = ?4 AND running_until <= ?5",
+                params![cid, name, next, old, db_now],
+            )
+        })?;
+        if moved != 1 {
+            return Err(ControlError::Conflict(format!("the {name} stream is sending its batch now: wait for the answer")));
+        }
+        Ok(json!({ "stream": name, "skipped": skipped }))
     }
 
     /// The test record: sent, and how it went recorded on the export.
@@ -512,16 +622,11 @@ impl Control {
         let mut pairs = vec![("content-type".to_string(), "application/json".to_string())];
         pairs.extend(h.pairs().iter().cloned());
         let sent = roll_otlp::post(&self.exports.http, &url, &pairs, body).await;
-        let outcome = match roll_otlp::outcome(sent, Some((signal, records)), &host, now) {
-            Outcome::Held(why, wait) => Outcome::Held(h.redact(&why).chars().take(300).collect(), wait),
-            Outcome::Taken(Some((n, why))) => Outcome::Taken(Some((n, h.redact(&why).chars().take(300).collect()))),
-            taken => taken,
-        };
-        (outcome, size)
+        (roll_otlp::outcome(sent, Some((signal, records)), &host, now, h), size)
     }
 
     /// One batch of one stream, if it's due: claimed, sent, recorded. Whether another may wait.
-    async fn run_stream(&self, c: &SearchCluster, e: &Row, s: Stream, headers: &std::result::Result<Headers, String>, maker: bool, now_ms: i64) -> anyhow::Result<bool> {
+    async fn run_stream(&self, c: &SearchCluster, e: &Row, s: Stream, headers: &std::result::Result<Headers, String>, now_ms: i64) -> anyhow::Result<bool> {
         let db = self.store.db();
         let db_now = db.now_ms()?;
         let (cid, name) = (c.id.clone(), s.name());
@@ -531,19 +636,30 @@ impl Control {
         .flatten() else {
             return Ok(false);
         };
-        let batch = if maker {
-            match s {
-                Stream::Metrics => self.metrics_batch(c, &st.cursor, now_ms).await?,
-                Stream::Slowlog => self.slowlog_batch(c, &st.cursor).await?,
-                Stream::Audit => self.audit_batch(c, &st.cursor, now_ms).await?,
-            }
-        } else {
-            None
+        let built = match s {
+            Stream::Metrics => self.metrics_batch(c, &st.cursor, now_ms).await,
+            Stream::Slowlog => self.slowlog_batch(c, &st.cursor).await,
+            Stream::Audit => self.audit_batch(c, &st.cursor, now_ms).await,
         };
-        if maker && batch.is_none() {
+        let b = match built {
             // Nothing new; the audit watermark may still have moved.
-            return Ok(false);
-        }
+            Ok(None) => return Ok(false),
+            Ok(Some(b)) => b,
+            // A batch that can't be built (a damaged audit object, the catalog failing) holds its
+            // stream as a refused one does, and says so on it.
+            Err(err) => {
+                let (cid, cursor, done) = (c.id.clone(), st.cursor.clone(), db.now_ms()?);
+                let (why, retry) = (format!("building the next batch failed: {err:#}").chars().take(300).collect::<String>(), done + crate::alerts::wait_ms(self.cfg.alert_retry, st.failures + 1));
+                tracing::warn!(cluster = c.name, stream = name, "a search export batch couldn't be built: {why}");
+                db.write(move |x| {
+                    x.execute(
+                        "UPDATE search_export_streams SET state = 'error', error = ?4, error_at = ?5, failures = failures + 1, retry_at = ?6 WHERE cluster_id = ?1 AND signal = ?2 AND cursor = ?3 AND running_until <= ?5",
+                        params![cid, name, cursor, why, done, retry],
+                    )
+                })?;
+                return Ok(false);
+            }
+        };
         let hold = db_now + CLAIM_MS;
         let (cid, cursor) = (c.id.clone(), st.cursor.clone());
         let claimed = db.write(move |x| {
@@ -552,13 +668,8 @@ impl Control {
         if claimed != 1 {
             return Ok(false);
         }
-        let (outcome, size, records, next, full) = match batch {
-            None => (Outcome::Held(MAKER_LOST.into(), None), 0, 0, st.cursor.clone(), false),
-            Some(b) => {
-                let (o, size) = self.post(&e.url, s.signal(), headers, b.body, b.records, db_now).await;
-                (o, size, b.records, b.cursor, b.full)
-            }
-        };
+        let (outcome, size) = self.post(&e.url, s.signal(), headers, b.body, b.records, db_now).await;
+        let (records, next, full) = (b.records, b.cursor, b.full);
         let done = db.now_ms()?;
         let cid = c.id.clone();
         let wait = |w: Option<i64>| w.unwrap_or_else(|| crate::alerts::wait_ms(self.cfg.alert_retry, st.failures + 1));
@@ -591,6 +702,19 @@ impl Control {
             }
         };
         Ok(more)
+    }
+
+    /// The audit stream's position past its next object, unread: the one half sent, else the
+    /// first not sent. `None` when there's none.
+    async fn audit_skip(&self, c: &SearchCluster, cursor: &str) -> anyhow::Result<Option<String>> {
+        let mut cur: AuditCursor = serde_json::from_str(cursor).unwrap_or_default();
+        let objects = self.data.list_audit(&c.name).await?;
+        let unsent: Vec<&search_store::AuditObject> = objects.iter().filter(|o| o.last_ms >= cur.watermark && !cur.sent.iter().any(|(k, _)| *k == o.key)).collect();
+        let half = cur.current.as_ref().and_then(|(key, _)| unsent.iter().find(|o| o.key == *key).copied());
+        let Some(o) = half.or_else(|| unsent.first().copied()) else { return Ok(None) };
+        cur.current = None;
+        cur.sent.push((o.key.clone(), o.last_ms));
+        Ok(Some(serde_json::to_string(&cur)?))
     }
 
     /// The finished minutes after the stream's position, as OTLP metrics.
@@ -641,6 +765,15 @@ impl Control {
     /// next one's first lines.
     async fn audit_batch(&self, c: &SearchCluster, cursor: &str, now_ms: i64) -> anyhow::Result<Option<Batch>> {
         let mut cur: AuditCursor = serde_json::from_str(cursor).unwrap_or_default();
+        // A cluster that isn't loaded here writes few objects: listed in at most one pass every
+        // AUDIT_IDLE_LIST_MS (each round of that pass lists), unless an object is half sent.
+        if cur.current.is_none() && self.node.get_loaded(&c.name).is_none() {
+            let mut listed = self.exports.listed.lock();
+            if listed.get(&c.id).is_some_and(|at| *at != now_ms && now_ms - at < AUDIT_IDLE_LIST_MS) {
+                return Ok(None);
+            }
+            listed.insert(c.id.clone(), now_ms);
+        }
         let objects = self.data.list_audit(&c.name).await?;
         let unsent: Vec<&search_store::AuditObject> = objects.iter().filter(|o| o.last_ms >= cur.watermark && !cur.sent.iter().any(|(k, _)| *k == o.key)).collect();
         // The watermark moves up to the settle window, never past an object still to send.

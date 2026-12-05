@@ -1845,6 +1845,9 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/search/clusters/{id}/export", "search", ADMIN, one(PG, "cluster")),
     row("DELETE", "/v1/search/clusters/{id}/export", "search", ADMIN, one(PG, "cluster")),
     row("POST", "/v1/search/clusters/{id}/export/test", "search", W, one(PG, "cluster")),
+    // Past a batch the collector keeps refusing: what the export never sends is the admin's call,
+    // as an audit sink's skip is the operator's.
+    row("POST", "/v1/search/clusters/{id}/export/streams/{stream}/skip", "search", ADMIN, one(PG, "cluster")),
     // Inference endpoints keyed by a project's secret: making one changes the cluster as the
     // console does; roll secrets checks `reveal` on the secret itself, as the caller.
     row("GET", "/v1/search/clusters/{id}/inference/secrets", "search", R, one(PG, "cluster")),

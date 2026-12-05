@@ -892,6 +892,111 @@ async fn an_export_pushes_metrics_slow_logs_and_audit_over_otlp() {
     assert_eq!(e.call(Method::POST, &format!("{path}/test"), None).await.0, 404);
 }
 
+fn slow_entry(ms: &str) -> String {
+    json!({ "log.level": "WARN", "log.logger": "index.search.slowlog.query", "elasticsearch.slowlog.message": "[logs][0]", "elasticsearch.slowlog.took": ms }).to_string()
+}
+
+fn later_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 600_000
+}
+
+/// An export moved to another collector (scheme, host or port) without its own headers is
+/// refused, so the first collector's key never reaches a host someone else chose; `{}` sends it
+/// none, and another path on the same collector keeps the key (review of #1972).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_collector_never_gets_the_old_ones_key() {
+    use reqwest::Method;
+    let (a, seen_a, _) = collector().await;
+    let (b, seen_b, _) = collector().await;
+    let e = env_with(|c| c.exports_allow_private = true).await;
+    let c = e.post("/v1/search/clusters", json!({ "name": "moved" })).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/search/clusters/{id}/export");
+    let set = json!({ "url": a, "headers": { "authorization": "Bearer key-of-collector-a" }, "streams": ["slowlog"] });
+    assert_eq!(e.call(Method::PUT, &path, Some(set)).await.0, 200);
+    let (s, v) = e.call(Method::PUT, &path, Some(json!({ "url": b, "streams": ["slowlog"] }))).await;
+    assert!(s == 400 && v["error"].as_str().unwrap().contains("[headers]") && !v.to_string().contains("key-of-collector-a"), "{s} {v}");
+    // Another path on the same collector keeps its key.
+    assert_eq!(e.call(Method::PUT, &path, Some(json!({ "url": format!("{a}/"), "streams": ["slowlog"] }))).await.0, 200);
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("1ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let sent_a: Vec<_> = seen_a.lock().unwrap().iter().map(|(_, h, _)| h.get("authorization").and_then(|v| v.to_str().ok()).map(str::to_string)).collect();
+    assert_eq!(sent_a, [Some("Bearer key-of-collector-a".to_string())]);
+    // To b with no headers: b gets the next batch, and no key.
+    assert_eq!(e.call(Method::PUT, &path, Some(json!({ "url": b, "headers": {}, "streams": ["slowlog"] }))).await.0, 200);
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("2ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let seen = seen_b.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen.iter().all(|(_, h, _)| h.get("authorization").is_none()), "collector b was sent collector a's key");
+}
+
+/// A batch a collector keeps refusing (a 413) holds its stream, which says so on the export, as
+/// does an audit object that won't read; the cluster's admin moves the stream past either
+/// (`…/export/streams/{stream}/skip`), never roll; and an export whose maker may no longer
+/// administer the cluster pauses, saying so, until they may again (review of #1972).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_batch_holds_its_stream_until_an_admin_skips_it() {
+    use reqwest::Method;
+    let (base, seen, answer) = collector().await;
+    let e = env_with(|c| c.exports_allow_private = true).await;
+    let admins = Arc::new(std::sync::Mutex::new(true));
+    let may = admins.clone();
+    e.control.set_export_makers(Arc::new(move |_maker: search_control::alerts::Maker<'_>, _cluster: &str| *may.lock().unwrap()));
+    let (s, c) = e.call_as("pat", Method::POST, "/v1/search/clusters", Some(json!({ "name": "refused" }))).await;
+    assert_eq!(s, 200, "{c}");
+    let (id, name) = (c["id"].as_str().unwrap().to_string(), c["name"].as_str().unwrap().to_string());
+    let path = format!("/v1/search/clusters/{id}/export");
+    let (s, v) = e.call_as("pat", Method::PUT, &path, Some(json!({ "url": base, "streams": ["slowlog"] }))).await;
+    assert_eq!(s, 200, "{v}");
+
+    // Refused for good: held, failing, and the next try waits.
+    *answer.lock().unwrap() = (413, None, "{\"message\":\"request entity too large\"}".to_string());
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("1ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let v = e.get(&path).await;
+    assert_eq!((&v["export"]["status"], &v["export"]["streams"]["slowlog"]["state"]), (&json!("failing"), &json!("error")), "{v}");
+    assert!(v["export"]["streams"]["slowlog"]["last_error"].as_str().unwrap().contains("413"), "{v}");
+    let skip = format!("{path}/streams/slowlog/skip");
+    assert_eq!(e.call_as("stranger", Method::POST, &skip, None).await.0, 404);
+    assert_eq!(e.call(Method::POST, &format!("{path}/streams/metrics/skip"), None).await.0, 404, "not one of its streams");
+    let (s, v) = e.call(Method::POST, &skip, None).await;
+    assert_eq!((s, &v["skipped"]), (200, &json!(1)), "{v}");
+    assert_eq!(e.call(Method::POST, &skip, None).await.0, 409, "nothing held now");
+    *answer.lock().unwrap() = (200, None, "{}".to_string());
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("2ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let sent = otlp_logs(&seen, "roll.search.slowlog");
+    assert_eq!(sent.len(), 1, "only what came after the skip: {sent:?}");
+    assert_eq!(sent[0]["body"]["stringValue"], "[logs][0] took 2ms");
+
+    // An audit object that won't read: the stream says so, and the admin skips it unread.
+    assert_eq!(e.call_as("pat", Method::PUT, &path, Some(json!({ "url": base, "streams": ["slowlog", "audit"] }))).await.0, 200);
+    e.control.node.audit.flush_all().await;
+    let key = search_store::keys::audit_key(&name, later_ms() - 600_000, later_ms() - 600_000, 7);
+    e.objects.put(&key, bytes::Bytes::from_static(b"not zstd")).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let v = e.get(&path).await;
+    let audit = &v["export"]["streams"]["audit"];
+    assert!(audit["state"] == "error" && audit["last_error"].as_str().unwrap().contains("building the next batch failed"), "{v}");
+    let (s, v) = e.call(Method::POST, &format!("{path}/streams/audit/skip"), None).await;
+    assert_eq!((s, &v["skipped"]), (200, &Value::Null), "{v}");
+    assert_eq!(e.get(&path).await["export"]["streams"]["audit"]["state"], "ok");
+
+    // Its maker may no longer administer the cluster: paused, saying why, until they may again.
+    *admins.lock().unwrap() = false;
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("3ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let v = e.get(&path).await;
+    assert_eq!((&v["export"]["status"], &v["export"]["streams"]["slowlog"]["state"]), (&json!("paused"), &json!("paused")), "{v}");
+    assert!(v["export"]["streams"]["slowlog"]["last_error"].as_str().unwrap().contains("administer"), "{v}");
+    assert_eq!(otlp_logs(&seen, "roll.search.slowlog").len(), 1, "nothing sent while paused");
+    *admins.lock().unwrap() = true;
+    e.control.deliver_exports_at(later_ms()).await;
+    assert_eq!(otlp_logs(&seen, "roll.search.slowlog").len(), 2);
+    assert_eq!(e.get(&path).await["export"]["status"], "ok");
+}
+
 /// With private addresses refused (every deployment but local development), a collector at one
 /// written as an address or `localhost`, over plain http, or with credentials in its URL is
 /// refused when set (a name that resolves to one is refused when sent: the client resolves

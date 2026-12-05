@@ -118,17 +118,18 @@ impl Headers {
         serde_json::from_str::<Vec<(String, String)>>(plain).map(Headers).map_err(|_| "the collector's headers don't open".to_string())
     }
 
-    /// `text` with every header value of at least 4 characters taken out: a collector may echo
-    /// what it was sent.
+    /// `text` with every header value of at least 4 characters taken out, as sent and with its
+    /// whitespace runs made single spaces, and a credential echoed without its scheme
+    /// (`Bearer …`'s token): a collector may echo what it was sent. Run on a collector's whole
+    /// text, before anything cuts it ([`outcome`] does), so no part of a value is left.
     pub fn redact(&self, text: &str) -> String {
         let mut out = text.to_string();
         for (_, v) in &self.0 {
-            if v.len() >= 4 {
-                out = out.replace(v.as_str(), "[redacted]");
-                // A bearer token echoed without its scheme.
-                if let Some((_, rest)) = v.split_once(' ').filter(|(_, r)| r.len() >= 4) {
-                    out = out.replace(rest, "[redacted]");
-                }
+            let single = v.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut forms = vec![v.as_str(), single.as_str()];
+            forms.extend(v.split_once(' ').map(|(_, rest)| rest.trim()));
+            for f in forms.into_iter().filter(|f| f.len() >= 4) {
+                out = out.replace(f, "[redacted]");
             }
         }
         out
@@ -166,11 +167,12 @@ pub async fn post(client: &reqwest::Client, url: &str, headers: &[(String, Strin
     Ok(Answered { status, retry_after, body })
 }
 
-/// Why a send failed: reqwest's words, and a private address said plainly.
+/// Why a send failed: reqwest's words, and a private address (the guard's refusal,
+/// [`roll_net::PrivateAddress`]) said plainly.
 fn why(e: &reqwest::Error) -> String {
     let mut src: Option<&dyn std::error::Error> = std::error::Error::source(e);
     while let Some(c) = src {
-        if c.to_string().contains("private") {
+        if c.downcast_ref::<roll_net::PrivateAddress>().is_some() {
             return "a private address: not sent".into();
         }
         src = c.source();
@@ -233,23 +235,37 @@ pub enum Outcome {
 
 /// What `sent` means for a batch of `records` (`otlp`: the signal and how many records; `None`
 /// for a receiver that isn't a collector, whose body roll doesn't read). Any status other than
-/// 2xx holds the batch; a 429 or 503 waits as long as its `Retry-After` says.
-pub fn outcome(sent: Result<Answered, String>, otlp: Option<(Signal, usize)>, host: &str, now_ms: i64) -> Outcome {
+/// 2xx holds the batch; a 429 or 503 waits as long as its `Retry-After` says. What it says is
+/// the collector's words with `headers`' values taken out of the whole text before it's cut
+/// ([`WORDS_MAX`]), so no part of a key the collector echoed is shown.
+pub fn outcome(sent: Result<Answered, String>, otlp: Option<(Signal, usize)>, host: &str, now_ms: i64, headers: &Headers) -> Outcome {
     let a = match sent {
         Ok(a) => a,
-        Err(why) => return Outcome::Held(why, None),
+        Err(why) => return Outcome::Held(headers.redact(&why), None),
     };
     if (200..300).contains(&a.status) {
         let Some((signal, records)) = otlp else { return Outcome::Taken(None) };
         return Outcome::Taken(match rejected(&a.body, signal) {
             (0, _) => None,
-            (n, why) => Some((n, format!("{host} rejected {n} of {records} {}{}", signal.records(), why.map(|w| format!(": {w}")).unwrap_or_default()))),
+            (n, why) => Some((n, format!("{host} rejected {n} of {records} {}{}", signal.records(), why.and_then(|w| words(&w, headers)).map(|w| format!(": {w}")).unwrap_or_default()))),
         });
     }
     let status = reqwest::StatusCode::from_u16(a.status).map_or_else(|_| a.status.to_string(), |s| s.to_string());
-    let words = otlp.and_then(|_| collector_message(&a.body)).map(|m| format!(": {m}")).unwrap_or_default();
+    let said = otlp.and_then(|_| collector_message(&a.body)).and_then(|m| words(&m, headers)).map(|m| format!(": {m}")).unwrap_or_default();
     let wait = matches!(a.status, 429 | 503).then(|| a.retry_after.as_deref().and_then(|r| retry_after_ms(r, now_ms))).flatten();
-    Outcome::Held(format!("{host} answered {status}{words}"), wait)
+    Outcome::Held(format!("{host} answered {status}{said}"), wait)
+}
+
+/// How much of a collector's words roll shows.
+pub const WORDS_MAX: usize = 200;
+
+/// A collector's words as roll shows them: `headers`' values taken out of the whole text, its
+/// whitespace runs made single spaces (and the values taken out again in that form), no control
+/// characters, then cut at [`WORDS_MAX`] characters.
+fn words(text: &str, headers: &Headers) -> Option<String> {
+    let single = headers.redact(text).split_whitespace().collect::<Vec<_>>().join(" ");
+    let m: String = headers.redact(&single).chars().filter(|c| !c.is_control()).take(WORDS_MAX).collect();
+    (!m.is_empty()).then_some(m)
 }
 
 /// How long `Retry-After` (seconds, or an HTTP date) says to wait from `now`, within
@@ -263,15 +279,13 @@ pub fn retry_after_ms(value: &str, now: i64) -> Option<i64> {
     Some(ms.clamp(0, RETRY_AFTER_MAX_MS))
 }
 
-/// A collector's words on a failed batch: OTLP/HTTP's `google.rpc.Status` (`message`), or a
-/// short plain-text body; never markup. At most 200 characters, no control characters.
-pub fn collector_message(body: &[u8]) -> Option<String> {
-    let text = match serde_json::from_slice::<Value>(body) {
-        Ok(v) => v["message"].as_str()?.to_string(),
-        Err(_) => std::str::from_utf8(body).ok().filter(|t| !t.trim_start().starts_with('<'))?.to_string(),
-    };
-    let m: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(200).collect();
-    (!m.is_empty()).then_some(m)
+/// A collector's words on a failed batch, whole: OTLP/HTTP's `google.rpc.Status` (`message`),
+/// or a plain-text body; never markup. Shown only through [`outcome`], which redacts and cuts it.
+fn collector_message(body: &[u8]) -> Option<String> {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(v) => Some(v["message"].as_str()?.to_string()),
+        Err(_) => Some(std::str::from_utf8(body).ok().filter(|t| !t.trim_start().starts_with('<'))?.to_string()),
+    }
 }
 
 /// How many records a collector's answer says it rejected (`partialSuccess`, a number or its
@@ -281,8 +295,7 @@ fn rejected(answer: &[u8], signal: Signal) -> (i64, Option<String>) {
     let p = &v["partialSuccess"];
     let field = &p[signal.rejected_field()];
     let n = field.as_i64().or_else(|| field.as_str().and_then(|s| s.parse().ok())).unwrap_or(0);
-    let why = p["errorMessage"].as_str().map(|m| m.chars().filter(|c| !c.is_control()).take(200).collect::<String>()).filter(|m| !m.is_empty());
-    (n, why)
+    (n, p["errorMessage"].as_str().map(str::to_string))
 }
 
 /// A JSON value as an OTLP `AnyValue` (JSON encoding: 64-bit integers are strings); objects and
@@ -333,15 +346,32 @@ mod tests {
     #[test]
     fn answers_take_hold_or_take_in_part() {
         let a = |status: u16, retry: Option<&str>, body: &str| Ok(Answered { status, retry_after: retry.map(str::to_string), body: body.as_bytes().to_vec() });
-        assert_eq!(outcome(a(200, None, "{}"), Some((Signal::Logs, 3)), "c.example", 0), Outcome::Taken(None));
+        let none = Headers::default();
+        assert_eq!(outcome(a(200, None, "{}"), Some((Signal::Logs, 3)), "c.example", 0, &none), Outcome::Taken(None));
         assert_eq!(
-            outcome(a(200, None, r#"{"partialSuccess":{"rejectedDataPoints":"2","errorMessage":"too old"}}"#), Some((Signal::Metrics, 5)), "c.example", 0),
+            outcome(a(200, None, r#"{"partialSuccess":{"rejectedDataPoints":"2","errorMessage":"too old"}}"#), Some((Signal::Metrics, 5)), "c.example", 0, &none),
             Outcome::Taken(Some((2, "c.example rejected 2 of 5 data points: too old".into())))
         );
-        assert_eq!(outcome(a(429, Some("120"), r#"{"message":"slow down"}"#), Some((Signal::Logs, 1)), "c.example", 0), Outcome::Held("c.example answered 429 Too Many Requests: slow down".into(), Some(120_000)));
-        assert_eq!(outcome(a(400, Some("120"), "<html>"), Some((Signal::Logs, 1)), "c.example", 0), Outcome::Held("c.example answered 400 Bad Request".into(), None));
-        assert_eq!(outcome(Err("c.example: timed out".into()), None, "c.example", 0), Outcome::Held("c.example: timed out".into(), None));
+        assert_eq!(outcome(a(429, Some("120"), r#"{"message":"slow down"}"#), Some((Signal::Logs, 1)), "c.example", 0, &none), Outcome::Held("c.example answered 429 Too Many Requests: slow down".into(), Some(120_000)));
+        assert_eq!(outcome(a(400, Some("120"), "<html>"), Some((Signal::Logs, 1)), "c.example", 0, &none), Outcome::Held("c.example answered 400 Bad Request".into(), None));
+        assert_eq!(outcome(Err("c.example: timed out".into()), None, "c.example", 0, &none), Outcome::Held("c.example: timed out".into(), None));
         assert_eq!(retry_after_ms("99999999", 0), Some(RETRY_AFTER_MAX_MS));
+    }
+
+    /// A key the collector echoes across the cut of its words is taken out whole, as are its
+    /// token without the scheme and a value whose whitespace the collector collapsed (review of
+    /// #1972).
+    #[test]
+    fn a_key_cut_by_the_answers_limit_is_still_redacted() {
+        let key = format!("Bearer eyJ{}", "A".repeat(400));
+        let h = Headers::check(&given(&[("authorization", key.as_str()), ("x-key", "two\twords-secret")])).unwrap();
+        for body in [format!("invalid credentials: {key}"), format!("{{\"message\":\"bad token eyJ{}\"}}", "A".repeat(400)), "bad two words-secret".to_string()] {
+            let Outcome::Held(why, _) = outcome(Ok(Answered { status: 401, retry_after: None, body: body.into_bytes() }), Some((Signal::Logs, 1)), "c.example", 0, &h) else { panic!("held") };
+            assert!(!why.contains("eyJA") && !why.contains("words-secret") && why.contains("[redacted]"), "a key's part is shown: {why}");
+        }
+        let partial = format!(r#"{{"partialSuccess":{{"rejectedLogRecords":1,"errorMessage":"{}{key}"}}}}"#, "x".repeat(190));
+        let Outcome::Taken(Some((1, why))) = outcome(Ok(Answered { status: 200, retry_after: None, body: partial.into_bytes() }), Some((Signal::Logs, 2)), "c.example", 0, &h) else { panic!("taken in part") };
+        assert!(!why.contains("eyJ") && !why.contains("Bearer"), "{why}");
     }
 
     #[test]

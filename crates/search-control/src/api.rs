@@ -100,6 +100,7 @@ pub fn router(control: Arc<Control>) -> Router {
         .route("/v1/search/clusters/{id}/alerts/{rule}/deliveries", get(alert_deliveries))
         .route("/v1/search/clusters/{id}/export", get(export).put(set_export).delete(delete_export))
         .route("/v1/search/clusters/{id}/export/test", post(test_export))
+        .route("/v1/search/clusters/{id}/export/streams/{stream}/skip", post(skip_export))
         .route("/v1/search/clusters/{id}/remotes/{alias}", axum::routing::put(link_remote).delete(unlink_remote))
         .route("/v1/search/clusters/{id}/indices/{index}", get(index_get).put(index_create).delete(index_delete))
         .route("/v1/search/clusters/{id}/indices/{index}/mapping", axum::routing::put(index_mapping).get(index_mapping_get))
@@ -1905,6 +1906,11 @@ async fn set_export(State(c): State<AppState>, caller: Caller, Path(id): Path<St
 async fn delete_export(State(c): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, ControlError> {
     c.delete_export(&id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The cluster admin's call: one stream past the batch it holds, which the collector never gets.
+async fn skip_export(State(c): State<AppState>, Path((id, stream)): Path<(String, String)>) -> ApiResult<Value> {
+    Ok(Json(c.skip_export(&id, &stream).await?))
 }
 
 /// Queues a test record to the collector; the export's worker sends it at once.

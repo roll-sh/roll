@@ -2008,7 +2008,9 @@ on the watchdog's machine, are folded in):
   collector per cluster, its headers sealed and never answered, the URL checked as public and
   sent through `roll_net::PublicOnly`; metrics per finished minute, the slow log by row id and
   the audit objects by watermark, each stream's read position in the catalog, claimed in a write
-  on the cluster's owner, backing off threefold or as `Retry-After` asks; the shared parts in a
+  on the cluster's owner, at least once, backing off threefold or as `Retry-After` asks, a
+  batch the collector never takes the cluster admin's to skip, paused while its maker can't
+  administer the cluster; the shared parts in a
   new `roll-otlp` crate that roll-access's audit sinks now use too. Left: apps' `otlp` drains onto
   `roll-otlp` (their header rules and answer reading are still their own: a per-node log tap
   with its own API, too invasive for that PR); billing an export's CPU and egress (nothing

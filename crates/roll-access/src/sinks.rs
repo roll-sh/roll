@@ -436,7 +436,7 @@ impl Access {
             let otlp = SinkKind::parse(&kind) == SinkKind::Otlp;
             // A collector's own headers: sent with the batch, and taken out of whatever it answers.
             let collector = match (otlp, &sealed_headers) {
-                (true, Some(sealed)) => t.open(&headers_binding(&id), sealed).and_then(|plain| roll_otlp::Headers::from_opened(&plain)),
+                (true, Some(sealed)) => t.open(&headers_binding(&id), sealed).and_then(|plain| roll_otlp::Headers::from_opened(&plain).map_err(|_| "the sink's headers don't open".to_string())),
                 _ => Ok(roll_otlp::Headers::default()),
             };
             let sent: std::result::Result<Answered, String> = async {
@@ -465,12 +465,9 @@ impl Access {
             // Taken in part: OTLP says never to send it again (it would duplicate what was taken and
             // never take the rest), so the cursor moves on and the sink says what was rejected, as
             // an alert does. Anything but a 2xx holds the batch, a 4xx too: only an admin skips it.
-            let clean = |why: String| collector.as_ref().map_or_else(|_| why.clone(), |h| h.redact(&why));
-            let outcome = match roll_otlp::outcome(sent, otlp.then_some((roll_otlp::Signal::Logs, rows.len())), &host(&url), now) {
-                Outcome::Held(why, wait) => Outcome::Held(clean(why), wait),
-                Outcome::Taken(Some((n, why))) => Outcome::Taken(Some((n, clean(why)))),
-                taken => taken,
-            };
+            // The collector's own headers come out of whatever it says, before it's cut.
+            let none = roll_otlp::Headers::default();
+            let outcome = roll_otlp::outcome(sent, otlp.then_some((roll_otlp::Signal::Logs, rows.len())), &host(&url), now, collector.as_ref().unwrap_or(&none));
             let (me, id2) = (self.clone(), id.clone());
             let row = match &outcome {
                 Outcome::Taken(partial) => Ok(partial.as_ref().map(|(n, why)| (*n, why.chars().take(300).collect::<String>()))),

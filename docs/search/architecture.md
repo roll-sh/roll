@@ -1438,11 +1438,17 @@ search and indexing slow logs, in the dashboard's Performance tab and through
   its slow log rows (by row id) and its audit objects (by a watermark on their keys' time range,
   and by line within one) to a collector over OTLP/HTTP. Each stream's read position is a row of
   `search_export_streams`, claimed in a catalog write on the database's clock before a batch is
-  sent and moved only while the claim is still the sender's, so a restart or a takeover neither
-  repeats nor skips. Delivery runs on the cluster's owner after each metering pass, in a worker
-  the pass doesn't await; it reads the catalog and object storage only, so a sleeping cluster
-  stays asleep. A refused batch is held and retried threefold from `alert_retry`, or as a 429's
-  or 503's `Retry-After` asks. URL and header rules and the bounded POST are `roll-otlp`'s,
+  sent and moved only while the claim is still the sender's, so two nodes never send one batch
+  and a restart or a takeover carries on from the last batch taken. Delivery is at least once: a
+  node that stops between the send and its record sends the batch again once the 120 s claim
+  lapses. It skips what's gone before it's sent: slow log entries past the newest 500, minutes
+  past the ring's 24 hours, audit objects past the audit log's retention, and what came while a
+  stream was off. Delivery runs on the cluster's owner after each metering pass, in a worker the
+  pass doesn't await, at most 45 s per cluster a pass; it reads the catalog and object storage
+  only, so a sleeping cluster stays asleep. A refused batch, or one that can't be built, is held
+  and retried threefold from `alert_retry`, or as a 429's or 503's `Retry-After` asks; only the
+  cluster's admin moves a stream past one (`…/export/streams/{stream}/skip`). An export runs
+  while whoever set it may still administer the cluster (roll-access, asked each pass). URL and header rules and the bounded POST are `roll-otlp`'s,
   shared with roll-access's audit sinks.
 - **On a fleet** the owner records (requests run there), and every node's pass writes to the
   shared catalog, so a cluster that moves (a drain, a takeover) keeps its history: the old

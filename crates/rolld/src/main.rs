@@ -753,6 +753,13 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             search_control::alerts::Maker::Token(grant) => a.grant_reaches(grant, "search", "cluster", cluster, roll_auth::scope::Action::Read),
             search_control::alerts::Maker::Person(user) => a.person_reaches(user, "search", "cluster", cluster, roll_auth::scope::Action::Read),
         }));
+        // An export to a collector runs while whoever set it may still administer the cluster
+        // (setting one takes admin): a demoted member's or a revoked token's pauses.
+        let a = access.clone();
+        s.control.set_export_makers(std::sync::Arc::new(move |maker, cluster| match maker {
+            search_control::alerts::Maker::Token(grant) => a.grant_reaches(grant, "search", "cluster", cluster, roll_auth::scope::Action::Admin),
+            search_control::alerts::Maker::Person(user) => a.person_reaches(user, "search", "cluster", cluster, roll_auth::scope::Action::Admin),
+        }));
         s.control.on_branch(search::home_branches(workspace.clone()));
         // A branch is made only in its parent's project: search checks a request's against it.
         s.control.set_home_of(search::home_of(workspace.clone()));

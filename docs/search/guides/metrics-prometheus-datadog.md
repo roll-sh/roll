@@ -163,7 +163,9 @@ curl -X PUT https://api.roll.sh/v1/search/clusters/srch_…/export \
   it and the address it resolves to on every send, and never follows a redirect.
 - **Headers** (`headers`, at most 8) carry the collector's key. roll seals them and never answers
   them back: `GET …/export` shows their names only, and the URL without its query. Leave
-  `headers` out when you change something else and the ones it has stay.
+  `headers` out when you change something else on the same collector and the ones it has stay.
+  Moving the export to another collector (another scheme, host or port) needs that collector's
+  headers in the same call (`{}` for none): a key is only ever sent where it was given for.
 - **Streams** (`streams`) are `metrics`, `slowlog` and `audit`, all three by default. A stream
   you turn on starts from that moment.
 
@@ -188,7 +190,8 @@ curl https://api.roll.sh/v1/search/clusters/srch_…/export -H "Authorization: B
 ```
 
 The test sends one log record (`roll search export test`) at once, and `test` in the answer says
-whether the collector took it. Each stream shows its `state` (`ok`, `partial`, `error`),
+whether the collector took it. The export's `status` is `ok`, `failing` (a stream is held) or
+`paused`, and each stream shows its `state` (`ok`, `partial`, `error`, `paused`),
 `last_success_at`, `last_error` (the collector's own words, without your headers' values),
 `failures` in a row, `retry_at`, and the `records` and `bytes` sent so far.
 
@@ -197,17 +200,38 @@ whether the collector took it. Each stream shows its `state` (`ok`, `partial`, `
 A batch the collector refuses is held and sent again later: 30 seconds after the first failure,
 then three times longer each time, up to six hours, or as long as a 429's or 503's `Retry-After`
 asks. Nothing behind it is skipped. Setting the export again (the same body is enough) tries at
-once. A batch the collector took only in part (OTLP's `partialSuccess`) isn't sent again, as OTLP
-asks; `rejected` counts what it dropped.
+once. A batch that can't be put together (an audit object that won't read) is held the same way,
+and its stream says why. A batch the collector took only in part (OTLP's `partialSuccess`) isn't
+sent again, as OTLP asks; `rejected` counts what it dropped.
+
+A batch the collector will never take (a 413 for its size, a 400 for its content) holds its
+stream until the cluster's admin moves it past that batch, which the collector then never gets:
+
+```sh
+curl -X POST https://api.roll.sh/v1/search/clusters/srch_…/export/streams/slowlog/skip -H "Authorization: Bearer rlt_…"
+```
+
+roll never skips a batch on its own.
 
 The export keeps its place in each stream in roll's catalog, so a restart or a move of the cluster
-to another node neither repeats nor skips anything. Two limits: roll keeps the newest 500 slow
-log entries per cluster, so an export more than that behind loses the oldest; and an audit object
-that object storage took more than 10 minutes to write is past the export's place and isn't sent.
+to another node carries on from the last batch the collector took. Delivery is at least once: a
+node that stops between sending a batch and writing down that it was taken sends it again about
+two minutes later, so a collector may see a batch twice. What the export can miss:
+
+- roll keeps the newest 500 slow log entries per cluster, and 24 hours of minutes: an export
+  further behind than that loses the oldest;
+- the audit log keeps 7 days and 32 MiB per cluster: an export further behind loses what it
+  dropped, and an audit object that object storage took more than 10 minutes to write is past
+  the export's place;
+- a stream turned off and on again starts from then.
+
+A pass gives each cluster at most 45 seconds, so a slow collector only delays its own cluster.
+A cluster that isn't awake has its audit log looked at every 10 minutes.
 
 A sleeping cluster isn't woken to export: what it wrote before it slept goes, from the catalog and
 object storage, and nothing new comes until it wakes. If the person or token that set the export
-can no longer read the cluster, the export stops and says so until they can again.
+can no longer administer the cluster, the export pauses (`status: paused`, saying why) until they
+can again; the operator's never pauses.
 
 ### OpenTelemetry Collector
 

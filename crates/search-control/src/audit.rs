@@ -211,6 +211,7 @@ pub const ROUTES: &[(&str, &str, Does)] = &[
     ("PUT", "/export", Action("cluster.export.set")),
     ("DELETE", "/export", Action("cluster.export.delete")),
     ("POST", "/export/test", Action("cluster.export.test")),
+    ("POST", "/export/streams/{stream}/skip", Action("cluster.export.skip")),
     ("PUT", "/remotes/{alias}", Action("cluster.remote.link")),
     ("DELETE", "/remotes/{alias}", Action("cluster.remote.unlink")),
     ("PUT", "/indices/{index}", Action("cluster.index.create")),
