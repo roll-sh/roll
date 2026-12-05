@@ -487,6 +487,9 @@ async fn an_orgs_roles_reach_its_repos_per_request_and_a_repo_moves_in() {
         let (s, v, _) = as_person(who, "POST", "/v1/code/repos".into(), Some(json!({ "owner": who, "name": name, "visibility": "private" }))).await;
         assert_eq!(s, StatusCode::CREATED, "{v}");
     }
+    // The dashboard reads each person's reach by owner name, to show the actions the API will take.
+    let (_, info, _) = as_person("bob", "GET", "/v1/code".into(), None).await;
+    assert_eq!(info["auth"]["caller"]["orgs"], json!({ "acme": { "repos": "read", "manages": false } }), "{info}");
     let (s, v, _) = as_person("bob", "POST", "/v1/code/repos/bob/mine/transfer".into(), Some(json!({ "owner": "acme" }))).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "a member doesn't move a repo into the org: {v}");
     let (s, v, _) = as_person("ada", "POST", "/v1/code/repos/ada/notes/transfer".into(), Some(json!({ "owner": "acme" }))).await;

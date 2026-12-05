@@ -61,7 +61,12 @@ export interface CodeInfo {
     required: boolean;
     /** The token is rolld's operator token (`ROLL_ADMIN_TOKEN`): every product's API takes it. */
     operator?: boolean;
-    caller: { kind: "admin" | "owner" | "anonymous" | "invalid"; owner: string | null };
+    caller: {
+      kind: "admin" | "owner" | "anonymous" | "invalid";
+      owner: string | null;
+      /** A signed-in person's reach into their orgs' owners, by owner name (docs/orgs.md). */
+      orgs?: Record<string, { repos: "read" | "write" | "admin" | null; manages: boolean }>;
+    };
   };
 }
 

@@ -244,7 +244,22 @@ async fn info(
     let reviewer = resolved.as_ref().ok().and_then(|c| code.reviewer(c, &headers).ok()).map(|r| json!({ "kind": r.kind, "name": r.name }));
     let mut caller = match resolved {
         Ok(Caller::Admin) => json!({ "kind": "admin", "owner": null }),
-        Ok(Caller::Owner { name, .. }) => json!({ "kind": "owner", "owner": name }),
+        Ok(Caller::Owner { name, orgs, .. }) => {
+            // What a signed-in person reaches of their orgs' owners (docs/orgs.md), by the owner's
+            // name, so pages show the actions the API will take from them.
+            let mut reach = serde_json::Map::new();
+            for (id, a) in orgs.0.iter() {
+                if let Some(o) = code.db.owner_by_id(id)? {
+                    let repos = a.repos.map(|p| match p {
+                        crate::RepoPermission::Read => "read",
+                        crate::RepoPermission::Write => "write",
+                        crate::RepoPermission::Admin => "admin",
+                    });
+                    reach.insert(o.name, json!({ "repos": repos, "manages": a.manages }));
+                }
+            }
+            json!({ "kind": "owner", "owner": name, "orgs": reach })
+        }
         Ok(Caller::App { name, .. }) => json!({ "kind": "app", "owner": null, "app": name }),
         Ok(Caller::Anonymous) => json!({ "kind": "anonymous", "owner": null }),
         Err(_) => json!({ "kind": "invalid", "owner": null }),

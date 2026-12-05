@@ -21,6 +21,8 @@ GET /v1/code → {storage, git_url /* e.g. "https://roll.sh" or "http://127.0.0.
                        operator: bool /* the token is rolld's operator token (ROLL_ADMIN_TOKEN): every product's API takes it */,
                        caller: {kind: "admin" | "owner" | "app" | "anonymous" | "invalid", owner: string | null,
                                 app?: string /* kind app */,
+                                orgs?: {[owner: string]: {repos: "read" | "write" | "admin" | null, manages: bool}}
+                                       /* kind owner: a signed-in person's reach into their orgs' owners (docs/orgs.md) */,
                                 reviewer: {kind: "user" | "agent" | "app", name} | null /* who it reviews and comments as,
                                            with the request's X-Roll-Agent / X-Roll-User; null when anonymous or invalid */}}}
                 The caller is whoever the request's Bearer token is; the dashboard checks a token with it, and
