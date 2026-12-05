@@ -608,6 +608,13 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   before any click. Project settings and the new MCP server sheet load when first opened, and the
   link kinds (`LINKABLE`) are a module of their own instead of the variables editor: 117 chunks,
   1,169 KiB (409 gzipped). Every page's shell and Home held steady (734 KiB minified; 869 raw).
+- The project canvas again, by source (`tools/srctop.cjs` over a `--sourcemap` build): the Add
+  menu's two sheets were in its first load. New service (its builds, the import panel, and through
+  it search's, storage's, NoSQL's and Redis's clients for an import's links) and Add a repository
+  (the picker, code hosting's connections). They load 3 s after the canvas is up, once the browser
+  is idle (`useWarm`), or on first opening: 118 chunks, 1,178 KiB (415 gzipped) became 94, 1,019
+  KiB (356); Home is unchanged. Driven: both open from the dock and `?add=repo`, and both are fetched at 6.6 s with no
+  click.
 - By hand after the 06:00 sweep: code hosting's connections, on a real Forgejo 11 on loopback
   (`ROLL_CODE_HOSTS_ALLOW_PRIVATE=1`, `review-1205/hosts.mjs`): connecting works, the token never
   shows again, and a home without `ROLL_SECRET_KEY` is told so. A dead end after connecting (no way

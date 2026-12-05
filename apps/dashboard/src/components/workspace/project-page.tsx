@@ -14,12 +14,10 @@ import { mainEnvironment } from "@/lib/apps-services";
 import { appsApi, type Service } from "@/lib/apps-api";
 import { FolderDeploy } from "../apps/folder-deploy";
 import { ProjectDrift } from "../apps/project-drift";
-import { NewServiceSheet } from "../apps/new-service";
 import { LINKABLE } from "@/lib/linkable";
-import { NewRepoSheet } from "./new-repo";
 import { AppShell } from "../app-shell";
 import { SkeletonCrumb, SkeletonList } from "../loading";
-import { onDemand } from "../on-demand";
+import { onDemand, useWarm } from "../on-demand";
 import { useMarkBusy } from "../mark-state";
 import { Board, useNarrow, type Card } from "./board";
 import { GhostCard, ResourceCard, SecretsCard, StagedCard, type SecretsSummary } from "./cards";
@@ -39,6 +37,12 @@ import { PreviewsOverlay } from "./previews-overlay";
 // review and the access client, apps' project panels and domains), loaded when asked for.
 const NewMcpServerSheet = lazy(() => import("./new-mcp-server").then((m) => ({ default: m.NewMcpServerSheet })));
 const ProjectSettings = lazy(() => import("./project-settings").then((m) => ({ default: m.ProjectSettings })));
+// The Add menu's sheets: New service brings apps' builds and imports (and four products' clients
+// for an import's links), a repository the picker and code hosting. They load once the canvas is
+// up and the browser idle, or on first opening, so the canvas's first load is the canvas.
+const NewServiceSheet = onDemand(() => import("../apps/new-service").then((m) => m.NewServiceSheet));
+const NewRepoSheet = onDemand(() => import("./new-repo").then((m) => m.NewRepoSheet));
+const ADD_SHEETS = [NewServiceSheet, NewRepoSheet];
 
 const btn =
   "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3";
@@ -204,6 +208,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
   const real: Card[] = useMemo(() => (showSecrets ? [...resourceCards, { type: "secrets", key: SECRETS, ...secretsXY }] : resourceCards), [resourceCards, showSecrets, secretsXY]);
   // Once the canvas is known, so the card's spot is a free one.
   const ready = ws.status === "ready";
+  useWarm(ADD_SHEETS, ready);
   // Nothing here yet: the canvas sketches a start (a phone, whose canvas is a list, gets the list).
   const empty = canvas && ready && real.length === 0;
   const canSecret = !!secrets.summary;
@@ -641,6 +646,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
         )}
         <Inspector open={sheetOpen} wide={secretsOpen} roomy={roomy} hug={!!current && !secretsOpen} onClose={closeSheets}>
           {newRepo && !current ? (
+            <Suspense fallback={null}>
             <NewRepoSheet
               project={project}
               spot={newRepo}
@@ -651,6 +657,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
                 setSelected(resourceKey({ kind: "repo", ref: r.full_name }));
               }}
             />
+            </Suspense>
           ) : newMcp && !current ? (
             <Suspense fallback={null}>
             <NewMcpServerSheet
@@ -668,6 +675,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             />
             </Suspense>
           ) : newService && !current ? (
+            <Suspense fallback={null}>
             <NewServiceSheet
               key={JSON.stringify(newService.preset ?? null)}
               project={project}
@@ -683,6 +691,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
                 setNewService(null);
               }}
             />
+            </Suspense>
           ) : current?.type === "placed" ? (
             <ResourceSheet
               key={current.key}
