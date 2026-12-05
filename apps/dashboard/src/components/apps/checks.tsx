@@ -46,7 +46,7 @@ export function ChecksPanel({ service, tcp, env, runner }: { service: string; tc
               <li key={c.name} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-5 py-2.5 text-[12.5px]">
                 <i className={`size-1.5 rounded-full ${tone}`} aria-label={st?.up === false ? "down" : st?.slow ? "slow" : st?.up ? "up" : "not tried yet"} />
                 <span className="font-medium">{c.name}</span>
-                <code className="min-w-0 flex-1 truncate font-mono text-[12px]">
+                <code className="min-w-0 flex-1 font-mono text-[12px] break-words">
                   {c.tcp ? "TCP port" : <>{c.browser ? "Browser" : (c.method ?? "GET")} {c.from === "public" ? `${c.host ?? "its URL"} ` : ""}{c.path}</>}
                   {c.from === "public" ? " · from outside" : ""}
                   {c.contains ? ` · contains ${JSON.stringify(c.contains)}` : ""}

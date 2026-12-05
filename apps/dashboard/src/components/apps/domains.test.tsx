@@ -8,7 +8,7 @@ import type { Runner } from "./shared";
 const api = vi.hoisted(() => ({ addDomain: vi.fn(), verifyDomain: vi.fn(), removeDomain: vi.fn(), redirectDomain: vi.fn(), domainPort: vi.fn(), putEnvironment: vi.fn() }));
 vi.mock("@/lib/apps-api", async (orig) => ({ ...(await orig<typeof import("@/lib/apps-api")>()), appsApi: api }));
 
-const runner: Runner = { busy: null, error: null, failed: null, setError: () => {}, run: async (_k, fn) => fn() } as Runner;
+const runner: Runner = { busy: null, error: null, failed: null, setError: () => {}, moved: null, setMoved: () => {}, run: async (_k, fn) => fn() } as Runner;
 const domain = (hostname: string, over: Partial<Domain> = {}): Domain =>
   ({ hostname, kind: "custom", record: "cname", status: "pending", target: "web-x.roll.test", token: "tok", error: null, tls: "none", tls_error: null, created_at: 0, ...over }) as Domain;
 const env = (domains: Domain[]) => ({ name: "production", url: "https://web-x.roll.test", domains }) as unknown as Environment;

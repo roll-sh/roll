@@ -1331,6 +1331,12 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             return refusal;
         }
     }
+    // A list that never asks (`Row::never_asks`: the MCP registry, which clients poll) where the
+    // rules would: answered, keeping only the items they allow outright (`post_process`).
+    let quiet_list = row.never_asks && outcome == Outcome::Ask;
+    if quiet_list {
+        outcome = Outcome::Allow;
+    }
     let resource = lent.as_ref().map(|(_, id)| id.clone()).or_else(|| describe(&target));
     let about = lent.as_ref().map_or(row.product, |(p, _)| p);
     ctx.about = lent.as_ref().map(|(p, _)| *p);
@@ -1355,6 +1361,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let mut over_quota: Option<crate::store::Over> = None;
     if outcome == Outcome::Allow
         && !session
+        && !quiet_list
         && !decided_before
         && guard.hit().is_none()
         && !matches!(row.target, Tgt::AnyGrant)
@@ -1372,8 +1379,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         }
         own_rule = r;
         if let Some(over) = settled.over {
-            // A read-only token never asks: past its quota it's refused until the day ends.
-            if ctx.grant.read_only {
+            // A read-only token never asks, nor a list that never does: past its quota it's refused
+            // until the day ends.
+            if ctx.grant.read_only || row.never_asks {
                 ctx.audit(Some(row), Some(over.action), resource.clone(), "deny", None, StatusCode::FORBIDDEN);
                 return deny(StatusCode::FORBIDDEN, "over_quota", format!("this token is {}", over.words()), json!({ "quota": over.json(now) }));
             }
@@ -1446,7 +1454,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let held = !session && !decided_before && !matches!(row.target, Tgt::AnyGrant) && ctx.mcp.as_ref().is_none_or(|m| !m.quiet || m.unattended);
     if held && (outcome == Outcome::Allow || flow.is_some()) {
         let tool = crate::unusual::tool_of(row.route, own.1.as_deref());
-        let asks = policy.unusual == crate::unusual::Unusual::Ask && outcome == Outcome::Allow && !ctx.grant.read_only && ctx.mcp.as_ref().is_none_or(|m| !m.unattended);
+        let asks = policy.unusual == crate::unusual::Unusual::Ask && outcome == Outcome::Allow && !ctx.grant.read_only && !row.never_asks && ctx.mcp.as_ref().is_none_or(|m| !m.unattended);
         let mut found = access.unusual(&ctx.grant.id, row.product, own.0, tool.as_deref(), now, false).await.unwrap_or_else(|e| {
             tracing::warn!(error = %e, grant = %ctx.grant.id, "reading a grant's month for unusual behaviour");
             Vec::new()
@@ -1480,6 +1488,11 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         if goes_on {
             access.unusual_used(&ctx.grant.id, row.product, own.0, tool.as_deref(), now);
         }
+    }
+    // What else would ask about a list that never asks (the policy's `agents_ask`) refuses it.
+    if row.never_asks && outcome == Outcome::Ask {
+        ctx.audit_decided(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN, decided(rule));
+        return deny(StatusCode::FORBIDDEN, "forbidden", format!("roll's policy asks a person first when an agent does this, and {} never asks: refused", ctx.route), json!({}));
     }
     let mut approved: Option<roll_auth::Approved> = None;
     let mut approved_rule: Option<roll_auth::scope::Rule> = None;
@@ -1625,7 +1638,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 format!("{action} {p} {id}{at}{also} ({} {}{via})", ctx.method, row.route)
             });
             let asked_rule = crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(rule)), &unmet);
-            let asked = Asked { headers: &parts.headers, path: original.path(), path_and_query: original.path_and_query().map_or_else(|| original.path(), |p| p.as_str()), agent, body: &bytes, request_hash, args: ctx.args.clone(), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: asked_rule.clone(), flow: flow.clone(), unusual: unusual.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))), because: crate::decided::AskedBecause::gate(flow.is_some(), unusual.is_some(), agent_asked, over_quota.is_some(), asked_rule) };
+            let asked = Asked { headers: &parts.headers, path: original.path(), query: original.query().filter(|q| !q.is_empty()), path_and_query: original.path_and_query().map_or_else(|| original.path(), |p| p.as_str()), agent, body: &bytes, request_hash, args: ctx.args.clone(), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: asked_rule.clone(), flow: flow.clone(), unusual: unusual.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))), because: crate::decided::AskedBecause::gate(flow.is_some(), unusual.is_some(), agent_asked, over_quota.is_some(), asked_rule) };
             match ask(&ctx, row, action, resource.clone(), asked).await {
                 Ok(a) => {
                     // What the person approved reaches the product too, for this request alone: a
@@ -1792,7 +1805,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // A list filtered, an answer's credentials redacted, a create placed: the answer is read.
     // A guardrail about the product takes its items out of a list, and its credentials out of an
     // answer, as a narrower rule would.
-    let filter_list = matches!(row.target, Tgt::List { .. }) && (narrowed(&scope, row.product, action) || guard.about(row.product, action));
+    let filter_list = matches!(row.target, Tgt::List { .. }) && (quiet_list || narrowed(&scope, row.product, action) || guard.about(row.product, action));
     let redact_fields = !row.reveals.is_empty() && (scope.outcome(&target, Action::Reveal) != Outcome::Allow || !guard.keeps(&target, Action::Reveal));
     // A list's items are each their own resource: a token that may reveal some of them, not all of
     // the product's, sees credentials in only those (redact_fields can't tell, it judges the list).
@@ -2176,6 +2189,7 @@ pub(crate) fn percent_decode(s: &str) -> String {
 struct Asked<'a> {
     headers: &'a axum::http::HeaderMap,
     path: &'a str,
+    query: Option<&'a str>,
     /// The path with its query, and whether it's an agent's call: the request decided again after
     /// the wait ([`decided_again`]).
     path_and_query: &'a str,
@@ -2225,7 +2239,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     if ctx.mcp.as_ref().is_some_and(|m| m.quiet || m.unattended) {
         return Err(Box::new(deny(StatusCode::FORBIDDEN, "would_ask", "this would ask a person, and roll's own work for a connection never does".into(), json!({}))));
     }
-    let Asked { headers, path, path_and_query, agent, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary: lent_summary, also, rule: req_rule, flow, unusual, quota, because } = req;
+    let Asked { headers, path, query, path_and_query, agent, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary: lent_summary, also, rule: req_rule, flow, unusual, quota, because } = req;
     let access = &ctx.access;
     let mut existing = headers.get(APPROVAL_HEADER).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string());
     // The same request again (a client retrying after the person opened the approval, an agent
@@ -2263,6 +2277,8 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
             let grant = ctx.grant.clone();
             let (product, method, route, path, tool) =
                 (about.to_string(), ctx.method.clone(), ctx.route.clone(), path.to_string(), ctx.mcp.as_ref().map(|m| m.tool.to_string()));
+            // Bounded as the path is by the request line; kept whole, since the approval binds it.
+            let query = query.map(str::to_string);
             let res = resource.clone();
             let wait_ms = access.policy_now().approval_wait_ms(&product, action.as_str(), environment.as_deref());
             blocking(move || {
@@ -2274,6 +2290,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
                     method: &method,
                     route: &route,
                     path: &path,
+                    query: query.as_deref(),
                     summary,
                     args,
                     tool: tool.as_deref(),

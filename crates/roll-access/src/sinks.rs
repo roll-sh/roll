@@ -4,8 +4,10 @@
 //! `X-Roll-Timestamp`, `X-Roll-Delivery`, which stays the same when a batch is sent again), plus
 //! `X-Roll-Sink`. Each sink keeps a cursor (the
 //! last row's time and id); the sweeper claims a sink in a write before delivering, so no two nodes
-//! send one batch, and a failed batch is sent again 5 minutes later. Rows hold no secrets (their
-//! arguments are redacted when they're written).
+//! send one batch, and a failed batch is held and sent again 5 minutes later (or when the
+//! receiver's `Retry-After` says, on a 429 or 503), whatever the receiver answered: only an admin
+//! skips one (`skip_sink`, audited), never roll on its own. Rows hold no secrets (their arguments
+//! are redacted when they're written).
 //!
 //! Each row carries its place in the audit chain (`seq`, `hash`), and the hourly digests are rows
 //! too (`source: "audit"`, with `digest`: crate::audit_chain), so a sink holds roll's signatures
@@ -15,7 +17,10 @@
 //! `ExportLogsServiceRequest` in OTLP's JSON encoding, a log record a row, its attributes the row's
 //! fields as the webhook sends them less `args` (never arguments or answers). It has no signing
 //! secret: the collector's own headers (its key), sealed with the sink, authenticate the batch. A
-//! 2xx whose `partialSuccess` rejected records failed, and the batch is sent again.
+//! 2xx whose `partialSuccess` rejected records is never sent again (OTLP's rule): the cursor moves
+//! on, and the sink keeps that last partial (when, and how many were rejected) until a later batch
+//! is taken whole. A failed one shows the collector's own message (its `google.rpc.Status`), short
+//! and as plain text.
 //!
 //! roll-access has no HTTP client and no key: rolld's [`SinkTransport`] checks URLs, posts through
 //! roll-net's `PublicOnly` client and seals each sink's secret and headers with `ROLL_SECRET_KEY`.
@@ -66,6 +71,12 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     // An `otlp` sink's headers, sealed (bound to the sink), and their names in the clear.
     db.add_column("audit_sinks", "headers", "TEXT")?;
     db.add_column("audit_sinks", "header_names", "TEXT")?;
+    // The last batch a collector took only in part: when, and how many records it rejected.
+    db.add_column("audit_sinks", "last_partial_at", "INTEGER")?;
+    db.add_column("audit_sinks", "last_partial_rejected", "INTEGER")?;
+    // The end of the batch a failure holds (what an admin's skip moves past).
+    db.add_column("audit_sinks", "held_at", "INTEGER")?;
+    db.add_column("audit_sinks", "held_id", "TEXT")?;
     Ok(())
 }
 
@@ -79,6 +90,13 @@ pub trait SinkTransport: Send + Sync {
     /// POST `body` with `headers` (no redirects): the answer, read to at most 64 KiB; `Err` unless
     /// 2xx.
     fn post(&self, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> BoxFuture<'static, std::result::Result<Vec<u8>, String>>;
+    /// POST as [`SinkTransport::post`], answering whatever the status: it, the `Retry-After`
+    /// header as sent, and the body read to at most 64 KiB. `Err` only when nothing answered. By
+    /// default through `post` (a non-2xx is its `Err`).
+    fn post_answered(&self, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> BoxFuture<'static, std::result::Result<Answered, String>> {
+        let sent = self.post(url, headers, body);
+        Box::pin(async move { sent.await.map(|body| Answered { status: 200, retry_after: None, body }) })
+    }
     /// POST and read the answer (its status and at most 4 KiB): an MCP Events callback echoing its
     /// challenge. `Err` is a category only: `timeout`, `tls_error` or `connection_refused`.
     fn post_answer(&self, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> BoxFuture<'static, std::result::Result<(u16, Vec<u8>), String>> {
@@ -91,6 +109,45 @@ pub trait SinkTransport: Send + Sync {
         let _ = url;
         Box::pin(async { Err("connection_refused".to_string()) })
     }
+}
+
+/// A receiver's answer ([`SinkTransport::post_answered`]).
+pub struct Answered {
+    pub status: u16,
+    pub retry_after: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// The longest a receiver's `Retry-After` holds a sink back.
+const RETRY_AFTER_MAX_MS: i64 = 6 * 3_600_000;
+
+/// How long `Retry-After` (seconds, or an HTTP date) says to wait from `now`, within
+/// [`RETRY_AFTER_MAX_MS`]; `None` when it says neither.
+fn retry_after_ms(value: &str, now: i64) -> Option<i64> {
+    let v = value.trim();
+    let ms = match v.parse::<i64>() {
+        Ok(s) => s.checked_mul(1000)?,
+        Err(_) => chrono::DateTime::parse_from_rfc2822(v).ok()?.timestamp_millis() - now,
+    };
+    Some(ms.clamp(0, RETRY_AFTER_MAX_MS))
+}
+
+/// A collector's words on a failed batch: OTLP/HTTP's `google.rpc.Status` (`message`), or a short
+/// plain-text body; never markup. At most 200 characters, no control characters.
+fn collector_message(body: &[u8]) -> Option<String> {
+    let text = match serde_json::from_slice::<Value>(body) {
+        Ok(v) => v["message"].as_str()?.to_string(),
+        Err(_) => std::str::from_utf8(body).ok().filter(|t| !t.trim_start().starts_with('<'))?.to_string(),
+    };
+    let m: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(200).collect();
+    (!m.is_empty()).then_some(m)
+}
+
+/// What became of a batch: taken (whole, or with how many records a collector rejected and why),
+/// or held, with how long the receiver asked roll to wait.
+enum Outcome {
+    Taken(Option<(i64, String)>),
+    Held(String, Option<i64>),
 }
 
 /// What a sink is sent: roll's signed webhook batches, or OTLP/HTTP logs.
@@ -122,9 +179,14 @@ pub struct Sink {
     pub url: String,
     /// The names of an `otlp` sink's collector headers (their values are never returned).
     pub headers: Vec<String>,
-    /// `new`, `ok` or `error`.
+    /// `new`, `ok`, `partial` (the last batch was taken only in part) or `error` (a batch is
+    /// held).
     pub status: String,
     pub error: Option<String>,
+    /// The last batch a collector took only in part, kept until a later batch is taken whole:
+    /// when, and how many records it rejected.
+    pub last_partial_at: Option<i64>,
+    pub last_partial_rejected: Option<i64>,
     /// The time of the last row delivered.
     pub cursor_at: i64,
     pub delivered_at: Option<i64>,
@@ -152,7 +214,7 @@ impl std::fmt::Debug for NewSink {
     }
 }
 
-const COLUMNS: &str = "id, url, status, error, cursor_at, delivered_at, created_at, created_by, kind, header_names";
+const COLUMNS: &str = "id, url, status, error, cursor_at, delivered_at, created_at, created_by, kind, header_names, last_partial_at, last_partial_rejected";
 
 fn sink_row(r: &code_sql::Row<'_>) -> code_sql::Result<Sink> {
     let names: Option<String> = r.get(9)?;
@@ -163,6 +225,8 @@ fn sink_row(r: &code_sql::Row<'_>) -> code_sql::Result<Sink> {
         headers: names.and_then(|n| serde_json::from_str(&n).ok()).unwrap_or_default(),
         status: r.get(2)?,
         error: r.get(3)?,
+        last_partial_at: r.get(10)?,
+        last_partial_rejected: r.get(11)?,
         cursor_at: r.get(4)?,
         delivered_at: r.get(5)?,
         created_at: r.get(6)?,
@@ -355,6 +419,38 @@ impl Access {
         if n == 0 { Err(Error::NotFound(format!("no audit sink {id}"))) } else { Ok(()) }
     }
 
+    /// An admin's call: move a failed sink past the batch it holds, which the receiver never gets
+    /// (rolld's gate audits who). Never roll's own. How many rows were skipped.
+    pub fn skip_sink(&self, id: &str) -> Result<i64> {
+        let now = code_sql::now_ms();
+        self.store.db.write(|c| {
+            use code_sql::OptionalExtension as _;
+            type Held = (String, String, i64, Option<i64>, Option<String>, i64, String);
+            let row: Option<Held> = c
+                .query_row("SELECT status, error, running_until, held_at, held_id, cursor_at, cursor_id FROM audit_sinks WHERE id = ?", [id], |r| {
+                    Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                })
+                .optional()?;
+            let Some((status, _, running_until, held_at, held_id, at, last)) = row else { return Err(Error::NotFound(format!("no audit sink {id}"))) };
+            let (Some(held_at), Some(held_id), "error") = (held_at, held_id, status.as_str()) else {
+                return Err(Error::Conflict("this sink holds no failed batch".into()));
+            };
+            if running_until > now {
+                return Err(Error::Conflict("this sink is sending its batch now: wait for the answer".into()));
+            }
+            let skipped: i64 = c.query_row(
+                "SELECT COUNT(*) FROM audit WHERE (at > ? OR (at = ? AND id > ?)) AND (at < ? OR (at = ? AND id <= ?))",
+                params![at, at, last, held_at, held_at, held_id],
+                |r| r.get(0),
+            )?;
+            c.execute(
+                "UPDATE audit_sinks SET cursor_at = ?, cursor_id = ?, status = 'ok', error = NULL, held_at = NULL, held_id = NULL, retry_at = 0 WHERE id = ? AND cursor_at = ? AND cursor_id = ?",
+                params![held_at, held_id, id, at, last],
+            )?;
+            Ok(skipped)
+        })
+    }
+
     pub fn delete_sink(&self, id: &str) -> Result<()> {
         let n = self.store.db.write(|c| Ok::<_, Error>(c.execute("DELETE FROM audit_sinks WHERE id = ?", [id])?))?;
         if n == 0 { Err(Error::NotFound(format!("no audit sink {id}"))) } else { Ok(()) }
@@ -419,22 +515,16 @@ impl Access {
             let Some(rows) = batch else { continue };
             let full = rows.len() as i64 == BATCH;
             let (end_at, end_id) = rows.last().map(|r| (r.event.at, r.event.id.clone())).unwrap_or((at, last));
-            let sent = async {
-                if SinkKind::parse(&kind) == SinkKind::Otlp {
+            let otlp = SinkKind::parse(&kind) == SinkKind::Otlp;
+            let sent: std::result::Result<Answered, String> = async {
+                if otlp {
                     let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
                     if let Some(sealed) = &sealed_headers {
                         let plain = t.open(&headers_binding(&id), sealed)?;
                         headers.extend(serde_json::from_str::<Vec<(String, String)>>(&plain).map_err(|_| "the sink's headers don't open".to_string())?);
                     }
                     let body = serde_json::to_vec(&otlp_logs(&rows)).map_err(|e| e.to_string())?;
-                    let answer = t.post(url.clone(), headers, body).await?;
-                    // A collector may take a batch only in part. OTLP says never to send it again
-                    // (it would duplicate what was taken and never take the rest): the cursor moves
-                    // on, and the sink says what was rejected, as an alert does.
-                    return match otlp_rejected(&answer) {
-                        (0, _) => Ok(None),
-                        (n, why) => Ok(Some(format!("{} rejected {n} of {} log records{}", host(&url), rows.len(), why.map(|w| format!(": {w}")).unwrap_or_default()))),
-                    };
+                    return t.post_answered(url.clone(), headers, body).await;
                 }
                 let secret = t.open(&id, &sealed)?;
                 let events: Vec<Value> = rows.iter().map(ChainRow::to_json).collect();
@@ -449,36 +539,70 @@ impl Access {
                     ("x-roll-timestamp".to_string(), ts.to_string()),
                     ("x-roll-signature-256".to_string(), signature(&secret, ts, &body)),
                 ];
-                t.post(url.clone(), headers, body).await.map(|_| None)
+                t.post_answered(url.clone(), headers, body).await
             }
             .await;
-            let (me, id2, outcome) = (self.clone(), id.clone(), sent.clone());
+            let outcome = match sent {
+                Err(why) => Outcome::Held(why, None),
+                // A collector may take a batch only in part. OTLP says never to send it again (it
+                // would duplicate what was taken and never take the rest): the cursor moves on,
+                // and the sink says what was rejected, as an alert does.
+                Ok(a) if (200..300).contains(&a.status) => Outcome::Taken(if otlp {
+                    match otlp_rejected(&a.body) {
+                        (0, _) => None,
+                        (n, why) => Some((n, format!("{} rejected {n} of {} log records{}", host(&url), rows.len(), why.map(|w| format!(": {w}")).unwrap_or_default()))),
+                    }
+                } else {
+                    None
+                }),
+                // Anything else holds the batch, a 4xx too: only an admin skips it. A 429 or 503
+                // waits as long as the receiver asked; a collector says why in its own words.
+                Ok(a) => {
+                    let status = axum::http::StatusCode::from_u16(a.status).map_or_else(|_| a.status.to_string(), |s| s.to_string());
+                    let words = otlp.then(|| collector_message(&a.body)).flatten().map(|m| format!(": {m}")).unwrap_or_default();
+                    let wait = matches!(a.status, 429 | 503).then(|| a.retry_after.as_deref().and_then(|r| retry_after_ms(r, now))).flatten();
+                    Outcome::Held(format!("{} answered {status}{words}", host(&url)), wait)
+                }
+            };
+            let (me, id2) = (self.clone(), id.clone());
+            let row = match &outcome {
+                Outcome::Taken(partial) => Ok(partial.as_ref().map(|(n, why)| (*n, why.chars().take(300).collect::<String>()))),
+                Outcome::Held(why, wait) => Err((why.chars().take(300).collect::<String>(), wait.unwrap_or(RETRY_MS))),
+            };
+            let end = (end_at, end_id.clone());
             blocking(move || {
                 let done = code_sql::now_ms();
                 me.store.db.write(|c| {
-                    match &outcome {
-                        // Taken (in part, `partial`, with what the collector rejected): past it.
-                        Ok(partial) => c.execute(
-                            "UPDATE audit_sinks SET cursor_at = ?, cursor_id = ?, status = ?, error = ?, delivered_at = ?, running_until = 0, retry_at = 0 WHERE id = ? AND running_until = ?",
-                            params![end_at, end_id, if partial.is_some() { "partial" } else { "ok" }, partial.as_ref().map(|p| p.chars().take(300).collect::<String>()), done, id2, hold],
+                    match &row {
+                        // Taken whole: past it, and a last partial is over.
+                        Ok(None) => c.execute(
+                            "UPDATE audit_sinks SET cursor_at = ?, cursor_id = ?, status = 'ok', error = NULL, delivered_at = ?, running_until = 0, retry_at = 0, \
+                             last_partial_at = NULL, last_partial_rejected = NULL, held_at = NULL, held_id = NULL WHERE id = ? AND running_until = ?",
+                            params![end.0, end.1, done, id2, hold],
                         )?,
-                        Err(why) => c.execute(
-                            "UPDATE audit_sinks SET status = 'error', error = ?, running_until = 0, retry_at = ? WHERE id = ? AND running_until = ?",
-                            params![why.chars().take(300).collect::<String>(), done + RETRY_MS, id2, hold],
+                        // Taken in part: past it too, and kept until a batch is taken whole.
+                        Ok(Some((n, why))) => c.execute(
+                            "UPDATE audit_sinks SET cursor_at = ?, cursor_id = ?, status = 'partial', error = ?, delivered_at = ?, running_until = 0, retry_at = 0, \
+                             last_partial_at = ?, last_partial_rejected = ?, held_at = NULL, held_id = NULL WHERE id = ? AND running_until = ?",
+                            params![end.0, end.1, why, done, done, n, id2, hold],
+                        )?,
+                        Err((why, wait)) => c.execute(
+                            "UPDATE audit_sinks SET status = 'error', error = ?, running_until = 0, retry_at = ?, held_at = ?, held_id = ? WHERE id = ? AND running_until = ?",
+                            params![why, done + wait, end.0, end.1, id2, hold],
                         )?,
                     };
                     Ok::<_, Error>(())
                 })
             })
             .await?;
-            match sent {
-                Ok(partial) => {
+            match outcome {
+                Outcome::Taken(partial) => {
                     ok += 1;
                     more |= full;
                     // On the operator's feed at most once an hour per sink: a collector that keeps
                     // rejecting records doesn't flood it.
                     let key = format!("sink_partial:{id}");
-                    if let Some(why) = partial
+                    if let Some((_, why)) = partial
                         && !self.store.alerted_within(&key, now, 3_600_000).unwrap_or(true)
                         && self.store.claim_alert(&key, now, 3_600_000).unwrap_or(false)
                     {
@@ -486,7 +610,7 @@ impl Access {
                         self.alert_for("sink_partial", json!({ "sink": id, "why": why }), None);
                     }
                 }
-                Err(why) => {
+                Outcome::Held(why, _) => {
                     failed += 1;
                     tracing::warn!(sink = %id, host = %host(&url), "an audit delivery failed: {why}");
                 }

@@ -27,6 +27,10 @@ const MAX_ATTR: usize = 16 << 10;
 /// mutations after it): past either, a root is left out with everything in it.
 const MAX_SHADOW_DEPTH: u8 = 16;
 const MAX_SHADOWS: usize = 2_000;
+/// The most pictures of its page's own a recording lists for roll to serve its player
+/// ([`Recording::pictures`]), and the longest URL of one.
+pub const MAX_PICTURES: usize = 64;
+const PICTURE_URL_MAX: usize = 2 << 10;
 /// A sheet many shadow roots adopt has its text in one `<style>`; the others are empty and name it
 /// (`data-roll-same`), and the player copies the text into each. The most of those from a snapshot
 /// on, and the most bytes they copy in all (each copy at its sheet's size then, and again at each
@@ -50,6 +54,19 @@ pub struct Recording {
     /// The note's moment, on the events' clock (ms).
     at: u64,
     events: Vec<Event>,
+    /// The pictures it shows from its page's own origin, outside a masked region, as roll lists
+    /// them when it keeps it ([`clean`]; never the page's to say): what roll serves its player
+    /// (`GET …/notes/{note}/recording/pictures/{n}`), by their place here, so a private
+    /// preview's replay shows them.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Vec::is_empty")]
+    pictures: Vec<String>,
+}
+
+/// A kept recording's pictures, read without the rest of it.
+#[derive(Deserialize)]
+pub struct Pictures {
+    #[serde(default)]
+    pub pictures: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -118,6 +135,9 @@ struct Known {
     root: bool,
     /// How many shadow roots it's in (a root counts itself).
     depth: u8,
+    /// An element that shows a picture by its URL (`<img>`, `<source>`, `<input type=image>`,
+    /// SVG's `<image>`).
+    picture: bool,
     /// A text node's parent.
     of: u32,
     /// A text node's length; a `<style>`'s text's in all.
@@ -203,7 +223,7 @@ fn attr(name: &str, value: &str, of: &Known) -> Option<String> {
         return None;
     }
     if name == "style" {
-        return Some(css::inline(value));
+        return Some(css::inline(value, of.masked));
     }
     if name == "value" {
         return match of.field {
@@ -215,7 +235,7 @@ fn attr(name: &str, value: &str, of: &Known) -> Option<String> {
     if of.masked && !of.text {
         return match name.as_str() {
             "alt" | "title" | "aria-label" | "placeholder" | "label" => Some(mask(value)),
-            "src" | "srcset" | "poster" | "data" | "href" => None,
+            "src" | "srcset" | "poster" | "data" | "href" | "xlink:href" => None,
             _ => Some(value.to_string()),
         };
     }
@@ -231,6 +251,12 @@ fn text_of(under: &Known, text: &str) -> String {
     } else {
         text.to_string()
     }
+}
+
+/// Whether an element masks itself and everything in it: an editable region, a field a person
+/// types in or chooses from, `[data-roll-mask]`.
+fn masks(tag: &str, a: &BTreeMap<String, String>) -> bool {
+    a.get("contenteditable").is_some_and(|v| !v.trim().eq_ignore_ascii_case("false")) || a.contains_key("data-roll-mask") || matches!(tag, "textarea" | "select")
 }
 
 /// The copies that name `id`: the player's follow the id, whatever's added under it again.
@@ -286,7 +312,6 @@ fn node(mut n: Node, known: &mut HashMap<u32, Known>, kept: &mut Kept) -> Option
     if !name_ok(&tag, 64) || matches!(tag.as_str(), "script" | "noscript" | "link") || n.a.contains_key("data-roll-feedback") {
         return None;
     }
-    let editable = n.a.get("contenteditable").is_some_and(|v| !v.trim().eq_ignore_ascii_case("false"));
     // A `<style>` copying another's text names a `<style>` already kept that has its own, within
     // the caps; any other `data-roll-same` is left out.
     let same = n.a.remove("data-roll-same").filter(|_| tag == "style").and_then(|v| {
@@ -302,10 +327,11 @@ fn node(mut n: Node, known: &mut HashMap<u32, Known>, kept: &mut Kept) -> Option
         Some(of.to_string())
     });
     let me = Known {
-        masked: parent.masked || editable || n.a.contains_key("data-roll-mask") || matches!(tag.as_str(), "textarea" | "select"),
+        masked: parent.masked || masks(&tag, &n.a),
         css: tag == "style",
         field: field_of(&tag, &n.a),
         depth: parent.depth,
+        picture: matches!(tag.as_str(), "img" | "source" | "input" | "image"),
         same: same.is_some(),
         copies: copies_of(known, n.i),
         ..Known::default()
@@ -319,10 +345,103 @@ fn node(mut n: Node, known: &mut HashMap<u32, Known>, kept: &mut Kept) -> Option
     Some(Node { n: Some(name), a, x: None, ..n })
 }
 
+/// The pictures a recording shows from `origin` (its page's own), in the order it shows them:
+/// URLs as the player resolves them (against the page's address), without a fragment, never
+/// roll's own `/__roll/` paths, [`MAX_PICTURES`] at most. Read from what [`clean`] keeps, so
+/// nothing a masked region held is ever one.
+struct Listed {
+    origin: String,
+    base: Option<url::Url>,
+    list: Vec<String>,
+}
+
+impl Listed {
+    fn new(origin: Option<&str>, path: &str) -> Listed {
+        let origin = origin.and_then(|o| url::Url::parse(o).ok()).filter(|o| matches!(o.scheme(), "http" | "https"));
+        let base = origin.as_ref().and_then(|o| o.join(path).ok());
+        Listed { origin: origin.map(|o| o.origin().ascii_serialization()).unwrap_or_default(), base, list: Vec::new() }
+    }
+
+    fn add(&mut self, raw: &str) {
+        let Some(base) = &self.base else { return };
+        let Ok(mut u) = base.join(raw.trim()) else { return };
+        u.set_fragment(None);
+        if self.list.len() >= MAX_PICTURES || !matches!(u.scheme(), "http" | "https") || u.origin().ascii_serialization() != self.origin || !picture_path_ok(&u[url::Position::BeforePath..]) {
+            return;
+        }
+        let u = String::from(u);
+        if u.len() <= PICTURE_URL_MAX && !self.list.contains(&u) {
+            self.list.push(u);
+        }
+    }
+
+    /// An element's attributes as kept: the one picture it shows (`srcset`'s candidate nearest
+    /// its recorded width above it, when it has one, else its `src`, else `srcset`'s last), and
+    /// those its `style=` names.
+    fn element(&mut self, of: &Known, a: &BTreeMap<String, String>) {
+        if let Some(style) = a.get("style") {
+            self.css(style);
+        }
+        if !of.picture {
+            return;
+        }
+        let width = a.get("data-roll-box").and_then(|b| b.split('x').next()?.parse::<u32>().ok());
+        let set = a.get("srcset").map(|s| candidates(s)).unwrap_or_default();
+        let sized = width.and_then(|w| set.iter().filter_map(|(u, d)| Some((*u, d.strip_suffix('w')?.parse::<u32>().ok()?))).filter(|(_, d)| *d >= w).min_by_key(|(_, d)| *d).map(|(u, _)| u));
+        let src = a.get("src").or_else(|| a.get("href")).or_else(|| a.get("xlink:href")).map(String::as_str);
+        if let Some(u) = sized.or(src).or(set.last().map(|(u, _)| *u)) {
+            self.add(u);
+        }
+    }
+
+    /// One attribute changed on a node already known.
+    fn changed(&mut self, of: &Known, name: &str, value: &str) {
+        match name.to_ascii_lowercase().as_str() {
+            "style" => self.css(value),
+            "src" | "href" | "xlink:href" if of.picture => self.add(value),
+            "srcset" if of.picture => {
+                if let Some((u, _)) = candidates(value).last() {
+                    self.add(u);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The URLs a cleaned stylesheet keeps (`url("…")`, as [`css`] writes them; one it had to
+    /// escape is no plain URL, and isn't one).
+    fn css(&mut self, text: &str) {
+        let mut rest = text;
+        while let Some(at) = rest.find("url(\"") {
+            rest = &rest[at + 5..];
+            let Some(end) = rest.find("\")") else { return };
+            if !rest[..end].contains('\\') {
+                self.add(&rest[..end]);
+            }
+            rest = &rest[end..];
+        }
+    }
+}
+
+/// A `srcset`'s candidates: a URL and its descriptor (`640w`, `2x`, or none), split as the player
+/// splits them.
+fn candidates(set: &str) -> Vec<(&str, &str)> {
+    set.split(',').filter_map(|c| {
+        let mut parts = c.split_whitespace();
+        Some((parts.next()?, parts.next().unwrap_or("")))
+    }).collect()
+}
+
+/// A path (and query) roll asks of a preview's service for a replay's picture: its own, never
+/// roll's (`/__roll/`), nor one a browser would read as another host's (`//host`).
+pub fn picture_path_ok(path: &str) -> bool {
+    path.starts_with('/') && !path.starts_with("//") && !path.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("/__roll/")) && path.len() <= PICTURE_URL_MAX && path.bytes().all(|b| b.is_ascii_graphic())
+}
+
 /// What a page sent as its recording, checked and made safe to keep: its shape and size, masked
-/// by the recorder's own rules whatever the recorder did, and nothing active in it. The JSON
-/// that's kept.
-pub fn clean(bytes: &[u8]) -> Result<String, String> {
+/// by the recorder's own rules whatever the recorder did, and nothing active in it, with the
+/// pictures it shows from `origin` (where its page was served from) listed. The JSON that's kept.
+pub fn clean(bytes: &[u8], origin: Option<&str>) -> Result<String, String> {
     if bytes.len() > MAX {
         return Err(format!("a recording is {} MiB at most", MAX >> 20));
     }
@@ -339,6 +458,7 @@ pub fn clean(bytes: &[u8]) -> Result<String, String> {
     // The page's path only, as a note's is.
     rec.path = format!("/{}", rec.path.split(['?', '#']).next().unwrap_or("").trim_start_matches('/')).chars().filter(|c| !c.is_whitespace() && !c.is_control()).take(300).collect();
     let mut known: HashMap<u32, Known> = HashMap::new();
+    let mut listed = Listed::new(origin, &rec.path);
     let mut kept = Kept::default();
     let mut seen = 0usize;
     let mut count = |n: usize| {
@@ -352,11 +472,13 @@ pub fn clean(bytes: &[u8]) -> Result<String, String> {
                 known.clear();
                 kept = Kept::default();
                 *nodes = std::mem::take(nodes).into_iter().filter_map(|n| node(n, &mut known, &mut kept)).collect();
+                list(nodes, &known, &mut listed);
             }
             Event::Mut { rm, add, attr: attrs, text, .. } => {
                 count(rm.len() + add.len() + attrs.len() + text.len())?;
                 // A node taken out and put back keeps what was known of it until it's added again.
                 *add = std::mem::take(add).into_iter().filter_map(|n| node(n, &mut known, &mut kept)).collect();
+                list(add, &known, &mut listed);
                 *attrs = std::mem::take(attrs)
                     .into_iter()
                     .filter_map(|(id, name, value)| {
@@ -378,6 +500,11 @@ pub fn clean(bytes: &[u8]) -> Result<String, String> {
                         }
                     })
                     .collect();
+                for (id, name, value) in attrs.iter() {
+                    if let (Some(of), Some(v)) = (known.get(id), value) {
+                        listed.changed(of, name, v);
+                    }
+                }
                 *text = std::mem::take(text)
                     .into_iter()
                     .filter_map(|(id, value)| {
@@ -390,11 +517,29 @@ pub fn clean(bytes: &[u8]) -> Result<String, String> {
                         Some((id, value))
                     })
                     .collect();
+                for (id, value) in text.iter() {
+                    if known.get(id).is_some_and(|k| k.css) {
+                        listed.css(value);
+                    }
+                }
             }
             Event::Scroll { .. } | Event::Move { .. } | Event::Click { .. } | Event::Size { .. } => {}
         }
     }
+    rec.pictures = listed.list;
     serde_json::to_string(&rec).map_err(|e| e.to_string())
+}
+
+/// The pictures in nodes just read in: an element's, and a `<style>`'s text's.
+fn list(nodes: &[Node], known: &HashMap<u32, Known>, listed: &mut Listed) {
+    for n in nodes {
+        let Some(k) = known.get(&n.i) else { continue };
+        match &n.x {
+            Some(x) if k.css => listed.css(x),
+            Some(_) => {}
+            None => listed.element(k, &n.a),
+        }
+    }
 }
 
 /// A cleaned recording packed for its row (gzip, then base64: what's sealed).
@@ -443,13 +588,37 @@ mod tests {
             ] },
             { "k": "mut", "t": 5, "text": [[4, "@import url(https://evil.example/later.css); p{color:blue}"]] },
         ] });
-        let out = super::clean(rec.to_string().as_bytes()).unwrap();
+        let out = super::clean(rec.to_string().as_bytes(), None).unwrap();
         for gone in ["@import", "69mport", "evil.example", "javascript", "EXPRESSION", "BINDING", "x-evil", "\"link\"", "app.css"] {
             assert!(!out.contains(gone), "{gone} in {out}");
         }
         for kept in ["data:font/woff2;base64,d09GMgABAAAAAA", "https://cdn.example/hero.png", "data:image/png;base64,iVBORw0KGgo=", "url(\\\"#grad\\\")", "local(Far)", "color:red", "p{color:blue}"] {
             assert!(out.contains(kept), "{kept} not in {out}");
         }
+    }
+
+    /// A masked region's pictures are never kept nor listed for roll to serve: not by `src`,
+    /// `srcset` or SVG's `xlink:href`, and not by its own `style=` (snapshot or mutation); the
+    /// page's own outside it are, a stylesheet's too.
+    #[test]
+    fn a_masked_regions_pictures_are_never_kept_nor_listed() {
+        let own = "https://web-pr1-shop.preview.example";
+        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 10, "events": [
+            { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": [
+                { "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "body" },
+                { "i": 3, "p": 2, "n": "style" }, { "i": 4, "p": 3, "x": format!(".hero{{background:url(\"{own}/hero.png\")}}") },
+                { "i": 5, "p": 2, "n": "div", "a": { "data-roll-mask": "" } },
+                { "i": 6, "p": 5, "n": "img", "a": { "src": "/secret.png", "srcset": "/secret-2x.png 2x" } },
+                { "i": 7, "p": 5, "n": "span", "a": { "style": format!("background:url(\"{own}/secret-bg.png\")") } },
+                { "i": 8, "p": 5, "n": "image", "s": 1, "a": { "xlink:href": "/secret.svg" } },
+                { "i": 9, "p": 2, "n": "span", "a": { "style": format!("background:url(\"{own}/badge.png\")") } },
+            ] },
+            { "k": "mut", "t": 5, "attr": [[7, "style", format!("background:url(\"{own}/secret-later.png\")")], [6, "src", "/secret-later.png"]] },
+        ] });
+        let out = super::clean(rec.to_string().as_bytes(), Some(own)).unwrap();
+        assert!(!out.contains("secret"), "{out}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["pictures"], serde_json::json!([format!("{own}/hero.png"), format!("{own}/badge.png")]), "{out}");
     }
 
     /// A web component's shadow root is cleaned as the document is, in the snapshot and in one
@@ -489,7 +658,7 @@ mod tests {
             { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": nodes },
             { "k": "mut", "t": 5, "add": later, "attr": [[51, "onclick", "steal()"], [62, "onmouseover", "steal()"]] },
         ] });
-        let out = super::clean(rec.to_string().as_bytes()).unwrap();
+        let out = super::clean(rec.to_string().as_bytes(), None).unwrap();
         for gone in ["script", "steal", "onclick", "onmouseover", "@import", "evil.example", "javascript", "depth 17;"] {
             assert!(!out.contains(gone), "{gone} in {out}");
         }
@@ -537,7 +706,7 @@ mod tests {
             { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": nodes },
             { "k": "mut", "t": 5, "attr": [[7, "data-roll-same", "5"], [10, "data-roll-same", "20"]] },
         ] });
-        let out: serde_json::Value = serde_json::from_str(&super::clean(rec.to_string().as_bytes()).unwrap()).unwrap();
+        let out: serde_json::Value = serde_json::from_str(&super::clean(rec.to_string().as_bytes(), None).unwrap()).unwrap();
         let named: Vec<(u64, &str)> = out["events"][0]["nodes"].as_array().unwrap().iter().filter_map(|n| Some((n["i"].as_u64()?, n["a"]["data-roll-same"].as_str()?))).collect();
         assert_eq!(&named[..1], &[(10, "5")], "{named:?}");
         assert!(named[1..].iter().all(|&(i, of)| (100..160).contains(&i) && of == "20"), "{named:?}");

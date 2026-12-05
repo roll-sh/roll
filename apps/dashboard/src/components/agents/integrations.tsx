@@ -501,7 +501,7 @@ export function GitHubCard({ github }: { github: GitHubIntegration | null }) {
             <ul className="mt-3 divide-y divide-line rounded-lg border border-line-2 bg-panel-2" aria-label="Connected repos">
               {github.repos.map((r) => (
                 <li key={r.repo} className="flex items-center gap-2 px-3 py-2 text-[12.5px]">
-                  <code className="truncate font-mono text-[12px]">{r.repo}</code>
+                  <code title={r.repo} className="truncate font-mono text-[12px]">{r.repo}</code>
                   <span className="text-faint" aria-hidden>
                     →
                   </span>

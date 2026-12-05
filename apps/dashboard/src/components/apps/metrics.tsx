@@ -1061,7 +1061,7 @@ export function MetricsTab({
       <ProfilesPanel service={service} env={env} minutes={range.minutes} />
       <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-subtle">
         <span>For a scraper:</span>
-        <code className="min-w-0 truncate font-mono text-[11.5px] text-muted">{scrape}</code>
+        <code title={scrape} className="min-w-0 truncate font-mono text-[11.5px] text-muted">{scrape}</code>
         <CopyButton id="scrape" text={scrape} copied={copied} onCopy={copy} />
         <span>
           the last finished minute as Prometheus text, read with a token that may read the service (<code className="font-mono">roll token create</code>).

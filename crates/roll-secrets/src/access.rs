@@ -748,6 +748,12 @@ impl Caller {
         self.session
     }
 
+    /// Whether it's a signed-in person's session or the operator: what decides a person's own call
+    /// for others ([`crate::Secrets::needs_session`]), never a token of any kind.
+    pub fn in_session(&self) -> bool {
+        self.session
+    }
+
     /// Whether it reads past an incident's freeze where it's an admin: the operator, a signed-in
     /// person, a roll-access token, never a runtime, code nobody vetted, a sync, a login or a link.
     pub fn reads_frozen(&self) -> bool {

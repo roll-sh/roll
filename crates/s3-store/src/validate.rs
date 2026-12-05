@@ -49,11 +49,19 @@ pub fn bucket_name(name: &str) -> Result<()> {
 /// S3's to judge.)
 pub const PREVIEW_PREFIX: &str = "chg-";
 
+/// Bucket names starting with this are roll apps' own (the build layer cache), in the
+/// deployment's own account: no other account may take one first, or the name would be theirs.
+pub const APPS_PREFIX: &str = "roll-apps-";
+
 /// A name for a new bucket of this deployment (general purpose or directory, created or
-/// branched): S3's rules are checked by the caller; this is roll's own reservation.
-pub fn new_bucket_name(name: &str) -> Result<()> {
+/// branched) in the deployment's own account (`own`) or another: S3's rules are checked by the
+/// caller; this is roll's own reservation.
+pub fn new_bucket_name(name: &str, own: bool) -> Result<()> {
     if name.starts_with(PREVIEW_PREFIX) {
         return Err(StoreError::InvalidBucketName(format!("{name:?}: names starting with {PREVIEW_PREFIX} are reserved (code previews)")));
+    }
+    if !own && name.starts_with(APPS_PREFIX) {
+        return Err(StoreError::InvalidBucketName(format!("{name:?}: names starting with {APPS_PREFIX} are reserved (roll apps)")));
     }
     Ok(())
 }
@@ -229,8 +237,11 @@ mod tests {
             assert!(bucket_name(bad).is_err(), "{bad}");
         }
         // Previews' hostnames are reserved for new buckets only.
-        assert!(bucket_name("chg-1a2b").is_ok() && new_bucket_name("chg-1a2b").is_err());
-        assert!(new_bucket_name("chgx").is_ok() && new_bucket_name("my-chg-1").is_ok());
+        assert!(bucket_name("chg-1a2b").is_ok() && new_bucket_name("chg-1a2b", true).is_err());
+        assert!(new_bucket_name("chgx", false).is_ok() && new_bucket_name("my-chg-1", false).is_ok());
+        // roll apps' names are the deployment's own account's alone.
+        assert!(new_bucket_name("roll-apps-build-layers", true).is_ok() && new_bucket_name("roll-apps-build-layers", false).is_err());
+        assert!(new_bucket_name("roll-appsx", false).is_ok() && new_bucket_name("my-roll-apps-1", false).is_ok());
     }
 
     #[test]

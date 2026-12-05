@@ -276,7 +276,7 @@ export function Streams() {
             <b className="font-medium">{made.host}</b> <span className="text-muted">is added. Copy its signing secret now: it isn&apos;t shown again.</span>
           </p>
           <div className="mt-2 flex items-center gap-2">
-            <code aria-label="Signing secret" className="min-w-0 flex-1 truncate rounded-md border border-line-2 bg-panel-2 px-2 py-1.5 font-mono text-[12px] select-all">
+            <code aria-label="Signing secret" className="min-w-0 flex-1 break-all rounded-md border border-line-2 bg-panel-2 px-2 py-1.5 font-mono text-[12px] select-all">
               {made.secret}
             </code>
             <button

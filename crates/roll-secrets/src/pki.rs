@@ -766,6 +766,54 @@ pub struct Certificate {
     pub issued_by: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<i64>,
+    /// Why, as RFC 5280 names it (`keyCompromise`…), when a reason was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+}
+
+/// Why a CA's certificate is revoked: RFC 5280's reasons that end a certificate for good (no
+/// `certificateHold`: roll has no way back). The CRL's `reasonCode` and OCSP's
+/// `revocationReason` carry it; `keyCompromise` tells relying parties to distrust what the key
+/// signed after it was exposed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CaRevokeReason {
+    KeyCompromise,
+    CaCompromise,
+    AffiliationChanged,
+    Superseded,
+    CessationOfOperation,
+}
+
+impl CaRevokeReason {
+    /// RFC 5280's CRLReason code, as `ca_certs.reason` keeps it.
+    pub fn code(self) -> i64 {
+        match self {
+            CaRevokeReason::KeyCompromise => 1,
+            CaRevokeReason::CaCompromise => 2,
+            CaRevokeReason::AffiliationChanged => 3,
+            CaRevokeReason::Superseded => 4,
+            CaRevokeReason::CessationOfOperation => 5,
+        }
+    }
+}
+
+/// A stored reason code's RFC 5280 name, spelt as `CaRevokeReason` takes it (ACME's revocations
+/// may hold any of them).
+fn reason_name(code: Option<i64>) -> Option<&'static str> {
+    Some(match code? {
+        0 => "unspecified",
+        1 => "keyCompromise",
+        2 => "caCompromise",
+        3 => "affiliationChanged",
+        4 => "superseded",
+        5 => "cessationOfOperation",
+        6 => "certificateHold",
+        8 => "removeFromCrl",
+        9 => "privilegeWithdrawn",
+        10 => "aaCompromise",
+        _ => return None,
+    })
 }
 
 /// A CSR to sign, and how long its certificate lives (`days` or `ttl_minutes`; 30 days, or the
@@ -1110,15 +1158,16 @@ impl Secrets {
                 return Err(Error::NotFound(format!("no CA {id}")));
             }
             Ok(c.query(
-                "SELECT serial, names, source, not_after, issued_at, issued_by, revoked_at FROM ca_certs WHERE ca_id = ? AND not_after >= ? ORDER BY issued_at DESC LIMIT 1000",
+                "SELECT serial, names, source, not_after, issued_at, issued_by, revoked_at, reason FROM ca_certs WHERE ca_id = ? AND not_after >= ? ORDER BY issued_at DESC LIMIT 1000",
                 params![id, now],
-                |r| Ok(Certificate { serial: r.get(0)?, names: serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(), source: r.get(2)?, not_after: r.get(3)?, issued_at: r.get(4)?, issued_by: r.get(5)?, revoked_at: r.get(6)? }),
+                |r| Ok(Certificate { serial: r.get(0)?, names: serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(), source: r.get(2)?, not_after: r.get(3)?, issued_at: r.get(4)?, issued_by: r.get(5)?, revoked_at: r.get(6)?, reason: reason_name(r.get(7)?) }),
             )?)
         })
     }
 
-    /// Revoke a certificate the CA signed: on its CRL from now until it expires. Audited.
-    pub fn revoke_certificate(&self, project: &str, id: &str, serial: &str, caller: &Caller) -> Result<()> {
+    /// Revoke a certificate the CA signed: on its CRL from now until it expires, with the reason
+    /// given (the CRL's `reasonCode`, OCSP's `revocationReason`). Audited.
+    pub fn revoke_certificate(&self, project: &str, id: &str, serial: &str, reason: Option<CaRevokeReason>, caller: &Caller) -> Result<()> {
         caller.need(Action::Write, &Scope::project(project))?;
         self.project(project)?;
         let mut serial = serial.trim().to_ascii_lowercase().replace(':', "");
@@ -1134,9 +1183,11 @@ impl Secrets {
             if revoked.is_some() {
                 return Ok(());
             }
-            c.execute("UPDATE ca_certs SET revoked_at = ?, revoked_by = ? WHERE ca_id = ? AND serial = ?", params![now, caller.did(), id, serial])?;
+            let code = reason.map(CaRevokeReason::code);
+            c.execute("UPDATE ca_certs SET revoked_at = ?, revoked_by = ?, reason = ? WHERE ca_id = ? AND serial = ?", params![now, caller.did(), code, id, serial])?;
             let names: Vec<String> = serde_json::from_str(&names).unwrap_or_default();
-            audit::record(c, self.keys()?, project, caller, "ca.revoke", None, None, &[], &format!("{ca} revoked {serial} ({})", names.join(", ")), now)
+            let why = reason_name(code).map(|r| format!(", {r}")).unwrap_or_default();
+            audit::record(c, self.keys()?, project, caller, "ca.revoke", None, None, &[], &format!("{ca} revoked {serial} ({}{why})", names.join(", ")), now)
         })?;
         // This node's next CRL has it at once; another node's within a minute.
         self.crls.lock().expect("crls").revoked(id);
