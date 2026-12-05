@@ -344,6 +344,14 @@ export type InstanceState = "none" | "stopped" | "suspended" | "waking" | "runni
 
 export type DeployStatus = "queued" | "building" | "deploying" | "active" | "inactive" | "failed" | "canceled" | "superseded" | "removed" | "ready";
 
+/** A link credential a deployment of the environment still runs with, revoked at `at` (unix ms) whatever runs. `deployment` null: an instance or template read it. */
+export interface CredentialEnding {
+  kind: LinkKind;
+  ref: string;
+  deployment: string | null;
+  at: number;
+}
+
 export interface EnvironmentSummary {
   name: string;
   state: InstanceState;
@@ -1024,6 +1032,8 @@ export interface Environment extends EnvironmentSummary {
   base_updated?: string[];
   /** Paused: nothing runs, wakes, deploys or is scheduled. Absent: not paused. */
   paused?: boolean;
+  /** Link credentials its running deployments still hold that are revoked within a day whatever runs: one roll secrets rotated, whose 7-day grace is ending (docs/apps/links-in-secrets.md). A redeploy picks up the new one. Absent: none. */
+  credentials_ending?: CredentialEnding[];
   /** Deploys are held after this rollback: pushes, hooks and tag moves aren't put live until a person deploys or resumes them. */
   held_after?: string;
   /** A person holds its deploys: pushes, hooks and tag moves build to `ready` for them to put live. */

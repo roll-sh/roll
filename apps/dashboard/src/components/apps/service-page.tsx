@@ -243,6 +243,28 @@ function Conditions({ service, env, runner, go }: { service: Service; env: Envir
         </button>
       ),
     });
+  for (const c of env.credentials_ending ?? [])
+    lines.push({
+      key: `credential-${c.kind}-${c.ref}-${c.deployment ?? ""}`,
+      danger: true,
+      text: (
+        <>
+          {c.deployment ? (
+            <>
+              Deployment <span className="font-mono">{c.deployment}</span>
+            </>
+          ) : (
+            "An instance here"
+          )}{" "}
+          will lose its credential {until(c.at)}: it still runs with the {c.kind} link <span className="font-mono">{c.ref}</span>'s old one. A redeploy picks up the new one.
+        </>
+      ),
+      action: (
+        <button type="button" className={btn} disabled={runner.busy !== null || !env.active} onClick={() => runner.run("redeploy", () => appsApi.redeploy(service.id, env.name))}>
+          Redeploy
+        </button>
+      ),
+    });
   if (env.frozen)
     lines.push({
       key: "frozen",
