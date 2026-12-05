@@ -1,4 +1,4 @@
-import { BookOpen, Bot, ExternalLink, File, FileSymlink, Folder, FolderGit2, GitBranch, GitMerge } from "lucide-react";
+import { BookOpen, Bot, File, FileSymlink, Folder, FolderGit2, GitBranch, GitMerge } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { codeApi, firstLine, formatMergeRate, shortId, type ChangesetSummary, type Readme, type Repo, type Tree, type TreeEntry } from "@/lib/code-api";
