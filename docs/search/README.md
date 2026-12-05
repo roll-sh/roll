@@ -1975,7 +1975,7 @@ on the watchdog's machine, are folded in):
   review, #1888: scheduled refreshes on refresh threads of their own, `_bulk` off the reactor,
   writes holding at most half the node's running slots; a top-10 match at 20,000 docs/s: p90
   173 → 12–13 ms, p99 392 → 31–34 ms, the same as with refreshes off; at full speed p99
-  0.76–1.24 s → 0.31 s, the rest CPU; docs/benchmarks/search.md, "Searches ahead of bulk").
+  0.70–1.24 s → 0.09–0.32 s, the rest CPU; docs/benchmarks/search.md, "Searches ahead of bulk").
   Left after it: bulk preparation on a pool of its own if a sliced search shows it queueing
   there;
 - then the size ceiling's runs on S3 and with several shards and tenants, and #1677's
