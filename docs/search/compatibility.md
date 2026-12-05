@@ -20,6 +20,70 @@ Elasticsearch 9.5.5. Two sources of truth:
 
 Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_PORT`).
 
+## Version policy
+
+**What roll tracks.** roll targets one Elasticsearch release and one OpenSearch release at a
+time. Today they're Elasticsearch 9.5.5 and OpenSearch 3.9.0 (`crates/search-es/src/version.rs`).
+A target is always a shipped release: it has a GA tag and published REST resources. roll never
+targets a release branch or a snapshot. The goal is to follow each product's latest minor: start
+the suite diff (below) within two weeks of a new minor's GA, and answer the new version within
+eight weeks. Until then, roll stays on the minor before. roll hasn't moved its target yet, so the
+eight weeks are a goal, not a record. Patch releases don't change the REST API. roll takes the
+latest patch when it moves to a new minor, and earlier only when a patch changes something a
+client sees (then the fixtures it changes are captured again). 9.5.6 (2026-11-02) and 9.5.7
+(2026-11-23) have shipped since 9.5.5.
+
+**What roll answers as its version.** `GET /` gives the target's `version.number` (9.5.5) with
+`build_flavor: default`, the release's build hash and date, `lucene_version` 10.5.1, and
+`minimum_wire_compatibility_version` / `minimum_index_compatibility_version` 8.19.0 / 8.0.0. The
+opensearch dialect gives 3.9.0 with `distribution: opensearch`. The number is a promise about
+behaviour: every suite, fixture and client run on this page is measured against that release.
+Tools also key on it. Kibana refuses an Elasticsearch older than its own minor, and Beats,
+Logstash and libraries read it when they connect. roll's own build never
+appears there. Fixes and roll's `_roll` extensions ship between targets without changing the
+number.
+
+**Clients of a newer minor** (a 9.6 client against roll's 9.5.5). The official clients compare
+only the major. They check the `X-Elastic-Product: Elasticsearch` header and send
+`compatible-with=9`, so a newer minor's client connects and its existing calls work. A call to an
+API or parameter that only the newer minor has gets the answer a real 9.5.5 cluster gives (404,
+or 400 `unrecognized parameter`). Kibana is the exception: Kibana 9.6 refuses roll until roll
+targets 9.6, so keep Kibana on the target's minor. Measured below:
+[Elasticsearch 9.6](#elasticsearch-96).
+
+**Clients of an older major** (8.x). 8.x clients send
+`application/vnd.elasticsearch+json; compatible-with=8`. roll serves those requests with
+Elasticsearch 9's REST compatibility for 8: for example `_knn_search` and `_cat/shards`'
+`sync_id`. roll also accepts `compatible-with=7` and serves it as 8, where Elasticsearch 9 refuses
+it. Anything outside `compatible-with=7|8|9` is a 400, as on Elasticsearch. 8.x clients without
+the header get 9.x behaviour.
+
+**Adopting a new minor.**
+1. When the minor ships, fetch its suite (`ES_VERSION=<x.y.z> scripts/search-yaml-suites.sh
+   fetch-es`) and run roll against it once. Diff its tests against the current target's: new,
+   changed and removed files.
+2. Group what fails by feature. Changed behaviour goes first in the README's `## Next`, because
+   it reaches existing users the moment the number moves. New APIs follow, ranked, with sizes.
+3. Capture the new release's baseline in Docker (`es-baseline`), and capture again the
+   differential fixtures and client matrix it changes.
+4. Move `version.rs` (version, build hash and date, Lucene, index and transport versions), the
+   baselines and the `test-search` minimums together. Do this once roll passes the new baseline
+   as fully as it passed the old one, and its changed behaviour has landed. roll answers one
+   version at a time: there's no per-cluster choice and no per-version branching in the code.
+
+**What "versionless" means here.** A roll search cluster has no version for its owner to pick,
+pin or upgrade. Every cluster runs the fleet's build, and a new target reaches every cluster at
+once, with no upgrade window or upgrade assistant. Elastic Serverless is versionless too, but
+differently. It reports a fixed `version.number` (8.11.0) with `build_flavor: serverless`, dates
+its API (`Elastic-Api-Version`), leaves out the node, shard, snapshot and lifecycle APIs, and
+ships ahead of the stateful releases. roll reports the stateful release it reproduces, with
+`build_flavor: default` and every stateful API it implements. Tools that check versions see a
+stateful cluster of that release.
+
+### Elasticsearch 9.6
+
+@@ES96@@
+
 ## Totals
 
 - Tests run: 3905; passed 3809, failed 1, skipped 95.
