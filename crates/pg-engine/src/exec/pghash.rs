@@ -734,6 +734,9 @@ pub struct AggEstimate {
     /// keys, as `sorted`. Its aggregates (the serial plan's, also where the plan is a
     /// parallel one) see each group's rows in that sort's order.
     pub presort: Option<Vec<(usize, bool, bool)>>,
+    /// The plan's grouping reads an Incremental Sort: how many of `sorted`'s keys its input
+    /// comes sorted on already (0: no such sort).
+    pub incr: usize,
 }
 
 /// `AggEstimate` of plan node `plan` (EXPLAIN's), kept for the statement.
@@ -743,8 +746,72 @@ pub fn agg_estimate(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super::
         return e.clone();
     }
     let e = crate::sql::explain::estimate(plan, ctx);
+    let made = std::rc::Rc::new(agg_estimate_of(e, plan, ctx));
+    ctx.agg_estimates.borrow_mut().insert(key, made.clone());
+    made
+}
+
+/// Before the grouping `agg` right under the LIMIT `limit` is opened: its estimate is the
+/// form the LIMIT's plan has of it (`explain::grouping_under_limit`: sorted, where its
+/// cheapest-to-start form wins for the rows the LIMIT reads), so the grouping runs as EXPLAIN
+/// shows it and stops its input where PostgreSQL's does.
+pub fn note_limit_grouping(
+    limit: &std::sync::Arc<crate::sql::plan::Plan>,
+    agg: &std::sync::Arc<crate::sql::plan::Plan>,
+    ctx: &super::ExecCtx,
+) {
+    let key = std::sync::Arc::as_ptr(agg) as usize;
+    if ctx.agg_estimates.borrow().contains_key(&key) {
+        return;
+    }
+    let own = crate::sql::explain::estimate(agg, ctx);
+    // (Only a grouping with such a form beside its cheapest.)
+    let e = match own.has_alt.then(|| crate::sql::explain::grouping_under_limit(limit, ctx)).flatten() {
+        Some(under) if under.group_sort.is_some() && own.group_sort.is_none() => under,
+        _ => own,
+    };
+    let made = std::rc::Rc::new(agg_estimate_of(e, agg, ctx));
+    ctx.agg_estimates.borrow_mut().insert(key, made);
+}
+
+/// Before the plain DISTINCT `distinct` right under the LIMIT `limit` is opened: when the
+/// LIMIT's plan has it as a Unique over its input in order (its cheapest-to-start form) where
+/// its own cheapest form hashes, the columns that input is sorted on and the sort below (kept
+/// as a grouping's estimate: `sorted` the columns, `incr` an Incremental Sort's presorted
+/// keys, `presort` a Sort), for `nodes::UniqueNode`.
+pub fn note_limit_distinct(
+    limit: &std::sync::Arc<crate::sql::plan::Plan>,
+    distinct: &std::sync::Arc<crate::sql::plan::Plan>,
+    ctx: &super::ExecCtx,
+) {
+    let key = std::sync::Arc::as_ptr(distinct) as usize;
+    if ctx.agg_estimates.borrow().contains_key(&key) {
+        return;
+    }
+    let own = crate::sql::explain::estimate(distinct, ctx);
+    if own.unique_keys.is_some() || !own.has_alt {
+        return;
+    }
+    let Some(e) = crate::sql::explain::grouping_under_limit(limit, ctx) else { return };
+    let Some(cols) = e.unique_keys.clone() else { return };
+    let sorted: Vec<(usize, bool, bool)> = cols.into_iter().map(|c| (c, false, false)).collect();
+    let made = AggEstimate {
+        rows: e.rows,
+        input_width: e.input_width as f64,
+        presort: (e.input_type == "Sort").then(|| sorted.clone()),
+        incr: if e.input_type == "Incremental Sort" { e.input_presorted } else { 0 },
+        sorted: Some(sorted),
+    };
+    ctx.agg_estimates.borrow_mut().insert(key, std::rc::Rc::new(made));
+}
+
+fn agg_estimate_of(
+    e: crate::sql::explain::PlanEstimate,
+    plan: &std::sync::Arc<crate::sql::plan::Plan>,
+    ctx: &super::ExecCtx,
+) -> AggEstimate {
     let sorted = e.group_sort.clone();
-    let made = std::rc::Rc::new(AggEstimate {
+    AggEstimate {
         rows: e.rows,
         input_width: e.input_width as f64,
         sorted,
@@ -759,9 +826,8 @@ pub fn agg_estimate(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super::
             };
             if s.input_type == "Sort" { s.group_sort.clone() } else { None }
         },
-    });
-    ctx.agg_estimates.borrow_mut().insert(key, made.clone());
-    made
+        incr: if e.input_type == "Incremental Sort" { e.input_presorted } else { 0 },
+    }
 }
 
 /// hash_mem in bytes.

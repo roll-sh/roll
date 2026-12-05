@@ -4066,7 +4066,8 @@ impl Node for AggNode {
     /// group's key columns first in its row).
     fn output_order(&self, ctx: &ExecCtx) -> Option<Vec<(usize, bool, bool)>> {
         let input = self.input.as_ref()?;
-        if !self.streams(input, &nondeterministic_keys(&self.groups, ctx), ctx) {
+        let colls = nondeterministic_keys(&self.groups, ctx);
+        if !self.streams(input, &colls, ctx) && self.incr_stream(input, &colls, ctx).is_none() {
             return None;
         }
         super::pghash::agg_estimate(self.plan.as_ref()?, ctx).sorted.clone()
@@ -4144,12 +4145,70 @@ impl AggNode {
         in_order && (0..self.groups.len()).all(|g| red.get(g).copied().unwrap_or(false) || sorted.iter().any(|s| s.0 == g))
     }
 
+    /// The plan's grouping reads an Incremental Sort (a path in the order of some of the keys,
+    /// the rest sorted within its runs) and the input comes in that path's order: the sort's
+    /// keys and how many of them are presorted. The grouping then streams over that sort
+    /// (`start_stream`), reading its input a run at a time as PostgreSQL's does, so a LIMIT
+    /// above stops it early.
+    fn incr_stream(&self, input: &BoxNode, colls: &[Option<KeyNorm>], ctx: &ExecCtx) -> Option<(Vec<SortKey>, usize)> {
+        if self.sets.is_some()
+            || self.groups.is_empty()
+            || colls.iter().any(Option::is_some)
+            || self.aggs.iter().any(|a| a.distinct || !a.order_by.is_empty() || a.def.kind.is_ordered())
+            || self.split(ctx)
+        {
+            return None;
+        }
+        let (plan, order) = (self.plan.as_ref()?, input.key_order()?);
+        let e = super::pghash::agg_estimate(plan, ctx);
+        let sorted = e.sorted.as_ref()?;
+        if e.incr == 0 || e.incr >= sorted.len() || e.incr > order.len() || e.presort.is_some() {
+            return None;
+        }
+        let presorted = sorted[..e.incr].iter().zip(&order).all(|(&(g, desc, nf), &(col, idesc, inf))| {
+            matches!(self.groups.get(g), Some(crate::sql::expr::Expr::Col(c, _)) if *c == col) && desc == idesc && nf == inf
+        });
+        let red = self.redundant_keys(ctx);
+        if !presorted || !(0..self.groups.len()).all(|g| red.get(g).copied().unwrap_or(false) || sorted.iter().any(|s| s.0 == g)) {
+            return None;
+        }
+        let keys = sorted
+            .iter()
+            .map(|&(g, desc, nulls_first)| Some(SortKey { expr: self.groups.get(g)?.clone(), desc, nulls_first, using: None }))
+            .collect::<Option<Vec<_>>>()?;
+        Some((keys, e.incr))
+    }
+
     #[inline(never)]
     fn start_stream(&mut self, ctx: &ExecCtx) -> Result<Option<Stream>> {
         let colls = nondeterministic_keys(&self.groups, ctx);
         match &self.input {
             Some(input) if self.streams(input, &colls, ctx) => {}
-            Some(_) => return self.sorted_stream(&colls, ctx),
+            Some(input) => {
+                let Some((keys, presorted)) = self.incr_stream(input, &colls, ctx) else {
+                    return self.sorted_stream(&colls, ctx);
+                };
+                let Some(crate::sql::plan::Plan::Agg { input: plan_in, .. }) = self.plan.as_deref() else {
+                    return self.sorted_stream(&colls, ctx);
+                };
+                let types = crate::sql::paths::analyzejoins::col_types(plan_in);
+                // (EXPLAIN shows that sort with its input's key: its sorts' figures go there, the
+                // rows it returns to the key after it.)
+                let counted = ctx.instrumented().then(|| super::nodes::shown_key(plan_in));
+                let input = self.input.take().unwrap();
+                let input = super::nodes::sort_presorted(input, &keys, types, self.sort_held(), presorted, counted, ctx);
+                return Ok(Some(Stream {
+                    input,
+                    parts: false,
+                    share: shared_states(&self.aggs, None),
+                    presorted: Vec::new(),
+                    key: Vec::new(),
+                    open: None,
+                    pending: None,
+                    ready: Default::default(),
+                    done: false,
+                }));
+            }
             None => return Ok(None),
         }
         let mut input = self.input.take().unwrap();
@@ -4235,9 +4294,16 @@ impl AggNode {
                 },
                 false => s.input.next(ctx)?,
             };
+            // (A grouping with no aggregates is PostgreSQL's Group: ExecGroup returns a group's
+            // row at its first row and reads on only when asked for the next, so a LIMIT above
+            // stops it a group earlier than a GroupAggregate.)
+            let group_only = self.aggs.is_empty() && !s.parts;
             let Some(row) = row else {
                 s.done = true;
-                s.ready.extend(s.open.take());
+                let last = s.open.take();
+                if !group_only {
+                    s.ready.extend(last);
+                }
                 continue;
             };
             ctx.check()?;
@@ -4250,6 +4316,10 @@ impl AggNode {
                 continue;
             }
             let key = std::mem::replace(&mut s.key, Vec::with_capacity(self.groups.len()));
+            if group_only {
+                s.open = Some((key.clone(), Vec::new()));
+                return Ok(Some(key));
+            }
             // (The last group is finished before the new one's first row is fed, as
             // Postgres finalizes it first.)
             let states = self.stream_states(&key, &s.presorted, ctx)?;
