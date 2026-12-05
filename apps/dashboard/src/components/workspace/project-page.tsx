@@ -124,9 +124,18 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
   /** Where the middle of what's in view is, on the canvas (the board fills it in). */
   const centre = useRef<(() => Spot) | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // `?settings=services` (a service's Settings links here) opens the project's settings there.
+  // `?settings=services` (a service's Settings links here) opens the project's settings there;
+  // `?settings=general` (⌘K) at its first tab. Closing drops it, so the same link opens it again.
   const asked = useLocation({ select: (l) => (l.search as { settings?: string }).settings });
-  const [settings, setSettings] = useState(asked === "services");
+  const path = useLocation({ select: (l) => l.pathname });
+  const [settings, setSettings] = useState(asked === "services" || asked === "general");
+  useEffect(() => {
+    if (asked === "services" || asked === "general") setSettings(true);
+  }, [asked]);
+  const closeSettings = () => {
+    setSettings(false);
+    if (asked) void navigate({ href: path, replace: true });
+  };
   // Mounted from its first opening on (it's lazy), so it animates closed like any dialog.
   const [settingsSeen, setSettingsSeen] = useState(settings);
   useEffect(() => {
@@ -721,7 +730,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
       {/* Loaded once it's first opened (it brings apps' panels and domains), kept after so it closes as it opens. */}
       {settingsSeen && (
         <Suspense fallback={null}>
-          <ProjectSettings project={project} open={settings} initialTab={asked === "services" ? "apps" : "general"} onClose={() => setSettings(false)} />
+          <ProjectSettings project={project} open={settings} initialTab={asked === "services" ? "apps" : "general"} onClose={closeSettings} />
         </Suspense>
       )}
     </AppShell>

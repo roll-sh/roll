@@ -31,6 +31,61 @@ public class ClientTests
         Assert.Equal("config", Assert.Throws<RollSecretsException>(() => new RollSecretsClient(new RollSecretsOptions { Api = "http://api.roll.example", Token = "rlt_fake", InsecureHttp = false }, _ => null)).Code);
     }
 
+    /// <summary>A login answered 307 is an error, and where it points gets nothing.</summary>
+    [Fact]
+    public async Task ALoginAnswered307IsAnErrorAndWhereItPointsGetsNothing()
+    {
+        static System.Net.HttpListener Listen(Action<System.Net.HttpListenerContext> answer)
+        {
+            var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            probe.Start();
+            int port = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+            var l = new System.Net.HttpListener();
+            l.Prefixes.Add($"http://127.0.0.1:{port}/");
+            l.Start();
+            _ = Task.Run(async () =>
+            {
+                while (l.IsListening)
+                {
+                    try
+                    {
+                        var x = await l.GetContextAsync();
+                        answer(x);
+                        x.Response.Close();
+                    }
+                    catch (Exception) when (!l.IsListening)
+                    {
+                        return;
+                    }
+                }
+            });
+            return l;
+        }
+        int reached = 0;
+        using var elsewhere = Listen(x => { Interlocked.Increment(ref reached); x.Response.StatusCode = 200; });
+        var elsewhereUrl = elsewhere.Prefixes.Single().TrimEnd('/');
+        using var api = Listen(x =>
+        {
+            x.Response.StatusCode = 307;
+            x.Response.Headers["Location"] = elsewhereUrl + x.Request.Url!.AbsolutePath;
+            var b = System.Text.Encoding.UTF8.GetBytes("fake-s3cr3t body");
+            x.Response.OutputStream.Write(b);
+        });
+        var apiUrl = api.Prefixes.Single().TrimEnd('/');
+
+        var e = await Assert.ThrowsAsync<RollSecretsException>(() => RollSecretsClient.LoginWithIdentityAsync(apiUrl, "idn_fake", _ => Task.FromResult("fake-oidc")));
+        Assert.Equal((307, "redirect"), (e.Status, e.Code));
+        Assert.Contains("never followed", e.Message);
+        Assert.DoesNotContain("s3cr3t", e.Message);
+        Assert.Equal(0, reached);
+
+        // A caller's HttpClient that follows redirects: what it got from elsewhere is never read.
+        using var follows = new HttpClient();
+        using var c = new RollSecretsClient(new RollSecretsOptions { Api = apiUrl, Token = "rlt_fake", Project = "prj_a", HttpClient = follows, Retries = 0 }, _ => null);
+        Assert.Equal("redirect", (await Assert.ThrowsAsync<RollSecretsException>(() => c.ValuesAsync("staging"))).Code);
+    }
+
     /// <summary>
     /// A workload identity's login, a sealed resolve, a watch whose long poll brings a change at
     /// once, and a refused roll token that the client replaces with a new login.

@@ -1,7 +1,8 @@
 import { BookOpen, Bot, File, FileSymlink, Folder, FolderGit2, GitBranch, GitMerge } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
-import { codeApi, firstLine, formatMergeRate, shortId, type ChangesetSummary, type Readme, type Repo, type Tree, type TreeEntry } from "@/lib/code-api";
+import { codeApi, formatMergeRate, type ChangesetSummary, type Readme, type Repo, type Tree, type TreeEntry } from "@/lib/code-api";
+import { firstLine, shortId } from "@/lib/code-names";
 import { formatCount } from "@/lib/redis-api";
 import { formatDate } from "@/lib/time";
 import { useWorkspace } from "@/lib/workspace-store";

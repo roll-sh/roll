@@ -1136,6 +1136,7 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
         .to_ascii_lowercase();
         let jwt = apps.visitor_jwt(service, env, &format!("{}://{host}", apps.cfg.scheme), &user, &who).await;
         if user.starts_with("usr_") {
+            req.extensions_mut().insert(TeamVisit(format!("person:{user}")));
             req.extensions_mut().insert(RollPerson);
         }
         req.extensions_mut().insert(VisitorIs(who, jwt));
@@ -1283,6 +1284,7 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
         req.headers_mut().insert(header::COOKIE, v);
     }
     if preview {
+        req.extensions_mut().insert(TeamVisit(format!("link:{}", &token_hash(&format!("recording:{token}"))[..32])));
         return crate::preview_gate::admitted(apps, service, env, req, Some(crate::preview_gate::Came::Link(token))).await;
     }
     None
@@ -1466,6 +1468,12 @@ struct VisitorIs(String, Option<String>);
 /// provider's): on a preview's environment, one of its team, who gets roll previews' button.
 #[derive(Clone)]
 struct RollPerson;
+
+/// A preview's team visitor as its gate let them in, not as a cookie's name says: through the
+/// access link (its cookie checked) or a roll person's session. Who sends a note's session
+/// replay ([`crate::feedback::recording`]): `link:<hash of the token>` or `person:<usr_…>`.
+#[derive(Clone)]
+struct TeamVisit(String);
 
 /// A visitor with no session of an environment that lets a provider sign people in
 /// (`access.sso`): a page load goes to roll's sign-in with that provider, which sends them back
@@ -2297,10 +2305,20 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
     let guest = req.extensions().get::<ShareGuest>().cloned();
     let team = env.starts_with("pv-") && req.extensions().get::<RollPerson>().is_some();
     let target = if via_link || team || guest.as_ref().is_some_and(|g| g.notes) { apps.feedback_target(service, env).await } else { None };
+    // A note's session replay, from a team visitor the gate let in only (where roll previews
+    // keeps them): never the app's to answer, a 404 for anyone else.
+    let recorder = match (&target, &guest, req.extensions().get::<TeamVisit>()) {
+        (Some(_), None, Some(v)) => Some(v.0.clone()),
+        _ => None,
+    };
+    if env.starts_with("pv-") && req.uri().path() == crate::feedback::RECORDING {
+        return crate::feedback::recording(apps.feedback_notes(), service, env, recorder.as_deref(), req).await;
+    }
     if let Some(t) = &target
         && req.uri().path() == crate::feedback::PATH
     {
-        return crate::feedback::script(t, guest.is_some());
+        let record = recorder.is_some() && apps.feedback_notes().is_some_and(|n| n.keeps_recordings());
+        return crate::feedback::script(t, guest.is_some(), record);
     }
     if target.is_some() && req.uri().path() == crate::feedback::NOTES {
         return match &guest {
