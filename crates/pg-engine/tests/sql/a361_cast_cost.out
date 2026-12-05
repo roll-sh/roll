@@ -1,0 +1,209 @@
+> CREATE TABLE a361v_c (id int, t text, v8 varchar(8), v40 varchar(40), vv varchar, c char(10))
+-- CREATE TABLE
+
+> INSERT INTO a361v_c SELECT i, md5(i::text), left(md5(i::text), 8), md5(i::text), md5(i::text), left(md5(i::text), 10) FROM generate_series(1, 5000) i
+-- INSERT 0 5000
+
+> CREATE TABLE a361v_t (id int, t text, n numeric, n2 numeric(12,4), f float8, ts timestamp, ts3 timestamp(3), tz timestamptz, d date, iv interval, b bit(8), vb varbit, tm time)
+-- CREATE TABLE
+
+> INSERT INTO a361v_t SELECT i, i::text, i, i, i, timestamp '2026-01-01' + i * interval '1 min', timestamp '2026-01-01' + i * interval '1 min', timestamptz '2026-01-01 00:00+00' + i * interval '1 min', date '2026-01-01' + i % 300, '1 day', B'10101010', B'101', '10:00' FROM generate_series(1, 5000) i
+-- INSERT 0 5000
+
+> ANALYZE a361v_c
+-- ANALYZE
+
+> ANALYZE a361v_t
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN SELECT t::varchar(10) FROM a361v_c
+QUERY PLAN:text
+Seq Scan on a361v_c  (cost=0.00..159.50 rows=5000 width=38)
+-- EXPLAIN
+
+> EXPLAIN SELECT t::varchar FROM a361v_c
+QUERY PLAN:text
+Seq Scan on a361v_c  (cost=0.00..147.00 rows=5000 width=32)
+-- EXPLAIN
+
+> EXPLAIN SELECT v8::varchar(10) FROM a361v_c
+QUERY PLAN:text
+Seq Scan on a361v_c  (cost=0.00..147.00 rows=5000 width=38)
+-- EXPLAIN
+
+> EXPLAIN SELECT v40::varchar(10) FROM a361v_c
+QUERY PLAN:text
+Seq Scan on a361v_c  (cost=0.00..159.50 rows=5000 width=38)
+-- EXPLAIN
+
+> EXPLAIN SELECT v40::varchar(40) FROM a361v_c
+QUERY PLAN:text
+Seq Scan on a361v_c  (cost=0.00..147.00 rows=5000 width=33)
+-- EXPLAIN
+
+> EXPLAIN SELECT vv::varchar(10) FROM a361v_c
+QUERY PLAN:text
+Seq Scan on a361v_c  (cost=0.00..159.50 rows=5000 width=38)
+-- EXPLAIN
+
+> EXPLAIN SELECT v8::text FROM a361v_c
+QUERY PLAN:text
+Seq Scan on a361v_c  (cost=0.00..147.00 rows=5000 width=32)
+-- EXPLAIN
+
+> EXPLAIN SELECT c::varchar(10) FROM a361v_c
+QUERY PLAN:text
+Seq Scan on a361v_c  (cost=0.00..172.00 rows=5000 width=38)
+-- EXPLAIN
+
+> EXPLAIN SELECT t::char(10) FROM a361v_c
+QUERY PLAN:text
+Seq Scan on a361v_c  (cost=0.00..159.50 rows=5000 width=44)
+-- EXPLAIN
+
+> EXPLAIN SELECT id::char(10) FROM a361v_c
+QUERY PLAN:text
+Seq Scan on a361v_c  (cost=0.00..184.50 rows=5000 width=44)
+-- EXPLAIN
+
+> EXPLAIN SELECT id::varchar(10) FROM a361v_c
+QUERY PLAN:text
+Seq Scan on a361v_c  (cost=0.00..184.50 rows=5000 width=38)
+-- EXPLAIN
+
+> EXPLAIN SELECT (t || 'x')::varchar(10) FROM a361v_c
+QUERY PLAN:text
+Seq Scan on a361v_c  (cost=0.00..172.00 rows=5000 width=38)
+-- EXPLAIN
+
+> EXPLAIN SELECT id FROM a361v_c WHERE t::varchar(10) = 'abc'
+QUERY PLAN:text
+Seq Scan on a361v_c  (cost=0.00..172.00 rows=25 width=4)
+  Filter: (((t)::character varying(10))::text = 'abc'::text)
+-- EXPLAIN
+
+> EXPLAIN SELECT id, max(t::varchar(10)) FROM a361v_c GROUP BY id
+QUERY PLAN:text
+HashAggregate  (cost=184.50..234.50 rows=5000 width=36)
+  Group Key: id
+  ->  Seq Scan on a361v_c  (cost=0.00..147.00 rows=5000 width=37)
+-- EXPLAIN
+
+> EXPLAIN SELECT id FROM a361v_c ORDER BY t::varchar(10)
+QUERY PLAN:text
+Sort  (cost=466.69..479.19 rows=5000 width=42)
+  Sort Key: ((t)::character varying(10))
+  ->  Seq Scan on a361v_c  (cost=0.00..159.50 rows=5000 width=42)
+-- EXPLAIN
+
+> EXPLAIN SELECT id::numeric(10,2) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..157.00 rows=5000 width=16)
+-- EXPLAIN
+
+> EXPLAIN SELECT id::numeric FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..144.50 rows=5000 width=32)
+-- EXPLAIN
+
+> EXPLAIN SELECT n::numeric(10,2) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..144.50 rows=5000 width=16)
+-- EXPLAIN
+
+> EXPLAIN SELECT n2::numeric(14,4) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..132.00 rows=5000 width=18)
+-- EXPLAIN
+
+> EXPLAIN SELECT n2::numeric(10,2) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..144.50 rows=5000 width=16)
+-- EXPLAIN
+
+> EXPLAIN SELECT f::numeric(10,2) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..157.00 rows=5000 width=16)
+-- EXPLAIN
+
+> EXPLAIN SELECT t::numeric(10,2) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..169.50 rows=5000 width=16)
+-- EXPLAIN
+
+> EXPLAIN SELECT ts::timestamp(3) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..144.50 rows=5000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT ts::timestamp(6) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..132.00 rows=5000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT ts3::timestamp(4) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..132.00 rows=5000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT ts3::timestamp(2) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..144.50 rows=5000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT ts::timestamptz(3) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..157.00 rows=5000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT d::timestamp(3) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..157.00 rows=5000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT t::timestamp(3) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..169.50 rows=5000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT iv::interval(3) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..144.50 rows=5000 width=16)
+-- EXPLAIN
+
+> EXPLAIN SELECT tm::time(2) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..144.50 rows=5000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT b::bit(4) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..144.50 rows=5000 width=9)
+-- EXPLAIN
+
+> EXPLAIN SELECT b::varbit(4) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..144.50 rows=5000 width=9)
+-- EXPLAIN
+
+> EXPLAIN SELECT vb::varbit(8) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..144.50 rows=5000 width=9)
+-- EXPLAIN
+
+> EXPLAIN SELECT id::bit(4) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..144.50 rows=5000 width=9)
+-- EXPLAIN
+
+> EXPLAIN SELECT f::varchar(10) FROM a361v_t
+QUERY PLAN:text
+Seq Scan on a361v_t  (cost=0.00..169.50 rows=5000 width=38)
+-- EXPLAIN
+
+> DROP TABLE a361v_c, a361v_t
+-- DROP TABLE
+
