@@ -429,6 +429,14 @@ impl Secrets {
         if !(1..=V).contains(&archive.v) {
             return Err(Error::BadRequest(format!("an archive of version {} (this server reads 1 to {V})", archive.v)));
         }
+        // An archive that sets who must approve (protection, approvers, bypass, folder policies) or
+        // who may push past the leak hook decides for others, as setting each does (D16): asked
+        // before anything is written, so it never stops part-way on it. One without them is any
+        // admin's, as before.
+        let decides = archive.environments.iter().any(|e| e.protected || !e.folder_policies.is_empty()) || archive.settings.as_ref().is_some_and(|s| !s.breakglass.is_empty());
+        if decides {
+            self.decides_for_others(caller, &Scope::project(project), &format!("/dashboard/projects/{project}/secrets"), "restoring a backup that sets who must approve or who may push past the leak hook")?;
+        }
         let dek = self.project(project)?;
         let marker = format!("{}@{}", archive.project.chars().take(64).collect::<String>(), archive.at);
         // In one write, so two restores at once can't both find the project empty.

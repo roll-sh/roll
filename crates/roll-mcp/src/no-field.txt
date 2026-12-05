@@ -38,6 +38,7 @@ GET /v1/secrets/projects/{project}/environments/{env}/values codes              
 POST /v1/secrets/projects/{project}/environments/{env}/changes confirm          shares a public certificate's private key between a protected environment and one that isn't: a person's confirmation in the dashboard, not an argument an agent fills
 PUT /v1/secrets/projects/{project}/environments/{env}/secrets/{name} confirm  shares a public certificate's private key between a protected environment and one that isn't: a person's confirmation in the dashboard, not an argument an agent fills
 DELETE /v1/secrets/projects/{project}/environments/{env} confirm                   a protected environment's delete repeats its slug: a person's confirmation, not an argument an agent fills
+PATCH /v1/secrets/projects/{project}/environments/{env} confirm                    a rename that roles, tokens or identities name repeats the new slug: a standing admin's confirmation from their session, not an argument an agent fills
 DELETE /v1/workspace/projects/{id} confirm                                        a project holding secrets repeats its name: a secrets admin's confirmation, not an argument an agent fills
 POST /v1/apps/projects/{project}/services registry          a private registry's login: sets a credential (the dashboard, or roll apps' registry route)
 POST /v1/apps/projects/{project}/services git_login         a private Git repository's login: sets a credential (the dashboard)

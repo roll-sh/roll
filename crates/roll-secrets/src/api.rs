@@ -501,8 +501,9 @@ async fn environment(State(s): S, Who(c): Who, Path((project, env)): Path<(Strin
     Ok(ok(blocking(s, move |s| s.environment(&project, &env, &c)).await?))
 }
 
-async fn update_environment(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
-    let ch: EnvChange = body(&b)?;
+async fn update_environment(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, Query(q): Q, b: Bytes) -> crate::Result<Response> {
+    let mut ch: EnvChange = body(&b)?;
+    ch.confirm = q.get("confirm").cloned();
     Ok(ok(blocking(s, move |s| s.update_environment(&project, &env, ch, &c)).await?))
 }
 
