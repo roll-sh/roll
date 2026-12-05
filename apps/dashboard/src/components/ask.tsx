@@ -98,8 +98,10 @@ export function AskPanel({
   const list = useId();
   const busy = phase === "thinking" || phase === "answering";
   const found = jumps && phase === "idle" ? jumps(value) : [];
+  // Nothing typed: the places are the recent ones, with nothing to ask yet.
+  const empty = !value.trim();
   // The places, then "Ask roll" as the last row.
-  const rows = found.length ? found.length + 1 : 0;
+  const rows = found.length ? found.length + (empty ? 0 : 1) : 0;
   const pick = Math.min(active, Math.max(rows - 1, 0));
 
   const submit = (q: string) => {
@@ -107,6 +109,19 @@ export function AskPanel({
     ask(q);
     setValue("");
   };
+  const pills = (
+    <div className="mt-3 flex flex-wrap justify-center gap-2">
+      {suggestions.map((s) => (
+        <button
+          key={s}
+          onClick={() => submit(s)}
+          className="rounded-full border border-line px-3 py-1 text-[13px] text-muted transition hover:border-line-2 hover:text-fg"
+        >
+          {s}
+        </button>
+      ))}
+    </div>
+  );
 
   return (
     <div className="w-full max-w-xl">
@@ -132,6 +147,13 @@ export function AskPanel({
               onEscape();
               return;
             }
+            // Nothing typed, a recent place picked: Enter opens it (the send button is off, so the
+            // form wouldn't submit).
+            if (e.key === "Enter" && empty && pick < found.length) {
+              e.preventDefault();
+              onJump?.(found[pick]);
+              return;
+            }
             if (!rows || (e.key !== "ArrowDown" && e.key !== "ArrowUp")) return;
             e.preventDefault();
             setActive((pick + (e.key === "ArrowDown" ? 1 : rows - 1)) % rows);
@@ -152,38 +174,32 @@ export function AskPanel({
       </form>
 
       {rows > 0 ? (
-        <ul id={list} role="listbox" aria-label="Places" className="rise mt-3 rounded-2xl border border-line bg-panel/80 p-1.5 text-left backdrop-blur">
-          {[...found.map((j) => ({ key: j.id, label: j.label, hint: j.hint, go: () => onJump?.(j) })), { key: "ask", label: `Ask roll “${value.trim()}”`, hint: "", go: () => submit(value) }].map((r, i) => (
-            <li
-              key={r.key}
-              id={`${list}-${i}`}
-              role="option"
-              aria-selected={i === pick}
-              onMouseEnter={() => setActive(i)}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={r.go}
-              className={`flex cursor-pointer items-center justify-between gap-3 rounded-lg px-3 py-2 text-[13.5px] ${i === pick ? "bg-fg/[0.06] text-fg" : "text-muted"}`}
-            >
-              <span className="min-w-0 truncate">{r.label}</span>
-              <span className="flex shrink-0 items-center gap-2 text-[12px] text-subtle">
-                {r.hint}
-                {i === pick && <CornerDownLeft className="size-3.5" aria-hidden />}
-              </span>
-            </li>
-          ))}
-        </ul>
+        <>
+          <ul id={list} role="listbox" aria-label={empty ? "Recent" : "Places"} className="rise mt-3 rounded-2xl border border-line bg-panel/80 p-1.5 text-left backdrop-blur">
+            {empty && <li role="presentation" className="px-3 pt-1.5 pb-1 text-[11px] font-medium text-subtle">Recent</li>}
+            {[...found.map((j) => ({ key: j.id, label: j.label, hint: j.hint, go: () => onJump?.(j) })), ...(empty ? [] : [{ key: "ask", label: `Ask roll “${value.trim()}”`, hint: "", go: () => submit(value) }])].map((r, i) => (
+              <li
+                key={r.key}
+                id={`${list}-${i}`}
+                role="option"
+                aria-selected={i === pick}
+                onMouseEnter={() => setActive(i)}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={r.go}
+                className={`flex cursor-pointer items-center justify-between gap-3 rounded-lg px-3 py-2 text-[13.5px] ${i === pick ? "bg-fg/[0.06] text-fg" : "text-muted"}`}
+              >
+                <span className="min-w-0 truncate">{r.label}</span>
+                <span className="flex shrink-0 items-center gap-2 text-[12px] text-subtle">
+                  {r.hint}
+                  {i === pick && <CornerDownLeft className="size-3.5" aria-hidden />}
+                </span>
+              </li>
+            ))}
+          </ul>
+          {empty && pills}
+        </>
       ) : phase === "idle" ? (
-        <div className="mt-3 flex flex-wrap justify-center gap-2">
-          {suggestions.map((s) => (
-            <button
-              key={s}
-              onClick={() => submit(s)}
-              className="rounded-full border border-line px-3 py-1 text-[13px] text-muted transition hover:border-line-2 hover:text-fg"
-            >
-              {s}
-            </button>
-          ))}
-        </div>
+        pills
       ) : (
         <div className="rise mt-3 rounded-2xl border border-line bg-panel/80 p-4 text-left backdrop-blur">
           <p className="text-[13px] text-subtle">{question}</p>
