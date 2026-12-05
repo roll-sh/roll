@@ -157,7 +157,7 @@ export function prefetchOnce(...paths: string[]) {
  *  ("Failed to fetch", "Load failed") said as what they mean. A `TypeError`, as fetch's is. */
 export class Unreachable extends TypeError {
   constructor() {
-    super(`Can't reach rolld at ${ROLL_API}. Is it running?`);
+    super(`Can't reach roll's API at ${ROLL_API.replace(/^https?:\/\//, "")}. Check your connection, then try again.`);
   }
 }
 

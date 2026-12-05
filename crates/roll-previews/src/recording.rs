@@ -2,7 +2,9 @@
 //! page looked like and what they did on it in about the minute before the note, as the page's
 //! own recorder (`recorder.js`) kept it: one full snapshot of the DOM, then its mutations,
 //! scrolls, pointer moves, clicks and viewport changes. An open shadow root is a node of its own
-//! under its host (`r`), what's in it under it, cleaned as the rest is.
+//! under its host (`r`), and a same-origin frame's document under its `<iframe>` (`d`), what's in
+//! each under it, cleaned as the rest is. A canvas's pixels are a small picture of them
+//! (`{k: "canvas"}`): a `data:` PNG, JPEG or WebP, bounded each and in all.
 //!
 //! The recorder masks what a person typed before anything leaves their browser. This reads what
 //! it sent as untrusted data all the same (a page's code shares the recorder's realm, and a
@@ -23,8 +25,9 @@ pub const MAX_EVENTS: usize = 20_000;
 pub const MAX_NODES: usize = 100_000;
 /// The longest attribute value kept (an inline image's `data:` URL is longer: dropped).
 const MAX_ATTR: usize = 16 << 10;
-/// The most shadow roots kept one inside another, and in all from a snapshot on (with the
-/// mutations after it): past either, a root is left out with everything in it.
+/// The most shadow roots (and frames' documents: a root too) kept one inside another, and in all
+/// from a snapshot on (with the mutations after it): past either, a root is left out with
+/// everything in it.
 const MAX_SHADOW_DEPTH: u8 = 16;
 const MAX_SHADOWS: usize = 2_000;
 /// The most pictures of its page's own a recording lists for roll to serve its player
@@ -38,6 +41,11 @@ const PICTURE_URL_MAX: usize = 2 << 10;
 /// would pass it isn't kept.
 const MAX_SAME: usize = 10_000;
 const MAX_COPIED: usize = 32 << 20;
+/// A canvas's picture: the most bytes of one (its `data:` URL), and the most pictures and bytes
+/// of them in a recording. Past either, a picture is left out (the canvas plays its last one).
+const CANVAS_FRAME_MAX: usize = 64 << 10;
+const MAX_CANVAS_FRAMES: usize = 300;
+const MAX_CANVAS_BYTES: usize = 512 << 10;
 /// The most notes whose recording is kept, per preview: the oldest go.
 pub const KEPT: usize = 20;
 /// The most recordings waiting for their notes, per preview and owner (the team, or one share
@@ -93,6 +101,8 @@ enum Event {
     Move { t: u64, x: i32, y: i32 },
     Click { t: u64, x: i32, y: i32 },
     Size { t: u64, w: u32, h: u32 },
+    /// What canvas `id` draws, from then on: a small `data:` picture of it.
+    Canvas { t: u64, id: u32, d: String },
 }
 
 /// An element (`n`, with its attributes) or a text node (`x`), under `p` (0: the document).
@@ -115,6 +125,9 @@ struct Node {
     /// Its parent's shadow root (nothing of its own: no `n`, `a` or `x`).
     #[serde(default, skip_serializing_if = "is_zero")]
     r: u32,
+    /// Its parent `<iframe>`'s document (nothing of its own either).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    d: u32,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -131,10 +144,13 @@ struct Known {
     /// CSS (a `<style>`'s text): never masked.
     css: bool,
     field: Field,
-    /// A shadow root.
+    /// A shadow root, or a frame's document.
     root: bool,
-    /// How many shadow roots it's in (a root counts itself).
+    /// How many shadow roots and frames' documents it's in (a root counts itself).
     depth: u8,
+    /// An `<iframe>`, and a `<canvas>`.
+    frame: bool,
+    canvas: bool,
     /// An element that shows a picture by its URL (`<img>`, `<source>`, `<input type=image>`,
     /// SVG's `<image>`).
     picture: bool,
@@ -154,6 +170,14 @@ struct Kept {
     shadows: usize,
     same: usize,
     copied: usize,
+}
+
+/// A canvas's picture as kept: a `data:` PNG, JPEG or WebP in base64, nothing else in it, of
+/// [`CANVAS_FRAME_MAX`] at most.
+fn canvas_picture_ok(d: &str) -> bool {
+    let Some(b64) = ["data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,"].iter().find_map(|p| d.strip_prefix(p)) else { return false };
+    let body = b64.trim_end_matches('=');
+    d.len() <= CANVAS_FRAME_MAX && b64.len() - body.len() <= 2 && body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
 
 /// `text` (`len` bytes) going under CSS node `parent` (or replacing `was` bytes there), counted
@@ -272,10 +296,12 @@ fn node(mut n: Node, known: &mut HashMap<u32, Known>, kept: &mut Kept) -> Option
     if n.i == 0 {
         return None;
     }
-    if n.r != 0 {
-        // A shadow root: an element's (not a `<style>`'s or a field's), nothing of its own, and
-        // not past the depth or the count. What's in it is read as the rest is, masked as its host.
-        if n.r != 1 || n.p == 0 || parent.root || parent.css || parent.field != Field::None || n.n.is_some() || n.x.is_some() || parent.depth >= MAX_SHADOW_DEPTH || kept.shadows >= MAX_SHADOWS {
+    if n.r != 0 || n.d != 0 {
+        // A shadow root: an element's (not a `<style>`'s or a field's); a frame's document: an
+        // `<iframe>`'s. Nothing of its own, and not past the depth or the count. What's in it is
+        // read as the rest is, masked as its host.
+        let host_ok = if n.d != 0 { n.d == 1 && n.r == 0 && parent.frame } else { n.r == 1 && !parent.css && parent.field == Field::None };
+        if !host_ok || n.p == 0 || parent.root || n.n.is_some() || n.x.is_some() || parent.depth >= MAX_SHADOW_DEPTH || kept.shadows >= MAX_SHADOWS {
             return None;
         }
         kept.shadows += 1;
@@ -332,6 +358,8 @@ fn node(mut n: Node, known: &mut HashMap<u32, Known>, kept: &mut Kept) -> Option
         field: field_of(&tag, &n.a),
         depth: parent.depth,
         picture: matches!(tag.as_str(), "img" | "source" | "input" | "image"),
+        frame: tag == "iframe" && !svg,
+        canvas: tag == "canvas" && !svg,
         same: same.is_some(),
         copies: copies_of(known, n.i),
         ..Known::default()
@@ -460,12 +488,15 @@ pub fn clean(bytes: &[u8], origin: Option<&str>) -> Result<String, String> {
     let mut known: HashMap<u32, Known> = HashMap::new();
     let mut listed = Listed::new(origin, &rec.path);
     let mut kept = Kept::default();
+    // Canvases' pictures kept: how many, and their bytes, from the recording's start.
+    let (mut pictures, mut picture_bytes) = (0usize, 0usize);
     let mut seen = 0usize;
     let mut count = |n: usize| {
         seen += n;
         if seen > MAX_NODES { Err(format!("a recording names {MAX_NODES} nodes at most")) } else { Ok(()) }
     };
-    for e in &mut rec.events {
+    let mut keep = vec![true; rec.events.len()];
+    for (e, keep) in rec.events.iter_mut().zip(keep.iter_mut()) {
         match e {
             Event::Snap { nodes, .. } => {
                 count(nodes.len())?;
@@ -523,9 +554,20 @@ pub fn clean(bytes: &[u8], origin: Option<&str>) -> Result<String, String> {
                     }
                 }
             }
+            // Only a canvas's that was kept outside a masked region, of a type the player draws,
+            // within the caps.
+            Event::Canvas { id, d, .. } => {
+                *keep = known.get(id).is_some_and(|k| k.canvas && !k.masked) && canvas_picture_ok(d) && pictures < MAX_CANVAS_FRAMES && picture_bytes + d.len() <= MAX_CANVAS_BYTES;
+                if *keep {
+                    pictures += 1;
+                    picture_bytes += d.len();
+                }
+            }
             Event::Scroll { .. } | Event::Move { .. } | Event::Click { .. } | Event::Size { .. } => {}
         }
     }
+    let mut keep = keep.into_iter();
+    rec.events.retain(|_| keep.next().unwrap_or(false));
     rec.pictures = listed.list;
     serde_json::to_string(&rec).map_err(|e| e.to_string())
 }
@@ -714,5 +756,94 @@ mod tests {
         assert_eq!(named.len() - 1, (super::MAX_COPIED - len(6)) / len(21), "{named:?}");
         assert!(out["events"][1].get("attr").is_none(), "{}", out["events"][1]);
         assert!(!out.to_string().contains("evil.example"), "an element's text in a <style> is left out");
+    }
+
+    /// A same-origin frame's document is a node of its own under its `<iframe>`, cleaned as the
+    /// page is (no script, no handler), masked when its frame is, in the snapshot and in one sent
+    /// when the frame loads another; one under anything but an `<iframe>`, or with anything of its
+    /// own, is left out with what's in it.
+    #[test]
+    fn a_frames_document_is_cleaned_as_the_page_and_masked_with_its_frame() {
+        let inside = |doc: u32, at: u32, words: &str| {
+            serde_json::json!([
+                { "i": at, "p": doc, "n": "html" }, { "i": at + 1, "p": at, "n": "body", "a": { "onload": "steal()" } },
+                { "i": at + 2, "p": at + 1, "n": "script" }, { "i": at + 3, "p": at + 2, "x": "steal()" },
+                { "i": at + 4, "p": at + 1, "n": "p" }, { "i": at + 5, "p": at + 4, "x": words },
+            ])
+        };
+        let mut nodes = vec![
+            serde_json::json!({ "i": 1, "p": 0, "n": "html" }),
+            serde_json::json!({ "i": 2, "p": 1, "n": "body" }),
+            serde_json::json!({ "i": 3, "p": 2, "n": "iframe", "a": { "src": "/chart" } }),
+            serde_json::json!({ "i": 4, "p": 3, "d": 1 }),
+            serde_json::json!({ "i": 5, "p": 2, "n": "iframe", "a": { "data-roll-mask": "" } }),
+            serde_json::json!({ "i": 6, "p": 5, "d": 1 }),
+            serde_json::json!({ "i": 7, "p": 2, "n": "div" }),
+            serde_json::json!({ "i": 8, "p": 7, "d": 1 }),
+            serde_json::json!({ "i": 9, "p": 2, "n": "iframe" }),
+            serde_json::json!({ "i": 10, "p": 9, "d": 1, "n": "html" }),
+            serde_json::json!({ "i": 11, "p": 9, "d": 1, "r": 1 }),
+        ];
+        for (doc, at, words) in [(4, 20, "framed words"), (6, 30, "masked words"), (8, 40, "not a frame's"), (10, 50, "own name"), (11, 60, "both kinds")] {
+            nodes.extend(inside(doc, at, words).as_array().unwrap().iter().cloned());
+        }
+        let mut later = vec![serde_json::json!({ "i": 70, "p": 3, "d": 1 })];
+        later.extend(inside(70, 71, "loaded later").as_array().unwrap().iter().cloned());
+        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 10, "events": [
+            { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": nodes },
+            { "k": "mut", "t": 5, "rm": [4], "add": later, "attr": [[70, "onclick", "steal()"]] },
+        ] });
+        let out = super::clean(rec.to_string().as_bytes(), None).unwrap();
+        for gone in ["script", "steal", "onload", "onclick", "masked words", "not a frame's", "own name", "both kinds"] {
+            assert!(!out.contains(gone), "{gone} in {out}");
+        }
+        for kept in ["framed words", "loaded later", "•••••• •••••"] {
+            assert!(out.contains(kept), "{kept} not in {out}");
+        }
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let docs = |e: &serde_json::Value, key: &str| e[key].as_array().unwrap().iter().filter(|n| n["d"] == 1).map(|n| n["i"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(docs(&v["events"][0], "nodes"), [4, 6], "{out}");
+        assert_eq!(docs(&v["events"][1], "add"), [70], "{out}");
+    }
+
+    /// A canvas's pixels are kept as small pictures only: a `data:` PNG, JPEG or WebP in base64,
+    /// of a canvas kept outside a masked region, each and all of them within their caps.
+    #[test]
+    fn a_canvas_keeps_only_bounded_pictures_outside_masked_regions() {
+        let pic = |kind: &str, len: usize| format!("data:image/{kind};base64,{}", "A".repeat(len));
+        let canvas = |t: u64, id: u32, d: String| serde_json::json!({ "k": "canvas", "t": t, "id": id, "d": d });
+        let mut events = vec![
+            serde_json::json!({ "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": [
+                { "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "body" },
+                { "i": 3, "p": 2, "n": "canvas" },
+                { "i": 4, "p": 2, "n": "div", "a": { "data-roll-mask": "" } }, { "i": 5, "p": 4, "n": "canvas" },
+                { "i": 6, "p": 2, "n": "img" },
+            ] }),
+            canvas(1, 3, pic("webp", 100)),
+            canvas(2, 3, pic("png", 100)),
+            canvas(3, 3, pic("jpeg", 100)),
+            // A masked region's, something not a canvas's, one nobody named.
+            canvas(4, 5, pic("webp", 101)),
+            canvas(5, 6, pic("webp", 102)),
+            canvas(6, 99, pic("webp", 103)),
+            // Not a picture the player draws, or not only one.
+            canvas(7, 3, pic("svg+xml", 104)),
+            canvas(8, 3, "data:text/html;base64,PHNjcmlwdD4=".into()),
+            canvas(9, 3, format!("{}\")}}", pic("png", 105))),
+            canvas(10, 3, format!("{}===", pic("png", 106))),
+            canvas(11, 3, "https://web.preview.example/chart.png".into()),
+            // Too big alone.
+            canvas(12, 3, pic("webp", super::CANVAS_FRAME_MAX)),
+        ];
+        // Past what a recording keeps of them in all: the last ones go.
+        let each = 60 << 10;
+        events.extend((0..12).map(|k| canvas(20 + k, 3, pic("jpeg", each))));
+        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 40, "events": events });
+        let out: serde_json::Value = serde_json::from_str(&super::clean(rec.to_string().as_bytes(), None).unwrap()).unwrap();
+        let kept: Vec<u64> = out["events"].as_array().unwrap().iter().filter(|e| e["k"] == "canvas").map(|e| e["t"].as_u64().unwrap()).collect();
+        let fit = (super::MAX_CANVAS_BYTES - pic("webp", 100).len() - pic("png", 100).len() - pic("jpeg", 100).len()) / pic("jpeg", each).len();
+        let mut want = vec![1, 2, 3];
+        want.extend((0..fit as u64).map(|k| 20 + k));
+        assert_eq!(kept, want);
     }
 }

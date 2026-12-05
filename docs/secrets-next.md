@@ -4,6 +4,44 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-05 15:05.** The sixty-fourth, sixty-fifth and sixty-sixth reviews are done. Every finding from them is fixed on main, including the sixty-sixth's five live security bugs. Landed since 09:05, each with main's CI green:
+- #1920, security (the 64th's item 4): environment protection and folder policies are a standing admin's, from a signed-in session (`.standing()` and `session_only`). So are applying and rolling back with `bypass`; rollback had no standing check before.
+- #1922: docs, the approval policies refuse a call through roll MCP too.
+- #1923, security (the 66th's client items):
+  - the GitHub Action escapes `::add-mask::` (a `%25` value was masked as another string), masks multi-line values line by line, and refuses non-loopback `http://`;
+  - Ruby, Python, TypeScript and Go raise their own error on a malformed 200, quoting no body;
+  - the Lambda extension issues once per dynamic folder (single-flight) and revokes its leases at SHUTDOWN;
+  - every client has `revoke`.
+- #1927, security (the 66th's server items):
+  - a restore carrying protection, folder policies or break-glass needs a standing admin's session, checked before anything is written;
+  - an environment's slug rename needs one too, and is refused while a membership, token rule or identity names either slug, unless confirmed;
+  - setting break-glass needs one (clearing it doesn't);
+  - lifting a freeze is a standing admin's.
+- #1936, security: those checks, and bypass, refuse a call through roll MCP even on a person's own session (`ThroughMcp`, from the gate's `McpCall`), as the gate's `session_only` rows do.
+- #1937 (the 65th's gaps):
+  - a rotator registered with `test: true` tests each new value before it's served; a failure revokes it and keeps the old one;
+  - placeholders swap inside `Authorization: Basic` and percent-encoded query values;
+  - `POST …/totp/verify` answers only `{valid}`. It needs `write`, locks after five wrong codes in 15 minutes, accepts each code once, and has no MCP tool.
+- From the other threads: roll apps' #1899 landed. A failed own `no-inherit` link key is left out of a resolve in ForApps; only the link's own failures are skipped, never a refusal of the whole resolve.
+
+In flight: nothing of roll secrets'. FIPS past step 1 waits on the user's four decisions:
+- MD5 and SHA-1 for non-security uses;
+- argon2 or PBKDF2;
+- Ed25519 or P-256;
+- the P-256 sealed box in all six clients at once.
+
+Ranked next:
+1. The sixty-seventh review (cold, read only). Candidates with no cold read lately:
+   - workload identities and roll's issuer (`identities.rs`, `issuer.rs`, `roll-oidc`);
+   - leaks and decoys after #1885 (`leaks.rs`, `decoys.rs`, `leak_alerts.rs`);
+   - the Kubernetes operator and CSI provider since #1836;
+   - the dashboard's secrets pages since #1915 and #1937.
+2. The 65th's remaining gaps:
+   - transit RSA and ECDSA P-256 keys, and `auto_rotate_period`;
+   - renewing or cross-signing a root CA;
+   - one maker lookup per placeholder swap.
+3. FIPS past step 1, once the user decides.
+
 **State, 2026-12-05 09:05.** The sixty-fourth review's fixes have landed, except one in flight. The sixty-fifth review is done, and every finding from it is fixed on main, including its two live security bugs. Landed since 01:30, each with main's CI green:
 - #1885, security (the 64th's items 1–3), a batch move:
   - a decoy's name no longer shows in a 409;

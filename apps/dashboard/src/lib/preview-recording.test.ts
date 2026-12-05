@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { expect, it } from "vitest";
-import { type Recording, Stage, policy, shell } from "./preview-recording";
+import { type RecordedNode, type Recording, Stage, policy, shell } from "./preview-recording";
 
 const ORIGIN = "https://web-pr7-shop.preview.roll.site";
 const FONT = "data:font/woff2;base64,d09GMgABAAAAAA";
@@ -257,4 +257,123 @@ it("plays the pictures roll served in their place, once they're here", () => {
   expect([...doc.querySelectorAll("style")].some((s) => s.textContent?.includes(`url("${bg}")`))).toBe(true);
   expect(doc.documentElement.outerHTML).not.toContain("text/html");
   expect(policy(ORIGIN)).toBe(`default-src 'none'; script-src 'none'; img-src ${ORIGIN} data:; style-src 'unsafe-inline'; font-src data:; base-uri ${ORIGIN}; form-action 'none'`);
+});
+
+/** The player's own document in a frame (a browsing context, as the sheet's is): a frame in it has
+ * a document of its own. */
+function playerDoc(): Document {
+  const f = document.createElement("iframe");
+  document.body.append(f);
+  const doc = f.contentDocument!;
+  doc.open();
+  doc.write(shell(ORIGIN));
+  doc.close();
+  return doc;
+}
+
+/** A same-origin frame's document plays inside the frame's box, in a frame of the player's with no
+ * `src` and the player's `sandbox` (nothing in it runs, nothing gives it another origin), as of
+ * each moment: the document it loaded later from then on, and the first again going back. Another
+ * origin's frame stays a box that says so. */
+it("plays a same-origin frame's document inside its box, in a frame where nothing runs", () => {
+  const doc = playerDoc();
+  const page = (doc: number, at: number, words: string): RecordedNode[] => [
+    { i: at, p: doc, n: "html" },
+    { i: at + 1, p: at, n: "head" },
+    { i: at + 2, p: at + 1, n: "style" },
+    { i: at + 3, p: at + 2, x: "p { color: teal; }" },
+    { i: at + 4, p: at, n: "body", a: { onload: "steal()" } },
+    { i: at + 5, p: at + 4, n: "script" },
+    { i: at + 6, p: at + 5, x: "steal()" },
+    { i: at + 7, p: at + 4, n: "p" },
+    { i: at + 8, p: at + 7, x: words },
+  ];
+  const recording: Recording = {
+    v: 1,
+    path: "/",
+    at: 2000,
+    events: [
+      {
+        k: "snap",
+        t: 0,
+        w: 1280,
+        h: 800,
+        x: 0,
+        y: 0,
+        nodes: [
+          { i: 1, p: 0, n: "html" },
+          { i: 2, p: 1, n: "body" },
+          { i: 3, p: 2, n: "iframe", a: { src: "/chart", srcdoc: "<script>steal()</script>", "data-roll-box": "400x300" } },
+          { i: 4, p: 3, d: 1 },
+          ...page(4, 10, "First page"),
+          { i: 5, p: 2, n: "iframe", a: { src: "https://maps.example/embed", "data-roll-frame": "other" } },
+        ],
+      },
+      { k: "mut", t: 1000, rm: [4], add: [{ i: 30, p: 3, d: 1 }, ...page(30, 31, "Second page")] },
+    ],
+  };
+  const stage = new Stage(doc, recording, ORIGIN);
+  const box = () => doc.body.querySelector('[data-roll-gone="iframe"]:not([data-roll-frame])')!;
+  const inner = () => box().querySelector("iframe")!;
+  stage.seek(500);
+  expect(inner().getAttribute("sandbox")).toBe("allow-same-origin");
+  expect(inner().hasAttribute("src") || inner().hasAttribute("srcdoc")).toBe(false);
+  expect(inner().contentDocument?.URL).toBe("about:blank");
+  expect(inner().contentDocument?.body.textContent).toBe("First page");
+  expect(inner().contentDocument?.querySelector("head style")?.textContent).toBe("p { color: teal; }");
+  const markup = doc.documentElement.outerHTML + inner().contentDocument!.documentElement.outerHTML;
+  for (const gone of ["<script", "steal()", "onload", "srcdoc", "maps.example"]) expect(markup, gone).not.toContain(gone);
+  const other = doc.body.querySelector('[data-roll-frame="other"]')!;
+  expect(other.getAttribute("data-roll-gone")).toBe("iframe");
+  expect(other.querySelector("iframe")).toBeNull();
+  stage.seek(1500);
+  expect(inner().contentDocument?.body.textContent).toBe("Second page");
+  stage.seek(200);
+  expect(inner().contentDocument?.body.textContent).toBe("First page");
+});
+
+/** A canvas plays as a box showing the last picture of it the recording has at each moment, going
+ * back too; anything that isn't a small PNG, JPEG or WebP is never drawn. */
+it("draws each canvas's latest picture at each moment, and nothing else", () => {
+  const doc = new DOMParser().parseFromString(shell(ORIGIN), "text/html");
+  const first = "data:image/png;base64,iVBORw0KGgo=";
+  const second = "data:image/webp;base64,UklGRg==";
+  const recording: Recording = {
+    v: 1,
+    path: "/",
+    at: 3000,
+    events: [
+      {
+        k: "snap",
+        t: 0,
+        w: 1280,
+        h: 800,
+        x: 0,
+        y: 0,
+        nodes: [
+          { i: 1, p: 0, n: "html" },
+          { i: 2, p: 1, n: "body" },
+          { i: 3, p: 2, n: "canvas", a: { "data-roll-box": "600x300" } },
+          { i: 4, p: 2, n: "div" },
+        ],
+      },
+      { k: "canvas", t: 100, id: 3, d: first },
+      { k: "canvas", t: 1000, id: 3, d: second },
+      { k: "canvas", t: 1100, id: 4, d: first },
+      { k: "canvas", t: 1200, id: 3, d: "data:image/svg+xml;base64,PHN2Zz4=" },
+      { k: "canvas", t: 1300, id: 3, d: 'data:image/png;base64,AA=="),url("https://evil.example/x.png' },
+      { k: "canvas", t: 1400, id: 3, d: `data:image/png;base64,${"A".repeat(64 << 10)}` },
+    ],
+  };
+  const stage = new Stage(doc, recording, ORIGIN);
+  const drawn = () => doc.querySelector('[data-roll-gone="canvas"] img')?.getAttribute("src") ?? null;
+  stage.seek(50);
+  expect(drawn()).toBeNull();
+  stage.seek(500);
+  expect(drawn()).toBe(first);
+  stage.seek(2000);
+  expect(drawn()).toBe(second);
+  expect(doc.querySelector("body > div:not([data-roll-gone]) img")).toBeNull();
+  stage.seek(200);
+  expect(drawn()).toBe(first);
 });

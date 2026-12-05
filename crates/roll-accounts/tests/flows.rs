@@ -1750,23 +1750,48 @@ async fn a_person_exports_their_own_data() {
     assert_eq!(env.call(&mut b, Method::POST, "/v1/accounts/me/export", None).await.json["code"], "reauth_required");
 }
 
-/// SSH keys (docs/accounts.md, "SSH keys"): a person adds the line of their `.pub` file (sudo
-/// mode), roll apps' SSH listener finds them by its fingerprint, a key is on one account only, a
-/// private key is refused, and a removed key signs nobody in. Refused SSH connections count per
-/// address in the durable throttle.
+/// An Ed25519 SSH key made in-process: its `.pub` line, its fingerprint, and the armored
+/// signature `ssh-keygen -Y sign -n roll-ssh-key` would make with it.
+struct SshKeyPair(ring::signature::Ed25519KeyPair, Vec<u8>);
+
+impl SshKeyPair {
+    fn new(seed: u8) -> SshKeyPair {
+        use ring::signature::KeyPair as _;
+        let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+        let blob = ssh_strings(&[b"ssh-ed25519", pair.public_key().as_ref()]);
+        SshKeyPair(pair, blob)
+    }
+
+    fn line(&self) -> String {
+        format!("ssh-ed25519 {} ada@laptop", base64::engine::general_purpose::STANDARD.encode(&self.1))
+    }
+
+    fn fingerprint(&self) -> String {
+        format!("SHA256:{}", base64::engine::general_purpose::STANDARD_NO_PAD.encode(Sha256::digest(&self.1)))
+    }
+
+    fn sign(&self, message: &str) -> String {
+        let digest = sha2::Sha512::digest(message.as_bytes());
+        let signed = [&b"SSHSIG"[..], &ssh_strings(&[b"roll-ssh-key", b"", b"sha512", &digest])].concat();
+        let signature = ssh_strings(&[b"ssh-ed25519", self.0.sign(&signed).as_ref()]);
+        let blob = [&b"SSHSIG"[..], &1u32.to_be_bytes(), &ssh_strings(&[&self.1, b"roll-ssh-key", b"", b"sha512", &signature])].concat();
+        format!("-----BEGIN SSH SIGNATURE-----\n{}\n-----END SSH SIGNATURE-----\n", base64::engine::general_purpose::STANDARD.encode(blob))
+    }
+}
+
+fn ssh_strings(parts: &[&[u8]]) -> Vec<u8> {
+    parts.iter().flat_map(|p| [&(p.len() as u32).to_be_bytes()[..], p].concat()).collect()
+}
+
+/// SSH keys (docs/accounts.md, "SSH keys"): a person asks for a challenge for the line of their
+/// `.pub` file and adds it with the key's signature over its nonce (sudo mode); the nonce works
+/// once and for that key only, and another key's signature proves nothing. roll apps' SSH listener
+/// finds them by its fingerprint, a private key is refused, and a removed key signs nobody in.
+/// Refused SSH connections count per address in the durable throttle.
 #[tokio::test]
 async fn ssh_keys_sign_one_person_in_to_the_ssh_listener() {
     let env = Env::new().await;
-    let line = |n: u8| {
-        let mut blob = Vec::new();
-        for part in [&b"ssh-ed25519"[..], &[n; 32][..]] {
-            blob.extend_from_slice(&(part.len() as u32).to_be_bytes());
-            blob.extend_from_slice(part);
-        }
-        let fingerprint = format!("SHA256:{}", base64::engine::general_purpose::STANDARD_NO_PAD.encode(Sha256::digest(&blob)));
-        (format!("ssh-ed25519 {} ada@laptop", base64::engine::general_purpose::STANDARD.encode(&blob)), fingerprint)
-    };
-    let (ada_key, ada_fp) = line(1);
+    let (key, other) = (SshKeyPair::new(1), SshKeyPair::new(2));
     let mut ada = Browser::default();
     let invite = env.invite("ada@example.com").await;
     env.email_sign_in(&mut ada, "ada@example.com", Some(&invite)).await;
@@ -1774,13 +1799,27 @@ async fn ssh_keys_sign_one_person_in_to_the_ssh_listener() {
     let invite = env.invite("bob@example.com").await;
     env.email_sign_in(&mut bob, "bob@example.com", Some(&invite)).await;
 
-    let made = env.call(&mut ada, Method::POST, "/v1/accounts/me/ssh-keys", Some(json!({ "public_key": ada_key }))).await;
+    let challenge = env.call(&mut ada, Method::POST, "/v1/accounts/me/ssh-keys/challenge", Some(json!({ "public_key": key.line() }))).await.json;
+    let nonce = challenge["nonce"].as_str().unwrap().to_string();
+    assert_eq!(challenge["namespace"], "roll-ssh-key");
+    assert!(challenge["command"].as_str().unwrap().contains(&format!("'{nonce}' | ssh-keygen -Y sign -n roll-ssh-key -f ~/.ssh/id_ed25519")), "{challenge}");
+    // Another key's signature over the nonce, and the other key with it (it has no challenge).
+    let add = |line: String, signature: String| Some(json!({ "public_key": line, "signature": signature }));
+    let wrong = env.call(&mut ada, Method::POST, "/v1/accounts/me/ssh-keys", add(key.line(), other.sign(&nonce))).await;
+    assert_eq!((wrong.status, wrong.json["code"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_signature")), "{}", wrong.json);
+    assert!(!wrong.json.to_string().contains(&nonce));
+    assert_eq!(env.call(&mut ada, Method::POST, "/v1/accounts/me/ssh-keys", add(other.line(), other.sign(&nonce))).await.json["code"], "no_challenge");
+
+    let made = env.call(&mut ada, Method::POST, "/v1/accounts/me/ssh-keys", add(key.line(), key.sign(&nonce))).await;
     assert_eq!(made.status, StatusCode::CREATED, "{}", made.json);
-    assert_eq!((made.json["name"].as_str(), made.json["fingerprint"].as_str()), (Some("ada@laptop"), Some(ada_fp.as_str())));
-    let ada_id = env.accounts.ssh_key_person(&ada_fp, true).unwrap().expect("the listener finds her");
-    // On one account only; never a private key.
-    assert_eq!(env.call(&mut bob, Method::POST, "/v1/accounts/me/ssh-keys", Some(json!({ "public_key": ada_key }))).await.status, StatusCode::CONFLICT);
-    let private = env.call(&mut bob, Method::POST, "/v1/accounts/me/ssh-keys", Some(json!({ "public_key": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n" }))).await;
+    assert_eq!((made.json["name"].as_str(), made.json["fingerprint"].as_str(), made.json["verified"].as_bool()), (Some("ada@laptop"), Some(key.fingerprint().as_str()), Some(true)));
+    let ada_id = env.accounts.ssh_key_person(&key.fingerprint(), true).unwrap().expect("the listener finds her");
+    // The nonce is used up: the same request again is refused, and so is bob with her signature.
+    assert_eq!(env.call(&mut ada, Method::POST, "/v1/accounts/me/ssh-keys", add(key.line(), key.sign(&nonce))).await.json["code"], "no_challenge");
+    env.call(&mut bob, Method::POST, "/v1/accounts/me/ssh-keys/challenge", Some(json!({ "public_key": key.line() }))).await;
+    assert_eq!(env.call(&mut bob, Method::POST, "/v1/accounts/me/ssh-keys", add(key.line(), key.sign(&nonce))).await.json["code"], "bad_signature");
+    // Never a private key.
+    let private = env.call(&mut bob, Method::POST, "/v1/accounts/me/ssh-keys/challenge", Some(json!({ "public_key": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n" }))).await;
     assert_eq!(private.status, StatusCode::BAD_REQUEST, "{}", private.json);
     let listed = env.call(&mut ada, Method::GET, "/v1/accounts/me/ssh-keys", None).await.json;
     assert_eq!(listed["ssh_keys"].as_array().map(Vec::len), Some(1), "{listed}");
@@ -1790,12 +1829,12 @@ async fn ssh_keys_sign_one_person_in_to_the_ssh_listener() {
     let id = made.json["id"].as_str().unwrap().to_string();
     assert_eq!(env.call(&mut bob, Method::DELETE, &format!("/v1/accounts/me/ssh-keys/{id}"), None).await.status, StatusCode::NOT_FOUND);
     assert_eq!(env.call(&mut ada, Method::DELETE, &format!("/v1/accounts/me/ssh-keys/{id}"), None).await.status, StatusCode::NO_CONTENT);
-    assert_eq!(env.accounts.ssh_key_person(&ada_fp, true).unwrap(), None);
+    assert_eq!(env.accounts.ssh_key_person(&key.fingerprint(), true).unwrap(), None);
     assert!(ada_id.starts_with("usr_"));
-    // Adding one is sudo mode: an old session can't.
+    // Proving a key is sudo mode: an old session can't start.
     env.accounts.set_sudo_window(1);
     tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(env.call(&mut ada, Method::POST, "/v1/accounts/me/ssh-keys", Some(json!({ "public_key": line(2).0 }))).await.json["code"], "reauth_required");
+    assert_eq!(env.call(&mut ada, Method::POST, "/v1/accounts/me/ssh-keys/challenge", Some(json!({ "public_key": other.line() }))).await.json["code"], "reauth_required");
 
     // 30 refused connections from one address, then every key is refused there (not elsewhere).
     let (here, there) = ("203.0.113.7".parse().unwrap(), "203.0.113.8".parse().unwrap());

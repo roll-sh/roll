@@ -733,7 +733,8 @@ impl Secrets {
                 let deliver = self.deliver.as_ref().ok_or_else(|| Error::BadRequest("rotators aren't on this server".into()))?;
                 // Its URL may hold a token: refused without saying what it is.
                 deliver.check(r.sealed["url"].expose()).map_err(|_| Error::BadRequest("its URL isn't one roll calls".into()))?;
-                Ok(vec![])
+                // A backup made before rotators could test carries no `test`: off, as they were.
+                Ok(vec![("test", Cell::Int(r.columns.get("test").and_then(Json::as_i64).unwrap_or(0)))])
             }
             "outside_dbs" => {
                 if self.outside.is_none() {

@@ -823,8 +823,8 @@ impl Secrets {
 
     /// A person's own call for others (`what`: applying or rolling back without approval), as #1807
     /// made reviewing: their signed-in session or the operator's token decides it, never a token
-    /// of any kind (their own, `roll login`'s, an agent's, a workload's). 403 `needs_session`,
-    /// saying where to do it signed in.
+    /// of any kind (their own, `roll login`'s, an agent's, a workload's), nor a call through roll's
+    /// MCP server, even on their session. 403 `needs_session`, saying where to do it signed in.
     pub(crate) fn needs_session(&self, caller: &Caller, project: &str, slug: &str, what: &str) -> Result<()> {
         self.needs_session_at(caller, &format!("/dashboard/projects/{project}/secrets?env={slug}&tab=requests"), what)
     }
@@ -835,7 +835,7 @@ impl Secrets {
             return Ok(());
         }
         let page = self.web_url.as_ref().map(|w| format!(": do it signed in, at {}{page}", w.trim_end_matches('/'))).unwrap_or_else(|| ": do it signed in, in the dashboard".into());
-        Err(Error::NeedsSession(format!("{what} needs your signed-in session, never a token{page}")))
+        Err(Error::NeedsSession(format!("{what} needs your signed-in session, never a token or a call through roll MCP{page}")))
     }
 
     /// What decides who may act later, and outlasts the call (D16): who must approve an
@@ -843,7 +843,7 @@ impl Secrets {
     /// who may push past the leak hook (break-glass), what rules naming an environment reach (its
     /// slug). The caller's standing rules decide it at `at` (an hour's elevation does the work,
     /// never leaves a lasting change of who may act), from their own signed-in session or the
-    /// operator's token, never a token of any kind. Asked by the functions that make each change,
+    /// operator's token, never a token of any kind nor a call through roll's MCP server. Asked by the functions that make each change,
     /// so every path to one (a route, a restore) asks it, not only the gate's rows.
     pub(crate) fn decides_for_others(&self, caller: &Caller, at: &Scope<'_>, page: &str, what: &str) -> Result<()> {
         if !self.standing_allows(caller, Action::Admin, at)? {
