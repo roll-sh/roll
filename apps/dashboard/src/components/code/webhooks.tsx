@@ -114,7 +114,7 @@ function CreatedNote({ created, onDone }: { created: { url: string; secret: stri
           <p className="text-[12px] text-muted">Shown once. Check every delivery&apos;s signature with this secret.</p>
           <div className="flex items-center gap-2">
             <span className="w-12 shrink-0 text-[11px] text-subtle">secret</span>
-            <code className="min-w-0 flex-1 truncate rounded-lg border border-line bg-bg px-2.5 py-1.5 font-mono text-[11px]">{created.secret}</code>
+            <code className="min-w-0 flex-1 break-all rounded-lg border border-line bg-bg px-2.5 py-1.5 font-mono text-[11px]">{created.secret}</code>
             <CopyButton id="secret" text={created.secret} copied={copied} onCopy={copy} />
           </div>
         </>

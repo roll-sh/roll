@@ -528,18 +528,9 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A certificate sync's push, driven**: rolld calls Cloudflare, ACM and Key Vault at their real
-   hosts (a mock base only in tests), so the dashboard can only reach Preview without sending a
-   key out. Once secrets can point a live rolld at a fake target, drive Create, the first push's
-   error, Run and the delete dialog's "also remove it". Secrets took it on (2026-12-05: a
-   local-development switch pointing certificate syncs at a fake, behind an `*_ALLOW_PRIVATE`
-   guard); until it lands, nothing is created against the real hosts.
-2. **Apps' traffic between services (#1824), driven**: it's drawn on the canvas only from running
-   services, so it needs two deployed services calling each other (apps' Docker harness,
-   `pnpm test:apps --docker`'s fixtures) rather than the seeded rolld, at 390 and 1440 px.
-3. **The next review against Linear and Vercel**: the scans first (`review-1203/sweep.mjs` and
+1. **The next review against Linear and Vercel**: the scans first (`review-1203/sweep.mjs` and
    `a11y.mjs` in both schemes), then by hand whatever other threads land after 2026-12-05 04:00.
-4. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+2. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
    the three marks shown are 5 of it, and the file is generated). Measure with `tools/srctop.cjs`
@@ -575,6 +566,25 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   asks "Replace and move" now, tested. A folder whose keys are all in folders below said
   "Staging has no secrets yet" beside a tab saying 4; it names the folders. On a phone a change
   request hid a set value's dots, so "after" read nearly empty beside "now not set".
+- The sweep and axe again on 2026-12-05 06:00 (after the git-host Remote pane, secrets' approver
+  mail and MCP's search mode landed): a stream's HTTP endpoint was cut on a phone with no way to
+  read it whole, and so were about 30 more `<code>` values across the app (ids, commands, URLs);
+  they show whole on hover now. The credentials shown once (tokens, signing secrets, share links,
+  client secrets) wrap whole instead, never copied into a tooltip (owner.test.tsx counts a review
+  app's secret once on the page, and caught the first try). `conventions.test.ts` fails a new
+  `truncate` `<code>` without a `title`. A key's read line in light mode was `text-faint` (axe).
+- Apps' traffic between services (#1824), driven with two services in Docker (`api` serving,
+  `caller` fetching it every second, in a `flows` project): two cards placed side by side put the
+  rate on top of a card's numbers; it sits just outside the pair when the middle is on a card. A
+  phone's list showed no calls at all; it lists them under the cards. The numbers didn't say who
+  called whom; they're headed "caller → api".
+- A certificate sync end to end, on secrets' `ROLL_SECRETS_SYNC_FAKE` (a66d0cf703) with a fake
+  Cloudflare (`review-1205/fake-cloudflare.mjs`): Create, the first push, Run now, a refused token
+  and Delete with "also remove it" all reached the fake as they would Cloudflare. A new sync's row
+  said "pending · never synced" after its push had worked until the page was reloaded; it reads
+  again while one is pending. A refusal showed only "403 Forbidden 10000"; it says whose
+  credential was refused and what it needs. "error 5m ago" was the last success's time; it says
+  "last synced".
 - Apps, by hand (#1896): on a phone a variable's value was cut to "pr…" beside its name while a
   roll secrets one wrapped; it takes its own line now. Its mask drew a value's length (4 to 12
   dots); apps changed it to one mask for every set value.

@@ -746,6 +746,8 @@ pub enum SinkCmd {
     },
     /// Send a failed sink's batch now rather than after its wait.
     Retry { id: String },
+    /// Move a failed sink past the batch it holds: its receiver never gets those rows (audited).
+    Skip { id: String },
     /// Stop streaming to a sink.
     Rm { id: String },
 }
@@ -813,6 +815,9 @@ pub enum Mcp {
         /// What people who can't push to a repo wrote never reaches the agent.
         #[arg(long)]
         lockdown: bool,
+        /// Every tool instead of search mode, the default for every host.
+        #[arg(long)]
+        all_tools: bool,
     },
     /// Add roll's server to the agents installed here (Claude Code, Cursor, VS Code, Codex), each
     /// with OAuth (it asks you to sign in; no token is written). Merges, never replaces: a server
@@ -859,6 +864,9 @@ pub enum Mcp {
         /// upstream's. Read from the file, never the command line.
         #[arg(long = "move-credential", value_name = "SERVER")]
         move_credentials: Vec<String>,
+        /// Every tool instead of search mode, the default for every client.
+        #[arg(long)]
+        all_tools: bool,
     },
     /// Managed settings that hold an MCP client to roll's server alone.
     Policy {
@@ -1730,6 +1738,8 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
                         "expire" => format!("roll token edit {} --expires 30d", s(&c["grant"]["id"])),
                         "limit_addresses" => format!("roll token edit {} --ip <cidr>", s(&c["grant"]["id"])),
                         "rotate_client" => "roll token client list, then roll token client rotate <mcl_…> --github owner/repo (or --public-key key.pub.pem)".to_string(),
+                        // Its issuer is shared: the new identity names one project or repository.
+                        "rotate_identity" => "roll token client list, then roll token client rotate <mcl_…> --issuer <its issuer> --subject <one project's or repository's subject> (e.g. --issuer https://oidc.circleci.com/org/<org id> --subject 'org/<org id>/project/<project id>/user/*')".to_string(),
                         other => other.to_string(),
                     };
                     println!("  {}: {fix}", s(&f["why"]));
@@ -2002,7 +2012,10 @@ fn asked_because(b: &Value) -> Option<String> {
     while matches!(rule["kind"].as_str(), Some("over_quota" | "unmet")) && !rule["rule"].is_null() {
         rule = &rule["rule"];
     }
+    // The policy's agents_ask and a spent quota ask about what one of its rules allowed.
+    let allowed = matches!(b["kind"].as_str(), Some("agents_ask" | "over_quota"));
     Some(match (rule["kind"].as_str(), rule["index"].as_u64()) {
+        (Some("rule"), Some(i)) if allowed => format!("{words} (its rule {} allowed it)", i + 1),
         (Some("rule"), Some(i)) => format!("{words} (its rule {})", i + 1),
         _ => words.to_string(),
     })
@@ -2020,12 +2033,12 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
             check_toolsets(&toolsets)?;
             println!("{}", config(client, &with_mode(&server(&api.base), &toolsets, readonly, search, lockdown), with_token.as_deref()));
         }
-        Mcp::Plugin { out, toolsets, readonly, lockdown } => {
+        Mcp::Plugin { out, toolsets, readonly, lockdown, all_tools } => {
             check_toolsets(&toolsets)?;
             if out.exists() && std::fs::read_dir(&out).map(|mut d| d.next().is_some()).unwrap_or(true) {
                 anyhow::bail!("{} isn't empty: write the plugin to a new folder", out.display());
             }
-            let url = with_mode(&server(&api.base), &toolsets, readonly, false, lockdown);
+            let url = with_mode(&server(&api.base), &toolsets, readonly, !all_tools, lockdown);
             // The skills this connection is offered, as a host would read them over MCP.
             let path = url.strip_prefix(api.base.trim_end_matches('/')).unwrap_or("/v1/mcp").to_string();
             let rpc = |method: &str, params: Value| json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
@@ -2059,8 +2072,8 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
                 }
             }
         }
-        Mcp::Adopt { clients, dry_run, yes, project, move_credentials } => {
-            let url = |_: Client| with_mode(&server(&api.base), &[], false, true, false);
+        Mcp::Adopt { clients, dry_run, yes, project, move_credentials, all_tools } => {
+            let url = |_: Client| with_mode(&server(&api.base), &[], false, !all_tools, false);
             let a = crate::mcp_adopt::Adopt { clients, dry_run, yes, project, move_credentials };
             return crate::mcp_adopt::adopt(api, json_out, a, url).await;
         }
@@ -2101,6 +2114,7 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
                 }
                 Some(SinkCmd::Add { url, from_start, .. }) => api.post("/v1/access/audit/sinks", json!({ "url": url, "from_start": from_start })).await?,
                 Some(SinkCmd::Retry { id }) => api.post(&format!("/v1/access/audit/sinks/{id}/retry"), json!({})).await?,
+                Some(SinkCmd::Skip { id }) => api.post(&format!("/v1/access/audit/sinks/{id}/skip"), json!({})).await?,
                 Some(SinkCmd::Rm { id }) => api.call(reqwest::Method::DELETE, &format!("/v1/access/audit/sinks/{id}"), None).await?,
                 None => api.get("/v1/access/audit/sinks").await?,
             };
@@ -2119,7 +2133,12 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
                     let err = k["error"].as_str().map(|e| format!(" ({e})")).unwrap_or_default();
                     let kind = if k["kind"] == "otlp" { "otlp " } else { "" };
                     println!("{}  {:<6} {kind}{}  sent {}{err}", s(&k["id"]), s(&k["status"]), s(&k["url"]), when(&k["delivered_at"]));
+                    if k["status"] != "partial" && k["last_partial_at"].is_i64() {
+                        println!("  last taken in part {}: {} records rejected", when(&k["last_partial_at"]), k["last_partial_rejected"]);
+                    }
                 }
+            } else if let Some(n) = out["skipped"].as_i64() {
+                println!("skipped {n} rows: the sink goes on from the next");
             } else {
                 println!("done");
             }

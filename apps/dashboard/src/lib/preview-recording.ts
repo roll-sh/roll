@@ -20,6 +20,12 @@
  * checked as every other node is. A sheet many shadow roots adopt comes once, as one `<style>`'s
  * text; the others are empty and name it (`data-roll-same`), and get its text here, again each
  * time it changes.
+ *
+ * Pictures: a private preview's host answers the frame nothing (its session cookie is the
+ * visitor's, never the viewer's), so roll lists the pictures a recording shows from its page's own
+ * origin (`pictures`) and serves each to whoever reads the note. The player asks roll for them and
+ * plays each as a `data:` image in its place (`<img>`, `srcset`, CSS `url()`): the frame's policy
+ * stays as it is, and nothing in the frame asks a host anything for them.
  */
 
 export interface RecordedNode {
@@ -53,7 +59,19 @@ export interface Recording {
   /** The note's moment, on the events' clock (ms). */
   at: number;
   events: RecordedEvent[];
+  /** The pictures it shows from its page's own origin, as roll listed them (never the page):
+   * `GET …/notes/{note}/recording/pictures/{n}` serves the `n`th. */
+  pictures?: string[];
 }
+
+/** A served picture as the player plays it: base64 of a type it shows, nothing else in it. */
+const PICTURE = /^data:image\/(png|jpeg|gif|webp|avif|svg\+xml);base64,[A-Za-z0-9+/]*={0,2}$/;
+
+/** A picture roll served, by its URL in the recording: a `data:` image of a type this plays. */
+export type Pictures = ReadonlyMap<string, string>;
+
+/** The image types a served picture may be (roll's `PICTURE_TYPES`): what `url` lets in as `data:`. */
+export const PICTURE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"];
 
 /** `GET …/notes/{note}/recording`. */
 export interface NoteRecording {
@@ -127,6 +145,9 @@ export class Stage {
 
   private readonly events: RecordedEvent[];
   private readonly origin: string;
+  /** The pictures roll served, and their `data:` URLs (to tell them from a page's own). */
+  private pictures: Pictures = new Map();
+  private served = new Set<string>();
   private readonly base: string | null;
   private readonly nodes = new Map<number, Node>();
   /** The shadow roots made, for what's found in each (a box to size). */
@@ -150,8 +171,10 @@ export class Stage {
     private readonly doc: Document,
     recording: Recording,
     origin: string,
+    pictures?: Pictures,
   ) {
     this.origin = originOk(origin) ? origin : "";
+    if (pictures) this.use(pictures);
     const path = "/" + String(recording.path ?? "").split(/[?#]/)[0].replace(/^\/+/, "");
     this.base = this.origin ? this.origin + path : null;
     const events = Array.isArray(recording.events) ? recording.events.filter((e) => e && typeof e === "object" && Number.isFinite(e.t)) : [];
@@ -160,6 +183,47 @@ export class Stage {
     const from = this.events[0]?.t ?? 0;
     this.end = Math.max(from, Number.isFinite(recording.at) ? recording.at : (this.events.at(-1)?.t ?? 0));
     this.start = Math.max(from, this.end - PAST_MS);
+  }
+
+  /** Play the pictures roll served from here on: the page is made again from its snapshot at
+   * the next `seek`, with each in its place. */
+  show(pictures: Pictures): void {
+    this.use(pictures);
+    this.applied = 0;
+    this.now = -1;
+  }
+
+  private use(pictures: Pictures): void {
+    const ok = [...pictures].filter(([, v]) => PICTURE.test(v));
+    this.pictures = new Map(ok);
+    this.served = new Set(ok.map(([, v]) => v));
+  }
+
+  /** A picture roll served for `url` (the preview's own, resolved), if it served one. */
+  private servedFor(url: URL): string | undefined {
+    const u = new URL(url.href);
+    u.hash = "";
+    return this.pictures.get(u.href);
+  }
+
+  /** CSS with each picture roll served in place of its URL (the recording's are absolute). */
+  private css(text: string): string {
+    if (!this.pictures.size) return text;
+    return text.replace(/url\("([^"\\]*)"\)/g, (m, u: string) => {
+      let url: URL;
+      try {
+        url = new URL(u);
+      } catch {
+        return m;
+      }
+      const got = url.origin === this.origin ? this.servedFor(url) : undefined;
+      return got ? `url("${got}")` : m;
+    });
+  }
+
+  /** Whether `srcset` holds a picture roll served. */
+  private servesSet(srcset: string | null): boolean {
+    return srcset !== null && [...this.served].some((d) => srcset.includes(d));
   }
 
   /** Nothing to show: the recording holds no snapshot. */
@@ -194,7 +258,7 @@ export class Stage {
         for (const [id, value] of e.text ?? []) {
           const node = this.nodes.get(id);
           if (node?.nodeType !== 3 || typeof value !== "string") continue;
-          (node as Text).data = value;
+          (node as Text).data = this.styleText(node.parentNode, value);
           const of = node.parentNode && this.ids.get(node.parentNode);
           if (of) changed.add(of);
         }
@@ -269,7 +333,7 @@ export class Stage {
     const parent = this.nodes.get(n.p);
     if (n.r === 1) return this.shadow(n.i, parent);
     if (!(parent instanceof this.view.Element || parent instanceof this.view.ShadowRoot)) return;
-    const made = typeof n.n === "string" ? this.element(n, n.n) : typeof n.x === "string" ? this.doc.createTextNode(n.x) : null;
+    const made = typeof n.n === "string" ? this.element(n, n.n) : typeof n.x === "string" ? this.doc.createTextNode(this.styleText(parent, n.x)) : null;
     if (!made) return;
     const before = n.b ? this.nodes.get(n.b) : undefined;
     // Last is before the adopted sheets' `<style>`s (always last), which cascade after every other.
@@ -279,6 +343,11 @@ export class Stage {
     parent.insertBefore(made, before && before.parentNode === parent ? before : last);
     this.nodes.set(n.i, made);
     this.ids.set(made, n.i);
+  }
+
+  /** A text node's text in `parent`: a `<style>`'s with the served pictures in place. */
+  private styleText(parent: Node | null | undefined, text: string): string {
+    return parent instanceof this.view.Element && this.tags.get(parent) === "style" ? this.css(text) : text;
   }
 
   /** An element's shadow root, open, empty (one it has already is emptied: an element has one at
@@ -344,13 +413,15 @@ export class Stage {
       }
       v = url;
     } else if (k === "srcset" || k === "imagesrcset") {
-      v = value
+      const candidates = value
         .split(",")
         .map((c) => c.trim().split(/\s+/))
         .map(([u, ...size]) => [u ? this.url(u, "img") : null, ...size])
-        .filter((c): c is string[] => c[0] !== null)
-        .map((c) => c.join(" "))
-        .join(", ");
+        .filter((c): c is string[] => c[0] !== null);
+      // With a picture roll served, only what it served: the host answers the frame nothing for
+      // the rest, and a candidate the browser picked from them would show as a box.
+      const ours = candidates.filter((c) => this.served.has(c[0]));
+      v = (ours.length ? ours : this.served.has(el.getAttribute("src") ?? "") ? [] : candidates).map((c) => c.join(" ")).join(", ");
       if (!v) {
         el.removeAttribute(name);
         return;
@@ -363,12 +434,18 @@ export class Stage {
       const [x, y] = value.split(",").map(Number);
       if (Number.isFinite(x) && Number.isFinite(y)) this.scrolls.push([el, x, y]);
       return;
-    } else if (k === "data-roll-gone" || k === "data-roll-same") return;
+    } else if (k === "data-roll-gone" || k === "data-roll-same") {
+      return;
+    } else if (k === "style") {
+      v = this.css(value);
+    }
     try {
       el.setAttribute(name, v);
     } catch {
       // A name the DOM refuses.
     }
+    // A served `src` goes with no `srcset` but a served one, as above.
+    if (k === "src" && this.served.has(v) && !this.servesSet(el.getAttribute("srcset"))) el.removeAttribute("srcset");
   }
 
   /** `value` as a URL the frame may ask for: one on the preview's own origin, a small picture
@@ -383,7 +460,7 @@ export class Stage {
     } catch {
       return null;
     }
-    if ((u.protocol === "http:" || u.protocol === "https:") && u.origin === this.origin) return u.href;
+    if ((u.protocol === "http:" || u.protocol === "https:") && u.origin === this.origin) return this.servedFor(u) ?? u.href;
     if (u.protocol === "data:" && (tag === "img" || tag === "image" || tag === "source") && /^data:image\/(png|jpeg|gif|webp|avif|svg\+xml)[;,]/i.test(v)) return v;
     return null;
   }
