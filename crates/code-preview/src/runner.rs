@@ -192,7 +192,11 @@ impl Runner for CheckRunner {
                 };
                 let r = pool.run(&key, tree, &repo.default_branch, &job, spec.fresh, tail.clone()).await;
                 let t = Timings { queued: r.queued, sync: r.sync, run: r.run, first_output: None, cpus: spec.cpus, memory_mb: spec.memory_mb };
-                (r.end, r.warmth.map(how), t)
+                let how = r.warmth.map(how).map(|h| match r.note {
+                    Some(n) => format!("{h}; {n}"),
+                    None => h,
+                });
+                (r.end, how, t)
             }
             None => {
                 let _slot = self.slots.acquire().await?;

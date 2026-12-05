@@ -371,6 +371,9 @@ impl code_preview::pool::Backend for Counting {
         Ok(Vec::new())
     }
     async fn remove_leftovers(&self) {}
+    async fn upper_bytes(&self, _: &str) -> anyhow::Result<u64> {
+        unreachable!()
+    }
     async fn usage_mb(&self) -> Option<u64> {
         None
     }
@@ -384,7 +387,7 @@ async fn checks_pack_onto_the_node_by_what_they_ask_for() {
                 [checks.c]\nimage = \"busybox\"\nrun = \"300\"\n[checks.big]\nimage = \"busybox\"\nrun = \"300\"\ncpus = 2\n";
     let a = app(false, toml).await;
     let backend = Arc::new(Counting::default());
-    let config = code_preview::PoolConfig { node: Size { millicpus: 3000, memory_mb: 65536 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600) };
+    let config = code_preview::PoolConfig { node: Size { millicpus: 3000, memory_mb: 65536 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10 };
     let pool = code_preview::Pool::new(backend.clone(), config);
     let runner = code_preview::CheckRunner::pooled(Arc::new(code_preview::docker::Docker), pool.clone());
     let cs = a.code.head(&a.repo).unwrap().unwrap();

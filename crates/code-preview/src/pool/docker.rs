@@ -17,9 +17,9 @@
 //! tree extracted into its own container instead, and no cache.
 
 use super::layers::{self, Listed, TarIn};
-use super::{Backend, End, Finished, Fs, Job};
+use super::{Backend, End, Finished, Fs, Job, TooBig};
 use crate::docker::{Hardening, LABEL, Tail, home_dir, home_label, random_suffix};
-use crate::engine::{DockerError, Engine};
+use crate::engine::{DockerError, Engine, TooMuch};
 use crate::isolation::{CACHE_DIR, CACHE_ENV, Couldnt};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -29,8 +29,19 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// The helper's image: a shell, `find`, `mknod`, `cp`.
-pub const HELPER_IMAGE: &str = "alpine:3";
+/// The helper's image: a shell, `find`, `mknod`, `cp`, `stat`. Alpine 3 as of 2026-12, pinned by
+/// digest: what writes every layer never changes under roll.
+pub const HELPER_IMAGE: &str = "alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf";
+/// What the helper (and its throwaway containers) keep: `MKNOD` for whiteouts, and writing
+/// layers whatever owns their files. Nothing else.
+const HELPER_CAPS: [&str; 4] = ["MKNOD", "CHOWN", "DAC_OVERRIDE", "FOWNER"];
+/// Every overlay mount's options beyond its directories, pinned rather than left to the host's
+/// module defaults: with `redirect_dir=on` a job's `mv` of a directory leaves only a redirect in
+/// its layer, which the listing can't see and a promotion would carry into the next generation;
+/// `nofollow` makes the kernel copy the directory up instead. `metacopy=off`: a changed file's
+/// data is always in the layer that changed it. `index=off`: nothing ties a layer to the inodes
+/// of the stack it was made on, so it can sit under another run.
+pub const MOUNT_OPTIONS: &str = "redirect_dir=nofollow,metacopy=off,index=off";
 /// Where the helper has the store.
 const S: &str = "/s";
 /// The most a listing of a run's layer may print.
@@ -47,6 +58,10 @@ for p; do
   rm -rf "$p" && mknod "$p" c 0 0 || exit 1
 done
 [ -z "$seal" ] || touch "$seal""#;
+
+/// The apparent size (bytes) of every file under the roots given: what copying them writes, a
+/// sparse file whole. Only numbers are printed, never a name.
+const APPARENT: &str = r#"set -o pipefail; find "$@" -type f -exec stat -c %s {} + | awk '{ s += $1 } END { printf "%.0f\n", s }'"#;
 
 /// Everything under the roots given (`-mindepth 1`, and `$1` more find arguments), each kind
 /// after its marker, NUL-separated, ending in `@end` ([`layers::parse_listing`]).
@@ -97,7 +112,23 @@ impl DockerBackend {
     }
 
     fn helper_name(&self) -> String {
-        format!("{}-helper", self.prefix)
+        // Versioned: a helper an older roll made (another image or flags) is a leftover.
+        format!("{}-helper-2", self.prefix)
+    }
+
+    /// The helper's and its throwaways' host config: no network, a read-only root, only
+    /// [`HELPER_CAPS`].
+    fn helper_host(&self, mounts: Vec<Value>) -> Value {
+        json!({
+            "Init": true,
+            "NetworkMode": "none",
+            "ReadonlyRootfs": true,
+            "Tmpfs": { "/tmp": "size=16m" },
+            "SecurityOpt": ["no-new-privileges"],
+            "CapDrop": ["ALL"],
+            "CapAdd": HELPER_CAPS,
+            "Mounts": mounts,
+        })
     }
 
     fn labels(&self, kind: &str) -> Value {
@@ -129,17 +160,9 @@ impl DockerBackend {
             Some(s) if s.running => {}
             Some(_) => self.engine.start(&name).await?,
             None => {
-                let config = json!({
-                    "Image": HELPER_IMAGE,
-                    "Cmd": ["sleep", "2147483647"],
-                    "Labels": self.labels("ci"),
-                    "HostConfig": {
-                        "Init": true,
-                        "NetworkMode": "none",
-                        "RestartPolicy": { "Name": "unless-stopped" },
-                        "Mounts": [{ "Type": "volume", "Source": self.store(), "Target": S }],
-                    },
-                });
+                let mut host = self.helper_host(vec![json!({ "Type": "volume", "Source": self.store(), "Target": S })]);
+                host["RestartPolicy"] = json!({ "Name": "unless-stopped" });
+                let config = json!({ "Image": HELPER_IMAGE, "Cmd": ["sleep", "2147483647"], "Labels": self.labels("ci"), "HostConfig": host });
                 self.engine.create(&name, &config).await?;
                 self.engine.start(&name).await?;
             }
@@ -216,6 +239,7 @@ impl DockerBackend {
         if let Some(run) = upper {
             o.push_str(&format!(",upperdir={root}/runs/{run}/{part}/up,workdir={root}/runs/{run}/{part}/work"));
         }
+        o.push_str(&format!(",{MOUNT_OPTIONS}"));
         // The kernel takes mount options up to a page.
         anyhow::ensure!(o.len() < 4000, "{} layers don't fit one mount", lowers.len());
         self.engine.volume_create(name, Some(json!({ "type": "overlay", "device": "overlay", "o": o })), self.labels("ci")).await
@@ -304,12 +328,7 @@ impl DockerBackend {
     /// (a probe, flattening), and remove it.
     async fn throwaway(&self, what: &str, mounts: Vec<Value>, script: &str) -> anyhow::Result<()> {
         let name = format!("{}-{what}-{}", self.prefix, random_suffix());
-        let config = json!({
-            "Image": HELPER_IMAGE,
-            "Cmd": ["sh", "-c", script],
-            "Labels": self.labels("ci"),
-            "HostConfig": { "NetworkMode": "none", "Mounts": mounts },
-        });
+        let config = json!({ "Image": HELPER_IMAGE, "Cmd": ["sh", "-c", script], "Labels": self.labels("ci"), "HostConfig": self.helper_host(mounts) });
         let r = async {
             self.engine.create(&name, &config).await?;
             self.engine.start(&name).await?;
@@ -331,6 +350,13 @@ fn status(e: &anyhow::Error) -> Option<u16> {
     e.downcast_ref::<DockerError>().map(|d| d.status)
 }
 
+/// Docker's own words for an image whose `USER` (or group) isn't in its `/etc/passwd` (or
+/// `/etc/group`): the one start failure its exit code (128, its default) doesn't tell apart. Only
+/// the fixed parts are read; the name between them is the image's.
+fn no_such_user(error: &str) -> bool {
+    (error.starts_with("unable to find user ") && error.ends_with(": no matching entries in passwd file")) || (error.starts_with("unable to find group ") && error.ends_with(": no matching entries in group file"))
+}
+
 fn is_id(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -343,21 +369,24 @@ impl Backend for DockerBackend {
 
     async fn ready(&self) -> anyhow::Result<()> {
         self.helper().await?;
-        // A probe of everything a run needs: an overlay volume over a layer, a whiteout the
-        // helper makes hiding a file of it (under userns-remap containers can't `mknod`), and a
-        // container's write landing in the writable layer.
+        // A probe of everything a run needs, with the options runs get: an overlay volume over a
+        // layer, a whiteout the helper makes hiding a file of it (under userns-remap containers
+        // can't `mknod`), a container's write landing in the writable layer, and a directory it
+        // renames copied up whole (a redirect would hide its children from the listing).
         let probe = format!("{}-probe", self.prefix);
         let id = format!("probe{}", &random_suffix()[..6]);
         self.dirs(&[(format!("runs/{id}/l/ws"), 0o755), (format!("runs/{id}/ws/up"), 0o755), (format!("runs/{id}/ws/work"), 0o700)]).await?;
         let r = async {
             let root = self.root().await?;
             let dir = format!("/s/runs/{id}");
-            self.sh("touch \"$1/l/ws/gone\"", &[dir.as_str()], 0).await?;
+            self.sh("touch \"$1/l/ws/gone\" && mkdir \"$1/l/ws/d\" && touch \"$1/l/ws/d/a\"", &[dir.as_str()], 0).await?;
             self.apply(&format!("/s/runs/{id}/ws/up"), &["gone".to_string()], None).await?;
-            let o = format!("lowerdir={root}/runs/{id}/l/ws,upperdir={root}/runs/{id}/ws/up,workdir={root}/runs/{id}/ws/work");
+            let o = format!("lowerdir={root}/runs/{id}/l/ws,upperdir={root}/runs/{id}/ws/up,workdir={root}/runs/{id}/ws/work,{MOUNT_OPTIONS}");
             self.engine.volume_create(&probe, Some(json!({ "type": "overlay", "device": "overlay", "o": o })), self.labels("ci")).await?;
-            self.throwaway("probe", vec![volume(&probe, "/m", false)], "echo ok > /m/f && ! test -e /m/gone").await?;
-            self.sh("test -f \"$1/ws/up/f\"", &[dir.as_str()], 0).await.map_err(|_| anyhow::anyhow!("a write through an overlay volume didn't land in its upper layer"))?;
+            self.throwaway("probe", vec![volume(&probe, "/m", false)], "echo ok > /m/f && ! test -e /m/gone && mv /m/d /m/e && test -f /m/e/a").await?;
+            self.sh("test -f \"$1/ws/up/f\" && test -f \"$1/ws/up/e/a\"", &[dir.as_str()], 0)
+                .await
+                .map_err(|_| anyhow::anyhow!("a write or a directory's rename through an overlay volume didn't land whole in its upper layer"))?;
             anyhow::Ok(())
         }
         .await;
@@ -424,8 +453,8 @@ impl Backend for DockerBackend {
             let state = self.engine.state(&id).await.ok().flatten();
             let _ = self.engine.remove(&id).await;
             let why = format!("Docker couldn't start it: {e:#}");
-            let c = match state.map(|s| s.exit_code) {
-                Some(126 | 127) => Couldnt::spec(About::Image, why),
+            let c = match state {
+                Some(s) if matches!(s.exit_code, 126 | 127) || no_such_user(&s.error) => Couldnt::spec(About::Image, why),
                 _ => Couldnt::roll(why),
             };
             return Finished { end: End::Couldnt(c), prepare, run: Duration::ZERO };
@@ -488,20 +517,24 @@ impl Backend for DockerBackend {
 
     async fn list_upper(&self, run: &str) -> anyhow::Result<Vec<Listed>> {
         let root = format!("{S}/runs/{run}/ws/up");
-        let out = self.sh(LIST, &["", root.as_str()], LISTING_MAX).await?;
+        let out = self.sh(LIST, &["", root.as_str()], LISTING_MAX).await.map_err(|e| match e.downcast_ref::<TooMuch>() {
+            Some(_) => TooBig(format!("its layer lists more than {} MiB of paths", LISTING_MAX >> 20)).into(),
+            None => e,
+        })?;
         layers::parse_listing(&out, &root).ok_or_else(|| anyhow::anyhow!("the run's layer holds names roll can't read"))
+    }
+
+    async fn upper_bytes(&self, run: &str) -> anyhow::Result<u64> {
+        let (ws, cache) = (format!("{S}/runs/{run}/ws/up"), format!("{S}/runs/{run}/cache/up"));
+        let out = self.sh(APPARENT, &[ws.as_str(), cache.as_str()], 64).await?;
+        String::from_utf8_lossy(&out).trim().parse().map_err(|_| anyhow::anyhow!("the apparent size didn't parse"))
     }
 
     async fn list_merged(&self, run: &str, dirs: &[String]) -> anyhow::Result<Vec<Listed>> {
         anyhow::ensure!(dirs.iter().map(|d| d.len() + 4).sum::<usize>() < 1 << 20, "too many directories to list");
         let [ws, _] = self.run_volumes(run);
         let name = format!("{}-look-{}", self.prefix, random_suffix());
-        let config = json!({
-            "Image": HELPER_IMAGE,
-            "Cmd": ["sleep", "600"],
-            "Labels": self.labels("ci"),
-            "HostConfig": { "NetworkMode": "none", "Mounts": [volume(&ws, "/m", true)] },
-        });
+        let config = json!({ "Image": HELPER_IMAGE, "Cmd": ["sleep", "600"], "Labels": self.labels("ci"), "HostConfig": self.helper_host(vec![volume(&ws, "/m", true)]) });
         let r = async {
             self.engine.create(&name, &config).await?;
             self.engine.start(&name).await?;
@@ -590,7 +623,7 @@ mkdir "$l"; mv "$r/ws/up" "$l/ws"; mv "$r/cache/up" "$l/cache"; rm -rf "$r"; tou
     }
 
     async fn usage_mb(&self) -> Option<u64> {
-        let out = self.sh("du -sm /s | cut -f1", &[], 64).await.ok()?;
-        String::from_utf8_lossy(&out).trim().parse().ok()
+        let out = self.sh(APPARENT, &["/s"], 64).await.ok()?;
+        String::from_utf8_lossy(&out).trim().parse::<u64>().ok().map(|b| b >> 20)
     }
 }

@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 
+const NO_USER: &str = "unable to find user app: no matching entries in passwd file";
+
 /// What the fake daemon refuses.
 #[derive(Clone, Copy, Default)]
 struct Refusing {
@@ -26,6 +28,8 @@ struct Refusing {
     create: bool,
     /// Volumes with driver options (overlay): the daemon errors.
     overlay: bool,
+    /// Starts: the image's `USER` isn't in its passwd file.
+    no_user: bool,
 }
 
 /// A fake Docker daemon: what a check's run needs, answering the way the real one does, and the
@@ -70,10 +74,16 @@ async fn fake(refusing: Refusing) -> Fake {
                     if refusing.create { answer(StatusCode::INTERNAL_SERVER_ERROR, json!({ "message": "the daemon is out of something" })) } else { answer(StatusCode::CREATED, json!({ "Id": "c0ffee" })) }
                 }
                 (Method::PUT, _) if p.ends_with("/archive") => answer(StatusCode::OK, json!({})),
-                (Method::POST, _) if p.ends_with("/start") && p.starts_with("/containers/") => Response::builder().status(StatusCode::NO_CONTENT).body(Body::empty()).unwrap(),
+                (Method::POST, _) if p.ends_with("/start") && p.starts_with("/containers/") => {
+                    if refusing.no_user { answer(StatusCode::INTERNAL_SERVER_ERROR, json!({ "message": NO_USER })) } else { Response::builder().status(StatusCode::NO_CONTENT).body(Body::empty()).unwrap() }
+                }
                 (Method::GET, _) if p.ends_with("/logs") => Response::builder().status(StatusCode::OK).body(Body::from(vec![1, 0, 0, 0, 0, 0, 0, 3, b'h', b'i', b'\n'])).unwrap(),
                 (Method::POST, _) if p.ends_with("/wait") => answer(StatusCode::OK, json!({ "StatusCode": 0 })),
-                (Method::GET, _) if p.starts_with("/containers/") && p.ends_with("/json") => answer(StatusCode::OK, json!({ "State": { "Running": false, "ExitCode": 0, "OOMKilled": false } })),
+                (Method::GET, _) if p.starts_with("/containers/") && p.ends_with("/json") => {
+                    // Docker's state after a start it refused: its default code, its own words.
+                    let (code, error) = if refusing.no_user { (128, NO_USER) } else { (0, "") };
+                    answer(StatusCode::OK, json!({ "State": { "Running": false, "ExitCode": code, "OOMKilled": false, "Error": error } }))
+                }
                 (Method::POST, _) if p.ends_with("/exec") => answer(StatusCode::CREATED, json!({ "Id": "e1" })),
                 (Method::POST, _) if p.starts_with("/exec/") => Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap(),
                 (Method::GET, _) if p.starts_with("/exec/") => answer(StatusCode::OK, json!({ "ExitCode": 0 })),
@@ -88,7 +98,7 @@ async fn fake(refusing: Refusing) -> Fake {
 }
 
 fn runner(f: &Fake) -> (CheckRunner, Arc<Pool>) {
-    let config = PoolConfig { node: Size { millicpus: 2000, memory_mb: 4096 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600) };
+    let config = PoolConfig { node: Size { millicpus: 2000, memory_mb: 4096 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10 };
     let pool = Pool::new(DockerBackend::with_prefix(Engine::at(f.socket.clone()), "roll-ci-fake"), config);
     (CheckRunner::pooled(Arc::new(docker::Docker), pool.clone()), pool)
 }
@@ -124,6 +134,14 @@ const CHECK: &str = "[checks.t]\nimage = \"busybox:1.37\"\nrun = \"echo hi\"\n";
 async fn an_image_the_registry_refuses_is_the_tables() {
     let f = fake(Refusing { pull: true, ..Default::default() }).await;
     let (code, repo, cs, _dir) = repo("[checks.t]\nimage = \"nope/missing\"\nrun = \"echo hi\"\n").await;
+    let r = ran(&runner(&f).0, &code, &repo, cs).await;
+    assert_eq!(couldnt(&r), (Cause::Spec, Some(About::Image)), "{:?}", r.check.summary);
+}
+
+#[tokio::test]
+async fn an_image_whose_user_doesnt_exist_is_the_tables() {
+    let f = fake(Refusing { no_user: true, ..Default::default() }).await;
+    let (code, repo, cs, _dir) = repo(CHECK).await;
     let r = ran(&runner(&f).0, &code, &repo, cs).await;
     assert_eq!(couldnt(&r), (Cause::Spec, Some(About::Image)), "{:?}", r.check.summary);
 }
@@ -186,6 +204,8 @@ async fn without_layered_volumes_checks_run_cold() {
     }
     let c = pool.counts();
     assert_eq!((c.fallback, c.cold, c.warm), (2, 2, 0));
+    // Probed once at start; the next try waits for its backoff, and the counters say so.
+    assert_eq!(c.probes_failed, 1);
     // The tree went into the check's own container.
     assert!(f.seen.lock().iter().any(|r| r.starts_with("PUT /containers/c0ffee/archive?path=%2Fworkspace")), "{:?}", f.seen.lock());
 }

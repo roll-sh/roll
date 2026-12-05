@@ -48,12 +48,26 @@ impl std::fmt::Display for DockerError {
 
 impl std::error::Error for DockerError {}
 
+/// A command printed more than the caller would read.
+#[derive(Debug)]
+pub struct TooMuch(pub usize);
+
+impl std::fmt::Display for TooMuch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "more than {} bytes of output", self.0)
+    }
+}
+
+impl std::error::Error for TooMuch {}
+
 /// A container's state as a check needs it after it ended.
 #[derive(Debug, Default)]
 pub struct State {
     pub running: bool,
     pub exit_code: i64,
     pub oom_killed: bool,
+    /// Why Docker couldn't start it, in Docker's own words.
+    pub error: String,
 }
 
 fn enc(s: &str) -> String {
@@ -243,11 +257,13 @@ impl Engine {
             exit_code: i64,
             #[serde(rename = "OOMKilled")]
             oom_killed: bool,
+            #[serde(rename = "Error", default)]
+            error: String,
         }
         match self.call(Method::GET, &format!("/containers/{}/json", enc(id)), empty(), None).await {
             Ok((_, body)) => {
                 let c: C = serde_json::from_slice(&body)?;
-                Ok(Some(State { running: c.state.running, exit_code: c.state.exit_code, oom_killed: c.state.oom_killed }))
+                Ok(Some(State { running: c.state.running, exit_code: c.state.exit_code, oom_killed: c.state.oom_killed, error: c.state.error }))
             }
             Err(e) if e.downcast_ref::<DockerError>().is_some_and(|d| d.status == 404) => Ok(None),
             Err(e) => Err(e),
@@ -350,7 +366,9 @@ impl Engine {
                 let Ok(data) = frame.map_err(|e| refused(0, e.to_string()))?.into_data() else { continue };
                 for (stream, chunk) in demux.push_tagged(&data) {
                     if stream == 1 {
-                        anyhow::ensure!(out.len() + chunk.len() <= max, "more than {max} bytes of output");
+                        if out.len() + chunk.len() > max {
+                            return Err(TooMuch(max).into());
+                        }
                         out.extend_from_slice(&chunk);
                     }
                 }

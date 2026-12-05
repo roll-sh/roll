@@ -321,7 +321,7 @@ impl Drop for Ci {
 
 fn ci() -> Ci {
     let prefix = format!("roll-ci-test-{}", docker::random_suffix());
-    let config = PoolConfig { node: Size { millicpus: 4000, memory_mb: 8192 }, disk_mb: 20 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600) };
+    let config = PoolConfig { node: Size { millicpus: 4000, memory_mb: 8192 }, disk_mb: 20 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10 };
     let pool = Pool::new(DockerBackend::with_prefix(Engine::local().expect("a local Docker socket"), &prefix), config);
     Ci { runner: CheckRunner::pooled(Arc::new(docker::Docker), pool.clone()), pool, prefix }
 }
@@ -332,7 +332,9 @@ fn ci() -> Ci {
 /// and a cache entry.
 const LOOK_AND_WRITE: &str = "find . \\( -type f -o -type l \\) | sort | while read -r f; do echo \"$f=$(head -c 24 \"$f\" | tr '\\n' ' ')\"; done
 for f in /roll-cache/*; do [ -e \"$f\" ] && echo \"cache:$f\"; done
+echo \"modes:$(stat -c %a docs) $(stat -c %a src)\"
 echo edited > README.md
+chmod 000 docs
 echo planted > planted.txt
 mkdir -p out && echo poison > out/x
 rm -f docs/a.md
@@ -355,6 +357,7 @@ fn clean(tracked: &serde_json::Map<String, Value>, extra: &[&str]) -> Vec<String
         .iter()
         .filter_map(|(p, c)| c["content"].as_str().map(|c| format!("./{p}={}", String::from_utf8_lossy(&c.as_bytes()[..c.len().min(24)]).replace('\n', " ").trim_end())))
         .chain(extra.iter().map(|s| s.to_string()))
+        .chain(["modes:755 755".to_string()])
         .collect();
     v.sort();
     v
@@ -365,6 +368,15 @@ fn seen(k: &code_control::model::Check) -> Vec<String> {
     let mut v: Vec<String> = summary(k).split_once("\n\n").map_or("", |(_, log)| log).lines().map(|l| l.trim_end().to_string()).collect();
     v.sort();
     v
+}
+
+/// Run layers (and their volumes) still on the node: none once runs and promotions are done.
+async fn runs_left(c: &Ci) -> String {
+    let filter = format!("label=sh.roll.code.ci={}", c.prefix);
+    let vols = docker::docker(&["volume", "ls", "-q", "--filter", &filter]).await.unwrap();
+    let helper = format!("{}-helper-2", c.prefix);
+    let dirs = docker::docker(&["exec", &helper, "ls", "/s/runs"]).await.unwrap_or_default();
+    format!("{}{dirs}", vols.lines().filter(|v| v.contains("-run-")).collect::<Vec<_>>().join(" "))
 }
 
 async fn run_at(c: &Ci, code: &Arc<Code>, repo: &RepoRow, cs: ChangesetId, stage: Stage, trusted: bool, name: &str) -> code_control::model::Check {
@@ -430,6 +442,8 @@ async fn a_landed_runs_outputs_reach_the_next_run_of_main() {
     assert_eq!(seen(&after), clean(&tree, &OUTPUTS), "{}", summary(&after));
     assert!(summary(&after).contains("warm, nothing to write"), "{}", summary(&after));
     assert_eq!(c.pool.counts().promoted, 3);
+    c.pool.settled().await;
+    assert_eq!(runs_left(&c).await, "", "every run's layer is gone");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -468,6 +482,7 @@ async fn a_failed_or_superseded_run_promotes_nothing() {
     let k = run_at(&c, &code, &repo, cs2, Stage::Change, true, "slow").await;
     assert!(!seen(&k).iter().any(|l| OUTPUTS.contains(&l.as_str())), "{}", summary(&k));
     assert_eq!(c.pool.counts().passed_over, 1, "{:?}", c.pool.counts());
+    assert_eq!(runs_left(&c).await, "", "every run's layer is gone");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -592,6 +607,54 @@ async fn flattening_keeps_what_the_generation_shows() {
     c.pool.settled().await;
     assert_eq!(c.pool.counts().flattened, 1);
     assert!(c.pool.counts().collected >= 7, "{:?}", c.pool.counts());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn renamed_directories_promote_exactly_the_heads_tracked_files() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let look = LOOK_AND_WRITE.lines().take(3).collect::<Vec<_>>().join("\n");
+    let mut tree = files();
+    tree.insert("look.sh".into(), json!({ "content": look }));
+    tree.insert("lib/l.rs".into(), json!({ "content": "l\n" }));
+    let toml = format!("[checks.mv]\nimage = \"{IMAGE}\"\nrun = \"sh look.sh; mv src moved\"\n[checks.swap]\nimage = \"{IMAGE}\"\nrun = \"sh look.sh; rm -rf lib && mv src lib\"\n");
+    tree.insert("roll.toml".into(), json!({ "content": toml }));
+    let (repo, cs) = landed(&code, "renames", Value::Object(tree.clone())).await;
+    let c = ci();
+    // A directory moved away, and one moved over a tracked one: either way the next run sees the
+    // head's tracked files and nothing untracked the rules don't cover.
+    for check in ["mv", "swap"] {
+        let k = run_at(&c, &code, &repo, cs, Stage::Landing, true, check).await;
+        assert_eq!(k.status, CheckStatus::Success, "{}", summary(&k));
+        c.pool.settled().await;
+        let k = run_at(&c, &code, &repo, cs, Stage::Change, true, check).await;
+        assert_eq!(seen(&k), clean(&tree, &[]), "{check}: {}", summary(&k));
+    }
+    assert_eq!(c.pool.counts().promoted, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sparse_file_past_the_bound_isnt_promoted() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let toml = format!("[checks.t]\nimage = \"{IMAGE}\"\nrun = \"ls out 2>/dev/null; mkdir -p out && truncate -s 20G out/big && du -k out/big\"\n");
+    let (repo, cs) = landed(&code, "sparse", json!({ "roll.toml": { "content": toml }, ".gitignore": { "content": "out/\n" } })).await;
+    let c = ci();
+    // 20 GiB apparent, a few KiB on disk: copying it (a flatten) would write it whole.
+    let k = run_at(&c, &code, &repo, cs, Stage::Landing, true, "t").await;
+    assert_eq!(k.status, CheckStatus::Success, "{}", summary(&k));
+    assert!(summary(&k).contains("not kept for the next runs: what it wrote (20480 MiB) is past ROLL_CODE_RUNNER_PROMOTE_MAX_MB"), "{}", summary(&k));
+    c.pool.settled().await;
+    assert_eq!((c.pool.counts().promoted, c.pool.counts().too_big), (0, 1));
+    let k = run_at(&c, &code, &repo, cs, Stage::Change, true, "t").await;
+    assert!(!summary(&k).contains("\nbig"), "{}", summary(&k));
+    assert_eq!(runs_left(&c).await, "");
 }
 
 #[tokio::test(flavor = "multi_thread")]

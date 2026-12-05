@@ -48,6 +48,9 @@ pub struct Listed {
 /// below hidden).
 #[derive(Debug, Default)]
 pub struct Layer {
+    /// Directories written as themselves (mode 0755, root's): a tracked directory a job's layer
+    /// holds, so a mode it set doesn't survive.
+    pub dirs: BTreeSet<String>,
     pub files: BTreeMap<String, (Mode, Oid)>,
     pub whiteouts: BTreeSet<String>,
 }
@@ -204,7 +207,9 @@ pub async fn fixup(src: Src<'_>, upper: &[Listed], merged: &[Listed]) -> anyhow:
             continue;
         }
         match (e.kind, t.get(p)?) {
-            (Kind::Dir, Some(Entry::Dir)) => {}
+            (Kind::Dir, Some(Entry::Dir)) => {
+                l.dirs.insert(p.to_string());
+            }
             (_, Some(Entry::Dir)) => {
                 subtree(src, p, &mut l.files)?;
                 done.insert(p.to_string());
@@ -277,7 +282,11 @@ impl<'a> Tracked<'a> {
     fn children(&mut self, dir: &str) -> anyhow::Result<&BTreeMap<String, Entry>> {
         static EMPTY: std::sync::OnceLock<BTreeMap<String, Entry>> = std::sync::OnceLock::new();
         if !self.dirs.contains_key(dir) {
-            let list = self.src.store.list_tree(self.src.repo, &self.src.cs, dir)?.map(|es| {
+            let list = self.src.store.list_tree(self.src.repo, &self.src.cs, dir)?;
+            if let Some(l) = &list {
+                once_each(l)?;
+            }
+            let list = list.map(|es| {
                 es.into_iter()
                     .filter_map(|e| match (e.kind, e.mode) {
                         (EntryKind::Dir, _) => Some((e.name, Entry::Dir)),
@@ -302,11 +311,23 @@ impl<'a> Tracked<'a> {
     }
 }
 
+/// A pushed tree is hostile: a directory can name an entry twice. Refused, as
+/// `Store::materialize` refuses it.
+fn once_each(list: &[code_store::DirEntry]) -> anyhow::Result<()> {
+    let mut names = std::collections::HashSet::new();
+    for e in list {
+        anyhow::ensure!(names.insert(e.name.as_str()), "the tree names {} twice", e.path);
+    }
+    Ok(())
+}
+
 /// Every file under directory `dir` of the changeset (gitlinks as directories).
 fn subtree(src: Src<'_>, dir: &str, out: &mut BTreeMap<String, (Mode, Oid)>) -> anyhow::Result<()> {
     let mut stack = vec![dir.to_string()];
     while let Some(d) = stack.pop() {
-        for e in src.store.list_tree(src.repo, &src.cs, &d)?.unwrap_or_default() {
+        let list = src.store.list_tree(src.repo, &src.cs, &d)?.unwrap_or_default();
+        once_each(&list)?;
+        for e in list {
             match (e.kind, e.mode) {
                 (EntryKind::Dir, _) => stack.push(e.path),
                 (_, Some(m)) => {
@@ -467,6 +488,8 @@ pub struct TarOut {
     b: tar::Builder<Vec<u8>>,
     tx: mpsc::Sender<std::io::Result<Bytes>>,
     pub files: u64,
+    /// Every path written, and whether it's a directory others may go under.
+    written: std::collections::HashMap<String, bool>,
 }
 
 /// The reading end of a [`TarOut`].
@@ -474,7 +497,7 @@ pub type TarIn = mpsc::Receiver<std::io::Result<Bytes>>;
 
 pub fn tar_pipe() -> (TarOut, TarIn) {
     let (tx, rx) = mpsc::channel(16);
-    (TarOut { b: tar::Builder::new(Vec::new()), tx, files: 0 }, rx)
+    (TarOut { b: tar::Builder::new(Vec::new()), tx, files: 0, written: std::collections::HashMap::new() }, rx)
 }
 
 impl TarOut {
@@ -494,7 +517,24 @@ impl TarOut {
         self.tx.send(Ok(Bytes::from(buf))).await.map_err(|_| anyhow::anyhow!("the tar's reader went away"))
     }
 
+    /// Refuse what `Store::materialize` refuses, whatever the extraction would do with it: a path
+    /// written twice, or one under a path written as anything but a directory.
+    fn claim(&mut self, path: &str, dir: bool) -> anyhow::Result<()> {
+        let mut at = 0;
+        while let Some(i) = path[at..].find('/') {
+            anyhow::ensure!(self.written.get(&path[..at + i]) != Some(&false), "the tree has {path} under a file");
+            at += i + 1;
+        }
+        anyhow::ensure!(self.written.insert(path.to_string(), dir).is_none(), "the tree names {path} twice");
+        Ok(())
+    }
+
     pub async fn dir(&mut self, path: &str, mode: u32) -> anyhow::Result<()> {
+        self.claim(path, true)?;
+        self.dir_entry(path, mode).await
+    }
+
+    async fn dir_entry(&mut self, path: &str, mode: u32) -> anyhow::Result<()> {
         let mut h = Self::header(tar::EntryType::Directory, mode, 0);
         self.b.append_data(&mut h, path, std::io::empty())?;
         self.send().await
@@ -502,8 +542,10 @@ impl TarOut {
 
     /// A file or symlink of `mode` (a symlink's data is its target; a gitlink is a directory).
     pub async fn entry(&mut self, path: &str, mode: Mode, data: &[u8]) -> anyhow::Result<()> {
+        // A gitlink is an empty directory: nothing goes under it either.
+        self.claim(path, false)?;
         match mode {
-            Mode::Gitlink => return self.dir(path, 0o755).await,
+            Mode::Gitlink => return self.dir_entry(path, 0o755).await,
             Mode::Symlink => {
                 let mut h = Self::header(tar::EntryType::Symlink, 0o777, 0);
                 self.b.append_link(&mut h, path, String::from_utf8_lossy(data).as_ref())?;
@@ -517,11 +559,14 @@ impl TarOut {
         self.send().await
     }
 
-    /// A layer's files, from the store.
-    pub async fn files(&mut self, src: Src<'_>, files: &BTreeMap<String, (Mode, Oid)>) -> anyhow::Result<()> {
-        for (p, (mode, oid)) in files {
+    /// A layer's directories, then its files, from the store.
+    pub async fn layer(&mut self, src: Src<'_>, layer: &Layer) -> anyhow::Result<()> {
+        for d in &layer.dirs {
+            self.dir(d, 0o755).await?;
+        }
+        for (p, (mode, oid)) in &layer.files {
             if *mode == Mode::Gitlink {
-                self.dir(p, 0o755).await?;
+                self.entry(p, *mode, &[]).await?;
                 continue;
             }
             let data = src.store.get_blob(src.repo, oid).await?.ok_or_else(|| anyhow::anyhow!("blob {oid} missing"))?;
@@ -542,9 +587,10 @@ impl TarOut {
     }
 }
 
-/// Send `files` of `src` down `out` and end it, in an error when the store fails.
-pub async fn send_files(src: Src<'_>, files: &BTreeMap<String, (Mode, Oid)>, mut out: TarOut) -> anyhow::Result<u64> {
-    match out.files(src, files).await {
+/// Send `layer`'s directories and files from `src` down `out` and end it, in an error when the
+/// store fails or the tree is one `Store::materialize` refuses.
+pub async fn send_files(src: Src<'_>, layer: &Layer, mut out: TarOut) -> anyhow::Result<u64> {
+    match out.layer(src, layer).await {
         Ok(()) => out.finish().await,
         Err(e) => {
             out.fail(&e).await;
@@ -568,6 +614,19 @@ mod tests {
         assert!(parse_listing(&ok(b"/r/a/\xff\0"), "/r").is_none());
         assert!(parse_listing(&ok(b"/r/a/b\0")[..20], "/r").is_none());
         assert!(parse_listing(&ok(b"/r/a\0"), "/r").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_tree_that_names_a_path_twice_or_under_a_file_is_refused() {
+        let (mut out, _rx) = tar_pipe();
+        out.entry("a", Mode::Regular, b"1").await.unwrap();
+        assert!(out.entry("a", Mode::Regular, b"2").await.is_err());
+        assert!(out.entry("a/b", Mode::Regular, b"3").await.is_err());
+        assert!(out.dir("a", 0o755).await.is_err());
+        out.entry("g", Mode::Gitlink, b"").await.unwrap();
+        assert!(out.entry("g/x", Mode::Regular, b"4").await.is_err());
+        out.dir("d", 0o755).await.unwrap();
+        out.entry("d/e", Mode::Regular, b"5").await.unwrap();
     }
 
     #[test]

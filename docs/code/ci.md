@@ -69,6 +69,19 @@ Everything the job writes lands in its writable layer: edits to tracked files, u
 build outputs, cache entries. The layers below never change. When the run ends, its layer is
 removed, unless it's promoted.
 
+Every overlay mount's options are pinned (`pool::docker::MOUNT_OPTIONS`), never left to the
+host's module defaults, because what a layer holds depends on them:
+
+- `redirect_dir=nofollow`: a job that renames a directory from the layers below gets it copied
+  up whole into its own layer. With `redirect_dir=on` the layer would hold only an empty
+  directory with a redirect, which a listing can't see: `mv src moved` would leave `moved/`'s
+  files out of the fixup, and `rm -rf lib && mv src lib` would put `src`'s files under a tracked
+  `lib/`, both carried into the next generation.
+- `metacopy=off`: a changed file's data is always in the layer that changed it, never a pointer
+  to a layer below.
+- `index=off`: nothing ties a layer to the inodes of the stack it was made on, so it can sit under
+  later runs and be flattened.
+
 ### Promotion
 
 A run's writable layer becomes part of the next generation only when all of these hold
@@ -91,7 +104,24 @@ promoted; `layers::parse_listing`) and writes a **fixup** layer from the store o
   again from the new head;
 - every tracked path the job's layer hid (a whiteout, or a directory it removed and made again,
   read from the run's merged view) comes back;
-- every untracked entry the new head's ignore rules don't cover is whited out.
+- every untracked entry the new head's ignore rules don't cover is whited out;
+- every tracked directory the job's layer holds is written again as `0755`, root's (a job's
+  `chmod 000 src` doesn't survive).
+
+Two bounds keep a promotion from filling the node, and a run that passes one is not promoted
+(logged, counted in `PoolCounts::too_big`, and said on the run: `not kept for the next runs: …`):
+
+- **Apparent size** (`ROLL_CODE_RUNNER_PROMOTE_MAX_MB`, default 8 GiB): what the run's layer,
+  workspace and cache, would take written out, a sparse file counted whole
+  (`Backend::upper_bytes`). A 1 TiB sparse file is a few KiB on disk but would be written whole
+  by a flatten. A Rust `target/` past 8 GiB isn't kept either: raise this with
+  `ROLL_CODE_RUNNER_DISK_MB`.
+- **The listing** (64 MiB, about 600,000 paths at 100 bytes each): a `node_modules` or `target/`
+  with more entries than that isn't promoted. Such a repo's runs stay warm on the tracked tree and
+  the last state that was kept, but rebuild what they'd otherwise have kept each time.
+
+Empty untracked directories a job made can remain (git doesn't track directories); every file in
+them that the rules don't cover is whited out.
 
 So the next generation holds exactly the new head's tracked files, plus the ignored outputs and
 the cache the run wrote. Ignore patterns are matched with roll's glob table
@@ -120,10 +150,13 @@ run = "./release-dry-run.sh"
 fresh = true
 ```
 
-**Fallback.** The first warm run on a node checks that the store, its helper and layered volumes
-work: a probe makes an overlay volume over a layer, has the helper make a whiteout in it, and
-has a container write through it (`DockerBackend::ready`). If any of that fails, roll logs it
-once and every check on the node runs cold. `PoolCounts::fallback` counts those runs.
+**Fallback.** When the pool starts, it pulls the helper's image and probes, with the mount
+options runs get (`DockerBackend::ready`): an overlay volume over a layer, a whiteout the helper
+makes in it hiding a file below, a container's write landing in the writable layer, and a
+directory it renames copied up whole. If any of that fails, roll logs it and the node's checks
+run cold; the probe runs again after 30 s, doubling to 30 minutes, until it passes
+(`Pool::layered`). `PoolCounts::fallback` counts the cold runs and `PoolCounts::probes_failed`
+the failed probes, so a node stuck cold shows in both.
 
 Rootless Docker and `userns-remap` change what the probe can do:
 
@@ -159,9 +192,16 @@ Each consequence below names the one function that enforces it, so it can be che
   namespace and Docker's init; when the job's shell exits, the container stops and every process
   in it is killed. Nothing runs in a container another run uses (`DockerBackend::run`).
 - **Roll's own writes never run job code.** Layers and writable layers are written by roll's
-  helper container, which has no network and runs only roll's commands: Docker's tar extraction,
-  `mknod`, `mv`, `rm`, `find` (`pool/docker.rs`). A whiteout whose directory resolves outside its
-  layer is refused (`APPLY`). A job never sees the store; it sees only its two volumes.
+  helper container, which runs only roll's commands: Docker's tar extraction, `mknod`, `mv`,
+  `rm`, `find`, `stat` (`pool/docker.rs`). Its image is pinned by digest (`HELPER_IMAGE`); it has
+  no network, a read-only root, no new privileges, and only `MKNOD` (whiteouts) and `CHOWN`,
+  `DAC_OVERRIDE`, `FOWNER` (writing layers whoever owns their files) of the capabilities; its
+  throwaway containers (the probe, listing a run's view, flattening) are the same. A whiteout
+  whose directory resolves outside its layer is refused (`APPLY`). A job never sees the store;
+  it sees only its two volumes.
+- **A tree is written only as `Store::materialize` would.** A pushed tree can name a path twice,
+  or put entries under a file; roll refuses either before anything is written
+  (`layers::TarOut::claim`, `layers::once_each`), whatever Docker's extraction would do with it.
 - **Secrets.** The roll secrets environment is part of the key (`pool::Key::secrets`), so a
   blessed state is only ever seen by runs of checks that get the same environment. Values reach
   the container as Engine API `Env` values over the daemon's socket, never on a command line
@@ -202,16 +242,20 @@ A run reports facts (`code_control::Ran::outcome`):
   one, and then `cause` is `Spec`. The caller downgrades a `Spec` to `Roll` when that part of the
   table is the default branch's too.
 
-Whose it is comes from what Docker answered, never from matching its words:
+Whose it is comes from what Docker answered: its status codes and the container's state. The one
+message read is Docker's fixed one for a missing user, which its exit code (128, its default for
+any start failure) doesn't tell apart; only its fixed parts are compared
+(`pool::docker::no_such_user`).
 
 | What happened | `cause`, `about` |
 |---|---|
 | The registry refused the image: a pull answered 400, 401, 403 or 404 | `Spec`, `Image` |
 | The container couldn't start and Docker's state says 126 or 127 (no usable `sh`) | `Spec`, `Image` |
+| The container couldn't start: the image's `USER` (or group) isn't in its `/etc/passwd` | `Spec`, `Image` |
 | roll secrets refused the environment (missing, protected, not the repo's) | `Spec`, `Secrets` |
 | The check asks for more than the node runs at once | `Spec`, `Size` |
 | The `roll.toml` doesn't load | `Spec`, `Table` |
-| Anything else: the daemon erroring or unreachable, a registry erroring, roll secrets starting, the store, a container that went away | `Roll`, none |
+| Anything else: the daemon erroring or unreachable, a registry erroring or a registry host that doesn't resolve (it can't be told from an outage here), roll secrets starting, the store, a container that went away | `Roll`, none |
 
 Out of memory comes from the container's own cgroup event (Docker's `OOMKilled`).
 
@@ -221,14 +265,18 @@ Out of memory comes from the container's own cgroup event (Docker's `OOMKilled`)
   previous process left, and every layer that isn't sealed. It keeps each recorded generation
   (`<home>/code/ci/generations.json`) whose layers are all still there and sealed; other layers
   go (`Pool::adopt`).
-- **Disk.** Every five minutes the store is measured. Past `ROLL_CODE_RUNNER_DISK_MB`, the least
-  recently used key's blessed state goes, one per look (`Pool::check_disk`).
+- **Disk.** Every five minutes the store is measured by apparent size (a sparse file counts
+  whole). Past `ROLL_CODE_RUNNER_DISK_MB`, the least recently used key's blessed state goes, one
+  per look, with any candidate's layer (`Pool::check_disk`, `Pool::retire`).
+- **Candidates.** Every path that replaces or drops a waiting candidate (a newer one, the head
+  moving on, the state moving, its slot going) removes its layer and volumes.
 - **Unused keys.** A key unused for a week loses its blessed state.
 - **On the owner only.** Checks run on the node that owns the repo (`Code::owns_repo`). When a
   node loses a repo, its blessed states go (`Runner::drop_repo`).
 
 The pool exposes counters (`Pool::counts`: warm and cold runs, fallbacks, paths written, states
-made, promotions, candidates passed over, flattenings, layers collected).
+made, promotions, candidates passed over, runs too big to keep, failed probes, flattenings,
+layers collected).
 
 ## Limits and settings
 
@@ -238,6 +286,7 @@ made, promotions, candidates passed over, flattenings, layers collected).
 | `ROLL_CODE_NODE_MEMORY_MB` | half the host's memory | the same for memory, leaving the rest to Postgres computes, previews and roll |
 | `ROLL_CODE_RUNNER_DISK_MB` | `20480` | the most the blessed states and runs' layers hold on disk before the least recently used state goes |
 | `ROLL_CODE_RUNNER_PROMOTE_S` | `60` | at most one promotion per key this often |
+| `ROLL_CODE_RUNNER_PROMOTE_MAX_MB` | `8192` | the most a run's layer may hold, by apparent size, to be promoted |
 | `ROLL_CODE_RUNNER_RUNTIME` | `auto` | `auto` (`runsc` when Docker has it), `default`, or a runtime's name |
 | `ROLL_CODE_RUNNER_CAPS` | `CHOWN,DAC_OVERRIDE,FOWNER,FSETID,SETUID,SETGID,KILL` | the capabilities check containers keep (`none`: none) |
 | `ROLL_CODE_RUNNER_CONCURRENCY` | `2` | on Fargate only: checks at once from one node (each its own task) |
@@ -255,6 +304,18 @@ sandboxes and customers' own machines through a job-pulling agent; what's writte
 
 Not done yet:
 
+- **Checks can reach the host's gateway** (`host.docker.internal`), as they could before this
+  model: whatever listens on the host's bridge address is reachable from a check. Closing it
+  takes the checks' network without the host-gateway entry plus a firewall rule dropping traffic
+  from the checks' bridge to the host's own addresses, with roll's products a check needs reached
+  through a proxy on that bridge (as roll previews' egress does).
+- **A check's `image` can name any image already on the node**, including roll's own and other
+  tenants' (a pulled private image stays on the node). Closing it takes pulling every check image
+  by the tenant's own credentials (or checking a registry's answer for them) before use, keyed per
+  owner, rather than `image_present`.
+- **Image pulls go to any host a tenant names**, from the daemon. Closing it takes an allowlist of
+  registries (or a pull-through proxy roll controls) between the daemon and the network, with
+  `PublicOnly` rules for a registry a tenant chooses.
 - run time metered per owner (the timings are there),
 - full logs with a live stream,
 - the runs API, MCP tools, `roll ci …` and the dashboard.
