@@ -5896,7 +5896,11 @@ async fn a_projects_ca_signs_short_lived_certificates_for_its_names_only() {
     let devices = api.ok(Method::POST, "/cas", Some(json!({ "name": "devices", "domains": ["dev.internal"] }))).await;
     let dev_id = devices["id"].as_str().unwrap();
     let one = api.ok(Method::POST, &format!("/cas/{dev_id}/sign"), Some(json!({ "csr": csr(&["d1.dev.internal"]), "days": 2 }))).await;
-    api.call(Method::POST, &format!("/cas/{dev_id}/revoke"), Some(json!({ "serial": one["serial"] }))).await;
+    // A lost device's key: revoked with RFC 5280's reason, which the listing, the CRL and OCSP carry.
+    assert_eq!(api.call(Method::POST, &format!("/cas/{dev_id}/revoke"), Some(json!({ "serial": one["serial"], "reason": "certificateHold" }))).await.0, StatusCode::BAD_REQUEST, "a revocation is for good");
+    assert_eq!(api.call(Method::POST, &format!("/cas/{dev_id}/revoke"), Some(json!({ "serial": one["serial"], "reason": "keyCompromise" }))).await.0, StatusCode::NO_CONTENT);
+    let listed = api.ok(Method::GET, &format!("/cas/{dev_id}/certificates"), None).await;
+    assert_eq!(listed.as_array().unwrap().iter().find(|c| c["serial"] == one["serial"]).unwrap()["reason"], "keyCompromise", "{listed}");
     let (s, e) = api.call(Method::DELETE, &format!("/cas/{dev_id}"), None).await;
     assert!(s == StatusCode::CONFLICT && e.to_string().contains("revocation list"), "{e}");
     // A CSR's certificate ending within two weeks is health's to say (nothing renews it); a
@@ -5931,6 +5935,8 @@ async fn a_projects_ca_signs_short_lived_certificates_for_its_names_only() {
         let basic = x509_ocsp::BasicOcspResponse::from_der(answer.response_bytes.unwrap().response.as_bytes()).unwrap();
         let statuses: Vec<&str> = basic.tbs_response_data.responses.iter().map(|r| match r.cert_status { x509_ocsp::CertStatus::Good(_) => "good", x509_ocsp::CertStatus::Revoked(_) => "revoked", x509_ocsp::CertStatus::Unknown(_) => "unknown" }).collect();
         assert_eq!(statuses, ["revoked", "good"]);
+        let x509_ocsp::CertStatus::Revoked(info) = &basic.tbs_response_data.responses[0].cert_status else { unreachable!() };
+        assert_eq!(info.revocation_reason, Some(x509_cert::ext::pkix::CrlReason::KeyCompromise), "the reason given");
         let public = ca.tbs_certificate.subject_public_key_info.subject_public_key.raw_bytes();
         ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, public).verify(&basic.tbs_response_data.to_der().unwrap(), basic.signature.raw_bytes()).expect("signed by the CA");
     }
@@ -6457,9 +6463,21 @@ async fn an_encryption_key_encrypts_for_apps_and_never_leaves_roll() {
     assert_eq!(open(&ct, "order:43").await.0, StatusCode::BAD_REQUEST);
     // Rotation: new ciphertexts use v2, old ones still open, rewrap moves them without the plaintext.
     assert_eq!(api.ok(Method::POST, "/transit/cards/rotate", None).await["latest_version"], 2);
-    let re = api.ok(Method::POST, "/transit/cards/rewrap", Some(json!({ "items": [{ "ciphertext": ct, "context": "order:42" }] }))).await;
+    // A batch answers per item: a ciphertext of another key fails alone, saying why but never what it held.
+    let foreign = api.ok(Method::POST, "/transit", Some(json!({ "name": "other" }))).await;
+    assert_eq!(foreign["name"], "other");
+    let stray = api.ok(Method::POST, "/transit/other/encrypt", Some(json!({ "plaintext": b64(b"not a card at all"), "context": "order:42" }))).await["ciphertext"].as_str().unwrap().to_string();
+    let re = api.ok(Method::POST, "/transit/cards/rewrap", Some(json!({ "items": [{ "ciphertext": ct, "context": "order:42" }, { "ciphertext": stray, "context": "order:42" }] }))).await;
     let ct2 = re["items"][0]["ciphertext"].as_str().unwrap().to_string();
     assert!(ct2.starts_with("roll:v2:") && open(&ct2, "order:42").await.1["plaintext"] == b64(b"4111 1111 1111 1111"));
+    let err = re["items"][1]["error"].as_str().unwrap();
+    assert!(err.contains("doesn't open") && !err.contains(&stray) && re["items"][1].get("ciphertext").is_none(), "{re}");
+    let both = api.ok(Method::POST, "/transit/cards/decrypt", Some(json!({ "items": [{ "ciphertext": ct2, "context": "order:42" }, { "ciphertext": stray, "context": "order:42" }] }))).await;
+    assert_eq!((both["items"][0]["plaintext"].as_str(), both["items"][1]["error"].is_string()), (Some(b64(b"4111 1111 1111 1111").as_str()), true), "{both}");
+    assert_eq!(open(&stray, "order:42").await.0, StatusCode::BAD_REQUEST, "one item alone is still a 400");
+    let audit = api.ok(Method::GET, "/audit", None).await.to_string();
+    assert!(audit.contains("failed to rewrap 1 of 2 ciphertexts with cards") && audit.contains("decrypted 1 of 2 ciphertexts with cards; 1 failed"), "{audit}");
+    assert_eq!(api.call(Method::DELETE, "/transit/other?confirm=other", None).await.0, StatusCode::NO_CONTENT);
     // Retiring v1: what it encrypted no longer opens.
     api.ok(Method::PATCH, "/transit/cards", Some(json!({ "min_decrypt_version": 2 }))).await;
     let (s, e) = open(&ct, "order:42").await;
