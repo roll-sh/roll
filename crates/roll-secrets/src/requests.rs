@@ -800,7 +800,8 @@ impl Secrets {
             if !met && !bypass {
                 return Err(Error::Conflict("approval_required", format!("{id} doesn't have the approvals what it changes needs")));
             }
-            for i in &prepared.items {
+            // Every slot an item reads: a move's source too, so what moves is what was approved.
+            for i in prepared.items.iter().flat_map(|i| [i.clone(), i.as_read()]) {
                 let newer: i64 = c.query_row(
                     "SELECT COUNT(*) FROM versions WHERE env_id = ? AND path = ? AND key = ? AND owner = ? AND seq > ?",
                     params![env.id, i.path, i.key, i.owner, r.base_seq],

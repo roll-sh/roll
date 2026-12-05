@@ -288,6 +288,7 @@ impl Db {
         Ok(self.write(|c| {
             c.execute("DELETE FROM review_deliveries WHERE app_id IN (SELECT id FROM repo_webhooks WHERE repo_id = ?)", [repo_id])?;
             c.execute("DELETE FROM review_deliveries WHERE app_id = ?", [crate::github::outbox::target(repo_id)])?;
+            c.execute("DELETE FROM review_deliveries WHERE app_id = ?", [crate::hosts::outbox::target(repo_id)])?;
             c.execute("DELETE FROM repo_webhooks WHERE repo_id = ?", [repo_id])?;
             c.execute("DELETE FROM commit_statuses WHERE repo_id = ?", [repo_id])?;
             c.execute("DELETE FROM webhook_outbox WHERE repo_id = ?", [repo_id])?;
@@ -371,7 +372,7 @@ fn hooked_on(c: &Conn<'_>, repo_id: &str, kind: &str) -> code_sql::Result<bool> 
             |r| r.get::<_, i64>(0),
         )
         .map(|n| n != 0)?;
-    Ok(hooked || crate::agents::automations::triggers::code_listens(c, repo_id, kind)? || crate::github::outbox::listens(c, repo_id, kind)?)
+    Ok(hooked || crate::agents::automations::triggers::code_listens(c, repo_id, kind)? || crate::github::outbox::listens(c, repo_id, kind)? || crate::hosts::outbox::listens(c, repo_id, kind)?)
 }
 
 /// Queue a `kind` event's deliveries to the repo's active webhooks for it (read on `c`, inside
@@ -394,7 +395,7 @@ fn insert_hook_deliveries(c: &Conn<'_>, r: &RepoRow, kind: &str, data: &Value, e
     if !rows.is_empty() {
         c.execute_many(crate::review::store::INSERT_DELIVERY, rows.iter())?;
     }
-    Ok(rows.len() + crate::github::outbox::queue(c, r, kind, data)?)
+    Ok(rows.len() + crate::github::outbox::queue(c, r, kind, data)? + crate::hosts::outbox::queue(c, r, kind, data)?)
 }
 
 /// What a forwarding round did.

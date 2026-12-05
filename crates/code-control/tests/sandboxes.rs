@@ -369,7 +369,9 @@ async fn a_sandbox_runs_on_agent37_from_create_to_delete() {
     let usage = loop {
         let (s, usage) = w.req("GET", "/v1/code/agents/acme/sandboxes/usage", None).await;
         assert_eq!(s, StatusCode::OK, "{usage}");
-        if usage["totals"]["running_ms"].as_i64().unwrap_or(0) >= 200 {
+        // Long enough to show as a price: a fifth of a second of a standard sandbox rounds to
+        // nothing at the API's micro-dollar.
+        if usage["totals"]["running_ms"].as_i64().unwrap_or(0) >= 200 && usage["totals"]["price_usd"].as_f64().unwrap_or(0.0) > 0.0 {
             break usage;
         }
         assert!(Instant::now() < deadline, "not metered: {usage}");

@@ -167,7 +167,7 @@ async fn an_entra_token_is_a_bearer_and_never_prints() {
     let repo = c.repository(&path()).await.unwrap();
     assert!(repo.private);
     assert_eq!(m.seen("GET", "/acme/My%20Shop/_apis/git/repositories/web")[0].auth, format!("Bearer {token}"));
-    let git = c.git_credentials(&path()).await.unwrap();
+    let git = c.git_credentials(&path()).await.unwrap().unwrap();
     assert_eq!(git.password.expose(), token);
     assert!(!format!("{c:?} {git:?}").contains(token));
 }

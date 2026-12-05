@@ -69,12 +69,13 @@ PATCH /v1/code/owners/{owner} {display_name?, bio?, url?} → Owner the owner's 
 Repo = {
   id, owner, name, full_name /* "owner/name" */, description: string | null,
   visibility: "public" | "private",
-  source: "native" | "github", default_branch,
+  source: "native" | "github" | "gitlab" | "bitbucket" | "gitea" | "azure" | "git" /* the host it's connected to */, default_branch,
   head: cs id | null, head_git: sha | null, generation, created_at, updated_at,
   land_policy: "post_merge" | "queue" /* "required_checks" is accepted as an old name for "queue" */,
   required_checks: string[] /* checks every change must have passed before it's queued (any source) */,
   clone_url /* https://roll.sh/owner/name.git */, web_url /* https://roll.sh/owner/name */,
-  github: null | {installation_id, owner, repo, url,
+  remote: null | Remote /* where else it's kept, for every connected repo (GitHub's App too): read this */,
+  github: null | {installation_id, owner, repo, url,  /* the GitHub App's link, as before `remote`; kept until clients read `remote` */
                   default_branch_protected: bool | null,
                   repository_id?: number, repository_owner_id?: number /* GitHub's ids, kept when connected
                     (or from a delivery of the link's installation); absent on links from before */,
@@ -87,8 +88,19 @@ Repo = {
           merges_daily: number[] /* 30 daily counts, oldest first */,
           queue_batch: number /* changes in the merge queue's batch being tested now; 0 when none */}
 }
+Remote = {kind: "github" | "gitlab" | "bitbucket" | "gitea" | "azure" | "git",
+          connection: string | null /* the owner's host connection (hc_…); null for a plain git remote and for GitHub's App */,
+          base_url /* the host's web address, or a plain remote's origin */, path /* on the host: group/sub/project */,
+          id: string | null /* the host's own id for the repository: a rename never hands it to someone else */,
+          web_url, clone_url /* without credentials */,
+          mirror: {state: "ok" | "pending" | "error" | "paused", last_push_at: number | null, behind: number, error: string | null},
+          remote_head: sha | null /* the host's default branch as last seen */, connected: bool, private: bool | null,
+          default_branch_protected: bool | null, hook_id: string | null /* roll's webhook on the host; null: roll polls */,
+          catching_up: string | null /* set while roll is still reading the host's merge requests and issues: a look reads
+            at most a budget of them, page by page, and the next goes on from the host's cursor */,
+          installation_id?: number /* GitHub only */}
 GET    /v1/code/repos?owner= → Repo[]
-POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken, or the old name of a renamed repo a project's required previews rules hold (the error names it); a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub)
+POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken, or the old name of a renamed repo a project's required previews rules hold (the error names it); a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub); a host or git source needs someone who manages the owner (see Hosts)
 GET    /v1/code/repos/{owner}/{repo} → Repo     an old name answers 301 with Location and {redirect: "owner/new"} (404 to callers who can't read the repo)
 PATCH  /v1/code/repos/{owner}/{repo} {name?, description?, visibility?, land_policy?, required_checks?, default_branch?} → Repo
        409 when `name` is taken, as for POST
@@ -207,7 +219,8 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
 Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, title, body, author,
            state: "open" | "queued" | "landed" | "conflict" | "closed",
            base, head, revision, work_item: string | null, branch: string | null /* git branch it was pushed as */,
-           github_pr: number | null, github_url: string | null,
+           github_pr: number | null, github_url: string | null /* the merge request's number and URL on any host */,
+           origin: null | {host: "github" | "gitlab" | "bitbucket" | "gitea" | "azure", number, url: string | null} /* the host's merge request */,
            trusted: bool /* false for a pull request from a fork: no automatic checks or preview */,
            run_approved: bool /* a writer approved running this untrusted change's current head */,
            outside: bool /* !trusted: written by someone outside the repo; MCP's lockdown withholds its text */,
@@ -575,7 +588,9 @@ GET   /v1/code/owners/{owner}/usage?month=YYYY-MM → {owner, month,
 ```
 WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with changes */, title, body, labels: string[],
             priority /* 0 = P0 … 3 */, state: "open" | "claimed" | "review" | "done" | "closed",
-            source: "native" | "github#123" | "linear#<Linear's issue id>" /* a preview note's issue roll made there */, github_url: string | null,
+            source: "native" | "github#123" | "gitlab#12" /* <host>#<number>: an issue on the repo's host */ | "linear#<Linear's issue id>" /* a preview note's issue roll made there */,
+            github_url: string | null /* the issue's URL on any host (named from when GitHub was the only one) */,
+            origin: null | {host: "github" | "gitlab" | …, number, url: string | null} /* the host's issue it came from */,
             outside: bool /* a GitHub issue whose author can't push (anyone could open it); MCP's lockdown withholds its text */,
             claimed_by: string | null, lease_until: number | null, changes: string[], created_at, updated_at}
 
@@ -1306,6 +1321,57 @@ POST   /v1/code/mcp     JSON-RPC: initialize (→ Mcp-Session-Id header), ping, 
 GET    /v1/code/mcp     405 (no server-sent stream)
 DELETE /v1/code/mcp     ends the session: 204, then 404
 ```
+
+## Hosts
+
+Repos connected to GitHub (through roll's App, below), GitLab, Bitbucket, Gitea and Forgejo, Azure
+DevOps, or any git remote. docs/code/hosts.md says what connecting does.
+
+```
+GET    /v1/code/hosts → {hosts: [{kind, name, available /* this server can connect to it */, connect: "app" | "token" | "remote",
+                                  default_base_url: string | null, needs_base_url, needs_workspace,
+                                  features: {issues, changes, hooks, statuses, listing}}]}   anyone
+
+# An owner's connections to hosts: who manages the owner (Code::manages: its own token or sign-in,
+# or the admin); writes are 401 anonymous and 403 to agent tokens, review apps and other owners;
+# reads are 404 to them. Tokens are sealed with ROLL_SECRET_KEY (422 without it) and never answered.
+Connection = {id /* hc_… */, kind, base_url, scheme: string | null, username: string | null, workspace: string | null,
+              label: string | null, created_by: string | null, created_at, repos: string[] /* owner/name connected through it (in lists) */}
+GET    /v1/code/owners/{owner}/hosts → {connections: Connection[]}
+POST   /v1/code/owners/{owner}/hosts {kind, base_url? /* default the host's public one; required for gitea, and for azure
+       (https://dev.azure.com/<organization>) */, token,
+       scheme? /* how the host takes the token, its own words: gitlab access | oauth, bitbucket access | api, azure pat | entra */,
+       username? /* a bitbucket API token's account email */, workspace? /* required for bitbucket */, label?} → 201 Connection
+       made only once the host takes the token (one page of the repositories it reaches); 422 the host refused it;
+       400 github (roll's App) or git (a plain remote's login goes with the repo), or what the host needs is missing
+DELETE /v1/code/owners/{owner}/hosts/{id} → 204   the token is forgotten; repos connected through it stay, disconnected
+       (remote.connected false, the mirror paused) until connected again (PUT …/remote)
+GET    /v1/code/owners/{owner}/hosts/{id}/repos?search=&cursor=&limit= → {repos: [{path, id, description, private, archived,
+       default_branch, web_url, can_push: bool | null, connected_repo: "owner/name" | null}], next: string | null}
+       the picker: what the connection reaches, a page at a time (limit 1-100, default 30)
+
+POST   /v1/code/repos {owner, name, source: {host: {connection, path}}}        a repo on a connection's host
+POST   /v1/code/repos {owner, name, source: {git: {url, username?, token?}}}  any git remote over HTTPS (a token is sealed to the repo)
+       → 201 Repo with import.state "importing", once the host showed the repository (and a plain remote its refs) with the
+       credentials. The host decides the default branch and, unless `visibility` is given, the privacy. 409 already connected.
+       URLs are a tenant's: HTTPS only, never a private address (ROLL_CODE_HOSTS_ALLOW_PRIVATE allows both, local development only);
+       so are the clone URLs a host answers. The duplicate check (409) is among the owner's own repos: two owners may each connect
+       the same repository with credentials of their own.
+PUT    /v1/code/repos/{owner}/{repo}/remote {connection?} | {username?, token?} → Repo   connect a repo to its host again: through
+       another of the owner's connections to the same host (a rotated token, another account), the one it has ({}: after the host
+       gave access back), or, for a plain remote, with a new login. The host must show the repository (by its id) first; then the
+       mirror, the hook and the reconcile start again. Who manages the owner; 400 GitHub's App repos or a connection to another
+       host, 404 another owner's connection, 422 the host refused
+POST   /v1/code/hosts/hooks/{repo id}   a host's webhook for one connected repo, verified with that repo's secret (every header
+       goes to the host's check: Azure DevOps signs with HTTP Basic); 401 when it doesn't verify, 404 for a repo without a hook;
+       200 once handled or already recorded by the host's delivery id (a delivery about another repository is ignored);
+       202 when it's recorded and handled after the answer (one that comes during the repo's import waits for it). What's
+       recorded keeps only the headers the host's parsing reads, never its secret; one given up on is kept 7 days
+```
+
+A change from a host's merge request has `origin: {host, number, url}` (and, as before, the number
+and URL in `github_pr` and `github_url`, whatever the host); a work item from a host's issue has
+`origin` and the `source` `<host>#<number>`.
 
 ## GitHub
 
