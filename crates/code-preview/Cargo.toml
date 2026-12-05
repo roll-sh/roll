@@ -24,6 +24,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 object_store.workspace = true
 parking_lot.workspace = true
+percent-encoding.workspace = true
 pg-control.workspace = true
 redis-control.workspace = true
 roll-fetch.workspace = true

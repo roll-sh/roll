@@ -10,6 +10,7 @@
 
 use crate::docker::Tail;
 use async_trait::async_trait;
+use code_control::{About, Cause};
 use parking_lot::Mutex;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -103,15 +104,55 @@ impl std::fmt::Debug for Job {
     }
 }
 
+/// Why a job couldn't be prepared or started, as far as the isolation can tell from typed
+/// information (an exit code Docker set, an ECS stop reason, a registry's refusal): returned
+/// inside the `anyhow::Error` of [`Isolation::prepare`] or [`Isolation::attach`]. Any other error
+/// is roll's.
+#[derive(Debug)]
+pub struct Couldnt {
+    pub cause: Cause,
+    pub about: Option<About>,
+    pub why: String,
+}
+
+impl Couldnt {
+    pub fn roll(why: String) -> Couldnt {
+        Couldnt { cause: Cause::Roll, about: None, why }
+    }
+
+    /// The part of the job's `roll.toml` table that can't run.
+    pub fn spec(about: About, why: String) -> Couldnt {
+        Couldnt { cause: Cause::Spec, about: Some(about), why }
+    }
+
+    /// What an isolation's error says: its own [`Couldnt`], else roll's.
+    pub fn of(e: anyhow::Error) -> Couldnt {
+        match e.downcast::<Couldnt>() {
+            Ok(c) => c,
+            Err(e) => Couldnt::roll(format!("{e:#}")),
+        }
+    }
+}
+
+impl std::fmt::Display for Couldnt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for Couldnt {}
+
 #[async_trait]
 pub trait Isolation: Send + Sync {
     /// `docker` or `fargate`.
     fn name(&self) -> &'static str;
     /// Make the job's container and copy `tree` into its working directory. Nothing runs yet, and
-    /// once this returns the tree isn't needed any more.
+    /// once this returns the tree isn't needed any more. An image the registry refuses, or a size
+    /// this isolation can never give, is a [`Couldnt`] about the table.
     async fn prepare(&self, job: &Job, tree: &Path) -> anyhow::Result<()>;
-    /// Run a prepared check to its end, its output going into `tail`: the exit code. A caller
-    /// that gives up (a timeout) drops this and calls [`Isolation::remove`].
+    /// Run a prepared check to its end, its output going into `tail`: the exit code of its
+    /// process, only when that process started (else an error, never a code). A caller that
+    /// gives up (a timeout) drops this and calls [`Isolation::remove`].
     async fn attach(&self, name: &str, tail: Arc<Mutex<Tail>>) -> anyhow::Result<i32>;
     /// Start a prepared preview whose app listens on `port`: where this node reaches it.
     async fn start(&self, name: &str, port: u16) -> anyhow::Result<SocketAddr>;

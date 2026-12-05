@@ -770,8 +770,8 @@ impl Code {
         }
         self.emit_queue(&r);
 
-        // A batch holding a fork's change (approved to run) is tested alone, sharing nothing.
-        let trusted = |upto: usize| members[..upto].iter().all(|m| m.change.trusted);
+        // A prefix of the batch is the repo's own only when every change in it is.
+        let trusted = |upto: usize| members[..upto].iter().all(|m| m.change.trusted && !m.change.outside);
         let result = self.test_at(&r, &settings, &tip, trusted(members.len()), None, Some(w)).await?;
         if self.restart_if_dirty(&r, &members, w)? {
             return Ok(true);
@@ -947,9 +947,9 @@ impl Code {
     // ── testing trees ──
 
     /// Run checks on `cs` at the landing stage: the queue's required checks (or, with `only`,
-    /// just those). `trusted`: everything in it is the repo's own (a tree holding a fork's
-    /// change isn't). Without a runner (or a `roll.toml` and an explicit list) there's nothing
-    /// to run: a pass.
+    /// just those). `trusted`: everything in it is the repo's own (a tree holding a fork's change
+    /// isn't). Without a runner (or a `roll.toml` and an explicit list) there's nothing to run: a
+    /// pass.
     pub async fn test_at(
         &self,
         r: &RepoRow,
@@ -964,7 +964,7 @@ impl Code {
             Some(only) => Some(only.clone()),
             None => settings.queue.checks.as_ref().map(|c| c.iter().cloned().collect()),
         };
-        // Most trees have no roll.toml: don't materialize them for nothing.
+        // Most trees have no roll.toml: nothing to plan.
         if self.store.entry(&r.id, cs, FILE)?.is_none() && required.as_ref().is_none_or(|r| r.is_empty()) {
             return Ok(TestResult::default());
         }

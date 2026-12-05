@@ -1,19 +1,18 @@
-//! Checks, on whichever [`Isolation`] the node uses (docs/code/ci.md). With Docker, a check
-//! runs in a warm runner of the repo's ([`crate::pool`]): a slot's tree is synced to the
-//! changeset by what changed, the check starts inside the running container, and the slot goes
-//! back. A head from outside the repo, a check with `fresh = true`, a lost job's second try and
-//! every check on Fargate get a container (or task) of their own instead: the tree is copied in,
-//! the check runs as `sh -c <run>` with resource limits and a timeout, and everything made for
-//! it is removed. Either way the tail of its output becomes the check's summary.
+//! Checks in containers (docs/code/ci.md). With Docker on this host every check runs in a
+//! container of its own on the [`Pool`]: warm on the repo's blessed state when the tree is the
+//! repo's own, cold otherwise. Elsewhere (Fargate) on the node's [`Isolation`]: a tree is copied
+//! in, the check runs as `sh -c <run>` with resource limits and a timeout. Either way the tail of
+//! its output becomes the check's summary, everything made for the run is removed, and a run
+//! that never started says why and whose that is ([`code_control::RunOutcome::CouldntRun`]).
 
 use crate::config::{CheckSpec, FILE, RollToml};
 use crate::docker::{self, Tail};
-use crate::isolation::{CACHE_ENV, Isolation, Job, Kind};
-use crate::pool::{Ended, Key, Pool, PoolJob, Size, SyncKind, Synced, Warmth};
+use crate::isolation::{Couldnt, Isolation, Job, Kind};
+use crate::pool::{self, Cold, End, Key, Pool, Size, Warmth};
 use async_trait::async_trait;
 use code_control::db::now;
 use code_control::model::{Change, Check, CheckStatus, RepoRow};
-use code_control::{Cause, Ran, RunOutcome, Runner, SecretEnv, Timings, Tree};
+use code_control::{About, Cause, Ran, Refused, RunOutcome, Runner, SecretEnv, Timings, Tree};
 use parking_lot::Mutex;
 use std::future::Future;
 use std::path::Path;
@@ -28,7 +27,7 @@ const SUMMARY_BYTES: usize = 3500;
 
 pub struct CheckRunner {
     isolation: Arc<dyn Isolation>,
-    /// Warm runners, on Docker; `None` where every run is a task of its own (Fargate).
+    /// Docker on this host: every check on the pool. `None` where each run is a task of its own.
     pool: Option<Arc<Pool>>,
     /// Runs at once from this node without a pool.
     slots: Semaphore,
@@ -36,13 +35,12 @@ pub struct CheckRunner {
 }
 
 impl CheckRunner {
-    /// Every run a container (or task) of its own, `concurrency` at once from this node.
+    /// Every run a container (or task) of its own on `isolation`, `concurrency` at once.
     pub fn new(isolation: Arc<dyn Isolation>, concurrency: usize) -> CheckRunner {
         CheckRunner { isolation, pool: None, slots: Semaphore::new(concurrency.max(1)), secrets: None }
     }
 
-    /// Checks in `pool`'s warm runners; containers of their own on `isolation` for those that
-    /// never share one. Both count against the pool's node bound.
+    /// Every run on `pool` (`isolation` only clears what an older process left).
     pub fn pooled(isolation: Arc<dyn Isolation>, pool: Arc<Pool>) -> CheckRunner {
         CheckRunner { isolation, pool: Some(pool), slots: Semaphore::new(1), secrets: None }
     }
@@ -56,43 +54,6 @@ impl CheckRunner {
     pub fn pool(&self) -> Option<&Arc<Pool>> {
         self.pool.as_ref()
     }
-
-    /// A container of its own for one run, within the node's bound.
-    async fn alone(&self, spec: &CheckSpec, tree: &Tree<'_>, env: &[(String, String)], tail: &Arc<Mutex<Tail>>) -> Alone {
-        let begun = Instant::now();
-        let _room = match &self.pool {
-            Some(p) => match p.reserve(Size::new(spec.cpus, spec.memory_mb)).await {
-                Ok(r) => Room::Reserved(r),
-                Err(e) => return Alone { outcome: Outcome::Error(format!("{e:#}")), queued: begun.elapsed(), prepare: Duration::ZERO, run: Duration::ZERO },
-            },
-            None => match self.slots.acquire().await {
-                Ok(p) => Room::Slot(p),
-                Err(e) => return Alone { outcome: Outcome::Error(e.to_string()), queued: begun.elapsed(), prepare: Duration::ZERO, run: Duration::ZERO },
-            },
-        };
-        let queued = begun.elapsed();
-        let job = check_job(spec, env, None, true);
-        // The work tree is leased only while it's copied in.
-        let prepare = async {
-            let co = tree.checkout().await?;
-            self.isolation.prepare(&job, co.path()).await
-        };
-        let (outcome, prepare, run) = run_job(&self.isolation, &job, spec.timeout, tail, prepare).await;
-        Alone { outcome, queued, prepare, run }
-    }
-}
-
-/// Room on the node for a container of its own, held while it runs.
-enum Room<'a> {
-    Reserved(#[allow(dead_code)] crate::pool::Reservation),
-    Slot(#[allow(dead_code)] tokio::sync::SemaphorePermit<'a>),
-}
-
-struct Alone {
-    outcome: Outcome,
-    queued: Duration,
-    prepare: Duration,
-    run: Duration,
 }
 
 pub fn queued(name: &str) -> Check {
@@ -111,28 +72,39 @@ fn finished(name: &str, status: CheckStatus, summary: String, started: i64) -> C
     }
 }
 
-/// How a pooled run got its runner and its tree, for its summary: `warm, 3 files synced`.
-fn how(warmth: Warmth, synced: Synced) -> String {
-    let w = match warmth {
-        Warmth::Warm => "warm",
-        Warmth::Woken => "woke its runner",
-        Warmth::Cold => "new runner",
+/// A check that couldn't run, its summary saying so plainly.
+fn couldnt_run(name: &str, cause: Cause, about: Option<About>, why: String, started: i64) -> Ran {
+    let line = match cause {
+        Cause::Roll => format!("roll couldn't run this check: {why}"),
+        Cause::Spec => format!("this check can't run: {why}"),
     };
-    let n = synced.files;
-    let files = if n == 1 { "1 file".to_string() } else { format!("{n} files") };
-    let s = match synced.kind {
-        SyncKind::Delta if n == 0 => "nothing to sync".to_string(),
-        SyncKind::Delta => format!("{files} synced"),
-        SyncKind::Full => format!("{files} synced in full"),
-        SyncKind::Fresh => format!("{files} copied"),
-    };
-    format!("{w}, {s}")
+    Ran::couldnt_run(finished(name, CheckStatus::Failure, line, started), cause, about)
+}
+
+/// How a pooled run got its workspace, for its summary: `warm, 3 paths written`.
+fn how(w: Warmth) -> String {
+    match w {
+        Warmth::Warm { files: 0 } => "warm, nothing to write".into(),
+        Warmth::Warm { files: 1 } => "warm, 1 path written".into(),
+        Warmth::Warm { files } => format!("warm, {files} paths written"),
+        Warmth::Cold(why) => format!(
+            "cold: {}",
+            match why {
+                Cold::Untrusted => "code from outside the repo",
+                Cold::Fresh => "fresh = true",
+                Cold::Fallback => "layered volumes don't work on this node",
+                Cold::NoHead => "the repo has no default branch head yet",
+                Cold::Ignores => "it changes a .gitignore",
+                Cold::Deep => "the blessed state is being flattened",
+            }
+        ),
+    }
 }
 
 #[async_trait]
 impl Runner for CheckRunner {
     async fn plan(&self, _repo: &RepoRow, tree: &Tree<'_>) -> anyhow::Result<Vec<Check>> {
-        Ok(match RollToml::load_at(tree).await {
+        Ok(match RollToml::load_at(tree).await? {
             Ok(None) => Vec::new(),
             Ok(Some(t)) => t.checks.keys().map(|n| queued(n)).collect(),
             Err(e) => vec![finished(CONFIG_CHECK, CheckStatus::Failure, e, now())],
@@ -158,22 +130,23 @@ impl Runner for CheckRunner {
 
     async fn run(&self, repo: &RepoRow, change: Option<&Change>, tree: &Tree<'_>, check: &Check) -> anyhow::Result<Ran> {
         let spec = match RollToml::load_at(tree).await {
-            Ok(Some(t)) => t.checks.get(&check.name).cloned(),
-            Ok(None) => None,
-            // The tree's own roll.toml.
-            Err(e) => return Ok(Ran::couldnt_run(finished(&check.name, CheckStatus::Failure, e, now()), Cause::Spec)),
+            Ok(Ok(Some(t))) => t.checks.get(&check.name).cloned(),
+            Ok(Ok(None)) => None,
+            Ok(Err(e)) => return Ok(couldnt_run(&check.name, Cause::Spec, Some(About::Table), e, now())),
+            Err(e) => return Ok(couldnt_run(&check.name, Cause::Roll, None, format!("reading {FILE}: {e:#}"), now())),
         };
         let Some(spec) = spec else {
             return Ok(finished(&check.name, CheckStatus::Skipped, format!("{FILE} no longer declares this check"), now()).into());
         };
+        let begun = Instant::now();
         // An environment's secrets go under roll.toml's own env, which wins.
         let mut spec = spec;
         let mut masks: Vec<String> = vec![];
         if let Some(environment) = &spec.secrets {
             let consumer = format!("check:{}#{}", repo.full_name(), check.name);
             let got = match &self.secrets {
-                Some(s) => s.for_repo(&repo.full_name(), environment, &consumer).await.map_err(|e| (e, None)),
-                None => Err((anyhow::anyhow!("roll secrets isn't on this server"), Some(Cause::Roll))),
+                Some(s) => s.for_repo(&repo.full_name(), environment, &consumer).await,
+                None => Err(anyhow::anyhow!("roll secrets isn't on this server")),
             };
             match got {
                 Ok(values) => {
@@ -185,11 +158,14 @@ impl Runner for CheckRunner {
                         spec.env.entry(k).or_insert(v);
                     }
                 }
-                Err((e, cause)) => {
-                    // roll secrets not there yet is roll's; anything else about the environment
-                    // the tree named (missing, protected, not the repo's to read) is the tree's.
-                    let cause = cause.unwrap_or(if format!("{e:#}").contains("is starting") { Cause::Roll } else { Cause::Spec });
-                    return Ok(Ran::couldnt_run(finished(&check.name, CheckStatus::Failure, format!("couldn't get the secrets of {environment}: {e}"), now()), cause));
+                Err(e) => {
+                    // roll secrets refuses (missing, protected, not the repo's to read): the
+                    // table's `secrets`. Anything else (not here, starting, erroring) is roll's.
+                    let (cause, about) = match e.downcast_ref::<Refused>() {
+                        Some(_) => (Cause::Spec, Some(About::Secrets)),
+                        None => (Cause::Roll, None),
+                    };
+                    return Ok(couldnt_run(&check.name, cause, about, format!("couldn't get the secrets of {environment}: {e}"), now()));
                 }
             }
         }
@@ -203,75 +179,57 @@ impl Runner for CheckRunner {
             env.push(("ROLL_CHANGESET".into(), c.head.clone()));
         }
         let started = now();
-        let begun = Instant::now();
         let tail = Arc::new(Mutex::new(Tail::new(SUMMARY_BYTES)));
-        // A tree holding code from outside the repo (a fork's change, a queue batch or bisect
-        // holding one) never shares a runner, a cache or a tree with anything: the caller says
-        // so on the tree, wherever it's tested.
-        let pooled = self.pool.as_ref().filter(|_| !spec.fresh && tree.trusted);
-        let (outcome, how, mut timings) = match pooled {
+        let (end, how, mut timings) = match &self.pool {
             Some(pool) => {
-                let key = Key { repo: repo.id.clone(), stage: tree.stage, image: spec.image.clone(), secrets: spec.secrets.clone() };
-                // The cache's variables first: the check's own env wins.
-                let job_env: Vec<(String, String)> =
-                    CACHE_ENV.iter().map(|(k, v)| (k.to_string(), v.to_string())).chain(spec.env.iter().map(|(k, v)| (k.clone(), v.clone()))).chain(env.iter().cloned()).collect();
-                let job = PoolJob { check: check.name.clone(), run: spec.run.clone(), env: job_env, size: Size::new(spec.cpus, spec.memory_mb), timeout: spec.timeout };
-                let r = pool.run(&key, tree, &job, tail.clone()).await;
-                let timings = Timings { queued: r.queued, sync: r.sync, run: r.run, cpus: spec.cpus, memory_mb: spec.memory_mb, first_output: None };
-                match r.ended {
-                    // Its runner ran out of memory or went away: not a result. Once more, alone,
-                    // where what happens is its own doing.
-                    Ended::Lost(why) => {
-                        *tail.lock() = Tail::new(SUMMARY_BYTES);
-                        let a = self.alone(&spec, tree, &env, &tail).await;
-                        let t = Timings { queued: timings.queued + a.queued, sync: timings.sync + a.prepare, run: timings.run + a.run, ..timings };
-                        (a.outcome, Some(format!("{why}; ran again in a container of its own")), t)
-                    }
-                    ended => {
-                        let outcome = match ended {
-                            Ended::Exited(c) => Outcome::Exited(c),
-                            Ended::TimedOut => Outcome::TimedOut,
-                            Ended::Error(e) | Ended::Lost(e) => Outcome::Error(e),
-                        };
-                        let how = r.warmth.zip(r.synced).map(|(w, s)| how(w, s));
-                        (outcome, how, timings)
-                    }
-                }
+                let key = Key { repo: repo.id.clone(), check: check.name.clone(), image: spec.image.clone(), secrets: spec.secrets.clone() };
+                let job = pool::Job {
+                    image: spec.image.clone(),
+                    run: spec.run.clone(),
+                    env: spec.env.iter().map(|(k, v)| (k.clone(), v.clone())).chain(env.iter().cloned()).collect(),
+                    size: Size::new(spec.cpus, spec.memory_mb),
+                    timeout: spec.timeout,
+                };
+                let r = pool.run(&key, tree, &repo.default_branch, &job, spec.fresh, tail.clone()).await;
+                let t = Timings { queued: r.queued, sync: r.sync, run: r.run, first_output: None, cpus: spec.cpus, memory_mb: spec.memory_mb };
+                (r.end, r.warmth.map(how), t)
             }
             None => {
-                let a = self.alone(&spec, tree, &env, &tail).await;
-                (a.outcome, None, Timings { queued: a.queued, sync: a.prepare, run: a.run, cpus: spec.cpus, memory_mb: spec.memory_mb, first_output: None })
+                let _slot = self.slots.acquire().await?;
+                let queued = begun.elapsed();
+                // The work tree is leased only while it's copied in.
+                let out = run_job(&self.isolation, &spec, tree.checkout(), &env, None, true, &tail).await;
+                let end = match out.result {
+                    Outcome::Exited(c) => End::Exited(c.into()),
+                    Outcome::TimedOut => End::TimedOut,
+                    Outcome::OutOfMemory => End::OutOfMemory,
+                    Outcome::CouldntRun(c) => End::Couldnt(c),
+                };
+                (end, None, Timings { queued, sync: out.prepare, run: out.run, first_output: None, cpus: spec.cpus, memory_mb: spec.memory_mb })
             }
         };
         timings.first_output = tail.lock().first().map(|t| t.saturating_duration_since(begun));
-        let ran = secs(timings.run);
-        // Couldn't run it (a lost check that couldn't run alone either ends here too).
-        let ran_at_all = match &outcome {
-            Outcome::Error(e) => RunOutcome::CouldntRun(cause(e)),
-            _ => RunOutcome::Ran,
-        };
-        let (status, mut line) = match outcome {
-            Outcome::Exited(0) => (CheckStatus::Success, format!("passed in {ran}")),
-            Outcome::Exited(code) => (CheckStatus::Failure, format!("failed with exit code {code} after {ran}")),
-            Outcome::TimedOut => (CheckStatus::Failure, format!("timed out after {}", secs(spec.timeout))),
-            Outcome::OutOfMemory => (CheckStatus::Failure, format!("ran out of memory (memory = {} MiB) after {ran}", spec.memory_mb)),
-            Outcome::Error(e) => (CheckStatus::Failure, format!("couldn't run: {e}")),
-        };
-        if let Some(how) = how {
-            line = format!("{line}, {how}");
-        }
         let log = mask(&tail.lock().text(), &masks);
-        let summary = if log.is_empty() { line } else { format!("{line}\n\n{log}") };
-        Ok(Ran { check: finished(&check.name, status, summary, started), timings: Some(timings), outcome: ran_at_all })
+        let with_log = |line: String| if log.is_empty() { line } else { format!("{line}\n\n{log}") };
+        let ran = secs(timings.run);
+        let (status, line) = match end {
+            End::Exited(0) => (CheckStatus::Success, format!("passed in {ran}")),
+            End::Exited(code) => (CheckStatus::Failure, format!("failed with exit code {code} after {ran}")),
+            End::TimedOut => (CheckStatus::Failure, format!("timed out after {}", secs(spec.timeout))),
+            End::OutOfMemory => (CheckStatus::Failure, format!("ran out of memory (memory = {} MiB) after {ran}", spec.memory_mb)),
+            End::Couldnt(c) => {
+                let mut r = couldnt_run(&check.name, c.cause, c.about, c.why, started);
+                r.check.summary = r.check.summary.map(&with_log);
+                r.timings = Some(timings);
+                return Ok(r);
+            }
+        };
+        let line = match how {
+            Some(h) => format!("{line}, {h}"),
+            None => line,
+        };
+        Ok(Ran { check: finished(&check.name, status, with_log(line), started), timings: Some(timings), outcome: RunOutcome::Ran })
     }
-}
-
-/// Whose a "couldn't run" is, from what Docker (or the pool) said: an image the registry says
-/// doesn't exist or denies, or a size nothing here can hold, is the tree's `roll.toml`'s; anything
-/// else (the daemon, the network, a registry erroring, I/O, roll's own timeouts) is roll's.
-pub fn cause(error: &str) -> Cause {
-    const SPEC: [&str; 7] = ["pull access denied", "manifest unknown", "repository does not exist", "not found: manifest", "unauthorized", "denied: requested access", "asks for more than this node runs at once"];
-    if SPEC.iter().any(|s| error.contains(s)) { Cause::Spec } else { Cause::Roll }
 }
 
 /// `log` with every secret value replaced by `***`: a check's output is stored as its summary.
@@ -294,25 +252,56 @@ fn secs(d: Duration) -> String {
 }
 
 pub enum Outcome {
+    /// The job's process started and ended with this code.
     Exited(i32),
     TimedOut,
-    /// Killed for its memory limit (a container of its own).
+    /// Killed for its memory limit.
     OutOfMemory,
-    Error(String),
+    /// It never started.
+    CouldntRun(Couldnt),
 }
 
 pub struct RunOutput {
     pub result: Outcome,
     pub log: String,
-    pub elapsed: Duration,
+    /// Preparing: the image, the container, the tree copied in.
+    pub prepare: Duration,
+    /// The job itself.
+    pub run: Duration,
+    /// From the start to the job's first output, when it printed any.
+    pub first_output: Option<Duration>,
 }
 
 /// Longest preparing a check's container (pulling its image, copying the tree in) may take.
 pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// A single-use container for a check.
-fn check_job(spec: &CheckSpec, env: &[(String, String)], network: Option<crate::isolation::Network>, hardened: bool) -> Job {
-    Job {
+/// [`run_check`] on `network` (a preview's own, with no route out) when one is given, with the
+/// flags roll previews' seeds always had (hardening them is roll previews' call).
+pub async fn run_check_on<T: AsRef<Path>>(
+    isolation: &Arc<dyn Isolation>,
+    spec: &CheckSpec,
+    tree: impl Future<Output = anyhow::Result<T>>,
+    env: &[(String, String)],
+    network: Option<crate::isolation::Network>,
+) -> RunOutput {
+    let tail = Arc::new(Mutex::new(Tail::new(SUMMARY_BYTES)));
+    run_job(isolation, spec, tree, env, network, false, &tail).await
+}
+
+/// Prepare the container from `tree` (a lease on a work tree, or a directory, held only while it's
+/// copied in), run it attached, and always remove it. The check's timeout covers the run, not
+/// preparing: a timeout that cut `docker create` (or `RunTask`) short could let the container
+/// appear after it was removed, so it's removed again once it could have.
+async fn run_job<T: AsRef<Path>>(
+    isolation: &Arc<dyn Isolation>,
+    spec: &CheckSpec,
+    tree: impl Future<Output = anyhow::Result<T>>,
+    env: &[(String, String)],
+    network: Option<crate::isolation::Network>,
+    hardened: bool,
+    tail: &Arc<Mutex<Tail>>,
+) -> RunOutput {
+    let job = Job {
         kind: Kind::Check,
         name: format!("roll-check-{}", docker::random_suffix()),
         image: spec.image.clone(),
@@ -326,47 +315,34 @@ fn check_job(spec: &CheckSpec, env: &[(String, String)], network: Option<crate::
         cache: None,
         network,
         hardened,
-    }
-}
-
-/// Run `spec` in a container of its own made from `dir` (on `network`, a preview's own with no
-/// route out, when one is given), and always remove it. roll previews' seeds: run with the flags
-/// they always had (hardening them is roll previews' call).
-pub async fn run_check_on(isolation: &Arc<dyn Isolation>, spec: &CheckSpec, dir: &Path, env: &[(String, String)], network: Option<crate::isolation::Network>) -> RunOutput {
-    let job = check_job(spec, env, network, false);
-    let tail = Arc::new(Mutex::new(Tail::new(SUMMARY_BYTES)));
-    let start = Instant::now();
-    let (result, _, _) = run_job(isolation, &job, spec.timeout, &tail, isolation.prepare(&job, dir)).await;
-    let log = tail.lock().text();
-    RunOutput { result, log, elapsed: start.elapsed() }
-}
-
-/// Prepare the container (`prepare`), run it attached, and always remove it: the outcome, how
-/// long preparing took and how long it ran. The check's timeout covers the run, not preparing:
-/// a timeout that cut `docker create` (or `RunTask`) short could let the container appear after
-/// it was removed, so it's removed again once it could have.
-async fn run_job(isolation: &Arc<dyn Isolation>, job: &Job, timeout: Duration, tail: &Arc<Mutex<Tail>>, prepare: impl Future<Output = anyhow::Result<()>>) -> (Outcome, Duration, Duration) {
-    let name = job.name.clone();
-    let preparing = Instant::now();
-    let prepared = tokio::time::timeout(PREPARE_TIMEOUT, prepare).await;
-    let prepare_took = preparing.elapsed();
-    let running = Instant::now();
-    let result = match prepared {
-        Ok(Ok(())) => match tokio::time::timeout(timeout, isolation.attach(&name, tail.clone())).await {
-            Ok(Ok(137)) if isolation.oom_killed(&name).await => Outcome::OutOfMemory,
-            Ok(Ok(code)) => Outcome::Exited(code),
-            Ok(Err(e)) => Outcome::Error(format!("{e:#}")),
-            Err(_) => Outcome::TimedOut,
-        },
-        Ok(Err(e)) => Outcome::Error(format!("{e:#}")),
-        Err(_) => Outcome::Error(format!("creating the container took over {}", secs(PREPARE_TIMEOUT))),
     };
-    let run_took = running.elapsed();
+    let name = job.name.clone();
+    let start = Instant::now();
+    let prepare = async {
+        let tree = tree.await?;
+        isolation.prepare(&job, tree.as_ref()).await
+    };
+    let (result, prepared) = match tokio::time::timeout(PREPARE_TIMEOUT, prepare).await {
+        Ok(Ok(())) => {
+            let prepared = start.elapsed();
+            let result = match tokio::time::timeout(spec.timeout, isolation.attach(&name, tail.clone())).await {
+                Ok(Ok(137)) if isolation.oom_killed(&name).await => Outcome::OutOfMemory,
+                Ok(Ok(code)) => Outcome::Exited(code),
+                Ok(Err(e)) => Outcome::CouldntRun(Couldnt::of(e)),
+                Err(_) => Outcome::TimedOut,
+            };
+            (result, prepared)
+        }
+        Ok(Err(e)) => (Outcome::CouldntRun(Couldnt::of(e)), start.elapsed()),
+        Err(_) => (Outcome::CouldntRun(Couldnt::roll(format!("preparing its container took over {}", secs(PREPARE_TIMEOUT)))), start.elapsed()),
+    };
     isolation.remove(&name).await;
-    if matches!(result, Outcome::TimedOut | Outcome::Error(_)) {
+    if matches!(result, Outcome::TimedOut | Outcome::CouldntRun(_)) {
         late_remove(isolation, name);
     }
-    (result, prepare_took, run_took)
+    let tail = tail.lock();
+    let first_output = tail.first().map(|t| t.saturating_duration_since(start));
+    RunOutput { result, log: tail.text(), prepare: prepared, run: start.elapsed().saturating_sub(prepared), first_output }
 }
 
 /// Remove a run again a minute later: a create (or `RunTask`) cut short may still finish.

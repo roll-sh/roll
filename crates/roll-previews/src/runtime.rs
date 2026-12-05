@@ -3583,7 +3583,7 @@ impl Runtime {
             Outcome::Exited(code) => Ok((code, out.log)),
             Outcome::TimedOut => Ok((124, format!("timed out after {}s\n{}", job.seed.timeout_s, out.log))),
             Outcome::OutOfMemory => Ok((137, format!("ran out of memory ({} MiB)\n{}", job.seed.memory_mb, out.log))),
-            Outcome::Error(e) => Err(anyhow::anyhow!(e)),
+            Outcome::CouldntRun(c) => Err(c.into()),
         }
     }
 

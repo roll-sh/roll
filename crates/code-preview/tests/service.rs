@@ -315,254 +315,90 @@ async fn auto_revert_undoes_the_change_that_broke_main() {
     until("the item to finish", 10, || (a.code.work_or_404(&item.id).unwrap().state == code_control::model::WorkState::Done).then_some(())).await;
 }
 
-// ── checks in warm runners, with a fake backend (no Docker) ──
+// ── the node bound, with a fake backend (no Docker) ──
 
-/// Runners that run nothing: a job's `run` is how many milliseconds it takes, its tree's
-/// `status` file whether it fails. Records what the pool asks of it.
+/// A backend without layered volumes (every run is cold) whose jobs take the milliseconds their
+/// `run` says, counting how many run at once.
 #[derive(Default)]
-struct FakeRunners {
-    calls: Mutex<Vec<String>>,
-    running: Arc<std::sync::atomic::AtomicUsize>,
+struct Counting {
+    running: std::sync::atomic::AtomicUsize,
     most: std::sync::atomic::AtomicUsize,
-    /// The next job's runner goes away under it.
-    lose: std::sync::atomic::AtomicBool,
-    /// Stops aren't confirmed.
-    unstoppable: std::sync::atomic::AtomicBool,
-    /// Releases wait until this is false again.
-    hold: std::sync::atomic::AtomicBool,
-    held: tokio::sync::Notify,
 }
 
 #[async_trait]
-impl code_preview::pool::Backend for FakeRunners {
+impl code_preview::pool::Backend for Counting {
     fn name(&self) -> &'static str {
         "fake"
     }
-    async fn create(&self, name: &str, _key: &code_preview::pool::Key, _size: code_preview::pool::Size) -> anyhow::Result<()> {
-        self.calls.lock().push(format!("create {name}"));
+    async fn ready(&self) -> anyhow::Result<()> {
+        anyhow::bail!("no layered volumes here")
+    }
+    fn max_lowers(&self) -> usize {
+        16
+    }
+    async fn ensure_image(&self, _image: &str) -> Result<(), code_preview::isolation::Couldnt> {
         Ok(())
     }
-    async fn wake(&self, name: &str) -> anyhow::Result<()> {
-        self.calls.lock().push(format!("wake {name}"));
-        Ok(())
-    }
-    async fn sleep(&self, name: &str) -> anyhow::Result<()> {
-        self.calls.lock().push(format!("sleep {name}"));
-        Ok(())
-    }
-    async fn remove(&self, name: &str) {
-        self.calls.lock().push(format!("remove {name}"));
-    }
-    async fn adopt(&self) -> Vec<(String, code_preview::pool::Key, code_preview::pool::Size)> {
-        Vec::new()
-    }
-    async fn start(&self, _runner: &str, _slot: usize, tree: &Tree<'_>, job: &code_preview::pool::PoolJob) -> anyhow::Result<code_preview::pool::Started> {
+    async fn run(&self, job: &code_preview::pool::Job, _fs: code_preview::pool::Fs<'_>, _tail: Arc<Mutex<code_preview::docker::Tail>>) -> code_preview::pool::Finished {
         use std::sync::atomic::Ordering::SeqCst;
         let now = self.running.fetch_add(1, SeqCst) + 1;
         self.most.fetch_max(now, SeqCst);
-        let ms: u64 = job.run.parse().unwrap_or(0);
-        let fail = read(tree, "status").await == "fail";
-        // A runner that goes away kills what runs in it.
-        let killed = self.lose.load(SeqCst);
-        let (tx, output) = tokio::sync::mpsc::channel(4);
-        tx.send(bytes::Bytes::from_static(b"in a runner\n")).await.unwrap();
-        let running = self.running.clone();
-        let exit = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(ms)).await;
-            drop(tx);
-            running.fetch_sub(1, SeqCst);
-            Ok(code_preview::pool::Exit { code: if killed { 137 } else if fail { 1 } else { 0 }, clean: !killed })
-        });
-        Ok(code_preview::pool::Started { synced: code_preview::pool::Synced { kind: code_preview::pool::SyncKind::Delta, files: 2 }, output, exit })
+        tokio::time::sleep(Duration::from_millis(job.run.parse().unwrap_or(0))).await;
+        self.running.fetch_sub(1, SeqCst);
+        code_preview::pool::Finished { end: code_preview::pool::End::Exited(0), prepare: Duration::ZERO, run: Duration::ZERO }
     }
-    async fn stop(&self, _runner: &str, _slot: usize) -> bool {
-        !self.unstoppable.load(std::sync::atomic::Ordering::SeqCst)
+    async fn new_upper(&self, _: &str, _: code_preview::pool::layers::TarIn, _: &[String]) -> anyhow::Result<()> {
+        unreachable!("every run is cold")
     }
-    async fn release(&self, _runner: &str, _slot: usize) -> code_preview::pool::After {
-        while self.hold.load(std::sync::atomic::Ordering::SeqCst) {
-            let _ = tokio::time::timeout(Duration::from_millis(50), self.held.notified()).await;
-        }
-        code_preview::pool::After { limit: Some(false), gone: self.lose.swap(false, std::sync::atomic::Ordering::SeqCst), stray: false }
+    async fn list_upper(&self, _: &str) -> anyhow::Result<Vec<code_preview::pool::layers::Listed>> {
+        unreachable!()
     }
-}
-
-/// Containers of their own that pass at once, counted.
-#[derive(Default)]
-struct FakeIsolation {
-    runs: Mutex<usize>,
-    /// What preparing a container fails with, as Docker would say it.
-    fail: Mutex<Option<String>>,
-}
-
-#[async_trait]
-impl code_preview::Isolation for FakeIsolation {
-    fn name(&self) -> &'static str {
-        "fake"
+    async fn list_merged(&self, _: &str, _: &[String]) -> anyhow::Result<Vec<code_preview::pool::layers::Listed>> {
+        unreachable!()
     }
-    async fn prepare(&self, _job: &code_preview::Job, _tree: &Path) -> anyhow::Result<()> {
-        *self.runs.lock() += 1;
-        match self.fail.lock().clone() {
-            Some(e) => anyhow::bail!("{e}"),
-            None => Ok(()),
-        }
+    async fn keep_upper(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        unreachable!()
     }
-    async fn attach(&self, _name: &str, tail: Arc<Mutex<code_preview::docker::Tail>>) -> anyhow::Result<i32> {
-        tail.lock().push(b"alone\n");
-        Ok(0)
+    async fn drop_upper(&self, _: &str) {}
+    async fn put_layer(&self, _: &str, _: code_preview::pool::layers::TarIn, _: &[String]) -> anyhow::Result<()> {
+        unreachable!()
     }
-    async fn start(&self, _name: &str, _port: u16) -> anyhow::Result<std::net::SocketAddr> {
-        anyhow::bail!("no previews here")
+    async fn flatten(&self, _: &[String], _: &str) -> anyhow::Result<()> {
+        unreachable!()
     }
-    async fn running(&self, _name: &str) -> bool {
-        false
+    async fn drop_layer(&self, _: &str) {}
+    async fn layers(&self) -> anyhow::Result<Vec<String>> {
+        Ok(Vec::new())
     }
-    async fn logs_tail(&self, _name: &str, _lines: usize) -> String {
-        String::new()
-    }
-    async fn remove(&self, _name: &str) {}
-    async fn release(&self, _name: &str) {}
-    async fn remove_leftovers(&self, _kind: code_preview::Kind) {}
-    fn reach(&self, url: &str) -> String {
-        url.to_string()
+    async fn remove_leftovers(&self) {}
+    async fn usage_mb(&self) -> Option<u64> {
+        None
     }
 }
 
-struct Pooled {
-    a: App,
-    backend: Arc<FakeRunners>,
-    alone: Arc<FakeIsolation>,
-    pool: Arc<code_preview::Pool>,
-    runner: code_preview::CheckRunner,
-}
-
-/// A repo whose checks (`run` = milliseconds) run through a pool of `config` on fake runners.
-async fn pooled(checks: &[(&str, &str)], config: code_preview::PoolConfig) -> Pooled {
-    let toml: String = checks.iter().map(|(n, ms)| format!("[checks.{n}]\nimage = \"busybox\"\nrun = \"{ms}\"\n")).collect();
-    let a = app(false, &toml).await;
-    let backend = Arc::new(FakeRunners::default());
-    let alone = Arc::new(FakeIsolation::default());
-    let pool = code_preview::Pool::new(backend.clone(), config);
-    let runner = code_preview::CheckRunner::pooled(alone.clone(), pool.clone());
-    Pooled { a, backend, alone, pool, runner }
-}
-
-fn config(runner_cpus: u32, node_cpus: u32) -> code_preview::PoolConfig {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checks_pack_onto_the_node_by_what_they_ask_for() {
     use code_preview::pool::Size;
-    code_preview::PoolConfig {
-        runner: Size { millicpus: runner_cpus * 1000, memory_mb: 8192 },
-        node: Size { millicpus: node_cpus * 1000, memory_mb: 65536 },
-        slots: 8,
-        runners: 8,
-        idle: Duration::from_secs(600),
-        keep: Duration::from_secs(3600),
-        disk_mb: 20 << 10,
-    }
-}
-
-impl Pooled {
-    fn head(&self) -> code_store::ChangesetId {
-        self.a.code.head(&self.a.repo).unwrap().unwrap()
-    }
-
-    async fn run(&self, check: &str, change: Option<&Change>) -> Check {
-        self.ran(check, change).await.check
-    }
-
-    async fn ran(&self, check: &str, change: Option<&Change>) -> code_control::Ran {
-        let trusted = change.is_none_or(|c| c.trusted);
-        let tree = Tree { code: &self.a.code, repo: &self.a.repo.id, cs: self.head(), stage: code_control::Stage::Change, trusted };
-        let k = code_preview::runner::queued(check);
-        self.runner.run(&self.a.repo, change, &tree, &k).await.unwrap()
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn checks_pack_into_one_warm_runner_within_the_node_bound() {
-    // Runners of 2 CPUs on a node of 2: three 1-CPU checks share one runner, two at a time.
-    let p = pooled(&[("a", "300"), ("b", "300"), ("c", "300")], config(2, 2)).await;
-    let (a, b, c) = tokio::join!(p.run("a", None), p.run("b", None), p.run("c", None));
-    for k in [&a, &b, &c] {
-        assert_eq!(k.status, CheckStatus::Success, "{:?}", k.summary);
-        assert!(k.summary.as_deref().unwrap().contains("2 files synced"), "{:?}", k.summary);
-    }
-    assert_eq!(p.backend.most.load(std::sync::atomic::Ordering::SeqCst), 2);
-    assert_eq!(p.pool.counts().created, 1);
-    assert!(c.summary.as_deref().unwrap().contains(", warm,") || a.summary.as_deref().unwrap().contains(", warm,") || b.summary.as_deref().unwrap().contains(", warm,"), "one found the runner running");
-    assert_eq!(*p.alone.runs.lock(), 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_lost_job_runs_again_alone_and_a_forks_head_never_shares_a_runner() {
-    let p = pooled(&[("t", "50")], config(4, 8)).await;
-    p.backend.lose.store(true, std::sync::atomic::Ordering::SeqCst);
-    let k = p.run("t", None).await;
-    let s = k.summary.unwrap();
-    assert!(s.starts_with("passed") && s.contains("its runner went away; ran again in a container of its own") && s.contains("alone"), "{s}");
-    assert_eq!((p.pool.counts().lost, *p.alone.runs.lock()), (1, 1));
-    assert!(p.backend.calls.lock().iter().any(|c| c.starts_with("remove ")), "the lost runner is removed");
-
-    let mut fork = p.a.change(json!({ "x": { "content": "1" } })).await;
-    fork.trusted = false;
-    let created = p.pool.counts().created;
-    let k = p.run("t", Some(&fork)).await;
-    assert_eq!(k.status, CheckStatus::Success);
-    assert!(!k.summary.unwrap().contains("runner"));
-    assert_eq!((p.pool.counts().created, *p.alone.runs.lock()), (created, 2), "a container of its own, no runner");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_run_dropped_while_its_runner_is_looked_at_frees_its_slot() {
-    let p = pooled(&[("t", "10")], config(4, 8)).await;
-    p.backend.hold.store(true, std::sync::atomic::Ordering::SeqCst);
-    // The merge queue's timeout drops a run while its runner is being looked at after the job.
-    assert!(tokio::time::timeout(Duration::from_millis(300), p.run("t", None)).await.is_err());
-    p.backend.hold.store(false, std::sync::atomic::Ordering::SeqCst);
-    p.backend.held.notify_waiters();
-    let k = tokio::time::timeout(Duration::from_secs(10), p.run("t", None)).await.expect("the next run of the check isn't wedged behind it");
-    assert_eq!(k.status, CheckStatus::Success, "{:?}", k.summary);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_dropped_run_whose_stop_isnt_confirmed_loses_its_runner() {
-    let p = pooled(&[("t", "5000")], config(4, 8)).await;
-    p.backend.unstoppable.store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(tokio::time::timeout(Duration::from_millis(300), p.run("t", None)).await.is_err());
-    until("the runner to be removed", 10, || p.backend.calls.lock().iter().any(|c| c.starts_with("remove ")).then_some(())).await;
-    assert_eq!(p.pool.runners(), (0, 0));
-}
-
-/// A check alone (a fork's head) whose container can't be made, as Docker says it: the run's
-/// outcome says whose that is.
-async fn couldnt_run(docker_says: &str) -> code_control::Ran {
-    let p = pooled(&[("t", "10")], config(4, 8)).await;
-    *p.alone.fail.lock() = Some(docker_says.to_string());
-    let mut fork = p.a.change(json!({ "x": { "content": "1" } })).await;
-    fork.trusted = false;
-    p.ran("t", Some(&fork)).await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_image_the_registry_doesnt_have_is_the_trees_failure() {
-    let r = couldnt_run("docker create: Unable to find image 'nope:1' locally\ndocker: Error response from daemon: pull access denied for nope, repository does not exist or may require 'docker login'").await;
-    assert_eq!((r.check.status, r.outcome), (CheckStatus::Failure, code_control::RunOutcome::CouldntRun(code_control::Cause::Spec)));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_docker_daemon_that_doesnt_answer_is_rolls() {
-    let r = couldnt_run("docker create: Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?").await;
-    assert_eq!((r.check.status, r.outcome), (CheckStatus::Failure, code_control::RunOutcome::CouldntRun(code_control::Cause::Roll)));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn idle_runners_sleep_and_wake_for_the_next_check() {
-    let mut c = config(4, 8);
-    c.idle = Duration::from_millis(100);
-    let p = pooled(&[("t", "10")], c).await;
-    let k = p.run("t", None).await;
-    assert!(k.summary.unwrap().contains("new runner"));
-    until("the runner to sleep", 10, || p.backend.calls.lock().iter().any(|c| c.starts_with("sleep ")).then_some(())).await;
-    assert_eq!(p.pool.runners(), (0, 1));
-    let k = p.run("t", None).await;
-    assert!(k.summary.unwrap().contains("woke its runner"));
-    assert_eq!((p.pool.counts().created, p.pool.counts().woken), (1, 1));
+    // Three checks of 1 CPU and one of 2, on a node of 3 CPUs.
+    let toml = "[checks.a]\nimage = \"busybox\"\nrun = \"300\"\n[checks.b]\nimage = \"busybox\"\nrun = \"300\"\n\
+                [checks.c]\nimage = \"busybox\"\nrun = \"300\"\n[checks.big]\nimage = \"busybox\"\nrun = \"300\"\ncpus = 2\n";
+    let a = app(false, toml).await;
+    let backend = Arc::new(Counting::default());
+    let config = code_preview::PoolConfig { node: Size { millicpus: 3000, memory_mb: 65536 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600) };
+    let pool = code_preview::Pool::new(backend.clone(), config);
+    let runner = code_preview::CheckRunner::pooled(Arc::new(code_preview::docker::Docker), pool.clone());
+    let cs = a.code.head(&a.repo).unwrap().unwrap();
+    let tree = Tree { code: &a.code, repo: &a.repo.id, cs, stage: code_control::Stage::Change, trusted: true };
+    let run = |n: &'static str| {
+        let (runner, tree, repo) = (&runner, &tree, &a.repo);
+        async move { runner.run(repo, None, tree, &code_preview::runner::queued(n)).await.unwrap().check }
+    };
+    let started = Instant::now();
+    let all = futures::future::join_all(["a", "b", "c", "big"].map(run)).await;
+    assert!(all.iter().all(|k| k.status == CheckStatus::Success), "{all:?}");
+    use std::sync::atomic::Ordering::SeqCst;
+    assert!(backend.most.load(SeqCst) <= 3, "{}", backend.most.load(SeqCst));
+    // 5 CPUs of work on 3: two rounds at least.
+    assert!(started.elapsed() >= Duration::from_millis(600), "{:?}", started.elapsed());
+    assert_eq!(pool.counts().fallback, 4);
 }

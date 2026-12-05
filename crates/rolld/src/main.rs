@@ -1354,23 +1354,23 @@ async fn start_code(
         Some(data),
         isolation.clone(),
     );
-    // On Docker, checks share warm runners (ROLL_CODE_RUNNER_*, ROLL_CODE_NODE_*;
-    // docs/code/ci.md); on Fargate each is a task of its own.
+    // On Docker, each check is a container of its own over the repo's blessed state
+    // (ROLL_CODE_NODE_*, ROLL_CODE_RUNNER_*; docs/code/ci.md); on Fargate each is a task.
     let runner = match isolation.name() {
         "docker" => {
             let get = |k: &str| std::env::var(k).ok();
             code_preview::docker::Hardening::from_env(get)?.install();
             let config = code_preview::PoolConfig::from_env(get)?;
-            // Runners are checked from the host through the daemon's own socket; without one,
-            // every check gets a container of its own.
+            // The blessed state is made through the daemon's own socket; without one, every
+            // check is cold.
             match code_preview::engine::Engine::local() {
                 Some(engine) => {
-                    info!(runner_cpus = config.runner.cpus(), runner_memory_mb = config.runner.memory_mb, node_cpus = config.node.cpus(), node_memory_mb = config.node.memory_mb, "roll code: checks in warm runners");
-                    let pool = code_preview::Pool::new(std::sync::Arc::new(code_preview::pool::docker::DockerRunners::new(engine)), config);
+                    info!(node_cpus = config.node.cpus(), node_memory_mb = config.node.memory_mb, disk_mb = config.disk_mb, "roll code: checks over blessed states");
+                    let pool = code_preview::Pool::new(code_preview::pool::docker::DockerBackend::new(engine), config);
                     code_preview::CheckRunner::pooled(isolation.clone(), pool)
                 }
                 None => {
-                    tracing::warn!("roll code: Docker isn't a local socket here; checks run in containers of their own, not warm runners");
+                    tracing::warn!("roll code: Docker isn't a local socket here; checks run cold, in containers of their own");
                     code_preview::CheckRunner::new(isolation.clone(), args.code_runner_concurrency)
                 }
             }

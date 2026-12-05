@@ -1,48 +1,77 @@
-//! The few Docker Engine API calls roll CI's runners need from the host's side, over the daemon's
-//! own socket (as roll apps' `runtime/engine.rs` does for its wake path): a runner's processes as
-//! the kernel lists them for its cgroup (pids only, no names a job could shape), its execs and
-//! their processes, and freezing it while those are read. Only when the daemon is a local socket
-//! (`DOCKER_HOST` unset or `unix://…`).
+//! The Docker Engine API over the daemon's own socket, for roll CI's checks (as roll apps'
+//! `runtime/engine.rs` does for its wake path): images, a check's container from create to
+//! remove, archives in, volumes, and short commands in roll's own helper container. Every error
+//! carries Docker's HTTP status ([`DockerError`]), so whose a failure is comes from what Docker
+//! said it was, never from matching text. Only when the daemon is a local socket (`DOCKER_HOST`
+//! unset or `unix://…`).
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use futures::StreamExt;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Empty, Full, Limited, StreamBody};
+use hyper::body::Frame;
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
+use serde_json::Value;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::net::UnixStream;
 
-/// Bytes read from one answer (an inspect is a few KiB; a top a few per process).
+/// Bytes read from one ordinary answer.
 const ANSWER_MAX: usize = 8 << 20;
-const QUICK: Duration = Duration::from_secs(30);
+/// How long a call that should be quick may take.
+const QUICK: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 pub struct Engine {
     socket: PathBuf,
 }
 
-/// What the host needs of a container.
+/// Docker answered with an error status (or couldn't be reached: `status` 0).
 #[derive(Debug)]
-pub struct Container {
-    pub running: bool,
-    /// Its init's pid on the host.
-    pub pid: u32,
-    pub execs: Vec<String>,
+pub struct DockerError {
+    pub status: u16,
+    pub message: String,
 }
 
-/// One exec of a container: whether it runs, its process on the host, and what it was started as.
-#[derive(Debug)]
-pub struct Exec {
-    pub running: bool,
-    pub pid: u32,
-    pub entrypoint: String,
-    pub arguments: Vec<String>,
+impl std::fmt::Display for DockerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.status {
+            0 => write!(f, "docker: {}", self.message),
+            s => write!(f, "docker ({s}): {}", self.message),
+        }
+    }
 }
 
-fn name_ok(n: &str) -> bool {
-    !n.is_empty() && n.len() <= 128 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+impl std::error::Error for DockerError {}
+
+/// A container's state as a check needs it after it ended.
+#[derive(Debug, Default)]
+pub struct State {
+    pub running: bool,
+    pub exit_code: i64,
+    pub oom_killed: bool,
+}
+
+fn enc(s: &str) -> String {
+    utf8_percent_encode(s, NON_ALPHANUMERIC).to_string()
+}
+
+fn refused(status: u16, message: impl Into<String>) -> anyhow::Error {
+    DockerError { status, message: message.into() }.into()
+}
+
+type Body = BoxBody<Bytes, std::io::Error>;
+
+fn empty() -> Body {
+    Empty::<Bytes>::new().map_err(|never| match never {}).boxed()
+}
+
+fn json_body(v: &Value) -> Body {
+    Full::new(Bytes::from(serde_json::to_vec(v).unwrap_or_default())).map_err(|never| match never {}).boxed()
 }
 
 impl Engine {
@@ -56,107 +85,321 @@ impl Engine {
         socket.exists().then_some(Engine { socket })
     }
 
-    async fn call(&self, method: Method, path: &str) -> anyhow::Result<Bytes> {
-        match self.call_or_missing(method, path).await? {
-            Some(b) => Ok(b),
-            None => bail!("docker {path}: 404"),
+    /// An engine at this socket (tests: a fake daemon).
+    pub fn at(socket: PathBuf) -> Engine {
+        Engine { socket }
+    }
+
+    /// One request: its status and streaming body. Connection failures are [`DockerError`]s of
+    /// status 0.
+    async fn send(&self, method: Method, path: &str, body: Body, content_type: Option<&str>) -> anyhow::Result<hyper::Response<hyper::body::Incoming>> {
+        let stream = UnixStream::connect(&self.socket).await.map_err(|e| refused(0, format!("connecting to {}: {e}", self.socket.display())))?;
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.map_err(|e| refused(0, e.to_string()))?;
+        tokio::spawn(conn);
+        let mut req = Request::builder().method(method).uri(path).header("host", "docker");
+        if let Some(ct) = content_type {
+            req = req.header("content-type", ct);
+        }
+        tx.send_request(req.body(body)?).await.map_err(|e| refused(0, e.to_string()))
+    }
+
+    /// A quick call: its status and (bounded) body; an error status is a [`DockerError`].
+    async fn call(&self, method: Method, path: &str, body: Body, content_type: Option<&str>) -> anyhow::Result<(StatusCode, Bytes)> {
+        let run = async {
+            let res = self.send(method, path, body, content_type).await?;
+            let status = res.status();
+            let body = Limited::new(res.into_body(), ANSWER_MAX).collect().await.map_err(|e| refused(0, format!("reading {path}: {e}")))?.to_bytes();
+            if !status.is_success() && status != StatusCode::NOT_MODIFIED {
+                #[derive(Deserialize)]
+                struct M {
+                    message: String,
+                }
+                let msg = serde_json::from_slice::<M>(&body).map(|m| m.message).unwrap_or_else(|_| String::from_utf8_lossy(&body).trim().to_string());
+                return Err(refused(status.as_u16(), msg));
+            }
+            Ok((status, body))
+        };
+        tokio::time::timeout(QUICK, run).await.map_err(|_| refused(0, format!("no answer to {path} within {} s", QUICK.as_secs())))?
+    }
+
+    pub async fn image_present(&self, image: &str) -> anyhow::Result<bool> {
+        match self.call(Method::GET, &format!("/images/{}/json", enc(image)), empty(), None).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.downcast_ref::<DockerError>().is_some_and(|d| d.status == 404) => Ok(false),
+            Err(e) => Err(e),
         }
     }
 
-    /// `None` for a 404.
-    async fn call_or_missing(&self, method: Method, path: &str) -> anyhow::Result<Option<Bytes>> {
-        let run = async {
-            let stream = UnixStream::connect(&self.socket).await.with_context(|| format!("connecting to {}", self.socket.display()))?;
-            let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-            tokio::spawn(conn);
-            let req = Request::builder().method(method).uri(path).header("host", "docker").body(Full::new(Bytes::new()))?;
-            let res = tx.send_request(req).await?;
+    /// Pull an image. A registry that says the image doesn't exist or isn't the caller's is
+    /// Docker's 404, 401 or 403; anything else (the network, the registry erroring) isn't.
+    pub async fn pull(&self, image: &str) -> anyhow::Result<()> {
+        let path = format!("/images/create?fromImage={}", enc(image));
+        let res = tokio::time::timeout(Duration::from_secs(1800), async {
+            let res = self.send(Method::POST, &path, empty(), None).await?;
             let status = res.status();
-            let body = Limited::new(res.into_body(), ANSWER_MAX).collect().await.map_err(|e| anyhow::anyhow!("reading {path}: {e}"))?.to_bytes();
-            if status == StatusCode::NOT_FOUND {
-                return Ok(None);
+            let body = Limited::new(res.into_body(), 64 << 20).collect().await.map_err(|e| refused(0, format!("pulling {image}: {e}")))?.to_bytes();
+            anyhow::Ok((status, body))
+        })
+        .await
+        .map_err(|_| refused(0, format!("pulling {image} took over 30 minutes")))??;
+        let (status, body) = res;
+        if !status.is_success() {
+            let msg = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v.get("message")?.as_str().map(str::to_string)).unwrap_or_else(|| String::from_utf8_lossy(&body).trim().to_string());
+            return Err(refused(status.as_u16(), msg));
+        }
+        // An error after the pull started comes in the progress stream, untyped: the registry's
+        // or the network's, not the image name's (that's refused before anything streams).
+        for line in body.split(|b| *b == b'\n') {
+            if let Ok(v) = serde_json::from_slice::<Value>(line)
+                && let Some(e) = v.get("error").and_then(Value::as_str)
+            {
+                return Err(refused(500, e.to_string()));
             }
-            if !status.is_success() && status != StatusCode::NOT_MODIFIED {
-                bail!("docker {path}: {status} {}", String::from_utf8_lossy(&body).trim());
-            }
-            Ok(Some(body))
-        };
-        tokio::time::timeout(QUICK, run).await.map_err(|_| anyhow::anyhow!("docker didn't answer {path} within {} s", QUICK.as_secs()))?
+        }
+        Ok(())
     }
 
-    pub async fn container(&self, name: &str) -> anyhow::Result<Container> {
-        anyhow::ensure!(name_ok(name), "not a container name: {name:?}");
+    /// Create a container from an Engine API config: its id. The config carries the environment as
+    /// values, over the socket only (never a command line).
+    pub async fn create(&self, name: &str, config: &Value) -> anyhow::Result<String> {
+        #[derive(Deserialize)]
+        struct Created {
+            #[serde(rename = "Id")]
+            id: String,
+        }
+        let (_, body) = self.call(Method::POST, &format!("/containers/create?name={}", enc(name)), json_body(config), Some("application/json")).await?;
+        Ok(serde_json::from_slice::<Created>(&body)?.id)
+    }
+
+    /// Extract a tar, streamed from `tar`, at `path` in a container (made, or running). A chunk
+    /// that's an error fails the upload: the producer never leaves a shorter tree.
+    pub async fn archive(&self, container: &str, path: &str, tar: tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>) -> anyhow::Result<()> {
+        let stream = tokio_stream_from(tar).map(|b| b.map(Frame::data));
+        let body = StreamBody::new(stream).boxed();
+        let path = format!("/containers/{}/archive?path={}&noOverwriteDirNonDir=true", enc(container), enc(path));
+        let res = tokio::time::timeout(Duration::from_secs(1800), self.send(Method::PUT, &path, body, Some("application/x-tar"))).await.map_err(|_| refused(0, "an archive took over 30 minutes"))??;
+        let status = res.status();
+        let body = Limited::new(res.into_body(), ANSWER_MAX).collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+        if !status.is_success() {
+            return Err(refused(status.as_u16(), String::from_utf8_lossy(&body).trim().to_string()));
+        }
+        Ok(())
+    }
+
+    pub async fn start(&self, id: &str) -> anyhow::Result<()> {
+        self.call(Method::POST, &format!("/containers/{}/start", enc(id)), empty(), None).await.map(|_| ())
+    }
+
+    /// A container's stdout and stderr as they come, until it ends.
+    pub async fn logs(&self, id: &str) -> anyhow::Result<tokio::sync::mpsc::Receiver<Bytes>> {
+        let res = self.send(Method::GET, &format!("/containers/{}/logs?follow=1&stdout=1&stderr=1", enc(id)), empty(), None).await?;
+        if !res.status().is_success() {
+            return Err(refused(res.status().as_u16(), "logs"));
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let mut body = res.into_body();
+        tokio::spawn(async move {
+            let mut demux = Demux::default();
+            while let Some(Ok(frame)) = body.frame().await {
+                let Ok(data) = frame.into_data() else { continue };
+                for chunk in demux.push(&data) {
+                    if tx.send(chunk).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(rx)
+    }
+
+    /// Wait for a container to end: its exit code.
+    pub async fn wait(&self, id: &str) -> anyhow::Result<i64> {
+        #[derive(Deserialize)]
+        struct W {
+            #[serde(rename = "StatusCode")]
+            status: i64,
+        }
+        let res = self.send(Method::POST, &format!("/containers/{}/wait", enc(id)), empty(), None).await?;
+        let status = res.status();
+        let body = Limited::new(res.into_body(), ANSWER_MAX).collect().await.map_err(|e| refused(0, e.to_string()))?.to_bytes();
+        if !status.is_success() {
+            return Err(refused(status.as_u16(), String::from_utf8_lossy(&body).trim().to_string()));
+        }
+        Ok(serde_json::from_slice::<W>(&body)?.status)
+    }
+
+    /// `None` when Docker doesn't know it.
+    pub async fn state(&self, id: &str) -> anyhow::Result<Option<State>> {
         #[derive(Deserialize)]
         struct C {
             #[serde(rename = "State")]
             state: S,
-            #[serde(rename = "ExecIDs", default)]
-            execs: Option<Vec<String>>,
         }
         #[derive(Deserialize)]
         struct S {
             #[serde(rename = "Running")]
             running: bool,
-            #[serde(rename = "Pid")]
-            pid: u32,
+            #[serde(rename = "ExitCode")]
+            exit_code: i64,
+            #[serde(rename = "OOMKilled")]
+            oom_killed: bool,
         }
-        let c: C = serde_json::from_slice(&self.call(Method::GET, &format!("/containers/{name}/json")).await?)?;
-        Ok(Container { running: c.state.running, pid: c.state.pid, execs: c.execs.unwrap_or_default() })
+        match self.call(Method::GET, &format!("/containers/{}/json", enc(id)), empty(), None).await {
+            Ok((_, body)) => {
+                let c: C = serde_json::from_slice(&body)?;
+                Ok(Some(State { running: c.state.running, exit_code: c.state.exit_code, oom_killed: c.state.oom_killed }))
+            }
+            Err(e) if e.downcast_ref::<DockerError>().is_some_and(|d| d.status == 404) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
-    /// `None` when Docker doesn't know it (any more).
-    pub async fn exec(&self, id: &str) -> anyhow::Result<Option<Exec>> {
-        anyhow::ensure!(name_ok(id), "not an exec id: {id:?}");
+    pub async fn kill(&self, id: &str) -> anyhow::Result<()> {
+        match self.call(Method::POST, &format!("/containers/{}/kill", enc(id)), empty(), None).await {
+            Err(e) if e.downcast_ref::<DockerError>().is_some_and(|d| d.status == 409 || d.status == 404) => Ok(()),
+            r => r.map(|_| ()),
+        }
+    }
+
+    /// Remove a container and whatever it ran; idempotent.
+    pub async fn remove(&self, id: &str) -> anyhow::Result<()> {
+        match self.call(Method::DELETE, &format!("/containers/{}?force=1", enc(id)), empty(), None).await {
+            Err(e) if e.downcast_ref::<DockerError>().is_some_and(|d| d.status == 404) => Ok(()),
+            r => r.map(|_| ()),
+        }
+    }
+
+    /// Containers carrying a label (`key=value`): their names.
+    pub async fn containers(&self, label: &str) -> anyhow::Result<Vec<String>> {
+        let filters = serde_json::json!({ "label": [label] }).to_string();
+        let (_, body) = self.call(Method::GET, &format!("/containers/json?all=1&filters={}", enc(&filters)), empty(), None).await?;
+        let list: Vec<Value> = serde_json::from_slice(&body)?;
+        Ok(list.iter().filter_map(|c| c.get("Names")?.as_array()?.first()?.as_str().map(|n| n.trim_start_matches('/').to_string())).collect())
+    }
+
+    pub async fn volume_create(&self, name: &str, driver_opts: Option<Value>, labels: Value) -> anyhow::Result<()> {
+        let mut v = serde_json::json!({ "Name": name, "Labels": labels });
+        if let Some(o) = driver_opts {
+            v["Driver"] = "local".into();
+            v["DriverOpts"] = o;
+        }
+        self.call(Method::POST, "/volumes/create", json_body(&v), Some("application/json")).await.map(|_| ())
+    }
+
+    /// Where a volume's data is on the daemon's host.
+    pub async fn volume_mountpoint(&self, name: &str) -> anyhow::Result<String> {
+        let (_, body) = self.call(Method::GET, &format!("/volumes/{}", enc(name)), empty(), None).await?;
+        serde_json::from_slice::<Value>(&body)?.get("Mountpoint").and_then(Value::as_str).map(str::to_string).context("a volume without a mountpoint")
+    }
+
+    pub async fn volume_remove(&self, name: &str) -> anyhow::Result<()> {
+        match self.call(Method::DELETE, &format!("/volumes/{}?force=1", enc(name)), empty(), None).await {
+            Err(e) if e.downcast_ref::<DockerError>().is_some_and(|d| d.status == 404) => Ok(()),
+            r => r.map(|_| ()),
+        }
+    }
+
+    /// Volumes carrying a label: their names.
+    pub async fn volumes(&self, label: &str) -> anyhow::Result<Vec<String>> {
+        let filters = serde_json::json!({ "label": [label] }).to_string();
+        let (_, body) = self.call(Method::GET, &format!("/volumes?filters={}", enc(&filters)), empty(), None).await?;
+        let v: Value = serde_json::from_slice(&body)?;
+        Ok(v.get("Volumes").and_then(Value::as_array).map(|l| l.iter().filter_map(|x| x.get("Name")?.as_str().map(str::to_string)).collect()).unwrap_or_default())
+    }
+
+    /// The daemon's `/info`.
+    pub async fn info(&self) -> anyhow::Result<Value> {
+        let (_, body) = self.call(Method::GET, "/info", empty(), None).await?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// Make a network from `config` (`/networks/create`'s body) unless one of its name is there.
+    pub async fn network_ensure(&self, config: &Value) -> anyhow::Result<()> {
+        let name = config.get("Name").and_then(Value::as_str).context("a network without a name")?;
+        match self.call(Method::GET, &format!("/networks/{}", enc(name)), empty(), None).await {
+            Ok(_) => return Ok(()),
+            Err(e) if e.downcast_ref::<DockerError>().is_some_and(|d| d.status == 404) => {}
+            Err(e) => return Err(e),
+        }
+        match self.call(Method::POST, "/networks/create", json_body(config), Some("application/json")).await {
+            Err(e) if e.downcast_ref::<DockerError>().is_some_and(|d| d.status == 409) => Ok(()),
+            r => r.map(|_| ()),
+        }
+    }
+
+    /// Run a short command in a running container (roll's own helper): its exit code and stdout
+    /// (at most `max` bytes; stderr is dropped).
+    pub async fn exec(&self, container: &str, cmd: &[&str], max: usize) -> anyhow::Result<(i64, Vec<u8>)> {
+        #[derive(Deserialize)]
+        struct Created {
+            #[serde(rename = "Id")]
+            id: String,
+        }
+        let cfg = serde_json::json!({ "AttachStdout": true, "AttachStderr": true, "Cmd": cmd });
+        let (_, body) = self.call(Method::POST, &format!("/containers/{}/exec", enc(container)), json_body(&cfg), Some("application/json")).await?;
+        let id = serde_json::from_slice::<Created>(&body)?.id;
+        let run = async {
+            let res = self.send(Method::POST, &format!("/exec/{}/start", enc(&id)), json_body(&serde_json::json!({ "Detach": false, "Tty": false })), Some("application/json")).await?;
+            if !res.status().is_success() {
+                return Err(refused(res.status().as_u16(), "starting a command"));
+            }
+            let mut body = res.into_body();
+            let mut demux = Demux::default();
+            let mut out = Vec::new();
+            while let Some(frame) = body.frame().await {
+                let Ok(data) = frame.map_err(|e| refused(0, e.to_string()))?.into_data() else { continue };
+                for (stream, chunk) in demux.push_tagged(&data) {
+                    if stream == 1 {
+                        anyhow::ensure!(out.len() + chunk.len() <= max, "more than {max} bytes of output");
+                        out.extend_from_slice(&chunk);
+                    }
+                }
+            }
+            anyhow::Ok(out)
+        };
+        let out = tokio::time::timeout(Duration::from_secs(600), run).await.map_err(|_| refused(0, "a command took over 10 minutes"))??;
         #[derive(Deserialize)]
         struct E {
-            #[serde(rename = "Running")]
-            running: bool,
-            #[serde(rename = "Pid")]
-            pid: u32,
-            #[serde(rename = "ProcessConfig")]
-            process: P,
+            #[serde(rename = "ExitCode")]
+            exit_code: Option<i64>,
         }
-        #[derive(Deserialize)]
-        struct P {
-            entrypoint: String,
-            #[serde(default)]
-            arguments: Vec<String>,
-        }
-        let Some(body) = self.call_or_missing(Method::GET, &format!("/exec/{id}/json")).await? else { return Ok(None) };
-        let e: E = serde_json::from_slice(&body)?;
-        Ok(Some(Exec { running: e.running, pid: e.pid, entrypoint: e.process.entrypoint, arguments: e.process.arguments }))
+        let (_, body) = self.call(Method::GET, &format!("/exec/{}/json", enc(&id)), empty(), None).await?;
+        Ok((serde_json::from_slice::<E>(&body)?.exit_code.unwrap_or(-1), out))
+    }
+}
+
+fn tokio_stream_from<T: Send>(mut rx: tokio::sync::mpsc::Receiver<T>) -> impl futures::Stream<Item = T> + Send {
+    futures::stream::poll_fn(move |cx| rx.poll_recv(cx))
+}
+
+/// Docker's stream without a TTY: frames of an 8-byte header (stream, 0, 0, 0, length big-endian)
+/// and that many bytes, arriving in any pieces.
+#[derive(Default)]
+struct Demux {
+    buf: Vec<u8>,
+}
+
+impl Demux {
+    fn push(&mut self, data: &[u8]) -> Vec<Bytes> {
+        self.push_tagged(data).into_iter().map(|(_, b)| b).collect()
     }
 
-    /// Every process in the container as (pid, parent's pid) on the host. Anything that isn't
-    /// exactly that, two numbers a row, is an error.
-    pub async fn top(&self, name: &str) -> anyhow::Result<Vec<(u32, u32)>> {
-        anyhow::ensure!(name_ok(name), "not a container name: {name:?}");
-        #[derive(Deserialize)]
-        struct T {
-            #[serde(rename = "Titles")]
-            titles: Vec<String>,
-            #[serde(rename = "Processes", default)]
-            processes: Option<Vec<Vec<String>>>,
+    fn push_tagged(&mut self, data: &[u8]) -> Vec<(u8, Bytes)> {
+        self.buf.extend_from_slice(data);
+        let mut out = Vec::new();
+        loop {
+            if self.buf.len() < 8 {
+                break;
+            }
+            let len = u32::from_be_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]) as usize;
+            if self.buf.len() < 8 + len {
+                break;
+            }
+            let stream = self.buf[0];
+            let chunk = Bytes::copy_from_slice(&self.buf[8..8 + len]);
+            self.buf.drain(..8 + len);
+            out.push((stream, chunk));
         }
-        let t: T = serde_json::from_slice(&self.call(Method::GET, &format!("/containers/{name}/top?ps_args=-eo%20pid,ppid")).await?)?;
-        anyhow::ensure!(t.titles == ["PID", "PPID"], "docker top answered columns {:?}", t.titles);
-        t.processes
-            .unwrap_or_default()
-            .into_iter()
-            .map(|row| match row.as_slice() {
-                [p, pp] => Ok((p.trim().parse()?, pp.trim().parse()?)),
-                _ => bail!("docker top answered a row of {} columns", row.len()),
-            })
-            .collect()
-    }
-
-    pub async fn pause(&self, name: &str) -> anyhow::Result<()> {
-        anyhow::ensure!(name_ok(name), "not a container name: {name:?}");
-        self.call(Method::POST, &format!("/containers/{name}/pause")).await.map(|_| ())
-    }
-
-    pub async fn unpause(&self, name: &str) -> anyhow::Result<()> {
-        anyhow::ensure!(name_ok(name), "not a container name: {name:?}");
-        self.call(Method::POST, &format!("/containers/{name}/unpause")).await.map(|_| ())
+        out
     }
 }

@@ -5,8 +5,8 @@
 //!
 //! Customer code runs through an [`Isolation`]: Docker on this host, or its own Fargate task
 //! ([`fargate`]) on the fleet, where the agents' sandboxes run as Fargate tasks too
-//! ([`sandbox`]). docs/cloud/README.md, "Isolated work". On Docker, checks run in warm runners
-//! ([`pool`], docs/code/ci.md) instead of a container each.
+//! ([`sandbox`]). docs/cloud/README.md, "Isolated work". On Docker, checks run on the [`pool`]
+//! (docs/code/ci.md): a container each, warm on the repo's blessed state.
 
 pub mod config;
 pub mod data;

@@ -1,43 +1,47 @@
-//! Warm runners for checks (docs/code/ci.md). A runner is a long-lived sandbox for one [`Key`]
-//! (a repo, an image, the secrets environment its jobs get); a check leases a slot in one
-//! (waking or making a runner when none has room), its slot's work tree is moved to the check's
-//! changeset by what changed, the check runs inside the running sandbox, and the slot goes back.
-//! Several checks share a runner, packed by the CPUs and memory each asks for against the
-//! runner's size; everything this node runs at once stays within the node's bound.
+//! Checks on this node (docs/code/ci.md). Every check runs in a container of its own that's
+//! removed when it ends. What makes a run warm is the repo's blessed state, kept per
+//! [`Key`]: the default branch head's tracked tree as roll wrote it, plus the ignored outputs and
+//! the package cache of passing runs of landed trees. It's a [`Generation`]: immutable layers,
+//! shared by every run that starts on it. A trusted run sees it through a layered file system:
+//! the generation below, read-only, and a writable layer of its own on top, which roll fills
+//! with the difference between the generation's head and the run's changeset before the
+//! container exists. Whatever the job writes goes into that layer, which is thrown away, unless
+//! the run was of a landed tree, passed, and the tree became the default head while nothing
+//! else moved the blessed state: then the layer, plus a fixup roll writes from the store that
+//! leaves exactly the head's tracked files, becomes the next generation ([`Pool::promote`]).
 //!
-//! [`Backend`] is where runners are: Docker on this host now ([`docker`]); the same pool is meant
-//! to run on Fargate, on agent37 sandboxes and on customers' machines through a job-pulling
-//! agent. It says nothing about Docker.
+//! A tree with code from outside the repo, a `fresh = true` check, and every check on a node
+//! where layered volumes can't be made run cold instead: the whole tree copied into a container
+//! with nothing kept. Runs are packed onto the node by the CPUs and memory each asks for.
 //!
-//! What never shares a runner: a tree holding code from outside the repo (`trusted: false`) and a
-//! check with `fresh = true` get a container of their own ([`crate::runner`]); a change's checks
-//! and what decides a landing never share one ([`Stage`]). A job whose runner died, ran out of
-//! memory or processes, or was left holding a process nobody accounts for is lost (never green)
-//! and runs again alone; such a runner is removed.
+//! [`Backend`] is where it all happens (Docker on this host, [`docker`]); it says nothing about
+//! Docker.
 
 pub mod docker;
-pub mod sync;
+pub mod layers;
 
 use crate::docker::Tail;
+use crate::isolation::Couldnt;
 use async_trait::async_trait;
-use bytes::Bytes;
-use code_control::{Stage, Tree};
-use code_store::ChangesetId;
+use code_control::{About, Stage, Tree};
+use code_store::{ChangesetId, Store};
+use layers::{Layer, Listed, Src, TarIn};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
-/// What a runner is kept for: jobs of one key share runners (and the repo's cache of their
-/// stage), jobs of two never do. Only trees that are all the repo's own run in runners.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// What a blessed state is kept for: runs of one check of one repo, with one image and one
+/// secrets environment. Another image (or environment) is another key, so it starts from
+/// scratch.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Key {
     pub repo: String,
-    /// A change's checks, or what decides a landing: what one writes the other never reads.
-    pub stage: Stage,
+    pub check: String,
     pub image: String,
-    /// The roll secrets environment its jobs get (`roll.toml`'s `secrets`), if any.
     pub secrets: Option<String>,
 }
 
@@ -68,89 +72,59 @@ impl Size {
     fn within(self, o: Size) -> bool {
         self.millicpus <= o.millicpus && self.memory_mb <= o.memory_mb
     }
-
-    fn max(self, o: Size) -> Size {
-        Size { millicpus: self.millicpus.max(o.millicpus), memory_mb: self.memory_mb.max(o.memory_mb) }
-    }
-
-    fn min(self, o: Size) -> Size {
-        Size { millicpus: self.millicpus.min(o.millicpus), memory_mb: self.memory_mb.min(o.memory_mb) }
-    }
 }
 
 /// The pool's limits (docs/code/ci.md, "Limits and settings").
 #[derive(Clone, Debug)]
 pub struct PoolConfig {
-    /// A runner's size, unless one job asks for more.
-    pub runner: Size,
-    /// The most all runners awake and all single-use containers together may use.
+    /// The most all runs on this node together may ask for.
     pub node: Size,
-    /// Work trees (concurrent jobs) per runner.
-    pub slots: usize,
-    /// Runners kept on the node, awake or asleep.
-    pub runners: usize,
-    /// A runner with no jobs sleeps after this long.
-    pub idle: Duration,
-    /// An asleep runner is removed after this long.
-    pub keep: Duration,
-    /// The most a runner's slots and its repo's cache may hold on disk (MiB): past it, the
-    /// least recently used idle slots go, then the cache.
+    /// The most the blessed states and runs' writable layers may hold on disk (MiB): past it,
+    /// the least recently used keys' states go.
     pub disk_mb: u64,
+    /// At most one promotion per key this often.
+    pub promote_every: Duration,
+    /// A generation deeper than this many layers is flattened into one.
+    pub max_layers: usize,
+    /// A key unused this long has its blessed state removed.
+    pub keep: Duration,
 }
 
 impl PoolConfig {
-    /// The defaults for this host: runners of 4 CPUs and 8 GiB (four default checks of 1 CPU and
-    /// 1 GiB each, or one build and a few linters), and the node bound at the host's CPUs and
-    /// half its memory, leaving the rest to Postgres computes, previews and roll itself.
+    /// The defaults for this host: all its CPUs and half its memory, leaving the rest to Postgres
+    /// computes, previews and roll itself.
     pub fn for_host() -> PoolConfig {
         let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) as u32;
         let memory = host_memory_mb().unwrap_or(16 << 10) / 2;
         PoolConfig {
-            runner: Size { millicpus: 4000, memory_mb: 8 << 10 },
             node: Size { millicpus: cpus * 1000, memory_mb: memory.max(1024) },
-            slots: 8,
-            runners: 64,
-            idle: Duration::from_secs(300),
-            keep: Duration::from_secs(24 * 3600),
             disk_mb: 20 << 10,
+            promote_every: Duration::from_secs(60),
+            max_layers: 16,
+            keep: Duration::from_secs(7 * 24 * 3600),
         }
     }
 
-    /// [`PoolConfig::for_host`] with `ROLL_CODE_RUNNER_*` settings from `get`.
+    /// [`PoolConfig::for_host`] with `ROLL_CODE_*` settings from `get`.
     pub fn from_env(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<PoolConfig> {
         let mut c = PoolConfig::for_host();
         let num = |k: &str| -> anyhow::Result<Option<f64>> {
             match get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
                 None => Ok(None),
-                Some(v) => v.parse::<f64>().ok().filter(|n| *n > 0.0 && n.is_finite()).map(Some).ok_or_else(|| anyhow::anyhow!("{k} must be a positive number, not {v:?}")),
+                Some(v) => v.parse::<f64>().ok().filter(|n| *n >= 0.0 && n.is_finite()).map(Some).ok_or_else(|| anyhow::anyhow!("{k} must be a number, not {v:?}")),
             }
         };
-        if let Some(n) = num("ROLL_CODE_RUNNER_CPUS")? {
-            c.runner.millicpus = (n * 1000.0) as u32;
-        }
-        if let Some(n) = num("ROLL_CODE_RUNNER_MEMORY_MB")? {
-            c.runner.memory_mb = n as u32;
-        }
         if let Some(n) = num("ROLL_CODE_NODE_CPUS")? {
             c.node.millicpus = (n * 1000.0) as u32;
         }
         if let Some(n) = num("ROLL_CODE_NODE_MEMORY_MB")? {
             c.node.memory_mb = n as u32;
         }
-        if let Some(n) = num("ROLL_CODE_RUNNER_SLOTS")? {
-            c.slots = (n as usize).max(1);
-        }
-        if let Some(n) = num("ROLL_CODE_RUNNERS")? {
-            c.runners = (n as usize).max(1);
-        }
-        if let Some(n) = num("ROLL_CODE_RUNNER_IDLE_S")? {
-            c.idle = Duration::from_secs(n as u64);
-        }
-        if let Some(n) = num("ROLL_CODE_RUNNER_KEEP_S")? {
-            c.keep = Duration::from_secs(n as u64);
-        }
         if let Some(n) = num("ROLL_CODE_RUNNER_DISK_MB")? {
             c.disk_mb = n as u64;
+        }
+        if let Some(n) = num("ROLL_CODE_RUNNER_PROMOTE_S")? {
+            c.promote_every = Duration::from_secs_f64(n);
         }
         Ok(c)
     }
@@ -162,164 +136,184 @@ fn host_memory_mb() -> Option<u32> {
     u32::try_from(kb / 1024).ok()
 }
 
-/// One check for a runner.
+/// One check's container.
 #[derive(Clone)]
-pub struct PoolJob {
-    pub check: String,
-    /// Run as `sh -c <run>` in the slot's tree.
+pub struct Job {
+    pub image: String,
+    /// Run as `sh -c <run>` in `/workspace`.
     pub run: String,
-    /// Values go to the job by name, never on a command line.
+    /// Values go to the container over the backend's API, never a command line.
     pub env: Vec<(String, String)>,
     pub size: Size,
     pub timeout: Duration,
 }
 
-/// How a slot's tree was brought to the changeset.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SyncKind {
-    /// What changed since the slot's last changeset, and what its last job changed.
-    #[default]
-    Delta,
-    /// Every tracked file written again; ignored build outputs kept.
-    Full,
-    /// The slot emptied and the whole tree written.
-    Fresh,
+/// What a run's container gets as its workspace and cache.
+pub enum Fs<'a> {
+    /// The layers (bottom first) under the run's own writable layer.
+    Layered { run: &'a str, lowers: Vec<String> },
+    /// A copy of the tree (a tar stream), nothing kept.
+    Copied(TarIn),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Synced {
-    pub kind: SyncKind,
-    /// Files written or removed.
-    pub files: u64,
+/// How a container ended.
+#[derive(Debug)]
+pub enum End {
+    /// Its process started and exited with this code.
+    Exited(i64),
+    /// Its process started and was killed for its memory limit.
+    OutOfMemory,
+    /// Its process was still running in its container at the timeout.
+    TimedOut,
+    /// Its process never started, or its container went away while it ran.
+    Couldnt(Couldnt),
 }
 
-/// A job started in a runner: what its sync did, its output as it comes, and how it ended.
-pub struct Started {
-    pub synced: Synced,
-    pub output: tokio::sync::mpsc::Receiver<Bytes>,
-    pub exit: tokio::task::JoinHandle<anyhow::Result<Exit>>,
+pub struct Finished {
+    pub end: End,
+    /// Making the container (and a cold run's copy of the tree).
+    pub prepare: Duration,
+    /// From its start to its end.
+    pub run: Duration,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Exit {
-    pub code: i32,
-    /// What started the job saw it end and ended what it left (`false`: the job took it down).
-    pub clean: bool,
-}
-
-/// What became of a slot's runner while a job ran in it, as the backend saw it from outside the
-/// job (nothing a job can write is believed).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct After {
-    /// The runner hit its memory or process limit during the job (the kernel killed or refused
-    /// something in it, maybe a neighbour's); `None` when the backend can't tell.
-    pub limit: Option<bool>,
-    /// The runner isn't there any more (killed, removed, its host gone).
-    pub gone: bool,
-    /// A process runs in it outside every live job's tree: something escaped its job.
-    pub stray: bool,
-}
-
-/// What a runner keeps on disk: each slot's tree and its repo's cache (bytes).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Usage {
-    pub slots: Vec<(usize, u64)>,
-    pub cache: u64,
-}
-
-/// Where runners are. Runners have names the pool picks; a slot is a number within a runner.
 #[async_trait]
 pub trait Backend: Send + Sync {
     fn name(&self) -> &'static str;
-    /// Make a runner for `key` of `size` and start it.
-    async fn create(&self, name: &str, key: &Key, size: Size) -> anyhow::Result<()>;
-    /// Start an asleep runner again, its slots' trees as they were.
-    async fn wake(&self, name: &str) -> anyhow::Result<()>;
-    /// Stop a runner with no jobs, keeping its disk.
-    async fn sleep(&self, name: &str) -> anyhow::Result<()>;
-    /// Remove a runner and everything it keeps; idempotent.
-    async fn remove(&self, name: &str);
-    /// The runners a previous process of this node left: asleep once this returns (whatever
-    /// they ran is ended), each with its key and size.
-    async fn adopt(&self) -> Vec<(String, Key, Size)>;
-    /// Bring the slot's tree to `tree`'s changeset, then start `job` in it. Returns once the
-    /// job's command has started (the sync is part of starting: one round trip where the
-    /// backend can).
-    async fn start(&self, runner: &str, slot: usize, tree: &Tree<'_>, job: &PoolJob) -> anyhow::Result<Started>;
-    /// End the job running in a slot: its whole process tree, nothing else in the runner.
-    /// Whether its end is confirmed.
-    async fn stop(&self, runner: &str, slot: usize) -> bool;
-    /// After a job: what became of the runner while it ran.
-    async fn release(&self, runner: &str, slot: usize) -> After;
-    /// What a runner keeps on disk, where the backend can tell.
-    async fn usage(&self, _runner: &str) -> Option<Usage> {
-        None
-    }
-    /// Empty an idle slot (its next job gets a fresh copy).
-    async fn evict(&self, _runner: &str, _slot: usize) {}
-    /// Empty the cache a runner mounts (its repo's, for its stage).
-    async fn clear_cache(&self, _runner: &str) {}
-    /// Drop the dependency caches kept for a repo's runners: of one stage, or (`None`) all.
-    async fn drop_cache(&self, _repo: &str, _stage: Option<Stage>) {}
+    /// Make the layer store ready and check that layered volumes work here. An error means
+    /// every check runs cold.
+    async fn ready(&self) -> anyhow::Result<()>;
+    /// How many layers a run can stack (a generation deeper than this is flattened first).
+    fn max_lowers(&self) -> usize;
+    /// The image on this node: a registry refusing it is the table's `image`.
+    async fn ensure_image(&self, image: &str) -> Result<(), Couldnt>;
+    /// Run a job to its end, its output into `tail`, and remove its container.
+    async fn run(&self, job: &Job, fs: Fs<'_>, tail: Arc<Mutex<Tail>>) -> Finished;
+    /// A run's writable layer, with `files` (a tar of the workspace's paths) and `whiteouts`
+    /// written in before anything runs on it.
+    async fn new_upper(&self, run: &str, files: TarIn, whiteouts: &[String]) -> anyhow::Result<()>;
+    /// What a run wrote into its workspace's writable layer.
+    async fn list_upper(&self, run: &str) -> anyhow::Result<Vec<Listed>>;
+    /// The children of `dirs` as the run's workspace shows them (its layer over the lowers).
+    async fn list_merged(&self, run: &str, dirs: &[String]) -> anyhow::Result<Vec<Listed>>;
+    /// The run's writable layer (workspace and cache) becomes layer `layer`.
+    async fn keep_upper(&self, run: &str, layer: &str) -> anyhow::Result<()>;
+    async fn drop_upper(&self, run: &str);
+    /// A new layer of `files` and `whiteouts`, sealed when this returns.
+    async fn put_layer(&self, layer: &str, files: TarIn, whiteouts: &[String]) -> anyhow::Result<()>;
+    /// One layer with what `lowers` (bottom first) show together.
+    async fn flatten(&self, lowers: &[String], layer: &str) -> anyhow::Result<()>;
+    async fn drop_layer(&self, layer: &str);
+    /// The sealed layers there are.
+    async fn layers(&self) -> anyhow::Result<Vec<String>>;
+    /// Remove every container, run and unsealed layer a previous process left.
+    async fn remove_leftovers(&self);
+    /// What the layers and runs hold on disk (MiB).
+    async fn usage_mb(&self) -> Option<u64>;
 }
 
-/// How a job got its runner.
+/// One immutable blessed state: its head's tracked tree with outputs, as layers (bottom first).
+pub struct Generation {
+    pub head: ChangesetId,
+    layers: Vec<Arc<LayerRef>>,
+}
+
+impl Generation {
+    pub fn layers(&self) -> Vec<String> {
+        self.layers.iter().map(|l| l.id.clone()).collect()
+    }
+}
+
+/// A layer, removed once no generation (or run on one) holds it.
+struct LayerRef {
+    id: String,
+    graveyard: Arc<Mutex<Vec<String>>>,
+}
+
+impl Drop for LayerRef {
+    fn drop(&mut self) {
+        self.graveyard.lock().push(std::mem::take(&mut self.id));
+    }
+}
+
+/// A passing run of a landed tree, waiting for the tree to be the default head.
+struct Candidate {
+    run: String,
+    from: Arc<Generation>,
+    store: Arc<Store>,
+    repo: String,
+    branch: String,
+    cs: ChangesetId,
+    /// The default head when the run started: while it's still there, the lander may yet move
+    /// it to `cs`; once it moved anywhere else, the run is superseded.
+    head_then: Option<ChangesetId>,
+    at: Instant,
+}
+
+#[derive(Default)]
+struct Slot {
+    current: Mutex<Option<Arc<Generation>>>,
+    /// Held while the slot's state is being made, promoted or flattened.
+    busy: tokio::sync::Mutex<()>,
+    candidate: Mutex<Option<Candidate>>,
+    promoted: Mutex<Option<Instant>>,
+    used: Mutex<Option<Instant>>,
+}
+
+/// Why a run was cold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cold {
+    /// Code from outside the repo: no blessed state.
+    Untrusted,
+    /// `fresh = true`.
+    Fresh,
+    /// Layered volumes can't be made on this node.
+    Fallback,
+    /// The repo has no default head to bless yet.
+    NoHead,
+    /// The tree changes a `.gitignore`: what's an output differs from the blessed state's.
+    Ignores,
+    /// The blessed state has more layers than a run can stack (it's being flattened).
+    Deep,
+}
+
+/// How a run got its workspace, for its summary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Warmth {
-    /// A runner that was running.
-    Warm,
-    /// An asleep runner, woken.
-    Woken,
-    /// A new runner.
-    Cold,
-}
-
-/// How a pooled job ended.
-#[derive(Debug, PartialEq)]
-pub enum Ended {
-    Exited(i32),
-    TimedOut,
-    /// Its runner ran out of memory or went away: never a result, run it again alone.
-    Lost(String),
-    Error(String),
+    /// On the blessed state, with this many paths written.
+    Warm { files: u64 },
+    Cold(Cold),
 }
 
 pub struct PoolRun {
-    pub ended: Ended,
+    pub end: End,
     pub warmth: Option<Warmth>,
-    pub synced: Option<Synced>,
     pub queued: Duration,
     pub sync: Duration,
     pub run: Duration,
 }
 
-impl PoolRun {
-    fn failed(ended: Ended, queued: Duration) -> PoolRun {
-        PoolRun { ended, warmth: None, synced: None, queued, sync: Duration::ZERO, run: Duration::ZERO }
-    }
-}
-
 /// Counters, for tests and logs ([`Pool::counts`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PoolCounts {
-    pub created: u64,
-    pub woken: u64,
-    /// Jobs that found a runner running.
     pub warm: u64,
-    pub slept: u64,
-    pub removed: u64,
-    pub lost: u64,
-    pub delta: u64,
-    pub full: u64,
-    pub fresh: u64,
+    pub cold: u64,
+    /// Cold runs only because layered volumes can't be made here.
+    pub fallback: u64,
+    /// Paths written into runs' layers.
     pub files: u64,
-    /// After-job looks at a runner ([`Backend::release`]), and the time they took (µs).
-    pub checks: u64,
-    pub check_us: u64,
+    /// New blessed states from a head's tree (a new key, or a `.gitignore` change).
+    pub based: u64,
+    pub promoted: u64,
+    /// Candidates that weren't promoted (the head moved on, the state moved, too soon).
+    pub passed_over: u64,
+    pub flattened: u64,
+    /// Layers removed once nothing held them.
+    pub collected: u64,
 }
 
 #[derive(Default)]
-struct Counts([AtomicU64; 12]);
+struct Counts([AtomicU64; 9]);
 
 impl Counts {
     fn add(&self, i: usize, n: u64) {
@@ -327,142 +321,59 @@ impl Counts {
     }
 }
 
-const CREATED: usize = 0;
-const WOKEN: usize = 1;
-const WARM: usize = 2;
-const SLEPT: usize = 3;
-const REMOVED: usize = 4;
-const LOST: usize = 5;
-const DELTA: usize = 6;
-const FULL: usize = 7;
-const FRESH: usize = 8;
-const FILES: usize = 9;
-const CHECKS: usize = 10;
-const CHECK_US: usize = 11;
+const WARM: usize = 0;
+const COLD: usize = 1;
+const FALLBACK: usize = 2;
+const FILES: usize = 3;
+const BASED: usize = 4;
+const PROMOTED: usize = 5;
+const PASSED_OVER: usize = 6;
+const FLATTENED: usize = 7;
+const COLLECTED: usize = 8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    Starting,
-    Awake,
-    Asleep,
-}
-
-struct Slot {
-    busy: bool,
-    /// Its job ended; the runner is being looked at (still busy).
-    releasing: bool,
-    cs: Option<ChangesetId>,
-    check: Option<String>,
-    /// Last given back.
-    used: Instant,
-}
-
-impl Default for Slot {
-    fn default() -> Slot {
-        Slot { busy: false, releasing: false, cs: None, check: None, used: Instant::now() }
-    }
-}
-
-/// Where a job could go in a runner, best first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Pick {
-    /// A free slot that last ran this check at this changeset.
-    Same(usize),
-    /// A free slot that last ran this check (its build outputs).
-    Check(usize),
-    /// The slot that just ran this check, still being looked at: worth the moment's wait.
-    Wait,
-    /// A free slot at this changeset, then any free one, then a new one.
-    Cs(usize),
-    Any(usize),
-    New(usize),
-}
-
-struct Runner {
-    name: String,
-    key: Key,
-    size: Size,
-    /// What its jobs asked for.
-    used: Size,
-    phase: Phase,
-    slots: Vec<Slot>,
-    last_used: Instant,
-    /// Asleep since.
-    asleep: Instant,
-    /// Its disk last measured ([`Pool::check_disk`]).
-    measured: Option<Instant>,
-}
-
-/// How often a runner's disk is measured, at most.
+/// How long a candidate waits for its tree to be the default head.
+const HOLD: Duration = Duration::from_secs(600);
+/// How often the pool looks at candidates and collects layers.
+const TICK: Duration = Duration::from_secs(2);
+/// How often it reads its disk use.
 const DISK_EVERY: Duration = Duration::from_secs(300);
-
-impl Runner {
-    fn jobs(&self) -> usize {
-        self.slots.iter().filter(|s| s.busy).count()
-    }
-
-    /// The best place in this runner for a job of `check` at `cs` ([`Pick`]).
-    fn pick_slot(&self, check: &str, cs: &ChangesetId, max: usize) -> Option<Pick> {
-        let same_check = |s: &Slot| s.check.as_deref() == Some(check);
-        let mut best: Option<Pick> = (self.slots.len() < max).then_some(Pick::New(self.slots.len()));
-        for (i, s) in self.slots.iter().enumerate() {
-            let p = match (s.busy, s.releasing) {
-                (false, _) if same_check(s) && s.cs.as_ref() == Some(cs) => Pick::Same(i),
-                (false, _) if same_check(s) => Pick::Check(i),
-                (false, _) if s.cs.as_ref() == Some(cs) => Pick::Cs(i),
-                (false, _) => Pick::Any(i),
-                (true, true) if same_check(s) => Pick::Wait,
-                (true, _) => continue,
-            };
-            if best.is_none_or(|b| p < b) {
-                best = Some(p);
-            }
-        }
-        best
-    }
-}
-
-#[derive(Default)]
-struct State {
-    runners: Vec<Runner>,
-    /// Sizes of awake (and starting) runners and single-use containers.
-    in_use: Size,
-}
-
-/// A slot leased for one job.
-struct Lease {
-    runner: String,
-    slot: usize,
-    need: Size,
-    warmth: Warmth,
-}
-
-enum Step {
-    Ready(Lease),
-    /// The runner is starting (another job woke or made it): wait for it.
-    Pending(Lease),
-    Wake(Lease),
-    Create(Lease, Key, Size),
-    Wait,
-}
 
 pub struct Pool {
     backend: Arc<dyn Backend>,
     config: PoolConfig,
-    state: Mutex<State>,
+    in_use: Mutex<Size>,
     changed: Notify,
+    slots: Mutex<HashMap<Key, Arc<Slot>>>,
+    /// Whether layered volumes work here: asked once.
+    layered: tokio::sync::OnceCell<bool>,
+    graveyard: Arc<Mutex<Vec<String>>>,
+    /// Background work (promotions, flattening, writable layers removed) still under way.
+    tasks: AtomicUsize,
+    idle: Notify,
     counts: Counts,
+    /// Where the generations are recorded, to be adopted after a restart.
+    record: Option<PathBuf>,
 }
 
 impl Pool {
-    /// A pool on `backend`, with its reaper (runners asleep after the idle window, removed after
-    /// the keep window or when the node keeps too many) running while the pool lives.
+    /// A pool on `backend`; with roll's home set ([`crate::docker::set_home`]), its generations
+    /// are recorded under `<home>/code/ci/` and adopted after a restart.
     pub fn new(backend: Arc<dyn Backend>, config: PoolConfig) -> Arc<Pool> {
-        let pool = Arc::new(Pool { backend, config, state: Mutex::new(State::default()), changed: Notify::new(), counts: Counts::default() });
-        if let Ok(h) = tokio::runtime::Handle::try_current() {
-            let weak = Arc::downgrade(&pool);
-            h.spawn(reap(weak));
-        }
+        let record = crate::docker::home_dir().map(|h| h.join("code/ci/generations.json"));
+        let pool = Arc::new(Pool {
+            backend,
+            config,
+            in_use: Mutex::new(Size::default()),
+            changed: Notify::new(),
+            slots: Mutex::new(HashMap::new()),
+            layered: tokio::sync::OnceCell::new(),
+            graveyard: Arc::new(Mutex::new(Vec::new())),
+            tasks: AtomicUsize::new(0),
+            idle: Notify::new(),
+            counts: Counts::default(),
+            record,
+        });
+        tokio::spawn(tend(Arc::downgrade(&pool)));
         pool
     }
 
@@ -477,675 +388,470 @@ impl Pool {
     pub fn counts(&self) -> PoolCounts {
         let c = |i: usize| self.counts.0[i].load(Ordering::Relaxed);
         PoolCounts {
-            created: c(CREATED),
-            woken: c(WOKEN),
             warm: c(WARM),
-            slept: c(SLEPT),
-            removed: c(REMOVED),
-            lost: c(LOST),
-            delta: c(DELTA),
-            full: c(FULL),
-            fresh: c(FRESH),
+            cold: c(COLD),
+            fallback: c(FALLBACK),
             files: c(FILES),
-            checks: c(CHECKS),
-            check_us: c(CHECK_US),
+            based: c(BASED),
+            promoted: c(PROMOTED),
+            passed_over: c(PASSED_OVER),
+            flattened: c(FLATTENED),
+            collected: c(COLLECTED),
         }
     }
 
-    /// Runners kept now: (awake, asleep).
-    pub fn runners(&self) -> (usize, usize) {
-        let st = self.state.lock();
-        let awake = st.runners.iter().filter(|r| r.phase != Phase::Asleep).count();
-        (awake, st.runners.len() - awake)
+    /// The blessed state runs of `key` start on now.
+    pub fn generation(&self, key: &Key) -> Option<Arc<Generation>> {
+        self.slots.lock().get(key).and_then(|s| s.current.lock().clone())
     }
 
-    /// Take what a previous process of this node left, asleep.
-    pub async fn adopt(&self) {
-        let found = self.backend.adopt().await;
-        let mut st = self.state.lock();
-        for (name, key, size) in found {
-            if st.runners.iter().any(|r| r.name == name) {
-                continue;
+    /// Wait until no promotion, flattening or removal is under way, and no candidate whose tree
+    /// is the default head now is still waiting (tests).
+    pub async fn settled(self: &Arc<Self>) {
+        loop {
+            let wait = self.idle.notified();
+            tokio::pin!(wait);
+            wait.as_mut().enable();
+            let waiting = self.slots.lock().values().any(|s| s.candidate.lock().as_ref().is_some_and(|c| c.store.get_ref(&c.repo, &c.branch).ok().flatten() == Some(c.cs)));
+            if self.tasks.load(Ordering::SeqCst) == 0 && !waiting {
+                self.collect().await;
+                return;
             }
-            let now = Instant::now();
-            st.runners.push(Runner { name, key, size, used: Size::default(), phase: Phase::Asleep, slots: Vec::new(), last_used: now, asleep: now, measured: None });
+            if waiting {
+                self.tick().await;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(200), wait).await;
         }
     }
 
-    /// Remove every runner kept for `repo`, and its cache.
-    pub async fn drop_repo(&self, repo: &str) {
-        let gone: Vec<String> = {
-            let mut st = self.state.lock();
-            let (gone, kept): (Vec<Runner>, Vec<Runner>) = std::mem::take(&mut st.runners).into_iter().partition(|r| r.key.repo == repo);
-            st.runners = kept;
-            for r in gone.iter().filter(|r| r.phase != Phase::Asleep) {
-                st.in_use = st.in_use.minus(r.size);
-            }
-            gone.into_iter().map(|r| r.name).collect()
-        };
-        self.changed.notify_waiters();
-        for name in gone {
-            self.counts.add(REMOVED, 1);
-            self.backend.remove(&name).await;
-        }
-        self.backend.drop_cache(repo, None).await;
-    }
-
-    /// Something escaped a job in a runner of `key`'s repo and stage: every runner of them goes
-    /// (their jobs end as lost and run again alone), and so does their cache, which it may have
-    /// written.
-    fn drop_stage(self: &Arc<Self>, key: &Key) {
-        let gone: Vec<Runner> = {
-            let mut st = self.state.lock();
-            let (gone, kept): (Vec<Runner>, Vec<Runner>) = std::mem::take(&mut st.runners).into_iter().partition(|r| r.key.repo == key.repo && r.key.stage == key.stage);
-            st.runners = kept;
-            for r in gone.iter().filter(|r| r.phase != Phase::Asleep) {
-                st.in_use = st.in_use.minus(r.size);
-            }
-            gone
-        };
-        self.changed.notify_waiters();
-        let (pool, key) = (self.clone(), key.clone());
+    /// Start background work, counted for [`Pool::settled`].
+    fn spawn(self: &Arc<Self>, f: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.tasks.fetch_add(1, Ordering::SeqCst);
+        let pool = self.clone();
         tokio::spawn(async move {
-            for r in gone {
-                pool.counts.add(REMOVED, 1);
-                pool.backend.remove(&r.name).await;
-            }
-            pool.backend.drop_cache(&key.repo, Some(key.stage)).await;
+            f.await;
+            pool.tasks.fetch_sub(1, Ordering::SeqCst);
+            pool.idle.notify_waiters();
         });
     }
 
-    /// Room on the node for a single-use container of `size`, held until dropped: idle runners
-    /// sleep to make it.
-    pub async fn reserve(self: &Arc<Self>, size: Size) -> anyhow::Result<Reservation> {
-        anyhow::ensure!(size.within(self.config.node), "it asks for more than this node runs at once ({} CPUs, {} MiB)", self.config.node.cpus(), self.config.node.memory_mb);
+    /// After a restart: remove what runs left, and keep each recorded generation whose layers
+    /// are all still there and sealed; every other layer goes.
+    pub async fn adopt(self: &Arc<Self>) {
+        self.backend.remove_leftovers().await;
+        let Ok(sealed) = self.backend.layers().await else { return };
+        let sealed: std::collections::HashSet<String> = sealed.into_iter().collect();
+        let recorded: Vec<Recorded> = self.record.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut kept = std::collections::HashSet::new();
+        for r in recorded {
+            let Some(head) = r.head.strip_prefix("cs_").and_then(|h| hex::decode(h).ok()).and_then(|b| ChangesetId::from_bytes(&b)) else { continue };
+            if r.layers.is_empty() || !r.layers.iter().all(|l| sealed.contains(l)) {
+                continue;
+            }
+            kept.extend(r.layers.iter().cloned());
+            let g = Generation { head, layers: r.layers.into_iter().map(|id| self.layer(id)).collect() };
+            *self.slot(&r.key).current.lock() = Some(Arc::new(g));
+        }
+        for l in sealed.into_iter().filter(|l| !kept.contains(l)) {
+            self.backend.drop_layer(&l).await;
+        }
+    }
+
+    /// The repo was deleted or this node no longer owns it: its blessed states go.
+    pub async fn drop_repo(self: &Arc<Self>, repo: &str) {
+        let gone: Vec<Arc<Slot>> = {
+            let mut slots = self.slots.lock();
+            let keys: Vec<Key> = slots.keys().filter(|k| k.repo == repo).cloned().collect();
+            keys.iter().filter_map(|k| slots.remove(k)).collect()
+        };
+        for s in gone {
+            if let Some(c) = s.candidate.lock().take() {
+                let b = self.backend.clone();
+                self.spawn(async move { b.drop_upper(&c.run).await });
+            }
+        }
+        self.write_record();
+        self.collect().await;
+    }
+
+    fn slot(&self, key: &Key) -> Arc<Slot> {
+        self.slots.lock().entry(key.clone()).or_default().clone()
+    }
+
+    fn layer(&self, id: String) -> Arc<LayerRef> {
+        Arc::new(LayerRef { id, graveyard: self.graveyard.clone() })
+    }
+
+    /// Room on the node for `size`, held until dropped.
+    pub async fn reserve(self: &Arc<Self>, size: Size) -> Result<Reservation, Couldnt> {
+        let node = self.config.node;
+        if !size.within(node) {
+            return Err(Couldnt::spec(About::Size, format!("it asks for {} CPUs and {} MiB; this node runs at most {} CPUs and {} MiB at once", size.cpus(), size.memory_mb, node.cpus(), node.memory_mb)));
+        }
         loop {
             let wait = self.changed.notified();
             tokio::pin!(wait);
             wait.as_mut().enable();
-            let sleep = {
-                let mut st = self.state.lock();
-                match self.make_room(&mut st, size) {
-                    Some(sleep) => {
-                        st.in_use = st.in_use.plus(size);
-                        Some(sleep)
-                    }
-                    None => None,
+            {
+                let mut in_use = self.in_use.lock();
+                if in_use.plus(size).within(node) {
+                    *in_use = in_use.plus(size);
+                    return Ok(Reservation { pool: Arc::downgrade(self), size });
                 }
-            };
-            if let Some(sleep) = sleep {
-                self.put_to_sleep(sleep);
-                return Ok(Reservation { pool: Arc::downgrade(self), size });
             }
-            let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
+            wait.await;
         }
     }
 
-    /// Run `job` in a runner for `key`, its output into `tail`.
-    pub async fn run(self: &Arc<Self>, key: &Key, tree: &Tree<'_>, job: &PoolJob, tail: Arc<Mutex<Tail>>) -> PoolRun {
+    /// Run `job` for check `key.check` on `tree`: warm on the blessed state when the tree is the
+    /// repo's own, else cold. `branch` is the repo's default branch.
+    pub async fn run(self: &Arc<Self>, key: &Key, tree: &Tree<'_>, branch: &str, job: &Job, fresh: bool, tail: Arc<Mutex<Tail>>) -> PoolRun {
         let begun = Instant::now();
-        // The slot is held under a guard until it's given back: a run dropped anywhere below (a
-        // merge queue's timeout) still stops its job and frees the slot.
-        let mut held = match self.lease(key, job.size, &job.check, &tree.cs).await {
-            Ok(l) => l,
-            Err(e) => return PoolRun::failed(Ended::Error(format!("{e:#}")), begun.elapsed()),
-        };
-        let (runner, slot, warmth) = {
-            let l = held.lease.as_ref().expect("held");
-            (l.runner.clone(), l.slot, l.warmth)
+        let failed = |c: Couldnt, queued: Duration, sync: Duration| PoolRun { end: End::Couldnt(c), warmth: None, queued, sync, run: Duration::ZERO };
+        let _room = match self.reserve(job.size).await {
+            Ok(r) => r,
+            Err(c) => return failed(c, begun.elapsed(), Duration::ZERO),
         };
         let queued = begun.elapsed();
-        let syncing = Instant::now();
-        let started = match self.backend.start(&runner, slot, tree, job).await {
-            Ok(s) => s,
-            Err(e) => {
-                // A runner that can't take a tree, or isn't there: the job runs again alone.
-                let after = self.backend.release(&runner, slot).await;
-                self.lost(&runner);
-                self.give_back(held.take(), None);
-                self.counts.add(LOST, 1);
-                let why = if after.gone { "its runner went away".to_string() } else { format!("its runner couldn't start it: {e:#}") };
-                return PoolRun { ended: Ended::Lost(why), warmth: Some(warmth), synced: None, queued, sync: syncing.elapsed(), run: Duration::ZERO };
-            }
+        let preparing = Instant::now();
+        if let Err(c) = self.backend.ensure_image(&job.image).await {
+            return failed(c, queued, preparing.elapsed());
+        }
+        let src = Src::of(tree);
+        let warm = match self.warm(key, tree, branch, fresh).await {
+            Ok(w) => w,
+            Err(e) => return failed(Couldnt::roll(format!("{e:#}")), queued, preparing.elapsed()),
         };
-        let sync = syncing.elapsed();
-        let synced = started.synced;
-        self.counts.add(match synced.kind {
-            SyncKind::Delta => DELTA,
-            SyncKind::Full => FULL,
-            SyncKind::Fresh => FRESH,
-        }, 1);
-        self.counts.add(FILES, synced.files);
-        let running = Instant::now();
-        let mut output = started.output;
-        let follow = async {
-            while let Some(b) = output.recv().await {
-                tail.lock().push(&b);
+        match warm {
+            Ok((generation, delta)) => {
+                let head_then = tree.code.store.get_ref(tree.repo, branch).ok().flatten();
+                let id = new_id();
+                let (out, files) = layers::tar_pipe();
+                let (sent, made) = tokio::join!(layers::send_files(src, &delta.files, out), self.backend.new_upper(&id, files, &delta.whiteouts.iter().cloned().collect::<Vec<_>>()));
+                if let Err(e) = made.and(sent) {
+                    self.drop_upper(&id);
+                    return failed(Couldnt::roll(format!("writing the changeset: {e:#}")), queued, preparing.elapsed());
+                }
+                self.counts.add(WARM, 1);
+                self.counts.add(FILES, delta.len());
+                let sync = preparing.elapsed();
+                let f = self.backend.run(job, Fs::Layered { run: &id, lowers: generation.layers() }, tail).await;
+                let passed = matches!(f.end, End::Exited(0));
+                if passed && tree.stage == Stage::Landing {
+                    self.offer(key, Candidate { run: id, from: generation, store: tree.code.store.clone(), repo: tree.repo.to_string(), branch: branch.to_string(), cs: tree.cs, head_then, at: Instant::now() });
+                } else {
+                    self.drop_upper(&id);
+                }
+                PoolRun { end: f.end, warmth: Some(Warmth::Warm { files: delta.len() }), queued, sync: sync + f.prepare, run: f.run }
             }
-        };
-        let timed_out = tokio::time::timeout(job.timeout, follow).await.is_err();
-        let mut stopped = true;
-        if timed_out {
-            stopped = self.backend.stop(&runner, slot).await;
-            // Its processes are gone: the rest of its output is whatever was buffered.
-            let _ = tokio::time::timeout(Duration::from_secs(30), async {
-                while let Some(b) = output.recv().await {
-                    tail.lock().push(&b);
+            Err(why) => {
+                self.counts.add(COLD, 1);
+                if why == Cold::Fallback {
+                    self.counts.add(FALLBACK, 1);
+                }
+                let mut whole = Layer::default();
+                if let Err(e) = layers::base(src).map(|l| whole = l) {
+                    return failed(Couldnt::roll(format!("reading the tree: {e:#}")), queued, preparing.elapsed());
+                }
+                let (out, files) = layers::tar_pipe();
+                let (_, f) = tokio::join!(layers::send_files(src, &whole.files, out), self.backend.run(job, Fs::Copied(files), tail));
+                PoolRun { end: f.end, warmth: Some(Warmth::Cold(why)), queued, sync: preparing.elapsed().saturating_sub(f.run), run: f.run }
+            }
+        }
+    }
+
+    /// The generation a run of `tree` starts on and what to write over it, or why it's cold.
+    #[allow(clippy::type_complexity)]
+    async fn warm(self: &Arc<Self>, key: &Key, tree: &Tree<'_>, branch: &str, fresh: bool) -> anyhow::Result<Result<(Arc<Generation>, Layer), Cold>> {
+        if !tree.trusted {
+            return Ok(Err(Cold::Untrusted));
+        }
+        if fresh {
+            return Ok(Err(Cold::Fresh));
+        }
+        let backend = self.backend.clone();
+        let layered = *self
+            .layered
+            .get_or_init(|| async move {
+                match backend.ready().await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!(backend = backend.name(), error = %format!("{e:#}"), "roll CI: layered volumes don't work on this node; every check runs cold");
+                        false
+                    }
                 }
             })
             .await;
+        if !layered {
+            return Ok(Err(Cold::Fallback));
         }
-        let exit = match tokio::time::timeout(Duration::from_secs(60), started.exit).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => Err(anyhow::anyhow!("{e}")),
-            Err(_) => Err(anyhow::anyhow!("its end wasn't reported")),
-        };
-        let run = running.elapsed();
-        let at = Some((tree.cs, job.check.clone()));
-        self.ended(held.lease.as_mut().expect("held"), &at);
-        // Every job, passed or not: what the runner holds now is looked at from outside the job
-        // before its result counts.
-        let looking = Instant::now();
-        let after = self.backend.release(&runner, slot).await;
-        self.counts.add(CHECKS, 1);
-        self.counts.add(CHECK_US, looking.elapsed().as_micros() as u64);
-        // The job took down what supervised it, a timeout's kill wasn't confirmed, something
-        // escaped into the runner, or the runner went: it's not reused, and what ran in it runs
-        // again alone.
-        let abnormal = !stopped || (!timed_out && exit.as_ref().is_ok_and(|e| !e.clean));
-        let why = if after.gone {
-            Some("its runner went away")
-        } else if after.stray {
-            Some("its runner was left running a process outside any job")
-        } else if abnormal && !timed_out {
-            Some("it ended what supervised it in its runner")
-        } else {
-            None
-        };
-        if after.stray {
-            self.drop_stage(key);
-        } else if after.gone || abnormal {
-            self.lost(&runner);
+        let slot = self.slot(key);
+        *slot.used.lock() = Some(Instant::now());
+        // A candidate whose tree is the head now goes first: this run starts on it.
+        if slot.candidate.lock().is_some() {
+            self.try_promote(key).await;
         }
-        self.give_back(held.take(), at);
-        self.check_disk(&runner);
-        let done = |ended| PoolRun { ended, warmth: Some(warmth), synced: Some(synced), queued, sync, run };
-        if timed_out {
-            return done(Ended::TimedOut);
+        let src = Src::of(tree);
+        let head = || tree.code.store.get_ref(tree.repo, branch);
+        let mut generation = slot.current.lock().clone();
+        if generation.is_none() {
+            let _busy = slot.busy.lock().await;
+            generation = slot.current.lock().clone();
+            if generation.is_none() {
+                let Some(h) = head()? else { return Ok(Err(Cold::NoHead)) };
+                generation = Some(self.base(key, &slot, tree, h).await?);
+            }
         }
-        let failed = exit.as_ref().is_ok_and(|e| e.code != 0);
-        let why = why.or(match (&exit, after.limit) {
-            // The runner hit its memory or process limit while it ran: maybe a neighbour's doing.
-            (Ok(_), Some(true)) if failed => Some("its runner hit its memory or process limit"),
-            // Can't tell: a SIGKILL may have been the kernel's.
-            (Ok(e), None) if e.code == 137 => Some("it was killed, maybe for its runner's memory"),
-            _ => None,
-        });
-        if let Some(why) = why {
-            self.counts.add(LOST, 1);
-            return done(Ended::Lost(why.into()));
+        let mut generation = generation.expect("made above");
+        if layers::ignores_changed(src, &generation.head)? {
+            // The head moved past a `.gitignore` change: its outputs are another set, so the
+            // state starts again from the head's tree.
+            let Some(h) = head()? else { return Ok(Err(Cold::NoHead)) };
+            let at_head = Src { cs: h, ..src };
+            if h != generation.head && layers::ignores_changed(at_head, &generation.head)? {
+                let _busy = slot.busy.lock().await;
+                let now = slot.current.lock().clone();
+                generation = match now {
+                    Some(g) if g.head == h => g,
+                    _ => self.base(key, &slot, tree, h).await?,
+                };
+            }
+            if layers::ignores_changed(src, &generation.head)? {
+                return Ok(Err(Cold::Ignores));
+            }
         }
-        match exit {
-            Ok(e) => done(Ended::Exited(e.code)),
-            Err(e) => done(Ended::Error(format!("{e:#}"))),
+        if generation.layers.len() > self.backend.max_lowers() {
+            self.flatten_later(key);
+            return Ok(Err(Cold::Deep));
         }
+        let delta = layers::delta(src, &generation.head)?;
+        Ok(Ok((generation, delta)))
     }
 
-    /// Past its disk bound (`PoolConfig::disk_mb`), at most every few minutes a runner: its least
-    /// recently used idle slots are emptied, then its cache, and it's logged.
-    fn check_disk(self: &Arc<Self>, runner: &str) {
-        let due = {
-            let mut st = self.state.lock();
-            match st.runners.iter_mut().find(|r| r.name == runner) {
-                Some(r) if r.measured.is_none_or(|m| m.elapsed() >= DISK_EVERY) => {
-                    r.measured = Some(Instant::now());
-                    true
-                }
-                _ => false,
-            }
-        };
-        if !due {
+    /// A new blessed state for `key` from `head`'s tree alone. The caller holds the slot.
+    async fn base(self: &Arc<Self>, key: &Key, slot: &Slot, tree: &Tree<'_>, head: ChangesetId) -> anyhow::Result<Arc<Generation>> {
+        let src = Src { store: &tree.code.store, repo: tree.repo, cs: head };
+        let whole = layers::base(src)?;
+        let id = new_id();
+        let (out, files) = layers::tar_pipe();
+        let (sent, put) = tokio::join!(layers::send_files(src, &whole.files, out), self.backend.put_layer(&id, files, &[]));
+        if let Err(e) = put.and(sent) {
+            self.backend.drop_layer(&id).await;
+            return Err(e.context("writing the blessed state"));
+        }
+        let g = Arc::new(Generation { head, layers: vec![self.layer(id)] });
+        *slot.current.lock() = Some(g.clone());
+        self.counts.add(BASED, 1);
+        self.write_record();
+        let _ = key;
+        Ok(g)
+    }
+
+    fn drop_upper(self: &Arc<Self>, run: &str) {
+        let (b, run) = (self.backend.clone(), run.to_string());
+        self.spawn(async move { b.drop_upper(&run).await });
+    }
+
+    /// A passing run of a landed tree: promoted once the tree is the default head (now, or when
+    /// the lander gets there), if nothing moved the blessed state meanwhile.
+    fn offer(self: &Arc<Self>, key: &Key, c: Candidate) {
+        let slot = self.slot(key);
+        if let Some(old) = slot.candidate.lock().replace(c) {
+            self.counts.add(PASSED_OVER, 1);
+            self.drop_upper(&old.run);
+        }
+        let (pool, key) = (self.clone(), key.clone());
+        self.spawn(async move { pool.try_promote(&key).await });
+    }
+
+    /// Promote `key`'s candidate if its tree is the default head, or let it go if it never will
+    /// be (the head moved elsewhere, the blessed state moved, it waited too long, the last
+    /// promotion was too recent).
+    async fn try_promote(self: &Arc<Self>, key: &Key) {
+        let slot = self.slot(key);
+        let _busy = slot.busy.lock().await;
+        let Some(c) = slot.candidate.lock().take() else { return };
+        let head = c.store.get_ref(&c.repo, &c.branch).ok().flatten();
+        let current = slot.current.lock().clone();
+        let moved = !current.as_ref().is_some_and(|g| Arc::ptr_eq(g, &c.from));
+        let too_soon = slot.promoted.lock().is_some_and(|t| t.elapsed() < self.config.promote_every);
+        if head != Some(c.cs) && head == c.head_then && !moved && c.at.elapsed() < HOLD {
+            // Not the head yet, and nothing else landed: the lander may still get there.
+            *slot.candidate.lock() = Some(c);
             return;
         }
-        let (pool, runner) = (self.clone(), runner.to_string());
-        tokio::spawn(async move {
-            let Some(u) = pool.backend.usage(&runner).await else { return };
-            let limit = pool.config.disk_mb << 20;
-            let mut total: u64 = u.slots.iter().map(|(_, b)| b).sum::<u64>() + u.cache;
-            if total <= limit {
-                return;
-            }
-            // Idle slots, least recently used first.
-            let idle: Vec<usize> = {
-                let st = pool.state.lock();
-                let Some(r) = st.runners.iter().find(|r| r.name == runner) else { return };
-                let mut v: Vec<(usize, Instant)> = r.slots.iter().enumerate().filter(|(_, s)| !s.busy).map(|(i, s)| (i, s.used)).collect();
-                v.sort_by_key(|(_, t)| *t);
-                v.into_iter().map(|(i, _)| i).collect()
-            };
-            for i in idle {
-                if total <= limit {
-                    break;
+        if head != Some(c.cs) || moved || too_soon {
+            self.counts.add(PASSED_OVER, 1);
+            self.backend.drop_upper(&c.run).await;
+            return;
+        }
+        match self.promote(&c).await {
+            Ok(g) => {
+                let deep = g.layers.len() > self.config.max_layers.min(self.backend.max_lowers().saturating_sub(2));
+                *slot.current.lock() = Some(g);
+                *slot.promoted.lock() = Some(Instant::now());
+                self.counts.add(PROMOTED, 1);
+                self.write_record();
+                if deep {
+                    self.flatten_later(key);
                 }
-                let Some(b) = u.slots.iter().find(|(s, _)| *s == i).map(|(_, b)| *b) else { continue };
-                if !pool.take_idle(&runner, i) {
-                    continue;
-                }
-                pool.backend.evict(&runner, i).await;
-                pool.free_slot(&runner, i);
-                total = total.saturating_sub(b);
-                tracing::info!(runner, slot = i, mib = b >> 20, "a runner's disk passed its bound: emptied its least recently used slot");
             }
-            if total > limit && pool.key_idle(&runner) {
-                pool.backend.clear_cache(&runner).await;
-                tracing::info!(runner, mib = u.cache >> 20, "a runner's disk passed its bound: emptied its cache");
+            Err(e) => {
+                tracing::warn!(repo = %c.repo, check = %key.check, error = %format!("{e:#}"), "roll CI: a passing run of the head wasn't promoted");
+                self.counts.add(PASSED_OVER, 1);
+                self.backend.drop_upper(&c.run).await;
+            }
+        }
+    }
+
+    /// The candidate's writable layer and a fixup over it, on top of the generation it ran on.
+    async fn promote(&self, c: &Candidate) -> anyhow::Result<Arc<Generation>> {
+        let src = Src { store: &c.store, repo: &c.repo, cs: c.cs };
+        let upper = self.backend.list_upper(&c.run).await?;
+        let dirs = layers::fixup_dirs(src, &upper)?;
+        let merged = if dirs.is_empty() { Vec::new() } else { self.backend.list_merged(&c.run, &dirs).await? };
+        let fix = layers::fixup(src, &upper, &merged).await?;
+        let (kept, fixed) = (new_id(), new_id());
+        self.backend.keep_upper(&c.run, &kept).await?;
+        let kept = self.layer(kept);
+        let (out, files) = layers::tar_pipe();
+        let (sent, put) = tokio::join!(layers::send_files(src, &fix.files, out), self.backend.put_layer(&fixed, files, &fix.whiteouts.iter().cloned().collect::<Vec<_>>()));
+        if let Err(e) = put.and(sent) {
+            self.backend.drop_layer(&fixed).await;
+            return Err(e.context("writing the fixup"));
+        }
+        let mut layers = c.from.layers.clone();
+        layers.extend([kept, self.layer(fixed)]);
+        Ok(Arc::new(Generation { head: c.cs, layers }))
+    }
+
+    fn flatten_later(self: &Arc<Self>, key: &Key) {
+        let (pool, key) = (self.clone(), key.clone());
+        self.spawn(async move {
+            if let Err(e) = pool.flatten(&key).await {
+                tracing::warn!(check = %key.check, error = %format!("{e:#}"), "roll CI: flattening a blessed state failed");
             }
         });
     }
 
-    /// Take an idle slot for eviction (busy until [`Pool::free_slot`]).
-    fn take_idle(&self, runner: &str, slot: usize) -> bool {
-        let mut st = self.state.lock();
-        match st.runners.iter_mut().find(|r| r.name == runner).and_then(|r| r.slots.get_mut(slot)) {
-            Some(s) if !s.busy => {
-                s.busy = true;
-                true
-            }
-            _ => false,
+    /// Replace `key`'s generation with one layer of what it shows, unless it moved meanwhile.
+    pub async fn flatten(self: &Arc<Self>, key: &Key) -> anyhow::Result<()> {
+        let slot = self.slot(key);
+        let _busy = slot.busy.lock().await;
+        let Some(g) = slot.current.lock().clone() else { return Ok(()) };
+        if g.layers.len() < 2 {
+            return Ok(());
+        }
+        let id = new_id();
+        if let Err(e) = self.backend.flatten(&g.layers(), &id).await {
+            self.backend.drop_layer(&id).await;
+            return Err(e);
+        }
+        let flat = Arc::new(Generation { head: g.head, layers: vec![self.layer(id)] });
+        *slot.current.lock() = Some(flat);
+        self.counts.add(FLATTENED, 1);
+        self.write_record();
+        Ok(())
+    }
+
+    /// Remove the layers nothing holds any more.
+    async fn collect(&self) {
+        let dead = std::mem::take(&mut *self.graveyard.lock());
+        for id in dead.into_iter().filter(|id| !id.is_empty()) {
+            self.backend.drop_layer(&id).await;
+            self.counts.add(COLLECTED, 1);
         }
     }
 
-    fn free_slot(&self, runner: &str, slot: usize) {
-        {
-            let mut st = self.state.lock();
-            if let Some(s) = st.runners.iter_mut().find(|r| r.name == runner).and_then(|r| r.slots.get_mut(slot)) {
-                *s = Slot::default();
-            }
+    /// Candidates whose tree became the head; keys unused past `keep`; layers to collect.
+    async fn tick(self: &Arc<Self>) {
+        let keys: Vec<Key> = self.slots.lock().iter().filter(|(_, s)| s.candidate.lock().is_some()).map(|(k, _)| k.clone()).collect();
+        for k in keys {
+            self.try_promote(&k).await;
         }
-        self.changed.notify_waiters();
+        let keep = self.config.keep;
+        let stale: Vec<Key> = self.slots.lock().iter().filter(|(_, s)| s.used.lock().is_some_and(|t| t.elapsed() > keep) && s.candidate.lock().is_none()).map(|(k, _)| k.clone()).collect();
+        if !stale.is_empty() {
+            let mut slots = self.slots.lock();
+            for k in stale {
+                slots.remove(&k);
+            }
+            drop(slots);
+            self.write_record();
+        }
+        self.collect().await;
     }
 
-    /// Nothing runs in any runner sharing `runner`'s cache (its repo and stage).
-    fn key_idle(&self, runner: &str) -> bool {
-        let st = self.state.lock();
-        let Some(k) = st.runners.iter().find(|r| r.name == runner).map(|r| (r.key.repo.clone(), r.key.stage)) else { return false };
-        st.runners.iter().filter(|r| r.key.repo == k.0 && r.key.stage == k.1).all(|r| r.jobs() == 0)
-    }
-
-    /// A slot for a job, held until it's given back (or its run is dropped).
-    async fn lease(self: &Arc<Self>, key: &Key, need: Size, check: &str, cs: &ChangesetId) -> anyhow::Result<Held> {
-        let biggest = self.config.runner.max(need).min(self.config.node);
-        anyhow::ensure!(need.within(biggest), "it asks for more than this node runs at once ({} CPUs, {} MiB)", self.config.node.cpus(), self.config.node.memory_mb);
-        loop {
-            let wait = self.changed.notified();
-            tokio::pin!(wait);
-            wait.as_mut().enable();
-            let (step, sleep, remove) = {
-                let mut st = self.state.lock();
-                self.step(&mut st, key, need, check, cs)
-            };
-            self.put_to_sleep(sleep);
-            for name in remove {
-                self.counts.add(REMOVED, 1);
-                let backend = self.backend.clone();
-                tokio::spawn(async move { backend.remove(&name).await });
-            }
-            let hold = |l: Lease| Held { pool: self.clone(), lease: Some(l) };
-            match step {
-                Step::Ready(l) => {
-                    self.counts.add(WARM, 1);
-                    return Ok(hold(l));
-                }
-                Step::Pending(l) => {
-                    let name = l.runner.clone();
-                    let mut h = hold(l);
-                    if self.wait_awake(&name).await {
-                        return Ok(h);
-                    }
-                    h.lease = None;
-                    anyhow::bail!("its runner didn't start");
-                }
-                Step::Wake(l) => {
-                    let name = l.runner.clone();
-                    let mut h = hold(l);
-                    // Spawned: a runner started for a job its caller dropped still ends up
-                    // awake or forgotten.
-                    let (pool, n) = (self.clone(), name.clone());
-                    let r = tokio::spawn(async move {
-                        let r = pool.backend.wake(&n).await;
-                        pool.started(&n, r.is_ok());
-                        r
-                    })
-                    .await?;
-                    if let Err(e) = r {
-                        h.lease = None;
-                        anyhow::bail!("waking its runner: {e:#}");
-                    }
-                    self.counts.add(WOKEN, 1);
-                    return Ok(h);
-                }
-                Step::Create(l, key, size) => {
-                    let name = l.runner.clone();
-                    let mut h = hold(l);
-                    let (pool, n) = (self.clone(), name.clone());
-                    let r = tokio::spawn(async move {
-                        let r = pool.backend.create(&n, &key, size).await;
-                        if r.is_err() {
-                            // Whatever it made of it.
-                            pool.backend.remove(&n).await;
-                        }
-                        pool.started(&n, r.is_ok());
-                        r
-                    })
-                    .await?;
-                    if let Err(e) = r {
-                        h.lease = None;
-                        anyhow::bail!("starting a runner: {e:#}");
-                    }
-                    self.counts.add(CREATED, 1);
-                    return Ok(h);
-                }
-                Step::Wait => {
-                    let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
-                }
-            }
+    /// Past the disk bound: the least recently used key's state goes (one per look).
+    async fn check_disk(self: &Arc<Self>) {
+        let Some(used) = self.backend.usage_mb().await else { return };
+        if used <= self.config.disk_mb {
+            return;
+        }
+        let lru = self.slots.lock().iter().filter(|(_, s)| s.current.lock().is_some()).min_by_key(|(_, s)| *s.used.lock()).map(|(k, _)| k.clone());
+        if let Some(k) = lru {
+            tracing::info!(used_mb = used, bound_mb = self.config.disk_mb, check = %k.check, "roll CI: over the disk bound; removing a blessed state");
+            self.slots.lock().remove(&k);
+            self.write_record();
+            self.collect().await;
         }
     }
 
-    /// One look at the pool for a job: where it goes, which idle runners sleep and which asleep
-    /// ones go to make room.
-    fn step(&self, st: &mut State, key: &Key, need: Size, check: &str, cs: &ChangesetId) -> (Step, Vec<String>, Vec<String>) {
-        let max = self.config.slots;
-        let take = |r: &mut Runner, slot: usize, warmth: Warmth| {
-            if slot == r.slots.len() {
-                r.slots.push(Slot::default());
-            }
-            r.slots[slot].busy = true;
-            r.used = r.used.plus(need);
-            r.last_used = Instant::now();
-            Lease { runner: r.name.clone(), slot, need, warmth }
+    fn write_record(&self) {
+        let Some(path) = &self.record else { return };
+        let list: Vec<Recorded> = self
+            .slots
+            .lock()
+            .iter()
+            .filter_map(|(k, s)| s.current.lock().as_ref().map(|g| Recorded { key: k.clone(), head: code_control::cs_id(&g.head), layers: g.layers() }))
+            .collect();
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(path.parent().unwrap_or(path))?;
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, serde_json::to_vec(&list).unwrap_or_default())?;
+            std::fs::rename(&tmp, path)
         };
-        // A runner of the key, running or starting, with room: the best slot, then the most
-        // recently used runner.
-        let mut best: Option<(usize, Pick)> = None;
-        for (i, r) in st.runners.iter().enumerate() {
-            if r.key != *key || r.phase == Phase::Asleep || !r.used.plus(need).within(r.size) {
-                continue;
-            }
-            let Some(pick) = r.pick_slot(check, cs, max) else { continue };
-            if best.is_none_or(|(b, bp)| pick < bp || (pick == bp && st.runners[b].last_used < r.last_used)) {
-                best = Some((i, pick));
-            }
+        if let Err(e) = write() {
+            tracing::warn!(error = %e, "roll CI: couldn't record the blessed states");
         }
-        if let Some((i, pick)) = best {
-            let slot = match pick {
-                Pick::Wait => return (Step::Wait, vec![], vec![]),
-                Pick::Same(s) | Pick::Check(s) | Pick::Cs(s) | Pick::Any(s) | Pick::New(s) => s,
-            };
-            let r = &mut st.runners[i];
-            return match r.phase {
-                Phase::Starting => (Step::Pending(take(r, slot, Warmth::Cold)), vec![], vec![]),
-                _ => (Step::Ready(take(r, slot, Warmth::Warm)), vec![], vec![]),
-            };
-        }
-        // An asleep one: woken, if the node has room for it.
-        let asleep = st.runners.iter().enumerate().filter(|(_, r)| r.key == *key && r.phase == Phase::Asleep && need.within(r.size)).max_by_key(|(_, r)| r.last_used).map(|(i, _)| i);
-        if let Some(i) = asleep {
-            let size = st.runners[i].size;
-            let Some(sleep) = self.make_room(st, size) else { return (Step::Wait, vec![], vec![]) };
-            st.in_use = st.in_use.plus(size);
-            let r = &mut st.runners[i];
-            r.phase = Phase::Starting;
-            let slot = match r.pick_slot(check, cs, max) {
-                Some(Pick::Same(s) | Pick::Check(s) | Pick::Cs(s) | Pick::Any(s) | Pick::New(s)) => s,
-                _ => 0,
-            };
-            return (Step::Wake(take(r, slot, Warmth::Woken)), sleep, vec![]);
-        }
-        // A new one.
-        let size = self.config.runner.max(need).min(self.config.node);
-        let Some(sleep) = self.make_room(st, size) else { return (Step::Wait, vec![], vec![]) };
-        let mut remove = Vec::new();
-        while st.runners.len() >= self.config.runners {
-            // Too many kept: the least recently used asleep one goes.
-            let Some(i) = st.runners.iter().enumerate().filter(|(_, r)| r.phase == Phase::Asleep || sleep.contains(&r.name)).min_by_key(|(_, r)| r.last_used).map(|(i, _)| i) else { break };
-            remove.push(st.runners.remove(i).name);
-        }
-        let sleep: Vec<String> = sleep.into_iter().filter(|n| !remove.contains(n)).collect();
-        st.in_use = st.in_use.plus(size);
-        let now = Instant::now();
-        let name = format!("roll-runner-{}", crate::docker::random_suffix());
-        st.runners.push(Runner { name, key: key.clone(), size, used: Size::default(), phase: Phase::Starting, slots: Vec::new(), last_used: now, asleep: now, measured: None });
-        let r = st.runners.last_mut().expect("just pushed");
-        let lease = take(r, 0, Warmth::Cold);
-        (Step::Create(lease, key.clone(), size), sleep, remove)
-    }
-
-    /// Make room on the node for `size` by putting idle runners to sleep, least recently used
-    /// first: the runners to sleep (already counted out), or `None` when even that isn't enough
-    /// (nothing changes then).
-    fn make_room(&self, st: &mut State, size: Size) -> Option<Vec<String>> {
-        if st.in_use.plus(size).within(self.config.node) {
-            return Some(Vec::new());
-        }
-        let mut idle: Vec<usize> = (0..st.runners.len()).filter(|&i| st.runners[i].phase == Phase::Awake && st.runners[i].jobs() == 0).collect();
-        idle.sort_by_key(|&i| st.runners[i].last_used);
-        let mut freed = Size::default();
-        let mut chosen = Vec::new();
-        for i in idle {
-            if st.in_use.minus(freed).plus(size).within(self.config.node) {
-                break;
-            }
-            freed = freed.plus(st.runners[i].size);
-            chosen.push(i);
-        }
-        if !st.in_use.minus(freed).plus(size).within(self.config.node) {
-            return None;
-        }
-        let now = Instant::now();
-        let mut names = Vec::new();
-        for i in chosen {
-            let r = &mut st.runners[i];
-            r.phase = Phase::Asleep;
-            r.asleep = now;
-            names.push(r.name.clone());
-        }
-        st.in_use = st.in_use.minus(freed);
-        Some(names)
-    }
-
-    fn put_to_sleep(&self, names: Vec<String>) {
-        for name in names {
-            self.counts.add(SLEPT, 1);
-            let backend = self.backend.clone();
-            tokio::spawn(async move {
-                if let Err(e) = backend.sleep(&name).await {
-                    tracing::debug!(runner = %name, error = %format!("{e:#}"), "putting a runner to sleep");
-                }
-            });
-        }
-    }
-
-    /// A runner that was starting is up (or failed to start, and is forgotten).
-    fn started(&self, name: &str, ok: bool) {
-        {
-            let mut st = self.state.lock();
-            if let Some(i) = st.runners.iter().position(|r| r.name == name) {
-                if ok {
-                    st.runners[i].phase = Phase::Awake;
-                } else {
-                    let r = st.runners.remove(i);
-                    st.in_use = st.in_use.minus(r.size);
-                }
-            }
-        }
-        self.changed.notify_waiters();
-    }
-
-    /// Wait for a starting runner: whether it came up.
-    async fn wait_awake(&self, name: &str) -> bool {
-        loop {
-            let wait = self.changed.notified();
-            tokio::pin!(wait);
-            wait.as_mut().enable();
-            match self.state.lock().runners.iter().find(|r| r.name == name).map(|r| r.phase) {
-                Some(Phase::Awake) => return true,
-                Some(Phase::Starting) => {}
-                _ => return false,
-            }
-            let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
-        }
-    }
-
-    /// A runner that died, ran out of memory or couldn't take a tree: forgotten and removed;
-    /// jobs still in it end as lost when they notice.
-    fn lost(&self, name: &str) {
-        let removed = {
-            let mut st = self.state.lock();
-            match st.runners.iter().position(|r| r.name == name) {
-                Some(i) => {
-                    let r = st.runners.remove(i);
-                    if r.phase != Phase::Asleep {
-                        st.in_use = st.in_use.minus(r.size);
-                    }
-                    true
-                }
-                None => false,
-            }
-        };
-        if removed {
-            self.counts.add(REMOVED, 1);
-            let (backend, name) = (self.backend.clone(), name.to_string());
-            tokio::spawn(async move { backend.remove(&name).await });
-            self.changed.notify_waiters();
-        }
-    }
-
-    /// A job ended: what it asked for is free now; its slot stays taken (scanned) until it's
-    /// given back.
-    fn ended(&self, lease: &mut Lease, at: &Option<(ChangesetId, String)>) {
-        {
-            let mut st = self.state.lock();
-            if let Some(r) = st.runners.iter_mut().find(|r| r.name == lease.runner) {
-                r.used = r.used.minus(lease.need);
-                if let Some(s) = r.slots.get_mut(lease.slot) {
-                    s.releasing = true;
-                    if let Some((cs, check)) = at {
-                        (s.cs, s.check) = (Some(*cs), Some(check.clone()));
-                    }
-                }
-            }
-        }
-        lease.need = Size::default();
-        self.changed.notify_waiters();
-    }
-
-    /// A job's slot back, with the changeset and check it ran (`None`: its tree is unknown).
-    fn give_back(&self, lease: Lease, at: Option<(ChangesetId, String)>) {
-        {
-            let mut st = self.state.lock();
-            if let Some(r) = st.runners.iter_mut().find(|r| r.name == lease.runner) {
-                r.used = r.used.minus(lease.need);
-                r.last_used = Instant::now();
-                if let Some(s) = r.slots.get_mut(lease.slot) {
-                    s.busy = false;
-                    s.releasing = false;
-                    s.used = Instant::now();
-                    match at {
-                        Some((cs, check)) => (s.cs, s.check) = (Some(cs), Some(check)),
-                        None => s.cs = None,
-                    }
-                }
-            }
-        }
-        self.changed.notify_waiters();
     }
 
     fn reserved_back(&self, size: Size) {
         {
-            let mut st = self.state.lock();
-            st.in_use = st.in_use.minus(size);
+            let mut in_use = self.in_use.lock();
+            *in_use = in_use.minus(size);
         }
         self.changed.notify_waiters();
     }
-
-    /// Sleep idle runners past the idle window, remove asleep ones past the keep window.
-    fn tidy(&self) {
-        let now = Instant::now();
-        let (sleep, remove) = {
-            let mut st = self.state.lock();
-            let mut sleep = Vec::new();
-            let mut freed = Size::default();
-            for r in st.runners.iter_mut().filter(|r| r.phase == Phase::Awake && r.jobs() == 0 && now.duration_since(r.last_used) >= self.config.idle) {
-                r.phase = Phase::Asleep;
-                r.asleep = now;
-                freed = freed.plus(r.size);
-                sleep.push(r.name.clone());
-            }
-            st.in_use = st.in_use.minus(freed);
-            let keep = self.config.keep;
-            let (gone, kept): (Vec<Runner>, Vec<Runner>) = std::mem::take(&mut st.runners).into_iter().partition(|r| r.phase == Phase::Asleep && now.duration_since(r.asleep) >= keep && !sleep.contains(&r.name));
-            st.runners = kept;
-            (sleep, gone.into_iter().map(|r| r.name).collect::<Vec<_>>())
-        };
-        self.put_to_sleep(sleep);
-        for name in remove {
-            self.counts.add(REMOVED, 1);
-            let backend = self.backend.clone();
-            tokio::spawn(async move { backend.remove(&name).await });
-        }
-    }
 }
 
-async fn reap(pool: Weak<Pool>) {
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Recorded {
+    key: Key,
+    head: String,
+    layers: Vec<String>,
+}
+
+fn new_id() -> String {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).expect("random bytes");
+    hex::encode(b)
+}
+
+async fn tend(pool: Weak<Pool>) {
+    let mut disk = Instant::now();
     loop {
-        let every = match pool.upgrade() {
-            Some(p) => (p.config.idle / 4).clamp(Duration::from_millis(200), Duration::from_secs(30)),
-            None => return,
-        };
-        tokio::time::sleep(every).await;
-        match pool.upgrade() {
-            Some(p) => p.tidy(),
-            None => return,
+        tokio::time::sleep(TICK).await;
+        let Some(p) = pool.upgrade() else { return };
+        p.tick().await;
+        if disk.elapsed() >= DISK_EVERY {
+            disk = Instant::now();
+            p.check_disk().await;
         }
     }
 }
 
-/// A leased slot, handed back however its run ends: a run whose caller gave up on it (the merge
-/// queue's timeout drops it) has its job stopped and its slot back, its tree unknown.
-struct Held {
-    pool: Arc<Pool>,
-    lease: Option<Lease>,
-}
-
-impl Held {
-    fn take(&mut self) -> Lease {
-        self.lease.take().expect("a lease is taken once")
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        let Some(l) = self.lease.take() else { return };
-        let pool = self.pool.clone();
-        if let Ok(h) = tokio::runtime::Handle::try_current() {
-            h.spawn(async move {
-                // A stop that isn't confirmed loses the runner, as on the normal path.
-                let stopped = pool.backend.stop(&l.runner, l.slot).await;
-                let after = pool.backend.release(&l.runner, l.slot).await;
-                let key = pool.state.lock().runners.iter().find(|r| r.name == l.runner).map(|r| r.key.clone());
-                match key {
-                    Some(k) if after.stray => pool.drop_stage(&k),
-                    _ if after.gone || after.stray || !stopped => pool.lost(&l.runner),
-                    _ => {}
-                }
-                pool.give_back(l, None);
-            });
-        }
-    }
-}
-
-/// Node room for a single-use container ([`Pool::reserve`]), given back when dropped.
+/// Node room for a run ([`Pool::reserve`]), given back when dropped.
 pub struct Reservation {
     pool: Weak<Pool>,
     size: Size,
