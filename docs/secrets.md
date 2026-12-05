@@ -810,6 +810,15 @@ minutes to 12 hours, within the role's own maximum). The role trusts roll one of
   AWS until it expires, the TTL plus five minutes at most. To cut every session at once, revoke the
   role's older sessions in IAM. A session can't be renewed: resolve again for a new one.
 - A role keys still link to can't be deleted (409 `in_use`); deleting the project deletes its roles.
+- **A new ARN or trust** (`PATCH …/aws-roles/{id}`) is proved as a new role's is, and is the role
+  registered again: the caller becomes its maker (`created_by`; the audit row names both, and a
+  workload identity's login is a 400), so everything that acts through it (links, syncs, public
+  certificates, IAM users, Cognito rotators) does so at their rights from then on. A rename keeps the
+  maker.
+- **It stays in its account while keys depend on it.** An IAM user's keys and a Cognito client's
+  secrets are deleted through the role, so while one is linked or a retired one waits out its grace,
+  a new ARN in another AWS account is refused (409 `in_use`, naming them): AWS there wouldn't find
+  them, and they'd count as deleted while they stay live. A new ARN in the same account is fine.
 
 **IAM users' access keys**, rotated by roll as Infisical's AWS IAM rotation does, for what can't
 use a role's sessions (a vendor that takes only a key pair, an old CI). A project registers an IAM
@@ -825,7 +834,10 @@ by the project's ExternalId), whose policy allows `iam:ListAccessKeys`, `iam:Cre
   naming both): one may be in use (a key of the customer's, the previous one still in its grace,
   another environment's). Rotating twice within one grace period is refused the same way.
 - A user keys still link to, or with a retired key still to delete, can't be deleted, nor a role
-  that users act as.
+  that users act as. Nor can it move to a role in another AWS account (409 `in_use`): its keys are
+  deleted where they were made.
+- Its keys are made and deleted as the role, so they rotate only while whoever registered the role
+  may still manage the project, as well as whoever registered the user.
 
 ## Where it runs
 
@@ -7855,12 +7867,13 @@ approval). A request:
   principal with `admin`). An approver named by role, `role:admin`, is anyone with that role **or a
   higher one** (an owner is above an admin, so `role:admin` counts owners; `role:owner` is owners
   alone);
-- **mails each person who may approve it** when it opens, and again when it's reopened after a
-  reject: the people named, those with a named role or higher, or (no approvers named) the
+- **mails each person who may approve it** when it opens (every kind: a change, an environment's
+  delete, a leak's rotation), and again when it's reopened after a reject: the people named, those with a named role or higher, or (no approvers named) the
   project's admins and owners; never its author, at most 20, once per request and person each time,
   queued in the request's own transaction and sent by the notifications worker through the
   person's own account address (as an elevation mails its approvers). The mail names the keys, the
-  environment, the folder and the request's message, with a link to it, never a value. No
+  environment, the folder and the request's message, with a link to it, never a value (a delete
+  names the environment; a rotation, the key that leaked). No
   preference turns it off (none exists); tokens and identities aren't mailed. A request shows
   `waiting_on_you` to a caller who may approve a gate that still needs approvals and hasn't
   approved it yet (the dashboard's list marks it "waiting on you");
@@ -7931,7 +7944,9 @@ reviewer needs `admin` on each folder the request changes (a folder's own admin 
 folder's requests), and a review counts only for the gates whose scope its reviewer is admin of:
 an admin of `/payments` approves for `/payments`' gate, never for a protected environment's own
 (`gates` on each review); applying checks the gates in the applying transaction, and a bypass of gates
-that aren't met is audited. Backups carry folder policies, and a restore sets them last. Only who
+that aren't met is audited. Backups carry folder policies, and each environment's protection with
+its `approval_ttl_days` and `bypass` list (a backup from before them restores the defaults: 7 days,
+the standing admins), and a restore sets them last. Only who
 may change what is per folder: reading (untrusted readers, exposure in health) stays the
 environment's.
 
@@ -8547,11 +8562,11 @@ isn't in the workspace is 404.
 | `GET /aws-roles` | | `AwsRole[]` (`read` on the project) |
 | `POST /aws-roles` | `{name, role_arn}` | 201 `AwsRole` after assuming it (admin; 400 when its trust policy doesn't pin `sts:ExternalId`) |
 | `DELETE /aws-roles/{id}` | | 204 (admin; 409 `in_use` while a key links to it) |
-| `PATCH /aws-roles/{id}` | `{name?, role_arn?, trust?}` | `AwsRole` (admin; a new ARN or trust is proved as a new role's is, before anything changes; 409 `in_use` switching a role IAM users rotate through away from `external_id`; leases already issued run out) |
+| `PATCH /aws-roles/{id}` | `{name?, role_arn?, trust?}` | `AwsRole` (admin; a new ARN or trust is proved as a new role's is, before anything changes, and makes the caller the role's `created_by` (the audit row names both; a workload identity's login is a 400); a name change keeps the maker; 409 `in_use` switching a role IAM users rotate through away from `external_id`, or to an ARN in another account while an IAM user's keys or a Cognito client's secrets made through it are linked or wait to be deleted; leases already issued run out) |
 | `GET /aws-users` | | `AwsUser[]` (`read` on the project) |
 | `POST /aws-users` | `{name, role, user}` | 201 `AwsUser` (`admin`; lists the user's keys as the role first: 400 with AWS's code) |
 | `DELETE /aws-users/{id}` | | 204; 409 while a key links to it or a retired key waits (`admin`) |
-| `PATCH /aws-users/{id}` | `{name?, role?}` | `AwsUser` (admin; another ExternalId role of the project, proved by listing the user's keys through it; keys already issued keep working) |
+| `PATCH /aws-users/{id}` | `{name?, role?}` | `AwsUser` (admin; another ExternalId role of the project, proved by listing the user's keys through it; keys already issued keep working; 409 `in_use` for a role in another account while a key is linked or a retired one waits to be deleted) |
 | `GET /rotations` | | `Rotation[]`: every managed credential the caller may read (environment, keys, resource, `rotate_days`, `rotate_window`, `issued_at`, `next_due`: with a window, its next opening once due, `last_error`) |
 | `GET /rotators` | | `Rotator[]` (`read` on the project) |
 | `POST /rotators` | `{name, url}` | 201 `Rotator & {secret}` (`admin`; the signing secret shown once) |

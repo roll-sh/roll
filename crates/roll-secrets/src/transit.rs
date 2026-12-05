@@ -568,8 +568,8 @@ impl Secrets {
 }
 
 /// A key in a backup (backup.rs): its versions' bytes, in an archive sealed to its taker's key, so
-/// a restore opens what it encrypted.
-#[derive(Debug, Serialize, Deserialize)]
+/// a restore opens what it encrypted. Its `Debug` names versions, never their bytes.
+#[derive(Serialize, Deserialize)]
 pub struct ArchivedKey {
     pub name: String,
     pub min_decrypt_version: u32,
@@ -581,6 +581,18 @@ pub struct ArchivedKey {
     /// Versions brought from outside (Vault's or not).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub imported: Vec<u32>,
+}
+
+impl std::fmt::Debug for ArchivedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArchivedKey")
+            .field("name", &self.name)
+            .field("min_decrypt_version", &self.min_decrypt_version)
+            .field("versions", &self.versions.iter().map(|(v, _, at)| (v, "[redacted]", at)).collect::<Vec<_>>())
+            .field("vault", &self.vault)
+            .field("imported", &self.imported)
+            .finish()
+    }
 }
 
 impl Secrets {

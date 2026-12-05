@@ -549,7 +549,7 @@ export function EnvironmentPanel({ service, env, runner, onDeleted }: { service:
             <div className="rise rounded-lg border border-line bg-bg px-3 py-2">
               <p className="text-[11px] text-subtle">The hook's URL, shown once (only its hash is kept):</p>
               <div className="mt-1 flex items-center gap-1">
-                <code className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{hook}</code>
+                <code className="min-w-0 flex-1 break-all font-mono text-[11.5px]">{hook}</code>
                 <CopyButton id="hook-url" text={hook} copied={copied} onCopy={copy} />
               </div>
             </div>
@@ -692,7 +692,7 @@ export function EnvironmentPanel({ service, env, runner, onDeleted }: { service:
             <div className="rise rounded-lg border border-line bg-bg px-3 py-2">
               <p className="text-[11px] text-subtle">The private link, shown once (only its hash is kept):</p>
               <div className="mt-1 flex items-center gap-1">
-                <code className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{link}</code>
+                <code className="min-w-0 flex-1 break-all font-mono text-[11.5px]">{link}</code>
                 <CopyButton id="access-link" text={link} copied={copied} onCopy={copy} />
               </div>
             </div>

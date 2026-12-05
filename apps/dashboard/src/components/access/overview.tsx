@@ -759,7 +759,7 @@ export function GrantRow({ g, refresh, linked = true, kindLabel }: { g: Grant; r
       {secret && (
         <div className="rise mt-3 ml-6 space-y-1.5">
           <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-3 py-2">
-            <code className="min-w-0 flex-1 truncate font-mono text-[12px]">{secret}</code>
+            <code className="min-w-0 flex-1 break-all font-mono text-[12px]">{secret}</code>
             <CopyButton id={`rotated-${g.id}`} text={secret} copied={copied} onCopy={copy} />
           </div>
           <p className="text-[12px] text-subtle">

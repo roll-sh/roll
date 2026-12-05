@@ -850,7 +850,7 @@ function Bypass({ projectId }: { projectId: string }) {
     <Field group label="Automation" note={`End-to-end tests in CI send this secret as the ${header} header to open private previews. Keep it in your CI's secrets.`}>
       {state?.secret ? (
         <span className="flex items-center gap-2">
-          <code className={`${field} flex h-8 min-w-0 flex-1 items-center truncate font-mono text-[12px]`}>{state.secret}</code>
+          <code className={`${field} flex h-8 min-w-0 flex-1 items-center break-all font-mono text-[12px]`}>{state.secret}</code>
           <button
             type="button"
             className={btn}

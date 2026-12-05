@@ -8,7 +8,7 @@ import type { Runner } from "./shared";
 const api = vi.hoisted(() => ({ privateNetwork: vi.fn(), setPrivateNetwork: vi.fn(), deletePrivateNetwork: vi.fn() }));
 vi.mock("@/lib/apps-api", async (orig) => ({ ...(await orig<typeof import("@/lib/apps-api")>()), appsApi: api }));
 
-const runner: Runner = { busy: null, error: null, failed: null, setError: () => {}, run: async (_k, fn) => fn() } as Runner;
+const runner: Runner = { busy: null, error: null, failed: null, setError: () => {}, moved: null, setMoved: () => {}, run: async (_k, fn) => fn() } as Runner;
 
 describe("PrivateNetworkPanel", () => {
   it("refuses what the API would (a value for the secret, a route past the tunnel) and saves what it takes", async () => {
