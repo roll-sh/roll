@@ -147,6 +147,42 @@ fn names_env(g: &roll_auth::Grant, project: &str, slug: &str) -> BTreeSet<String
         .collect()
 }
 
+impl Secrets {
+    /// What names environment `slug` of `project` by its slug, so follows the name rather than the
+    /// environment: members' and groups' roles limited to it (roll-workspace), tokens whose rules
+    /// name it and reach here (roll-access, judged as reach judges them), and identities. Those
+    /// live in other stores, which a rename can't rewrite in its own transaction, so a rename
+    /// refuses while any names either slug, unless it's confirmed ([`Secrets::update_environment`]).
+    /// Names and ids only, for a standing admin.
+    pub(crate) fn named_by(&self, project: &str, slug: &str) -> Result<Vec<String>> {
+        let mut out = vec![];
+        let names = |e: &Option<Vec<String>>| e.as_ref().is_some_and(|e| e.iter().any(|e| e == slug));
+        for m in self.candidates(project)?.into_iter().filter(|m| names(&m.environments)) {
+            out.push(format!("{}'s role ({slug})", m.handle));
+        }
+        let groups = match self.workspace.project_groups(roll_workspace::Scope::All, project) {
+            Ok(g) => g,
+            Err(roll_workspace::Error::NotFound(_)) => vec![],
+            Err(e) => return Err(Error::Internal(e.to_string())),
+        };
+        for g in groups.into_iter().filter(|g| names(&g.environments)) {
+            out.push(format!("group {}'s role ({slug})", g.name));
+        }
+        for g in self.tokens_naming(project)? {
+            if names_env(&g, project, slug).iter().any(|p| !self.token_actions(&g, project, slug, p).is_empty()) {
+                out.push(format!("token {} ({}, {slug})", g.name, g.id));
+            }
+        }
+        let identities: Vec<(String, Option<String>)> = self.db.read(|c| c.query("SELECT name, environments FROM identities WHERE project_id = ? ORDER BY name", [project], |r| Ok((r.get(0)?, r.get(1)?))))?;
+        for (name, environments) in identities {
+            if environments.is_some_and(|e| crate::from_json::<Vec<String>>(&e).iter().any(|e| e == slug)) {
+                out.push(format!("identity {name} ({slug})"));
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// The 409 before a delete that needs a confirm: what's protected, what breaks, and the window.
 pub(crate) fn refusal(env: &EnvRow, breaks: &[Break], days: u32) -> String {
     const SHOWN: usize = 5;
