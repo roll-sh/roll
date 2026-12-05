@@ -33,6 +33,23 @@ function walk(n: ts.Node, visit: (n: ts.Node) => void) {
   ts.forEachChild(n, (c) => walk(c, visit));
 }
 
+const srcRoot = fileURLToPath(new URL("..", import.meta.url));
+function* sources(dir: string): Generator<string> {
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const q = join(dir, e.name);
+    if (e.isDirectory()) yield* sources(q);
+    else if (/\.tsx?$/.test(e.name) && !/\.test\.tsx?$/.test(e.name)) yield q;
+  }
+}
+
+it("copies go through lib/clipboard, so they work over plain http and a value is cleared after", () => {
+  const direct = [...sources(srcRoot)]
+    .map((p) => relative(srcRoot, p))
+    .filter((rel) => rel !== join("lib", "clipboard.ts") && !rel.startsWith("test/"))
+    .filter((rel) => /navigator\.clipboard\b/.test(readFileSync(join(srcRoot, rel), "utf8")));
+  expect(direct, "copy with copyPlain (text) or copySecret (a value) from @/lib/clipboard").toEqual([]);
+});
+
 it("asks in roll's own dialog, never the browser's confirm(), alert() or prompt()", () => {
   const found: string[] = [];
   for (const f of files) {

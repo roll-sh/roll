@@ -1,6 +1,7 @@
 import { Check, Copy } from "lucide-react";
 import { Fragment, useState, type ReactNode } from "react";
 import type { Lang, Snippet } from "@/lib/marketing-connect";
+import { copyPlain } from "@/lib/clipboard";
 
 const KEYWORDS = /\b(import|from|export|const|await|async|with|as|new|return|print)\b/;
 /** A comment to the end of the line, a quoted string, or a keyword. Everything else is plain. */
@@ -46,10 +47,10 @@ export function CodePanel({ snippets, className }: { snippets: Snippet[]; classN
   if (!s) return null;
   const lines = s.code.split("\n");
   const copy = () => {
-    void navigator.clipboard?.writeText(s.code).then(() => {
+    void copyPlain(s.code).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
-    });
+    }, () => {});
   };
   return (
     <div className={`overflow-hidden rounded-2xl border border-line bg-panel ${className ?? ""}`}>

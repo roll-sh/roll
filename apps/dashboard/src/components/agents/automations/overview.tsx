@@ -21,6 +21,7 @@ import { useStepSummary } from "./builder";
 import { SheetHeader, useSheet } from "./sheet";
 import { inTime, QuietButton, RunDot, stepIcon, Tile, triggerIcon, useAutomations, WeekStrip } from "./shared";
 import { Connecting } from "@/components/ui";
+import { copyPlain } from "@/lib/clipboard";
 
 const RECENT = 5;
 
@@ -59,7 +60,7 @@ export function Overview({ id, list }: { id: string; list?: AutomationsView["lis
               trigger={<MoreHorizontal className="size-4" />}
               items={[
                 { label: "Duplicate", icon: <Copy />, onSelect: () => void actions.duplicate() },
-                { label: "Copy link", icon: <Link2 />, onSelect: () => void navigator.clipboard?.writeText(`${window.location.origin}${window.location.pathname}${window.location.search}#agents/automations/${x.id}`) },
+                { label: "Copy link", icon: <Link2 />, onSelect: () => void copyPlain(`${window.location.origin}${window.location.pathname}${window.location.search}#agents/automations/${x.id}`).catch(() => {}) },
                 { label: "Delete", icon: <Trash2 />, danger: true, confirm: `Delete ${x.name}?`, onSelect: () => void actions.remove(() => sheet?.back()) },
               ]}
             />

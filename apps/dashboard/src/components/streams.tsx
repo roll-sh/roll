@@ -21,6 +21,7 @@ import { AppShell } from "./app-shell";
 import { Connecting, Offline as SharedOffline, pressable } from "./ui";
 import { useMarkActions } from "./mark-state";
 import { confirmAction } from "@/components/confirm-dialog";
+import { copyPlain } from "@/lib/clipboard";
 
 const POLL_MS = 2500;
 const TAIL_ROWS = 40;
@@ -37,7 +38,7 @@ type Run = (key: string, fn: () => Promise<unknown>) => Promise<void>;
 function useCopy() {
   const [copied, setCopied] = useState<string | null>(null);
   const copy = (key: string, text: string) => {
-    navigator.clipboard?.writeText(text);
+    copyPlain(text).catch(() => {});
     setCopied(key);
     setTimeout(() => setCopied((c) => (c === key ? null : c)), 1200);
   };
