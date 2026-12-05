@@ -143,6 +143,7 @@ behave alike in these places:
   | Kubernetes operator | the chart's `roll.insecureHttp=true`, or `ROLL_INSECURE_HTTP=1` in `deploy/operator.yaml` |
   | Secrets Store CSI provider | `-allow-http` (as before), which sets it |
   | AWS Lambda extension | `ROLL_INSECURE_HTTP=1` on the function |
+| GitHub Action (`sdk/github-action`) | `insecure-http: true`, or `ROLL_INSECURE_HTTP=1` in the step's `env` |
   | Terraform provider | `insecure_http = true`, or `ROLL_INSECURE_HTTP=1` |
   | Ansible (`roll.secrets`) | `insecure_http: true` on the lookup or the module, or `ROLL_INSECURE_HTTP=1` |
   | Sandboxes (roll code) | set by roll when the operator's API URL is `http://` |
@@ -154,7 +155,13 @@ behave alike in these places:
   kind only (never the URL's token or a value), so `except SecretsError: use_cached()` holds in an
   outage. A read (a GET) that got no answer or a 5xx is tried again `retries` times (2 by default,
   0 for none; Go's `Retries`: 0 is the default, negative none) after 250 ms and then 500 ms, with
-  jitter; never a write, and never a 4xx.
+  jitter; never a write, and never a 4xx. A 2xx whose body doesn't parse (a proxy's page, a body
+  cut short) is the client's error too, status 0 and the code `invalid`, with no cause: a JSON
+  parser's error can quote the body (Ruby's message, Python's `.doc`, V8's `SyntaxError`, a byte
+  or a number in Go's), so it's dropped, never wrapped.
+- **Leases.** `renew` (`Renew`, `RenewAsync`) pushes a dynamic credential's lease out; `revoke`
+  (`Revoke`, `RevokeAsync`) ends it now (`DELETE …/leases/{id}`), for a consumer that's done with
+  it before its TTL. The Lambda extension revokes its sandbox's leases at SHUTDOWN.
 - **Printed, a `Values` names its keys only.** Go's `String`/`GoString`/`Format`/`LogValue`,
   Python's `__repr__`, Java's `toString`, .NET's and Ruby's `inspect`, and TypeScript's
   `toString`, `toJSON` and `util.inspect` say `Values{keys: […], problems: n, leases: n}`, so a
@@ -407,8 +414,11 @@ ci --github owner/repo --for-env staging`) or `token`, and `environment`, and ne
 id-token: write`. A job using it: [GitHub Actions](secrets/platforms.md#github-actions).
 - The job logs in with its own OIDC token (audience: the API's URL), so no token sits in the
   repository's settings; `token` takes a roll token instead.
-- Every line of every value, the OIDC token and the roll token are masked (`::add-mask::`) before
-  anything else is printed. Values are exported to `GITHUB_ENV` (or, with `export: false`, the
+- Every value whole and each of its lines, the OIDC token and the roll token are masked
+  (`::add-mask::`) before anything else is printed, escaped as the runner decodes a workflow
+  command's data (`%`, CR and LF, as `@actions/core`'s `setSecret`), so a value holding `%25` is
+  masked as itself. A plain `http://` `api-url` to anything but loopback is refused unless
+  `insecure-http: true` ("Plain http:// stays on this machine"). Values are exported to `GITHUB_ENV` (or, with `export: false`, the
   step's outputs) inside a random heredoc delimiter no value contains, so a multi-line value
   (a PEM key) arrives whole and can't add variables of its own. A key that doesn't resolve fails
   the step, naming it.
@@ -543,7 +553,8 @@ lease (["Kubernetes service-account tokens"](#kubernetes-service-account-tokens)
 function's values on `127.0.0.1:2773` (`GET /secrets?env=&path=` as JSON, `GET /secrets/{KEY}` as
 text, each with `X-Roll-Token: $AWS_SESSION_TOKEN`), loads `ROLL_PREFETCH` folders before the first
 invocation, and keeps them `ROLL_CACHE_TTL` (300 s), then revalidates with a 304; a folder with a
-dynamic credential is kept only within its lease. It logs in as a workload identity with a JWT STS
+dynamic credential is kept only within its lease, read once for requests that ask for it at the
+same time (one credential), and its leases are revoked at SHUTDOWN. It logs in as a workload identity with a JWT STS
 signs for the function's own role (`GetWebIdentityToken`, IAM's outbound identity federation: the
 account's own issuer, `sub` the role's ARN), so neither the function nor its configuration holds a
 roll token; `ROLL_TOKEN` otherwise. Not yet run against a real account (its README, "Gaps").
@@ -1191,7 +1202,16 @@ environments and approvals"). Teams add, rename, reorder and delete their own en
 - **Slug**: 1–32 characters of `[a-z0-9-]`, not starting or ending with `-`, unique in the project.
   References, the CLI and the URLs use the slug. **Renaming** an environment's slug rewrites every
   reference to it in the project (`${staging.X}` becomes `${qa.X}`) in the same transaction, as one
-  change per environment that had a reference, so nothing breaks.
+  change per environment that had a reference, so nothing breaks. Rules name environments by slug
+  too (a member's or group's role limited to some environments, a token's rule, an identity), and
+  they live in roll-access and the workspace, which a rename can't rewrite in its transaction: a
+  rename onto `staging` would hand everything that names `staging` the renamed environment, and
+  one away from it leaves those rules for whatever takes the name next. So a rename is a standing
+  admin's own call, of both slugs, from their signed-in session or the operator's token (D16: an
+  elevated admin's session gets 403, any other token 403 `needs_session`), and it's refused (409
+  `confirm_required`, naming up to five of them) while anything names the old or the new slug,
+  until it's changed or the rename is confirmed with `?confirm=<new slug>`. A name, an expiry or a
+  max age is any admin's, as before.
 - **Name**: what the dashboard shows, 1–48 characters.
 - **Position**: the order of the dashboard's columns and of promotion (dev → staging → prod).
 - **Delete** of a standard environment keeps its folders, secrets, versions, changes and requests
@@ -5976,7 +5996,11 @@ there: the browser never holds the secret key.
 `roll secrets restore shop.backup --key roll-secrets-backup.key` opens it on the CLI's machine and
 loads it into the selected project, which must have no secrets yet (`POST …/restore` with the
 opened archive; admin, audited `project.restore`), on this server or another. Archives of version
-1 still restore.
+1 still restore. An archive that sets who must approve (a protected environment, its approvers and
+`bypass`, a folder's policy) or who may push past the leak hook (`breakglass`) decides for others,
+as setting each does: it takes a standing admin's signed-in session or the operator's token (an
+elevated admin's session 403, any other token 403 `needs_session`), asked before anything is
+written. One without them is any admin's.
 
 **A restore that stops part-way resumes.** Its first write checks the project is empty and marks it
 restoring that backup (`<its project>@<its time>`), in one transaction, so two restores can't both
@@ -7225,13 +7249,16 @@ other token, a person's own, `roll login`'s, an agent's MCP connection or a work
 secrets requests approve` prints it), so no agent approves what it holds a token for. **So does
 deciding who must approve, or skipping them**: changing an environment's protection, approvals,
 approvers or notify URL (`PUT …/policy`), a folder's policy (`PUT`/`DELETE …/folder-policies`),
-and applying or rolling back without approval (`bypass`). Each is a standing admin's own call
+and applying or rolling back without approval (`bypass`); and, by the same functions, a restore
+that carries any of them or a break-glass list, a break-glass list (`PATCH …/projects/{project}`)
+and renaming an environment (rules name it by slug). Each is a standing admin's own call
 (D16: a time-boxed elevation does the work, so an elevated admin can't drop production's approvals,
 write, and put them back) from their signed-in session or the operator's token: any other token
 gets 403 `needs_session` (from the gate for the policies, with `url`; from roll secrets for a
-bypass, its message naming the page), as does a call through roll's MCP server even on the
-person's own session (`bypass` isn't a tool's argument at all), and an elevated admin's session
-gets 403. The same
+bypass and the rest, which roll secrets asks in the functions that make each change, so every
+path to one asks it, its message naming the page), as does a call through roll's MCP server even
+on the person's own session for the policies (`bypass` isn't a tool's argument at all), and an
+elevated admin's session gets 403. The same
 goes for agents' requests: a request a person's MCP connection or
 token proposes is theirs, so **another person approves it**; the one who connected the agent can't
 (an admin can apply it with bypass, audited). There's no self-approval setting. Requests and
@@ -7447,8 +7474,10 @@ reach as the caller sees it (the list the confirmation showed), then:
   may do everything in-process: apps' services, roll code's checks, sandboxes and previews (an
   untrusted caller), other products' `roll://` references, workload identities' logins, share
   links and syncs (a sync made after the freeze pushes nothing: its pushes fail with `frozen`
-  until the freeze is lifted). Names and metadata stay readable. `DELETE …/reach/cut-off?path=` lifts it. A freeze is the
-  folder's, not the folders under it, as reach is.
+  until the freeze is lifted). Names and metadata stay readable. `DELETE …/reach/cut-off?path=` lifts it: a standing
+  admin's (D16), since lifting an incident's freeze lets every reader back in, and an elevated
+  admin may be whom the incident is about (cutting off stays open to an elevation: it only takes
+  access away). A freeze is the folder's, not the folders under it, as reach is.
 
 What's roll secrets' own (identities, shares, exports, syncs, the freeze) changes in one
 transaction; revocations happen outside it. One audit row (`reach.cut_off`) names what was cut and
@@ -7992,7 +8021,8 @@ its open decisions (docs/permissions.md, "Time-boxed elevation for people", has 
   requests count them.
 - **D15, admin accounts:** they may approve, as the operator anywhere.
 - **D16, what an elevation counts for:** doing the work only, never deciding for others (reviews,
-  accepts, `approve-run`, approvers, members, tokens, decoys).
+  accepts, `approve-run`, approvers, members, tokens, decoys, break-glass, an environment's
+  rename, a restore that sets any of those, lifting a freeze).
 - **D17, length:** 8 hours by default, at most a day.
 - **D19, who it reaches (decided 2026-12-03):** the person's sessions and `roll login`; their other
   tokens (CI tokens, agents' connections) act within their standing role. What roll secrets issues
@@ -8468,7 +8498,7 @@ isn't in the workspace is 404.
 | `GET /v1/secrets/health` | | `{ok, fips, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"pkcs11"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days) |
 | `GET`, `POST /v1/secrets/unseal` | `{share}` (`POST`) | `{sealed, have?, need?, error?}`: a sealed node's progress (public; see "Starting sealed"); 429 with `Retry-After` past the limits |
 | `GET` | | `{project, environments: Environment[], previews: number, history_days: number \| null, validity_checks: "on" \| "off", leaks: {rotate: "managed" \| "off"}, breakglass: string[], deletion: {window_days, holds: string \| null}}` (`deletion`: what deleting the workspace project takes with it, as its refusal says it, and how many days it stays recoverable; `leaks.rotate`: "When a value leaks") |
-| `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of a pusher's login through one hook's token, `alice@token:<id>` (taken once that token's hook has named a pusher), a bare `alice` (bound to the one scan-only token whose hook has named alice; 400 when none has, or several have), `token:<id>` and `*`; `[]` no one; the answer is the list as stored, and `breakglass_hooks: {"token:<id>": name}`, each bound scan-only token's name as roll-access has it now) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |
+| `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of a pusher's login through one hook's token, `alice@token:<id>` (taken once that token's hook has named a pusher), a bare `alice` (bound to the one scan-only token whose hook has named alice; 400 when none has, or several have), `token:<id>` and `*`; `[]` no one; a list that lets anyone past is a standing admin's signed-in session or the operator's (an elevation 403, any other token 403 `needs_session`), `[]` any admin's; the answer is the list as stored, and `breakglass_hooks: {"token:<id>": name}`, each bound scan-only token's name as roll-access has it now) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |
 | `GET /grid?path=` | | `Grid` |
 | `GET /environments` | | `Environment[]` in order |
 | `POST /environments` | `NewEnvironment` | 201 `Environment` |
@@ -8476,7 +8506,7 @@ isn't in the workspace is 404.
 | `PUT /environments/order` | `{order: slug[]}` | `Environment[]` |
 | `GET /environments/{env}` | | `Environment` |
 | `PUT /environments/{env}` | `Ensure` | 201 or 200 `{environment, created, change}` (409 `mismatch`; `branches` on a standard environment is a 400, an addition by anyone but roll previews or the operator a 403) |
-| `PATCH /environments/{env}` | `{slug?, name?, expires_at?, max_age_days?}` | `Environment` |
+| `PATCH /environments/{env}?confirm=` | `{slug?, name?, expires_at?, max_age_days?}` | `Environment` (`slug`: a standing admin's of both slugs, from their signed-in session or the operator: an elevation 403, any other token 403 `needs_session`; 409 `confirm_required` while a role, token or identity names either slug, unless `confirm` is the new slug) |
 | `DELETE /environments/{env}?confirm=` | | 204 for an ephemeral one; 200 `{environment, deleted_at, purge_at}` for a standard one, kept for the window; 202 `{request}` when its policy asks for approvals (409 `confirm_required`, naming what breaks, until `confirm` repeats the slug of a protected or referenced one) |
 | `GET /environments/{env}/deletion` | | `{environment, secrets, window_days, confirm, needs_request, approvals, breaks: {project?, environment, path, key?, via: "reference" \| "import" \| "service" \| "sandbox" \| "sync" \| "identity" \| "token", name?, id?}[]}` (`delete`; `name`: the service, sandbox, identity or token's, or a sync's `kind target`; an identity's or token's `name` and `id` only for a project admin) |
 | `POST /environments/{env}/recover` | | `{project, environment, recovered_at, rotated, rotation_failed: string[]}`: a deleted environment back within its window (`admin`; audited as `environment.recover`) |
@@ -8496,7 +8526,7 @@ isn't in the workspace is 404.
 | `GET /backup/schedule` | | `BackupSchedule` or null (admin): bucket, recipient, `every_hours`, `keep`, `next_at`, `last_at`, `last_key`, `last_error`, `created_by`, `registrations`, `paused_at`, `paused_why` |
 | `PUT /backup/schedule` | `{bucket, recipient, every_hours?, keep?}` | `BackupSchedule` (admin and reveal over the whole project; one of the project's roll buckets; the first backup at once; lifts a cut-off's pause) |
 | `DELETE /backup/schedule` | | 204 (admin; the backups made stay) |
-| `POST /restore` | `Archive` (an opened backup, version 1 or 2; a body up to 65 MiB) | `{environments, secrets, registrations, identities, syncs, resumed, warnings}` (admin; an empty project, or one a restore of the same backup stopped part-way in, which it finishes: `resumed`; identities disabled and syncs paused until an admin resumes them) |
+| `POST /restore` | `Archive` (an opened backup, version 1 or 2; a body up to 65 MiB) | `{environments, secrets, registrations, identities, syncs, resumed, warnings}` (admin; an archive with protection, folder policies or `breakglass` a standing admin's signed-in session or the operator: an elevation 403, any other token 403 `needs_session`; an empty project, or one a restore of the same backup stopped part-way in, which it finishes: `resumed`; identities disabled and syncs paused until an admin resumes them) |
 | `GET /suggestions` | | `Suggestion[]`: canvas resources linked nowhere yet, with their usual keys and where they'd go |
 | `GET /shared` | | `Import[]`: the folders other projects share with this one |
 | `PUT /environments/{env}/exports?path=` | `{project}[]` | `Export[]` (admin) |
@@ -8518,7 +8548,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/insights?path=` | | `Insights` (read) |
 | `GET /environments/{env}/reach?path=&key=` | | `Reach` (a project admin's): tokens and identities that reach it, syncs, live leases and attributed shares, projects it's shared with, folders that import it, readers in 30 days, `frozen` |
 | `POST /environments/{env}/reach/cut-off?path=&key=` | `{why, tokens?, identities?, leases?, placeholders?, shares?, syncs?, backups?, freeze?}` | `CutOff`: what was cut, what was left to the operator (`skipped`: tokens reaching beyond the project) and what failed, with why (a project admin's; idempotent) |
-| `DELETE /environments/{env}/reach/cut-off?path=` | | 204: the folder's freeze lifted (a project admin's; 404 when it isn't frozen) |
+| `DELETE /environments/{env}/reach/cut-off?path=` | | 204: the folder's freeze lifted (a project admin's by their standing role, never an elevation's: 403; 404 when it isn't frozen) |
 | `GET /environments/{env}/digest?path=&since=&wait=` | | `{digest}` (read: changes when the values would; a rule limited to some keys gets the digest of those keys alone, which no other key's write moves; a live link counts its value's keyed fingerprint as the product answers, read at most every 10 s, and at once when roll rotates it or the product's own password, reset or restore route changes it). With `since` (a digest the caller has) and `wait` (seconds, at most 25), a long poll: it answers as soon as the digest differs, else with the same one when `wait` runs out (at most 32 held per caller, an admin's session counting as its person and not as the one `operator`, and each login of a workload identity on its own; at most 512 per workload identity, so a fleet on one identity still holds its polls; and 4096 per node; past that it answers at once); `roll run --watch`, `roll secrets render --watch` and every runtime client's watch (TypeScript, Go, Python, Java, .NET and Ruby) use it (and roll apps' redeploys in process, through `SecretSource::wait_digest`: one held poll per environment), so a change to the project's own values reaches them in a second or two (a live link's product-side change, or another project's shared folder, within about 10 s) |
 | `POST /environments/{env}/resolve` | `{path?, consumer, seal_to?, seal_version?, untrusted?, dynamic?, codes?, placeholders?, placeholder_minutes?, maker?}` | `Values` or `{sealed, context, problems, leases, dynamic, linked, followed, placeholders}` (`placeholders: true`: each key bound to hosts is an `rlph_…` placeholder in `values`, named in `placeholders`, for 1 to 43,200 minutes (default 1,440); refused for a workload identity's login; `maker`: who made the consumer, who must reveal here; not a sensitive key's for a reader that couldn't read it unless its binding has `untrusted`; not a key holding a reference, which is left out as a problem; `dynamic: false`: a consumer that can't renew leases, such as a preview's service, gets no dynamic credential; those keys are left out, named in `dynamic`; a key linked to a resource the ephemeral environment branched is left out and named in `followed`, in the clear beside a sealed box: names only) |
 | `GET /environments/{env}/changes?before=&limit=` | | `Change[]` newest first (without the changes that only wrote another person's personal values; `keys` never counts those) |

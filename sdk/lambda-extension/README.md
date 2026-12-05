@@ -202,12 +202,15 @@ first.
   lease once, right after the read, to learn it. It then keeps the folder until a fifth of the
   first lease's life (at least a minute) is left, and never past the TTL. A lease that can't be
   renewed leaves the folder unkept. A lease that ends while the sandbox is frozen isn't renewed:
-  the next read gets a new lease.
+  the next read gets a new lease. Requests for a folder that arrive while it's being read share
+  that read, so a dynamic folder asked for twice at once issues one credential.
 - **A folder with a key that doesn't resolve** is never kept.
 
 Nothing is written to disk. A value never goes in a log or an error: the extension logs folders,
 keys, lease ids and roll's error messages only. The server binds 127.0.0.1 only. SHUTDOWN closes
-the server within Lambda's deadline.
+the server, then revokes every dynamic lease the sandbox was issued (`DELETE …/leases/{id}`), as
+Vault Agent's `revoke_on_shutdown` does, best effort within Lambda's deadline less 100 ms, logging
+each lease by its id. A lease it couldn't revoke ends at its TTL as before.
 
 ## Gaps
 
@@ -229,8 +232,8 @@ the server within Lambda's deadline.
 ## Tests
 
 The tests use the standard library, with a fake Extensions API, a fake rolld and a fake STS.
-They cover register → prefetch → INVOKE → SHUTDOWN, the token check, the TTL and its 304,
-dynamic credentials within their lease, and SigV4 against AWS's example. Run them with:
+They cover register → prefetch → INVOKE → SHUTDOWN (its leases revoked), the token check, the TTL
+and its 304, dynamic credentials within their lease, one read for concurrent requests, and SigV4 against AWS's example. Run them with:
 
 ```sh
 make test     # gofmt, go vet, go test -race

@@ -1517,7 +1517,9 @@ type Approval = {
 - A product's second pair of eyes is a person's too: a catalogue row marked `session_only` (roll
   secrets' change-request review, an environment's protection and approvers, a folder's policy) is
   decided only from a person's signed-in session. roll secrets asks the same of applying or rolling
-  back without approval (`bypass`, a body field, so it decides it itself). Every token
+  back without approval (`bypass`, a body field, so it decides it itself), and of a restore that
+  sets protection, folder policies or break-glass, a break-glass list and an environment's rename,
+  in the functions that make each change, so every path to one asks it. Every token
   (their own, `roll login`'s `rlo_…`, an agent's, a workload's) gets 403 `needs_session` with the
   dashboard page to do it in (`url`, which `roll` prints); the operator's token is unchanged. A call
   through roll's MCP server is refused too, even on the person's own session: an agent would be
@@ -1829,10 +1831,12 @@ not a second system:
   for a group the project gives a role, or one the admin naming it is in (D11's rule).
 - **It does the work, never decides for others (D16).** Rows marked standing in the catalogue
   (a change request's review, planting decoys, previews' accepts and `approve`, the elevation
-  policy, an environment's protection and approvers, a folder's policy) are decided by the
-  person's standing rules alone; roll secrets' bypass, `role:`
-  approvers and decoys ask `Grants::try_standing`; members, invites and groups are workspace rules,
-  which an elevation never has.
+  policy, an environment's protection and approvers, a folder's policy, lifting a folder's freeze)
+  are decided by the person's standing rules alone; roll secrets' bypass, `role:`
+  approvers and decoys ask `Grants::try_standing`, as do the changes it decides by their body (a
+  restore that sets protection, folder policies or break-glass, a break-glass list, an
+  environment's rename: rules name environments by slug); members, invites and groups are
+  workspace rules, which an elevation never has.
 - `GET /v1/access/elevations?project=&state=&mine=1` (their own, plus what they may decide; the
   operator every one), `GET …/{id}`, and `DELETE …/{id} {why?}` to end it early (its requester,
   with their session or a token: ending only narrows; anyone who may decide it; a standing admin of

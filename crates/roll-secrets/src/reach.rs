@@ -581,7 +581,7 @@ impl Secrets {
     /// Who might reach a project through a role: its members. Members v1.1's groups
     /// (`feature/members-groups`) add the people of the groups that hold a role here; their
     /// session grants already carry the group's rules, so only this list changes.
-    fn candidates(&self, project: &str) -> Result<Vec<roll_workspace::members::Member>> {
+    pub(crate) fn candidates(&self, project: &str) -> Result<Vec<roll_workspace::members::Member>> {
         match self.workspace.members(roll_workspace::Scope::All, project, false) {
             Ok(m) => Ok(m),
             // A project the workspace no longer has (its recovery window) has no members.

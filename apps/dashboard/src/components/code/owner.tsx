@@ -131,7 +131,7 @@ export function CodeOwner({ name }: { name: string }) {
           )}
         </Panel>
 
-        {manage && <HostConnections owner={owner.name} />}
+        {manage && <HostConnections owner={owner.name} repos={owner.repos} onMade={() => void refresh()} />}
         <ConnectAgent owner={owner.name} info={info} manage={manage} onTokensChanged={() => setTokensTick((n) => n + 1)} />
         {manage && <AccessTokens owner={owner.name} reload={tokensTick} />}
         <ReviewApps owner={owner.name} repos={owner.repos} manage={manage} busy={busy} run={run} />
