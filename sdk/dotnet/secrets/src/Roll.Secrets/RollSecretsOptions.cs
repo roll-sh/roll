@@ -42,7 +42,12 @@ public sealed class RollSecretsOptions
 
     /// <summary>
     /// The HTTP client requests go through (its own <c>Timeout</c> applies too: keep it over 55 s
-    /// for long polls). Null: one of the client's own.
+    /// for long polls). Null: one of the client's own, which never follows a redirect. roll never
+    /// redirects, and an HttpClient can't be changed from outside, so build yours on a handler with
+    /// <c>AllowAutoRedirect = false</c>: a 3xx is then a <see cref="RollSecretsException"/> with the
+    /// code <c>redirect</c>. An answer a following client got from where a redirect pointed is the
+    /// same error, never read, but the request (without <c>Authorization</c>; a 307's or 308's body
+    /// with it) has gone there.
     /// </summary>
     public HttpClient? HttpClient { get; set; }
 

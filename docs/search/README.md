@@ -1942,6 +1942,9 @@ differential suite against a real Elasticsearch (`crates/search-server/tests/dif
 and the client matrix (`tests/search/clients/run.sh`) run when present. CI:
 `.github/workflows/search.yml`, triggered from `ci.yml` when search code changes.
 
+[test-coverage.md](test-coverage.md) maps search's flows to the tests that guard them: every
+`/v1/search` route, MCP tool, `roll search` command and dashboard flow, with the gaps.
+
 ## Status
 
 Measured on the tree merged with `main` (2026-11-12), on ai-server (a shared 18-core host):
@@ -1991,9 +1994,14 @@ on the watchdog's machine, are folded in):
 - single sign-on's next slices: OIDC (the browser flow, for Kibana and Dashboards) and SAML;
 - item 16 (cold start at size): the lazy-sections build rerun under one load before deciding;
 - the review's other gaps, in its order: dashboard component tests and a search coverage map
-  (10); a path from roll streams into search (11); region, uptime and a status page (12); a
+  (10; in review: component tests of the flows that hold credentials or destroy data, and
+  [test-coverage.md](test-coverage.md) with its gaps; left: a browser-level run of the search
+  pages against a real rolld, as `scripts/agents-e2e.mjs` does for the agents, and the map's
+  dashboard gaps, Restore to a moment first); a path from roll streams into search (11); region, uptime and a status page (12); a
   version policy, with Elasticsearch 9.6 out (13); a cluster's metrics, slow logs and audit to
-  the outside (14); the cluster page's sixteen tabs (15);
+  the outside (14); the cluster page's sixteen tabs (15: in review, #1949, grouped as
+  Overview, Data, Search, Logs and Operate, the cluster's use ordering them: a `logs-*` data
+  stream, a search application or a crawler connector);
 - the review LOWs left open: #1299's L-3 and L-8, #1354's H2, a pattern in
   `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, #1551's
   LOW-5 (a drop recorded in the index's metadata), #1632's mapping cache rebuilt on every state

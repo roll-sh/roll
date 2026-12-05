@@ -249,8 +249,8 @@ func TestAMountGetsTheEnvironmentAsFiles(t *testing.T) {
 		t.Fatalf("node token: %+v %v", r, err)
 	}
 
-	// The pod logged in once for its three mounts (a rotation poll, a sibling with the same
-	// token); once its roll token is refused, the next mount logs in again and still works.
+	// The pod logged in once for its three mounts (a rotation poll, its other volumes); once its
+	// roll token is refused, the next mount logs in again and still works.
 	st.mu.Lock()
 	logins := st.logins
 	st.pod = "rlst_pod2"
@@ -390,5 +390,34 @@ func TestTheAPIIsHTTPSAndOneTheProviderServes(t *testing.T) {
 	}
 	if _, err := p.parse(map[string]string{"api": "https://api.roll.example/", "environment": "production"}); err != nil {
 		t.Fatalf("its own API: %v", err)
+	}
+}
+
+// A pod's token never follows a redirect: rolld behind a proxy that answers the login with a 308
+// to another host fails the mount, and that host gets nothing.
+func TestALoginNeverFollowsARedirect(t *testing.T) {
+	var got []string
+	var mu sync.Mutex
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		got = append(got, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization")+" "+string(b))
+		mu.Unlock()
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"token":"rlst_elsewhere","project":"prj_1"}`))
+	}))
+	t.Cleanup(elsewhere.Close)
+	roll := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL+r.URL.Path, http.StatusPermanentRedirect)
+	}))
+	t.Cleanup(roll.Close)
+	_, mount := driver(t, roll.URL)
+	if _, err := mount(context.Background(), &mountRequest{Attributes: attributes(roll.URL, nil)}); err == nil || !strings.Contains(err.Error(), "redirect is never followed") {
+		t.Fatalf("the mount: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 0 {
+		t.Fatalf("the redirect's target got %q", got)
 	}
 }

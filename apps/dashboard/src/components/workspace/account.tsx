@@ -1,7 +1,8 @@
 import { Check, ChevronsUpDown, FlaskConical, KeyRound, LogOut, Settings, UserRound, Users } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { codeApi, type Owner } from "@/lib/code-api";
+import type { Owner } from "@/lib/code-api";
+import { codeShell } from "@/lib/code-shell";
 import { signOut, useSession } from "@/lib/accounts-session";
 import { getToken, setToken } from "@/lib/code-token";
 import { Link } from "@/components/link";
@@ -53,7 +54,7 @@ export function AccountMenu() {
 
   useEffect(() => {
     if (!open || !(shown?.admin || (session.status === "signed_in" && session.user.admin)) || owners) return;
-    codeApi.owners().then(setOwners, () => setOwners([]));
+    codeShell.owners().then(setOwners, () => setOwners([]));
   }, [open, shown?.admin, session, owners]);
 
   if (shown === undefined && !user) return <div className="h-9" />;
