@@ -158,7 +158,7 @@ impl Store {
             let id = new_id("apr");
             let (state, wait) = if a.unconfirmed { ("unconfirmed", UNCONFIRMED_MS) } else { ("pending", ELEVATION_WAIT_MS) };
             c.execute(
-                &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, 'workspace', ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?)"),
+                &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, 'workspace', ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, NULL)"),
                 params![id, grant, a.handle, a.role, a.project, ELEVATE, ELEVATIONS_ROUTE, ELEVATIONS_ROUTE, a.summary, args, state, now, now + wait, format!("elevate:{id}"), a.environment, serde_json::to_string(&crate::decided::AskedBecause::only(crate::decided::AskKind::Elevation)).ok()],
             )?;
             Ok((id, true))

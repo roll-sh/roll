@@ -651,6 +651,10 @@ pub struct Approval {
     pub method: String,
     pub route: String,
     pub path: String,
+    /// The request's query string (without `?`), which the approval is bound to as its path is:
+    /// the approver sees it (`?force=true` changes what runs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
     pub summary: String,
     pub args: Value,
     pub tool: Option<String>,
@@ -726,6 +730,8 @@ pub struct Ask<'a> {
     pub method: &'a str,
     pub route: &'a str,
     pub path: &'a str,
+    /// The request's query string, when it had one ([`Approval::query`]).
+    pub query: Option<&'a str>,
     pub summary: String,
     pub args: Value,
     pub tool: Option<&'a str>,
@@ -1155,7 +1161,7 @@ pub(crate) fn name_rules(c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<(
 }
 
 const APPROVAL_COLUMNS: &str =
-    "id, grant_id, grant_name, product, action, resource, method, route, path, summary, args, tool, state, reason, created_at, decided_at, decided_by, expires_at, request_hash, environment, scope_path, scope_index, approved_by, also, scope_key, flow, fresh_factors, unusual, asked_because";
+    "id, grant_id, grant_name, product, action, resource, method, route, path, summary, args, tool, state, reason, created_at, decided_at, decided_by, expires_at, request_hash, environment, scope_path, scope_index, approved_by, also, scope_key, flow, fresh_factors, unusual, asked_because, query";
 
 fn approval_row(r: &code_sql::Row<'_>) -> code_sql::Result<Approval> {
     let args: Option<String> = r.get(10)?;
@@ -1191,6 +1197,7 @@ fn approval_row(r: &code_sql::Row<'_>) -> code_sql::Result<Approval> {
         fresh_factor_required: false,
         unusual: r.get(27)?,
         asked_because: r.get::<_, Option<String>>(28)?.and_then(|s| serde_json::from_str(&s).ok()),
+        query: r.get(29)?,
     })
 }
 
@@ -1317,7 +1324,8 @@ impl Store {
         // ...and why the flow guard asked, when it did (`flow`).
         // ...and the fresh factor each approver proved, by approver (`fresh_factors`).
         // ...and why it asked (`asked_because`, JSON).
-        for col in ["environment", "scope_path", "scope_index", "approved_by", "also", "scope_key", "flow", "fresh_factors", "asked_because"] {
+        // ...and the request's query string (`query`), which it was asked for too.
+        for col in ["environment", "scope_path", "scope_index", "approved_by", "also", "scope_key", "flow", "fresh_factors", "asked_because", "query"] {
             if !db.has_column("approvals", col)? {
                 db.add_column("approvals", col, "TEXT")?;
             }
@@ -3358,7 +3366,7 @@ fn insert_approval(c: &code_sql::Conn<'_>, id: &str, a: &Ask<'_>, now: i64) -> R
         return Err(Error::TooMany("this token has 50 approvals waiting: decide some first".into()));
     }
     c.execute(
-        &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?)"),
+        &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?, ?)"),
         params![
             id,
             a.grant.id,
@@ -3382,7 +3390,8 @@ fn insert_approval(c: &code_sql::Conn<'_>, id: &str, a: &Ask<'_>, now: i64) -> R
             a.scope_key,
             a.flow,
             a.unusual,
-            serde_json::to_string(&a.asked_because).ok()
+            serde_json::to_string(&a.asked_because).ok(),
+            a.query
         ],
     )?;
     Ok(())
