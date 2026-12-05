@@ -2063,6 +2063,41 @@ async fn a_stdio_server_is_pinned_shared_and_in_a_project() {
     assert_eq!(d.apps(Method::GET, &format!("/v1/apps/services?project={project}")).await.1.as_array().map_or(0, Vec::len), 0);
 }
 
+/// A project's admin registers a stdio server, and changes what it runs, by their own token as in
+/// their session: one rule with service upstreams, never more than the person may. A developer's
+/// token that may admin mcp is refused, since their session may not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_admin_registers_a_stdio_server_by_their_own_token() {
+    let d = Daemon::with_apps();
+    for user in ["usr_ada", "usr_dev"] {
+        d.people.add(user, false);
+    }
+    let project = d.workspace.create("usr_ada", "shop", "", None).unwrap().id;
+    d.join(&project, "usr_dev", "developer");
+    let rules = json!([{ "product": "mcp", "resources": "*", "actions": { "read": "allow", "admin": "allow" } }]);
+    let mut tokens = Vec::new();
+    for user in ["usr_ada", "usr_dev"] {
+        let (s, made, _) = d.person(user, Method::POST, "/v1/access/tokens", Some(json!({ "name": format!("{user}'s cli"), "rules": rules }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{made}");
+        tokens.push(made["token"].as_str().unwrap().to_string());
+    }
+    let (ada, dev) = (&tokens[0], &tokens[1]);
+    let server = |version: &str| json!({ "package": format!("npm:@acme/tracker-mcp@{version}") });
+    let (s, out) = d.http(dev, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "theirs", "stdio": server("1.4.2"), "project": project }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{out}");
+    let (s, up) = d.http(ada, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "stdio": server("1.4.2"), "project": project }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{up}");
+    let (id, service) = (up["id"].as_str().unwrap().to_string(), up["stdio"]["service"].as_str().unwrap().to_string());
+    d.deployed(&service, 1).await;
+    let (s, out) = d.http(dev, Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(json!({ "stdio": server("1.5.0") }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{out}");
+    let (s, patched) = d.http(ada, Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(json!({ "stdio": server("1.5.0") }))).await;
+    assert_eq!((s, &patched["stdio"]["package"]), (StatusCode::OK, &json!("npm:@acme/tracker-mcp@1.5.0")), "{patched}");
+    d.deployed(&service, 2).await;
+    let (_, list) = d.apps(Method::GET, &format!("/v1/apps/services?project={project}")).await;
+    assert_eq!(list.as_array().map_or(0, Vec::len), 1, "only ada's server was made: {list}");
+}
+
 /// The bearer a tenant's own MCP server on roll apps takes (its `MCP_TOKEN`), and the credential
 /// its upstream sends.
 const SERVICE_KEY: &str = "service-mcp-key-0123456789abcdef-0123";
