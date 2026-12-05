@@ -871,16 +871,6 @@ pub(crate) fn chrono_day(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn days_are_civil_dates() {
-        assert_eq!(super::chrono_day(0), "1970-01-01");
-        assert_eq!(super::chrono_day(1_869_609_600_000), "2029-03-31");
-        assert_eq!(super::chrono_day(951_782_400_000), "2000-02-29");
-    }
-}
-
 /// The secrets-last-read migration: each key's `last_read_at` from the reads the audit log holds
 /// for its own folder over the last [`UNREAD_DAYS`], as health counted them before the column.
 pub(crate) fn backfill_last_read(c: &code_sql::Conn<'_>) -> code_sql::Result<()> {
@@ -906,3 +896,14 @@ pub(crate) fn backfill_last_read(c: &code_sql::Conn<'_>) -> code_sql::Result<()>
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn days_are_civil_dates() {
+        assert_eq!(super::chrono_day(0), "1970-01-01");
+        assert_eq!(super::chrono_day(1_869_609_600_000), "2029-03-31");
+        assert_eq!(super::chrono_day(951_782_400_000), "2000-02-29");
+    }
+}
+
