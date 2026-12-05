@@ -206,6 +206,18 @@ type rollStatus struct {
 	// RestartError is why they weren't (kept apart from Error, so an unchanged Secret still
 	// costs one digest per pass while a restart waits).
 	RestartError string `json:"restartError,omitempty"`
+	// Conditions holds Ready (see ready).
+	Conditions []condition `json:"conditions,omitempty"`
+}
+
+// condition is a status condition, as metav1.Condition.
+type condition struct {
+	Type               string `json:"type"`
+	Status             string `json:"status"`
+	Reason             string `json:"reason"`
+	Message            string `json:"message"`
+	LastTransitionTime string `json:"lastTransitionTime"`
+	ObservedGeneration int64  `json:"observedGeneration,omitempty"`
 }
 
 type secretObj struct {
