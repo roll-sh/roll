@@ -164,6 +164,7 @@ PUT /v1/secrets/projects/{project}/environments/{env}/folder-policies          a
 PUT /v1/secrets/projects/{project}/environments/{env}/policy                   a person's call: an environment's protection and approvers
 DELETE /v1/secrets/projects/{project}/environments/{env}/reach/cut-off         a person's call (approving, accepting, cutting off)
 POST /v1/secrets/projects/{project}/environments/{env}/reach/cut-off           a person's call (approving, accepting, cutting off)
+POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/reopen    no tool yet (asking the reviewers again after a reject is the author's, from the request page or the CLI)
 POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/review    a person's call (reviewing what someone sent): only their signed-in session, every token gets needs_session
 GET /v1/secrets/projects/{project}/environments/{env}/requests/{id}/values     answers or sets a credential (a request's values)
 POST /v1/secrets/projects/{project}/environments/{env}/resolve                 answers or sets a credential (resolved values)
