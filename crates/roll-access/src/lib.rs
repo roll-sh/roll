@@ -871,6 +871,13 @@ impl Access {
             let project = self.upstream_home(&id).ok().flatten();
             return Resource { product: product.into(), id: Some(id), project, ..Default::default() };
         }
+        // An org (docs/orgs.md) by its id, its name or a name it had: it's in itself, as a project
+        // is, and its members' rules name it (`roll_auth::roles::ORG_PREFIX`). One that isn't
+        // there keeps the name the path gave it.
+        if kind == "org" {
+            let id = self.workspace.get().and_then(|w| w.org_id(id).ok().flatten()).unwrap_or_else(|| id.to_string());
+            return Resource { product: product.into(), id: Some(id.clone()), project: Some(id), ..Default::default() };
+        }
         let resolved = self.resolvers.resolve(kind, id);
         let id = resolved.as_ref().map_or_else(|| id.to_string(), |r| r.id.clone());
         // A workspace project (kind `project`) is in itself, and so is what a product keeps per

@@ -109,6 +109,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/search", get(search_documents))
         .route("/v1/code/documents/{id}", get(get_document))
         .route(&repo(""), get(get_repo).patch(update_repo).delete(delete_repo))
+        .route(&repo("/transfer"), post(transfer_repo))
         .route(&repo("/refs"), get(refs))
         .route(&repo("/landings"), get(landings))
         .route(&repo("/tree/{rev}"), get(tree_root))
@@ -385,6 +386,14 @@ async fn create_repo(State(code): S, caller: Caller, Body(b): Body) -> Result<(S
 
 async fn get_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Repo>> {
     let r = code.readable(&caller, &owner, &repo)?;
+    Ok(Json(code.repo_view(&r).await?))
+}
+
+/// `{owner}`: move the repo to another owner the caller manages (an org, docs/orgs.md).
+async fn transfer_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Body(b): Body) -> Result<Json<Repo>> {
+    // The caller is checked before the body, so a denial says nothing about the body.
+    let to = b.get("owner").and_then(Value::as_str).unwrap_or_default();
+    let r = code.transfer_repo(&caller, &owner, &repo, to)?;
     Ok(Json(code.repo_view(&r).await?))
 }
 

@@ -22,6 +22,10 @@ impl roll_workspace::People for People {
         let handle = user.strip_prefix("usr_")?;
         (handle != "gone").then(|| roll_workspace::Person { handle: handle.into(), email: Some(format!("{handle}@example.com")), admin: handle == "root" })
     }
+
+    fn user_by_handle(&self, handle: &str) -> Option<String> {
+        (handle != "gone").then(|| format!("usr_{handle}"))
+    }
 }
 
 impl Api {
@@ -743,6 +747,127 @@ async fn a_projects_events_are_for_whoever_sees_its_members() {
     assert!(!page.to_string().contains("rlv_"), "never a token: {page}");
     let (_, page) = api.call_as(Some("usr_ada"), Method::GET, &at("/events"), None).await;
     assert_eq!(sent(&page)["email"], "bob@example.com");
+}
+
+/// An org (docs/orgs.md): anyone signed in makes one and owns it; invites by handle or email are
+/// accepted by the invitee's session; an admin grants up to admin and never touches an owner; a
+/// member sees the org and its members (no addresses); the org always keeps an owner.
+#[tokio::test]
+async fn an_org_is_made_joined_and_left_and_always_keeps_an_owner() {
+    let api = Api::new();
+    let (ann, bob, cat) = (Some("usr_ann"), Some("usr_bob"), Some("usr_cat"));
+    let (s, org) = api.call_as(ann, Method::POST, "/v1/orgs", Some(json!({ "name": "Acme" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{org}");
+    let got = (org["name"].as_str(), org["role"].as_str(), org["kind"].as_str(), org["base_repo_permission"].as_str(), org["base_project_role"].as_str());
+    assert_eq!(got, (Some("acme"), Some("owner"), Some("org"), Some("read"), Some("viewer")));
+    assert!(org["id"].as_str().unwrap().starts_with("org_"));
+    let (s, _) = api.call_as(bob, Method::POST, "/v1/orgs", Some(json!({ "name": "acme" }))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = api.call_as(bob, Method::GET, "/v1/orgs/acme", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "a stranger doesn't see it");
+
+    // By handle: listed for bob, accepted by its id, and only by him.
+    let (s, inv) = api.call_as(ann, Method::POST, "/v1/orgs/acme/invites", Some(json!({ "handle": "bob", "role": "admin" }))).await;
+    assert_eq!((s, inv["handle"].as_str()), (StatusCode::CREATED, Some("bob")), "{inv}");
+    let (_, mine) = api.call_as(bob, Method::GET, "/v1/org-invites", None).await;
+    assert_eq!(mine[0]["org_name"], "acme");
+    let accept = format!("/v1/org-invites/{}/accept", inv["id"].as_str().unwrap());
+    let (s, _) = api.call_as(cat, Method::POST, &accept, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, m) = api.call_as(bob, Method::POST, &accept, None).await;
+    assert_eq!((s, m["role"].as_str()), (StatusCode::OK, Some("admin")), "{m}");
+
+    // Granting never reaches past the granter: an admin invites members and admins, not owners.
+    let (s, _) = api.call_as(bob, Method::POST, "/v1/orgs/acme/invites", Some(json!({ "email": "cat@example.com", "role": "owner" }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, inv) = api.call_as(bob, Method::POST, "/v1/orgs/acme/invites", Some(json!({ "email": "cat@example.com", "role": "member" }))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let token = inv["url"].as_str().unwrap().split("org_invite=").nth(1).unwrap().to_string();
+    let (s, _) = api.call_as(cat, Method::POST, &format!("/v1/org-invites/{token}/accept"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = api.call_as(cat, Method::PATCH, "/v1/orgs/acme", Some(json!({ "base_repo_permission": "write" }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a member changes nothing");
+    let (s, _) = api.call_as(bob, Method::PATCH, "/v1/orgs/acme/members/usr_ann", Some(json!({ "role": "member" }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "an admin can't demote an owner");
+    let (s, _) = api.call_as(bob, Method::DELETE, "/v1/orgs/acme/members/usr_ann", None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "nor remove one");
+    let (s, members) = api.call_as(cat, Method::GET, "/v1/orgs/acme/members", None).await;
+    assert_eq!((s, members.as_array().map(Vec::len)), (StatusCode::OK, Some(3)));
+    assert!(members[0]["email"].is_null(), "only admins see addresses");
+
+    // The last owner stays until there's another.
+    let (s, e) = api.call_as(ann, Method::DELETE, "/v1/orgs/acme/members/me", None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("last_owner")));
+    let (s, _) = api.call_as(ann, Method::PATCH, "/v1/orgs/acme/members/usr_bob", Some(json!({ "role": "owner" }))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = api.call_as(ann, Method::DELETE, "/v1/orgs/acme/members/me", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = api.call_as(ann, Method::GET, "/v1/orgs/acme", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "gone for whoever left");
+    let (s, _) = api.call_as(bob, Method::DELETE, "/v1/orgs/acme/members/usr_cat", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, list) = api.call_as(cat, Method::GET, "/v1/orgs", None).await;
+    assert_eq!(list, json!([]));
+    // Each change is in the outbox for roll's audit log, and a removal says what was lost.
+    let lost = api.ws.memberships_of("usr_cat").unwrap();
+    assert!(lost.is_empty(), "{lost:?}");
+}
+
+/// An org's projects (docs/orgs.md): its owners and admins make them, members have the base role
+/// (a change counts on the next request), a project moves in only for an admin of both, a rename
+/// redirects, and an org is deleted only when it's empty.
+#[tokio::test]
+async fn an_orgs_projects_follow_its_roles_base_transfers_and_renames() {
+    let api = Api::new();
+    let (ann, bob) = (Some("usr_ann"), Some("usr_bob"));
+    let (_, org) = api.call_as(ann, Method::POST, "/v1/orgs", Some(json!({ "name": "acme" }))).await;
+    let org_id = org["id"].as_str().unwrap().to_string();
+    let (_, inv) = api.call_as(ann, Method::POST, "/v1/orgs/acme/invites", Some(json!({ "handle": "bob", "role": "member" }))).await;
+    api.call_as(bob, Method::POST, &format!("/v1/org-invites/{}/accept", inv["id"].as_str().unwrap()), None).await;
+
+    let (s, _) = api.call_as(bob, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "web", "org": "acme" }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a member makes no projects in the org");
+    let (s, web) = api.call_as(ann, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "web", "org": "acme" }))).await;
+    assert_eq!((s, web["owner"].as_str(), web["role"].as_str()), (StatusCode::CREATED, Some(org_id.as_str()), Some("owner")), "{web}");
+    let web = web["id"].as_str().unwrap().to_string();
+    let (_, list) = api.call_as(bob, Method::GET, "/v1/workspace/projects", None).await;
+    assert_eq!((names(&list), list[0]["role"].as_str()), (vec!["web"], Some("viewer")));
+
+    // The base role, read on every request.
+    let (s, _) = api.call_as(ann, Method::PATCH, "/v1/orgs/acme", Some(json!({ "base_project_role": "none" }))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = api.call_as(bob, Method::GET, &format!("/v1/workspace/projects/{web}"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    api.call_as(ann, Method::PATCH, "/v1/orgs/acme", Some(json!({ "base_project_role": "developer" }))).await;
+    let (_, p) = api.call_as(bob, Method::GET, &format!("/v1/workspace/projects/{web}"), None).await;
+    assert_eq!(p["role"], "developer");
+
+    // Transfer: an admin of the project and of the org.
+    let (_, api_p) = api.call_as(bob, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "api" }))).await;
+    let transfer = format!("/v1/workspace/projects/{}/transfer", api_p["id"].as_str().unwrap());
+    let (s, _) = api.call_as(bob, Method::POST, &transfer, Some(json!({ "org": "acme" }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "not an org admin yet");
+    api.call_as(ann, Method::PATCH, "/v1/orgs/acme/members/usr_bob", Some(json!({ "role": "admin" }))).await;
+    let (s, moved) = api.call_as(bob, Method::POST, &transfer, Some(json!({ "org": "acme" }))).await;
+    assert_eq!((s, moved["owner"].as_str()), (StatusCode::OK, Some(org_id.as_str())), "{moved}");
+    let (_, p) = api.call_as(ann, Method::GET, &format!("/v1/workspace/projects/{}", api_p["id"].as_str().unwrap()), None).await;
+    assert_eq!(p["role"], "owner", "the org's owners own its projects");
+    let (_, other) = api.call_as(bob, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "web" }))).await;
+    let (s, _) = api.call_as(bob, Method::POST, &format!("/v1/workspace/projects/{}/transfer", other["id"].as_str().unwrap()), Some(json!({ "org": "acme" }))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "the org has a web already");
+
+    // A rename: the old name redirects to who sees the org.
+    let (s, o) = api.call_as(ann, Method::PATCH, "/v1/orgs/acme", Some(json!({ "name": "acme-inc" }))).await;
+    assert_eq!((s, o["name"].as_str()), (StatusCode::OK, Some("acme-inc")));
+    let (s, r) = api.call_as(bob, Method::GET, "/v1/orgs/acme", None).await;
+    assert_eq!((s, r["redirect"].as_str()), (StatusCode::MOVED_PERMANENTLY, Some("acme-inc")));
+    let (s, _) = api.call_as(Some("usr_cat"), Method::GET, "/v1/orgs/acme", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    let (s, e) = api.call_as(ann, Method::DELETE, "/v1/orgs/acme-inc", None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("not_empty")));
+    let (s, _) = api.call_as(bob, Method::DELETE, "/v1/orgs/acme-inc", None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "only an owner deletes it");
 }
 
 /// Two nodes changing roles in one project while a follower on each reads after its cursor: rows
