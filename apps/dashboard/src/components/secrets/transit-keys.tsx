@@ -1,7 +1,9 @@
-import { Check, KeySquare, Plus, RotateCw, Signature } from "lucide-react";
+import { Archive, Check, KeySquare, Plus, RotateCw, Signature, Trash2 } from "lucide-react";
 import { useState } from "react";
+import { Dialog } from "../agents/ui/dialog";
 import { useSecrets } from "./secrets-page";
-import { ActorMark, ago, button, card, ErrorNote, errorText, field, ghost, primary, Section, useLoad } from "./ui";
+import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Section, useLoad } from "./ui";
+import type { TransitKey } from "@/lib/secrets-api";
 import { copyText } from "@/lib/clipboard";
 
 /**
@@ -17,6 +19,8 @@ export function TransitKeys() {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
+  const [retiring, setRetiring] = useState<TransitKey | null>(null);
+  const [deleting, setDeleting] = useState<TransitKey | null>(null);
   const ok = /^[A-Za-z0-9_-]{1,64}$/.test(name);
   // The newest version's public key (PEM), for a service that checks `…/sign`'s signatures.
   const copyPublic = (key: string) =>
@@ -98,11 +102,128 @@ export function TransitKeys() {
                 <button className={ghost} disabled={!!busy} onClick={() => void run(k.name, () => api.rotateTransitKey(k.name))} aria-label={`Rotate ${k.name}`} title="Rotate: new encryptions use a new version">
                   <RotateCw className={`size-3.5 ${busy === k.name ? "motion-safe:animate-spin" : ""}`} />
                 </button>
+                <button className={ghost} disabled={!!busy || k.latest_version < 2} onClick={() => setRetiring(k)} aria-label={`Retire ${k.name}'s older versions`} title={k.latest_version < 2 ? "One version: rotate first, then retire the older one" : "Retire older versions: they stop decrypting"}>
+                  <Archive className="size-3.5" />
+                </button>
+                <button className={ghost} disabled={!!busy} onClick={() => setDeleting(k)} aria-label={`Delete ${k.name}`} title="Delete the key for good">
+                  <Trash2 className="size-3.5" />
+                </button>
               </div>
             ))}
           </div>
         )
       )}
+      <RetireDialog k={retiring} onClose={() => setRetiring(null)} onDone={() => (setRetiring(null), list.reload())} />
+      <DeleteDialog k={deleting} onClose={() => setDeleting(null)} onDone={() => (setDeleting(null), list.reload())} />
     </Section>
+  );
+}
+
+/** Older versions stop decrypting and checking signatures (`PATCH …/transit/{name} {min_decrypt_version}`). */
+function RetireDialog({ k, onClose, onDone }: { k: TransitKey | null; onClose: () => void; onDone: () => void }) {
+  const { api } = useSecrets();
+  const [min, setMin] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const chosen = min ?? (k ? Math.max(k.min_decrypt_version, k.latest_version) : 1);
+  const run = async () => {
+    if (!k) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.retireTransitVersions(k.name, chosen);
+      onDone();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Dialog
+      open={!!k}
+      onClose={onClose}
+      onExited={() => (setMin(null), setError(null))}
+      busy={busy}
+      title={k ? `Retire ${k.name}'s older versions?` : ""}
+      lead="Ciphertexts made with a retired version stop opening, and its signatures and HMACs stop checking. Rewrap what you keep first (…/rewrap). Lowering it again brings them back: nothing is deleted."
+      footer={
+        <>
+          <button className={ghost} onClick={onClose}>
+            Cancel
+          </button>
+          <button className={primary} disabled={busy || !k || chosen === k.min_decrypt_version} onClick={run}>
+            {busy ? "Saving…" : `Decrypt from v${chosen}`}
+          </button>
+        </>
+      }
+    >
+      {k && (
+        <label className="block">
+          <span className="mb-1 block text-[11px] font-medium text-subtle">The oldest version that still decrypts</span>
+          <select value={chosen} onChange={(e) => setMin(Number(e.target.value))} className={`${field} font-mono text-[12px]`}>
+            {k.versions.map((v) => (
+              <option key={v.version} value={v.version}>
+                v{v.version}
+                {v.version === k.latest_version ? " (newest)" : ""}
+                {v.version === k.min_decrypt_version ? " (now)" : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <ErrorNote error={error} className="mt-2" />
+    </Dialog>
+  );
+}
+
+/** Deletes a key for good, its name typed to confirm (`DELETE …/transit/{name}?confirm=`). */
+function DeleteDialog({ k, onClose, onDone }: { k: TransitKey | null; onClose: () => void; onDone: () => void }) {
+  const { api } = useSecrets();
+  const [typed, setTyped] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const run = async () => {
+    if (!k) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.deleteTransitKey(k.name, typed);
+      onDone();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Dialog
+      open={!!k}
+      onClose={onClose}
+      onExited={() => (setTyped(""), setError(null))}
+      busy={busy}
+      title={k ? `Delete ${k.name}?` : ""}
+      lead="Everything it encrypted can never be decrypted again, by anyone, and its signatures stop checking. To stop using older versions only, retire them instead."
+      footer={
+        <>
+          <button className={ghost} onClick={onClose}>
+            Cancel
+          </button>
+          <button className={dangerButton} disabled={busy || !k || typed !== k.name} onClick={run}>
+            {busy ? "Deleting…" : "Delete for good"}
+          </button>
+        </>
+      }
+    >
+      {k && (
+        <label className="block">
+          <span className="mb-1 block text-[11px] font-medium text-subtle">
+            Type <span className="font-mono text-fg">{k.name}</span> to confirm
+          </span>
+          <input autoFocus value={typed} onChange={(e) => setTyped(e.target.value)} spellCheck={false} className={`${field} font-mono`} />
+        </label>
+      )}
+      <ErrorNote error={error} className="mt-2" />
+    </Dialog>
   );
 }

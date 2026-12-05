@@ -2063,6 +2063,41 @@ async fn a_stdio_server_is_pinned_shared_and_in_a_project() {
     assert_eq!(d.apps(Method::GET, &format!("/v1/apps/services?project={project}")).await.1.as_array().map_or(0, Vec::len), 0);
 }
 
+/// A project's admin registers a stdio server, and changes what it runs, by their own token as in
+/// their session: one rule with service upstreams, never more than the person may. A developer's
+/// token that may admin mcp is refused, since their session may not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_admin_registers_a_stdio_server_by_their_own_token() {
+    let d = Daemon::with_apps();
+    for user in ["usr_ada", "usr_dev"] {
+        d.people.add(user, false);
+    }
+    let project = d.workspace.create("usr_ada", "shop", "", None).unwrap().id;
+    d.join(&project, "usr_dev", "developer");
+    let rules = json!([{ "product": "mcp", "resources": "*", "actions": { "read": "allow", "admin": "allow" } }]);
+    let mut tokens = Vec::new();
+    for user in ["usr_ada", "usr_dev"] {
+        let (s, made, _) = d.person(user, Method::POST, "/v1/access/tokens", Some(json!({ "name": format!("{user}'s cli"), "rules": rules }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{made}");
+        tokens.push(made["token"].as_str().unwrap().to_string());
+    }
+    let (ada, dev) = (&tokens[0], &tokens[1]);
+    let server = |version: &str| json!({ "package": format!("npm:@acme/tracker-mcp@{version}") });
+    let (s, out) = d.http(dev, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "theirs", "stdio": server("1.4.2"), "project": project }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{out}");
+    let (s, up) = d.http(ada, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "stdio": server("1.4.2"), "project": project }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{up}");
+    let (id, service) = (up["id"].as_str().unwrap().to_string(), up["stdio"]["service"].as_str().unwrap().to_string());
+    d.deployed(&service, 1).await;
+    let (s, out) = d.http(dev, Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(json!({ "stdio": server("1.5.0") }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{out}");
+    let (s, patched) = d.http(ada, Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(json!({ "stdio": server("1.5.0") }))).await;
+    assert_eq!((s, &patched["stdio"]["package"]), (StatusCode::OK, &json!("npm:@acme/tracker-mcp@1.5.0")), "{patched}");
+    d.deployed(&service, 2).await;
+    let (_, list) = d.apps(Method::GET, &format!("/v1/apps/services?project={project}")).await;
+    assert_eq!(list.as_array().map_or(0, Vec::len), 1, "only ada's server was made: {list}");
+}
+
 /// The bearer a tenant's own MCP server on roll apps takes (its `MCP_TOKEN`), and the credential
 /// its upstream sends.
 const SERVICE_KEY: &str = "service-mcp-key-0123456789abcdef-0123";
@@ -2953,4 +2988,48 @@ async fn a_registry_entry_the_caller_cant_reach_is_a_404() {
     }
     let (s, versions) = d.http(&one, Method::GET, "/v1/mcp/registry/v0/servers/test.roll%2Ftracker/versions", None).await;
     assert_eq!((s, registry_names(&versions)), (StatusCode::OK, vec!["test.roll/tracker"]), "{versions}");
+}
+
+/// The registry never holds or asks (clients poll it): a token whose rules ask about `mcp` reads
+/// is answered at once with only what they allow outright, nobody is asked, and its count and its
+/// entries agree. A person reaches the upstreams that take their own sign-in and their projects',
+/// in their session and with a token of theirs alike.
+#[tokio::test]
+async fn the_registry_never_asks_and_lists_only_what_a_grant_is_allowed_outright() {
+    let (d, base, ids) = registry_daemon().await;
+    let servers = "/v1/mcp/registry/v0.1/servers";
+    let latest = |name: &str| format!("{servers}/test.roll%2F{name}/versions/latest");
+    let asker = d.token(json!([{ "product": "mcp", "resources": "*", "actions": { "read": "ask" } }])).await;
+    let (s, list) = d.http(&asker, Method::GET, servers, None).await;
+    assert_eq!((s, registry_names(&list), list["metadata"]["count"].as_u64()), (StatusCode::OK, vec![], Some(0)), "{list}");
+    assert_eq!(d.http(&asker, Method::GET, &latest("tracker"), None).await.0, StatusCode::NOT_FOUND);
+    let mixed = d.token(json!([{ "product": "mcp", "resources": [{ "id": ids["tracker"] }], "actions": { "read": "allow" } }, { "product": "mcp", "resources": "*", "actions": { "read": "ask" } }])).await;
+    let (s, list) = d.http(&mixed, Method::GET, servers, None).await;
+    assert_eq!((s, registry_names(&list), list["metadata"]["count"].as_u64()), (StatusCode::OK, vec!["test.roll/tracker"], Some(1)), "{list}");
+    assert_eq!(d.http(&mixed, Method::GET, &latest("wiki"), None).await.0, StatusCode::NOT_FOUND);
+    let (_, asked) = d.http(OPERATOR, Method::GET, "/v1/access/approvals", None).await;
+    assert_eq!(asked, json!([]), "a registry read made an approval");
+
+    // People: an upstream that takes each person's own sign-in (pinned as a review would), and
+    // one at home in a project, reviewed by its admin.
+    for user in ["usr_ada", "usr_dev", "usr_eve"] {
+        d.people.add(user, false);
+    }
+    let (s, work) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "work", "url": format!("{base}/work"), "auth": "oauth" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{work}");
+    d.access.pin(work["id"].as_str().unwrap(), "2025-06-18", &[json!({ "name": "search", "inputSchema": { "type": "object" }, "annotations": { "readOnlyHint": true } })], &[], "usr_ada").unwrap();
+    let project = d.workspace.create("usr_ada", "shop", "", None).unwrap().id;
+    d.join(&project, "usr_dev", "developer");
+    let (s, shop, _) = d.person("usr_ada", Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "shop", "url": format!("{base}/mcp"), "credential": { "value": UPSTREAM_KEY }, "project": project }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{shop}");
+    assert_eq!(d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{}/review", shop["id"].as_str().unwrap()), None).await.0, StatusCode::OK);
+    for (user, want) in [("usr_dev", vec!["test.roll/shop", "test.roll/work"]), ("usr_eve", vec!["test.roll/work"])] {
+        let (s, list, _) = d.person(user, Method::GET, servers, None).await;
+        assert_eq!((s, registry_names(&list), list["metadata"]["count"].as_u64()), (StatusCode::OK, want.clone(), Some(want.len() as u64)), "{user}'s session: {list}");
+        let own = d.token_of(user).await;
+        let (s, list) = d.http(&own, Method::GET, servers, None).await;
+        assert_eq!((s, registry_names(&list)), (StatusCode::OK, want.clone()), "{user}'s token: {list}");
+        assert_eq!(d.http(&own, Method::GET, &latest("tracker"), None).await.0, StatusCode::NOT_FOUND, "the operator's credential isn't {user}'s");
+    }
+    assert_eq!(d.http(OPERATOR, Method::GET, "/v1/access/approvals", None).await.1, json!([]));
 }

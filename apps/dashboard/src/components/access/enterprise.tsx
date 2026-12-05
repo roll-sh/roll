@@ -410,7 +410,7 @@ function RotateApp({ app, refresh, onClose }: { app: EnterpriseApp; refresh: () 
       <div className="rise space-y-2 pt-3">
         <span className="block text-subtle">New client secret: copy it now, it isn&apos;t shown again</span>
         <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-3 py-2">
-          <code className="min-w-0 flex-1 truncate font-mono">{secret}</code>
+          <code className="min-w-0 flex-1 break-all font-mono">{secret}</code>
           <CopyButton id={`rotated-${app.client_id}`} text={secret} copied={copied} onCopy={copy} />
         </div>
         <button onClick={onClose} className={btn}>
@@ -584,7 +584,7 @@ function Made({ made, tokenEndpoint }: { made: EnterpriseApp & { client_secret?:
     <div className="space-y-1">
       <span className="block text-[12px] text-subtle">{label}</span>
       <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-3 py-2">
-        <code className="min-w-0 flex-1 truncate font-mono text-[12px]">{text}</code>
+        <code className="min-w-0 flex-1 break-all font-mono text-[12px]">{text}</code>
         <CopyButton id={id} text={text} copied={copied} onCopy={copy} />
       </div>
     </div>

@@ -11,7 +11,7 @@ const sec = vi.hoisted(() => ({ set: vi.fn() }));
 vi.mock("@/lib/secrets-api", async (orig) => ({ ...(await orig<typeof import("@/lib/secrets-api")>()), secretsApi: () => sec }));
 
 const env = { name: "production" } as unknown as Environment;
-const runner: Runner = { busy: null, error: null, failed: null, setError: () => {}, run: async (_k, fn) => fn() } as Runner;
+const runner: Runner = { busy: null, error: null, failed: null, setError: () => {}, moved: null, setMoved: () => {}, run: async (_k, fn) => fn() } as Runner;
 const listed = { vars: [{ name: "MODE", masked: "••••", source: "service" }, { name: "API_KEY", masked: "••••", source: "service", sealed: true }] };
 
 describe("VariablesTab", () => {

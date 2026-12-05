@@ -9,7 +9,7 @@ import { ArrowUpRight, CirclePause, PlugZap, RefreshCw, ShieldAlert, ShieldCheck
 import { useEffect, useState, type ReactNode } from "react";
 import { codeApi, type HostConnection, type HostKind, type Remote, type Repo } from "@/lib/code-api";
 import { formatCount } from "@/lib/redis-api";
-import { connectionName, hears, HOSTS, hostOf, remoteHost } from "@/lib/hosts";
+import { connectionName, hears, HOSTS, hostLabel, hostOf, remoteHost } from "@/lib/hosts";
 import { ago, Connecting } from "../ui";
 import { field, GitRemoteForm, HostCredentials, Labelled, Problem, Submit, useConnections } from "./connect-host";
 import { HostIcon } from "./host-mark";
@@ -175,7 +175,7 @@ export function RemoteSheet({ repo, manage, onChanged }: { repo: Repo; manage: b
       <dl className="divide-y divide-line text-[12.5px]">
         <Fact label="Host">
           <HostIcon kind={r.kind} className="size-3.5 shrink-0" />
-          <span className="truncate">{host ? host.short ?? host.name : r.kind}</span>
+          <span className="truncate">{hostLabel(r)}</span>
           <span className="truncate text-subtle">{hostOf(r.base_url)}</span>
         </Fact>
         <Fact label="Repository">
@@ -350,7 +350,7 @@ function ThroughConnection({
     return (
       <div>
         <p className="mb-3 text-[12px] leading-relaxed text-muted">
-          A new connection to {HOSTS[kind].name}. The token must reach <span className="font-mono text-fg">{r.path}</span>.
+          A new connection to {hostLabel(r)}. The token must reach <span className="font-mono text-fg">{r.path}</span>.
         </p>
         {same.length > 0 && (
           <button type="button" onClick={() => setChosen(same[0].id)} className="mb-3 text-[12px] text-accent hover:underline">

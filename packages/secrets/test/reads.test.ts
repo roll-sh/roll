@@ -101,3 +101,13 @@ test("no answer is a SecretsError (status 0, io); a read is tried again on 5xx, 
   await assert.rejects(client.totp("staging", "FAKE"), (e: unknown) => e instanceof SecretsError && e.status === 404);
   assert.equal(seen.length - before, 1, "a 4xx isn't tried again");
 });
+
+test("a 200 that isn't JSON is a SecretsError holding none of the body, read fresh or through the cache", async () => {
+  // V8's SyntaxError quotes the start of a body like this one.
+  const page = (async () => new Response("fake-s3cr3t page from a proxy", { status: 200 })) as typeof globalThis.fetch;
+  for (const cacheTtlMs of [0, 60_000]) {
+    const err = await createClient({ api: "http://127.0.0.1", token: "rlt_fake", project: "prj_a", fetch: page, cacheTtlMs }).values("staging").catch((e: unknown) => e);
+    assert.ok(err instanceof SecretsError && err.status === 0 && err.code === "invalid" && err.cause === undefined, String(err));
+    assert.ok(!`${err.message} ${err.stack} ${JSON.stringify(err)}`.includes("s3cr3t"), "never the body");
+  }
+});

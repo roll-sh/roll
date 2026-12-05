@@ -31,6 +31,34 @@ function steersHere(name) {
   return STEERING.names.includes(n) || STEERING.prefixes.some((p) => n.startsWith(p)) || STEERING.suffixes.some((s) => n.endsWith(s));
 }
 
+/**
+ * A workflow command's data as the runner reads it back: it decodes `%25`, `%0D` and `%0A` before
+ * using the data (actions/runner's `ActionCommand`), so an unescaped `%25` in a value would mask a
+ * different string. As @actions/core's `escapeData`.
+ */
+const escapeData = (s) => String(s).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+/** A workflow command's property (`file=…`): `escapeData` plus `:` and `,`, as @actions/core's `escapeProperty`. */
+const escapeProperty = (s) => escapeData(s).replace(/:/g, "%3A").replace(/,/g, "%2C");
+/** `::add-mask::` for `secret`, escaped so the runner masks exactly it. */
+const mask = (out, secret) => out.write(`::add-mask::${escapeData(secret)}\n`);
+
+/**
+ * Whether `api` is plain http:// to anything but loopback (`localhost`, `127.0.0.0/8`, `::1`),
+ * where the job's OIDC token and roll token would cross the network in the clear: as every roll
+ * client's check.
+ */
+function plainHttpElsewhere(api) {
+  let u;
+  try {
+    u = new URL(api);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "http:") return false;
+  const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return !(host === "localhost" || host === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host));
+}
+
 /** Fails with roll's message (never a value). */
 async function call(fetchFn, api, method, path, token, body) {
   const res = await fetchFn(api + path, {
@@ -141,7 +169,8 @@ async function scan(fetchFn, api, token, project, env, out) {
     for (const m of matches) found.push({ ...m, at: where.get(chunk[m.index]) });
   }
   for (const f of found) {
-    out.write(`::error file=${f.at.file},line=${f.at.line}::${f.key} (${f.environment}${f.path === "/" ? "" : `:${f.path}`}) from roll secrets is in this change: remove it and rotate it\n`);
+    const what = `${f.key} (${f.environment}${f.path === "/" ? "" : `:${f.path}`}) from roll secrets is in this change: remove it and rotate it`;
+    out.write(`::error file=${escapeProperty(f.at.file)},line=${f.at.line}::${escapeData(what)}\n`);
   }
   if (env.GITHUB_OUTPUT) fs.appendFileSync(env.GITHUB_OUTPUT, `leaks=${found.length}\n`);
   out.write(`roll secrets: ${all.length} candidates from ${base}...HEAD, ${found.length} stored value${found.length === 1 ? "" : "s"}\n`);
@@ -168,16 +197,20 @@ async function run(env, out, fetchFn = fetch) {
   const scanning = input("scan") === "true";
   const clientId = input("client-id");
   if (!api || (!environment && !scanning && !clientId)) throw new Error("api-url, and environment unless scanning or signing in with client-id, are required");
+  const insecure = input("insecure-http") === "true" || ["1", "true", "yes"].includes((env.ROLL_INSECURE_HTTP || "").toLowerCase());
+  if (!insecure && plainHttpElsewhere(api)) {
+    throw new Error(`${api} is plain http:// to another machine: the job's tokens would cross the network in the clear. Use https://, or set insecure-http: true (ROLL_INSECURE_HTTP=1) on a network you trust`);
+  }
   let token = input("token");
   let project = input("project");
   if (clientId) {
     // Two ways to the same end: say which, never pick one silently.
     if (input("identity") || token) throw new Error("pass client-id (a trusted machine client) or identity or token, not more than one");
     const oidc = await oidcToken(fetchFn, env, input("audience") || api);
-    out.write(`::add-mask::${oidc}\n`);
+    mask(out, oidc);
     token = await signIn(fetchFn, api, clientId, oidc);
     // Masked before it's written anywhere or printed.
-    out.write(`::add-mask::${token}\n`);
+    mask(out, token);
     if (!environment && !scanning) {
       if (!env.GITHUB_ENV) throw new Error("GITHUB_ENV isn't set");
       const d = delimiter(token);
@@ -186,15 +219,15 @@ async function run(env, out, fetchFn = fetch) {
       return [];
     }
   } else if (token) {
-    out.write(`::add-mask::${token}\n`);
+    mask(out, token);
   } else {
     const identity = input("identity");
     if (!identity) throw new Error("pass identity (a workload identity, idn_…) or token");
     const oidc = await oidcToken(fetchFn, env, input("audience") || api);
-    out.write(`::add-mask::${oidc}\n`);
+    mask(out, oidc);
     const login = await call(fetchFn, api, "POST", "/v1/secrets/login", "", { identity, token: oidc });
     token = login.token;
-    out.write(`::add-mask::${token}\n`);
+    mask(out, token);
     project ||= login.project;
   }
   if (!project) project = (await call(fetchFn, api, "GET", "/v1/secrets/whoami", token)).project;
@@ -206,11 +239,12 @@ async function run(env, out, fetchFn = fetch) {
     throw new Error(`${environment} doesn't resolve: ${v.problems.map((p) => `${p.key}: ${p.problem}`).join("; ")}`);
   }
   const keys = Object.keys(v.values).sort();
-  // Masked first, every line of every value: nothing below may print one unmasked.
+  // Masked first, every value whole and each of its lines: nothing below may print one unmasked.
   for (const k of keys) {
-    for (const line of String(v.values[k]).split(/\r?\n/)) {
-      if (line.trim()) out.write(`::add-mask::${line}\n`);
-    }
+    const value = String(v.values[k]);
+    if (value.trim()) mask(out, value);
+    const lines = value.split(/\r\n|\r|\n/);
+    if (lines.length > 1) for (const line of lines) if (line.trim()) mask(out, line);
   }
   const toEnv = input("export") !== "false";
   // Into GITHUB_ENV, a name that steers the runner's programs only when `allow` names it (any
@@ -244,7 +278,7 @@ module.exports = { run, candidatesOf };
 
 if (require.main === module) {
   run(process.env, process.stdout).catch((e) => {
-    process.stdout.write(`::error::${String(e.message || e).replace(/\r?\n/g, " ")}\n`);
+    process.stdout.write(`::error::${escapeData(e.message || e)}\n`);
     process.exitCode = 1;
   });
 }

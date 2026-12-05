@@ -50,12 +50,19 @@ impl std::fmt::Debug for SignedRequest {
 
 /// A request checked to be `GetCallerIdentity` to STS: the endpoint's host and the headers that
 /// go with it (lowercase names).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct StsCall {
     pub host: String,
     pub headers: Vec<(String, String)>,
     /// The signature's SHA-256 (hex): what makes a signed request log in only once.
     pub replay_key: String,
+}
+
+/// Its headers hold the signature and a session's token: names only.
+impl std::fmt::Debug for StsCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StsCall").field("host", &self.host).field("headers", &self.headers.iter().map(|(name, _)| name).collect::<Vec<_>>()).field("replay_key", &self.replay_key).finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

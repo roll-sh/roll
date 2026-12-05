@@ -78,6 +78,8 @@ CREATE TABLE IF NOT EXISTS deleted_resources (
 CREATE INDEX IF NOT EXISTS resources_project ON resources (project_id);
 -- `Workspace::projects_of`: the projects a resource is in, whoever's canvas it's on.
 CREATE INDEX IF NOT EXISTS resources_ref ON resources (kind, ref);
+-- `Workspace::refs_named`: a resource by its name whatever its case.
+CREATE INDEX IF NOT EXISTS resources_ref_lower ON resources (kind, lower(ref));
 ";
 
 /// Which projects a caller sees.
@@ -462,6 +464,18 @@ impl Workspace {
     /// The projects a resource is in (`kind` as stored: `postgres`, `repo`, …).
     pub fn projects_of(&self, kind: &str, r#ref: &str) -> Result<Vec<String>> {
         Ok(self.db.read(|c| c.query("SELECT project_id FROM resources WHERE kind = ? AND ref = ? ORDER BY project_id", [kind, r#ref], |r| r.get(0)))?)
+    }
+
+    /// The refs of `kind` on any project's canvas that are one of `names` but for case (ASCII), as
+    /// each canvas has them: a canvas keeps a ref as it was placed, and a repo's name is one
+    /// whatever its case.
+    pub fn refs_named(&self, kind: &str, names: &[String]) -> Result<Vec<String>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks = vec!["?"; names.len()].join(", ");
+        let params: Vec<String> = std::iter::once(kind.to_string()).chain(names.iter().map(|n| n.to_ascii_lowercase())).collect();
+        Ok(self.db.read(|c| c.query(&format!("SELECT DISTINCT ref FROM resources WHERE kind = ? AND lower(ref) IN ({marks}) ORDER BY ref"), &params, |r| r.get(0)))?)
     }
 
     /// Remove a project, its canvas rows, members and homes (never the resources themselves), once

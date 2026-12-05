@@ -1,7 +1,7 @@
 import { Check, Lock, Plus, X } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
-import { hostName } from "@/lib/hosts";
+import { hostLabel } from "@/lib/hosts";
 import { addRepo, needsOwner, pickKey, pickName, type RepoPick } from "@/lib/project-repos";
 import { DESCRIPTION_MAX, PROJECT_NAME, type ResourceKind, type WorkspaceIcon, type WorkspaceProject } from "@/lib/workspace-api";
 import { CREATABLE, freeSpot, KIND_BLURB, KIND_LABEL, suggestName } from "@/lib/workspace-resources";
@@ -257,7 +257,7 @@ function Picked({ pick, owner, onVisibility, onRemove }: { pick: RepoPick; owner
       : pick.type === "github"
         ? `Imported from GitHub · ${pick.repo.default_branch}`
         : pick.type === "host"
-          ? `Imported from ${hostName(pick.connection.kind)} as ${pick.owner}/${pickName(pick)}`
+          ? `Imported from ${hostLabel(pick.connection)} as ${pick.owner}/${pickName(pick)}`
           : pick.type === "git"
             ? `Imported from ${pick.url.replace(/^https:\/\//, "")}`
             : `On roll · ${pick.repo.default_branch}`;

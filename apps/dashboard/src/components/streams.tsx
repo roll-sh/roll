@@ -501,7 +501,7 @@ function ConnectPanel({ detail, busy, run, onSecret }: { detail: StreamDetail; b
           <div key={r.key} className="space-y-1">
             <p className="text-[12px] text-subtle">{r.label}</p>
             <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
-              <code className="min-w-0 flex-1 truncate font-mono text-[11px]">{r.value}</code>
+              <code title={r.value} className="min-w-0 flex-1 truncate font-mono text-[11px]">{r.value}</code>
               <button onClick={() => copy(r.key, r.value)} className="p-1 text-subtle hover:text-fg" title="Copy">
                 {copied === r.key ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
               </button>

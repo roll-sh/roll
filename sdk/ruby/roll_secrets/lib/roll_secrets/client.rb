@@ -205,6 +205,12 @@ module RollSecrets
       call("POST", "/v1/secrets/projects/#{esc(project_id)}/leases/#{esc(lease)}/renew", body)
     end
 
+    # Ends a dynamic lease now (+DELETE …/leases/{id}+): its credential stops working.
+    def revoke(lease)
+      call("DELETE", "/v1/secrets/projects/#{esc(project_id)}/leases/#{esc(lease)}")
+      nil
+    end
+
     # Yields the values now, then again whenever they change, renewing the latest values' dynamic
     # leases every +renew_every+ seconds meanwhile (as +roll run --watch+ does), until +stop+ (a
     # RollSecrets::Stop) is set. It long-polls the digest, so a change arrives within a second or
@@ -315,7 +321,20 @@ module RollSecrets
       status, text, _etag, reason, retry_after = request(method, @api + path, headers, data, wait: wait)
       raise error(status, reason, text, retry_after) unless status.between?(200, 299)
       return text if raw
-      text.empty? ? nil : JSON.parse(text)
+      text.empty? ? nil : parse_answer(text)
+    end
+
+    # A success's body, parsed. One that doesn't parse (a proxy's page, a body cut short) is a
+    # SecretsError that quotes none of it: JSON::ParserError's message holds the text, so it's
+    # neither the message nor the +cause+. :nodoc:
+    def parse_answer(text)
+      parsed = begin
+        JSON.parse(text)
+      rescue JSON::ParserError
+        nil
+      end
+      raise SecretsError.new("the answer isn't JSON", 0, "invalid"), cause: nil if parsed.nil? && text.strip != "null"
+      parsed
     end
 
     private
@@ -369,7 +388,9 @@ module RollSecrets
         return k.values
       end
       raise error(status, reason, text, retry_after) unless status.between?(200, 299)
-      v = Values.of(JSON.parse(text))
+      parsed = parse_answer(text)
+      raise SecretsError.new("the answer isn't a JSON object", 0, "invalid"), cause: nil unless parsed.is_a?(Hash)
+      v = Values.of(parsed)
       etag = etag.to_s.delete_prefix("W/").delete('"')
       v = v.with(v.values, etag) if v.digest.empty?
       keep(url, Held.new(v, etag, "", {}, off), keep_dynamic)

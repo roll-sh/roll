@@ -528,9 +528,15 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The next review against Linear and Vercel**: the scans first (`review-1203/sweep.mjs` and
-   `a11y.mjs` in both schemes), then by hand whatever other threads land after 2026-12-05 04:00.
-2. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+1. **The next sweep and axe pass** once more threads land: `review-1203/sweep.mjs`, `a11y.mjs` in
+   both schemes, then by hand what they changed.
+2. **The code client off every page**: the shell reaches `code-api.ts` (10 KiB minified) for four
+   calls (`info`, `owners`, `repos`, `createOwner`: `code/sign-in.tsx`, `agents/use-connection.ts`,
+   `workspace-resources.ts`, the sidebar's account). Its call layer lives inside `createCodeApi`, so
+   the split (as `storage-buckets.ts`) moves that layer into a module of its own first: code
+   hosting's file, mid-change in their hosts wave, so with them once it settles. `hosts.ts` (4.5 KiB,
+   reached for `hostName`) the same.
+3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
    the three marks shown are 5 of it, and the file is generated). Measure with `tools/srctop.cjs`
@@ -566,6 +572,24 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   asks "Replace and move" now, tested. A folder whose keys are all in folders below said
   "Staging has no secrets yet" beside a tab saying 4; it names the folders. On a phone a change
   request hid a set value's dots, so "after" read nearly empty beside "now not set".
+- The project page's first load, measured on `vite build --manifest` (#1916): 140 chunks, 1,402 KiB
+  (480 gzipped), with apps' domains, roll MCP's upstream review and the whole access client in it
+  before any click. Project settings and the new MCP server sheet load when first opened, and the
+  link kinds (`LINKABLE`) are a module of their own instead of the variables editor: 117 chunks,
+  1,169 KiB (409 gzipped). Every page's shell and Home held steady (734 KiB minified; 869 raw).
+- By hand after the 06:00 sweep: code hosting's connections, on a real Forgejo 11 on loopback
+  (`ROLL_CODE_HOSTS_ALLOW_PRIVATE=1`, `review-1205/hosts.mjs`): connecting works, the token never
+  shows again, and a home without `ROLL_SECRET_KEY` is told so. A dead end after connecting (no way
+  to bring a repository in from the owner page), Forgejo named "Gitea" and the bare `hc_` id went
+  to the hosts thread. Secrets' expiring approvals: "An approval counts for 7 days" stood on every
+  open request, approved or not; it shows once a request has an approval that could run out.
+- The sweep and axe again on 2026-12-05 06:00 (after the git-host Remote pane, secrets' approver
+  mail and MCP's search mode landed): a stream's HTTP endpoint was cut on a phone with no way to
+  read it whole, and so were about 30 more `<code>` values across the app (ids, commands, URLs);
+  they show whole on hover now. The credentials shown once (tokens, signing secrets, share links,
+  client secrets) wrap whole instead, never copied into a tooltip (owner.test.tsx counts a review
+  app's secret once on the page, and caught the first try). `conventions.test.ts` fails a new
+  `truncate` `<code>` without a `title`. A key's read line in light mode was `text-faint` (axe).
 - Apps' traffic between services (#1824), driven with two services in Docker (`api` serving,
   `caller` fetching it every second, in a `flows` project): two cards placed side by side put the
   rate on top of a card's numbers; it sits just outside the pair when the middle is on a card. A

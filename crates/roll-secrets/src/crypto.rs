@@ -493,7 +493,11 @@ mod tests {
         use serde_json::json;
         const CANARY: &str = "fake-canary-credential-0f3a";
         let url = format!("postgres://admin:{CANARY}@db.example/main");
+        let (mut headers, mut query) = (vec![("authorization".to_string(), format!("Bearer {CANARY}"))], format!("api_key={CANARY}"));
         let printed = [
+            format!("{:?}", crate::transit::ArchivedKey { name: "payments".into(), min_decrypt_version: 1, versions: vec![(1, CANARY.into(), 0)], vault: vec![], imported: vec![] }),
+            format!("{:?}", crate::proxy::Outgoing { host: "api.example", path: "/", headers: &mut headers, query: Some(&mut query) }),
+            format!("{:?}", crate::aws_identity::StsCall { host: "sts.amazonaws.com".into(), headers: vec![("x-amz-security-token".into(), CANARY.into())], replay_key: "fake".into() }),
             format!("{:?}", serde_json::from_value::<crate::Op>(json!({ "op": "set", "key": "K", "value": CANARY })).unwrap()),
             format!("{:?}", serde_json::from_value::<crate::Batch>(json!({ "ops": [{ "op": "set", "key": "K", "value": CANARY }] })).unwrap()),
             format!("{:?}", serde_json::from_value::<crate::transit::Plain>(json!({ "plaintext": CANARY })).unwrap()),

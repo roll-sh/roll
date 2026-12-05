@@ -219,7 +219,7 @@ function AddMachine() {
                 {what}
               </p>
               <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-3 py-2">
-                <code className="min-w-0 flex-1 truncate font-mono text-[12px]">{cmd}</code>
+                <code className="min-w-0 flex-1 break-all font-mono text-[12px]">{cmd}</code>
                 <CopyButton id={cmd} text={cmd} copied={copied} onCopy={copy} />
               </div>
             </li>
@@ -253,7 +253,7 @@ function AddMachine() {
               <Check className="size-4 text-ok" /> <span className="font-medium">{minted.machine.name}</span> added. The token is shown once:
             </p>
             <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-3 py-2">
-              <code className="min-w-0 flex-1 truncate font-mono text-[12px]">{minted.token}</code>
+              <code className="min-w-0 flex-1 break-all font-mono text-[12px]">{minted.token}</code>
               <CopyButton id="token" text={minted.token} copied={copied} onCopy={copy} />
             </div>
             <p className="text-muted">On the machine, sign in with it (no code to confirm), then start the daemon:</p>
