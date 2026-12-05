@@ -1065,8 +1065,8 @@ async fn a_reset_from_a_copy_is_decided_by_the_copys_allowlist() {
     let (s, v) = (r.status().as_u16(), r.text().await.unwrap());
     assert!(s == 403 && v.contains("Forbidden due to traffic filtering: 127.0.0.1"), "{s} {v}");
     let all = audit_entries(&e, "rsa", "?actor=operator&size=1000").await;
-    let refused = all.iter().map(|x| &x["entry"]).find(|en| en["event.action"] == "cluster.reset" && en["event.outcome"] == "refused").unwrap_or_else(|| panic!("no refused reset in {all:?}"));
-    assert_eq!(refused["origin.address"], "127.0.0.1", "{refused}");
+    let refused = all.iter().map(|x| &x["entry"]).find(|en| en["event.action"] == "cluster.reset" && en["origin.address"] == "127.0.0.1").unwrap_or_else(|| panic!("no reset from 127.0.0.1 in {all:?}"));
+    assert_eq!((&refused["event.outcome"], &refused["http.response.status_code"]), (&json!("failure"), &json!(403)), "{refused}");
 }
 
 /// Every new cluster gets a daily snapshot policy on the default repository (an ordinary one:
