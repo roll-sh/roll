@@ -881,25 +881,46 @@ pub fn use_key(id: &str, ip: Option<&str>) -> String {
 /// Audit rows deleted per transaction when pruning.
 const PRUNE_BATCH: i64 = 5_000;
 
-/// Audit rows queued at most (then callers write their own), and written per statement at most:
-/// a full queue drains in well under sinks' settling time (`sinks::SETTLE_MS`), so no row lands
-/// behind a sink's cursor.
+/// Audit rows queued at most, and written per statement at most. A node holds at most both in
+/// memory (4,608 rows): a queue that's full (the database refused the writer's batch for long
+/// enough) has its callers write their own row, and one that isn't written either waits for room
+/// ([`Store::audit`]): the request waits, and no row is dropped.
 const AUDIT_QUEUE: usize = 4_096;
 const AUDIT_BATCH: usize = 512;
+/// The writer's waits between tries at rows the database refused: from 100 ms, doubling, to 5 s
+/// (each try is a write, which code-sql itself retries for about 10 s on Postgres).
+const AUDIT_RETRY_MIN: std::time::Duration = std::time::Duration::from_millis(100);
+const AUDIT_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The audit writer: waits for a row, takes whatever else is queued, writes them together. No
-/// timer: a lone row is written at once, and rows batch by themselves under load.
+/// timer: a lone row is written at once, and rows batch by themselves under load. Rows the
+/// database refused (an outage, a failover) are kept and tried again with backoff, with what's
+/// queued meanwhile, for as long as it takes: never dropped.
 fn audit_writer(db: Db, key: Option<crate::audit_chain::AuditKey>, rx: std::sync::mpsc::Receiver<AuditEvent>, pending: Arc<std::sync::atomic::AtomicUsize>) {
-    while let Ok(first) = rx.recv() {
-        let mut batch = vec![first];
+    let mut batch: Vec<AuditEvent> = Vec::new();
+    let mut wait = AUDIT_RETRY_MIN;
+    loop {
+        if batch.is_empty() {
+            let Ok(first) = rx.recv() else { return };
+            batch.push(first);
+            wait = AUDIT_RETRY_MIN;
+        }
         while batch.len() < AUDIT_BATCH {
             match rx.try_recv() {
                 Ok(e) => batch.push(e),
                 Err(_) => break,
             }
         }
-        write_audit(&db, key.as_ref(), &batch);
-        pending.fetch_sub(batch.len(), std::sync::atomic::Ordering::SeqCst);
+        let failed = write_audit(&db, key.as_ref(), &batch);
+        pending.fetch_sub(batch.len() - failed.len(), std::sync::atomic::Ordering::SeqCst);
+        if failed.is_empty() {
+            batch.clear();
+            continue;
+        }
+        batch = batch.into_iter().enumerate().filter(|(i, _)| failed.contains(i)).map(|(_, e)| e).collect();
+        tracing::warn!(rows = batch.len(), wait_ms = wait.as_millis() as u64, "audit rows not written yet (the database refused them): kept, and tried again");
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(AUDIT_RETRY_MAX);
     }
 }
 
@@ -941,11 +962,13 @@ pub(crate) fn audit_values(e: &AuditEvent) -> [code_sql::Value; 21] {
     ]
 }
 
-/// Rows in one statement (a round trip per row held a slow database's queue past sinks'
-/// settling time). A batch that fails is written row by row, so one bad row loses only itself.
+/// Rows in one statement (a round trip per row held a slow database's queue). The positions of
+/// the rows not written, for the caller to keep and try again: a batch that fails is tried one
+/// row at a time once its first row alone goes in (the database answers, so a row it refuses is
+/// that row's doing), else every row waits (the database isn't answering).
 /// With `key`, the rows join the chain in the same transaction (crate::audit_chain): on Postgres
 /// read committed, so batches from several nodes queue on the chain's claim rather than re-run.
-fn write_audit(db: &Db, key: Option<&crate::audit_chain::AuditKey>, events: &[AuditEvent]) {
+fn write_audit(db: &Db, key: Option<&crate::audit_chain::AuditKey>, events: &[AuditEvent]) -> Vec<usize> {
     let insert = |rows: &[AuditEvent]| -> Result<()> {
         if let Some(key) = key {
             let rows: Vec<(&AuditEvent, Option<&str>)> = rows.iter().map(|e| (e, None)).collect();
@@ -960,16 +983,31 @@ fn write_audit(db: &Db, key: Option<&crate::audit_chain::AuditKey>, events: &[Au
             Ok(())
         })
     };
-    if insert(events).is_err() {
-        for e in events {
-            if let Err(err) = insert(std::slice::from_ref(e)) {
-                tracing::warn!(error = %err, id = %e.id, "writing an audit row");
-            }
+    let failed: Vec<usize> = match insert(events) {
+        Ok(()) => Vec::new(),
+        Err(err) if events.len() == 1 || insert(&events[..1]).is_err() => {
+            tracing::warn!(error = %err, rows = events.len(), "writing audit rows");
+            (0..events.len()).collect()
         }
-    }
+        Err(_) => (1..events.len())
+            .filter(|&i| match insert(std::slice::from_ref(&events[i])) {
+                Ok(()) => false,
+                Err(err) => {
+                    tracing::warn!(error = %err, id = %events[i].id, "writing an audit row");
+                    true
+                }
+            })
+            .collect(),
+    };
     // Grants' months (crate::unusual), from the rows just written: in this writer, never on a
     // request's own path.
-    usage::count(db, events);
+    if failed.is_empty() {
+        usage::count(db, events);
+    } else {
+        let written: Vec<AuditEvent> = events.iter().enumerate().filter(|(i, _)| !failed.contains(i)).map(|(_, e)| e.clone()).collect();
+        usage::count(db, &written);
+    }
+    failed
 }
 
 /// The longest an old secret keeps working after a rotation (Stripe's limit too).
@@ -2424,15 +2462,28 @@ impl Store {
 
     // ── audit ──
 
-    /// Write an audit row now.
+    /// Write an audit row now. One the database refuses goes to this node's writer, which keeps it
+    /// until it's written; when its queue is full, this waits for room (never drops the row).
     pub fn audit(&self, e: &AuditEvent) {
-        write_audit(&self.db, self.audit_key.as_ref(), std::slice::from_ref(e));
+        if write_audit(&self.db, self.audit_key.as_ref(), std::slice::from_ref(e)).is_empty() {
+            return;
+        }
+        self.audit_pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.audit_tx.send(e.clone()).is_err() {
+            self.audit_pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            tracing::error!(id = %e.id, "an audit row wasn't written: the store's writer is gone");
+        }
+    }
+
+    /// Whether the audit log is chained (crate::audit_chain): `ROLL_SECRET_KEY` is set.
+    pub fn chained(&self) -> bool {
+        self.audit_key.is_some()
     }
 
     /// Hand an audit row to this node's writer, which writes what's queued in one transaction:
     /// a write each, serialized, held a gate to ~9k requests a second; batched, it's the gate's
-    /// own cost. A full queue hands the row back for the caller to write ([`Store::audit`]):
-    /// nothing is dropped.
+    /// own cost. A full queue hands the row back for the caller to write ([`Store::audit`], which
+    /// waits for room if the database refuses it too): nothing is dropped.
     pub fn queue_audit(&self, e: AuditEvent) -> Option<AuditEvent> {
         self.audit_pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match self.audit_tx.try_send(e) {
@@ -2830,6 +2881,8 @@ impl Store {
         self.db.write(|c| Ok::<_, Error>(c.execute("DELETE FROM access_alerts WHERE at < ? AND seq < (SELECT MAX(seq) FROM access_alerts)", [before])?))?;
         self.db.write(|c| {
             c.execute("DELETE FROM approvals WHERE expires_at < ?", [now - 24 * 3600 * 1000])?;
+            // Keyed mails' claims (`Access::tell`: an hour at most) a day on.
+            c.execute("DELETE FROM settings WHERE key LIKE 'mail:%' AND CASE WHEN key LIKE 'mail:%' THEN CAST(value AS BIGINT) END < ?", [now - 24 * 3600 * 1000])?;
             // A network unused for the log's days is forgotten (used again, it's news again).
             c.execute("DELETE FROM grant_networks WHERE last_at < ?", [before])?;
             c.execute("DELETE FROM oauth_codes WHERE expires_at < ?", [now])?;

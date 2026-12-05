@@ -2171,6 +2171,71 @@ fn audit_row(n: i64, at: i64) -> roll_access::store::AuditEvent {
     }
 }
 
+/// The chain's key, as rolld derives it from `ROLL_SECRET_KEY`.
+const CHAIN_KEY: &str = "deployment-key-0123456789abcdef-0123";
+
+/// The rows `aud_<nnn>` a sink was sent, in order (the store's own rows left out).
+fn sent_rows(fake: &FakeSink) -> Vec<String> {
+    let sent = fake.sent.lock().unwrap();
+    sent.iter()
+        .flat_map(|(_, body)| serde_json::from_slice::<Value>(body).unwrap()["events"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap().to_string()).collect::<Vec<_>>())
+        .filter(|id| id.len() == 7 && id.starts_with("aud_"))
+        .collect()
+}
+
+/// With the chain on, a sink's cursor is the chain's `seq` (commit order, no gaps): a row written
+/// late, with a time before rows already sent (held by a database failover, or from a node whose
+/// clock lags), still reaches the sink, once. A sink made before the chain was on moves onto it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_written_late_still_reaches_a_sink_on_the_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |key: Option<&str>| {
+        let config = Config { audit_key: key.and_then(roll_access::audit_chain::AuditKey::new), ..Config::default() };
+        let access = Access::with_db(test_db(dir.path().join("access.db"), "access"), config, Resolvers::default()).unwrap();
+        let fake = Arc::new(FakeSink::default());
+        let _ = access.sinks.set(fake.clone());
+        (access, fake)
+    };
+    let now = code_sql::now_ms();
+    // Made with the chain off: its cursor is a time and id, and only settled rows go.
+    let (before, fake) = open(None);
+    let new = roll_access::sinks::NewSink { url: "https://siem.example/roll".into(), from_start: true, kind: Default::default(), headers: Default::default() };
+    before.create_sink(new, "operator").unwrap();
+    before.store.audit(&audit_row(1, now - 60_000));
+    assert_eq!(before.sweep_sinks().await.unwrap(), (1, 0));
+    assert_eq!(sent_rows(&fake), ["aud_001"]);
+
+    // The chain on: the sink moves onto it, and rows go as they're committed, a late one too.
+    let (access, fake) = open(Some(CHAIN_KEY));
+    access.store.audit(&audit_row(2, now));
+    access.store.audit(&audit_row(3, now - 120_000));
+    assert_eq!(access.sweep_sinks().await.unwrap(), (1, 0));
+    access.store.audit(&audit_row(4, now - 180_000));
+    assert_eq!(access.sweep_sinks().await.unwrap(), (1, 0));
+    assert_eq!(access.sweep_sinks().await.unwrap(), (0, 0), "nothing twice");
+    assert_eq!(sent_rows(&fake), ["aud_002", "aud_003", "aud_004"]);
+}
+
+/// The audit writer keeps a batch the database refused (an outage, a failover) and writes it once
+/// the database takes it again, however long that is: no row is dropped.
+#[test]
+fn audit_rows_the_database_refused_are_kept_until_it_takes_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = roll_access::store::Store::with_audit_key(test_db(dir.path().join("access.db"), "access"), roll_access::audit_chain::AuditKey::new(CHAIN_KEY)).unwrap();
+    // The database refuses every audit row while its table is away.
+    let db = test_db(dir.path().join("access.db"), "access");
+    db.write(|c| c.execute("ALTER TABLE audit RENAME TO audit_away", ())).unwrap();
+    let now = code_sql::now_ms();
+    for n in 0..3 {
+        assert!(store.queue_audit(audit_row(n, now + n)).is_none());
+    }
+    assert!(!store.flush_audit(std::time::Duration::from_millis(500)), "held while the database refuses them");
+    db.write(|c| c.execute("ALTER TABLE audit_away RENAME TO audit", ())).unwrap();
+    assert!(store.flush_audit(std::time::Duration::from_secs(10)), "written once it takes them");
+    let v = store.verify_audit_chain().unwrap();
+    assert!(v.ok && v.rows == 3, "every row, chained: {v:?}");
+}
+
 /// rolld restarting keeps the audit log's chain: a store reopened on the same database with the
 /// deployment's key verifies what the last one wrote and chains on from its head; with another key
 /// nothing it signed is vouched for.
@@ -2514,6 +2579,24 @@ async fn named_approvers_are_mailed_and_the_requester_is_not() {
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let told: Vec<String> = d.people.1.lock().unwrap().iter().filter(|m| m.contains("waits on your approval")).cloned().collect();
     assert_eq!(told, vec!["usr_carol: roll token \"agent\" waits on your approval".to_string()], "{told:?}");
+}
+
+/// An approval's mail goes once per token and person across a fleet: a second node on the same
+/// database announcing the same approval mails nobody (the mail is claimed through the store).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_mail_goes_once_from_two_nodes() {
+    let d = Daemon::new(0);
+    let (token, _) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }]), json!({})).await;
+    let apr = d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.1["approval"].as_str().unwrap().to_string();
+    let told = mailed(&d.people, |m| m.iter().any(|m| m.starts_with("usr_root: "))).await;
+    assert_eq!(told, vec!["usr_root: roll token \"agent\" waits on your approval".to_string()]);
+    let other = Access::with_db(test_db(d._dir.path().join("access.db"), "access"), Config::default(), Resolvers::default()).unwrap();
+    let people = Arc::new(People::default());
+    let _ = other.people.set(people.clone());
+    other.announce(&d.access.store.approval(&apr).unwrap(), None);
+    // A moment for a mail that shouldn't come.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(people.1.lock().unwrap().is_empty(), "{:?}", people.1.lock().unwrap());
 }
 
 /// Two approvers deciding one two-person request at the same moment both count: it ends approved,

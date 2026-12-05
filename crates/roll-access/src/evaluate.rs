@@ -2448,12 +2448,19 @@ pub async fn wait(access: &Arc<Access>, id: &str, max: std::time::Duration) -> c
         if current.state != "pending" || tokio::time::Instant::now() >= deadline {
             return Ok(current);
         }
-        // Wake-ups are hints; poll every second as well.
-        let tick = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(1)));
+        // Wake-ups are hints, so poll as well: every 5 s beside a listener (a held request on
+        // every node reads its approval this often), every second without one.
+        let every = std::time::Duration::from_secs(if wake.is_some() { 5 } else { 1 });
+        let tick = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + every));
         match wake.as_mut() {
             Some(w) => {
                 tokio::select! {
-                    _ = w.changed() => {}
+                    changed = w.changed() => {
+                        // The listener is gone: poll every second from now on.
+                        if changed.is_err() {
+                            wake = None;
+                        }
+                    }
                     _ = tick => {}
                 }
             }
