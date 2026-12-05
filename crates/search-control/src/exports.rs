@@ -25,6 +25,7 @@
 //!     objects past it already sent, and how far into the current one. An object written more
 //!     than [`AUDIT_SETTLE_MS`] after its newest entry (object storage refusing writes that
 //!     long) is past the watermark and isn't sent.
+//!
 //!   A new export, or a stream turned on, starts from now.
 //! - **Delivery runs on the cluster's owner only** (the holder of its lease; on a single node,
 //!   that node), after each metering pass, in a worker of its own that the pass never awaits; a
