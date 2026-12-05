@@ -5778,13 +5778,22 @@ impl Planner<'_, '_> {
                 if aggs.iter().all(|a| !a.distinct && a.order_by.is_empty()));
             // (The aggregates' own order, beyond the group keys: a path in the keys' order is
             // sorted further for it.)
-            let agg_sorts = match &*p {
+            let agg_keys: Vec<Expr> = match &*p {
                 Plan::Agg { groups, sets: None, aggs, .. } => presort_agg_keys(aggs)
-                    .is_some_and(|ks| ks.iter().any(|k| !groups.iter().any(|g| g.same_as(&k.expr)))),
-                _ => false,
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|k| !groups.iter().any(|g| g.same_as(&k.expr)))
+                    .map(|k| k.expr)
+                    .collect(),
+                _ => Vec::new(),
             };
+            // (An aggregate with DISTINCT or ORDER BY is never hashed: numOrderedAggs.)
+            let no_hash = matches!(&*p, Plan::Agg { aggs, .. } if aggs.iter().any(|a| a.distinct || !a.order_by.is_empty()));
+            let n_agg = agg_keys.len();
+            let mut keys = keys;
+            keys.extend(agg_keys);
             if let Plan::Agg { input, .. } | Plan::Distinct { input, .. } = p
-                && self.hinted_scan(take(input), &n, keys, distinct, (plain_group, agg_sorts), trans, lim, sorted_by.as_ref())
+                && self.hinted_scan(take(input), &n, keys, distinct, (plain_group, n_agg, no_hash), trans, lim, sorted_by.as_ref())
             {
                 return;
             }
@@ -6554,18 +6563,24 @@ impl Planner<'_, '_> {
         needed: &[bool],
         keys: Vec<Expr>,
         distinct: bool,
-        (plain_group, agg_sorts): (bool, bool),
+        (plain_group, n_agg, no_hash): (bool, usize, bool),
         trans: (usize, f64),
         lim: Option<(f64, f64)>,
         sorted_by: Option<&(GroupDirs, Option<Option<(f64, f64)>>)>,
     ) -> bool {
         let scan_needed = scan_needs(p, needed);
-        let Some((s, mapped)) = sort_target(p, keys) else {
+        let Some((s, mut mapped)) = sort_target(p, keys) else {
             return false;
         };
         if !plannable(s) {
             return false;
         }
+        // (The last `n_agg` keys are the aggregates' own sort keys, beyond the group keys:
+        // an order by one is useful to the grouping too, pathkeys_useful_for_grouping over
+        // group_pathkeys as make_pathkeys_for_groupagg extends them, so a path in it is kept
+        // beside one in a group key's; a path in the keys' order is sorted further for them.)
+        let agg_mapped: Vec<Expr> = mapped.split_off(mapped.len().saturating_sub(n_agg));
+        let agg_sorts = n_agg > 0;
         // The GROUP BY keys' directions, an ORDER BY's above it (transformGroupClause takes
         // its sort operators), as the scan's columns; and the ORDER BY as such keys, when it
         // is all GROUP BY keys and the grouping can give its order.
@@ -6643,7 +6658,20 @@ impl Planner<'_, '_> {
         // The grouping over each path (create_final_distinct_paths / add_paths_to_grouping_rel,
         // as far as they differ): the cheapest path hashed or sorted, or a path already in
         // the keys' order grouped as it comes.
-        let list = self.paths(&rel, &want);
+        let agg_cols: Vec<Expr> = agg_mapped
+            .iter()
+            .filter_map(|e| match e {
+                Expr::Col(i, _) if *i < s.table.columns.len() => Some(Expr::Col(*i, s.table.columns[*i].ty.clone())),
+                _ => None,
+            })
+            .collect();
+        let list = if agg_cols.is_empty() {
+            self.paths(&rel, &want)
+        } else {
+            let mut w = want.clone();
+            w.merge.extend(agg_cols.iter().cloned());
+            self.paths(&rel, &w)
+        };
         let Some(c) = cheapest(&list).cloned() else {
             return false;
         };
@@ -6657,7 +6685,7 @@ impl Planner<'_, '_> {
         // aggregation's do either way. Hashing spills groups that outgrow hash_mem.)
         let spill = self.g.hashagg_spill(c.rows, width, groups, trans.0, trans.1).1;
         let hashed = (
-            !self.g.hashagg as u32,
+            if no_hash { 1000 } else { !self.g.hashagg as u32 },
             c.total + spill + if distinct { groups * costs::CPU_TUPLE_COST } else { 0.0 },
         );
         let sort_total = costs::sort_cost(c.total, c.rows, width, None).1;
