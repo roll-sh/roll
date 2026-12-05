@@ -1,0 +1,164 @@
+//! Orgs in roll code (docs/orgs.md): an org is a roll code owner of kind `org` made and named by
+//! the workspace's org, and what a signed-in person may do with its repos is their org role and
+//! the org's base permission, read on every request ([`OrgReach`], set by rolld). Nothing here is
+//! cached: a role or base permission changed counts on the next request.
+
+use crate::model::{Owner, OwnerKind, RepoRow};
+use crate::db::now;
+use crate::{Caller, Code, Error, Result, names, new_id};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// What a person may do to an org's repos (its base permission, or `admin` for its owners and
+/// admins), weakest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RepoPermission {
+    Read,
+    Write,
+    Admin,
+}
+
+impl RepoPermission {
+    /// `read`, `write`, `admin`; anything else (`none`) is nothing.
+    pub fn parse(s: &str) -> Option<RepoPermission> {
+        match s {
+            "read" => Some(RepoPermission::Read),
+            "write" => Some(RepoPermission::Write),
+            "admin" => Some(RepoPermission::Admin),
+            _ => None,
+        }
+    }
+}
+
+/// A person's reach into one org's roll code owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrgAccess {
+    /// What they may do to its repos (`None`: nothing more than anyone).
+    pub repos: Option<RepoPermission>,
+    /// They manage the owner (its tokens, review apps, providers, repos made under it): the org's
+    /// owners and admins.
+    pub manages: bool,
+}
+
+/// A caller's orgs, by their roll code owner's id (`own_…`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Orgs(pub Arc<BTreeMap<String, OrgAccess>>);
+
+impl Orgs {
+    pub fn get(&self, owner_id: &str) -> Option<OrgAccess> {
+        self.0.get(owner_id).copied()
+    }
+}
+
+/// What a signed-in person (`usr_…`) reaches of each org they're in, as the workspace has it now
+/// (rolld answers). Asked on every request roll code serves them; a failed lookup is a 503.
+pub trait OrgReach: Send + Sync {
+    fn orgs(&self, user: &str) -> std::result::Result<Orgs, String>;
+}
+
+impl Caller {
+    /// The caller's reach into owner `owner_id` as one of its org's members.
+    pub fn org(&self, owner_id: &str) -> Option<OrgAccess> {
+        match self {
+            Caller::Owner { orgs, .. } => orgs.get(owner_id),
+            _ => None,
+        }
+    }
+
+    /// What the caller may do to `owner_id`'s repos as one of its org's members.
+    pub fn repo_permission(&self, owner_id: &str) -> Option<RepoPermission> {
+        self.org(owner_id).and_then(|o| o.repos)
+    }
+}
+
+impl Code {
+    /// Plug in the workspace's orgs (rolld).
+    pub fn set_org_reach(&self, r: Arc<dyn OrgReach>) {
+        let _ = self.org_reach.set(r);
+    }
+
+    /// `user`'s orgs, now.
+    pub(crate) fn orgs_of(&self, user: &str) -> Result<Orgs> {
+        match self.org_reach.get() {
+            None => Ok(Orgs::default()),
+            Some(r) => r.orgs(user).map_err(|e| Error::Unavailable(format!("reading orgs: {e}"))),
+        }
+    }
+
+    /// Whether `name` could be a new org's owner: `Unprocessable` when it isn't a valid owner name
+    /// or is reserved, `Conflict` when an owner has it.
+    pub fn check_org_owner_name(&self, name: &str) -> Result<String> {
+        let n = names::owner(name).map_err(|(_, msg)| Error::Unprocessable(msg))?;
+        if self.db.owner(&n)?.is_some() {
+            return Err(Error::Conflict(format!("{n} is taken")));
+        }
+        Ok(n)
+    }
+
+    /// The roll code owner of a new org (kind `org`): its id.
+    pub fn create_org_owner(&self, name: &str, display_name: &str) -> Result<String> {
+        let name = self.check_org_owner_name(name)?;
+        let o = Owner {
+            id: new_id("own"),
+            display_name: Some(display_name.trim()).filter(|d| !d.is_empty()).unwrap_or(&name).chars().take(100).collect(),
+            name,
+            kind: OwnerKind::Org,
+            bio: None,
+            url: None,
+            created_at: now(),
+            repos_count: 0,
+        };
+        if !self.db.insert_owner(&o)? {
+            return Err(Error::Conflict(format!("{} is taken", o.name)));
+        }
+        Ok(o.id)
+    }
+
+    /// Rename owner `id` (an org's, renamed in the workspace): its old name leads to it, and its
+    /// repos' old full names answer where they are now.
+    pub fn rename_owner(&self, id: &str, name: &str) -> Result<()> {
+        let n = names::owner(name).map_err(|(_, msg)| Error::Unprocessable(msg))?;
+        if !self.db.rename_owner(id, &n)? {
+            return Err(Error::Conflict(format!("{n} is taken")));
+        }
+        Ok(())
+    }
+
+    /// How many repos owner `id` holds.
+    pub fn owner_repo_count(&self, id: &str) -> Result<u64> {
+        Ok(self.db.count_owner_repos(id)?)
+    }
+
+    /// Delete owner `id` (an empty org's): refused while it holds a repo.
+    pub fn delete_owner(&self, id: &str) -> Result<()> {
+        if !self.db.delete_owner(id)? {
+            return Err(Error::Conflict("the owner still has repositories".into()));
+        }
+        Ok(())
+    }
+
+    /// `POST /repos/{owner}/{repo}/transfer {owner}`: move a repo to another owner (an org) by
+    /// someone who manages both. Its name must be free there; the old full name redirects.
+    pub fn transfer_repo(&self, caller: &Caller, owner: &str, name: &str, to: &str) -> Result<RepoRow> {
+        let r = self.writable(caller, owner, name)?;
+        self.check_manage(caller, &r)?;
+        let target = self.owner_or_404(to)?;
+        if !Self::manages(caller, &target.id) {
+            return Err(Error::Forbidden(format!("a repository moves only to an owner you manage, not {}", target.name)));
+        }
+        if target.id == r.owner_id {
+            return Ok(r);
+        }
+        match self.db.transfer_repo(&r, &target.id)? {
+            crate::db::NameClaim::Claimed => {}
+            crate::db::NameClaim::Taken => return Err(Error::Conflict(format!("{}/{} already exists", target.name, r.name))),
+            crate::db::NameClaim::Held(held) => return Err(Error::Conflict(format!("{}/{} is an old name of {held}", target.name, r.name))),
+        }
+        if r.github.is_some() {
+            // The pickers' GitHub repos go by owner.
+            self.lookups_changed(&r.owner_id, "github");
+            self.lookups_changed(&target.id, "github");
+        }
+        self.repo_by_id(&r.id)
+    }
+}
