@@ -1552,6 +1552,8 @@ export function createCodeApi(
     createRepo: (input: RepoInput) => call<Repo>("POST", "/v1/code/repos", input),
     updateRepo: (repo: string, settings: RepoSettings) => call<Repo>("PATCH", rp(repo), settings),
     deleteRepo: (repo: string) => call<null>("DELETE", rp(repo)),
+    /** Moves the repo to another owner the caller manages (an org, docs/orgs.md); its old URL redirects. */
+    transferRepo: (repo: string, owner: string) => call<Repo>("POST", `${rp(repo)}/transfer`, { owner }),
 
     refs: (repo: string) => call<Ref[]>("GET", `${rp(repo)}/refs`),
     tree: (repo: string, rev: string, path = "") => call<Tree>("GET", `${rp(repo)}/tree/${enc(rev)}/${filePath(path)}`),
