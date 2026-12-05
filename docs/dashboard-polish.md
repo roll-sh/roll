@@ -528,20 +528,38 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The last two of today's flows, driven**: a certificate sync and a preview's subset and
-   mention. Both need what the seeded rolld hasn't (a certificate issued; a preview built in
-   Docker, with free disk near 100G): use the owning threads' harnesses (previews' `shot.js` and
-   gates, secrets' fake providers) rather than building one here, and check each at 390 and
-   1440 px.
-2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
+1. **Search's clients off every page** (#1683 landed on 2026-12-04, so `search-api.ts` is free):
    `workspace-resources` lists clusters through `searchApi` (7 KiB) and brings its relevance
    tooling (`search-analytics` → `search-relevance`, 5). Same split as `storage-buckets.ts`; add the
    file to `SHELL_PARTS_ONLY`.
-3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+2. **MCP's recordings and Settings tab (#1875), driven**: a recordings row's sensitive kinds and
+   counts, and a pinned server's Settings tab, at 390 and 1440 px with the fake upstream in
+   `~/.cache/roll-mcp-dash` (it needs a rolld from 5d03f19d1a or later).
+3. **A certificate sync's push, driven**: rolld calls Cloudflare, ACM and Key Vault at their real
+   hosts (a mock base only in tests), so the dashboard can only reach Preview without sending a
+   key out. Once secrets can point a live rolld at a fake target, drive Create, the first push's
+   error, Run and the delete dialog's "also remove it".
+4. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
    the three marks shown are 5 of it, and the file is generated). Measure with `tools/srctop.cjs`
    over the chunks the manifest says the shell and Home load (`review-1204/closure.mjs`).
+
+Looked at and fixed on 2026-12-05, driving the last of the 12-04 flows on real daemons (previews'
+own `scripts/preview-cost.sh` kept running, people signed in through a mail outbox):
+- A preview's notes: a project developer who can't push to the repo got `@` suggestions that
+  mentioned nobody (no mail, plain text). Previews counts such a member's words for mentions in
+  #1878; the dashboard shows a mention as roll mails it (a member's words, never a guest's; never a
+  viewer's handle).
+- A restore point put a search branch back without its credentials (the preview failed with
+  "reset it"): previews' bug, fixed in #1878.
+- Preview rules: the subset, relations and masks fields grew when they were taken in on blur,
+  so a click on "Estimate its size" right after typing landed nowhere. They keep the typed
+  height. "About 1 rows" says row; the estimate's 409 names the row ("shop-db is asleep"), not
+  roll's ref.
+- A certificate sync's form: its preview said "It would push 1 name"; it says the key's
+  certificate, private key and chain go. Two keys say "One key only" instead of only greying the
+  buttons.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
