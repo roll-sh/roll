@@ -9,7 +9,8 @@ use code_github::auth::{Claims, unix_now};
 use code_github::mapping::{issue_draft, pull_request_draft, push_draft};
 use code_github::model::{CheckConclusion, CheckOutput, CheckRunRequest, CheckStatus};
 use code_github::webhook::{CommentAction, InstallationAction, IssueAction, PullRequestAction, RepositoriesAction};
-use code_github::{AppConfig, ClientOptions, DraftState, Error, Event, GitHub, PrState};
+use code_forge::{ChangeState, DraftState};
+use code_github::{AppConfig, ClientOptions, Error, Event, GitHub};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -886,7 +887,7 @@ fn webhook_events() {
     };
     assert_eq!((pr.action, pr.number), (PullRequestAction::Opened, 42));
     let d = pull_request_draft(&pr.pull_request);
-    assert_eq!(d.state, PrState::Open);
+    assert_eq!(d.state, ChangeState::Open);
     assert_eq!(d.fork.as_deref(), Some("contributor/api"));
     assert_eq!(
         d.head_clone_url.as_deref(),
@@ -904,7 +905,7 @@ fn webhook_events() {
     let d = pull_request_draft(&pr.pull_request);
     assert_eq!(
         (pr.action, d.state, d.fork, d.body.as_str()),
-        (PullRequestAction::Closed, PrState::Merged, None, "")
+        (PullRequestAction::Closed, ChangeState::Merged, None, "")
     );
 
     // A label's change carries the pull request's labels (roll previews reads them).

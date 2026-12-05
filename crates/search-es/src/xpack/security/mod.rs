@@ -544,6 +544,9 @@ pub struct Effective {
     /// A linked OpenSearch cluster's user: the names it never reaches, whatever a role's or the
     /// ceiling's patterns say ([`off_limits_to_links`]). `None` for everyone else.
     pub off_limits: Option<std::collections::HashSet<String>>,
+    /// The private Dashboards tenant indices an OpenSearch user's index privileges never reach
+    /// ([`opensearch::tenants::Guard`]); wildcards skip them ([`os_check`]).
+    pub private_guard: Option<opensearch::tenants::Guard>,
 }
 
 /// What a linked cluster's user never reaches here: dot-prefixed, hidden and restricted indices,
@@ -617,6 +620,9 @@ impl Effective {
     /// Whether `index` is off limits to the principal ([`Effective::off_limits`]): a name in the
     /// set, or a dot-prefixed name that isn't a reachable data stream's backing index.
     fn off_limits(&self, index: &str) -> bool {
+        if self.private_guard.as_ref().is_some_and(|g| g.hides(index)) {
+            return true;
+        }
         let Some(off) = &self.off_limits else { return false };
         // A data stream's `::failures` or `::data` selector is the data stream's.
         let index = index.strip_suffix("::failures").or_else(|| index.strip_suffix("::data")).unwrap_or(index);
@@ -624,7 +630,7 @@ impl Effective {
     }
 
     pub fn allows_index(&self, action: &str, index: &str) -> bool {
-        if self.off_limits(index) {
+        if self.off_limits(index) || self.private_guard.as_ref().is_some_and(|g| g.gates(action, index)) {
             return false;
         }
         // A data stream's failure store (`logs::failures`, or one of its `.fs-` indices) by the
@@ -821,7 +827,11 @@ pub fn effective(file: &FileRoles, st: &crate::meta::ClusterState, p: &Principal
     }
     let off_limits = matches!(&p.kind, AuthKind::OpenSearch(id) if id.link.is_some()).then(|| off_limits_to_links(st));
     let failure_parents = st.metadata.data_streams.values().flat_map(|d| d.failure_indices.iter().map(|i| (i.clone(), d.name.clone()))).collect();
-    Effective { own, limited_by, also, parents, history_aliases, failure_parents, dialect: st.metadata.dialect, off_limits }
+    let private_guard = match &p.kind {
+        AuthKind::OpenSearch(id) => opensearch::tenants::Guard::of(st, p, id),
+        _ => None,
+    };
+    Effective { own, limited_by, also, parents, history_aliases, failure_parents, dialect: st.metadata.dialect, off_limits, private_guard }
 }
 
 /// Read APIs whose wildcard index expressions Elasticsearch expands to the indices the user
@@ -1067,7 +1077,12 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
     if ctx.api.name() == "cluster.state" && ctx.request.header(crate::xpack::ccr::AUTHORIZE_HEADER).is_some() && crate::remote::links::is_link_call(ctx) {
         return Ok(None);
     }
-    let (scope, action) = privileges::action_of(ctx.api.name());
+    let (scope, mut action) = privileges::action_of(ctx.api.name());
+    // The plugin's own action for a multi-search template (a cluster action, which
+    // `cluster_composite_ops` doesn't grant).
+    if p.os().is_some() && ctx.api.name() == "msearch_template" {
+        action = "indices:data/read/msearch/template".to_string();
+    }
     let st = ctx.state();
     let eff = effective(&file_roles(ctx.cluster), &st, p);
     // A user changes its own password when a native or reserved realm authenticated it (not a
@@ -1081,6 +1096,17 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
         return Err(denied(p, CHANGE, None));
     }
     if p.os().is_some() {
+        // A scroll's next page and its clearing are the plugin's cluster actions
+        // (`isClusterPerm`): a role's index permissions don't grant them. A linked cluster's
+        // user is held to its link's ceiling instead (its scrolls are its link's own).
+        if p.os().is_some_and(|id| id.link.is_none())
+            && let Some(scroll) = match ctx.api.name() {
+            "scroll" => Some("indices:data/read/scroll"),
+            "clear_scroll" => Some("indices:data/read/scroll/clear"),
+            _ => None,
+        } {
+            return if eff.allows_cluster(scroll) { Ok(None) } else { Err(denied(p, scroll, None)) };
+        }
         // The plugin checks composite requests, scrolls and reindex as cluster actions (their
         // items are then checked on their indices), and expands no wildcards to the permitted
         // indices.
@@ -1092,21 +1118,24 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
                 return Ok(None);
             }
         }
-        // A single document write: its action on its index, and `indices:admin/create` when
-        // it creates the index.
+        // A single document write: its action on its index (the request's own, checked
+        // first), then `indices:admin/create` when it creates the index.
         if matches!(ctx.api.name(), "index" | "create" | "delete" | "update") {
             let name = crate::meta::resolve::resolve_date_math(ctx.path_param("index").unwrap_or_default(), ctx.now_ms)?;
-            let creates = ctx.api.name() != "delete" && crate::write::resolve_existing(&st, &name).is_none() && matches!(crate::write::write_index_name(&st, &name), Ok(None));
-            if creates && !eff.allows_index("indices:admin/create", &name) {
-                return Err(denied(p, "indices:admin/create", None));
-            }
             let action = if ctx.api.name() == "create" { "indices:data/write/index" } else { action.as_str() };
-            return if eff.allows_index(action, &name) { Ok(None) } else { Err(denied(p, action, None)) };
+            if !eff.allows_index(action, &name) {
+                return Err(denied(p, action, None));
+            }
+            let creates = ctx.api.name() != "delete" && crate::write::resolve_existing(&st, &name).is_none() && matches!(crate::write::write_index_name(&st, &name), Ok(None));
+            return if creates && !eff.allows_index("indices:admin/create", &name) { Err(denied(p, "indices:admin/create", None)) } else { Ok(None) };
         }
-        if scope == Scope::Index && OS_WHOLE.contains(&ctx.api.name()) {
+        // The rest of the narrowing APIs check every name too, but skip other users' private
+        // tenant indices (and a dashboards index the principal's global tenant doesn't reach)
+        // that a wildcard reaches, as the search family does.
+        if scope == Scope::Index && (OS_WHOLE.contains(&ctx.api.name()) || (NARROWED.contains(&ctx.api.name()) && eff.private_guard.is_some() && !narrows(p, ctx.api.name()))) {
             let defaults = narrow_defaults(ctx.api.name());
             let opts = ctx.indices_options(defaults).unwrap_or(defaults);
-            return check_all(ctx, p, &eff, &action, crate::api::index_expressions(ctx), &opts).map(|_| None);
+            return os_check(ctx, p, &eff, &action, crate::api::index_expressions(ctx), &opts).map(|n| n.map(|v| v.join(",")));
         }
     }
     match scope {
@@ -1544,7 +1573,7 @@ pub fn authorize_search(ctx: &Ctx, exprs: &[String], opts: &crate::meta::resolve
     let Some(p) = ctx.principal.get().filter(|p| !p.is_superuser()) else { return Ok(None) };
     let eff = effective(&file_roles(ctx.cluster), &ctx.state(), p);
     if p.os().is_some() {
-        return check_all(ctx, p, &eff, SEARCH, exprs.to_vec(), opts).map(|_| None);
+        return os_check(ctx, p, &eff, SEARCH, exprs.to_vec(), opts);
     }
     narrow_exprs(ctx, p, &eff, SEARCH, exprs.to_vec(), opts, opts.ignore_unavailable)
 }
@@ -1586,6 +1615,47 @@ fn check_all(ctx: &Ctx, p: &Principal, eff: &Effective, action: &str, exprs: Vec
 
 /// The indices one group of expressions reads ([`check_all`]); naming none (or only
 /// exclusions), every index, as its wildcard resolves (dot-prefixed ones too).
+/// OpenSearch's check of every index a request names, its wildcards expanded ([`check_all`]:
+/// nothing narrowed, as the plugin's `do_not_fail_on_forbidden` is off), except that the private
+/// Dashboards tenant indices of others ([`Effective::private_guard`]) a wildcard or an empty
+/// expression reaches are skipped, as Elasticsearch narrows wildcards: the names to run on
+/// instead, when any were skipped. A name given outright is checked as given.
+fn os_check(ctx: &Ctx, p: &Principal, eff: &Effective, action: &str, exprs: Vec<String>, opts: &crate::meta::resolve::IndicesOptions) -> EsResult<Option<Vec<String>>> {
+    let wildcard = |e: &str| e.contains('*') || e == "_all";
+    let st = ctx.state();
+    let Some(guard) = &eff.private_guard else { return check_all(ctx, p, eff, action, exprs, opts).map(|_| None) };
+    if (!exprs.is_empty() && !exprs.iter().any(|e| wildcard(e))) || crate::remote::plan(ctx.cluster, &st, &exprs)?.is_some() {
+        return check_all(ctx, p, eff, action, exprs, opts).map(|_| None);
+    }
+    let named: Vec<String> = exprs.iter().filter(|e| !e.starts_with('-') && !wildcard(e)).map(|e| authz_name(e, ctx.now_ms)).collect();
+    let all = group_names(ctx, &st, &exprs, opts)?;
+    let mut seen = std::collections::HashSet::new();
+    let (mut skipped, mut gated) = (false, false);
+    let mut kept: Vec<String> = Vec::with_capacity(all.len());
+    for n in all {
+        if named.contains(&n) {
+            if seen.insert(n.clone()) {
+                kept.push(n);
+            }
+        } else if guard.hides(&n) {
+            skipped = true;
+        } else if guard.gates(action, &n) {
+            (skipped, gated) = (true, true);
+        } else if seen.insert(n.clone()) {
+            kept.push(n);
+        }
+    }
+    // A wildcard that reaches nothing but a dashboards index the global tenant doesn't allow
+    // is that index, refused as it is when named (the plugin intercepts such a request).
+    if (gated && kept.is_empty()) || !kept.iter().all(|n| eff.allows_index(action, n)) {
+        return Err(denied(p, action, Some(&kept)));
+    }
+    if !skipped {
+        return Ok(None);
+    }
+    Ok(Some(if kept.is_empty() { vec!["-*".to_string()] } else { kept }))
+}
+
 fn group_names(ctx: &Ctx, st: &crate::meta::ClusterState, exprs: &[String], opts: &crate::meta::resolve::IndicesOptions) -> EsResult<Vec<String>> {
     let mut names: Vec<String> = Vec::new();
     if exprs.iter().all(|e| e.starts_with('-')) {

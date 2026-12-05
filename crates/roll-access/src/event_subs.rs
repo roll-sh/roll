@@ -10,7 +10,9 @@
 //!
 //! Deliveries are signed as Standard Webhooks (`webhook-id`, `webhook-timestamp`,
 //! `webhook-signature: v1,<base64 HMAC-SHA256>` over `id.timestamp.body`, the key the secret's
-//! base64 after `whsec_`), as the SEP says, not as roll's own webhooks are.
+//! base64 after `whsec_`), as the SEP says, not as roll's own webhooks are. With `ROLL_SECRET_KEY`
+//! the same header also carries `v1a,<base64 Ed25519>` over the same string, by roll's own key
+//! (events_key.rs, published on the server card), so a receiver can tell the sender is roll.
 
 use crate::sinks::SinkTransport;
 use crate::{Access, Error, Result};
@@ -149,6 +151,15 @@ pub fn sign(key: &[u8], msg_id: &str, timestamp: i64, body: &[u8]) -> String {
     mac.update(format!("{msg_id}.{timestamp}.").as_bytes());
     mac.update(body);
     format!("v1,{}", base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes()))
+}
+
+/// The `webhook-signature` header: a `v1,` per secret, then roll's `v1a,` when it has a key
+/// (space-delimited, as Standard Webhooks' rotation: a receiver takes any that verifies, and one
+/// that doesn't check server identity ignores `v1a,`).
+pub fn signatures(keys: &[Vec<u8>], identity: Option<&crate::events_key::Signer>, msg_id: &str, timestamp: i64, body: &[u8]) -> String {
+    let mut sigs: Vec<String> = keys.iter().map(|k| sign(k, msg_id, timestamp, body)).collect();
+    sigs.extend(identity.map(|s| s.sign(msg_id, timestamp, body)));
+    sigs.join(" ")
 }
 
 /// A message id: high entropy, never derived from the event (`msg_<kind>_<random>`).
@@ -316,11 +327,13 @@ impl Access {
         let challenge = crate::random(32);
         let body = serde_json::to_vec(&json!({ "type": "verification", "challenge": challenge })).unwrap_or_default();
         let (id, ts) = (msg_id("verification"), code_sql::now_ms() / 1000);
+        let a = self.clone();
+        let identity = tokio::task::spawn_blocking(move || a.events_signer()).await.ok().and_then(|r| r.map_err(|e| tracing::warn!(error = %e, "MCP Events: no signing key; the challenge carries the HMAC only")).ok()).flatten();
         let headers = vec![
             ("content-type".to_string(), "application/json".to_string()),
             ("webhook-id".to_string(), id.clone()),
             ("webhook-timestamp".to_string(), ts.to_string()),
-            ("webhook-signature".to_string(), sign(&key, &id, ts, &body)),
+            ("webhook-signature".to_string(), signatures(&[key], identity.as_ref(), &id, ts, &body)),
             ("x-mcp-subscription-id".to_string(), sub_id.to_string()),
         ];
         let (status, answer) = t.post_answer(url.to_string(), headers, body).await.map_err(|e| endpoint_error(&e).to_string())?;
@@ -386,10 +399,12 @@ async fn receiver_document_names(t: &Arc<dyn SinkTransport>, url: &str) -> bool 
 }
 
 /// A subscription claimed for delivery, with the keys its deliveries are signed with (the current
-/// secret's, and an old one's during its grace: both signatures go, either verifies).
+/// secret's, and an old one's during its grace: both signatures go, either verifies), and roll's
+/// own key when there is one (`v1a,`).
 pub struct Claimed {
     pub sub: EventSub,
     pub keys: Vec<Vec<u8>>,
+    pub identity: Option<crate::events_key::Signer>,
     /// The claim's hold: what this round writes back only while it's still the one holding it.
     pub claim: i64,
 }
@@ -422,6 +437,15 @@ impl Access {
             }
             Ok::<_, Error>(due)
         })?;
+        // One key for the round: a delivery without `v1a` still verifies by its HMAC.
+        let identity = if rows.is_empty() {
+            None
+        } else {
+            self.events_signer().unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "MCP Events: no signing key this round; deliveries carry the HMAC only");
+                None
+            })
+        };
         Ok(rows
             .into_iter()
             .map(|(sub, secret, old, until)| {
@@ -432,7 +456,7 @@ impl Access {
                 {
                     keys.push(k);
                 }
-                Claimed { sub, keys, claim }
+                Claimed { sub, keys, identity: identity.clone(), claim }
             })
             .collect())
     }
@@ -484,12 +508,11 @@ impl Access {
     pub async fn post_event(&self, c: &Claimed, msg_id: &str, body: Vec<u8>) -> std::result::Result<u16, String> {
         let t = self.event_transport().map_err(|_| "connection_refused".to_string())?;
         let ts = code_sql::now_ms() / 1000;
-        let sigs: Vec<String> = c.keys.iter().map(|k| sign(k, msg_id, ts, &body)).collect();
         let headers = vec![
             ("content-type".to_string(), "application/json".to_string()),
             ("webhook-id".to_string(), msg_id.to_string()),
             ("webhook-timestamp".to_string(), ts.to_string()),
-            ("webhook-signature".to_string(), sigs.join(" ")),
+            ("webhook-signature".to_string(), signatures(&c.keys, c.identity.as_ref(), msg_id, ts, &body)),
             ("x-mcp-subscription-id".to_string(), c.sub.id.clone()),
         ];
         t.post_answer(c.sub.url.clone(), headers, body).await.map(|(s, _)| s).map_err(|e| endpoint_error(&e).to_string())

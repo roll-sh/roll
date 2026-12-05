@@ -35,8 +35,8 @@ export function DeployRepo({ repo, git, template: templateId, project: into }: {
           Deploy <span className={tpl ? "" : "font-mono text-[19px]"}>{what}</span>
         </h1>
         <p className="mt-1.5 text-[13px] text-muted">
-          {tpl ? `${tpl.blurb}, from its public image, with ${tpl.with}.` : "Its roll.toml becomes a project of yours: the services, databases and links it declares, deployed."} What it asks is asked below; its
-          secrets are made for you.
+          {tpl ? `${tpl.blurb}, from its public image, with ${tpl.with}.` : "Its roll.toml becomes a project of yours: the services, databases and links it declares, deployed."} Its secrets are made for you; if
+          it needs anything else from you, it asks below.
         </p>
       </div>
       {!project ? (

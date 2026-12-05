@@ -171,6 +171,13 @@ pub struct ValuePeek {
     pub expires_at: i64,
     /// base64url X25519 public key: seal each value to it (`roll-seal-v1`).
     pub public_key: String,
+    /// Who asked, as roll knows them now (never what the note says): a person's handle (a token's
+    /// person's), or `the operator`.
+    #[serde(default)]
+    pub asked_by: String,
+    /// The project it's for, by its name.
+    #[serde(default)]
+    pub project: String,
 }
 
 /// An answer: one `roll-seal-v1` box per key asked for, each sealed with
@@ -353,14 +360,27 @@ impl Secrets {
             c.query_row(
                 "SELECT r.id, r.note, r.keys, r.expires_at, r.public_key, r.seal_key IS NOT NULL AND r.answers_left > 0 AND e.id IS NOT NULL, r.project_id, r.path, r.created_by, e.slug FROM value_requests r LEFT JOIN environments e ON e.id = r.env_id WHERE r.token_hash = ?",
                 [&hash],
-                |r| Ok((ValuePeek { id: r.get(0)?, note: r.get(1)?, keys: from_json(&r.get::<_, String>(2)?), expires_at: r.get(3)?, public_key: r.get(4)? }, r.get::<_, i64>(5)? != 0, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+                |r| Ok((ValuePeek { id: r.get(0)?, note: r.get(1)?, keys: from_json(&r.get::<_, String>(2)?), expires_at: r.get(3)?, public_key: r.get(4)?, asked_by: String::new(), project: String::new() }, r.get::<_, i64>(5)? != 0, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
             )
             .optional()
         })?;
-        let (peek, live, project, path, requester, slug) = found.ok_or_else(unknown)?;
+        let (mut peek, live, project, path, requester, slug) = found.ok_or_else(unknown)?;
         let Some(slug) = slug.filter(|_| live && peek.expires_at > now) else { return Err(gone()) };
         let items: Vec<Item> = peek.keys.iter().map(|k| Item { path: path.clone(), key: k.clone(), owner: String::new(), action: ItemAction::set_value(Value::new("")) }).collect();
         self.asker_writes(&project, &slug, &peek.id, &requester, &items)?;
+        // Who asked and for what, from roll's own records: the page shows them beside the note,
+        // which anyone with the link reads as written by them.
+        peek.asked_by = match self.maker(&requester)? {
+            crate::caller::Origin::Person(user) => self
+                .workspace
+                .members(roll_workspace::Scope::All, &project, false)
+                .ok()
+                .and_then(|m| m.into_iter().find(|m| m.user == user && !m.inactive).map(|m| m.handle))
+                .unwrap_or(user),
+            crate::caller::Origin::Operator => "the operator".into(),
+            crate::caller::Origin::Gone => return Err(gone()),
+        };
+        peek.project = self.workspace.get(roll_workspace::Scope::All, &project).map(|p| p.name).unwrap_or_default();
         Ok(peek)
     }
 

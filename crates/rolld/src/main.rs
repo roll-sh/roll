@@ -166,6 +166,11 @@ struct Args {
     /// self-hosted model on the operator's network). Unset: only on an open daemon.
     #[arg(long, env = "ROLL_CODE_PROVIDER_ALLOW_PRIVATE", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true")]
     code_provider_allow_private: Option<bool>,
+    /// Let hosts roll code connects to (a self-managed GitLab's or Gitea's base URL, a plain git
+    /// remote) be loopback or private addresses, over plain HTTP too (local development only).
+    /// Unset: only on an open daemon.
+    #[arg(long, env = "ROLL_CODE_HOSTS_ALLOW_PRIVATE", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true")]
+    code_hosts_allow_private: Option<bool>,
     /// roll code previews answer on `<change>.<this domain>` (on the API port).
     #[arg(long, env = "ROLL_CODE_PREVIEW_DOMAIN", default_value = "preview.localhost")]
     code_preview_domain: String,
@@ -966,7 +971,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         .info_route(cluster.node_id().to_string())
         .merge(on.off_routes())
         .merge(roll_access::oauth::public_router(access.clone()))
-        .merge(roll_mcp::card::routes(&access::api_url(&args), &args.web_url))
+        .merge(roll_mcp::card::routes(&access::api_url(&args), &args.web_url, Some(access.clone())))
         .merge(auth.gate("api", router));
     let mut router = auth.cors(router).layer(axum::middleware::from_fn(logs::access));
     if let Some(c) = &code {
@@ -1272,6 +1277,7 @@ async fn start_code(
         storage: objects.description.clone(),
         allow_private_webhooks: args.code_webhook_allow_private,
         allow_private_providers: args.code_provider_allow_private,
+        allow_private_hosts: args.code_hosts_allow_private,
         // roll's reviewer: ROLL_REVIEW_PROVIDER, ROLL_REVIEW_ANTHROPIC_API_KEY, ROLL_SECRET_KEY, … (docs/code/reviews.md).
         review: {
             let mut review = code_control::ai::AiConfig::from_env();

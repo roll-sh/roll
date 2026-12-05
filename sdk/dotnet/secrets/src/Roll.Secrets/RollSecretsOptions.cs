@@ -50,6 +50,20 @@ public sealed class RollSecretsOptions
     public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
+    /// How many times a read (a GET) is tried again when roll didn't answer or answered 5xx, after
+    /// 250 ms and then 500 ms (with jitter), as every roll client does: 2 by default, 0 for none.
+    /// Never a write, and never a 4xx.
+    /// </summary>
+    public int Retries { get; set; } = 2;
+
+    /// <summary>
+    /// Lets the API be plain <c>http://</c> on another machine, the token in the clear (a network
+    /// you trust). Null (the default): <c>ROLL_INSECURE_HTTP=1</c> says. Without it, only
+    /// <c>https://</c> or loopback: the client refuses anything else (400, <c>config</c>).
+    /// </summary>
+    public bool? InsecureHttp { get; set; }
+
+    /// <summary>
     /// Keep <see cref="RollSecretsClient.ValuesAsync(string, ValuesOptions, CancellationToken)"/> answers this long and answer from memory
     /// meanwhile; after that, ask again with the answer's digest and every key's stamp
     /// (<c>…/values/delta</c>): an unchanged folder costs what a 304 does, and a changed one only

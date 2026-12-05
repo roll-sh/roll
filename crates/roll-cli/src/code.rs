@@ -34,7 +34,8 @@ pub enum Code {
         #[arg(long)]
         owner: Option<String>,
     },
-    /// Create a repository, natively on roll or connected to GitHub.
+    /// Create a repository: natively on roll, or connected to GitHub (`--github`), another host
+    /// through an owner's connection (`--host … --path …`), or any git remote (`--remote`).
     Create {
         /// owner/name
         repo: String,
@@ -50,6 +51,36 @@ pub enum Code {
         /// GitHub App installation id that can see the repository.
         #[arg(long)]
         installation: Option<i64>,
+        /// Connect through this host connection (`hc_…`, `roll code hosts list`).
+        #[arg(long, requires = "path", conflicts_with_all = ["github", "remote"])]
+        host: Option<String>,
+        /// The repository's path on the connection's host (`group/sub/project`).
+        #[arg(long, requires = "host")]
+        path: Option<String>,
+        /// Connect to any git remote over HTTPS (`https://git.example.com/acme/app.git`). A token,
+        /// if it needs one, comes from `ROLL_HOST_TOKEN`, never the command line.
+        #[arg(long, conflicts_with = "github")]
+        remote: Option<String>,
+        /// The remote's username, sent with `ROLL_HOST_TOKEN`.
+        #[arg(long, requires = "remote")]
+        username: Option<String>,
+    },
+    /// Connect a repository to its host again: through another of the owner's connections
+    /// (`--host`), the one it has, or, for a plain remote, with a new token from `ROLL_HOST_TOKEN`.
+    Reconnect {
+        /// owner/name
+        repo: String,
+        /// The host connection (`hc_…`) to go through now.
+        #[arg(long)]
+        host: Option<String>,
+        /// A plain remote's username, sent with `ROLL_HOST_TOKEN`.
+        #[arg(long, conflicts_with = "host")]
+        username: Option<String>,
+    },
+    /// The hosts roll code connects to (no subcommand), and an owner's connections to them.
+    Hosts {
+        #[command(subcommand)]
+        cmd: Option<Hosts>,
     },
     /// Show a repository: head, stats, clone URL, GitHub link.
     Repo { repo: String },
@@ -391,6 +422,62 @@ pub enum Work {
         #[arg(long, env = "ROLL_AGENT")]
         agent: Option<String>,
     },
+}
+
+/// An owner's connections to hosts (docs/code/hosts.md). Tokens come from `ROLL_HOST_TOKEN` or
+/// stdin, never the command line, and are never shown again.
+#[derive(Subcommand)]
+pub enum Hosts {
+    /// An owner's connections and the repos connected through each (never their tokens).
+    List { owner: String },
+    /// Connect an owner to a host with a token of theirs, checked with the host first.
+    Add {
+        owner: String,
+        /// gitlab, bitbucket, gitea or azure.
+        kind: String,
+        /// The host's web address (default its public one; required for gitea).
+        #[arg(long)]
+        base_url: Option<String>,
+        /// How the host takes the token, in its words (gitlab: access or oauth; bitbucket:
+        /// access or api).
+        #[arg(long)]
+        scheme: Option<String>,
+        /// The account's username or email, where the host needs one (bitbucket).
+        #[arg(long)]
+        username: Option<String>,
+        /// Bitbucket's workspace.
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Forget a connection: repos connected through it stay, disconnected.
+    Remove { owner: String, id: String },
+    /// What a connection reaches, for `roll code create --host`.
+    Repos {
+        owner: String,
+        id: String,
+        #[arg(long)]
+        search: Option<String>,
+    },
+}
+
+/// A host's token: `ROLL_HOST_TOKEN`, else a line on stdin (piped, or typed).
+fn host_token() -> anyhow::Result<String> {
+    if let Ok(t) = std::env::var("ROLL_HOST_TOKEN")
+        && !t.trim().is_empty()
+    {
+        return Ok(t.trim().to_string());
+    }
+    use std::io::BufRead;
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        eprint!("token: ");
+    }
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    let t = line.trim().to_string();
+    anyhow::ensure!(!t.is_empty(), "no token: set ROLL_HOST_TOKEN or pipe it in");
+    Ok(t)
 }
 
 #[derive(Subcommand)]
@@ -810,6 +897,17 @@ fn print_repo(r: &Value) {
         }
         println!("  github   {}/{} · {protected} · {mirror}", s(&gh["owner"]), s(&gh["repo"]));
     }
+    let rm = &r["remote"];
+    if rm.is_object() && rm["kind"] != "github" {
+        let m = &rm["mirror"];
+        let mut mirror = format!("mirror {}", s(&m["state"]));
+        if let Some(e) = m["error"].as_str() {
+            mirror += &format!(", {e}");
+        }
+        let hook = if rm["hook_id"].is_string() { "webhook" } else { "polled" };
+        let off = if rm["connected"] == false { " · disconnected" } else { "" };
+        println!("  {:<8} {} · {hook} · {mirror}{off}", s(&rm["kind"]), s(&rm["web_url"]));
+    }
     let imp = &r["import"];
     if imp.is_object() && imp["state"] != "done" {
         let total = imp["total"].as_i64().map(|t| format!(" of {t}")).unwrap_or_default();
@@ -1060,6 +1158,74 @@ pub async fn run(api: &Api, json_out: bool, cmd: Code) -> anyhow::Result<()> {
             }
             v
         }
+        Code::Reconnect { repo, host, username } => {
+            let spec = Spec::parse(&repo)?;
+            let token = std::env::var("ROLL_HOST_TOKEN").ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+            let body = json!({ "connection": host, "username": username, "token": token.filter(|_| host.is_none()) });
+            let v = c.call(Method::PUT, &format!("{}/remote", spec.path()), Some(body)).await?;
+            if !json_out {
+                print_repo(&v);
+                return Ok(());
+            }
+            v
+        }
+        Code::Hosts { cmd: None } => {
+            let v = c.get("/v1/code/hosts").await?;
+            if !json_out {
+                for h in v["hosts"].as_array().into_iter().flatten() {
+                    let f = &h["features"];
+                    let can: Vec<&str> = ["issues", "changes", "hooks", "statuses"].into_iter().filter(|k| f[*k] == true).collect();
+                    let avail = if h["available"] == true { "" } else { "  (not available yet)" };
+                    println!("{:<10} {:<14} {:<7} {}{avail}", s(&h["kind"]), s(&h["name"]), s(&h["connect"]), if can.is_empty() { "git only, polled".into() } else { can.join(", ") });
+                }
+                return Ok(());
+            }
+            v
+        }
+        Code::Hosts { cmd: Some(Hosts::List { owner }) } => {
+            let v = c.get(&format!("/v1/code/owners/{}/hosts", enc(&owner))).await?;
+            if !json_out {
+                for h in v["connections"].as_array().into_iter().flatten() {
+                    let repos: Vec<String> = h["repos"].as_array().into_iter().flatten().map(s).collect();
+                    println!("{:<26} {:<10} {:<32} {}", s(&h["id"]), s(&h["kind"]), s(&h["base_url"]), repos.join(", "));
+                }
+                return Ok(());
+            }
+            v
+        }
+        Code::Hosts { cmd: Some(Hosts::Add { owner, kind, base_url, scheme, username, workspace, label }) } => {
+            let token = host_token()?;
+            let body = json!({ "kind": kind, "base_url": base_url, "scheme": scheme, "username": username, "workspace": workspace, "label": label, "token": token });
+            let v = c.post(&format!("/v1/code/owners/{}/hosts", enc(&owner)), body).await?;
+            if !json_out {
+                println!("connected {owner} to {} as {}", s(&v["base_url"]), s(&v["id"]));
+                return Ok(());
+            }
+            v
+        }
+        Code::Hosts { cmd: Some(Hosts::Remove { owner, id }) } => {
+            c.call(Method::DELETE, &format!("/v1/code/owners/{}/hosts/{}", enc(&owner), enc(&id)), None).await?;
+            if !json_out {
+                println!("removed {id}");
+                return Ok(());
+            }
+            json!({ "removed": id })
+        }
+        Code::Hosts { cmd: Some(Hosts::Repos { owner, id, search }) } => {
+            let q = search.map(|s| format!("?search={}", enc(&s))).unwrap_or_default();
+            let v = c.get(&format!("/v1/code/owners/{}/hosts/{}/repos{q}", enc(&owner), enc(&id))).await?;
+            if !json_out {
+                for r in v["repos"].as_array().into_iter().flatten() {
+                    let connected = r["connected_repo"].as_str().map(|n| format!("  → {n}")).unwrap_or_default();
+                    println!("{:<48} {:<8}{connected}", s(&r["path"]), if r["private"] == true { "private" } else { "public" });
+                }
+                if v["next"].is_string() {
+                    eprintln!("(more: narrow it with --search)");
+                }
+                return Ok(());
+            }
+            v
+        }
         Code::Name { name } => {
             let v = c.get(&format!("/v1/code/names/{}", enc(&name))).await?;
             let available = v["available"].as_bool() == Some(true);
@@ -1087,20 +1253,26 @@ pub async fn run(api: &Api, json_out: bool, cmd: Code) -> anyhow::Result<()> {
             }
             v
         }
-        Code::Create { repo, private, description, default_branch, github, installation } => {
+        Code::Create { repo, private, description, default_branch, github, installation, host, path, remote, username } => {
             let spec = Spec::parse(&repo)?;
-            let source = match github {
-                Some(gh) => {
+            let source = match (github, host, remote) {
+                (Some(gh), _, _) => {
                     let (o, n) = gh.split_once('/').with_context(|| format!("--github {gh:?}: expected owner/repo"))?;
                     json!({ "github": { "installation_id": installation, "owner": o, "repo": n } })
                 }
-                None => json!("native"),
+                (_, Some(connection), _) => json!({ "host": { "connection": connection, "path": path } }),
+                (_, _, Some(url)) => {
+                    let token = std::env::var("ROLL_HOST_TOKEN").ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+                    json!({ "git": { "url": url, "username": username, "token": token } })
+                }
+                _ => json!("native"),
             };
             let body = json!({
                 "owner": spec.owner,
                 "name": spec.name,
                 "description": description,
-                "visibility": if private { "private" } else { "public" },
+                // Unsaid, a connected repo's privacy follows its host (a native one is public).
+                "visibility": private.then_some("private"),
                 "default_branch": default_branch,
                 "source": source,
             });
@@ -1917,6 +2089,20 @@ mod tests {
         assert!(matches!(parse(&["owners"]), Code::Owners { cmd: None }));
         assert!(T::try_parse_from(["code", "owners", "create", "x", "--org", "--user"]).is_err());
         assert!(T::try_parse_from(["code", "create", "a/b", "--github", "o/r"]).is_err());
+        match parse(&["create", "acme/app", "--host", "hc_1", "--path", "g/app"]) {
+            Code::Create { host: Some(h), path: Some(p), remote: None, .. } => assert_eq!((h.as_str(), p.as_str()), ("hc_1", "g/app")),
+            _ => panic!("create --host"),
+        }
+        assert!(matches!(parse(&["create", "acme/app", "--remote", "https://git.example.com/a.git"]), Code::Create { remote: Some(_), .. }));
+        assert!(T::try_parse_from(["code", "create", "a/b", "--host", "hc_1"]).is_err(), "--host needs --path");
+        assert!(matches!(parse(&["hosts"]), Code::Hosts { cmd: None }));
+        assert!(matches!(parse(&["reconnect", "acme/app", "--host", "hc_2"]), Code::Reconnect { host: Some(_), .. }));
+        assert!(T::try_parse_from(["code", "reconnect", "a/b", "--host", "hc_2", "--username", "u"]).is_err());
+        assert!(matches!(parse(&["hosts", "add", "acme", "gitlab", "--base-url", "https://gl.example.com"]), Code::Hosts { cmd: Some(Hosts::Add { .. }) }));
+        assert!(matches!(parse(&["hosts", "repos", "acme", "hc_1", "--search", "app"]), Code::Hosts { cmd: Some(Hosts::Repos { .. }) }));
+        assert!(matches!(parse(&["hosts", "remove", "acme", "hc_1"]), Code::Hosts { cmd: Some(Hosts::Remove { .. }) }));
+        assert!(matches!(parse(&["hosts", "list", "acme"]), Code::Hosts { cmd: Some(Hosts::List { .. }) }));
+        assert!(T::try_parse_from(["code", "hosts", "add", "acme", "gitlab", "--token", "t"]).is_err(), "never a token on the command line");
         assert!(T::try_parse_from(["code", "change", "create", "a/b", "-t", "t", "--changeset", "cs_1", "x.rs"]).is_err());
         assert!(matches!(parse(&["change", "land", "acme/api#3"]), Code::Change(Change::Land { bypass: false, .. })));
         assert!(matches!(parse(&["change", "land", "acme/api#3", "--bypass"]), Code::Change(Change::Land { bypass: true, .. })));

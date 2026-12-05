@@ -46,6 +46,17 @@ class RollSecretsTest {
     static final String ENV = "/v1/secrets/projects/prj_a/environments/production";
 
     @Test
+    void noAnswerIsARollSecretsExceptionNeverNamingTheToken() {
+        // Nothing listens on port 1: the connection is refused at once.
+        RollSecrets c = RollSecrets.builder(k -> null).api("http://127.0.0.1:1").token("rlt_fake_token").project("prj_a").retries(0).build();
+        RollSecretsException e = assertThrows(RollSecretsException.class, () -> c.values("staging"));
+        assertEquals(0, e.status());
+        assertEquals("io", e.code());
+        assertFalse(e.getMessage().contains("rlt_fake_token"));
+        assertEquals("config", assertThrows(RollSecretsException.class, () -> RollSecrets.builder(k -> null).api("http://api.roll.example").token("rlt_fake").build()).code(), "plain http:// elsewhere is refused");
+    }
+
+    @Test
     void aBoxSealedByRollOpensOnlyForItsContext() {
         SealKey k = vectorKey();
         assertEquals("{\"DB_URL\":\"postgres://db/shop\"}", new String(k.open(VECTOR_BOX, VECTOR_CONTEXT), StandardCharsets.UTF_8));

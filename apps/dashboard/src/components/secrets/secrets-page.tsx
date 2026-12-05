@@ -1,6 +1,6 @@
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { ArrowLeftRight, ChevronDown, ChevronRight, FileKey, HeartPulse, Keyboard, KeyRound, Lock, Plug, Radio, RefreshCw, ScrollText, Settings2, ShieldCheck, type LucideIcon } from "lucide-react";
-import { createContext, Suspense, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, Suspense, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { secretsApi, secretsWhoami, type Environment, type Link as SecretLink, type Required, type SecretsApi } from "@/lib/secrets-api";
 import { stringifySearch, type Search } from "@/lib/search";
@@ -89,6 +89,9 @@ export function SecretsPage({ id, search }: { id: string; search: Search }) {
  * wrong, and where a view goes next (`go`). The page keeps that in the URL; the canvas's panel
  * keeps it to itself. `onWrite`: after each write, for whoever shows counts beside it.
  */
+/** How long after the last write the findings' count is read again. */
+const HEALTH_SETTLE_MS = 2_000;
+
 export function useSecretsScope(project: WorkspaceProject, search: Search, go: Ctx["go"], onWrite?: () => void) {
   const ws = useWorkspace();
   const api = useMemo(() => secretsApi(project.id), [project.id]);
@@ -97,7 +100,11 @@ export function useSecretsScope(project: WorkspaceProject, search: Search, go: C
   const who = useLoad(() => secretsWhoami(), []);
   // Again after each write (`reloadEnvs`): findings follow writes. Not on the overview's first
   // answer, which loaded it a second time on every page.
+  // Coalesced: a run of saves, tags or deletes reloads the findings once, after the last one
+  // (each reload recomputes every finding of a big project).
   const [writes, setWrites] = useState(0);
+  const settling = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(settling.current), []);
   const health = useLoad(() => api.health(), [api, writes]);
   const envs = overview.data?.environments ?? [];
   const standard = envs.filter((e) => e.kind === "standard").sort((a, b) => a.position - b.position);
@@ -111,7 +118,8 @@ export function useSecretsScope(project: WorkspaceProject, search: Search, go: C
     previews,
     reloadEnvs: () => {
       overview.reload();
-      setWrites((n) => n + 1);
+      clearTimeout(settling.current);
+      settling.current = setTimeout(() => setWrites((n) => n + 1), HEALTH_SETTLE_MS);
       onWrite?.();
     },
     historyDays: overview.data?.history_days ?? null,

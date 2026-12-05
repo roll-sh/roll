@@ -2129,7 +2129,10 @@ their own there (`access.rs`). It's on with `ROLL_SECRET_KEY`; without the key n
   it signed, gaps, and the head (`truncated`, `rewritten`, `head` when the server says its MAC
   fails). `--since TIME` walks from the digest before then; `--save FILE` keeps what it read;
   `--file FILE --jwks keys.json` checks a saved export offline against keys saved earlier, with no
-  server. Without `--jwks` the server's own keys are used and the answer says so: keys fetched
+  server. An export's rows after its last signed digest are chained but unsigned (whoever holds the
+  file could rewrite them and their hashes, or add some), so `--file` names them (`unsigned:
+  {from, to}`) and exits non-zero unless `--allow-unsigned-tail`, as `roll secrets audit verify
+  --file` does (compare them with a sink's copy). Decided 2026-12-04. Without `--jwks` the server's own keys are used and the answer says so: keys fetched
   from the server being checked vouch for themselves. A break is `{seq, reason, detail}` with
   roll secrets' reasons (`edited`, `missing`, `rewritten`, `signature`, `truncated`, `cut`, `gap`,
   `head`, `stale`) and the command exits non-zero. An admin's export is the one that verifies: a

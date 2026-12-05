@@ -26,6 +26,7 @@ pub mod flow;
 pub mod leaks;
 pub mod members;
 pub mod event_subs;
+pub mod events_key;
 pub mod oauth;
 pub mod rate;
 pub mod reach;
@@ -347,6 +348,9 @@ pub struct Config {
     /// What chains the audit log, from `ROLL_SECRET_KEY` (docs/permissions.md, "Tamper
     /// evidence"); without it rows aren't chained.
     pub audit_key: Option<audit_chain::AuditKey>,
+    /// What seals MCP Events' webhook signing key, from `ROLL_SECRET_KEY` (events_key.rs); without
+    /// it deliveries carry the HMAC only.
+    pub events_key: Option<events_key::EventsKey>,
 }
 
 impl Default for Config {
@@ -366,6 +370,7 @@ impl Default for Config {
             github_keys_url: leaks::GITHUB_KEYS.into(),
             device_interval: std::time::Duration::from_secs(5),
             audit_key: None,
+            events_key: None,
         }
     }
 }

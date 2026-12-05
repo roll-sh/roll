@@ -404,8 +404,9 @@ impl Apps {
 
     /// What the drains ask for, read again: the tap's gate (requests, builds, traces and data
     /// points reach it only while some drain takes them) and whose finished minutes are handed to
-    /// the drainer.
-    async fn drains_wanted(self: &Arc<Self>) {
+    /// the drainer. Also when a service is made or changes project: its project's drains take its
+    /// minutes from its first, not from the drainer's next read.
+    pub(crate) async fn drains_wanted(self: &Arc<Self>) {
         if let Ok(((http, build, traces, metrics), minutes)) = self.db(|s| Ok((s.drain_sources_wanted()?, s.services_draining_minutes()?))).await {
             self.logs.set_tapped(http, build, traces, metrics);
             *self.drain_minutes_for.lock() = minutes;
@@ -535,8 +536,8 @@ impl Apps {
         let url = format!("{}/{stream}/_bulk", endpoint.trim_end_matches('/'));
         let secret = format!("whsec_{}", crate::model::random(32));
         let host = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
-        let (pr, s2, u2, c2, k2, ms) = (project.to_string(), secret.clone(), url.clone(), cluster.to_string(), kept.clone(), metrics_stream.clone());
-        let d = match self.db(move |s| s.add_drain_linked(&pr, &host, &u2, &s2, "search", &settings, Some(("search", &c2, &k2)), ms.as_deref())).await {
+        let (pr, s2, u2, c2, k2, ms, l2) = (project.to_string(), secret.clone(), url.clone(), cluster.to_string(), kept.clone(), metrics_stream.clone(), stream.clone());
+        let d = match self.db(move |s| s.add_drain_linked(&pr, &host, &u2, &s2, "search", &settings, Some(("search", &c2, &k2)), Some((&l2, ms.as_deref())))).await {
             Ok(d) => d,
             Err(e) => {
                 let _ = self.deps.resources.unlink(kind, cluster, &kept).await;
@@ -546,7 +547,6 @@ impl Apps {
         self.drains_changed(project).await;
         let mut v = serde_json::to_value(&d).expect("JSON");
         v["secret"] = json!(secret);
-        v["stream"] = json!(stream);
         Ok(v)
     }
 

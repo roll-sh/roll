@@ -57,6 +57,9 @@ pub struct ChangeDraft {
     /// The head repository's path when it isn't the base repository (a fork). `None` for
     /// same-repo merge requests. A fork's code is outside code: `trusted: false` in roll.
     pub fork: Option<String>,
+    /// Outside code that isn't a fork's: its author may not be able to push (Gitea's and
+    /// Forgejo's AGit flow, a head pushed to `refs/for/…`). Untrusted in roll, as a fork's is.
+    pub outside: bool,
     /// Clone URL for fetching `head_sha` from a fork.
     pub head_clone_url: Option<String>,
     pub labels: Vec<String>,

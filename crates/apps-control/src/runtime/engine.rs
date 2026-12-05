@@ -466,6 +466,14 @@ impl Engine {
         self.call_within(Method::POST, &Self::container(name, "update"), Some(body), Some(QUICK)).await.map(|_| ())
     }
 
+    /// The containers on `network` (`GET /containers/json`, running ones): each one's labels and
+    /// its addresses there.
+    pub async fn on_network(&self, network: &str) -> anyhow::Result<Vec<(std::collections::HashMap<String, String>, Vec<std::net::IpAddr>)>> {
+        let filters = serde_json::json!({ "network": [network] }).to_string();
+        let (_, body) = self.call(Method::GET, &format!("/containers/json?filters={}", utf8_percent_encode(&filters, NAME))).await?;
+        Ok(parse_on_network(&body, network))
+    }
+
     pub async fn inspect(&self, name: &str) -> anyhow::Result<Inspect> {
         let (_, body) = self.call(Method::GET, &Self::container(name, "json")).await?;
         parse_inspect(&body)
@@ -491,6 +499,19 @@ impl Engine {
         err.finish();
         Ok(())
     }
+}
+
+/// `GET /containers/json`'s list: each container's labels and its addresses on `network`.
+fn parse_on_network(body: &[u8], network: &str) -> Vec<(std::collections::HashMap<String, String>, Vec<std::net::IpAddr>)> {
+    let Ok(serde_json::Value::Array(list)) = serde_json::from_slice::<serde_json::Value>(body) else { return Vec::new() };
+    list.iter()
+        .filter_map(|c| {
+            let labels = c.get("Labels")?.as_object()?.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
+            let net = c.pointer("/NetworkSettings/Networks")?.get(network)?;
+            let ips = ["IPAddress", "GlobalIPv6Address"].iter().filter_map(|k| net.get(*k)?.as_str()?.parse().ok()).collect();
+            Some((labels, ips))
+        })
+        .collect()
 }
 
 fn parse_inspect(body: &[u8]) -> anyhow::Result<Inspect> {
