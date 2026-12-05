@@ -154,7 +154,8 @@ There is one legitimate case: a change that really removes a check must still be
 batch may lack a check when all three of these hold:
 
 - A trusted change in that batch removed it: the tip's `roll.toml` at that change against the one
-  before it.
+  before it. Nothing is credited after a member whose `roll.toml` can't be read, or one from outside
+  the repo.
 - No change in the batch still owes the check because it deferred it from its own head to the
   queue.
 - The batch shows it, while it tests, as `removed` with "removed by change #N". A fork's change
@@ -162,17 +163,24 @@ batch may lack a check when all three of these hold:
 
 A deferred check is owed by the change that deferred it. When the batch's tip no longer declares
 it, because a batch-mate removed it, the queue first runs it for that change on the change's own
-head, whatever the order of the two changes in the batch. If it passes, the debt is paid and the
+head, whatever the order of the two changes in the batch. That run is the change-stage run that
+was deferred (class `change`, shown in the batch while it runs), never a landing pass. If it passes, the debt is paid and the
 removal counts. If it fails, that change alone is ejected, and its message names the change that
 removed the check. A required check that's missing for any other reason fails the batch, and its
 summary names the change that removed it when one did.
 
 While the default branch's `roll.toml` can't be used, the queue holds. That covers a store that
-didn't answer (never kept, so the next look reads it again), a file that isn't a regular file or
-doesn't parse, and a check table the runner refuses. While it holds, the queue tests nothing and
-lands nothing against defaults. It shows the state `held`, and each waiting change carries a
-`settings` blocker saying why. It resumes by itself once a head with a readable `roll.toml`
-arrives; an admin's audited bypass is how a fix to a broken `roll.toml` lands. The other readers
+didn't answer (never kept, so the next look reads it again), a file roll can't read (a symlink,
+over 64 KiB, not UTF-8; an executable file is fine), a file that doesn't parse, and a check table
+the runner refuses. Every reader of `roll.toml` (the settings, CI's decisions, the runner's plan)
+goes through one function, `Code::roll_toml_at`, so they agree on what a readable file is. While it holds, the queue tests nothing and
+lands nothing against defaults. It shows the state `held` (in the API and its `queue` event, once
+on entering and once on leaving), and each waiting change carries a `settings` blocker saying why.
+It wakes on the repo's next landing, so it resumes by itself once a head with a readable
+`roll.toml` arrives; an admin's audited bypass is how a fix to a broken `roll.toml` lands. No change
+can put the default branch there through the queue: a batch's tip whose `roll.toml` would leave
+the settings unusable (read with `Code::settings_at`, exactly as the default branch's will be)
+fails the batch with a `roll.toml` check, and bisecting ejects the change that did it. The other readers
 fail safe on the same error: with no rules, every check is undeclared on the default branch, so it
 runs, and nothing is skipped, reused or deferred.
 
@@ -188,21 +196,65 @@ only when it is one of these:
   - a `landing`-class pass for identical inputs;
   - the tested-tree rule.
 
-Nothing else is a pass. That covers a timeout, a runner that couldn't run the check, a plan or
-`roll.toml` failure, unreadable settings, an incomplete run, a deferred check, a blocked check, and
-a missing check. None of these excuses a failure, and none is ever excused.
+Nothing else is a pass. That covers a timeout, a run roll couldn't do, a plan or `roll.toml`
+failure, unreadable settings, an incomplete run, a deferred check, a blocked check, a missing check,
+and an external report. None of these excuses a failure, and none is ever excused.
 
-The rule lives in one place, `model.rs`:
+The rule lives in two functions in `model.rs`:
 
-- `Check::satisfied` says what passes: a success, a `paths` skip, or a `removed` check.
-- `Check::ran` says what may excuse or be excused: a completed run that roll didn't mark `errored`.
+- `Check::satisfied` says what passes: a success, or a `skipped` whose decision is `skipped` (by
+  `paths`) or `removed`.
+- `Check::ran` says what may excuse or be excused: a success or failure whose decision is `run`
+  and not `errored`.
 
-`TestResult::failed` (every check that isn't satisfied) and `Code::regressions` (excuses only from
-`ran` checks of a complete base) apply it to the merge queue. `find_culprit` applies it to culprit
-finding: a step that is incomplete, or that fails without a completed run, names no culprit, so
-nothing innocent is reverted. A result with an `errored` check is incomplete. It is never kept as a
-baseline, and on a batch's tip the batch goes back in line to be tried again, because no change is
-to blame for roll's own failure.
+### Producers
+
+| Result | Status, decision | `satisfied` | `ran` | Made by |
+| --- | --- | --- | --- | --- |
+| A completed run | success or failure, `run` | if success | yes | `Code::ci_run` |
+| A run roll couldn't do (the runner's `Ran::errored`, an `Err` from `run`) | failure, `run` + `errored` | no | no | `Code::ci_run` |
+| A flaky retry | the retry's, `run` + `retried` | if it passed | yes | `Code::ci_run` |
+| A `paths` skip (also on main since its last pass) | skipped, `skipped` | yes | no | `Code::decide` |
+| A reused pass, or the tested-tree rule | success, `reused` or `tested_tree` | yes | no | `Code::decide` |
+| A deferred check | skipped, `deferred` | no | no | `Code::decide` |
+| A check blocked by a failed need | skipped, `blocked` | no | no | `Code::ci_check` |
+| Removed by a trusted batch member | skipped, `removed` | yes | no | `Code::test_at` with `Code::removed_by` |
+| A plan or `roll.toml` failure, or a check that can't run because of the tree's own `roll.toml` | failure, no decision | no | no | the runner's plan |
+| Required but not declared; the tip's settings unusable | failure, no decision | no | no | `Code::test_at` |
+| Cut short by the queue's timeout | failure, its decision cleared | no | no | `Code::test_at` |
+| A revision moved past it | cancelled | no | no | `Code::ci_run` |
+| An external report (`POST …/checks`, statuses, GitHub) | any; never `runner`; its own row | only if success | no | `Code::report_check` |
+
+### Consumers
+
+| Decision | Reads | Enforced in |
+| --- | --- | --- |
+| A batch fails | every required check not `satisfied` | `TestResult::failed` |
+| A failure is excused by the batch's base | `ran` on the tip and on a complete base; never cached from an incomplete one | `Code::regressions` |
+| The default branch is recorded green | a whole result, nothing failed and nothing excused | `Code::land_members` (queue), `Service::after_main` (post-merge) |
+| A change may be queued | `satisfied` for what's required (a runner check first, an external one only without it) | `Code::base_blockers`, `Change::check` |
+| A culprit is named, a revert opened | every failing check `ran`; every bisecting step complete | `Service::after_main`, `Code::find_culprit` |
+| A removal counts | a trusted member, a readable table, nothing owed, nothing untrusted or unreadable before it | `Code::removed_by` |
+| A pass is stored | a completed run of a trusted head, not retried | `Code::ci_run`, `Code::ci_keep_pass` |
+| History is written | a completed run of a trusted head | `Code::ci_learn` |
+
+### Liveness
+
+- **No change can hold the queue.** A batch's tip whose settings the default branch couldn't use
+  fails the batch at the change that did it. An executable `roll.toml` is a readable one.
+- **roll's own failures are retried, shown and never blamed on a change.** A run roll couldn't do,
+  in a batch, a change's owed check, a bisecting step or the post-merge run, ejects nobody, lands
+  nothing and opens no broken-main item. The batch goes back in line, or the post-merge run waits,
+  and roll tries again (`ci_retry`: 5 tries, 5 s apart and doubling), then probes every 2 minutes
+  until a run works. Meanwhile:
+  - the queue's state says `retrying` or `stalled`, with `trouble` (the check, the attempt, why) in
+    the API and the `queue` event;
+  - each waiting change carries a `ci` blocker, which keeps nothing out of line;
+  - `GET …/ci` lists it under `trouble` (for the queue and for the default branch).
+
+  A check that can't run because of what its own `roll.toml` asks for (an image that doesn't
+  exist) is the tree's failure instead: it fails, is never retried, and bisecting ejects the change
+  that introduced it.
 
 ## Reusing a result
 

@@ -68,6 +68,8 @@ pub struct Worker {
     view: Mutex<Option<BatchView>>,
     /// The task running it (aborted when the repo moves to another node).
     task: Mutex<Option<tokio::task::AbortHandle>>,
+    /// Held: the default branch's settings can't be used (said once on entering and leaving).
+    held: AtomicBool,
 }
 
 #[derive(Default)]
@@ -144,44 +146,44 @@ impl Code {
         {
             return s.clone();
         }
-        // A store that didn't answer isn't the head's settings: never kept, read again next time.
-        let mut keep = true;
-        let s = match head {
-            None => Settings::default(),
-            Some(h) => match self.store.read_file(&r.id, &h, FILE).await {
-                Ok(None) => Settings::default(),
-                Ok(Some(f)) if f.mode != code_store::Mode::Regular => {
-                    Settings { error: Some(format!("{FILE} must be a regular file")), ..Settings::default() }
-                }
-                Ok(Some(f)) => {
-                    let text = String::from_utf8_lossy(&f.data);
-                    match crate::settings::parse(&text) {
-                        Ok(mut s) => {
-                            s.error = self.runner.read().as_ref().and_then(|r| r.validate(&text));
-                            s
-                        }
-                        Err(e) => Settings { error: Some(e), ..Settings::default() },
-                    }
-                }
-                Err(e) => {
-                    keep = false;
-                    Settings { error: Some(format!("{FILE} couldn't be read: {e}")), ..Settings::default() }
-                }
-            },
-        };
-        let mut s = s;
-        // The allow-list for credentials, from the same head (never the change's).
-        if let Some(h) = &head
-            && let Ok(Some(f)) = self.store.read_file(&r.id, h, roll_auth::credentials::ALLOW_FILE).await
-            && f.mode == code_store::Mode::Regular
-        {
-            s.secrets_allow = roll_auth::credentials::Allow::parse(&String::from_utf8_lossy(&f.data));
-        }
+        let (s, keep) = self.settings_at(&r.id, head.as_ref()).await;
         let s = Arc::new(s);
+        // A store that didn't answer isn't the head's settings: never kept, read again next time.
         if keep {
             self.settings_cache.lock().insert(r.id.clone(), (head, s.clone()));
         }
         s
+    }
+
+    /// The landing settings `roll.toml` at `head` makes: what [`Code::settings`] reads once
+    /// `head` is the default branch's (the merge queue reads a batch's tip the same way, so no
+    /// change can land settings that would hold the queue). `false`: not to be kept (the store
+    /// didn't answer).
+    pub async fn settings_at(&self, repo: &str, head: Option<&ChangesetId>) -> (Settings, bool) {
+        let Some(h) = head else { return (Settings::default(), true) };
+        let mut keep = true;
+        let mut s = match self.roll_toml_at(repo, h).await {
+            Ok(crate::ci::RollTomlAt::None) => Settings::default(),
+            Ok(crate::ci::RollTomlAt::Unreadable(why)) => Settings { error: Some(why), ..Settings::default() },
+            Ok(crate::ci::RollTomlAt::Text(text)) => match crate::settings::parse(&text) {
+                Ok(mut s) => {
+                    s.error = self.runner.read().as_ref().and_then(|r| r.validate(&text));
+                    s
+                }
+                Err(e) => Settings { error: Some(e), ..Settings::default() },
+            },
+            Err(e) => {
+                keep = false;
+                Settings { error: Some(format!("{FILE} couldn't be read: {e}")), ..Settings::default() }
+            }
+        };
+        // The allow-list for credentials, from the same head (never the change's).
+        if let Ok(Some(f)) = self.store.read_file(repo, h, roll_auth::credentials::ALLOW_FILE).await
+            && f.mode == code_store::Mode::Regular
+        {
+            s.secrets_allow = roll_auth::credentials::Allow::parse(&String::from_utf8_lossy(&f.data));
+        }
+        (s, keep)
     }
 
     /// The settings last read for a repo (defaults before the first read).
@@ -194,6 +196,12 @@ impl Code {
     /// [`mergeable`](Self::mergeable) reads them first).
     pub fn blockers(&self, r: &RepoRow, c: &Change, settings: &Settings) -> Vec<Blocker> {
         let mut out = Self::base_blockers(r, c, settings);
+        // roll couldn't run the queue's checks lately: said on each change waiting for it.
+        if r.land_policy == LandPolicy::Queue
+            && let Some(t) = self.ci_trouble(&r.id).into_iter().find(|t| t.scope == "queue")
+        {
+            out.push(Blocker::new("ci", format!("the merge queue is {}", t.said())));
+        }
         out.extend(self.review_blockers(r, c));
         out.extend(self.leak_blockers(r, c));
         out.extend(self.unstored_findings(r, c, settings, true));
@@ -247,7 +255,7 @@ impl Code {
             let pending: Vec<String> = settings
                 .change_checks(&r.required_checks)
                 .into_iter()
-                .filter_map(|name| match c.checks.iter().find(|k| k.name == name) {
+                .filter_map(|name| match c.check(&name) {
                     // A skip counts only because the paths it reads are untouched; a check left to
                     // the queue hasn't passed anything yet.
                     Some(k) if k.satisfied() => None,
@@ -406,7 +414,11 @@ impl Code {
             ChangeState::Closed => return Err(Error::Conflict(format!("change {} is closed", c.number))),
             _ => {}
         }
-        if let Err(blockers) = self.mergeable(r, c).await {
+        // What holds the whole queue (its settings, roll's own trouble) doesn't keep a change out
+        // of line: it waits there with the rest.
+        if let Err(blockers) = self.mergeable(r, c).await
+            && blockers.iter().any(|b| !queue_wide(&b.kind))
+        {
             return Err(Error::Blocked(blockers));
         }
         let e = self.db.enqueue(&new_id("qe"), &r.id, &c.id, lane, by)?;
@@ -528,11 +540,12 @@ impl Code {
         let recent = self.db.finished_entries(&r.id, RECENT)?.iter().map(|e| entry(e, None)).collect::<Result<Vec<_>>>()?;
         let (landed_1h, avg_wait_s) = self.db.queue_throughput(&r.id)?;
         let max = settings.queue.batch_size;
+        let trouble = self.ci_trouble(&r.id).into_iter().find(|t| t.scope == "queue");
         let state = match (&batch, q.paused) {
             (Some(b), _) => b.state,
             (None, true) => "paused",
             (None, false) if settings.error.is_some() => "held",
-            (None, false) => "idle",
+            (None, false) => trouble.as_ref().map_or("idle", |t| t.state),
         };
         // A batch with a fork's change in it ran its code: what its checks said is its author's too
         // (MCP's lockdown).
@@ -566,6 +579,7 @@ impl Code {
                 "error": settings.error,
             },
             "last_green": q.last_green,
+            "trouble": trouble.map(|t| json!({ "check": t.check, "attempt": t.attempt, "of": t.of, "why": t.why, "since": t.since, "said": t.said() })),
         }))
     }
 
@@ -575,13 +589,15 @@ impl Code {
         let depth = self.db.active_entries(&r.id).map(|a| a.len()).unwrap_or(0);
         let batch = self.queues.workers.lock().get(&r.id).and_then(|w| w.view.lock().clone());
         let held = self.settings_cached(&r.id).error.is_some();
+        let trouble = self.ci_trouble(&r.id).into_iter().find(|t| t.scope == "queue");
         let state = match (&batch, paused) {
             (Some(b), _) => b.state,
             (None, true) => "paused",
             (None, false) if held => "held",
-            (None, false) => "idle",
+            (None, false) => trouble.as_ref().map_or("idle", |t| t.state),
         };
-        self.emit(&r.id, "queue", json!({ "state": state, "paused": paused, "depth": depth, "batch": batch }));
+        let trouble = trouble.map(|t| t.said());
+        self.emit(&r.id, "queue", json!({ "state": state, "paused": paused, "depth": depth, "batch": batch, "trouble": trouble }));
     }
 
     // ── workers ──
@@ -746,6 +762,8 @@ impl Code {
         if q.paused {
             return Ok(false);
         }
+        // Before the settings are read: a landing after this point wakes a held queue.
+        let mut landed = self.store.subscribe(repo_id);
         let settings = self.settings(&r).await;
         let max = settings.queue.batch_size;
         let size = q.batch_size.unwrap_or(max).clamp(1, max);
@@ -754,10 +772,21 @@ impl Code {
             return Ok(false);
         }
         // The default branch's roll.toml can't be used: nothing is tested or landed against
-        // defaults. Waiting changes stay (their blocker says why) until a readable head arrives.
+        // defaults. Waiting changes stay (their blocker says why); the worker waits to be woken
+        // (a landing on the default branch wakes it) and says so on entering and leaving.
         if settings.error.is_some() {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            if !w.held.swap(true, Ordering::SeqCst) {
+                self.emit_queue(&r);
+            }
+            tokio::select! {
+                _ = w.notify.notified() => {}
+                _ = landed.recv() => {}
+                _ = tokio::time::sleep(IDLE) => {}
+            }
             return Ok(true);
+        }
+        if w.held.swap(false, Ordering::SeqCst) {
+            self.emit_queue(&r);
         }
         w.dirty.store(false, Ordering::SeqCst);
         let head = self.head(&r)?;
@@ -770,7 +799,9 @@ impl Code {
                 continue;
             };
             let c = self.change_view(c)?;
-            if let Err(blockers) = self.mergeable(&r, &c).await {
+            if let Err(blockers) = self.mergeable(&r, &c).await
+                && blockers.iter().any(|b| !queue_wide(&b.kind))
+            {
                 let why = blockers.iter().map(|b| b.message.as_str()).collect::<Vec<_>>().join("; ");
                 self.eject(&r, &e, &c, &format!("can't land: {why}"), None)?;
                 continue;
@@ -851,11 +882,13 @@ impl Code {
             if owed.is_empty() {
                 continue;
             }
+            // What was deferred is a change-stage run of the change's own head (its class
+            // `change`: a landing never takes a pass from it), shown in the batch while it runs.
             let cs = self.store.resolve_or_404(repo_id, &m.change.head)?;
-            let own = Under { stage: Stage::Queue, base: head, trusted: m.change.trusted && !m.change.outside, removed: None };
-            let res = self.test_at(&r, &settings, &cs, Some(&owed), None, own).await?;
+            let own = Under { stage: Stage::Change, base: None, trusted: m.change.trusted && !m.change.outside, removed: None };
+            let res = self.test_at(&r, &settings, &cs, Some(&owed), Some(w), own).await?;
             if let Some(k) = res.checks.iter().find(|k| k.errored()) {
-                anyhow::bail!("roll couldn't run {} for change {}: {}", k.name, m.change.number, k.summary.as_deref().unwrap_or(""));
+                return self.couldnt_run(&r, &members, w, k).await;
             }
             let failed = res.failed();
             if !failed.is_empty() {
@@ -886,11 +919,14 @@ impl Code {
         // roll couldn't run a check (its runner, not the change): no one is blamed. The batch
         // goes back in line and is tried again a little later.
         if let Some(k) = result.checks.iter().find(|k| k.errored()) {
-            anyhow::bail!("roll couldn't run {} on the batch's tip: {}", k.name, k.summary.as_deref().unwrap_or(""));
+            return self.couldnt_run(&r, &members, w, k).await;
         }
+        self.runs_again(&r);
         let regressions = self.regressions(&r, &settings, head.as_ref(), &result).await?;
         if regressions.is_empty() {
-            if self.land_members(&r, head, &members, &batch_id, w).await? {
+            // Green only when nothing was excused and the result is whole.
+            let green = result.failed().is_empty() && !result.incomplete;
+            if self.land_members(&r, head, &members, &batch_id, w, green).await? {
                 self.db.set_batch_size(repo_id, (size * 2).min(max))?;
             }
             *w.view.lock() = None;
@@ -908,6 +944,7 @@ impl Code {
         }
         self.emit_queue(&r);
         let (mut lo, mut hi) = (0usize, members.len());
+        let mut lo_green = false;
         let mut failure = result;
         while hi - lo > 1 {
             let mid = (lo + hi) / 2;
@@ -919,20 +956,21 @@ impl Code {
             let removed = self.removed_by(&r, head, &members[..mid], &paid).await?;
             let result = self.test_at(&r, &settings, &members[mid - 1].tip, None, Some(w), Under { trusted: trusted(mid), removed: Some(&removed), ..under }).await?;
             if let Some(k) = result.checks.iter().find(|k| k.errored()) {
-                anyhow::bail!("roll couldn't run {} while bisecting: {}", k.name, k.summary.as_deref().unwrap_or(""));
+                return self.couldnt_run(&r, &members, w, k).await;
             }
             if self.restart_if_dirty(&r, &members, w)? {
                 return Ok(true);
             }
             if self.regressions(&r, &settings, head.as_ref(), &result).await?.is_empty() {
                 lo = mid;
+                lo_green = result.failed().is_empty() && !result.incomplete;
             } else {
                 hi = mid;
                 failure = result;
             }
         }
         // The changes before the culprit were tested together (prefix `lo` passed).
-        if lo > 0 && !self.land_members(&r, head, &members[..lo], &batch_id, w).await? {
+        if lo > 0 && !self.land_members(&r, head, &members[..lo], &batch_id, w, lo_green).await? {
             // The branch moved: everything is rebuilt and tested again.
             for m in &members {
                 self.db.set_entry(&m.entry.id, EntryState::Waiting, None, None)?;
@@ -965,6 +1003,38 @@ impl Code {
         Ok(true)
     }
 
+    /// roll couldn't run `k` (its runner, not the change): nobody is blamed or landed. The
+    /// batch goes back in line; the queue says so (state, event, a blocker on each waiting change)
+    /// and tries again, `[ci_retry]` attempts apart and doubling, then probing until a run works.
+    async fn couldnt_run(&self, r: &RepoRow, members: &[Member], w: &Worker, k: &Check) -> anyhow::Result<bool> {
+        for m in members {
+            self.db.set_entry(&m.entry.id, EntryState::Waiting, None, None)?;
+        }
+        *w.view.lock() = None;
+        let retry = self.config.ci_retry;
+        let attempt = self.ci_trouble(&r.id).into_iter().find(|t| t.scope == "queue").map_or(1, |t| t.attempt + 1);
+        let since = self.ci_trouble(&r.id).into_iter().find(|t| t.scope == "queue").map_or(now(), |t| t.since);
+        let why: String = k.summary.as_deref().unwrap_or("").chars().take(300).collect();
+        let state = if attempt <= retry.attempts { "retrying" } else { "stalled" };
+        let t = crate::ci::Trouble { scope: "queue", state, check: k.name.clone(), attempt: attempt.min(retry.attempts), of: retry.attempts, why, since };
+        warn!(repo = %r.full_name(), "{}", t.said());
+        self.set_ci_trouble(&r.id, "queue", Some(t));
+        self.emit_queue(r);
+        tokio::select! {
+            _ = w.notify.notified() => {}
+            _ = tokio::time::sleep(retry.wait(attempt)) => {}
+        }
+        Ok(true)
+    }
+
+    /// A batch's run worked: whatever roll couldn't run before, it can now.
+    fn runs_again(&self, r: &RepoRow) {
+        if self.ci_trouble(&r.id).iter().any(|t| t.scope == "queue") {
+            self.set_ci_trouble(&r.id, "queue", None);
+            self.emit_queue(r);
+        }
+    }
+
     /// The batch went stale while it tested: its changes go back in line, untouched.
     fn restart_if_dirty(&self, r: &RepoRow, members: &[Member], w: &Worker) -> anyhow::Result<bool> {
         if !w.dirty.swap(false, Ordering::SeqCst) {
@@ -980,7 +1050,7 @@ impl Code {
 
     /// Land `members` (a tested prefix of the chain) with one compare-and-swap from `head`.
     /// `false` if the default branch moved meanwhile: they go back in line to be rebuilt.
-    async fn land_members(&self, r: &RepoRow, head: Option<ChangesetId>, members: &[Member], batch: &str, w: &Worker) -> anyhow::Result<bool> {
+    async fn land_members(&self, r: &RepoRow, head: Option<ChangesetId>, members: &[Member], batch: &str, w: &Worker, green: bool) -> anyhow::Result<bool> {
         let tip = members.last().map(|m| m.tip).expect("non-empty");
         let settings = self.settings(r).await;
         // Each one must still be queued, at the head that was tested, and still mergeable (a
@@ -1025,7 +1095,10 @@ impl Code {
                 self.mark_landed_as(&c, &tip)?;
             }
         }
-        self.db.set_last_green(&r.id, &cs_id(&tip))?;
+        // The tip is green only when its result was whole and nothing in it was excused.
+        if green {
+            self.db.set_last_green(&r.id, &cs_id(&tip))?;
+        }
         self.db.touch_repo(&r.id)?;
         Ok(true)
     }
@@ -1146,6 +1219,8 @@ impl Code {
                     k.status = CheckStatus::Failure;
                     k.summary = Some(ran_out.clone());
                     k.finished_at = Some(now());
+                    // It never finished: not a run (`ran()` false by construction).
+                    k.decision = None;
                 }
                 // Required checks it never got to fail with the timeout, not as undeclared.
                 let unrun: Vec<String> = required.iter().filter(|n| !all.iter().any(|k| &k.name == *n) && !absent.iter().any(|a| &a.name == *n)).cloned().collect();
@@ -1162,6 +1237,17 @@ impl Code {
         let missing: Vec<String> = required.iter().filter(|n| !checks.iter().any(|k| &k.name == *n)).cloned().collect();
         for name in missing {
             checks.push(failure(name, format!("required by the merge queue, but {FILE} doesn't declare it")));
+        }
+        // No change may land settings that would hold the queue: the tip's roll.toml, read the
+        // way the default branch's will be once it lands, must be usable.
+        if under.stage == Stage::Queue {
+            let (at_tip, _) = self.settings_at(&r.id, Some(cs)).await;
+            if let Some(e) = at_tip.error
+                && !checks.iter().any(|k| k.name == FILE && k.status == CheckStatus::Failure)
+            {
+                checks.retain(|k| k.name != FILE);
+                checks.push(failure(FILE.into(), format!("this tree's {FILE} would hold the merge queue once it lands: {e}")));
+            }
         }
         set_view(&checks);
         // A check roll couldn't run makes the whole result unusable: it excuses nothing and isn't
@@ -1196,10 +1282,9 @@ impl Code {
             Some(b) => b,
             None => {
                 let b = self.test_at(r, settings, base, Some(&failed), None, Under::main()).await?;
+                // Never green from here: a run of only the tip's failed checks isn't the base's
+                // required checks.
                 let excuses: BTreeSet<String> = if b.incomplete { BTreeSet::new() } else { b.checks.iter().filter(|k| k.status == CheckStatus::Failure && k.ran()).map(|k| k.name.clone()).collect() };
-                if !b.incomplete && b.failed().is_empty() {
-                    self.db.set_last_green(&r.id, &cs_id(base))?;
-                }
                 let excuses = Arc::new(excuses);
                 if !b.incomplete {
                     self.baselines.put(key, excuses.clone());
@@ -1216,7 +1301,7 @@ impl Code {
         Ok(match self.roll_toml_at(repo, cs).await? {
             crate::ci::RollTomlAt::None => Some(BTreeSet::new()),
             crate::ci::RollTomlAt::Text(t) => t.parse::<toml::Table>().ok().map(|t| t.get("checks").and_then(|c| c.as_table()).map(|c| c.keys().cloned().collect()).unwrap_or_default()),
-            crate::ci::RollTomlAt::Unreadable => None,
+            crate::ci::RollTomlAt::Unreadable(_) => None,
         })
     }
 
@@ -1231,22 +1316,30 @@ impl Code {
         };
         let mut owed: BTreeMap<String, u64> = BTreeMap::new();
         let mut out = BTreeMap::new();
+        // After a member whose roll.toml couldn't be read, or one from outside the repo, the table
+        // isn't one trusted changes made: nothing removed from then on is credited.
+        let mut tainted: Option<String> = None;
         for m in members {
             for k in self.db.checks(&m.change.id)? {
                 if k.decision.as_ref().is_some_and(|d| d.kind == crate::model::DecisionKind::Deferred) && !paid.contains(&k.name) {
                     owed.entry(k.name).or_insert(m.change.number);
                 }
             }
-            // Unreadable: no removal can be read from it.
-            let Some(now) = self.declared_checks(&r.id, &m.tip).await? else { continue };
+            let Some(now) = self.declared_checks(&r.id, &m.tip).await? else {
+                tainted.get_or_insert_with(|| format!("change #{}'s {FILE} can't be read", m.change.number));
+                continue;
+            };
+            let trusted = m.change.trusted && !m.change.outside;
             for n in prev.difference(&now) {
-                let trusted = m.change.trusted && !m.change.outside;
-                let why = if trusted {
-                    format!("removed by change #{}: this batch's {FILE} no longer declares it", m.change.number)
-                } else {
-                    format!("change #{} removed it from {FILE}, but a change from outside the repo can't remove a check", m.change.number)
+                let why = match (&tainted, trusted) {
+                    (None, true) => format!("removed by change #{}: this batch's {FILE} no longer declares it", m.change.number),
+                    (None, false) => format!("change #{} removed it from {FILE}, but a change from outside the repo can't remove a check", m.change.number),
+                    (Some(t), _) => format!("change #{} removed it from {FILE}, but no removal counts after {t}", m.change.number),
                 };
-                out.entry(n.clone()).or_insert(Removal { credited: trusted, why, by: m.change.number });
+                out.entry(n.clone()).or_insert(Removal { credited: trusted && tainted.is_none(), why, by: m.change.number });
+            }
+            if !trusted {
+                tainted.get_or_insert_with(|| format!("change #{} from outside the repo", m.change.number));
             }
             prev = now;
         }
@@ -1294,6 +1387,12 @@ impl Code {
         warn!(repo = %r.full_name(), changeset = %cs_id(cs), "landed around the merge queue");
         Ok(())
     }
+}
+
+/// Blockers that hold the whole queue (the default branch's settings can't be used, roll
+/// couldn't run a check): they keep nothing out of the queue and eject nobody.
+fn queue_wide(kind: &str) -> bool {
+    matches!(kind, "settings" | "ci")
 }
 
 /// Whether a preview's head (roll previews names a changeset by its bare id) is the change's

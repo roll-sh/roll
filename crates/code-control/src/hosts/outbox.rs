@@ -192,7 +192,7 @@ pub(crate) async fn send(code: &Code, d: &DeliveryRow) -> Result<(), Failure> {
         Job::Status { change, name } => {
             let Some(_) = code.db.change(&change).map_err(|e| wrap(e.into()))? else { return Ok(()) };
             let c = code.change_or_404(&change).map_err(wrap)?;
-            let Some(check) = c.checks.iter().find(|k| k.name == name) else { return Ok(()) };
+            let Some(check) = c.check(&name) else { return Ok(()) };
             let Some(sha) = head_sha(code, &r, &c) else { return Ok(()) };
             let state = match check.status {
                 CheckStatus::Queued | CheckStatus::Running => CommitState::Pending,

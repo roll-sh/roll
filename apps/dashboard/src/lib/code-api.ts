@@ -379,6 +379,7 @@ export interface Blocker {
     | "draft"
     | "untrusted"
     | "settings"
+    | "ci"
     | "checks"
     | "needs_approval"
     | "needs_codeowner"
@@ -549,6 +550,7 @@ export interface CiView {
   };
   /** roll.toml on the default branch couldn't be read; defaults apply. */
   error: string | null;
+  trouble: (CiTrouble & { scope: "queue" | "main"; state: "retrying" | "stalled" })[];
   /** `paths` patterns that name nothing on the default branch (their checks always run) or match no file there. */
   problems: string[];
 }
@@ -708,7 +710,17 @@ export type ChangeInput = { title: string; body?: string; work_item?: string; au
 
 // ── merge queue ──
 
-export type QueueState = "idle" | "paused" | "held" | "testing" | "bisecting" | "landing";
+export type QueueState = "idle" | "paused" | "held" | "retrying" | "stalled" | "testing" | "bisecting" | "landing";
+
+/** roll couldn't run a check itself (its runner): retried, shown, never blamed on a change. */
+export interface CiTrouble {
+  check: string;
+  attempt: number;
+  of: number;
+  why: string;
+  since: number;
+  said: string;
+}
 
 export interface QueueBatch {
   id: string;
@@ -771,6 +783,7 @@ export interface Queue {
   settings: QueueSettings;
   /** Newest default-branch head whose checks all passed. */
   last_green: string | null;
+  trouble?: CiTrouble | null;
 }
 
 export interface AuditEntry {

@@ -194,6 +194,9 @@ pub(super) async fn check_run(code: &Code, hub: &Hub, c: &Change, check: &Check)
         CheckStatus::Cancelled => (GhStatus::Completed, Some(CheckConclusion::Cancelled)),
         // GitHub counts `skipped` as passing: a check blocked by a failed need didn't pass.
         CheckStatus::Skipped if check.decision.as_ref().is_some_and(|d| d.kind == DecisionKind::Blocked) => (GhStatus::Completed, Some(CheckConclusion::Cancelled)),
+        // A deferred check hasn't passed yet: `action_required`, which branch protection doesn't
+        // count as passing (`skipped` and `neutral` it does).
+        CheckStatus::Skipped if check.decision.as_ref().is_some_and(|d| d.kind == DecisionKind::Deferred) => (GhStatus::Completed, Some(CheckConclusion::ActionRequired)),
         CheckStatus::Skipped => (GhStatus::Completed, Some(CheckConclusion::Skipped)),
     };
     let ts = |t: Option<i64>| t.and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));

@@ -114,7 +114,7 @@ CREATE TABLE IF NOT EXISTS checks (
     finished_at INTEGER,
     decision TEXT,
     diagnosis TEXT,
-    PRIMARY KEY (change_id, name)
+    PRIMARY KEY (change_id, source, name)
 );
 CREATE TABLE IF NOT EXISTS work_items (
     id TEXT PRIMARY KEY,
@@ -608,6 +608,19 @@ impl Db {
             c.execute(
                 "INSERT INTO outside_changesets (repo_id, changeset) SELECT c.repo_id, r.head FROM change_revisions r JOIN changes c ON c.id = r.change_id WHERE c.trusted = 0 ON CONFLICT (repo_id, changeset) DO NOTHING",
                 (),
+            )?;
+            Ok(())
+        })?;
+        // Databases from before checks were keyed by their source: an external report of a name
+        // roll's runner also checks is its own row, and never overwrites the runner's.
+        sql.migrate("checks_keyed_by_source", |c| {
+            c.execute_batch(
+                "CREATE TABLE checks_by_source (change_id TEXT NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL, source TEXT NOT NULL, \
+                 url TEXT, summary TEXT, started_at INTEGER, finished_at INTEGER, decision TEXT, diagnosis TEXT, PRIMARY KEY (change_id, source, name)); \
+                 INSERT INTO checks_by_source (change_id, name, status, source, url, summary, started_at, finished_at, decision, diagnosis) \
+                 SELECT change_id, name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM checks; \
+                 DROP TABLE checks; \
+                 ALTER TABLE checks_by_source RENAME TO checks;",
             )?;
             Ok(())
         })?;
@@ -1182,7 +1195,7 @@ impl Db {
             let decision = ch.decision.as_ref().map(|d| serde_json::to_string(d).unwrap_or_default());
             c.execute(
                 "INSERT INTO checks (change_id, name, status, source, url, summary, started_at, finished_at, decision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT (change_id, name) DO UPDATE SET status = excluded.status, source = excluded.source, \
+                 ON CONFLICT (change_id, source, name) DO UPDATE SET status = excluded.status, \
                  url = COALESCE(excluded.url, checks.url), summary = COALESCE(excluded.summary, checks.summary), \
                  started_at = COALESCE(checks.started_at, excluded.started_at), finished_at = excluded.finished_at, decision = excluded.decision, \
                  diagnosis = NULL",
@@ -1191,8 +1204,8 @@ impl Db {
             let mut p = crate::webhooks::Promises::default();
             if let Some((_, repo)) = &current {
                 let row = c.query_row(
-                    "SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM checks WHERE change_id = ? AND name = ?",
-                    params![change_id, ch.name],
+                    "SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM checks WHERE change_id = ? AND source = ? AND name = ?",
+                    params![change_id, ch.source, ch.name],
                     check_row,
                 )?;
                 p.promise(c, repo, "check", change_id, Some(&json!({ "change": change_id, "check": row })))?;
@@ -1209,12 +1222,12 @@ impl Db {
         self.write(|c| {
             let repo: Option<String> = c.query_row("SELECT repo_id FROM changes WHERE id = ? AND head = ?", params![change_id, head], |r| r.get(0)).optional()?;
             let Some(repo) = repo else { return Ok(None) };
-            let n = c.execute("UPDATE checks SET diagnosis = ? WHERE change_id = ? AND name = ? AND status = 'failure'", params![text, change_id, name])?;
+            let n = c.execute("UPDATE checks SET diagnosis = ? WHERE change_id = ? AND source = 'runner' AND name = ? AND status = 'failure'", params![text, change_id, name])?;
             if n == 0 {
                 return Ok(None);
             }
             let row = c.query_row(
-                "SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM checks WHERE change_id = ? AND name = ?",
+                "SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM checks WHERE change_id = ? AND source = 'runner' AND name = ?",
                 params![change_id, name],
                 check_row,
             )?;

@@ -43,6 +43,8 @@ struct QueueRunner {
     names: parking_lot::Mutex<Vec<String>>,
     /// Runs it couldn't do (a tree with a `runner-broken` file: the runner errs).
     errors: AtomicUsize,
+    /// roll's runner can't run anything (an `Err` from every `run`).
+    broken: std::sync::atomic::AtomicBool,
 }
 
 impl QueueRunner {
@@ -65,15 +67,18 @@ impl Runner for QueueRunner {
             anyhow::bail!("the runner is down");
         }
         let text = String::from_utf8_lossy(&tree.read("roll.toml").await?.unwrap_or_default()).into_owned();
+        // A tree whose checks ask for what can't run (an image that doesn't exist): failed at
+        // plan time, the tree's own fault.
+        let unrunnable = tree.code.store.entry(tree.repo, &tree.cs, "unrunnable")?.is_some();
         Ok(text
             .lines()
             .filter_map(|l| l.trim().strip_prefix("[checks.").and_then(|r| r.strip_suffix(']')))
             .map(|name| Check {
                 name: name.into(),
-                status: CheckStatus::Queued,
+                status: if unrunnable { CheckStatus::Failure } else { CheckStatus::Queued },
                 source: "runner".into(),
                 url: None,
-                summary: None,
+                summary: unrunnable.then(|| "this check can't run: image busybox:nope doesn't exist".to_string()),
                 started_at: None,
                 finished_at: None,
                 decision: None,
@@ -90,7 +95,7 @@ impl Runner for QueueRunner {
         self.seen.lock().push((tree.stage, tree.trusted));
         self.names.lock().push(check.name.clone());
         let store = &tree.code.store;
-        if store.entry(tree.repo, &tree.cs, "runner-broken")?.is_some() {
+        if self.broken.load(Ordering::SeqCst) || store.entry(tree.repo, &tree.cs, "runner-broken")?.is_some() {
             self.errors.fetch_add(1, Ordering::SeqCst);
             anyhow::bail!("couldn't pull the image");
         }
@@ -2026,4 +2031,117 @@ async fn a_deferred_check_runs_even_when_its_remover_comes_first() {
     assert!(why.contains("(test)") && why.contains(&format!("change #{} removed them", remover["number"])), "{why}");
     assert!(runner.names.lock().iter().any(|n| n == "test"), "the deferred check ran");
     a.wait_change(&id(&remover), "landed").await;
+}
+
+/// roll CI: no change can hold the queue. Making `roll.toml` executable is still a readable
+/// `roll.toml` (the queue keeps working after it lands); a change whose `roll.toml` the
+/// default branch's settings couldn't use is ejected at the queue with why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_change_can_hold_the_queue() {
+    let a = queue_app("", Arc::new(QueueRunner::default())).await;
+    let r = a.code.find_repo("acme", "api").unwrap();
+    let x = change(&a, "chmod +x roll.toml", json!({ "roll.toml": { "content": toml(""), "mode": "100755" } })).await;
+    enqueue(&a, &x, "normal").await;
+    a.code.start_queues().unwrap();
+    a.wait_change(&id(&x), "landed").await;
+    assert_eq!(a.code.settings(&r).await.error, None, "an executable roll.toml is readable");
+    let y = change(&a, "after it", json!({ "y": { "content": "y\n" } })).await;
+    enqueue(&a, &y, "normal").await;
+    a.wait_change(&id(&y), "landed").await;
+
+    // The runner plans this one, but the queue's settings can't take it.
+    let z = change(&a, "batch_size 0", json!({ "roll.toml": { "content": toml("[queue]\nbatch_size = 0\n") } })).await;
+    enqueue(&a, &z, "normal").await;
+    let z = a.wait_change(&id(&z), "open").await;
+    assert_eq!(z["queue"]["error"], "failed the queue's checks: roll.toml", "{z}");
+    assert!(z["queue"]["output"].as_str().unwrap().contains("would hold the merge queue once it lands"), "{z}");
+    assert_eq!(queue(&a).await["state"], "idle");
+}
+
+/// roll CI: a check that can't run because of its tree's own roll.toml (an image that doesn't
+/// exist) fails that change, which is ejected saying so; when roll's runner can't run checks,
+/// nothing is ejected or landed: the queue retries, says so (state, each waiting change), stalls
+/// visibly past the bound and lands once a run works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_tree_answers_for_what_cant_run_and_roll_for_its_own_failures() {
+    let runner = Arc::new(QueueRunner::default());
+    let a = common::app_with(|c| c.ci_retry = code_control::ci::Retry { first: Duration::from_millis(50), attempts: 2, probe: Duration::from_millis(200) });
+    a.repo("acme", "api").await;
+    a.ok("POST", &format!("{P}/land"), Some(json!({ "message": "init", "files": { "roll.toml": { "content": toml("") } } }))).await;
+    a.ok("PATCH", P, Some(json!({ "land_policy": "queue" }))).await;
+    a.code.set_runner(runner.clone());
+    a.code.start_queues().unwrap();
+    let x = change(&a, "asks for a missing image", json!({ "unrunnable": { "content": "x\n" } })).await;
+    enqueue(&a, &x, "normal").await;
+    let x = a.wait_change(&id(&x), "open").await;
+    assert_eq!(x["queue"]["error"], "failed the queue's checks: ci", "{x}");
+    assert!(x["queue"]["output"].as_str().unwrap().contains("this check can't run"), "{x}");
+
+    runner.broken.store(true, Ordering::SeqCst);
+    let y = change(&a, "innocent", json!({ "y": { "content": "y\n" } })).await;
+    enqueue(&a, &y, "normal").await;
+    let q = wait_queue(&a, "the queue to stall", |q| q["state"] == "stalled").await;
+    assert!(q["trouble"]["said"].as_str().unwrap().contains("couldn't run ci"), "{q}");
+    let c = a.ok("GET", &format!("/v1/code/changes/{}", id(&y)), None).await;
+    assert_eq!(c["state"], "queued", "nothing ejected: {c}");
+    assert!(c["blockers"].as_array().unwrap().iter().any(|b| b["kind"] == "ci"), "{c}");
+    runner.broken.store(false, Ordering::SeqCst);
+    a.wait_change(&id(&y), "landed").await;
+    assert_eq!(queue(&a).await["trouble"], Value::Null);
+}
+
+/// roll CI: a check the queue's timeout cut short never counts as having run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_timed_out_check_never_ran() {
+    let (runner, _gate) = QueueRunner::gated();
+    let a = queue_app("[queue]\ntimeout = 1\n", runner).await;
+    let r = a.code.find_repo("acme", "api").unwrap();
+    let head = a.code.head(&r).unwrap().unwrap();
+    let settings = a.code.settings(&r).await;
+    let res = a.code.test_at(&r, &settings, &head, None, None, code_control::queue::Under::main()).await.unwrap();
+    let k = res.checks.iter().find(|k| k.name == "ci").unwrap();
+    assert_eq!(k.status, CheckStatus::Failure);
+    assert!(!k.ran() && res.incomplete, "{k:?}");
+}
+
+/// roll CI: an external report never stands for a runner check: `source: "runner"` is refused,
+/// and an external `skipped` of the same name neither satisfies the required check nor erases
+/// what the change deferred.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_external_skipped_neither_satisfies_nor_erases_a_deferral() {
+    let runner = Arc::new(QueueRunner::default());
+    let (a, _, _) = plain(runner.clone(), json!({ "roll.toml": { "content": format!("{TWO}[ci]\nselect = \"auto\"\n") } })).await;
+    a.ok("PATCH", P, Some(json!({ "land_policy": "queue", "required_checks": ["test"] }))).await;
+    let r = a.code.find_repo("acme", "api").unwrap();
+    a.code.db.update_ci_stats(&r.id, "test", |s| {
+        s.runs = 200;
+        s.failures = 1;
+        s.prefixes.insert("a.txt".into(), [40, 0]);
+    }).unwrap();
+    let c = a.code.change_or_404(&id(&change(&a, "A", json!({ "a.txt": { "content": "a\n" } })).await)).unwrap();
+    check_change_head(&a, &r, &runner, &c).await;
+    let path = format!("/v1/code/changes/{}/checks", c.id);
+    let (s, _) = a.req("POST", &path, Some(json!({ "name": "test", "status": "success", "source": "runner" })), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    a.ok("POST", &path, Some(json!({ "name": "test", "status": "skipped" }))).await;
+    let c = a.code.change_or_404(&c.id).unwrap();
+    let ours = c.check("test").unwrap();
+    assert_eq!((ours.source.as_str(), ours.decision.as_ref().map(|d| d.kind)), ("runner", Some(DecisionKind::Deferred)), "{:?}", c.checks);
+    let (s, v) = a.req("POST", &format!("/v1/code/changes/{}/enqueue", c.id), Some(json!({ "lane": "normal" })), None).await;
+    assert_ne!(s, StatusCode::ACCEPTED, "{v}");
+    assert!(v.to_string().contains("test (skipped)"), "{v}");
+}
+
+/// roll CI: the default branch is recorded green only from a whole result with nothing excused:
+/// a batch that lands because `ci` also fails on its base leaves no green head behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn green_isnt_recorded_when_something_was_excused() {
+    let runner = Arc::new(QueueRunner::default());
+    let (a, r, _) = plain(runner, json!({ "roll.toml": { "content": toml("") }, "bad-ci": { "content": "x\n" } })).await;
+    a.ok("PATCH", P, Some(json!({ "land_policy": "queue" }))).await;
+    let x = change(&a, "unrelated", json!({ "x": { "content": "x\n" } })).await;
+    enqueue(&a, &x, "normal").await;
+    a.code.start_queues().unwrap();
+    a.wait_change(&id(&x), "landed").await;
+    assert_eq!(a.code.db.repo_queue(&r.id).unwrap().last_green, None, "main is still red");
 }

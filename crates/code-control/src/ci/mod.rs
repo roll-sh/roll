@@ -193,11 +193,10 @@ const PRUNE_EVERY: u64 = 32;
 /// Passes a check keeps of each class (landing, change).
 const KEEP_PASSES: usize = 256;
 
-/// Whether the runner said it couldn't run the check at all (not the check's own failure).
-/// `Ran` doesn't say so yet (code-preview's runner adds `errored`); until then only an `Err`
-/// from `run` is one.
-fn runner_errored(_ran: &crate::Ran) -> bool {
-    false
+/// Whether the runner said it couldn't run the check at all (not the check's own failure): its
+/// `errored` mark, or an `Err` from `run` (the caller's). Both are roll's side.
+fn runner_errored(ran: &crate::Ran) -> bool {
+    ran.errored
 }
 
 /// `GET …/ci`'s unmatched-patterns list, per repo and default-branch head.
@@ -213,25 +212,100 @@ const ROLL_TOML_BYTES: u64 = 64 << 10;
 pub enum RollTomlAt {
     None,
     Text(String),
-    /// Not a regular file, or too big to be one roll reads.
-    Unreadable,
+    /// Why roll can't read it: a symlink or a directory, too big, not UTF-8.
+    Unreadable(String),
 }
+
+/// How often roll tries again when it couldn't run a check itself (its runner, an image pull):
+/// `attempts` tries, `first` apart and doubling, then a probe every `probe` until a run works.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Retry {
+    pub first: std::time::Duration,
+    pub attempts: u32,
+    pub probe: std::time::Duration,
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Retry { first: std::time::Duration::from_secs(5), attempts: 5, probe: std::time::Duration::from_secs(120) }
+    }
+}
+
+impl Retry {
+    /// How long to wait before attempt `n` (from 1); past the bound, the probe interval.
+    pub fn wait(&self, n: u32) -> std::time::Duration {
+        if n > self.attempts { self.probe } else { (self.first * 2u32.saturating_pow(n.saturating_sub(1))).min(self.probe) }
+    }
+}
+
+/// roll couldn't run a check itself, for a repo's merge queue or its default branch: shown on
+/// the queue, the repo's CI view and each waiting change, never blamed on a change.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Trouble {
+    /// `queue` or `main`.
+    pub scope: &'static str,
+    /// `retrying` while within the bound, then `stalled` (probing until a run works).
+    pub state: &'static str,
+    pub check: String,
+    pub attempt: u32,
+    pub of: u32,
+    pub why: String,
+    pub since: i64,
+}
+
+impl Trouble {
+    pub fn said(&self) -> String {
+        match self.state {
+            "retrying" => format!("retrying: roll couldn't run {}, attempt {} of {} ({})", self.check, self.attempt, self.of, self.why),
+            _ => format!("stalled: roll couldn't run {} after {} attempts ({}); it tries again on its own", self.check, self.of, self.why),
+        }
+    }
+}
+
+type TroubleMap = parking_lot::Mutex<std::collections::HashMap<(String, &'static str), Trouble>>;
+static TROUBLE: std::sync::LazyLock<TroubleMap> = std::sync::LazyLock::new(Default::default);
 
 fn decision(kind: DecisionKind, reason: String) -> Decision {
     Decision { kind, reason, from: None, stage: None, retried: false, errored: false }
 }
 
 impl Code {
-    /// `cs`'s `roll.toml`, its size checked before it's read: a pushed tree is hostile.
+    /// `cs`'s `roll.toml`: the one reader every part of roll uses (the settings, CI's decisions,
+    /// the runner's plan), so they agree on what a readable file is. A file, executable or not;
+    /// never a symlink; its size checked before it's read (a pushed tree is hostile); UTF-8.
     pub async fn roll_toml_at(&self, repo: &str, cs: &ChangesetId) -> anyhow::Result<RollTomlAt> {
         let Some(e) = self.store.entry(repo, cs, FILE)? else { return Ok(RollTomlAt::None) };
-        if e.file_mode() != Some(code_store::Mode::Regular) || self.store.blob_size(repo, &e.oid)?.is_none_or(|n| n > ROLL_TOML_BYTES) {
-            return Ok(RollTomlAt::Unreadable);
+        if !matches!(e.file_mode(), Some(code_store::Mode::Regular | code_store::Mode::Executable)) {
+            return Ok(RollTomlAt::Unreadable(format!("{FILE} must be a file (not a symlink or a directory)")));
+        }
+        if self.store.blob_size(repo, &e.oid)?.is_none_or(|n| n > ROLL_TOML_BYTES) {
+            return Ok(RollTomlAt::Unreadable(format!("{FILE} is larger than {} KiB", ROLL_TOML_BYTES >> 10)));
         }
         Ok(match self.store.read_file(repo, cs, FILE).await? {
-            Some(f) => RollTomlAt::Text(String::from_utf8_lossy(&f.data).into_owned()),
+            Some(f) => match String::from_utf8(f.data.to_vec()) {
+                Ok(t) => RollTomlAt::Text(t),
+                Err(_) => RollTomlAt::Unreadable(format!("{FILE} isn't valid UTF-8")),
+            },
             None => RollTomlAt::None,
         })
+    }
+
+    /// What roll couldn't run lately in a repo (`queue` or `main`).
+    pub fn ci_trouble(&self, repo: &str) -> Vec<Trouble> {
+        TROUBLE.lock().iter().filter(|((r, _), _)| r == repo).map(|(_, t)| t.clone()).collect()
+    }
+
+    /// Set (or, with `None`, clear) what roll couldn't run for a repo's `scope`.
+    pub fn set_ci_trouble(&self, repo: &str, scope: &'static str, t: Option<Trouble>) {
+        let mut map = TROUBLE.lock();
+        match t {
+            Some(t) => {
+                map.insert((repo.to_string(), scope), t);
+            }
+            None => {
+                map.remove(&(repo.to_string(), scope));
+            }
+        }
     }
 
     /// Decide, then run what must run, for one head: `report` hears every check as it's decided,
@@ -243,7 +317,7 @@ impl Code {
         let text = match self.roll_toml_at(repo, &job.cs).await? {
             RollTomlAt::None => return Ok(Vec::new()),
             RollTomlAt::Text(t) => Some(t),
-            RollTomlAt::Unreadable => None,
+            RollTomlAt::Unreadable(_) => None,
         };
         // The checks the tree declares, with their tables, when its roll.toml is one the runner
         // takes; otherwise the runner's plan says what's wrong with it.
@@ -494,7 +568,8 @@ impl Code {
     /// look safe to leave for later).
     fn ci_learn(&self, job: &Job<'_>, k: &Check, ms: u64, prefixes: &[String], key: Option<&str>) {
         // Only checks the default branch declares get a history row.
-        if !job.trusted || !matches!(k.status, CheckStatus::Success | CheckStatus::Failure) || !job.settings.ci.checks.contains_key(&k.name) {
+        // Nor does a run roll couldn't do: it says nothing of the check.
+        if !job.trusted || k.errored() || !matches!(k.status, CheckStatus::Success | CheckStatus::Failure) || !job.settings.ci.checks.contains_key(&k.name) {
             return;
         }
         let passed = k.status == CheckStatus::Success;
@@ -682,7 +757,9 @@ impl Code {
             }
         }
         // History: leave it to a later stage that still runs before (or right after) it lands.
-        if job.stage == Stage::Change && job.settings.ci.select == Select::Auto && job.trusted {
+        // Only a change's own head defers (the merge queue's run of what a change deferred, for
+        // that change, never defers it again).
+        if job.stage == Stage::Change && job.change.is_some() && job.settings.ci.select == Select::Auto && job.trusted {
             let required = job.settings.change_checks(&job.repo.required_checks).iter().any(|c| c == name);
             let later = match job.repo.land_policy {
                 LandPolicy::Queue if job.settings.batch_checks().iter().any(|c| c == name) => Some(("queue", "the merge queue, which tests it before it lands")),
@@ -823,6 +900,9 @@ impl Code {
             },
             "error": settings.error,
             "problems": problems,
+            // What roll couldn't run lately (the merge queue's or the default branch's): never
+            // blamed on a change.
+            "trouble": self.ci_trouble(&r.id).into_iter().map(|t| json!({ "scope": t.scope, "state": t.state, "check": t.check, "attempt": t.attempt, "of": t.of, "why": t.why, "since": t.since, "said": t.said() })).collect::<Vec<_>>(),
         }))
     }
 }

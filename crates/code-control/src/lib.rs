@@ -121,6 +121,8 @@ pub struct Config {
     /// roll-hosted sandboxes for roll code agents: the backend, sizes and limits
     /// (`agents::sandbox::SandboxConfig::from_env`).
     pub sandboxes: agents::sandbox::SandboxConfig,
+    /// How roll CI tries again when it couldn't run a check itself (docs/code/ci-decisions.md).
+    pub ci_retry: ci::Retry,
 }
 
 /// What `Debug` shows for a key, a token or a secret.
@@ -157,6 +159,7 @@ impl std::fmt::Debug for Config {
             git_memory_wait,
             repo_idle_release,
             sandboxes,
+            ci_retry,
         } = self;
         f.debug_struct("Config")
             .field("home", home)
@@ -186,6 +189,7 @@ impl std::fmt::Debug for Config {
             .field("git_memory_wait", git_memory_wait)
             .field("repo_idle_release", repo_idle_release)
             .field("sandboxes", sandboxes)
+            .field("ci_retry", ci_retry)
             .finish()
     }
 }
@@ -284,6 +288,7 @@ impl Config {
             git_memory_wait: std::time::Duration::from_secs(30),
             repo_idle_release: std::time::Duration::from_secs(30 * 60),
             sandboxes: agents::sandbox::SandboxConfig::default(),
+            ci_retry: ci::Retry::default(),
         }
     }
 }

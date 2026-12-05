@@ -241,7 +241,8 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
            notices?: Blocker[] /* what it should know but needn't block on: secret_missing (it reads an environment variable a roll secrets environment doesn't set), secret_unstored (a credential roll secrets doesn't hold, unless roll.toml makes it a blocker); absent when none */,
            review: ReviewSummary /* see Reviews */,
            created_at, updated_at}
-Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "settings" /* queue repos: the default branch's roll.toml can't be used, the queue holds */ | "needs_approval" | "needs_codeowner" | "changes_requested"
+Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "settings" /* queue repos: the default branch's roll.toml can't be used, the queue holds */
+                   | "ci" /* queue repos: roll couldn't run the queue's checks lately; holds the queue, keeps no change out of line */ | "needs_approval" | "needs_codeowner" | "changes_requested"
                    | "unresolved_threads" | "review_pending" | "review_required"
                    | "visual" /* its preview's pages differ from main's and nobody accepted them (visual_review = "required") */
                    | "secret_leak" /* it adds a roll secrets value; names keys, never values (docs/secrets.md) */
@@ -282,7 +283,9 @@ PATCH /v1/code/changes/{id}/enqueue {lane: "urgent" | "normal"} → Change     w
      the batch being tested moves for the next batch. Recorded in the audit log (`queue_lane`).
 DELETE /v1/code/changes/{id}/enqueue → Change (back to "open"; 409 if it isn't queued)
 POST /v1/code/changes/{id}/close → Change
-POST /v1/code/changes/{id}/checks {name, status, url?, summary?, head?} → Change
+POST /v1/code/changes/{id}/checks {name, status, url?, summary?, head?, source?: "external" | "github"} → Change
+     /* a reported check is its own row (keyed by source): it never overwrites or stands for roll's runner's
+        check of the same name, and its `skipped` passes nothing; source "runner" is refused (400) */
      head: the changeset the check ran on (any unique prefix); 409 if the change has moved past it
 POST /v1/code/changes/{id}/preview → Change · DELETE → Change
 GET  /v1/code/changes/{id}/unstored/{fingerprint} → UnstoredTarget            writers
@@ -319,7 +322,8 @@ POST /v1/code/repos/{owner}/{repo}/ci/suggest → {suggestions: [{check, paths, 
                                                           `files`; nothing applied. 422: the reviewer is off, no roll.toml, no model, past the cap
 
 Queue = {repo /* full name */, policy: "post_merge" | "queue",
-         state: "idle" | "paused" | "held" /* the default branch's roll.toml can't be used (settings.error) */ | "testing" | "bisecting" | "landing", paused: bool,
+         state: "idle" | "paused" | "held" /* the default branch's roll.toml can't be used (settings.error) */
+                | "retrying" | "stalled" /* roll couldn't run a check itself: see trouble */ | "testing" | "bisecting" | "landing", paused: bool,
          batch: null | {id /* qb_… */, changes: string[] /* change ids, landing order */, tip: string | null,
                         started_at, state: "testing" | "bisecting" | "landing",
                         testing_prefix: number | null /* how many of `changes` (from the first) the test running
@@ -331,13 +335,15 @@ Queue = {repo /* full name */, policy: "post_merge" | "queue",
          settings: {checks: string[] | null /* [queue] checks; null: every [checks.*] */, change_checks: string[],
                     batch_size, timeout_s, require_change_checks: bool, auto_revert: bool,
                     error: string | null /* roll.toml on the default branch couldn't be read; defaults apply */},
-         last_green: string | null /* newest default-branch head whose checks all passed */}
+         last_green: string | null /* newest default-branch head whose checks all passed */,
+         trouble: null | {check, attempt, of, why, since, said} /* roll couldn't run a check (its runner): retried, never blamed on a change */}
 Ci    = {repo, counters: {ran, skipped, reused, tested_tree, deferred, retried,
                          saved_ms /* the avoided runs at each check's average */, since: number | null},
          checks: [{name, runs, failures, flakes, mean_ms, flaky: bool, last_main_pass: string | null,
                    prefixes: [{prefix, runs, failures}] /* most failures first, 20 at most */}],
          rules: {select: "all" | "auto", reuse_hours, checks: {[name]: {paths: string[], needs: string[], reuse: bool}}},
          error: string | null,
+         trouble: [{scope: "queue" | "main", state: "retrying" | "stalled", check, attempt, of, why, since, said}],
          problems: string[] /* paths patterns that name nothing on the default branch (their checks always run) or match no file there */}    /* docs/code/ci-decisions.md */
 Entry = {id, change, number, title, author, position: number | null, lane, state: EntryState, error: string | null,
          output: string | null, batch: string | null, enqueued_at, enqueued_by: string | null, finished_at: number | null}

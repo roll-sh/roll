@@ -287,7 +287,9 @@ impl Check {
     pub fn satisfied(&self) -> bool {
         match self.status {
             CheckStatus::Success => true,
-            CheckStatus::Skipped => self.decision.as_ref().is_none_or(|d| matches!(d.kind, DecisionKind::Skipped | DecisionKind::Removed)),
+            // Only roll's own proof skips: a `skipped` with no decision (an external report, a
+            // check the tree no longer declares) passes nothing.
+            CheckStatus::Skipped => self.decision.as_ref().is_some_and(|d| matches!(d.kind, DecisionKind::Skipped | DecisionKind::Removed)),
             _ => false,
         }
     }
@@ -1260,6 +1262,14 @@ pub struct Change {
     pub review: Option<crate::review::ReviewSummary>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl Change {
+    /// Its check named `name`: roll's runner's when there is one (an external report of the
+    /// same name never stands for it), else another source's.
+    pub fn check(&self, name: &str) -> Option<&Check> {
+        self.checks.iter().find(|k| k.name == name && k.source == "runner").or_else(|| self.checks.iter().find(|k| k.name == name))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

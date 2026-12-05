@@ -23,6 +23,8 @@ const TOML: &str = "[checks.test]\nimage = \"busybox\"\nrun = \"true\"\n";
 struct FakeRunner {
     plans: Mutex<usize>,
     runs: Mutex<Vec<(Option<String>, String)>>,
+    /// roll's runner can't run anything (an `Err` from `run`).
+    broken: std::sync::atomic::AtomicBool,
 }
 
 async fn read(tree: &Tree<'_>, name: &str) -> String {
@@ -33,13 +35,18 @@ async fn read(tree: &Tree<'_>, name: &str) -> String {
 impl Runner for FakeRunner {
     async fn plan(&self, _repo: &RepoRow, tree: &Tree<'_>) -> anyhow::Result<Vec<Check>> {
         *self.plans.lock() += 1;
+        // A roll.toml the runner can't use: a failed check, as the real runner plans it.
         if read(tree, "roll.toml").await.contains("broken-config") {
-            anyhow::bail!("roll.toml: unknown key `broken-config`");
+            let summary = Some("roll.toml: unknown key `broken-config`".to_string());
+            return Ok(vec![Check { name: "roll.toml".into(), status: CheckStatus::Failure, source: "runner".into(), url: None, summary, started_at: None, finished_at: None, decision: None, diagnosis: None }]);
         }
         Ok(vec![Check { name: "test".into(), status: CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: None, diagnosis: None }])
     }
 
     async fn run(&self, _repo: &RepoRow, change: Option<&Change>, tree: &Tree<'_>, check: &Check) -> anyhow::Result<Ran> {
+        if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("couldn't pull the image");
+        }
         if let Ok(ms) = read(tree, "delay").await.parse::<u64>() {
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
@@ -84,7 +91,10 @@ struct App {
 async fn app(start: bool, toml: &str) -> App {
     let dir = tempfile::tempdir().unwrap();
     let objects = Objects::new(&StorageConfig::Local(dir.path().join("objects"))).unwrap();
-    let code = Code::open(Config::local(dir.path().to_path_buf()), objects).unwrap();
+    let mut config = Config::local(dir.path().to_path_buf());
+    // roll's own failures are tried again quickly here.
+    config.ci_retry = code_control::ci::Retry { first: Duration::from_millis(50), attempts: 2, probe: Duration::from_millis(200) };
+    let code = Code::open(config, objects).unwrap();
     let runner = Arc::new(FakeRunner::default());
     code.create_owner(&code_control::Caller::Admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
     let repo = code.create_repo(&code_control::Caller::Admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
@@ -299,8 +309,9 @@ async fn interrupted_checks_resume_after_a_restart() {
     let interrupted = a.change(json!({ "x": { "content": "1" }, "n": { "content": "i" } })).await;
     let finished = a.change(json!({ "y": { "content": "1" }, "n": { "content": "f" } })).await;
     let external = a.change(json!({ "z": { "content": "1" }, "n": { "content": "e" } })).await;
-    a.code.report_check(&interrupted, &json!({ "name": "test", "status": "running", "source": "runner" })).unwrap();
-    a.code.report_check(&finished, &json!({ "name": "test", "status": "success", "source": "runner" })).unwrap();
+    let runner_check = |status| Check { name: "test".into(), status, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: None, diagnosis: None };
+    a.code.put_check(&interrupted, None, &runner_check(CheckStatus::Running)).unwrap();
+    a.code.put_check(&finished, None, &runner_check(CheckStatus::Success)).unwrap();
     a.code.report_check(&external, &json!({ "name": "ci", "status": "running" })).unwrap();
 
     Service::new(a.code.clone(), a.runner.clone()).recover();
@@ -697,4 +708,22 @@ async fn an_opted_in_deferral_still_runs_before_the_tree_lands_on_a_queue_repo()
     assert!(a.runs() >= 2, "the queue ran it");
     let head = a.code.head(&a.repo).unwrap().unwrap();
     assert_eq!(&a.code.store.read_file(&a.repo.id, &head, "status").await.unwrap().unwrap().data[..], b"pass", "the change that breaks it never landed");
+}
+
+/// roll CI: when roll couldn't run the post-merge checks itself (its runner failed), nothing is
+/// blamed: no broken-main item, no revert. It tries again, shows it on the repo, and clears once
+/// a run works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_post_merge_run_roll_couldnt_do_reverts_nothing() {
+    let a = app(true, &format!("{TOML}[main]\nauto_revert = true\n")).await;
+    until("the first post-merge run", 10, || a.main_green()).await;
+    a.runner.broken.store(true, std::sync::atomic::Ordering::SeqCst);
+    a.land(json!({ "n": { "content": "2" } })).await;
+    let t = until("roll's trouble shown", 10, || a.code.ci_trouble(&a.repo.id).into_iter().find(|t| t.scope == "main" && t.state == "stalled")).await;
+    assert!(t.said().contains("couldn't run test") && t.why.contains("couldn't pull the image"), "{t:?}");
+    assert!(a.broken().is_empty(), "no broken-main item");
+    assert!(a.code.db.changes(&a.repo.id, None, 50).unwrap().iter().all(|c| !c.title.starts_with("Revert")), "nothing reverted");
+    a.runner.broken.store(false, std::sync::atomic::Ordering::SeqCst);
+    until("a run that works", 10, || a.code.ci_trouble(&a.repo.id).is_empty().then_some(())).await;
+    until("main green again", 10, || a.main_green()).await;
 }

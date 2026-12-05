@@ -1110,10 +1110,15 @@ impl Code {
             .and_then(CheckStatus::parse)
             .ok_or_else(|| Error::Invalid("status is one of queued, running, success, failure, cancelled, skipped".into()))?;
         let t = now();
+        // `runner` is roll's own: a reported check is never one, so it can't stand for (or erase)
+        // what roll's runner decided.
+        if s("source") == Some("runner") {
+            return Err(Error::Invalid("source \"runner\" is roll's own checks runner's: report as \"external\" (or \"github\")".into()));
+        }
         let check = Check {
             name: name.into(),
             status,
-            source: s("source").filter(|v| ["runner", "external", "github"].contains(v)).unwrap_or("external").into(),
+            source: s("source").filter(|v| ["external", "github"].contains(v)).unwrap_or("external").into(),
             url: s("url").map(Into::into),
             summary: s("summary").map(|v| v.chars().take(4000).collect()),
             started_at: (status != CheckStatus::Queued).then_some(t),
@@ -1147,7 +1152,7 @@ impl Code {
         let Some(mut promised) = self.db.upsert_check(&c.id, head, &check)? else {
             return Err(Error::Conflict(format!("change {} moved past {}; report the check for its current head", c.number, head.unwrap_or_default())));
         };
-        let check = self.db.checks(&c.id)?.into_iter().find(|k| k.name == check.name).unwrap_or(check);
+        let check = self.db.checks(&c.id)?.into_iter().find(|k| k.name == check.name && k.source == check.source).unwrap_or(check);
         self.emit_kept(&mut promised, &c.repo_id, "check", json!({ "change": c.id, "check": check }));
         let c = self.change_or_404(&c.id)?;
         self.emit_change_kept(&mut promised, &c);

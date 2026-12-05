@@ -238,7 +238,7 @@ async fn run(code: &Code, hub: &Hub, repo_id: &str, job: Job) -> crate::Result<(
                 return Ok(());
             }
             let c = code.change_or_404(&change)?;
-            match c.checks.iter().find(|k| k.name == name).cloned() {
+            match c.check(&name).cloned() {
                 Some(check) => super::notify::check_run(code, hub, &c, &check).await,
                 None => Ok(()),
             }
