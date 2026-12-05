@@ -1994,7 +1994,7 @@ on the watchdog's machine, are folded in). Work in review or fixing first:
   reads coalesced, rolld's in-process calls attributed, a failed forward recorded), on
   `fix/search-h2-limits-audit`;
 - ES|QL's `JSON_EXTRACT` (Kibana's alerting v2 preview needs it, #1576) and OpenSearch Dashboards'
-  multitenancy.
+  multitenancy (#1659).
 
 Then:
 - the size ceiling's follow-ups (gap 5; measured in docs/benchmarks/search.md, "Size ceiling":

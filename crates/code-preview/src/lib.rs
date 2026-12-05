@@ -11,6 +11,7 @@
 pub mod config;
 pub mod data;
 pub mod docker;
+pub mod engine;
 pub mod fargate;
 pub mod isolation;
 pub mod pool;

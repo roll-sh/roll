@@ -54,11 +54,16 @@ impl Kind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanEntry {
-    /// Changed since the slot's last sync (or the scan had nothing to compare with).
+    /// Changed since the slot's last sync (or the scan had nothing to compare with): the host
+    /// decides ([`Scan::flag`]), from the entry's ctime.
     pub changed: bool,
     pub kind: Kind,
     /// Relative to the slot; `""` is the slot itself.
     pub path: String,
+    /// Its ctime as the runner's `stat` prints it (`%z`, in UTC).
+    pub ctime: String,
+    /// Any execute bit set.
+    pub exec: bool,
 }
 
 /// A slot as a scan found it.
@@ -72,31 +77,77 @@ pub struct Scan {
 /// The most a scan may print: past it the slot is copied fresh.
 pub const SCAN_MAX: usize = 64 << 20;
 
-/// A scan's output, or `None` when anything in it is in doubt.
-pub fn parse_scan(out: &str) -> Option<Scan> {
-    let mut scan = Scan::default();
-    let mut ended = false;
-    for line in out.split('\n') {
-        if ended {
-            if line.is_empty() {
-                continue;
-            }
-            return None;
-        }
-        if line == "noslot" {
-            scan.missing = true;
-        } else if line == "end" {
-            ended = true;
-        } else if let Some(rest) = line.strip_prefix("C|").map(|r| (true, r)).or_else(|| line.strip_prefix("E|").map(|r| (false, r))) {
-            let (changed, rest) = rest;
-            let (word, path) = rest.split_once('|')?;
-            let path = clean(path)?;
-            scan.entries.push(ScanEntry { changed, kind: Kind::parse(word), path });
-        } else if !line.is_empty() {
-            return None;
+impl Scan {
+    /// Mark what changed since `stamp` (a ctime as `stat -c %z` prints it; empty: everything).
+    pub fn flag(&mut self, stamp: &str) {
+        for e in &mut self.entries {
+            e.changed = stamp.is_empty() || e.ctime.as_str() >= stamp;
         }
     }
-    ended.then_some(scan)
+}
+
+/// The most entries one batch of a scan may say it has.
+const BATCH_MAX: usize = 1 << 20;
+
+/// A scan as the runner sends it, up to its end line `E<token> ok`: batches of `B <n>`, then `n`
+/// lines of `<ctime>|<type>|<octal mode>` (kernel fields only), then the same `n` names, each
+/// ending in a NUL (a name can't hold one). `None` when anything in it is in doubt: the scan
+/// failed, a count or a line doesn't match, a name isn't a plain relative path or holds a control
+/// character. Nothing in it is filtered before the host sees it.
+pub fn parse_scan(buf: &[u8], token: &str) -> Option<Scan> {
+    let ok = format!("E{token} ok\n");
+    let mut scan = Scan::default();
+    let mut at = 0;
+    let line = |at: &mut usize| -> Option<&[u8]> {
+        let rest = buf.get(*at..)?;
+        let n = rest.iter().position(|&b| b == b'\n')?;
+        *at += n + 1;
+        Some(&rest[..n])
+    };
+    if buf.starts_with(b"noslot\n") {
+        at = 7;
+        scan.missing = true;
+    }
+    loop {
+        if &buf[at..] == ok.as_bytes() {
+            return Some(scan);
+        }
+        let head = std::str::from_utf8(line(&mut at)?).ok()?;
+        let n: usize = head.strip_prefix("B ")?.parse().ok().filter(|n| (1..=BATCH_MAX).contains(n))?;
+        let mut meta = Vec::with_capacity(n.min(4096));
+        for _ in 0..n {
+            let l = std::str::from_utf8(line(&mut at)?).ok()?;
+            let mut f = l.split('|');
+            let (z, word, mode) = (f.next()?, f.next()?, f.next()?);
+            if f.next().is_some() || !ctime_ok(z) || !mode.bytes().all(|b| (b'0'..=b'7').contains(&b)) || mode.is_empty() || mode.len() > 4 {
+                return None;
+            }
+            let exec = u32::from_str_radix(mode, 8).ok()? & 0o111 != 0;
+            meta.push((z.to_string(), Kind::parse(word), exec));
+        }
+        for (ctime, kind, exec) in meta {
+            let rest = buf.get(at..)?;
+            let n = rest.iter().position(|&b| b == 0)?;
+            let name = std::str::from_utf8(&rest[..n]).ok()?;
+            at += n + 1;
+            if name.chars().any(char::is_control) {
+                return None;
+            }
+            scan.entries.push(ScanEntry { changed: false, kind, path: clean(name)?, ctime, exec });
+        }
+    }
+}
+
+/// `2026-12-04 14:18:20.031057420 +0000`, as busybox's `stat -c %z` prints it in UTC.
+fn ctime_ok(z: &str) -> bool {
+    z.len() == 35 && z.ends_with(" +0000") && z.bytes().enumerate().all(|(i, b)| match i {
+        4 | 7 => b == b'-',
+        10 | 29 => b == b' ',
+        13 | 16 => b == b':',
+        19 => b == b'.',
+        30 => b == b'+',
+        _ => b.is_ascii_digit(),
+    })
 }
 
 /// `./a/b` as `a/b` (`.` as `""`), refusing anything that isn't a plain relative path.
@@ -439,7 +490,31 @@ fn subtree(tree: &Tree<'_>, dir: &str, out: &mut BTreeMap<String, (Mode, Oid)>) 
 /// The sync of a slot that was at `from` (and whose last job changed what `scan` says) to
 /// `to`: `None` when something calls for a full sync instead (a `.gitignore` changed, so what
 /// stays may have changed anywhere).
-pub async fn delta(to: &Tree<'_>, from: &ChangesetId, scan: &Scan, prunes: &Prunes) -> anyhow::Result<Option<Plan>> {
+/// Files the scan says changed that the slot had tracked and `to` tracks as a file: their content
+/// is compared with `to`'s (sha1 in the runner, the store's bytes here) before anything is
+/// rewritten, so a file the last sync wrote, or one a job touched without changing it, keeps its
+/// mtime. Each with `to`'s content's sha1 and whether it's executable there.
+pub async fn hash_candidates(to: &Tree<'_>, from: &ChangesetId, scan: &Scan) -> anyhow::Result<Vec<(String, [u8; 20], bool)>> {
+    use sha1::Digest;
+    let store = &to.code.store;
+    let mut out = Vec::new();
+    for e in scan.entries.iter().filter(|e| e.changed && e.kind == Kind::File && !e.path.is_empty()) {
+        if store.entry(to.repo, from, &e.path)?.and_then(|t| t.file_mode()).is_none_or(|m| Kind::of_mode(Some(m)) != Kind::File) {
+            continue;
+        }
+        let Some(t) = store.entry(to.repo, &to.cs, &e.path)? else { continue };
+        let Some(mode @ (Mode::Regular | Mode::Executable)) = t.file_mode() else { continue };
+        let Some(data) = store.get_blob(to.repo, &t.oid).await? else { continue };
+        out.push((e.path.clone(), sha1::Sha1::digest(&data).into(), mode == Mode::Executable));
+    }
+    Ok(out)
+}
+
+/// The sync of a slot that was at `from` to `to`, given a scan of it (flagged against the host's
+/// stamp) and `same`: changed files the runner found byte for byte (and by execute bit) as `to`
+/// has them. `None` when something calls for a full sync instead (a `.gitignore` changed, so
+/// what stays may have changed anywhere).
+pub async fn delta(to: &Tree<'_>, from: &ChangesetId, scan: &Scan, prunes: &Prunes, same: &std::collections::HashSet<String>) -> anyhow::Result<Option<Plan>> {
     let store = &to.code.store;
     let repo = to.repo;
     let diffs = if *from == to.cs { Vec::new() } else { store.compare(repo, from, &to.cs)? };
@@ -459,6 +534,8 @@ pub async fn delta(to: &Tree<'_>, from: &ChangesetId, scan: &Scan, prunes: &Prun
         let was = store.entry(repo, from, &e.path)?.map(|t| Kind::of_mode(t.file_mode()));
         match was {
             Some(Kind::Dir) if e.kind == Kind::Dir => changed_dirs.push(e.path.as_str()),
+            // Touched, but byte for byte what `to` has.
+            Some(Kind::File) if e.kind == Kind::File && same.contains(&e.path) => {}
             Some(k) if k == e.kind => {
                 restore.insert(e.path.clone());
             }
@@ -488,7 +565,7 @@ pub async fn delta(to: &Tree<'_>, from: &ChangesetId, scan: &Scan, prunes: &Prun
     let mut ig = Ignores::new(to);
     sort_untracked(&mut ig, untracked, &mut remove, &mut prunes).await?;
     let mut write = BTreeMap::new();
-    for d in &diffs {
+    for d in diffs.iter().filter(|d| !same.contains(d.path.as_str())) {
         let p = d.path.as_str();
         match (d.old_mode, d.new_mode, d.new_oid) {
             (Some(_), None, _) => {
@@ -583,8 +660,14 @@ pub async fn fresh(to: &Tree<'_>, tracked: &BTreeMap<String, Kind>) -> anyhow::R
 }
 
 /// The root `.gitignore`'s plain names and paths as prunes, less any that would hide a tracked
-/// path.
+/// path; none at all when any `.gitignore` in the tree re-includes something (`!build` in a
+/// nested one makes git see what a name prune would skip).
 async fn root_prunes(to: &Tree<'_>, tracked: &BTreeMap<String, Kind>) -> anyhow::Result<Prunes> {
+    for path in tracked.keys().filter(|p| is_gitignore(p)) {
+        if read_gitignore(to, path).await?.lines().any(|l| l.trim_start().starts_with('!')) {
+            return Ok(Prunes::default());
+        }
+    }
     let text = read_gitignore(to, ".gitignore").await?;
     let mut p = prunes_from(&text);
     for t in tracked.keys() {
@@ -699,14 +782,17 @@ mod tests {
 
     #[test]
     fn scans_parse_and_doubt_what_they_cant_read() {
-        let out = "C|directory|.\nC|regular file|./a/b.txt\nE|symbolic link|./a/l\nend\n";
-        let s = parse_scan(out).unwrap();
-        assert_eq!(s.entries[1], ScanEntry { changed: true, kind: Kind::File, path: "a/b.txt".into() });
-        assert_eq!(s.entries[2].kind, Kind::Symlink);
-        // A name with a newline breaks a line; a cut-off scan has no end; `..` is never a path.
-        assert!(parse_scan("C|regular file|./a\nb\nend\n").is_none());
-        assert!(parse_scan("C|regular file|./a\n").is_none());
-        assert!(parse_scan("C|regular file|./../x\nend\n").is_none());
+        let z = "2026-12-04 14:18:20.031057420 +0000";
+        let ok = |names: &[u8]| [format!("B 2\n{z}|directory|755\n{z}|regular file|755\n").as_bytes(), names, b"Etok ok\n"].concat();
+        let s = parse_scan(&ok(b".\0./a/b.txt\0"), "tok").unwrap();
+        assert_eq!(s.entries[1], ScanEntry { changed: false, kind: Kind::File, path: "a/b.txt".into(), ctime: z.into(), exec: true });
+        // A name with a newline or another control character, a name that isn't a plain
+        // relative path, a count that doesn't match, a scan that failed or was cut off.
+        assert!(parse_scan(&ok(b".\0./a\nb\0"), "tok").is_none());
+        assert!(parse_scan(&ok(b".\0./../x\0"), "tok").is_none());
+        assert!(parse_scan(&ok(b".\0"), "tok").is_none());
+        assert!(parse_scan(&[format!("B 1\n{z}|directory|755\n").as_bytes(), b".\0Etok failed\n"].concat(), "tok").is_none());
+        assert!(parse_scan(&ok(b".\0./a\0")[..40], "tok").is_none());
     }
 
     #[test]

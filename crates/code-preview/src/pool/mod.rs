@@ -259,8 +259,8 @@ pub trait Backend: Send + Sync {
     async fn evict(&self, _runner: &str, _slot: usize) {}
     /// Empty the cache a runner mounts (its repo's, for its stage).
     async fn clear_cache(&self, _runner: &str) {}
-    /// Drop the dependency caches kept for a repo's runners.
-    async fn drop_cache(&self, _repo: &str) {}
+    /// Drop the dependency caches kept for a repo's runners: of one stage, or (`None`) all.
+    async fn drop_cache(&self, _repo: &str, _stage: Option<Stage>) {}
 }
 
 /// How a job got its runner.
@@ -313,10 +313,13 @@ pub struct PoolCounts {
     pub full: u64,
     pub fresh: u64,
     pub files: u64,
+    /// After-job looks at a runner ([`Backend::release`]), and the time they took (µs).
+    pub checks: u64,
+    pub check_us: u64,
 }
 
 #[derive(Default)]
-struct Counts([AtomicU64; 10]);
+struct Counts([AtomicU64; 12]);
 
 impl Counts {
     fn add(&self, i: usize, n: u64) {
@@ -334,6 +337,8 @@ const DELTA: usize = 6;
 const FULL: usize = 7;
 const FRESH: usize = 8;
 const FILES: usize = 9;
+const CHECKS: usize = 10;
+const CHECK_US: usize = 11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -482,6 +487,8 @@ impl Pool {
             full: c(FULL),
             fresh: c(FRESH),
             files: c(FILES),
+            checks: c(CHECKS),
+            check_us: c(CHECK_US),
         }
     }
 
@@ -521,7 +528,31 @@ impl Pool {
             self.counts.add(REMOVED, 1);
             self.backend.remove(&name).await;
         }
-        self.backend.drop_cache(repo).await;
+        self.backend.drop_cache(repo, None).await;
+    }
+
+    /// Something escaped a job in a runner of `key`'s repo and stage: every runner of them goes
+    /// (their jobs end as lost and run again alone), and so does their cache, which it may have
+    /// written.
+    fn drop_stage(self: &Arc<Self>, key: &Key) {
+        let gone: Vec<Runner> = {
+            let mut st = self.state.lock();
+            let (gone, kept): (Vec<Runner>, Vec<Runner>) = std::mem::take(&mut st.runners).into_iter().partition(|r| r.key.repo == key.repo && r.key.stage == key.stage);
+            st.runners = kept;
+            for r in gone.iter().filter(|r| r.phase != Phase::Asleep) {
+                st.in_use = st.in_use.minus(r.size);
+            }
+            gone
+        };
+        self.changed.notify_waiters();
+        let (pool, key) = (self.clone(), key.clone());
+        tokio::spawn(async move {
+            for r in gone {
+                pool.counts.add(REMOVED, 1);
+                pool.backend.remove(&r.name).await;
+            }
+            pool.backend.drop_cache(&key.repo, Some(key.stage)).await;
+        });
     }
 
     /// Room on the node for a single-use container of `size`, held until dropped: idle runners
@@ -614,7 +645,10 @@ impl Pool {
         self.ended(held.lease.as_mut().expect("held"), &at);
         // Every job, passed or not: what the runner holds now is looked at from outside the job
         // before its result counts.
+        let looking = Instant::now();
         let after = self.backend.release(&runner, slot).await;
+        self.counts.add(CHECKS, 1);
+        self.counts.add(CHECK_US, looking.elapsed().as_micros() as u64);
         // The job took down what supervised it, a timeout's kill wasn't confirmed, something
         // escaped into the runner, or the runner went: it's not reused, and what ran in it runs
         // again alone.
@@ -628,7 +662,9 @@ impl Pool {
         } else {
             None
         };
-        if after.gone || after.stray || abnormal {
+        if after.stray {
+            self.drop_stage(key);
+        } else if after.gone || abnormal {
             self.lost(&runner);
         }
         self.give_back(held.take(), at);
@@ -1094,10 +1130,14 @@ impl Drop for Held {
         let pool = self.pool.clone();
         if let Ok(h) = tokio::runtime::Handle::try_current() {
             h.spawn(async move {
-                pool.backend.stop(&l.runner, l.slot).await;
+                // A stop that isn't confirmed loses the runner, as on the normal path.
+                let stopped = pool.backend.stop(&l.runner, l.slot).await;
                 let after = pool.backend.release(&l.runner, l.slot).await;
-                if after.gone || after.stray {
-                    pool.lost(&l.runner);
+                let key = pool.state.lock().runners.iter().find(|r| r.name == l.runner).map(|r| r.key.clone());
+                match key {
+                    Some(k) if after.stray => pool.drop_stage(&k),
+                    _ if after.gone || after.stray || !stopped => pool.lost(&l.runner),
+                    _ => {}
                 }
                 pool.give_back(l, None);
             });

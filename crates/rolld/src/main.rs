@@ -967,7 +967,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         .info_route(cluster.node_id().to_string())
         .merge(on.off_routes())
         .merge(roll_access::oauth::public_router(access.clone()))
-        .merge(roll_mcp::card::routes(&access::api_url(&args), &args.web_url))
+        .merge(roll_mcp::card::routes(&access::api_url(&args), &args.web_url, Some(access.clone())))
         .merge(auth.gate("api", router));
     let mut router = auth.cors(router).layer(axum::middleware::from_fn(logs::access));
     if let Some(c) = &code {
@@ -1345,9 +1345,19 @@ async fn start_code(
             let get = |k: &str| std::env::var(k).ok();
             code_preview::docker::Hardening::from_env(get)?.install();
             let config = code_preview::PoolConfig::from_env(get)?;
-            info!(runner_cpus = config.runner.cpus(), runner_memory_mb = config.runner.memory_mb, node_cpus = config.node.cpus(), node_memory_mb = config.node.memory_mb, "roll code: checks in warm runners");
-            let pool = code_preview::Pool::new(std::sync::Arc::new(code_preview::pool::docker::DockerRunners::new()), config);
-            code_preview::CheckRunner::pooled(isolation.clone(), pool)
+            // Runners are checked from the host through the daemon's own socket; without one,
+            // every check gets a container of its own.
+            match code_preview::engine::Engine::local() {
+                Some(engine) => {
+                    info!(runner_cpus = config.runner.cpus(), runner_memory_mb = config.runner.memory_mb, node_cpus = config.node.cpus(), node_memory_mb = config.node.memory_mb, "roll code: checks in warm runners");
+                    let pool = code_preview::Pool::new(std::sync::Arc::new(code_preview::pool::docker::DockerRunners::new(engine)), config);
+                    code_preview::CheckRunner::pooled(isolation.clone(), pool)
+                }
+                None => {
+                    tracing::warn!("roll code: Docker isn't a local socket here; checks run in containers of their own, not warm runners");
+                    code_preview::CheckRunner::new(isolation.clone(), args.code_runner_concurrency)
+                }
+            }
         }
         _ => code_preview::CheckRunner::new(isolation.clone(), args.code_runner_concurrency),
     }

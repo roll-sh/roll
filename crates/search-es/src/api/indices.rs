@@ -333,9 +333,16 @@ fn create_index_unhooked(st: &mut ClusterState, provided_name: &str, name: &str,
         ));
     }
     let mut req = req;
-    // System indices are hidden.
-    if names::is_system_index(name) && !req.settings.contains("index.hidden") {
+    // System indices are hidden. OpenSearch Dashboards' (`.kibana`, its tenants' `.kibana_…`)
+    // aren't on OpenSearch: Dashboards finds them by alias when it migrates them.
+    let dashboards = st.dialect == crate::cluster::Dialect::OpenSearch && (name == ".kibana" || name.starts_with(".kibana_"));
+    if names::is_system_index(name) && !dashboards && !req.settings.contains("index.hidden") {
         req.settings.set("index.hidden", "true");
+    }
+    // Dashboards' own indices (its index, a tenant's, and their versions) take no index template:
+    // a template's aliases, settings or pipelines are anyone's who may put a template.
+    if dashboards && crate::xpack::security::opensearch::tenants::dashboards_family(name) {
+        req.no_templates = true;
     }
     let hidden = req.settings.get("index.hidden") == Some("true");
     if backing.is_none()
