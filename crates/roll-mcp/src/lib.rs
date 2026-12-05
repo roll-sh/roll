@@ -209,7 +209,7 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
         }
         _ => None,
     };
-    let (upstream, items) = offered(&m, true, grant.user.as_deref(), None).await;
+    let (upstream, items) = offered(&m, &Wants::All, grant.user.as_deref(), None).await;
     let ctx = Ctx {
         m,
         upstream,
@@ -266,7 +266,7 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
         return unauthorized(&m.config);
     }
     let person = ext.get::<roll_auth::SignedIn>();
-    let (upstream, items) = offered(&m, true, person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
+    let (upstream, items) = offered(&m, &Wants::All, person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
     let ctx = Ctx { m, upstream, items, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: false, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, names: Default::default() };
     let mut by: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
     for t in ctx.tools() {
@@ -567,28 +567,19 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
         .into();
     // The upstream servers' tools offered now, read once for the request, and only for one that
     // lists or runs them (each upstream is asked what it lists at most every half minute). A call
-    // of roll's own tool never waits on an upstream that's down.
+    // of roll's own tool never waits on an upstream that's down, and a call of `X__…` reads
+    // upstream X alone: one that hangs never holds up a call to another.
     // Their prompts and resources likewise, for a request that lists or reads one.
-    let upstream_named = |n: Option<&str>| n.is_some_and(|n| n.contains(roll_access::upstreams::SEPARATOR));
-    let wants_tools = messages.iter().any(|m| match m["method"].as_str() {
-        Some("tools/list" | "tools/resolve" | "subscriptions/listen" | "prompts/list" | "resources/list" | "resources/templates/list") => true,
-        Some("tools/call") => m["params"]["name"].as_str().is_some_and(|n| n.contains(roll_access::upstreams::SEPARATOR) || [search::FIND, search::RUN, search::RUN_READ].contains(&n)),
-        Some("prompts/get") => upstream_named(m["params"]["name"].as_str()),
-        Some("completion/complete") => upstream_named(m["params"]["ref"]["name"].as_str()),
-        Some("resources/read") => m["params"]["uri"].as_str().is_some_and(|u| u.starts_with(gateway::URI_PREFIX)),
-        _ => false,
-    });
+    let wants = messages.iter().fold(Wants::Nothing, |w, m| w.and(Wants::of(m)));
+    // `?upstream=` serves that one upstream's alone.
+    let wants = match &one {
+        Some(name) => wants.only(name),
+        None => wants,
+    };
     // An upstream that takes each person's own sign-in lists to the person this request acts
     // for (the gate signed them in: their token's person), once they've connected.
     let person = ext.get::<roll_auth::SignedIn>();
-    let (upstream, items) = offered(&m, wants_tools, person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
-    let (upstream, items) = match &one {
-        Some(name) => {
-            let prefix = format!("{name}{}", roll_access::upstreams::SEPARATOR);
-            (Arc::new(upstream.iter().filter(|o| o.name.starts_with(&prefix)).cloned().collect()), Arc::new(items.iter().filter(|i| i.server == *name).cloned().collect()))
-        }
-        None => (upstream, items),
-    };
+    let (upstream, items) = offered(&m, &wants, person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
     // Whether to tell the model about them: asked of the registry alone as a connection opens.
     let opens = messages.iter().any(|m| matches!(m["method"].as_str(), Some("initialize" | "server/discover")));
     let fronts = match &m.config.gateway {
@@ -756,13 +747,74 @@ fn progress_stream(work: Work, token: Option<Value>, every: std::time::Duration)
 
 /// The gateway's tools, and its prompts and resources, offered now to `person` (none without a
 /// gateway, or for a request that needs none).
-async fn offered(m: &Mcp, wanted: bool, person: Option<&str>, session: Option<&str>) -> (Arc<Vec<gateway::Offered>>, Arc<Vec<gateway::OfferedItem>>) {
+/// Which upstreams' offer a request needs ([`gateway::Gateway::offered`]).
+enum Wants {
+    /// None: it names no upstream's tool, prompt or resource.
+    Nothing,
+    /// These alone, by name: each message names one (`X__tool`, a resource at `roll://upstream/X/…`).
+    Named(std::collections::BTreeSet<String>),
+    /// Every upstream's: it lists them, or searches them.
+    All,
+}
+
+impl Wants {
+    /// What one message needs.
+    fn of(m: &Value) -> Wants {
+        let named = |n: Option<&str>| match n.and_then(|n| n.split_once(roll_access::upstreams::SEPARATOR)) {
+            Some((upstream, _)) => Wants::Named([upstream.to_string()].into()),
+            None => Wants::Nothing,
+        };
+        match m["method"].as_str() {
+            Some("tools/list" | "tools/resolve" | "subscriptions/listen" | "prompts/list" | "resources/list" | "resources/templates/list") => Wants::All,
+            Some("tools/call") => match m["params"]["name"].as_str() {
+                Some(n) if [search::FIND, search::RUN, search::RUN_READ].contains(&n) => Wants::All,
+                n => named(n),
+            },
+            Some("prompts/get") => named(m["params"]["name"].as_str()),
+            Some("completion/complete") => named(m["params"]["ref"]["name"].as_str()),
+            Some("resources/read") => match m["params"]["uri"].as_str().and_then(gateway::upstream_uri) {
+                Some((upstream, _, _)) => Wants::Named([upstream.to_string()].into()),
+                None => Wants::Nothing,
+            },
+            _ => Wants::Nothing,
+        }
+    }
+
+    /// What two messages of one request need together.
+    fn and(self, other: Wants) -> Wants {
+        match (self, other) {
+            (Wants::All, _) | (_, Wants::All) => Wants::All,
+            (Wants::Nothing, w) | (w, Wants::Nothing) => w,
+            (Wants::Named(mut a), Wants::Named(b)) => {
+                a.extend(b);
+                Wants::Named(a)
+            }
+        }
+    }
+
+    /// Within upstream `name` alone.
+    fn only(self, name: &str) -> Wants {
+        match self {
+            Wants::Nothing => Wants::Nothing,
+            Wants::All => Wants::Named([name.to_string()].into()),
+            Wants::Named(n) if n.contains(name) => Wants::Named([name.to_string()].into()),
+            Wants::Named(_) => Wants::Nothing,
+        }
+    }
+}
+
+async fn offered(m: &Mcp, wants: &Wants, person: Option<&str>, session: Option<&str>) -> (Arc<Vec<gateway::Offered>>, Arc<Vec<gateway::OfferedItem>>) {
+    let only = match wants {
+        Wants::Nothing => return Default::default(),
+        Wants::Named(n) => Some(n),
+        Wants::All => None,
+    };
     match &m.config.gateway {
-        Some(g) if wanted => {
-            let offer = g.offered(person, session).await;
+        Some(g) => {
+            let offer = g.offered(person, session, only).await;
             (Arc::new(offer.tools), Arc::new(offer.items))
         }
-        _ => Default::default(),
+        None => Default::default(),
     }
 }
 
@@ -1446,7 +1498,7 @@ async fn ask_for_missing_id(ctx: &Arc<Ctx>, def: &Value, title: &str, args: &Val
 }
 
 /// The names of the tools this connection is offered (what prompts may use).
-/// Subscriptions open at once per token (the operator's counts as one).
+/// Subscriptions open at once per token on this node (the operator's counts as one): each node counts its own.
 const LISTENS_PER_TOKEN: usize = 4;
 
 /// One open subscription of a token's, counted until it's dropped.
@@ -1516,7 +1568,7 @@ async fn listen(ctx: Arc<Ctx>, msg: &Value) -> Response {
     // A few open at once per token: each looks at its grant every few seconds.
     let held = match ListenSlot::take(grant.as_deref().unwrap_or("operator"), LISTENS_PER_TOKEN) {
         Some(h) => h,
-        None => return Json(rpc_error(id, -32000, format!("at most {LISTENS_PER_TOKEN} subscriptions open at once per token: close one first"))).into_response(),
+        None => return Json(rpc_error(id, -32000, format!("at most {LISTENS_PER_TOKEN} subscriptions open at once per token on this node: close one first"))).into_response(),
     };
     let access = ctx.m.config.access.clone();
     let deadline = tokio::time::Instant::now() + LISTEN_FOR;

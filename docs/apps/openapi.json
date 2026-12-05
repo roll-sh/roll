@@ -6977,7 +6977,7 @@
     },
     "/v1/apps/services/{id}/links/{kind}/{ref}": {
       "delete": {
-        "description": "Answers 204 (revokes a credential the link made).",
+        "description": "Answers 204 (revokes a credential the link made; first deletes, as the caller, the keys roll apps wrote for it in the service's roll secrets folders, never someone else's: 403 when roll secrets refuses, 409 naming the change request while one for those keys is open or their deletion needs approval, the link kept either way).",
         "operationId": "deleteServicesIdLinksKindRef",
         "parameters": [
           {
@@ -7007,7 +7007,7 @@
         ],
         "responses": {
           "204": {
-            "description": "204 (revokes a credential the link made)"
+            "description": "204 (revokes a credential the link made; first deletes, as the caller, the keys roll apps wrote for it in the service's roll secrets folders, never someone else's: 403 when roll secrets refuses, 409 naming the change request while one for those keys is open or their deletion needs approval, the link kept either way)"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
