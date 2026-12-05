@@ -866,6 +866,18 @@ pub fn agg_call_space(a: &crate::sql::plan::AggCall) -> f64 {
 }
 
 /// pg_aggregate's aggtranstype and aggtransspace by aggregate.
+/// The width of a built-in aggregate's partial state as a Partial Aggregate returns it, where
+/// the state is an array or an internal one serialized to bytea (get_typavgwidth's 32 for a
+/// varlena without statistics); None: a state of its own fixed type.
+pub(crate) fn partial_state_width(a: &crate::sql::plan::AggCall) -> Option<u32> {
+    if a.user.is_some() {
+        return None;
+    }
+    let (ty, _) = agg_trans_types().get(&a.def.sig.oid)?;
+    // (internal; the float8, int8, numeric and interval arrays the averages keep.)
+    matches!(*ty, 2281 | 1022 | 1016 | 1231 | 1187).then_some(32)
+}
+
 fn agg_trans_types() -> &'static std::collections::HashMap<u32, (u32, f64)> {
     static MAP: std::sync::OnceLock<std::collections::HashMap<u32, (u32, f64)>> = std::sync::OnceLock::new();
     MAP.get_or_init(|| {
