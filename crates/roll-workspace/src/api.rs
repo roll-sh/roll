@@ -102,6 +102,18 @@ pub fn router(ws: Arc<Workspace>) -> Router {
         .route("/v1/workspace/invites", get(my_invites))
         .route("/v1/workspace/invites/{token}/accept", post(accept))
         .route("/v1/workspace/invites/{token}/decline", post(decline))
+        .route("/v1/workspace/projects/{id}/transfer", post(transfer))
+        // Orgs (docs/orgs.md).
+        .route("/v1/orgs", get(orgs).post(create_org))
+        .route("/v1/orgs/{org}", get(org).patch(update_org).delete(delete_org))
+        .route("/v1/orgs/{org}/members", get(org_members))
+        .route("/v1/orgs/{org}/members/me", delete(leave_org))
+        .route("/v1/orgs/{org}/members/{user}", patch(set_org_role).delete(remove_org_member))
+        .route("/v1/orgs/{org}/invites", get(org_invites).post(org_invite))
+        .route("/v1/orgs/{org}/invites/{invite}", delete(revoke_org_invite))
+        .route("/v1/org-invites", get(my_org_invites))
+        .route("/v1/org-invites/{invite}/accept", post(accept_org_invite))
+        .route("/v1/org-invites/{invite}/decline", post(decline_org_invite))
         .with_state(ws)
 }
 
@@ -119,6 +131,11 @@ impl IntoResponse for Error {
             Error::Refused(r) => {
                 let status = StatusCode::from_u16(r.status).unwrap_or(StatusCode::CONFLICT);
                 return (status, Json(json!({ "error": r.message, "code": r.code }))).into_response();
+            }
+            Error::Moved(name) => {
+                let location = format!("/v1/orgs/{name}");
+                let body = Json(json!({ "error": self.to_string(), "redirect": name }));
+                return (StatusCode::MOVED_PERMANENTLY, [(axum::http::header::LOCATION, location)], body).into_response();
             }
             Error::Db(_) | Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, None),
         };
@@ -143,6 +160,8 @@ fn body<T: DeserializeOwned>(b: &Bytes) -> crate::Result<T> {
 #[derive(Deserialize)]
 struct CreateBody {
     name: String,
+    /// An org (its id or name) to make the project in: its owners and admins.
+    org: Option<String>,
     #[serde(default)]
     description: String,
     icon: Option<Value>,
@@ -168,9 +187,30 @@ async fn list(State(ws): S, me: Caller) -> crate::Result<Response> {
 }
 
 async fn create(State(ws): S, me: Caller, b: Bytes) -> crate::Result<Response> {
-    let CreateBody { name, description, icon } = body(&b)?;
-    let project = blocking(ws, move |ws| ws.create(&me.owner(), &name, &description, icon.as_ref())).await?;
+    let CreateBody { name, description, icon, org } = body(&b)?;
+    let project = blocking(ws, move |ws| match org {
+        None => ws.create(&me.owner(), &name, &description, icon.as_ref()),
+        Some(org) => {
+            let org = ws.org_for_new_project(&me.actor(), &org)?;
+            let p = ws.create(&org, &name, &description, icon.as_ref())?;
+            ws.get(me.scope(), &p.id)
+        }
+    })
+    .await?;
     Ok((StatusCode::CREATED, Json(project)).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferBody {
+    org: String,
+}
+
+/// `{org}`: the project moves into the org's namespace (docs/orgs.md, "Transfer").
+async fn transfer(State(ws): S, me: Caller, Path(id): Path<String>, b: Bytes) -> crate::Result<Response> {
+    let TransferBody { org } = body(&b)?;
+    let actor = me.actor();
+    Ok(Json(blocking(ws, move |ws| ws.transfer_project(&actor, &id, &org)).await?).into_response())
 }
 
 async fn get_one(State(ws): S, me: Caller, Path(id): Path<String>) -> crate::Result<Response> {
@@ -439,4 +479,134 @@ async fn set_elevation_policy(State(ws): S, me: Caller, Path(id): Path<String>, 
     let policy: crate::ElevationPolicy = body(&b)?;
     let actor = me.actor();
     Ok(Json(blocking(ws, move |ws| ws.set_elevation_policy(&actor, &id, &policy)).await?).into_response())
+}
+
+// ── Orgs (docs/orgs.md): rolld's gate decides `/v1/orgs/{org}…` from the person's org role (its
+// catalogue rows), lets a person make an org (a person's own), and lets only a person's session
+// answer an invite (`/v1/org-invites`, no row); each write here checks the caller's rules again. ──
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrgBody {
+    name: String,
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrgPatch {
+    name: Option<String>,
+    display_name: Option<String>,
+    base_repo_permission: Option<String>,
+    base_project_role: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrgRoleBody {
+    role: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrgInviteBody {
+    handle: Option<String>,
+    email: Option<String>,
+    role: String,
+}
+
+async fn orgs(State(ws): S, me: Caller) -> crate::Result<Response> {
+    Ok(Json(blocking(ws, move |ws| ws.orgs(me.scope())).await?).into_response())
+}
+
+/// Anyone signed in makes an org and is its first owner (an admin account too); the operator's
+/// has no members.
+async fn create_org(State(ws): S, me: Caller, b: Bytes) -> crate::Result<Response> {
+    let OrgBody { name, display_name } = body(&b)?;
+    let actor = me.actor();
+    let maker = me.person.as_ref().map(|p| p.user.clone());
+    let org = blocking(ws, move |ws| ws.create_org(&actor, maker.as_deref(), &name, display_name.as_deref())).await?;
+    Ok((StatusCode::CREATED, Json(org)).into_response())
+}
+
+async fn org(State(ws): S, me: Caller, Path(org): Path<String>) -> crate::Result<Response> {
+    Ok(Json(blocking(ws, move |ws| ws.org(me.scope(), &org)).await?).into_response())
+}
+
+async fn update_org(State(ws): S, me: Caller, Path(org): Path<String>, b: Bytes) -> crate::Result<Response> {
+    let OrgPatch { name, display_name, base_repo_permission, base_project_role } = body(&b)?;
+    let change = crate::OrgChange { name, display_name, base_repo_permission, base_project_role };
+    let actor = me.actor();
+    Ok(Json(blocking(ws, move |ws| ws.update_org(&actor, &org, &change)).await?).into_response())
+}
+
+async fn delete_org(State(ws): S, me: Caller, Path(org): Path<String>) -> crate::Result<StatusCode> {
+    let actor = me.actor();
+    blocking(ws, move |ws| ws.delete_org(&actor, &org)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn org_members(State(ws): S, me: Caller, Path(org): Path<String>) -> crate::Result<Response> {
+    let actor = me.actor();
+    Ok(Json(blocking(ws, move |ws| ws.org_members(&actor, &org)).await?).into_response())
+}
+
+async fn set_org_role(State(ws): S, me: Caller, Path((org, user)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let OrgRoleBody { role } = body(&b)?;
+    let actor = me.actor();
+    Ok(Json(blocking(ws, move |ws| ws.set_org_role(&actor, &org, &user, &role)).await?).into_response())
+}
+
+async fn remove_org_member(State(ws): S, me: Caller, Path((org, user)): Path<(String, String)>) -> crate::Result<StatusCode> {
+    let actor = me.actor();
+    blocking(ws, move |ws| ws.remove_org_member(&actor, &org, &user)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Leave an org: any member, as themselves.
+async fn leave_org(State(ws): S, me: Caller, Path(org): Path<String>) -> crate::Result<StatusCode> {
+    let Some(user) = me.user().map(str::to_string) else { return Err(Error::BadRequest("only a member leaves an org: the operator isn't one".into())) };
+    let actor = me.actor();
+    blocking(ws, move |ws| ws.remove_org_member(&actor, &org, &user)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn org_invites(State(ws): S, me: Caller, Path(org): Path<String>) -> crate::Result<Response> {
+    let actor = me.actor();
+    Ok(Json(blocking(ws, move |ws| ws.org_invites(&actor, &org)).await?).into_response())
+}
+
+async fn org_invite(State(ws): S, me: Caller, Path(org): Path<String>, b: Bytes) -> crate::Result<Response> {
+    let OrgInviteBody { handle, email, role } = body(&b)?;
+    let actor = me.actor();
+    let (invite, url) = blocking(ws, move |ws| ws.org_invite(&actor, &org, handle.as_deref(), email.as_deref(), &role)).await?;
+    let mut v = serde_json::to_value(invite).expect("JSON");
+    v["url"] = json!(url);
+    Ok((StatusCode::CREATED, Json(v)).into_response())
+}
+
+async fn revoke_org_invite(State(ws): S, me: Caller, Path((org, invite)): Path<(String, String)>) -> crate::Result<StatusCode> {
+    let actor = me.actor();
+    blocking(ws, move |ws| ws.revoke_org_invite(&actor, &org, &invite)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn my_org_invites(State(ws): S, me: Caller) -> crate::Result<Response> {
+    let user = me.session_person()?.to_string();
+    Ok(Json(blocking(ws, move |ws| ws.my_org_invites(&user)).await?).into_response())
+}
+
+/// `{invite}` is its id (`oin_…`) or the link's token (`rlv_…`).
+async fn accept_org_invite(State(ws): S, me: Caller, Path(invite): Path<String>) -> crate::Result<Response> {
+    let user = me.session_person()?.to_string();
+    let ip = me.ip.clone();
+    Ok(Json(blocking(ws, move |ws| ws.answer_org_invite(&user, &invite, true, ip)).await?).into_response())
+}
+
+async fn decline_org_invite(State(ws): S, me: Caller, Path(invite): Path<String>) -> crate::Result<StatusCode> {
+    let user = me.session_person()?.to_string();
+    let ip = me.ip.clone();
+    blocking(ws, move |ws| ws.answer_org_invite(&user, &invite, false, ip)).await?;
+    Ok(StatusCode::NO_CONTENT)
 }

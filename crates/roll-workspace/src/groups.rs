@@ -277,15 +277,16 @@ enum Who<'a> {
     These(&'a [String]),
 }
 
-/// Whether a person (`?2`) holds any role on a project (`?1`): their membership, or one of their
-/// groups' roles.
-pub(crate) const REACHES: &str = "(EXISTS (SELECT 1 FROM members m WHERE m.project_id = ?1 AND m.user_id = ?2) OR EXISTS (SELECT 1 FROM group_members gm JOIN group_roles gr ON gr.group_id = gm.group_id WHERE gr.project_id = ?1 AND gm.user_id = ?2))";
+/// Whether a person (`?2`) holds any role on a project (`?1`): their membership, one of their
+/// groups' roles, or their org's (`crate::orgs::REACHES`).
+pub(crate) const REACHES: &str = "(EXISTS (SELECT 1 FROM members m WHERE m.project_id = ?1 AND m.user_id = ?2) OR EXISTS (SELECT 1 FROM group_members gm JOIN group_roles gr ON gr.group_id = gm.group_id WHERE gr.project_id = ?1 AND gm.user_id = ?2) OR EXISTS (SELECT 1 FROM projects op JOIN org_members om ON om.org_id = op.owner JOIN orgs o ON o.id = om.org_id WHERE op.id = ?1 AND om.user_id = ?2 AND (om.role <> 'member' OR o.base_project <> 'none')))";
 
-/// `user`'s highest role on `project`: their own membership's or a group's.
+/// `user`'s highest role on `project`: their own membership's, a group's or their org's.
 pub(crate) fn effective_role(c: &Conn<'_>, project: &str, user: &str) -> Result<Option<Role>> {
     let direct: Vec<String> = c.query("SELECT role FROM members WHERE project_id = ? AND user_id = ?", [project, user], |r| r.get(0))?;
     let through: Vec<String> = c.query("SELECT gr.role FROM group_members gm JOIN group_roles gr ON gr.group_id = gm.group_id WHERE gr.project_id = ? AND gm.user_id = ?", [project, user], |r| r.get(0))?;
-    Ok(direct.iter().map(|r| Role::parse(r).unwrap_or(Role::Viewer)).chain(through.iter().map(|r| group_role(r))).max())
+    let org = crate::orgs::project_role(c, project, user)?;
+    Ok(direct.iter().map(|r| Role::parse(r).unwrap_or(Role::Viewer)).chain(through.iter().map(|r| group_role(r))).chain(org).max())
 }
 
 /// The people in `group` that have now more than `max` distinct projects besides `project` (the
