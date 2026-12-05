@@ -43,8 +43,11 @@ served under a sub-path such as `https://example.com/git`. roll speaks to the AP
 - **Pull requests can't be listed by update time.** roll finds the pull requests updated since
   its last sync through the issues list, then reads each one.
 - **No webhook for a dismissed review.** roll reads each person's verdict from the pull request's
-  reviews (every page) at the pull request's next event and at each reconcile, so a dismissed
-  approval stops deciding in roll within a reconcile at most.
+  reviews (every page, newest first) at the pull request's next event and at each reconcile, so a
+  dismissed approval stops deciding in roll within a reconcile at most. A pull request with more
+  than 2,000 reviews (anyone who can read the repository can add them) isn't read in part: its
+  verdicts count as unknown, and taking roll's approval back there fails and is shown until it's
+  done.
 - **No resolving conversations over the API.** roll's line comments are reviews holding one comment
   each (a reply is another on the same lines, which the host shows as the same conversation), but
   resolving one is only in the web UI, so a thread resolved in roll stays open here. The hook's

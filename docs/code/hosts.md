@@ -120,9 +120,19 @@ came from.
   U+2029). Its top-level code blocks are written again inside fences roll makes: at column 0,
   longer than any run of backticks in the code, with a plain info string (GitLab's
   `suggestion:-n+m` kept), so nothing in them can close them. Every other line whose first visible
-  character is `/`, `<`, `` ` `` or `~` gets a backslash before it (it still reads as it was): no
-  line roll posts can start a GitLab quick action outside a code block roll fenced, and none can
-  open an HTML block (`<!--`, `<pre>`, `<script>`) or a fence that swallows what follows.
+  character is `/`, `<`, `` ` `` or `~`, or that starts with `>>>` (GitLab's multiline quote), gets
+  a backslash before it (it still reads as it was): none can open an HTML block, a fence or a quote
+  that swallows what follows. A character entity (`&#64;`, `&commat;`) gets one too: it could spell
+  an `@`.
+- **On GitLab, a last rule on the bytes sent, with no parser involved:** no line of the body, in
+  any context, has the shape of a quick action. GitLab's extractor matches
+  `^/(?<cmd>names)(?:[ ](?<arg>[^\n]*))?(?:\s*\n|$)` (`lib/gitlab/quick_actions/extractor.rb`: a
+  slash, a command's name or alias, then a space or the line's end). Any line that is, after
+  blanks, a slash, a letter, letters, digits, `_` or `-`, then whitespace or the line's end
+  (`/approve`, `/health`, whatever names GitLab adds) gets a zero-width space after its slash, even
+  inside a code block roll fenced, so where any parser thinks a fence ends doesn't matter.
+  `/usr/bin/env`, `//` and `/*` aren't touched. A `suggestion` holding such a line is sent as plain
+  code, to apply by hand: a suggestion is applied byte for byte.
 
 What that stops, host by host:
 
@@ -130,12 +140,15 @@ What that stops, host by host:
   paragraph starting with `/`, as the comment's author, when a comment or description is made or
   edited (after deleting every `\r`). No line of a body roll renders starts with `/` outside a code
   block roll fenced. A property test throws thousands of hostile bodies at the builder and parses
-  the result as GitLab does.
+  the result with GitLab's markdown options, and checks every line of the bytes for the shape
+  above; and the corpus was posted to a real GitLab CE (as notes, edited notes, discussions and a
+  description), where raw controls, a `>>>` one included, ran and roll's bodies ran nothing.
 - **Gitea and Forgejo** close or reopen an issue that a pull request comment names right after a
   keyword, when the comment's author may: `closes #12`, `fixes: !3`, `resolves owner/repo#4`, a
-  link or an issue URL (the keyword, an optional `:`, exactly one space, the reference). The
-  keywords are the instance's to configure, so roll breaks the pair itself: a zero-width space
-  after any word's single space before a reference.
+  link, an autolink or an issue URL (the keyword, an optional `:`, exactly one space, the
+  reference). roll puts a zero-width space after every default closing or reopening keyword's
+  single space, whatever follows, and after any word's single space before a reference (an
+  instance may configure keywords of its own).
 - **Bitbucket Cloud** acts on nothing in a comment: smart commits (Jira) are read from commit
   messages only.
 - **Azure DevOps** acts on nothing in a comment: `#123` and `!123` only link work items and pull
