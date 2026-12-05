@@ -1028,11 +1028,11 @@ pub enum Secrets {
 pub(crate) const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Everyday", &["setup", "ls", "get", "set", "rm", "edit", "import", "export", "render", "check", "scan", "doctor", "find", "totp", "mount", "agent"]),
     ("Environments and changes", &["envs", "history", "diff", "promote", "rollback", "requests", "expire", "required"]),
-    ("Access", &["tokens", "identities", "reach", "share", "shares", "open", "request", "imports", "exports", "bind", "unbind", "allow-use"]),
+    ("Access", &["tokens", "identities", "reach", "share", "shares", "open", "request", "imports", "exports", "bind", "unbind", "allow-use", "placeholders"]),
     (
         "Resources and rotation",
         &[
-            "rotate", "rotations", "leases", "databases", "aws-roles", "aws-users", "clouds", "saas", "cas", "ssh-cas", "public-certs", "transit", "github-apps", "kubernetes-clusters", "directories", "snowflake", "atlas",
+            "rotate", "rotations", "rotators", "leases", "databases", "aws-roles", "aws-users", "clouds", "saas", "cas", "ssh-cas", "public-certs", "transit", "github-apps", "kubernetes-clusters", "directories", "snowflake", "atlas",
             "gateways",
         ],
     ),
