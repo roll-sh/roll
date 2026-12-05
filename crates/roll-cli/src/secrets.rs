@@ -2743,6 +2743,10 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
         let v = api.call(Method::POST, "/v1/secrets/issuer/rotate", Some(body)).await?;
         if json_out {
             println!("{}", serde_json::to_string_pretty(&v)?);
+        } else if let Some(pulled) = v["pulled"].as_str()
+            && v["kid"].is_null()
+        {
+            println!("{pulled} was retired already and is pulled now: the audit log's legacy digests it signed vouch for nothing again.");
         } else if let Some(pulled) = v["pulled"].as_str() {
             println!("{} signs now; {pulled} left the JWKS. Update any cloud trust or verifier that pinned {pulled}.", s(&v["kid"]));
         } else {

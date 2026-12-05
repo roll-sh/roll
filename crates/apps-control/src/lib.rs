@@ -6147,7 +6147,7 @@ impl Apps {
                     }
                     return false;
                 }
-                jwt.str("sub").is_some_and(|sub| roll_oidc::wildcard(&rule.subject, sub)) && jwt.unmatched(&rule.claims).is_none() && !roll_oidc::unasked_pull_request_target(&rule.issuer, &jwt, &rule.claims)
+                roll_oidc::admits(&rule.issuer, &rule.subject, &rule.claims, &jwt).is_ok()
             })
         })
         .await

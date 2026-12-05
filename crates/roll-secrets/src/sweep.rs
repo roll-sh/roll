@@ -1117,6 +1117,9 @@ impl Secrets {
         if let Err(e) = self.end_decoys() {
             tracing::warn!("revoking ended decoys failed: {e}");
         }
+        if let Err(e) = self.end_revoked_decoys() {
+            tracing::warn!("ending decoys revoked in roll access failed: {e}");
+        }
         // The issuer key's rotation (issuer.rs).
         if let Err(e) = self.sweep_issuer() {
             tracing::warn!("rotating roll's OIDC issuer key failed: {e}");

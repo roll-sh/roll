@@ -1,7 +1,7 @@
 //! OpenID Connect ID tokens (JWTs, RS256 or ES256) from workloads: a CI job's or a cluster's own
 //! short-lived token, verified against its issuer's published keys. roll secrets' workload
-//! identities (`roll-secrets/src/identities.rs`) and roll-access's trusted machine clients both
-//! check tokens here, so the rules are one.
+//! identities (`roll-secrets/src/identities.rs`), roll-access's trusted machine clients, and roll
+//! apps' and roll previews' OIDC rules all check tokens here ([`admits`]), so the rules are one.
 //!
 //! The same rules as storage's web identity (`s3-server/src/sts/oidc.rs`, which this follows):
 //!
@@ -842,12 +842,76 @@ impl Window {
     }
 }
 
-/// Whether a GitHub Actions token is a `pull_request_target` run's under rule `claims` that don't
-/// name `event_name`. Such a run is the base repository's workflow started by anyone's pull
-/// request (a fork's too) with the repository's own permissions, so a rule that names only the
-/// repository never takes one; naming the claim (`event_name: "*"`, or that event) does.
-pub fn unasked_pull_request_target(issuer: &str, jwt: &Jwt<'_>, claims: &BTreeMap<String, String>) -> bool {
-    issuer.trim_end_matches('/').starts_with(GITHUB_ACTIONS) && jwt.str("event_name") == Some("pull_request_target") && !claims.keys().any(|k| k == "event_name" || k == "/event_name")
+/// GitHub Actions events that run the base repository's workflow, with its permissions and its
+/// `sub`, on something anyone can start: `pull_request_target` (a fork's pull request) and
+/// `workflow_run` (a fork's pull request's workflow finishing). A rule takes such a run only when
+/// it names `event_name` ([`admits`]).
+pub const BASE_CONTEXT_EVENTS: [&str; 2] = ["pull_request_target", "workflow_run"];
+
+/// Why a verified token isn't one a rule takes ([`admits`]). Never holds a token.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unadmitted<'c> {
+    /// `sub` doesn't match the rule's subject.
+    Subject,
+    /// This claim of the rule's doesn't match.
+    Claim(&'c str),
+    /// A GitHub run of this [`BASE_CONTEXT_EVENTS`] event, under a rule that doesn't name
+    /// `event_name`.
+    Event(&'static str),
+}
+
+/// Whether a token whose signature, issuer, audience and times have been checked is one a rule
+/// (`issuer`, `subject`, `claims`) takes: its `sub` by [`wildcard`], then each claim rule, then
+/// the base-context rule: a GitHub Actions run of a [`BASE_CONTEXT_EVENTS`] event counts only
+/// under a rule that names `event_name` (`"*"`, or the event). Such a run is the base repo's
+/// workflow, with the base branch's `sub`, started by anyone's pull request, so a rule that names
+/// only the repository or a branch never takes one.
+///
+/// Every gate that takes workload tokens asks this, so the rule is one: roll secrets' identity
+/// logins, roll-access's trusted machine clients, roll apps' and roll previews' OIDC rules.
+pub fn admits<'c>(issuer: &str, subject: &str, claims: &'c BTreeMap<String, String>, jwt: &Jwt<'_>) -> std::result::Result<(), Unadmitted<'c>> {
+    if !jwt.str("sub").is_some_and(|sub| wildcard(subject, sub)) {
+        return Err(Unadmitted::Subject);
+    }
+    if let Some(k) = jwt.unmatched(claims) {
+        return Err(Unadmitted::Claim(k));
+    }
+    let github = issuer.trim_end_matches('/').starts_with(GITHUB_ACTIONS);
+    let named = claims.keys().any(|k| k == "event_name" || k == "/event_name");
+    match jwt.str("event_name").and_then(|e| BASE_CONTEXT_EVENTS.iter().find(|b| **b == e)) {
+        Some(event) if github && !named => Err(Unadmitted::Event(event)),
+        _ => Ok(()),
+    }
+}
+
+/// Claims that say which run a workload token came from, for a login's audit row: GitHub's run,
+/// commit, workflow, actor and event, GitLab's pipeline and user, a Kubernetes pod. Only these
+/// names, only strings and numbers, each at most 128 printable characters; never the token.
+pub fn run_claims(jwt: &Jwt<'_>) -> Vec<(&'static str, String)> {
+    const NAMES: [(&str, &str); 9] = [
+        ("event_name", "event_name"),
+        ("run_id", "run_id"),
+        ("sha", "sha"),
+        ("workflow_ref", "workflow_ref"),
+        ("actor", "actor"),
+        ("pipeline_id", "pipeline_id"),
+        ("user_login", "user_login"),
+        ("/kubernetes.io/pod/name", "pod"),
+        ("/kubernetes.io/pod/uid", "pod_uid"),
+    ];
+    let mut out = Vec::new();
+    for (key, label) in NAMES {
+        let text = match claim(&jwt.claims, key) {
+            Some(Json::String(s)) => s.clone(),
+            Some(Json::Number(n)) => n.to_string(),
+            _ => continue,
+        };
+        let text: String = text.chars().filter(|c| !c.is_control()).take(128).collect();
+        if !text.is_empty() {
+            out.push((label, text));
+        }
+    }
+    out
 }
 
 /// Whether `text` matches `pattern`, where `*` stands for any run of characters (none too). No
@@ -1022,17 +1086,29 @@ mod tests {
         assert!(t.matches("/a~1b/c~0d", "x") && !t.matches("/a/b/c~d", "x") && !t.matches("/a~2b/c~0d", "x"));
     }
 
-    /// A `pull_request_target` run (a fork's pull request starting the base repo's workflow) is
-    /// taken only by a rule that names `event_name`.
+    /// One rule for every gate: the subject, then the claims, then a base-context run
+    /// (`pull_request_target`, `workflow_run`: the base repo's workflow on a fork's trigger) taken
+    /// only by a rule that names `event_name`.
     #[test]
-    fn a_pull_request_target_run_is_taken_only_when_asked_for() {
+    fn a_base_context_run_is_taken_only_when_asked_for() {
         let gh = "https://token.actions.githubusercontent.com";
-        let t = jwt(json!({ "sub": "repo:acme/site:ref:refs/heads/main", "event_name": "pull_request_target" }));
-        assert!(super::unasked_pull_request_target(gh, &t, &rules(&[("/repository_id", "1")])));
-        assert!(!super::unasked_pull_request_target(gh, &t, &rules(&[("event_name", "*")])));
-        assert!(!super::unasked_pull_request_target("https://gitlab.com", &t, &rules(&[])));
-        let push = jwt(json!({ "sub": "repo:acme/site:ref:refs/heads/main", "event_name": "push" }));
-        assert!(!super::unasked_pull_request_target(gh, &push, &rules(&[])));
+        let main = "repo:acme/site:ref:refs/heads/main";
+        let run = |event: &str| jwt(json!({ "sub": main, "event_name": event, "run_id": 7, "sha": "1a2b\n3c", "kubernetes.io": { "pod": { "name": "web-0" } } }));
+        let repo_only = rules(&[("/repository_id", "1")]);
+        let t = jwt(json!({ "sub": main, "event_name": "pull_request_target", "repository_id": "1" }));
+        assert_eq!(super::admits(gh, main, &repo_only, &t), Err(super::Unadmitted::Event("pull_request_target")));
+        assert_eq!(super::admits(gh, main, &rules(&[]), &run("workflow_run")), Err(super::Unadmitted::Event("workflow_run")));
+        // Named, it's the rule's call; another issuer has no such event; a push is a push.
+        assert_eq!(super::admits(gh, main, &rules(&[("event_name", "*")]), &t), Ok(()));
+        assert_eq!(super::admits(&format!("{gh}/acme/"), main, &rules(&[("/event_name", "pull_request_target")]), &t), Ok(()));
+        assert_eq!(super::admits(&format!("{gh}/acme"), main, &rules(&[]), &t), Err(super::Unadmitted::Event("pull_request_target")), "an enterprise's own issuer");
+        assert_eq!(super::admits("https://gitlab.com", main, &rules(&[]), &t), Ok(()));
+        assert_eq!(super::admits(gh, main, &rules(&[]), &run("push")), Ok(()));
+        // The subject and the claims first, as before.
+        assert_eq!(super::admits(gh, "repo:acme/web:*", &rules(&[]), &run("push")), Err(super::Unadmitted::Subject));
+        assert_eq!(super::admits(gh, main, &rules(&[("ref", "x")]), &run("push")), Err(super::Unadmitted::Claim("ref")));
+        // What a login's audit row keeps of the run: listed names only, printable.
+        assert_eq!(super::run_claims(&run("push")), vec![("event_name", "push".to_string()), ("run_id", "7".to_string()), ("sha", "1a2b3c".to_string()), ("pod", "web-0".to_string())]);
     }
 
     #[test]
