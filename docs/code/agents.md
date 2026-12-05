@@ -16,7 +16,7 @@ sidebar app.
 ## Shape
 
 ```
- browser (dashboard /dashboard/agents)          roll agent (daemon, on each machine or sandbox)
+ browser (dashboard /app/agents)          roll agent (daemon, on each machine or sandbox)
    │  REST commands, SSE state stream             │  providers: codex app-server (JSON-RPC),
    │                                              │  claude (stream-json control protocol),
    ▼                                              │  ACP agents (JSON-RPC); worktrees, git
@@ -36,7 +36,7 @@ sidebar app.
 - **`crates/code-control/src/agents/`**: the relay and the `/v1/code/agents` API, machines and
   machine tokens, device login, sandboxes and shares.
 - **`apps/dashboard`**: the agents as a row in the sidebar's nav on every page (how many are live,
-  "New agent"), opening as a popup over the page; the same surface fills the window at `/dashboard/agents`;
+  "New agent"), opening as a popup over the page; the same surface fills the window at `/app/agents`;
   public shares at `/agents/s/<id>` (listed, to copy or revoke, in the agents settings' "Shared links") (`src/routes/agents/s/$id`, replayed by `lib/agents-replay.ts`).
 - **`apps/desktop`**: the desktop app (Electron): roll in a main window and the canvas in its own
   Agents window, plus this machine's daemon, a tray and notifications (see "Desktop app").
@@ -803,7 +803,7 @@ server (`docs/orchestration-v2/orchestrator-mcp-server.md` there), ported in
 
 - `roll agent login` starts a device login: `POST /v1/code/agents/login` (with the machine's
   hostname and OS) returns a `device_code` and a short `user_code`; the user opens
-  `/dashboard/agents/connect?code=…` (signed in), which looks the login up and asks "Approve
+  `/app/agents/connect?code=…` (signed in), which looks the login up and asks "Approve
   ada-mbp (macOS)?"; the CLI's poll then receives a machine token `rlm_…` and stores it in
   `~/.config/roll/agent.json` (0600). Anyone may start a login, so at most 20 wait per client
   address (an IPv6 /64; 429 past that), and when 10,000 wait in all the oldest pending one of the
@@ -1630,7 +1630,7 @@ While the popup is open the Agents row is the nav's current one, not the page's 
 the projects the sidebar lists the live threads (waiting on you, working, failed; at most four,
 then "n more"), each opening its conversation over the page; with nothing live that list isn't
 there. In the desktop app's main window the same control opens the Agents window instead,
-which shows `/dashboard/agents`: the same surface, filling the window. `lib/agents-surface.ts`
+which shows `/app/agents`: the same surface, filling the window. `lib/agents-surface.ts`
 holds what's open, so the header, the popup, the window and deep links agree.
 
 The surface has three views:
@@ -2012,7 +2012,7 @@ The surface has three views:
   and honour reduced motion; highlights are a neutral fill and only an "on" state is accent.
 - **The command palette** (T3's CommandPalette; `components/agents/command-palette.tsx`, its
   logic in `command-palette.logic.ts`, T3's ranking in `lib/palette-search.ts`). ⌘K (Ctrl+K)
-  while the agents are showing, in the popup, at `/dashboard/agents` and in the desktop app's
+  while the agents are showing, in the popup, at `/app/agents` and in the desktop app's
   Agents window, or the search button in their bar. It comes before the dashboard's own ⌘K ("Ask
   roll"), which stays on every page while the agents are closed (⌘J opens them, then ⌘K); a
   terminal keeps Ctrl+K. Before typing: actions ("Orchestrate…", new agent, new agent in a
@@ -2035,7 +2035,7 @@ The surface has three views:
   row (the footer says so). One word alone is never a goal on Enter. A conflicting change's
   conversation has "Ask to rebase #N" (the header's message to its agent), and the open
   conversation has its publish ("Publish as a change", "Publish again (#N)"). The same goal can be typed in the prompt bar at the bottom of the canvas ("What should
-  the agents get done?", Orchestrate or One agent). Home (`/dashboard`) has the same
+  the agents get done?", Orchestrate or One agent). Home (`/app`) has the same
   question at its top (`workspace/home-prompt.tsx`): sending it there puts the goal in the prompt
   bar as its draft and opens the agents (`composeGoal` in `lib/agents-compose.ts`; the bar takes
   it at once when it's on screen, reads it from the saved draft when it isn't, and from the
@@ -2117,9 +2117,9 @@ The surface has three views:
 `apps/desktop` (`@roll/desktop`) is a thin Electron shell, like T3 Code's desktop app around its
 web app: the backend stays the Rust daemon, and the UI stays the dashboard. It does three things:
 
-- **Two windows.** The main window shows roll: it loads `https://roll.sh/dashboard` (the `url`
+- **Two windows.** The main window shows roll: it loads `https://roll.sh/app` (the `url`
   in `settings.json` in the app's data directory, or `ROLL_DESKTOP_URL` for development against
-  a local dashboard). The Agents window shows the canvas at `<origin>/dashboard/agents`. There
+  a local dashboard). The Agents window shows the canvas at `<origin>/app/agents`. There
   is one of it, opened from the dashboard header's agents control (`openAgents`), `roll://`
   links, notifications, the tray and the menu ("Open agents", "Open roll"). The dock icon shows
   the main window. Closing the Agents window only closes it; the agents keep running. Closing
@@ -2141,7 +2141,7 @@ web app: the backend stays the Rust daemon, and the UI stays the dashboard. It d
   started from a launcher.
   **First run:** with no `agent.json` (where the CLI keeps it: `ROLL_AGENT_CONFIG`, else
   `~/.config/roll/agent.json`), the app runs `roll agent login --json --api <api>`. It reads the
-  `verification_uri` (`/dashboard/agents/connect?code=…`) from the output and opens it in the
+  `verification_uri` (`/app/agents/connect?code=…`) from the output and opens it in the
   main window, where the user is already signed in, so approving is one click. When the CLI exits
   with the token saved, the daemon starts. The API is `api` in settings (`ROLL_DESKTOP_API`).
   Unset, it is api.roll.sh for roll.sh and the web origin anywhere else. If `agent.json`
@@ -2182,7 +2182,7 @@ its in-page popup instead. In a browser every helper does nothing.
 `roll://agents/connect?code=<user code>` are registered at install (macOS `Info.plist`, Linux
 `x-scheme-handler/roll`, Windows NSIS) and at runtime. They reach the running instance (one
 instance at a time). Agents, thread and new links (and `openAgents`) go to the Agents window. If
-it is closed, it opens on `/dashboard/agents`, `?focus=t:<id>` or `?new`. If it is open, it comes
+it is closed, it opens on `/app/agents`, `?focus=t:<id>` or `?new`. If it is open, it comes
 to the front and its page gets the link through `onDeepLink` without a reload. While the page is
 still loading, the link waits until the page listens. A page that never listens (one that isn't
 the canvas) gets the link's URL loaded 3 s after it finishes loading. Connect links load the

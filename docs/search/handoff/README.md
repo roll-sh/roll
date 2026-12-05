@@ -41,7 +41,7 @@ the second number is the crate's `tests/` directory.
 | search-control | 4k / 1k | Done: `/v1/search` API, catalog in SQLite or Postgres, leases with epochs, metering and pricing. |
 | search-proxy | 4k / 1k | Done: owner routing, replayable bodies, TLS to pinned node certificates, Lambda mode. Never deployed to real AWS. |
 | search-yaml | 11k / 1k | Done: YAML REST runner validated against real ES; baselines in `crates/search-yaml/baseline/`. |
-| rolld, roll-cli | search modules | `rolld` search module (flags in `../README.md`), `roll search …` CLI; dashboard pages at `/dashboard/search`. |
+| rolld, roll-cli | search modules | `rolld` search module (flags in `../README.md`), `roll search …` CLI; dashboard pages at `/app/search`. |
 
 ## Test status (2026-10-26, tree at the end of the round)
 
