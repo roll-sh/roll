@@ -7,8 +7,10 @@ previews. Agents connect with OAuth or a scoped token, and can do exactly what t
 - Code: `crates/roll-mcp` (the server and its tools), mounted by `crates/rolld/src/main.rs`; roll
   code's tools come from `crates/code-control/src/mcp.rs` through `crates/rolld/src/access.rs`.
 - Permissions: [permissions.md](permissions.md). The same rules decide the HTTP API, the CLI and MCP.
-- Tests: `crates/roll-mcp/tests/mcp.rs` (tools through the gate, approvals, audit) and the
-  `tools_map_onto_classified_routes` unit test (every tool is a classified route).
+- Tests: `crates/roll-mcp/tests/mcp.rs` (tools through the gate, approvals, audit),
+  `crates/roll-mcp/tests/gateway.rs` (the gateway), `crates/roll-access/tests/access.rs` (the
+  gate, approvals, policy, audit) and the `tools_map_onto_classified_routes` unit test (every tool
+  is a classified route).
 
 ## How it works
 
@@ -1033,10 +1035,14 @@ And after it's registered:
   in the upstream's project, while it has none) and the routes of the one service the registry
   keeps for it; anything else is a 403 before it runs as the operator. Why: a mistake of the
   gateway's must never be an operator's call elsewhere in `/v1/apps`. Since that runs code in the
-  project, a token registers one or changes what it runs only when its grant also allows `deploy`
-  on apps' production there, the strictest bar though it runs in `mcp` (and a person's token, their session too, which holds no apps rule:
-  a person does it signed in, as the project's admin). A token that reaches only `mcp` is
-  refused (403). Why: managing upstreams must not be a way for a token to deploy into a project.
+  project, who may register one or change what it runs is one rule with [a server on roll
+  apps](#a-server-on-roll-apps) (2026-12-05, safest; `stdio::may_use_apps`): a project's admin,
+  in their session or by their own token alike. A role holds no apps rule (apps isn't a member
+  product), so a person is never asked about apps. Their own token may do what their session may
+  and never more: it acts within them, and its rules and their session both allow `admin` on mcp
+  in the project. A token no person made must also be allowed `deploy` on apps' production
+  there, the strictest bar though it runs in `mcp`; one that reaches only `mcp` is refused (403).
+  Why: managing upstreams must not be a way for a token to deploy into a project.
 - **Where roll apps can't close a network** (Fargate, for now), registering one fails with roll
   apps' 409 and leaves nothing.
 
@@ -1061,6 +1067,22 @@ someone looked can steer an agent (a "rug pull"). roll offers only what was revi
   answer, every 10). A tool is listed and callable only while it hashes to its pin. One that
   changed, is new, or is gone is held: not listed, and a call answers 409. An upstream that can't be
   read offers nothing.
+- A call reads its own upstream alone. `tools/call`, `prompts/get`, `resources/read` and
+  `completion/complete` naming `X__…` (or `roll://upstream/X/…`) read upstream X's row, its pins
+  and what it lists in the caller's lane, never another upstream's. One that hangs holds up calls
+  to itself only. The whole offer, every upstream, is read for `tools/list` and the other lists
+  (and search mode's `roll_find` and run tools). What a call can do is the same either way: the
+  same refusals for a tool that isn't offered, the same lockdown and constraints.
+- A lane's re-list is single-flight on each node. The first request that finds the listing
+  expired reads it again, and requests that find it expired meanwhile wait for that read and take
+  its answer, so C agents calling one upstream ask it once at each expiry, not C times. When an
+  upstream fails to list in its shared lane (unreachable, an error, a 401 or a 429), the node
+  records how long it's left alone in the store (`mcp_upstream_down`, 10 s), and every node reads
+  that record when its own listing has expired instead of asking the upstream again. A person's
+  own lane (an `oauth` upstream) stays per node. A new URL or a new review asks again at once.
+- The gateway's lists (`GET /v1/mcp/upstreams`, the registry, a review's names to check against,
+  the whole offer) read every upstream's pins and items in one query each, grouped in memory. Pins
+  aren't cached: a review or a grant counts on the next request.
 - The operator reviews again to offer it (`GET` shows what's pinned and what it is now).
 - At most 256 tools are pinned per upstream, each definition at most 64 KiB, with names of
   letters, digits, `_`, `-` and `.` (up to 94 characters). What isn't is listed as `unpinned` with why.
@@ -2447,11 +2469,22 @@ policy. Give a client the base URL; it adds `/v0.1/servers` itself. "MCP servers
 What it never holds (decided 2026-12-04, the safest of each): a credential or a header to fill
 in, the upstream's own URL or origin (the remote is roll's gateway), an upstream the caller can't
 reach, and one that wasn't approved. An upstream is an entry only when it was reviewed and the
-caller is offered at least one of its pinned tools, prompts or resources, decided as
-`GET /v1/mcp/upstreams` and `/v1/mcp` decide it (not hidden, reached by the grant's rules and, for
-a person's token, their session; a person sees the deployment's `oauth` upstreams and their
-projects'). An upstream that's down stays listed: the registry reads what was reviewed, never the
-upstream.
+caller is allowed at least one of its pinned tools, prompts or resources outright: not hidden, and
+allowed by the grant's rules without asking anyone and, for a person's token, by their session
+too; a person sees the deployment's `oauth` upstreams and their projects'. An upstream that's down
+stays listed: the registry reads what was reviewed, never the upstream.
+
+**It never holds or asks** (decided 2026-12-05, safest): clients poll it, and an approval per poll
+is noise that teaches people to ignore approvals. Where a token's rules would ask about the read
+(`"read": "ask"` on `mcp`, or "ask for anything else"), the gate answers at once and keeps only the
+entries the rules allow outright, so a token whose rules only ask sees an empty registry, and an
+entry they ask about is the registry's 404. Its catalogue rows say so (`never_asks`, in
+`crates/roll-access/src/catalog.rs`): the gate turns the list's ask into a filtered answer, as it
+filters a person's session's lists; past a rule's quota the read is refused, an agent the policy
+makes ask (`agents_ask`) is refused, unusual use is told about without asking, and `/check` answers
+the same. The gateway counts what it lists the same way (`allows_tool`, beside `reaches_tool`, which
+still offers a tool a call would ask about on `/v1/mcp`), so `metadata.count`, the list and one
+entry by its name agree.
 
 It takes a token or a session like every other route: the catalogue decides it as a `read` of
 `mcp`'s list (rows for all three, each entry kept by `_meta`'s upstream id, a JSON pointer), and
@@ -2471,8 +2504,10 @@ carrying a read-only registry key, never an anonymous list.
 Its tests are in `crates/roll-mcp/tests/gateway.rs`: a token sees only the upstream its rule
 reaches, with roll's URL as the remote and no credential or upstream URL, the operator pages
 through both reviewed ones, and the remote's connection lists that upstream's tools alone; one
-never reviewed and one reviewed with nothing pinned aren't there; and an entry the caller can't
-reach is the registry's 404.
+never reviewed and one reviewed with nothing pinned aren't there; an entry the caller can't
+reach is the registry's 404; and a token whose rules ask is answered at once with only what they
+allow outright and makes no approval, while a person's session and their own token list the
+deployment's `oauth` upstreams and their projects' alike.
 
 ### As code
 
@@ -2814,7 +2849,7 @@ project, is theirs to make).
     `_meta["io.modelcontextprotocol/subscriptionId"]`.
     The grant is looked up again every 5 s, never cached; when it stops working, or after an hour,
     the stream answers the listen request (`result: {}`, the graceful end the spec added after
-    SEP-2575) and closes, and the client listens again. At most 4 are open at once per token; a
+    SEP-2575) and closes, and the client listens again. At most 4 are open at once per token on each node (a fleet of N nodes allows up to 4N); a
     listen asking for nothing roll sends (resource changes only) is refused (`-32602`). A 2026-07-28 client hears list
     changes only there; an older one hears `list_changed` on the call that approved an access
     request.
@@ -2987,7 +3022,10 @@ project, is theirs to make).
   learns before connecting, public and the same for everyone. Both documents below answer any
   origin (`Access-Control-Allow-Origin: *`, `GET`, `If-None-Match` allowed, `ETag` exposed, as the
   card's discovery rules require) with an `ETag` of their bytes and a 304 for a matching
-  `If-None-Match`; `/v1/mcp` itself never answers other origins.
+  `If-None-Match`; `/v1/mcp` itself never answers other origins. Their CORS is their own, a
+  browser's preflight too (`If-None-Match` isn't a simple header): rolld serves them outside the
+  dashboard's CORS layer, which answers its own origins only (`crates/rolld/src/main.rs`; tested
+  through rolld's router in `crates/rolld/tests/auth.rs`).
   - `GET /v1/mcp/server-card` (`application/mcp-server-card+json`, the location MCP reserves)
     holds roll's name (`sh.roll/roll`), version, title, description, icon and website, and one
     `streamable-http` remote: `/v1/mcp`, an optional `Authorization: Bearer` header (without one,
@@ -3829,6 +3867,13 @@ its person was disabled (fixed with this list: a held request is decided again a
 docs/permissions.md, "Suspending a grant"; masking walks arguments as arguments and a prompt's
 messages as blocks, [Sensitive data in the gateway](#sensitive-data-in-the-gateway)). Decided 2026-12-05 where a choice was open (each item says so).
 
+From a second 2026-12-05 review (gap review 6: access and MCP on a fleet, under load and across
+restarts, by reading main at 9efb02d17f; the server's load kept it from probing): four bugs,
+the worst a call to one gateway upstream waiting on every other upstream's re-list (fixed by #1926).
+Other threads' newest work (secrets' session-only rows and change-request mail, code's git hosts,
+search's app presets, previews' restore points, apps' env store) is reachable, decided and mapped.
+Decided 2026-12-05 where a choice was open (each item says so).
+
 **Maintenance (not ranked):** every sibling PR's catalogue rows and tools are reviewed as they
 open (`~/.local/share/roll-mcp/review-open.py`, which also flags a PR deleting far more than it
 adds across many files: search's #1374 on 2026-11-29). The gate decides what a token may do from
@@ -3841,18 +3886,24 @@ each page uses those words when it's next touched. Storage's routes are one nest
 rolld's side, decided by its prefix row; the S3 requests inside are S3's own (IAM), not the
 catalogue's.
 
-1. **The server card's preflight and a registry that never asks** (in progress). rolld wraps the
-   card's routes in the dashboard's CORS layer, so a browser's preflight from any other origin got
-   no `Access-Control-Allow-Origin`; and a registry read by a token whose `mcp` read asks held for
-   55 s and made an approval per poll. Decided 2026-12-05 (safest): the card's routes sit outside
-   the dashboard's CORS layer with their own; a registry listing never holds and lists only what the
-   grant is allowed outright (an approval for a poll is noise that teaches people to ignore them).
-2. **Stdio servers on roll apps for a project's admins' own tokens** (found with #1891). The
-   stdio upstream's deploy check (`may_deploy`, `gateway/stdio.rs`) asks a person's session for an
-   apps rule a session never holds, so a person's own token can't register a stdio server (their
-   session can). Decided 2026-12-05 (safest): the same rule #1891 gives service upstreams: a
-   person's token passes when it's within that person and both its rules and their session allow
-   `admin` on mcp in the project; a token no person made still needs apps `deploy` on the service.
+1. **Audit sinks follow the chain, and mail limits hold across a fleet** (in progress). A sink's
+   cursor was `(at, id)` on node clocks with a 30 s settle, so rows written late (after a database
+   failover, or by a node whose clock lags) never reached a sink, and a failed batch dropped rows
+   after about 10 s; mail throttles (decoys, approvals, client changes, `tell_admins`) were per
+   node, so a fleet multiplied them. Decided 2026-12-05 (safest): with the chain on, a sink's
+   cursor is `seq` (commit order, no gaps) and claims use the database's clock; the audit writer
+   keeps a failed batch and retries it with backoff, never drops it; keyed mails are claimed
+   through the store (`claim_alert`) before they're sent, the per-node 20 an hour kept as a
+   backstop. Held approvals poll every 5 s when the store's listener works (1 s without one). A
+   forward that fails after its approval was used isn't retried (never risk running twice); the
+   person approves again, and docs/permissions.md says so.
+2. **Offboarding runs each hook once, and access gets a two-node test** (next). The offboarding
+   outbox claimed up to 50 people for 60 s and ran every hook for each; a long run let another node
+   re-claim and run them all again (sponsor mail and secrets revocation twice). Decided 2026-12-05
+   (safest): claim one person per write and renew it, and record each hook's completion so a retry
+   runs only what failed. A two-node test for access on one database (`Db::open_or_test`, Postgres
+   too): a request held on one node and approved on the other, two sweepers delivering one sink
+   batch once, the events key swept from two nodes, chain appends from two writers.
 3. **Approvals and tasks against the clients that shipped them** (a live check: Claude made
    elicitation GA in its apps 2026-11-24; Claude Code runs MCP tasks without a flag since 2.1.319,
    in VS Code and Desktop since 2.1.331). Run `~/.local/share/roll-mcp/live/mcpc-tasks.sh` and the

@@ -48,6 +48,20 @@ class SealedBoxesTest < Minitest::Test
     assert_equal "config", assert_raises(RollSecrets::SecretsError) { RollSecrets::Client.new("http://api.roll.example", "rlt_fake", insecure_http: false) }.code, "plain http:// elsewhere is refused"
   end
 
+  def test_a_malformed_answer_is_a_secrets_error_quoting_none_of_it
+    # A 200 cut short (a proxy closed it): JSON::ParserError's message would quote the rest.
+    server = FakeServer.new { |*| [200, { "Content-Type" => "application/json" }, '{"values":{"FAKE":"fake-s3cr3t'] }
+    [0.0, 60.0].each do |ttl|
+      c = RollSecrets::Client.new(server.url, "rlt_fake", project: "prj_a", cache_ttl: ttl)
+      e = assert_raises(RollSecrets::SecretsError) { c.values("staging") }
+      assert_equal [0, "invalid"], [e.status, e.code]
+      assert_nil e.cause
+      refute_includes "#{e.message} #{e.inspect} #{e.full_message}", "s3cr3t"
+    end
+  ensure
+    server&.close
+  end
+
   def test_a_box_sealed_by_roll_opens_only_for_its_context
     assert_equal "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw", RollSecrets.public_key(VECTOR_KEY)
     assert_equal '{"DATABASE_URL":"postgres://app:hunter2@db/main"}', RollSecrets.open_sealed(FROM_RUST, VECTOR_KEY, FROM_RUST_CONTEXT)

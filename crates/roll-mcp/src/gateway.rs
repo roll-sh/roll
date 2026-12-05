@@ -85,7 +85,7 @@ use roll_auth::mcp::{CAPABILITIES, CLIENT_INFO, MODERN, VERSION};
 use roll_auth::scope::Action;
 use roll_secrets_ref::Reference;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -198,6 +198,9 @@ pub struct Gateway {
     servers: Mutex<HashMap<String, (Instant, Arc<oauth::Server>)>>,
     /// One refresh of a person's tokens at a time on this node, by lane.
     refreshing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// One re-list of what an upstream lists at a time on this node, by lane ([`Gateway::hashes`]):
+    /// requests that find a lane's listing expired meanwhile wait for that one's answer.
+    listing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Each upstream's limits, holds and counts on this node.
     health: health::Health,
     ids: std::sync::atomic::AtomicU64,
@@ -236,6 +239,8 @@ impl Lane {
 
 struct Live {
     at: Instant,
+    /// How long it's believed from `at`: `live_for` for a listing, less for a failure.
+    fresh_for: Duration,
     /// The upstream as it was then: a new URL or a new review reads it again.
     stamp: (String, Option<i64>),
     hashes: Result<Arc<HashMap<String, String>>, String>,
@@ -297,6 +302,12 @@ fn elicitations<'a>(asked: impl Iterator<Item = &'a Value>) -> Result<Vec<Value>
 }
 
 impl Failure {
+    /// The upstream itself failed (unreachable, an error, a 401 or a 429), not something roll
+    /// found before asking it.
+    fn upstreams(&self) -> bool {
+        matches!(self, Failure::Unreachable(_) | Failure::Rpc { .. } | Failure::Refused | Failure::Busy(_))
+    }
+
     fn words(&self) -> String {
         match self {
             Failure::Unreachable(w) => w.clone(),
@@ -494,9 +505,20 @@ fn grant_allows(ext: &Extensions, up: &Upstream, action: Action) -> bool {
 /// with a resource argument (`valued`) is one the grant reaches for any value of it at all
 /// (`"index": "create_issue:acme/site"`): the gate decides each call by the value it names.
 pub fn reaches_tool(grant: &roll_auth::Grant, upstream: &str, project: Option<&str>, tool: &str, action: Action, valued: bool) -> bool {
-    // Any arguments: a rule within one of its constraint sets reaches it, since some calls meet it.
-    let tool = roll_auth::scope::Resource { index: Some(tool.to_string()), filters_index: valued, args: roll_auth::scope::Args::Any, ..resource(upstream, project) };
-    grant.ask_otherwise || grant.allows(&tool, action) != roll_auth::scope::Outcome::Deny
+    grant.ask_otherwise || grant.allows(&tool_resource(upstream, project, tool, valued), action) != roll_auth::scope::Outcome::Deny
+}
+
+/// Whether a grant may call one pinned tool without anyone being asked: a rule of its allows it
+/// outright (for some value of its resource argument, `valued`). What the private registry lists,
+/// as the gate keeps a list's items: a client polling it never meets an ask.
+pub fn allows_tool(grant: &roll_auth::Grant, upstream: &str, project: Option<&str>, tool: &str, action: Action, valued: bool) -> bool {
+    grant.allows(&tool_resource(upstream, project, tool, valued), action) == roll_auth::scope::Outcome::Allow
+}
+
+/// One tool of an upstream, for any arguments: a rule within one of its constraint sets reaches
+/// it, since some calls meet it.
+fn tool_resource(upstream: &str, project: Option<&str>, tool: &str, valued: bool) -> roll_auth::scope::Resource {
+    roll_auth::scope::Resource { index: Some(tool.to_string()), filters_index: valued, args: roll_auth::scope::Args::Any, ..resource(upstream, project) }
 }
 
 /// What a grant is told of a tool it may call for some values only of its resource argument,
@@ -562,13 +584,14 @@ async fn list(State(g): G, ext: Extensions, Query(q): Query<HashMap<String, Stri
             Some(user) => a.connections_of(user)?,
             None => Vec::new(),
         };
+        let (mut all_pins, mut all_items) = (a.pinned_all()?, a.pinned_items_all()?);
         let mut out = Vec::new();
         for up in a.upstreams()?.into_iter().filter(|u| reach.shows(u) && project.as_ref().is_none_or(|p| u.project.as_ref() == Some(p))) {
             let mut v = json!(up);
             if up.auth == Auth::Oauth && who.is_some() {
                 v["connection"] = mine.iter().find(|c| c.upstream == up.id).map_or(Value::Null, connect::own_view);
             }
-            let pins = a.pinned(&up.id)?;
+            let pins = all_pins.remove(&up.id).unwrap_or_default();
             v["tools"] = pins
                 .iter()
                 .filter(|p| reach.tool(&up, p))
@@ -582,7 +605,7 @@ async fn list(State(g): G, ext: Extensions, Query(q): Query<HashMap<String, Stri
                 })
                 .collect();
             // Its prompts and resources the same way, each a read of it by its own name.
-            let items = a.pinned_items(&up.id)?;
+            let items = all_items.remove(&up.id).unwrap_or_default();
             for (kind, field) in [(ItemKind::Prompt, "prompts"), (ItemKind::Resource, "resources")] {
                 v[field] = items.iter().filter(|i| i.kind == kind && reach.item(&up, i)).map(|i| json!({ "name": i.name, "listed_as": item_listed_as(&up, i) })).collect();
             }
@@ -601,11 +624,24 @@ struct Reach {
     operator: bool,
     grant: Option<roll_auth::Grant>,
     session: Option<roll_auth::Grant>,
+    /// Only what the grant is allowed outright ([`allows_tool`]): the private registry's, which
+    /// never asks.
+    outright: bool,
 }
 
 impl Reach {
     fn of(g: &Gateway, ext: &Extensions) -> Reach {
-        Reach { operator: g.operator(ext), grant: roll_auth::Grant::on(ext).cloned(), session: roll_auth::SessionGrant::on(ext).cloned() }
+        Reach { operator: g.operator(ext), grant: roll_auth::Grant::on(ext).cloned(), session: roll_auth::SessionGrant::on(ext).cloned(), outright: false }
+    }
+
+    /// What a grant may use without anyone being asked.
+    fn outright(g: &Gateway, ext: &Extensions) -> Reach {
+        Reach { outright: true, ..Reach::of(g, ext) }
+    }
+
+    fn reaches(&self, g: &roll_auth::Grant, up: &Upstream, name: &str, action: Action, valued: bool) -> bool {
+        let decide = if self.outright { allows_tool } else { reaches_tool };
+        decide(g, &up.id, up.project.as_deref(), name, action, valued)
     }
 
     /// Whether the upstream is listed at all. Anyone else than the operator: the deployment's
@@ -617,16 +653,16 @@ impl Reach {
         shown && self.session.as_ref().is_none_or(|s| s.allows(&r, Action::Read) != roll_auth::scope::Outcome::Deny)
     }
 
-    /// Whether a pinned tool is offered to it: not hidden, and [`reaches_tool`] for its grant and
-    /// its session.
+    /// Whether a pinned tool is offered to it: not hidden, and [`reaches_tool`] (or
+    /// [`allows_tool`]) for its grant and its session.
     fn tool(&self, up: &Upstream, p: &Pinned) -> bool {
-        let reaches = |g: &roll_auth::Grant| reaches_tool(g, &up.id, up.project.as_deref(), &p.name, p.action(), p.curation.resource_arg.is_some());
+        let reaches = |g: &roll_auth::Grant| self.reaches(g, up, &p.name, p.action(), p.curation.resource_arg.is_some());
         !p.curation.hidden && self.grant.as_ref().is_none_or(reaches) && self.session.as_ref().is_none_or(reaches)
     }
 
     /// Whether a pinned prompt or resource is: a read of its upstream by its own name.
     fn item(&self, up: &Upstream, i: &PinnedItem) -> bool {
-        let reaches = |g: &roll_auth::Grant| reaches_tool(g, &up.id, up.project.as_deref(), &i.name, Action::Read, false);
+        let reaches = |g: &roll_auth::Grant| self.reaches(g, up, &i.name, Action::Read, false);
         !i.curation.hidden && self.grant.as_ref().is_none_or(reaches) && self.session.as_ref().is_none_or(reaches)
     }
 }
@@ -1685,7 +1721,7 @@ impl Gateway {
         };
         let client = build(Duration::from_secs(5), CALL_TIMEOUT)?;
         let hook_client = build(hook::TIMEOUT, hook::TIMEOUT)?;
-        Ok(Arc::new(Gateway { access, client, hook_client, settings, live: Default::default(), sessions: Default::default(), servers: Default::default(), refreshing: Default::default(), health: Default::default(), ids: Default::default(), enterprise: Default::default(), ema_refused: Default::default() }))
+        Ok(Arc::new(Gateway { access, client, hook_client, settings, live: Default::default(), sessions: Default::default(), servers: Default::default(), refreshing: Default::default(), listing: Default::default(), health: Default::default(), ids: Default::default(), enterprise: Default::default(), ema_refused: Default::default() }))
     }
 
     /// Every upstream's calls on this node since it started, by upstream id: what rolld's metrics
@@ -2177,12 +2213,13 @@ impl Gateway {
         let (a, me) = (self.access.clone(), up.clone());
         let theirs = blocking(move || {
             let mut out = Vec::new();
+            let mut all_pins = a.pinned_all()?;
             for u in a.upstreams()? {
                 let near = me.project.is_none() || u.project == me.project || (u.project.is_none() && u.auth == Auth::Oauth);
                 if u.id == me.id || !near {
                     continue;
                 }
-                for p in a.pinned(&u.id)? {
+                for p in all_pins.remove(&u.id).unwrap_or_default() {
                     out.push(format!("{}{}{}", u.name, upstreams::SEPARATOR, p.name));
                     out.push(listed_as(&u, &p));
                 }
@@ -2496,7 +2533,7 @@ impl Gateway {
         }
         let mut hashes: HashMap<String, String> = listed.tools.iter().map(|t| (t["name"].as_str().unwrap_or_default().to_string(), upstreams::definition_hash(t))).collect();
         hashes.extend(listed.items.iter().map(|(k, d)| (k.key(d["name"].as_str().unwrap_or_default()), upstreams::item_hash(*k, d))));
-        self.believe(lane, Live { at: Instant::now(), stamp: (up.url.clone(), up.reviewed_at), hashes: Ok(Arc::new(hashes)) });
+        self.believe(lane, Live { at: Instant::now(), fresh_for: self.settings.live_for, stamp: (up.url.clone(), up.reviewed_at), hashes: Ok(Arc::new(hashes)) });
         Ok(listed)
     }
 
@@ -2553,14 +2590,44 @@ impl Gateway {
     }
 
     /// Each tool the upstream lists now in a lane, by name, as its hash: read at most every `live_for`.
+    ///
+    /// A lane's re-list is single-flight on this node: whoever finds the listing expired while
+    /// another request reads it again waits for that read and takes its answer, so C agents
+    /// calling one upstream ask it once, not C times. A shared lane's failure is recorded in the
+    /// store for every node ([`Access::mark_upstream_down`]); a person's own lane stays this node's.
     async fn hashes(&self, up: &Upstream, lane: &Lane) -> Result<Arc<HashMap<String, String>>, String> {
         let stamp = (up.url.clone(), up.reviewed_at);
-        if let Some(l) = self.live.lock().unwrap_or_else(|e| e.into_inner()).get(&lane.key)
-            && l.stamp == stamp
-            && l.at.elapsed() < if l.hashes.is_ok() { self.settings.live_for } else { DOWN_FOR.min(self.settings.live_for) }
-        {
-            return l.hashes.clone();
+        if let Some(h) = self.believed(lane, &stamp, None) {
+            return h;
         }
+        let asked = Instant::now();
+        let lock = self.listing.lock().unwrap_or_else(|e| e.into_inner()).entry(lane.key.clone()).or_default().clone();
+        let got = {
+            let _one = lock.lock().await;
+            // A read that finished while this one waited is its answer, fresh or not.
+            match self.believed(lane, &stamp, Some(asked)) {
+                Some(h) => h,
+                None => self.relist(up, lane, stamp).await,
+            }
+        };
+        // The lane's lock goes once nobody else holds it (the map's and this one are the last).
+        let mut all = self.listing.lock().unwrap_or_else(|e| e.into_inner());
+        if all.get(&lane.key).is_some_and(|l| Arc::ptr_eq(l, &lock)) && Arc::strong_count(&lock) == 2 {
+            all.remove(&lane.key);
+        }
+        got
+    }
+
+    /// What a lane's upstream listed, as it is now (`stamp`), while it's believed, or when it was
+    /// read at or after `since`.
+    fn believed(&self, lane: &Lane, stamp: &(String, Option<i64>), since: Option<Instant>) -> Option<Result<Arc<HashMap<String, String>>, String>> {
+        let all = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let l = all.get(&lane.key).filter(|l| l.stamp == *stamp)?;
+        (l.at.elapsed() < l.fresh_for || since.is_some_and(|s| l.at >= s)).then(|| l.hashes.clone())
+    }
+
+    /// Read what a lane's upstream lists again (the lane's lock held).
+    async fn relist(&self, up: &Upstream, lane: &Lane, stamp: (String, Option<i64>)) -> Result<Arc<HashMap<String, String>>, String> {
         // While it asked roll to wait, it isn't asked: what it last listed stands (a call isn't
         // sent meanwhile either, so nothing runs on a listing that wasn't checked).
         if self.health.held(&lane.key).is_some()
@@ -2570,12 +2637,45 @@ impl Gateway {
         {
             return l.hashes.clone();
         }
+        let down_for = DOWN_FOR.min(self.settings.live_for);
+        // Another node found it down for everyone's lane lately: left alone here too until then.
+        let shared = lane.person.is_none();
+        let mut marked = false;
+        if shared {
+            let (a, id, (url, at)) = (self.access.clone(), up.id.clone(), stamp.clone());
+            match blocking(move || a.upstream_down(&id, &url, at)).await {
+                Ok(Some((why, left_ms))) if left_ms > 0 => {
+                    let fresh_for = Duration::from_millis(u64::try_from(left_ms).unwrap_or(0)).min(down_for);
+                    self.believe(lane, Live { at: Instant::now(), fresh_for, stamp, hashes: Err(why.clone()) });
+                    return Err(why);
+                }
+                Ok(found) => marked = found.is_some(),
+                Err(e) => tracing::warn!(upstream = %up.id, error = %e, "reading whether an upstream MCP server is down"),
+            }
+        }
         match self.list_live(up, lane).await {
-            Ok(_) => self.live.lock().unwrap_or_else(|e| e.into_inner()).get(&lane.key).map(|l| l.hashes.clone()).unwrap_or_else(|| Err("it was removed".into())),
+            Ok(_) => {
+                if marked {
+                    let (a, id) = (self.access.clone(), up.id.clone());
+                    if let Err(e) = blocking(move || a.mark_upstream_up(&id)).await {
+                        tracing::warn!(upstream = %up.id, error = %e, "recording that an upstream MCP server lists again");
+                    }
+                }
+                self.live.lock().unwrap_or_else(|e| e.into_inner()).get(&lane.key).map(|l| l.hashes.clone()).unwrap_or_else(|| Err("it was removed".into()))
+            }
             Err(f) => {
                 let why = clip(&f.words(), 300);
                 tracing::info!(upstream = %up.id, host = %host(&up.url), "an upstream MCP server's tools couldn't be read: {why}");
-                self.believe(lane, Live { at: Instant::now(), stamp, hashes: Err(why.clone()) });
+                self.believe(lane, Live { at: Instant::now(), fresh_for: down_for, stamp: stamp.clone(), hashes: Err(why.clone()) });
+                // The upstream itself failing everyone's lane is every node's to know; a
+                // credential that didn't read is found without asking it, so stays here.
+                if shared && f.upstreams() && !down_for.is_zero() {
+                    let (a, id, (url, at), w) = (self.access.clone(), up.id.clone(), stamp, why.clone());
+                    let ms = i64::try_from(down_for.as_millis()).unwrap_or(i64::MAX);
+                    if let Err(e) = blocking(move || a.mark_upstream_down(&id, &url, at, ms, &w)).await {
+                        tracing::warn!(upstream = %up.id, error = %e, "recording that an upstream MCP server is down");
+                    }
+                }
                 Err(why)
             }
         }
@@ -2595,15 +2695,25 @@ impl Gateway {
     ///
     /// `session` is the request's own (`ses_…`), when it's a session's: an upstream that takes
     /// people's enterprise sign-ins offers them to a person signed in through its connection there.
-    pub async fn offered(self: &Arc<Self>, person: Option<&str>, session: Option<&str>) -> Offer {
-        let (a, who) = (self.access.clone(), person.map(str::to_string));
+    ///
+    /// `only` names the upstreams a request needs (a call of `X__…` needs X's alone): the others
+    /// aren't read or asked, so one that hangs never holds up a call to another. `None` is every
+    /// upstream (a list). What's offered of a named one is what the whole offer has of it.
+    pub async fn offered(self: &Arc<Self>, person: Option<&str>, session: Option<&str>, only: Option<&BTreeSet<String>>) -> Offer {
+        let (a, who, only) = (self.access.clone(), person.map(str::to_string), only.cloned());
         let read = blocking(move || {
             let mine = match &who {
                 Some(user) => a.connections_of(user)?,
                 None => Vec::new(),
             };
+            let ups: Vec<Upstream> = a.upstreams()?.into_iter().filter(|u| only.as_ref().is_none_or(|o| o.contains(&u.name))).collect();
+            // A few named ones read their own; every upstream's are one read each, grouped.
+            let (mut all_pins, mut all_items) = match &only {
+                Some(_) => (HashMap::new(), HashMap::new()),
+                None => (a.pinned_all()?, a.pinned_items_all()?),
+            };
             let mut out = Vec::new();
-            for up in a.upstreams()? {
+            for up in ups {
                 let lane = match (up.auth, &who) {
                     (Auth::Shared, _) => Lane::shared(&up),
                     (Auth::Oauth, Some(user)) if mine.iter().any(|c| c.upstream == up.id && c.connected()) => Lane::of(&up, user),
@@ -2611,8 +2721,10 @@ impl Gateway {
                     (Auth::Oauth, Some(user)) if up.oauth.as_ref().is_some_and(|o| o.ema.is_some()) => Lane::of(&up, user),
                     (Auth::Oauth, _) => continue,
                 };
-                let pins = a.pinned(&up.id)?;
-                let items = a.pinned_items(&up.id)?;
+                let (pins, items) = match &only {
+                    Some(_) => (a.pinned(&up.id)?, a.pinned_items(&up.id)?),
+                    None => (all_pins.remove(&up.id).unwrap_or_default(), all_items.remove(&up.id).unwrap_or_default()),
+                };
                 if !pins.is_empty() || !items.is_empty() {
                     out.push((up, pins, items, lane));
                 }

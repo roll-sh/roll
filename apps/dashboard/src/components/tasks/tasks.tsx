@@ -12,7 +12,7 @@ import { SchedulesTab } from "./schedules";
 import { SettingsTab } from "./settings";
 import { TopicsTab } from "./topics";
 import { ActionsProvider, DetailProvider, useActions, type Detail } from "./ui";
-import { Connecting } from "../ui";
+import { Connecting, Offline as SharedOffline } from "../ui";
 
 const TABS = [
   { id: "overview", label: "Overview" },
@@ -165,22 +165,11 @@ function TasksConsole() {
 
 function Offline() {
   return (
-    <section className="relative isolate mt-6 overflow-hidden rounded-2xl border border-line bg-panel">
-      <DotField spacing={18} radius={90} className="-z-10 text-fg" />
-      <div className="flex flex-col items-start gap-3 p-8">
-        <HorizonMark state="sleep" size={40} />
-        <h2 className="text-[15px] font-medium">roll tasks isn&apos;t reachable</h2>
-        <p className="max-w-md text-[13px] text-muted">
-          The dashboard talks to the tasks API at <code className="font-mono text-fg">{TASKS_API}</code>, served by
-          rolld. Start it from the repo root:
-        </p>
-        <pre className="rounded-lg border border-line bg-bg px-3 py-2 font-mono text-[12px]">cargo run -p rolld</pre>
-        <p className="max-w-md text-[12px] text-subtle">
-          Or run tasks on its own with <code className="font-mono">cargo run -p tasks --bin roll-tasks</code> and point{" "}
-          <code className="font-mono">VITE_ROLL_API</code> at it.
-        </p>
-      </div>
-    </section>
+    <SharedOffline what="roll tasks" api={TASKS_API}>
+      <p>
+        Or run tasks on its own with <code className="font-mono">cargo run -p tasks --bin roll-tasks</code> and point <code className="font-mono">VITE_ROLL_API</code> at it.
+      </p>
+    </SharedOffline>
   );
 }
 

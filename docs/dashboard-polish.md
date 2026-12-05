@@ -530,7 +530,13 @@ Ranked by what a person notices first. The top item is in progress.
 
 1. **The next sweep and axe pass** once more threads land: `review-1203/sweep.mjs`, `a11y.mjs` in
    both schemes, then by hand what they changed.
-2. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+2. **The code client off every page**: the shell reaches `code-api.ts` (10 KiB minified) for four
+   calls (`info`, `owners`, `repos`, `createOwner`: `code/sign-in.tsx`, `agents/use-connection.ts`,
+   `workspace-resources.ts`, the sidebar's account). Its call layer lives inside `createCodeApi`, so
+   the split (as `storage-buckets.ts`) moves that layer into a module of its own first: code
+   hosting's file, mid-change in their hosts wave, so with them once it settles. `hosts.ts` (4.5 KiB,
+   reached for `hostName`) the same.
+3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
    the three marks shown are 5 of it, and the file is generated). Measure with `tools/srctop.cjs`
@@ -566,6 +572,32 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   asks "Replace and move" now, tested. A folder whose keys are all in folders below said
   "Staging has no secrets yet" beside a tab saying 4; it names the folders. On a phone a change
   request hid a set value's dots, so "after" read nearly empty beside "now not set".
+- With roll's API down (vite with no rolld behind it, every main page after 15 s): four wordings
+  ("Can't reach roll's API… check the network", "Can't reach rolld… Is it running?", "rolld isn't
+  running… cargo run -p rolld", "roll queues isn't reachable…"), and the developer's `cargo run`
+  shown to everyone, roll.sh included. One `Offline` now: "Can't reach roll", the API's address,
+  Try again; how to start rolld (and queues', streams' and tasks' notes) only in a development
+  build. The errors thrown say the same. `conventions.test.ts`'s cut-`<code>` check timed out at
+  load 80 parsing every file; it parses only files with a cut `<code>` now.
+- My own flows from today held to the keyboard and to tests: the secrets bulk bar's fields did
+  nothing on Enter; Enter moves (or adds tags) now, never "Replace and move", which waits for its
+  button (in bulk.test.tsx). A certificate sync's row following its first push got its test
+  (syncs.test.tsx, failing with the poll taken out). Code hosting's "Bring in a repository"
+  (42441fb5ba), driven on a local Forgejo: it imports and lists the repository; a connection whose
+  token stopped working answers "Try again" forever with no way to give it a new token, which went
+  to the hosts thread with roll.sh in a self-hosted name check and a tall empty picker on a phone.
+- The sweep and axe at 09:00 (after secrets' #1915 and apps' review-16 batch), the sweep now also
+  catching text an `overflow: hidden` box cuts with no ellipsis (#1930): search's usage table cut
+  its last two columns on a phone (it scrolls now), `Stats` broke an address inside its port (an
+  address figure is smaller on a phone), secrets' transit endpoint ran out of its panel, and
+  NoSQL's host id was cut with no title (not transient after all). #1915's CA revocation reasons,
+  driven: nothing to change. An axe contrast hit on Storage was a `rise` fade read mid-animation;
+  the axe script runs with reduced motion now.
+- The project page's first load, measured on `vite build --manifest` (#1916): 140 chunks, 1,402 KiB
+  (480 gzipped), with apps' domains, roll MCP's upstream review and the whole access client in it
+  before any click. Project settings and the new MCP server sheet load when first opened, and the
+  link kinds (`LINKABLE`) are a module of their own instead of the variables editor: 117 chunks,
+  1,169 KiB (409 gzipped). Every page's shell and Home held steady (734 KiB minified; 869 raw).
 - By hand after the 06:00 sweep: code hosting's connections, on a real Forgejo 11 on loopback
   (`ROLL_CODE_HOSTS_ALLOW_PRIVATE=1`, `review-1205/hosts.mjs`): connecting works, the token never
   shows again, and a home without `ROLL_SECRET_KEY` is told so. A dead end after connecting (no way

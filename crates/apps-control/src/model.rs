@@ -4262,7 +4262,7 @@ pub fn covering_wildcard(host: &str) -> Option<String> {
     rest.contains('.').then(|| format!("*.{rest}"))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LinkKind {
     Postgres,
@@ -4431,10 +4431,10 @@ impl Pages {
 /// What a sealed value shows, whatever it is.
 pub const SEALED_MASK: &str = "••••••••";
 
-/// A value as the masked list shows it: dots, between 4 and 12 of them, so its length barely
-/// shows either.
+/// A value as the masked list shows it: nothing for an empty one, otherwise the same dots
+/// whatever it is, so its length never shows (a short key or PIN would give itself away).
 pub fn mask(v: &str) -> String {
-    if v.is_empty() { String::new() } else { "•".repeat(v.chars().count().clamp(4, 12)) }
+    if v.is_empty() { String::new() } else { SEALED_MASK.to_string() }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

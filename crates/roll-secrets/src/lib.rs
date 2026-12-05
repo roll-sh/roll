@@ -95,7 +95,7 @@ mod write;
 pub mod unseal;
 pub mod validity;
 
-pub use access::{Action, Approval, Caller, ChainState, Chained, Minted, People, Person, Scope, Step, Workloads, PREVIEWS};
+pub use access::{Action, Approval, Caller, ChainState, Chained, Minted, People, Person, Scope, Step, ThroughMcp, Workloads, PREVIEWS};
 pub use api::router;
 pub use crypto::{Keyring, Value};
 pub use audit::{AuditEntry, AuditFilter, VerifyQuery};
@@ -349,6 +349,11 @@ pub enum Error {
     /// placeholders); any other 403 is `forbidden`.
     #[error("{0}")]
     MakerUnreachable(String),
+    /// 403 `needs_session`: a person's own call (applying or rolling back without approval) that
+    /// only their signed-in session or the operator's token makes, never a token, as the gate
+    /// answers its `session_only` rows.
+    #[error("{0}")]
+    NeedsSession(String),
     #[error("{0}")]
     NotFound(String),
     /// 409 with a code: `conflict`, `approval_required`, `stale`, `last_environment`.
@@ -778,6 +783,8 @@ impl Secrets {
         db.add_column("intercept_cas", "stale_at", "INTEGER")?;
         db.ensure_schema(placeholders::SCHEMA)?;
         db.ensure_schema(rotators::SCHEMA)?;
+        db.ensure_schema(totp::SCHEMA)?;
+        db.add_column("rotators", "test", "INTEGER NOT NULL DEFAULT 0")?;
         db.ensure_schema(saas::SCHEMA)?;
         db.add_column("saas_rotators", "credential_expires_at", "INTEGER")?;
         // A self-rotating vendor's rotation in progress (saas.rs, `Provider::self_rotate`).

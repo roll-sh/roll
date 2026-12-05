@@ -858,7 +858,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         let secrets = secrets.clone();
         access.on_leaked("rlq_", move |token, why| secrets.cancel_leaked_value_request(token, why));
     }
-    router = router.merge(roll_secrets::router(secrets.clone()).layer(axum::middleware::map_request(secrets::guard_header))).merge(gateways.router());
+    router = router.merge(roll_secrets::router(secrets.clone()).layer(axum::middleware::map_request(secrets::from_roll_mcp))).merge(gateways.router());
     // A node that isn't (or no longer is) sealed answers the unseal with nothing to give.
     router = router.merge(roll_secrets::unseal::unsealed_router());
     // roll search's inference endpoints keyed by a project's secret (a sync rotations follow).
@@ -978,9 +978,12 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         .info_route(cluster.node_id().to_string())
         .merge(on.off_routes())
         .merge(roll_access::oauth::public_router(access.clone()))
-        .merge(roll_mcp::card::routes(&access::api_url(&args), &args.web_url, Some(access.clone())))
         .merge(auth.gate("api", router));
-    let mut router = auth.cors(router).layer(axum::middleware::from_fn(logs::access));
+    // MCP's server card and the AI Catalog answer any origin with CORS of their own (a browser's
+    // preflight for `If-None-Match` too), so they sit outside the dashboard's, which would answer
+    // that preflight for the dashboard's origins only. `/v1/mcp` itself keeps the dashboard's.
+    let card = roll_mcp::card::routes(&access::api_url(&args), &args.web_url, Some(access.clone()));
+    let mut router = auth.cors(router).merge(card).layer(axum::middleware::from_fn(logs::access));
     if let Some(c) = &code {
         router = c.router(router);
     }

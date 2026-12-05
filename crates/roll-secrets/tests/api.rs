@@ -1101,6 +1101,10 @@ impl roll_secrets::Deliver for Sent {
         }
         let mut sent = self.0.lock().unwrap();
         sent.push(body.clone());
+        // One that tests what it issued, and refuses it.
+        if body["action"] == "test" && url.contains("refuse-tests") {
+            return Err(roll_secrets::Error::Link("rotator.example answered 422".into()));
+        }
         let n = sent.iter().filter(|b| b["action"] == "issue").count();
         let answer = if body["action"] == "issue" { json!({ "value": format!("vendor-key-{n}"), "handle": n }) } else { json!({}) };
         Ok(answer.to_string().into_bytes().into())
@@ -1964,6 +1968,16 @@ impl Api {
         let actions: Vec<roll_secrets::Action> = serde_json::from_value(scope["actions"].clone()).unwrap();
         let name = scope["name"].as_str().unwrap_or("test");
         self.gate.issue(name, roll_secrets::access::rule(&self.project, list("environments"), list("paths"), &actions), None)
+    }
+
+    /// `env`'s protection with `policy` (its `notify_url` among it) as a token set it before only a
+    /// standing admin's session could (#1920, the 66th review): set by the operator, then recorded
+    /// as `by`'s (`token:<id>`, or a person's token's person), not a session's, as those servers
+    /// left the row.
+    async fn notify_set_by_token(&self, env: &str, policy: Value, by: &str) {
+        self.ok(Method::PUT, &format!("/environments/{env}/policy"), Some(policy)).await;
+        let (project, env, by) = (self.project.clone(), env.to_string(), by.to_string());
+        self.db.write(move |c| c.execute("UPDATE environments SET notify_set_by_session = 0, notify_by = ? WHERE project_id = ? AND slug = ?", [&by, &project, &env])).unwrap();
     }
 
     /// As `usr_ada`, signed in and not an admin (the gate put her session on the request).
@@ -4320,6 +4334,38 @@ async fn a_rotator_outside_roll_issues_and_rotates_a_keys_value() {
     sweep().await;
     assert_ne!(api.values("production", "/").await["values"]["STRIPE_KEY"], before, "rotated inside its window");
 
+    // One that tests what it issues: each new value is checked (signed like every call) before
+    // it's served. A refusal revokes it at once, keeps the old value, and shows in health.
+    let checked = api.ok(Method::POST, "/rotators", Some(json!({ "name": "checked", "url": "https://rotator.example/checked", "test": true }))).await;
+    assert_eq!(checked["test"], true);
+    let cid = checked["id"].as_str().unwrap();
+    api.ok(Method::PUT, "/environments/production/secrets/CHECKED_KEY", Some(json!({ "link": { "kind": "rotator", "ref": cid, "field": "value", "mode": "managed" } }))).await;
+    let kept = api.values("production", "/").await["values"]["CHECKED_KEY"].clone();
+    let last = |n: usize| -> Vec<Value> { api.sent.0.lock().unwrap().iter().rev().take(n).rev().cloned().collect() };
+    let calls = last(2);
+    assert_eq!((calls[0]["action"].as_str(), calls[1]["action"].as_str(), &calls[1]["value"]), (Some("issue"), Some("test"), &kept));
+    assert_eq!(kept, format!("vendor-key-{}", calls[1]["handle"]));
+    api.ok(Method::PATCH, &format!("/rotators/{cid}"), Some(json!({ "url": "https://rotator.example/checked?refuse-tests" }))).await;
+    let (s, e) = api.call(Method::POST, "/environments/production/secrets/CHECKED_KEY/rotate", None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("test_failed")), "{e}");
+    let calls = last(3);
+    assert_eq!(calls.iter().map(|c| c["action"].as_str().unwrap()).collect::<Vec<_>>(), ["issue", "test", "revoke"]);
+    assert_eq!(calls[2]["handle"], calls[1]["handle"], "the value the test refused is the one revoked");
+    let refused = calls[1]["value"].as_str().unwrap().to_string();
+    assert_eq!(api.values("production", "/").await["values"]["CHECKED_KEY"], kept, "the old value stays");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.to_string().contains("rotation_failing") && health.to_string().contains("test refused"), "{health}");
+    let audit = api.ok(Method::GET, "/audit?action=secrets.rotator_test_failed", None).await;
+    assert_eq!(audit.as_array().unwrap().len(), 1, "{audit}");
+    assert!(!audit.to_string().contains(&refused) && !health.to_string().contains(&refused), "never the value: {audit}");
+    // Gone again (its rotator with it) before the project goes.
+    api.ok(Method::PATCH, &format!("/rotators/{cid}"), Some(json!({ "test": false }))).await;
+    api.ok(Method::DELETE, "/environments/production/secrets/CHECKED_KEY", None).await;
+    let p = api.project.clone();
+    api.db.write(move |c| c.execute("UPDATE leases SET expires_at = 0 WHERE project_id = ? AND revoked_at IS NULL", [p.as_str()])).unwrap();
+    sweep().await;
+    api.ok(Method::DELETE, &format!("/rotators/{cid}"), None).await;
+
     // The project goes while the rotator is down: what it issued is still revoked, by the
     // sweeper, which keeps the rotator (and the project's key) until then, past the purge.
     api.sent.2.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -6450,6 +6496,33 @@ async fn a_totp_key_hands_out_its_current_code_to_whoever_may_reveal_it() {
         r.as_object_mut().unwrap().retain(|k, _| !["id", "at", "seq"].contains(&k.as_str()));
         assert!(!r.to_string().contains(&code), "{r}");
     }
+
+    // A service checks a code a person typed without holding the seed: `{valid}`, nothing else.
+    // Write on the key, not reveal (it's a guessing oracle, and never answers a code); each code
+    // is accepted once; wrong ones lock the seed, a right one too then.
+    let a = &api;
+    let verify = move |code: String, token: Option<String>| async move { a.req(Method::POST, "/environments/production/secrets/REGISTRY_TOTP/totp/verify", Some(json!({ "code": code })), token.as_deref()).await };
+    let now = code_sql::now_ms() as u64 / 1000;
+    let right = t.code_at(now).to_string();
+    assert_eq!(verify(right.clone(), Some(reveal.clone())).await.0, StatusCode::FORBIDDEN);
+    let writer = api.token(json!({ "environments": ["production"], "paths": ["/"], "actions": ["write"] }));
+    assert_eq!(verify(right.clone(), Some(writer.clone())).await, (StatusCode::OK, json!({ "valid": true })));
+    assert_eq!(verify(right.clone(), Some(writer.clone())).await, (StatusCode::OK, json!({ "valid": false })), "a code is accepted once");
+    assert_eq!(verify("12ab".into(), Some(writer.clone())).await.0, StatusCode::BAD_REQUEST);
+    for _ in 0..5 {
+        assert_eq!(verify("00000000".into(), Some(writer.clone())).await, (StatusCode::OK, json!({ "valid": false })));
+    }
+    let (s, e) = verify(t.code_at(now + 30).to_string(), Some(writer.clone())).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("rate_limited")), "{e}");
+    // Untrusted code never checks against a protected environment's seed.
+    let untrusted = api.secrets.untrusted(&api.project, &roll_secrets::Caller::operator()).unwrap();
+    let asked: roll_secrets::totp::VerifyCode = serde_json::from_value(json!({ "code": right })).unwrap();
+    let refused = api.secrets.verify_totp(&api.project, "production", "/", "REGISTRY_TOTP", &asked, &untrusted).unwrap_err();
+    assert!(matches!(refused, roll_secrets::Error::Forbidden(_) | roll_secrets::Error::NotFound(_)), "{refused}");
+    let audit = api.ok(Method::GET, "/audit?action=secrets.totp_verify", None).await;
+    let said: Vec<&str> = audit.as_array().unwrap().iter().map(|r| r["summary"].as_str().unwrap()).collect();
+    assert_eq!(said.len(), 7, "{audit}");
+    assert!(said.contains(&"checked a one-time code of REGISTRY_TOTP: already used") && !audit.to_string().contains(&right), "{audit}");
 }
 
 #[tokio::test]
@@ -6683,8 +6756,8 @@ async fn only_an_admins_session_can_tell_a_key_is_a_decoy() {
     assert!(s.is_success(), "{s} {token_sink}");
     let operator_sink = api.ok(Method::POST, "/audit/sinks", Some(json!({ "url": "https://siem.example/operator" }))).await;
     // Production's channel, set by the admin token, with a staleness limit.
-    let (s, _) = api.req(Method::PUT, "/environments/production/policy", Some(json!({ "protected": false, "notify_url": "https://hooks.example/T0/B0/token" })), Some(&admin)).await;
-    assert!(s.is_success(), "{s}");
+    let by = format!("token:{}", api.gate.tokens.lock().unwrap()[&admin].id);
+    api.notify_set_by_token("production", json!({ "protected": false, "notify_url": "https://hooks.example/T0/B0/token" }), &by).await;
     api.ok(Method::PATCH, "/environments/production", Some(json!({ "max_age_days": 90 }))).await;
     // Planted from an admin's session: the person behind it owns it (and is mailed), not the operator.
     let base = format!("/v1/secrets/projects/{}", api.project);
@@ -9112,6 +9185,31 @@ async fn a_placeholder_is_swapped_for_a_bound_host_and_refused_with_an_alert_for
     assert!(!alerts.to_string().contains("sk_test_fake") && !alerts.to_string().contains(&ph), "{alerts}");
     assert_eq!(notices("placeholder_consumer"), 1);
     assert_eq!(send("sandbox:sbx_2"), (Ok(1), "Bearer sk_test_fake_swap_2".to_string()));
+
+    // Inside a Basic credential a client encoded (its template names the user), and through a
+    // query value's escapes: swapped, encoded again, and the rest of the request as it was.
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    api.set("staging", "TWILIO_TOKEN", "fake_twilio_token_1").await;
+    api.ok(Method::PUT, "/environments/staging/secrets/TWILIO_TOKEN/hosts", Some(json!({ "hosts": ["api.twilio.com"], "header": "Authorization: Basic ACfake:{}" }))).await;
+    api.set("staging", "MAPS_KEY", "fake maps/key").await;
+    api.ok(Method::PUT, "/environments/staging/secrets/MAPS_KEY/hosts", Some(json!({ "hosts": ["maps.example.com"], "query": "key" }))).await;
+    let r = api.ok(Method::POST, "/environments/staging/resolve", Some(json!({ "consumer": "sandbox:sbx_2", "untrusted": true, "placeholders": true }))).await;
+    let (twilio, maps) = (r["values"]["TWILIO_TOKEN"].as_str().unwrap().to_string(), r["values"]["MAPS_KEY"].as_str().unwrap().to_string());
+    let basic = |user: &str| vec![("Authorization".to_string(), format!("Basic {}", b64.encode(format!("{user}:{twilio}"))))];
+    let mut headers = basic("ACfake");
+    let mut req = Outgoing { host: "api.twilio.com", path: "/2010-04-01/Accounts", headers: &mut headers, query: None };
+    let mut scrub = proxy::filter(&mut req, "sandbox:sbx_2", &*api.secrets, &proxy::Limits::default()).unwrap();
+    let sent = format!("Basic {}", b64.encode("ACfake:fake_twilio_token_1"));
+    assert_eq!(headers[0].1, sent);
+    assert!(scrub.chunk(format!(r#"{{"auth":"{sent}"}}"#).as_bytes()).is_err(), "the credential echoed back is caught");
+    let mut headers = basic("ACother");
+    let mut req = Outgoing { host: "api.twilio.com", path: "/", headers: &mut headers, query: None };
+    assert!(matches!(proxy::filter(&mut req, "sandbox:sbx_2", &*api.secrets, &proxy::Limits::default()), Err(Blocked::Refused { why: Refusal::WrongPlace(_), .. })), "another user than the binding's");
+    let mut query = format!("q=a+b&key=%72{}", &maps[1..]);
+    let mut req = Outgoing { host: "maps.example.com", path: "/geocode", headers: &mut vec![], query: Some(&mut query) };
+    assert_eq!(proxy::filter(&mut req, "sandbox:sbx_2", &*api.secrets, &proxy::Limits::default()).unwrap().swapped(), 1);
+    assert_eq!(query, "q=a+b&key=fake%20maps%2Fkey");
 }
 
 /// A response that echoes a swapped value back (in a header, split across two reads of the body,
@@ -9827,7 +9925,7 @@ async fn what_a_member_did_through_their_token_follows_them() {
     let share = with(Method::POST, "/shares", json!({ "ciphertext": blob, "note": "db", "views": 3, "ttl_minutes": 60 })).await;
     let lease = with(Method::POST, "/environments/staging/resolve", json!({ "consumer": "ci:deploy" })).await["leases"][0].as_str().unwrap().to_string();
     with(Method::POST, "/audit/sinks", json!({ "url": "https://siem.example/roll" })).await;
-    with(Method::PUT, "/environments/production/policy", json!({ "protected": true, "approvals": 1, "notify_url": "https://hooks.example/T0/B0/x" })).await;
+    api.notify_set_by_token("production", json!({ "protected": true, "approvals": 1, "notify_url": "https://hooks.example/T0/B0/x" }), "usr_cat").await;
     let sweep = || {
         let (s, db) = (api.secrets.clone(), api.db.clone());
         async move {
@@ -11278,7 +11376,10 @@ async fn every_due_subscription_is_served_within_two_passes() {
 /// does the work and never decides for others. Vic, a developer elevated to admin on production
 /// (roll-access's live elevation, faked here beside their role), reveals production; she sees no
 /// decoys, can't review a change request or apply one without approval, and the operator's apply
-/// doesn't count an approval of hers. As a standing admin she does all of it.
+/// doesn't count an approval of hers. Nor, elevated on every environment, does she restore a
+/// backup that sets protection, rename an environment, open break-glass or lift a freeze (66th
+/// review). As a standing admin she does all of it, from her session, never an agent's call
+/// through roll MCP on it.
 #[tokio::test]
 async fn an_elevated_admin_does_the_work_and_never_decides_for_others() {
     let api = Api::new().await;
@@ -11286,15 +11387,26 @@ async fn an_elevated_admin_does_the_work_and_never_decides_for_others() {
     let base = format!("/v1/secrets/projects/{p}");
     api.set("production", "KEY", "old").await;
     api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
+    // A backup whose production is protected, for an empty project she's a developer of.
+    let secret = [5u8; 32];
+    let b = api.ok(Method::POST, "/backup", Some(json!({ "recipient": roll_secrets::crypto::public_key(&secret) }))).await;
+    let sealed: roll_secrets::crypto::Sealed = serde_json::from_value(b["sealed"].clone()).unwrap();
+    let archive: Value = serde_json::from_slice(&roll_secrets::crypto::open_sealed(&secret, b["context"].as_str().unwrap(), &sealed).unwrap()).unwrap();
+    let (_, empty) = api.call(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "empty" }))).await;
+    let p2 = empty["id"].as_str().unwrap().to_string();
     let (s, planted) = api.signed_in("root", true, Method::POST, &format!("{base}/environments/production/decoys"), Some(json!({ "key": "BACKUP_DB_TOKEN", "kind": "rlt" }))).await;
     assert!(s.is_success(), "{s} {planted}");
     let (_, inv) = api.call(Method::POST, &format!("/v1/workspace/projects/{p}/invites"), Some(json!({ "email": "vic@example.com", "role": "developer" }))).await;
+    let t = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    assert_eq!(api.signed_in("vic", false, Method::POST, &format!("/v1/workspace/invites/{t}/accept"), None).await.0, StatusCode::OK);
+    let (_, inv) = api.call(Method::POST, &format!("/v1/workspace/projects/{p2}/invites"), Some(json!({ "email": "vic@example.com", "role": "developer" }))).await;
     let t = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
     assert_eq!(api.signed_in("vic", false, Method::POST, &format!("/v1/workspace/invites/{t}/accept"), None).await.0, StatusCode::OK);
     let vic = |m: Method, path: &str, body: Option<Value>| {
         let (api, path) = (&api, format!("{base}{path}"));
         async move { api.signed_in("vic", false, m, &path, body).await }
     };
+    let restore = format!("/v1/secrets/projects/{p2}/restore");
     assert_eq!(vic(Method::GET, "/environments/production/values", None).await.0, StatusCode::FORBIDDEN, "a developer: not production");
 
     api.gate.elevated.lock().unwrap().insert("usr_vic".into(), roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Admin, Some("production")));
@@ -11307,6 +11419,24 @@ async fn an_elevated_admin_does_the_work_and_never_decides_for_others() {
     assert_eq!(vic(Method::POST, &format!("{req}/review"), Some(json!({ "verdict": "approve" }))).await.0, StatusCode::FORBIDDEN, "never reviews");
     let (s, e) = vic(Method::POST, &format!("{req}/apply"), Some(json!({ "bypass": true, "reason": "incident" }))).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "never bypasses: {e}");
+    // Elevated on every environment of both projects, she still decides nothing that outlasts it:
+    // rules name environments by slug, break-glass lets pushers past the hook, and a restore would
+    // set production's approvers.
+    let mut all = roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Admin, None);
+    all.extend(roll_auth::roles::elevation_rules(&p2, roll_auth::roles::Role::Admin, None));
+    api.gate.elevated.lock().unwrap().insert("usr_vic".into(), all);
+    assert_eq!(vic(Method::PATCH, "/environments/staging", Some(json!({ "slug": "staging-old" }))).await.0, StatusCode::FORBIDDEN, "never renames");
+    assert_eq!(vic(Method::PATCH, "/environments/staging", Some(json!({ "name": "Staging" }))).await.0, StatusCode::OK, "a name is the work");
+    assert_eq!(vic(Method::PATCH, "", Some(json!({ "breakglass": ["*"] }))).await.0, StatusCode::FORBIDDEN, "never opens break-glass");
+    api.ok(Method::POST, "/environments/development/reach/cut-off?path=/", Some(json!({ "why": "fake incident", "tokens": false, "freeze": true }))).await;
+    let unfreeze = "/environments/development/reach/cut-off?path=/";
+    assert_eq!(vic(Method::DELETE, unfreeze, None).await.0, StatusCode::FORBIDDEN, "never lifts an incident's freeze");
+    let (s, e) = api.signed_in("vic", false, Method::POST, &restore, Some(archive.clone())).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "never restores protection: {e}");
+    // A token with admin on the project is told to sign in.
+    let admin = api.token(json!({ "actions": ["read", "reveal", "write", "admin"] }));
+    let (s, e) = api.req(Method::PATCH, "/environments/staging", Some(json!({ "slug": "staging-old" })), Some(&admin)).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{e}");
 
     // Made an admin for good, she does: reviews (which then count), sees decoys, bypasses.
     api.gate.elevated.lock().unwrap().clear();
@@ -11314,6 +11444,31 @@ async fn an_elevated_admin_does_the_work_and_never_decides_for_others() {
     assert!(decoy_shown(&vic(Method::GET, "/environments/production/secrets", None).await.1));
     let (s, reviewed) = vic(Method::POST, &format!("{req}/review"), Some(json!({ "verdict": "approve" }))).await;
     assert_eq!((s, reviewed["state"].as_str()), (StatusCode::OK, Some("approved")), "{reviewed}");
+    assert_eq!(vic(Method::PATCH, "", Some(json!({ "breakglass": ["*"] }))).await.0, StatusCode::OK);
+    assert!(vic(Method::DELETE, unfreeze, None).await.0.is_success());
+    // A rename re-points what names either slug, so it's refused while something does, naming it,
+    // until it's confirmed.
+    api.token(json!({ "name": "ci-staging", "environments": ["staging"], "actions": ["read"] }));
+    let (s, e) = vic(Method::PATCH, "/environments/staging", Some(json!({ "slug": "staging-old" }))).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("confirm_required")), "{e}");
+    assert!(e["error"].as_str().is_some_and(|m| m.contains("token ci-staging")), "{e}");
+    // An agent's tool call through roll MCP on her standing admin's session decides nothing for
+    // others either (`secrets_update_environment` with `confirm`): told to do it signed in.
+    let mut mcp = Request::builder().method(Method::PATCH).uri(format!("{base}/environments/staging?confirm=staging-old")).header("content-type", "application/json").body(Body::from(json!({ "slug": "staging-old" }).to_string())).unwrap();
+    mcp.extensions_mut().insert(roll_auth::SignedIn { user: "usr_vic".into(), handle: "vic".into(), admin: false, code_owner: None, session: "ses_vic".into() });
+    mcp.extensions_mut().insert(api.gate.elevate(session_of(&api.ws, "usr_vic")));
+    mcp.extensions_mut().insert(roll_secrets::ThroughMcp);
+    let resp = api.router.clone().oneshot(mcp).await.unwrap();
+    let s = resp.status();
+    let e: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{e}");
+    assert!(e["error"].as_str().is_some_and(|m| m.contains("signed in")), "{e}");
+    assert_eq!(vic(Method::PATCH, "/environments/staging?confirm=staging-old", Some(json!({ "slug": "staging-old" }))).await.0, StatusCode::OK);
+    assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p2}/members/usr_vic"), Some(json!({ "role": "admin" }))).await.0, StatusCode::OK);
+    let (s, e) = api.signed_in("vic", false, Method::POST, &restore, Some(archive)).await;
+    assert_eq!(s, StatusCode::OK, "{e}");
+    let (_, env) = api.call(Method::GET, &format!("/v1/secrets/projects/{p2}/environments/production"), None).await;
+    assert_eq!(env["protected"], true, "{env}");
     // Her approval stands while her role does: elevated back down to it, it no longer counts.
     assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p}/members/usr_vic"), Some(json!({ "role": "developer" }))).await.0, StatusCode::OK);
     api.gate.elevated.lock().unwrap().insert("usr_vic".into(), roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Admin, Some("production")));

@@ -821,6 +821,37 @@ impl Secrets {
         })
     }
 
+    /// A person's own call for others (`what`: applying or rolling back without approval), as #1807
+    /// made reviewing: their signed-in session or the operator's token decides it, never a token
+    /// of any kind (their own, `roll login`'s, an agent's, a workload's), nor a call through roll's
+    /// MCP server, even on their session. 403 `needs_session`, saying where to do it signed in.
+    pub(crate) fn needs_session(&self, caller: &Caller, project: &str, slug: &str, what: &str) -> Result<()> {
+        self.needs_session_at(caller, &format!("/dashboard/projects/{project}/secrets?env={slug}&tab=requests"), what)
+    }
+
+    /// [`Secrets::needs_session`], pointing at dashboard page `page` (`/dashboard/…`).
+    fn needs_session_at(&self, caller: &Caller, page: &str, what: &str) -> Result<()> {
+        if caller.in_session() {
+            return Ok(());
+        }
+        let page = self.web_url.as_ref().map(|w| format!(": do it signed in, at {}{page}", w.trim_end_matches('/'))).unwrap_or_else(|| ": do it signed in, in the dashboard".into());
+        Err(Error::NeedsSession(format!("{what} needs your signed-in session, never a token or a call through roll MCP{page}")))
+    }
+
+    /// What decides who may act later, and outlasts the call (D16): who must approve an
+    /// environment's or a folder's changes and who may skip that (protection, approvers, `bypass`),
+    /// who may push past the leak hook (break-glass), what rules naming an environment reach (its
+    /// slug). The caller's standing rules decide it at `at` (an hour's elevation does the work,
+    /// never leaves a lasting change of who may act), from their own signed-in session or the
+    /// operator's token, never a token of any kind nor a call through roll's MCP server. Asked by the functions that make each change,
+    /// so every path to one (a route, a restore) asks it, not only the gate's rows.
+    pub(crate) fn decides_for_others(&self, caller: &Caller, at: &Scope<'_>, page: &str, what: &str) -> Result<()> {
+        if !self.standing_allows(caller, Action::Admin, at)? {
+            return Err(Error::Forbidden(format!("{what} takes an admin's own role here: a time-boxed elevation does the work, never decides for others")));
+        }
+        self.needs_session_at(caller, page, what)
+    }
+
     /// Apply an approved request (or any open one, with `bypass` and `admin`) as one change.
     /// `bypass` takes a reason, audited with it when the bypass skips approvals.
     pub fn apply_request(&self, project: &str, slug: &str, id: &str, bypass: Option<&str>, caller: &Caller) -> Result<Request> {
@@ -832,6 +863,7 @@ impl Secrets {
                 if !self.standing_allows(caller, Action::Admin, &Scope::env(project, slug))? {
                     return Err(Error::Forbidden("applying without approval takes an admin's own role here: a time-boxed elevation does the work, never decides for others".into()));
                 }
+                self.needs_session(caller, project, slug, "applying a change request without approval")?;
                 self.on_bypass_list(project, slug, caller)?;
                 Some(names::bypass_reason(Some(why))?)
             }
@@ -940,7 +972,7 @@ impl Secrets {
     /// With a `bypass` list on the environment's protection, only those on it apply without
     /// approval: the person behind the caller, named, in a named group, or with a named role or
     /// higher (as they are now). Without one, any standing admin there, as before.
-    fn on_bypass_list(&self, project: &str, slug: &str, caller: &Caller) -> Result<()> {
+    pub(crate) fn on_bypass_list(&self, project: &str, slug: &str, caller: &Caller) -> Result<()> {
         let env = self.db.read(|c| envs::by_slug(c, project, slug))?;
         let Some(list) = &env.bypass else { return Ok(()) };
         let me = self.approver_of(caller);

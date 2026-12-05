@@ -1849,7 +1849,15 @@ impl Shard {
                 hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error::illegal_state("refresh panicked")))).collect()
             })
         } else {
-            selected.iter().map(|slot| self.write_buffer(&slot.buf.read(), &schema)).collect()
+            // A panic is an error here too, as on the scoped threads above: the buffers go back
+            // to the writers below rather than stay frozen, unsearchable, for good.
+            selected
+                .iter()
+                .map(|slot| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.write_buffer(&slot.buf.read(), &schema)))
+                        .unwrap_or_else(|_| Err(Error::illegal_state("refresh panicked")))
+                })
+                .collect()
         };
         if let Some(i) = written.iter().position(|r| r.is_err()) {
             // Back to the writers: the docs stay buffered (and realtime-readable) and the next
@@ -1866,7 +1874,17 @@ impl Shard {
             }
             return Err(written.into_iter().nth(i).unwrap().unwrap_err());
         }
-        // Install.
+        // Install. Unwinding out of it leaves the shard marked dirty, so the next refresh
+        // publishes whatever it installed.
+        struct Redirty<'a>(&'a AtomicBool, bool);
+        impl Drop for Redirty<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+        }
+        let mut redirty = Redirty(&inner.dirty, true);
         let changed = {
             let mut st = inner.state.write();
             let mut freed = 0usize;
@@ -1941,6 +1959,7 @@ impl Shard {
                 !converted.is_empty()
             }
         };
+        redirty.1 = false;
         drop(guard);
         self.maybe_merge()?;
         Ok(changed)
@@ -1963,6 +1982,10 @@ impl Shard {
     }
 
     fn write_buffer(&self, buf: &Buffer, schema: &Schema) -> Result<(SegmentReader, Option<search_codec::source::DocMap>)> {
+        #[cfg(test)]
+        if tests::PANIC_IN_REFRESH.load(Ordering::Relaxed) == Arc::as_ptr(&self.inner) as usize {
+            panic!("a refresh panicked (shard tests)");
+        }
         let mut attributes = std::collections::BTreeMap::new();
         if buf.has_nested {
             attributes.insert(NESTED_ATTR.to_string(), "true".to_string());
@@ -3371,6 +3394,24 @@ mod tests {
     /// written.
     pub(super) static PANIC_IN_MERGE: AtomicUsize = AtomicUsize::new(0);
     pub(super) static FAIL_IN_MERGE: AtomicUsize = AtomicUsize::new(0);
+    /// The shard whose buffer conversions panic.
+    pub(super) static PANIC_IN_REFRESH: AtomicUsize = AtomicUsize::new(0);
+
+    /// A refresh that panics while writing its one buffer leaves the buffer where the next
+    /// refresh finds it (search-es's refresh threads catch a failed refresh and retry). #1888
+    /// review probe.
+    #[test]
+    fn a_refresh_that_panics_mid_conversion_keeps_its_writes() {
+        let s = Shard::open(ShardConfig { merge_threads: 0, ..Default::default() }, body_schema(), Vec::new()).unwrap();
+        s.index(crate::IndexOp::new(doc(1))).unwrap();
+        PANIC_IN_REFRESH.store(Arc::as_ptr(&s.inner) as usize, Ordering::Relaxed);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.refresh()));
+        PANIC_IN_REFRESH.store(0, Ordering::Relaxed);
+        assert!(matches!(r, Err(_) | Ok(Err(_))), "the refresh didn't fail");
+        s.refresh().unwrap();
+        assert_eq!(s.searcher().num_docs(), 1, "the write was lost from search after a panicked refresh");
+        assert_eq!(s.stats().buffered_docs, 0, "the buffer is still held as frozen");
+    }
     /// The shard, and its segment, whose merges with that segment fail.
     pub(super) static BAD_SHARD: AtomicUsize = AtomicUsize::new(0);
     pub(super) static BAD_SEGMENT: AtomicU64 = AtomicU64::new(u64::MAX);

@@ -3,11 +3,12 @@
 //! organisation's clients (GitHub Copilot's "Registry only", VS Code's gallery) can be set to the
 //! servers roll fronts for them.
 //!
-//! - **Only what the caller reaches.** An upstream is an entry when it was reviewed and the caller
-//!   is offered at least one of its pinned tools, prompts or resources ([`Reach`], what
-//!   `GET /v1/mcp/upstreams` and `/v1/mcp` decide by): an unreviewed upstream, one whose pins are
-//!   all hidden, and one the caller's rules don't reach aren't there, and `{serverName}` for one of
-//!   them is the registry's own 404.
+//! - **Only what the caller is allowed outright.** An upstream is an entry when it was reviewed
+//!   and the caller's rules allow at least one of its pinned tools, prompts or resources without
+//!   asking anyone ([`Reach::outright`]; the catalogue's `never_asks` rows, so the gate never holds
+//!   a read): an unreviewed upstream, one whose pins are all hidden, and one the caller's rules
+//!   don't reach or only ask about aren't there, and `{serverName}` for one of them is the
+//!   registry's own 404.
 //! - **roll is the remote.** An entry's only remote is roll's gateway narrowed to that upstream
 //!   (`/v1/mcp?upstream=<name>`), never the upstream's own URL, and it has no header to fill in,
 //!   no credential and no origin.
@@ -70,15 +71,18 @@ fn plural(n: usize, one: &str) -> String {
 
 /// Every entry the caller reaches, by name.
 async fn entries(g: &super::Gateway, ext: &Extensions) -> Result<Vec<Entry>, roll_access::Error> {
-    let (a, reach) = (g.access.clone(), Reach::of(g, ext));
+    // Never what the caller would have to ask for: an IDE polling the registry would make an
+    // approval per poll, and the gate keeps only the entries allowed outright.
+    let (a, reach) = (g.access.clone(), Reach::outright(g, ext));
     let (api, web) = (g.settings.api_url.trim_end_matches('/').to_string(), g.settings.web_url.trim_end_matches('/').to_string());
     let ns = namespace(&api);
     let mut out = blocking(move || {
+        let (mut all_pins, mut all_items) = (a.pinned_all()?, a.pinned_items_all()?);
         let mut out = Vec::new();
         for up in a.upstreams()?.into_iter().filter(|u| reach.shows(u)) {
             let Some(reviewed) = up.reviewed_at else { continue };
-            let tools = a.pinned(&up.id)?.iter().filter(|p| reach.tool(&up, p)).count();
-            let items = a.pinned_items(&up.id)?;
+            let tools = all_pins.remove(&up.id).unwrap_or_default().iter().filter(|p| reach.tool(&up, p)).count();
+            let items = all_items.remove(&up.id).unwrap_or_default();
             let count = |kind: ItemKind| items.iter().filter(|i| i.kind == kind && reach.item(&up, i)).count();
             let (prompts, resources) = (count(ItemKind::Prompt), count(ItemKind::Resource));
             if tools + prompts + resources == 0 {
