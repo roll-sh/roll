@@ -3232,12 +3232,12 @@ pub fn inserted_with(
     Ok(Some(tid))
 }
 
-/// The columns an index's entries depend on.
-pub(crate) fn index_columns(bix: &BoundIndex, out: &mut HashSet<usize>) {
+/// The columns an index's entries depend on, each passed to `f` (one may come more than once).
+pub(crate) fn each_index_column(bix: &BoundIndex, f: &mut dyn FnMut(usize)) {
     let mut add = |e: &Expr| {
         e.walk(&mut |x| {
             if let Expr::Col(i, _) = x {
-                out.insert(*i);
+                f(*i);
             }
         })
     };
@@ -3247,10 +3247,12 @@ pub(crate) fn index_columns(bix: &BoundIndex, out: &mut HashSet<usize>) {
     if let Some(p) = &bix.predicate {
         add(p);
     }
-    out.extend(bix.index.include.iter().copied());
+    for &i in &bix.index.include {
+        f(i);
+    }
 }
 
-/// Whether every column index `bix`'s entries depend on (`index_columns`) is the same in
+/// Whether every column index `bix`'s entries depend on (`each_index_column`) is the same in
 /// `old` and `new`.
 fn columns_unchanged(bix: &BoundIndex, old: &[Value], new: &[Value]) -> bool {
     let mut unchanged = true;

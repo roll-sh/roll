@@ -3837,7 +3837,9 @@ impl Ddl<'_, '_> {
         if measured.is_none() && par_counted.is_none() {
             // (Only the columns its keys, predicate and INCLUDE columns read are decoded.)
             let mut cols = std::collections::HashSet::new();
-            crate::exec::sizing::index_columns(&bix, &mut cols);
+            crate::exec::sizing::each_index_column(&bix, &mut |c| {
+                cols.insert(c);
+            });
             let need = (0..t.columns.len()).map(|i| cols.contains(&i)).collect();
             for r in self.scan_rows_need(t, need) {
                 self.ctx.check()?;

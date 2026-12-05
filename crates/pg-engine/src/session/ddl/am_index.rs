@@ -155,7 +155,9 @@ impl Ddl<'_, '_> {
         // (Only the columns its keys, predicate and INCLUDE columns read are decoded, as the
         // built-in methods' build pass decodes them.)
         let mut cols = std::collections::HashSet::new();
-        crate::exec::sizing::index_columns(bix, &mut cols);
+        crate::exec::sizing::each_index_column(bix, &mut |c| {
+            cols.insert(c);
+        });
         let need = (0..t.columns.len()).map(|i| cols.contains(&i)).collect();
         let mut heap = DdlHeap { d: self, t, bix, keys, blocks, need };
         let stats = r.am.build(&am, &mut heap, self.ctx)?;
@@ -213,7 +215,7 @@ struct DdlHeap<'a, 'b, 'c> {
     bix: &'a BoundIndex,
     keys: Vec<(Vec<u8>, Option<u32>)>,
     blocks: u32,
-    /// The table's columns the index reads (`sizing::index_columns`), the rest left NULL.
+    /// The table's columns the index reads (`sizing::each_index_column`), the rest left NULL.
     need: Vec<bool>,
 }
 

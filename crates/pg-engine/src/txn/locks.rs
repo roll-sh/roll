@@ -630,8 +630,9 @@ struct State {
     locks: crate::exec::fasthash::HashMap<Vec<u8>, Entry>,
     /// Waiting backends' requests (a backend waits for one lock at a time).
     waiters: HashMap<u64, Waiter>,
-    /// The process id of each backend.
-    pids: HashMap<u64, i32>,
+    /// The process id of each backend. (Keyed with the fast hasher: looked at for every row
+    /// lock; only looked up, never iterated.)
+    pids: crate::exec::fasthash::HashMap<u64, i32>,
     rows: crate::exec::fasthash::HashMap<Vec<u8>, Vec<RowHold>>,
     /// Prepared transactions' dummy backends (`transfer`).
     prepared: std::collections::HashSet<u64>,
