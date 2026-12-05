@@ -704,7 +704,43 @@ pub(crate) fn io_cast(from: &DataType, to: &DataType) -> bool {
     (string(to) && !(with_function(from) && !matches!(from, T::Regclass))) || (string(from) && !from_string(to))
 }
 
+/// The function a cast to a type with a modifier runs after its conversion to the type
+/// (coerce_type_typmod: the type's length coercion, `varchar(varchar, int4, bool)` and the
+/// like, over the value once it is of the type: a relabeled text, or the result of the
+/// cast's own function or I/O conversion), which `relabels` and `io_cast` don't count.
+/// Not for a varchar known to fit (varchar_support drops the call), nor where the cast
+/// counted is that coercion already (the type's own values, a string to bpchar(n), bit
+/// strings among themselves).
+pub(crate) fn length_coercion(from: &DataType, to: &DataType) -> bool {
+    use DataType as T;
+    if to.typmod() < 0 {
+        return false;
+    }
+    match (from, to) {
+        (T::Varchar(m), T::Varchar(n)) => *m < 0 || m > n,
+        (_, T::Varchar(_)) => true,
+        (T::Text | T::Varchar(_) | T::Xml, T::Bpchar(_)) => false,
+        (T::Bit(_) | T::Varbit(_), T::Bit(_) | T::Varbit(_)) => false,
+        // (`bit(int4, int4)` takes the length itself.)
+        (T::Int4 | T::Int8, T::Bit(_)) => false,
+        (
+            _,
+            T::Bpchar(_) | T::Numeric(_) | T::Bit(_) | T::Varbit(_) | T::Time(_) | T::Timetz(_) | T::Timestamp(_)
+            | T::Timestamptz(_) | T::Interval(_),
+        ) => !from.same_base(to),
+        _ => false,
+    }
+}
+
+/// A cast that leaves the value as it is (a RelabelType): its types are binary-coercible
+/// and no length coercion follows.
 pub(crate) fn binary_coercible(from: &DataType, to: &DataType) -> bool {
+    relabels(from, to) && !length_coercion(from, to)
+}
+
+/// pg_cast's castmethod 'b' pairs (and a type to itself without its modifier): the
+/// conversion itself runs no function.
+fn relabels(from: &DataType, to: &DataType) -> bool {
     use DataType as T;
     // (pg_cast's castmethod 'b': integer, oid and the reg* types among themselves, through
     // integer or oid, and regproc / regprocedure, regoper / regoperator.)
@@ -725,7 +761,22 @@ pub(crate) fn binary_coercible(from: &DataType, to: &DataType) -> bool {
         )
     };
     let oidish = |t: &DataType| matches!(t, T::Int4 | T::Oid);
+    // (The length coercions their support functions drop, the value known to fit:
+    // numeric_support for a precision no smaller at the same scale, TemporalSimplify for
+    // a precision no smaller or the type's most, varbit_support for a length no smaller.)
+    let fits = match (from, to) {
+        (T::Numeric(m), T::Numeric(n)) => {
+            *m >= 4 && *n >= 4 && ((m - 4) & 0xffff) == ((n - 4) & 0xffff) && ((n - 4) >> 16) >= ((m - 4) >> 16)
+        }
+        (T::Timestamp(m), T::Timestamp(n))
+        | (T::Timestamptz(m), T::Timestamptz(n))
+        | (T::Time(m), T::Time(n))
+        | (T::Timetz(m), T::Timetz(n)) => *n >= 6 || (*m >= 0 && n >= m),
+        (T::Varbit(m), T::Varbit(n)) => *m > 0 && m <= n,
+        _ => false,
+    };
     from == to
+        || fits
         // (Dropping a length modifier is a relabeling.)
         || (from.same_base(to) && to.typmod() < 0)
         || matches!(
@@ -2330,7 +2381,7 @@ pub fn ops(e: &Expr) -> usize {
     let mut n = 0;
     e.walk(&mut |x| match x {
         Expr::Call(..) => n += 1,
-        Expr::Cast(_, from, to, _) if !binary_coercible(from, to) => n += 1,
+        Expr::Cast(_, from, to, _) => n += !relabels(from, to) as usize + length_coercion(from, to) as usize,
         Expr::InList(_, list, _) => n += list.len(),
         _ => {}
     });
@@ -2410,8 +2461,10 @@ pub fn qual_cost(e: &Expr) -> f64 {
             n += s.call.as_ref().map_or(0.0, |c| c.cost)
         }
         // An I/O conversion (no pg_cast function) runs an output and an input function.
-        Expr::Cast(_, from, to, _) if io_cast(from, to) => n += 2.0,
-        Expr::Cast(_, from, to, _) if !binary_coercible(from, to) => n += 1.0,
+        Expr::Cast(_, from, to, _) if io_cast(from, to) => n += 2.0 + length_coercion(from, to) as u8 as f64,
+        Expr::Cast(_, from, to, _) if !binary_coercible(from, to) => {
+            n += !relabels(from, to) as u8 as f64 + length_coercion(from, to) as u8 as f64
+        }
         Expr::InList(_, list, _) => n += list.len() as f64,
         // (A domain with constraints checked: cost_qual_eval_walker's one operator. One
         // without any is a RelabelType after eval_const_expressions.)
