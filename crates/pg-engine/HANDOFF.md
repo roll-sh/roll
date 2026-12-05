@@ -25530,6 +25530,99 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## Planning time of large join searches, third part: the search's memo kept while the plan is made, no clause list for a pair nothing joins, the classes' members kept, settings and the statement's tree read once (agent 361)
+
+The coordinator's next round after "Planning time of large join searches, second part": the chains (nine and
+twelve relations), the outer-join query and GEQO toward 1.2 times PostgreSQL's user instructions an EXPLAIN,
+with no plan change. Reached: the chains are at 1.41 and 1.29 times (were 1.60 and 1.44), the outer-join query at 1.34 (1.52), GEQO at 1.20 (1.27), the two searches on one key at 1.07 and 1.09 (1.10 and 1.13); the chains and the outer-join query are not at 1.2 (under "Left"). cand/a361-8, on origin's `8a3f298f87`.
+
+**How it was measured.** As before (`~/.cache/a361/pinstr.sh`, `pprof.sh`; profiles read with
+`perf/chi.py`, `callees.py`, `callers.py`, `sites.py`), with one addition: the plain dist binary has symbols,
+and a profile of it (`perf/c9n5.*`) names what the shipped build spends, where the verify build's shows
+closures fat LTO inlines away. The steps were built and measured on the verify build (a dist build is an
+hour here), then once as plain dist (BENCH).
+
+**What the profiles showed, and what changed.** The search is flat now: no function of it is 5% of an
+EXPLAIN. Each item below was 0.5 to 2.5% of the nine-relation chain.
+
+- **The search's memo while the plan's nodes are made** (`joinpath.rs`, where `build` is called). `SearchMemo`
+  was switched off when the search ended; `build` then worked out the classes' members
+  (`ec_members_now`), each clause's class and the clauses' reads again for every node it made (5% of the
+  chain's EXPLAIN in the dist profile). It stays on until the nodes are made: nothing `build` does changes
+  what it keeps.
+- **A pair no clause joins** (`has_join_clause`, `crossing_all`). join_search asked for the clause list of
+  every relation and base relation it tried, to learn that a pair no clause reads both of has none: in a
+  group without outer joins that list can hold something only where the last two relations join (the
+  clauses of one item checked there), so it is asked only there; `crossing_all` returns an empty list at
+  once.
+- **The classes' members** (`first_member`, `SearchMemo::member_info`). generate_join_implied_equalities'
+  "first member on each side" walked every member and asked its class and FROM item; they are kept beside
+  the member list (class, the item as a bit) while the search runs.
+- **A nested loop candidate** (`try_nestloop_w`). The two inputs' enforced clauses are read where they are
+  (were copied into one list for every candidate; one is made for a parameterized join's clauses only);
+  the columns hidden on a semi join's right side are looked for only in a group that has one;
+  `param_source_rels` (a walk of the outer joins and the lateral references) is asked only of a pair that is
+  parameterized from outside.
+- **Statistics slots** (`costs.rs` `cmp_as`). Two int4 or two int8 values are compared before the type's
+  comparison is looked up: mergejoinscansel's loops over the most common values and the histogram.
+- **Self-join elimination** (`analyzejoins.rs` `self_join_pair`). Every pair of scans of one table copied
+  every clause to build its equivalence classes and listed each operand's columns; the members are read
+  where they are and the columns walked without a list. Same classes, same order.
+- **The leaves' needed columns** (`plan_joins_with`'s loop over the leaves). `needed_above` walked every
+  clause's expression for every column of every leaf; the clauses' reads are listed once before the loop
+  (`reads_now`, `needed_above_in`).
+- **A join's settings** (`joins::JoinGucs::read`, `Settings::join_gucs`). EXPLAIN's `join_built` read ten
+  settings by name for every join node; they are in the settings' derived values now, read once per
+  generation as the planner's (`Settings::planner`) are. `session/settings.rs` is not this agent's file: one
+  field, one initializer, one accessor, after `planner`'s.
+- **EXPLAIN's statement** (`session/utility.rs` `explain_stmt`). The explained statement's parse tree was
+  copied three times (to look at its kind, to keep, and again into the Prepared it is planned as): 3% of
+  the seven-table EXPLAIN. It is copied once and read from the Prepared; only a statement EXPLAIN reads as
+  another (EXECUTE, CREATE TABLE AS, SELECT INTO, DECLARE) is copied to be taken apart.
+
+**Measured.** User instructions an EXPLAIN (M), the verify build after each step (p4 = origin's code):
+
+| query | p4 | memo while building, int compares, nested loop lists | no list for an unjoined pair, members kept, self joins, settings, needed columns | statement tree, param_source_rels |
+|---|---|---|---|---|
+| four relations in a chain | 2.54 | 2.32 | 2.27 | 2.21 |
+| nine in a chain | 11.49 | 10.57 | 10.12 | 10.04 |
+| twelve in a chain | 33.14 | 31.27 | 29.68 | 29.57 |
+| ten on one key | 1,004 | 978.4 | 975.5 | 975.3 |
+| eight on one key | 104.3 | 101.3 | 100.9 | 100.8 |
+| seven, two LEFT JOINs | 5.67 | 5.25 | 5.14 | 4.97 |
+| twelve through GEQO | 211.6 | 203.5 | 200.3 | 200.3 |
+
+Plain dist, origin (b7) against this (n8), and PostgreSQL 18.6 (BENCH "Planning time of large join searches, third
+part"): 1.94 -> 1.73 M (1.34 times PostgreSQL's 1.29), 8.79 -> 7.74 (1.41), 25.19 -> 22.53 (1.29), 763.2 -> 737.8
+(1.07), 79.26 -> 76.36 (1.09), 4.32 -> 3.83 (1.34), 159.9 -> 151.0 (1.20): 3 to 12% less.
+
+**Plans.** The 104 EXPLAINs of "The join search PostgreSQL 18.6 makes" are PostgreSQL's as before, after every
+step; all goldens pass; TPC-H's 22 EXPLAINs with costs are the base's line for line.
+
+**Gates.** quick-check with `QC_CHECKED=1` on this commit and cand/a361-9's together, on origin's `8a3f298f87`
+(`14e08f9a09`): all ok (462 tests in 13 binaries, the same 462 on the checked build, regress 51148/51150 with 0
+newly differing, isolation 1647/1648, pg_dump 14609; clippy with nothing new in the changed files); every golden
+passes. Plain dist pair on that origin, b7 = origin against n8 = this code (`88e1ddbe0d`; BENCH): TPC-H's 22 with
+costs shown plan the same (582 lines), two passes each 67.827 -> 67.816 G user instructions (-0.02%), hashes equal
+in every pass; point select level by instructions (38,668 / 39,410 against 39,569 / 39,216 a read, in cells under
+1.6 to 2.2 foreign cores: none counts for throughput); the 104 EXPLAINs of the join search PostgreSQL's.
+`crash-binary` on n9 (this code with cand/a361-9's): ok (7 rounds, 174 s).
+
+**Left.** - The chains (1.41 and 1.29) and the outer-join query (1.34) are not at 1.2. What a nine-relation chain's
+  EXPLAIN spends now, by the dist profile: half in add_paths_to_joinrel's candidates, spread evenly (a nested
+  loop, a merge join and a hash join candidate each 8 to 13% with its cost function, add_path's verdict and
+  the lists of the few that are kept), a tenth in EXPLAIN's builder (`paths::describe` plans every scan again
+  through `Planner::rel` to describe it, 1.5%; every join node's row is named column by column, 1.7 to 3.5%), 5 to
+  9% in the binder (`optimize::add_filter_as`: ec_const_order, join_lateral, ec_constants over the WHERE's
+  conjuncts), 1.5 to 2.5% in get_actual_variable_range (cached per column and end; the maximum of a range the
+  store doesn't keep hot is read through `RevScan::next_raw`, which is most of it), 2% in `param_paths`.
+  Nothing left is a repeated computation of any size: the next steps are a cheaper candidate (PostgreSQL's
+  add_path_precheck on a lower bound before the lists and the full cost are made was looked at: the full cost
+  is a fifth of a candidate here, so it saves little) or the builder and binder items above.
+- `mergejoinscansel`'s histogram and most-common-value loops are PostgreSQL's own work (4% of the chain); a
+  column's range could be kept per statistics slot across statements (`costs::slot_vals` keeps the parsed
+  values so): not done.
+
 ## Planning time of large join searches, second part: no lists made for a candidate that is turned away, a clause's classes and a column's readers kept, an index's end read as one row (agent 361)
 
 The follow-up to "Planning time of large join searches: the search's repeated work done once", whose "Left" this

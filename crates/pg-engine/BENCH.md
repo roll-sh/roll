@@ -3262,6 +3262,72 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## Planning time of large join searches, third part (2026-12-05, agent 361)
+
+HANDOFF "Planning time of large join searches, third part" has what changed. Plain dist builds (`tools/dist.sh`)
+on origin's `8a3f298f87`: **b7** = origin, **n8** = cand/a361-8's code (`88e1ddbe0d`). PostgreSQL 18.6 is
+`a361-pg` with the same tables and statistics (measured again: the figures of the second part to the last
+digit).
+
+### User instructions an EXPLAIN (M; `pinstr.sh`: `perf stat -e instructions:u` of the server over 40 `EXPLAIN (COSTS OFF)` after a warm-up pass)
+
+| query | b7 | n8 | change | PostgreSQL 18.6 | b7 / PostgreSQL | n8 / PostgreSQL |
+|---|---|---|---|---|---|---|
+| four relations in a chain (`four`) | 1.94 | 1.73 | -10.8% | 1.29 | 1.50 | 1.34 |
+| nine in a chain (`chain9`) | 8.79 | 7.74 | -11.9% | 5.50 | 1.60 | 1.41 |
+| twelve in a chain (`chain12`) | 25.19 | 22.53 | -10.6% | 17.51 | 1.44 | 1.29 |
+| ten on one key (`star10`) | 763.23 | 737.78 | -3.3% | 691.34 | 1.10 | 1.07 |
+| eight on one key (`star8`) | 79.26 | 76.36 | -3.7% | 70.06 | 1.13 | 1.09 |
+| seven, two LEFT JOINs (`snow7`) | 4.32 | 3.83 | -11.3% | 2.85 | 1.52 | 1.34 |
+| twelve through GEQO (`geqo12`) | 159.89 | 151.01 | -5.6% | 125.49 | 1.27 | 1.20 |
+
+The 104 EXPLAINs of "The join search PostgreSQL 18.6 makes" on n8: all PostgreSQL's (34 + 32 + 10 + 6 + 19 + 3).
+
+### TPC-H SF1, the 22 (lane C, two passes each, b7 / n8 / n8 / b7; hashes equal in every pass)
+
+EXPLAIN of the 22 with costs shown, b7 against n8 on one copy of the data: all 582 lines the same.
+
+| | b7 -> n8, G user instructions | passes |
+|---|---|---|
+| q01 | 6.1094 -> 6.1093 (-0.00%) | 2 / 2 |
+| q02 | 1.6221 -> 1.6208 (-0.08%) | 2 / 2 |
+| q03 | 3.4616 -> 3.4612 (-0.01%) | 2 / 2 |
+| q04 | 0.9543 -> 0.9543 (+0.00%) | 2 / 2 |
+| q05 | 1.8304 -> 1.8285 (-0.10%) | 2 / 2 |
+| q06 | 2.7629 -> 2.7630 (+0.00%) | 2 / 2 |
+| q07 | 2.2653 -> 2.2638 (-0.07%) | 2 / 2 |
+| q08 | 1.0528 -> 1.0495 (-0.31%) | 2 / 2 |
+| q09 | 7.1417 -> 7.1361 (-0.08%) | 2 / 2 |
+| q10 | 4.3895 -> 4.3906 (+0.02%) | 2 / 2 |
+| q11 | 0.5864 -> 0.5845 (-0.32%) | 2 / 2 |
+| q12 | 5.7148 -> 5.7157 (+0.02%) | 2 / 2 |
+| q13 | 3.7947 -> 3.7927 (-0.05%) | 2 / 2 |
+| q14 | 1.3255 -> 1.3252 (-0.02%) | 2 / 2 |
+| q15 | 1.0758 -> 1.0758 (-0.00%) | 2 / 2 |
+| q16 | 1.9854 -> 1.9844 (-0.05%) | 2 / 2 |
+| q17 | 1.3276 -> 1.3277 (+0.00%) | 2 / 2 |
+| q18 | 14.1670 -> 14.1736 (+0.05%) | 2 / 2 |
+| q19 | 0.3727 -> 0.3731 (+0.09%) | 2 / 2 |
+| q20 | 0.5811 -> 0.5809 (-0.02%) | 2 / 2 |
+| q21 | 4.8425 -> 4.8425 (+0.00%) | 2 / 2 |
+| q22 | 0.4633 -> 0.4632 (-0.01%) | 2 / 2 |
+| sum | 67.827 -> 67.816 (-0.02%) | |
+
+Foreign cores on the servers' CPUs per pass: b7 2.88, n8 2.46, n8 2.47, b7 2.55 (over the 1.0 limit: the
+instructions only). Peak anon + shmem (MB): b7 1609.0, n8 1598.2, n8 1602.0, b7 1601.8.
+
+### Point select (`oltp.sh` S8: pgbench -S, scale 32, 8 clients, prepared; lane A; user instructions a read)
+
+| pair | first arm | second arm |
+|---|---|---|
+| 1 | b7: 38,668 (34,933 tps, 2.17 foreign) | n8: 39,569 (39,404 tps, 1.96 foreign) |
+| 2 | n8: 39,216 (51,307 tps, 1.56 foreign) | b7: 39,410 (47,404 tps, 1.66 foreign) |
+
+No cell is under the 1.0 foreign core limit, so none counts for throughput; by instructions the arms are level
+(the means 39,039 and 39,393, +0.9%, inside what the cell's idle read gives one arm: HANDOFF "A measuring
+trap"). The samples outside `server::IdleRead` over 240,000 statements are in the next section's table, for the
+code of both candidates.
+
 ## Planning time of large join searches, second part (2026-12-04, agent 361)
 
 HANDOFF "Planning time of large join searches, second part" has what changed. Plain dist builds
