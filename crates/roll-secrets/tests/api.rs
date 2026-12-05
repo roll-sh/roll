@@ -1966,6 +1966,16 @@ impl Api {
         self.gate.issue(name, roll_secrets::access::rule(&self.project, list("environments"), list("paths"), &actions), None)
     }
 
+    /// `env`'s protection with `policy` (its `notify_url` among it) as a token set it before only a
+    /// standing admin's session could (#1920, the 66th review): set by the operator, then recorded
+    /// as `by`'s (`token:<id>`, or a person's token's person), not a session's, as those servers
+    /// left the row.
+    async fn notify_set_by_token(&self, env: &str, policy: Value, by: &str) {
+        self.ok(Method::PUT, &format!("/environments/{env}/policy"), Some(policy)).await;
+        let (project, env, by) = (self.project.clone(), env.to_string(), by.to_string());
+        self.db.write(move |c| c.execute("UPDATE environments SET notify_set_by_session = 0, notify_by = ? WHERE project_id = ? AND slug = ?", [&by, &project, &env])).unwrap();
+    }
+
     /// As `usr_ada`, signed in and not an admin (the gate put her session on the request).
     async fn as_ada(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
         self.signed_in("ada", false, method, path, body).await
@@ -6683,8 +6693,8 @@ async fn only_an_admins_session_can_tell_a_key_is_a_decoy() {
     assert!(s.is_success(), "{s} {token_sink}");
     let operator_sink = api.ok(Method::POST, "/audit/sinks", Some(json!({ "url": "https://siem.example/operator" }))).await;
     // Production's channel, set by the admin token, with a staleness limit.
-    let (s, _) = api.req(Method::PUT, "/environments/production/policy", Some(json!({ "protected": false, "notify_url": "https://hooks.example/T0/B0/token" })), Some(&admin)).await;
-    assert!(s.is_success(), "{s}");
+    let by = format!("token:{}", api.gate.tokens.lock().unwrap()[&admin].id);
+    api.notify_set_by_token("production", json!({ "protected": false, "notify_url": "https://hooks.example/T0/B0/token" }), &by).await;
     api.ok(Method::PATCH, "/environments/production", Some(json!({ "max_age_days": 90 }))).await;
     // Planted from an admin's session: the person behind it owns it (and is mailed), not the operator.
     let base = format!("/v1/secrets/projects/{}", api.project);
@@ -9827,7 +9837,7 @@ async fn what_a_member_did_through_their_token_follows_them() {
     let share = with(Method::POST, "/shares", json!({ "ciphertext": blob, "note": "db", "views": 3, "ttl_minutes": 60 })).await;
     let lease = with(Method::POST, "/environments/staging/resolve", json!({ "consumer": "ci:deploy" })).await["leases"][0].as_str().unwrap().to_string();
     with(Method::POST, "/audit/sinks", json!({ "url": "https://siem.example/roll" })).await;
-    with(Method::PUT, "/environments/production/policy", json!({ "protected": true, "approvals": 1, "notify_url": "https://hooks.example/T0/B0/x" })).await;
+    api.notify_set_by_token("production", json!({ "protected": true, "approvals": 1, "notify_url": "https://hooks.example/T0/B0/x" }), "usr_cat").await;
     let sweep = || {
         let (s, db) = (api.secrets.clone(), api.db.clone());
         async move {
