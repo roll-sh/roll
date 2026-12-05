@@ -605,6 +605,17 @@ function Form({
         <Toggle label="A deployment" checked={s.github.deployment} onChange={(v) => set("github", { ...s.github, deployment: v })} />
         <Toggle label="A feedback button on its pages" note="For people who open it through roll: a note pinned to the page posts on the change." checked={s.feedback} onChange={(v) => set("feedback", v)} />
         <Toggle label="Mail about notes" note="A new note to the change's author; a reply or a resolve to the note's. Never to whoever wrote it, nor to a share link's guests." checked={s.note_mail !== false} onChange={(v) => set("note_mail", v)} />
+        <Toggle
+          label="Keep sessions where something went wrong"
+          note="A team member's last minute on a page that hit an error, a failed request or a rage click (and a few samples), kept sealed for the project's members, the page telling them so. Only people signed in to roll on team access; never a share link's guest or a fork's unapproved code. Turning it off deletes them."
+          checked={!!s.sessions?.on}
+          onChange={(v) => set("sessions", { on: v, days: s.sessions?.days ?? 3 })}
+        />
+        {s.sessions?.on && (
+          <Field label="Keep them for" group>
+            <Choice value={String(s.sessions.days)} options={["1", "3", "7", "14"]} onChange={(v) => set("sessions", { on: true, days: Number(v) })} labels={{ "1": "1 day", "3": "3 days", "7": "7 days", "14": "14 days" }} />
+          </Field>
+        )}
       </Section>
 
       <Section title="Screenshots and checks">

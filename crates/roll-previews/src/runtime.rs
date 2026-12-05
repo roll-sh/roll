@@ -1063,6 +1063,29 @@ impl Runtime {
         }
     }
 
+    /// A team visitor's session replay (`POST /__roll/session?why=`), sent by their page when
+    /// something went wrong on it: from this page (its own origin), read only as far as
+    /// [`crate::recording::MAX`], kept sealed when the project keeps sessions
+    /// ([`crate::Engine::keep_session`]). `{session}`, or `{}` where nothing is kept.
+    async fn own_session(&self, preview: &str, service: &str, user: &str, visitor: Option<&OwnVisit>, req: Request) -> Response {
+        let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
+        let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
+        if origin.split_once("://").map(|(_, h)| h) != Some(host.as_str()) {
+            return (StatusCode::FORBIDDEN, "sessions come from the preview's own pages").into_response();
+        }
+        let Some(OwnVisit(visitor)) = visitor else { return no_visit() };
+        let why = req.uri().query().unwrap_or("").split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == "why").map(|(_, v)| percent_decode(v)).unwrap_or_default();
+        let Ok(bytes) = axum::body::to_bytes(req.into_body(), crate::recording::MAX).await else { return (StatusCode::PAYLOAD_TOO_LARGE, "a session is 2 MiB at most").into_response() };
+        let Ok(engine) = self.engine() else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+        let headers = [(header::CACHE_CONTROL, "no-store")];
+        match engine.keep_session(preview, user, visitor, service, &why, bytes.to_vec()).await {
+            Ok(Some(id)) => (StatusCode::CREATED, headers, axum::Json(serde_json::json!({ "session": id }))).into_response(),
+            Ok(None) => (headers, axum::Json(serde_json::json!({}))).into_response(),
+            Err(crate::Error::Conflict(m)) => (StatusCode::TOO_MANY_REQUESTS, m).into_response(),
+            Err(e) => e.into_response(),
+        }
+    }
+
     /// `POST /__roll/snapshot?name=` with the project's bypass secret and a PNG (at most
     /// [`SCREENSHOT_MAX`]): the team's tests' picture, kept as page `snap:<name>`. 401 without
     /// the secret (a fork's preview never has one), 400 for anything but a PNG.
@@ -1247,7 +1270,7 @@ impl Runtime {
             // Any of the cookies by that name (a sibling preview can set junk on the parent
             // domain, and the browser sends both): one live session lets them in.
             for t in take_cookies(req, &self.host_only(crate::visit::cookie(preview))) {
-                if self.visitor(preview, &t).await {
+                if let Some(user) = self.visitor(preview, &t).await {
                     if let Some(r) = self.by_cookie(preview, req) {
                         return Some(r);
                     }
@@ -1255,7 +1278,7 @@ impl Runtime {
                         return Some(r);
                     }
                     req.extensions_mut().insert(ThroughRoll);
-                    req.extensions_mut().insert(SignedIn);
+                    req.extensions_mut().insert(SignedIn(user));
                     return None;
                 }
             }
@@ -1653,23 +1676,23 @@ impl Runtime {
     /// and whose roll session still signs them in, asked again (off the async workers: it reads
     /// roll's accounts) once it was last asked `visitor_recheck` ago; a session that may not
     /// ends now.
-    async fn visitor(&self, preview: &str, token: &str) -> bool {
+    async fn visitor(&self, preview: &str, token: &str) -> Option<String> {
         let hash = crate::store::bypass_hash(token);
-        let (Ok(Some(s)), Ok(now)) = (self.store.visit_session(&hash, preview), self.store.now_ms()) else { return false };
+        let (Ok(Some(s)), Ok(now)) = (self.store.visit_session(&hash, preview), self.store.now_ms()) else { return None };
         if s.expires_at <= now {
-            return false;
+            return None;
         }
+        let user = s.user.clone();
         if s.checked_at <= now - self.cfg.visitor_recheck.as_millis() as i64 {
-            let Ok(engine) = self.engine() else { return false };
-            let user = s.user.clone();
+            let engine = self.engine().ok()?;
             let may = tokio::task::spawn_blocking(move || engine.may_open(&s.user, &s.roll_session, &s.project)).await.unwrap_or(false);
             if !may {
                 let _ = self.store.end_visit_session(&hash);
-                return false;
+                return None;
             }
             let _ = self.store.visit_checked(&hash, preview, &user, now);
         }
-        true
+        Some(user)
     }
 
     /// [`Runtime::proxy_to`], kept in the preview's request log (a write with its body too, where
@@ -1980,9 +2003,10 @@ struct ThroughRoll;
 
 /// A request [`Runtime::gate`] let in by a live session of a person signed in to roll who may
 /// open the project's previews (team access, asked again every `visitor_recheck`): the visitor
-/// a page of roll's shows the way to the preview's sheet, where its logs are.
-#[derive(Clone, Copy)]
-struct SignedIn;
+/// a page of roll's shows the way to the preview's sheet, where its logs are, and the only one
+/// whose session replay may be kept without a note (their user id).
+#[derive(Clone)]
+struct SignedIn(String);
 
 /// Whose a request is, for a note they may leave: the hash of a random id of this visit, which
 /// roll's proxy gives a visitor with the feedback button in a cookie of the preview's own host
@@ -2109,6 +2133,9 @@ pub const SCREEN_PATH: &str = "/__roll/screen";
 /// JSON): kept for the note, its token answered. Nothing is ever read back from here: a page's
 /// code would be the one reading it.
 pub const RECORDING_PATH: &str = "/__roll/recording";
+/// Where a team visitor's page sends its session replay when something went wrong on it
+/// (`POST ?why=`, the recording's JSON), where the project keeps sessions. Nothing is read back.
+pub const SESSION_PATH: &str = "/__roll/session";
 /// Where the button sends a team reviewer's note before roll's window opens (`POST`, the draft's
 /// JSON): kept sealed for that window, its token answered. `GET ?draft=` says only whether its
 /// note was posted (`{posted}`), so the page knows when to let go of the text. Never the draft.
@@ -2204,15 +2231,20 @@ const FLAGS_COOKIE: &str = "roll_flags";
 /// The header the services get them in (`name=value,…`).
 const FLAGS_HEADER: HeaderName = HeaderName::from_static("x-roll-flags");
 
-fn feedback_script(target: &str, guest: bool, own_screen: bool, record: bool, draft: bool, flags: &[crate::settings::FlagRule], flags_cookie: &str) -> Response {
+/// `record`: where a recording can be kept sealed, the days this visitor's sessions are kept
+/// (0: none are; only a note takes a recording), or `None`: nothing is recorded.
+fn feedback_script(target: &str, guest: bool, own_screen: bool, record: Option<u32>, draft: bool, flags: &[crate::settings::FlagRule], flags_cookie: &str) -> Response {
     // The recorder (a function, `recorder.js`) only where a recording can be kept sealed.
-    let recorder = if record { format!("({}\n)", include_str!("recorder.js")) } else { "null".to_string() };
+    let recorder = if record.is_some() { format!("({}\n)", include_str!("recorder.js")) } else { "null".to_string() };
     let js = include_str!("feedback.js")
         .replace("__ROLL_RECORDER__", &recorder)
         .replace("__ROLL_TARGET__", &serde_json::to_string(target).unwrap_or_else(|_| "\"\"".into()))
         .replace("__ROLL_GUEST__", if guest { "true" } else { "false" })
         .replace("__ROLL_SCREEN__", if own_screen { "true" } else { "false" })
         .replace("__ROLL_OWN__", "true")
+        // Kept sessions' days, where this visitor's are kept (a team visitor's, the rule on): the
+        // page says so on its toolbar and sends a session when something goes wrong on it.
+        .replace("__ROLL_SESSIONS__", &record.filter(|_| !guest).unwrap_or(0).to_string())
         // A note waits on this host for roll's window, only where it can be kept sealed.
         .replace("__ROLL_DRAFT__", if draft && !guest { "true" } else { "false" })
         .replace("__ROLL_MAIN__", if guest { "false" } else { "true" })
@@ -3734,7 +3766,7 @@ impl Runtime {
                     Some(root) => (crate::intercept::with_root(root)?, crate::intercept::any_dial()),
                     None => (crate::intercept::system_upstream(), crate::intercept::public_dial()),
                 };
-                let task = tokio::spawn(crate::intercept::listen(listener, i.interception, upstream, dial, done));
+                let task = tokio::spawn(crate::intercept::listen(listener, crate::intercept::Interceptor::new(i.interception, upstream, dial), done));
                 self.intercepting.lock().insert(preview.to_string(), (made.clone(), task.abort_handle()));
             }
             let m = std::fs::metadata(dir.join("sock"))?;
@@ -4061,9 +4093,14 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
         // a fork's code would be the one taking it (the upload refuses it too).
         let own_screen = rt.store.row(&preview).is_ok_and(|r| r.trusted);
         let (record, draft) = (rt.store.keeps_recordings(), rt.store.keeps_drafts());
+        // A signed-in team visitor's sessions, where the project keeps them.
+        let sessions = match (req.extensions().get::<SignedIn>(), rt.engine(), rt.store.row(&preview)) {
+            (Some(_), Ok(e), Ok(r)) => e.session_days(&r).ok().flatten(),
+            _ => None,
+        };
         return match t {
-            Feedback::Team(url) => feedback_script(url, false, own_screen, record, draft, &rt.flags_of(&preview), &rt.host_only(format!("{FLAGS_COOKIE}_{preview}"))),
-            Feedback::Guest(_) => feedback_script("", true, own_screen, record, draft, &rt.flags_of(&preview), &rt.host_only(format!("{FLAGS_COOKIE}_{preview}"))),
+            Feedback::Team(url) => feedback_script(url, false, own_screen, record.then_some(sessions.unwrap_or(0)), draft, &rt.flags_of(&preview), &rt.host_only(format!("{FLAGS_COOKIE}_{preview}"))),
+            Feedback::Guest(_) => feedback_script("", true, own_screen, record.then_some(0), draft, &rt.flags_of(&preview), &rt.host_only(format!("{FLAGS_COOKIE}_{preview}"))),
         };
     }
     // A team reviewer's note waits here for roll's window, and only whether it was posted goes
@@ -4083,6 +4120,14 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
             _ => return (StatusCode::NOT_FOUND, "a note's session replay is read in roll").into_response(),
         };
         return rt.own_recording(&preview, &service, guest.as_ref(), own.as_ref(), req).await;
+    }
+    // A team visitor's session comes in here, only theirs (a person roll let in by a live team
+    // session), and nothing of one goes out: it's read in roll. Never the service's to answer.
+    if req.uri().path() == SESSION_PATH {
+        return match (&target, req.extensions().get::<SignedIn>().cloned()) {
+            (Some(Feedback::Team(_)), Some(SignedIn(user))) if req.method() == axum::http::Method::POST => rt.own_session(&preview, &service, &user, own.as_ref(), req).await,
+            _ => (StatusCode::NOT_FOUND, "sessions are kept for the team, and read in roll").into_response(),
+        };
     }
     if req.uri().path() == FEEDBACK_NOTES_PATH
         && let Some(t) = &target

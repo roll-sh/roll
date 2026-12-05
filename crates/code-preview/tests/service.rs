@@ -346,7 +346,8 @@ impl code_preview::pool::Backend for Counting {
     async fn ensure_image(&self, _image: &str) -> Result<(), code_preview::isolation::Couldnt> {
         Ok(())
     }
-    async fn run(&self, job: &code_preview::pool::Job, _fs: code_preview::pool::Fs<'_>, _tail: Arc<Mutex<code_preview::docker::Tail>>) -> code_preview::pool::Finished {
+    async fn abort(&self, _: &str) {}
+    async fn run(&self, _name: &str, job: &code_preview::pool::Job, _fs: code_preview::pool::Fs<'_>, _tail: Arc<Mutex<code_preview::docker::Tail>>) -> code_preview::pool::Finished {
         use std::sync::atomic::Ordering::SeqCst;
         let now = self.running.fetch_add(1, SeqCst) + 1;
         self.most.fetch_max(now, SeqCst);
@@ -378,10 +379,10 @@ impl code_preview::pool::Backend for Counting {
         Ok(Vec::new())
     }
     async fn remove_leftovers(&self) {}
-    async fn upper_bytes(&self, _: &str) -> anyhow::Result<u64> {
+    async fn upper_usage(&self, _: &str) -> anyhow::Result<code_preview::pool::Usage> {
         unreachable!()
     }
-    async fn usage_mb(&self) -> Option<u64> {
+    async fn usage(&self) -> Option<code_preview::pool::Usage> {
         None
     }
 }
@@ -394,7 +395,7 @@ async fn checks_pack_onto_the_node_by_what_they_ask_for() {
                 [checks.c]\nimage = \"busybox\"\nrun = \"300\"\n[checks.big]\nimage = \"busybox\"\nrun = \"300\"\ncpus = 2\n";
     let a = app(false, toml).await;
     let backend = Arc::new(Counting::default());
-    let config = code_preview::PoolConfig { node: Size { millicpus: 3000, memory_mb: 65536 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10 };
+    let config = code_preview::PoolConfig { node: Size { millicpus: 3000, memory_mb: 65536 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000 };
     let pool = code_preview::Pool::new(backend.clone(), config);
     let runner = code_preview::CheckRunner::pooled(Arc::new(code_preview::docker::Docker), pool.clone());
     let cs = a.code.head(&a.repo).unwrap().unwrap();
@@ -565,4 +566,60 @@ async fn secrets_unavailable_are_rolls() {
     assert_eq!(couldnt(&r), (code_control::Cause::Roll, None));
     let r = run_on(Arc::new(FakeIsolation::default()), None, SECRETS_TOML).await;
     assert_eq!(couldnt(&r), (code_control::Cause::Roll, None));
+}
+
+/// roll secrets that count how often they're read.
+#[derive(Default)]
+struct CountingSecrets(std::sync::atomic::AtomicUsize);
+
+#[async_trait]
+impl code_control::SecretEnv for CountingSecrets {
+    async fn for_repo(&self, _: &str, _: &str, _: &str) -> anyhow::Result<Vec<(String, String)>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(vec![("TOKEN".into(), "s3cr3t-value".into())])
+    }
+    async fn for_owner(&self, _: &str, _: &str, _: &str, _: &str, _: code_control::Asker<'_>) -> anyhow::Result<code_control::Revealed> {
+        anyhow::bail!("not in this test")
+    }
+    async fn leaks(&self, _: &str, _: Vec<String>) -> anyhow::Result<Vec<code_control::FoundLeak>> {
+        Ok(Vec::new())
+    }
+}
+
+/// A check's secrets are read only once it has room to run: a size the node never has refuses
+/// it without reading any, and a check waiting behind another holds none while it waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secrets_are_read_only_for_a_run_about_to_start() {
+    use code_preview::pool::Size;
+    use std::sync::atomic::Ordering::SeqCst;
+    let toml = "[checks.hog]\nimage = \"busybox\"\nrun = \"800\"\ncpus = 2\n\
+                [checks.waits]\nimage = \"busybox\"\nrun = \"10\"\nsecrets = \"staging\"\n\
+                [checks.huge]\nimage = \"busybox\"\nrun = \"10\"\nsecrets = \"staging\"\ncpus = 4\n";
+    let a = app(false, toml).await;
+    let backend = Arc::new(Counting::default());
+    let config = code_preview::PoolConfig { node: Size { millicpus: 2000, memory_mb: 65536 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000 };
+    let pool = code_preview::Pool::new(backend.clone(), config);
+    let secrets = Arc::new(CountingSecrets::default());
+    let runner = Arc::new(code_preview::CheckRunner::pooled(Arc::new(code_preview::docker::Docker), pool).with_secrets(secrets.clone()));
+    let cs = a.code.head(&a.repo).unwrap().unwrap();
+    let run = |n: &'static str| {
+        let (runner, code, repo) = (runner.clone(), a.code.clone(), a.repo.clone());
+        tokio::spawn(async move {
+            let tree = Tree { code: &code, repo: &repo.id, cs, stage: code_control::Stage::Change, trusted: true };
+            runner.run(&repo, None, &tree, &code_preview::runner::queued(n)).await.unwrap()
+        })
+    };
+    // Past the node: refused for its size, no secret read.
+    let huge = run("huge").await.unwrap();
+    assert_eq!(huge.outcome, code_control::RunOutcome::CouldntRun { cause: code_control::Cause::Spec, about: Some(code_control::About::Size) });
+    assert_eq!(secrets.0.load(SeqCst), 0);
+    // Behind a check holding the whole node: nothing read while it waits, read once it runs.
+    let hog = run("hog");
+    until("the hog to run", 10, || (backend.running.load(SeqCst) == 1).then_some(())).await;
+    let waits = run("waits");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(secrets.0.load(SeqCst), 0, "a check waiting for room read its secrets");
+    let (hog, waits) = (hog.await.unwrap(), waits.await.unwrap());
+    assert_eq!((hog.check.status, waits.check.status), (CheckStatus::Success, CheckStatus::Success), "{:?}", waits.check.summary);
+    assert_eq!(secrets.0.load(SeqCst), 1);
 }

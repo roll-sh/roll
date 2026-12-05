@@ -154,6 +154,12 @@ impl Hardening {
                     if c == "ALL" || !c.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') {
                         bail!("ROLL_CODE_RUNNER_CAPS names capabilities (CHOWN,SETUID…) or is none, not {c:?}");
                     }
+                    // With either, a job could make what roll reads as overlayfs' own in its
+                    // writable layer (a whiteout device, a `trusted.overlay.*` attribute), and a
+                    // promotion would carry it into the repo's blessed state.
+                    if c == "MKNOD" || c == "SYS_ADMIN" {
+                        bail!("ROLL_CODE_RUNNER_CAPS can't keep {c}: with it a check could forge overlayfs' whiteouts or attributes in what roll CI keeps (docs/code/ci.md, \"Hardening\")");
+                    }
                     caps.push(c);
                 }
                 caps
@@ -687,6 +693,15 @@ pub fn random_suffix() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn caps_that_could_forge_overlayfs_entries_are_refused() {
+        let with = |v: &'static str| super::Hardening::from_env(move |k| (k == "ROLL_CODE_RUNNER_CAPS").then(|| v.to_string()));
+        for v in ["CHOWN,MKNOD", "cap_sys_admin", "SYS_ADMIN"] {
+            assert!(with(v).unwrap_err().to_string().contains("can't keep"), "{v}");
+        }
+        assert_eq!(with("chown,cap_kill").unwrap().caps, ["CHOWN", "KILL"]);
+    }
+
     use super::image_refused;
 
     // Docker 29's own words, as `docker pull` prints them.
