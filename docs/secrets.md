@@ -1466,7 +1466,9 @@ history rows stay, marked `purged`, so history still says what changed and when.
 version answers 404. A rollback that would need a purged value leaves that key as it is and says so
 in its `warnings`. A project can also keep old values for a while only
 (`PATCH /v1/secrets/projects/{project} {history_days}`, 1–3650, `null` for good): the sweeper purges
-versions older than that, never a secret's current version.
+versions older than that, never a secret's current version. `roll secrets purge` and a retention
+shorter than the project's say what they destroy and ask for the environment's or the project's
+name before they go ahead; where there's no terminal to ask on, they refuse unless `--yes`.
 
 ### References
 
@@ -4474,7 +4476,7 @@ roll secrets ls      [-p project] [-e env] [--path /]          # subfolders, the
 roll secrets get     KEY [--raw]
 roll secrets totp    KEY [--wait]                               # a TOTP key's current code and the seconds left
 roll secrets totp verify KEY                                    # check a code from stdin (write on the key); exits 1 unless it's valid
-roll secrets set     KEY=VALUE… | KEY (value from stdin) [--comment] [--tag]
+roll secrets set     KEY=VALUE… | KEY (value from stdin: asked for without echo on a terminal, one line) [--comment] [--tag]
 roll secrets rm      KEY…
 roll secrets allow-use apps.dns KEY… [--off]                   # a sensitive key for one of roll's uses (the folder's admin only): apps.dns (Cloudflare), apps.dnsdigitalocean
 roll secrets import  .env [--overwrite]                         # one change (.env or JSON)
@@ -4502,7 +4504,7 @@ roll secrets audit   [--key KEY] [--format csv|jsonl] | verify [--since TIME] [-
 roll secrets events  [--kinds K,…] [--env ENV] [--after SEQ] [--follow]   # the events feed ("Events")
 roll secrets syncs   ls | add KIND --target name=value… | run ID | rm ID
 roll secrets sinks   ls | add URL [--from-start] [--format splunk|datadog|bearer] (token on stdin) | rm ID
-roll secrets purge   KEY [--before N]        roll secrets retention 365|forever
+roll secrets purge   KEY [--before N] [--yes]   roll secrets retention 365|forever [--yes]   # say what they destroy, then ask for the environment's (purge) or project's (a shorter retention) name; refused off a terminal without --yes
 roll secrets leaks   [managed|off]           # leaks.rotate ("When a value leaks"); no argument shows it
 roll secrets insights [--unused]             roll secrets shares [--revoke ID]
 roll secrets leases  [--renew ID | --revoke ID]

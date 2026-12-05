@@ -6,7 +6,7 @@ import { esoManifest, esoName, k8sNameProblem, refreshOk } from "@/lib/secrets-e
 import { Dialog } from "../agents/ui/dialog";
 import { useSecrets } from "./secrets-page";
 import { button, ErrorNote, errorText, field, ghost, primary, saveText } from "./ui";
-import { copyText } from "@/lib/clipboard";
+import { copySecret } from "@/lib/clipboard";
 
 /**
  * Pulling a folder into Kubernetes with External Secrets Operator: makes a token for it and shows
@@ -64,7 +64,7 @@ function Form({ env, path, onClose }: { env: Environment; path: string; onClose:
           <button
             className={button}
             onClick={() => {
-              void copyText(yaml).catch(() => {});
+              void copySecret(yaml).catch(() => {});
               setCopied(true);
               setTimeout(() => setCopied(false), 1200);
             }}
