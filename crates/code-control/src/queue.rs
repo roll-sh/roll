@@ -1115,15 +1115,18 @@ impl Code {
                 }
             } else if self.runs_on(r, settings, &base, &k.name, Stage::Main, true).await? == RunsNow::Runs {
                 // Both fresh, in this order: the check runs on the base, and then still can't
-                // run on the change. A partial outage that ended meanwhile, or roll failing to
-                // ask, ejects nobody: the change goes back in line.
+                // run on the change. A partial outage that ended meanwhile ejects nobody: the
+                // change goes back in line. Nor does roll failing to ask (its runner couldn't
+                // plan, the timeout): that is one more failure of roll's own, waited out below
+                // like the others, never tried again at once (each try runs the base afresh).
                 let trusted = m.change.trusted && !m.change.outside;
                 match self.runs_on(r, settings, &m.tip, &k.name, Stage::Queue, trusted).await? {
                     RunsNow::Not => return eject(format!("roll couldn't run {} on this change, while it runs on {}", k.name, r.default_branch)),
-                    RunsNow::Runs | RunsNow::Unknown => {
-                        info!(repo = %r.full_name(), change = m.change.number, check = %k.name, "merge queue: the check runs again, or roll couldn't ask; the change goes back in line");
+                    RunsNow::Runs => {
+                        info!(repo = %r.full_name(), change = m.change.number, check = %k.name, "merge queue: the check runs again; the change goes back in line");
                         return Ok(true);
                     }
+                    RunsNow::Unknown => {}
                 }
             }
         }
