@@ -6468,10 +6468,16 @@ fn read_unechoed(prompt: &str, all: bool) -> anyhow::Result<zeroize::Zeroizing<S
         true => std::io::stdin().lock().read_to_string(&mut text)?,
         false => std::io::stdin().lock().read_line(&mut text)?,
     };
-    // With echo off the cursor stays put: Unix's ECHONL moves it on at each line but not at the
-    // end of input, and Windows has nothing like it.
-    if all || cfg!(windows) {
-        eprintln!();
+    // Several lines pasted at a one-line prompt: the rest would reach the shell (and its history)
+    // once roll exits. Drop them, and keep nothing rather than the first line alone.
+    #[cfg(unix)]
+    if !all {
+        let mut pending: libc::c_int = 0;
+        // SAFETY: FIONREAD writes one c_int; tcflush only takes the descriptor.
+        if unsafe { libc::ioctl(libc::STDIN_FILENO, libc::FIONREAD, &mut pending) } == 0 && pending > 0 {
+            unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
+            bail!("more than one line came in, and none of it was kept: pipe a value of several lines in from a file");
+        }
     }
     Ok(text)
 }
