@@ -957,11 +957,12 @@ async fn reviews_go_both_ways_and_only_writers_approvals_decide() {
     until("cy's deleted review gone", || async { !deciding("cy", "request_changes").await }).await;
 }
 
-/// Reviews from Gitea and Forgejo are shown in roll but don't decide (their list can't yet be read
-/// whole with certainty): a writer's approval there doesn't meet `required_approvals`, and their
-/// request for changes doesn't block. The same verdicts from GitLab do both.
+/// Reviews from Gitea and Forgejo (their list can't yet be read whole with certainty) and from
+/// Bitbucket Data Center (two of its reviewers' behaviours are undocumented) are shown in roll but
+/// don't decide: a writer's approval there doesn't meet `required_approvals`, and their request for
+/// changes doesn't block. The same verdicts from GitLab do both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gitea_reviews_are_shown_but_dont_decide() {
+async fn informational_hosts_reviews_are_shown_but_dont_decide() {
     let Setup { a, repo_id, .. } = connected().await;
     let changes = a.ok("GET", "/v1/code/repos/acme/app/changes", None).await;
     let c5 = changes.as_array().unwrap().iter().find(|c| c["origin"]["number"] == 5).unwrap()["id"].as_str().unwrap().to_string();
@@ -992,12 +993,14 @@ async fn gitea_reviews_are_shown_but_dont_decide() {
             .unwrap();
     };
     assert!(blockers().await.contains(&"needs_approval".to_string()));
-    say("gitea", "lee", code_control::review::Verdict::Approve);
-    say("gitea", "bo", code_control::review::Verdict::RequestChanges);
-    let now = blockers().await;
-    assert!(now.contains(&"needs_approval".to_string()) && !now.contains(&"changes_requested".to_string()), "{now:?}");
-    let shown = a.ok("GET", &format!("/v1/code/changes/{c5}/reviews"), None).await;
-    assert!(shown.as_array().unwrap().iter().any(|r| r["source"] == "gitea" && r["verdict"] == "approve" && r["decides"] == false), "{shown}");
+    for source in ["gitea", "bitbucket-dc"] {
+        say(source, "lee", code_control::review::Verdict::Approve);
+        say(source, "bo", code_control::review::Verdict::RequestChanges);
+        let now = blockers().await;
+        assert!(now.contains(&"needs_approval".to_string()) && !now.contains(&"changes_requested".to_string()), "{source}: {now:?}");
+        let shown = a.ok("GET", &format!("/v1/code/changes/{c5}/reviews"), None).await;
+        assert!(shown.as_array().unwrap().iter().any(|r| r["source"] == source && r["verdict"] == "approve" && r["decides"] == false), "{source}: {shown}");
+    }
     say("gitlab", "lee", code_control::review::Verdict::Approve);
     say("gitlab", "bo", code_control::review::Verdict::RequestChanges);
     let now = blockers().await;

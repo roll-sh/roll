@@ -37,15 +37,25 @@ where a real server could disagree with the documents are listed at the end.
 - **Webhooks.** roll registers one webhook on the repository, so it hears about pushes, pull
   requests, comments and reviews at once.
 - **Who is inside.** A commenter counts as inside only when the server says they can push (see
-  below): their `@roll` commands run, and their approvals and "needs work" decide.
+  below): their `@roll` commands run.
 - **Reviews.** roll's reviews become comments on the pull request's lines (anchored on the line as
   the pull request's effective diff has it: added, removed or context), a comment with their text,
   and roll's account's status on the pull request (approved, needs work, or neither), at the head
   roll reviewed: the server refuses a status for a head that moved. roll resolves and reopens the
-  threads it started. Data Center's approvals, "needs work", line
-  comments and replies come into roll. On each look roll also reads every reviewer's status on
-  the open pull requests where a host verdict still decides, so a status reset by a push (the
-  "reset approvals" setting) stops deciding.
+  threads it started. Data Center's line comments and replies come into roll.
+- **Reviews here are shown, not deciding.** Approvals and "needs work" given on Data Center appear
+  on the change in roll (`decides: false`, marked as being on the host), with a `host_verdict`
+  notice saying so, but they don't count toward `required_approvals` and don't block. Approve or
+  request changes in roll (the dashboard, the API, `roll code`); `@roll` commands from someone who
+  can push, and roll's own verdict going out to the server, work as on every host. Each person's
+  status is read from the pull request record whenever a review event arrives (the event only
+  says to read: its own verdict is never applied) and in reconcile's rotation. The reason: two
+  things decide whether a reviewer's status can be believed, and Atlassian's documents don't say
+  either. Whether finishing a review (`PUT …/pull-requests/{id}/review`) moves the reviewer's
+  `lastReviewedCommit` to the head (then an approval of an older head would read as of the new
+  one), and whether a pull request record's `reviewers` always come whole (a cut list would miss
+  someone's "needs work"). Someone with a licence who checks both on a real server turns deciding
+  on in one place (`review::decides`); they are items 11 and 12 at the end of this page.
 
 ## What it can't do
 

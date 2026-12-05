@@ -89,8 +89,8 @@ host can do it. The table below says what each host can't.
   elsewhere, of the head its event named, else of the head roll last recorded for that person's
   verdict (which errs towards stale), else, for a request for changes, the change's head. One of an
   older head is stale after a push, and an approval roll can't place (first seen by a read, its
-  event lost) decides nothing until an event names its head. On Gitea and Forgejo the host's
-  reviews are shown but don't decide (see the table). roll's account approves only a head
+  event lost) decides nothing until an event names its head. On Gitea and Forgejo, and on
+  Bitbucket Data Center, the host's reviews are shown but don't decide (see the table). roll's account approves only a head
   a roll review approved, and only while it's the change's head: after a push, or when that review
   stops deciding in roll (dismissed, or followed by a request for changes), roll's account takes its
   approval back on the host (GitLab unapproves, Gitea dismisses roll's own review, Bitbucket and
