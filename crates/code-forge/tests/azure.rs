@@ -274,6 +274,17 @@ async fn one_pull_request_reads_in_full() {
     assert!(matches!(c.change(&path(), 43).await, Err(ForgeError::NotFound)));
 }
 
+/// Every reviewer's vote now, read from the pull request itself (a group votes for nobody).
+#[tokio::test]
+async fn reviewers_votes_are_read_from_the_pull_request() {
+    let (m, c) = pat().await;
+    let mut pr = pr_json(31, "active", "aa11");
+    pr["reviewers"] = json!([{ "uniqueName": "Ada@contoso.com", "vote": 10 }, { "uniqueName": "[web]\\Team", "vote": 10, "isContainer": true }, { "uniqueName": "bo@contoso.com", "vote": -10 }]);
+    m.json(&format!("GET {PRS}/31"), 200, pr);
+    let now = c.reviews(&path(), 31).await.unwrap();
+    assert_eq!(now.iter().map(|d| (d.id.as_str(), d.verdict)).collect::<Vec<_>>(), [("vote:ada@contoso.com", Verdict::Approve), ("vote:bo@contoso.com", Verdict::RequestChanges)]);
+}
+
 #[tokio::test]
 async fn pull_requests_open_close_and_take_comments() {
     let (m, c) = pat().await;

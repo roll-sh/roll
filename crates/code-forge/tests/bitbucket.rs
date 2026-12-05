@@ -294,6 +294,22 @@ async fn pull_requests_come_with_full_hashes_and_forks_recognised() {
     assert!(matches!(c.changes(&repo(), Some("yesterday"), PageRequest::default()).await, Err(ForgeError::Invalid(_))));
 }
 
+/// Each participant's verdict now, read from the pull request itself (one per person).
+#[tokio::test]
+async fn participants_verdicts_are_read_from_the_pull_request() {
+    let m = Mock::start().await;
+    let c = m.client(access_token());
+    let mut pr = pull_request(9, "OPEN", "acme/widgets", FULL);
+    pr["participants"] = json!([
+        { "user": { "uuid": "{a}" }, "approved": true, "state": "approved" },
+        { "user": { "uuid": "{b}" }, "approved": false, "state": "changes_requested" },
+        { "user": { "uuid": "{c}" }, "approved": false, "state": null }
+    ]);
+    m.on("GET", "/repositories/acme/widgets/pullrequests/9", 200, pr);
+    let now = c.reviews(&repo(), 9).await.unwrap();
+    assert_eq!(now.iter().map(|d| (d.id.as_str(), d.verdict)).collect::<Vec<_>>(), [("verdict:{a}", Verdict::Approve), ("verdict:{b}", Verdict::RequestChanges)]);
+}
+
 #[tokio::test]
 async fn pull_requests_are_opened_once_declined_and_commented_on() {
     let m = Mock::start().await;

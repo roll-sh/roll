@@ -973,7 +973,7 @@ async fn gitea_reviews_are_shown_but_dont_decide() {
     let c = a.code.change_or_404(&c5).unwrap();
     let say = |source: &str, who: &str, verdict| {
         let reviewer = code_control::review::Reviewer::user(who);
-        a.code
+        let _ = a.code
             .db
             .insert_review(&code_control::review::store::NewReview {
                 id: &format!("rv_{source}_{who}"),
