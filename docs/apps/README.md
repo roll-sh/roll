@@ -1859,13 +1859,16 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     (minted once, shared by them all) has its keys in the folder, that credential is handed over:
     roll apps stops keeping it and revokes it through `link_revocations` once no deployment made
     before then runs, 7 days at most whatever runs (an environment made since, or whose move was
-    refused, gets one minted again at its deploy). Rotating the link
-    (`POST …/links/{kind}/{ref}/rotate`, as the caller) rotates each moved environment's keys in
-    roll secrets, then redeploys; roll apps ends the old credential through roll secrets'
-    `retire_previous_now`, as whoever rotated it, once nothing made before the rotation runs
-    there, and the key's grace ends it otherwise. No hold is open-ended: a day before the end the
-    environment says which deployment will lose its credential (`credentials_ending`). A rotation
-    roll secrets makes on its own (scheduled, a person's) keeps its grace.
+    refused, gets one minted again at its deploy). That revocation has no deadline: a held or
+    frozen environment never loses it. Rotating the link (`POST …/links/{kind}/{ref}/rotate`, as
+    the caller) checks every moved environment first (refused anywhere, nothing rotates; 409 while
+    another service's folder shares the credential), rotates each one's keys in roll secrets, then
+    redeploys; roll apps ends the old credential through roll secrets' `retire_previous_now`, as
+    whoever rotated it, once nothing made before the rotation runs there, and the key's 7-day
+    grace ends it otherwise: a day before, the environment says which deployment will lose its
+    credential (`credentials_ending`). A rotation roll secrets makes on its own (scheduled, a
+    person's) keeps its grace. A search link's `indices` or `access` don't change once its keys are
+    in a folder (409: unlink and link again).
     `rolld/tests/secrets.rs::a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_productions`.
 - Reference variables (Railway's): a variable's value may hold `${{ VAR }}` (another of the
   environment's variables as it resolves: roll's, a link's, a secret, its own) or `${{ api.VAR }}`

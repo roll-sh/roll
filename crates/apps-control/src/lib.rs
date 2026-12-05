@@ -5069,13 +5069,18 @@ impl Apps {
         // (setting its prefix again never makes another), unless it's narrowed otherwise now:
         // then a new key with the new options replaces it, and the old one is revoked.
         let (sid, r) = (service.to_string(), r#ref.to_string());
-        let (had, had_opts) = self
+        let (had, had_opts, in_folders) = self
             .db(move |s| {
                 let m = s.links_minted(&sid)?.into_iter().find(|(k, rr, _, _)| *k == kind && *rr == r).and_then(|(_, _, _, m)| m);
-                let o = s.link_options(&sid)?.remove(&(kind.as_str().to_string(), r));
-                Ok((m, o))
+                let o = s.link_options(&sid)?.remove(&(kind.as_str().to_string(), r.clone()));
+                Ok((m, o, s.link_keys_anywhere(&sid, kind, &r)? || s.links_handed_over(&sid)?.contains(&(kind, r))))
             })
             .await?;
+        // Its keys in roll secrets carry the options they were issued with, and nothing reissues
+        // them: narrowing it here would answer what didn't happen.
+        if in_folders && had_opts.as_deref().is_some_and(|o| o != opts_text) {
+            return Err(Error::Conflict(format!("{} {ref}'s keys are in the service's roll secrets folders, issued with its current indices and access: to change them, unlink it and link it again", kind.as_str())));
+        }
         if let Some(old) = had.as_ref().filter(|_| had_opts.as_deref().unwrap_or("{}") != opts_text) {
             let new = self.deps.resources.link(kind, r#ref, service, &options).await.map_err(|e| Error::BadRequest(e.to_string()))?.ok_or_else(|| Error::BadRequest(format!("{} made no credential for the link", kind.as_str())))?;
             let (sid, r, was, n, o) = (service.to_string(), r#ref.to_string(), old.kept.clone(), new.clone(), opts_text.clone());
@@ -5198,10 +5203,15 @@ impl Apps {
         let options: integrations::LinkOptions = self.db(move |s| s.link_options(&sid)).await?.remove(&(kind.as_str().to_string(), r#ref.to_string())).and_then(|o| serde_json::from_str(&o).ok()).unwrap_or_default();
         let Some(m) = self.deps.resources.link(kind, r#ref, &svc.id, &options).await? else { return Ok(None) };
         let (sid, r, mm) = (svc.id.clone(), r#ref.to_string(), m.clone());
-        if self.db(move |s| s.remint_link(&sid, kind, &r, &mm)).await? {
-            return Ok(Some(m));
+        match self.db(move |s| s.remint_link(&sid, kind, &r, &mm)).await {
+            Ok(true) => return Ok(Some(m)),
+            // Not kept, nor another's: what was just made goes again.
+            Err(e) => {
+                self.revoke_link(&svc.id, kind, r#ref, &m.kept).await;
+                return Err(e.into());
+            }
+            Ok(false) => self.revoke_link(&svc.id, kind, r#ref, &m.kept).await,
         }
-        self.revoke_link(&svc.id, kind, r#ref, &m.kept).await;
         let (sid, r) = (svc.id.clone(), r#ref.to_string());
         Ok(self.db(move |s| s.links_minted(&sid)).await?.into_iter().find(|(k, rr, _, _)| *k == kind && *rr == r).and_then(|(_, _, _, m)| m))
     }

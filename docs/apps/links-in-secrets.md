@@ -143,15 +143,24 @@ test. The managed kinds and B's use came next (below).
 - **The shared credential is handed over, not rotated.** Once every environment that uses the
   link (standard, without data of its own) has its keys in the folder (written, no request open),
   `Store::retire_link_minted` drops the link's own credential and records it in
-  `link_revocations` in one write. Its window ends at the last change of the link's `link_keys`
-  (deploys made after it read their keys from the folder), so a deploy that hands it over isn't
-  counted as holding it. It's revoked once nothing made in that window runs, and at the
-  `deadline` (7 days) whatever runs. An environment made since, or one whose move was refused,
+  `link_revocations` in one write. Each environment's window ends at its own `link_keys` change
+  (`windows`: its deploys made after that read their keys from the folder, so they don't hold it
+  and aren't warned about), and a deploy that hands it over isn't counted. An environment with
+  data of its own counts up to the last of them: switching to `data: "branch"` doesn't redeploy,
+  so what it ran with may still run. It's revoked once nothing made in those windows runs, with
+  no deadline: roll apps knows what holds it, so a held or frozen environment never loses it. An
+  environment made since, or one whose move was refused,
   gets the link's own credential minted again at its deploy (`links.handed_over` says which links
   make none until then); it's handed over again once that environment's keys are in.
-- **Rotation.** `POST …/links/{kind}/{ref}/rotate` rotates each moved environment's keys in roll
-  secrets first, as the caller (one key: those sharing its credential rotate with it), then
-  redeploys. Refused there, nothing else changes (403). Each rotated environment gets a
+- **Rotation.** `POST …/links/{kind}/{ref}/rotate` checks every moved environment before it
+  rotates any: the keys are there (409), the caller may write them (403), and no other service's
+  folder there holds the same link with the same options (409: roll secrets shares one credential
+  between them, so rotating it would end theirs under their running deployments; until roll
+  secrets keeps a credential per folder, unlink it from all but one service). Then the link's own
+  credential, where an environment still runs with it, then roll secrets rotates each moved
+  environment's keys as the caller (one key: those sharing its credential rotate with it), then
+  it redeploys. One roll secrets fails past the checks leaves the rest rotated, redeployed and
+  audited, and the answer (409) names it. Each rotated environment gets a
   `link_revocations` row whose kept value is a `Retire` (environment, key, previous version, who
   rotated it as roll secrets names a maker) instead of a credential's handles. `revoke_pass`
   checks only that environment's deployments for it, then calls `retire_previous_now` as that
@@ -171,8 +180,12 @@ test. The managed kinds and B's use came next (below).
   resource is deleted still resolves its stored value: roll secrets revokes what it issued when
   the key is deleted (unlink, the service's delete).
 - **Saying it.** An environment's view lists `credentials_ending`: each deployment (or an instance
-  or template, no deployment named) still holding a credential whose deadline is within a day,
-  with the time. The dashboard shows it among the environment's conditions, with Redeploy.
-- **Not done.** Changing a moved search link's options (`indices`, `access`) doesn't rewrite the
-  folder's keys: unlink and link it again. Moving a service to another owner leaves the managed
-  keys in the old project's folders, as #1899 leaves the live ones.
+  or template, no deployment named) still holding a rotated credential whose grace ends within a
+  day, with the time. The dashboard shows it among the environment's conditions, with Redeploy.
+- **Options.** Changing a search link's `indices` or `access` once its keys are in a folder (or its
+  credential was handed over) is a 409: the keys keep the options they were issued with, and
+  nothing reissues them. Unlink it and link it again.
+- **Not done.** Moving a service to another owner leaves the managed keys in the old project's
+  folders, as #1899 leaves the live ones. Two services linking one resource with the same options
+  share one credential in an environment (roll secrets shares by kind, ref, credential and
+  options, not by folder): rotation refuses it (above) until roll secrets keeps one per folder.

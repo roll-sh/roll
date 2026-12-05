@@ -2532,8 +2532,8 @@ pub struct Environment {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub challenge_until: Option<i64>,
     /// Link credentials its running deployments still hold that end within a day, whatever still
-    /// runs with them (docs/apps/links-in-secrets.md): a link's old shared one, or one roll
-    /// secrets rotated, whose grace is ending. A redeploy picks up the new one.
+    /// runs with them (docs/apps/links-in-secrets.md): one roll secrets rotated, whose grace is
+    /// ending. A redeploy picks up the new one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub credentials_ending: Vec<CredentialEnding>,
     /// A person holds its deploys (`PUT … {held: true}`): pushes, hooks and tag moves build to

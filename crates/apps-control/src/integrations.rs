@@ -256,6 +256,12 @@ pub trait SecretSource: Send + Sync {
         anyhow::bail!("roll secrets isn't on this node")
     }
 
+    /// Whether `who` may rotate the managed link key `key` in `service`'s folder of `env`, asked
+    /// before any of a link's environments rotates: an error says why not.
+    async fn may_rotate_key(&self, _who: Asker<'_>, _project: &str, _env: &str, _service: &str, _key: &str) -> anyhow::Result<()> {
+        anyhow::bail!("roll secrets isn't on this node")
+    }
+
     /// End `key`'s previous `version`'s credential in `service`'s folder of `env` now, before its
     /// grace (roll secrets' `retire_previous_now`), as `by`, who rotated it: once nothing that may
     /// hold it runs. Whether it's revoked (false: roll secrets' sweeper retries).

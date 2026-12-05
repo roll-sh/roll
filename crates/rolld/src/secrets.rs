@@ -2815,6 +2815,14 @@ impl apps_control::integrations::SecretSource for ForApps {
         .await?
     }
 
+    /// The check [`Self::rotate_key`]'s rotation makes first (write on the key), without rotating.
+    async fn may_rotate_key(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, key: &str) -> anyhow::Result<()> {
+        let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
+        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let folder = apps_control::model::service_folder(service);
+        caller.need(roll_secrets::Action::Write, &roll_secrets::Scope::at(project, env, &folder).key(key)).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
     /// roll secrets' `retire_previous_now` in the service's folder, as `by`.
     async fn retire_previous(&self, project: &str, env: &str, service: &str, key: &str, version: i64, by: &str) -> anyhow::Result<bool> {
         let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;

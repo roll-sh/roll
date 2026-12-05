@@ -1032,7 +1032,7 @@ export interface Environment extends EnvironmentSummary {
   base_updated?: string[];
   /** Paused: nothing runs, wakes, deploys or is scheduled. Absent: not paused. */
   paused?: boolean;
-  /** Link credentials its running deployments still hold that are revoked within a day whatever runs: a link's old shared one, or one roll secrets rotated, whose grace is ending (docs/apps/links-in-secrets.md). A redeploy picks up the new one. Absent: none. */
+  /** Link credentials its running deployments still hold that are revoked within a day whatever runs: one roll secrets rotated, whose 7-day grace is ending (docs/apps/links-in-secrets.md). A redeploy picks up the new one. Absent: none. */
   credentials_ending?: CredentialEnding[];
   /** Deploys are held after this rollback: pushes, hooks and tag moves aren't put live until a person deploys or resumes them. */
   held_after?: string;

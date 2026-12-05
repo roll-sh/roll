@@ -1576,6 +1576,16 @@ async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_
         assert!(began.elapsed() < Duration::from_secs(60), "the shared key is revoked once nothing holds it");
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    // Rotating the link rotates production's key in roll secrets; the previous one is retired once
+    // nothing that may hold it runs (nothing does here).
+    let rot = r.post(&format!("/v1/apps/services/{web}/links/bucket/assets/rotate"), json!({})).await;
+    let rotated_key = key_of(&values("production").await);
+    assert!(rotated_key.0 != production_key.0 && puts(rotated_key).await, "the new key works: {rot}");
+    let began = Instant::now();
+    while puts(production_key.clone()).await {
+        assert!(began.elapsed() < Duration::from_secs(60), "the previous key is retired");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     // Another service's reference never reads them: a link's keys aren't web's own variables.
     let worker = r.post("/v1/apps/services", json!({ "project": project, "name": "worker", "source": { "kind": "upload" } })).await["id"].as_str().unwrap().to_string();
     let worker_env = format!("/v1/apps/services/{worker}/environments/production");
@@ -1704,10 +1714,29 @@ async fn shared_key_waits_for_its_instances<F: std::future::Future<Output = bool
     // Two revocation passes (every ten seconds): the running deployment still holds it.
     tokio::time::sleep(Duration::from_secs(21)).await;
     assert!(puts(shared.clone()).await, "kept while the deployment made with it runs");
-    live(r.post(&format!("{env}/deploys"), json!({})).await["id"].as_str().unwrap().to_string()).await;
+    let from_folder = r.post(&format!("{env}/deploys"), json!({})).await["id"].as_str().unwrap().to_string();
+    live(from_folder.clone()).await;
     let began = Instant::now();
     while puts(shared.clone()).await {
         assert!(began.elapsed() < Duration::from_secs(120), "revoked once the old deployment is gone");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // Rotating the link: roll secrets rotates box's key and box is redeployed with the new one;
+    // the previous one is retired only once the deployment that ran with it has no instance left.
+    let key = |v: &Value| (v["AWS_ACCESS_KEY_ID"].as_str().unwrap().to_string(), v["AWS_SECRET_ACCESS_KEY"].as_str().unwrap().to_string());
+    let previous = key(&r.get(&format!("{env}/variables/values")).await);
+    let rot = r.post(&format!("/v1/apps/services/{id}/links/bucket/assets/rotate"), json!({})).await;
+    let rotated = key(&r.get(&format!("{env}/variables/values")).await);
+    assert!(rotated.0 != previous.0 && puts(rotated).await, "the new key works: {rot}");
+    let began = Instant::now();
+    loop {
+        let works = puts(previous.clone()).await;
+        let running = r.get(&env).await["instances"].as_array().unwrap().iter().any(|i| i["deployment"] == from_folder.as_str());
+        if !works {
+            assert!(!running, "retired while {from_folder} still had an instance");
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(120), "the previous key is retired once its deployment is gone");
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{id}"), None).await;
