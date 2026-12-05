@@ -56,7 +56,7 @@ export function TransitKeys() {
       }
     >
       <p className="mb-2 text-[11.5px] text-muted">
-        Encryption as a service: apps send data to <span className="font-mono">POST /v1/secrets/projects/{project.id}/transit/NAME/encrypt</span> and keep the ciphertext; decrypting is a reveal, audited.
+        Encryption as a service: apps send data to <span className="font-mono break-all">POST /v1/secrets/projects/{project.id}/transit/NAME/encrypt</span> and keep the ciphertext; decrypting is a reveal, audited.
         The key never leaves roll. It also signs (<span className="font-mono">…/sign</span>, Ed25519: services check with its public key) and makes HMACs for lookups over encrypted fields (<span className="font-mono">…/hmac</span>). Rotate to start a new version; older ciphertexts keep opening until you retire them.
       </p>
       <ErrorNote error={error ?? list.error} onDismiss={error ? () => setError(null) : undefined} className="mb-2" />

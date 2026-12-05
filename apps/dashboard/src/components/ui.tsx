@@ -262,6 +262,8 @@ export function Offline() {
 /** Stat tiles in a hairline grid. Numbers are Geist Mono. */
 /** A figure that's a word ("scaled to zero", "active"), not a number or an id: set in the UI face. */
 const isWord = (v: ReactNode) => typeof v === "string" && /\p{L}{3}/u.test(v) && !/\d/.test(v);
+/** An address ("127.0.0.1:48211", "*.search.roll.sh"): smaller on a phone, so its port isn't broken onto a line of its own. */
+const isAddress = (v: ReactNode) => typeof v === "string" && /[:/*]/.test(v) && v.length > 10;
 
 export function Stats({
   items,
@@ -279,7 +281,12 @@ export function Stats({
           <p className="text-[12px] text-subtle">{s.label}</p>
           {/* On a phone two figures share a row: a word value ("scaled to zero") and the sub-line wrap
               rather than cut off. */}
-          <p className={`mt-2 text-lg leading-tight font-semibold tracking-[-0.03em] break-words sm:truncate sm:text-xl ${isWord(s.value) ? "" : "font-mono tabular-nums"}`}>{s.value}</p>
+          <p
+            title={typeof s.value === "string" ? s.value : undefined}
+            className={`mt-2 leading-tight font-semibold tracking-[-0.03em] break-words sm:truncate sm:text-xl ${isAddress(s.value) ? "text-[13px] break-all" : "text-lg"} ${isWord(s.value) ? "" : "font-mono tabular-nums"}`}
+          >
+            {s.value}
+          </p>
           <div className={`mt-1 text-[12px] leading-snug sm:truncate ${s.tone === "ok" ? "text-ok" : "text-muted"}`}>{s.hint ?? " "}</div>
         </div>
       ))}
