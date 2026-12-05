@@ -261,4 +261,44 @@ Not done yet:
 
 ## Measured
 
-MEASURED
+On ai-server, 2026-12-05 around 11:00: 36 cores shared with other tenants, load 49–74 during the
+runs. Docker 29.9 with runc (no gVisor), overlayfs on ext4, debug build. Method:
+`cargo test -p code-preview --test docker measure_cold_and_warm -- --ignored --nocapture`
+(`MEASURE_ROUNDS=10`) and `measure_a_node_build`. Both arms run hardened single-use containers;
+they differ in the workspace:
+
+- **cold**: `fresh = true`, the tree copied into the container, nothing kept.
+- **warm**: over the blessed state, with the changeset's delta written into the run's own layer.
+  The first warm run makes the state and isn't counted.
+
+**A check that prints one line** (`echo hi`, a repo of 200 small files, each run on a new
+changeset that changes one file; the arms take turns):
+
+| | cold: median (min–max) | warm: median (min–max) |
+|---|---|---|
+| first output (n = 10 each) | 1253 ms (554–1684) | 1003 ms (491–1482) |
+| 20 checks on 20 changes against one main (n = 2 blocks each) | 20.6 s (17.3–20.6) | 21.2 s (21.2–21.2) |
+| 20 landings, each checked at the landing stage (warm ones promoted; n = 2 each) | 19.8 s (15.5–19.8) | 23.8 s (21.8–23.8) |
+| preparing: everything before the container starts (n = 90 cold, 91 warm) | 308 ms (216–962) | 268 ms (174–4430) |
+
+For a check with nothing to build, warm is no faster than cold, and its landings are a little
+slower: a promotion (a listing, a merged view, a fixup layer) runs beside the next landing's check.
+Both arms pay what a container of its own costs, measured step by step through the Engine API at
+the same load: create 63–89 ms, start 275–315 ms (about 100 ms of it the checks' bridge network;
+205 ms with no network), and the job's end and teardown. That is far from the 105 ms of the
+shared runners this replaced, whose jobs were an `exec` into a running container. Making
+containers and volumes ahead of time would take the create (about 80 ms) and the volumes (a few
+milliseconds; the mount happens at start) off the critical path; the start stays, since a
+container started ahead of its job is a shared runner again.
+
+**A realistic build**: `npm install` of express, lodash and typescript, then a script that needs
+them, in `node:22-bookworm-slim`, on 8 successive landings, each checked cold and warm in turn
+(warm ones promoted, so `node_modules` and npm's cache carry over):
+
+| | median (min–max) |
+|---|---|
+| cold (n = 8) | 7.3 s (6.3–7.7) |
+| warm, after the first (n = 7) | 2.3 s (1.8–2.4) |
+
+The first warm run builds everything, as a cold one does (9.5 s here). Load moves times by 2–4×
+between runs on this machine: compare the arms within one run.
