@@ -46,16 +46,22 @@ served under a sub-path such as `https://example.com/git`. roll speaks to the AP
   reviews at the pull request's next event and at each reconcile, so a dismissed approval stops
   deciding in roll within a reconcile at most. It reads every page at the instance's own page size
   (`max_response_items` from `GET /api/v1/settings/api`, at most 50; `[api] MAX_RESPONSE_ITEMS`
-  caps any larger `limit`), as many pages as `X-Total-Count` says. That count is every review row
-  of the pull request, of every kind, others' pending reviews included, which the pages leave out:
-  a page can be short, but never longer than the page size. Pages are read last first, so a review
-  deleted during the read moves one already read onto the next page (read twice, counted once),
-  never one past the read. A read that can't be whole (no count or page size from the instance, a
-  page longer than the page size, or more than 40 pages, which anyone who can read the repository
-  can cause) isn't used in part: the pull request's verdicts from Gitea stop deciding in roll, a
-  `host_verdict` notice on the change says why, and the read is tried again with backoff; the next
-  whole read puts them back and takes the notice away. Taking roll's approval back fails there
-  too, and is shown until it's done.
+  caps any larger `limit`), as many pages as `X-Total-Count` says, last page first. Other people
+  can change the list while roll reads it (on Forgejo a pending review that's submitted appears
+  among older ones, since it keeps its creation time), so a read counts only if it shows no sign
+  that the list moved: no review read twice, none changed since just before the read began (its
+  `updated_at`), the count the same after the last page, and no page longer than the page size.
+  Anything else, including a page that couldn't be read, is a read that isn't whole. A pull
+  request whose reviews keep changing reads that way until it's quiet for the few seconds a read
+  takes, and is read again with backoff.
+- **What a maintainer sees when the reviews can't be read whole.** The pull request's approvals
+  from Gitea stop counting in roll (unknown counts as not approved), while the change requests
+  roll last read keep counting, and the change shows a `host_verdict` notice that says why. The
+  next whole read puts the approvals back and takes the notice away. A pull request with more
+  reviews than roll reads (more than 40 pages; anyone who can read the repository can add them)
+  stays that way: it's read again at its next review and at each reconcile, not retried in a loop.
+  Approving in roll counts either way. Taking roll's own approval back can't be done there
+  either, and is shown until it's done.
 - **No resolving conversations over the API.** roll's line comments are reviews holding one comment
   each (a reply is another on the same lines, which the host shows as the same conversation), but
   resolving one is only in the web UI, so a thread resolved in roll stays open here. The hook's

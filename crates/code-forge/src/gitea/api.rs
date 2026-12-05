@@ -288,4 +288,8 @@ pub(super) struct Review {
     pub commit_id: Option<String>,
     #[serde(default, deserialize_with = "nullable")]
     pub body: String,
+    /// When the row last changed (`UpdatedUnix`): set on creating it and on submitting a pending
+    /// review.
+    #[serde(default)]
+    pub updated_at: Option<String>,
 }

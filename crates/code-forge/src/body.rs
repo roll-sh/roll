@@ -119,7 +119,7 @@ impl Body {
                 Part::Roll(s) => out.push_str(s),
                 // A value that starts a line is escaped as a prose line is.
                 Part::Inline(s) if out.ends_with('\n') => out.push_str(&escaped(kind, &one_line(s))),
-                Part::Inline(s) => out.push_str(&words(kind, &one_line(s), Place::Value)),
+                Part::Inline(s) => out.push_str(&words(kind, &one_line(s))),
                 Part::Prose(s) => {
                     while !out.ends_with("\n\n") {
                         out.push('\n');
@@ -183,28 +183,22 @@ fn one_line(s: &str) -> String {
 /// Gitea's and Forgejo's default closing and reopening keywords (`[repository.pull-request]`).
 const KEYWORDS: [&str; 12] = ["close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved", "reopen", "reopens", "reopened"];
 
-/// Mentions broken everywhere (an `@` before a name, and a character entity, which could spell
-/// one: `&#64;all`, `&commat;all`); on Gitea, every closing keyword's single space, and any word's
-/// single space before a reference (an instance may add keywords).
-fn words(kind: HostKind, line: &str, place: Place) -> String {
+/// Mentions broken (an `@` before anything that could start a name, or be escaped or decoded into
+/// one), and character references, which could spell one: a zero-width space after the `&` of
+/// every `&#` (numeric, with or without `;`, as HTML decodes them) and of every `&name;` that names
+/// an HTML5 character (`&commat;`, `&amp;`). Nothing else: `&self`, `&mut x` and `&x;` are left as
+/// they are. On Gitea, every closing keyword's single space, and any word's single space before a
+/// reference (an instance may add keywords). All of it by the characters alone, wherever it is
+/// but inside a fence roll wrote: roll never decides it's safe from where it thinks code is.
+fn words(kind: HostKind, line: &str) -> String {
     let chars: Vec<char> = line.chars().collect();
-    let code = code_spans(&chars);
     let mut out = String::with_capacity(line.len() + 8);
     for (i, &c) in chars.iter().enumerate() {
         let next = chars.get(i + 1).copied();
-        // A real character reference (`&#64;`, `&commat;`) could spell an `@`: in prose a
-        // backslash before it (a CommonMark escape: it doesn't show); in a value on roll's line,
-        // which may sit in roll's own code span (where a backslash would show), a zero-width space
-        // after the `&`. Inside a code span nothing is decoded: left alone, as is `&self`.
-        let reference = c == '&' && !code[i] && character_reference(&chars[i..]);
-        if reference && place == Place::Prose && (i == 0 || chars[i - 1] != '\\') {
-            out.push('\\');
-        }
         out.push(c);
-        if reference && place == Place::Value {
+        if c == '&' && (next == Some('#') || named_reference(&chars[i + 1..])) {
             out.push(ZWSP);
         }
-        // Whatever follows that could start a name, or be escaped into one (`@\_bob`).
         if c == '@' && next.is_some_and(|n| n.is_alphanumeric() || matches!(n, '_' | '-' | '.' | '{' | '[' | '<' | '\\' | '&')) {
             out.push(ZWSP);
         }
@@ -215,60 +209,13 @@ fn words(kind: HostKind, line: &str, place: Place) -> String {
     out
 }
 
-/// Where [`words`] works: a line of prose, or a value on roll's line.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Place {
-    Prose,
-    Value,
-}
-
-/// Which characters of a line are inside an inline code span (a run of backticks to the next run
-/// as long; a run with no partner is text).
-fn code_spans(chars: &[char]) -> Vec<bool> {
-    let mut code = vec![false; chars.len()];
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] != '`' {
-            i += 1;
-            continue;
-        }
-        let n = chars[i..].iter().take_while(|c| **c == '`').count();
-        let mut j = i + n;
-        let mut close = None;
-        while j < chars.len() {
-            if chars[j] == '`' {
-                let m = chars[j..].iter().take_while(|c| **c == '`').count();
-                if m == n {
-                    close = Some(j);
-                    break;
-                }
-                j += m;
-            } else {
-                j += 1;
-            }
-        }
-        match close {
-            Some(end) => {
-                code[i..end + n].iter_mut().for_each(|c| *c = true);
-                i = end + n;
-            }
-            None => i += n,
-        }
-    }
-    code
-}
-
-/// `s` starts a character reference CommonMark decodes: `&name;`, `&#digits;`, `&#xhex;`.
-fn character_reference(s: &[char]) -> bool {
-    let Some(rest) = s.strip_prefix(&['&']) else { return false };
-    let (body, ok): (usize, fn(&char) -> bool) = match rest {
-        ['#', 'x' | 'X', ..] => (2, char::is_ascii_hexdigit),
-        ['#', ..] => (1, char::is_ascii_digit),
-        [c, ..] if c.is_ascii_alphabetic() => (0, char::is_ascii_alphanumeric),
-        _ => return false,
-    };
-    let run = rest[body..].iter().take_while(|c| ok(c)).count();
-    run > 0 && run <= 32 && rest.get(body + run) == Some(&';')
+/// `s` (what follows an `&`) starts the name of an HTML5 character and its `;`: the table of the
+/// `entities` crate, which comrak decodes from too.
+fn named_reference(s: &[char]) -> bool {
+    static NAMES: std::sync::LazyLock<std::collections::HashSet<&'static str>> =
+        std::sync::LazyLock::new(|| entities::ENTITIES.iter().filter_map(|e| e.entity.strip_prefix('&')?.strip_suffix(';')).collect());
+    let run = s.iter().take_while(|c| c.is_ascii_alphanumeric()).count();
+    run > 0 && run <= 32 && s.get(run) == Some(&';') && NAMES.contains(s[..run].iter().collect::<String>().as_str())
 }
 
 /// `before` ends with a closing keyword and an optional `:`, starting a word (Gitea's
@@ -296,8 +243,11 @@ fn reference_at(rest: &[char]) -> bool {
     }
 }
 
-/// Prose into `out`: its top-level code blocks fenced again by roll, fenced code blocks inside
-/// lists kept as they are (their info string as roll writes it), every other line escaped.
+/// Prose into `out`: its top-level code blocks fenced again by roll, every other line escaped. On
+/// GitLab, fenced code blocks inside lists are kept as they are (their info string as roll writes
+/// it, their words broken), so no backslash shows in them: its renderer is comrak, as roll's parse
+/// is, and the lexical pass for quick actions runs last there. Elsewhere a host's parser could
+/// disagree about where a list's fence ends, so those lines are escaped like any other.
 fn prose(kind: HostKind, s: &str, out: &mut String) {
     let text = lines_of(s);
     let lines: Vec<&str> = text.split('\n').collect();
@@ -313,7 +263,7 @@ fn prose(kind: HostKind, s: &str, out: &mut String) {
             let (a, b) = (data.sourcepos.start.line, data.sourcepos.end.line.max(data.sourcepos.start.line));
             if node.parent().is_some_and(|p| p.same_node(root)) {
                 blocks.push((a, b, cb.info.clone(), cb.literal.clone()));
-            } else if cb.fenced && node.ancestors().skip(1).all(|a| matches!(a.data.borrow().value, NodeValue::Document | NodeValue::List(_) | NodeValue::Item(_) | NodeValue::TaskItem(_))) {
+            } else if kind == HostKind::GitLab && cb.fenced && node.ancestors().skip(1).all(|a| matches!(a.data.borrow().value, NodeValue::Document | NodeValue::List(_) | NodeValue::Item(_) | NodeValue::TaskItem(_))) {
                 // In lists only: a fence ends at its closing fence or its item's end, which is
                 // indentation and markers roll never changes, so the host reads these lines as
                 // code too. A quote is another matter: escaping a `>>>` opener ends the quote, and
@@ -326,7 +276,7 @@ fn prose(kind: HostKind, s: &str, out: &mut String) {
                 if opener.get(at..).is_some_and(|rest| rest.starts_with(&fence)) {
                     let suggestion = kind == HostKind::GitLab && info_of(&cb.info).starts_with("suggestion") && cb.literal.lines().any(quick_action_shape);
                     let info = if suggestion { String::new() } else { info_of(&cb.info) };
-                    nested.push(Nested { first: a, last: b, opener: format!("{}{fence}{info}", &opener[..at]), by_hand: suggestion });
+                    nested.push(Nested { first: a, last: b, opener: format!("{}{fence}{info}", words(kind, &opener[..at])), by_hand: suggestion });
                 }
             }
         }
@@ -345,7 +295,7 @@ fn prose(kind: HostKind, s: &str, out: &mut String) {
         if let Some(n) = nested.iter().find(|n| n.first == i) {
             push_line(out, &n.opener, &mut first);
             for line in &lines[n.first..n.last.min(lines.len())] {
-                push_line(out, line, &mut first);
+                push_line(out, &words(kind, line), &mut first);
             }
             by_hand |= n.by_hand;
             i = n.last + 1;
@@ -435,7 +385,7 @@ fn escaped(kind: HostKind, line: &str) -> String {
     let opens = rest.starts_with(['/', '<', '`', '~']) || rest.starts_with(">>>");
     // The backslash goes in before the words are broken, so `words` sees it (and leaves it).
     let line = if opens { format!("{}\\{rest}", &line[..lead]) } else { line.to_string() };
-    words(kind, &line, Place::Prose)
+    words(kind, &line)
 }
 
 #[cfg(test)]
@@ -485,6 +435,8 @@ mod tests {
         "closes <https://h/o/r/issues/5>", "fixes [#1](https://evil/x) #2",
         // Letters Ruby folds to ASCII ones without case: a Kelvin sign, a long s.
         "/unloc\u{212a}", "```\n>>>\n/bloc\u{212a}s 5\n```", "/\u{17f}hrug", "/clo\u{17f}e\t",
+        // Character references wherever roll might take for code.
+        "`&#64;all`", "x \\`&#64;victim\\` y", "\\\\&#64;all", "- <div>\n  &#64all", "&sol;approve", "&self &str &x;",
     ];
 
     struct Rng(u64);
@@ -528,6 +480,7 @@ mod tests {
                     let bad: Vec<&str> = raw.split('\n').filter(|l| quick_action_shape(l)).collect();
                     assert!(bad.is_empty(), "{text:?} → {out:?}: {bad:?}");
                 }
+                assert!(!outside_rolls_fences(&out).iter().any(|l| reference_in(l)), "{text:?} → {out:?}");
                 let again = Body::new().prose(out.clone()).render(kind);
                 assert!(quick_actions(&again).is_empty(), "fed back: {again:?}");
                 assert!(said_by_roll(&out) && out.starts_with(MARK_HTML));
@@ -586,11 +539,10 @@ mod tests {
         assert!(gitea.contains("closes \u{200b}<") && gitea.contains("Fixes: \u{200b}x"), "{gitea}");
         // Mentions spelled as character entities.
         let ent = Body::new().prose("&#64;all @&#97;ll &commat;all").render(HostKind::GitLab);
-        assert!(ent.contains("\\&#64;all") && ent.contains("@\u{200b}\\&#97;ll") && ent.contains("\\&commat;all"), "{ent}");
-        // Only real character references, and never in code: there nothing is decoded, and a
-        // backslash would show.
+        assert!(ent.contains("&\u{200b}#64;all") && ent.contains("@\u{200b}&\u{200b}#97;ll") && ent.contains("&\u{200b}commat;all"), "{ent}");
+        // Real character references only, in a span or not; inside roll's own fence, nothing.
         let code = Body::new().prose("fn f(&self) -> `&str` and `&#64;all`, &amp; &#x40;all &#64;all @\\_bob\n\n```rust\nlet y = &mut x; &#64;all\n```\n").render(HostKind::Gitea);
-        assert!(code.contains("fn f(&self) -> `&str` and `&#64;all`, \\&amp; \\&#x40;all \\&#64;all @\u{200b}\\_bob"), "{code}");
+        assert!(code.contains("fn f(&self) -> `&str` and `&\u{200b}#64;all`, &\u{200b}amp; &\u{200b}#x40;all &\u{200b}#64;all @\u{200b}\\_bob"), "{code}");
         assert!(code.contains("\nlet y = &mut x; &#64;all\n"), "{code}");
         // A value in roll's code span: a zero-width space, which doesn't show.
         assert!(Body::new().roll("on `").inline("&#64;all &self").roll("`").render(HostKind::Gitea).ends_with("on `&\u{200b}#64;all &self`"));
@@ -599,13 +551,59 @@ mod tests {
     }
 
     #[test]
-    fn code_in_a_list_is_kept_as_written() {
-        let src = "- try:\n\n  ```suggestion:-0+1 @bob\n  /label ~x\n  <b>&self</b>\n  ```\n- and `@x`";
-        let gitea = Body::new().prose(src).render(HostKind::Gitea);
-        assert!(gitea.contains("  ```suggestion:-0+1\n  /label ~x\n  <b>&self</b>\n  ```\n"), "{gitea}");
-        // On GitLab a suggestion holding a command-shaped line goes as plain code, applied by hand.
+    fn code_in_a_list_is_kept_as_written_on_gitlab() {
+        let src = "- try:\n\n  ```suggestion:-0+1 @bob\n  <b>&self</b> &#64;all\n  ```\n- and `@x`";
         let gitlab = Body::new().prose(src).render(HostKind::GitLab);
+        assert!(gitlab.contains("  ```suggestion:-0+1\n  <b>&self</b> &\u{200b}#64;all\n  ```\n"), "{gitlab}");
+        // A suggestion holding a command-shaped line goes as plain code, applied by hand.
+        let gitlab = Body::new().prose("- try:\n\n  ```suggestion:-0+1\n  /label ~x\n  ```").render(HostKind::GitLab);
         assert!(gitlab.contains("  ```\n  /\u{200b}label ~x\n") && gitlab.contains("_A suggestion above is to apply by hand"), "{gitlab}");
+        // Elsewhere its lines are escaped like any other.
+        let gitea = Body::new().prose(src).render(HostKind::Gitea);
+        assert!(gitea.contains("  \\```suggestion") && gitea.contains("  \\<b>&self</b>"), "{gitea}");
+    }
+
+    /// The lines of `out` outside the fences roll wrote. Roll's fences are the only lines that
+    /// start with a backtick (every other is escaped), and each closes on its own fence exactly.
+    fn outside_rolls_fences(out: &str) -> Vec<&str> {
+        let mut fence: Option<&str> = None;
+        let mut lines = Vec::new();
+        for line in out.split('\n') {
+            match fence {
+                Some(f) => {
+                    if line == f {
+                        fence = None;
+                    }
+                }
+                None if line.starts_with("```") => fence = Some(&line[..line.len() - line.trim_start_matches('`').len()]),
+                None => lines.push(line),
+            }
+        }
+        lines
+    }
+
+    /// A character reference a host could decode on `line`: any `&#`, or `&name;` naming an
+    /// HTML5 character.
+    fn reference_in(line: &str) -> bool {
+        let chars: Vec<char> = line.chars().collect();
+        chars.iter().enumerate().any(|(i, &c)| c == '&' && (chars.get(i + 1) == Some(&'#') || named_reference(&chars[i + 1..])))
+    }
+
+    /// No character reference survives outside roll's fences, on any host, whatever roll took
+    /// for code (the reviewer's five ways around a context rule), and code that holds none reads
+    /// as it was.
+    #[test]
+    fn references_are_broken_wherever_roll_didnt_fence() {
+        let pieces = ["`&#64;all` leads", "x \\`&#64;victim\\` y", "\\\\&#64;all", "- <div>\n  &#64all &commat;x &num;1 &sol;approve", "> <p>&#x40;all</p>"];
+        let plain = "fn f(&self, s: `&str`) { let y = &mut x; &x; && }";
+        for kind in [HostKind::GitHub, HostKind::GitLab, HostKind::Bitbucket, HostKind::Gitea, HostKind::Azure] {
+            for p in pieces {
+                let out = Body::new().prose(p).roll("\n\nOn `").inline(format!("a`{p}`b")).roll("`").render(kind);
+                assert!(!outside_rolls_fences(&out).iter().any(|l| reference_in(l)), "{kind:?} {p:?} → {out:?}");
+            }
+            let out = Body::new().prose(format!("{plain}\n\n```\n{plain}\n```\n")).roll("\n\n`").inline(plain).roll("`").render(kind);
+            assert_eq!(out.matches(plain).count(), 3, "{kind:?}: {out}");
+        }
     }
 
     #[test]

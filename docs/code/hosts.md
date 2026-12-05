@@ -83,8 +83,11 @@ host can do it. The table below says what each host can't.
   Azure withdraw). A withdrawal the host refuses is tried again from the delivery queue and, until
   it's done (or a later read shows the approval gone), shown on the change (a `host_verdict`
   notice) and on the repo's link (`remote.notes`). Where roll reads every verdict from the host
-  (Gitea), a read that can't be whole leaves them unknown: they stop deciding, a `host_verdict`
-  notice says why, and the next whole read puts them back.
+  (Gitea), a read that isn't whole, for any reason (the list moved under it, a page couldn't be
+  read, the host is down, more reviews than roll reads), leaves the merge request's approvals
+  from the host unknown at once: they stop counting, the change requests roll last read keep
+  counting (unknown never lifts a block), a `host_verdict` notice says why, and the next whole
+  read puts the approvals back and clears it. Approving in roll counts either way.
 - **roll's comments.** Landing a merge request's change comments on it and closes it. A finished
   issue is commented on and closed. A change's preview keeps one comment on the merge request
   up to date (edited, not added again), with the same text GitHub gets. The preview's statuses
@@ -125,8 +128,15 @@ came from.
   `suggestion:-n+m` kept), so nothing in them can close them. Every other line whose first visible
   character is `/`, `<`, `` ` `` or `~`, or that starts with `>>>` (GitLab's multiline quote), gets
   a backslash before it (it still reads as it was): none can open an HTML block, a fence or a quote
-  that swallows what follows. A character entity (`&#64;`, `&commat;`) gets one too: it could spell
-  an `@`.
+  that swallows what follows. On GitLab only, a fenced code block inside a list is kept as written
+  (GitLab renders with comrak, as roll parses, and the last rule below runs there); elsewhere its
+  lines are escaped like any other.
+- **Mentions and character references, by the characters alone:** everywhere outside a fence roll
+  wrote (prose, values, what looks like a code span, nested blocks), whatever roll thinks is code
+  there, an `@` before anything that could start a name gets a zero-width space after it, and so
+  does the `&` of every `&#` (numeric references, with or without `;`, as HTML decodes them) and of
+  every `&name;` naming an HTML5 character (`&commat;`, `&amp;`): either could spell an `@`.
+  Nothing else is touched, so `&self`, `&str` and `&mut x` read as they were, in code or out.
 - **On GitLab, a last rule on the bytes sent, with no parser involved:** no line of the body, in
   any context, has the shape of a quick action. GitLab's extractor matches
   `^/(?<cmd>names)(?:[ ](?<arg>[^\n]*))?(?:\s*\n|$)` (`lib/gitlab/quick_actions/extractor.rb`: a

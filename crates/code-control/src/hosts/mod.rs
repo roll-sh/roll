@@ -393,7 +393,7 @@ pub(crate) fn forge_error(e: code_forge::ForgeError) -> Error {
     match e {
         F::NotFound => Error::NotFound("the repository on the host (or the credentials can't see it)".into()),
         F::Unauthorized => Error::Unprocessable("the host refused the credentials".into()),
-        F::Unsupported { .. } | F::Invalid(_) => Error::Unprocessable(e.to_string()),
+        F::Unsupported { .. } | F::Invalid(_) | F::TooMany(_) => Error::Unprocessable(e.to_string()),
         F::Refused { .. } => Error::Unprocessable(e.to_string()),
         F::RateLimited { .. } | F::Transient(_) | F::Incomplete(_) => Error::Internal(anyhow::Error::new(e)),
     }
