@@ -364,7 +364,9 @@ async fn a_renamed_repo_stays_held_by_its_projects_rules() {
     code.update_repo(&admin, "acme", "web", &json!({ "name": "site" })).await.unwrap();
     drop(engine);
     let engine = roll_previews::Engine::new(config, store.clone(), ws, source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
-    roll_previews::code::Backend::new(Arc::new(NoPreviews), source).attach(&engine);
+    let backend = roll_previews::code::Backend::new(Arc::new(NoPreviews), source);
+    backend.attach(&engine);
+    code.set_preview_backend(backend);
     for _ in 0..3 {
         engine.want(&shop.id);
         engine.pass().await.unwrap();
