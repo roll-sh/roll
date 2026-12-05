@@ -375,6 +375,7 @@ export function Confirm({
   word,
   action,
   busy,
+  disabled = false,
   onConfirm,
   onCancel,
   children,
@@ -382,6 +383,8 @@ export function Confirm({
   word: string;
   action: string;
   busy: boolean;
+  /** Holds the action back even once the word is typed (what it acts on isn't valid yet). */
+  disabled?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
   children: ReactNode;
@@ -392,7 +395,7 @@ export function Confirm({
       className="rise space-y-3 rounded-lg border border-danger/40 bg-danger/5 p-4"
       onSubmit={(e) => {
         e.preventDefault();
-        if (typed === word) onConfirm();
+        if (typed === word && !disabled) onConfirm();
       }}
     >
       <div className="text-[13px] text-muted">{children}</div>
@@ -409,7 +412,7 @@ export function Confirm({
         />
       </label>
       <div className="flex gap-2">
-        <button type="submit" disabled={busy || typed !== word} className={danger}>
+        <button type="submit" disabled={busy || disabled || typed !== word} className={danger}>
           {busy ? <span className="shimmer">Working…</span> : action}
         </button>
         <button type="button" onClick={onCancel} className={btn}>

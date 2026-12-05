@@ -51,7 +51,7 @@ token) and `pnpm test:mcp-sweep` (every route with a tool answers its tool's arg
 | `POST /v1/search/clusters/{id}/password` | `control.rs::lifecycle`, `control.rs::people_reach_only_their_own_clusters_within_their_caps`, `control.rs::a_filtered_key_reads_only_its_documents_through_every_lookup`, `control.rs::changes_during_a_wake_apply` |
 | `POST /v1/search/clusters/{id}/unload` | `control.rs::documents`, `control.rs::always_on_clusters_load_without_a_request`, `control.rs::lifecycle`, `control.rs::branches`, +8 more |
 | `POST /v1/search/clusters/{id}/restore` | `control.rs::deleted_clusters_are_kept_for_their_window`, `control.rs::people_reach_only_their_own_clusters_within_their_caps`, `control.rs::a_cluster_restores_to_a_moment_in_place`, `control.rs::the_audit_log_records_what_matters_for_security`, dashboard `clusters.test.tsx` |
-| `POST /v1/search/clusters/{id}/reset` | `control.rs::a_cluster_restores_to_a_moment_in_place`, `control.rs::a_branch_resets_to_its_copy`, `control.rs::a_reset_from_a_copy_is_decided_by_the_copys_allowlist`, `cluster.rs::a_branch_resets_on_its_owner`, +1 more |
+| `POST /v1/search/clusters/{id}/reset` | `control.rs::a_cluster_restores_to_a_moment_in_place`, `control.rs::a_branch_resets_to_its_copy`, `control.rs::a_reset_from_a_copy_is_decided_by_the_copys_allowlist`, `cluster.rs::a_branch_resets_on_its_owner`, +1 more, dashboard `cluster.test.tsx` |
 | `GET /v1/search/clusters/{id}/indices` | `control.rs::lifecycle`, `control.rs::documents`, `search.rs::clusters_and_requests`, `control.rs::people_reach_only_their_own_clusters_within_their_caps`, +8 more, dashboard `snapshots.test.tsx` |
 | `POST /v1/search/clusters/{id}/request` | `control.rs::browsers_search_with_browser_keys`, `control.rs::lifecycle`, `control.rs::keys_reach_only_what_they_were_given`, `control.rs::migrating_from_another_cluster`, +22 more |
 | `GET /v1/search/clusters/{id}/usage` | `control.rs::cost_follows_use`, `control.rs::browsers_search_with_browser_keys`, `control.rs::idle_clusters_unload_and_meter_exactly`, `control.rs::the_embedding_pool_takes_turns_caps_queues_and_meters_cpu`, +6 more |
@@ -325,6 +325,7 @@ browser origins and usage, derived keys, snapshots' history window).
 | --- | --- |
 | Create a cluster: the password is shown once (masked until revealed), gone once saved and after a reload, never stored in the browser | `clusters.test.tsx` › creates a cluster and shows its password once: gone once saved, and not there after a reload |
 | Restore a deleted cluster from Recently deleted, under a new name when its own is taken | `clusters.test.tsx` › restores a deleted cluster, asking for a new name when another cluster took its own |
+| Restore to a moment (the header's button): a moment outside the history window refused, the name typed, the undo copy named with its expiry, undone behind the name again | `cluster.test.tsx` › restores the cluster to a moment inside its history once its name is typed, keeping an undo copy it can go back to |
 | Delete a cluster: only once its name is typed, then back to the Search page | `cluster.test.tsx` › deletes a cluster only once its name is typed, then goes to the Search page, where it can be restored |
 | Rotate the password: a second click, the new one shown once | `cluster.test.tsx` › rotates the password after a second click and shows the new one once, never the old |
 | The IP allowlist: networks saved as typed with descriptions, the API's refusal shown, the saved list shown back | `cluster.test.tsx` › lets only the networks listed reach the cluster, saved as typed with their descriptions, and shows a refusal |
@@ -350,9 +351,7 @@ browser origins and usage, derived keys, snapshots' history window).
 Gaps, the flows a person relies on with no component test, those that hold credentials or destroy
 data first:
 
-- **Restore to a moment** (the header's button): puts the cluster's data back in place and keeps an
-  undo copy; the undo copy's Keep. Destroys data; covered only by the control plane's tests
-  (`control.rs::a_cluster_restores_to_a_moment_in_place`, `a_branch_resets_to_its_copy`).
+- An undo copy's Keep (on the copy's own page; the restore and its undo are tested above).
 - Browser keys' derivable signing secret (shown once) and its rotation; CORS origins and the browser
   ceiling.
 - Remotes: linking a cluster (it lends the remote's credentials) and unlinking it.
