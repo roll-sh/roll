@@ -723,6 +723,11 @@ impl Secrets {
 
     pub fn set_breakglass(&self, project: &str, who: Vec<String>, caller: &Caller) -> Result<(Vec<String>, BTreeMap<String, String>)> {
         caller.need(Action::Admin, &Scope::project(project))?;
+        // Who may push past the hook, for as long as the list stands: a standing admin's call. An
+        // empty list only takes that away, as a cut-off does: any admin of the project's.
+        if !who.is_empty() {
+            self.decides_for_others(caller, &Scope::project(project), &format!("/dashboard/projects/{project}/secrets"), "changing who may push past the leak hook (breakglass)")?;
+        }
         if !breakglass_ok(&who) {
             return Err(Error::BadRequest(format!("breakglass is at most {BREAKGLASS_MAX} of: a pusher's login through one hook's token (alice@token:<id>, or alice for each token whose hook named alice), token:<id>, or *")));
         }

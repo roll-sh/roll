@@ -1948,11 +1948,15 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/recover", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
     row("GET", "/v1/secrets/projects/{project}/", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
     row("GET", "/v1/secrets/projects/{project}", "secrets", R, one(&["project"], "project")),
-    // How long a project keeps old values (history_days): purging is the project admin's.
+    // How long a project keeps old values (history_days): purging is the project admin's. Its
+    // break-glass list (who may push past the leak hook) decides for others: roll secrets asks a
+    // standing admin's session for it, by the body (D16).
     row("PATCH", "/v1/secrets/projects/{project}", "secrets", ADMIN, one(&["project"], "project")),
     row("POST", "/v1/secrets/projects/{project}/", "secrets", W, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
     row("PUT", "/v1/secrets/projects/{project}/", "secrets", W, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
     row("DELETE", "/v1/secrets/projects/{project}/", "secrets", D, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
+    // A rename (`slug`) changes what rules naming the old or new slug reach: roll secrets asks a
+    // standing admin's session for it, by the body (D16); a name, expiry or max age is any admin's.
     row("PATCH", "/v1/secrets/projects/{project}/environments/{env}", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
     row("PUT", "/v1/secrets/projects/{project}/environments/order", "secrets", ADMIN, one(&["project"], "project")),
     // A decoy key (docs/secrets.md, "Decoys"): an admin's, and it answers the key, never its value.
@@ -2105,6 +2109,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/secrets/projects/{project}/backup/schedule", "secrets", ADMIN, one(&["project"], "project")),
     row("PUT", "/v1/secrets/projects/{project}/backup/schedule", "secrets", ADMIN, one(&["project"], "project")),
     row("DELETE", "/v1/secrets/projects/{project}/backup/schedule", "secrets", ADMIN, one(&["project"], "project")),
+    // An archive that sets protection, folder policies or break-glass decides for others: roll
+    // secrets asks a standing admin's session for it, by the body (D16), as setting each does.
     row("POST", "/v1/secrets/projects/{project}/restore", "secrets", ADMIN, one(&["project"], "project")),
     // Who must approve a change, and whether one is needed (protection, its approvals and
     // approvers, a folder's policy): deciding for others, so a person's standing rules alone (D16:
@@ -2166,9 +2172,12 @@ static ROWS: &[Row] = &[
     // Who and what can read a folder: the project's credentials, as the tokens list (a project admin's).
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/reach", "secrets", ADMIN, one(&["project"], "project")),
     // An incident's cut-off revokes the project's credentials that reach a folder, and its freeze
-    // locks readers out until an admin lifts it: both the project admin's, as reach is.
+    // locks readers out until an admin lifts it: both the project admin's, as reach is. Lifting it
+    // is an incident's decision, so a person's standing rules alone (D16): an elevated admin, who
+    // may be whom the incident is about, never lets every reader back in. Cutting off only takes
+    // access away, so an elevation may.
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/reach/cut-off", "secrets", ADMIN, one(&["project"], "project")),
-    row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/reach/cut-off", "secrets", ADMIN, one(&["project"], "project")),
+    row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/reach/cut-off", "secrets", ADMIN, one(&["project"], "project")).standing(),
     // A share of a stored key (`from`) is a reveal there; one of a value from elsewhere, of the project.
     row("POST", "/v1/secrets/projects/{project}/shares", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Body("from.environment")).path_body("from.path"),
     // A secret request asks someone outside roll for a folder's values: its answer is written as

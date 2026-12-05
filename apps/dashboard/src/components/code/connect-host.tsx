@@ -11,7 +11,7 @@
 import { ArrowUpRight, Check, CircleSlash, LoaderCircle, Lock, Search } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { codeApi, type HostConnection, type HostInfo, type HostKind, type HostRepo } from "@/lib/code-api";
-import { HOSTS, remoteUrlProblem } from "@/lib/hosts";
+import { HOSTS, remoteHost, remoteUrlProblem } from "@/lib/hosts";
 import { Connecting, enterSubmits, walkArrows } from "../ui";
 import { HostIcon } from "./host-mark";
 
@@ -260,7 +260,8 @@ export function HostRepoList({ owner, connection, onPick, className = "" }: { ow
   const [error, setError] = useState<string | null>(null);
   const [n, setN] = useState(0);
   const input = useRef<HTMLInputElement>(null);
-  const host = HOSTS[connection.kind];
+  // Where it searches, as the person knows it: a self-hosted server by its address.
+  const where = remoteHost(connection);
   useEffect(() => {
     requestAnimationFrame(() => input.current?.focus());
   }, []);
@@ -309,8 +310,8 @@ export function HostRepoList({ owner, connection, onPick, className = "" }: { ow
             e.preventDefault();
             if (first) onPick(first);
           }}
-          placeholder={`Search ${host.name}…`}
-          aria-label={`Search ${host.name} repositories`}
+          placeholder={`Search ${where}…`}
+          aria-label={`Search ${where} repositories`}
           spellCheck={false}
           autoComplete="off"
           className="min-w-0 flex-1 bg-transparent text-[12.5px] text-fg outline-none placeholder:text-subtle"
@@ -319,7 +320,7 @@ export function HostRepoList({ owner, connection, onPick, className = "" }: { ow
       <div className="min-h-0 flex-1 overflow-y-auto p-1 [scrollbar-width:none]" aria-busy={repos === null}>
         {repos === null && (
           <div className="px-2 py-2">
-            <Connecting shape="lines" rows={3} label={`Asking ${host.name}…`} />
+            <Connecting shape="lines" rows={3} label={`Asking ${where}…`} />
           </div>
         )}
         {repos?.map((r) => {
@@ -344,7 +345,7 @@ export function HostRepoList({ owner, connection, onPick, className = "" }: { ow
                   {r.connected_repo
                     ? `Connected as ${r.connected_repo}`
                     : r.archived
-                      ? `Archived on ${host.name}`
+                      ? `Archived on ${where}`
                       : r.can_push === false
                         ? "This token can't push to it, so roll couldn't send landings back"
                         : (r.description ?? r.default_branch ?? "")}
@@ -355,7 +356,7 @@ export function HostRepoList({ owner, connection, onPick, className = "" }: { ow
           );
         })}
         {repos?.length === 0 && !error && (
-          <p className="px-2 py-3 text-[12px] text-subtle">{q.trim() ? `Nothing on ${host.name} matches “${q.trim()}”.` : `This token reaches no repository on ${host.name} yet.`}</p>
+          <p className="px-2 py-3 text-[12px] text-subtle">{q.trim() ? `Nothing on ${where} matches “${q.trim()}”.` : `This token reaches no repository on ${where} yet.`}</p>
         )}
         {next && (
           <button type="button" onClick={loadMore} disabled={more} className="mt-1 w-full rounded-lg px-2 py-1.5 text-[12px] text-muted hover:bg-fg/[0.05] hover:text-fg disabled:opacity-60">

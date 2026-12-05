@@ -7,7 +7,7 @@
 //!   registered and again on every request, so a service moved to another project, or deleted,
 //!   is refused, never followed. Only a web service: a worker has no endpoint to reach.
 //! - **One rule for a person.** A project's admin registers one in their session or by their own
-//!   token alike ([`may_reach`]), and picks it from the project's web services, which the gateway
+//!   token alike (one rule with stdio servers, [`may_reach`]), and picks it from the project's web services, which the gateway
 //!   lists itself (`GET /v1/mcp/projects/{project}/services`): apps' own list is the operator's.
 //! - **Reached as the gateway reaches a stdio server.** Through apps' waking proxy in process
 //!   ([`Apps::serve`]), which wakes a sleeping instance and reaches a closed one through apps'
@@ -18,7 +18,7 @@
 //!   reference) goes in the header it names; reviews, pins, curation, argument constraints,
 //!   limits, hooks, recording and masking are the same code.
 
-use super::stdio::{AppService, Apps, WAKE, read_served};
+use super::stdio::{AppService, Apps, WAKE, may_use_apps, read_served};
 use super::{Bounds, Failure, G, Gateway, Posted};
 use axum::Json;
 use axum::body::Body;
@@ -48,34 +48,14 @@ fn parse_path(v: Option<&Value>) -> Result<String, Error> {
     Ok(path.to_string())
 }
 
-/// Whether the caller may reach roll apps service `service` of `project` with an upstream: the
-/// same for listing the project's services as for registering one on it, and the same for a
-/// person in their session as by their own token.
-///
-/// - **The operator, and a person in their session:** the gate decided the request by the
-///   project (`admin` on mcp there: its admin), as for a [stdio server](super::stdio). A role
-///   holds no apps rule (apps isn't a member product), so nothing about apps is asked of them.
-/// - **A person's own token:** what their session may, never more. It acts within that person
-///   (their session's grant is on the request), and its own rules and their session both allow
-///   `admin` on mcp in the project, as the gate asked of the request.
-/// - **Any other token** (one the operator made): `read` on that apps service too, as a `GET` on
-///   the service would decide.
+/// Whether the caller may reach roll apps service `service` of `project` with an upstream, the
+/// same for listing the project's services as for registering one on it: a stdio server's rule
+/// ([`may_use_apps`]), where a token no person made needs `read` on that apps service, as a `GET`
+/// on the service would decide.
 fn may_reach(ext: &Extensions, project: &str, service: &str) -> Result<(), Error> {
-    use roll_auth::scope::{Action, Outcome, Resource, Target};
-    let Some(token) = roll_auth::Grant::on(ext).filter(|g| g.kind != roll_auth::GrantKind::Session) else { return Ok(()) };
-    if token.user.is_some() {
-        let admin_there = Target::Create { product: "mcp".into(), project: Some(project.to_string()), environment: None };
-        let session = roll_auth::SessionGrant::on(ext);
-        if session.is_some_and(|s| [token, s].iter().all(|g| g.scope.outcome(&admin_there, Action::Admin) == Outcome::Allow)) {
-            return Ok(());
-        }
-        return Err(Error::Forbidden(format!("an upstream on a roll apps service of project {project} takes being its admin, and a token of theirs that may admin mcp there")));
-    }
+    use roll_auth::scope::{Action, Resource};
     let there = Resource { product: "apps".into(), id: Some(service.to_string()), project: Some(project.to_string()), ..Default::default() };
-    if token.allows(&there, Action::Read) == Outcome::Allow {
-        return Ok(());
-    }
-    Err(Error::Forbidden(format!("an upstream on roll apps service {service} takes a token that may read that service too (read on apps)")))
+    may_use_apps(ext, project, there, Action::Read, || format!("an upstream on roll apps service {service} takes a token that may read that service too (read on apps)"))
 }
 
 /// `GET /v1/mcp/projects/{project}/services`: the project's web services an upstream may be

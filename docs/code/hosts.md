@@ -97,8 +97,13 @@ go with the repo.
   webhook or polls. A disconnected or paused repository offers *Reconnect* there. The overview's
   rail carries the same in three lines.
 - **Connected hosts.** The owner's page lists its connections (host, address, account, the
-  repositories using each), adds one, and removes one after saying what happens to its
-  repositories.
+  repositories using each, with an import's progress), adds one, and removes one after saying
+  what happens to its repositories. *Bring in a repository* on a connection opens its
+  repositories in place, with the same list and form as *Add a repository*; what it makes
+  belongs to the owner and goes on no project's canvas. A connection's id (`hc_…`, for the CLI
+  and the API) is in its row's menu.
+- **Names.** A connection or remote on codeberg.org is *Codeberg*. Any other `gitea` server is
+  *Gitea or Forgejo* (the API doesn't say which), and is named by its address in sentences.
 
 Every base URL and remote URL is the tenant's choice. Requests go only to public addresses, over
 HTTPS, without following redirects, and git's fetches and pushes follow the same rules.
