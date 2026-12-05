@@ -209,7 +209,7 @@ impl From<ForgeError> for Failure {
             ForgeError::Refused { status, .. } => Failure { error, status: Some(status), retry_at: None, refused: true },
             ForgeError::NotFound => Failure { error, status: Some(404), retry_at: None, refused: true },
             ForgeError::Unauthorized => Failure { error, status: Some(401), retry_at: None, refused: true },
-            ForgeError::Unsupported { .. } | ForgeError::Invalid(_) => Failure::refused(error),
+            ForgeError::Unsupported { .. } | ForgeError::Invalid(_) | ForgeError::TooMany(_) => Failure::refused(error),
         }
     }
 }

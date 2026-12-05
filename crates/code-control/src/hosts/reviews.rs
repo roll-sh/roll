@@ -153,15 +153,21 @@ pub(crate) async fn review(code: &Code, side: &HostSide, r: &RepoRow, d: ReviewD
 }
 
 /// Every person's verdict on merge request `number`, read from the host (for hosts that send no
-/// webhook when a review is dismissed). A read that couldn't be whole (more reviews than roll
-/// reads, an instance that doesn't say how many) leaves them unknown, never unchanged: the merge
-/// request's verdicts from the host stop deciding (for an approval, "not approved"), a
-/// `host_verdict` notice says why, and the error goes back to be retried with backoff. The next
-/// complete read takes the notice away and puts each verdict back.
+/// webhook when a review is dismissed).
+///
+/// The rule: any read that doesn't come back whole, whatever kept it from being (a list that
+/// moved under it, a page that couldn't be read, more reviews than roll reads, a host that's
+/// down or refuses roll), leaves the merge request's approvals from the host unknown at once:
+/// they stop deciding (unknown is "not approved"), while the change requests roll last read
+/// keep deciding (unknown never lifts a block). A `host_verdict` notice says why, and the next
+/// whole read takes it away and puts each verdict back. A read that failed for a reason that can
+/// pass goes back as an error, to be retried with backoff; one with more reviews than roll reads
+/// is done (it would fail the same), and is read again at the merge request's next review event
+/// and at each reconcile.
 pub(crate) async fn read_verdicts(code: &Code, side: &HostSide, r: &RepoRow, number: u64) -> Result<()> {
     let Some(c) = change_for(code, r, number)? else { return Ok(()) };
     let unknown = format!("host-unknown:{}", c.id);
-    match side.forge.reviews(&side.remote.repo_path(), number).await {
+    let e = match side.forge.reviews(&side.remote.repo_path(), number).await {
         Ok(all) => {
             let ours = |d: &ReviewDraft| d.author.as_deref().is_some_and(|a| trust::is_ours(side, a, d.author_id.as_deref()));
             let approved = all.iter().any(|d| ours(d) && d.verdict == code_forge::Verdict::Approve);
@@ -182,24 +188,43 @@ pub(crate) async fn read_verdicts(code: &Code, side: &HostSide, r: &RepoRow, num
                 crate::github::clear_mark(code, &unknown)?;
                 code.emit_change(&code.change_or_404(&c.id)?);
             }
-            Ok(())
+            return Ok(());
         }
-        Err(ForgeError::Unsupported { .. }) => Ok(()),
-        Err(e @ ForgeError::Incomplete(_)) => {
-            let source = side.remote.kind.as_str();
-            let why = format!("{} reviews couldn't be read whole ({e}): their approvals and change requests count for nothing until they can", side.remote.kind.display());
-            for v in code.db.reviews(&c.id)?.into_iter().filter(|v| v.source == source && !v.dismissed && matches!(v.verdict, Verdict::Approve | Verdict::RequestChanges)) {
-                if code.db.dismiss_review(&v.id, "roll", "the host's reviews couldn't be read whole")?
-                    && let Some(v) = code.db.review(&v.id)?
-                {
-                    code.emit(&r.id, "review", serde_json::to_value(&v).unwrap_or_default());
-                }
-            }
-            crate::github::set_mark(code, &unknown, &why)?;
-            code.emit_change(&code.change_or_404(&c.id)?);
-            Err(super::forge_error(e))
+        Err(ForgeError::Unsupported { .. }) => return Ok(()),
+        Err(e) => e,
+    };
+    let host = side.remote.kind.display();
+    let what = match &e {
+        ForgeError::TooMany(_) => format!("this merge request has more reviews on {host} than roll reads ({e})"),
+        _ => format!("this merge request's reviews on {host} couldn't be read whole ({e})"),
+    };
+    let why = format!("{what}: approvals there don't count in roll until they can be read, and change requests read before still do. Approving in roll counts.");
+    let source = side.remote.kind.as_str();
+    for v in code.db.reviews(&c.id)?.into_iter().filter(|v| v.source == source && !v.dismissed && v.verdict == Verdict::Approve) {
+        if code.db.dismiss_review(&v.id, "roll", "the host's reviews couldn't be read whole")?
+            && let Some(v) = code.db.review(&v.id)?
+        {
+            code.emit(&r.id, "review", serde_json::to_value(&v).unwrap_or_default());
         }
-        Err(e) => Err(super::forge_error(e)),
+    }
+    if crate::github::mark(code, &unknown)?.as_deref() != Some(why.as_str()) {
+        crate::github::set_mark(code, &unknown, &why)?;
+        code.emit_change(&code.change_or_404(&c.id)?);
+    }
+    match e {
+        ForgeError::TooMany(_) => Ok(()),
+        e => Err(super::forge_error(e)),
+    }
+}
+
+/// A review event on merge request `number` whose verdicts are unknown: read them again.
+pub(crate) async fn reread_if_unknown(code: &Code, side: &HostSide, r: &RepoRow, number: u64) {
+    let unknown = match change_for(code, r, number) {
+        Ok(Some(c)) => crate::github::mark(code, &format!("host-unknown:{}", c.id)).ok().flatten().is_some(),
+        _ => false,
+    };
+    if unknown && let Err(e) = read_verdicts(code, side, r, number).await {
+        tracing::warn!(repo = %r.full_name(), number, error = %e, "reading a merge request's reviews; the next look tries again");
     }
 }
 

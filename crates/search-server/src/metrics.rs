@@ -133,6 +133,13 @@ impl Histogram {
         None
     }
 
+    /// Values certainly at most `micros`: those of the buckets that end at or below it (a
+    /// bucket straddling `micros` isn't counted, so this reads up to a bucket's width low).
+    pub fn count_le(&self, micros: u64) -> u64 {
+        let ends_by = |i: usize| i + 1 < BUCKETS && bucket_low(i + 1) <= micros.saturating_add(1);
+        self.counts.iter().enumerate().take_while(|(i, _)| ends_by(*i)).map(|(_, &n)| n as u64).sum()
+    }
+
     /// `[[bucket, count], …]` of the non-empty buckets.
     fn to_json(&self) -> Value {
         Value::Array(self.counts.iter().enumerate().filter(|(_, n)| **n > 0).map(|(i, n)| json!([i, n])).collect())

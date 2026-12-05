@@ -336,6 +336,12 @@ the settings sheet through `?settings=general`), the access pages ("new token", 
 shell's actions (New project, Agent settings, Sign out), as Linear's lists its commands. A tie
 shows actions first (a verb wants the action), and a project's other pages after the resources (a
 project's name shows its cards). Escape closes it whether or not places are listed.
+A project's environments are listed too ("shop production" opens its secrets there), by the names
+this browser last saw on the project's canvas or secrets page (`lib/known-envs.ts`, localStorage):
+the workspace store doesn't hold them, and ⌘K fetches nothing to search.
+Opened with nothing typed it lists Recent first, as Linear's and Vercel's do: the last pages this
+browser opened that are still places (`lib/recent-places.ts`, localStorage; the page open now left
+out), the first picked so Enter opens it, roll's suggestions under them.
 
 **Enter submits** (2026-11-30). In New token and New service, Enter in a field did nothing: their
 inputs had no form. New token's fields are a form now (its rules builder stays outside, so its
@@ -533,13 +539,14 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **By hand, what other threads changed since 09:00** (the sweep is done, below): secrets'
-   rotators testing a new value and TOTP verify (#1937), SSH keys added with proof of possession
-   (#1933, a signed-in person on a rolld with its SSH listener), a preview replay's frames and
-   canvases (#1929). Then axe in both schemes.
-2. **⌘K and secrets' environments**: "production" finds nothing. The workspace store doesn't hold
-   a project's environments, and ⌘K fetches nothing to search; the secrets canvas panel has them
-   once it has loaded, so the store could keep the names it last saw.
+1. **The next sweep and axe pass** once more threads land (`review-1203/sweep.mjs` and `a11y.mjs`,
+   both now over a search cluster's tabs; `axe-console.mjs` for the console's suggestions open),
+   then by hand what they changed.
+2. **A tasks tenant other than `default` opens the default's page**: its canvas card and ⌘K row
+   link to `/dashboard/tasks`, which reads `/v1/tasks` (the `default` tenant). It can't have a page
+   of its own: `/t/{tenant}/v1/tasks` takes the tenant's own API key (rolld's auth rules), never a
+   person's session. Its inspector could say so, with its API and how to reach it, instead of
+   linking to another tenant's data. Rare: tenants are a platform's, few deployments have them.
 3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
@@ -679,6 +686,25 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   which rejects when neither worked, so "Copied" shows only for a copy. A codemod moved them
   (`review-1205/clipboard-codemod.mjs`); `conventions.test.ts` fails a `navigator.clipboard` outside
   lib/clipboard.ts. Checked by copying the install command from `http://172.17.0.1`.
+- axe in both schemes after the 15:15 sweep: every page clean, search's tabs and a stream added
+  to it. Search's console, with its suggestions open (Ctrl+Space; a static scan never opens them):
+  a textarea carried `aria-expanded` (critical), the list had no name, and each option held a
+  button. The editor names the open list and its pick (`aria-activedescendant`), the list is
+  "Suggestions", and the option takes the click itself. #1937's rotator form reads right; its
+  "Test each new value" says why only on hover, and the list shows "tests each value".
+- #1933's SSH key proof, driven as a person (`review-1205/sshproof.mjs`: an invite from the mail
+  outbox, the code signed in, a throwaway ed25519 key, the shown `ssh-keygen -Y sign` line run for
+  real, its signature pasted): the key is added and proved. The prompt said "this key" even after
+  Prove on one of several; it names the key now (#1965). The first try crashed Account: a
+  `useState` added after the section's early `return null`, which no check caught (the dashboard
+  has no lint). `conventions.test.ts` fails a hook called after a component's or hook's first
+  return now, proved on that mistake; today's code had none. #1929's replay frames want a
+  recorded session with an iframe and a canvas, and previews' own tests hold them.
+- The project canvas measured again by source after the day's splits: its own share is 190 KiB
+  minified (343 this morning). A preview replay's player (`preview-recording.ts`, 11.8 KiB) was in
+  it for one constant previews-api took from it; that constant lives in previews-api now:
+  1,015 KiB (355 gzipped) became 1,004 (351). A tasks tenant's own page, Next's first item, turned
+  out not to be possible (above).
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who

@@ -78,6 +78,7 @@ pub fn router(control: Arc<Control>) -> Router {
         .route("/v1/search/clusters/{id}/request", post(request))
         .route("/v1/search/clusters/{id}/usage", get(usage))
         .route("/v1/search/clusters/{id}/metrics", get(metrics))
+        .route("/v1/search/clusters/{id}/metrics/prometheus", get(metrics_prometheus))
         .route("/v1/search/clusters/{id}/slowlog", get(slowlog))
         .route("/v1/search/clusters/{id}/audit", get(audit))
         .route("/v1/search/clusters/{id}/analytics", get(analytics))
@@ -1928,6 +1929,13 @@ struct MetricsQuery {
 /// on the cluster's owner (`per_cluster`), which adds what it recorded since the last pass.
 async fn metrics(State(c): State<AppState>, Path(id): Path<String>, Query(q): Query<MetricsQuery>) -> ApiResult<Value> {
     Ok(Json(c.metrics(&id, q.range.as_deref().unwrap_or("1h")).await?))
+}
+
+/// The cluster's metrics as a Prometheus scrape target, in the OpenMetrics text format
+/// ([`crate::openmetrics`]).
+async fn metrics_prometheus(State(c): State<AppState>, Path(id): Path<String>) -> Result<Response, ControlError> {
+    let text = c.openmetrics(&id).await?;
+    Ok(([(axum::http::header::CONTENT_TYPE, crate::openmetrics::CONTENT_TYPE)], text).into_response())
 }
 
 /// The search and indexing slow logs, newest first, as Elasticsearch's JSON lines.

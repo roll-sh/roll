@@ -47,8 +47,8 @@ struct Host {
     refuse_withdrawal: AtomicBool,
     /// Each person's verdict, where the host keeps reviews (Gitea's); none: it doesn't.
     reviews: Mutex<Option<Vec<code_forge::ReviewDraft>>>,
-    /// Its reviews can't be read whole (more than roll reads).
-    reviews_incomplete: AtomicBool,
+    /// Why its reviews can't be read whole now, if they can't.
+    reviews_error: Mutex<Option<fn() -> ForgeError>>,
 }
 
 impl Host {
@@ -196,8 +196,8 @@ impl Forge for Conn {
 
     async fn reviews(&self, _: &RepoPath, number: u64) -> code_forge::Result<Vec<code_forge::ReviewDraft>> {
         self.allowed()?;
-        if self.host.reviews_incomplete.load(Ordering::SeqCst) {
-            return Err(ForgeError::Incomplete(format!("pull request {number} has more reviews than roll reads")));
+        if let Some(e) = *self.host.reviews_error.lock() {
+            return Err(e());
         }
         match self.host.reviews.lock().as_ref() {
             Some(all) => Ok(all.iter().filter(|d| d.change == number).cloned().collect()),
@@ -892,24 +892,41 @@ async fn reviews_go_both_ways_and_only_writers_approvals_decide() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(host.calls().iter().filter(|c| *c == "verdict 5 Approve").count(), 1, "roll approved a head no roll review approved: {:?}", host.calls());
 
-    // Where the host keeps reviews (Gitea's), each person's verdict is read with the merge request.
-    // A read that can't be whole leaves them unknown: ada's approval stops deciding and the change
-    // says why; a whole one puts it back and the notice goes.
-    assert_eq!(deliver(&a, &repo_id, &secret, "v7", json!({ "review": { "on": 5, "author": "ada", "verdict": "approve", "head": pushed } })).await, 200);
-    until("ada's approval of the head", || async { ada().await.first().is_some_and(|r| r["verdict"] == "approve" && r["stale"] == false) }).await;
+    // Where the host keeps reviews (Gitea's), each person's verdict is read with the merge request:
+    // ada approves the head, bo (who can push too) requests changes.
+    host.members.lock().push("bo".into());
     host.changes.lock().iter_mut().filter(|d| d.number == 5).for_each(|d| d.head_sha = pushed.clone());
-    let approval = code_forge::ReviewDraft { change: 5, id: "approval:ada".into(), author: Some("ada".into()), author_id: None, verdict: code_forge::Verdict::Approve, body: String::new(), outside: false, head: Some(pushed.clone()), url: None };
-    *host.reviews.lock() = Some(vec![approval]);
-    host.reviews_incomplete.store(true, Ordering::SeqCst);
+    let said = |who: &str, verdict| code_forge::ReviewDraft { change: 5, id: format!("approval:{who}"), author: Some(who.into()), author_id: None, verdict, body: String::new(), outside: false, head: Some(pushed.clone()), url: None };
+    *host.reviews.lock() = Some(vec![said("ada", code_forge::Verdict::Approve), said("bo", code_forge::Verdict::RequestChanges)]);
+    let (ar, c5r) = (&a, &c5);
+    let deciding = move |who: &'static str, verdict: &'static str| async move {
+        let all = ar.ok("GET", &format!("/v1/code/changes/{c5r}/reviews"), None).await;
+        all.as_array().unwrap().iter().any(|r| r["reviewer"]["name"] == who && r["verdict"] == verdict && r["dismissed"] != true && r["stale"] != true)
+    };
     let unknown = || async {
         let c = a.ok("GET", &format!("/v1/code/changes/{c5}"), None).await;
-        c["notices"].as_array().is_some_and(|n| n.iter().any(|n| n["kind"] == "host_verdict" && n["message"].as_str().unwrap_or("").contains("couldn't be read whole")))
+        c["notices"].as_array().is_some_and(|n| n.iter().any(|n| n["kind"] == "host_verdict" && n["message"].as_str().unwrap_or("").contains("don't count in roll")))
     };
+    assert_eq!(deliver(&a, &repo_id, &secret, "m0", json!({ "change": 5 })).await, 200);
+    until("both verdicts read", || async { deciding("ada", "approve").await && deciding("bo", "request_changes").await }).await;
+    // Any read that isn't whole (here the host is down): ada's approval stops deciding, bo's
+    // request for changes still blocks, the change says why, and the delivery is retried.
+    *host.reviews_error.lock() = Some(|| ForgeError::Transient("503 from the host".into()));
     deliver(&a, &repo_id, &secret, "m1", json!({ "change": 5 })).await;
-    until("the verdicts unknown", || async { ada().await.is_empty() && unknown().await }).await;
-    host.reviews_incomplete.store(false, Ordering::SeqCst);
+    until("the approvals unknown", || async { !deciding("ada", "approve").await && unknown().await }).await;
+    assert!(deciding("bo", "request_changes").await, "an unknown read lifted a block");
+    *host.reviews_error.lock() = None;
     assert_eq!(deliver(&a, &repo_id, &secret, "m2", json!({ "change": 5 })).await, 200);
-    until("the verdicts read whole again", || async { ada().await.first().is_some_and(|r| r["verdict"] == "approve") && !unknown().await }).await;
+    until("read whole again", || async { deciding("ada", "approve").await && !unknown().await }).await;
+    // More reviews than roll reads: the same, but the delivery is done (it would fail the same);
+    // the next review event reads them again.
+    *host.reviews_error.lock() = Some(|| ForgeError::TooMany("pull request 5 has more reviews than roll reads (5000)".into()));
+    assert_eq!(deliver(&a, &repo_id, &secret, "m3", json!({ "change": 5 })).await, 200);
+    until("past the cap", || async { !deciding("ada", "approve").await && unknown().await }).await;
+    assert!(deciding("bo", "request_changes").await, "past the cap lifted a block");
+    *host.reviews_error.lock() = None;
+    assert_eq!(deliver(&a, &repo_id, &secret, "v8", json!({ "review": { "on": 5, "author": "ada", "verdict": "approve", "head": pushed } })).await, 200);
+    until("read whole at the next review", || async { deciding("ada", "approve").await && !unknown().await }).await;
 }
 
 /// While the host can't say which account is roll's, nobody's words are read (roll's own approval

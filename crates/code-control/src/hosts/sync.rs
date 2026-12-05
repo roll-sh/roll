@@ -401,7 +401,11 @@ pub(crate) async fn handle(code: &Arc<Code>, r: &RepoRow, events: Vec<Event>) ->
         match event {
             Event::Ping | Event::Ignored(_) => {}
             Event::Comment(cm) => comment(code, &side, r, cm).await?,
-            Event::Review(d) => super::reviews::review(code, &side, r, d).await?,
+            Event::Review(d) => {
+                let number = d.change;
+                super::reviews::review(code, &side, r, d).await?;
+                super::reviews::reread_if_unknown(code, &side, r, number).await;
+            }
             Event::Resolved { thread, resolved, by, .. } => super::reviews::resolved(code, &side, r, &thread, resolved, by.as_deref()).await?,
             Event::Push(p) => push(code, &side, r, &p).await?,
             Event::Change(d) => change(code, &side, r, d).await?,

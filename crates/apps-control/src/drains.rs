@@ -30,6 +30,7 @@
 use crate::model::{DRAIN_FORMATS, DRAIN_SOURCES, LogDrain};
 use crate::store::{DrainSettings, OpenedDrain};
 use crate::traces::Signal;
+use crate::audit::Audit;
 use crate::{Apps, Code, Error, Result};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -125,17 +126,28 @@ fn takes_runtime_preview(d: &LogDrain, env: &str, source: &str) -> bool {
     d.previews && d.sources.iter().any(|s| s == source) && d.services.is_empty() && (d.environments.is_empty() || d.environments.iter().any(|e| e == env))
 }
 
+/// A drain's settings before→after in its audit entry: where it sends (its URL, header values)
+/// only by name.
+fn plain_drain_key(k: &str) -> bool {
+    !matches!(k, "url" | "headers" | "bucket" | "search")
+}
+
+/// What an audit entry says of a drain: never its URL's path or a header's value.
+fn drain_audited(id: &str, host: &str, format: &str, sources: &[String]) -> Value {
+    json!({ "drain": id, "host": host, "format": format, "sources": sources })
+}
+
 impl Apps {
     /// `POST …/projects/{project}/drains {url}`: a drain; its signing secret is in the answer
     /// this once.
-    pub async fn add_drain(self: &Arc<Self>, project: &str, body: Value) -> Result<Value> {
+    pub async fn add_drain(self: &Arc<Self>, project: &str, body: Value, actor: Option<String>) -> Result<Value> {
         let o = body.as_object().cloned().unwrap_or_default();
         crate::only_fields(&o, &["url", "sources", "environments", "services", "previews", "headers", "format", "bucket", "prefix", "search", "namespace", "retention_days", "metrics"])?;
         // A roll search cluster of the project's: its own data stream, appended to with a key
         // minted for the drain.
         if let Some(cluster) = o.get("search").filter(|v| !v.is_null()) {
             let cluster = cluster.as_str().filter(|c| !c.is_empty() && o.get("url").is_none() && o.get("headers").is_none() && o.get("format").is_none() && o.get("bucket").is_none()).ok_or_else(|| Error::BadRequest("search is a roll search cluster of the project's, without url, headers, format or bucket (its key is minted for the drain)".into()))?.to_string();
-            return self.add_search_drain(project, &cluster, &o).await;
+            return self.add_search_drain(project, &cluster, &o, actor).await;
         }
         if o.get("metrics").is_some_and(|v| !v.is_null()) {
             return Err(Error::BadRequest("metrics is a search drain's (its minutes into the cluster's metrics data stream); any other drain takes the metrics source".into()));
@@ -167,8 +179,10 @@ impl Apps {
             let (url, kept) = self.mint_bucket_drain(project, b, &prefix, &mut settings).await?;
             let secret = format!("whsec_{}", crate::model::random(32));
             let host = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
+            let id = crate::model::new_id("lgd");
+            let entry = Audit::project("drain.added", project, actor, drain_audited(&id, &host, "s3", &settings.sources));
             let (p, s2, u2, b2, k2) = (project.to_string(), secret.clone(), url.clone(), b.clone(), kept.clone());
-            let made = self.db(move |s| s.add_drain_linked(&p, &host, &u2, &s2, "s3", &settings, Some(("bucket", &b2, &k2)), None)).await;
+            let made = self.audited([entry], move |s| s.add_drain_linked(&id, &p, &host, &u2, &s2, "s3", &settings, Some(("bucket", &b2, &k2)), None)).await;
             let d = match made {
                 Ok(d) => d,
                 Err(e) => {
@@ -203,8 +217,10 @@ impl Apps {
             return Err(Error::Refused(Code::LimitReached, format!("a project has at most {MAX_DRAINS} log drains")));
         }
         let secret = format!("whsec_{}", crate::model::random(32));
+        let id = crate::model::new_id("lgd");
+        let entry = Audit::project("drain.added", project, actor, drain_audited(&id, &host, &format, &settings.sources));
         let (p, s2) = (project.to_string(), secret.clone());
-        let d = self.db(move |s| s.add_drain(&p, &host, &url, &s2, &format, &settings)).await?;
+        let d = self.audited([entry], move |s| s.add_drain_linked(&id, &p, &host, &url, &s2, &format, &settings, None, None)).await?;
         self.drains_changed(project).await;
         let mut v = serde_json::to_value(&d).expect("JSON");
         v["secret"] = json!(secret);
@@ -308,14 +324,20 @@ impl Apps {
 
     /// `PATCH …/drains/{did}`: its sources, filters and headers (given ones replace, the rest
     /// stay; `headers` replaces them all). Its URL and secret stay: a new URL is a new drain.
-    pub async fn update_drain(self: &Arc<Self>, project: &str, id: &str, body: Value) -> Result<LogDrain> {
+    pub async fn update_drain(self: &Arc<Self>, project: &str, id: &str, body: Value, actor: Option<String>) -> Result<LogDrain> {
         let o = body.as_object().cloned().unwrap_or_default();
+        let d = self.update_drain_in(project, id, &o, &body, actor).await?;
+        self.drains_changed(project).await;
+        Ok(d)
+    }
+
+    async fn update_drain_in(self: &Arc<Self>, project: &str, id: &str, o: &serde_json::Map<String, Value>, body: &Value, actor: Option<String>) -> Result<LogDrain> {
         if let Some(k) = o.keys().find(|k| !["sources", "environments", "services", "previews", "headers", "metrics"].contains(&k.as_str())) {
             return Err(Error::BadRequest(format!("{k} can't be changed (a new URL or format is a new drain)")));
         }
         let p = project.to_string();
         let current = self.db(move |s| s.drain_secrets(&p)).await?.into_iter().find(|d| d.drain.id == id).ok_or_else(|| Error::NotFound(format!("no log drain {id}")))?;
-        let settings = self.drain_settings(project, &o, Some(&current)).await?;
+        let settings = self.drain_settings(project, o, Some(&current)).await?;
         let metrics = match o.get("metrics") {
             None => None,
             Some(Value::Bool(b)) if current.drain.format == "search" => Some(*b),
@@ -334,7 +356,26 @@ impl Apps {
         if current.drain.format == "syslog" && !settings.headers.is_empty() {
             return Err(Error::BadRequest("headers: a syslog drain is sent none".into()));
         }
-        // Its metrics first: a stream or a key that can't be made changes nothing.
+        // Its entry: the drain as it answers before, and with what this sets after (its headers
+        // by name), committed with the change's first write.
+        let before = serde_json::to_value(&current.drain).unwrap_or_default();
+        let mut after = before.clone();
+        after["sources"] = json!(settings.sources);
+        after["environments"] = json!(settings.environments);
+        after["services"] = json!(settings.services);
+        after["previews"] = json!(settings.previews);
+        if o.contains_key("headers") {
+            after["headers"] = json!(settings.headers.iter().map(|(n, _)| n).collect::<Vec<_>>());
+        }
+        if let Some(on) = metrics {
+            after["metrics"] = json!(on);
+        }
+        let d = &current.drain;
+        let mut data = drain_audited(&d.id, &d.host, &d.format, &settings.sources);
+        data["changes"] = json!(crate::audit::changes(body, &before, &after, plain_drain_key));
+        let entry = Audit::project("drain.changed", project, actor, data);
+        // Its metrics first (a stream or a key that can't be made changes nothing), then its
+        // settings, the change's last write, with its entry.
         match metrics {
             Some(true) if current.drain.metrics_stream.is_none() => self.give_metrics_stream(project, &current).await?,
             Some(on) if current.drain.metrics_stream.is_some() => {
@@ -344,9 +385,7 @@ impl Apps {
             _ => {}
         }
         let (p, i, headers) = (project.to_string(), id.to_string(), o.contains_key("headers"));
-        let d = self.db(move |s| s.update_drain(&p, &i, &settings, headers)).await?;
-        self.drains_changed(project).await;
-        Ok(d)
+        self.audited([entry], move |s| s.update_drain(&p, &i, &settings, headers)).await
     }
 
     /// A search drain made without a metrics data stream (before metrics, or with `metrics:
@@ -446,12 +485,17 @@ impl Apps {
         })
     }
 
-    pub async fn delete_drain(self: &Arc<Self>, project: &str, id: &str) -> Result<()> {
+    pub async fn delete_drain(self: &Arc<Self>, project: &str, id: &str, actor: Option<String>) -> Result<()> {
+        let p = project.to_string();
+        let data = match self.db(move |s| s.drains(&p)).await?.into_iter().find(|d| d.id == id) {
+            Some(d) => drain_audited(&d.id, &d.host, &d.format, &d.sources),
+            None => json!({ "drain": id }),
+        };
         let (p, i) = (project.to_string(), id.to_string());
         // A bucket's or a search cluster's drain's key goes with it: retired in the same write,
         // revoked now (and tried again until it is). A search drain's data stream stays until its
         // retention ends.
-        self.db(move |s| s.delete_drain(&p, &i)).await?;
+        self.audited([Audit::project("drain.removed", project, actor, data)], move |s| s.delete_drain(&p, &i)).await?;
         self.drains_changed(project).await;
         if let Ok(now) = self.db(|s| s.now()).await {
             self.retired_drain_keys_pass(now).await;
@@ -492,7 +536,7 @@ impl Apps {
     /// stream, roll apps' template for it and its retention are made first, as the operator.
     /// With `metrics` (the default): `metrics-roll.apps.otel-<namespace>` beside it, with the
     /// same retention, and the key appends to both.
-    async fn add_search_drain(self: &Arc<Self>, project: &str, cluster: &str, o: &serde_json::Map<String, Value>) -> Result<Value> {
+    async fn add_search_drain(self: &Arc<Self>, project: &str, cluster: &str, o: &serde_json::Map<String, Value>, actor: Option<String>) -> Result<Value> {
         let namespace = match o.get("namespace") {
             None | Some(Value::Null) => format!("d{}", crate::model::random(10)),
             Some(Value::String(n)) if (1..=40).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') => n.clone(),
@@ -536,8 +580,10 @@ impl Apps {
         let url = format!("{}/{stream}/_bulk", endpoint.trim_end_matches('/'));
         let secret = format!("whsec_{}", crate::model::random(32));
         let host = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
+        let id = crate::model::new_id("lgd");
+        let entry = Audit::project("drain.added", project, actor, drain_audited(&id, &host, "search", &settings.sources));
         let (pr, s2, u2, c2, k2, ms, l2) = (project.to_string(), secret.clone(), url.clone(), cluster.to_string(), kept.clone(), metrics_stream.clone(), stream.clone());
-        let d = match self.db(move |s| s.add_drain_linked(&pr, &host, &u2, &s2, "search", &settings, Some(("search", &c2, &k2)), Some((&l2, ms.as_deref())))).await {
+        let d = match self.audited([entry], move |s| s.add_drain_linked(&id, &pr, &host, &u2, &s2, "search", &settings, Some(("search", &c2, &k2)), Some((&l2, ms.as_deref())))).await {
             Ok(d) => d,
             Err(e) => {
                 let _ = self.deps.resources.unlink(kind, cluster, &kept).await;

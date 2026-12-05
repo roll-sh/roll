@@ -341,10 +341,10 @@ async fn reviews_are_the_hosts_reviews() {
     m.on("GET /api/v1/user", 200, json!({"id": 3, "login": "roll-bot"}));
     m.on("GET /api/v1/settings/api", 200, json!({"max_response_items": 50}));
     m.on_with("GET /api/v1/repos/acme/app/pulls/4/reviews", 200, vec![("x-total-count", "4".into())], serde_json::to_vec(&json!([
-        {"id": 30, "user": {"id": 9, "login": "ada"}, "state": "APPROVED", "dismissed": false, "commit_id": "abc123", "body": ""},
-        {"id": 31, "user": {"id": 3, "login": "roll-bot"}, "state": "APPROVED", "dismissed": false},
-        {"id": 32, "user": {"id": 9, "login": "ada"}, "state": "COMMENT", "dismissed": false},
-        {"id": 33, "user": {"id": 7, "login": "eve"}, "state": "REQUEST_CHANGES", "dismissed": true},
+        {"id": 30, "user": {"id": 9, "login": "ada"}, "state": "APPROVED", "dismissed": false, "commit_id": "abc123", "body": "", "updated_at": OLD},
+        {"id": 31, "user": {"id": 3, "login": "roll-bot"}, "state": "APPROVED", "dismissed": false, "updated_at": OLD},
+        {"id": 32, "user": {"id": 9, "login": "ada"}, "state": "COMMENT", "dismissed": false, "updated_at": OLD},
+        {"id": 33, "user": {"id": 7, "login": "eve"}, "state": "REQUEST_CHANGES", "dismissed": true, "updated_at": OLD},
     ])).unwrap());
     m.on("POST /api/v1/repos/acme/app/pulls/4/reviews/31/dismissals", 200, json!({"id": 31}));
     let c = client(&m);
@@ -372,9 +372,9 @@ async fn reviews_are_the_hosts_reviews() {
 }
 
 /// A pull request with more reviews than roll reads (anyone who can read the repository can add
-/// them) is an incomplete read, never a partial one: taking roll's approval back fails rather than
-/// passing over it, and the verdicts read are unknown. So is an instance that doesn't say how many
-/// there are, or how many it serves a page.
+/// them) is too many to read, never a partial read: taking roll's approval back fails rather than
+/// passing over it, and the verdicts read are unknown. An instance that doesn't say how many there
+/// are, or how many it serves a page, or a page that can't be read, is an incomplete read.
 #[tokio::test]
 async fn a_review_read_past_the_cap_is_an_error() {
     let m = mock().await;
@@ -382,8 +382,8 @@ async fn a_review_read_past_the_cap_is_an_error() {
     m.on_with("GET /api/v1/repos/acme/app/pulls/4/reviews", 200, vec![("x-total-count", "5000".into())], b"[]".to_vec());
     m.on("GET /api/v1/user", 200, json!({"id": 3, "login": "roll-bot"}));
     let c = client(&m);
-    assert!(matches!(c.reviews(&repo(), 4).await, Err(ForgeError::Incomplete(_))));
-    assert!(matches!(c.set_verdict(&repo(), 4, "abc123", Verdict::Comment, &B::new()).await, Err(ForgeError::Incomplete(_))));
+    assert!(matches!(c.reviews(&repo(), 4).await, Err(ForgeError::TooMany(_))));
+    assert!(matches!(c.set_verdict(&repo(), 4, "abc123", Verdict::Comment, &B::new()).await, Err(ForgeError::TooMany(_))));
     assert_eq!(m.seen().iter().filter(|s| s.path.ends_with("/reviews")).count(), 2, "one page each, then the count said no");
     let m = mock().await;
     m.on("GET /api/v1/settings/api", 200, json!({"max_response_items": 50}));
@@ -392,10 +392,17 @@ async fn a_review_read_past_the_cap_is_an_error() {
     let m = mock().await;
     m.on("GET /api/v1/settings/api", 200, json!({}));
     assert!(matches!(client(&m).reviews(&repo(), 4).await, Err(ForgeError::Incomplete(_))), "no page size");
+    let m = mock().await;
+    m.on("GET /api/v1/settings/api", 200, json!({"max_response_items": 50}));
+    m.on_with("GET /api/v1/repos/acme/app/pulls/4/reviews", 200, vec![("x-total-count", "1".into())], b"[{\"id\": ".to_vec());
+    assert!(matches!(client(&m).reviews(&repo(), 4).await, Err(ForgeError::Incomplete(_))), "a page that isn't JSON");
 }
 
+/// A review row last changed long before any read.
+const OLD: &str = "2026-01-01T00:00:00Z";
+
 fn review(id: u64, user: u64, state: &str) -> Value {
-    json!({"id": id, "user": {"id": user, "login": if user == 3 { "roll-bot".to_string() } else { format!("u{user}") }}, "state": state, "dismissed": false})
+    json!({"id": id, "user": {"id": user, "login": if user == 3 { "roll-bot".to_string() } else { format!("u{user}") }}, "state": state, "dismissed": false, "updated_at": OLD})
 }
 
 /// The page size is the instance's (`[api] MAX_RESPONSE_ITEMS`, read from its settings), so roll's
@@ -410,36 +417,69 @@ async fn reviews_are_paged_at_the_instances_page_size() {
     let page1: Vec<Value> = (1..=30).map(|i| review(i, 9, "COMMENT")).collect();
     let mut page2: Vec<Value> = (31..=39).map(|i| review(i, 9, "COMMENT")).collect();
     page2.push(review(40, 3, "APPROVED"));
-    // The count, then pages newest first.
+    // The count, pages newest first, the count again.
     m.on_with(route, 200, count(), b"[]".to_vec());
     m.on_with(route, 200, count(), serde_json::to_vec(&page2).unwrap());
     m.on_with(route, 200, count(), serde_json::to_vec(&page1).unwrap());
+    m.on_with(route, 200, count(), b"[]".to_vec());
     m.on("POST /api/v1/repos/acme/app/pulls/4/reviews/40/dismissals", 200, json!({"id": 40}));
     assert!(!client(&m).set_verdict(&repo(), 4, "abc123", Verdict::Comment, &B::new()).await.unwrap());
     let pages: Vec<(Option<String>, Option<String>)> = m.seen().into_iter().filter(|s| s.path.ends_with("/reviews")).map(|s| (s.query.get("page").cloned(), s.query.get("limit").cloned())).collect();
     let q = |p: &str, l: &str| (Some(p.to_string()), Some(l.to_string()));
-    assert_eq!(pages, [q("1", "1"), q("2", "30"), q("1", "30")]);
+    assert_eq!(pages, [q("1", "1"), q("2", "30"), q("1", "30"), q("1", "1")]);
     assert_eq!(m.seen().iter().filter(|s| s.path.ends_with("/dismissals")).count(), 1, "roll's approval on page 2 dismissed");
 }
 
-/// Pages are read newest first: a review deleted while roll reads can only move a review it has
-/// already read onto a page it reads next (read twice, counted once), never past it.
-#[tokio::test]
-async fn a_review_deleted_mid_read_hides_no_other() {
+/// Five reviews, two a page, read last page first. `script` is what each page answers during
+/// the read; then the list is quiet and a read gets all five.
+async fn read_while(script: [Vec<Value>; 3]) -> (code_forge::Result<Vec<code_forge::ReviewDraft>>, Vec<String>) {
     let m = mock().await;
-    m.on("GET /api/v1/user", 200, json!({"id": 3, "login": "roll-bot"}));
-    m.on("GET /api/v1/settings/api", 200, json!({"max_response_items": 50}));
+    m.on("GET /api/v1/settings/api", 200, json!({"max_response_items": 2}));
     let route = "GET /api/v1/repos/acme/app/pulls/4/reviews";
-    m.on_with(route, 200, vec![("x-total-count", "51".into())], b"[]".to_vec());
-    // Page 2 holds roll's approval, the 51st review.
-    m.on_with(route, 200, vec![("x-total-count", "51".into())], serde_json::to_vec(&json!([review(51, 3, "APPROVED")])).unwrap());
-    // Then someone deletes review 1: page 1 is now 2..=51, roll's approval among them again.
-    let page1: Vec<Value> = (2..=51).map(|i| if i == 51 { review(51, 3, "APPROVED") } else { review(i, 9, "COMMENT") }).collect();
-    m.on_with(route, 200, vec![("x-total-count", "50".into())], serde_json::to_vec(&page1).unwrap());
-    m.on("POST /api/v1/repos/acme/app/pulls/4/reviews/51/dismissals", 200, json!({"id": 51}));
-    assert!(!client(&m).set_verdict(&repo(), 4, "abc123", Verdict::Comment, &B::new()).await.unwrap());
-    let dismissed: Vec<String> = m.seen().into_iter().filter(|s| s.path.ends_with("/dismissals")).map(|s| s.path).collect();
-    assert_eq!(dismissed, ["/api/v1/repos/acme/app/pulls/4/reviews/51/dismissals"], "found, and dismissed once");
+    let five = || vec![("x-total-count", "5".to_string())];
+    let page = |items: &[Value]| serde_json::to_vec(&items).unwrap();
+    m.on_with(route, 200, five(), b"[]".to_vec());
+    for items in &script {
+        m.on_with(route, 200, five(), page(items));
+    }
+    let quiet: Vec<Value> = (1..=5).map(|i| review(i, 10 + i, "APPROVED")).collect();
+    m.on_with(route, 200, five(), b"[]".to_vec());
+    for p in [&quiet[4..], &quiet[2..4], &quiet[..2]] {
+        m.on_with(route, 200, five(), page(p));
+    }
+    m.on_with(route, 200, five(), b"[]".to_vec());
+    let c = client(&m);
+    let during = c.reviews(&repo(), 4).await;
+    let after = c.reviews(&repo(), 4).await.unwrap().into_iter().map(|d| d.author.unwrap_or_default()).collect();
+    (during, after)
+}
+
+/// Forgejo lists other people's pending reviews nowhere, and a pending review submitted keeps its
+/// place by creation: it appears mid-list during a read, and would push a row onto a page
+/// already read. It changed during the read: the read is incomplete, and the next quiet one whole.
+#[tokio::test]
+async fn a_review_submitted_mid_read_makes_the_read_incomplete() {
+    let r = |i| review(i, 10 + i, "APPROVED");
+    let mut submitted = review(99, 7, "REQUEST_CHANGES");
+    submitted["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
+    // Page 3 read first ([5]); then 99 appears first, and pages 2 and 1 are [2, 3] and [99, 1]:
+    // 4 is never on a page roll reads.
+    let (during, after) = read_while([vec![r(5)], vec![r(2), r(3)], vec![submitted, r(1)]]).await;
+    assert!(matches!(&during, Err(ForgeError::Incomplete(m)) if m.contains("one changed")), "{during:?}");
+    assert_eq!(after.len(), 5, "{after:?}");
+}
+
+/// A review that appears below the read and is deleted before its page is read leaves no row that
+/// changed, and the count is as it was; but the page above was read shifted and the page below
+/// isn't, so one review is read twice.
+#[tokio::test]
+async fn a_review_added_then_deleted_mid_read_makes_the_read_incomplete() {
+    let r = |i| review(i, 10 + i, "APPROVED");
+    // Page 3 read first ([5]); then one appears first: page 2 is [2, 3]; then it's deleted: page
+    // 1 is [1, 2]. 4 is never read, 2 is read twice.
+    let (during, after) = read_while([vec![r(5)], vec![r(2), r(3)], vec![r(1), r(2)]]).await;
+    assert!(matches!(&during, Err(ForgeError::Incomplete(m)) if m.contains("read twice")), "{during:?}");
+    assert_eq!(after.len(), 5, "{after:?}");
 }
 
 #[tokio::test]
