@@ -102,7 +102,7 @@ impl Apps {
 
     /// `PUT …/limits {alert_usd, hard_usd}` (null: none). A change clears this month's alert
     /// and cap: the next pass (within 30 s) decides them again against the new limits.
-    pub async fn set_limits(self: &Arc<Self>, project: &str, body: Value) -> Result<Value> {
+    pub async fn set_limits(self: &Arc<Self>, project: &str, body: Value, actor: Option<String>) -> Result<Value> {
         let o = body.as_object().cloned().unwrap_or_default();
         crate::only_fields(&o, &["alert_usd", "hard_usd"])?;
         let usd = |k: &str| -> Result<Option<f64>> {
@@ -117,8 +117,13 @@ impl Apps {
         {
             return Err(Error::BadRequest("alert_usd is at most hard_usd".into()));
         }
+        // Both are set each time: one left out is cleared, so both sides are said.
+        let before = self.limits(project).await?;
+        let both = serde_json::json!({ "alert_usd": o.get("alert_usd").cloned().unwrap_or(Value::Null), "hard_usd": o.get("hard_usd").cloned().unwrap_or(Value::Null) });
+        let changes = crate::audit::changes(&both, &before, &serde_json::json!({ "alert_usd": alert, "hard_usd": hard }), |_| true);
+        let entry = crate::Audit::project("limits", project, actor, serde_json::json!({ "changes": changes }));
         let p = project.to_string();
-        self.db(move |s| s.set_spend_limits(&p, alert, hard)).await?;
+        self.audited([entry], move |s| s.set_spend_limits(&p, alert, hard)).await?;
         self.refresh_capped().await;
         self.limits(project).await
     }

@@ -232,7 +232,7 @@ impl Service {
         for k in &plan {
             self.report(&c.id, head, k);
         }
-        // The runner's slots bound how many actually run at once.
+        // The runner's capacity bounds how many actually run at once.
         let runs = plan.into_iter().filter(|k| k.status == CheckStatus::Queued).map(|k| {
             let this = self.clone();
             let (r, c, head) = (r.clone(), c.clone(), head.to_string());

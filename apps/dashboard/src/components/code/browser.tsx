@@ -2,7 +2,8 @@ import { withSession } from "@/lib/code-token";
 import { ExternalLink, File, FileSymlink, Folder, FolderGit2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { formatBytes } from "@/lib/roll-api";
-import { codeApi, firstLine, shortId, type ChangesetSummary, type Ref, type Repo, type Tree, type TreeEntry } from "@/lib/code-api";
+import { codeApi, type ChangesetSummary, type Ref, type Repo, type Tree, type TreeEntry } from "@/lib/code-api";
+import { firstLine, shortId } from "@/lib/code-names";
 import { BlameCell, BlameNoteBar, BlameToggle, useBlame } from "../repo/code-lines";
 import { ago, Connecting, input, panel } from "../ui";
 

@@ -5,6 +5,7 @@ import { AppShell } from "./app-shell";
 import { Link } from "./link";
 import { LoadFailed } from "./loading";
 import { Connecting, EmptyPanel } from "./ui";
+import { copyPlain } from "@/lib/clipboard";
 
 const card = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
 const btn = "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
@@ -220,7 +221,7 @@ function People({ users, invites, policy, me, reload }: { users: User[]; invites
           Added <span className="text-fg">{added.email}</span>. They can sign in with that address now; if mail is set up they have this link too:
           <div className="mt-1.5 flex items-center gap-2">
             <span className="min-w-0 flex-1 truncate font-mono text-fg">{added.url}</span>
-            <button type="button" onClick={() => navigator.clipboard.writeText(added.url)} className={btn}>
+            <button type="button" onClick={() => copyPlain(added.url).catch(() => {})} className={btn}>
               <Copy className="size-3.5" strokeWidth={1.5} /> Copy
             </button>
           </div>

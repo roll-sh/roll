@@ -58,4 +58,8 @@ stored = c.stored_value("staging", "FEATURE_FLAGS", path="/api")
 c = roll_secrets.login_with_identity(api, "idn_…", lambda: open(token_file).read())
 ```
 
+No call to roll follows a redirect: a 3xx raises `SecretsError` with the code `redirect` (set the
+API's URL to where it points). GitHub Actions' OIDC token and the AWS calls are other services' and
+follow redirects as before, `Authorization` only to the same origin.
+
 Tests: `PYTHONPATH=src python -m unittest discover -s tests` (CI's `sdk` job).

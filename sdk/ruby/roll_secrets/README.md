@@ -58,7 +58,8 @@ Failures raise `RollSecrets::SecretsError` (`status`, `code` and roll's message,
 `approval_required` for a protected environment's write, `unresolved` for a key that doesn't read,
 `maker_unreachable` (403) when whoever chose a reference can no longer reveal there, `gone` (410).
 `inspect` on `Values`, `Totp`, `Client` and `Transit` names keys and ids, never a value, code or
-token.
+token. No request follows a redirect (Net::HTTP follows none): a 3xx is a `SecretsError` with the
+code `redirect`, naming the status and nothing of the body (set the API's URL to where it points).
 
 ## Rails
 

@@ -1,7 +1,8 @@
 import { Check, ChevronsUpDown, FlaskConical, KeyRound, LogOut, Settings, UserRound, Users } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { codeApi, type Owner } from "@/lib/code-api";
+import type { Owner } from "@/lib/code-api";
+import { codeShell } from "@/lib/code-shell";
 import { signOut, useSession } from "@/lib/accounts-session";
 import { getToken, setToken } from "@/lib/code-token";
 import { Link } from "@/components/link";
@@ -30,6 +31,12 @@ function Avatar({ name, size = 22 }: { name: string; size?: number }) {
  * with the owner to work as (admins can be any), MCP and access (tokens, approvals, the audit log;
  * Home's "Connect an agent" makes a new one), the agents' settings and signing out.
  */
+/** Signing out: the token this browser kept and the session, both (the account menu and ⌘K). */
+export async function signOutHere(signedIn: boolean) {
+  if (getToken()) setToken(null);
+  if (signedIn) await signOut();
+}
+
 export function AccountMenu() {
   const shown = useShownOwner();
   const session = useSession();
@@ -53,7 +60,7 @@ export function AccountMenu() {
 
   useEffect(() => {
     if (!open || !(shown?.admin || (session.status === "signed_in" && session.user.admin)) || owners) return;
-    codeApi.owners().then(setOwners, () => setOwners([]));
+    codeShell.owners().then(setOwners, () => setOwners([]));
   }, [open, shown?.admin, session, owners]);
 
   if (shown === undefined && !user) return <div className="h-9" />;
@@ -148,8 +155,7 @@ export function AccountMenu() {
         <button
           onClick={async () => {
             setOpen(false);
-            if (getToken()) setToken(null);
-            if (user) await signOut();
+            await signOutHere(!!user);
             navigate({ href: "/signin" });
           }}
           className={`${item} text-muted hover:text-fg`}

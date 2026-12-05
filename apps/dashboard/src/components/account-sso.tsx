@@ -2,6 +2,7 @@ import { Building2, Copy } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { accessApi, tieForAgents, untieForAgents, type EnterpriseIdp } from "@/lib/access-api";
 import { accountsApi, ssoDomains, type SsoConnection } from "@/lib/accounts-api";
+import { copyPlain } from "@/lib/clipboard";
 
 const card = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
 const btn = "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
@@ -99,7 +100,7 @@ export function SsoSection() {
                 </p>
                 <div className="mt-1.5 flex items-center gap-2">
                   <span className="min-w-0 flex-1 truncate font-mono text-fg">{c.dns.value}</span>
-                  <button onClick={() => navigator.clipboard.writeText(c.dns.value)} className={btn} aria-label="Copy the TXT value">
+                  <button onClick={() => void copyPlain(c.dns.value)} className={btn} aria-label="Copy the TXT value">
                     <Copy className="size-3.5" />
                   </button>
                   <button
@@ -171,13 +172,13 @@ export function SsoSection() {
               </label>
               <span className="flex min-w-0 items-center gap-1.5">
                 redirect URI <span className="truncate font-mono text-[11.5px] text-fg">{c.redirect_uri}</span>
-                <button onClick={() => navigator.clipboard.writeText(c.redirect_uri)} className={btn} aria-label="Copy the redirect URI">
+                <button onClick={() => void copyPlain(c.redirect_uri)} className={btn} aria-label="Copy the redirect URI">
                   <Copy className="size-3.5" />
                 </button>
               </span>
               <span className="flex min-w-0 items-center gap-1.5" title="Register it at the provider: signing out there (or an admin ending someone's sessions) ends their roll sessions from it at once">
                 back-channel logout URI <span className="truncate font-mono text-[11.5px] text-fg">{c.backchannel_logout_uri}</span>
-                <button onClick={() => navigator.clipboard.writeText(c.backchannel_logout_uri)} className={btn} aria-label="Copy the back-channel logout URI">
+                <button onClick={() => void copyPlain(c.backchannel_logout_uri)} className={btn} aria-label="Copy the back-channel logout URI">
                   <Copy className="size-3.5" />
                 </button>
               </span>
@@ -212,7 +213,7 @@ function Scim({ connection: c, onChange, onError }: { connection: SsoConnection;
             <div key={label} className="flex items-center gap-2">
               <span className="w-24 shrink-0 text-subtle">{label}</span>
               <span className="min-w-0 flex-1 truncate font-mono text-fg">{value}</span>
-              <button onClick={() => navigator.clipboard.writeText(value)} className={btn} aria-label={`Copy the ${label}`}>
+              <button onClick={() => void copyPlain(value)} className={btn} aria-label={`Copy the ${label}`}>
                 <Copy className="size-3.5" />
               </button>
             </div>

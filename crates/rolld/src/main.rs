@@ -188,8 +188,9 @@ struct Args {
     /// "Egress").
     #[arg(long, env = "ROLL_PREVIEWS_NETWORKS", default_value = "10.253.0.0/16")]
     previews_networks: roll_net::subnets::Pool,
-    /// roll code checks running at once from this node (each in its own container or Fargate
-    /// task; `ROLL_CODE_RUNNER`, see `isolation.rs`).
+    /// roll code checks running at once from this node on Fargate (each its own task;
+    /// `ROLL_CODE_RUNNER`, see `isolation.rs`). On Docker, checks run in warm runners bounded by
+    /// `ROLL_CODE_NODE_CPUS` and `ROLL_CODE_NODE_MEMORY_MB` instead (docs/code/ci.md).
     #[arg(long, env = "ROLL_CODE_RUNNER_CONCURRENCY", default_value_t = 2)]
     code_runner_concurrency: usize,
     /// roll code event streams (`/events`, MCP) one caller may hold open: a token, or an
@@ -1353,7 +1354,30 @@ async fn start_code(
         Some(data),
         isolation.clone(),
     );
-    let runner = code_preview::CheckRunner::new(isolation.clone(), args.code_runner_concurrency).with_secrets(std::sync::Arc::new(secrets.clone()));
+    // On Docker, each check is a container of its own over the repo's blessed state
+    // (ROLL_CODE_NODE_*, ROLL_CODE_RUNNER_*; docs/code/ci.md); on Fargate each is a task.
+    let runner = match isolation.name() {
+        "docker" => {
+            let get = |k: &str| std::env::var(k).ok();
+            code_preview::docker::Hardening::from_env(get)?.install();
+            let config = code_preview::PoolConfig::from_env(get)?;
+            // The blessed state is made through the daemon's own socket; without one, every
+            // check is cold.
+            match code_preview::engine::Engine::local() {
+                Some(engine) => {
+                    info!(node_cpus = config.node.cpus(), node_memory_mb = config.node.memory_mb, disk_mb = config.disk_mb, "roll code: checks over blessed states");
+                    let pool = code_preview::Pool::new(code_preview::pool::docker::DockerBackend::new(engine), config);
+                    code_preview::CheckRunner::pooled(isolation.clone(), pool)
+                }
+                None => {
+                    tracing::warn!("roll code: Docker isn't a local socket here; checks run cold, in containers of their own");
+                    code_preview::CheckRunner::new(isolation.clone(), args.code_runner_concurrency)
+                }
+            }
+        }
+        _ => code_preview::CheckRunner::new(isolation.clone(), args.code_runner_concurrency),
+    }
+    .with_secrets(std::sync::Arc::new(secrets.clone()));
     code.set_secret_env(std::sync::Arc::new(secrets));
     let checks = code_preview::start(&code, std::sync::Arc::new(runner), previews.clone());
     Ok(CodeNode { code, previews, isolation, _checks: checks })

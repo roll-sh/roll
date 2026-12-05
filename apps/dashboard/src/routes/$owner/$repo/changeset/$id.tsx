@@ -5,7 +5,7 @@ import { CopyLine } from "@/components/repo/clone-box";
 import { KeysTarget } from "@/components/repo/finder";
 import { changesetHref, treeHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
-import { firstLine, shortGit, shortId } from "@/lib/code-api";
+import { firstLine, shortGit, shortId } from "@/lib/code-names";
 import { repoHead } from "@/lib/code-meta";
 import { or404 } from "@/lib/public-pages";
 import { ago, formatDateTime } from "@/lib/time";
