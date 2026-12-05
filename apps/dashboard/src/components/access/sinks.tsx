@@ -82,11 +82,11 @@ export function Sinks() {
                   Remove
                 </button>
                 {s.error && <p className={`basis-full [overflow-wrap:anywhere] ${s.status === "partial" ? "text-muted" : "text-danger"}`}>{s.error}</p>}
-                {s.last_partial_at !== null && s.status !== "partial" && (
+                {s.last_partial_at && s.status !== "partial" ? (
                   <p className="basis-full text-muted">
                     Last taken in part {relative(s.last_partial_at)}: {s.last_partial_rejected ?? 0} records rejected.
                   </p>
-                )}
+                ) : null}
               </li>
             ))}
           </ul>
