@@ -566,6 +566,13 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   asks "Replace and move" now, tested. A folder whose keys are all in folders below said
   "Staging has no secrets yet" beside a tab saying 4; it names the folders. On a phone a change
   request hid a set value's dots, so "after" read nearly empty beside "now not set".
+- The sweep and axe again on 2026-12-05 06:00 (after the git-host Remote pane, secrets' approver
+  mail and MCP's search mode landed): a stream's HTTP endpoint was cut on a phone with no way to
+  read it whole, and so were about 30 more `<code>` values across the app (ids, commands, URLs);
+  they show whole on hover now. The credentials shown once (tokens, signing secrets, share links,
+  client secrets) wrap whole instead, never copied into a tooltip (owner.test.tsx counts a review
+  app's secret once on the page, and caught the first try). `conventions.test.ts` fails a new
+  `truncate` `<code>` without a `title`. A key's read line in light mode was `text-faint` (axe).
 - Apps' traffic between services (#1824), driven with two services in Docker (`api` serving,
   `caller` fetching it every second, in a `flows` project): two cards placed side by side put the
   rate on top of a card's numbers; it sits just outside the pair when the middle is on a card. A

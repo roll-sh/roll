@@ -26,7 +26,7 @@ function Secret({ label, value, hint }: { label: string; value: string; hint: st
     <div className="space-y-1">
       <p className="text-[12px] text-subtle">{label}</p>
       <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-1.5">
-        <code className="min-w-0 flex-1 truncate font-mono text-[11px]">{reveal ? value : mask(value)}</code>
+        <code title={reveal ? value : mask(value)} className="min-w-0 flex-1 truncate font-mono text-[11px]">{reveal ? value : mask(value)}</code>
         <button onClick={() => setReveal((r) => !r)} className={iconBtn} title={reveal ? "Hide" : "Reveal"}>
           {reveal ? <EyeOff {...ICON} /> : <Eye {...ICON} />}
         </button>
@@ -102,7 +102,7 @@ function ApiKeys() {
             Token for <span className="font-mono">{created.name}</span> — copy it now, it isn&apos;t shown again.
           </p>
           <div className="flex items-center gap-1 rounded-lg border border-accent/40 bg-bg px-2.5 py-1.5">
-            <code className="min-w-0 flex-1 truncate font-mono text-[12px]">{created.token}</code>
+            <code className="min-w-0 flex-1 break-all font-mono text-[12px]">{created.token}</code>
             <CopyButton text={created.token} />
           </div>
           <button onClick={() => setCreated(null)} className="text-[11px] text-subtle hover:text-fg">

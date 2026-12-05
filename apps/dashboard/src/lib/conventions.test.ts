@@ -47,6 +47,21 @@ it("asks in roll's own dialog, never the browser's confirm(), alert() or prompt(
   expect(found, "Ask with `await confirmAction(\"Delete …? What happens.\")` from components/confirm-dialog.tsx.").toEqual([]);
 });
 
+it("a value cut to its row shows whole on hover (a title), and a credential shown once wraps whole", () => {
+  const found: string[] = [];
+  for (const f of files) {
+    if (!f.src.includes("<code")) continue;
+    const s = ast(f);
+    walk(s, (n) => {
+      if (!ts.isJsxOpeningElement(n) || n.tagName.getText() !== "code") return;
+      const attrs = n.attributes.properties.filter(ts.isJsxAttribute);
+      const cls = attrs.find((a) => a.name.getText() === "className")?.initializer?.getText() ?? "";
+      if (/\btruncate\b/.test(cls) && !attrs.some((a) => a.name.getText() === "title")) found.push(`${f.rel}:${line(s, n)}`);
+    });
+  }
+  expect(found, "A `<code>` with `truncate` cuts what people need (a host, a port, an id): give it `title={…}` with what it shows, or, for a secret or token shown once, `break-all` so it shows whole (never in a tooltip).").toEqual([]);
+});
+
 it("a solid red button's label is on the fill that reads (AA)", () => {
   const found = files.flatMap((f) => f.src.split("\n").flatMap((l, i) => (/\bbg-danger\b(?![/-])/.test(l) && /\btext-white\b/.test(l) ? [`${f.rel}:${i + 1}`] : [])));
   expect(found, "White text on `bg-danger` is 3.5:1 in dark mode: use `bg-danger-fill` (globals.css).").toEqual([]);
