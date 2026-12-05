@@ -21,6 +21,7 @@ mod nosql;
 mod queues;
 mod members;
 mod orgs;
+mod billing;
 mod preview;
 mod search;
 mod search_chat;
@@ -162,6 +163,9 @@ enum Cmd {
     /// into one (docs/orgs.md).
     #[command(subcommand, alias = "orgs")]
     Org(orgs::Org),
+    /// Billing (docs/billing.md): an org's plan (`--org`; else your own), this month's usage
+    /// against its included usage, statements, the spend cap, and the plans.
+    Billing(billing::Billing),
     /// Time-boxed elevation: ask for more on a project for a while, see and end your elevations
     /// (docs/members-v1-1.md). Your sessions and `roll login` use one; your other tokens don't.
     #[command(subcommand)]
@@ -878,6 +882,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Projects(cmd) => return members::projects(&api, cli.json, cmd).await,
         Cmd::Invites(cmd) => return members::invites(&api, cli.json, cmd).await,
         Cmd::Org(cmd) => return orgs::org(&api, cli.json, cmd).await,
+        Cmd::Billing(b) => return billing::billing(&api, cli.json, b).await,
         Cmd::Access(cmd) => return members::access(&api, cli.json, cmd).await,
         Cmd::Token(cmd) => return access::token(&api, cli.json, cmd, &credential).await,
         Cmd::Mcp(cmd) => return access::mcp(&api, cli.json, cmd).await,

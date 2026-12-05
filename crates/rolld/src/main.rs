@@ -19,6 +19,7 @@ mod access;
 mod accounts;
 mod apps;
 mod auth;
+mod billing;
 mod cluster;
 mod code;
 mod edge;
@@ -586,6 +587,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     }
     // Workspace projects: always on; the operator's, and each signed-in user's own.
     router = router.merge(roll_workspace::router(workspace.clone()));
+    // Billing (docs/billing.md): on with Stripe, else its routes answer 503.
+    let billing = billing::start(&args, &home, workspace.clone(), cluster.clone())?;
+    router = router.merge(billing.router);
+    let _billing = billing.billing;
     // roll previews: an environment per change of a project's repos (needs roll code).
     let mut previews_engine: Option<std::sync::Arc<roll_previews::Engine>> = None;
     let preview_hosts = match &code {

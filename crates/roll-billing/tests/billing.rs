@@ -1,0 +1,1264 @@
+//! roll billing's flows in process: a fake Stripe (in memory) and a fake machines server (HTTP on
+//! loopback, driven through the real client). No test reaches an outside service.
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::extract::{Path, Query, State};
+use axum::routing::{get, post, put};
+use roll_billing::machines::{self, Interval, MachinesConfig};
+use roll_billing::money::{NANOS_PER_USD, usd};
+use roll_billing::stripe::{self, Checkout, InvoiceItem, Stripe, StripeError};
+use roll_billing::{Alone, Billing, Config, DAY_MS, Directory, StripeSetup, period_start_ms};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tower::ServiceExt;
+
+const WEBHOOK_SECRET: &str = "whsec_test_billing";
+const KEY: &str = "mk_test_billing";
+
+#[derive(Default)]
+struct FakeStripe {
+    calls: Mutex<Vec<String>>,
+    items: Mutex<Vec<InvoiceItem>>,
+    n: Mutex<u64>,
+}
+
+impl FakeStripe {
+    fn next(&self) -> u64 {
+        let mut n = self.n.lock().unwrap();
+        *n += 1;
+        *n
+    }
+}
+
+#[async_trait]
+impl Stripe for FakeStripe {
+    async fn create_customer(&self, account: &str, _key: &str) -> Result<String, StripeError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("customer {account}"));
+        Ok(format!("cus_{}", self.next()))
+    }
+    async fn checkout(&self, c: &Checkout) -> Result<String, StripeError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("checkout {} {} {}", c.customer, c.price, c.account));
+        Ok(format!("https://checkout.stripe.test/c/{}", self.next()))
+    }
+    async fn portal(&self, customer: &str, return_url: &str) -> Result<String, StripeError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("portal {customer} {return_url}"));
+        Ok(format!("https://billing.stripe.test/p/{}", self.next()))
+    }
+    async fn invoice_item(&self, item: &InvoiceItem) -> Result<String, StripeError> {
+        self.items.lock().unwrap().push(item.clone());
+        Ok(format!("ii_{}", self.next()))
+    }
+}
+
+/// What the fake machines server saw and holds.
+#[derive(Default)]
+struct Machines {
+    quotas: HashMap<String, Value>,
+    suspended: HashMap<String, bool>,
+    calls: Vec<String>,
+    intervals: Vec<Interval>,
+}
+
+type M = Arc<Mutex<Machines>>;
+
+fn authorized(h: &axum::http::HeaderMap) -> bool {
+    h.get("authorization").and_then(|v| v.to_str().ok()) == Some(&format!("Bearer {KEY}"))
+}
+
+async fn fake_machines() -> (String, M) {
+    let state: M = Arc::default();
+    let r =
+        Router::new()
+            .route(
+                "/v1/accounts/{a}/quotas",
+                put(
+                    |State(m): State<M>,
+                     h: axum::http::HeaderMap,
+                     Path(a): Path<String>,
+                     axum::Json(q): axum::Json<Value>| async move {
+                        assert!(authorized(&h));
+                        let mut m = m.lock().unwrap();
+                        m.calls.push(format!("quotas {a}"));
+                        m.quotas.insert(a.clone(), q.clone());
+                        axum::Json(json!({ "account": a, "quotas": q }))
+                    },
+                ),
+            )
+            .route(
+                "/v1/accounts/{a}/suspend",
+                post(
+                    |State(m): State<M>,
+                     Path(a): Path<String>,
+                     axum::Json(b): axum::Json<Value>| async move {
+                        let mut m = m.lock().unwrap();
+                        m.calls.push(format!(
+                            "suspend {a} {}",
+                            b["reason"].as_str().unwrap_or("")
+                        ));
+                        m.suspended.insert(a.clone(), true);
+                        axum::Json(json!({ "account": a, "suspended": true }))
+                    },
+                ),
+            )
+            .route(
+                "/v1/accounts/{a}/resume",
+                post(|State(m): State<M>, Path(a): Path<String>| async move {
+                    let mut m = m.lock().unwrap();
+                    m.calls.push(format!("resume {a}"));
+                    m.suspended.insert(a.clone(), false);
+                    axum::Json(json!({ "account": a, "suspended": false }))
+                }),
+            )
+            .route(
+                "/v1/usage",
+                get(
+                    |State(m): State<M>,
+                     h: axum::http::HeaderMap,
+                     Query(q): Query<HashMap<String, String>>| async move {
+                        assert!(authorized(&h));
+                        let after: u64 = q.get("after").and_then(|v| v.parse().ok()).unwrap_or(0);
+                        let limit: usize =
+                            q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100);
+                        let m = m.lock().unwrap();
+                        let page: Vec<Interval> = m
+                            .intervals
+                            .iter()
+                            .filter(|i| i.cursor > after)
+                            .take(limit)
+                            .cloned()
+                            .collect();
+                        let next = page.last().map_or(after, |i| i.cursor);
+                        axum::Json(json!({ "intervals": page, "next": next }))
+                    },
+                ),
+            )
+            .with_state(state.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
+    (url, state)
+}
+
+struct Orgs;
+
+impl Directory for Orgs {
+    fn org_id(&self, org: &str) -> Result<Option<String>, String> {
+        Ok(match org {
+            "acme" | "org_acme" => Some("org_acme".into()),
+            _ => None,
+        })
+    }
+}
+
+struct World {
+    b: Arc<Billing>,
+    stripe: Arc<FakeStripe>,
+    machines: M,
+    router: Router,
+    _dir: tempfile::TempDir,
+}
+
+fn prices() -> std::collections::BTreeMap<String, String> {
+    [
+        ("pro", "price_pro"),
+        ("team", "price_team"),
+        ("scale", "price_scale"),
+    ]
+    .into_iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect()
+}
+
+async fn world() -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, machines) = fake_machines().await;
+    world_at(dir, url, machines).await
+}
+
+async fn world_at(dir: tempfile::TempDir, url: String, machines: M) -> World {
+    let db = code_sql_db(&dir);
+    let stripe = Arc::new(FakeStripe::default());
+    let api = machines::Http::new(MachinesConfig {
+        url,
+        api_key: KEY.into(),
+        timeout: std::time::Duration::from_secs(5),
+    })
+    .unwrap();
+    let cfg = Config::new(
+        StripeSetup {
+            api: stripe.clone(),
+            webhook_secret: WEBHOOK_SECRET.into(),
+            prices: prices(),
+        },
+        Some(Arc::new(api)),
+        "https://roll.test",
+    );
+    let b = Billing::open(db, cfg, Arc::new(Orgs), Arc::new(Alone)).unwrap();
+    b.set_now(Some(at("2026-12", 0)));
+    let router = roll_billing::api::router(b.clone());
+    World {
+        b,
+        stripe,
+        machines,
+        router,
+        _dir: dir,
+    }
+}
+
+fn code_sql_db(dir: &tempfile::TempDir) -> code_sql::Db {
+    code_sql::Db::open_or_test(
+        &code_sql::Target::Sqlite(dir.path().join("billing.db")),
+        "billing",
+    )
+    .unwrap()
+}
+
+/// A time `ms` into a month.
+fn at(period: &str, ms: i64) -> i64 {
+    period_start_ms(period).unwrap() + ms
+}
+
+fn rfc(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .unwrap()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn iv(
+    cursor: u64,
+    account: &str,
+    machine: &str,
+    tier: &str,
+    vcpus: u32,
+    gb: u64,
+    disk: u32,
+    state: &str,
+    reserved: bool,
+    run: u64,
+    start: i64,
+    ms: i64,
+) -> Interval {
+    Interval {
+        cursor,
+        account: account.into(),
+        machine: machine.into(),
+        tier: tier.into(),
+        vcpus,
+        memory_mb: gb * 1024,
+        disk_gb: disk,
+        state: state.into(),
+        reserved,
+        dedicated: false,
+        run,
+        started_at: rfc(start),
+        ended_at: rfc(start + ms),
+        ms: ms as u64,
+    }
+}
+
+const HOUR: i64 = 3_600_000;
+const MONTH: i64 = 730 * HOUR;
+
+impl World {
+    fn feed(&self, list: Vec<Interval>) {
+        self.machines.lock().unwrap().intervals.extend(list);
+    }
+
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        person: Option<&str>,
+    ) -> (u16, Value) {
+        let mut req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json");
+        if let Some(p) = person {
+            req = req.extension(roll_auth::SignedIn {
+                user: p.into(),
+                handle: "ada".into(),
+                admin: false,
+                code_owner: None,
+                session: "ses_1".into(),
+            });
+        }
+        let req = req
+            .body(axum::body::Body::from(
+                body.map(|b| b.to_string()).unwrap_or_default(),
+            ))
+            .unwrap();
+        let resp = self.router.clone().oneshot(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn set_plan(&self, account: &str, plan: &str) {
+        let (s, v) = self
+            .call(
+                "PATCH",
+                &format!("/v1/billing/accounts/{account}"),
+                Some(json!({ "plan": plan })),
+                None,
+            )
+            .await;
+        assert_eq!(s, 200, "{v}");
+    }
+
+    fn statement(&self, account: &str, period: &str) -> Value {
+        self.b.statement(account, period).unwrap()
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.machines.lock().unwrap().calls.clone()
+    }
+}
+
+fn line<'a>(st: &'a Value, resource: &str, has: &str) -> &'a Value {
+    st["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["resource"] == resource && l["description"].as_str().unwrap().contains(has))
+        .unwrap_or_else(|| panic!("no line {resource} {has}: {st}"))
+}
+
+#[tokio::test]
+async fn prices_to_the_nanodollar() {
+    let w = world().await;
+    let p = machines::Prices::default();
+    let size = |vm, vcpus, gb: u64, disk| machines::Size {
+        vm,
+        vcpus,
+        memory_mb: gb * 1024,
+        disk_gb: disk,
+    };
+    assert_eq!(usd(p.month(size(false, 2, 4, 8), true)), "5.000000000");
+    assert_eq!(usd(p.month(size(true, 2, 4, 8), true)), "12.000000000");
+    assert_eq!(
+        usd(p.month(size(true, 32, 128, 256), true)),
+        "370.688000000",
+        "the ×1.10 premium on vCPU and memory, not disk"
+    );
+    let (nov, mid) = (at("2026-12", 0), at("2026-12", 15 * 24 * HOUR));
+    w.feed(vec![
+        // A whole 730-hour month of each: running, asleep (disk only), reserved while asleep.
+        iv(
+            1, "org_acme", "m_run", "shared", 2, 4, 8, "running", false, 1, nov, MONTH,
+        ),
+        iv(
+            2, "org_acme", "m_sleep", "shared", 2, 4, 8, "asleep", false, 1, nov, MONTH,
+        ),
+        iv(
+            3, "org_acme", "m_res", "shared", 2, 4, 8, "asleep", true, 1, nov, MONTH,
+        ),
+        iv(
+            4, "org_acme", "m_vm", "vm", 32, 128, 256, "running", false, 1, nov, MONTH,
+        ),
+        // One second, rounded once.
+        iv(
+            5, "org_acme", "m_sec", "shared", 2, 4, 8, "running", false, 1, nov, 1_000,
+        ),
+        // Reserved from the 16th, stopped: its first month prorated from then, at the full rate.
+        iv(
+            6,
+            "org_acme",
+            "m_late",
+            "shared",
+            2,
+            4,
+            8,
+            "stopped",
+            true,
+            1,
+            mid,
+            360 * HOUR,
+        ),
+    ]);
+    w.b.tick().await.unwrap();
+    let st = w.statement("org_acme", "2026-12");
+    assert_eq!(line(&st, "m_run", "running")["amount_usd"], "5.000000000");
+    assert_eq!(
+        line(&st, "m_sleep", "disk only")["amount_usd"],
+        "0.320000000",
+        "asleep pays its disk"
+    );
+    assert_eq!(
+        line(&st, "m_res", "reserved")["amount_usd"],
+        "5.000000000",
+        "reserved pays list whatever its state"
+    );
+    assert_eq!(line(&st, "m_vm", "running")["amount_usd"], "370.688000000");
+    // $5 a month is 5e9 / 2,628,000 s = 1902.587… nano-dollars a second.
+    assert_eq!(line(&st, "m_sec", "running")["amount_usd"], "0.000001903");
+    // 360 of 730 hours of $5: 2.4657534246…
+    assert_eq!(line(&st, "m_late", "reserved")["amount_usd"], "2.465753425");
+    assert_eq!(st["usage_usd"], "383.473755328", "{st}");
+    // An interval over a month's end is split: each part its own month's.
+    w.feed(vec![iv(
+        7,
+        "org_acme",
+        "m_edge",
+        "shared",
+        2,
+        4,
+        8,
+        "running",
+        false,
+        2,
+        at("2027-01", -HOUR),
+        2 * HOUR,
+    )]);
+    w.b.tick().await.unwrap();
+    let (nov, dec) = (
+        w.statement("org_acme", "2026-12"),
+        w.statement("org_acme", "2027-01"),
+    );
+    assert_eq!(
+        (
+            line(&nov, "m_edge", "running")["quantity"].as_f64(),
+            line(&dec, "m_edge", "running")["quantity"].as_f64()
+        ),
+        (Some(1.0), Some(1.0))
+    );
+    // Polling again records nothing twice.
+    w.b.tick().await.unwrap();
+    assert_eq!(
+        w.statement("org_acme", "2026-12")["usage_usd"],
+        nov["usage_usd"]
+    );
+}
+
+#[tokio::test]
+async fn included_usage_then_overage() {
+    let w = world().await;
+    w.set_plan("org_acme", "pro").await;
+    let nov = at("2026-12", 0);
+    // Three shared 2/4 machines all month: $15 of pro's $20 included.
+    w.feed(
+        (1..=3)
+            .map(|i| {
+                iv(
+                    i,
+                    "org_acme",
+                    &format!("m{i}"),
+                    "shared",
+                    2,
+                    4,
+                    8,
+                    "running",
+                    false,
+                    1,
+                    nov,
+                    MONTH,
+                )
+            })
+            .collect(),
+    );
+    w.b.tick().await.unwrap();
+    let st = w.statement("org_acme", "2026-12");
+    assert_eq!(
+        (
+            st["usage_usd"].as_str(),
+            st["included_applied_usd"].as_str(),
+            st["overage_usd"].as_str()
+        ),
+        (
+            Some("15.000000000"),
+            Some("15.000000000"),
+            Some("0.000000000")
+        )
+    );
+    assert_eq!(
+        st["total_due_usd"], "20.000000000",
+        "the plan's price, nothing more"
+    );
+    // Two more VMs 2/4: $24 more, $19 past the included $20.
+    w.feed(
+        (4..=5)
+            .map(|i| {
+                iv(
+                    i,
+                    "org_acme",
+                    &format!("v{i}"),
+                    "vm",
+                    2,
+                    4,
+                    8,
+                    "running",
+                    false,
+                    1,
+                    nov,
+                    MONTH,
+                )
+            })
+            .collect(),
+    );
+    w.b.tick().await.unwrap();
+    let st = w.statement("org_acme", "2026-12");
+    assert_eq!(
+        (
+            st["usage_usd"].as_str(),
+            st["included_applied_usd"].as_str(),
+            st["overage_usd"].as_str()
+        ),
+        (
+            Some("39.000000000"),
+            Some("20.000000000"),
+            Some("19.000000000")
+        )
+    );
+    assert_eq!(
+        (st["overage_due_usd"].as_str(), st["total_due_usd"].as_str()),
+        (Some("19.000000000"), Some("39.000000000"))
+    );
+    // Members read the summary through the API, without lines.
+    let (s, v) = w
+        .call("GET", "/v1/orgs/acme/billing", None, Some("usr_bob"))
+        .await;
+    assert_eq!(
+        (
+            s,
+            v["plan"].as_str(),
+            v["overage_usd"].as_str(),
+            v.get("lines")
+        ),
+        (200, Some("pro"), Some("19.000000000"), None),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn a_big_vm_pays_ten_minutes_a_start_counted_by_run() {
+    let w = world().await;
+    let nov = at("2026-12", 0);
+    let min = 60_000;
+    w.feed(vec![
+        // Run 1 of a 16/64 VM: 2 minutes, a move, 3 more minutes. One start: 5 minutes short.
+        iv(
+            1,
+            "org_acme",
+            "m_big",
+            "vm",
+            16,
+            64,
+            128,
+            "running",
+            false,
+            1,
+            nov,
+            2 * min,
+        ),
+        iv(
+            2,
+            "org_acme",
+            "m_big",
+            "vm",
+            16,
+            64,
+            128,
+            "running",
+            false,
+            1,
+            nov + 2 * min,
+            3 * min,
+        ),
+        // Asleep between runs: disk only, no minimum.
+        iv(
+            3,
+            "org_acme",
+            "m_big",
+            "vm",
+            16,
+            64,
+            128,
+            "asleep",
+            false,
+            1,
+            nov + 5 * min,
+            10 * min,
+        ),
+        // Run 2: woken for one minute. 9 short.
+        iv(
+            4,
+            "org_acme",
+            "m_big",
+            "vm",
+            16,
+            64,
+            128,
+            "running",
+            false,
+            2,
+            nov + 15 * min,
+            min,
+        ),
+        // Reserved and 32 GB VMs have no minimum.
+        iv(
+            5, "org_acme", "m_res", "vm", 16, 64, 128, "running", true, 1, nov, min,
+        ),
+        iv(
+            6, "org_acme", "m_mid", "vm", 8, 32, 64, "running", false, 1, nov, min,
+        ),
+    ]);
+    w.b.tick().await.unwrap();
+    let st = w.statement("org_acme", "2026-12");
+    let minimums: Vec<(&str, f64)> = st["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["description"].as_str().unwrap().contains("minimum"))
+        .map(|l| {
+            (
+                l["resource"].as_str().unwrap(),
+                l["quantity"].as_f64().unwrap() * 60.0,
+            )
+        })
+        .collect();
+    let rounded: Vec<(&str, i64)> = minimums
+        .iter()
+        .map(|(r, m)| (*r, m.round() as i64))
+        .collect();
+    assert_eq!(
+        rounded,
+        [("m_big", 5), ("m_big", 9)],
+        "one minimum per run, a move inside a run counts once: {st}"
+    );
+    // A 16/64 VM is $177.152 a month: 5 minutes of it, rounded once.
+    let five = line(&st, "m_big", "minimum")["amount_usd"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rate = roll_billing::machines::Prices::default().per_ms(
+        machines::Size {
+            vm: true,
+            vcpus: 16,
+            memory_mb: 64 * 1024,
+            disk_gb: 128,
+        },
+        true,
+    );
+    assert_eq!(five, usd(rate.amount(5 * min)));
+    // The run going on past 10 minutes owes no minimum any more.
+    w.feed(vec![iv(
+        7,
+        "org_acme",
+        "m_big",
+        "vm",
+        16,
+        64,
+        128,
+        "running",
+        false,
+        2,
+        nov + 16 * min,
+        20 * min,
+    )]);
+    w.b.tick().await.unwrap();
+    let st = w.statement("org_acme", "2026-12");
+    let left = st["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["description"].as_str().unwrap().contains("minimum"))
+        .count();
+    assert_eq!(left, 1, "{st}");
+}
+
+#[tokio::test]
+async fn the_spend_cap_suspends_and_resumes_the_machines_account() {
+    let w = world().await;
+    w.set_plan("org_acme", "pro").await;
+    let nov = at("2026-12", 0);
+    // $60: the included $20 and the default cap, twice pro's price ($40), all spent.
+    w.feed(
+        (1..=5)
+            .map(|i| {
+                iv(
+                    i,
+                    "org_acme",
+                    &format!("v{i}"),
+                    "vm",
+                    2,
+                    4,
+                    8,
+                    "running",
+                    false,
+                    1,
+                    nov,
+                    MONTH,
+                )
+            })
+            .collect(),
+    );
+    w.b.tick().await.unwrap();
+    assert!(
+        w.calls()
+            .contains(&"suspend org_acme spend_cap".to_string()),
+        "{:?}",
+        w.calls()
+    );
+    assert!(matches!(
+        w.b.check_spend("org_acme"),
+        Err(roll_billing::Error::SpendCap(_))
+    ));
+    let (s, v) = w
+        .call("GET", "/v1/orgs/acme/billing", None, Some("usr_ada"))
+        .await;
+    assert_eq!(
+        (s, v["capped"].as_bool(), v["cap_usd"].as_str()),
+        (200, Some(true), Some("40.000000000"))
+    );
+    // Raising the cap resumes it at once.
+    let (s, v) = w
+        .call(
+            "PUT",
+            "/v1/orgs/acme/billing/cap",
+            Some(json!({ "cap_usd": "100" })),
+            Some("usr_ada"),
+        )
+        .await;
+    assert_eq!((s, v["capped"].as_bool()), (200, Some(false)), "{v}");
+    assert_eq!(
+        w.calls().last().map(String::as_str),
+        Some("resume org_acme")
+    );
+    assert!(w.b.check_spend("org_acme").is_ok());
+    // Lowered under what's spent: suspended again; a new month resumes it.
+    let (s, v) = w
+        .call(
+            "PUT",
+            "/v1/orgs/acme/billing/cap",
+            Some(json!({ "cap_usd": "10" })),
+            Some("usr_ada"),
+        )
+        .await;
+    assert_eq!(
+        (s, v["overage_usd"].as_str()),
+        (200, Some("10.000000000")),
+        "never charged past the cap: {v}"
+    );
+    assert!(w.b.check_spend("org_acme").is_err());
+    w.b.set_now(Some(at("2027-01", HOUR)));
+    w.b.tick().await.unwrap();
+    assert_eq!(
+        w.calls().last().map(String::as_str),
+        Some("resume org_acme")
+    );
+    assert!(w.b.check_spend("org_acme").is_ok());
+    // Free has no cap to set: it stops at its included usage (20 awake hours of a shared 2/4).
+    let (s, v) = w
+        .call(
+            "PUT",
+            "/v1/billing/me/cap",
+            Some(json!({ "cap_usd": "5" })),
+            Some("usr_ada"),
+        )
+        .await;
+    assert_eq!(s, 409, "{v}");
+    w.feed(vec![iv(
+        10,
+        "usr_ada",
+        "m_free",
+        "shared",
+        2,
+        4,
+        8,
+        "running",
+        false,
+        1,
+        at("2027-01", 0),
+        19 * HOUR,
+    )]);
+    w.b.tick().await.unwrap();
+    assert!(w.b.check_spend("usr_ada").is_ok(), "19 hours in");
+    w.feed(vec![iv(
+        11,
+        "usr_ada",
+        "m_free",
+        "shared",
+        2,
+        4,
+        8,
+        "running",
+        false,
+        1,
+        at("2027-01", 19 * HOUR),
+        HOUR,
+    )]);
+    w.b.tick().await.unwrap();
+    assert!(
+        w.calls().contains(&"suspend usr_ada spend_cap".to_string()),
+        "{:?}",
+        w.calls()
+    );
+    let (s, v) = w.call("GET", "/v1/billing/me", None, Some("usr_ada")).await;
+    assert_eq!(
+        (s, v["capped"].as_bool(), v["plan"].as_str()),
+        (200, Some(true), Some("free")),
+        "{v}"
+    );
+    assert_eq!(
+        w.statement("usr_ada", "2027-01")["overage_due_usd"],
+        "0.000000000",
+        "free is never charged"
+    );
+}
+
+#[tokio::test]
+async fn plan_quotas_are_pushed_on_change_and_at_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, machines) = fake_machines().await;
+    let w = world_at(dir, url.clone(), machines.clone()).await;
+    // A new account is held to free's quotas before anything else.
+    w.b.ensure_account("org_acme").await.unwrap();
+    let q = machines.lock().unwrap().quotas["org_acme"].clone();
+    assert_eq!(
+        (
+            q["awake"].as_u64(),
+            q["machines"].as_u64(),
+            q["tiers"].clone(),
+            q["idle_sleep_secs"].as_u64()
+        ),
+        (Some(1), Some(2), json!(["shared"]), Some(300)),
+        "{q}"
+    );
+    w.set_plan("org_acme", "team").await;
+    let q = machines.lock().unwrap().quotas["org_acme"].clone();
+    assert_eq!(
+        (
+            q["awake"].as_u64(),
+            q["creates_per_minute"].as_u64(),
+            q["vm_memory_gb"].as_u64()
+        ),
+        (Some(150), Some(30), Some(512)),
+        "{q}"
+    );
+    assert_eq!(
+        q["max_vm"],
+        json!({ "vcpus": 16, "memory_gb": 32 }),
+        "64 GB VMs wait for a paid invoice or the operator"
+    );
+    let (s, _) = w
+        .call(
+            "PATCH",
+            "/v1/billing/accounts/org_acme",
+            Some(json!({ "big_vms": true })),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        machines.lock().unwrap().quotas["org_acme"]["max_vm"],
+        json!({ "vcpus": 16, "memory_gb": 64 })
+    );
+    // Enterprise: the operator's own quotas and price.
+    let (s, v) = w.call("PATCH", "/v1/billing/accounts/org_big", Some(json!({ "plan": "enterprise", "price_usd": "5000", "included_usd": "5000", "quotas": { "awake": 5000 }, "big_vms": true })), None).await;
+    assert_eq!(
+        (s, v["price_usd"].as_str(), v["custom"].as_bool()),
+        (200, Some("5000.000000000"), Some(true)),
+        "{v}"
+    );
+    assert_eq!(
+        machines.lock().unwrap().quotas["org_big"],
+        json!({ "awake": 5000 })
+    );
+    // At boot every account's quotas go again, whatever machines holds.
+    machines.lock().unwrap().quotas.clear();
+    let again = Billing::open(
+        code_sql_db(&w._dir),
+        Config::new(
+            StripeSetup {
+                api: w.stripe.clone(),
+                webhook_secret: WEBHOOK_SECRET.into(),
+                prices: prices(),
+            },
+            Some(Arc::new(
+                machines::Http::new(MachinesConfig {
+                    url,
+                    api_key: KEY.into(),
+                    timeout: std::time::Duration::from_secs(5),
+                })
+                .unwrap(),
+            )),
+            "https://roll.test",
+        ),
+        Arc::new(Orgs),
+        Arc::new(Alone),
+    )
+    .unwrap();
+    again.tick().await.unwrap();
+    let held = machines
+        .lock()
+        .unwrap()
+        .quotas
+        .keys()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(held, ["org_acme".to_string(), "org_big".to_string()].into());
+}
+
+#[tokio::test]
+async fn checkout_and_portal() {
+    let w = world().await;
+    let (s, v) = w
+        .call(
+            "POST",
+            "/v1/orgs/acme/billing/checkout",
+            Some(json!({ "plan": "team" })),
+            Some("usr_ada"),
+        )
+        .await;
+    assert_eq!(
+        (
+            s,
+            v["url"]
+                .as_str()
+                .map(|u| u.starts_with("https://checkout.stripe.test/"))
+        ),
+        (200, Some(true)),
+        "{v}"
+    );
+    assert_eq!(
+        w.stripe.calls.lock().unwrap().clone(),
+        ["customer org_acme", "checkout cus_1 price_team org_acme"]
+    );
+    let (s, v) = w
+        .call(
+            "POST",
+            "/v1/orgs/acme/billing/checkout",
+            Some(json!({ "plan": "enterprise" })),
+            Some("usr_ada"),
+        )
+        .await;
+    assert_eq!(s, 400, "enterprise is the operator's: {v}");
+    let (s, v) = w
+        .call(
+            "POST",
+            "/v1/orgs/acme/billing/portal",
+            None,
+            Some("usr_ada"),
+        )
+        .await;
+    assert_eq!(
+        (
+            s,
+            v["url"]
+                .as_str()
+                .map(|u| u.starts_with("https://billing.stripe.test/"))
+        ),
+        (200, Some(true)),
+        "{v}"
+    );
+    assert_eq!(
+        w.stripe.calls.lock().unwrap().last().map(String::as_str),
+        Some("portal cus_1 https://roll.test/app/orgs/acme/billing"),
+        "the customer is made once"
+    );
+    let (s, _) = w
+        .call(
+            "POST",
+            "/v1/orgs/nope/billing/portal",
+            None,
+            Some("usr_ada"),
+        )
+        .await;
+    assert_eq!(s, 404);
+    // A person's own: their personal org.
+    let (s, _) = w
+        .call(
+            "POST",
+            "/v1/billing/me/checkout",
+            Some(json!({ "plan": "pro" })),
+            Some("usr_ada"),
+        )
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        w.stripe.calls.lock().unwrap().last().map(String::as_str),
+        Some("checkout cus_4 price_pro usr_ada")
+    );
+    // Without Stripe every billing route is a 503.
+    let off = roll_billing::api::off_router();
+    let resp = off
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/orgs/acme/billing")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 503);
+}
+
+fn event(id: &str, kind: &str, object: Value) -> Vec<u8> {
+    serde_json::to_vec(&json!({ "id": id, "type": kind, "data": { "object": object } })).unwrap()
+}
+
+async fn hook(w: &World, body: &[u8], sig: Option<String>) -> u16 {
+    let mut req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/billing/stripe/webhook");
+    if let Some(s) = sig {
+        req = req.header("stripe-signature", s);
+    }
+    w.router
+        .clone()
+        .oneshot(req.body(axum::body::Body::from(body.to_vec())).unwrap())
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+fn subscription(account: &str, price: &str, status: &str) -> Value {
+    json!({ "id": "sub_1", "customer": "cus_9", "status": status, "metadata": { "roll_account": account }, "items": { "data": [{ "price": { "id": price } }] } })
+}
+
+#[tokio::test]
+async fn the_webhook_is_refused_unsigned_and_applied_once() {
+    let w = world().await;
+    let now = w.b.now() / 1000;
+    let body = event(
+        "evt_1",
+        "customer.subscription.created",
+        subscription("org_acme", "price_team", "active"),
+    );
+    assert_eq!(hook(&w, &body, None).await, 400, "unsigned");
+    assert_eq!(
+        hook(&w, &body, Some(stripe::sign("whsec_other", &body, now))).await,
+        400,
+        "another secret"
+    );
+    assert_eq!(
+        hook(
+            &w,
+            &body,
+            Some(stripe::sign(WEBHOOK_SECRET, &body, now - 301))
+        )
+        .await,
+        400,
+        "older than 5 minutes"
+    );
+    assert_eq!(w.b.summary("org_acme").unwrap()["plan"], "free");
+    assert_eq!(
+        hook(
+            &w,
+            &body,
+            Some(stripe::sign(WEBHOOK_SECRET, &body, now - 299))
+        )
+        .await,
+        200
+    );
+    let s = w.b.summary("org_acme").unwrap();
+    assert_eq!(
+        (s["plan"].as_str(), s["subscribed"].as_bool()),
+        (Some("team"), Some(true)),
+        "{s}"
+    );
+    assert_eq!(
+        w.machines.lock().unwrap().quotas["org_acme"]["awake"],
+        150,
+        "team's quotas pushed"
+    );
+    // Applied once per event id: a replay of evt_1 after a downgrade changes nothing.
+    let down = event(
+        "evt_2",
+        "customer.subscription.updated",
+        subscription("org_acme", "price_pro", "active"),
+    );
+    assert_eq!(
+        hook(&w, &down, Some(stripe::sign(WEBHOOK_SECRET, &down, now))).await,
+        200
+    );
+    assert_eq!(
+        hook(&w, &body, Some(stripe::sign(WEBHOOK_SECRET, &body, now))).await,
+        200
+    );
+    assert_eq!(w.b.summary("org_acme").unwrap()["plan"], "pro");
+    let gone = event(
+        "evt_3",
+        "customer.subscription.deleted",
+        subscription("org_acme", "price_pro", "canceled"),
+    );
+    assert_eq!(
+        hook(&w, &gone, Some(stripe::sign(WEBHOOK_SECRET, &gone, now))).await,
+        200
+    );
+    let s = w.b.summary("org_acme").unwrap();
+    assert_eq!(
+        (s["plan"].as_str(), s["subscribed"].as_bool()),
+        (Some("free"), Some(false))
+    );
+}
+
+#[tokio::test]
+async fn past_due_falls_back_to_free_limits_after_seven_days() {
+    let w = world().await;
+    let now = w.b.now();
+    let sign = |b: &[u8], t: i64| stripe::sign(WEBHOOK_SECRET, b, t / 1000);
+    let sub = event(
+        "evt_s",
+        "customer.subscription.created",
+        subscription("org_acme", "price_team", "active"),
+    );
+    assert_eq!(hook(&w, &sub, Some(sign(&sub, now))).await, 200);
+    let failed = event(
+        "evt_f",
+        "invoice.payment_failed",
+        json!({ "id": "in_1", "customer": "cus_9", "amount_paid": 0 }),
+    );
+    assert_eq!(hook(&w, &failed, Some(sign(&failed, now))).await, 200);
+    let quotas = || w.machines.lock().unwrap().quotas["org_acme"].clone();
+    w.b.set_now(Some(now + 6 * DAY_MS));
+    w.b.tick().await.unwrap();
+    assert_eq!(quotas()["awake"], 150, "it keeps its plan for 7 days");
+    assert_eq!(w.b.summary("org_acme").unwrap()["plan"], "team");
+    w.b.set_now(Some(now + 7 * DAY_MS));
+    w.b.tick().await.unwrap();
+    assert_eq!(
+        (quotas()["awake"].as_u64(), quotas()["machines"].as_u64()),
+        (Some(1), Some(2)),
+        "free's limits"
+    );
+    let calls = w.calls();
+    assert!(
+        calls.ends_with(&[
+            "suspend org_acme past_due".to_string(),
+            "resume org_acme".to_string()
+        ]),
+        "what's awake sleeps, nothing is deleted: {calls:?}"
+    );
+    let s = w.b.summary("org_acme").unwrap();
+    assert_eq!(
+        (s["plan"].as_str(), s["on_free_limits"].as_bool()),
+        (Some("team"), Some(true))
+    );
+    w.b.tick().await.unwrap();
+    assert_eq!(w.calls().len(), calls.len(), "once");
+    // Paid: the plan's limits again, and big VMs earned.
+    let t = now + 8 * DAY_MS;
+    w.b.set_now(Some(t));
+    let paid = event(
+        "evt_p",
+        "invoice.paid",
+        json!({ "id": "in_1", "customer": "cus_9", "amount_paid": 10000 }),
+    );
+    assert_eq!(hook(&w, &paid, Some(sign(&paid, t))).await, 200);
+    assert_eq!(
+        (quotas()["awake"].as_u64(), quotas()["max_vm"].clone()),
+        (Some(150), json!({ "vcpus": 16, "memory_gb": 64 }))
+    );
+}
+
+#[tokio::test]
+async fn overage_is_invoiced_once_and_equals_the_statement() {
+    let w = world().await;
+    let sub = event(
+        "evt_s",
+        "customer.subscription.created",
+        subscription("org_acme", "price_pro", "active"),
+    );
+    let now = w.b.now();
+    assert_eq!(
+        hook(
+            &w,
+            &sub,
+            Some(stripe::sign(WEBHOOK_SECRET, &sub, now / 1000))
+        )
+        .await,
+        200
+    );
+    // The customer the subscription named is the account's.
+    let nov = at("2026-12", 0);
+    // $24 + a third of a VM-month: an overage that isn't whole cents.
+    w.feed(vec![
+        iv(
+            1, "org_acme", "v1", "vm", 2, 4, 8, "running", false, 1, nov, MONTH,
+        ),
+        iv(
+            2, "org_acme", "v2", "vm", 2, 4, 8, "running", false, 1, nov, MONTH,
+        ),
+        iv(
+            3,
+            "org_acme",
+            "v3",
+            "vm",
+            2,
+            4,
+            8,
+            "running",
+            false,
+            1,
+            nov,
+            MONTH / 3 + 7,
+        ),
+    ]);
+    w.b.tick().await.unwrap();
+    let open = w.statement("org_acme", "2026-12");
+    assert_eq!(open["state"], "open");
+    // December, past the hour's grace: November settles and goes to Stripe once.
+    w.b.set_now(Some(at("2027-01", 2 * HOUR)));
+    w.b.tick().await.unwrap();
+    w.b.tick().await.unwrap();
+    let items = w.stripe.items.lock().unwrap().clone();
+    assert_eq!(items.len(), 1, "{items:?}");
+    let st = w.statement("org_acme", "2026-12");
+    assert_eq!(st["state"], "settled");
+    let due = roll_billing::money::parse_usd(st["overage_due_usd"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        items[0].cents * 10_000_000,
+        due,
+        "the invoice item is the statement's overage: {st}"
+    );
+    assert_eq!(
+        (
+            items[0].customer.as_str(),
+            items[0].idempotency_key.as_str()
+        ),
+        ("cus_9", "roll-overage-org_acme-2026-12")
+    );
+    assert!(
+        due > 0 && due % 10_000_000 == 0 && st["overage_usd"] != st["overage_due_usd"],
+        "exact usage, charged in cents once: {st}"
+    );
+    assert_eq!(st["invoice"]["state"], "sent");
+    // Late usage for November goes on December: the settled month stays what was charged.
+    w.feed(vec![iv(
+        4, "org_acme", "v4", "vm", 2, 4, 8, "running", false, 1, nov, HOUR,
+    )]);
+    w.b.tick().await.unwrap();
+    assert_eq!(
+        w.statement("org_acme", "2026-12")["usage_usd"],
+        st["usage_usd"]
+    );
+    assert!(
+        line(&w.statement("org_acme", "2027-01"), "v4", "(late)")["amount_usd"]
+            .as_str()
+            .unwrap()
+            != "0.000000000"
+    );
+    assert_eq!(w.stripe.items.lock().unwrap().len(), 1);
+    let _ = NANOS_PER_USD;
+}

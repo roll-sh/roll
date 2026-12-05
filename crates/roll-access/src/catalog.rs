@@ -590,6 +590,9 @@ pub fn workspace_kind(product: &str) -> Option<&'static str> {
 /// Routes only the operator may call, on purpose (no grant ever, whatever its rules): they hand
 /// out power the evaluator can't narrow.
 pub const OPERATOR_ONLY: &[(&str, &str)] = &[
+    ("/v1/billing/accounts", "every billing account, and the plans, prices and quotas behind them, are the operator's"),
+    ("/v1/billing/accounts/{account}", "setting an account's plan, price, included usage, quotas or big VMs is the operator's (enterprise and custom plans)"),
+    ("/v1/billing/accounts/{account}/statements/{period}", "any account's statement is the operator's; an org's own is under /v1/orgs/{org}/billing"),
     ("/v1/code/mcp", "roll code's own MCP server calls roll code's routes without the gate: grants use /v1/mcp"),
     ("/v1/access/approvals/{id}/approve", "a grant never approves a request"),
     ("/v1/access/approvals/{id}/deny", "a grant never decides a request"),
@@ -1543,6 +1546,15 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/orgs/{org}/invites", "workspace", ADMIN, one(&["org"], "org")),
     row("POST", "/v1/orgs/{org}/invites", "workspace", ADMIN, one(&["org"], "org")),
     row("DELETE", "/v1/orgs/{org}/invites/{invite}", "workspace", ADMIN, one(&["org"], "org")),
+    // An org's billing (docs/billing.md): its members read where it stands this month; its owners
+    // and admins read statements (every resource's line) and set the spend cap. Checkout and the
+    // portal answer a Stripe link that manages the org's payment: a person's signed-in session's,
+    // never a token's.
+    row("GET", "/v1/orgs/{org}/billing", "workspace", R, one(&["org"], "org")),
+    row("GET", "/v1/orgs/{org}/billing/statements/{period}", "workspace", ADMIN, one(&["org"], "org")),
+    row("PUT", "/v1/orgs/{org}/billing/cap", "workspace", ADMIN, one(&["org"], "org")),
+    row("POST", "/v1/orgs/{org}/billing/checkout", "workspace", ADMIN, one(&["org"], "org")).session_only("choosing an org's plan", "/app/orgs/{org}/billing"),
+    row("POST", "/v1/orgs/{org}/billing/portal", "workspace", ADMIN, one(&["org"], "org")).session_only("opening an org's billing portal", "/app/orgs/{org}/billing"),
     // ── Postgres ──
     row("GET", "/v1/health", "postgres", R, Tgt::AnyGrant),
     row("GET", "/v1/projects", "postgres", R, list("id")).reveals(PG_SECRETS),

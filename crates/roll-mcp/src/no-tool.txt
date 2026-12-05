@@ -275,6 +275,9 @@ DELETE /v1/orgs/{org}/members/{user}                                           a
 GET /v1/orgs/{org}/invites                                                     a person's call: invites are a signed-in person's (docs/orgs.md)
 POST /v1/orgs/{org}/invites                                                    a person's call: invites are a signed-in person's, and answer the invite link once (docs/orgs.md)
 DELETE /v1/orgs/{org}/invites/{invite}                                         a person's call: invites are a signed-in person's (docs/orgs.md)
+PUT /v1/orgs/{org}/billing/cap                                                 a person's call: an org's spend cap is money it may be charged (docs/billing.md)
+POST /v1/orgs/{org}/billing/checkout                                           a person's call: Checkout answers a Stripe link that subscribes the org to a plan, with their signed-in session (docs/billing.md)
+POST /v1/orgs/{org}/billing/portal                                             a person's call: the portal answers a Stripe link to the org's payment methods and invoices, with their signed-in session (docs/billing.md)
 POST /v1/apps/services/{id}/environments/{env}/data/copy                       a person's call: moving a database's data in (which source, into which database and when is theirs)
 GET /v1/apps/services/{id}/environments/{env}/data/copy/{copy}                 goes with the copy, which has no tool: a person follows the copy they started
 DELETE /v1/apps/services/{id}/environments/{env}/data/copy/{copy}              a person's call: stopping a copy that follows its source (the copy has no tool)
