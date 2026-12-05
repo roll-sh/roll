@@ -842,7 +842,7 @@ impl Code {
                 let (Some(th), Some(me)) = (th, self.me.upgrade()) else { return Ok(Some("`@roll preview …` works in a thread or the pull request's conversation.".into())) };
                 let (r, c, th, by) = (r.clone(), c.clone(), th.clone(), by.display());
                 tokio::spawn(async move {
-                    let reply = crate::github::commands::preview_command(&me, &c, action, &by).await;
+                    let reply = crate::hosts::commands::preview(&me, &c, action, &by).await;
                     if let Err(e) = me.roll_reply(&r, &c, &th, &reply) {
                         tracing::warn!(change = %c.id, error = %e, "@roll preview's answer");
                     }

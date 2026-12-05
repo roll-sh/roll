@@ -272,3 +272,9 @@ mod tests {
         assert!(!wip_title("é"));
     }
 }
+
+/// A pull request review the host made.
+#[derive(Debug, Deserialize)]
+pub(super) struct Review {
+    pub id: u64,
+}

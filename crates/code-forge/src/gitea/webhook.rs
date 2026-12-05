@@ -12,8 +12,8 @@
 use super::api::{Issue, PullRequest, User, nullable};
 use crate::draft::{PushCommit, PushDraft, sha_side};
 use crate::error::ForgeError;
-use crate::event::{CommentDraft, Event, Headers, RepositoryChange};
-use crate::forge::Thread;
+use crate::event::{CommentDraft, Event, Headers, RepositoryChange, ReviewDraft};
+use crate::forge::{Thread, Verdict};
 use crate::Result;
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
@@ -66,8 +66,31 @@ pub fn event_name<'a>(headers: &Headers<'a>) -> Option<&'a str> {
 /// delivery keeps.
 pub const PARSE_HEADERS: &[&str] = &["X-Forgejo-Event", "X-Gitea-Event", "X-Forgejo-Delivery", "X-Gitea-Delivery"];
 
+/// A review's approval or request for changes comes with the pull request's state, then its
+/// verdict.
 pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>> {
-    Ok(vec![parse(headers, body)?])
+    let mut out = vec![parse(headers, body)?];
+    let verdict = match event_name(headers) {
+        Some("pull_request_approved") => Verdict::Approve,
+        Some("pull_request_rejected") => Verdict::RequestChanges,
+        _ => return Ok(out),
+    };
+    let p: ReviewPayload = read(body)?;
+    if let Some(who) = p.sender.map(|u| u.login).filter(|l| !l.is_empty()) {
+        out.push(Event::Review(ReviewDraft {
+            change: p.pull_request.number,
+            // The delivery names no review: each person's latest verdict counts.
+            id: format!("verdict:{who}"),
+            author: Some(who),
+            verdict,
+            body: p.review.map(|r| r.content).unwrap_or_default(),
+            // Deliveries don't say whether the reviewer can push; `Forge::can_push` does.
+            outside: true,
+            head: None,
+            url: p.pull_request.html_url.clone(),
+        }));
+    }
+    Ok(out)
 }
 
 /// Read a verified delivery.
@@ -105,6 +128,9 @@ pub fn parse(headers: &Headers, body: &[u8]) -> Result<Event> {
                 // Deliveries don't say whether the author can push; `Forge::can_push` does.
                 outside: true,
                 url: p.comment.html_url,
+                // Line comments come only as a review's delivery, without their lines.
+                at: None,
+                thread: None,
             }))
         }
         "repository" => {
@@ -250,6 +276,21 @@ struct CommentPayload {
     comment: super::api::Comment,
     #[serde(default)]
     is_pull: bool,
+}
+
+#[derive(Deserialize)]
+struct ReviewPayload {
+    pull_request: PullRequest,
+    #[serde(default)]
+    review: Option<ReviewBody>,
+    #[serde(default)]
+    sender: Option<User>,
+}
+
+#[derive(Deserialize)]
+struct ReviewBody {
+    #[serde(default, deserialize_with = "nullable")]
+    content: String,
 }
 
 #[derive(Deserialize)]

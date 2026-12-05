@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 const TOKEN: &str = "glpat-good";
+/// The account roll's token acts as on the fake host.
+const BOT: &str = "roll-bot";
 
 /// The host: its merge requests and issues, what roll asked of it, and whether it's down.
 #[derive(Default)]
@@ -35,6 +37,10 @@ struct Host {
     hold_hook: AtomicBool,
     /// (cursor, limit) of every merge request listing asked for.
     asked: Mutex<Vec<(Option<String>, usize)>>,
+    /// Who the host says can push.
+    members: Mutex<Vec<String>>,
+    /// What roll commented, in order.
+    said: Mutex<Vec<String>>,
 }
 
 impl Host {
@@ -133,10 +139,21 @@ impl Forge for Conn {
         self.host.changes.lock().iter().find(|d| d.number == number).cloned().ok_or(ForgeError::NotFound)
     }
 
-    async fn comment(&self, _: &RepoPath, on: Thread, _: &str) -> code_forge::Result<String> {
+    async fn comment(&self, _: &RepoPath, on: Thread, body: &str) -> code_forge::Result<String> {
         self.allowed()?;
         self.host.calls.lock().push(format!("comment {on:?}"));
+        self.host.said.lock().push(body.to_string());
         Ok("c1".into())
+    }
+
+    async fn can_push(&self, _: &RepoPath, user: &str) -> code_forge::Result<bool> {
+        self.allowed()?;
+        Ok(self.host.members.lock().iter().any(|m| m == user))
+    }
+
+    async fn whoami(&self) -> code_forge::Result<String> {
+        self.allowed()?;
+        Ok(BOT.into())
     }
 
     async fn set_issue_state(&self, _: &RepoPath, number: u64, state: DraftState) -> code_forge::Result<()> {
@@ -194,6 +211,16 @@ impl Connector for Wire {
                 default_branch: false,
                 commits: vec![],
                 sender: Some("ada".into()),
+            })]);
+        }
+        if let Some(c) = v.get("comment") {
+            return Ok(vec![Event::Comment(code_forge::event::CommentDraft {
+                id: c["id"].as_str().unwrap_or("n1").into(),
+                on: Thread::Change(c["on"].as_u64().unwrap_or(0)),
+                body: c["body"].as_str().unwrap_or_default().into(),
+                author: c["author"].as_str().map(str::to_string),
+                outside: true,
+                url: None,
             })]);
         }
         let n = v["change"].as_u64().unwrap_or(0);
@@ -646,4 +673,43 @@ async fn a_locked_daemon_reaches_only_public_hosts() {
         }
         None => eprintln!("no name here resolves to 127.0.0.1 but localhost: the resolver's part isn't checked"),
     }
+}
+
+/// `@roll` in a merge request's conversation runs only for someone the host says can push, on a
+/// fork's merge request only once a writer approved its head, and is answered there; roll's own
+/// comment coming back (under the account its token acts as) is never a command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn commands_from_comments_run_for_people_who_can_push() {
+    let Setup { host, a, repo_id, .. } = connected().await;
+    let secret = host.hook_secret.lock().clone().unwrap();
+    // roll learned who its token is when it connected.
+    assert_eq!(a.ok("GET", "/v1/code/owners/acme/hosts", None).await["connections"][0]["account"], BOT);
+    host.members.lock().push("ada".into());
+    let changes = a.ok("GET", "/v1/code/repos/acme/app/changes", None).await;
+    let id = |n: u64| changes.as_array().unwrap().iter().find(|c| c["origin"]["number"] == n).unwrap()["id"].as_str().unwrap().to_string();
+    let (c5, c6) = (id(5), id(6));
+    let say = |n: u64, who: &str, body: &str| json!({ "comment": { "on": n, "author": who, "body": body } });
+
+    // Someone the host doesn't vouch for: nothing happens, nothing is said.
+    assert_eq!(deliver(&a, &repo_id, &secret, "n1", say(5, "eve", "@roll pause")).await, 200);
+    // A writer: done, and answered on the merge request.
+    assert_eq!(deliver(&a, &repo_id, &secret, "n2", say(5, "ada", "@roll pause")).await, 200);
+    until("the answer", || async { host.said.lock().iter().any(|b| b.starts_with("Paused")) }).await;
+    assert!(a.code.db.ai_paused(&c5).unwrap());
+    assert_eq!(host.said.lock().len(), 1, "eve got no answer: {:?}", host.said.lock());
+
+    // roll's answer comes back through the hook (it names `@roll resume`): not a command.
+    let answer = host.said.lock()[0].clone();
+    assert_eq!(deliver(&a, &repo_id, &secret, "n3", say(5, BOT, &answer)).await, 200);
+    assert_eq!(deliver(&a, &repo_id, &secret, "n4", say(5, BOT, "@roll resume")).await, 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(a.code.db.ai_paused(&c5).unwrap(), "roll's own comments ran as commands");
+
+    // A fork's merge request: refused until a writer approves its head.
+    assert_eq!(deliver(&a, &repo_id, &secret, "n5", say(6, "ada", "@roll pause")).await, 200);
+    until("the refusal", || async { host.said.lock().iter().any(|b| b.contains("approve-run")) }).await;
+    assert!(!a.code.db.ai_paused(&c6).unwrap());
+    a.ok("POST", &format!("/v1/code/changes/{c6}/approve-run"), None).await;
+    assert_eq!(deliver(&a, &repo_id, &secret, "n6", say(6, "ada", "@roll pause")).await, 200);
+    until("the fork's pause", || async { a.code.db.ai_paused(&c6).unwrap() }).await;
 }

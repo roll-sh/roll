@@ -14,7 +14,8 @@ pub use webhook::{delivery_id, event_name, parse, parse_all, repository_id, veri
 use crate::draft::{ChangeDraft, DraftState, WorkItemDraft};
 use crate::error::ForgeError;
 use crate::forge::{
-    CommitState, CommitStatus, Features, Forge, GitCredentials, HookSpec, HostKind, NewChange, Page, PageRequest, RemoteRepo, RepoPath, Secret, Thread,
+    CommitState, CommitStatus, Features, Forge, GitCredentials, HookSpec, HostKind, NewChange, Page, PageRequest, Position, RemoteRepo, RepoPath, Secret,
+    Side, Thread, Verdict,
 };
 use crate::Result;
 use api::{Branch, Comment, Hook, Issue, Permission, PullRequest, Repository, SearchResults, User};
@@ -102,6 +103,16 @@ impl Client {
         let mut segments = vec!["repos", owner, name];
         segments.extend_from_slice(rest);
         Ok(self.url(&segments, query))
+    }
+
+    /// A review that only comments, holding one comment on `line` of `path`: its id.
+    #[allow(clippy::too_many_arguments)]
+    async fn line_review(&self, repo: &RepoPath, number: u64, head: &str, side: Side, line: u64, path: &str, body: &str) -> Result<u64> {
+        let mut comment = json!({ "path": path, "body": body });
+        comment[if side == Side::Old { "old_position" } else { "new_position" }] = line.into();
+        let url = self.repo_url(repo, &["pulls", &number.to_string(), "reviews"], &[])?;
+        let made: api::Review = self.send(Method::POST, url, Some(&json!({ "event": "COMMENT", "body": "", "commit_id": head, "comments": [comment] }))).await?.json()?;
+        Ok(made.id)
     }
 
     async fn pull(&self, repo: &RepoPath, number: u64) -> Result<PullRequest> {
@@ -201,6 +212,14 @@ impl Forge for Client {
         }
     }
 
+    async fn whoami(&self) -> Result<String> {
+        let me = self.me().await?;
+        if me.login.is_empty() {
+            return Err(ForgeError::Invalid("the host's /user has no login".into()));
+        }
+        Ok(me.login.clone())
+    }
+
     async fn ensure_hook(&self, repo: &RepoPath, hook: &HookSpec) -> Result<String> {
         let config = json!({"url": hook.url, "content_type": "json", "secret": hook.secret.expose()});
         let settings = json!({"config": config, "events": HOOK_EVENTS, "branch_filter": "*", "active": true});
@@ -296,6 +315,38 @@ impl Forge for Client {
     async fn edit_comment(&self, repo: &RepoPath, _on: Thread, id: &str, body: &str) -> Result<()> {
         let id = number(id)?;
         self.send(Method::PATCH, self.repo_url(repo, &["issues", "comments", &id.to_string()], &[])?, Some(&json!({"body": body}))).await?;
+        Ok(())
+    }
+
+    /// A review holding one line comment. The host has no thread id or reply call: a later
+    /// comment on the same lines joins the conversation there, so the thread is named by its lines
+    /// (`<side>:<line>:<path>`).
+    async fn start_thread(&self, repo: &RepoPath, number: u64, head: &str, at: &Position, body: &str) -> Result<String> {
+        self.line_review(repo, number, head, at.side, at.line, &at.path, body).await?;
+        Ok(format!("{}:{}:{}", if at.side == Side::Old { "old" } else { "new" }, at.line, at.path))
+    }
+
+    async fn reply(&self, repo: &RepoPath, number: u64, thread: &str, body: &str) -> Result<String> {
+        let bad = || ForgeError::Invalid(format!("{thread:?} isn't a thread roll started here"));
+        let mut parts = thread.splitn(3, ':');
+        let (Some(side), Some(line), Some(path)) = (parts.next(), parts.next(), parts.next()) else { return Err(bad()) };
+        let side = if side == "old" { Side::Old } else { Side::New };
+        let line: u64 = line.parse().map_err(|_| bad())?;
+        let pr = self.pull(repo, number).await?;
+        let review = self.line_review(repo, number, &pr.head.sha, side, line, path, body).await?;
+        Ok(review.to_string())
+    }
+
+    /// The host's review: approved, changes requested, or nothing (a review that only comments
+    /// leaves the verdict as it was; the host has no taking one back but a writer's dismissal).
+    async fn set_verdict(&self, repo: &RepoPath, number: u64, head: &str, verdict: Verdict, body: &str) -> Result<()> {
+        let event = match verdict {
+            Verdict::Approve => "APPROVED",
+            Verdict::RequestChanges => "REQUEST_CHANGES",
+            Verdict::Comment => return Ok(()),
+        };
+        let url = self.repo_url(repo, &["pulls", &number.to_string(), "reviews"], &[])?;
+        self.send(Method::POST, url, Some(&json!({ "event": event, "body": body, "commit_id": head }))).await?;
         Ok(())
     }
 

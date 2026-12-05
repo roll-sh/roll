@@ -221,6 +221,16 @@ pub(crate) struct DiffRefs {
     /// The target branch's commit the diff starts from.
     #[serde(default)]
     pub start_sha: Option<String>,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+}
+
+/// A discussion (a thread of notes).
+#[derive(Deserialize)]
+pub(crate) struct Discussion {
+    pub id: String,
 }
 
 /// Where a fork's merge request comes from: its path and clone URL.
@@ -399,6 +409,29 @@ pub(crate) struct LastCommit {
 }
 
 impl MergeRequestHook {
+    /// An approval given or taken back (`approval`/`approved`, `unapproval`/`unapproved`): the
+    /// person's verdict now. GitLab keeps one approval per person, so it's named after them.
+    pub fn review(&self) -> Option<crate::event::ReviewDraft> {
+        let a = &self.object_attributes;
+        let verdict = match a.action.as_deref()? {
+            "approval" | "approved" => crate::forge::Verdict::Approve,
+            "unapproval" | "unapproved" => crate::forge::Verdict::Comment,
+            _ => return None,
+        };
+        let who = self.user.as_ref()?.username.clone().filter(|u| !u.is_empty())?;
+        Some(crate::event::ReviewDraft {
+            change: a.iid,
+            id: format!("approval:{who}"),
+            author: Some(who),
+            verdict,
+            body: String::new(),
+            // An approval says nothing of the approver's role: the caller asks.
+            outside: true,
+            head: a.last_commit.as_ref().map(|c| c.id.clone()),
+            url: a.url.clone(),
+        })
+    }
+
     pub fn draft(self) -> ChangeDraft {
         let a = self.object_attributes;
         let fork = a.source_project_id != a.target_project_id;
@@ -488,6 +521,13 @@ pub(crate) struct NoteHook {
 #[derive(Deserialize)]
 pub(crate) struct NoteAttributes {
     pub id: u64,
+    /// `DiffNote` for a note on a merge request's lines.
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub position: Option<NotePosition>,
+    #[serde(default)]
+    pub discussion_id: Option<String>,
     #[serde(default)]
     pub note: String,
     #[serde(default)]
@@ -498,6 +538,31 @@ pub(crate) struct NoteAttributes {
     pub author_id: Option<u64>,
     #[serde(default)]
     pub system: bool,
+}
+
+/// Where a diff note is: a line of the new file, of the old one, or (an unchanged line) both.
+#[derive(Deserialize)]
+pub(crate) struct NotePosition {
+    #[serde(default)]
+    pub new_path: Option<String>,
+    #[serde(default)]
+    pub old_path: Option<String>,
+    #[serde(default)]
+    pub new_line: Option<u64>,
+    #[serde(default)]
+    pub old_line: Option<u64>,
+}
+
+impl NotePosition {
+    fn at(&self) -> Option<crate::forge::Position> {
+        use crate::forge::{Position, Side};
+        let (side, path, line) = match (self.new_line, self.old_line) {
+            (Some(l), _) => (Side::New, self.new_path.as_ref().or(self.old_path.as_ref())?, l),
+            (None, Some(l)) => (Side::Old, self.old_path.as_ref().or(self.new_path.as_ref())?, l),
+            (None, None) => return None,
+        };
+        Some(Position { path: path.clone(), side, line: line.max(1), start_line: line.max(1) })
+    }
 }
 
 #[derive(Deserialize)]
@@ -521,6 +586,12 @@ impl NoteHook {
             ("MergeRequest", _, Some(m)) => Thread::Change(m.iid),
             (kind, _, _) => return Err(format!("note on {kind}")),
         };
+        let at = match (&on, a.kind.as_deref()) {
+            (Thread::Change(_), Some("DiffNote")) => a.position.as_ref().and_then(NotePosition::at),
+            _ => None,
+        };
+        // Every note is in a discussion; only a diff note's or a reply's is a thread roll keeps.
+        let thread = a.discussion_id.clone().filter(|d| !d.is_empty());
         Ok(CommentDraft {
             id: a.id.to_string(),
             on,
@@ -529,6 +600,8 @@ impl NoteHook {
             // A note's author is anyone who can read the project.
             outside: true,
             url: self.object_attributes.url,
+            at,
+            thread,
         })
     }
 }

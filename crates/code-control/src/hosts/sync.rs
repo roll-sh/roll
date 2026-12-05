@@ -7,8 +7,8 @@ use super::ingest::{self, Endpoint, Side};
 use super::{Remote, forge_error, mirror, remote_of, update_remote};
 use crate::model::RepoRow;
 use crate::{Code, Error, Result};
-use code_forge::event::RepositoryChange;
-use code_forge::{ChangeDraft, ChangeState as MrState, Event, Forge, HookSpec, HostKind, PageRequest, PushDraft, WorkItemDraft};
+use code_forge::event::{CommentDraft, RepositoryChange};
+use code_forge::{ChangeDraft, ChangeState as MrState, Event, Forge, HookSpec, HostKind, PageRequest, PushDraft, Thread, WorkItemDraft};
 use std::sync::Arc;
 
 /// How far back a repo never reconciled looks for merge requests and issues.
@@ -21,6 +21,8 @@ pub(crate) struct HostSide {
     pub forge: Arc<dyn Forge>,
     pub remote: Remote,
     pub git: code_git::Client,
+    /// The account roll's credentials act as on the host, once known ([`super::trust::account`]).
+    pub account: Option<String>,
 }
 
 impl HostSide {
@@ -31,7 +33,11 @@ impl HostSide {
         // Where git goes is the host's answer, so the tenant's: never a private address written
         // as a literal (the guarded resolver never sees one).
         code.check_host_url(&remote.clone_url)?;
-        Ok(HostSide { forge, remote, git })
+        let account = match remote.connection.as_deref() {
+            Some(id) => super::connections::get(code, id)?.and_then(|c| c.account),
+            None => None,
+        };
+        Ok(HostSide { forge, remote, git, account })
     }
 }
 
@@ -56,6 +62,11 @@ impl Side for HostSide {
 
     fn observed(&self, code: &Code, repo_id: &str, sha: Option<String>) {
         mirror::observed(code, repo_id, sha);
+    }
+
+    /// roll's own account opened it (an agent's fallback, chat ops): nobody the host vouches for.
+    fn opener(&self, d: &ChangeDraft) -> Option<Option<String>> {
+        d.author.clone().map(|a| (!super::trust::is_ours(self, &a)).then_some(a))
     }
 
     fn pause(&self, code: &Code, repo_id: &str, why: String) -> Result<()> {
@@ -130,8 +141,9 @@ async fn import(code: &Arc<Code>, repo_id: &str) -> Result<bool> {
     update_remote(code, repo_id, |rm| rm.remote_head = remote_head.clone())?;
     // The hook first: what happens on the host from here on is delivered, and kept until the
     // import is done ([`super::inbox`] leaves it pending till then).
-    let side = HostSide::of(code, &r)?;
+    let mut side = HostSide::of(code, &r)?;
     hook(code, &r, &side).await;
+    side.account = super::trust::account(code, &side).await?;
     // Merge requests and issues under the repo's lock, so a delivery about one waits for them.
     let lock = code.hosts.lock(repo_id);
     let _one = lock.lock().await;
@@ -327,17 +339,41 @@ async fn listings(code: &Code, side: &HostSide, r: &RepoRow, since: Option<Strin
 /// A verified delivery's events, on the repo's owner, holding the repo's lock, once its import
 /// is done ([`super::inbox`] keeps deliveries until then).
 pub(crate) async fn handle(code: &Arc<Code>, r: &RepoRow, events: Vec<Event>) -> Result<()> {
-    let side = HostSide::of(code, r)?;
+    let mut side = HostSide::of(code, r)?;
+    if side.account.is_none() && events.iter().any(|e| matches!(e, Event::Comment(_) | Event::Change(_))) {
+        side.account = super::trust::account(code, &side).await?;
+    }
     for event in events {
         match event {
-            Event::Ping | Event::Ignored(_) | Event::Comment(_) => {}
+            Event::Ping | Event::Ignored(_) => {}
+            Event::Comment(cm) => comment(code, &side, r, cm).await?,
             Event::Push(p) => push(code, &side, r, &p).await?,
             Event::Change(d) => change(code, &side, r, d).await?,
             Event::Issue(d) => {
                 listed_issue(code, side.kind(), r, &d)?;
             }
-            Event::Repository(c) => repository_changed(code, r, c)?,
+            Event::Repository(c) => {
+                super::trust::forget(code, &r.id);
+                repository_changed(code, r, c)?
+            }
         }
+    }
+    Ok(())
+}
+
+/// A comment on the host. In a merge request's conversation, `@roll …` from someone the host
+/// vouches can push runs and is answered there; comments on issues are ignored, as on GitHub.
+/// roll's own, coming back, are never commands.
+async fn comment(code: &Arc<Code>, side: &HostSide, r: &RepoRow, cm: CommentDraft) -> Result<()> {
+    let Thread::Change(number) = cm.on else { return Ok(()) };
+    let Some(author) = cm.author.as_deref().map(str::trim).filter(|a| !a.is_empty()) else { return Ok(()) };
+    if super::trust::is_ours(side, author) || super::outbox::said_by_roll(code, &r.id, &cm.body)? {
+        return Ok(());
+    }
+    let by = crate::review::Reviewer::user(author);
+    let vouched = super::trust::inside(code, side, &r.id, Some(author), cm.outside);
+    if let Some(reply) = super::commands::conversation(code, r, side.kind().as_str(), number, &by, &cm.body, vouched).await? {
+        super::outbox::queue_answer(code, &r.id, number, &reply)?;
     }
     Ok(())
 }
@@ -471,7 +507,8 @@ pub(crate) async fn reconcile(code: &Arc<Code>, repo_id: &str) -> Result<Reconci
         }
     }
     let r = code.repo_by_id(repo_id)?;
-    let side = HostSide::of(code, &r)?;
+    let mut side = HostSide::of(code, &r)?;
+    side.account = super::trust::account(code, &side).await?;
     let mut failed = 0;
     for p in ingest::stale_refs(code, &side, &r).await? {
         match push(code, &side, &r, &p).await {

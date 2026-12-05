@@ -21,7 +21,7 @@ use serde_json::Value;
 
 /// Delivery targets for hosts: `hs_<repo id>` (three characters, like GitHub's `gh_`).
 pub(crate) const PREFIX: &str = "hs_";
-const KINDS: [&str; 3] = ["change", "work", "check"];
+const KINDS: [&str; 4] = ["change", "work", "check", "preview"];
 
 pub(crate) fn target(repo_id: &str) -> String {
     format!("{PREFIX}{repo_id}")
@@ -37,6 +37,10 @@ pub(crate) enum Job {
     IssueClosed { work: String },
     /// A check on a merge request's change: its commit status on the change's head.
     Status { change: String, name: String },
+    /// A merge request's preview: its comment, kept edited, and its commit statuses.
+    Preview { change: String },
+    /// roll's answer to an `@roll` command in merge request `number`'s conversation.
+    Answer { number: u64, body: String },
     /// A push checked for roll secrets' values (`github::push_scan::scan`): its `roll secrets`
     /// commit status, where the host has statuses.
     PushScan {
@@ -53,6 +57,8 @@ impl Job {
             Job::ChangeLanded { .. } => "change_landed",
             Job::IssueClosed { .. } => "issue_closed",
             Job::Status { .. } => "status",
+            Job::Answer { .. } => "answer",
+            Job::Preview { .. } => "preview",
             Job::PushScan { .. } => "push_scan",
         }
     }
@@ -98,6 +104,10 @@ pub(crate) fn queue(c: &Conn<'_>, r: &RepoRow, kind: &str, data: &Value) -> code
             }
             _ => None,
         },
+        "preview" => match s(&data["change"]) {
+            Some(change) if from_host(c, &change)? => Some(Job::Preview { change }),
+            _ => None,
+        },
         "check" if features.statuses => match (s(&data["change"]), s(&data["check"]["name"])) {
             (Some(change), Some(name)) if data["check"]["source"] != remote.kind.as_str() && from_host(c, &change)? => Some(Job::Status { change, name }),
             _ => None,
@@ -121,6 +131,34 @@ pub(crate) async fn queue_push_scan(code: &Code, r: &RepoRow, p: &code_forge::Pu
     code.db.write(|c| queue_job(c, &r.id, &job))?;
     code.kick_deliveries();
     Ok(())
+}
+
+/// roll's answer to a command, sent to the host's merge request from the queue (so a host that's
+/// down delays it, and the command never runs twice for it).
+pub(crate) fn queue_answer(code: &Code, repo_id: &str, number: u64, body: &str) -> crate::Result<()> {
+    let job = Job::Answer { number, body: body.to_string() };
+    code.db.write(|c| queue_job(c, repo_id, &job))?;
+    code.kick_deliveries();
+    Ok(())
+}
+
+/// The mark that says roll wrote `body` on repo `repo_id`'s host: set before it's sent, so the
+/// comment is known as roll's when the host's webhook brings it back, however fast.
+fn said_key(repo_id: &str, body: &str) -> String {
+    let text = body.replace("\r\n", "\n");
+    let digest = text.trim().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ x as u64).wrapping_mul(0x0100_0000_01b3));
+    format!("host-said:{repo_id}:{digest:016x}")
+}
+
+/// Whether a comment on repo `repo_id`'s host is one roll wrote there.
+pub(crate) fn said_by_roll(code: &Code, repo_id: &str, body: &str) -> crate::Result<bool> {
+    Ok(crate::github::mark(code, &said_key(repo_id, body))?.is_some())
+}
+
+/// Comment on the host as roll: marked first ([`said_by_roll`]).
+pub(crate) async fn say(code: &Code, side: &HostSide, repo_id: &str, on: Thread, body: &str) -> Result<String, Failure> {
+    crate::github::set_mark(code, &said_key(repo_id, body), "1").map_err(|e| Failure::transient(e.to_string()))?;
+    Ok(side.forge.comment(&side.remote.repo_path(), on, body).await?)
 }
 
 /// Inside a write: `job` for repo `repo_id`'s host, unless the same one is waiting untaken.
@@ -185,7 +223,7 @@ pub(crate) async fn send(code: &Code, d: &DeliveryRow) -> Result<(), Failure> {
             let finished = w.state == WorkState::Done;
             let body = if finished { "Done in roll." } else { "Closed in roll." };
             let path = side.remote.repo_path();
-            side.forge.comment(&path, Thread::Issue(number), body).await?;
+            say(code, &side, &r.id, Thread::Issue(number), body).await?;
             side.forge.set_issue_state(&path, number, if finished { DraftState::Completed } else { DraftState::NotPlanned }).await?;
             crate::github::set_mark(code, &key, "done").map_err(wrap)
         }
@@ -207,6 +245,15 @@ pub(crate) async fn send(code: &Code, d: &DeliveryRow) -> Result<(), Failure> {
                 target_url: check.url.clone().or_else(|| Some(format!("{}/changes/{}", code.web_url(&r), c.number))),
             };
             Ok(side.forge.set_status(&side.remote.repo_path(), &sha, &status).await?)
+        }
+        Job::Preview { change } => {
+            let Some(_) = code.db.change(&change).map_err(|e| wrap(e.into()))? else { return Ok(()) };
+            let c = code.change_or_404(&change).map_err(wrap)?;
+            preview(code, &side, &r, &c).await
+        }
+        Job::Answer { number, body } => {
+            say(code, &side, &r.id, Thread::Change(number), &body).await?;
+            Ok(())
         }
         Job::PushScan { r#ref, before, after, pusher } => {
             let principal = format!("{}:{}", side.remote.kind, side.remote.connection.as_deref().unwrap_or(&side.remote.base_url));
@@ -259,10 +306,87 @@ async fn change_landed(code: &Code, side: &HostSide, r: &RepoRow, c: &Change) ->
             n = c.number,
             web = code.web_url(r),
         );
-        side.forge.comment(&path, Thread::Change(number), &body).await?;
+        say(code, side, &r.id, Thread::Change(number), &body).await?;
         side.forge.close_change(&path, number).await?;
     }
     crate::github::set_mark(code, &key, "done").map_err(wrap)
+}
+
+/// A merge request's preview brought up to date, as GitHub's is (`github::notify::preview`): one
+/// comment kept edited (only when its text changed), and its commit statuses on the head, sent
+/// when they change. No deployments: no other host has GitHub's.
+async fn preview(code: &Code, side: &HostSide, r: &RepoRow, c: &Change) -> Result<(), Failure> {
+    use crate::github::{mark, notify, set_mark};
+    let wrap = |e: Error| Failure::transient(e.to_string());
+    let Some(number) = c.github_pr else { return Ok(()) };
+    let rules = c.preview.as_ref().and_then(|p| p.environment.as_ref()).map(|e| e.github).unwrap_or_default();
+    // Bitbucket shows HTML as text: no hidden marker, and folded parts unfolded.
+    let bitbucket = side.remote.kind == code_forge::HostKind::Bitbucket;
+    let marker = if bitbucket { String::new() } else { format!("<!-- roll-preview:{} -->", c.id) };
+    let mut body = notify::preview_comment_on_host(code, c, &marker).map_err(wrap)?;
+    if bitbucket {
+        body = body.replace("<details><summary>", "**").replace("</summary>", "**").replace("</details>", "");
+    }
+    let path = side.remote.repo_path();
+    let on = Thread::Change(number);
+    let comment_key = format!("pv-comment:{}", c.id);
+    let digest = format!("{:016x}", notify::fnv(body.as_bytes()));
+    let stored = mark(code, &comment_key).map_err(wrap)?;
+    let (comment, sent) = match stored.as_deref().and_then(|v| v.split_once(':')) {
+        Some((id, d)) => (Some(id.to_string()), Some(d.to_string())),
+        None => (None, None),
+    };
+    match (comment, &c.preview) {
+        (Some(_), _) if sent.as_deref() == Some(digest.as_str()) => {}
+        (Some(id), _) => match side.forge.edit_comment(&path, on, &id, &body).await {
+            Ok(()) => set_mark(code, &comment_key, &format!("{id}:{digest}")).map_err(wrap)?,
+            // Someone deleted it on the host: a new one while there's still a preview.
+            Err(ForgeError::NotFound) if c.preview.is_some() && rules.comment => {
+                let made = say(code, side, &r.id, on, &body).await?;
+                set_mark(code, &comment_key, &format!("{made}:{digest}")).map_err(wrap)?;
+            }
+            Err(ForgeError::NotFound) => {}
+            Err(e) => return Err(e.into()),
+        },
+        (None, Some(_)) if rules.comment => {
+            let made = say(code, side, &r.id, on, &body).await?;
+            set_mark(code, &comment_key, &format!("{made}:{digest}")).map_err(wrap)?;
+        }
+        _ => {}
+    }
+    if !rules.status || !side.forge.features().statuses {
+        return Ok(());
+    }
+    let state_key = format!("pv-state:{}", c.id);
+    let Some(sha) = notify::preview_sha(code, r, c) else { return Ok(()) };
+    let statuses = notify::preview_statuses(c);
+    let now = format!("{sha}:{statuses:?}");
+    let before = mark(code, &state_key).map_err(wrap)?;
+    if before.as_deref() == Some(now.as_str()) {
+        return Ok(());
+    }
+    let target = c.preview.as_ref().and_then(|p| p.url.clone()).or_else(|| c.preview.as_ref().and_then(|p| p.environment.as_ref()).and_then(|e| e.dashboard_url.clone()));
+    let state = |s: &str| match s {
+        "success" => CommitState::Success,
+        "failure" => CommitState::Failure,
+        "error" => CommitState::Error,
+        _ => CommitState::Pending,
+    };
+    for (context, s, why) in &statuses {
+        let status = CommitStatus { context: context.to_string(), state: state(s), description: why.chars().take(140).collect(), target_url: target.clone() };
+        side.forge.set_status(&path, &sha, &status).await?;
+    }
+    // Removed while its status was pending: settle it, or that commit waits on it for good (a
+    // branch rule that requires it). A failure stays a failure.
+    if c.preview.is_none()
+        && let Some(prev) = before
+        && let Some((prev_sha, rest)) = prev.split_once(':')
+        && rest.contains("(\"roll/preview\", \"pending\"")
+    {
+        let status = CommitStatus { context: "roll/preview".into(), state: CommitState::Success, description: "Preview removed before it was ready".into(), target_url: None };
+        side.forge.set_status(&path, prev_sha, &status).await?;
+    }
+    set_mark(code, &state_key, &now).map_err(wrap)
 }
 
 /// Repos with host deliveries due by `now_ms` (for nodes to wake their owners).

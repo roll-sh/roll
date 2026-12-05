@@ -215,6 +215,36 @@ pub(super) struct Comment {
     pub id: u64,
     pub content: Content,
     pub links: Links,
+    /// On lines: `to` in the new file, `from` in the old one.
+    pub inline: Option<Inline>,
+    /// The comment it answers.
+    pub parent: Option<Parent>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct Inline {
+    pub path: String,
+    pub from: Option<u64>,
+    pub to: Option<u64>,
+}
+
+impl Inline {
+    pub fn at(&self) -> Option<crate::forge::Position> {
+        use crate::forge::{Position, Side};
+        let (side, line) = match (self.to, self.from) {
+            (Some(l), _) => (Side::New, l),
+            (None, Some(l)) => (Side::Old, l),
+            (None, None) => return None,
+        };
+        (!self.path.is_empty()).then(|| Position { path: self.path.clone(), side, line: line.max(1), start_line: line.max(1) })
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct Parent {
+    pub id: u64,
 }
 
 #[derive(Debug, Default, Deserialize)]

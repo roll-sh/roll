@@ -33,9 +33,12 @@ pub struct Connection {
     pub label: Option<String>,
     pub created_by: Option<String>,
     pub created_at: i64,
+    /// The account the token acts as on the host, as its records name it: what roll writes there
+    /// comes back under it, and is never taken for a person's. `None` until the host says.
+    pub account: Option<String>,
 }
 
-const COLS: &str = "id, owner_id, kind, base_url, scheme, username, workspace, label, created_by, created_at";
+const COLS: &str = "id, owner_id, kind, base_url, scheme, username, workspace, label, created_by, created_at, account";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Option<Connection>> {
     let Some(kind) = HostKind::parse(&r.get::<_, String>(2)?) else { return Ok(None) };
@@ -50,6 +53,7 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Option<Connection>> {
         label: r.get(7)?,
         created_by: r.get(8)?,
         created_at: r.get(9)?,
+        account: r.get(10)?,
     }))
 }
 
@@ -84,6 +88,12 @@ pub(crate) fn login(code: &Code, id: &str, owner_id: &str) -> Result<Login> {
     let (scheme, username, workspace, sealed) = found.ok_or_else(|| Error::Unprocessable("the repository's host connection was removed".into()))?;
     let token = sealer(code)?.open(&token_scope(id), &sealed).map_err(|e| Error::Unprocessable(format!("the host connection's token: {e}")))?;
     Ok(Login { scheme, username, token: Secret::new(token), workspace })
+}
+
+/// What the host said the connection's token acts as.
+pub(crate) fn set_account(code: &Code, id: &str, account: &str) -> Result<()> {
+    code.db.sql().execute("UPDATE host_connections SET account = ? WHERE id = ?", params![account, id])?;
+    Ok(())
 }
 
 /// A plain remote's own login, if it was given one.
@@ -205,6 +215,9 @@ impl Code {
             e @ (code_forge::ForgeError::Transient(_) | code_forge::ForgeError::RateLimited { .. }) => Error::Unprocessable(format!("couldn't reach {}: {e}", kind.display())),
             e => forge_error(e),
         })?;
+        // Who it acts as, so what roll writes there is recognised when it comes back. A host that
+        // can't say now is asked again when it's needed.
+        let account = forge.whoami().await.ok().map(|a| a.chars().take(200).collect::<String>());
         let c = Connection {
             id: new_id("hc"),
             owner_id: o.id.clone(),
@@ -216,12 +229,13 @@ impl Code {
             label,
             created_by: caller.identity(),
             created_at: crate::db::now(),
+            account,
         };
         let sealed = sealer.seal(&token_scope(&c.id), token);
         self.db.write(|db| {
             db.execute(
-                "INSERT INTO host_connections (id, owner_id, kind, base_url, scheme, username, workspace, token, label, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![c.id, c.owner_id, c.kind.as_str(), c.base_url, c.scheme, c.username, c.workspace, sealed, c.label, c.created_by, c.created_at],
+                "INSERT INTO host_connections (id, owner_id, kind, base_url, scheme, username, workspace, token, label, created_by, created_at, account) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![c.id, c.owner_id, c.kind.as_str(), c.base_url, c.scheme, c.username, c.workspace, sealed, c.label, c.created_by, c.created_at, c.account],
             )?;
             Ok(())
         })?;

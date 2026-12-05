@@ -13,12 +13,14 @@
 //! roll is the landing authority, as with GitHub: merge requests into the default branch become
 //! changes (a fork's untrusted), issues work items; the host's default branch follows roll's.
 
+pub(crate) mod commands;
 pub mod connections;
 pub(crate) mod inbox;
 pub(crate) mod ingest;
 pub(crate) mod mirror;
 pub(crate) mod outbox;
 pub(crate) mod sync;
+pub(crate) mod trust;
 
 pub use sync::Reconciled;
 
@@ -43,6 +45,7 @@ CREATE TABLE IF NOT EXISTS host_connections (
     username TEXT,
     workspace TEXT,
     token TEXT NOT NULL,
+    account TEXT,
     label TEXT,
     created_by TEXT,
     created_at INTEGER NOT NULL
@@ -273,6 +276,8 @@ pub struct Hosts {
     pub(crate) locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// One send to a repo's host at a time ([`outbox`]).
     pub(crate) outbox_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// What hosts said about who can push, for a short while ([`trust`]).
+    pub(crate) vouched: trust::Vouched,
     started: std::sync::atomic::AtomicBool,
 }
 

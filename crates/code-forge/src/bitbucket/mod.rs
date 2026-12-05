@@ -20,7 +20,10 @@ pub use webhook::{delivery_id, parse, parse_all, repository_id, sign, verify, HO
 
 use crate::draft::ChangeDraft;
 use crate::error::ForgeError;
-use crate::forge::{CommitState, CommitStatus, Features, Forge, GitCredentials, HookSpec, HostKind, NewChange, Page, PageRequest, RemoteRepo, RepoPath, Secret, Thread};
+use crate::forge::{
+    CommitState, CommitStatus, Features, Forge, GitCredentials, HookSpec, HostKind, NewChange, Page, PageRequest, Position, RemoteRepo, RepoPath, Secret,
+    Side, Thread, Verdict,
+};
 use crate::Result;
 use async_trait::async_trait;
 use model::{Comment, Paged, PullRequest, Repository};
@@ -295,6 +298,13 @@ impl Forge for Client {
         self.push_restricted(repo, branch).await
     }
 
+    /// The account's `{uuid}`. An access token acts as a bot account of its own, which `/user`
+    /// answers too.
+    async fn whoami(&self) -> Result<String> {
+        let me: model::Account = self.get(self.url(&["user"])).await?;
+        me.id().filter(|id| !id.is_empty()).ok_or_else(|| ForgeError::Invalid("Bitbucket's /user has no uuid".into()))
+    }
+
     /// `user` is a Bitbucket account's `{uuid}` (what drafts carry as `author`) or its Atlassian
     /// account id. Needs repository admin: Bitbucket only shows others' rights to admins.
     async fn can_push(&self, repo: &RepoPath, user: &str) -> Result<bool> {
@@ -383,6 +393,62 @@ impl Forge for Client {
         };
         let url = self.repo_url(repo, &["pullrequests", &n.to_string(), "comments", id])?;
         self.call(Method::PUT, url, Some(&json!({ "content": { "raw": body } }))).await?;
+        Ok(())
+    }
+
+    /// An inline comment: `to` a line of the new file, or `from` one of the old. Its thread is the
+    /// comment itself (replies name it as their parent).
+    async fn start_thread(&self, repo: &RepoPath, number: u64, _head: &str, at: &Position, body: &str) -> Result<String> {
+        let line = match at.side {
+            Side::New => json!({ "path": at.path, "to": at.line }),
+            Side::Old => json!({ "path": at.path, "from": at.line }),
+        };
+        let made: Comment = self.send(Method::POST, self.repo_url(repo, &["pullrequests", &number.to_string(), "comments"])?, &json!({ "content": { "raw": body }, "inline": line })).await?;
+        Ok(made.id.to_string())
+    }
+
+    async fn reply(&self, repo: &RepoPath, number: u64, thread: &str, body: &str) -> Result<String> {
+        let parent: u64 = thread.parse().map_err(|_| ForgeError::Invalid(format!("{thread:?} isn't a Bitbucket comment id")))?;
+        let made: Comment = self.send(Method::POST, self.repo_url(repo, &["pullrequests", &number.to_string(), "comments"])?, &json!({ "content": { "raw": body }, "parent": { "id": parent } })).await?;
+        Ok(made.id.to_string())
+    }
+
+    /// Resolving is per comment: the thread's first.
+    async fn resolve_thread(&self, repo: &RepoPath, number: u64, thread: &str, resolved: bool) -> Result<()> {
+        let id: u64 = thread.parse().map_err(|_| ForgeError::Invalid(format!("{thread:?} isn't a Bitbucket comment id")))?;
+        let url = self.repo_url(repo, &["pullrequests", &number.to_string(), "comments", &id.to_string(), "resolve"])?;
+        match self.call(if resolved { Method::POST } else { Method::DELETE }, url, None).await {
+            Ok(_) => Ok(()),
+            // Already as asked: Bitbucket refuses resolving a resolved comment (409) and
+            // reopening an open one (404).
+            Err(ForgeError::Refused { status: 409, .. }) if resolved => Ok(()),
+            Err(ForgeError::NotFound) if !resolved => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// An approval or a request for changes, each one per person; `Comment` takes back both.
+    async fn set_verdict(&self, repo: &RepoPath, number: u64, _head: &str, verdict: Verdict, _body: &str) -> Result<()> {
+        let n = number.to_string();
+        let url = |what: &str| self.repo_url(repo, &["pullrequests", &n, what]);
+        let gone = |r: Result<bytes::Bytes>| match r {
+            Ok(_) | Err(ForgeError::NotFound) => Ok(()),
+            Err(e) => Err(e),
+        };
+        match verdict {
+            Verdict::Approve => {
+                gone(self.call(Method::DELETE, url("request-changes")?, None).await)?;
+                self.call(Method::POST, url("approve")?, None).await?;
+            }
+            Verdict::RequestChanges => {
+                gone(self.call(Method::DELETE, url("approve")?, None).await)?;
+                self.call(Method::POST, url("request-changes")?, None).await?;
+            }
+            Verdict::Comment => {
+                gone(self.call(Method::DELETE, url("approve")?, None).await)?;
+                gone(self.call(Method::DELETE, url("request-changes")?, None).await)?;
+            }
+        }
         Ok(())
     }
 

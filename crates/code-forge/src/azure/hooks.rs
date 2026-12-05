@@ -9,8 +9,8 @@
 use super::wire::{self, PullRequest, Repo};
 use crate::draft::{sha_side, PushCommit, PushDraft};
 use crate::error::ForgeError;
-use crate::event::{CommentDraft, Event, Headers, RepositoryChange};
-use crate::forge::Thread;
+use crate::event::{CommentDraft, Event, Headers, RepositoryChange, ReviewDraft};
+use crate::forge::{Thread, Verdict};
 use crate::Result;
 use base64::Engine as _;
 use serde::Deserialize;
@@ -129,7 +129,31 @@ pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>> {
         let all: Vec<Event> = pushes(p).into_iter().map(Event::Push).collect();
         return Ok(if all.is_empty() { vec![no_refs()] } else { all });
     }
-    Ok(vec![one(headers, env)?])
+    let pr: Option<PullRequest> = matches!(env.event_type.as_str(), "git.pullrequest.created" | "git.pullrequest.updated").then(|| serde_json::from_value(env.resource.clone()).ok()).flatten();
+    let mut out = vec![one(headers, env)?];
+    // Every reviewer's vote as it is now, each named after its reviewer (one vote per person).
+    if let Some(pr) = pr {
+        for r in pr.reviewers.iter().filter(|r| !r.is_container).take(crate::MAX_PAGE) {
+            let Some(who) = r.unique_name.clone().filter(|n| !n.is_empty()) else { continue };
+            let verdict = match r.vote {
+                v if v > 0 => Verdict::Approve,
+                v if v < 0 => Verdict::RequestChanges,
+                _ => Verdict::Comment,
+            };
+            out.push(Event::Review(ReviewDraft {
+                change: pr.pull_request_id,
+                id: format!("vote:{}", who.to_lowercase()),
+                author: Some(who),
+                verdict,
+                body: String::new(),
+                // Azure can't say who may push: a vote never decides in roll.
+                outside: true,
+                head: pr.last_merge_source_commit.as_ref().map(|c| c.commit_id.clone()).filter(|s| !s.is_empty()),
+                url: None,
+            }));
+        }
+    }
+    Ok(out)
 }
 
 /// Azure sends no event header: the kind is the body's `eventType`.
@@ -331,6 +355,10 @@ fn comment(c: CommentResource) -> Result<Event> {
         // namespaces, readable only for the caller): every commenter is outside.
         outside: true,
         url,
+        // The event doesn't carry the thread's file and lines: a reply in a thread roll started
+        // finds it by its id.
+        at: None,
+        thread: Some(thread.to_string()),
     }))
 }
 

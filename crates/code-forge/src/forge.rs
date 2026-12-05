@@ -214,6 +214,32 @@ pub struct CommitStatus {
     pub target_url: Option<String>,
 }
 
+/// Which version of a file a line is in: the one the merge request changes (`Old`) or its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Old,
+    New,
+}
+
+/// Lines of a merge request's diff: `start_line..=line`, 1-based, of `path` on `side`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Position {
+    pub path: String,
+    pub side: Side,
+    pub line: u64,
+    pub start_line: u64,
+}
+
+/// What a review decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Approve,
+    RequestChanges,
+    /// Neither: a review that only comments, or a verdict taken back.
+    Comment,
+}
+
 fn unsupported<T>(what: &'static str, host: HostKind) -> Result<T> {
     Err(ForgeError::Unsupported { what, host })
 }
@@ -246,6 +272,13 @@ pub trait Forge: Send + Sync {
     /// Whether `user` (the host's login) can push to `repo`: what makes an author inside.
     async fn can_push(&self, _repo: &RepoPath, _user: &str) -> Result<bool> {
         unsupported("permissions", self.kind())
+    }
+
+    /// The account the credentials act as, in the form drafts carry as `author` (GitLab's and
+    /// Gitea's username, Bitbucket's `{uuid}`, Azure's unique name): what roll writes on the host
+    /// comes back under it.
+    async fn whoami(&self) -> Result<String> {
+        unsupported("who am I", self.kind())
     }
 
     /// Make sure roll's webhook is on `repo`, once, pointing at `hook.url` with `hook.secret`:
@@ -300,6 +333,30 @@ pub trait Forge: Send + Sync {
     /// Open a merge request from a branch already pushed to the host.
     async fn open_change(&self, _repo: &RepoPath, _new: &NewChange) -> Result<ChangeDraft> {
         unsupported("merge requests", self.kind())
+    }
+
+    /// Start a thread on lines of merge request `number`'s diff, whose head roll knows as `head`:
+    /// the host's id for the thread (what [`Forge::reply`] and [`Forge::resolve_thread`] take).
+    /// Lines the host's diff doesn't have are refused ([`ForgeError::Refused`]).
+    async fn start_thread(&self, _repo: &RepoPath, _number: u64, _head: &str, _at: &Position, _body: &str) -> Result<String> {
+        unsupported("line comments", self.kind())
+    }
+
+    /// Reply in a thread [`Forge::start_thread`] made or a webhook named: the reply's id.
+    async fn reply(&self, _repo: &RepoPath, _number: u64, _thread: &str, _body: &str) -> Result<String> {
+        unsupported("line comments", self.kind())
+    }
+
+    /// Resolve a thread, or reopen it.
+    async fn resolve_thread(&self, _repo: &RepoPath, _number: u64, _thread: &str, _resolved: bool) -> Result<()> {
+        unsupported("resolving threads", self.kind())
+    }
+
+    /// The credentials' own verdict on merge request `number` (whose head roll knows as `head`):
+    /// an approval, a request for changes, or ([`Verdict::Comment`]) neither any more. `body`
+    /// goes with it where the host keeps a review's text; the caller says it elsewhere too.
+    async fn set_verdict(&self, _repo: &RepoPath, _number: u64, _head: &str, _verdict: Verdict, _body: &str) -> Result<()> {
+        unsupported("reviews", self.kind())
     }
 
     /// Report one of roll's checks on a commit.
