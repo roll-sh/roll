@@ -15403,6 +15403,10 @@ impl Builder<'_, '_> {
                     if incremental {
                         sn.details
                             .push(Detail::List("Presorted Key", group_names[..common].to_vec()));
+                        // (Under ANALYZE: its sorts' figures, and the rows it returned counted
+                        // apart from its input's, `AggNode::incr_stream`.)
+                        sn.details.push(Detail::IncSortInfo);
+                        sn.counted_at = input.key.map(|k| k + 1);
                         let pre_cols: Vec<ColInfo> = ord[..common]
                             .iter()
                             .map(|&i| match &groups[i] {
@@ -20315,6 +20319,9 @@ pub struct PlanEstimate {
     pub node_type: &'static str,
     /// An Incremental Sort on top: its presorted keys.
     pub presorted: usize,
+    /// The top node's first child is an Incremental Sort: its presorted keys (a grouping's
+    /// input sorted within the runs of a path's order).
+    pub input_presorted: usize,
     /// Per output column: its width, the base column it is, a known distinct count.
     pub cols: Vec<(u32, Option<costs::VarRef>, Option<f64>)>,
     /// Its disabled nodes (add_path compares them before costs).
@@ -21607,6 +21614,17 @@ fn estimate_in(plan: &Arc<Plan>, ctx: &ExecCtx, sublevel: bool, parallel: bool) 
         group_sort: (n.strategy == Some("Sorted") || n.node_type == "Group").then(|| group_sort_of(&n.details)),
         node_type: n.node_type,
         presorted,
+        input_presorted: n
+            .children
+            .first()
+            .filter(|c| c.node_type == "Incremental Sort")
+            .and_then(|c| {
+                c.details.iter().find_map(|d| match d {
+                    Detail::List("Presorted Key", v) => Some(v.len()),
+                    _ => None,
+                })
+            })
+            .unwrap_or(0),
         disabled: parallel::disabled_nodes(&n),
         has_alt: n.alt.is_some(),
         cols,

@@ -734,6 +734,9 @@ pub struct AggEstimate {
     /// keys, as `sorted`. Its aggregates (the serial plan's, also where the plan is a
     /// parallel one) see each group's rows in that sort's order.
     pub presort: Option<Vec<(usize, bool, bool)>>,
+    /// The plan's grouping reads an Incremental Sort: how many of `sorted`'s keys its input
+    /// comes sorted on already (0: no such sort).
+    pub incr: usize,
 }
 
 /// `AggEstimate` of plan node `plan` (EXPLAIN's), kept for the statement.
@@ -759,6 +762,7 @@ pub fn agg_estimate(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super::
             };
             if s.input_type == "Sort" { s.group_sort.clone() } else { None }
         },
+        incr: if e.input_type == "Incremental Sort" { e.input_presorted } else { 0 },
     });
     ctx.agg_estimates.borrow_mut().insert(key, made.clone());
     made
