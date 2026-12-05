@@ -1106,6 +1106,11 @@ pub async fn put_settings(ctx: &Ctx<'_>) -> EsResult<Reply> {
             Ok(())
         })
         .await?;
+    // Loaded shards follow dynamic settings now (`refresh_interval` for the refresh threads),
+    // not only once a request next syncs their index.
+    for idx in ctx.state().metadata.indices.values() {
+        ctx.cluster.engine.apply_settings(idx);
+    }
     Reply::acknowledged()
 }
 

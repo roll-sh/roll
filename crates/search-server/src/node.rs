@@ -129,7 +129,9 @@ pub struct NodeConfig {
     /// disks, so clusters report synthetic figures.
     pub host_metrics: bool,
     /// Requests running at once on the node, granted fairly across clusters (0: twice the
-    /// cores; `usize::MAX`: no node-wide cap). Writes have as many slots of their own.
+    /// cores; `usize::MAX`: no node-wide cap). Writes hold at most half of them, and searches
+    /// and every other request may use any free slot: searches never wait behind writes, and
+    /// writes can't take the whole node (Elasticsearch's separate `write` and `search` pools).
     pub max_running: usize,
     /// Lease time to live, with [`Node::set_leases`].
     pub lease_ttl: Duration,
@@ -470,8 +472,9 @@ pub struct Node {
     /// holds or waits for them ([`Transition`] removes the last one).
     transitions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     fair: Option<Arc<FairScheduler>>,
-    /// Writes' own running slots (`_bulk`, index, update, delete: Elasticsearch's `write`
-    /// pool), so a node busy indexing never makes searches or anything else wait for a slot.
+    /// Writes' share of `fair` (`_bulk`, index, update, delete: Elasticsearch's `write` pool):
+    /// half its slots. A write takes one of these before its running slot, so writes never hold
+    /// more than half the node's slots and a search always finds the rest ([`NodeConfig::max_running`]).
     fair_write: Option<Arc<FairScheduler>>,
     leases: OnceLock<Arc<dyn Leases>>,
     /// Spec updates that arrived while their cluster was loading ([`Node::update_spec`]).
@@ -549,9 +552,9 @@ pub struct Lease {
     pub loaded: Arc<Loaded>,
     node: Arc<Node>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    /// The node-wide running slot; given back as soon as the cluster has answered (waiting
-    /// for durability needs no CPU).
-    fair: Mutex<Option<FairPermit>>,
+    /// The node-wide running slot, and a write's share of the writes' half; given back as soon
+    /// as the cluster has answered (waiting for durability needs no CPU).
+    fair: Mutex<Option<(FairPermit, Option<FairPermit>)>>,
     /// The request's thread pool slot (or refusal), taken before the running slot so a request
     /// queued for its pool doesn't hold one; handed to search-es with the request.
     admitted: Mutex<Option<search_es::rest::Admitted>>,
@@ -925,9 +928,14 @@ impl Lease {
             *self.admitted.lock() = Some(admitted);
         }
         let writes = pool.is_some_and(|p| p.name == search_es::thread_pool::PoolName::Write);
-        if let Some(f) = if writes { &self.node.fair_write } else { &self.node.fair } {
+        if let Some(f) = &self.node.fair {
+            // A write waits for the writes' half first, holding no running slot meanwhile.
+            let share = match &self.node.fair_write {
+                Some(w) if writes => Some(w.acquire(&loaded.name).await),
+                _ => None,
+            };
             let p = f.acquire(&loaded.name).await;
-            *self.fair.lock() = Some(p);
+            *self.fair.lock() = Some((p, share));
         }
         self.permit = Some(permit);
         Ok(())
@@ -1321,7 +1329,7 @@ impl Node {
             catalog,
             stores,
             fair: (running != usize::MAX).then(|| FairScheduler::new(running)),
-            fair_write: (running != usize::MAX).then(|| FairScheduler::new(running)),
+            fair_write: (running != usize::MAX).then(|| FairScheduler::new(running / 2)),
             cfg,
             hooks,
             clusters: parking_lot::RwLock::new(HashMap::new()),
@@ -1366,7 +1374,7 @@ impl Node {
         self.fair.as_ref()
     }
 
-    /// The node-wide fair scheduler of writes, if any.
+    /// The writes' share of the node-wide slots (half of them), if any.
     pub fn write_scheduler(&self) -> Option<&Arc<FairScheduler>> {
         self.fair_write.as_ref()
     }

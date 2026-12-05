@@ -114,9 +114,11 @@ server.
 
    Searches stay ahead of bulk work on a busy node the way Elasticsearch's separate `search` and
    `write` pools keep them apart: `_bulk` runs off the reactor's workers (as searches do), and
-   writes take node-wide running slots of their own, so a node indexing as fast as its clients
-   send neither stalls a search's request nor holds the slots searches run in
-   (docs/benchmarks/search.md, "Searches ahead of bulk").
+   writes hold at most half of the node's running slots (`NodeConfig::max_running`, `2 × cores`
+   in all). A write takes a share of the writes' half before its running slot; searches and
+   everything else may use any free slot. So a node indexing as fast as its clients send
+   neither stalls a search's request nor makes it wait for writes' turns, and writes can't take
+   the whole node (docs/benchmarks/search.md, "Searches ahead of bulk").
 5. **Flush** writes refreshed segments to the local cache and object storage, writes the shard
    manifest (the commit point: segments, live-docs generations, max seq_no, mapping version) and
    trims the WAL. It runs when the WAL holds `index.translog.flush_threshold_size` (512 MiB) for

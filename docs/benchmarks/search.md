@@ -435,9 +435,11 @@ Three things, each found before anything changed:
    the server's `took` p99 was 36 ms.
 3. **Writes held the slots searches run in** (rolld only; `search-dev` sets no node-wide cap):
    the node's `FairScheduler` gives every request one of `2 × cores` running slots, round-robin
-   by cluster but FIFO within one. On a 4-core node, 8 bulk connections hold every slot and a
-   search of the same cluster queues behind all of them. `search-server/tests/fairness.rs`
-   reproduces it (2 slots, 24 bulk connections).
+   by cluster. A cluster on the fleet runs one write at a time (its `write` pool is sized for
+   one processor), so it's several tenants indexing at once that fill a node's slots; then a
+   search, of one of those tenants or not, waits for its cluster's turn behind their bulks.
+   `search-server/tests/fairness.rs`'s `searches_never_wait_behind_the_nodes_writes`
+   reproduces it (2 slots, 5 tenants indexing).
 
 Ruled out: lock contention between the writer and searchers (at 20,000 docs/s the server's
 `took` stayed at 4–9 ms at p99 whenever no refresh ran in the search), the shared search pool (a top-10 `match` on one
@@ -454,11 +456,15 @@ in every arm).
   published and never waits for a refresh; it refreshes itself only when the writes are due and
   no refresh is running (the threads fell behind). Search-idle shards keep the old behaviour:
   their next search refreshes and waits, and searches that come meanwhile wait for it (#1846).
-  A shard nobody reads still does no work. A refresh's CPU is charged to the cluster that wrote.
+  A shard nobody reads still does no work. A refresh's CPU is charged to the cluster that wrote
+  or searched. Every refresh, scheduled or not, drops the shard's request cache when it changed
+  the searcher (before this, no periodic refresh did: a cached size-0 search kept its count from
+  before it). A refresh that fails or panics keeps its writes and is tried an interval later.
 - **`_bulk` off the reactor** (`search_es::rest`, as searches and by-query runs already were).
-- **Write slots of their own** (`search_server::Node`): writes take running slots from a second
-  `FairScheduler` of the same size, so they never hold the slots searches and everything else
-  run in.
+- **Writes hold at most half the slots** (`search_server::Node`): the node's cap stays
+  `2 × cores`; a write first takes a share of the writes' half (a second `FairScheduler`, round
+  robin by cluster too), then its running slot. Searches and everything else may use any free
+  slot, so they never wait behind writes, and writes can't take the whole node.
 
 ### Measured
 
