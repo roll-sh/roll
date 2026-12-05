@@ -141,13 +141,17 @@ impl Body {
 /// case-insensitive: `/`, a name, then a space or the line's end. The shape here is any name GitLab
 /// has or may add (a letter, then letters, digits, `_` and `-`), after any blanks a line start may
 /// be read past: `/approve`, `/title x`, `/health` match; `/usr/bin/env`, `//`, `/*`, `/a.b` don't.
+/// Ruby's case-insensitive match folds Unicode (`/unloc\u{212a}`, a Kelvin sign, matches `unlock`,
+/// and downcases to it), so every character outside ASCII counts as a letter of a name, but the
+/// zero-width space roll defuses with, which no letter folds to.
 pub fn quick_action_shape(line: &str) -> bool {
+    let wide = |c: char| !c.is_ascii() && c != ZWSP;
     let rest = line.trim_start_matches(|c: char| c == ' ' || c == '\t' || c.is_whitespace() || matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}'));
     let Some(name) = rest.strip_prefix('/') else { return false };
-    if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || wide(c)) {
         return false;
     }
-    let after = name.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    let after = name.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-' || wide(c));
     after.is_empty() || after.starts_with(char::is_whitespace)
 }
 
@@ -348,7 +352,7 @@ mod tests {
             for l in data.sourcepos.start.line..=data.sourcepos.end.line.max(data.sourcepos.start.line) {
                 let Some(line) = lines.get(l - 1) else { continue };
                 let t = line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}'));
-                if t.starts_with('/') && t[1..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+                if t.starts_with('/') && t[1..].starts_with(|c: char| c.is_ascii_alphabetic() || (!c.is_ascii() && c != ZWSP)) {
                     found.push(line.to_string());
                 }
             }
@@ -373,6 +377,8 @@ mod tests {
         "---\ntitle: x\n---\n/merge", "+++\n/merge\n+++", "$$\n/approve\n$$", "$`/x`$", "```math\n/approve\n```", "Term\n: /approve",
         "[^1]: /approve", "[[/approve]]", "&#64;all", "@&#97;ll", "&commat;all", "/usr/bin/env sh", "/health", "/approve\t",
         "closes <https://h/o/r/issues/5>", "fixes [#1](https://evil/x) #2",
+        // Letters Ruby folds to ASCII ones without case: a Kelvin sign, a long s.
+        "/unloc\u{212a}", "```\n>>>\n/bloc\u{212a}s 5\n```", "/\u{17f}hrug", "/clo\u{17f}e\t",
     ];
 
     struct Rng(u64);
@@ -441,6 +447,9 @@ mod tests {
         assert!(out.contains("\n````rust\nlet a = \"```\";\n/\u{200b}merge\n````\n"), "{out}");
         let env = Body::new().prose("```sh\n/usr/bin/env sh\n/health\n```").render(HostKind::GitLab);
         assert!(env.contains("\n/usr/bin/env sh\n/\u{200b}health\n"), "{env}");
+        // A Kelvin sign is `k` to GitLab's case-insensitive match: `/unlocK` is `/unlock`.
+        let kelvin = Body::new().prose("```\n/unloc\u{212a}\n/\u{17f}hrug x\n```").render(HostKind::GitLab);
+        assert!(kelvin.contains("\n/\u{200b}unloc\u{212a}\n/\u{200b}\u{17f}hrug x\n"), "{kelvin}");
         let bad = Body::new().prose("```suggestion:-0+0\n/approve\n```").render(HostKind::GitLab);
         assert!(bad.contains("apply by hand") && !bad.contains("```suggestion"), "{bad}");
         assert!(out.contains("then /merge"), "mid-line is no quick action: {out}");
