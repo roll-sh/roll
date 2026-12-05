@@ -4642,8 +4642,8 @@ with pN5 first; 2.2-2.9 foreign cores:
 
 Hashes equal. q14 on a PGO build 0.88 G: 1.29x pgrust's 0.68 (1.72x before round 27). q11
 (+0.003 G) and q12 (+0.011 G) rise in both orders here and in neither plain pair (q11 +0.32 /
--0.32%, q12 -0.01 / -0.00%): under what two PGO builds of one commit differ by a cell
-(HANDOFF's machine rules: read a PGO cell under about 2% as the builds' spread).
+-0.32%, q12 -0.01 / -0.00%): under the about 0.9% of instructions two PGO builds of one commit
+differ by (the range-read measurement of `c4ad9402d` further down this file).
 
 q14 by part, before and after (b9 twelve runs, 3,086 samples; n14 twelve runs, 2,900; self shares
 by sampled address, G a run; a sample is 0.0003 G):
