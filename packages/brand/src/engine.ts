@@ -1,5 +1,6 @@
 import { accentIndex, accentRadius, globeNodes, horizonTarget, type Node } from "./geometry";
 import { colors, densities, densityForSize, type Density } from "./tokens";
+import { resolveColor, type RGB } from "./color";
 
 export type MarkState = "idle" | "thinking" | "deploying" | "success" | "error" | "sleep";
 
@@ -21,7 +22,6 @@ export interface MarkEngineOptions {
   reducedMotion?: boolean;
 }
 
-type RGB = [number, number, number];
 
 interface Particle {
   n: Node;
@@ -46,24 +46,6 @@ const smooth = (v: number) => {
 };
 const smoothstep = (a: number, b: number, v: number) => smooth((v - a) / (b - a));
 
-let sampler: CanvasRenderingContext2D | null = null;
-
-/** Resolve any CSS colour (including oklch from Tailwind v4) to RGB by painting one pixel. */
-export function resolveColor(css: string): RGB {
-  if (typeof document === "undefined") return [250, 250, 250];
-  if (!sampler) {
-    const c = document.createElement("canvas");
-    c.width = c.height = 1;
-    sampler = c.getContext("2d", { willReadFrequently: true });
-  }
-  if (!sampler) return [250, 250, 250];
-  sampler.clearRect(0, 0, 1, 1);
-  sampler.fillStyle = "#000";
-  sampler.fillStyle = css;
-  sampler.fillRect(0, 0, 1, 1);
-  const d = sampler.getImageData(0, 0, 1, 1).data;
-  return [d[0], d[1], d[2]];
-}
 
 const mix = (a: RGB, b: RGB, t: number) =>
   `rgb(${Math.round(a[0] + (b[0] - a[0]) * t)},${Math.round(a[1] + (b[1] - a[1]) * t)},${Math.round(
