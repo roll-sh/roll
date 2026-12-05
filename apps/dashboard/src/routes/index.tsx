@@ -80,7 +80,7 @@ function Hero() {
         </p>
         <div className="rise mt-9 flex w-full max-w-xl flex-col gap-3 [animation-delay:240ms] sm:flex-row">
           <Link
-            href="/dashboard"
+            href="/app"
             className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-fg px-5 py-2.5 text-[13.5px] font-medium text-bg transition hover:opacity-85 active:scale-[0.98]"
           >
             Start rolling <ArrowRight className="size-3.5" strokeWidth={1.5} />
@@ -194,7 +194,7 @@ function Closing() {
         <p className="mt-6 max-w-md text-[16px] text-muted sm:text-[17px]">One command installs roll. Add --with-rolld to run the daemon yourself.</p>
         <div className="mt-9 flex w-full max-w-xl flex-col gap-3 sm:flex-row">
           <Link
-            href="/dashboard"
+            href="/app"
             className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-fg px-5 py-2.5 text-[13.5px] font-medium text-bg transition hover:opacity-85"
           >
             Open dashboard <ArrowRight className="size-3.5" strokeWidth={1.5} />
