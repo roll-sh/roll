@@ -93,6 +93,18 @@ func TestNoAnswerIsAnErrorAndAReadIsTriedAgain(t *testing.T) {
 	if _, err := c.TOTP(context.Background(), "staging", "", "FAKE"); err == nil || count(http.MethodGet) != before+1 {
 		t.Fatalf("a 4xx is tried once: %v %d", err, count(http.MethodGet))
 	}
+	// A 200 whose body doesn't parse (cut short, a number where a string goes) is an *Error that
+	// quotes nothing of it, read fresh or through the cache.
+	for _, body := range []string{`{"values":{"FAKE":"fake-s3cr3t`, `{"values":{"FAKE":31337}}`} {
+		bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) }))
+		for _, ttl := range []time.Duration{0, time.Minute} {
+			_, err := (&Client{API: bad.URL, Token: "rlt_fake", Project: "prj_a", CacheTTL: ttl}).Values(context.Background(), "staging", "")
+			if !errors.As(err, &e) || e.Code != "invalid" || e.Err != nil || strings.Contains(fmt.Sprintf("%v %#v", err, err), "s3cr3t") || strings.Contains(fmt.Sprintf("%v %#v", err, err), "31337") {
+				t.Fatalf("a malformed 200 (cache %v): %#v", ttl, err)
+			}
+		}
+		bad.Close()
+	}
 }
 
 func TestABoxSealedByRollOpensOnlyForItsContext(t *testing.T) {
