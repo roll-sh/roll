@@ -15,7 +15,7 @@
 //! redirects, a timeout), HTTPS only, and what an answer says is read bounded.
 
 use crate::model::{Alert, Delivery, EmailTo, Escalation, Event, MyNotifications, NotifyTarget};
-use crate::{Apps, Code, Error, Result};
+use crate::{Apps, Audit, Code, Error, Result};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -151,10 +151,20 @@ impl Tried {
     }
 }
 
+/// What an audit entry says of a notification target: never its URL's path, a key or a secret.
+pub(crate) fn target_audited(a: Audit, id: &str, kind: &str, host: &str, events: &[String]) -> Audit {
+    a.with("target", id).with("kind", kind).with("host", host).with("events", events)
+}
+
+/// A target's settings before→after in its audit entry: its URL and keys only by name.
+fn plain_target_key(k: &str) -> bool {
+    !matches!(k, "url" | "routing_key" | "api_key")
+}
+
 impl Apps {
     /// `POST …/projects/{project}/notifications`: a target. A webhook's signing secret is in the
     /// answer this once.
-    pub async fn add_target(self: &Arc<Self>, project: &str, body: Value) -> Result<Value> {
+    pub async fn add_target(self: &Arc<Self>, project: &str, body: Value, audit: Option<Audit>) -> Result<Value> {
         let o = body.as_object().cloned().unwrap_or_default();
         crate::only_fields(&o, &["kind", "url", "events", "environments", "services", "previews", "routing_key", "api_key", "region", "escalate", "to"])?;
         let kind = o.get("kind").and_then(Value::as_str).unwrap_or("webhook").to_string();
@@ -225,7 +235,9 @@ impl Apps {
         let secret = (kind == "webhook").then(|| format!("whsec_{}", crate::model::random(32)));
         let (k, u, s2, ev) = (kind.clone(), url.clone(), secret.clone().or(key), events.clone());
         let to = (kind == "email").then(|| to.unwrap_or(EmailTo::Owner));
-        let t = self.db(move |s| s.add_target(&p, &k, &host, &u, s2.as_deref(), &ev, &filters, to)).await?;
+        let id = crate::model::new_id("ntf");
+        let audit = audit.map(|a| target_audited(a, &id, &kind, &host, &events));
+        let t = self.audited(audit, move |s| s.add_target(&id, &p, &k, &host, &u, s2.as_deref(), &ev, &filters, to)).await?;
         let mut v = serde_json::to_value(&t).expect("JSON");
         // A webhook's signing secret, this once; an on-call key was the caller's to begin with.
         if let Some(s) = secret {
@@ -243,7 +255,7 @@ impl Apps {
         let key = format!("apps.email_offered.{project}");
         // Claimed in one statement: two services made at once add one target.
         let first = self.db(move |s| s.claim_state(&key, "1")).await.unwrap_or(false);
-        if first && let Err(e) = self.add_target(project, json!({ "kind": "email" })).await {
+        if first && let Err(e) = self.add_target(project, json!({ "kind": "email" }), None).await {
             tracing::warn!(project, error = %e, "apps: the owner's email target wasn't added");
         }
     }
@@ -318,7 +330,7 @@ impl Apps {
     /// `PATCH …/notifications/{nid}`: its events, environments, services, previews and escalation
     /// (what's absent stays), and an email target's `to`. Its URL and secret don't change: a new
     /// URL is a new target.
-    pub async fn update_target(self: &Arc<Self>, project: &str, id: &str, body: Value) -> Result<NotifyTarget> {
+    pub async fn update_target(self: &Arc<Self>, project: &str, id: &str, body: Value, actor: Option<String>) -> Result<NotifyTarget> {
         let o = body.as_object().cloned().unwrap_or_default();
         if let Some(k) = o.keys().find(|k| !["events", "environments", "services", "previews", "escalate", "to"].contains(&k.as_str())) {
             return Err(Error::BadRequest(format!("{k} can't be changed (a new URL is a new target)")));
@@ -332,8 +344,27 @@ impl Apps {
             return Err(Error::BadRequest("this project has no owner with an account to email".into()));
         }
         let (events, filters) = self.target_fields(project, &o, Some(&current)).await?;
+        // Its entry: the target as it answers before, and with what this sets after.
+        let before = serde_json::to_value(&current).unwrap_or_default();
+        let mut after = before.clone();
+        after["events"] = json!(events);
+        after["environments"] = json!(filters.environments);
+        after["services"] = json!(filters.services);
+        after["previews"] = json!(filters.previews);
+        // As the target answers: no `escalate` key when it has none.
+        match (&filters.escalate, after.as_object_mut()) {
+            (Some(e), _) => after["escalate"] = json!(e),
+            (None, Some(o)) => drop(o.remove("escalate")),
+            (None, None) => {}
+        }
+        if let Some(to) = to {
+            after["to"] = json!(to);
+            after["host"] = json!(to.describe());
+        }
+        let mut entry = target_audited(Audit::project("notification.changed", project, actor, json!({})), id, &current.kind, after["host"].as_str().unwrap_or(&current.host), &events);
+        entry = entry.with("changes", crate::audit::changes(&body, &before, &after, plain_target_key));
         let (p, i) = (project.to_string(), id.to_string());
-        self.db(move |s| s.update_target(&p, &i, &events, &filters, to)).await
+        self.audited([entry], move |s| s.update_target(&p, &i, &events, &filters, to)).await
     }
 
     /// A target's URL: HTTPS, a public host, and for Slack and Discord their webhook hosts.
@@ -373,9 +404,13 @@ impl Apps {
         self.db(move |s| s.targets(&p)).await
     }
 
-    pub async fn delete_target(self: &Arc<Self>, project: &str, id: &str) -> Result<()> {
+    pub async fn delete_target(self: &Arc<Self>, project: &str, id: &str, actor: Option<String>) -> Result<()> {
+        let entry = match self.targets(project).await?.into_iter().find(|t| t.id == id) {
+            Some(t) => target_audited(Audit::project("notification.removed", project, actor, json!({})), &t.id, &t.kind, &t.host, &t.events),
+            None => Audit::project("notification.removed", project, actor, json!({ "target": id })),
+        };
         let (p, i) = (project.to_string(), id.to_string());
-        self.db(move |s| s.delete_target(&p, &i)).await
+        self.audited([entry], move |s| s.delete_target(&p, &i)).await
     }
 
     pub async fn deliveries(self: &Arc<Self>, project: &str, id: &str) -> Result<Vec<Delivery>> {
@@ -713,10 +748,13 @@ impl Apps {
     /// `POST …/projects/{project}/alerts/{id}/ack`: idempotent (who acknowledged first stays);
     /// a closed one is a conflict. Its escalations stop; `alert.acked` and the audit entry say so.
     pub async fn ack_alert(self: &Arc<Self>, project: &str, id: &str, actor: Option<String>) -> Result<Alert> {
-        let (p, i, by) = (project.to_string(), id.to_string(), actor.clone().unwrap_or_else(|| "someone".into()));
-        let (a, acked) = self.db(move |s| s.ack_alert(&p, &i, &by)).await?;
+        // Its entry goes in the ack's own write, only when this is the ack (not a repeat).
+        let now = self.alert(project, id).await?;
+        let entry = Audit::service("alert.acked", &now.service, &now.environment, actor.clone(), json!({ "alert": now.id, "kind": now.kind }));
+        let (p, i, by, e) = (project.to_string(), id.to_string(), actor.unwrap_or_else(|| "someone".into()), entry.clone());
+        let (a, acked) = self.db(move |s| s.ack_alert(&p, &i, &by, Some(&e))).await?;
         if acked {
-            self.audit("alert.acked", &a.service, &a.environment, actor, json!({ "alert": a.id, "kind": a.kind })).await;
+            self.audit_written(std::slice::from_ref(&entry));
         }
         Ok(a)
     }

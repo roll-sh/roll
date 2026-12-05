@@ -59,6 +59,19 @@ impl Pattern {
     }
 }
 
+impl Pattern {
+    /// Does the pattern name `path` itself (a directory when `is_dir`), not a directory above
+    /// it? gitignore's question, asked of each directory on the way down by its caller (an
+    /// ignored directory ignores everything in it; `!` re-includes are the caller's too).
+    pub fn matches_entry(&self, path: &str, is_dir: bool) -> bool {
+        if self.dir_only && !is_dir {
+            return false;
+        }
+        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        !parts.is_empty() && match_segments(&self.segments, &parts)
+    }
+}
+
 /// Patterns against path segments in O(patterns × segments) (a table, not recursion: a
 /// CODEOWNERS line like `a/**/b/**/c/**/…` can't blow up).
 fn match_segments(pat: &[String], path: &[&str]) -> bool {

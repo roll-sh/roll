@@ -32,6 +32,7 @@ import { ProjectTabs } from "./project-tabs";
 import { MissingProject } from "./missing-project";
 import { DeployChanges, stagedChanges } from "./deploy-changes";
 import { PreviewsOverlay } from "./previews-overlay";
+import { rememberEnvs } from "@/lib/known-envs";
 
 // Opened from a click, never on the first paint: each brings a product's admin (roll MCP's upstream
 // review and the access client, apps' project panels and domains), loaded when asked for.
@@ -86,7 +87,12 @@ function useSecretsSummary(project: string) {
     let live = true;
     const api = secretsApi(project);
     Promise.all([api.overview(), api.health().catch(() => [])]).then(
-      ([o, h]) => live && setSummary({ envs: o.environments.filter((e) => e.kind === "standard").sort((a, b) => a.position - b.position), serious: toFix(h).length }),
+      ([o, h]) => {
+        if (!live) return;
+        const envs = o.environments.filter((e) => e.kind === "standard").sort((a, b) => a.position - b.position);
+        rememberEnvs(project, envs);
+        setSummary({ envs, serious: toFix(h).length });
+      },
       () => live && setSummary(null),
     );
     return () => {

@@ -174,9 +174,6 @@ impl Apps {
         }
         let (sid, e, i) = (service.to_string(), env.to_string(), id.to_string());
         let gone = self.db(move |s| s.end_visit_session(&sid, &e, &i)).await?;
-        if gone.is_empty() {
-            return Err(Error::NotFound(format!("no visitor session {id}")));
-        }
         let mut cache = self.visits.lock();
         for h in &gone {
             cache.remove(h);

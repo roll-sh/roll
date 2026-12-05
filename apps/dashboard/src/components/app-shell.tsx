@@ -13,6 +13,7 @@ import { ReauthDialog } from "./reauth-dialog";
 import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-session";
 import { findJumps, jumpTargets, type JumpAction } from "@/lib/jump";
+import { useKnownEnvs } from "@/lib/known-envs";
 import { showAgents } from "@/lib/agents-surface";
 import { useUnreachableSince } from "@/lib/reach";
 import { useWorkspace } from "@/lib/workspace-store";
@@ -198,7 +199,8 @@ function PaletteAsk({ onClose }: { onClose: () => void }) {
   const ws = useWorkspace();
   const session = useSession();
   const navigate = useNavigate();
-  const targets = useMemo(() => jumpTargets(ws.projects, ws.inventory, ws.kinds), [ws.projects, ws.inventory, ws.kinds]);
+  const envs = useKnownEnvs();
+  const targets = useMemo(() => jumpTargets(ws.projects, ws.inventory, ws.kinds, envs), [ws.projects, ws.inventory, ws.kinds, envs]);
   const act: Record<JumpAction, () => void> = {
     "new-project": openNewProject,
     "agent-settings": () => showAgents({ kind: "settings", target: "owner" }),
