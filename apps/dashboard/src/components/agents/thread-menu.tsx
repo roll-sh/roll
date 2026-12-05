@@ -20,6 +20,7 @@ import { Menu, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator
 import { Dialog, useKept } from "./ui/dialog";
 import { Tip } from "./ui/tooltip";
 import { useAgents, usePrefs } from "./use-agents";
+import { copyPlain } from "@/lib/clipboard";
 
 type Anchor = Element | { x: number; y: number };
 /** What opened the menu: the thread, where, and the place's own items (a canvas card's pins). */
@@ -201,7 +202,7 @@ function Items({ open, onRename, onSnooze }: { open: Opened; onRename: (t: Threa
       .then((r) => openThread(r.id))
       .catch((e: unknown) => showInboxToast({ text: `Couldn't fork: ${e instanceof Error ? e.message : String(e)}`, error: true }));
   const copy = (what: string, text: string) =>
-    navigator.clipboard?.writeText(text).then(
+    copyPlain(text).then(
       () => showInboxToast({ text: `Copied the ${what}` }),
       () => showInboxToast({ text: `Couldn't copy the ${what}`, error: true }),
     );
