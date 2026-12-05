@@ -382,10 +382,15 @@ pub(crate) fn folder_from_body(row: &Row, target: &mut Target, body: Option<&Val
 pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, String)], query: Option<&str>, headers: &axum::http::HeaderMap, body_env: Option<String>, person: bool) -> Target {
     let param = |name: &str| params.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
     let product = row.product.to_string();
-    // Storage acts in the account a request names. Bucket names repeat across accounts, so a
-    // bucket there is `<account>/<bucket>` (a rule names it so); anything else in another account
-    // (lists, keys, roles) is about the product as a whole.
-    if let Some(account) = storage_account(row, query, headers) {
+    // Storage acts in the account a request names; a bucket there is `<account>/<bucket>` (a rule
+    // names it so), and anything else in another account (lists, keys, roles) is about the product
+    // as a whole. An account named ambiguously is refused before anyone asks (it's the product as a
+    // whole here, so whoever asks anyway gets the strictest answer).
+    let account = match storage_account(row, query, headers) {
+        Ok(a) => a,
+        Err(_) => return Target::Product { product },
+    };
+    if let Some(account) = account {
         return match row.target {
             Tgt::Param(names, kind) => {
                 let bucket = names.iter().filter_map(|n| param(n)).collect::<Vec<_>>().join("/");
@@ -449,14 +454,13 @@ pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, 
     }
 }
 
-/// The storage account a request names (`X-Roll-Account`, else `?account=`), if any.
-fn storage_account(row: &Row, query: Option<&str>, headers: &axum::http::HeaderMap) -> Option<String> {
+/// The storage account a storage request names, read as storage reads it (one function,
+/// [`roll_auth::account_named`]), or why it's refused.
+pub(crate) fn storage_account(row: &Row, query: Option<&str>, headers: &axum::http::HeaderMap) -> Result<Option<String>, String> {
     if row.product != "storage" {
-        return None;
+        return Ok(None);
     }
-    // Trimmed as storage itself reads it (s3-control's account parameter).
-    let from_query = || query.and_then(|q| url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "account").map(|(_, v)| v.trim().to_string()));
-    headers.get("x-roll-account").and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string()).or_else(from_query).filter(|a| !a.is_empty())
+    roll_auth::account_named(headers, query)
 }
 
 /// The lists of items a list answer holds: `items` names one (`{"items": [...]}`), else the answer
@@ -536,6 +540,9 @@ impl Ctx {
     /// [`Ctx::audit`] for an allow or an ask, naming the rule that decided it.
     #[allow(clippy::too_many_arguments)]
     fn audit_decided(&self, row: Option<&Row>, action: Option<Action>, resource: Option<String>, decision: &str, approval: Option<&str>, status: StatusCode, rule: Option<crate::decided::Decided>) {
+        // Something in a named storage account that isn't one bucket (its list, keys, roles) is
+        // about that account.
+        let resource = resource.or_else(|| self.list_prefix.clone());
         if self.session {
             // A person's request that changes something is a row; their reads aren't.
             let Some(by) = &self.by else { return };
@@ -709,9 +716,12 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     // server makes for it (or a hop another node decided), never on the API directly: what the
     // server adds (lockdown, the credential guard, a read-only connection URL) can't be stepped
     // around with its token.
-    // The gateway's registry and its calls (`/v1/mcp/upstreams…`) are the API's, though they sit
-    // under the server's path: a call made there directly would skip all of that for an upstream.
-    let mcp_served = route == "/v1/mcp" || (route.starts_with("/v1/mcp/") && route != "/v1/mcp/upstreams" && !route.starts_with("/v1/mcp/upstreams/"));
+    // Only the server itself (and its card) is: everything else under its path is the API's
+    // (the gateway's upstreams and their calls, a call made there directly would skip all of that
+    // for an upstream; the private registry, the toolsets' costs, a project's services), and its
+    // token reaches those only through the server, as any other route (docs/mcp.md, decided
+    // 2026-12-05).
+    let mcp_served = route == "/v1/mcp" || route == "/v1/mcp/server-card";
     if grant.mcp_only && !mcp_served && req.extensions().get::<McpCall>().is_none() && !decided_before {
         let mut r = deny(StatusCode::UNAUTHORIZED, "invalid_token", "this token is for roll's MCP server (/v1/mcp) only: call the API with a token made for it".into(), json!({}));
         if let Ok(v) = HeaderValue::from_str("Bearer error=\"invalid_token\", error_description=\"the token's audience is roll's MCP server\"") {
@@ -1047,7 +1057,13 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
         return deny(StatusCode::BAD_REQUEST, "bad_request", why, json!({}));
     }
-    ctx.list_prefix = storage_account(row, original.query(), &parts.headers);
+    ctx.list_prefix = match storage_account(row, original.query(), &parts.headers) {
+        Ok(a) => a,
+        Err(why) => {
+            ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
+            return deny(StatusCode::BAD_REQUEST, "bad_request", why, json!({}));
+        }
+    };
     // The body, when the action depends on it.
     let mut buffered: Option<bytes::Bytes> = None;
     let mut body = Some(body);

@@ -96,6 +96,9 @@ rust_tests() {
       echo "$gate: $n failed:" >&2
       grep -E -A4 '^---- |panicked at' "$logs/$n.log" | head -n 60 >&2
       tail -n 15 "$logs/$n.log" >&2
+      # The whole log outlives the run: a failure that doesn't repeat is read from it.
+      mkdir -p "$TARGET/failed-logs" && cp "$logs/$n.log" "$TARGET/failed-logs/$gate-$n.log" &&
+        echo "$gate: the whole log is $TARGET/failed-logs/$gate-$n.log" >&2
     fi
   done
   echo "$gate: ${#names[@]} Rust test binaries: $(cat "$logs"/*.log | grep -E '^test result' | awk '{p += $4; f += $6} END {print p " passed, " f " failed"}'); slowest: $(

@@ -1214,7 +1214,9 @@ this: they get no secrets, or all of them.
 
 The intercepting step is its own crate, `crates/roll-intercept` (product-neutral: roll apps'
 closed environments use it too), with roll secrets as its `Interception` in rolld's
-`src/intercept.rs` (`CaInterception`). Built so far: `intercept::serve` and its port (`intercept::Interception`), tested with a fake CA,
+`src/intercept.rs` (`CaInterception`). Built so far: `intercept::Interceptor` (one per preview or
+closed network, holding the bounds below; previews' `listen` and roll apps' proxies both go through
+it) and its port (`intercept::Interception`), tested with a fake CA,
 a fake filter and a TLS host of its own
 (`intercept::tests::a_placeholder_becomes_its_key_only_on_the_way_to_its_host`: swapped only on the
 way out, a refused placeholder never reaches the host, an uncovered host or an ended CA is never
@@ -1238,8 +1240,9 @@ there), which `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` name, w
 `NODE_EXTRA_CA_CERTS` naming the CA alone: every other host verifies as before (checked in
 Alpine and Debian images). A runtime with a trust store of its own (Java's keystore) doesn't read
 these. After an independent review: each preview's interception is bounded (16 connections at
-once, a 10 s handshake, 30 s for a request's headers, each host's leaf made once for the CA's
-life, `live` still asked every connection), a connection the host closed is made again (verified
+once, a 10 s handshake, 10 s for the host's connection and TLS, 30 s for a request's headers,
+each host's leaf made once for the CA's life, `live` still asked every connection, the system's
+roots read once a process), a connection the host closed is made again (verified
 as the first), the socket is made under the preview's egress turn (two starts make one), only
 the socket's own directory is mounted, read-only (the CA's file stays out), and the activity
 names only connections that swapped or refused something; hop-by-hop headers stay with their hop both ways (the host closing its connection doesn't close the client's). HTTP/1.1 only: a client offering
