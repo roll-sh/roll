@@ -3040,6 +3040,14 @@ pub fn est_btrees_vacuumed(t: &Table, partial: &[u32], live: f64, db: &Database)
 /// Whether a version of a table too big to model has out-of-line values that go
 /// (toast_delete_datum): deleted (`new` None), or replaced by an update's new values.
 fn toast_gone(t: &Table, old: &[Value], new: Option<&[Value]>, ctx: &ExecCtx) -> bool {
+    // (Only a column of a varlena type goes out of line, `toast_layout_full`: an update that
+    // leaves each of those as it was replaces none of the old version's out-of-line values,
+    // which isn't laid out again to find them.)
+    if let Some(n) = new
+        && !t.columns.iter().enumerate().any(|(i, c)| relsize::typlen(&c.ty) == -1 && !same(n.get(i), old.get(i)))
+    {
+        return false;
+    }
     old.iter().any(may_toast)
         && layout(t, old, ctx, &HashSet::new())
             .1
