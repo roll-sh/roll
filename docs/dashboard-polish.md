@@ -533,9 +533,10 @@ Ranked by what a person notices first. The top item is in progress.
    key out. Once secrets can point a live rolld at a fake target, drive Create, the first push's
    error, Run and the delete dialog's "also remove it". Asked secrets (2026-12-05) whether a live
    rolld can point one at a fake for local development.
-2. **The next review against Linear and Vercel**: the pages other threads changed this week
-   (secrets' move op and request page #1873, apps' review-16 work, previews' notes and replays,
-   search's app preset #1683) through the sweep, a11y and phone scans in `review-1203/`.
+2. **The next review against Linear and Vercel, by hand**: the scans are clean again (#1884); what
+   they can't see is next. Secrets' move op and request page (#1873), apps' review-16 work,
+   previews' notes and replays, and search's app preset (#1683), each driven as a person uses it at
+   390 and 1440 px, held against Linear's and Vercel's equivalents.
 3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
@@ -562,6 +563,11 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
 - MCP's #1875, driven on a rolld from main with it (the fake upstream sending a card): a recorded
   call's row says `card ×1` without a reveal, an older record says nothing, and the Settings tab
   holds health, limits, hook and masking. Both tabs hold at 390 px. Nothing to change.
+- The sweep and axe over every page in both schemes, on main with this week's work (#1884): the
+  secrets keys' `role="table"` carried `aria-multiselectable` and the select-all checkbox (axe
+  critical; the table holds rows only now), `text-faint` and `text-danger/80` text under 4.5:1 on
+  secrets (older, shown by new data), and connection strings and the enterprise audience cut
+  with no way to read them whole (on hover now). Both scans clean after.
 - A certificate sync's form: its preview said "It would push 1 name"; it says the key's
   certificate, private key and chain go. Two keys say "One key only" instead of only greying the
   buttons.
