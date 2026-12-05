@@ -27177,6 +27177,62 @@ rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_poi
 count's walk is ~144 instructions a row in `run_rows_to` (n36, Intel PT) for an 8-byte value: varint decodes of shared / unshared /
 value length, the visibility test, the batch push (32 key bytes and a 16-byte entry a row).
 
+## Analytic CPU, round 29: an Aggregate reads a projection of the outputs it reads alone; the compiled typed walk shelved (agent 360)
+
+BENCH "Analytic CPU, round 29" has the tables. Measured on origin's `7f919cb097`; handed in as `cand/a360-10` on `ce49382480` (between: agent 352's index-only
+counts and agent 356's format 5 column encoder, neither file).
+
+**The q11 row.** q11's Aggregate reads 3 of the 16 outputs of the projection under it (the join's columns
+reordered). Since round 24 the projection's unread outputs are NULL constants and its input makes only the
+columns read (`compute_below`), but each row was still built 16 wide: the projection allocated a row of 13 NULLs
+and the 3 values, freed its input's, and the Aggregate dropped the 16 values and freed the row. In b16g's profile
+of q11 (plain dist with line tables of `643b19381a`): `project_moving` 5.4%, malloc 3.6% (the projection 0.8, the
+join 1.0), dropping Values 3.5% (the Aggregate's 2.4), free 2.1%.
+
+**What changed.**
+
+- **`exec/nodes.rs`: `narrow_agg`** (from `open_node`'s `Plan::Agg`). An Aggregate (no grouping sets, not under
+  EXPLAIN ANALYZE, no user-defined aggregate or direct arguments) right over a `Plan::Project` of which its groups
+  and aggregates (`agg_input_need`) read some outputs only is opened from a second plan: the same Aggregate over a
+  projection of those outputs alone, its groups' and aggregates' columns (arguments, FILTER, ORDER BY) numbered
+  in it (`Expr::remap_cols`). Not when a worker's part is keyed by the projection (its node is the plan's).
+- **`exec/agg.rs`: `AggNode::narrowed`** (a field, `narrow`). The node's input and expressions are the second
+  plan's; `plan` stays the planner's, so every estimate (the input's width, the sizes the hash table and sorts
+  spill by, as PostgreSQL's planner has them) is as before. The two places that read the input's columns by the
+  plan take the second plan's: a rescan that opens the input again (`rescan`), and the column types a sort of the
+  input counts its tuples by (`input_types`: the GroupAggregate's presort and the streamed aggregation's sort).
+  Agent 362 checked it against its open branches (agg.rs untouched there).
+
+Under EXPLAIN ANALYZE nothing is masked, so the instrumented run is the one before.
+
+**Tests.** `tests/sql/a360_agg_narrow.sql` (golden, recorded from PostgreSQL 18.6): q11's shape (grouped sums of a
+product over a join, HAVING over a sub-select), FILTER, an ORDER BY inside an aggregate and DISTINCT through a
+sub-select's reordered columns, a GroupAggregate, a correlated sub-select whose aggregate's input is a bitmap heap
+scan (opened again per outer row; its EXPLAIN), a hashed aggregation past work_mem, count(*). Found on the way, not
+this change's: a GroupAggregate's float `sum` in roll differs from PostgreSQL's in its last digits (the rows'
+order), with the change and without it (the whole file's output of the base build and the change's are equal);
+the test sums them as numeric.
+
+**Measured** (BENCH has the tables; plain dist b17 = `7f919cb097` against n19). The 22, two passes each: q11 0.5679 -> 0.4823 G (-15.07%), q13 3.8028 -> 3.7487 (-1.42%), the rest within
+-0.07 / +0.05%, the 22 66.856 -> 66.712 G (-0.22%), hashes equal; q11 alternated (5 runs a window, both orders)
+0.5721 -> 0.4850 (-15.23%). All 22 queries' results, pg_stat and pg_statio rows and EXPLAIN ANALYZE output as the
+base's, and q02, q11, q20 at 256 kB and 64 kB. Point selects level (S8, both orders, within the cell's spread).
+`crash-binary.py` ok; `quick-check.sh` with `QC_CHECKED=1` on this head: all ok.
+
+**The compiled typed walk, shelved** (round 27; `c12`, not handed in). The design note (round 26) proposed
+splitting the walk of a chunk of 64 rows into a row-major loop that steps over each row's columns by `STEP` and
+keeps the needed ones' places, then a loop per needed column over the chunk; estimated 175-220 instructions a row
+for q06's columns. Built and measured in `decode_cost_layouts` (verify profile, instructions a row, the same test
+binary): part (q20's columns) 173 a row at a time against 365 compiled; part with `p_size` 221 / 424; lineitem
+q06's 378 / 727; q01's 455 / 996. Its property test (`compiled_walk_matches_row_walk`: random rows of every
+covered type, truncated rows, both headers, chunk edges) passed. Why it lost: the offsets loop cost about 15
+instructions a column walked (the table lookup, the string and numeric length cases, a bounds check, the needed
+column's test and its place stored), not 6; the extraction loop loaded each row's state from five arrays, each
+bounds-checked, for every needed column: the cost round 28's step-major walk paid. Not worth more without a
+design whose per-row state stays in registers; shelved by the coordinator.
+
+**Left.** The join's own row per pair (malloc 1.0% of q11 on b16g) and `decode_value` from the lookups (2.6%).
+
 ## Analytic CPU, round 28: a TID header's row values found from one word; what a typed walk's row and step cost (agent 360)
 
 BENCH "Analytic CPU, round 28" has the tables. The brief: q20's scan of part (round 27: about 560 instructions a row,

@@ -3904,6 +3904,72 @@ The first point cell is the noisy one in every run (round 22, round 3 of the ran
 | range100 | 275,040 | 277,332 | 273,390 (-0.6%) | 275,911 (-0.5%) |
 | range1k | 1,730,742 | 1,733,947 | 1,723,776 (-0.4%) | 1,726,997 (-0.4%) |
 
+## Analytic CPU, round 29: an Aggregate reads a projection of the outputs it reads alone; the compiled typed walk shelved (2026-12-05, agent 360)
+
+HANDOFF "Analytic CPU, round 29" has what it means. Plain dist builds of origin's `7f919cb097`: **b17** = the base,
+**n19** = this change. Harness `~/.cache/a360/bench` (`run22.sh`, `qp.sh`, `st.sh`, `oltp.sh`); 2 GB cache,
+`max_parallel_workers_per_gather = 2`, `max_parallel_workers = 8`.
+
+### TPC-H SF1, the 22 (lane C, b17 / n19 / n19 / b17; hashes equal in every pass)
+
+| | b17 -> n19, G user instructions | passes |
+|---|---|---|
+| q01 | 6.0590 -> 6.0592 (+0.00%) | 2 / 2 |
+| q02 | 1.5767 -> 1.5761 (-0.04%) | 2 / 2 |
+| q03 | 3.2599 -> 3.2598 (-0.00%) | 2 / 2 |
+| q04 | 0.9318 -> 0.9319 (+0.00%) | 2 / 2 |
+| q05 | 1.8119 -> 1.8114 (-0.03%) | 2 / 2 |
+| q06 | 2.7183 -> 2.7181 (-0.01%) | 2 / 2 |
+| q07 | 2.2199 -> 2.2198 (-0.00%) | 2 / 2 |
+| q08 | 1.0313 -> 1.0317 (+0.04%) | 2 / 2 |
+| q09 | 6.9031 -> 6.9066 (+0.05%) | 2 / 2 |
+| q10 | 4.3549 -> 4.3521 (-0.07%) | 2 / 2 |
+| q11 | 0.5679 -> 0.4823 (-15.07%) | 2 / 2 |
+| q12 | 5.7236 -> 5.7224 (-0.02%) | 2 / 2 |
+| q13 | 3.8028 -> 3.7487 (-1.42%) | 2 / 2 |
+| q14 | 1.3191 -> 1.3193 (+0.02%) | 2 / 2 |
+| q15 | 1.0661 -> 1.0659 (-0.02%) | 2 / 2 |
+| q16 | 1.9777 -> 1.9775 (-0.01%) | 2 / 2 |
+| q17 | 1.3207 -> 1.3205 (-0.02%) | 2 / 2 |
+| q18 | 14.1582 -> 14.1542 (-0.03%) | 2 / 2 |
+| q19 | 0.3655 -> 0.3654 (-0.00%) | 2 / 2 |
+| q20 | 0.5428 -> 0.5429 (+0.01%) | 2 / 2 |
+| q21 | 4.6977 -> 4.6990 (+0.03%) | 2 / 2 |
+| q22 | 0.4473 -> 0.4474 (+0.02%) | 2 / 2 |
+| sum | 66.856 -> 66.712 (-0.22%) | |
+
+### Alternated (5 runs a window, both orders)
+
+| | b17 -> n19, G user instructions | passes |
+|---|---|---|
+| q11 | 0.5721 -> 0.4850 (-15.23%) | 2 / 2 |
+| q20 | 0.5445 -> 0.5445 (-0.01%) | 2 / 2 |
+| sum | 1.117 -> 1.029 (-7.81%) | |
+
+### Scan counts and EXPLAIN ANALYZE (`st.sh`, b17 against n19)
+
+All 22 at the default work_mem, and q02, q11 and q20 at 256 kB and 64 kB: the results, every pg_stat and pg_statio
+row and the EXPLAIN ANALYZE output the same, line for line.
+
+### Point selects (`oltp.sh` S8, lane A, user instructions a read; b17 / n19 / n19 / b17)
+
+35,566 / 39,085 / 36,249 / 38,436: the cell's usual spread.
+
+### The golden file on both builds
+
+`a360_agg_narrow.sql` run by psql on fresh servers of b17 and n19: the same output, byte for byte, the
+GroupAggregate's float `sum` included (whose last digits differ from PostgreSQL 18.6's on both; the golden sums
+numeric).
+
+### The compiled typed walk, shelved (round 27; `decode_cost_layouts`, verify profile, instructions a row, one test binary)
+
+| layout | a row at a time | compiled |
+|---|---|---|
+| part (`p_partkey, p_name`; TID header) | 173 | 365 |
+| part (`p_partkey, p_size`) | 221 | 424 |
+| lineitem (q06's 4) | 378 | 727 |
+| lineitem (q01's 7) | 455 | 996 |
+
 ## Analytic CPU, round 28: a TID header's row values found from one word; what a typed walk's row and step cost (2026-12-05, agent 360)
 
 HANDOFF "Analytic CPU, round 28" has what it means. Plain dist builds of origin's `8a3f298f87`: **b15** = the base,
