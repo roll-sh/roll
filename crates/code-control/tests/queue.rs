@@ -1911,7 +1911,9 @@ async fn the_main_skip_never_skips_a_check_that_last_failed_on_main() {
     assert_eq!(runner.runs.load(Ordering::SeqCst), before + 1);
 }
 
-/// roll CI: a base run that times out excuses nothing: the tip's real failure still ejects it.
+/// roll CI: a base run that times out excuses nothing and accuses nothing either: it can't say
+/// whether the tip's failure is the batch's, so nobody is ejected and the batch is retried as
+/// roll's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_base_run_that_times_out_excuses_no_tip_failure() {
     let runner = Arc::new(QueueRunner::default());
@@ -1922,8 +1924,10 @@ async fn a_base_run_that_times_out_excuses_no_tip_failure() {
     let x = change(&a, "fast but red", json!({ "slow-plan": { "delete": true } })).await;
     enqueue(&a, &x, "normal").await;
     a.code.start_queues().unwrap();
-    let x = a.wait_change(&id(&x), "open").await;
-    assert_eq!((x["queue"]["state"].as_str(), x["queue"]["error"].as_str()), (Some("ejected"), Some("failed the queue's checks: ci")), "{x}");
+    let q = wait_queue(&a, "the batch to be retried as roll's", |q| q["state"] == "retrying").await;
+    assert!(q["trouble"]["why"].as_str().unwrap().contains("ran out"), "{q}");
+    let x = a.ok("GET", &format!("/v1/code/changes/{}", id(&x)), None).await;
+    assert_eq!(x["state"], "queued", "nobody ejected: {x}");
     assert!(a.code.store.read_file(&r.id, &a.code.head(&r).unwrap().unwrap(), "slow-plan").await.unwrap().is_some(), "nothing landed");
 }
 

@@ -197,9 +197,10 @@ pub(super) async fn check_run(code: &Code, hub: &Hub, c: &Change, check: &Check)
         // A deferred check hasn't passed yet: `action_required`, which branch protection doesn't
         // count as passing (`skipped` and `neutral` it does).
         CheckStatus::Skipped if check.decision.as_ref().is_some_and(|d| d.kind == DecisionKind::Deferred) => (GhStatus::Completed, Some(CheckConclusion::ActionRequired)),
-        // GitHub counts `skipped` as passing: only a skip roll CI's rules prove safe is one (the
-        // runner's "no longer declares it" isn't).
-        CheckStatus::Skipped if !check.satisfied() => (GhStatus::Completed, Some(CheckConclusion::Cancelled)),
+        // GitHub counts `skipped` as passing: of roll's own checks, only a skip roll CI's rules
+        // prove safe is one (the runner's "no longer declares it" isn't). An outside report's
+        // `skipped` is mirrored as its reporter said it.
+        CheckStatus::Skipped if check.source == "runner" && !check.satisfied() => (GhStatus::Completed, Some(CheckConclusion::Cancelled)),
         CheckStatus::Skipped => (GhStatus::Completed, Some(CheckConclusion::Skipped)),
     };
     let ts = |t: Option<i64>| t.and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));

@@ -255,7 +255,7 @@ The rule lives in two functions in `model.rs`:
 | A pass is stored | a completed run of a trusted head, not retried | `Code::ci_run`, `Code::ci_keep_pass` |
 | The default branch's last pass of a check | a completed, unretried pass on it, or a settled reused or tested-tree success there | `Code::ci_main_pass` (from `ci_run` and `ci_settled`) |
 | History is written | a completed run of a trusted head | `Code::ci_learn` |
-| A GitHub check run's conclusion | `success` only when `satisfied`; deferred is `action_required`; blocked or any other unsatisfied skip is `cancelled` | `github::notify` |
+| A GitHub check run's conclusion | for roll's own checks, `success` or `skipped` only when `satisfied`; deferred is `action_required`; blocked or any other unsatisfied skip is `cancelled` (an outside report is mirrored as reported) | `github::notify` |
 | Another host's commit status (GitLab, Gitea/Forgejo, Bitbucket, Azure DevOps) | `success` only when `satisfied`; deferred is `pending`, naming the stage that runs it; roll couldn't run it is `error`; anything else unsatisfied is `failure` | `ci::host_state` |
 
 ### Liveness

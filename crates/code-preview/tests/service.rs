@@ -337,8 +337,11 @@ async fn interrupted_checks_resume_after_a_restart() {
     })
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let ran: Vec<String> = a.runner.runs.lock().iter().map(|(_, n)| n.clone()).collect();
+    let ran: Vec<String> = a.runner.runs.lock().iter().filter(|(c, _)| c.is_some()).map(|(_, n)| n.clone()).collect();
     assert_eq!(ran, ["i"], "finished checks and external checks aren't re-run");
+    // The default branch's head wasn't checked green before the restart: it runs again.
+    until("the default branch's head checked", 10, || a.main_green()).await;
+    assert_eq!(a.main_runs().len(), 1, "{:?}", a.main_runs());
     assert_eq!(a.get(&external.id).checks[0].status, CheckStatus::Running, "an external check is the reporter's to finish");
 }
 
