@@ -528,9 +528,14 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The next review against Linear and Vercel**: the scans first (`review-1203/sweep.mjs` and
-   `a11y.mjs` in both schemes), then by hand whatever other threads land after 2026-12-05 04:00.
-2. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+1. **The by-hand half of the 2026-12-05 review** (the scans are clean, #1909): code hosting's
+   "connect any git host" Remote pane (c17bf88ee5: GitLab, Bitbucket, Gitea/Forgejo, Azure DevOps)
+   and secrets' change requests that mail their approvers and expire (`approval_ttl_days`,
+   d660454bb7), each driven as a person uses it at 390 and 1440 px, against GitHub's and Vercel's
+   equivalents.
+2. **The next sweep and axe pass** once more threads land: `review-1203/sweep.mjs`, `a11y.mjs` in
+   both schemes, then by hand what they changed.
+3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
    the three marks shown are 5 of it, and the file is generated). Measure with `tools/srctop.cjs`
