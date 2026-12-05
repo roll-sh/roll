@@ -3342,8 +3342,6 @@ Earlier snapshot at `e890fb0` (2026-10-21), plus server-side files and rounds 13
       (`Scan::position` / `Merge::min` / `Cursor::fill`, `Block::seek`); q20's SubPlan runs and
       q09 / q07's workers' key lookups are the same point fetches; q06's count of the l_shipdate
       index's 973,000 entries on the executor's thread is now mostly `TxnScan` iteration.
-    - pg_stat (coordinator to route): PostgreSQL counts a parallel sequential scan once per
-      participant (lineitem's and orders' seq_scan +3 per q12 run), the engine once.
     - Initplans under a Gather (executor and EXPLAIN's plan shape; not changed here):
       PostgreSQL's Gather evaluates the initplans its workers read before starting them, even
       when an earlier condition drops every row: `SELECT count(*) FROM t WHERE v < 0 AND v >
@@ -28209,6 +28207,90 @@ isolation 1,647 / 1,648, pg_dump 14,609; on `cand/a360-7`'s head (`d312b05896`, 
 pair's ratio. The rest of q11 (h7's profile): the lookup's multi-get and row decode (33%), the aggregate and its
 spill (17%), the InitPlan's second run of the same join (35% of the query: not approved). The HashAggregate's
 EXPLAIN ANALYZE batches (above) are agent 362's area.
+
+## pg_stat_*_tables: a parallel sequential scan counted once for each process that runs it (`cand/a362-17`, agent 362)
+
+`cand/a362-17`: one code commit on origin's `11cb893b8b` and this section. The difference these
+notes listed under "pg_stat (coordinator to route)" (PostgreSQL counts a parallel sequential scan
+once a participant, the engine once; round 29's golden met it on a hash join's build side) is
+closed, and that line is gone. No performance change is meant or measured: the hot paths gain
+two looks at an empty vector a statement (`Pending::flush_returned`, `count_seqscan`).
+
+**What PostgreSQL 18.6 counts** (the pinned image, forced parallel plans, each case three times,
+`pg_stat_force_next_flush()` before every reading):
+
+| plan | seq_scan | seq_tup_read |
+|---|---|---|
+| Parallel Seq Scan under a Gather or Gather Merge, w workers launched | 1 + w | the rows, once |
+| the same, `parallel_leader_participation = off` | 1 + w (the leader starts its scan in ExecSeqScanInitializeDSM all the same) | the rows, once |
+| the same, no worker launched (`max_parallel_workers = 0`) | 1 | the rows, once |
+| both sides of a Parallel Hash Join; each member of a Parallel Append | 1 + w each | each one's rows, once |
+| a plain Seq Scan below a Hash that isn't parallel, in the Gather's part | one for each process running the part: w, and the leader if it takes part | the table's rows for each of them |
+| inside a transaction, before the leader reports | pg_stat_xact_user_tables: 1 (the leader's); pg_stat_user_tables already has the workers' w | |
+| EXPLAIN ANALYZE | as the statement run | |
+
+Not constant on PostgreSQL itself, so not matched and not in the golden: a plain Hash's input
+when its outer side is small (a process that gets no outer row never builds its table: 20,000
+outer rows gave one scan of the inner table, 60,000 gave three, every time); the rows read under
+a LIMIT above a Gather; and index scans: a full parallel index-only scan and a parallel bitmap
+heap scan add idx_scan 1 (the engine's already), a ranged Parallel Index Scan or Index Only Scan
+added 3 in one run and 2 in the next three (idx_tup_read 49,903 then 49,902). idx_scan is
+untouched; agent 352's `cand/a352-14` pins the index-only counts.
+
+**How the engine counts it now.**
+- `sql/explain.rs`: `gather_nodes` lists, for each Gather, the Seq Scan nodes of its part
+  (`GatherAt::seq_scans`, `SeqScanAt { rel, whole }`): the parallel ones, and (`whole`) the
+  plain ones below a Hash that isn't parallel. A plain scan elsewhere in a part is a nested
+  loop's inner side, rescanned a row of the outer side whoever has it: its scans add up to the
+  outer rows however many processes there are, and it is left out. Not past another Gather.
+- `exec/parallel_part.rs`: `of_explain` keeps them by table (`Gather::seq_scans`; the table
+  comes from EXPLAIN's node, `ExNode::seq_rel`, not from the executor's plan: EXPLAIN's tree of
+  a join order made again has nodes the executor's plan doesn't, which is how three plans of
+  `parallel_scan`'s joins went uncounted at first).
+  `count_scans`, called by `launch` with the workers each Gather got, counts one scan a worker
+  for each of them (`pgstat::count_worker_scans`: straight into the shared entry, with its
+  last_seq_scan, as the workers report at their exit before the leader's statement ends) and
+  notes the `whole` tables (`pgstat::Whole`). The leader's own scan is the one the executor
+  counts when it opens its scan, as before.
+- `exec/pgstat.rs`: for a `Whole` table, `Pending::flush_returned` counts the rows the executor's
+  one scan read for each worker too, in `Pending::whole_rows`, apart from the backend's own
+  counts (pg_stat_xact_*_tables shows the leader's); with the leader taking no part the scan
+  and its rows are the workers' alone (`count_seqscan` skips, the rows go to the workers
+  only). `WorkerScans`, held by `Launched`, ends this when the workers exit (`end_whole`: the
+  rows into the shared entries). A statement run inside another (a function's query) adds its
+  tables after the outer one's and takes them off again.
+- A table's rows are counted so only when every scan of it in the statement's plan tree is
+  such a `whole` scan (`Gather::seq_scans`' third field): the rows are counted by table, not
+  by plan node. A statement that also reads the table another way gets the scans right and
+  the rows as before (the one scan's). Scans inside expressions' sub-selects are not looked at.
+- Sessions without a backend of their own (`Cluster::has_backend`, new; the golden harness's,
+  an embedded session's) launch no worker processes (pg_stat_activity and pg_stat_database
+  have none, as before), but their plans' parts run as planned and EXPLAIN ANALYZE shows the
+  workers launched: `launch` counts for them the workers planned that max_parallel_workers
+  allows. EXPLAIN ANALYZE, which never launches, counts the planned ones
+  (`count_scans_planned`, called beside `parallel_part::prepare` in `session/utility.rs` and
+  `session/explain_spi.rs`).
+
+**Tests.** Golden `a362_parallel_scan_stats` (recorded from PostgreSQL 18.6): the table's cases
+with EXPLAIN (COSTS OFF) of each plan shape, last_seq_scan stamped, and both views inside a
+transaction. `a362_hash_build` reads seq_scan again (3 and 24,202 for the build side).
+`parallel_scan::parallel_workers_use_execution_context_after_parse` (a registered backend, two
+workers launched an execution) checks seq_scan +3 beside the workers' counts. Three tests of
+`parallel_scan` compared a parallel run's seq_scan with the serial run's as equal
+(`parallel_scans_match_serial`, `parallel_joins_match_serial`, `probe_keys_read_from_an_index`):
+they now expect the workers' scans on top (`worker_scans`: the workers planned for each
+Parallel Seq Scan of the table their plans show); the rows read are equal as before. Five mutants fail
+the golden: a worker's scan left out, the workers' rows not multiplied, the leader's scan
+counted when it takes no part, a plain Hash's input not found, max_parallel_workers ignored for
+a session without a backend. A sixth passes it: `end_whole` taking the workers' tables off
+before the rows still waiting in `Pending::returned_run` are counted. That matters only when
+the table read whole is the last one the statement reads rows of, and a hash join reads its
+build side first: no query was found that makes it so, and no test covers the order.
+
+**Left.** A nested loop's inner Materialize, a merge join's inner Sort and other subtrees a
+part's processes each run once were not measured on PostgreSQL and are not counted a process;
+by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
+PostgreSQL itself stay the engine's one count.
 
 ## Analytic CPU, round 29: a scan's workers send a hash join's inner rows as one buffer a batch, unique integer keys mapped in one pass; q14's build side (`cand/a362-12`, agent 362)
 
