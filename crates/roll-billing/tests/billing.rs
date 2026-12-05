@@ -447,6 +447,14 @@ async fn prices_to_the_nanodollar() {
         w.statement("org_acme", "2026-12")["usage_usd"],
         nov["usage_usd"]
     );
+    // roll's own machines (the operator's sandboxes, account `roll`) aren't billed: no account,
+    // no quotas pushed.
+    w.feed(vec![iv(
+        8, "roll", "m_roll", "shared", 2, 4, 8, "running", false, 1, at("2026-12", 0), HOUR,
+    )]);
+    w.b.tick().await.unwrap();
+    assert!(!w.b.list().unwrap().to_string().contains("\"roll\""));
+    assert!(!w.machines.lock().unwrap().quotas.contains_key("roll"));
 }
 
 #[tokio::test]

@@ -2143,6 +2143,7 @@ dependencies = [
  "rand 0.8.8",
  "reqwest",
  "roll-auth",
+ "roll-billing",
  "roll-cluster",
  "roll-net",
  "roll-secrets",

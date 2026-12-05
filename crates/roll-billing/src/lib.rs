@@ -412,6 +412,9 @@ impl Billing {
     /// Whether `account` may start new paid usage: `Err(SpendCap)` (402 `spend_cap_reached`) once
     /// its spend cap is reached this month. Products call it before anything that costs.
     pub fn check_spend(&self, account: &str) -> Result<()> {
+        if kind_of(account) == "other" {
+            return Ok(());
+        }
         let a = self.account_or_free(account)?;
         let period = period_of(self.now());
         let s = self.db.read(|c| self.standing_in(c, &a, &period))?;
@@ -434,9 +437,13 @@ impl Billing {
 
     /// Makes `account`'s row on `free` if it has none and pushes its quotas: before roll makes
     /// anything on machines for an account, so machines never holds it to nothing (unset quotas
-    /// are unlimited there).
+    /// are unlimited there). An account that isn't an org's or a person's (roll's own) is left
+    /// alone: it isn't billed.
     pub async fn ensure_account(&self, account: &str) -> Result<()> {
         machines::check_account(account).map_err(|e| Error::BadRequest(e.message))?;
+        if kind_of(account) == "other" {
+            return Ok(());
+        }
         let now = self.now();
         let made = self.db.write(|c| store::ensure(c, account, now))?;
         let pushed = self

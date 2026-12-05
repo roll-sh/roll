@@ -11,7 +11,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub struct Started {
-    /// What other products ask before paid usage (`check_spend`) once they're wired.
+    /// What other products ask before paid usage (`check_spend`): roll code's sandboxes on
+    /// roll's machines.
     pub billing: Option<Arc<roll_billing::Billing>>,
     pub router: axum::Router,
 }

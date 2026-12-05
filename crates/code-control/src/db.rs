@@ -515,6 +515,13 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("agent_sandboxes", "running_cost_nanos", "INTEGER"),
     ("agent_sandboxes", "stopped_cost_nanos", "INTEGER"),
     ("agent_sandboxes", "markup_percent", "INTEGER"),
+    // Sandboxes from before sizes had a tier (all of them `shared`).
+    ("agent_sandboxes", "tier", "TEXT"),
+    // Sandboxes from before roll's machines billed a namespace's account (the next look moves
+    // their machines there), made for a project, and kept the plan limit that refused them.
+    ("agent_sandboxes", "account", "TEXT"),
+    ("agent_sandboxes", "project", "TEXT"),
+    ("agent_sandboxes", "plan_limit", "TEXT"),
     ("agent_sandbox_usage", "stopped_ms", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_sandbox_usage", "cost_nanos", "INTEGER"),
     ("agent_sandbox_usage", "price_nanos", "INTEGER NOT NULL DEFAULT 0"),

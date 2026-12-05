@@ -1,6 +1,7 @@
 # Billing (design)
 
-Status: **v1 built** (`crates/roll-billing`, mounted by rolld; machines wired as the first product).
+Status: **v1 built** (`crates/roll-billing`, mounted by rolld; machines wired end to end as the
+first product: roll code's sandboxes on roll's machines, [below](#roll-codes-sandboxes-on-machines)).
 What v1 leaves out is at the end ([Deferred](#deferred)).
 
 roll bills **an org a monthly plan**. The plan's price comes back as **included usage** across every
@@ -179,7 +180,7 @@ Before anything that costs:
 - `Billing::check_spend(account)` → `Err(SpendCap)`, answered as 402 `spend_cap_reached`.
 
 rolld keeps the `Arc<Billing>` (`crates/rolld/src/billing.rs`, `Started::billing`) for products to
-take.
+take; roll code's sandboxes take it ([below](#roll-codes-sandboxes-on-machines)).
 
 ### Machines, the first feed
 
@@ -195,6 +196,32 @@ millisecond at list ([Machine prices](#machine-prices)). Billing calls, for each
 | `POST /v1/accounts/{account}/resume` | under the cap again, or a new month |
 
 Without `ROLL_MACHINES_API_KEY` there's no feed, and quotas and suspensions aren't pushed.
+
+### roll code's sandboxes on machines
+
+What roll makes on machines is roll code's sandboxes (docs/code/agents.md, "Billing on roll's
+machines"), wired end to end:
+
+- **The account** is the namespace of the workspace project a sandbox was made for, else of its
+  owner (an org's roll code owner is the org's, a person's own is theirs): `org_…` or `usr_…`, put
+  in machines' create body as `account`. The operator's namespace is roll's own account (`roll`):
+  billing records none of its usage and pushes it no quotas.
+- **Before each create**: `check_spend` (402 `spend_cap_reached` to the API's create, with the
+  limit), then `ensure_account`, so the account's quotas are at machines before its first machine.
+- **A project that moves** into an org moves its sandboxes' machines: the next look (kicked at the
+  workspace's `project.transfer`) ensures the org's account and calls
+  `PUT /v1/machines/{id}/account`. Usage from then is the org's.
+- **Limits are the plan's**, enforced by machines from the quotas billing pushed: its 429
+  (`limit_reached`, `rate_limited`), 403 (`size_not_allowed`, `account_suspended`) and 402 are kept
+  on the sandbox as its `plan_limit`, which the canvas names with a link to the account's billing
+  page (`/app/settings/billing` or `/app/orgs/<org>/billing`). A 429 is tried again after its
+  `Retry-After`; the others hold until the plan changes.
+- **No money in the machines backend**: sizes are `standard`, `large`, `xlarge`, `vm` and
+  `vm-large` with no price of their own; what the canvas shows an hour of one is
+  `Prices::hour` here, and what's charged is this feed's.
+
+Tests: `crates/code-control/tests/sandboxes.rs` (a fake workspace, real billing on SQLite, a mock
+machines service).
 
 ### Products that plug in next
 
@@ -335,9 +362,6 @@ days, overage invoiced once and equal to the statement. The gate's auth matrix i
 
 - **Other products' usage and 402s**: storage, apps, Postgres, search, streams, queues and code
   reviews report `Usage` and call `check_spend` ([Products that plug in next](#products-that-plug-in-next)).
-- **Sandboxes on machines** pass `account` (agents' machines backend, a separate change): the
-  sandbox's owner through `Namespace::of`, `ensure_account` before the first create, `check_spend`
-  before each, and moving a machine's account when its owner moves.
 - **Plan changes mid-month** take effect at once with the new plan's included usage for the whole
   month; Stripe prorates the subscription itself. No proration of included usage.
 - **Per-account work in the tick**: every account is synced on each pass; at scale this becomes a

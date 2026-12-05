@@ -176,6 +176,11 @@ pub fn record(c: &Conn<'_>, items: &[Usage], open: &str, now: i64) -> Result<Vec
     let mut made = Vec::new();
     for u in items {
         u.check()?;
+        // roll's own (the operator's namespace, account `roll`) and machines from before accounts
+        // (`default`) aren't billed: no account, no line items.
+        if crate::kind_of(&u.account) == "other" {
+            continue;
+        }
         if ensure(c, &u.account, now)? {
             made.push(u.account.clone());
         }
