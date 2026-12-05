@@ -56,6 +56,7 @@ PUT /v1/previews/projects/{project}/settings secrets        which roll secrets e
 PUT /v1/previews/projects/{project}/settings env            values every preview's services get, API keys among them: a person's (keys go in roll secrets)
 PUT /v1/previews/projects/{project}/settings release_checks  runs the project's release with its secrets on fresh branches of production's data at every head, and can keep changes from landing: a person's call (the rules form)
 PUT /v1/previews/projects/{project}/settings replay_writes  keeps request bodies (what visitors typed) of previews' writes, sealed, and replays them: a person's
+PUT /v1/previews/projects/{project}/settings sessions       keeps team members' visits to previews (replays of their pages) for days: a person's, as replay_writes (the rules form)
 PUT /v1/previews/projects/{project}/settings subset         which production rows previews copy, and SQL run on production to choose them: a person's (the rules form)
 PUT /v1/previews/projects/{project}/settings relations      which production rows previews copy and where masks are carried (keys the database doesn't declare): a person's, as subset (the rules form)
 PUT /v1/previews/projects/{project}/settings replay_login   signs replays in to the app with the previews' own secrets (a test user's password, pasted, a variable or a roll:// reference read as its writer): a person's

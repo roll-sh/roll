@@ -1479,7 +1479,8 @@ async fn each_service_reads_its_own_folder_and_its_variables_move_there_as_the_c
 /// resource moves the variables without the links; another service's `${{ web.REDIS_URL }}` never
 /// reads a link's key; an environment with data of its own gets its branches' URLs. Unlinking
 /// deletes the folder's keys. A linked bucket's access key, a credential of the link's own, is
-/// issued by roll secrets per environment: production's and staging's differ, a preview gets
+/// issued by roll secrets per environment and per service: production's and staging's differ, a
+/// second service linking the bucket gets its own (rotating web's never ends it), a preview gets
 /// neither, and the link's old shared key is revoked once nothing that may hold it runs (with
 /// Docker: not while a deployment made before the move still runs).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1593,6 +1594,24 @@ async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_
     r.call(reqwest::Method::PATCH, &format!("{worker_env}/variables"), Some(json!({ "set": { "CACHE": "${{ web.REDIS_URL }}" } }))).await;
     let w = r.get(&format!("{worker_env}/variables/values")).await;
     assert!(!w.to_string().contains(after["REDIS_URL"].as_str().unwrap()), "never web's link key: {w}");
+    // worker links the bucket too: once its variables move, its folder's key is its own (roll
+    // secrets shares an issued credential only within one folder), and rotating web's link ends
+    // web's previous key, never worker's.
+    r.call(reqwest::Method::PUT, &format!("/v1/apps/services/{worker}/links/bucket/assets"), Some(json!({}))).await;
+    let moved = r.post(&format!("{worker_env}/variables/move"), json!({})).await;
+    assert!(moved["links"].as_array().is_some_and(|l| l.iter().any(|n| n == "AWS_ACCESS_KEY_ID")), "{moved}");
+    let web_key = key_of(&values("production").await);
+    let worker_key = key_of(&r.get(&format!("{worker_env}/variables/values")).await);
+    assert!(worker_key.0 != web_key.0 && puts(worker_key.clone()).await, "worker's own key");
+    let rot = r.post(&format!("/v1/apps/services/{web}/links/bucket/assets/rotate"), json!({})).await;
+    let web_rotated = key_of(&values("production").await);
+    assert!(web_rotated.0 != web_key.0 && puts(web_rotated).await, "web's new key works: {rot}");
+    let began = Instant::now();
+    while puts(web_key.clone()).await {
+        assert!(began.elapsed() < Duration::from_secs(60), "web's previous key is retired");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(puts(worker_key).await, "worker's key keeps working after web's rotation");
 
     // A preview based on production, as roll previews makes it: its branches' URLs as its own
     // keys, and what it branched named.

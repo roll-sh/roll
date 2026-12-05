@@ -1854,15 +1854,16 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     cluster's key, a queue's user): their keys move the same way, as roll secrets' provider for
     the kind suggests them, the credential `managed`: roll secrets issues each environment's own
     in the move's change, with the link's options and a 7-day grace, so production's and
-    staging's differ and a preview gets neither. One of a credential's names someone else holds
+    staging's differ and a preview gets neither. Each service's folder gets its own: roll secrets
+    shares an issued credential only within one folder, so two services linking one bucket hold
+    different keys, and rotating one's never ends the other's. One of a credential's names someone else holds
     keeps the link roll apps' there. Once every environment that used the link's own credential
     (minted once, shared by them all) has its keys in the folder, that credential is handed over:
     roll apps stops keeping it and revokes it through `link_revocations` once no deployment made
-    before then runs, 7 days at most whatever runs (an environment made since, or whose move was
-    refused, gets one minted again at its deploy). That revocation has no deadline: a held or
-    frozen environment never loses it. Rotating the link (`POST …/links/{kind}/{ref}/rotate`, as
-    the caller) checks every moved environment first (refused anywhere, nothing rotates; 409 while
-    another service's folder shares the credential), rotates each one's keys in roll secrets, then
+    before then runs (an environment made since, or whose move was refused, gets one minted again
+    at its deploy). That revocation has no deadline: a held or frozen environment never loses it.
+    Rotating the link (`POST …/links/{kind}/{ref}/rotate`, as the caller) checks every moved
+    environment first (refused anywhere, nothing rotates), rotates each one's keys in roll secrets, then
     redeploys; roll apps ends the old credential through roll secrets' `retire_previous_now`, as
     whoever rotated it, once nothing made before the rotation runs there, and the key's 7-day
     grace ends it otherwise: a day before, the environment says which deployment will lose its

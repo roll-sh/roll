@@ -1,8 +1,8 @@
 import { useReducedMotion } from "@roll/brand";
-import { MousePointer2, Pause, Play } from "lucide-react";
+import { MessageSquarePlus, MousePointer2, Pause, Play } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { type NoteRecording, type Pictures, Stage, isShell, shell } from "@/lib/preview-recording";
-import { notePicture, noteRecording } from "@/lib/previews-api";
+import { type NoteRecording, type Pictures, type ReplayData, Stage, isShell, shell } from "@/lib/preview-recording";
+import { notePicture, noteRecording, sessionPicture, sessionRecording } from "@/lib/previews-api";
 import { errorText } from "./previews-common";
 import { Connecting } from "../ui";
 
@@ -53,20 +53,46 @@ function Replay({ previewId, note }: { previewId: string; note: string }) {
       live = false;
     };
   }, [previewId, note]);
+  const picture = useCallback((n: number) => notePicture(previewId, note, n), [previewId, note]);
   if (error) return <p className="mt-1 text-subtle">{error}</p>;
   if (!data) return <div className="mt-1 text-muted"><Connecting shape="lines" rows={2} label="Reading the replay…" /></div>;
-  return <Player data={data} previewId={previewId} note={note} />;
+  return <Player data={data} picture={picture} ends="Ends at the note." />;
+}
+
+/**
+ * A team member's session kept without a note (LogRocket's and PostHog's session replay): the
+ * page in about the minute before something went wrong on it, and a few seconds after. It opens
+ * on that moment; "Note this moment" hands the moment shown to the note's form (`onNote`, on the
+ * recording's clock).
+ */
+export function SessionReplay({ previewId, session, onNote }: { previewId: string; session: string; onNote?: (at: number) => void }) {
+  const [data, setData] = useState<ReplayData | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    sessionRecording(previewId, session).then(
+      (r) => live && (r ? setData(r) : setError("This session is gone: sessions go after the project's days.")),
+      (e: unknown) => live && setError(errorText(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [previewId, session]);
+  const picture = useCallback((n: number) => sessionPicture(previewId, session, n), [previewId, session]);
+  if (error) return <p className="mt-1 text-[11.5px] text-subtle">{error}</p>;
+  if (!data) return <div className="mt-1 text-muted"><Connecting shape="lines" rows={2} label="Reading the session…" /></div>;
+  return <Player data={data} picture={picture} ends="Ends a few seconds after what went wrong." onNote={onNote} />;
 }
 
 /** The pictures roll serves a replay (`pictures`), as `data:` URLs by their URL in the recording,
  * four asked at a time; one roll serves none of is left out. */
-async function readPictures(previewId: string, note: string, urls: string[], live: () => boolean): Promise<Map<string, string>> {
+async function readPictures(read: (n: number) => Promise<string | null>, urls: string[], live: () => boolean): Promise<Map<string, string>> {
   const got = new Map<string, string>();
   let next = 0;
   const worker = async () => {
     while (live() && next < urls.length) {
       const n = next++;
-      const picture = await notePicture(previewId, note, n).catch(() => null);
+      const picture = await read(n).catch(() => null);
       if (picture) got.set(urls[n], picture);
     }
   };
@@ -80,7 +106,7 @@ async function readPictures(previewId: string, note: string, urls: string[], liv
  * makes every node), with the pointer and clicks drawn over it. The frame takes no pointer and
  * no focus: it's a picture of the page, not the page.
  */
-function Player({ data, previewId, note }: { data: NoteRecording; previewId: string; note: string }) {
+function Player({ data, picture, ends, onNote }: { data: ReplayData; picture: (n: number) => Promise<string | null>; ends: string; onNote?: (at: number) => void }) {
   const reduced = useReducedMotion();
   const frame = useRef<HTMLIFrameElement>(null);
   const wrap = useRef<HTMLDivElement>(null);
@@ -124,7 +150,7 @@ function Player({ data, previewId, note }: { data: NoteRecording; previewId: str
     const urls = Array.isArray(data.recording.pictures) ? data.recording.pictures.filter((u) => typeof u === "string") : [];
     if (!urls.length) return;
     let live = true;
-    void readPictures(previewId, note, urls, () => live).then((got) => {
+    void readPictures(picture, urls, () => live).then((got) => {
       if (!live || !got.size) return;
       pictures.current = got;
       if (stage.current) {
@@ -135,7 +161,7 @@ function Player({ data, previewId, note }: { data: NoteRecording; previewId: str
     return () => {
       live = false;
     };
-  }, [data, previewId, note, go]);
+  }, [data, picture, go]);
 
   // The player's width, to fit the recorded viewport in.
   useEffect(() => {
@@ -250,9 +276,20 @@ function Player({ data, previewId, note }: { data: NoteRecording; previewId: str
         <span className="shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">
           {clock(time)} / {clock(length)}
         </span>
+        {onNote && (
+          <button
+            type="button"
+            disabled={!view || empty}
+            onClick={() => stage.current && onNote(stage.current.start + at.current)}
+            className="flex h-6 shrink-0 items-center gap-1 rounded-md border border-line-2 px-2 text-[11px] text-soft transition-colors hover:bg-fg/[0.05] hover:text-fg disabled:opacity-40"
+          >
+            <MessageSquarePlus className="size-3.5" strokeWidth={1.5} />
+            Note this moment
+          </button>
+        )}
       </div>
       <p className="mt-1 text-[10.5px] text-subtle">
-        {empty ? "This replay holds nothing to show." : "Ends at the note. Nothing they typed is in it, and nothing in it runs or loads from anywhere but the preview."}
+        {empty ? "This replay holds nothing to show." : `${ends} Nothing they typed is in it, and nothing in it runs or loads from anywhere but the preview.`}
         {data.outside && " Its page's words are from outside the team."}
       </p>
     </div>
