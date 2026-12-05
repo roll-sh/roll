@@ -1672,6 +1672,8 @@ struct IosEntries {
     entries: Vec<(crate::catalog::heapsim::Tid, bool)>,
     at: std::collections::HashMap<crate::catalog::heapsim::Tid, usize>,
     next: usize,
+    /// The rows the scan returned (`upto_row`).
+    rows: u64,
 }
 
 impl IosEntries {
@@ -1680,12 +1682,13 @@ impl IosEntries {
         for (i, (t, _)) in entries.iter().enumerate() {
             at.entry(*t).or_insert(i);
         }
-        IosEntries { entries, at, next: 0 }
+        IosEntries { entries, at, next: 0, rows: 0 }
     }
 
     /// The heap fetches up to and including the entry of the row at data key `key` (None:
     /// the row has no entry here).
     fn upto_row(&mut self, t: &Table, key: &[u8], ctx: &ExecCtx) -> Option<u64> {
+        self.rows += 1;
         let root = super::sizing::row_roots(t, &[key.to_vec()], ctx)?.into_iter().next()??;
         let i = *self.at.get(&root)?;
         if i < self.next {
@@ -1694,6 +1697,13 @@ impl IosEntries {
         let n = self.entries[self.next..=i].iter().filter(|(_, f)| *f).count() as u64;
         self.next = i + 1;
         Some(n)
+    }
+
+    /// Its entries past the rows it returned: those of versions the snapshot doesn't see,
+    /// which PostgreSQL's index scan returns too (idx_tup_read) before kill_prior_tuple marks
+    /// them (`index_scanned` marks them as it lists them: a scan after this one reads none).
+    fn read_past_rows(&self) -> u64 {
+        (self.next.min(self.entries.len()) as u64).saturating_sub(self.rows)
     }
 
     /// The heap fetches of the entries not passed yet.
@@ -6308,9 +6318,12 @@ impl ScanNode {
     }
 
     /// `n` rows a parallel scan read, in its statistics as the serial scan counts them.
-    fn count_read(&self, n: i64, ctx: &ExecCtx) {
+    fn count_read(&mut self, n: i64, ctx: &ExecCtx) {
         if n == 0 {
             return;
+        }
+        if let Some(k) = &mut self.kills {
+            k.rows_read(n as u64);
         }
         match self.stat {
             StatTarget::Seq(t) => super::pgstat::count_returned(ctx, t, n),
@@ -6337,6 +6350,7 @@ impl ScanNode {
         if let Some(k) = &mut self.kills {
             k.done();
         }
+        self.count_kill_reads(ctx);
         let (fetched, reclaimed) = (c.fetched.swap(0, Relaxed), c.reclaimed.swap(0, Relaxed));
         if let StatTarget::Index(ix) = self.stat
             && fetched > 0
@@ -6799,18 +6813,25 @@ impl Node for ScanNode {
         };
         // (A store writing column blocks, storage format 5: loops of its own.)
         let colblocks = ctx.txn.borrow().colblocks();
+        // (The entries the scan's marks walked past its rows counted once it ends, not a
+        // row at a time: `count_kill_reads`.)
         if self.point {
-            return match colblocks {
-                true => self.each_picked_point_cols(&cols, f, ctx).map(Some),
-                false => self.each_picked_point(&cols, f, ctx).map(Some),
+            let r = match colblocks {
+                true => self.each_picked_point_cols(&cols, f, ctx),
+                false => self.each_picked_point(&cols, f, ctx),
             };
+            self.count_kill_reads(ctx);
+            return r.map(Some);
         }
         if !self.owned && colblocks {
-            return self.each_picked_cols(&cols, f, ctx).map(Some);
+            let r = self.each_picked_cols(&cols, f, ctx);
+            self.count_kill_reads(ctx);
+            return r.map(Some);
         }
         loop {
             ctx.check()?;
             if !self.next_raw_ref(ctx)? {
+                self.count_kill_reads(ctx);
                 return Ok(Some(()));
             }
             // (The row borrowed from the batch while it is offered, as `next` makes its rows.)
@@ -6945,6 +6966,7 @@ impl Node for ScanNode {
     }
 
     fn rescan(&mut self, ctx: &ExecCtx) -> Result<bool> {
+        self.count_kill_reads(ctx);
         self.rescan_index(ctx)
     }
 
@@ -7250,7 +7272,14 @@ impl Node for ScanNode {
                     if n > 0 {
                         ctx.count(self.key, |s| s.fetches += n);
                     }
+                    let past = e.read_past_rows();
+                    if let StatTarget::Index(ix) = self.stat
+                        && past > 0
+                    {
+                        super::pgstat::count_returned(ctx, ix, past as i64);
+                    }
                 }
+                self.count_kill_reads(ctx);
                 return Ok(None);
             };
             // (The row borrowed from the batch while its row is made.)
@@ -7305,6 +7334,39 @@ impl ScanNode {
             StatTarget::Index(ix) => super::pgstat::count_index_tuple(ctx, ix),
             StatTarget::Fetched(t) => super::pgstat::count_fetched(ctx, t, 1),
         }
+    }
+
+    /// The index tuples the scan's marks walked past its rows (`Kills::take_read`: entries
+    /// of versions the snapshot doesn't see, which PostgreSQL's index scan returns and counts
+    /// in idx_tup_read before its heap fetch or kill_prior_tuple passes them), counted. Where
+    /// the scan ends (`each_picked`'s paths, `next`'s end, `count_ios_vis`) and before a
+    /// rescan, not a row at a time (that cost range reads ~5 instructions a row). A scan
+    /// stopped before its end and parked (under a LIMIT) leaves its out: `park` has no context.
+    /// (Out of line: inlined at `each_picked`'s exits, it changed the registers of the row loop
+    /// `pick` is inlined into: range reads +0.1%.)
+    #[inline(never)]
+    fn count_kill_reads(&mut self, ctx: &ExecCtx) {
+        if let (Some(k), StatTarget::Index(ix)) = (&mut self.kills, self.stat) {
+            let n = k.take_read();
+            if n > 0 {
+                super::pgstat::count_returned(ctx, ix, n as i64);
+            }
+        }
+    }
+
+    /// Whether an index-only scan's row under `key` was a heap fetch, as PostgreSQL's
+    /// index-only scan decides it (pgstat_count_heap_fetch, idx_tup_fetch): its page not
+    /// all-visible. Every page all-visible (the model's watch, `Fetcher::all_visible`): none.
+    /// A heap not modelled (its visibility map not known): a fetch, as before.
+    fn ios_heap_fetch(&self, key: &[u8], ctx: &ExecCtx) -> bool {
+        if let Some(Some(f)) = &self.fetcher
+            && f.all_visible()
+        {
+            return false;
+        }
+        super::sizing::row_locations(&self.plan.table, &[key.to_vec()], ctx)
+            .and_then(|l| l.into_iter().next().flatten())
+            .is_none_or(|(_, all_visible)| !all_visible)
     }
 
     /// The row under `key` (stored with the heap TID `tid`) fetched, for the heap's model:
@@ -7684,9 +7746,22 @@ impl ScanNode {
     }
 
     fn emit(&mut self, key: &[u8], bytes: &[u8], ctx: &ExecCtx) -> Result<Option<Row>> {
-        self.count_row(ctx);
         let tid = stored_tid(bytes);
-        self.note_fetch(key, tid, ctx);
+        match (matches!(self.plan.access, Access::Index { only: true, .. }), self.stat) {
+            // (An index-only scan's row: a heap fetch only where its page isn't all-visible.)
+            (true, StatTarget::Index(ix)) => {
+                self.note_fetch(key, tid, ctx);
+                super::pgstat::count_returned(ctx, ix, 1);
+                if self.ios_heap_fetch(key, ctx) {
+                    super::pgstat::count_fetched(ctx, ix, 1);
+                }
+                super::pgstat::count_blocks(ctx, ix, 1);
+            }
+            _ => {
+                self.count_row(ctx);
+                self.note_fetch(key, tid, ctx);
+            }
+        }
         // (An UPDATE's or DELETE's row: the TID its old version is stored with, for a table
         // past the model's page record, `sizing::scanned_for_change`.)
         if self.plan.with_key {

@@ -1975,7 +1975,9 @@ impl Ddl<'_, '_> {
             .then(|| {
                 let mut cols = std::collections::HashSet::new();
                 for ix in &ixs {
-                    crate::exec::sizing::index_columns(&ix.bix, &mut cols);
+                    crate::exec::sizing::each_index_column(&ix.bix, &mut |c| {
+                        cols.insert(c);
+                    });
                 }
                 (0..t.columns.len()).map(|i| cols.contains(&i)).collect()
             });

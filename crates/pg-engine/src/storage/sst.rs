@@ -1115,6 +1115,86 @@ impl SstWriter {
         self.add(&key, Some(&value))
     }
 
+    /// `add` of row `ukey` at `version` with value `value` (the storage key `ukey` + `version`), as
+    /// `add_from` writes it, byte for byte, for a run of rows in key order sharing one version (a
+    /// table's rewrite, `rewrite::Out::row`): the key isn't assembled, the key before keeps its
+    /// version (only the user key copied), and the entry's numbers and shared bytes are worked
+    /// out in line. Anything else (a block's first entry, another version, a user key of another
+    /// length or past 32 bytes, a value that may be derived from its key, a tagged writer, an
+    /// index run, column blocks, format 1) takes `add_from`'s way.
+    pub fn add_row(&mut self, ukey: &[u8], version: &[u8; 8], value: &[u8]) -> Result<()> {
+        let ul = ukey.len();
+        let klen = ul + 8;
+        // (`derived_tail`'s first tests: a value that passes them goes `add_from`'s way.)
+        let derived = value.len() >= 8 && ul >= 4 && value[..4] == ukey[..4] && value[4..8] == [0; 4];
+        let fast = self.v2
+            && !self.index_run
+            && !self.tagged
+            && !self.colblocks
+            && !derived
+            && (8..=32).contains(&ul)
+            && self.block_entries > 0
+            && self.prev_key.len() == klen
+            && self.prev_key[ul..] == version[..]
+            && self.b2.ts == Some(*version);
+        if !fast {
+            let mut key = Vec::with_capacity(klen);
+            key.extend_from_slice(ukey);
+            key.extend_from_slice(version);
+            return self.add_from(&key, Some(value), None);
+        }
+        #[inline(always)]
+        fn varint(out: &mut Vec<u8>, v: usize) {
+            match v < 0x80 {
+                true => out.push(v as u8),
+                false => put_varint(out, v as u64),
+            }
+        }
+        // (`put2`'s entry: its version the block's, `F_TS`; no derived value.)
+        let restart = self.block_entries.is_multiple_of(1 << self.rlog);
+        let common = if restart { 0 } else { common_prefix(&self.prev_key[..ul], ukey) };
+        debug_assert!(common < ul, "rows in key order, each key once");
+        let vl = value.len() + 1;
+        self.raw1 += varint_len(common) + varint_len(klen - common) + varint_len(vl) + klen - common + vl - 1;
+        let b = &mut self.b2;
+        if restart {
+            b.roffs.push(self.block.len() as u32);
+            b.rvals.push(b.vals.len() as u32);
+            b.rkeys.extend_from_slice(ukey);
+            b.rkeys.extend_from_slice(version);
+            b.rends.push(b.rkeys.len() as u32);
+        }
+        varint(&mut self.block, common);
+        varint(&mut self.block, (ul - common) << 2 | F_TS);
+        varint(&mut self.block, vl);
+        self.block.extend_from_slice(&ukey[common..]);
+        b.vals.extend_from_slice(value);
+        // (`add_from`'s: the key before is this one, its version the same; not a deletion.)
+        self.prev_key[..ul].copy_from_slice(ukey);
+        self.block_entries += 1;
+        self.entries += 1;
+        let ts = key_ts(&self.prev_key);
+        self.min_ts = self.min_ts.min(ts);
+        self.max_ts = self.max_ts.max(ts);
+        let index = index_entry(ukey);
+        self.rows |= !index;
+        let h = hash64_2(ukey);
+        if self.last_user_hash != Some(h) {
+            match &mut self.bloom {
+                Some((b, m)) => bloom_set(b, *m, h),
+                None => self.hashes.push(h),
+            }
+            self.last_user_hash = Some(h);
+        } else {
+            self.dirty = true;
+        }
+        let target = self.target(index) << self.stretched as u32;
+        if self.block_bytes1() >= target {
+            self.finish_block()?;
+        }
+        Ok(())
+    }
+
     /// `add` of a deletion of user key `ukey` at `version` (the storage key `ukey` + `version`),
     /// as `add_from` writes it, byte for byte, for a run of deletions in key order sharing one
     /// version (`spill::Runs::write_deletes`): the key isn't assembled, the one before isn't
@@ -5980,6 +6060,62 @@ mod tests {
             };
             let (a, b) = (write(2 * case as u64 + 1, false), write(2 * case as u64 + 2, true));
             assert!(a == b, "case {case}: index {index}, keys of {len} bytes");
+        }
+    }
+
+    /// `SstWriter::add_row` writes what `add` of the whole key and its value writes.
+    #[test]
+    fn add_row_writes_what_add_writes() {
+        // Runs of rows in key order sharing a version, keys of 8 to 40 bytes with shared
+        // prefixes, values of 1 to 300 bytes (some made to look derived from their key), several
+        // blocks, a writer with a filter and one sized for it: `add_row` and `add` of the whole
+        // keys make the same file, byte for byte.
+        let dir = tempfile::tempdir().unwrap();
+        let mut x: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let version = (!91u64).to_be_bytes();
+        for (case, (len, sized)) in [(17usize, false), (25, true), (40, false), (8, true), (17, true)].into_iter().enumerate() {
+            let mut keys: Vec<Vec<u8>> = (0..4_000)
+                .map(|_| {
+                    let mut k = [0, 0, 0, 9, 0, 0, 0, 0][..len.min(8)].to_vec();
+                    while k.len() < len {
+                        k.push((next() % 4) as u8);
+                    }
+                    k
+                })
+                .collect();
+            keys.sort();
+            keys.dedup();
+            let vals: Vec<Vec<u8>> = keys
+                .iter()
+                .map(|k| match next() % 9 {
+                    // (A value made of the key's first 4 bytes, 4 zero bytes and its tail.)
+                    0 if k.len() >= 8 => [&k[..4], &[0; 4], &k[k.len() - 2..]].concat(),
+                    _ => (0..1 + next() % 300).map(|_| next() as u8).collect(),
+                })
+                .collect();
+            let write = |id: u64, fast: bool| {
+                // (The writer `Store::rewrite_writer` makes: format 2, LZ4.)
+                let mut w = SstWriter::create_with(dir.path(), id, Codec::Lz4, true).unwrap();
+                if sized {
+                    w.expect_keys(keys.len());
+                }
+                for (k, v) in keys.iter().zip(&vals) {
+                    match fast {
+                        true => w.add_row(k, &version, v).unwrap(),
+                        false => w.add(&[&k[..], &version[..]].concat(), Some(v)).unwrap(),
+                    }
+                }
+                w.finish().unwrap();
+                std::fs::read(sst_path(dir.path(), id)).unwrap()
+            };
+            let (a, b) = (write(2 * case as u64 + 101, false), write(2 * case as u64 + 102, true));
+            assert!(a == b, "case {case}: keys of {len} bytes, filter sized {sized}");
         }
     }
 

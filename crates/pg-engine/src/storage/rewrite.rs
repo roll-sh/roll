@@ -460,7 +460,7 @@ impl Out<'_> {
             self.w = Some(self.store.rewrite_writer(self.store.next_id.fetch_add(1, Ordering::Relaxed))?);
         }
         let f = self.w.as_mut().expect("a writer");
-        f.add(&self.stored, Some(value))?;
+        f.add_row(&self.stored[..klen], self.version, value)?;
         if f.approx_size() >= self.store.opts.target_file_bytes {
             self.outputs.push(self.w.take().expect("a writer").finish()?);
         }

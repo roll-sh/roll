@@ -3191,9 +3191,13 @@ pub fn update_row_rls(
             if new_key != dkey {
                 return true;
             }
-            let mut cols = HashSet::new();
-            super::sizing::index_columns(bix, &mut cols);
-            cols.is_empty() || cols.iter().any(|&c| !same_image(old.get(c), new.get(c)))
+            // (Its columns walked, no set made: one may come twice, which changes no answer.)
+            let (mut any, mut differ) = (false, false);
+            super::sizing::each_index_column(bix, &mut |c| {
+                any = true;
+                differ = differ || !same_image(old.get(c), new.get(c));
+            });
+            !any || differ
         })
         .collect();
     let mut new_vals: Vec<Option<Option<Vec<Value>>>> = vec![None; rules.indexes.len()];

@@ -87,6 +87,53 @@ pub(super) fn open_agg_input(input: &Arc<Plan>, groups: &[Expr], aggs: &[crate::
     open_need(input, agg_input_need(groups, aggs), ctx)
 }
 
+/// An Aggregate over a projection of which it reads some outputs only (`agg_input_need`): the
+/// same Aggregate over a projection of those outputs alone, its groups' and aggregates' columns
+/// numbered in it, for `AggNode::narrowed` (None: not such an Aggregate, or one this doesn't
+/// take). A projection under the Aggregate's mask made its unread outputs NULL and still a row
+/// of all of them, which the Aggregate dropped: TPC-H q11's of 16, 3 read. Not under EXPLAIN
+/// ANALYZE (nothing is masked there), nor for grouping sets, user-defined aggregates, direct
+/// arguments, or a projection a worker's part is keyed by.
+fn narrow_agg(plan: &Plan, ctx: &ExecCtx) -> Option<Arc<Plan>> {
+    let Plan::Agg { input, groups, sets: None, aggs } = plan else { return None };
+    let Plan::Project { input: below, exprs } = &**input else { return None };
+    if ctx.instrumented() || aggs.iter().any(|a| a.user.is_some() || !a.direct.is_empty()) {
+        return None;
+    }
+    if ctx.worker_parts.borrow().iter().any(|p| p.key == Arc::as_ptr(input) as usize) {
+        return None;
+    }
+    let need = agg_input_need(groups, aggs)?;
+    let keep: Vec<usize> = (0..exprs.len()).filter(|&i| need.get(i).copied().unwrap_or(false)).collect();
+    if keep.is_empty() || keep.len() == exprs.len() || need.len() > exprs.len() {
+        return None;
+    }
+    let mut at = vec![usize::MAX; exprs.len()];
+    for (j, &i) in keep.iter().enumerate() {
+        at[i] = j;
+    }
+    let map = |i: usize| at[i];
+    let re = |e: &Expr| e.clone().remap_cols(&map);
+    let aggs = aggs
+        .iter()
+        .map(|a| {
+            let mut a = a.clone();
+            a.args = a.args.iter().map(re).collect();
+            a.filter = a.filter.as_ref().map(re);
+            for k in &mut a.order_by {
+                k.expr = re(&k.expr);
+            }
+            a
+        })
+        .collect();
+    Some(Arc::new(Plan::Agg {
+        input: Arc::new(Plan::Project { input: below.clone(), exprs: keep.iter().map(|&i| exprs[i].clone()).collect() }),
+        groups: groups.iter().map(re).collect(),
+        sets: None,
+        aggs,
+    }))
+}
+
 /// The columns an Aggregate's groups and aggregates read of its input (None: all).
 fn agg_input_need(groups: &[Expr], aggs: &[crate::sql::plan::AggCall]) -> Option<Vec<bool>> {
     let mut ex: Vec<&Expr> = groups.iter().collect();
@@ -591,6 +638,17 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             sets,
             aggs,
         } => {
+            // (Its estimates from the plan as it is; its expressions and input from the narrowed
+            // one, `narrow_agg`.)
+            if let Some(narrow) = narrow_agg(plan, ctx)
+                && let Plan::Agg { input, groups, aggs, .. } = &*narrow
+            {
+                return Ok(Box::new(
+                    super::agg::AggNode::new(open_agg_input(input, groups, aggs, ctx)?, groups.clone(), sets.clone(), aggs.clone())
+                        .planned(plan.clone())
+                        .narrowed(narrow.clone()),
+                ));
+            }
             Box::new(
                 super::agg::AggNode::new(
                     open_agg_input(input, groups, aggs, ctx)?,

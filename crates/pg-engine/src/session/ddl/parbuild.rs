@@ -1085,7 +1085,9 @@ impl Ddl<'_, '_> {
         read.dedup();
         let at: Vec<usize> = cols.iter().chain(&ix.include).map(|&i| read.partition_point(|&c| c < i as u32)).collect();
         let mut needed = std::collections::HashSet::new();
-        crate::exec::sizing::index_columns(bix, &mut needed);
+        crate::exec::sizing::each_index_column(bix, &mut |c| {
+            needed.insert(c);
+        });
         let mut ix_types: Vec<DataType> = bix.keys.iter().map(|k| k.ty()).collect();
         ix_types.extend(ix.include.iter().map(|&i| t.columns[i].ty.clone()));
         // (The heap's measure kept while nothing changed in the table: its rows aren't sized.
@@ -1379,7 +1381,9 @@ impl Ddl<'_, '_> {
         };
         crate::exec::parscan::count_index_build();
         let mut needed = std::collections::HashSet::new();
-        crate::exec::sizing::index_columns(bix, &mut needed);
+        crate::exec::sizing::each_index_column(bix, &mut |c| {
+            needed.insert(c);
+        });
         let need: Vec<bool> = (0..t.columns.len()).map(|i| needed.contains(&i)).collect();
         let cols = plan.columns();
         // (GIN array_ops' index row size check of an array of a variable-size type, on each
