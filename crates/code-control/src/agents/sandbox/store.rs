@@ -3,7 +3,7 @@
 //! the canvas shows also rewrites the machine's `sandbox` column under a new owner cursor, in the
 //! same transaction, so the `machine` event and the record never disagree.
 
-use super::{Desired, HourlyCost, SandboxRates, Size};
+use super::{Desired, HourlyCost, SandboxRates, Size, Tier};
 use crate::pricing::{Amount, Markup};
 use crate::agents::store::{self as machines, MachineRow};
 use agent_proto::{SandboxInfo, SandboxStatus, StopReason};
@@ -55,7 +55,9 @@ CREATE TABLE IF NOT EXISTS agent_sandboxes (
     secrets_dropped TEXT,
     -- Which copied variables it last started without, as they don't resolve for secrets_by, and
     -- why (names only); NULL while they all do.
-    secrets_unset TEXT
+    secrets_unset TEXT,
+    -- shared | vm: what its size runs as (NULL: shared, from before tiers).
+    tier TEXT
 );
 CREATE INDEX IF NOT EXISTS agent_sandboxes_owner ON agent_sandboxes (owner_id, deleted_at);
 CREATE INDEX IF NOT EXISTS agent_sandboxes_machine ON agent_sandboxes (machine_id);
@@ -117,6 +119,7 @@ impl SandboxRow {
         SandboxInfo {
             backend: self.backend.clone(),
             size: self.size.name.clone(),
+            tier: self.size.tier,
             status: self.status,
             hourly: self.rates.map(|r| r.info()),
             stopped_reason: self.stopped_reason(),
@@ -135,7 +138,7 @@ impl SandboxRow {
 
 const COLS: &str = "id, owner_id, machine_id, name, backend, backend_id, size, cpu, memory_gb, disk_gb, status, desired, sealed, error, \
                     created_at, updated_at, metered_at, deleted_at, last_active_at, secrets_by, secrets_from, secrets_dropped, secrets_unset, \
-                    running_cost_nanos, stopped_cost_nanos, markup_percent";
+                    running_cost_nanos, stopped_cost_nanos, markup_percent, tier";
 
 pub(crate) fn status_str(s: SandboxStatus) -> &'static str {
     match s {
@@ -168,7 +171,7 @@ fn row(r: &Row<'_>) -> code_sql::Result<SandboxRow> {
         name: r.get(3)?,
         backend: r.get(4)?,
         backend_id: r.get(5)?,
-        size: Size::new(&r.get::<_, String>(6)?, u(7)?, u(8)?, u(9)?),
+        size: Size { tier: if r.get::<_, Option<String>>(26)?.as_deref() == Some("vm") { Tier::Vm } else { Tier::Shared }, ..Size::new(&r.get::<_, String>(6)?, u(7)?, u(8)?, u(9)?) },
         status: parse_status(&r.get::<_, String>(10)?),
         desired: Desired::parse(&r.get::<_, String>(11)?),
         sealed: r.get(12)?,
@@ -270,7 +273,7 @@ pub fn create(db: &code_sql::Db, n: &NewSandbox<'_>) -> code_sql::Result<Created
             return Ok(Created::TooManyMachines);
         }
         c.execute(
-            &format!("INSERT INTO agent_sandboxes ({COLS}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'creating', 'running', ?, NULL, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, ?, ?, ?)"),
+            &format!("INSERT INTO agent_sandboxes ({COLS}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'creating', 'running', ?, NULL, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)"),
             params![
                 n.id,
                 n.owner_id,
@@ -289,7 +292,8 @@ pub fn create(db: &code_sql::Db, n: &NewSandbox<'_>) -> code_sql::Result<Created
                 n.secrets_from.map(|f| serde_json::to_string(f).unwrap_or_default()),
                 n.rates.cost.running,
                 n.rates.cost.stopped,
-                n.rates.markup.0 as i64
+                n.rates.markup.0 as i64,
+                n.size.tier.as_str()
             ],
         )?;
         let s = get(c, n.id)?.expect("just inserted");

@@ -304,13 +304,14 @@ impl Code {
             s.desired = Desired::Asleep;
         }
         // Make it what the owner asked for: an always-on sandbox that stopped (a crash, a host
-        // move) starts again; a stopped or sleeping one stops.
+        // move) starts again; a stopped one stops, and an idle one goes to sleep (a stop, or what
+        // the backend has that wakes faster).
         let acted = match (s.desired, status) {
             (Desired::Running, SandboxStatus::Stopped) => Some(self.start_sandbox(b, &s, &backend_id).await),
             (desired, SandboxStatus::Running | SandboxStatus::Creating | SandboxStatus::Starting) if desired.is_stopped() => {
                 // The daemon on that link is on its way down: a wake waits for the next one.
                 self.sandboxes.stopped_links.lock().insert(s.machine_id.clone(), self.agents.link_conn(&s.machine_id));
-                Some(b.stop(&backend_id).await)
+                Some(if desired == Desired::Asleep { b.sleep(&backend_id).await } else { b.stop(&backend_id).await })
             }
             _ => None,
         };

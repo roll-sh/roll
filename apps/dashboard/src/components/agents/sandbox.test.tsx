@@ -43,7 +43,7 @@ const sandboxMachine = (status: Sandbox["status"], over: Partial<Machine> = {}) 
   machine({
     name: "box",
     info: { hostname: "box", os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/roll", providers: [provider(), provider({ id: "codex", name: "Codex" })], settings: null },
-    sandbox: { backend: "docker", size: "standard", status },
+    sandbox: { backend: "docker", size: "standard", tier: "shared", status },
     ...over,
   });
 
@@ -81,7 +81,7 @@ describe("a sandbox machine on the canvas", () => {
       online: false,
       last_seen: Date.now() - 3_600_000,
       info: { hostname: "box", os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/roll", providers: [provider({ auth: "missing" })], settings: null },
-      sandbox: { backend: "docker", size: "standard", status: "stopped", stopped_reason: "owner" },
+      sandbox: { backend: "docker", size: "standard", tier: "shared", status: "stopped", stopped_reason: "owner" },
     });
     const h = agentsHarness({ machines: [m], reply: () => ({ type: "created", id: "trm_9" }), ctx: { services: fakeServices(), sandboxes: state(sb({ status: "stopped", desired: "stopped" })) } });
     renderAgents(<MachineNode machine={m} />, h);
@@ -124,11 +124,11 @@ describe("a sandbox machine on the canvas", () => {
 describe("the new-sandbox dialog's endpoint", () => {
   const KEY = "sk-sandbox-never-shown-71";
   const PROFILE: EndpointProfile = { id: "cliproxy", name: "CLIProxyAPI", kind: "cliproxy", base_url: "http://proxy.local:8317", providers: ["claude", "codex", "acp:gemini"], sandbox_default: true, updated_at: T0 };
-  const booting = machine({ id: "mch_new", name: "scratch", online: false, info: null, sandbox: { backend: "docker", size: "standard", status: "creating" } });
+  const booting = machine({ id: "mch_new", name: "scratch", online: false, info: null, sandbox: { backend: "docker", size: "standard", tier: "shared", status: "creating" } });
   const up = machine({
     ...booting,
     online: true,
-    sandbox: { backend: "docker", size: "standard", status: "running" },
+    sandbox: { backend: "docker", size: "standard", tier: "shared", status: "running" },
     info: { ...machine().info!, hostname: "scratch", seal_key: SEAL_KEY, providers: [provider(), provider({ id: "codex", name: "Codex" })], settings: machineConfig() },
   });
 

@@ -5,7 +5,7 @@ import { flushSync } from "react-dom";
 import type { EndpointProfile, Machine } from "@/lib/agents-api";
 import { NewSandboxGatewayNotice } from "./gateway/machine";
 import { KIND_LABEL } from "@/lib/agents-endpoints";
-import { breakdown, formatHourly, formatRate, providerOf, type SandboxOffer } from "@/lib/sandboxes-api";
+import { breakdown, formatHourly, formatRate, providerOf, tierNote, type SandboxOffer } from "@/lib/sandboxes-api";
 import type { SandboxPrice } from "@/lib/agents-api";
 import { SandboxesProblem } from "./sandbox";
 import { Connecting, CopyButton, primary, useCopy } from "../ui";
@@ -342,28 +342,34 @@ function Applying({ pending: { machine, profile, state }, onDone }: { pending: {
 }
 
 /**
- * What the chosen size's hour is made of, under the sizes: the provider's cost and roll's markup,
- * and what it costs asleep. The number on the button is the one people check this against.
+ * What the chosen size's hour is made of, under the sizes: the provider's cost and roll's markup
+ * (or just the price, where there's no markup: roll's own machines), and what it costs asleep. The
+ * number on the button is the one people check this against.
  */
 export function PriceNote({ price, backend }: { price: SandboxPrice; backend: string | null }) {
   const parts = breakdown(price);
   const mono = "font-mono text-muted";
+  const asleep =
+    price.stopped.price_usd > 0 ? (
+      <>
+        Asleep, <span className={mono}>{formatRate(price.stopped.price_usd)}</span> an hour for its disk.
+      </>
+    ) : (
+      "Asleep, nothing."
+    );
   return (
     <p className="text-[11.5px] text-subtle" aria-label="Price breakdown">
-      {parts ? (
+      {price.running.price_usd <= 0 ? (
+        "Free: this server doesn't charge for its sandboxes."
+      ) : parts ? (
         <>
           <span className={mono}>{formatRate(price.running.price_usd)}</span> an hour: {providerOf(backend)} <span className={mono}>{parts.cost}</span> plus roll&apos;s{" "}
-          {price.markup_percent}% (<span className={mono}>{parts.markup}</span>).{" "}
-          {price.stopped.price_usd > 0 ? (
-            <>
-              Asleep, <span className={mono}>{formatRate(price.stopped.price_usd)}</span> an hour for its disk.
-            </>
-          ) : (
-            "Asleep, nothing."
-          )}
+          {price.markup_percent}% (<span className={mono}>{parts.markup}</span>). {asleep}
         </>
       ) : (
-        "Free: this server doesn't charge for its sandboxes."
+        <>
+          <span className={mono}>{formatRate(price.running.price_usd)}</span> an hour, {providerOf(backend)} list price. {asleep}
+        </>
       )}
     </p>
   );
@@ -384,10 +390,11 @@ export function SizeOption({ size, checked, onChange }: { size: SandboxOffer; ch
         <span className="block font-mono text-[11px] text-subtle">
           {size.cpu} vCPU · {size.memory_gb} GB · {size.disk_gb} GB disk
         </span>
+        {size.tier === "vm" && <span className="block text-[11px] text-subtle">{tierNote(size.tier)}</span>}
       </span>
       <span className="shrink-0 text-right">
         <span className="block font-mono text-[11.5px]">{formatHourly(size.hourly)}</span>
-        {size.hourly.running.price_usd > 0 && (
+        {size.hourly.running.price_usd > 0 && size.hourly.markup_percent > 0 && (
           <span className="block font-mono text-[10.5px] text-subtle">
             {formatRate(size.hourly.running.cost_usd)} + {size.hourly.markup_percent}%
           </span>

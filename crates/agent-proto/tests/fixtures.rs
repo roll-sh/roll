@@ -1190,7 +1190,7 @@ fn machine() -> Machine {
         name: "ada-mbp".into(),
         online: true,
         info: Some(info()),
-        sandbox: Some(SandboxInfo { backend: "agent37".into(), size: "2cpu-4gb".into(), status: SandboxStatus::Running, hourly: Some(hourly()), stopped_reason: None }),
+        sandbox: Some(SandboxInfo { backend: "agent37".into(), size: "2cpu-4gb".into(), tier: SandboxTier::Shared, status: SandboxStatus::Running, hourly: Some(hourly()), stopped_reason: None }),
         appearance: MachineAppearance { color: Some(IdentityColor::Violet), kind: Some(MachineKind::Cloud) },
         created_at: T,
         last_seen: Some(T),
@@ -1206,13 +1206,16 @@ fn hourly() -> SandboxPrice {
     }
 }
 
-/// A sandbox asleep (stopped while idle), and one on its way up again.
+/// A sandbox asleep (stopped while idle), one on its way up again, and a VM on roll's machines
+/// (no markup: the list price is the price).
 fn asleep() -> Vec<Machine> {
-    let sandbox = |status, stopped_reason| Some(SandboxInfo { backend: "agent37".into(), size: "standard".into(), status, hourly: Some(hourly()), stopped_reason });
+    let sandbox = |status, stopped_reason| Some(SandboxInfo { backend: "agent37".into(), size: "standard".into(), tier: SandboxTier::Shared, status, hourly: Some(hourly()), stopped_reason });
+    let vm = SandboxPrice { markup_percent: 0, running: HourlyPrice { cost_usd: 0.016438, price_usd: 0.016438 }, stopped: HourlyPrice { cost_usd: 0.000438, price_usd: 0.000438 } };
     vec![
         Machine { online: false, sandbox: sandbox(SandboxStatus::Stopped, Some(StopReason::Idle)), ..machine() },
         Machine { online: false, sandbox: sandbox(SandboxStatus::Stopped, Some(StopReason::Owner)), ..machine() },
         Machine { online: false, sandbox: sandbox(SandboxStatus::Starting, None), ..machine() },
+        Machine { sandbox: Some(SandboxInfo { backend: "machines".into(), size: "vm".into(), tier: SandboxTier::Vm, status: SandboxStatus::Running, hourly: Some(vm), stopped_reason: None }), ..machine() },
     ]
 }
 

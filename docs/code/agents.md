@@ -1431,16 +1431,49 @@ rows stay in their sections, a provider's card opens on a match inside it, and `
 
 A sandbox is a machine roll hosts: a container running `roll agent up` with a machine token, so it
 appears on the canvas like any other machine (`Machine.sandbox`: backend, size, status, price). It's
-the product for people who don't want to connect their own machine. It costs what its provider
-charges roll for it, plus roll's 20% ("Metering" below): a `standard` 2 vCPU / 4 GB on agent37 is
-$0.0084 a running hour ($0.0070 agent37's, $0.0014 roll's). It runs only while its agents work: it
+the product for people who don't want to connect their own machine. Hosted, it runs on roll's own
+machine fleet (the `machines` backend): a `standard` 2 vCPU / 4 GB is $5.00 a 730-hour month running
+($0.0068 an hour), a `vm` of the same shape $12.00, at the fleet's list price with no markup on top.
+On a provider's hardware it costs what the provider charges roll, plus roll's 20% ("Metering"
+below): a `standard` on agent37 is $0.0084 a running hour ($0.0070 agent37's, $0.0014 roll's). It runs only while its agents work: it
 sleeps when idle and wakes when an agent needs it ("Sleep and wake" below). It's charged from the
 first time its daemon connects: a sandbox that never reaches roll is never billed. Code:
 `code-control/src/agents/sandbox/`; routes: docs/code/http-api.md, "Sandboxes".
 
-- **Backends** implement `SandboxBackend` (create, find by roll's id, status, start, stop, delete;
-  all idempotent):
-  - **agent37** (the hosted product): agent37 instances (gVisor) on their Sandbox API, created from a
+- **Backends** implement `SandboxBackend` (create, find by roll's id, status, start, stop, sleep,
+  delete; all idempotent; `sleep` is a stop unless the backend has something that wakes faster):
+  - **machines** (the hosted product, `sandbox/machines.rs`): machines on roll's own fleet through
+    the machines service's API (`ROLL_MACHINES_URL`, default `https://machines.roll.sh`), the default
+    whenever `ROLL_MACHINES_API_KEY` (a tenant key, `mk_…`) is set, ahead of agent37. A machine boots
+    `ROLL_MACHINES_IMAGE`, the image built from `deploy/agent/Dockerfile` and pinned by digest (a tag
+    is refused), with its disk on `/home/roll`, public egress (the service always blocks private,
+    metadata and other machines' addresses), `metadata.roll_sandbox` = roll's id, the size
+    (`memory_mb` = GB × 1024) and its tier, in `ROLL_MACHINES_REGION` if set. The env goes in the
+    machine's write-only `env`. A create whose answer was lost is found again by
+    `GET /v1/machines?metadata.roll_sandbox=<id>`; the sweep lists every machine and leaves out
+    those being deleted or asked to be. Sleeping is the service's (`POST …/sleep`: a memory
+    checkpoint that wakes in about 200 ms), and a start wakes it. A start with copied secrets read
+    again sends only that change (`env_change`: `set` and `unset`, merged into what the machine was
+    made with; roll never keeps a sandbox's full env), and stops a sleeping machine first, so the
+    change reaches a fresh boot rather than a checkpoint that still holds the old values. While a
+    machine's `desired` and `state` disagree (asked to run but still asleep, or the other way) it's
+    on its way, and the reconciler waits. Errors: unreachable, 5xx (`no_capacity` too), 409
+    `invalid_state` and 429 are retried; 400 `invalid_spec`, 401 and 403 aren't. The key goes only to
+    the service, never into `Debug`, a log or an error; every call has timeouts, follows no
+    redirects and reads a bounded body. Tests use a mock service.
+    - The image: nothing in this repository publishes it yet. Build `deploy/agent/Dockerfile` for
+      the fleet's architecture (linux/amd64), push it where the fleet pulls from (e.g.
+      `ghcr.io/roll-sh/agent`), and set `ROLL_MACHINES_IMAGE=ghcr.io/roll-sh/agent@sha256:<digest>`
+      with the digest the push printed (`docker buildx build --platform linux/amd64 -f
+      deploy/agent/Dockerfile -t ghcr.io/roll-sh/agent:<tag> --push .`, then `docker buildx
+      imagetools inspect ghcr.io/roll-sh/agent:<tag>`). A new image is a new digest and a config
+      change; machines already made keep theirs.
+    - **Tiers**: a size is `shared` (gVisor, a shared kernel; every backend) or `vm` (a microVM with
+      its own kernel, so Docker runs natively; this backend only). With it the default sizes are
+      `standard` (2 vCPU, 4 GB, 8 GB disk), `large` (4, 8, 16) and `xlarge` (4, 16, 32), shared, and
+      `vm` (2, 4, 8) and `vm-large` (4, 8, 16). `ROLL_SANDBOX_SIZES` names a tier after the numbers
+      (`box=2:4:8@vm`; none is `shared`), and a `vm` size with any other backend is a config error.
+  - **agent37** (the hosted product before roll's machines): agent37 instances (gVisor) on their Sandbox API, created from a
     workspace template made from our image (`ROLL_AGENT37_TEMPLATE`), `auto_sleep` off, the env in
     the instance's write-only `env`, `metadata.roll_sandbox` = roll's id. The key
     (`ROLL_AGENT37_API_KEY`) is sent only to agent37 and never logged or returned. Every call has
@@ -1490,7 +1523,8 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
   backend and nowhere else. Values copied from roll secrets (`secrets`) aren't sealed: the
   reconciler reads them as their copier may at the create and again at each start, and hands them
   to the backend the same way (`SandboxBackend::start_with`: docker a new container on the home
-  volume, fargate its kept env, agent37 an edit of the instance's env before its start), so a
+  volume, fargate its kept env, agent37 an edit of the instance's env before its start, machines an
+  `env_change` on its start), so a
   rotated value reaches the sandbox and a revoked one leaves it (docs/code/http-api.md,
   "Sandboxes").
 - **The reconciler** (one per owner, on the node holding `agents:<owner id>`; kicked by the
@@ -1511,10 +1545,18 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
   logged and left alone: another deployment may share the account (roll never removes sandbox
   rows, so its own are always known).
 - **Metering**: a sandbox costs what its provider charges roll for it, plus roll's markup
-  (`ROLL_SANDBOX_MARKUP_PERCENT`, 20). The rule is `code-control/src/pricing.rs`, for any compute
-  roll passes on (roll CI's runner time next): integer nano-dollars, the price the exact cost ×
-  (1 + markup) rounded once. Each backend says what an hour of a size costs
-  (`SandboxBackend::hourly_cost`), running and stopped:
+  (`ROLL_SANDBOX_MARKUP_PERCENT`, 20; 0 on the machines backend). The rule is
+  `code-control/src/pricing.rs`, for any compute roll passes on (roll CI's runner time next):
+  integer nano-dollars, the price the exact cost × (1 + markup) rounded once. Each backend says what
+  an hour of a size costs (`SandboxBackend::hourly_cost`), running and stopped:
+  - **machines**: the fleet's list prices per 730-hour month (`GET /v1/prices`, `per_month_usd`):
+    `shared` $0.64 a vCPU, $0.85 a GB of memory, `vm` $1.44 and $2.20, and $0.04 a GB of disk in
+    every state, so asleep or stopped it's the disk alone (`MonthlyRates::MACHINES_SHARED`,
+    `MACHINES_VM`). A size's month is added up, then made an hour once (to the nano-dollar): a
+    `standard` is $5.00 a month ($0.006849 an hour; 730 of them come to $4.99999995), a `vm`
+    $12.00 ($0.016438), the disk of either $0.32 ($0.000438). The list price already holds roll's
+    margin, so the markup is 0% unless the operator sets one. `ROLL_SANDBOX_RATES` replaces the
+    `shared` rates and `ROLL_SANDBOX_VM_RATES` (the same form) the `vm` ones.
   - **agent37**: their published rates for `default` instances, $0.80 a vCPU, $0.70 a GB of memory
     and $0.09 a GB of disk per 730-hour month, metered by the minute (agent37.com/pricing and their
     billing docs, read 2026-12-04). Stopped or asleep they charge for the disk alone. Their API
@@ -1534,11 +1576,13 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
   dollars an hour) replaces a backend's built-in rates, and a size's stated cost wins over both for
   its running hour. The default sizes cost, an hour:
 
-  | Size | agent37 running | agent37 asleep | Fargate us-east-1 | Fargate eu-west-1 |
-  |---|---|---|---|---|
-  | `standard` (2 vCPU, 4 GB, 8 GB) | $0.007014 → **$0.008416** | $0.000986 → $0.001184 | $0.079 → **$0.0948** | $0.079 → **$0.0948** |
-  | `large` (4, 8, 16) | $0.014027 → **$0.016833** | $0.001973 → $0.002367 | $0.158 → **$0.1896** | $0.158 → **$0.1896** |
-  | `xlarge` (4, 16, 32) | $0.023671 → **$0.028405** | $0.003945 → $0.004734 | $0.187812 → **$0.225374** | $0.187944 → **$0.225533** |
+  | Size | machines running (a month) | machines asleep | agent37 running | agent37 asleep | Fargate us-east-1 | Fargate eu-west-1 |
+  |---|---|---|---|---|---|---|
+  | `standard` (2 vCPU, 4 GB, 8 GB) | **$0.006849** ($5.00) | $0.000438 | $0.007014 → **$0.008416** | $0.000986 → $0.001184 | $0.079 → **$0.0948** | $0.079 → **$0.0948** |
+  | `large` (4, 8, 16) | **$0.013699** ($10.00) | $0.000877 | $0.014027 → **$0.016833** | $0.001973 → $0.002367 | $0.158 → **$0.1896** | $0.158 → **$0.1896** |
+  | `xlarge` (4, 16, 32) | **$0.023890** ($17.44) | $0.001753 | $0.023671 → **$0.028405** | $0.003945 → $0.004734 | $0.187812 → **$0.225374** | $0.187944 → **$0.225533** |
+  | `vm` (2, 4, 8; machines only) | **$0.016438** ($12.00) | $0.000438 | | | | |
+  | `vm-large` (4, 8, 16; machines only) | **$0.032877** ($24.00) | $0.000877 | | | | |
 
   Each look charges the time since the look before (split at UTC month boundaries) at the rates
   that look took, as what it found the sandbox doing: running, or stopped (asleep too) at the
@@ -1551,7 +1595,7 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
   markup. There's no payment processor. A month from before prices followed the provider keeps
   what it was charged at roll's own price list, its cost unknown (`cost_usd: null`).
 - **Limits** (config): sandboxes per owner (`ROLL_SANDBOX_MAX_PER_OWNER`, 5), sizes
-  (`ROLL_SANDBOX_SIZES`, `name=cpu:memory_gb:disk_gb[:cost]`), the URL sandboxes connect to
+  (`ROLL_SANDBOX_SIZES`, `name=cpu:memory_gb:disk_gb[:cost][@shared|@vm]`), the URL sandboxes connect to
   (`ROLL_SANDBOX_API_URL`, default the API URL).
 
 **Sleep and wake** (`sandbox/wake.rs`). Compute is billed per running hour, so a sandbox runs only
@@ -1570,7 +1614,9 @@ on the server meanwhile.
 - **Sleeping**: the owner's reconciler stops a running sandbox once nothing happened for
   `ROLL_SANDBOX_IDLE_STOP` (5 min; `0` turns sleeping off). Its desired state becomes `asleep`
   (`Sandbox.status` `stopped`, `stopped_reason: idle`), apart from the owner's stop (`stopped`,
-  `stopped_reason: owner`); both are in the API and in `SandboxInfo` on the machine. agent37's own
+  `stopped_reason: owner`); both are in the API and in `SandboxInfo` on the machine. On roll's
+  machines it's the service's sleep (a memory checkpoint; disk-only billing, like a stop) and an
+  owner's stop is a stop; elsewhere both stop it. agent37's own
   auto-sleep isn't used (it counts only inbound HTTP, so it would put a working daemon to sleep);
   roll drives stop and start itself. A reconciler that just started on a node (a restart, or the
   owner's lease moving) never puts a sandbox to sleep sooner than one window after it started:
