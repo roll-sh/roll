@@ -2111,7 +2111,7 @@ async fn a_timed_out_check_never_ran() {
 async fn an_external_skipped_neither_satisfies_nor_erases_a_deferral() {
     let runner = Arc::new(QueueRunner::default());
     let (a, _, _) = plain(runner.clone(), json!({ "roll.toml": { "content": format!("{TWO}[ci]\nselect = \"auto\"\n") } })).await;
-    a.ok("PATCH", P, Some(json!({ "land_policy": "queue", "required_checks": ["test"] }))).await;
+    a.ok("PATCH", P, Some(json!({ "land_policy": "queue" }))).await;
     let r = a.code.find_repo("acme", "api").unwrap();
     a.code.db.update_ci_stats(&r.id, "test", |s| {
         s.runs = 200;
@@ -2120,6 +2120,9 @@ async fn an_external_skipped_neither_satisfies_nor_erases_a_deferral() {
     }).unwrap();
     let c = a.code.change_or_404(&id(&change(&a, "A", json!({ "a.txt": { "content": "a\n" } })).await)).unwrap();
     check_change_head(&a, &r, &runner, &c).await;
+    // Required from now on (a required check is never deferred, so after A's head deferred it).
+    a.ok("PATCH", P, Some(json!({ "required_checks": ["test"] }))).await;
+    let r = a.code.find_repo("acme", "api").unwrap();
     let path = format!("/v1/code/changes/{}/checks", c.id);
     let (s, _) = a.req("POST", &path, Some(json!({ "name": "test", "status": "success", "source": "runner" })), None).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
