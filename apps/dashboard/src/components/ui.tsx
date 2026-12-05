@@ -5,6 +5,7 @@ import { ROLL_API } from "@/lib/roll-api";
 import { ago as since } from "@/lib/time";
 import { SkeletonLines, SkeletonList, SkeletonPage } from "./loading";
 import { useMarkBusy } from "./mark-state";
+import { copyPlain } from "@/lib/clipboard";
 
 /** Shared building blocks of the dashboard pages (Postgres, Redis). */
 
@@ -24,11 +25,12 @@ export function ago(ts: number) {
 
 export function useCopy() {
   const [copied, setCopied] = useState<string | null>(null);
-  const copy = (key: string, text: string) => {
-    navigator.clipboard?.writeText(text);
-    setCopied(key);
-    setTimeout(() => setCopied((c) => (c === key ? null : c)), 1200);
-  };
+  // "Copied" only once it was: a roll served over plain http copies through a selection instead.
+  const copy = (key: string, text: string) =>
+    void copyPlain(text).then(() => {
+      setCopied(key);
+      setTimeout(() => setCopied((c) => (c === key ? null : c)), 1200);
+    }, () => {});
   return { copied, copy };
 }
 

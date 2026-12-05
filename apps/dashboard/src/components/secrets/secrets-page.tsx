@@ -23,6 +23,7 @@ import { PeopleScope } from "./people";
 import { button, ErrorNote, useLoad } from "./ui";
 import { Dialog } from "../agents/ui/dialog";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../agents/ui/menu";
+import { rememberEnvs } from "@/lib/known-envs";
 
 export type View = "overview" | "health" | "compare" | "environments" | "access" | "syncs" | "credentials" | "keys" | "events" | "audit";
 
@@ -109,6 +110,11 @@ export function useSecretsScope(project: WorkspaceProject, search: Search, go: C
   const envs = overview.data?.environments ?? [];
   const standard = envs.filter((e) => e.kind === "standard").sort((a, b) => a.position - b.position);
   const previews = envs.filter((e) => e.kind === "ephemeral");
+  // ⌘K lists them by name (lib/known-envs.ts).
+  useEffect(() => {
+    if (overview.data) rememberEnvs(project.id, standard);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `standard` follows overview.data
+  }, [overview.data, project.id]);
 
   const ctx: Ctx = {
     project,

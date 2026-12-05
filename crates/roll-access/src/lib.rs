@@ -642,7 +642,9 @@ const MAX_DECIDERS_MAILED: usize = 20;
 const MAIL_PER_HOUR: u32 = 20;
 const APPROVAL_EVERY_MS: i64 = 10 * 60_000;
 
-/// Mail sent lately, on this node: per person `(hour started, sent)`, and per key its last send.
+/// Mail sent lately, on this node: per person `(hour started, sent)`, and per key its last send. A
+/// keyed mail is also claimed through the store, once across the fleet ([`Access::tell`]); this
+/// node's own record of a key only saves that write, and the hourly cap is a node's backstop.
 #[derive(Default)]
 pub(crate) struct MailGate {
     people: std::collections::HashMap<String, (i64, u32)>,
@@ -650,6 +652,11 @@ pub(crate) struct MailGate {
 }
 
 impl MailGate {
+    /// Whether this node sent `key`'s mail within `every` ms.
+    fn recent(&self, key: &str, every: i64, now: i64) -> bool {
+        self.keys.get(key).is_some_and(|at| now - at < every)
+    }
+
     /// Whether a mail to `user` (with `key`, sent at most once per `every` ms) may go now.
     fn admit(&mut self, user: &str, key: Option<(&str, i64)>, now: i64) -> bool {
         if self.people.len() > 10_000 {
@@ -1212,6 +1219,36 @@ impl Access {
                 });
                 continue;
             }
+            // A decoy (docs/permissions.md, "Decoy tokens") is made to be found: it allows nothing,
+            // so revoking it would only disarm it. Its use still answers as an unknown token's and
+            // tells its owner and the admins; that it was seen here is on the audit log.
+            if let Some(g) = self.store.by_secret(s)?.filter(|g| g.decoy && g.revoked_at.is_none()) {
+                tracing::info!(grant = %g.id, at = %found_at, "a decoy token was found where it leaked: left armed");
+                self.store.audit(&store::AuditEvent {
+                    id: new_id("aud"),
+                    at: code_sql::now_ms(),
+                    grant_id: Some(g.id.clone()),
+                    grant_name: Some(g.name.clone()),
+                    source: "leak".into(),
+                    tool: None,
+                    method: "-".into(),
+                    route: "leaked".into(),
+                    product: Some("access".into()),
+                    action: Some("admin".into()),
+                    resource: Some(format!("found in {found_at}; a decoy, left armed").chars().take(300).collect()),
+                    decision: "decoy".into(),
+                    approval: None,
+                    status: 200,
+                    args: None,
+                    ip: None,
+                    duration_ms: 0,
+                    client: None,
+                    user: None,
+                    connection: None,
+                    rule: None,
+                });
+                continue;
+            }
             if let Some(g) = self.store.revoke_leaked(s, &format!("found in {found_at}"))? {
                 tracing::warn!(grant = %g.id, name = %g.name, at = %found_at, "a leaked token was revoked");
                 self.alert_for("token_revoked", serde_json::json!({ "grant": g.id, "name": g.name, "found_at": found_at }), g.user.as_deref());
@@ -1497,10 +1534,6 @@ impl Access {
         self.config.web_url.trim_end_matches('/')
     }
 
-    /// Mail a grant's person (a user's own token; an operator's has none), off the caller's path.
-    /// Nothing without accounts or a runtime.
-    /// At most [`MAIL_PER_HOUR`] mails a person an hour on a node, and `key`'s at most once per its
-    /// interval: what's held back is on roll's pages.
     /// Tell every admin (a person's token waits for one), each held back by the same mail gate.
     pub(crate) fn tell_admins(self: &Arc<Self>, key: &str, subject: String, text: String) {
         let (Some(people), Ok(rt)) = (self.people.get().cloned(), tokio::runtime::Handle::try_current()) else { return };
@@ -1518,9 +1551,32 @@ impl Access {
         });
     }
 
+    /// Mail a grant's person (a user's own token; an operator's has none), off the caller's path.
+    /// Nothing without accounts or a runtime. `key`'s mail goes at most once per its interval
+    /// across the fleet: claimed through the store before it's sent (no claim, no mail). At most
+    /// [`MAIL_PER_HOUR`] mails a person an hour on a node besides. What's held back is on roll's
+    /// pages.
     fn tell(&self, user: Option<&str>, key: Option<(&str, i64)>, subject: String, text: String) {
         let (Some(user), Some(people), Ok(rt)) = (user, self.people.get().cloned(), tokio::runtime::Handle::try_current()) else { return };
-        if !self.mail_gate.lock().unwrap_or_else(|e| e.into_inner()).admit(user, key, code_sql::now_ms()) {
+        let now = code_sql::now_ms();
+        if let Some((k, every)) = key {
+            // Sent from this node lately: no write needed to know.
+            if self.mail_gate.lock().unwrap_or_else(|e| e.into_inner()).recent(k, every, now) {
+                return;
+            }
+            match self.store.claim_alert(&format!("mail:{k}"), now, every) {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::info!("a keyed mail held back (it went out lately, from some node)");
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "claiming a keyed mail: not sent");
+                    return;
+                }
+            }
+        }
+        if !self.mail_gate.lock().unwrap_or_else(|e| e.into_inner()).admit(user, key, now) {
             tracing::info!("a person's mail held back (they've been mailed enough lately)");
             return;
         }

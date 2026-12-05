@@ -184,7 +184,7 @@ export function PerformanceTab({ cluster, onOpenConsole }: { cluster: SearchClus
         <p className="max-w-xl text-[13px] text-muted">
           Requests the cluster answered, from the node that serves it: latency counts the wait for a slot and making writes durable. An asleep cluster records nothing.
         </p>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <div className="w-56">
             <Segmented value={kind} options={REQUEST_KINDS} onChange={setKind} />
           </div>

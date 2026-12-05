@@ -239,11 +239,9 @@ impl Apps {
             finished_at: None,
         };
         let (rec, acting) = (d.clone(), who.as_kept());
-        if let Err(going) = self.db(move |s| s.start_data_rollback(&rec, &acting)).await? {
-            return Err(Error::Refused(crate::Code::Stale, format!("a rollback with its data is going in {env} already ({going})")));
-        }
         let names: Vec<String> = d.databases.iter().map(|x| x.point.label()).collect();
-        self.audit("data_rollback.started", service, env, actor, json!({ "data_rollback": d.id, "to": d.to, "from": d.from, "points_of": d.points_of, "databases": names })).await;
+        let entry = crate::Audit::service("data_rollback.started", service, env, actor, json!({ "data_rollback": d.id, "to": d.to, "from": d.from, "points_of": d.points_of, "databases": names }));
+        self.audited([entry], move |s| s.start_data_rollback(&rec, &acting)).await?;
         self.settle_data_rollbacks(service);
         Ok(d)
     }

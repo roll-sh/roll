@@ -54,6 +54,7 @@ import { Pop } from "../pop";
 import { useAgents } from "../use-agents";
 import { AddButton, Chips, ConfigForm } from "./config-form";
 import { NumberField, stepIcon, Tile, triggerIcon, SizedSelect } from "./shared";
+import { copyPlain } from "@/lib/clipboard";
 
 export interface BuilderTest {
   result: TestResult | null;
@@ -731,7 +732,7 @@ function CopyRow({ label, value }: { label: string; value: string }) {
         type="button"
         aria-label={`Copy the ${label.toLowerCase()}`}
         onClick={() => {
-          void navigator.clipboard?.writeText(value);
+          void copyPlain(value).catch(() => {});
           setCopied(true);
           setTimeout(() => setCopied(false), 1400);
         }}
