@@ -539,12 +539,14 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A tasks tenant has no page of its own**: its canvas card and its ⌘K row open the tasks list,
-   as a stream's and a Postgres project's did before #1960. The tasks page could open one tenant
-   from its address (`?tenant=`), as streams (`?stream=`) and databases (`?project=`) do.
-2. **The next sweep and axe pass** once more threads land (`review-1203/sweep.mjs` and `a11y.mjs`,
+1. **The next sweep and axe pass** once more threads land (`review-1203/sweep.mjs` and `a11y.mjs`,
    both now over a search cluster's tabs; `axe-console.mjs` for the console's suggestions open),
    then by hand what they changed.
+2. **A tasks tenant other than `default` opens the default's page**: its canvas card and ⌘K row
+   link to `/dashboard/tasks`, which reads `/v1/tasks` (the `default` tenant). It can't have a page
+   of its own: `/t/{tenant}/v1/tasks` takes the tenant's own API key (rolld's auth rules), never a
+   person's session. Its inspector could say so, with its API and how to reach it, instead of
+   linking to another tenant's data. Rare: tenants are a platform's, few deployments have them.
 3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
@@ -698,6 +700,11 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   has no lint). `conventions.test.ts` fails a hook called after a component's or hook's first
   return now, proved on that mistake; today's code had none. #1929's replay frames want a
   recorded session with an iframe and a canvas, and previews' own tests hold them.
+- The project canvas measured again by source after the day's splits: its own share is 190 KiB
+  minified (343 this morning). A preview replay's player (`preview-recording.ts`, 11.8 KiB) was in
+  it for one constant previews-api took from it; that constant lives in previews-api now:
+  1,015 KiB (355 gzipped) became 1,004 (351). A tasks tenant's own page, Next's first item, turned
+  out not to be possible (above).
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
