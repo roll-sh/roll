@@ -62,4 +62,47 @@ EXPLAIN SELECT a, array_agg(id ORDER BY a) FROM a361o_b GROUP BY a;
 EXPLAIN SELECT d, a, array_agg(id ORDER BY id) FROM a361o_b GROUP BY d, a;
 EXPLAIN SELECT a, array_agg(id ORDER BY d) FROM a361o_b GROUP BY a LIMIT 3;
 RESET work_mem;
+-- the plans above as they run (EXPLAIN ANALYZE): the grouping and the Unique read the Incremental Sort a run at a
+-- time, so a LIMIT stops the index scan early; the sort's "Full-sort Groups" line; a Group returns a group at its
+-- first row; a Unique over an index in its keys' order reads it as it comes
+SET work_mem = '64kB';
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT d, a, count(*) FROM a361o_b GROUP BY d, a;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT d, a, count(*) FROM a361o_b GROUP BY d, a LIMIT 5;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT d, a, count(*) FROM a361o_b GROUP BY d, a HAVING count(*) > 1 LIMIT 3;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT d, a, count(*) FROM a361o_b GROUP BY d, a ORDER BY a LIMIT 100;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT d, a FROM a361o_b GROUP BY d, a LIMIT 7;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT DISTINCT d, a FROM a361o_b;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT DISTINCT d, a FROM a361o_b LIMIT 5;
+RESET work_mem;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a FROM a361o_b GROUP BY a LIMIT 4;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT DISTINCT a FROM a361o_b LIMIT 5;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT DISTINCT id FROM a361o_b LIMIT 3;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT d, a, count(*) FROM a361o_b GROUP BY d, a LIMIT 7;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT d, a FROM a361o_b GROUP BY d, a LIMIT 7;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT DISTINCT d, a FROM a361o_b LIMIT 7;
+EXPLAIN SELECT d, a, count(*) FROM a361o_b GROUP BY d, a HAVING count(*) > 1 LIMIT 5;
+EXPLAIN SELECT d + 1, a, count(*) FROM a361o_b GROUP BY d, a LIMIT 7 OFFSET 3;
+SELECT d, a, count(*) FROM a361o_b GROUP BY d, a HAVING count(*) > 1 LIMIT 5;
+SELECT d, a FROM a361o_b GROUP BY d, a LIMIT 7;
+SELECT DISTINCT d, a FROM a361o_b LIMIT 6;
+SELECT count(*), sum(a), sum(d) FROM (SELECT DISTINCT d, a FROM a361o_b) s;
+SELECT count(*), sum(a) FROM (SELECT a FROM a361o_b GROUP BY a) s;
+-- an aggregate with DISTINCT or ORDER BY is never hashed: the index in the group key's order, sorted within its runs
+-- for the aggregate, against the cheapest path sorted (a path in the aggregate's own order kept beside it); a key
+-- the primary key determines dropped with such an aggregate too
+EXPLAIN SELECT a, count(DISTINCT d) FROM a361o_b GROUP BY a;
+EXPLAIN SELECT d, count(DISTINCT a) FROM a361o_b GROUP BY d;
+EXPLAIN SELECT a, count(DISTINCT d) FROM a361o_b WHERE d < 50 GROUP BY a;
+EXPLAIN SELECT a, count(DISTINCT d) FROM a361o_b GROUP BY a LIMIT 10;
+EXPLAIN SELECT id, a, array_agg(d ORDER BY d) FROM a361o_b GROUP BY id, a;
+SET enable_incremental_sort = off;
+EXPLAIN SELECT a, count(DISTINCT d) FROM a361o_b GROUP BY a;
+RESET enable_incremental_sort;
+SET enable_hashagg = off;
+SET enable_seqscan = off;
+EXPLAIN SELECT array_agg(c2 ORDER BY c1), c2 FROM a361o_s WHERE c1 < 100 GROUP BY c2 ORDER BY 2;
+EXPLAIN SELECT count(DISTINCT c1), c2 FROM a361o_s WHERE c1 < 100 GROUP BY c2;
+RESET enable_hashagg;
+RESET enable_seqscan;
+SELECT sum(c), count(*) FROM (SELECT a, count(DISTINCT d) c FROM a361o_b GROUP BY a) s;
 DROP TABLE a361o_b, a361o_s;

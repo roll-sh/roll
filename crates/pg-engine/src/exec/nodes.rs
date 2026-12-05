@@ -707,6 +707,18 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             with_ties,
         } => Box::new(LimitNode {
             input: {
+                // (A grouping right below runs in the form the LIMIT's plan has of it.)
+                {
+                    let mut q = input;
+                    while let Plan::Project { input: i, .. } | Plan::Filter { input: i, .. } = &**q {
+                        q = i;
+                    }
+                    match &**q {
+                        Plan::Agg { sets: None, .. } => super::pghash::note_limit_grouping(plan, q, ctx),
+                        Plan::Distinct { on: None, .. } => super::pghash::note_limit_distinct(plan, q, ctx),
+                        _ => {}
+                    }
+                }
                 // ExecSetTupleBound: a sort right below needs only LIMIT + OFFSET rows; a
                 // scan right below is read for them (its choice of workers).
                 ctx.sort_bound.set(tuple_bound(input, limit, offset, with_ties, ctx));
@@ -3201,6 +3213,19 @@ impl Node for ProjectNode {
         self.input.restartable(ctx)
     }
 
+    /// Its input's order, as far as its leading columns are passed through as they are.
+    fn key_order(&self) -> Option<Vec<(usize, bool, bool)>> {
+        let below = self.input.key_order()?;
+        let mut out = Vec::new();
+        for (c, desc, nf) in below {
+            match self.exprs.iter().position(|e| matches!(e, Expr::Col(i, _) if *i == c)) {
+                Some(p) => out.push((p, desc, nf)),
+                None => break,
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     fn park(&mut self) {
         self.input.park();
     }
@@ -4257,6 +4282,81 @@ pub(super) fn incremental_sort(input: BoxNode, keys: Vec<SortKey>, presorted: us
     })
 }
 
+/// `input`'s rows (of columns `types`), sorted on its first `presorted` keys already, sorted on
+/// `keys` by the Incremental Sort PostgreSQL's plan has below a grouping (`IncrSortNode`: a
+/// batch at a time, as the grouping reads them; a prefix group past work_mem on disk).
+/// `held`: the columns the grouping reads (what PostgreSQL's sort tuple holds, which its
+/// memory counts; None: all). `counted`: EXPLAIN ANALYZE's key for its sorts' figures; the
+/// rows it returns are counted at the key after it (EXPLAIN shows the sort with its input's
+/// key, `ExNode::counted_at`).
+pub(super) fn sort_presorted(
+    input: BoxNode,
+    keys: &[SortKey],
+    types: Vec<crate::types::DataType>,
+    held: Option<Vec<usize>>,
+    presorted: usize,
+    counted: Option<usize>,
+    ctx: &ExecCtx,
+) -> BoxNode {
+    let mask = held.map(|cols| (0..types.len()).map(|i| cols.contains(&i)).collect());
+    let sorted = sort_presorted_node(input, keys, types, mask, presorted, counted);
+    match counted {
+        Some(k) => {
+            ctx.count(k + 1, |s| s.loops += 1);
+            Box::new(CountedRows { input: sorted, key: k + 1 })
+        }
+        None => sorted,
+    }
+}
+
+/// The key EXPLAIN gives the node it shows for `p`: a scan's own under the projections of its
+/// columns, which it shows as the scan's target list.
+pub(super) fn shown_key(p: &Arc<Plan>) -> usize {
+    let mut q = p;
+    while let Plan::Project { input, .. } = &**q {
+        q = input;
+    }
+    Arc::as_ptr(if matches!(**q, Plan::Scan(_)) { q } else { p }) as usize
+}
+
+/// A node's rows counted for EXPLAIN ANALYZE under `key` as they are read (`sort_presorted`).
+struct CountedRows {
+    input: BoxNode,
+    key: usize,
+}
+
+impl Node for CountedRows {
+    fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        let r = self.input.next(ctx)?;
+        if r.is_some() {
+            ctx.count(self.key, |s| s.rows += 1);
+        }
+        Ok(r)
+    }
+}
+
+fn sort_presorted_node(
+    input: BoxNode,
+    keys: &[SortKey],
+    types: Vec<crate::types::DataType>,
+    mask: Option<Vec<bool>>,
+    presorted: usize,
+    counted: Option<usize>,
+) -> BoxNode {
+    SortNode::boxed(SortNode {
+        presorted,
+        key: counted.unwrap_or(0),
+        input: Some(input),
+        keys: keys.to_vec(),
+        out: Default::default(),
+        types,
+        mask,
+        bound: None,
+        need: None,
+        narrow: None,
+    })
+}
+
 impl SortNode {
     /// The node: an Incremental Sort's own when its input is sorted on its leading keys
     /// already (`IncrSortNode`).
@@ -5106,6 +5206,14 @@ struct UniqueNode {
     norms: Vec<Option<super::agg::KeyNorm>>,
     sorted: Option<BoxNode>,
     prev: Option<Row>,
+    /// The sort EXPLAIN shows below the Unique: None when it shows none (the input is in the
+    /// keys' order), else the keys an Incremental Sort has presorted (0: a Sort); and EXPLAIN
+    /// ANALYZE's key for an Incremental Sort's figures.
+    below: Option<usize>,
+    counted: Option<usize>,
+    /// Right under a LIMIT: an Incremental Sort's runs are read as they are needed (else,
+    /// read to its end, the input is sorted whole, which costs less a row).
+    early: bool,
 }
 
 impl UniqueNode {
@@ -5120,7 +5228,15 @@ impl UniqueNode {
         if types.is_empty() || types.iter().any(|t| *t == crate::types::DataType::Unknown || !equal_is_identical(t)) {
             return Ok(None);
         }
-        let Some(cols) = crate::sql::explain::distinct_order(plan, ctx) else { return Ok(None) };
+        // (Right under a LIMIT whose plan has it so: `pghash::note_limit_distinct`.)
+        let noted = ctx.agg_estimates.borrow().get(&(Arc::as_ptr(plan) as usize)).cloned();
+        let cols = match noted.as_ref().and_then(|e| e.sorted.as_ref()) {
+            Some(s) => s.iter().map(|k| k.0).collect(),
+            None => match crate::sql::explain::distinct_order(plan, ctx) {
+                Some(cols) => cols,
+                None => return Ok(None),
+            },
+        };
         let mut covered = vec![false; types.len()];
         for &c in &cols {
             if let Some(x) = covered.get_mut(c) {
@@ -5139,14 +5255,46 @@ impl UniqueNode {
             .iter()
             .map(|t| matches!(t, crate::types::DataType::Bpchar(_)).then_some(super::agg::KeyNorm::Bpchar(None)))
             .collect();
-        Ok(Some(Box::new(UniqueNode { input: Some(open(input, ctx)?), keys, types, norms, sorted: None, prev: None })))
+        let below = match &noted {
+            Some(e) if e.incr > 0 => Some(e.incr),
+            Some(e) => e.presort.as_ref().map(|_| 0),
+            None => {
+                let e = crate::sql::explain::estimate(plan, ctx);
+                match e.input_type {
+                    "Sort" => Some(0),
+                    "Incremental Sort" => Some(e.input_presorted),
+                    _ => None,
+                }
+            }
+        };
+        let counted = ctx.instrumented().then(|| shown_key(input));
+        let early = noted.as_ref().is_some_and(|e| e.under_limit);
+        Ok(Some(Box::new(UniqueNode { input: Some(open(input, ctx)?), keys, types, norms, sorted: None, prev: None, below, counted, early })))
     }
 }
 
 impl Node for UniqueNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         if let Some(input) = self.input.take() {
-            self.sorted = Some(sort_all(input, &self.keys, std::mem::take(&mut self.types), None, None, ctx)?);
+            // (As PostgreSQL's plan reads it: an input in the keys' order as it comes, one in
+            // the order of the first of them through an Incremental Sort, a run at a time, so
+            // a LIMIT above stops the input early; else sorted whole. Only as far as the input
+            // really comes ordered, `Node::key_order`.)
+            let ordered = input.key_order().map_or(0, |o| {
+                self.keys
+                    .iter()
+                    .zip(&o)
+                    .take_while(|(k, (c, desc, nf))| matches!(k.expr, Expr::Col(i, _) if i == *c) && !*desc && !*nf)
+                    .count()
+            });
+            let types = std::mem::take(&mut self.types);
+            self.sorted = Some(match self.below {
+                None if ordered == self.keys.len() => input,
+                Some(pre) if pre > 0 && pre <= ordered && pre < self.keys.len() && (self.early || self.counted.is_some()) => {
+                    sort_presorted(input, &self.keys, types, None, pre, self.counted, ctx)
+                }
+                _ => sort_all(input, &self.keys, types, None, None, ctx)?,
+            });
         }
         let Some(sorted) = self.sorted.as_mut() else { return Ok(None) };
         while let Some(r) = sorted.next(ctx)? {

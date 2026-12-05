@@ -8462,6 +8462,15 @@ impl Builder<'_, '_> {
                     next = a.alt.take();
                     forms.push(*a);
                 }
+                // (A DISTINCT's other form, a Unique beside the hashed one, is the same plan
+                // node: its counts under ANALYZE are that node's.)
+                if let Some(k) = forms[0].key.filter(|_| matches!(forms[0].node_type, "Aggregate" | "Unique")) {
+                    for f in forms.iter_mut().skip(1) {
+                        if f.key.is_none() && matches!(f.node_type, "Aggregate" | "Unique") {
+                            f.key = Some(k);
+                        }
+                    }
+                }
                 forms.extend(serial);
                 // (A Gather Merge of sorted partial plans: also as create_ordered_paths
                 // costs it for the rows the LIMIT reads.)
@@ -8945,6 +8954,10 @@ impl Builder<'_, '_> {
                                 "Presorted Key",
                                 ord[..common].iter().map(|k| presorted_name(k)).collect(),
                             ));
+                            // (Under ANALYZE: its sorts' figures, and the rows it returned
+                            // counted apart from its input's, `nodes::UniqueNode`.)
+                            sn.details.push(Detail::IncSortInfo);
+                            sn.counted_at = input_node.key.map(|k| k + 1);
                             let pre_cols: Vec<ColInfo> = ord[..common]
                                 .iter()
                                 .filter_map(|k| named.iter().find(|x| x.1 == *k).map(|x| x.0))
@@ -13894,6 +13907,15 @@ impl Builder<'_, '_> {
                     sa.add_qual(label, removed, text.clone(), Some(Removed::Diff(input_key)));
                     sa.key = Some(key);
                 }
+                // (And a grouping's other forms, `ExNode::alt`: a LIMIT above may take one.)
+                if having {
+                    let mut other = c.node.alt.as_deref_mut();
+                    while let Some(a) = other {
+                        a.add_qual(label, removed, text.clone(), Some(Removed::Diff(input_key)));
+                        a.key = Some(key);
+                        other = a.alt.as_deref_mut();
+                    }
+                }
                 c.node
                     .add_qual(label, removed, text, Some(Removed::Diff(input_key)));
                 c.node.key = Some(key);
@@ -13921,6 +13943,14 @@ impl Builder<'_, '_> {
                 if let Some(sa) = &mut c.node.safe_alt {
                     sa.total_cost += sa.rows * qc;
                     sa.rows = costs::clamp_rows(sa.rows * sel);
+                }
+                if having {
+                    let mut other = c.node.alt.as_deref_mut();
+                    while let Some(a) = other {
+                        a.total_cost += a.rows * qc;
+                        a.rows = costs::clamp_rows(a.rows * sel);
+                        other = a.alt.as_deref_mut();
+                    }
                 }
                 // (A relation's distinct counts are no more than its rows.)
                 if scan_like {
@@ -15403,6 +15433,10 @@ impl Builder<'_, '_> {
                     if incremental {
                         sn.details
                             .push(Detail::List("Presorted Key", group_names[..common].to_vec()));
+                        // (Under ANALYZE: its sorts' figures, and the rows it returned counted
+                        // apart from its input's, `AggNode::incr_stream`.)
+                        sn.details.push(Detail::IncSortInfo);
+                        sn.counted_at = input.key.map(|k| k + 1);
                         let pre_cols: Vec<ColInfo> = ord[..common]
                             .iter()
                             .map(|&i| match &groups[i] {
@@ -15581,6 +15615,14 @@ impl Builder<'_, '_> {
         // Or partly in parallel workers (its partial forms count as it).
         if n.key.is_none() {
             n.key = my_key;
+        }
+        // (Its other forms are the same plan node: a LIMIT that takes one shows its counts.)
+        let mut other = n.alt.as_deref_mut();
+        while let Some(a) = other {
+            if a.key.is_none() {
+                a.key = my_key;
+            }
+            other = a.alt.as_deref_mut();
         }
         if sets.is_none()
             && let Some(pi) = part_in
@@ -20315,6 +20357,9 @@ pub struct PlanEstimate {
     pub node_type: &'static str,
     /// An Incremental Sort on top: its presorted keys.
     pub presorted: usize,
+    /// The top node's first child is an Incremental Sort: its presorted keys (a grouping's
+    /// input sorted within the runs of a path's order).
+    pub input_presorted: usize,
     /// Per output column: its width, the base column it is, a known distinct count.
     pub cols: Vec<(u32, Option<costs::VarRef>, Option<f64>)>,
     /// Its disabled nodes (add_path compares them before costs).
@@ -20322,6 +20367,8 @@ pub struct PlanEstimate {
     /// The top node has other paths beside it (`ExNode::alt`: a grouping's sorted form, a
     /// relation's paths in other orders).
     pub has_alt: bool,
+    /// A Unique on top: the columns its input comes sorted on (`ExNode::unique_keys`).
+    pub unique_keys: Option<Vec<usize>>,
 }
 
 /// cost_subplan for the sub-selects in `exprs`: (startup, per evaluation). A hashed one
@@ -21580,7 +21627,29 @@ fn estimate_in(plan: &Arc<Plan>, ctx: &ExecCtx, sublevel: bool, parallel: bool) 
         b.outer_depth = vec![usize::MAX; 16];
     }
     let n = b.level(plan);
-    let width_of = super::binder::plan_width(plan);
+    plan_estimate(n, super::binder::plan_width(plan))
+}
+
+/// The grouping or DISTINCT right under the LIMIT `limit` (a plan node; through projections
+/// and the grouping's HAVING) as the LIMIT's plan has it: its cheapest-to-start form
+/// (`ExNode::alt`) when the LIMIT's fraction of it costs less than its cheapest form's. None:
+/// none shown there.
+pub fn grouping_under_limit(limit: &Arc<Plan>, ctx: &ExecCtx) -> Option<PlanEstimate> {
+    let o = estimate_options();
+    let mut b = estimate_builder(limit, ctx, &o);
+    let mut n = b.level(limit);
+    if n.node_type != "Limit" || n.children.is_empty() {
+        return None;
+    }
+    let child = n.children.swap_remove(0);
+    matches!(child.node_type, "Aggregate" | "Group" | "Unique").then(|| {
+        let w = child.cols.len();
+        plan_estimate(child, w)
+    })
+}
+
+/// `PlanEstimate` of the EXPLAIN node `n`, of `width_of` columns.
+fn plan_estimate(n: ExNode, width_of: usize) -> PlanEstimate {
     let cols = if n.cols.len() == width_of {
         n.cols
             .iter()
@@ -21607,8 +21676,20 @@ fn estimate_in(plan: &Arc<Plan>, ctx: &ExecCtx, sublevel: bool, parallel: bool) 
         group_sort: (n.strategy == Some("Sorted") || n.node_type == "Group").then(|| group_sort_of(&n.details)),
         node_type: n.node_type,
         presorted,
+        input_presorted: n
+            .children
+            .first()
+            .filter(|c| c.node_type == "Incremental Sort")
+            .and_then(|c| {
+                c.details.iter().find_map(|d| match d {
+                    Detail::List("Presorted Key", v) => Some(v.len()),
+                    _ => None,
+                })
+            })
+            .unwrap_or(0),
         disabled: parallel::disabled_nodes(&n),
         has_alt: n.alt.is_some(),
+        unique_keys: n.unique_keys.clone(),
         cols,
     }
 }
