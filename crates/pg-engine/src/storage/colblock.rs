@@ -337,18 +337,38 @@ fn fixed_width(t: u8) -> Option<u8> {
 /// last 8 (fewer: zeros), mixed (`encode_in`'s dictionary: unequal words, unequal strings).
 #[inline(always)]
 fn str_key(b: &[u8]) -> u64 {
-    let w = |s: &[u8]| {
-        let mut x = [0u8; 8];
-        x[..s.len()].copy_from_slice(s);
-        u64::from_le_bytes(x)
-    };
     let n = b.len();
-    let (head, tail) = (w(&b[..n.min(8)]), w(&b[n.saturating_sub(8)..]));
+    // (Two loads of 8 bytes, or the bytes of a shorter one a byte at a time: no copy call.)
+    let (head, tail) = match n {
+        8.. => (word_at(b, 0), word_at(b, n - 8)),
+        _ => {
+            let x = le_bytes(b);
+            (x, x)
+        }
+    };
     (head ^ tail.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ n as u64
+}
+
+/// The 8 bytes of `b` from `at` (`at + 8 <= b.len()`), little-endian.
+#[inline(always)]
+fn word_at(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
+}
+
+/// Up to 8 bytes, little-endian, the rest zero.
+#[inline(always)]
+fn le_bytes(s: &[u8]) -> u64 {
+    s.iter().take(8).enumerate().fold(0, |x, (i, &c)| x | (c as u64) << (8 * i))
 }
 
 /// A string value's bytes when it is `tag`, its length as `put_varint` writes it, then them.
 fn str_body(v: &[u8]) -> Option<&[u8]> {
+    // (A length under 128: its one byte, and the body the rest.)
+    if let Some(&l) = v.get(1)
+        && l < 0x80
+    {
+        return (v.len() == 2 + l as usize).then(|| &v[2..]);
+    }
     let mut p = 1;
     let n = get_varint(v, &mut p).ok()? as usize;
     (p == 1 + varint_len(n as u64) && p + n == v.len()).then(|| &v[p..])
@@ -366,9 +386,14 @@ fn num_parts(v: &[u8]) -> Option<(u32, i64, usize)> {
     if !(1..=8).contains(&n) || p + n != v.len() {
         return None;
     }
-    let mut w = [if v[p + n - 1] & 0x80 != 0 { 0xFF } else { 0 }; 8];
-    w[..n].copy_from_slice(&v[p..p + n]);
-    let x = i64::from_le_bytes(w);
+    // (Its `n` bytes, the value's last, sign-extended: one load of the value's last 8 bytes
+    // where it has them, no copy call.)
+    let raw = match v.len() {
+        8.. => word_at(v, v.len() - 8) >> (8 * (8 - n)),
+        _ => le_bytes(&v[p..]),
+    };
+    let sh = 64 - 8 * n as u32;
+    let x = ((raw << sh) as i64) >> sh;
     // (The shortest form, as the row encoder writes it: else the row wouldn't come back. Its
     // length from the bits the value needs with its sign, `decint::i128_signed_le`'s.)
     let bits = 65 - if x < 0 { (!x).leading_zeros() } else { x.leading_zeros() } as usize;
