@@ -1743,7 +1743,7 @@ async fn land_files(a: &App, r: &RepoRow, files: Value) -> code_store::Changeset
 async fn check_change_head(a: &App, r: &RepoRow, runner: &QueueRunner, c: &Change) {
     let settings = a.code.settings(r).await;
     let cs = a.code.store.resolve(&r.id, &c.head).unwrap().unwrap();
-    let job = code_control::ci::Job { repo: r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: c.trusted, change: Some(c), base: None, only: None };
+    let job = code_control::ci::Job { repo: r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: c.trusted, change: Some(c), base: None, only: None, fresh: false };
     let report = |k: &Check| {
         a.code.put_check(c, Some(&c.head), k).unwrap();
     };

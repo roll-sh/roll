@@ -2336,7 +2336,7 @@ async fn a_failed_check_gets_a_models_diagnosis() {
     let r = t.a.code.find_repo("acme", "api").unwrap();
     let cs = t.a.code.store.resolve(&r.id, &c.head).unwrap().unwrap();
     let settings = t.a.code.settings(&r).await;
-    let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None };
+    let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, fresh: false };
     let report = |k: &code_control::model::Check| {
         t.a.code.put_check(&c, Some(&c.head), k).unwrap();
     };

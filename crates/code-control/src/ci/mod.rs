@@ -84,6 +84,9 @@ pub struct Job<'a> {
     pub base: Option<ChangesetId>,
     /// Only these checks (the merge queue's); planned checks outside it are dropped.
     pub only: Option<&'a BTreeSet<String>>,
+    /// Run every check, taking no substitute (no skip, reuse, tested tree or deferral): the
+    /// merge queue asking whether a check runs on the default branch at all, now.
+    pub fresh: bool,
 }
 
 /// One check, decided.
@@ -410,7 +413,12 @@ impl Code {
             let tables = checks.iter().map(|(n, t)| (n.clone(), canonical(&serde_json::to_value(t).unwrap_or(Value::Null)))).collect();
             let ctx = self.ci_context(job, tables);
             for name in checks.keys().filter(|n| job.only.is_none_or(|o| o.contains(*n))) {
-                decided.insert(name.clone(), self.decide(job, &ctx, name));
+                let d = if job.fresh {
+                    Decided { check: queued(name, decision(DecisionKind::Run, format!("runs: does it run on {} at all?", job.repo.default_branch))), key: None, rank: 0.0 }
+                } else {
+                    self.decide(job, &ctx, name)
+                };
+                decided.insert(name.clone(), d);
             }
             if job.stage == Stage::Change {
                 prefixes = history::prefixes_of(ctx.touched.as_deref().unwrap_or_default());

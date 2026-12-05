@@ -1077,12 +1077,16 @@ impl Code {
         Ok(true)
     }
 
-    /// Whether `check` actually runs on `base` (it ran there, passing or failing: not roll's
-    /// failure, not one its table makes impossible, not a timeout).
+    /// Whether `check` runs on `base` now: run there afresh (an earlier pass, a skip or a
+    /// reuse proves nothing about now), it ran to an end, passing or failing (not roll's failure,
+    /// not one its table makes impossible, not the queue's timeout).
     async fn runs_on(&self, r: &RepoRow, settings: &Settings, base: &ChangesetId, check: &str) -> anyhow::Result<bool> {
+        let Some(runner) = self.runner.read().clone() else { return Ok(false) };
         let only: BTreeSet<String> = [check.to_string()].into();
-        let b = self.test_at(r, settings, base, Some(&only), None, Under::main()).await?;
-        Ok(b.checks.iter().any(|k| k.name == check && k.ran() && !k.decision.as_ref().is_some_and(|d| d.unrunnable)))
+        let job = Job { repo: r, settings, stage: Stage::Main, cs: *base, trusted: true, change: None, base: None, only: Some(&only), fresh: true };
+        let timeout = Duration::from_secs(settings.queue.timeout_s);
+        let Ok(checks) = tokio::time::timeout(timeout, self.ci_check(&job, &*runner, &|| true, &|_| {})).await else { return Ok(false) };
+        Ok(checks.unwrap_or_default().iter().any(|k| k.name == check && k.ran() && !k.decision.as_ref().is_some_and(|d| d.unrunnable)))
     }
 
     /// A batch ended (it landed, a change was ejected, or nothing waits any more): whatever roll
@@ -1269,7 +1273,7 @@ impl Code {
                 absent.push(k);
             }
         }
-        let job = Job { repo: r, settings, stage: under.stage, cs: *cs, trusted: under.trusted, change: None, base: under.base, only: run_only.as_ref() };
+        let job = Job { repo: r, settings, stage: under.stage, cs: *cs, trusted: under.trusted, change: None, base: under.base, only: run_only.as_ref(), fresh: false };
         let timeout = Duration::from_secs(settings.queue.timeout_s);
         let mut incomplete = false;
         let mut checks = match tokio::time::timeout(timeout, self.ci_check(&job, &*runner, &|| true, &report)).await {
