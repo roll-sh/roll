@@ -35,19 +35,61 @@ pub fn said_by_roll(body: &str) -> bool {
 }
 
 /// Every `@mention` in `text` broken (a zero-width space after the `@`), for text that isn't a
-/// person's own words in roll: a model's output, a path, a title, a fork's content.
+/// person's own words in roll: a model's output, a path, a title, a fork's content. Code (fenced
+/// blocks, inline spans) mentions nobody on any host and is left as it is, so a command quoted
+/// there can still be copied.
 pub fn quiet(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
+    let mut fence: Option<(char, usize)> = None;
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let rest = line.trim_start_matches(' ');
+        if line.len() - rest.len() <= 3 && let Some(f) = fence_of(rest) {
+            match fence {
+                None => fence = Some(f),
+                Some((ch, n)) if f.0 == ch && f.1 >= n => fence = None,
+                Some(_) => {}
+            }
+            out.push_str(line);
+            continue;
+        }
+        if fence.is_some() {
+            out.push_str(line);
+            continue;
+        }
+        quiet_line(line, &mut out);
+    }
+    out
+}
+
+/// One line's mentions broken, its inline code spans (a run of backticks to the next run as long)
+/// left as they are.
+fn quiet_line(line: &str, out: &mut String) {
     let mut prev: Option<char> = None;
-    let mut it = text.chars().peekable();
-    while let Some(c) = it.next() {
+    let mut i = 0;
+    while i < line.len() {
+        let c = line[i..].chars().next().unwrap_or_default();
+        if c == '`' {
+            let n = line[i..].chars().take_while(|c| *c == '`').count();
+            let ticks = "`".repeat(n);
+            let after = i + n;
+            let close = line[after..].match_indices(ticks.as_str()).map(|(at, _)| after + at).find(|at| !line[at + n..].starts_with('`') && !line[..*at].ends_with('`'));
+            let end = close.map_or(after, |at| at + n);
+            out.push_str(&line[i..end]);
+            i = end;
+            prev = Some('`');
+            continue;
+        }
         out.push(c);
-        if c == '@' && !prev.is_some_and(|p| p.is_alphanumeric() || p == '_' || p == '.') && it.peek().is_some_and(|n| n.is_alphanumeric() || matches!(n, '_' | '{' | '[' | '<')) {
+        let next = line[i + c.len_utf8()..].chars().next();
+        if c == '@' && !prev.is_some_and(|p| p.is_alphanumeric() || p == '_' || p == '.') && next.is_some_and(|n| n.is_alphanumeric() || matches!(n, '_' | '{' | '[' | '<')) {
             out.push(ZWSP);
         }
         prev = Some(c);
+        i += c.len_utf8();
     }
-    out
 }
 
 /// `body` as roll posts it on a `kind` host: escaped as that host needs, group mentions broken,
@@ -170,6 +212,9 @@ mod tests {
         assert!(out.contains("closes \\#12 and acme/app\\#3, not \\#4"), "{out}");
         assert!(!prepare(HostKind::GitLab, "#12").contains('\\'), "GitLab's comments close nothing");
         assert_eq!(quiet("ping @ada and {@bob}, mail ada@example.com"), "ping @\u{200b}ada and {@\u{200b}bob}, mail ada@example.com");
+        // Code mentions nobody: a quoted command stays one to copy.
+        assert_eq!(quiet("say `@roll resume` or ``@x`` to @ada\n```\n@all\n```"), "say `@roll resume` or ``@x`` to @\u{200b}ada\n```\n@all\n```");
+        assert_eq!(quiet("an open ` then @ada"), "an open ` then @\u{200b}ada");
     }
 
     #[test]

@@ -1289,13 +1289,16 @@ async fn gitlab_merge_requests(git: String) -> (String, Arc<std::sync::Mutex<Vec
     let pass = move |method: axum::http::Method, uri: axum::http::Uri, headers: axum::http::HeaderMap, body: axum::body::Bytes| {
         let (http, git) = (http.clone(), git.clone());
         async move {
+            // Hop-by-hop headers and the body's framing stay with each connection.
+            use axum::http::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING};
+            let own = |k: &axum::http::HeaderName| [HOST, CONNECTION, CONTENT_LENGTH, TRANSFER_ENCODING, ACCEPT_ENCODING].contains(k);
             let mut req = http.request(method, format!("{git}{}", uri.path_and_query().map_or("", |p| p.as_str()))).body(body);
-            for (k, v) in headers.iter().filter(|(k, _)| *k != axum::http::header::HOST) {
+            for (k, v) in headers.iter().filter(|(k, _)| !own(k)) {
                 req = req.header(k, v);
             }
             let res = req.send().await.unwrap();
             let mut out = axum::http::Response::builder().status(res.status());
-            for (k, v) in res.headers() {
+            for (k, v) in res.headers().iter().filter(|(k, _)| !own(k)) {
                 out = out.header(k, v);
             }
             out.body(axum::body::Body::from(res.bytes().await.unwrap())).unwrap()

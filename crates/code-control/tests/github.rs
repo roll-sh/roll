@@ -1370,7 +1370,7 @@ async fn roll_commands_from_github_comments() {
     let backend = Arc::new(Accepted::default());
     a.code.set_preview_backend(backend.clone());
     hook(&a, "issue_comment", "ic-p1", &convo("created", 920, "octo", "@roll preview keep 48", &issue), SECRET).await;
-    until("the preview answer", || async { pr_comments(&g.mock).iter().any(|b| b == "Done: Keep(48).") }).await;
+    until("the preview answer", || async { pr_comments(&g.mock).iter().any(|b| b.starts_with("Done: Keep(48).") && code_forge::body::said_by_roll(b)) }).await;
     assert_eq!(backend.0.lock().clone(), vec![(id.clone(), "@octo".to_string(), "Keep(48)".to_string())]);
     hook(&a, "issue_comment", "ic-p2", &convo("created", 921, "viewer", "@roll preview reset", &issue), SECRET).await;
     hook(&a, "issue_comment", "ic-p3", &convo("created", 922, "octo", "@roll preview dance", &issue), SECRET).await;
