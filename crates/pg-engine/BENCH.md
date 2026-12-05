@@ -3298,6 +3298,71 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A grouping over a scan runs as its plan reads it: the plain dist pair (2026-12-05, agent 361)
+
+HANDOFF "A grouping or DISTINCT over a scan runs as its plan reads it" has what changed. Plain dist builds
+(`tools/dist.sh`): **b9** = cand/a361-9 (`909e92e8d0`: origin's code as it landed), **n11** = cand/a361-10's code on
+it (`59b935a58f`). PostgreSQL 18.6 is `a361-pg` with the same table and statistics.
+
+### User instructions a statement (M; `pinstr.sh`: `perf stat -e instructions:u` of the server over 40 runs after a warm-up pass)
+
+`a361_b`: 20,000 rows, `a` of 2,000 values with an index, `d` of 5,000, 10,000 `(d, a)` groups.
+
+| statement | b9 | n11 | change | PostgreSQL 18.6 |
+|---|---|---|---|---|
+| `SELECT d, a, count(*) FROM a361_b GROUP BY d, a LIMIT 5`, work_mem 64 kB | 154.73 | 0.99 | -99.4% | 0.56 |
+| the same at the default work_mem | 148.64 | 1.16 | -99.2% | 0.56 |
+| `SELECT DISTINCT d, a FROM a361_b LIMIT 5`, work_mem 64 kB | 173.98 | 0.81 | -99.5% | 0.52 |
+| `SELECT count(*) FROM (SELECT d, a, count(*) ... GROUP BY d, a) s`, work_mem 64 kB | 152.39 | 151.12 | -0.8% | 89.36 |
+
+(A first build of the change, n10, streamed the last one over the Incremental Sort too: 187.85 M, +23%. n11
+streams only under a LIMIT or EXPLAIN ANALYZE.) Planning time, n11 as b9: four 1.74, chain9 7.74, chain12 22.53,
+star10 737.16, star8 76.28, snow7 3.84, geqo12 151.06 M an EXPLAIN. The 104 EXPLAINs of "The join search
+PostgreSQL 18.6 makes" on n11: all PostgreSQL's.
+
+### TPC-H SF1, the 22 (lane C, two passes each, b9 / n11 / n11 / b9; hashes equal in every pass)
+
+EXPLAIN of the 22 with costs shown, b9 against n11 on one copy of the data: all 582 lines the same.
+
+| | b9 -> n11, G user instructions | passes |
+|---|---|---|
+| q01 | 6.1021 -> 6.1021 (+0.00%) | 2 / 2 |
+| q02 | 1.6169 -> 1.6165 (-0.02%) | 2 / 2 |
+| q03 | 3.4555 -> 3.4547 (-0.02%) | 2 / 2 |
+| q04 | 0.9518 -> 0.9511 (-0.07%) | 2 / 2 |
+| q05 | 1.8161 -> 1.8165 (+0.02%) | 2 / 2 |
+| q06 | 2.7261 -> 2.7261 (+0.00%) | 2 / 2 |
+| q07 | 2.2595 -> 2.2591 (-0.02%) | 2 / 2 |
+| q08 | 1.0482 -> 1.0479 (-0.03%) | 2 / 2 |
+| q09 | 7.1280 -> 7.1278 (-0.00%) | 2 / 2 |
+| q10 | 4.3575 -> 4.3595 (+0.05%) | 2 / 2 |
+| q11 | 0.5828 -> 0.5828 (+0.01%) | 2 / 2 |
+| q12 | 5.7105 -> 5.7100 (-0.01%) | 2 / 2 |
+| q13 | 3.7926 -> 3.8082 (+0.41%) | 2 / 2 |
+| q14 | 1.3202 -> 1.3198 (-0.03%) | 2 / 2 |
+| q15 | 1.0677 -> 1.0677 (-0.00%) | 2 / 2 |
+| q16 | 1.9835 -> 1.9830 (-0.02%) | 2 / 2 |
+| q17 | 1.3252 -> 1.3252 (-0.01%) | 2 / 2 |
+| q18 | 14.1907 -> 14.1980 (+0.05%) | 2 / 2 |
+| q19 | 0.3711 -> 0.3711 (-0.01%) | 2 / 2 |
+| q20 | 0.5789 -> 0.5792 (+0.04%) | 2 / 2 |
+| q21 | 4.8402 -> 4.8330 (-0.15%) | 2 / 2 |
+| q22 | 0.4602 -> 0.4601 (-0.03%) | 2 / 2 |
+| sum | 67.685 -> 67.699 (+0.02%) | |
+
+Foreign cores on the servers' CPUs per pass: b9 2.99, n11 3.00, n11 2.64, b9 1.95 (over the 1.0 limit: the
+instructions only). Peak anon + shmem (MB): b9 1603.5, n11 1600.2, n11 1595.3, b9 1611.2.
+
+### Point select (`oltp.sh` S8: pgbench -S, scale 32, 8 clients, prepared; lane A; user instructions a read)
+
+| pair | first arm | second arm |
+|---|---|---|
+| 1 | b9: 40,531 (27,041 tps, 2.52 foreign) | n11: 40,143 (28,167 tps, 2.53 foreign) |
+| 2 | n11: 38,047 (32,146 tps, 2.36 foreign) | b9: 39,991 (41,989 tps, 1.91 foreign) |
+
+No cell is under the 1.0 foreign core limit, so none counts for throughput; by instructions the arms are level
+(the means 40,261 and 39,095, -2.9%, inside what the cell's idle read gives one arm).
+
 ## A grouping's scan in the order of some of its keys: the plain dist pair (2026-12-05, agent 361)
 
 HANDOFF "A grouping's scan in the order of some of its keys, a right anti hash join's removed rows, a merge join
