@@ -103,9 +103,10 @@ export function ConnectorsTab({ cluster, onOpenConsole }: { cluster: SearchClust
   };
   const syncNow = (c: Connector) => act(c.id, () => esJson(cluster.id, "POST", "/_connector/_sync_job", { id: c.id, job_type: "full", trigger_method: "on_demand" }));
   const cancel = (j: SyncJob) => act(j.connector.id, () => esJson(cluster.id, "PUT", `/_connector/_sync_job/${encodeURIComponent(j.id)}/_cancel`));
-  const createButton = (
-    <button onClick={() => onOpenConsole(CREATE_EXAMPLE)} className={btn}>
-      <Plus className="size-3.5" /> New connector
+  // In the panel's header the labels give way to their icons on a phone, beside the title.
+  const createButton = (compact: boolean) => (
+    <button onClick={() => onOpenConsole(CREATE_EXAMPLE)} className={`${btn} shrink-0`} title="New connector">
+      <Plus className="size-3.5" /> <span className={compact ? "max-sm:sr-only" : ""}>New connector</span>
     </button>
   );
 
@@ -128,10 +129,10 @@ export function ConnectorsTab({ cluster, onOpenConsole }: { cluster: SearchClust
           rows &&
           rows.length > 0 && (
             <div className="flex gap-2">
-              <button onClick={() => setCrawling((x) => !x)} className={btn}>
-                <Globe className="size-3.5" /> Crawl a site
+              <button onClick={() => setCrawling((x) => !x)} className={`${btn} shrink-0`} title="Crawl a site">
+                <Globe className="size-3.5" /> <span className="max-sm:sr-only">Crawl a site</span>
               </button>
-              {createButton}
+              {createButton(true)}
             </div>
           )
         }
@@ -142,7 +143,7 @@ export function ConnectorsTab({ cluster, onOpenConsole }: { cluster: SearchClust
           <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading connectors…" /></div>
         ) : rows.length === 0 ? (
           <>
-            <Empty title="Crawl a site" action={createButton}>
+            <Empty title="Crawl a site" action={createButton(false)}>
               Point roll at a site: it reads robots.txt and the sitemaps, crawls the pages and keeps an index of them in step. Test a URL
               first to see what would be indexed. A connector can also keep an index in step with a PostgreSQL database or an S3 bucket
               (<span className="font-mono text-fg">postgresql</span>, <span className="font-mono text-fg">s3</span>).
