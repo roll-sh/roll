@@ -204,7 +204,7 @@ owner (with its tokens) go with it, and its name is free again.
 
 ## The billing seam
 
-Billing isn't built. What it will key on:
+Billing is docs/billing.md (`crates/roll-billing`). What it keys on:
 
 - **An account** is `(kind, id)`: `("org", "org_…")` for an org, `("person", "usr_…")` for a
   person's own namespace, their "personal org". The operator's namespace is roll's own.
@@ -212,8 +212,8 @@ Billing isn't built. What it will key on:
   (`Namespace::Person`, `Namespace::Org`, `Namespace::Operator`), and `Org::kind` says `org`.
 - A repo's account is its roll code owner's: kind `org` maps to the org that has that
   `code_owner`, kind `user` to the person whose `code_owner` it is.
-- roll code's per-owner billing (`/v1/code/owners/{owner}/billing`) stays as it is; a billing crate
-  will move it onto the account.
+- roll code's per-owner billing (`/v1/code/owners/{owner}/billing`) stays as it is; roll-billing
+  will move it onto the account (docs/billing.md, "Products that plug in next").
 
 ## API
 
@@ -292,7 +292,7 @@ roll code keeps an owner's old names in `owner_redirects(name_lower, owner_id)`.
 - **Teams**: groups of an org's members with roles on its repos and projects (members-v1-1.md's
   groups are the model).
 - **SSO and SCIM for an org**: roll accounts' SSO connections are server-wide today.
-- **Billing**: the seam above; plans, seats and invoices are a billing crate's.
+- **Billing**: plans and invoices are docs/billing.md; seats aren't planned.
 - **Outside collaborators** on one repo, and members' per-repo permissions.
 - A base permission lowered doesn't end secrets leases at once (a removal does, through `org.lost`);
   the next request already sees the lower role.

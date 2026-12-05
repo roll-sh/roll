@@ -325,6 +325,10 @@ pub enum Error {
     /// while saving): a 503 to retry.
     #[error("{0}")]
     Unavailable(String),
+    /// A plan limit refused it (roll billing's spend cap: a 402, `code: spend_cap_reached`; a
+    /// machines quota: 429 or 403), with the limit for the canvas to name and link to billing.
+    #[error("{}", .0.describe())]
+    PlanLimited(Box<agents::sandbox::PlanLimit>),
     #[error(transparent)]
     Internal(anyhow::Error),
 }
@@ -411,6 +415,20 @@ impl IntoResponse for Error {
                 tracing::warn!(error = %self, "code request: database unavailable");
                 let mut r = (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": self.to_string() }))).into_response();
                 r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                return r;
+            }
+            Error::PlanLimited(l) => {
+                let status = match l.code.as_str() {
+                    "spend_cap_reached" => StatusCode::PAYMENT_REQUIRED,
+                    _ if l.transient() => StatusCode::TOO_MANY_REQUESTS,
+                    _ => StatusCode::FORBIDDEN,
+                };
+                let mut r = (status, Json(json!({ "error": self.to_string(), "code": l.code, "plan_limit": l }))).into_response();
+                if let Some(s) = l.retry_after.filter(|_| l.transient())
+                    && let Ok(v) = HeaderValue::from_str(&s.to_string())
+                {
+                    r.headers_mut().insert(header::RETRY_AFTER, v);
+                }
                 return r;
             }
             Error::Internal(e) => {

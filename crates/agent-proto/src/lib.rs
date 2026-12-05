@@ -2829,6 +2829,9 @@ pub struct Machine {
 pub struct SandboxInfo {
     pub backend: String,
     pub size: String,
+    /// What its size runs as (`shared` for a sandbox from before tiers).
+    #[serde(default)]
+    pub tier: SandboxTier,
     pub status: SandboxStatus,
     /// What an hour of it costs and what that's made of. Unset until the server has priced it
     /// (a sandbox from before prices followed the provider, for one look).
@@ -2860,6 +2863,27 @@ pub struct HourlyPrice {
     pub cost_usd: f64,
     /// What it's charged: the cost plus the markup.
     pub price_usd: f64,
+}
+
+/// What a sandbox size runs as (docs/code/agents.md, "Sandboxes"). Every backend runs `shared`;
+/// only the `machines` backend (roll's own fleet) runs `vm`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxTier {
+    /// A container (gVisor on roll's fleet) on a shared kernel.
+    #[default]
+    Shared,
+    /// A microVM with its own kernel: Docker runs in it natively.
+    Vm,
+}
+
+impl SandboxTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SandboxTier::Shared => "shared",
+            SandboxTier::Vm => "vm",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

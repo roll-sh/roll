@@ -101,6 +101,13 @@ pub const RULES: &[Rule] = &[
     // person's org role decides each route (roll-access's rows). Their invites are their session's.
     Rule { route: "/v1/orgs", access: Access::User("orgs: a person's own, each route as their org role allows") },
     Rule { route: "/v1/org-invites", access: Access::User("org invites: a signed-in person's own, answered with their session") },
+    // Billing (docs/billing.md): an org's is under `/v1/orgs/{org}/billing`, decided by the
+    // person's org role; a person's own account is theirs; every account is the operator's
+    // (`/v1/billing/accounts`, no rule). Plans and list prices are public, and Stripe's webhook
+    // carries its own signature.
+    Rule { route: "/v1/billing/me", access: Access::User("billing: a signed-in person's own account (their personal org)") },
+    Rule { route: "/v1/billing/plans", access: Access::Public("billing: roll's plans and list prices") },
+    Rule { route: "/v1/billing/stripe/webhook", access: Access::Public("Stripe's webhook: its signature (ROLL_STRIPE_WEBHOOK_SECRET, 5 minutes' tolerance) is the credential") },
     Rule { route: "/v1/previews", access: Access::User("previews: the projects a person is a member of, each route as their role there allows (docs/members.md)") },
     // roll search's control plane: the operator and every signed-in person, each reaching their own
     // clusters and their projects' as their role there allows (docs/members.md); anything else

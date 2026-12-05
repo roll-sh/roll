@@ -1,0 +1,238 @@
+//! Plans (docs/billing.md, "Plans"): a monthly price that comes back as included usage, and the
+//! limits roll's machines hold the account to. The defaults are here; `ROLL_BILLING_PLANS` (a JSON
+//! file of [`Plan`]s) replaces them.
+
+use crate::money::{NANOS_PER_USD, Nanos};
+use serde::{Deserialize, Serialize};
+
+/// The largest machine of a tier (machines' `MaxSize`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaxSize {
+    pub vcpus: u32,
+    pub memory_gb: u64,
+}
+
+/// An account's limits on roll's machines, as `PUT /v1/accounts/{account}/quotas` takes them
+/// (machines' `Quotas`): unset is unlimited, and a PUT replaces the whole set.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Quotas {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awake: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machines: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_memory_gb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tiers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_shared: Option<MaxSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_vm: Option<MaxSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_disk_gb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creates_per_minute: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creates_per_day: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_sleep_secs: Option<u64>,
+}
+
+/// A VM this large (memory, GB) or larger needs a paid invoice or the operator's approval.
+pub const BIG_VM_GB: u64 = 64;
+/// What an account that hasn't earned big VMs may have instead.
+pub const UNEARNED_VM_GB: u64 = 32;
+
+impl Quotas {
+    /// These quotas for an account that hasn't earned big VMs: its largest VM held under
+    /// [`BIG_VM_GB`].
+    pub fn without_big_vms(mut self) -> Quotas {
+        if let Some(m) = &mut self.max_vm
+            && m.memory_gb >= BIG_VM_GB
+        {
+            m.memory_gb = UNEARNED_VM_GB;
+        }
+        if self.max_vm.is_none()
+            && self
+                .tiers
+                .as_ref()
+                .is_none_or(|t| t.iter().any(|t| t == "vm"))
+        {
+            // Unlimited VMs (a custom plan): held under the line all the same.
+            self.max_vm = Some(MaxSize {
+                vcpus: 16,
+                memory_gb: UNEARNED_VM_GB,
+            });
+        }
+        self
+    }
+}
+
+/// What a plan's spend cap is when the account sets none.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CapDefault {
+    /// Overage up to twice the plan's price.
+    TwicePrice,
+    /// No overage: the account stops at its included usage (`free`), and can't set a cap.
+    Included,
+    /// No cap unless one is set (`enterprise`: a contract).
+    None,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Plan {
+    /// `free`, `pro`, `team`, `scale`, `enterprise`.
+    pub id: String,
+    pub name: String,
+    /// Per month, in nano-dollars.
+    pub price_nanos: Nanos,
+    /// Usage at list prices included each month.
+    pub included_nanos: Nanos,
+    pub cap: CapDefault,
+    /// Bought through Stripe Checkout (`ROLL_STRIPE_PRICE_<ID>`); the rest are the operator's to set.
+    pub checkout: bool,
+    pub quotas: Quotas,
+}
+
+#[derive(Clone, Debug)]
+pub struct Plans(pub Vec<Plan>);
+
+fn usd(d: i64) -> Nanos {
+    d * NANOS_PER_USD
+}
+
+/// Free's included usage: 20 awake hours of a shared 2 vCPU / 4 GB machine with its 8 GB disk
+/// ($5.00 a 730-hour month), rounded once.
+pub const FREE_INCLUDED: Nanos = 136_986_301;
+
+fn quotas(
+    awake: u32,
+    machines: u32,
+    per_min: u32,
+    per_day: u32,
+    shared: (u32, u64),
+    vm: Option<(u32, u64)>,
+    vm_memory_gb: u64,
+) -> Quotas {
+    Quotas {
+        awake: Some(awake),
+        machines: Some(machines),
+        vm_memory_gb: Some(vm_memory_gb),
+        tiers: Some(if vm.is_some() {
+            vec!["shared".into(), "vm".into()]
+        } else {
+            vec!["shared".into()]
+        }),
+        max_shared: Some(MaxSize {
+            vcpus: shared.0,
+            memory_gb: shared.1,
+        }),
+        max_vm: vm.map(|(vcpus, memory_gb)| MaxSize { vcpus, memory_gb }),
+        max_disk_gb: None,
+        creates_per_minute: Some(per_min),
+        creates_per_day: Some(per_day),
+        idle_sleep_secs: None,
+    }
+}
+
+impl Default for Plans {
+    fn default() -> Plans {
+        let plan = |id: &str,
+                    name: &str,
+                    price: Nanos,
+                    included: Nanos,
+                    cap: CapDefault,
+                    checkout: bool,
+                    quotas: Quotas| Plan {
+            id: id.into(),
+            name: name.into(),
+            price_nanos: price,
+            included_nanos: included,
+            cap,
+            checkout,
+            quotas,
+        };
+        // Free's idle machines sleep after five minutes.
+        let free = Quotas {
+            idle_sleep_secs: Some(300),
+            ..quotas(1, 2, 2, 20, (2, 4), None, 0)
+        };
+        Plans(vec![
+            plan(
+                "free",
+                "Free",
+                0,
+                FREE_INCLUDED,
+                CapDefault::Included,
+                false,
+                free,
+            ),
+            plan(
+                "pro",
+                "Pro",
+                usd(20),
+                usd(20),
+                CapDefault::TwicePrice,
+                true,
+                quotas(25, 100, 10, 500, (4, 16), Some((4, 8)), 32),
+            ),
+            plan(
+                "team",
+                "Team",
+                usd(100),
+                usd(100),
+                CapDefault::TwicePrice,
+                true,
+                quotas(150, 1_000, 30, 3_000, (8, 32), Some((16, 64)), 512),
+            ),
+            plan(
+                "scale",
+                "Scale",
+                usd(500),
+                usd(500),
+                CapDefault::TwicePrice,
+                true,
+                quotas(750, 10_000, 100, 20_000, (8, 32), Some((32, 128)), 2_048),
+            ),
+            // Per contract: the operator sets its price, included usage and quotas per account.
+            plan(
+                "enterprise",
+                "Enterprise",
+                0,
+                0,
+                CapDefault::None,
+                false,
+                Quotas::default(),
+            ),
+        ])
+    }
+}
+
+impl Plans {
+    pub fn get(&self, id: &str) -> Option<&Plan> {
+        self.0.iter().find(|p| p.id == id)
+    }
+
+    /// The plan an account without one is on.
+    pub fn free(&self) -> &Plan {
+        self.get("free").unwrap_or(&self.0[0])
+    }
+
+    /// From `ROLL_BILLING_PLANS`' JSON: a list of plans, which must include `free`.
+    pub fn from_json(text: &str) -> Result<Plans, String> {
+        let list: Vec<Plan> =
+            serde_json::from_str(text).map_err(|e| format!("ROLL_BILLING_PLANS: {e}"))?;
+        if !list.iter().any(|p| p.id == "free") {
+            return Err("ROLL_BILLING_PLANS has no `free` plan".into());
+        }
+        if list
+            .iter()
+            .any(|p| p.price_nanos < 0 || p.included_nanos < 0)
+        {
+            return Err("ROLL_BILLING_PLANS: a price or included amount is negative".into());
+        }
+        Ok(Plans(list))
+    }
+}
