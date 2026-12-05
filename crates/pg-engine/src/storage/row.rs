@@ -364,6 +364,12 @@ fn take_bytes<'a>(b: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
 }
 
 fn text(b: &[u8]) -> Result<Arc<str>> {
+    // (ASCII, checked a word at a time, needs no validation: a short string's cost a byte at
+    // a time was a third of making it.)
+    if b.is_ascii() {
+        // SAFETY: ASCII bytes are valid UTF-8.
+        return Ok(Arc::from(unsafe { std::str::from_utf8_unchecked(b) }));
+    }
     std::str::from_utf8(b)
         .map(Arc::from)
         .map_err(|_| internal("invalid UTF-8 in stored row"))

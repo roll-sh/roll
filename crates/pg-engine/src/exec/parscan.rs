@@ -168,6 +168,10 @@ pub struct Decode {
     /// An index-only scan below a hash join's probe: what the probe reads of an entry, to
     /// turn it away before it is made a row (`IosAhead::of`; None: not such a scan).
     pub ahead: Option<IosAhead>,
+    /// The rows made of these columns alone (ascending; `Computed::proj`), `extra` computed
+    /// over them: a scan that only decodes its rows (no filter, no stage, no aggregate), for
+    /// a hash join's table, which holds no other column (`ScanNode::projects`).
+    pub proj: Option<Box<[u32]>>,
 }
 
 /// What an index-only scan whose first stage is a hash join's probe reads of an entry the
@@ -2459,7 +2463,21 @@ impl Decode {
             }
             return Ok(row);
         }
-        let data = super::scan::row_data(bytes)?;
+        // (The header's numbers stepped over, not read: nothing here reads them.)
+        let data = match super::scan::row_data_fast(bytes) {
+            Some(d) => d,
+            None => super::scan::row_data(bytes)?,
+        };
+        if let Some(cols) = &self.proj {
+            // (The columns listed and no other, a column the row was stored without as its
+            // `missing` value: they follow the stored ones.)
+            let mut row = Vec::with_capacity(cols.len() + self.extra.len());
+            crate::storage::row::decode_cols(data, cols, &mut row)?;
+            for &c in &cols[row.len()..] {
+                row.push(self.missing.get(c as usize).cloned().flatten().unwrap_or(Value::Null));
+            }
+            return Ok(row);
+        }
         let mut row = match need {
             Some(n) => crate::storage::row::decode_row_need_spare(data, n, self.extra.len() + super::pipe::spare(&self.stages, 0))?,
             None => crate::storage::row::decode_row(data)?,
@@ -2906,9 +2924,10 @@ pub static COL_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// Whether `run_rows_cols` takes a scan's rows: nothing read from a row's bytes but its
 /// columns (no filter, no bounded sort, not an index-only scan's entries, no distance read
 /// from the stored bytes: values computed over the row, a hash join's build keys, come from
-/// its columns, `Decode::with_extra`).
+/// its columns, `Decode::with_extra`). Not rows of some columns alone (`Decode::proj`: no
+/// scan of column blocks is given one).
 fn cols_rows_fit(d: &Decode) -> bool {
-    d.filter.is_none() && !d.filtered && d.topk.is_none() && d.ios.is_none() && d.need_raw.is_none() && d.raw.is_empty()
+    d.filter.is_none() && !d.filtered && d.topk.is_none() && d.ios.is_none() && d.need_raw.is_none() && d.raw.is_empty() && d.proj.is_none()
 }
 
 /// `run_rows` of a scan of column blocks (storage format 5) without batch kernels (`Pre`), its

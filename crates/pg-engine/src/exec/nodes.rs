@@ -3106,7 +3106,7 @@ impl ProjectNode {
             .collect();
         // (The sort's key among the computed values.)
         let topk = self.topk.and_then(|t| Some(super::TopK { col: (*places.get(t.col)?)?, ..t }));
-        if let Some(base) = self.input.compute_in_workers(super::Computed { extra: kernels, drop, raw, topk, any_order: false }, ctx)? {
+        if let Some(base) = self.input.compute_in_workers(super::Computed { extra: kernels, drop, raw, topk, any_order: false, proj: None }, ctx)? {
             self.computed = Some((base, places));
         }
         Ok(())
@@ -7382,6 +7382,8 @@ struct Batching {
     cat: Arc<crate::catalog::Catalog>,
     /// The table's rows' keys, while it has one batch (`build_hashed`).
     prekeys: Option<Vec<Vec<Value>>>,
+    /// Those keys where each is one integer, none NULL (`prekeys` is then empty).
+    preints: Option<Vec<i64>>,
 }
 
 /// A Merge Join of a Gather's part that PostgreSQL's plan has as a Parallel Hash Join
@@ -7898,6 +7900,10 @@ impl HashJoinNode {
         // (The keys of the rows in the table, in its rows' order while it has one batch: the
         // batch's table is made of them, not of the keys evaluated again.)
         let mut prekeys = Some(Vec::new());
+        // (One key compared as an integer, the workers' value or a column of the row: the
+        // keys kept as integers while every one is an integer, no vector a row;
+        // `Built::of_ints`.)
+        let mut preints = (rkeys.len() == 1 && self.rnorm.first().is_none_or(|n| *n == super::pipe::Norm::Int)).then(Vec::new);
         // (The tuples' lengths, the columns that stay from row to row counted once a run.)
         let mut lens = super::workmem::OrderLen::default();
         // (A Parallel Hash over a whole index-only scan: its rows read as the table's, the
@@ -7913,19 +7919,37 @@ impl HashJoinNode {
             // there (after each row's columns).
             let base = match (&ph, &*inner_plan) {
                 (Some(_), Plan::Scan(_)) if st.is_none() => match self.rkeys.iter().map(super::kernel::compile).collect::<Option<Vec<_>>>() {
-                    Some(extra) => node.compute_in_workers(super::Computed { extra, any_order: true, ..Default::default() }, ctx)?,
+                    // (The rows wanted narrowed, of the columns the table keeps.)
+                    Some(extra) => {
+                        let proj = narrow.as_ref().map(|(n, ..)| n.cols.clone());
+                        node.compute_in_workers(super::Computed { extra, any_order: true, proj, ..Default::default() }, ctx)?
+                    }
                     None => None,
                 },
                 _ => None,
             };
-            // (A join below makes the narrowed rows itself, of the columns kept.)
-            let picked = base.is_none()
-                && st.is_none()
-                && matches!(&*inner_plan, Plan::Join { .. })
-                && narrow.as_ref().is_some_and(|(n, ..)| node.project_columns(&n.cols, ctx));
+            // (A scan whose workers make the narrowed rows says so by their length; a join
+            // below makes them itself, of the columns kept.)
+            let picked = narrow.as_ref().is_some_and(|(n, ..)| base == Some(n.kept()))
+                || (base.is_none()
+                    && st.is_none()
+                    && matches!(&*inner_plan, Plan::Join { .. })
+                    && narrow.as_ref().is_some_and(|(n, ..)| node.project_columns(&n.cols, ctx)));
             // (The build reads the inner side to its end.)
             node.read_whole(ctx);
+            // (One key that is a column of the rows held: read there where the workers
+            // didn't compute it.)
+            let kcol = match &rkeys[..] {
+                [Expr::Col(c, _)] => Some(*c),
+                _ => None,
+            };
             while let Some(mut r) = node.next(ctx)? {
+                // (The workers' one key, while the keys are kept as integers: taken off the
+                // row's end, no vector made for it.)
+                let tail = match (base, &preints) {
+                    (Some(b), Some(_)) if r.len() == b + 1 => r.pop(),
+                    _ => None,
+                };
                 let computed = match base {
                     Some(b) if r.len() > b => Some(r.split_off(b)),
                     _ => None,
@@ -7937,9 +7961,40 @@ impl HashJoinNode {
                 if let Some(st) = &mut st {
                     st.add(&r, &self.rkeys, ctx)?;
                 }
-                let k = match computed {
-                    Some(k) => k,
-                    None => eval_all(&rkeys, &r, ctx)?,
+                if let Some(ints) = &mut preints
+                    && computed.is_none()
+                {
+                    let kv = tail.as_ref().or_else(|| kcol.and_then(|c| r.get(c)));
+                    let x = match kv {
+                        Some(Value::Int4(x)) => Some(*x as i64),
+                        Some(Value::Int8(x)) => Some(*x),
+                        Some(Value::Int2(x)) => Some(*x as i64),
+                        Some(Value::Null) if !keep_nulls => continue,
+                        _ => None,
+                    };
+                    if let (Some(x), Some(kv)) = (x, kv) {
+                        let h = super::pghash::combine(std::slice::from_ref(kv), &ktypes, Some(&cat));
+                        let tlen = lens.of(&r, &ttypes, &order, ctx);
+                        hj.build_insert(r, h, tlen, ctx)?;
+                        if hj.batched() {
+                            prekeys = None;
+                            preints = None;
+                        } else {
+                            ints.push(x);
+                        }
+                        continue;
+                    }
+                }
+                // (A key that isn't an integer: the keys so far as the others are kept.)
+                if let Some(ints) = preints.take()
+                    && let Some(p) = &mut prekeys
+                {
+                    p.extend(ints.into_iter().map(|x| vec![Value::Int8(x)]));
+                }
+                let k = match (computed, tail) {
+                    (Some(k), _) => k,
+                    (None, Some(v)) => vec![v],
+                    (None, None) => eval_all(&rkeys, &r, ctx)?,
                 };
                 if !keep_nulls && k.iter().any(Value::is_null) {
                     continue;
@@ -7957,6 +8012,7 @@ impl HashJoinNode {
         })?;
         if hj.batched() {
             prekeys = None;
+            preints = None;
         }
         if let Some(st) = st {
             st.record(&self.right_plan, ctx);
@@ -7981,6 +8037,7 @@ impl HashJoinNode {
             oktypes: key_types(&self.lkeys),
             cat,
             prekeys,
+            preints,
         }));
         self.load_batch(ctx)
     }
@@ -7989,8 +8046,11 @@ impl HashJoinNode {
     fn load_batch(&mut self, ctx: &ExecCtx) -> Result<()> {
         let b = self.batching.as_mut().unwrap();
         let (rows, table, decoded) = b.hj.take_batch();
-        let mut by_key = Vec::with_capacity(rows.len());
+        let ints = b.preints.take().filter(|p| p.len() == rows.len());
+        let mut by_key = Vec::with_capacity(if ints.is_some() { 0 } else { rows.len() });
         match b.prekeys.take().filter(|p| p.len() == rows.len()) {
+            // (The keys are `ints`.)
+            _ if ints.is_some() => {}
             Some(pre) => {
                 for (i, k) in pre.into_iter().enumerate() {
                     if !k.iter().any(Value::is_null) {
@@ -8011,7 +8071,10 @@ impl HashJoinNode {
                 }
             }
         }
-        let mut built = super::pipe::Built::new(rows, by_key, table, false);
+        let mut built = match ints {
+            Some(ints) => super::pipe::Built::of_ints(rows, ints, table),
+            None => super::pipe::Built::new(rows, by_key, table, false),
+        };
         if let Some(p) = &b.places {
             built.narrowed(p.clone());
         } else if let Some(c) = &b.compact {

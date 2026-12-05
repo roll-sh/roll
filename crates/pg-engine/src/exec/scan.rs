@@ -5101,6 +5101,7 @@ impl ScanNode {
                     vplan: Default::default(),
                     keyed: None,
                     ahead: None,
+                    proj: None,
                 };
                 let buf = super::parscan::LazyBuf::new(&d);
                 let cmps = d.filter.as_ref().and_then(super::kernel::StoredCmps::of);
@@ -6060,6 +6061,7 @@ impl ScanNode {
             vplan: Default::default(),
             keyed: None,
             ahead: None,
+            proj: computed.proj,
         };
         // (A table too big to model, its chunks read as stored, under a probe of few keys:
         // the rows that have one of them are known from an index on the probed column.)
@@ -6213,6 +6215,7 @@ impl ScanNode {
             vplan: Default::default(),
             keyed: None,
             ahead: None,
+            proj: None,
         };
         // (An index-only scan below a probe: its entries probed before they are made rows. In a
         // store writing column blocks too: an index's entries are never column blocks.)
@@ -6296,6 +6299,7 @@ impl ScanNode {
             vplan: Default::default(),
             keyed: None,
             ahead: None,
+            proj: None,
         };
         let par = ParScan::start(scans, workers, pool, d);
         // (No worker started: the keys are read here after all.)
@@ -6340,6 +6344,30 @@ impl ScanNode {
             super::pgstat::count_fetched(ctx, ix, fetched as i64);
         }
         super::pgstat::count_reclaimed(ctx, self.plan.table.oid, reclaimed);
+    }
+
+    /// Whether a parallel sequential scan's workers make this scan's rows of `cols` alone
+    /// (`Computed::proj`), `c`'s values after them: a scan `start_parallel` reads by its
+    /// table's rows (not an index's entries, not a list of keys), with no filter (its kernel
+    /// reads the table's columns by their places), each value one of `cols`, none read
+    /// from the stored bytes or dropped, no bounded sort, every one of `cols` among the
+    /// columns the scan decodes (their out-of-line values are fetched); not of column blocks
+    /// (storage format 5), whose rows are made from their columns whole
+    /// (`parscan::run_rows_cols`).
+    fn projects(&self, cols: &[u32], c: &super::Computed, ctx: &ExecCtx) -> bool {
+        let p = &self.plan;
+        !self.secondary
+            && self.keys.is_none()
+            && p.filter.is_none()
+            && !p.with_key
+            && c.topk.is_none()
+            && c.raw.is_empty()
+            && c.drop.is_empty()
+            && cols.windows(2).all(|w| w[0] < w[1])
+            && cols.last().is_some_and(|&l| (l as usize) < p.table.columns.len())
+            && self.need.as_deref().is_none_or(|n| cols.iter().all(|&c| n.get(c as usize).copied().unwrap_or(false)))
+            && c.extra.iter().all(|k| matches!(k, super::kernel::K::Col(i) if cols.binary_search(&(*i as u32)).is_ok()))
+            && !ctx.sess.db.store.colblocks()
     }
 
     /// A parallel scan's next row (with its level) or part.
@@ -6859,12 +6887,27 @@ impl Node for ScanNode {
             let reads = super::need::of([f]);
             c.raw.retain(|&i| reads.as_ref().is_some_and(|n| !n.get(i).copied().unwrap_or(false)));
         }
+        // (The rows of `c.proj`'s columns alone where the workers only decode them and each
+        // value is one of those columns, read from the row so made.)
+        let proj = c.proj.take();
+        c.proj = proj.filter(|cols| self.projects(cols, &c, ctx));
+        if let Some(cols) = &c.proj {
+            for k in &mut c.extra {
+                if let super::kernel::K::Col(i) = k {
+                    *i = cols.binary_search(&(*i as u32)).unwrap_or(usize::MAX);
+                }
+            }
+        }
+        let width = match &c.proj {
+            Some(cols) => cols.len(),
+            None => self.plan.table.columns.len() + usize::from(self.plan.with_key),
+        };
         let Some(par) = self.start_parallel(None, Vec::new(), c, ctx)? else {
             return Ok(None);
         };
         self.par_tried = true;
         self.par = Some(par);
-        Ok(Some(self.plan.table.columns.len() + usize::from(self.plan.with_key)))
+        Ok(Some(width))
     }
 
     fn take_skipped(&mut self) -> usize {

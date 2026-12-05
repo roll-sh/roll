@@ -495,6 +495,7 @@ impl Lookup {
                 vplan: Default::default(),
                 keyed: None,
                 ahead: None,
+                proj: None,
             },
             filter,
             cond: cond_k,
