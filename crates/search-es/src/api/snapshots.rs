@@ -414,7 +414,7 @@ fn capture_shards(ctx: &Ctx, snapshot: &str, location: &str, indices: &[String],
             if let Some(r) = running {
                 r.set(&idx.uuid, n as u32, ShardRun::Started { start_ms });
             }
-            s.shard.refresh().map_err(crate::engine::convert::index_error)?;
+            s.publish()?;
             let searcher = s.searcher();
             let mut f = searcher_files(&searcher, previous.as_ref().and_then(|p| p.get(n)));
             f.start_ms = start_ms;

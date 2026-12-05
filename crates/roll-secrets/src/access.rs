@@ -430,6 +430,21 @@ pub trait Workloads: Send + Sync {
         let _ = (name, rule, owner);
         Err(crate::Error::BadRequest("decoys aren't on this server".into()))
     }
+    /// roll's own secrets (`rlt_`, `rlo_`, another product's `rlk_`, `rpb_`…) in `text` that has
+    /// left (a report of published text, a push let through with break glass, a push to GitHub):
+    /// each live one revoked as a leak, saying it was `found_at` (rolld: `roll_access::find_secrets`,
+    /// then `Access::revoke_leaked`, which audits and mails). How many. Never for text that hasn't
+    /// left (a plain scan, a refused push), and never inside a write. Blocking.
+    fn revoke_leaked(&self, text: &[String], found_at: &str) -> usize {
+        let _ = (text, found_at);
+        0
+    }
+    /// Which of these decoy tokens roll-access no longer holds live (revoked on its tokens page,
+    /// or gone), each with why: their decoy keys trap no one now. Blocking.
+    fn decoys_revoked(&self, ids: &[String]) -> crate::Result<Vec<(String, String)>> {
+        let _ = ids;
+        Ok(vec![])
+    }
     /// End a decoy token now (its key was deleted or changed). `Ok` when it's gone, whether or not
     /// it was live.
     fn revoke_decoy(&self, id: &str) -> crate::Result<()> {

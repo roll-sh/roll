@@ -3,6 +3,8 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { KIND_BLURB, KIND_LABEL, metered, monthOf, projectMonth, usd, type ResourceView } from "@/lib/workspace-resources";
 import type { Staged } from "@/lib/workspace-store";
+import type { ResourceKind } from "@/lib/workspace-api";
+import { SkeletonList } from "../loading";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../agents/ui/menu";
 import { KindTile } from "./kind";
 
@@ -60,6 +62,21 @@ export function Inspector({
     >
       {children}
     </aside>
+  );
+}
+
+/**
+ * A sheet whose code is still on its way (an on-demand sheet's fallback): its own head, so the
+ * panel says what's opening and closes, then rows. A slow connection never shows a blank panel.
+ */
+export function SheetLoading({ kind, title, sub, onClose }: { kind: ResourceKind; title: string; sub: ReactNode; onClose: () => void }) {
+  return (
+    <>
+      <Head tile={<KindTile kind={kind} size={30} />} title={title} sub={sub} onClose={onClose} />
+      <div aria-busy="true" className="border-t border-line p-3">
+        <SkeletonList rows={4} />
+      </div>
+    </>
   );
 }
 

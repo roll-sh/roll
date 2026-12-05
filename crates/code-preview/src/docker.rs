@@ -2,7 +2,8 @@
 //! previews as containers on this host (one node and development; the fleet uses
 //! [`crate::fargate`]).
 
-use crate::isolation::{Isolation, Job, Kind};
+use crate::isolation::{Couldnt, Isolation, Job, Kind};
+use code_control::About;
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -251,14 +252,23 @@ pub struct Tail {
     buf: VecDeque<u8>,
     cap: usize,
     dropped: bool,
+    first: Option<std::time::Instant>,
 }
 
 impl Tail {
     pub fn new(cap: usize) -> Tail {
-        Tail { buf: VecDeque::with_capacity(cap.min(64 << 10)), cap, dropped: false }
+        Tail { buf: VecDeque::with_capacity(cap.min(64 << 10)), cap, dropped: false, first: None }
+    }
+
+    /// When the first output came, if any did.
+    pub fn first(&self) -> Option<std::time::Instant> {
+        self.first
     }
 
     pub fn push(&mut self, data: &[u8]) {
+        if self.first.is_none() && !data.is_empty() {
+            self.first = Some(std::time::Instant::now());
+        }
         let data = if data.len() > self.cap {
             self.dropped = true;
             &data[data.len() - self.cap..]
@@ -293,6 +303,71 @@ pub async fn drain(mut r: impl AsyncRead + Unpin, tail: std::sync::Arc<parking_l
     }
 }
 
+/// Whether `docker pull`'s error output is the registry (or Docker) refusing the image itself (it
+/// doesn't exist, it's denied, its name isn't one) rather than anything failing on the way. Only
+/// Docker's own fixed messages count, and each phrase holds a space, which no image reference can,
+/// so a tree can't word its way in; anything else (the daemon or a registry unreachable or
+/// erroring) is roll's.
+pub fn image_refused(stderr: &str) -> bool {
+    stderr.lines().map(|l| l.trim().strip_prefix("Error response from daemon: ").unwrap_or(l.trim())).any(|l| {
+        l.starts_with("pull access denied for ")
+            || l.starts_with("invalid reference format")
+            || (l.starts_with("failed to resolve reference ") && l.ends_with(": not found"))
+            || (l.starts_with("manifest for ") && l.ends_with(": manifest unknown"))
+            || l == "error from registry: denied"
+            || l.starts_with("error from registry: unauthorized")
+            || l.ends_with(": denied: requested access to the resource is denied")
+    })
+}
+
+/// The job's image on this host, pulled when it's missing: a pull the registry refuses is the
+/// table's `image` ([`Couldnt`]).
+async fn ensure_image(image: &str) -> anyhow::Result<()> {
+    if docker(&["image", "inspect", "--format", "{{.Id}}", image]).await.is_ok() {
+        return Ok(());
+    }
+    let out = Command::new("docker").args(["pull", "--quiet", image]).stdin(Stdio::null()).output().await.context("running docker")?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let why = format!("pulling {image}: {}", stderr.trim());
+    if image_refused(&stderr) {
+        return Err(Couldnt::spec(About::Image, why).into());
+    }
+    bail!(why)
+}
+
+/// This host's CPUs and memory as Docker sees them, read once.
+async fn node_size() -> anyhow::Result<(f64, u64)> {
+    static SIZE: tokio::sync::OnceCell<(f64, u64)> = tokio::sync::OnceCell::const_new();
+    SIZE.get_or_try_init(|| async {
+        let out = docker(&["info", "--format", "{{.NCPU}} {{.MemTotal}}"]).await?;
+        let (cpus, mem) = out.split_once(' ').context("docker info")?;
+        Ok((cpus.trim().parse()?, mem.trim().parse()?))
+    })
+    .await
+    .copied()
+}
+
+/// Whether a started container's process ever started: Docker leaves `StartedAt` unset and says
+/// why in `State.Error` when it couldn't (an exit code it then sets is its own, not the job's).
+async fn never_started(name: &str) -> anyhow::Result<Option<Couldnt>> {
+    let out = docker(&["inspect", "--format", "{{.State.StartedAt}} {{.State.ExitCode}} {{json .State.Error}}", name]).await?;
+    let mut parts = out.splitn(3, ' ');
+    let (started, code, error) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or("\"\""));
+    let error: String = serde_json::from_str(error).unwrap_or_default();
+    if error.is_empty() && !started.starts_with("0001-") {
+        return Ok(None);
+    }
+    let why = format!("Docker couldn't start it: {}", if error.is_empty() { "it never started" } else { &error });
+    // 126 and 127 are Docker's for a command it can't execute: the image has no usable `sh`.
+    Ok(Some(match code {
+        "126" | "127" => Couldnt::spec(About::Image, why),
+        _ => Couldnt::roll(why),
+    }))
+}
+
 /// Containers on this host through the `docker` CLI. A tree is copied in (`docker cp`, never
 /// bind-mounted, so a run can't write to the host and leaves nothing root-owned behind); data
 /// URLs on loopback are rewritten to `host.docker.internal`.
@@ -305,6 +380,12 @@ impl Isolation for Docker {
     }
 
     async fn prepare(&self, job: &Job, tree: &Path) -> anyhow::Result<()> {
+        let (cpus, memory) = node_size().await?;
+        if job.cpus > cpus || u64::from(job.memory_mb) << 20 > memory {
+            let why = format!("it asks for {} CPUs and {} MiB; this node has {cpus} CPUs and {} MiB", job.cpus, job.memory_mb, memory >> 20);
+            return Err(Couldnt::spec(About::Size, why).into());
+        }
+        ensure_image(&job.image).await?;
         let workdir = job.kind.workdir();
         let mut args: Vec<String> = vec!["create".into(), "--name".into(), job.name.clone(), "--label".into(), format!("{LABEL}={}", job.kind.as_str())];
         if let Some(c) = &job.change {
@@ -401,6 +482,14 @@ impl Isolation for Docker {
         let status = child.wait().await?;
         let _ = out.await;
         let _ = err.await;
+        if status.success() {
+            return Ok(0);
+        }
+        // A non-zero exit is the job's own only when its process started; else it's Docker's
+        // (the CLI says 1 for a daemon or OCI error).
+        if let Some(c) = never_started(name).await.context("reading the container's state")? {
+            return Err(c.into());
+        }
         Ok(status.code().unwrap_or(-1))
     }
 
@@ -456,4 +545,42 @@ pub fn random_suffix() -> String {
     let mut b = [0u8; 10];
     getrandom::fill(&mut b).expect("system randomness");
     b.iter().map(|x| ALPHABET[(*x as usize) % ALPHABET.len()] as char).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::image_refused;
+
+    // Docker 29's own words, as `docker pull` prints them.
+
+    #[test]
+    fn a_repository_that_doesnt_exist_is_refused() {
+        assert!(image_refused("Error response from daemon: pull access denied for nope, repository does not exist or may require 'docker login'\n"));
+    }
+
+    #[test]
+    fn a_tag_that_doesnt_exist_is_refused() {
+        assert!(image_refused("Error response from daemon: failed to resolve reference \"docker.io/library/alpine:3.99\": docker.io/library/alpine:3.99: not found\n"));
+        assert!(image_refused("Error response from daemon: manifest for alpine:3.99 not found: manifest unknown: manifest unknown\n"));
+    }
+
+    #[test]
+    fn a_registry_denying_it_is_refused() {
+        assert!(image_refused("Error response from daemon: error from registry: denied\ndenied\n"));
+        assert!(image_refused("Error response from daemon: error from registry: unauthorized: authentication required\n"));
+    }
+
+    #[test]
+    fn a_name_that_isnt_a_reference_is_refused() {
+        assert!(image_refused("invalid reference format: repository name (library/Bad) must be lowercase\n"));
+    }
+
+    #[test]
+    fn anything_on_the_way_is_not() {
+        assert!(!image_refused("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n"));
+        assert!(!image_refused("Error response from daemon: Get \"https://registry-1.docker.io/v2/\": dial tcp: lookup registry-1.docker.io: i/o timeout\n"));
+        assert!(!image_refused("Error response from daemon: error from registry: internal server error\n"));
+        // An image named for the words still has no space in it.
+        assert!(!image_refused("Error response from daemon: Get \"https://r.example/v2/denied/not-found/manifests/x\": EOF\n"));
+    }
 }

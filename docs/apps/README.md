@@ -2015,6 +2015,12 @@ button then shows no list). The script is roll previews' own (`roll-previews/src
 so a note carries what went wrong on the page and what the reviewer did before it, as on roll
 previews' proxy; a reviewer's flags are previews' proxy's only. The tagger is a copy of
 previews' (`feedback.rs`).
+A team visitor's note (through the access link, its cookie checked, or a roll person's session)
+carries a session replay as on previews' proxy: where roll previews keeps recordings
+(`FeedbackNotes::keeps_recordings`) their script gets previews' `recorder.js`, and
+`POST /__roll/recording` from their page is read in chunks up to 2 MiB (a 413 past it) and handed
+to previews (`FeedbackNotes::keep_recording`), answered `201 {"recording": …}` or `{}`; anyone
+else, and any other method, gets a 404 (`api.rs::a_team_visitors_note_carries_a_session_replay`).
 
 roll previews' share links (someone outside the team, until the link ends) open a preview
 environment too, through a port roll previews fills (`integrations::PreviewShares`,
