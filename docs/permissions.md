@@ -946,15 +946,21 @@ It can still use the project by name.
 
 ### Storage accounts
 
-Storage acts in the account a request names (`X-Roll-Account` or `?account=`), and bucket names
-repeat across accounts:
+Storage acts in the account a request names: `X-Roll-Account`, else `?account=`, else the default
+account. Bucket names are unique across accounts (`crates/s3-store/src/schema.rs`), but a rule
+still names the account it means, so a rule for the default account's bucket never reaches a
+bucket in another account:
 
 - A bucket in a named account is `<account>/<bucket>`, so a rule
   `{product: "storage", resources: [{id: "acme/logs"}]}` reaches `logs` in account `acme` only.
   A plain bucket name (`{id: "logs"}`) means the default account's bucket.
 - A named account's bucket list is filtered to the `<account>/<bucket>` ids a token has there.
 - Anything else in a named account (keys, roles, IAM) is about storage as a whole: only a rule for
-  every storage resource covers it.
+  every storage resource covers it. Its audit row names the account.
+- The gate and storage read the account with one function (`roll_auth::account_named`), so a
+  request is never decided in one account and run in another. It refuses with `400` (before any
+  rule is asked): an empty `X-Roll-Account` (or one that isn't text), more than one, an empty or
+  repeated `?account=`, and a header and a query that name different accounts.
 
 ### Search indices
 

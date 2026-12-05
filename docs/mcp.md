@@ -2724,7 +2724,11 @@ roll implements the MCP authorization spec (2025-06-18 and 2025-11-25) with OAut
 - A client that names roll's MCP server as its `resource` (RFC 8707; MCP clients always do) gets
   tokens for that server only: they work at `/v1/mcp` and in the calls the server makes for them,
   and the API refuses them directly (`401 invalid_token`), so what the server adds (lockdown, the
-  credential guard, a read-only URL) can't be stepped around with its token. Refreshing keeps the
+  credential guard, a read-only URL) can't be stepped around with its token. Only `/v1/mcp` and
+  its server card count as the server: the routes beside it under `/v1/mcp/` (the gateway's
+  upstreams, the [private registry](#private-registry), `/v1/mcp/toolsets`,
+  `/v1/mcp/projects/{project}/services`) are the API's and refuse its token too (decided
+  2026-12-05, the safest: a registry client sends a token of its own, not the server's). Refreshing keeps the
   audience; a token request naming another resource is `invalid_target`. A client that names none
   (`roll login`) gets API tokens.
 - DPoP (RFC 9449, SEP-1932), decided 2026-12-03 (the safest of each; reasons in
