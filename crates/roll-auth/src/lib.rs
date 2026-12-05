@@ -1242,7 +1242,7 @@ mod tests {
             }
             account_named(&headers, q)
         };
-        let ok = |a: &str| Ok(Some(a.to_string()));
+        let ok = |a: &str| -> Result<Option<String>, String> { Ok(Some(a.to_string())) };
         assert_eq!(named(&[], None), Ok(None));
         assert_eq!(named(&[], Some("prefix=a")), Ok(None));
         assert_eq!(named(&[b" 111 "], None), ok("111"));
