@@ -5293,7 +5293,8 @@ impl Node for UniqueNode {
                 Some(pre) if pre > 0 && pre <= ordered && pre < self.keys.len() && (self.early || self.counted.is_some()) => {
                     sort_presorted(input, &self.keys, types, None, pre, self.counted, ctx)
                 }
-                _ => sort_all(input, &self.keys, types, None, None, ctx)?,
+                // (Counted for the Sort EXPLAIN shows below the Unique: its tuplesort's figures.)
+                _ => sort_all(input, &self.keys, types, None, self.counted.filter(|_| self.below == Some(0)), ctx)?,
             });
         }
         let Some(sorted) = self.sorted.as_mut() else { return Ok(None) };
