@@ -134,6 +134,8 @@ POST /v1/secrets/projects/{project}/atlas-projects                             a
 DELETE /v1/secrets/projects/{project}/atlas-projects/{id}                      an outside integration's setup: an admin's, with its credentials
 * /v1/secrets/projects/{project}/audit/sinks                                   an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/audit/sinks/{id}                         an outside integration's setup: an admin's, with its credentials
+PATCH /v1/secrets/projects/{project}/audit/sinks/{id}                          an outside integration's setup: an admin's (pausing what the audit log's receiver gets)
+POST /v1/secrets/projects/{project}/audit/sinks/{id}/test                      an outside integration's setup: an admin's (a call to the receiver it names)
 POST /v1/secrets/projects/{project}/aws-roles                                  an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/aws-roles/{id}                           an outside integration's setup: an admin's, with its credentials
 PATCH /v1/secrets/projects/{project}/aws-roles/{id}                            an outside integration's setup: an admin's, with its credentials

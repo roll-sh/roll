@@ -1,6 +1,7 @@
 //! Insights (docs/secrets.md, "Insights"): when each key of a folder was last changed and last
 //! read, so unused and stale credentials stand out. Reads come from the audit log (every read of
-//! values is in it), over the last 90 days; nothing is decrypted.
+//! values is in it), over the last 90 days, and from each key's row, where reads through an
+//! import, a shared folder or a base land too (`Secrets::note_read`); nothing is decrypted.
 
 use crate::access::{Action, Caller, Scope};
 use crate::envs;
@@ -19,7 +20,10 @@ pub struct KeyInsight {
     pub version: i64,
     pub updated_at: i64,
     pub updated_by: String,
-    /// The last read of its value (reveal, export, resolve, sync) in the last 90 days.
+    /// The last read of its value (reveal, export, resolve, sync) in the last 90 days, here or
+    /// wherever it was read through (an import, a shared folder, an ephemeral environment's base).
+    /// `last_read_by` is `project:<id>` for a reader in another project, and absent for a key
+    /// another project shares here, read there.
     pub last_read_at: Option<i64>,
     pub last_read_by: Option<String>,
     pub reads_30d: i64,
@@ -109,6 +113,15 @@ impl Secrets {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
         })?;
+        // What its row says (reads through an import, a shared folder or a base): the newer wins.
+        let ids: Vec<&str> = entries.iter().map(|e| e.row.id.as_str()).collect();
+        let mut noted: HashMap<String, (i64, Option<String>)> = HashMap::new();
+        for chunk in ids.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let args: Vec<code_sql::ValueRef<'_>> = chunk.iter().map(|id| code_sql::ValueRef::Text(id)).chain([code_sql::ValueRef::Int(since)]).collect();
+            let rows: Vec<(String, i64, Option<String>)> = self.db.read(|c| c.query(&format!("SELECT id, last_read_at, last_read_by FROM secrets WHERE id IN ({marks}) AND last_read_at >= ?"), &args, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?;
+            noted.extend(rows.into_iter().map(|(id, at, by)| (id, (at, by))));
+        }
         let mut last: HashMap<String, (i64, String)> = HashMap::new();
         let mut month: HashMap<String, i64> = HashMap::new();
         for (at, actor, keys) in rows {
@@ -122,7 +135,13 @@ impl Secrets {
         let keys = entries
             .into_iter()
             .map(|e| {
-                let read = last.get(&e.row.key);
+                let here = last.get(&e.row.key).map(|(at, by)| (*at, Some(by.clone())));
+                // Who in another project read its own key isn't this one's to know.
+                let there = noted.get(&e.row.id).map(|(at, by)| (*at, by.clone().filter(|_| e.row.project_id == project)));
+                let read = match (here, there) {
+                    (Some(h), Some(t)) => Some(if t.0 > h.0 { t } else { h }),
+                    (h, t) => h.or(t),
+                };
                 let own = e.source == crate::read::Source::Own;
                 // Configuration (`names::PLAIN`) is never exposed or weak.
                 let config = names::plain(&e.row.tags);
@@ -133,8 +152,8 @@ impl Secrets {
                     weak: e.row.weak.clone().filter(|_| !config && caller.allows(Action::Reveal, &Scope::at(project, &e.env, &e.row.path))),
                     exposed_in: if own && !config { exposed.get(&e.row.key).cloned().unwrap_or_default() } else { vec![] },
                     leak: if own && e.row.owner.is_empty() { leaks.get(&e.row.key).cloned() } else { None },
-                    last_read_at: read.map(|r| r.0),
-                    last_read_by: read.map(|r| r.1.clone()),
+                    last_read_at: read.as_ref().map(|r| r.0),
+                    last_read_by: read.and_then(|r| r.1),
                     reads_30d: month.get(&e.row.key).copied().unwrap_or(0),
                     key: e.row.key,
                     version: e.row.version,
