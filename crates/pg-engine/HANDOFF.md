@@ -25816,6 +25816,135 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A grouping over a join or in parallel workers read in order, a cast's length coercion charged, a Unique's Sort counted (agent 361)
+
+After "A grouping or DISTINCT over a scan runs as its plan reads it": the two planner differences agent 360
+found (`~/.cache/a360/fo`), and two of the three smaller items left from the round before (the varchar(n) cast
+cost, the Sort disk figures). The unread WindowAgg is still open (under "Left"). cand/a361-11, on cand/a361-10.
+
+**A GroupAggregate over a join read in order** (360's first; a plan difference that changes float sums).
+`SELECT n.g, sum(n.f) FROM n JOIN m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g` with enable_hashagg off is in
+PostgreSQL 18.6
+
+```
+GroupAggregate  (cost=0.43..1106.79 rows=97 width=12)
+  Group Key: n.g
+  ->  Nested Loop  (cost=0.43..1045.00 rows=12165 width=12)
+        ->  Index Scan using m_pkey on m  (cost=0.14..13.84 rows=59 width=4)
+              Filter: (region < 3)
+        ->  Index Scan using n_g on n  (cost=0.29..15.42 rows=206 width=12)
+              Index Cond: (g = m.g)
+```
+
+and was `GroupAggregate -> Sort -> Hash Join` (1233.16..1325.37) in roll. The join search had the nested loop
+and its order (an `ORDER BY n.g` over the join took it; `GROUP BY m.g` did too): its pathkey is the class of
+`m.g` and `n.g`. EXPLAIN's grouping builder compares orders by name, and a join node listed the names equal to
+its outer side's order only for a merge join's keys (`ExNode::order_eq`). An inner nested loop whose inner scan
+is parameterized by `inner.x = outer.y` now lists `x` beside `y` (`explain.rs` `param_equalities`, in `join`),
+so the sorted tree the search kept for the grouping (`JoinMeta::ord_alt`) is read as presorted on `n.g`.
+
+The executor knows the same (`Node::equal_cols`, `exec/mod.rs`: a default method, forwarded by the
+instrumentation and worker wrappers; `NestLoopNode` answers from its parameters and its inner scan's filter):
+the grouping streams over the join (`AggNode::streams`), a projection passes the order on through the equal
+column when the outer one isn't projected (`ProjectNode::key_order`: the pulled-up subquery of 360's query
+returns `n.g`, not `m.g`). Without it the grouping hashed under a plan shown as GroupAggregate. The float sums
+are PostgreSQL's to the last digit on this plan; with a LIMIT the grouping and the outer scan stop where
+PostgreSQL's do.
+
+**A parallel grouping's form in order** (360's second). `SELECT g % 7, sum(f), avg(f), stddev(f) FROM n GROUP BY
+g % 7 ORDER BY 1` (parallel costs at 0) is `Finalize GroupAggregate -> Gather Merge -> Sort -> Partial
+HashAggregate` in PostgreSQL (321.10..327.22) and was `Sort -> Finalize HashAggregate -> Gather`
+(324.52..324.76) in roll: the dearer one in total. Three things, each needed:
+
+- `parallel_agg` kept one final form, the fuzzily cheapest. The cheapest one in order now stays beside an
+  unordered best (`ExNode::alt`), as add_path keeps a path for its pathkeys; the grouping builder puts it among
+  the sorted forms an ORDER BY above reads.
+- The ORDER BY's choice between a Sort over the cheapest form and a form already in order is
+  compare_path_costs_fuzzily's (`final_cheaper`, `parallel::fuzzy_better_ordered`): within 1% in total, the one
+  more than 1% sooner to start stays (324.52 against 321.10: the Sort goes). It compared totals alone.
+- Under a LIMIT the ordered relation's Sort is costed for the rows read (limit_tuples) and a form in order that
+  is more than 1% dearer than that in total, and not 1% sooner to start, is dominated: the Limit builder drops
+  it before it compares fractions (`ORDER BY 1 LIMIT 3` keeps Limit -> Sort -> Finalize HashAggregate, as
+  PostgreSQL; the first two changes alone made it a Finalize GroupAggregate).
+
+A Partial Aggregate's row is as wide as its states (`paths::parallel::partial_state_width`: 32 for an array or
+a serialized internal state, set_pathtarget_cost_width over the partial Aggref): `width=76` for sum, avg and
+stddev of a float8 under one int4 key, was the final row's 28. Shown on the Partial Aggregate, the Sort over
+it and the Gather.
+
+**A cast's length coercion** (`costs.rs`). A cast to a type with a modifier runs the type's length coercion
+after its conversion (coerce_type_typmod): text to varchar(n) is a relabeling and `varchar(varchar, int4,
+bool)`; int4 to varchar(n) is an I/O conversion and the coercion; int4 to numeric(10,2) is `numeric(int4)`
+and `numeric(numeric, int4)`. roll charged the conversion only, and took text to varchar(n) for a relabeling:
+no cost, and the column's statistics for the truncated value (`WHERE t::varchar(10) = 'abc'` estimated 1 row
+from `t`'s distinct count; PostgreSQL 25, the default). `length_coercion` charges one operator where it
+runs; `binary_coercible` (what statistics, self-join proofs and sort keys look through) is false for such a
+cast; a value known to fit pays nothing and stays a relabeling (varchar_support, numeric_support,
+TemporalSimplify, varbit_support: `relabels`). 64 EXPLAINs of casts (`~/.cache/a361/vc.sql`, `vc2.sql`,
+`vc3.sql`): 22 differed, 1 does (below).
+
+**A Unique's Sort on disk** (`nodes::UniqueNode`). Its sort wasn't counted for EXPLAIN ANALYZE, so the Sort
+line was a formula's: `SELECT DISTINCT id` at work_mem 64 kB showed `Disk: 235kB` for PostgreSQL's 280 (313 for
+392 with two columns, 801 for 752 and 879 for 976 with a text column). The node's tuplesort is counted under
+the Sort's key now: all four are PostgreSQL's.
+
+**exec/nodes.rs and exec/mod.rs** (agent 360's and shared): `Node::equal_cols` with its two forwarders (mod.rs,
+parallel_part.rs: 14 lines), `NestLoopNode::equal_cols` (14), `ProjectNode::key_order`'s use of it (5), the
+Unique's sort counted (2). Listed by line in the commit message.
+
+**Tests.** Goldens recorded from PostgreSQL 18.6: `a361_group_join` (16 plans with costs of the grouped joins
+and the parallel groupings, one EXPLAIN ANALYZE, three results with float aggregates), `a361_cast_cost` (36
+plans with costs).
+
+**Measured.** Plain dist, cand/a361-10's code (b10) against this (n12), user instructions a statement over 40
+runs (`pinstr.sh`; BENCH "A grouping over a join read in order"): the grouped join of 360's query with hashagg
+off 107.4 -> 80.3 M (PostgreSQL 18.6: 28.0 M); planning time, the scan groupings of the last section and the
+full grouping level (chain9 7.76 / 7.77 M an EXPLAIN, `GROUP BY d, a LIMIT 5` 1.01 / 1.02 M, the full grouping
+152.7 / 154.0 M). Probes against PostgreSQL 18.6: the grouped joins and parallel groupings (`fo1`, `fo4`, `fo5`:
+28 EXPLAINs with costs) 11 differing before, 1 now (the 0.01 below); casts (64 EXPLAINs) 22 differing, 1 now;
+sorts on disk (8 EXPLAIN ANALYZE) 4 differing, none now; the 14 probe files of the last section and the 104
+EXPLAINs of the join search as before.
+
+**Gates.** quick-check with `QC_CHECKED=1` on this commit, on cand/a361-10 (`c1da3e13d9`): all ok (466 tests in
+13 binaries, the same 466 on the checked build, regress 51148/51150 with 0 newly differing, isolation 1647/1648,
+pg_dump 14609; clippy with nothing new in the changed files); every golden passes, the two new ones recorded
+from PostgreSQL 18.6. Plain dist pair, b10 = cand/a361-10 (`32f709afc6`) against n12 = this (BENCH): TPC-H's 22
+with costs shown plan the same (582 lines), two passes each 66.003 -> 66.005 G user instructions (+0.00%; the
+largest q13 -0.11%), hashes equal in every pass; point select level by instructions (37,178 / 40,340 against
+36,101 / 40,478 a read, in cells under 1.2 to 2.8 foreign cores: none counts for throughput). `crash-binary` on
+n12: ok (7 rounds, 68 s).
+
+**Left.**
+
+- For agents 360 and 352: on PostgreSQL's plan the rows of one `n.g` come from the index scan on `a360_n_g` in
+  another order than PostgreSQL's for rows that were updated (360's setup updates 704 of 20,000; PostgreSQL's
+  updates are HOT, the index entry stays where it was): `string_agg(id)` differs in 2 to 4 places of 206 a
+  group and `stddev(f)` in the last digit of 2 groups of 59; `sum(f)` is equal there. Without the updates
+  (the golden's table) every aggregate is PostgreSQL's. The plan is right; the scan's order among equal keys
+  is the executor's.
+- A grouping over a nested loop stops early under EXPLAIN ANALYZE but not in a plain run, on origin's code too
+  (`GROUP BY m.g LIMIT 3` over the join, which origin already planned as the nested loop: 81 M instructions a
+  statement, PostgreSQL 2.1 M; the same without the filter 92 M for 2.3 M; `ORDER BY n.g LIMIT 3` without a
+  grouping stops, 1.6 M). With the columns its parent reads handed down (a plain run; EXPLAIN ANALYZE reads whole
+  rows) the grouping doesn't stream over the join: not found why (`NestLoopNode`'s read-ahead of its outer rows,
+  `Ahead`, is where to look first).
+- `SELECT DISTINCT n.g` over the same join is `Unique -> Sort -> Hash Join` where PostgreSQL has the Unique
+  over the nested loop with an Index Only Scan: the DISTINCT builder doesn't read the join's sorted tree
+  (`ord_alt_nodes` is the grouping's).
+- Under EXPLAIN ANALYZE with a LIMIT, the nested loop's inner index scan shows every row of its last key
+  (206.75 a loop for PostgreSQL's 155.25): the node reads an outer row's inner rows at once.
+- A cast PostgreSQL's support function removes from the plan (`v8::varchar(10)` of a varchar(8)) still shows in
+  roll's expressions (`((v8)::character varying(10))::text` for `(v8)::text`), and a join on two such casts is
+  estimated without the column's statistics (125,000 rows for 5,000; a merge join for a hash join): the cost and
+  the statistics lookup treat it as free, the expression itself isn't simplified at planning.
+- The unread WindowAgg: not done. A window subquery's EXPLAIN differs from PostgreSQL's in more than that (the
+  Subquery Scan's VERBOSE output names the inner columns, its width, the Sort's column order: `wv.sql`), so the
+  removal needs that node right first.
+- A GroupAggregate's Sort with a computed group key shows `Disk: 624kB` for 632: the key's place in the sort
+  tuple (PostgreSQL's target list has it first, then the aggregates' columns in order).
+- A plain parallel aggregate's Finalize node starts 0.01 higher in PostgreSQL (295.87 for 295.86) with a
+  `sum(numeric)`: a deserialization cost a row, not looked into.
+
 ## A grouping or DISTINCT over a scan runs as its plan reads it; an aggregate that sorts is never hashed (agent 361)
 
 The coordinator's next round after "A grouping's scan in the order of some of its keys": first the new plan's
