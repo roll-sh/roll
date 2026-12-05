@@ -533,17 +533,18 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **⌘K finds every place and action, as Linear's does**: today it lists the pages, projects,
-   "<project> secrets" and resources (`lib/jump.ts` `jumpTargets`). "new", "shop previews",
-   "production", "token", "logs", "settings", "theme" and "sign out" find nothing. Add a project's
-   own pages (previews, logs, metrics, members, settings), secrets' environments, and the shell's
-   actions (new project, theme, sign out), each a test row in `jump.test.ts`.
-2. **The project canvas's sheets off its first load**: `/dashboard/projects/$id` alone loads 120
-   chunks, 1,174 KiB (412 gzipped), with `identity` (18 KiB gzipped), `new-service` (15) and
-   `deploy-repo` (8.5) before any click. Find what each brings (`tools/srctop.cjs` over a
-   `--sourcemap` build) and load sheets on first open, as settings and the MCP server sheet do.
-3. **The next sweep and axe pass** once more threads land: `review-1203/sweep.mjs`, `a11y.mjs` in
-   both schemes, then by hand what they changed.
+1. **The sweep and axe pass, then by hand what other threads changed since 09:00**: search's
+   cluster tabs grouped by job (#1949), secrets' rotators testing a new value and TOTP verify
+   (#1937), SSH keys added with proof of possession (#1933), a preview replay's frames and
+   canvases (#1929). Needs a rolld from main (`build-rolld-paced.sh`: three readings over 70 GB,
+   load under 48, stopped under 55).
+2. **A sheet opened before its code arrives**: the canvas's Add sheets and project settings load
+   on demand (warmed 3 s after the canvas is up), and until then the Inspector slides in empty
+   (`Suspense fallback={null}`). On a slow connection a click shows a blank panel for as long as
+   the chunk takes. Give them the sheet's own header and a skeleton as the fallback.
+3. **⌘K and secrets' environments**: "production" finds nothing. The workspace store doesn't hold
+   a project's environments, and ⌘K fetches nothing to search; the secrets canvas panel has them
+   once it has loaded, so the store could keep the names it last saw.
 4. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
@@ -659,6 +660,13 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   9.6 KiB minified out, 1.2 KiB of the small modules in; Home's closure from 874 KiB (305) to 866
   (303). Measured by source (`tools/srctop.cjs` over a `--sourcemap` build), not by chunk name: on
   main the client sat inside the entry's own chunk. `hosts.ts` (4.6 KiB) is still on Home.
+- ⌘K, against Linear's command menu: it knew pages, projects, a project's secrets and resources,
+  so "new", "settings", "token", "sign out" and "shop logs" found nothing. It lists a project's
+  own pages, the access pages and the shell's actions now (#1948). Escape did nothing while places
+  were listed (the dialog's Escape waits on an expanded combobox), so the palette couldn't be left
+  by keyboard once something matched; it closes now. The other comboboxes in dialogs (secrets'
+  and apps' references, the agents' palettes and pickers) each handle Escape themselves. The
+  harness's alternating empty answers were that bug, not the search.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
