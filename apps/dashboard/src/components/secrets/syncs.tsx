@@ -1,9 +1,24 @@
 import { Check, Copy, Plus, RefreshCw, Send } from "lucide-react";
 import { copySecret } from "@/lib/clipboard";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FOLDER_PATH, SECRET_KEY, type NewSync, type Sync, type SyncKind, type SyncPreview } from "@/lib/secrets-api";
 import { useSecrets } from "./secrets-page";
 import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, label, primary, Section, Teach, useLoad } from "./ui";
+
+/**
+ * What a certificate sync's 401 or 403 means, in a person's words: roll keeps only the platform's
+ * status and code (never its message), so the row says whose credential was refused and what it
+ * needs (docs/secrets.md, "Getting certificates where TLS terminates").
+ */
+export function refusedHint(s: Pick<Sync, "kind" | "error" | "target">): string | null {
+  if (!s.error || !/\b40[13]\b/.test(s.error)) return null;
+  const t = (s.target ?? {}) as Record<string, unknown>;
+  const str = (k: string) => (typeof t[k] === "string" ? (t[k] as string) : "");
+  if (s.kind === "cloudflare-cert") return `Cloudflare refused the token in ${str("token_key") || "its token key"}: it needs SSL and Certificates: Edit on this zone.`;
+  if (s.kind === "aws-acm") return `AWS refused the role ${str("role") || "it signs in as"}: it needs acm:ImportCertificate and acm:AddTagsToCertificate.`;
+  if (s.kind === "azure-keyvault-cert") return `Key Vault refused the service principal${str("client_id") ? ` ${str("client_id")}` : ""}: it needs to import certificates in ${str("vault") || "the vault"}.`;
+  return null;
+}
 
 /** Syncs (docs/secrets.md, "Syncs"): one-way pushes of an environment's values to GitHub, a webhook or a deploy hook. The credentials and keys that used to share this tab are in `panels.tsx`. */
 export function SyncsView() {
@@ -14,6 +29,23 @@ export function SyncsView() {
   const [error, setError] = useState<string | null>(null);
   const syncs = list.data?.syncs ?? [];
   const kinds = list.data?.kinds ?? [];
+  // A sync just made (or due) pushes within seconds: its row follows, read again every 2 s while
+  // one is pending, for 30 s at most (a paused or stuck one waits for Run now or a reload).
+  const pending = syncs.some((s) => s.status === "pending");
+  const reads = useRef(0);
+  useEffect(() => {
+    if (!pending) {
+      reads.current = 0;
+      return;
+    }
+    if (reads.current >= 15) return;
+    const t = setTimeout(() => {
+      reads.current += 1;
+      list.reload();
+    }, 2000);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [list.data, pending]);
 
   return (
     <div className="mx-auto max-w-4xl space-y-8 px-4 py-5">
@@ -165,7 +197,8 @@ function SyncRow({ sync: s, kind, onChanged, onError }: { sync: Sync; kind?: Syn
         )}
         <span className="ml-auto flex items-center gap-2 text-right text-[11px] text-subtle">
           {s.paused_at ? <span className="text-muted" title={s.paused_why ?? undefined}>paused {ago(s.paused_at)}</span> : <span className={running ? "shimmer" : status.tone}>{running ? "pushing…" : status.text}</span>}
-          <span>{s.last_synced_at ? `${ago(s.last_synced_at)} · ${s.synced} at the target` : "never synced"}</span>
+          {/* The time is the last push that worked: beside "error" it says so, never as when it failed. */}
+          <span>{s.last_synced_at ? `${s.status === "error" ? "last synced " : ""}${ago(s.last_synced_at)} · ${s.synced} at the target` : "never synced"}</span>
         </span>
         {s.paused_at ? (
           <button className={ghost} onClick={() => api.setSyncPaused(s.id, false).then(onChanged, (e) => onError(errorText(e)))} title="Push again; what changed while it was paused goes out">
@@ -203,6 +236,7 @@ function SyncRow({ sync: s, kind, onChanged, onError }: { sync: Sync; kind?: Syn
       )}
       {s.remote_id && <p className="mt-0.5 truncate pl-6 font-mono text-[10.5px] text-subtle" title="What the target calls the certificate: each renewal replaces it">{s.remote_id}</p>}
       {s.status === "error" && s.error && <p className="mt-1 pl-6 text-[11.5px] break-words text-danger">{s.error}</p>}
+      {s.status === "error" && s.error && refusedHint(s) && <p className="mt-0.5 pl-6 text-[11.5px] text-muted">{refusedHint(s)}</p>}
       <p className="mt-0.5 pl-6 text-[10.5px] text-faint">
         <ActorMark who={s.created_by} /> · created {ago(s.created_at)}
       </p>

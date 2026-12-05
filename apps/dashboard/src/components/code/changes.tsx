@@ -37,14 +37,15 @@ import {
   ChangeStateIcon,
   CheckIcon,
   ChecksSummary,
-  GitHubMark,
+  changeOrigin,
+  OriginBadge,
+  OriginLink,
   Part,
   POLL_MS,
   QueuePill,
   Segmented,
   Sheet,
   sheet,
-  SourceBadge,
   sortChanges,
   useAction,
   useRepoEvents,
@@ -111,7 +112,7 @@ export function ChangesTab({ repo, tick }: { repo: Repo; tick: number }) {
                 <div className="min-w-0">
                   <p className="flex items-center gap-2 truncate text-[13px]">
                     <span title={c.title} className="truncate">{c.title}</span>
-                    {c.github_pr != null && <SourceBadge source={`github#${c.github_pr}`} url={null} />}
+                    {changeOrigin(c) && <OriginBadge origin={changeOrigin(c)!} />}
                   </p>
                   <p className="truncate font-mono text-[11px] text-subtle">
                     #{c.number} · {c.author} · {shortId(c.head)} · rev {c.revision}
@@ -263,6 +264,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
           );
         }
         const c = change;
+        const origin = changeOrigin(c);
         const queuePolicy = r.land_policy !== "post_merge";
         const admin = isAdmin(info);
         const signedIn = !!info && (!info.auth.required || info.auth.caller.kind === "admin" || info.auth.caller.kind === "owner");
@@ -434,12 +436,10 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                 </span>
                 <span className="text-subtle">·</span>
                 <span>opened {ago(c.created_at)}</span>
-                {c.github_url && (
+                {origin && (
                   <>
                     <span className="text-subtle">·</span>
-                    <a href={c.github_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 hover:text-fg">
-                      <GitHubMark className="size-3.5" /> #{c.github_pr}
-                    </a>
+                    <OriginLink origin={origin} />
                   </>
                 )}
               </p>

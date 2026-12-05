@@ -48,6 +48,11 @@ pub(crate) struct EnvRow {
     pub trusted: bool,
     /// The resources its preview branched: links to them aren't followed ([`Branch`]).
     pub branches: Vec<Branch>,
+    /// How long an approval of a change here counts, in days.
+    pub approval_ttl_days: i64,
+    /// Who may apply a change here without its approvals (people, `group:<id>`, `role:X`);
+    /// `None`: the environment's standing admins.
+    pub bypass: Option<Vec<String>>,
 }
 
 impl EnvRow {
@@ -104,7 +109,7 @@ fn sets_branches(caller: &Caller) -> bool {
 
 const ENV_COLUMNS: &str = "id, project_id, slug, name, position, kind, base_id, labels, expires_at, protected, approvals, approvers, created_at";
 /// What reads select: the columns above, and the ones added since.
-const ENV_SELECT: &str = "id, project_id, slug, name, position, kind, base_id, labels, expires_at, protected, approvals, approvers, created_at, max_age_days, notify_host, COALESCE(trusted, 0), branches";
+const ENV_SELECT: &str = "id, project_id, slug, name, position, kind, base_id, labels, expires_at, protected, approvals, approvers, created_at, max_age_days, notify_host, COALESCE(trusted, 0), branches, approval_ttl_days, bypass";
 
 fn env_row(r: &code_sql::Row<'_>) -> code_sql::Result<EnvRow> {
     let kind: String = r.get(5)?;
@@ -126,6 +131,8 @@ fn env_row(r: &code_sql::Row<'_>) -> code_sql::Result<EnvRow> {
         notify: r.get(14)?,
         trusted: r.get::<_, i64>(15)? != 0,
         branches: r.get::<_, Option<String>>(16)?.map(|s| from_json(&s)).unwrap_or_default(),
+        approval_ttl_days: r.get::<_, Option<i64>>(17)?.unwrap_or(crate::folder_policy::APPROVAL_TTL_DAYS),
+        bypass: r.get::<_, Option<String>>(18)?.map(|s| from_json(&s)),
     })
 }
 
@@ -156,6 +163,11 @@ pub struct Environment {
     /// An ephemeral environment's branched resources: keys linked to them are `followed`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub branches: Vec<Branch>,
+    /// How long an approval of a change here counts, in days (1–30, 7 by default).
+    pub approval_ttl_days: i64,
+    /// Who may apply a change here without its approvals; absent: its standing admins.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bypass: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -229,6 +241,22 @@ pub struct EnvChange {
     pub max_age_days: Option<Option<i64>>,
 }
 
+/// A protection's `bypass` list checked: at most 50, each a person (`usr_…`), `group:<id>` or
+/// `role:X` (a role or higher), sorted and without repeats. An empty list lets nobody bypass.
+fn bypass_list(mut list: Vec<String>) -> Result<Vec<String>> {
+    let ok = |a: &str| {
+        crate::access::is_person(a)
+            || a.strip_prefix("group:").is_some_and(|g| !g.is_empty() && g.len() <= 100 && !g.chars().any(char::is_control))
+            || a.strip_prefix("role:").and_then(roll_auth::roles::Role::parse).is_some()
+    };
+    if list.len() > 50 || list.iter().any(|a| !ok(a)) {
+        return Err(Error::BadRequest("bypass lists at most 50 people (usr_…), groups (group:<id>) or roles (role:admin, role:owner)".into()));
+    }
+    list.sort();
+    list.dedup();
+    Ok(list)
+}
+
 fn some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> std::result::Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
@@ -245,6 +273,13 @@ pub struct Policy {
     /// HTTPS URL); `null` stops it, absent keeps it. Kept sealed: the URL is a credential.
     #[serde(default, deserialize_with = "some")]
     pub notify_url: Option<Option<String>>,
+    /// How long an approval counts, in days (1–30); `null` is the default (7), absent keeps it.
+    #[serde(default, deserialize_with = "some")]
+    pub approval_ttl_days: Option<Option<i64>>,
+    /// Who alone may apply without approval (people `usr_…`, `group:<id>`, `role:X`); `null`: the
+    /// environment's standing admins, as before; absent keeps it.
+    #[serde(default, deserialize_with = "some")]
+    pub bypass: Option<Option<Vec<String>>>,
 }
 
 /// Never the notify URL (a credential).
@@ -255,6 +290,8 @@ impl std::fmt::Debug for Policy {
             .field("approvals", &self.approvals)
             .field("approvers", &self.approvers)
             .field("notify_url", &self.notify_url.as_ref().map(crate::crypto::redacted))
+            .field("approval_ttl_days", &self.approval_ttl_days)
+            .field("bypass", &self.bypass)
             .finish()
     }
 }
@@ -357,6 +394,8 @@ pub(crate) fn insert(
         notify: None,
         trusted: false,
         branches: vec![],
+        approval_ttl_days: crate::folder_policy::APPROVAL_TTL_DAYS,
+        bypass: None,
     })
 }
 
@@ -416,6 +455,8 @@ fn view(c: &Conn<'_>, rows: Vec<EnvRow>) -> Result<Vec<Environment>> {
             notify: e.notify,
             trusted: e.trusted,
             branches: e.branches,
+            approval_ttl_days: e.approval_ttl_days,
+            bypass: e.bypass,
         })
         .collect())
 }
@@ -715,6 +756,8 @@ impl Secrets {
         if approvers.len() > 50 || approvers.iter().any(|a| a.is_empty() || a.len() > 200) {
             return Err(Error::BadRequest("at most 50 approvers, each a principal".into()));
         }
+        let ttl = p.approval_ttl_days.map(crate::folder_policy::approval_ttl).transpose()?;
+        let bypass = p.bypass.map(|b| b.map(bypass_list).transpose()).transpose()?;
         if let Some(Some(u)) = &p.notify_url {
             self.deliver.as_ref().ok_or_else(|| Error::BadRequest("notifications aren't on this server".into()))?.check(u)?;
         }
@@ -741,12 +784,18 @@ impl Secrets {
             if slug == crate::PRODUCTION && env.kind == Kind::Standard {
                 crate::guardrails::read(c)?.production(p.protected, approvals)?;
             }
-            c.execute("UPDATE environments SET protected = ?, approvals = ?, approvers = ? WHERE id = ?", params![p.protected as i64, approvals, json(&approvers), env.id])?;
+            // Absent keeps what it is.
+            let ttl = ttl.unwrap_or(env.approval_ttl_days);
+            let bypass = bypass.clone().unwrap_or_else(|| env.bypass.clone());
+            c.execute(
+                "UPDATE environments SET protected = ?, approvals = ?, approvers = ?, approval_ttl_days = ?, bypass = ? WHERE id = ?",
+                params![p.protected as i64, approvals, json(&approvers), ttl, bypass.as_ref().map(json), env.id],
+            )?;
             let summary = if p.protected { format!("protected, {approvals} approval{}", if approvals == 1 { "" } else { "s" }) } else { "unprotected".into() };
             // Health's `production_unprotected`, as it starts; otherwise who may change what moved.
             let event = if slug == crate::PRODUCTION && env.protected && !p.protected {
                 Some(crate::events::Event::new(crate::events::Kind::ProductionUnprotected, serde_json::json!({})))
-            } else if (env.protected, env.approvals, &env.approvers) != (p.protected, approvals, &approvers) {
+            } else if (env.protected, env.approvals, &env.approvers, env.approval_ttl_days, &env.bypass) != (p.protected, approvals, &approvers, ttl, &bypass) {
                 Some(crate::events::Event::new(crate::events::Kind::AccessChanged, serde_json::json!({ "what": "environment", "protected": p.protected, "approvals": approvals })))
             } else {
                 None

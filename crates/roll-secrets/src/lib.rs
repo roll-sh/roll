@@ -600,6 +600,14 @@ impl Secrets {
         db.add_column("syncs", "keep_removed", "INTEGER NOT NULL DEFAULT 0")?;
         // The names a sync made at its target (JSON; NULL: a sync from before, whose stamps count).
         db.add_column("syncs", "made", "TEXT")?;
+        // Change requests (requests.rs): how long an approval counts (NULL: 7 days), who may apply
+        // without approval (JSON; NULL: the environment's standing admins), the round a request's
+        // approvers were last mailed for, and the mails themselves.
+        db.add_column("environments", "approval_ttl_days", "INTEGER")?;
+        db.add_column("environments", "bypass", "TEXT")?;
+        db.add_column("folder_policies", "approval_ttl_days", "INTEGER")?;
+        db.add_column("requests", "round", "INTEGER NOT NULL DEFAULT 0")?;
+        db.ensure_schema(crate::requests::MAILS)?;
         // Syncs a change marked due (checked_at NULL), found every couple of seconds (syncs.rs).
         db.ensure_schema("CREATE INDEX IF NOT EXISTS syncs_due ON syncs (retry_at) WHERE checked_at IS NULL;")?;
         db.add_column("leases", "path", "TEXT")?;
