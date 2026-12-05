@@ -2062,6 +2062,42 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Stored filters: q20's lineitem filter (2026-12-05, agent 351)
+
+HANDOFF "Stored filters: the columns before a comparison stepped over by a table; outer integers
+compared as i64s" has what changed and why. Lane C, TPC-H SF 0.1. Plain dist builds:
+- **b20**: `8a3f298f87`, sha256 `13a1dfb3...`.
+- **n42**: the candidate on it, `ddfff42c...`.
+- **n40, n41**: earlier steps. n40 had `skip_cols`' fallback in its loop; n41 put the fallback out
+  of line; neither had `passes_ints`' walk out of line.
+
+| | b20 | n42 | % |
+|---|---:|---:|---:|
+| q20's filter, 200 runs (profile) | 1.222 | 0.708 | -42 |
+| q20, 200 runs (profile) | 13.509 | 13.047 | -3.4 |
+| q03 alone (three runs a window) | 1.2536 | 1.1993 | -4.34 |
+| q20 alone | 0.2157 | 0.2067 | -4.15 |
+| q21 alone | 1.5833 | 1.5474 | -2.27 |
+| q09 alone | 4.5236 | 4.4817 | -0.93 |
+| q07 alone | 1.7054 | 1.6963 | -0.54 |
+| all 22, each alone | 35.0939 | 34.9508 | -0.41 |
+| the 22 once (three runs an arm) | 11.6410 | 11.5909 | -0.43 |
+| bulk script DELETE (n40 / n41 / n42) | 3.901 | 3.904 / 3.902 / 3.901 | 0 |
+| the whole bulk script (two runs an arm) | 65.133 | 65.081 | -0.08 |
+| range_scan_100 an operation | 288,538 | 294,817 | level* |
+| secondary_lookup | 229,363 | 227,716 | -0.7 |
+| point_select | 42,383 | 41,617 | -1.8 |
+
+\* range_scan_100's runs: b20 296,529 and 280,547, n42 293,483 and 296,151. The 280,547 is the
+same kind of low outlier seen in round 37.
+
+- The other queries alone are level within their runs: q18 is +0.17% against n42 and −0.14%
+  against n41, and q04's runs alone span 5.98-6.02.
+- q06 doesn't read through this code. Its profile on both builds is a bitmap scan's with parallel
+  workers, and two of its 30-run profiles differ by 1.7% between themselves.
+- TPC-H's hashes and its 22 plans are equal. The bulk script's rows, sums, ctid hashes and disk use
+  are equal.
+
 ## Bulk writes, round 38: the scan's runs and the row locks' places (2026-12-04, agent 351)
 
 HANDOFF "Bulk writes, round 38" has what changed and why. Lane C. Plain dist builds:

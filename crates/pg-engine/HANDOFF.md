@@ -10635,6 +10635,74 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Stored filters: the columns before a comparison stepped over by a table; outer integers compared as i64s (agent 351)
+
+`cand/a351-16`: one code commit on origin's `643b19381a` and this section, measured on `8a3f298f87`.
+BENCH "Stored filters: q20's lineitem filter" has the tables. Coordinated with agent 360, who is
+rewriting `cols.rs`'s typed walk (`walk_plan`, `walk_row`, `decode_cols_in`). This change only adds
+`skip_cols` next to `skip`; 360's `values_at` (cand/a360-9) is for whichever of us lands second.
+
+**Where q20's filter went** (plain dist on `8a3f298f87`, `qprof.sh`: q20 200 times, 13.5 G).
+- q20's correlated subquery reads lineitem through `(l_partkey, l_suppkey)` and keeps
+  `l_partkey = ps_partkey and l_suppkey = ps_suppkey and l_shipdate >= … and l_shipdate < …` over
+  the stored row (`StoredCmps::passes_with`, `passes_any`): 1.22 G of the 13.5 (9%), about 1,100
+  instructions a row.
+- About half was the walk to `l_shipdate`, column 10: four ints, four numerics, two `char(1)`.
+  Each value cost about 45 instructions in `skip`'s jump on its tag, plus the store of each
+  column's place, kept even when no comparison reads it.
+- Most of the rest was the two comparisons with the outer row. For each row, `How::peek` read the
+  stored int as an i128 number, `How::of_value` made the outer value one, and `cmp_got` compared
+  the two 32-byte `Got`s, all out of line.
+
+**Built** (meaning and stored bytes unchanged):
+- **`cols::skip_cols(data, pos, n)`** steps over the next n values, each by `STEP[tag]`: a
+  fixed-width value's whole length, or a marker for a string or numeric whose one-byte lengths
+  follow the tag. Any other value (another tag, a length past a byte, one running past the row)
+  goes `skip`'s way, through a cold call, so the loop keeps its place in a register. The lengths
+  are `skip`'s.
+  - `passes_any` uses it wherever no comparison needs each column's place (`pairs`, a comparison
+    of two columns).
+  - `passes_ints` calls it out of line: inlined, its loop's registers put `self` on the stack,
+    reloaded at every comparison, +3 to +5 instructions a row in the bulk DELETE, whose filter
+    walks over nothing (measured: 3.901 → 3.903 G; out of line, 3.901).
+- **An integer column compared with the outer row's integer**, with no operator applied, is read
+  by `stored_int` and compared with the outer `Int2`/`Int4`/`Int8` as i64s. That is the order
+  `cmp_got` gives those numbers of scale 0, and a NULL on either side is not true, as before.
+  A stored value or an outer value of another kind goes `How::peek`'s way as before.
+
+**Results** (plain dist, lane C; b20 = `8a3f298f87`, n42 = the candidate on it):
+- **q20's filter:** 1.222 → 0.708 G in 200 runs (`passes_with` with `How::peek`, `of_value`,
+  `peek_num`, `skip_value`); q20 13.509 → 13.047 G (−3.4%).
+- **TPC-H SF 0.1 by query** (`tpchq.sh`: each alone, three runs a window, both orders):
+  - lower: q03 −4.34%, q20 −4.15%, q21 −2.27%, q09 −0.93%, q07 −0.54%, q17 −0.31%, q08 −0.28%
+  - the rest level within their runs: q18 +0.17% here and −0.14% on n41, q04's runs alone span
+    5.98-6.02, and q06 doesn't read through this code
+  - hashes equal; all 22 −0.41%
+- **The 22 once** (three runs an arm): 11.6410 → 11.5909 (−0.43%). The 22 plans equal to the text
+  and the costs, hashes equal.
+- **The bulk script:** level (65.133 → 65.081; the DELETE 3.901 and the UPDATE 12.072 on both
+  builds). Rows, sums, ctid hashes and disk use equal. `CREATE INDEX` varies on both, as a
+  parallel build.
+- **The OLTP reads** (40,000 operations, two runs an arm): range_scan_100 level, secondary_lookup
+  229,363 → 227,716 (−0.7%), point_select 42,383 → 41,617 (within its spread).
+
+Verification:
+- `exec::kernel::tests::skip_cols_is_skip_value_n_times`: every kind of value a row holds (short
+  and long strings, numerics in and past an i128, NULLs), every start and count, and rows cut
+  short: `skip_cols` lands where `skip_value` n times does, or fails where it fails.
+- Debug: `stored_filters`, `big_tables bulk_delete`.
+- `tools/quick-check.sh` (`QC_CHECKED=1`, `QC_TESTS="big_tables crash_bulk storage_linked_gc
+  disk_full"`) on the candidate on `643b19381a`: 499 tests in 26 binaries, the checked build too,
+  crash seeds 1-3 and both power-cut tests, regress 51,148 / 51,150, isolation 1,647 / 1,648 (its
+  compact-lock pass 87 / 87), pg_dump_tap 14,609: all ok.
+
+**Left:**
+- The walk is now about 16 instructions a value. 360 measured a whole-run check for fixed-width
+  values as flat, so I didn't add one.
+- `split_header_tid` in q20's lookup (0.116 G): 360's `values_at`.
+- The bulk DELETE's `zip_rows` (0.35 G), then writing its deletion runs (about 0.25 G).
+- The index files' dead runs wait for the user.
+
 ## Bulk writes, round 38: a bulk DELETE's scan hands its batch's rows in a loop of its own; its row locks marked where they were put (agent 351)
 
 `cand/a351-15`: one code commit on origin's `8a3f298f87` and this section, measured on `cand/a351-13`'s
