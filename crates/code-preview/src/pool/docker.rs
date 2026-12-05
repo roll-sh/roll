@@ -436,6 +436,13 @@ impl Backend for DockerBackend {
         r
     }
 
+    async fn prefetch(&self) -> anyhow::Result<()> {
+        if !self.engine.image_present(HELPER_IMAGE).await? {
+            self.engine.pull(HELPER_IMAGE).await?;
+        }
+        Ok(())
+    }
+
     fn max_lowers(&self) -> usize {
         // Each lower is `<root>/layers/<16 hex>/cache:` in a page of options, with the upper's
         // and work directory's paths.

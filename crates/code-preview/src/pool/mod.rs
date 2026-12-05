@@ -204,6 +204,11 @@ pub trait Backend: Send + Sync {
     /// Make the layer store ready and check that layered volumes work here. An error means
     /// every check runs cold.
     async fn ready(&self) -> anyhow::Result<()>;
+    /// Fetch what [`Backend::ready`] will need (an image), making nothing that outlives the
+    /// process: called when the pool starts.
+    async fn prefetch(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// How many layers a run can stack (a generation deeper than this is flattened first).
     fn max_lowers(&self) -> usize;
     /// The image on this node: a registry refusing it is the table's `image`.
@@ -459,10 +464,14 @@ impl Pool {
             counts: Counts::default(),
             record,
         });
-        // The helper's image and the probe now, not on the first warm run.
-        let first = pool.clone();
+        // The helper's image now, not on the first warm run. The probe (and the store and helper
+        // it makes, which outlive the process) waits for a run that needs them: a process that
+        // never runs a check, as most of roll's own tests, leaves nothing on the host.
+        let backend = pool.backend.clone();
         tokio::spawn(async move {
-            first.layered().await;
+            if let Err(e) = backend.prefetch().await {
+                tracing::warn!(backend = backend.name(), error = %format!("{e:#}"), "roll CI: couldn't pull the helper's image; the first warm run tries again");
+            }
         });
         tokio::spawn(tend(Arc::downgrade(&pool)));
         pool

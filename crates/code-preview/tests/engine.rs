@@ -216,8 +216,8 @@ async fn without_layered_volumes_checks_run_cold() {
     }
     let c = pool.counts();
     assert_eq!((c.fallback, c.cold, c.warm), (2, 2, 0));
-    // Probed once at start; the next try waits for its backoff, and the counters say so, as does
-    // the pool's reason, in Docker's words.
+    // Probed once (on the first warm run); the next try waits for its backoff, and the counters
+    // say so, as does the pool's reason, in Docker's words.
     assert_eq!(c.probes_failed, 1);
     assert!(pool.cold_because().is_some_and(|w| w.contains("invalid argument")), "{:?}", pool.cold_because());
     // The tree went into the check's own container.

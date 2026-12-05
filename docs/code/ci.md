@@ -168,8 +168,9 @@ run = "./release-dry-run.sh"
 fresh = true
 ```
 
-**Fallback.** When the pool starts, it pulls the helper's image and probes, with the mount
-options runs get (`DockerBackend::ready`): an overlay volume over a layer, a whiteout the helper
+**Fallback.** When the pool starts, it pulls the helper's image (`Backend::prefetch`), and makes
+nothing else: a process that never runs a check leaves nothing on the host. The first warm run
+probes, with the mount options runs get (`DockerBackend::ready`): an overlay volume over a layer, a whiteout the helper
 makes in it hiding a file below, a container's write landing in the writable layer, and a
 directory it renames copied up whole, and the options it was mounted with. If any of that fails,
 roll logs why (the probe's exit says which step: an overlay that doesn't behave, `redirect_dir`
