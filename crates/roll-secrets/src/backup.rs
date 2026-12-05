@@ -106,18 +106,29 @@ pub struct ArchivedEnvironment {
     pub approvals: i64,
     #[serde(default)]
     pub approvers: Vec<String>,
+    /// How long an approval counts, in days; absent (a backup from before it): the default.
+    #[serde(default)]
+    pub approval_ttl_days: Option<i64>,
+    /// Who alone may apply without approval; absent: the environment's standing admins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypass: Option<Vec<String>>,
     pub max_age_days: Option<i64>,
     #[serde(default)]
     pub folders: Vec<String>,
-    /// Folders' own change policies: (path, approvals, approvers).
+    /// Folders' own change policies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub folder_policies: Vec<(String, i64, Vec<String>)>,
+    pub folder_policies: Vec<ArchivedFolderPolicy>,
     /// By folder.
     #[serde(default)]
     pub imports: BTreeMap<String, Vec<Import>>,
     #[serde(default)]
     pub secrets: Vec<ArchivedSecret>,
 }
+
+/// A folder's change policy: (path, approvals, approvers, approval_ttl_days). A backup from before
+/// `approval_ttl_days` has the first three: the default.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ArchivedFolderPolicy(pub String, pub i64, pub Vec<String>, #[serde(default)] pub Option<i64>);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ArchivedSecret {
@@ -341,9 +352,11 @@ impl Secrets {
                     protected: e.protected,
                     approvals: e.approvals,
                     approvers: e.approvers.clone(),
+                    approval_ttl_days: Some(e.approval_ttl_days),
+                    bypass: e.bypass.clone(),
                     max_age_days: e.max_age_days,
                     folders,
-                    folder_policies: self.db.read(|c| crate::folder_policy::all(c, &e.id))?.into_iter().map(|p| (p.path, p.approvals, p.approvers)).collect(),
+                    folder_policies: self.db.read(|c| crate::folder_policy::all(c, &e.id))?.into_iter().map(|p| ArchivedFolderPolicy(p.path, p.approvals, p.approvers, Some(p.approval_ttl_days))).collect(),
                     imports,
                     secrets: out,
                 });
@@ -535,8 +548,8 @@ impl Secrets {
         }
         // Protection last: it would turn the writes above into change requests.
         for e in &order {
-            for (path, approvals, approvers) in &e.folder_policies {
-                let p = crate::folder_policy::SetFolderPolicy { approvals: Some(*approvals), approvers: Some(approvers.clone()), approval_ttl_days: None };
+            for ArchivedFolderPolicy(path, approvals, approvers, ttl) in &e.folder_policies {
+                let p = crate::folder_policy::SetFolderPolicy { approvals: Some(*approvals), approvers: Some(approvers.clone()), approval_ttl_days: *ttl };
                 if let Err(err) = self.set_folder_policy(project, &e.slug, path, p, caller) {
                     warnings.push(format!("{} {path} policy: {err}", e.slug));
                 }
@@ -546,7 +559,7 @@ impl Secrets {
         let floor = self.floors()?.production_approvals.unwrap_or(0);
         for e in order.iter().filter(|e| e.protected) {
             let approvals = if e.slug == crate::PRODUCTION { e.approvals.max(floor) } else { e.approvals };
-            let p = envs::Policy { protected: true, approvals: Some(approvals), approvers: Some(e.approvers.clone()), notify_url: None, approval_ttl_days: None, bypass: None };
+            let p = envs::Policy { protected: true, approvals: Some(approvals), approvers: Some(e.approvers.clone()), notify_url: None, approval_ttl_days: Some(e.approval_ttl_days), bypass: Some(e.bypass.clone()) };
             if let Err(err) = self.set_policy(project, &e.slug, p, caller) {
                 warnings.push(format!("{} policy: {err}", e.slug));
             }
@@ -955,7 +968,7 @@ impl Secrets {
         let bare_syncs: std::collections::BTreeSet<String> = archive.syncs.iter().filter(|r| r.without_credential).map(sync_label).collect();
         let live = self.archive(project)?;
         let live_keys: usize = self.db.read(|c| Ok::<_, Error>(c.query_row("SELECT COUNT(*) FROM secrets WHERE project_id = ?", [project], |r| r.get::<_, i64>(0))? as usize))?;
-        let envs = |a: &Archive| -> BTreeMap<String, [u8; 32]> { a.environments.iter().map(|e| (e.slug.clone(), fingerprint(&(&e.base, &e.labels, e.protected, e.approvals, &e.approvers, &e.folders)))).collect() };
+        let envs = |a: &Archive| -> BTreeMap<String, [u8; 32]> { a.environments.iter().map(|e| (e.slug.clone(), fingerprint(&(&e.base, &e.labels, e.protected, e.approvals, &e.approvers, &e.folders, e.approval_ttl_days.unwrap_or(crate::folder_policy::APPROVAL_TTL_DAYS), &e.bypass)))).collect() };
         let keys = |a: &Archive| -> BTreeMap<String, [u8; 32]> {
             a.environments
                 .iter()
