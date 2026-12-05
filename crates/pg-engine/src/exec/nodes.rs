@@ -3213,12 +3213,18 @@ impl Node for ProjectNode {
         self.input.restartable(ctx)
     }
 
-    /// Its input's order, as far as its leading columns are passed through as they are.
+    /// Its input's order, as far as its leading columns (or columns equal to them in every
+    /// row, `equal_cols`) are passed through as they are.
     fn key_order(&self) -> Option<Vec<(usize, bool, bool)>> {
         let below = self.input.key_order()?;
+        let equal = self.input.equal_cols();
+        let passed = |c: usize| self.exprs.iter().position(|e| matches!(e, Expr::Col(i, _) if *i == c));
         let mut out = Vec::new();
         for (c, desc, nf) in below {
-            match self.exprs.iter().position(|e| matches!(e, Expr::Col(i, _) if *i == c)) {
+            let at = passed(c).or_else(|| {
+                equal.iter().find_map(|&(a, b)| if a == c { passed(b) } else if b == c { passed(a) } else { None })
+            });
+            match at {
                 Some(p) => out.push((p, desc, nf)),
                 None => break,
             }
@@ -5293,7 +5299,8 @@ impl Node for UniqueNode {
                 Some(pre) if pre > 0 && pre <= ordered && pre < self.keys.len() && (self.early || self.counted.is_some()) => {
                     sort_presorted(input, &self.keys, types, None, pre, self.counted, ctx)
                 }
-                _ => sort_all(input, &self.keys, types, None, None, ctx)?,
+                // (Counted for the Sort EXPLAIN shows below the Unique: its tuplesort's figures.)
+                _ => sort_all(input, &self.keys, types, None, self.counted.filter(|_| self.below == Some(0)), ctx)?,
             });
         }
         let Some(sorted) = self.sorted.as_mut() else { return Ok(None) };
@@ -7207,6 +7214,21 @@ impl Node for NestLoopNode {
             JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti if self.cur.is_none() => self.left.key_order(),
             _ => None,
         }
+    }
+
+    /// An inner join's parameterized inner scan equates a column of its own with a column of
+    /// the outer row (`inner.x = outer.y`, its index condition): equal in every joined row.
+    fn equal_cols(&self) -> Vec<(usize, usize)> {
+        if self.kind != JoinKind::Inner || self.params.is_empty() {
+            return Vec::new();
+        }
+        crate::sql::explain::param_equalities(&self.right_plan)
+            .into_iter()
+            .filter_map(|(j, k)| match self.params.get(k) {
+                Some(Expr::Col(i, _)) if j < self.nright => Some((*i, self.nleft + j)),
+                _ => None,
+            })
+            .collect()
     }
 
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {

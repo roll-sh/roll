@@ -1,0 +1,363 @@
+> CREATE TABLE a361j_n (id int PRIMARY KEY, g int NOT NULL, v numeric(12,2), f float8, t text, d date) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361j_n SELECT i, i % 97, (i * 7 % 1000) / 4.0, ((i * 13) % 1000) / 1000.0, 'r' || (i % 31), date '2020-01-01' + (i % 400) FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> CREATE INDEX a361j_n_g ON a361j_n (g)
+-- CREATE INDEX
+
+> CREATE TABLE a361j_m (g int PRIMARY KEY, name text, region int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361j_m SELECT i, 'name' || i, i % 5 FROM generate_series(0, 96) i
+-- INSERT 0 97
+
+> VACUUM ANALYZE a361j_n
+-- VACUUM
+
+> VACUUM ANALYZE a361j_m
+-- VACUUM
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN SELECT n.g, sum(n.f) FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g
+QUERY PLAN:text
+HashAggregate  (cost=466.57..467.54 rows=97 width=12)
+  Group Key: n.g
+  ->  Hash Join  (cost=2.95..405.74 rows=12165 width=12)
+        Hash Cond: (n.g = m.g)
+        ->  Seq Scan on a361j_n n  (cost=0.00..348.00 rows=20000 width=12)
+        ->  Hash  (cost=2.21..2.21 rows=59 width=4)
+              ->  Seq Scan on a361j_m m  (cost=0.00..2.21 rows=59 width=4)
+                    Filter: (region < 3)
+-- EXPLAIN
+
+> SET enable_hashagg = off
+-- SET
+
+> EXPLAIN SELECT x.g, sum(x.f) FROM (SELECT n.d, n.t, n.f, m.region, n.v, n.g FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3) x GROUP BY x.g ORDER BY x.g
+QUERY PLAN:text
+GroupAggregate  (cost=0.43..1098.79 rows=97 width=12)
+  Group Key: n.g
+  ->  Nested Loop  (cost=0.43..1037.00 rows=12165 width=12)
+        ->  Index Scan using a361j_m_pkey on a361j_m m  (cost=0.14..13.84 rows=59 width=4)
+              Filter: (region < 3)
+        ->  Index Scan using a361j_n_g on a361j_n n  (cost=0.29..15.28 rows=206 width=12)
+              Index Cond: (g = m.g)
+-- EXPLAIN
+
+> EXPLAIN SELECT n.g, sum(n.f) FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g
+QUERY PLAN:text
+GroupAggregate  (cost=0.43..1098.79 rows=97 width=12)
+  Group Key: n.g
+  ->  Nested Loop  (cost=0.43..1037.00 rows=12165 width=12)
+        ->  Index Scan using a361j_m_pkey on a361j_m m  (cost=0.14..13.84 rows=59 width=4)
+              Filter: (region < 3)
+        ->  Index Scan using a361j_n_g on a361j_n n  (cost=0.29..15.28 rows=206 width=12)
+              Index Cond: (g = m.g)
+-- EXPLAIN
+
+> EXPLAIN SELECT m.g, sum(n.f) FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3 GROUP BY m.g
+QUERY PLAN:text
+GroupAggregate  (cost=0.43..1098.41 rows=59 width=12)
+  Group Key: m.g
+  ->  Nested Loop  (cost=0.43..1037.00 rows=12165 width=12)
+        ->  Index Scan using a361j_m_pkey on a361j_m m  (cost=0.14..13.84 rows=59 width=4)
+              Filter: (region < 3)
+        ->  Index Scan using a361j_n_g on a361j_n n  (cost=0.29..15.28 rows=206 width=12)
+              Index Cond: (g = m.g)
+-- EXPLAIN
+
+> EXPLAIN SELECT n.g, sum(n.f) FROM a361j_m m JOIN a361j_n n ON m.g = n.g WHERE m.region < 3 GROUP BY n.g ORDER BY n.g
+QUERY PLAN:text
+GroupAggregate  (cost=0.43..1098.79 rows=97 width=12)
+  Group Key: n.g
+  ->  Nested Loop  (cost=0.43..1037.00 rows=12165 width=12)
+        ->  Index Scan using a361j_m_pkey on a361j_m m  (cost=0.14..13.84 rows=59 width=4)
+              Filter: (region < 3)
+        ->  Index Scan using a361j_n_g on a361j_n n  (cost=0.29..15.28 rows=206 width=12)
+              Index Cond: (g = m.g)
+-- EXPLAIN
+
+> EXPLAIN SELECT m.g, m.name, sum(n.f) FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3 GROUP BY m.g, m.name
+QUERY PLAN:text
+GroupAggregate  (cost=0.43..1098.41 rows=59 width=18)
+  Group Key: m.g
+  ->  Nested Loop  (cost=0.43..1037.00 rows=12165 width=18)
+        ->  Index Scan using a361j_m_pkey on a361j_m m  (cost=0.14..13.84 rows=59 width=10)
+              Filter: (region < 3)
+        ->  Index Scan using a361j_n_g on a361j_n n  (cost=0.29..15.28 rows=206 width=12)
+              Index Cond: (g = m.g)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT n.g, sum(n.f) FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g
+QUERY PLAN:text
+GroupAggregate (actual rows=59.00 loops=1)
+  Group Key: n.g
+  ->  Nested Loop (actual rows=12165.00 loops=1)
+        ->  Index Scan using a361j_m_pkey on a361j_m m (actual rows=59.00 loops=1)
+              Filter: (region < 3)
+              Rows Removed by Filter: 38
+              Index Searches: 1
+        ->  Index Scan using a361j_n_g on a361j_n n (actual rows=206.19 loops=59)
+              Index Cond: (g = m.g)
+              Index Searches: 59
+-- EXPLAIN
+
+> SELECT x.g, sum(x.f), avg(x.f), stddev(x.f) FROM (SELECT n.d, n.t, n.f, m.region, n.v, n.g FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3) x GROUP BY x.g
+g:int4 | sum:float8 | avg:float8 | stddev:float8
+0 | 101.781 | 0.4940825242718447 | 0.28813866578003616
+1 | 104.47199999999998 | 0.504695652173913 | 0.2894825969087667
+10 | 101.691 | 0.4912608695652174 | 0.2892462745565986
+11 | 104.38199999999999 | 0.5042608695652173 | 0.2892462745565986
+12 | 104.073 | 0.502768115942029 | 0.2895489367023513
+15 | 105.146 | 0.507951690821256 | 0.28946542222621857
+16 | 102.837 | 0.49679710144927536 | 0.28970634176278753
+17 | 102.52799999999999 | 0.4953043478260869 | 0.28948259690876665
+2 | 103.16300000000001 | 0.49837198067632854 | 0.2897195359349599
+20 | 101.57499999999999 | 0.4930825242718446 | 0.28813866578003616
+21 | 104.253 | 0.5060825242718446 | 0.28813866578003616
+22 | 103.931 | 0.5045194174757281 | 0.2884838704738299
+25 | 103.965 | 0.5046844660194175 | 0.2885990930997639
+26 | 102.643 | 0.49826699029126215 | 0.28876642865762286
+27 | 102.32099999999997 | 0.4967038834951455 | 0.2885629063335657
+30 | 101.355 | 0.49201456310679614 | 0.28884563314490547
+31 | 104.033 | 0.5050145631067962 | 0.2888456331449055
+32 | 103.71100000000001 | 0.5034514563106797 | 0.2892371549064135
+35 | 104.74499999999999 | 0.5084708737864078 | 0.2893421750617712
+36 | 103.423 | 0.5020533980582524 | 0.2896968172335106
+37 | 102.101 | 0.49563592233009707 | 0.28955161041433597
+40 | 101.135 | 0.4909466019417476 | 0.2895199593997552
+41 | 103.813 | 0.5039466019417476 | 0.2895199593997552
+42 | 103.49099999999999 | 0.502383495145631 | 0.289806164857954
+45 | 104.525 | 0.5074029126213593 | 0.28966730755238157
+46 | 102.20299999999999 | 0.496131067961165 | 0.2898581272914435
+47 | 101.88100000000001 | 0.4945679611650486 | 0.28959797658422365
+5 | 104.236 | 0.5035555555555555 | 0.2895225322075627
+50 | 101.915 | 0.4947330097087379 | 0.2898203002159078
+51 | 103.59299999999999 | 0.502878640776699 | 0.28970760672653506
+52 | 104.271 | 0.5061699029126213 | 0.2899608809056841
+55 | 104.30499999999999 | 0.5063349514563107 | 0.29001167250141985
+56 | 102.98300000000002 | 0.4999174757281554 | 0.2902891543901078
+57 | 101.66099999999997 | 0.4934999999999999 | 0.29006784319971873
+6 | 102.92700000000002 | 0.49723188405797114 | 0.28954893670235127
+60 | 100.695 | 0.4888106796116505 | 0.28986425432289864
+61 | 103.373 | 0.5018106796116505 | 0.28986425432289864
+62 | 103.05100000000002 | 0.5002475728155341 | 0.2900928226030203
+65 | 104.08500000000001 | 0.5052669902912622 | 0.28982030021590777
+66 | 102.763 | 0.49884951456310683 | 0.2899588392568466
+67 | 101.44099999999999 | 0.4924320388349514 | 0.2895979765842236
+7 | 102.618 | 0.49573913043478257 | 0.28924627455659874
+70 | 101.475 | 0.4925970873786408 | 0.28966730755238157
+71 | 103.15300000000002 | 0.500742718446602 | 0.2895354173042558
+72 | 103.831 | 0.5040339805825242 | 0.2897505972311101
+75 | 104.86500000000002 | 0.5090533980582526 | 0.2895199593997552
+76 | 102.54299999999999 | 0.49778155339805824 | 0.28984979432081553
+77 | 101.221 | 0.4913640776699029 | 0.289551610414336
+80 | 101.25500000000002 | 0.49152912621359235 | 0.2893421750617711
+81 | 102.933 | 0.4996747572815534 | 0.2891752545559557
+82 | 103.611 | 0.5029660194174758 | 0.2893209776493576
+85 | 103.645 | 0.503131067961165 | 0.2889394861209342
+86 | 102.32300000000001 | 0.49671359223300976 | 0.28900176471688194
+87 | 101.00099999999999 | 0.49029611650485433 | 0.28856290633356557
+90 | 101.03500000000001 | 0.49046116504854376 | 0.2884788633193959
+91 | 102.71300000000001 | 0.4986067961165049 | 0.2883272120731586
+92 | 103.39099999999999 | 0.5018980582524272 | 0.2885048831579239
+95 | 104.425 | 0.5069174757281554 | 0.2881386657800362
+96 | 103.103 | 0.5005 | 0.2883897050021368
+-- SELECT 59
+
+> SELECT n.g, sum(n.f), md5(string_agg(n.id::text, ',')) FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g LIMIT 5
+g:int4 | sum:float8 | md5:text
+0 | 101.781 | a608f616603cbc03f34fd8101734a518
+1 | 104.47199999999998 | fd3bf2c25bb96f95fcea9de18397b9a3
+2 | 103.16300000000001 | b43817603a6c4cf5a4a7b17c238ce90c
+5 | 104.236 | fcac2f11b38f0f01734e799eb874123f
+6 | 102.92700000000002 | 67960671e3a9f2e49503f252aa705494
+-- SELECT 5
+
+> SET enable_nestloop = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> EXPLAIN SELECT n.g, sum(n.f) FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g
+QUERY PLAN:text
+GroupAggregate  (cost=1231.16..1323.37 rows=97 width=12)
+  Group Key: n.g
+  ->  Sort  (cost=1231.16..1261.58 rows=12165 width=12)
+        Sort Key: n.g
+        ->  Hash Join  (cost=2.95..405.74 rows=12165 width=12)
+              Hash Cond: (n.g = m.g)
+              ->  Seq Scan on a361j_n n  (cost=0.00..348.00 rows=20000 width=12)
+              ->  Hash  (cost=2.21..2.21 rows=59 width=4)
+                    ->  Seq Scan on a361j_m m  (cost=0.00..2.21 rows=59 width=4)
+                          Filter: (region < 3)
+-- EXPLAIN
+
+> RESET enable_nestloop
+-- RESET
+
+> RESET enable_mergejoin
+-- RESET
+
+> RESET enable_hashagg
+-- RESET
+
+> SET max_parallel_workers_per_gather = 2
+-- SET
+
+> SET parallel_setup_cost = 0
+-- SET
+
+> SET parallel_tuple_cost = 0
+-- SET
+
+> SET min_parallel_table_scan_size = 0
+-- SET
+
+> EXPLAIN SELECT n.g % 7, sum(n.f), avg(n.f), stddev(n.f) FROM a361j_n n GROUP BY n.g % 7 ORDER BY 1
+QUERY PLAN:text
+Finalize GroupAggregate  (cost=319.10..325.22 rows=97 width=28)
+  Group Key: ((g % 7))
+  ->  Gather Merge  (cost=319.10..321.77 rows=233 width=76)
+        Workers Planned: 2
+        ->  Sort  (cost=319.08..319.32 rows=97 width=76)
+              Sort Key: ((g % 7))
+              ->  Partial HashAggregate  (cost=314.66..315.88 rows=97 width=76)
+                    Group Key: (g % 7)
+                    ->  Parallel Seq Scan on a361j_n n  (cost=0.00..252.17 rows=8333 width=12)
+-- EXPLAIN
+
+> EXPLAIN SELECT n.g % 7, sum(n.f), avg(n.f), stddev(n.f) FROM a361j_n n GROUP BY n.g % 7
+QUERY PLAN:text
+Finalize HashAggregate  (cost=317.62..319.32 rows=97 width=28)
+  Group Key: ((g % 7))
+  ->  Gather  (cost=314.66..315.88 rows=233 width=76)
+        Workers Planned: 2
+        ->  Partial HashAggregate  (cost=314.66..315.88 rows=97 width=76)
+              Group Key: (g % 7)
+              ->  Parallel Seq Scan on a361j_n n  (cost=0.00..252.17 rows=8333 width=12)
+-- EXPLAIN
+
+> EXPLAIN SELECT n.g, sum(n.f) FROM a361j_n n GROUP BY n.g ORDER BY 1
+QUERY PLAN:text
+Sort  (cost=279.30..279.55 rows=97 width=12)
+  Sort Key: g
+  ->  Finalize HashAggregate  (cost=275.13..276.10 rows=97 width=12)
+        Group Key: g
+        ->  Gather  (cost=273.00..273.97 rows=233 width=12)
+              Workers Planned: 2
+              ->  Partial HashAggregate  (cost=273.00..273.97 rows=97 width=12)
+                    Group Key: g
+                    ->  Parallel Seq Scan on a361j_n n  (cost=0.00..231.33 rows=8333 width=12)
+-- EXPLAIN
+
+> EXPLAIN SELECT n.g, avg(n.v), sum(n.id::bigint), bool_and(n.id > 0), regr_slope(n.f, n.id) FROM a361j_n n GROUP BY n.g ORDER BY n.g
+QUERY PLAN:text
+Finalize GroupAggregate  (cost=402.67..411.12 rows=97 width=77)
+  Group Key: g
+  ->  Gather Merge  (cost=402.67..405.34 rows=233 width=101)
+        Workers Planned: 2
+        ->  Sort  (cost=402.65..402.89 rows=97 width=101)
+              Sort Key: g
+              ->  Partial HashAggregate  (cost=397.99..399.45 rows=97 width=101)
+                    Group Key: g
+                    ->  Parallel Seq Scan on a361j_n n  (cost=0.00..231.33 rows=8333 width=22)
+-- EXPLAIN
+
+> EXPLAIN SELECT n.g % 7, string_agg(n.t, ','), array_agg(n.id) FROM a361j_n n GROUP BY 1 ORDER BY 1
+QUERY PLAN:text
+Finalize GroupAggregate  (cost=319.59..326.87 rows=97 width=68)
+  Group Key: ((g % 7))
+  ->  Gather Merge  (cost=319.59..322.26 rows=233 width=68)
+        Workers Planned: 2
+        ->  Sort  (cost=319.56..319.80 rows=97 width=68)
+              Sort Key: ((g % 7))
+              ->  Partial HashAggregate  (cost=314.66..316.36 rows=97 width=68)
+                    Group Key: (g % 7)
+                    ->  Parallel Seq Scan on a361j_n n  (cost=0.00..252.17 rows=8333 width=11)
+-- EXPLAIN
+
+> EXPLAIN SELECT n.g % 11, n.g % 5, avg(n.f) FROM a361j_n n GROUP BY 1, 2 ORDER BY 1, 2
+QUERY PLAN:text
+Finalize GroupAggregate  (cost=340.18..346.29 rows=97 width=16)
+  Group Key: ((g % 11)), ((g % 5))
+  ->  Gather Merge  (cost=340.18..342.85 rows=233 width=40)
+        Workers Planned: 2
+        ->  Sort  (cost=340.15..340.39 rows=97 width=40)
+              Sort Key: ((g % 11)), ((g % 5))
+              ->  Partial HashAggregate  (cost=335.50..336.95 rows=97 width=40)
+                    Group Key: (g % 11), (g % 5)
+                    ->  Parallel Seq Scan on a361j_n n  (cost=0.00..273.00 rows=8333 width=16)
+-- EXPLAIN
+
+> EXPLAIN SELECT n.g % 11, avg(n.f) FROM a361j_n n GROUP BY 1 ORDER BY 2
+QUERY PLAN:text
+Sort  (cost=300.86..301.11 rows=97 width=12)
+  Sort Key: (avg(f))
+  ->  Finalize HashAggregate  (cost=296.21..297.66 rows=97 width=12)
+        Group Key: ((g % 11))
+        ->  Gather  (cost=293.83..295.04 rows=233 width=36)
+              Workers Planned: 2
+              ->  Partial HashAggregate  (cost=293.83..295.04 rows=97 width=36)
+                    Group Key: (g % 11)
+                    ->  Parallel Seq Scan on a361j_n n  (cost=0.00..252.17 rows=8333 width=12)
+-- EXPLAIN
+
+> EXPLAIN SELECT n.g % 7, avg(n.f) FROM a361j_n n GROUP BY 1 ORDER BY 1 LIMIT 3
+QUERY PLAN:text
+Limit  (cost=298.92..298.92 rows=3 width=12)
+  ->  Sort  (cost=298.92..299.16 rows=97 width=12)
+        Sort Key: ((g % 7))
+        ->  Finalize HashAggregate  (cost=296.21..297.66 rows=97 width=12)
+              Group Key: ((g % 7))
+              ->  Gather  (cost=293.83..295.04 rows=233 width=36)
+                    Workers Planned: 2
+                    ->  Partial HashAggregate  (cost=293.83..295.04 rows=97 width=36)
+                          Group Key: (g % 7)
+                          ->  Parallel Seq Scan on a361j_n n  (cost=0.00..252.17 rows=8333 width=12)
+-- EXPLAIN
+
+> EXPLAIN SELECT n.d, sum(n.f) FROM a361j_n n GROUP BY n.d ORDER BY n.d
+QUERY PLAN:text
+Sort  (cost=303.09..304.09 rows=400 width=12)
+  Sort Key: d
+  ->  Finalize HashAggregate  (cost=281.80..285.80 rows=400 width=12)
+        Group Key: d
+        ->  Gather  (cost=273.00..277.00 rows=960 width=12)
+              Workers Planned: 2
+              ->  Partial HashAggregate  (cost=273.00..277.00 rows=400 width=12)
+                    Group Key: d
+                    ->  Parallel Seq Scan on a361j_n n  (cost=0.00..231.33 rows=8333 width=12)
+-- EXPLAIN
+
+> SELECT n.g % 7, count(*), sum(n.id) FROM a361j_n n GROUP BY n.g % 7 ORDER BY 1
+?column?:int4 | count:int8 | sum:int8
+0 | 2886 | 28865359
+1 | 2887 | 28868246
+2 | 2887 | 28871133
+3 | 2887 | 28874020
+4 | 2887 | 28876907
+5 | 2886 | 28859793
+6 | 2680 | 26794542
+-- SELECT 7
+
+> RESET parallel_setup_cost
+-- RESET
+
+> RESET parallel_tuple_cost
+-- RESET
+
+> RESET min_parallel_table_scan_size
+-- RESET
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> DROP TABLE a361j_n, a361j_m
+-- DROP TABLE
+

@@ -313,6 +313,13 @@ pub trait Node {
         None
     }
 
+    /// Pairs of this node's columns that hold equal values in every row it returns (a nested
+    /// loop's outer column and the inner column an index condition equates with it), before
+    /// its first row: its rows' order by one is their order by the other.
+    fn equal_cols(&self) -> Vec<(usize, usize)> {
+        Vec::new()
+    }
+
     /// `key_order` of a node whose order depends on how it will run (a grouping that streams
     /// its sorted groups), before its first row.
     fn output_order(&self, _ctx: &ExecCtx) -> Option<Vec<(usize, bool, bool)>> {
@@ -853,6 +860,10 @@ impl Node for InstrNode {
 
     fn key_order(&self) -> Option<Vec<(usize, bool, bool)>> {
         self.inner.key_order()
+    }
+
+    fn equal_cols(&self) -> Vec<(usize, usize)> {
+        self.inner.equal_cols()
     }
 
     fn output_order(&self, ctx: &ExecCtx) -> Option<Vec<(usize, bool, bool)>> {
