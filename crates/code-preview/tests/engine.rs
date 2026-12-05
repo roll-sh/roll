@@ -78,6 +78,8 @@ async fn fake(refusing: Refusing) -> Fake {
                         answer(StatusCode::CREATED, json!({}))
                     }
                 }
+                // A node that never ran a warm check: no store, no helper.
+                (Method::GET, _) if p.starts_with("/containers/") && p.ends_with("/json") && refusing.no_store => answer(StatusCode::NOT_FOUND, json!({ "message": "No such container" })),
                 (Method::GET, _) if p.starts_with("/volumes/") && refusing.no_store => answer(StatusCode::NOT_FOUND, json!({ "message": "get roll-ci-fake-store: no such volume" })),
                 (Method::GET, _) if p.starts_with("/volumes/") => answer(StatusCode::OK, json!({ "Mountpoint": "/var/lib/docker/volumes/store/_data" })),
                 (Method::POST, "/containers/create") => {
@@ -265,8 +267,8 @@ async fn a_dropped_run_leaves_no_container_volume_or_layer() {
     tokio::time::timeout(Duration::from_secs(5), pool.reserve(Size { millicpus: 2000, memory_mb: 4096 })).await.expect("the room is given back").unwrap();
 }
 
-/// A daemon that starts the pool and adopts what an earlier one left, but runs no check, makes
-/// nothing on the host: no store volume, no helper container (one per roll home would outlive
+/// A daemon that starts the pool, adopts what an earlier one left and measures its disk, but runs
+/// no check, makes nothing on the host: no store volume, no helper container (one per roll home would outlive
 /// every test daemon).
 #[tokio::test]
 async fn a_pool_that_runs_no_check_makes_nothing_on_the_host() {
@@ -275,6 +277,8 @@ async fn a_pool_that_runs_no_check_makes_nothing_on_the_host() {
     // What `Runner::remove_leftovers` does on the pool (its other half sweeps the host's check
     // containers through the CLI, not this daemon).
     pool.adopt().await;
+    // And the disk look, every few minutes on an idle node.
+    assert_eq!(pool.backend().usage().await, Some(code_preview::pool::Usage::default()));
     pool.settled().await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let seen = f.seen.lock().clone();

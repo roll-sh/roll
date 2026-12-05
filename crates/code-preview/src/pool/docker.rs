@@ -184,6 +184,16 @@ impl DockerBackend {
         format!("{LABEL}.ci={}", self.prefix)
     }
 
+    /// Whether the store volume is there: maintenance (adopting, measuring) asks this first, so a
+    /// node that never ran a warm check gets no store or helper from it.
+    async fn has_store(&self) -> anyhow::Result<bool> {
+        match self.engine.volume_mountpoint(&self.store()).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.downcast_ref::<DockerError>().is_some_and(|d| d.status == 404) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The store volume and the helper, made or started as needed.
     async fn helper(&self) -> anyhow::Result<String> {
         let mut up = self.helper.lock().await;
@@ -656,10 +666,8 @@ mkdir "$l"; mv "$r/ws/up" "$l/ws"; mv "$r/cache/up" "$l/cache"; rm -rf "$r"; tou
     async fn layers(&self) -> anyhow::Result<Vec<String>> {
         // No store yet (a node that never ran a warm check, as most of roll's own test daemons):
         // nothing to adopt, and nothing made to find that out.
-        match self.engine.volume_mountpoint(&self.store()).await {
-            Err(e) if e.downcast_ref::<DockerError>().is_some_and(|d| d.status == 404) => return Ok(Vec::new()),
-            Err(e) => return Err(e),
-            Ok(_) => {}
+        if !self.has_store().await? {
+            return Ok(Vec::new());
         }
         let out = self.sh("cd /s/layers && for d in *; do [ -f \"$d/ok\" ] && printf '%s\\n' \"$d\"; done; true", &[], 1 << 20).await?;
         Ok(String::from_utf8_lossy(&out).lines().filter(|l| is_id(l)).map(str::to_string).collect())
@@ -684,6 +692,10 @@ mkdir "$l"; mv "$r/ws/up" "$l/ws"; mv "$r/cache/up" "$l/cache"; rm -rf "$r"; tou
     }
 
     async fn usage(&self) -> Option<super::Usage> {
+        // Nothing to measure, and nothing made to measure it, where no warm check ran yet.
+        if !self.has_store().await.ok()? {
+            return Some(super::Usage::default());
+        }
         usage_of(&self.sh(APPARENT, &["/s"], 64).await.ok()?).ok()
     }
 }
