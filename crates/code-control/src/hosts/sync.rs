@@ -611,6 +611,9 @@ pub(crate) async fn reconcile(code: &Arc<Code>, repo_id: &str) -> Result<Reconci
                 repository_changed(code, &r, RepositoryChange::Deleted)?;
                 return Ok(done);
             }
+            // A host that can't find it by id now (Bitbucket Data Center past the repositories
+            // it reads for that): its webhook's renames are what moves the path.
+            Err(code_forge::ForgeError::Unsupported { .. }) => {}
             Err(e) => return Err(forge_error(e)),
         }
     }

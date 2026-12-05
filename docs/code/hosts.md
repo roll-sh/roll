@@ -1,7 +1,8 @@
 # roll code — connecting a git host
 
 roll is where a repository lives and lands. A repository can also be kept on a git host:
-GitHub, GitLab, Bitbucket, Gitea or Forgejo, Azure DevOps, or any git remote over HTTPS. roll
+GitHub, GitLab, Bitbucket Cloud, Bitbucket Data Center, Gitea or Forgejo, Azure DevOps, or any git
+remote over HTTPS. roll
 imports its history, brings in its merge requests and issues, lands in roll, and pushes the
 landed default branch back. This page says what connecting does and how to set each host up.
 The HTTP contract is in [http-api.md](http-api.md), "Hosts". GitHub connects through roll's
@@ -138,11 +139,14 @@ What that stops, host by host:
   after any word's single space before a reference.
 - **Bitbucket Cloud** acts on nothing in a comment: smart commits (Jira) are read from commit
   messages only.
+- **Bitbucket Data Center** acts on nothing in a comment either: Jira keys and pull request
+  references (`#12`, `PROJ/repo#12`) are only links, and a task is a flag set through the API.
+  Its mentions ping, `@"a name"` too.
 - **Azure DevOps** acts on nothing in a comment: `#123` and `!123` only link work items and pull
   requests, and work items change state only from commit messages and a completed pull request's
   description.
-- **Mentions.** Every `@` followed by a name in prose and values gets a zero-width space after
-  it, so roll pings nobody (GitLab's `@all` would notify every member), a signature naming a roll
+- **Mentions.** Every `@` followed by a name (or a quote: Data Center's `@"a name"`) in prose and
+  values gets a zero-width space after it, so roll pings nobody (GitLab's `@all` would notify every member), a signature naming a roll
   user included.
 - **A mark** comes first, so a host that cuts a long comment keeps it: an HTML comment on GitLab,
   Gitea and GitHub, which keep it and don't show it, and a markdown link reference definition on
@@ -163,8 +167,11 @@ deleted or connected through another connection. So when someone loses push acce
 commands and approvals stop counting within a minute.
 
 - **GitLab**: a member with the Developer role or above, directly or through a group.
-- **Bitbucket**: write or admin permission on the repository. Reading others' permissions needs
-  the token to have repository admin.
+- **Bitbucket Cloud**: write or admin permission on the repository. Reading others' permissions
+  needs the token to have repository admin.
+- **Bitbucket Data Center**: the users holding `REPO_WRITE` on the repository, however they hold
+  it (their own grant, a group's, the project's, a global one), as the server's user search
+  filtered by that permission answers.
 - **Gitea, Forgejo**: the collaborator permission API. Asking about others needs an admin token.
 - **Azure DevOps** can't answer: its permissions are evaluated only for the caller. Nobody counts
   as inside there, so `@roll` commands in Azure comments never run, and Azure votes are shown in
@@ -172,17 +179,18 @@ commands and approvals stop counting within a minute.
 
 ### What each host can do
 
-| | GitLab | Bitbucket | Gitea, Forgejo | Azure DevOps |
-| --- | --- | --- | --- | --- |
-| `@roll` commands | yes | yes | yes | no (who can push is unknown) |
-| roll's line comments | diff discussions | inline comments | a review per comment | threads on the file |
-| roll's verdict | approval (requesting changes is said in the text) | approval, request for changes | the review's own | vote (approve, wait for author) |
-| resolving from roll | yes | yes | no (no API for it) | yes (`fixed`) |
-| the host's verdicts in roll | approvals | approvals, requests for changes | approving and requesting changes (a dismissal is read with the pull request's next event: Gitea sends none for it) | votes (never decide) |
-| the host's line comments in roll | diff notes and their replies | inline comments and replies | no (deliveries don't carry the lines) | replies in roll's threads only |
-| resolving on the host, in roll | no (no event for it) | yes | no | no |
+| | GitLab | Bitbucket Cloud | Bitbucket Data Center | Gitea, Forgejo | Azure DevOps |
+| --- | --- | --- | --- | --- | --- |
+| `@roll` commands | yes | yes | yes | yes | no (who can push is unknown) |
+| roll's line comments | diff discussions | inline comments | line comments (one line each) | a review per comment | threads on the file |
+| roll's verdict | approval (requesting changes is said in the text) | approval, request for changes | approval, needs work (a personal token's account) | the review's own | vote (approve, wait for author) |
+| resolving from roll | yes | yes | yes | no (no API for it) | yes (`fixed`) |
+| the host's verdicts in roll | approvals | approvals, requests for changes | approvals, needs work (a reset status read on the next look) | approving and requesting changes (a dismissal is read with the pull request's next event: Gitea sends none for it) | votes (never decide) |
+| the host's line comments in roll | diff notes and their replies | inline comments and replies | line comments and replies | no (deliveries don't carry the lines) | replies in roll's threads only |
+| resolving on the host, in roll | no (no event for it) | yes | no (no event for it) | no | no |
 
-Bitbucket shows HTML as text, so roll's preview comment there has its folded parts unfolded.
+Both Bitbucket products show HTML as text, so roll's preview comment there has its folded parts
+unfolded.
 
 ## When roll is down
 
@@ -215,6 +223,7 @@ own; one owner connects it once.
 roll code hosts                                   # what roll connects to
 ROLL_HOST_TOKEN=glpat-… roll code hosts add acme gitlab   # a connection for owner acme (gitlab.com)
 roll code hosts add acme gitea --base-url https://git.example.com   # the token is read from stdin
+roll code hosts add acme bitbucket-dc --base-url https://example.com/bitbucket
 roll code hosts list acme                         # its connections
 roll code hosts repos acme hc_…                   # what one reaches
 roll code create acme/app --host hc_… --path group/app
@@ -261,13 +270,14 @@ only. An open local daemon (no `ROLL_CODE_TOKEN`) allows them by default.
 | GitHub | the App's | roll's GitHub App ([github-app.md](github-app.md)) | the App's permissions | yes | the App's | check runs |
 | GitLab | `https://gitlab.com`, or your server | a personal, group or project access token (`scheme: access`), or an OAuth token (`oauth`) | `api` | yes | yes | yes |
 | Bitbucket Cloud | `https://bitbucket.org` | an access token (`access`), or an API token with your email as `username` (`api`); `workspace` | repositories read and write, pull requests read and write, webhooks | no (removed from Bitbucket Cloud) | yes | yes |
+| Bitbucket Data Center | your server, with its context path | an HTTP access token: a repository's, a project's or a person's (`username` optional, for git) | Repository admin | no (Jira's) | yes | yes |
 | Gitea, Forgejo, Codeberg | your server (`https://codeberg.org` for Codeberg) | an access token | `write:repository`, `write:issue` | yes | yes | yes |
 | Azure DevOps | `https://dev.azure.com/<organization>` | a personal access token (`pat`), or a Microsoft Entra token (`entra`) | Code (read, write and status), Service Hooks (read, write) | no | yes | yes |
 | Any git remote | the remote's URL | none, or a username and token sent as HTTP Basic | push access to the default branch | no | no (polled) | no |
 
 Each host's own details (token scopes, what its webhooks send, what it can't do) are in
-[gitlab.md](hosts/gitlab.md), [bitbucket.md](hosts/bitbucket.md), [gitea.md](hosts/gitea.md)
-and [azure.md](hosts/azure.md).
+[gitlab.md](hosts/gitlab.md), [bitbucket.md](hosts/bitbucket.md),
+[bitbucket-dc.md](hosts/bitbucket-dc.md), [gitea.md](hosts/gitea.md) and [azure.md](hosts/azure.md).
 
 ### What roll needs from a host
 

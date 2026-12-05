@@ -585,7 +585,13 @@ impl Code {
             (Some(id), k) if k != HostKind::Git => id.clone(),
             _ => rm.path.clone(),
         };
-        let repo = forge.repository(&code_forge::RepoPath(by)).await.map_err(forge_error)?;
+        let repo = match forge.repository(&code_forge::RepoPath(by)).await {
+            // A host that can't find it by id now (Bitbucket Data Center past the repositories it
+            // reads for that): by its path.
+            Err(code_forge::ForgeError::Unsupported { .. }) => forge.repository(&code_forge::RepoPath(rm.path.clone())).await,
+            found => found,
+        }
+        .map_err(forge_error)?;
         self.check_host_url(&repo.clone_url)?;
         if rm.kind == HostKind::Git {
             // The remote must take the login too: its refs, read with it.

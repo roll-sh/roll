@@ -906,3 +906,57 @@ async fn words_wait_until_roll_knows_its_own_account() {
     assert!(!reviews().await.iter().any(|r| r["reviewer"]["name"] == BOT), "roll's own approval counted as a person's");
     assert!(!a.code.db.ai_paused(&c5).unwrap(), "roll's own comment ran as a command");
 }
+
+/// Bitbucket Data Center goes through code_forge's own client, not this file's fake one: an
+/// owner connects with the server's address (a context path and all) and a token, which is kept
+/// only once the server takes it; roll learns its account from the server; the picker lists
+/// `PROJECT/slug`s; and the kinds list says what connecting needs. (The flows past connecting are
+/// the same for every host and run above against the fake host.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bitbucket_data_center_connects_through_its_own_client() {
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/bitbucket", listener.local_addr().unwrap());
+    let web = base.clone();
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, h: HeaderMap| {
+        let web = web.clone();
+        async move {
+            if h.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer BBDC-good") {
+                return (StatusCode::UNAUTHORIZED, r#"{"errors":[{"message":"Authentication failed","exceptionName":"com.atlassian.bitbucket.auth.IncorrectPasswordAuthenticationException"}]}"#).into_response();
+            }
+            let page = |v: Value| json!({ "isLastPage": true, "start": 0, "size": 1, "limit": 25, "values": [v] }).to_string();
+            match uri.path() {
+                "/bitbucket/rest/api/latest/repos" => page(json!({
+                    "id": 84, "slug": "widgets", "name": "widgets", "project": { "key": "PROJ", "public": false },
+                    "public": false, "archived": false,
+                    "links": { "self": [{ "href": format!("{web}/projects/PROJ/repos/widgets/browse") }], "clone": [{ "name": "http", "href": format!("{web}/scm/proj/widgets.git") }] }
+                }))
+                .into_response(),
+                "/bitbucket/rest/api/latest/application-properties" => ([("x-auserid", "42"), ("x-ausername", "roll-bot")], r#"{"version":"9.4.3"}"#).into_response(),
+                "/bitbucket/rest/api/latest/users" => page(json!({ "name": "roll-bot", "id": 42, "slug": "roll-bot", "active": true })).into_response(),
+                _ => (StatusCode::NOT_FOUND, "{}").into_response(),
+            }
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let a = app(None);
+    a.ok("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" }))).await;
+    let (s, v) = a.req("POST", "/v1/code/owners/acme/hosts", Some(json!({ "kind": "bitbucket-dc", "base_url": base, "token": "nope" })), None).await;
+    assert_eq!(s, 422, "{v}");
+    let (s, conn) = a.req("POST", "/v1/code/owners/acme/hosts", Some(json!({ "kind": "bitbucket-dc", "token": "BBDC-good" })), None).await;
+    assert_eq!(s, 400, "Data Center has no public address: {conn}");
+    let (s, conn) = a.req("POST", "/v1/code/owners/acme/hosts", Some(json!({ "kind": "bitbucket-dc", "base_url": base, "token": "BBDC-good" })), None).await;
+    assert_eq!(s, 201, "{conn}");
+    assert!(!conn.to_string().contains("BBDC-good"));
+    assert_eq!((conn["kind"].as_str(), conn["account"].as_str(), conn["account_id"].as_str()), (Some("bitbucket-dc"), Some("roll-bot"), Some("42")));
+    let picker = a.ok("GET", &format!("/v1/code/owners/acme/hosts/{}/repos", conn["id"].as_str().unwrap()), None).await;
+    assert_eq!((picker["repos"][0]["path"].as_str(), picker["repos"][0]["id"].as_str()), (Some("PROJ/widgets"), Some("84")));
+    assert_eq!(picker["repos"][0]["web_url"].as_str(), Some(format!("{base}/projects/PROJ/repos/widgets").as_str()));
+
+    let kinds = a.ok("GET", "/v1/code/hosts", None).await;
+    let dc = kinds["hosts"].as_array().unwrap().iter().find(|k| k["kind"] == "bitbucket-dc").cloned().unwrap();
+    assert_eq!((dc["name"].as_str(), dc["connect"].as_str(), dc["needs_base_url"].as_bool(), dc["needs_workspace"].as_bool()), (Some("Bitbucket Data Center"), Some("token"), Some(true), Some(false)));
+    assert_eq!((dc["features"]["issues"].as_bool(), dc["features"]["changes"].as_bool()), (Some(false), Some(true)));
+}

@@ -38,7 +38,8 @@
 //!   reference definition on Bitbucket and Azure DevOps, which show HTML comments as text. A
 //!   comment carrying it is never read as anyone's words, whoever posted it.
 //!
-//! Bitbucket and Azure DevOps act on nothing in a comment (Bitbucket's smart commits and Azure's
+//! Bitbucket Data Center escapes HTML and pings `@name` and `@"a name"` (both broken above);
+//! Jira keys and `#12` only become links. Bitbucket and Azure DevOps act on nothing in a comment (Bitbucket's smart commits and Azure's
 //! work item transitions read commit messages and descriptions); the same rendering goes there.
 
 use crate::forge::HostKind;
@@ -107,7 +108,7 @@ impl Body {
         let mut out = String::new();
         out.push_str(match kind {
             HostKind::GitLab | HostKind::Gitea | HostKind::GitHub => MARK_HTML,
-            _ => MARK_LINK,
+            HostKind::Bitbucket | HostKind::BitbucketDc | HostKind::Azure | HostKind::Git => MARK_LINK,
         });
         out.push_str("\n\n");
         for part in &self.parts {

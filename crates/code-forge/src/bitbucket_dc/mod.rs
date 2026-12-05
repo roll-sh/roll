@@ -510,7 +510,7 @@ impl Forge for Client {
         Ok(made.id.to_string())
     }
 
-    /// A thread is resolved on its first comment (`threadResolved`, Data Center 8.9 on).
+    /// A thread is resolved on its first comment (`threadResolved`).
     async fn resolve_thread(&self, repo: &RepoPath, number: u64, thread: &str, resolved: bool) -> Result<()> {
         let id = comment_id(thread)?;
         let at = self.locate(repo).await?;

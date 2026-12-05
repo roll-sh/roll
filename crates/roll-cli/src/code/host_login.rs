@@ -201,6 +201,8 @@ impl HostLogin {
                     _ => Login { scheme: Some("api".into()), token, workspace, ..Default::default() },
                 }
             }
+            // A project's or a repository's token signs git in as `x-token-auth`; a person's as them.
+            HostKind::BitbucketDc => Login { username: Some(user.to_string()).filter(|u| !u.is_empty() && u != "x-token-auth"), token, ..Default::default() },
             // Git Credential Manager keeps a Microsoft Entra token (a JWT) for Azure DevOps.
             HostKind::Azure if self.password.starts_with("eyJ") => Login { scheme: Some("entra".into()), token, ..Default::default() },
             _ => Login { token, ..Default::default() },

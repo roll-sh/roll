@@ -434,16 +434,18 @@ pub enum Hosts {
     /// Connect an owner to a host with a token of theirs, checked with the host first.
     Add {
         owner: String,
-        /// gitlab, bitbucket, gitea or azure.
+        /// gitlab, bitbucket, bitbucket-dc (Bitbucket Data Center), gitea or azure.
         kind: String,
-        /// The host's web address (default its public one; required for gitea).
+        /// The host's web address (default its public one; required for gitea, bitbucket-dc and
+        /// azure).
         #[arg(long)]
         base_url: Option<String>,
         /// How the host takes the token, in its words (gitlab: access or oauth; bitbucket:
         /// access or api).
         #[arg(long)]
         scheme: Option<String>,
-        /// The account's username or email, where the host needs one (bitbucket).
+        /// The account's username or email, where the host needs one (bitbucket; bitbucket-dc: a
+        /// personal token's username, for git).
         #[arg(long)]
         username: Option<String>,
         /// Bitbucket's workspace.

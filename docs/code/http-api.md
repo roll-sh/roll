@@ -69,7 +69,7 @@ PATCH /v1/code/owners/{owner} {display_name?, bio?, url?} → Owner the owner's 
 Repo = {
   id, owner, name, full_name /* "owner/name" */, description: string | null,
   visibility: "public" | "private",
-  source: "native" | "github" | "gitlab" | "bitbucket" | "gitea" | "azure" | "git" /* the host it's connected to */, default_branch,
+  source: "native" | "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "azure" | "git" /* the host it's connected to */, default_branch,
   head: cs id | null, head_git: sha | null, generation, created_at, updated_at,
   land_policy: "post_merge" | "queue" /* "required_checks" is accepted as an old name for "queue" */,
   required_checks: string[] /* checks every change must have passed before it's queued (any source) */,
@@ -88,7 +88,7 @@ Repo = {
           merges_daily: number[] /* 30 daily counts, oldest first */,
           queue_batch: number /* changes in the merge queue's batch being tested now; 0 when none */}
 }
-Remote = {kind: "github" | "gitlab" | "bitbucket" | "gitea" | "azure" | "git",
+Remote = {kind: "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "azure" | "git",
           connection: string | null /* the owner's host connection (hc_…); null for a plain git remote and for GitHub's App */,
           base_url /* the host's web address, or a plain remote's origin */, path /* on the host: group/sub/project */,
           id: string | null /* the host's own id for the repository: a rename never hands it to someone else */,
@@ -223,7 +223,7 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
            state: "open" | "queued" | "landed" | "conflict" | "closed",
            base, head, revision, work_item: string | null, branch: string | null /* git branch it was pushed as */,
            github_pr: number | null, github_url: string | null /* the merge request's number and URL on any host */,
-           origin: null | {host: "github" | "gitlab" | "bitbucket" | "gitea" | "azure", number, url: string | null} /* the host's merge request */,
+           origin: null | {host: "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "azure", number, url: string | null} /* the host's merge request */,
            trusted: bool /* false for a pull request from a fork: no automatic checks or preview */,
            run_approved: bool /* a writer approved running this untrusted change's current head */,
            outside: bool /* !trusted: written by someone outside the repo; MCP's lockdown withholds its text */,
@@ -1351,7 +1351,7 @@ GET    /v1/code/owners/{owner}/hosts → {connections: Connection[]}
 POST   /v1/code/owners/{owner}/hosts {kind, base_url? /* default the host's public one; required for gitea, and for azure
        (https://dev.azure.com/<organization>) */, token,
        scheme? /* how the host takes the token, its own words: gitlab access | oauth, bitbucket access | api, azure pat | entra */,
-       username? /* a bitbucket API token's account email */, workspace? /* required for bitbucket */, label?} → 201 Connection
+       username? /* a bitbucket API token's account email; bitbucket-dc: a personal token's username, for git (roll asks the server when it's left out) */, workspace? /* required for bitbucket */, label?} → 201 Connection
        made only once the host takes the token (one page of the repositories it reaches); 422 the host refused it;
        400 github (roll's App) or git (a plain remote's login goes with the repo), or what the host needs is missing
 DELETE /v1/code/owners/{owner}/hosts/{id} → 204   the token is forgotten; repos connected through it stay, disconnected
