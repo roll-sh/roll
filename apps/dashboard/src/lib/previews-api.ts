@@ -4,7 +4,11 @@
  */
 
 import { withSession } from "./code-token";
-import { type NoteRecording, PICTURE_TYPES } from "./preview-recording";
+import type { NoteRecording } from "./preview-recording";
+
+/** The image types a served picture may be (roll's `PICTURE_TYPES`): what a replay lets in as `data:`.
+ * Here, not in preview-recording.ts: that module is the player, which the canvas doesn't load. */
+const PICTURE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"];
 import { followScreen, type ScreenHandlers } from "./sse";
 import { apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
 

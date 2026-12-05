@@ -203,7 +203,8 @@ func newAuditSinkResource() resource.Resource {
 		typeName: "_secrets_audit_sink", route: "audit/sinks", what: "audit sink",
 		description: "An audit sink (docs/secrets.md, \"Streaming to a SIEM\"): the project's new audit rows, in order, to an HTTPS endpoint or a roll resource on the canvas. A SIEM format's token is write-only (Terraform 1.11+). roll changes none in place: every attribute replaces it.",
 		schema: map[string]schema.Attribute{
-			"url": reqString("An HTTPS endpoint, or on the canvas bucket:<name>, search:<cluster>/<index> or stream:<id>/<topic>."),
+			"url": schema.StringAttribute{Required: true, Sensitive: true, PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Description: "An HTTPS endpoint, or on the canvas bucket:<name>, search:<cluster>/<index> or stream:<id>/<topic>. Sensitive (an endpoint can carry a token), and in the state as written."},
 			"format": schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("roll"),
 				Description:   "roll (signed JSON, the default), or a SIEM's own: splunk (HTTP Event Collector), datadog (the Logs intake) or bearer; those take an HTTPS endpoint and token_wo.",
 				Validators:    []validator.String{stringvalidator.OneOf("roll", "splunk", "datadog", "bearer")},

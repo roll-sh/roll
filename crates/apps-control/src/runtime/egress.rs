@@ -26,6 +26,10 @@ pub const NAME_PREFIX: &str = "roll-apps-egress-";
 const MAX_HEAD: usize = 16 << 10;
 /// Refused hosts kept for each list.
 const KEEP_REFUSED: usize = 20;
+/// The most connections one network's proxy holds at once (head being read, tunnel or plain
+/// request): past it a caller is closed at once, so an app can't make a node hold unbounded
+/// sockets and tasks for it. Well above what an app's pooled clients open.
+const MAX_CONNECTIONS: usize = 256;
 
 /// A closed network's proxy for a list of hosts, named (SHA-256 of both): one proxy, its
 /// refusals and its relay belong to one network, never shared with another environment's.
@@ -96,8 +100,10 @@ struct Proxy {
     ports: Vec<u16>,
     refused: Mutex<VecDeque<Refused>>,
     /// The network's interception: a listed host it covers has its TLS terminated and each
-    /// request filtered (roll secrets' placeholders swapped), never tunnelled.
-    intercept: Mutex<Option<Arc<dyn roll_intercept::Interception>>>,
+    /// request filtered (roll secrets' placeholders swapped), never tunnelled. The network's one
+    /// [`roll_intercept::Interceptor`], shared by its proxies: one bound on its connections, one
+    /// leaf a host.
+    intercept: Mutex<Option<Arc<roll_intercept::Interceptor>>>,
     /// Every network's interception counts ([`Proxies::intercepted`]).
     counts: Arc<Mutex<HashMap<String, Intercepted>>>,
 }
@@ -120,7 +126,7 @@ pub struct Proxies {
     allow_private: bool,
     serving: Mutex<HashMap<String, Arc<Proxy>>>,
     /// Each closed network's interception, for its proxies (one made later takes it too).
-    intercepts: Mutex<HashMap<String, Arc<dyn roll_intercept::Interception>>>,
+    intercepts: Mutex<HashMap<String, Arc<roll_intercept::Interceptor>>>,
     /// What each network's interception did, since this process started.
     counts: Arc<Mutex<HashMap<String, Intercepted>>>,
 }
@@ -138,10 +144,28 @@ impl Proxies {
     }
 
     /// `network`'s interception from now on (none: its proxies tunnel every listed host).
+    /// A new interception (a deploy, a renewed CA) makes its leaves again, but the network's
+    /// connections in flight still count against its one bound.
     pub fn set_interception(&self, network: &str, i: Option<Arc<dyn roll_intercept::Interception>>) {
-        match &i {
-            Some(i) => self.intercepts.lock().insert(network.to_string(), i.clone()),
-            None => self.intercepts.lock().remove(network),
+        let i = {
+            let mut all = self.intercepts.lock();
+            match i {
+                Some(i) => {
+                    let next = Arc::new(match all.get(network) {
+                        Some(was) => was.renewed(i),
+                        None => {
+                            let dial = if self.allow_private { roll_intercept::any_dial() } else { roll_intercept::public_dial() };
+                            roll_intercept::Interceptor::new(i, roll_intercept::system_upstream(), dial)
+                        }
+                    });
+                    all.insert(network.to_string(), next.clone());
+                    Some(next)
+                }
+                None => {
+                    all.remove(network);
+                    None
+                }
+            }
         };
         for p in self.serving.lock().values().filter(|p| p.network == network) {
             *p.intercept.lock() = i.clone();
@@ -179,14 +203,18 @@ impl Proxies {
         let proxy = Arc::new(Proxy { network: network.to_string(), hosts: sorted, ports: WEB_PORTS.to_vec(), refused: Mutex::new(VecDeque::new()), intercept: Mutex::new(intercept), counts: self.counts.clone() });
         self.serving.lock().insert(d.clone(), proxy.clone());
         let allow_private = self.allow_private;
+        let open = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
         tokio::spawn(async move {
             loop {
                 let Ok((caller, _)) = listener.accept().await else { continue };
+                // Past the cap: closed, never queued.
+                let Ok(permit) = open.clone().try_acquire_owned() else { continue };
                 let proxy = proxy.clone();
                 tokio::spawn(async move {
-                    // A caller has 30 s to say where it's going; once joined, no limit.
+                    // A caller has 30 s to say where it's going; once joined, no time limit, but
+                    // it holds its place under the cap until it closes.
                     if let Ok(Some(joined)) = tokio::time::timeout(Duration::from_secs(30), handle(caller, &proxy, allow_private)).await {
-                        joined.copy();
+                        joined.copy(permit);
                     }
                 });
             }
@@ -213,9 +241,10 @@ struct Joined<C> {
 impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> Joined<C> {
     /// Copied both ways until either end closes (off the head's timeout): a tunnel whole, a
     /// plain request's body then its answer.
-    fn copy(self) {
+    fn copy(self, permit: tokio::sync::OwnedSemaphorePermit) {
         let Joined { mut caller, mut up, body } = self;
         tokio::spawn(async move {
+            let _permit = permit;
             match body {
                 None => {
                     let _ = tokio::io::copy_bidirectional(&mut caller, &mut up).await;
@@ -285,20 +314,20 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send +
     };
     // A listed host the network's keys are bound to: its TLS terminated with the interception
     // CA's leaf and each request filtered (placeholders swapped), re-dialled with real
-    // verification (`roll_intercept::serve`). Listed first: the list decides what's reached.
-    let intercept = proxy.intercept.lock().clone().filter(|i| connect && allowed(&proxy.hosts, &proxy.ports, &host, port) && i.covers(&host.trim_end_matches('.').to_ascii_lowercase()));
+    // verification (`roll_intercept::Interceptor`, which bounds the network's connections).
+    // Listed first: the list decides what's reached.
+    let intercept = proxy.intercept.lock().clone().filter(|i| connect && allowed(&proxy.hosts, &proxy.ports, &host, port) && i.covers(&host));
     if let Some(i) = intercept {
         if caller.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.is_err() {
             return None;
         }
         // Whatever followed the CONNECT's head (a ClientHello sent at once) is the TLS's start.
         let early = head[end..].to_vec();
-        let dial = if allow_private { roll_intercept::any_dial() } else { roll_intercept::public_dial() };
         let (counts, network) = (proxy.counts.clone(), proxy.network.clone());
         tokio::spawn(async move {
             let (r, w) = tokio::io::split(caller);
             let client = tokio::io::join(std::io::Cursor::new(early).chain(r), w);
-            let served = roll_intercept::serve(client, &host, port, i, roll_intercept::system_upstream(), dial).await;
+            let served = i.handle(client, &host, port).await;
             let mut all = counts.lock();
             let c = all.entry(network).or_default();
             match served {
@@ -426,7 +455,7 @@ mod tests {
         let (mut a, b) = tokio::io::duplex(1 << 16);
         a.write_all(req.as_bytes()).await.unwrap();
         if let Some(j) = handle(b, &proxy, allow_private).await {
-            j.copy();
+            j.copy(Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned().unwrap());
         }
         let mut out = Vec::new();
         let _ = tokio::time::timeout(Duration::from_secs(5), a.read_to_end(&mut out)).await;
@@ -530,7 +559,8 @@ mod tests {
             }
         }
         let i = Arc::new(Counting(std::sync::atomic::AtomicUsize::new(0)));
-        let proxy = Proxy { network: "n".into(), hosts: vec!["api.stripe.com".into()], ports: WEB_PORTS.to_vec(), refused: Mutex::new(VecDeque::new()), intercept: Mutex::new(Some(i.clone())), counts: Default::default() };
+        let interceptor = roll_intercept::Interceptor::new(i.clone(), roll_intercept::system_upstream(), roll_intercept::public_dial());
+        let proxy = Proxy { network: "n".into(), hosts: vec!["api.stripe.com".into()], ports: WEB_PORTS.to_vec(), refused: Mutex::new(VecDeque::new()), intercept: Mutex::new(Some(Arc::new(interceptor))), counts: Default::default() };
         let (mut client, server) = tokio::io::duplex(4096);
         client.write_all(b"CONNECT api.stripe.com:443 HTTP/1.1\r\nhost: api.stripe.com:443\r\n\r\n").await.unwrap();
         assert!(handle(server, &proxy, false).await.is_none(), "not a tunnel");

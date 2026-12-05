@@ -164,6 +164,13 @@ impl Secrets {
         let now = self.db.now_ms()?;
         let roll = Caller::consumer("roll:members");
         if !manages {
+            // A gateway link they opened, or of a gateway they made, closes now if it no longer
+            // may stay up (each link checks its opener and its gateway's maker again), not at its
+            // next 30 s check. Outside any transaction.
+            let gateways: Vec<String> = self.db.read(|c| c.query("SELECT id FROM gateways WHERE project_id = ?", [project], |r| r.get(0)))?;
+            for g in &gateways {
+                self.recheck_gateway(g);
+            }
             let rows: Vec<(String, String, String, String)> = self.db.read(|c| {
                 c.query("SELECT x.env_id, x.path, x.to_project, x.created_by FROM exports x JOIN environments e ON e.id = x.env_id WHERE e.project_id = ?", [project], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))

@@ -15,6 +15,8 @@ minute: [guides/](guides/README.md) (site search, e-commerce, logs, RAG, multi-t
 README is the operator's and internals' view.
 
 Design: [architecture.md](architecture.md). Cross-crate interfaces: [contracts.md](contracts.md).
+Which Elasticsearch and OpenSearch releases roll answers as, how soon it follows a new minor, and
+what clients of other versions see: [compatibility.md, Version policy](compatibility.md#version-policy).
 On AWS search runs on the roll cloud fleet with every other product (docs/cloud/README.md).
 
 ## Run it
@@ -1999,7 +2001,8 @@ on the watchdog's machine, are folded in):
   [test-coverage.md](test-coverage.md) with its gaps; left: a browser-level run of the search
   pages against a real rolld, as `scripts/agents-e2e.mjs` does for the agents, and the map's
   dashboard gaps, Restore to a moment first); a path from roll streams into search (11); region, uptime and a status page (12); a
-  version policy, with Elasticsearch 9.6 out (13); a cluster's metrics, slow logs and audit to
+  version policy (13; in review: compatibility.md's [Version policy](compatibility.md#version-policy),
+  measured against the `9.6` branch since 9.6.0 hasn't shipped; its features are item 37); a cluster's metrics, slow logs and audit to
   the outside (14; landed #1954: a Prometheus scrape target per cluster; in review: push over
   OTLP/HTTP, `PUT …/export` (search-control's `exports`; the guide's "Push over OTLP"): one
   collector per cluster, its headers sealed and never answered, the URL checked as public and
@@ -3107,3 +3110,37 @@ deterministic (#396).
      it is sent, so a forward that can't connect or answers 502 (a create with a `parent` or a
      branch while the parent moves) leaves no entry on either node. Mark it only when the answer
      isn't a forward failure.
+37. **Elasticsearch 9.6** (gap 13; compatibility.md, [Elasticsearch 9.6](compatibility.md#elasticsearch-96)).
+   9.6.0 hasn't shipped: measured against the `9.6` branch at `7c15ea6b5b`, roll passes 3,592 of
+   the branch's 3,878 `test/free` tests, fails 32, and skips 254. The 9.6 Python and JavaScript
+   clients pass against roll's 9.5.5 as they are. Ranked; sizes are S (a day or less), M (days)
+   and L (a week or more):
+   1. *Move the target* once 9.6.0 ships (the policy's four steps; S once the rest is done). Until
+      then Kibana 9.6 refuses roll, so this is what 9.6 users wait on.
+   2. *Changed behaviour* that a 9.6 user hits after the number moves (S each, ~2 days in all): the
+      highlighting limits (`index.highlight.max_number_of_fragments` and its errors), the
+      ingest pipeline limits (`ingest.pipeline.max_pipelines`, `max_pipeline_size`,
+      `max_total_metadata_size`), the `index.number_of_routing_shards` deprecation warning, TSDS on
+      the old `metrics` policy preferring the data stream lifecycle, the minimum-lifecycle setting,
+      a write-blocked TSDB index sending documents to the failure store, `frozen_transition_status`
+      in the lifecycle explain, and six changed error texts. They switch with the number, never
+      before.
+   3. *ES|QL Data Federation*, on by default in 9.6 (L): `FROM` an S3 dataset, reading
+      Parquet, NDJSON and CSV with bounded reads and the data source's settings, plus
+      `esql.test_data_source_connection`. roll already validates and
+      stores data sources and datasets. Needs the x-pack `esql` suite's 9.6 tests for its gate.
+   4. *Slices* (L): `index.slice.enabled`, the `/{index}/{_slice}/…` paths on every document,
+      search, bulk, count, by-query and point-in-time API, `_id` scoped by slice, and reindex
+      between slices. It's 26 of the branch's tests, and touches routing and ids everywhere.
+   5. *The `dense_vector` query* for exact kNN scoring (M; 28 tests), then kNN filters across
+      nested levels (S; 10) and unified `dense_vector` value formats (S; 8).
+   6. *The new ES|QL surface* (M): `MV_LIKE`/`MV_RLIKE`, `MV_GREATER`/`MV_LESS`, `MV_IN_RANGE`,
+      `JSON_STRING`, `TSTEP`, `BUCKET`'s empty buckets, `HIGHLIGHT` and `LIMIT … BY` made GA,
+      `approximation_applied`, `unmapped_fields="LOAD_ALL"`, `esql.stats`.
+   7. *Columnar index modes' doc values* (L): `doc_values.on_failure`, `multi_value` and
+      `nullability`, the unmapped-field sink, `vectordb` mode, and columnar `ignore_above` and
+      flattened root values (about 70 tests). Wait for Elastic's docs to call them GA.
+   8. The rest, smaller (S–M each): text fields searched without indexed terms (11 tests), the
+      roaring bitmap aggregation and `bitmap_terms` on `long`, `index_terms` on `integer`/`long`,
+      `knn_eval`, inference's `decision` and `document_extraction` task types, user-managed
+      service accounts, and field caps for `passthrough`.

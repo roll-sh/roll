@@ -294,6 +294,18 @@ impl GitHubSync {
     }
 }
 
+/// The note an org sync keeps of the repository list its secrets have.
+const REPOSITORIES: &str = "github.repositories";
+
+/// A repository id list, as noted: the same ids in any order are the same list.
+fn repositories_digest(ids: &[u64]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    let joined = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+    Sha256::digest(joined.as_bytes())[..12].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// A name GitHub takes for a secret.
 fn github_name(name: &str) -> Result<()> {
     let mut chars = name.chars();
@@ -323,6 +335,27 @@ impl SyncTarget for GitHubSync {
     }
     fn refuses(&self, name: &str) -> Option<String> {
         github_name(name).err().map(|e| e.to_string())
+    }
+    /// GitHub keeps secret names upper-case: `db_url` and `DB_URL` are one secret.
+    fn fold(&self, name: &str) -> String {
+        name.to_ascii_uppercase()
+    }
+    /// `github:repo:acme/web[:env:production][:dependabot]` or `github:org:acme[:dependabot]`:
+    /// an org secret's `repos` (who may use it) aren't where it is.
+    fn place(&self, t: &Json) -> String {
+        let field = |k: &str| t[k].as_str().map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty());
+        let mut place = match (field("repo"), field("org")) {
+            (Some(repo), _) => format!("github:repo:{repo}"),
+            (None, Some(org)) => format!("github:org:{org}"),
+            (None, None) => "github:".into(),
+        };
+        if let Some(env) = field("environment") {
+            place.push_str(&format!(":env:{env}"));
+        }
+        if field("secrets").as_deref() == Some("dependabot") {
+            place.push_str(":dependabot");
+        }
+        place
     }
     fn check(&self, _: &str, resources: &Resources, t: &Json) -> Result<()> {
         self.resolve(resources, t, true).map(|_| ())
@@ -380,10 +413,16 @@ impl SyncTarget for GitHubSync {
                 }
             }
             // The rest of an organization's names take the list as it is now, so a repo that
-            // left the canvas loses every one of them at this push, not only the changed ones.
+            // left the canvas loses every one of them at this push, not only the changed ones;
+            // only when the list changed since the last push that set it (the sync's note, by
+            // digest), so a push spends no call of the App's rate limit per unchanged secret.
             if t.org.is_some() {
-                for name in p.values.keys().filter(|n| !p.changed.contains(n) && p.owned.owns(n)) {
-                    gh.set_secret_repositories(installation, &place, name, &ids).await.map_err(|e| at(format!("{name}'s repositories: {e}")))?;
+                let list = repositories_digest(&ids);
+                if p.owned.note(REPOSITORIES).as_deref() != Some(list.as_str()) {
+                    for name in p.values.keys().filter(|n| !p.changed.contains(n) && p.owned.owns(n)) {
+                        gh.set_secret_repositories(installation, &place, name, &ids).await.map_err(|e| at(format!("{name}'s repositories: {e}")))?;
+                    }
+                    p.owned.set_note(REPOSITORIES, list);
                 }
             }
             // A removed name that isn't the sync's stays: it was never roll's to delete.
@@ -1113,6 +1152,8 @@ mod github_org {
                 sync.push(&target, &p).unwrap();
             };
             push(&values, &["NEW"], &[]);
+            // The list is the same at the next push: the unchanged secret's isn't set again.
+            push(&values, &["NEW"], &[]);
             // A key named like the org owner's secret: refused, the sync's own updated and deleted.
             let values = BTreeMap::from([("NEW".to_string(), Value::new("fake-new-2")), ("NPM_TOKEN".to_string(), Value::new("fake-npm"))]);
             push(&values, &["NEW", "NPM_TOKEN"], &["STAY"]);
@@ -1124,11 +1165,11 @@ mod github_org {
         let seen = seen.lock().unwrap().clone();
         let put = seen.iter().find(|s| s.0 == "PUT" && s.1 == "/orgs/acme/actions/secrets/NEW").unwrap();
         assert_eq!((&put.2["visibility"], &put.2["selected_repository_ids"]), (&json!("selected"), &json!([1])), "{put:?}");
-        let stay = seen.iter().find(|s| s.1 == "/orgs/acme/actions/secrets/STAY/repositories").unwrap();
-        assert_eq!(stay.2["selected_repository_ids"], json!([1]));
+        let stay: Vec<_> = seen.iter().filter(|s| s.1 == "/orgs/acme/actions/secrets/STAY/repositories").collect();
+        assert_eq!((stay.len(), &stay[0].2["selected_repository_ids"]), (1, &json!([1])), "set once, when the list changed");
         assert!(!seen.iter().any(|s| s.1 == "/repos/acme/api"), "never looked up, never pushed to");
         let to = |method: &str, name: &str| seen.iter().filter(|s| s.0 == method && s.1 == format!("/orgs/acme/actions/secrets/{name}")).count();
-        assert_eq!((to("PUT", "NEW"), to("DELETE", "NEW"), to("DELETE", "STAY")), (2, 1, 1), "the sync's own: made, updated, deleted");
+        assert_eq!((to("PUT", "NEW"), to("DELETE", "NEW"), to("DELETE", "STAY")), (3, 1, 1), "the sync's own: made, updated, deleted");
         assert_eq!((to("GET", "NPM_TOKEN"), to("PUT", "NPM_TOKEN"), to("DELETE", "NPM_TOKEN")), (1, 0, 0), "the org owner's: never written or deleted");
     }
 }
