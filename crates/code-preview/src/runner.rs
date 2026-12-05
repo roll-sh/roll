@@ -157,7 +157,7 @@ impl Runner for CheckRunner {
             Outcome::TimedOut => (CheckStatus::Failure, format!("timed out after {}", secs(spec.timeout)), RunOutcome::Ran),
             Outcome::CouldntRun(c) => {
                 let mut ran = couldnt_run(&check.name, c.cause, c.about, mask(&c.why, &masks), started);
-                ran.check.summary = ran.check.summary.map(&with_log);
+                ran.check.summary = ran.check.summary.map(with_log);
                 ran.timings = Some(timings);
                 return Ok(ran);
             }
