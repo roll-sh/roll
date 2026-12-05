@@ -1450,9 +1450,8 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
     `ROLL_MACHINES_IMAGE`, the image built from `deploy/agent/Dockerfile` and pinned by digest (a tag
     is refused), with its disk on `/home/roll`, public egress (the service always blocks private,
     metadata and other machines' addresses), `metadata.roll_sandbox` = roll's id, the size
-    (`memory_mb` = GB × 1024) and its tier, in the billing `account` that pays for it (there are no
-    regions to pick: `ROLL_MACHINES_REGION` is ignored). The env goes in the
-    machine's write-only `env`. A create whose answer was lost is found again by
+    (`memory_mb` = GB × 1024) and its tier, in the billing `account` that pays for it. The env goes
+    in the machine's write-only `env`. A create whose answer was lost is found again by
     `GET /v1/machines?metadata.roll_sandbox=<id>`; the sweep lists every machine and leaves out
     those being deleted or asked to be. Sleeping is the service's (`POST …/sleep`: a memory
     checkpoint that wakes in about 200 ms), and a start wakes it. A start with copied secrets read

@@ -384,9 +384,6 @@ impl SandboxConfig {
                 if let Some(u) = get("ROLL_MACHINES_URL") {
                     m.url = u;
                 }
-                if get("ROLL_MACHINES_REGION").is_some() {
-                    tracing::warn!("ROLL_MACHINES_REGION is ignored: roll's machines have no regions to pick (unset it)");
-                }
                 Some(BackendConfig::Machines(m))
             }
             Some("agent37") => {

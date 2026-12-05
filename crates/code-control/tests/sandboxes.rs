@@ -1591,9 +1591,9 @@ fn machines_config_from_the_environment() {
     assert_eq!((c.markup().0, c.sizes()), (0, machines_sizes()));
     assert!(!format!("{c:?}").contains(MK), "the key never shows in Debug output");
     let mut more = both.clone();
-    more.extend([("ROLL_MACHINES_URL", "http://127.0.0.1:9".to_string()), ("ROLL_MACHINES_REGION", "eu-central".to_string())]);
+    more.push(("ROLL_MACHINES_URL", "http://127.0.0.1:9".to_string()));
     let c = SandboxConfig::from_lookup(env(more.clone())).unwrap();
-    assert!(matches!(&c.backend, Some(BackendConfig::Machines(m)) if m.url == "http://127.0.0.1:9"), "a region is ignored");
+    assert!(matches!(&c.backend, Some(BackendConfig::Machines(m)) if m.url == "http://127.0.0.1:9"));
     for money in [("ROLL_SANDBOX_MARKUP_PERCENT", "15"), ("ROLL_SANDBOX_RATES", "vcpu=0.001,memory_gb=0.001"), ("ROLL_SANDBOX_SIZES", "small=2:4:8:1.5")] {
         let mut e = more.clone();
         e.push((money.0, money.1.to_string()));
