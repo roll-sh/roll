@@ -322,6 +322,64 @@ pub(crate) fn skip(data: &[u8], pos: &mut usize) -> Result<()> {
     Ok(())
 }
 
+/// `skip_cols`' step for a value by its tag: a fixed-width value's whole length (its tag
+/// too), `STEP_STR` for a string whose one-byte length follows the tag, `STEP_NUM` for a
+/// numeric whose scale and length do, 0 for the others (stepped over by `skip`).
+const STEP: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[tag::NULL as usize] = 1;
+    t[tag::INT2 as usize] = 3;
+    t[tag::INT4 as usize] = 5;
+    t[tag::FLOAT4 as usize] = 5;
+    t[tag::DATE as usize] = 5;
+    t[tag::INT8 as usize] = 9;
+    t[tag::FLOAT8 as usize] = 9;
+    t[tag::TIMESTAMP as usize] = 9;
+    t[tag::TIMESTAMPTZ as usize] = 9;
+    t[tag::TEXT as usize] = STEP_STR;
+    t[tag::NUMERIC as usize] = STEP_NUM;
+    t
+};
+const STEP_STR: u8 = 0xfe;
+const STEP_NUM: u8 = 0xff;
+
+/// `skip` of the next `n` values, each by its tag's step (`STEP`): no branch on the tag for
+/// the common ones. A value it doesn't step over so (another tag, a length past a byte, one
+/// running past the row) goes `skip`'s way.
+#[inline(always)]
+pub(crate) fn skip_cols(data: &[u8], pos: &mut usize, n: usize) -> Result<()> {
+    let mut p = *pos;
+    for _ in 0..n {
+        let w = match data.get(p).map(|&t| STEP[t as usize]) {
+            Some(STEP_STR) => match data.get(p + 1) {
+                Some(&l) if l < 0x80 => 2 + l as usize,
+                _ => 0,
+            },
+            Some(STEP_NUM) => match (data.get(p + 1), data.get(p + 2)) {
+                (Some(&sc), Some(&l)) if sc < 0x80 && l < 0x80 => 3 + l as usize,
+                _ => 0,
+            },
+            Some(w) => w as usize,
+            None => 0,
+        };
+        p = match w != 0 && p + w <= data.len() {
+            true => p + w,
+            false => skip_one(data, p)?,
+        };
+    }
+    *pos = p;
+    Ok(())
+}
+
+/// `skip_cols`' other values, out of its loop (whose place then stays in a register): where
+/// the value at `p` ends.
+#[cold]
+#[inline(never)]
+fn skip_one(data: &[u8], mut p: usize) -> Result<usize> {
+    skip(data, &mut p)?;
+    Ok(p)
+}
+
 /// A step of a row's walk by the columns' declared types (`walk_plan`, `walk_row`): values of
 /// columns not needed stepped over, or a needed column's value written into its slot. A
 /// value the step doesn't expect (another tag, a numeric's scale or length past a byte, a
