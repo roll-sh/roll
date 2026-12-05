@@ -6317,6 +6317,21 @@ async fn a_sensitive_keys_value_reaches_only_roll_s_runtimes() {
     api.ok(Method::PUT, "/environments/development/secrets/OLD_KEY", Some(json!({ "value": "sk_live_old" }))).await;
     let cmp = api.ok(Method::GET, "/compare?from=development&to=staging", None).await;
     assert_eq!(cmp["rows"].as_array().unwrap().iter().find(|r| r["key"] == "OLD_KEY").unwrap()["status"], "hidden");
+
+    // Moved to another folder by the server, sensitive as it is: its value is never read out (no
+    // reveal audited), its version goes on, and its history goes with it.
+    let reveals = api.ok(Method::GET, "/audit?action=secrets.reveal", None).await.as_array().unwrap().len();
+    let v1 = api.ok(Method::GET, "/environments/production/secrets/PAYMENTS_KEY", None).await["version"].as_i64().unwrap();
+    let moved = api.ok(Method::POST, "/environments/production/changes", Some(json!({ "ops": [{ "op": "move", "key": "PAYMENTS_KEY", "to": "/payments", "if_version": v1 }] }))).await;
+    assert!(moved["items"].to_string().contains("moved from /"), "{moved}");
+    assert_eq!(api.ok(Method::GET, "/environments/production/secrets/PAYMENTS_KEY?path=/payments", None).await["version"].as_i64(), Some(v1 + 1));
+    assert_eq!(api.call(Method::GET, "/environments/production/secrets/PAYMENTS_KEY", None).await.0, StatusCode::NOT_FOUND, "gone from where it was");
+    let history = api.ok(Method::GET, "/environments/production/secrets/PAYMENTS_KEY/versions?path=/payments", None).await;
+    assert_eq!(history.as_array().map(Vec::len), Some(v1 as usize + 1), "{history}");
+    let (s, p) = (api.secrets.clone(), api.project.clone());
+    let got = tokio::task::spawn_blocking(move || s.values(&p, "production", "/payments", true, Some("app:web"), &roll_secrets::Caller::consumer("app:web")).unwrap()).await.unwrap();
+    assert_eq!(got.values["PAYMENTS_KEY"].expose(), "sk_live_sensitive");
+    assert_eq!(api.ok(Method::GET, "/audit?action=secrets.reveal", None).await.as_array().unwrap().len(), reveals, "nothing revealed to move it");
 }
 
 #[tokio::test]

@@ -55,6 +55,12 @@ options:
   api_url:
     description: The roll API's URL (or C(ROLL_API_URL)).
     type: str
+  insecure_http:
+    description:
+      - Allow a plain C(http://) O(api_url) that isn't loopback (or C(ROLL_INSECURE_HTTP)), such as
+        an in-cluster rolld. The token then crosses that network in the clear.
+      - Without it, only C(https://) or loopback.
+    type: bool
   token:
     description:
       - A roll token (or C(ROLL_TOKEN)) with C(write) (and C(delete) for O(state=absent)) on the
@@ -159,6 +165,7 @@ def main():
             change_message=dict(type="str"),
             project=dict(type="str", fallback=(env_fallback, ["ROLL_PROJECT"])),
             api_url=dict(type="str", fallback=(env_fallback, ["ROLL_API_URL"])),
+            insecure_http=dict(type="bool", fallback=(env_fallback, ["ROLL_INSECURE_HTTP"])),
             token=dict(type="str", no_log=True, fallback=(env_fallback, ["ROLL_TOKEN"])),
             identity=dict(type="str", fallback=(env_fallback, ["ROLL_IDENTITY"])),
             oidc_token=dict(type="str", no_log=True, fallback=(env_fallback, ["ROLL_OIDC_TOKEN"])),
@@ -173,7 +180,7 @@ def main():
     p = module.params
     result, error = None, None
     try:
-        client = connect(p["api_url"], p["token"], p["project"], p["identity"], p["oidc_token"], p["oidc_token_file"], timeout=p["timeout"])
+        client = connect(p["api_url"], p["token"], p["project"], p["identity"], p["oidc_token"], p["oidc_token_file"], timeout=p["timeout"], insecure_http=p["insecure_http"])
         if p["state"] == "present":
             result = set_key(client, p["environment"], p["key"], p["value"], p["path"], p["comment"], p["change_message"], module.check_mode)
         else:

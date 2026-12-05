@@ -155,6 +155,11 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, Pat
     }
     let api_url = cfg.api_url.clone().unwrap_or_else(|| code.config.api_url.clone());
     let mut full = env;
+    // A plain http:// URL is the operator's own choice (local development): `roll` in the sandbox
+    // takes it as given instead of refusing it.
+    if api_url.starts_with("http://") {
+        full.insert("ROLL_INSECURE_HTTP".into(), "1".into());
+    }
     full.insert("ROLL_API_URL".into(), api_url);
     full.insert("ROLL_AGENT_TOKEN".into(), token.clone());
     full.insert("ROLL_AGENT_MACHINE".into(), machine_id.clone());

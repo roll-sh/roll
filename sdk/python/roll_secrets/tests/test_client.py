@@ -45,6 +45,9 @@ class Unanswered(unittest.TestCase):
         self.assertEqual((e.exception.status, e.exception.code), (0, "io"))
         self.assertIsNotNone(e.exception.__cause__)
         self.assertNotIn("rlt_fake_token", str(e.exception))
+        with self.assertRaises(roll_secrets.SecretsError) as e:
+            roll_secrets.Client("http://api.roll.example", "rlt_fake_token", insecure_http=False)
+        self.assertEqual(e.exception.code, "config", "plain http:// elsewhere is refused")
 
 
 class SealedBoxes(unittest.TestCase):
