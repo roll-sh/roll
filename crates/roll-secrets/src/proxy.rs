@@ -114,13 +114,24 @@ impl Default for Limits {
 
 /// An outgoing request as the filter sees it. `host` is the one the proxy connects to (the name
 /// it verifies TLS for), never one the client wrote in a header. `query` is the raw query string,
-/// without `?`.
-#[derive(Debug)]
+/// without `?`. Once filtered, its headers and query hold the values swapped in: its `Debug` names
+/// the headers only.
 pub struct Outgoing<'a> {
     pub host: &'a str,
     pub path: &'a str,
     pub headers: &'a mut Vec<(String, String)>,
     pub query: Option<&'a mut String>,
+}
+
+impl std::fmt::Debug for Outgoing<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Outgoing")
+            .field("host", &self.host)
+            .field("path", &self.path)
+            .field("headers", &self.headers.iter().map(|(name, _)| name).collect::<Vec<_>>())
+            .field("query", &self.query.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
 }
 
 /// Why a request mustn't go out. Says where and why, never a value or a placeholder.

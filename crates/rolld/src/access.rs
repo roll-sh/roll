@@ -381,6 +381,31 @@ impl roll_access::sinks::SinkTransport for SinkPost {
         })
     }
 
+    fn post_answered(&self, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<roll_access::sinks::Answered, String>> {
+        let client = self.client.clone();
+        let check = self.check(&url);
+        Box::pin(async move {
+            check?;
+            let host = reqwest::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
+            let mut req = client.post(&url).body(body);
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            // Errors without the URL: its path or query may hold a token of the receiver's.
+            let mut resp = req.send().await.map_err(|e| format!("{host}: {}", e.without_url()))?;
+            let status = resp.status().as_u16();
+            let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).map(|v| v.chars().take(64).collect());
+            let mut answer = Vec::new();
+            while answer.len() < 64 << 10 {
+                match resp.chunk().await {
+                    Ok(Some(c)) => answer.extend_from_slice(&c[..c.len().min((64 << 10) - answer.len())]),
+                    _ => break,
+                }
+            }
+            Ok(roll_access::sinks::Answered { status, retry_after, body: answer })
+        })
+    }
+
     fn post_answer(&self, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<(u16, Vec<u8>), String>> {
         let client = self.client.clone();
         let check = self.check(&url);

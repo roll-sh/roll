@@ -86,6 +86,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
                 .route("/v1/previews/{id}/try/{run}/screenshot", get(try_screenshot))
                 // A page read through roll (roll MCP's `previews_fetch`): its services are here.
                 .route("/v1/previews/{id}/fetch", get(fetch_page))
+                // A session replay's pictures, read through roll as a page is.
+                .route("/v1/previews/{id}/notes/{note}/recording/pictures/{n}", get(note_picture))
                 // A preview's spans, kept on its holder: the intake (its token the credential) and the reads.
                 .route("/v1/previews/{id}/otlp/{token}/v1/traces", post(otlp_traces).layer(axum::extract::DefaultBodyLimit::max(8 << 20)))
                 .route("/v1/previews/{id}/traces", get(traces))
@@ -910,6 +912,33 @@ async fn note_recording(AxState(e): S, Path((id, note)): Path<(String, String)>)
     let body = format!("{{\"note\":{},\"origin\":{},{}\"recording\":{}}}", serde_json::json!(note), serde_json::json!(rec.origin), if outside { "\"outside\":true," } else { "" }, rec.json);
     let mut resp = ([(axum::http::header::CONTENT_TYPE, "application/json"), (axum::http::header::CACHE_CONTROL, "private, no-store"), (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")], body).into_response();
     if outside {
+        resp.headers_mut().insert(roll_auth::lockdown::OUTSIDE_HEADER, axum::http::HeaderValue::from_static("true"));
+    }
+    Ok(resp)
+}
+
+/// One picture a note's session replay shows from its page's own origin (the `n`th of its
+/// `pictures`), for the dashboard's player, which makes a `data:` URL of it: a private preview's
+/// host answers the player's frame nothing. Only an image, never cached, and never anything a
+/// browser opening this address would run (its own policy, a sandbox).
+async fn note_picture(AxState(e): S, Path((id, note, n)): Path<(String, String, String)>) -> crate::Result<Response> {
+    check_id(&id)?;
+    let n = n.parse::<usize>().ok().filter(|n| *n < crate::recording::MAX_PICTURES);
+    let (Some(n), true) = (n, crate::store::note_id_ok(&note)) else {
+        return Err(Error::NotFound("that replay shows no such picture".into()));
+    };
+    let (kind, bytes) = e.note_picture(&id, &note, n).await?;
+    let mut resp = (
+        [
+            (axum::http::header::CONTENT_TYPE, kind),
+            (axum::http::header::CACHE_CONTROL, "private, no-store".to_string()),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (axum::http::header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'; sandbox".to_string()),
+        ],
+        bytes,
+    )
+        .into_response();
+    if !e.store.row(&id)?.trusted {
         resp.headers_mut().insert(roll_auth::lockdown::OUTSIDE_HEADER, axum::http::HeaderValue::from_static("true"));
     }
     Ok(resp)

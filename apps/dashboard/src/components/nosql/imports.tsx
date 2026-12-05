@@ -168,7 +168,7 @@ function ImportRow({ i }: { i: NosqlImport }) {
           {i.state === "running" && <HorizonMark state="deploying" size={14} interactive={false} />}
           {i.state}
         </span>
-        <code className="min-w-0 flex-1 truncate font-mono text-[12px]">{i.from}</code>
+        <code title={i.from} className="min-w-0 flex-1 truncate font-mono text-[12px]">{i.from}</code>
         <span className="font-mono text-[11px] text-subtle">{i.id}</span>
       </div>
       {(busy || i.tables_total > 0) && (

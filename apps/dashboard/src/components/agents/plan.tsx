@@ -123,7 +123,7 @@ function SavePlan({ text, onSave, onDone }: { text: string; onSave: (path: strin
   if (state.kind === "saved") {
     return (
       <p role="status" className="rise mb-2 flex min-w-0 items-center gap-1.5 text-[12.5px] text-muted">
-        <Check className="size-3.5 shrink-0 text-accent" aria-hidden /> Plan saved to workspace <code className="min-w-0 truncate font-mono text-[12px] text-fg">{state.path}</code>
+        <Check className="size-3.5 shrink-0 text-accent" aria-hidden /> Plan saved to workspace <code title={state.path} className="min-w-0 truncate font-mono text-[12px] text-fg">{state.path}</code>
       </p>
     );
   }
