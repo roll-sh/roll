@@ -30,6 +30,10 @@ pub fn without_words(text: &str, words: &[String]) -> String {
     words.iter().fold(text.to_string(), |t, w| t.replace(w.as_str(), "*"))
 }
 
+/// The pictures a replay's player is served ([`Engine::note_picture`]): the images it makes
+/// `data:` URLs of, and nothing a browser would run or read as a document.
+pub const PICTURE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"];
+
 /// A note's session replay as it's read ([`Engine::note_recording`]).
 pub struct NoteRecording {
     /// The cleaned recording (`recording::clean`'s JSON).
@@ -1058,9 +1062,10 @@ impl Engine {
         }
         self.take_upload(id, guest, visitor)?;
         let owner = guest.map_or_else(|| "team".to_string(), |s| format!("share:{}", s.id));
+        let origin = self.service_origin(id, service)?;
         let (store, id, service, visitor) = (self.store.clone(), id.to_string(), service.to_string(), visitor.to_string());
         tokio::task::spawn_blocking(move || {
-            let json = crate::recording::clean(&bytes).map_err(Error::BadRequest)?;
+            let json = crate::recording::clean(&bytes, Some(&origin)).map_err(Error::BadRequest)?;
             store.keep_recording(&id, &owner, &visitor, &service, &json)
         })
         .await
@@ -1084,6 +1089,14 @@ impl Engine {
     /// dropped here). The recording's JSON, the origin of the service whose page sent it (the
     /// one place its player may load from), and whether it's a guest's.
     pub async fn note_recording(&self, id: &str, note: &str) -> Result<NoteRecording> {
+        let (json, service, owner) = self.kept_recording(id, note).await?;
+        let origin = self.service_origin(id, &service)?;
+        Ok(NoteRecording { json, origin, guest: owner != "team" })
+    }
+
+    /// A note's kept recording (its JSON, its page's service, whose it is): only while the note
+    /// is one of the preview's and nobody resolved it (one whose note is gone is dropped here).
+    async fn kept_recording(&self, id: &str, note: &str) -> Result<(String, String, String)> {
         let r = self.store.row(id)?;
         let none = || Error::NotFound("that note has no session replay".into());
         let notes = self.notes_on(&r).await?;
@@ -1092,10 +1105,38 @@ impl Engine {
             return Err(none());
         }
         let (store, id2, note2) = (self.store.clone(), id.to_string(), note.to_string());
-        let (json, service, owner) = tokio::task::spawn_blocking(move || store.note_recording(&id2, &note2)).await.map_err(|e| Error::Internal(format!("opening a recording: {e}")))??.ok_or_else(none)?;
+        tokio::task::spawn_blocking(move || store.note_recording(&id2, &note2)).await.map_err(|e| Error::Internal(format!("opening a recording: {e}")))??.ok_or_else(none)
+    }
+
+    /// The origin `service`'s pages are served from (the preview's first service's, for one it
+    /// no longer has): the one origin a replay of them shows anything from.
+    fn service_origin(&self, id: &str, service: &str) -> Result<String> {
         let services = self.store.services(id)?;
-        let origin = services.iter().find(|s| s.name == service).or_else(|| services.first()).and_then(|s| crate::runtime::origin_of(&s.url)).unwrap_or_default();
-        Ok(NoteRecording { json, origin, guest: owner != "team" })
+        Ok(services.iter().find(|s| s.name == service).or_else(|| services.first()).and_then(|s| crate::runtime::origin_of(&s.url)).unwrap_or_default())
+    }
+
+    /// `GET …/notes/{note}/recording/pictures/{n}`: the `n`th picture a note's session replay
+    /// lists (`pictures`, roll's list, made when it was kept), read through roll's own way in
+    /// (as `…/fetch` reads a page: past a private preview's gate, which the player's frame has no
+    /// session of), for whoever reads the note. Only the recording's own pictures, only from its
+    /// page's own origin as it is now, only a GET, and only an image of a type the player shows
+    /// (no larger than [`crate::ports::FETCH_MAX`], answered whole and with a 200): anything
+    /// else is a 404. Its bytes and their type.
+    pub async fn note_picture(self: &Arc<Self>, id: &str, note: &str, n: usize) -> Result<(String, Vec<u8>)> {
+        let none = || Error::NotFound("that replay shows no such picture".into());
+        let (json, service, _) = self.kept_recording(id, note).await?;
+        let listed = tokio::task::spawn_blocking(move || serde_json::from_str::<crate::recording::Pictures>(&json).map(|p| p.pictures).unwrap_or_default()).await.map_err(|e| Error::Internal(format!("opening a recording: {e}")))?;
+        let url = listed.into_iter().nth(n).ok_or_else(none)?;
+        let origin = self.service_origin(id, &service)?;
+        let path = url.strip_prefix(origin.as_str()).filter(|p| !origin.is_empty() && crate::recording::picture_path_ok(p)).ok_or_else(none)?;
+        let svc = self.store.services(id)?.into_iter().find(|s| s.name == service).ok_or_else(none)?;
+        let access = self.store.access(id)?.filter(|a| a.required()).map(|a| a.token);
+        let f = self.apps.fetch(id, &svc.name, &svc.url, access.as_deref(), path, false).await.ok().flatten().ok_or_else(none)?;
+        let kind = f.headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase()).unwrap_or_default();
+        if f.status != 200 || f.truncated || f.body.is_empty() || !PICTURE_TYPES.contains(&kind.as_str()) {
+            return Err(none());
+        }
+        Ok((kind, f.body))
     }
 
     /// `POST /__roll/draft`: a note as a team reviewer's page sent it (`bytes`), bounded
