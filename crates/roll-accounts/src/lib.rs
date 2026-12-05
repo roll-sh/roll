@@ -962,6 +962,12 @@ impl Accounts {
         Ok(self.db.read(|c| c.query_row("SELECT code_owner_id FROM users WHERE id = ?", [user], |r| r.get::<_, Option<String>>(0)).optional())?.flatten())
     }
 
+    /// The user whose own roll code owner `owner_id` is, if any (whose namespace that owner's
+    /// sandboxes bill).
+    pub fn user_of_code_owner(&self, owner_id: &str) -> Result<Option<String>> {
+        Ok(self.db.read(|c| c.query_row("SELECT id FROM users WHERE code_owner_id = ?", [owner_id], |r| r.get::<_, String>(0)).optional())?)
+    }
+
     /// The handles of the people `ids` name (at most 500), whatever their state.
     pub fn handles(&self, ids: &[String]) -> Result<Vec<(String, String)>> {
         let ids = &ids[..ids.len().min(500)];

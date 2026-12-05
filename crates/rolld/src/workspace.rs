@@ -90,6 +90,33 @@ impl code_control::OrgReach for OrgReach {
     }
 }
 
+/// Whose namespace a roll code owner or a workspace project is, for the account its sandboxes on
+/// roll's machines bill (docs/orgs.md, "The billing seam"): an org's owner is the org's, a
+/// person's own is theirs, any other is the operator's (roll's own, not billed). Read on every
+/// create and look, never cached.
+pub struct SandboxNamespaces {
+    pub workspace: Arc<roll_workspace::Workspace>,
+    pub accounts: Arc<roll_accounts::Accounts>,
+}
+
+impl code_control::agents::sandbox::Namespaces for SandboxNamespaces {
+    fn owner(&self, owner_id: &str) -> Result<String, String> {
+        if let Some(org) = self.workspace.org_of_code_owner(owner_id).map_err(|e| e.to_string())? {
+            return Ok(org);
+        }
+        Ok(self.accounts.user_of_code_owner(owner_id).map_err(|e| e.to_string())?.unwrap_or_default())
+    }
+
+    fn project(&self, project: &str) -> Result<Option<String>, String> {
+        match self.workspace.namespace(project) {
+            Ok(roll_workspace::Namespace::Org(id) | roll_workspace::Namespace::Person(id)) => Ok(Some(id)),
+            Ok(roll_workspace::Namespace::Operator) => Ok(Some(String::new())),
+            Err(roll_workspace::Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
 /// roll accounts' SCIM `Groups` keep their groups here (docs/members-v1-1.md, "SCIM Groups"): each
 /// change is one workspace write, as the connection.
 pub struct Directory(pub Arc<roll_workspace::Workspace>);

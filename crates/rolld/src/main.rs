@@ -590,7 +590,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Billing (docs/billing.md): on with Stripe, else its routes answer 503.
     let billing = billing::start(&args, &home, workspace.clone(), cluster.clone())?;
     router = router.merge(billing.router);
-    let _billing = billing.billing;
+    let billing = billing.billing;
     // roll previews: an environment per change of a project's repos (needs roll code).
     let mut previews_engine: Option<std::sync::Arc<roll_previews::Engine>> = None;
     let preview_hosts = match &code {
@@ -745,6 +745,17 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     workspace.set_org_owners(std::sync::Arc::new(workspace::OrgOwners { code: code.as_ref().map(|c| c.code.clone()), accounts: people.accounts.clone() }));
     if let Some(c) = &code {
         c.code.set_org_reach(std::sync::Arc::new(workspace::OrgReach(workspace.clone())));
+        // Sandboxes on roll's machines bill their project's namespace, else their owner's
+        // (docs/billing.md), held to its plan by roll billing when it's on; a project that moved
+        // into an org moves its sandboxes' machines to the org's account at once.
+        c.code.set_sandbox_billing(std::sync::Arc::new(workspace::SandboxNamespaces { workspace: workspace.clone(), accounts: people.accounts.clone() }), billing.clone());
+        let code = c.code.clone();
+        workspace.on_event(Box::new(move |e| {
+            if e.action == "project.transfer" {
+                code.sandbox_project_moved(&e.project);
+            }
+            Ok(())
+        }));
     }
     // The homes and links passes run on one node of a fleet at a time (a singleton lease).
     let search_leads: search::Leads = {
