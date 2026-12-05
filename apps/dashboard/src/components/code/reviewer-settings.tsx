@@ -63,7 +63,7 @@ export function ReviewerPanel({ repo, writer, tick, busy, run }: { repo: Repo; w
     <Sheet
       title="How it reviews"
       aside={
-        <Link href={`/dashboard/code/${repo.owner}#billing`} className="text-[12px] text-subtle transition hover:text-fg">
+        <Link href={`/${repo.owner}?tab=settings#billing`} className="text-[12px] text-subtle transition hover:text-fg">
           Usage & provider →
         </Link>
       }

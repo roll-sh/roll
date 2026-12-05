@@ -1,0 +1,145 @@
+/**
+ * What a repo page reads, as plain functions over a roll code client. The server functions
+ * (`code-server.ts`, `repo-server.ts`) run them anonymously against `ROLL_API_URL`; a private repo's
+ * pages run the same ones in the browser with the viewer's session (`repo-data.ts`), since only the
+ * API's host ever sees that cookie. Each returns `now` so relative times match on both sides.
+ */
+
+import { ApiError, isNotFound, type ChangesetSummary, type CodeApi, type Tree } from "./code-api";
+
+/** The current time in Unix seconds. */
+export const nowSeconds = () => Date.now() / 1000;
+
+/** The value, or null on 404. */
+export async function orNull<T>(p: Promise<T>): Promise<T | null> {
+  try {
+    return await p;
+  } catch (e) {
+    if (isNotFound(e)) return null;
+    throw e;
+  }
+}
+
+const README = /^readme(\.(md|markdown|mdx|txt|rst))?$/i;
+const IMAGE = /\.(png|jpe?g|gif|webp|avif|svg|ico|bmp)$/i;
+export const MARKDOWN = /\.(md|markdown|mdx)$/i;
+/** Text files larger than this get a download link instead of a view. */
+const VIEW_MAX_BYTES = 2_000_000;
+const PAGE = 50;
+
+export interface Doc {
+  html: string;
+  path: string;
+}
+
+/** A README (or any markdown file), rendered and sanitized by the API (see docs/code/http-api.md). */
+export async function readDoc(code: CodeApi, repo: string, rev: string, path: string): Promise<Doc | null> {
+  const doc = await orNull(code.readme(repo, rev, path));
+  return doc && { html: doc.html, path: doc.path };
+}
+
+export interface DirectoryData {
+  tree: Tree;
+  last: ChangesetSummary | null;
+  readme: (Doc & { name: string }) | null;
+  now: number;
+}
+
+/** A directory at a revision, its last change and its README; null when there's no such directory. */
+export async function readDirectory(code: CodeApi, repo: string, rev: string, path: string): Promise<DirectoryData | null> {
+  const [tree, log] = await Promise.all([orNull(code.tree(repo, rev, path)), orNull(code.log(repo, { rev, path: path || undefined, limit: 1 }))]);
+  if (!tree) return null;
+  const entry = tree.entries.find((e) => e.kind === "file" && README.test(e.name));
+  const doc = entry ? await readDoc(code, repo, tree.changeset, entry.path) : null;
+  return { tree, last: log?.items[0] ?? null, readme: doc && { ...doc, name: entry!.name }, now: nowSeconds() };
+}
+
+export async function readHome(code: CodeApi, repo: string, rev: string) {
+  const [dir, log] = await Promise.all([readDirectory(code, repo, rev, ""), orNull(code.log(repo, { rev, limit: 8 }))]);
+  return { dir, landings: log?.items ?? [] };
+}
+
+export type TextInfo = { lines: number; lang: string | null; highlighted: boolean };
+export type FileView =
+  | { kind: "image" }
+  | { kind: "binary" }
+  | { kind: "large" }
+  | { kind: "markdown"; info: TextInfo; doc: Doc | null }
+  | { kind: "code"; info: TextInfo; text: string; tokens: import("./highlight").Token[][] | null };
+
+export interface FileData {
+  changeset: string | null;
+  last: ChangesetSummary | null;
+  now: number;
+  size: number;
+  view: FileView;
+}
+
+/** One file, prepared for the page: only what it shows leaves the reader, never the bytes. */
+export async function readBlob(code: CodeApi, repo: string, rev: string, path: string, plain: boolean): Promise<FileData | null> {
+  const [blob, log] = await Promise.all([orNull(code.blob(repo, rev, path)), orNull(code.log(repo, { rev, path, limit: 1 }))]);
+  if (!blob) return null;
+  const changeset = blob.changeset ?? log?.items[0]?.id ?? null;
+  const size = blob.bytes.byteLength;
+  const binary = blob.bytes.subarray(0, 8000).includes(0);
+  const base = { changeset, last: log?.items[0] ?? null, now: nowSeconds(), size };
+  if (IMAGE.test(path)) return { ...base, view: { kind: "image" } };
+  if (binary || size > VIEW_MAX_BYTES) return { ...base, view: { kind: binary ? "binary" : "large" } };
+
+  const { highlight, HIGHLIGHT_MAX_BYTES, languageFor } = await import("./highlight");
+  const text = new TextDecoder().decode(blob.bytes);
+  const lang = languageFor(path);
+  const info = { lines: text.replace(/\n$/, "").split("\n").length, lang, highlighted: size <= HIGHLIGHT_MAX_BYTES };
+  if (MARKDOWN.test(path) && !plain) return { ...base, view: { kind: "markdown", info, doc: await readDoc(code, repo, changeset ?? rev, path) } };
+  return { ...base, view: { kind: "code", info, text, tokens: await highlight(text, lang) } };
+}
+
+export async function readCommits(code: CodeApi, repo: string, rev: string, path?: string, cursor?: string) {
+  return { page: await orNull(code.log(repo, { rev, path, limit: PAGE, cursor })), now: nowSeconds() };
+}
+
+export async function readChangeset(code: CodeApi, repo: string, id: string) {
+  return { cs: await orNull(code.changeset(repo, id)), now: nowSeconds() };
+}
+
+export async function readChanges(code: CodeApi, repo: string) {
+  return { changes: (await orNull(code.changes(repo))) ?? [], now: nowSeconds() };
+}
+
+export async function readChange(code: CodeApi, repo: string, number: string) {
+  const c = await orNull(code.change(repo, number));
+  if (!c) return null;
+  // Reviews are extra: a server without them (or a hiccup) still shows the change.
+  const soft = <T>(p: Promise<T>) => p.catch(() => null);
+  const [diff, reviews, threads, status, statuses] = await Promise.all([
+    orNull(code.compare(repo, c.base, c.head)),
+    soft(code.reviews(c.id)),
+    soft(code.threads(c.id)),
+    soft(code.reviewStatus(c.id)),
+    soft(code.statuses(repo, c.head)),
+  ]);
+  return { c, diff, reviews, threads, status, statuses, now: nowSeconds() };
+}
+
+export async function readWork(code: CodeApi, repo: string) {
+  return { items: (await orNull(code.work(repo))) ?? [], now: nowSeconds() };
+}
+
+export type Query = { q: string; regex: boolean; case: boolean; path: string; rev: string };
+
+export async function runSearch(code: CodeApi, repo: string, query: Query) {
+  try {
+    const result = await code.search(repo, {
+      q: query.q,
+      regex: query.regex,
+      case: query.case,
+      path: query.path || undefined,
+      rev: query.rev || undefined,
+    });
+    return { result };
+  } catch (e) {
+    // A bad pattern, or a revision that doesn't exist: said on the page, not an error page.
+    if (e instanceof ApiError && (e.status === 400 || (e.status === 404 && query.rev))) return { error: e.message };
+    throw e;
+  }
+}

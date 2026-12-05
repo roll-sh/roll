@@ -94,7 +94,7 @@ export function ChangesTab({ repo, tick }: { repo: Repo; tick: number }) {
           {shown.map((c) => (
             <li key={c.id} className="rise border-b border-line last:border-0">
               <Link
-                href={`/dashboard/code/${repo.full_name}/changes/${c.number}`}
+                href={`/${repo.full_name}/changes/${c.number}`}
                 className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 px-5 py-3 transition-colors duration-150 hover:bg-fg/[0.04] md:grid-cols-[auto_minmax(0,1fr)_auto_auto]"
               >
                 <ChangeStateIcon state={c.state} />
@@ -245,7 +245,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                 <HorizonMark state="sleep" size={40} />
                 <h2 className="text-[15px] font-medium">No change {id}</h2>
                 <p className="max-w-md text-[13px] text-muted">It may belong to another repository, or the link is wrong.</p>
-                <Link href={`/dashboard/code/${r.full_name}#changes`} className={btn}>
+                <Link href={`/${r.full_name}/changes`} className={btn}>
                   <ArrowLeft className="size-3.5" /> All changes
                 </Link>
               </EmptyPanel>

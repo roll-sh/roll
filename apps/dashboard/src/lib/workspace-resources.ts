@@ -277,7 +277,7 @@ export function repo(r: Repo): ResourceView {
     ],
     connect: r.clone_url,
     copy: `git clone ${r.clone_url}`,
-    href: `/dashboard/code/${r.full_name}`,
+    href: `/${r.full_name}`,
     facts: [
       ["default branch", r.default_branch],
       ["source", r.source === "native" ? "roll" : `${r.remote ? hostLabel(r.remote) : hostName(r.source)}, mirrored`],

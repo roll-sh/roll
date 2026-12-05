@@ -149,6 +149,39 @@ export function LiveStrip() {
   );
 }
 
+/**
+ * The right column's live numbers: merges a second, merges today and (on a merge-queue repo) the
+ * queue, from the page's one event stream. Calm: the dot pulses once per landing, at most every
+ * PULSE_MS, and nothing moves while nothing lands.
+ */
+export function LivePanel() {
+  const { mergesToday, rate, pulse, connected, queue } = useLive();
+  const cells: [string, string][] = [
+    ["merges / s", formatMergeRate(rate).replace(/\/s$/, "")],
+    ["today", formatCount(mergesToday)],
+  ];
+  if (queue) cells.push(["in queue", formatCount(queue.depth)], ["testing", queue.batchSize ? formatCount(queue.batchSize) : "—"]);
+  return (
+    <div>
+      <p className="flex items-center gap-2 text-[12px] text-subtle">
+        <span className="relative inline-flex size-1.5 shrink-0">
+          <span className={`absolute inset-0 rounded-full ${connected ? "bg-accent" : "bg-line-2"}`} />
+          {pulse > 0 && <span key={pulse} className="landing-pulse absolute inset-0 rounded-full bg-accent opacity-0" />}
+        </span>
+        {connected ? "live" : "connecting"}
+      </p>
+      <dl className="mt-3 grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-line bg-line">
+        {cells.map(([k, v]) => (
+          <div key={k} className="bg-bg px-3 py-2.5">
+            <dd className="font-mono text-[17px] tracking-[-0.02em] text-fg tabular-nums">{v}</dd>
+            <dt className="mt-0.5 text-[11.5px] text-subtle">{k}</dt>
+          </div>
+        ))}
+      </dl>
+    </div>
+  );
+}
+
 /** Latest landings: seeded from the server's log, then live. */
 export function LatestLandings({ repo, initial, now }: { repo: string; initial: ChangesetSummary[]; now: number }) {
   const { landed } = useLive();

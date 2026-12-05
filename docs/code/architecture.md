@@ -86,7 +86,7 @@ Every repository has a full name, `<owner>/<repo>`, exactly as on GitHub.
   - Writes always need a token. Over git, the token is the password and any username works.
 - **Public URLs** on roll.sh are served by the dashboard app (TanStack Start):
   ```
-  roll.sh/<owner>                                  profile: repos, activity
+  roll.sh/<owner>[?tab=…]                          profile: overview, repositories, projects, people, settings
   roll.sh/<owner>/<repo>                           README, files, live landing feed
   roll.sh/<owner>/<repo>/tree/<rev>/<path>         directory
   roll.sh/<owner>/<repo>/blob/<rev>/<path>         file (highlighted)
@@ -94,10 +94,15 @@ Every repository has a full name, `<owner>/<repo>`, exactly as on GitHub.
   roll.sh/<owner>/<repo>/changeset/<id>            changeset + diff
   roll.sh/<owner>/<repo>/changes[/<id>]            changes (≈ PRs)
   roll.sh/<owner>/<repo>/work                      work items (≈ issues)
+  roll.sh/<owner>/<repo>/queue                     merge queue (queue repos)
+  roll.sh/<owner>/<repo>/search                    code search
+  roll.sh/<owner>/<repo>/settings                  settings, webhooks, hosts (writers)
   roll.sh/<owner>/<repo>.git/…                     git smart HTTP (rewritten to rolld /git/…)
   ```
-  The dashboard (`/dashboard/code`) is where you manage repos. The public pages are where you
-  read them.
+  These are the only repo pages: everyone reads public repos there, and someone signed in sees
+  the private ones they can read (looked up in their browser with their session, since the
+  server renders as nobody) and gets their actions in the same pages. They use the whole screen,
+  with no dashboard sidebar. `/dashboard/code` lists your repositories and links here.
 - **Status codes**: a missing owner or repo answers a real 404, and a renamed repo answers a 308
   to its new name with the rest of the path kept. The route loaders look the owner, repo or
   share up before anything renders (`apps/dashboard/src/lib/public-pages.ts`), so the status goes

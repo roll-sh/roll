@@ -12,10 +12,10 @@ import { Segmented, Sheet, type Run } from "./shared";
 import { CiStatusesPanel, WebhooksPanel } from "./webhooks";
 
 /**
- * A repository's settings: a menu of sections on the left and one section's sheets beside it, so
- * the page is what's being set and not eleven panels in a row. Every section stays mounted (an
- * unsaved field survives a look at another section); the open one is in the hash
- * (`#settings/landing`).
+ * A repository's settings (`/owner/repo/settings`): a menu of sections on the left and one
+ * section's sheets beside it, so the page is what's being set and not eleven panels in a row. Every
+ * section stays mounted (an unsaved field survives a look at another section); the open one is in
+ * the hash (`#landing`).
  */
 
 const SECTIONS = [
@@ -53,20 +53,21 @@ export function SettingsTab({
   const sections = SECTIONS.filter((s) => s.id !== "audit" || writer);
   const [section, setSectionRaw] = useState<Section>("general");
   useEffect(() => {
-    const h = window.location.hash.slice(1).split("/")[1];
+    const h = window.location.hash.slice(1);
     // Where the page opened; the menu moves it from here on. (A section the reader can't see falls back to the first.)
     if (SECTIONS.some((s) => s.id === h)) setSectionRaw(h as Section);
   }, []);
   const setSection = (s: Section) => {
     setSectionRaw(s);
-    window.history.replaceState(null, "", s === "general" ? "#settings" : `#settings/${s}`);
+    const { pathname, search } = window.location;
+    window.history.replaceState(window.history.state, "", `${pathname}${search}${s === "general" ? "" : `#${s}`}`);
   };
   const open = sections.find((s) => s.id === section) ?? sections[0];
   const shown = (id: Section) => ({ hidden: open.id !== id, className: "space-y-4" });
 
   return (
     <div className="grid items-start gap-x-8 gap-y-5 lg:grid-cols-[12rem_minmax(0,1fr)]">
-      <nav aria-label="Settings" className="-mx-1 flex gap-0.5 overflow-x-auto scroll-fade-x px-1 [scrollbar-width:none] lg:sticky lg:top-16 lg:mx-0 lg:flex-col lg:px-0">
+      <nav aria-label="Settings" className="-mx-1 flex gap-0.5 overflow-x-auto scroll-fade-x px-1 [scrollbar-width:none] lg:sticky lg:top-24 lg:mx-0 lg:flex-col lg:px-0">
         {sections.map((s) => {
           const on = s.id === open.id;
           return (

@@ -1,18 +1,14 @@
-import { HorizonMark } from "@roll/brand";
-import { ChevronDown, ChevronRight, ExternalLink, Plus, RotateCw, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useState } from "react";
-import { Link } from "@/components/link";
-import { codeApi, isNotFound, type CodeInfo, type Owner, type Repo, type ReviewApp, type ReviewAppSecrets } from "@/lib/code-api";
+import { ChevronDown, ChevronRight, Plus, RotateCw, Trash2 } from "lucide-react";
+import { useEffect, useLayoutEffect, useState } from "react";
+import { codeApi, type CodeInfo, type Repo, type ReviewApp, type ReviewAppSecrets } from "@/lib/code-api";
 import { canWrite } from "@/lib/queue";
-import { ago, btn, Confirm, Connecting, CopyButton, EmptyPanel, ErrorNote, input, Offline, panel, Panel, primary, useCopy } from "../ui";
+import { btn, Confirm, CopyButton, ErrorNote, input, panel, Panel, primary, useCopy } from "../ui";
 import { Monogram } from "../repo/avatar";
 import { BillingUsage, PricingPanel, ProviderCard } from "./billing";
 import { AccessTokens, ConnectAgent } from "./connect-agent";
 import { DeliveryLog } from "./deliveries";
-import { CodeShell } from "./shell";
 import { HostConnections } from "./host-connections";
-import { HostIcon } from "./host-mark";
-import { Field, POLL_MS, useAction, VisibilityBadge, type Run } from "./shared";
+import { Field, useAction, type Run } from "./shared";
 
 const EVENTS: { value: string; hint: string }[] = [
   { value: "change.opened", hint: "a change is opened" },
@@ -22,128 +18,32 @@ const EVENTS: { value: string; hint: string }[] = [
 ];
 const DEFAULT_EVENTS = ["change.opened", "change.revised", "thread.comment"];
 
-/** An owner in the dashboard: their repositories and the review apps they've registered. */
-export function CodeOwner({ name }: { name: string }) {
-  const [info, setInfo] = useState<CodeInfo | null>(null);
-  const [owner, setOwner] = useState<(Owner & { repos: Repo[] }) | null>(null);
-  const [offline, setOffline] = useState(false);
-  const [missing, setMissing] = useState(false);
+/**
+ * What an owner's managers set, on the owner's own page (`/owner?tab=settings`): host
+ * connections, agents and access tokens, review apps, billing and the reviewer's provider.
+ * `#review-apps` and `#billing` link straight to their panels.
+ */
+export function OwnerPanels({ owner, repos, info, onChanged }: { owner: string; repos: Repo[]; info: CodeInfo; onChanged: () => Promise<unknown> }) {
   const [tokensTick, setTokensTick] = useState(0);
-
-  const refresh = useCallback(async () => {
-    const [i, o] = await Promise.allSettled([codeApi.info(), codeApi.owner(name)]);
-    if (i.status === "rejected") return setOffline(true);
-    setOffline(false);
-    setInfo(i.value);
-    if (o.status === "fulfilled") (setOwner(o.value), setMissing(false));
-    else if (isNotFound(o.reason)) setMissing(true);
-  }, [name]);
-
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS * 4);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
-
-  const { busy, error, run } = useAction(refresh);
-  const crumb = (
-    <>
-      <Link href="/dashboard/code" className="text-muted hover:text-fg">
-        Repositories
-      </Link>{" "}
-      <span className="text-subtle">/</span> {name}
-    </>
-  );
-
-  // Once it has loaded, the page keeps its data while rolld is away (the shell says so).
-  if (offline && (!owner || !info))
-    return (
-      <CodeShell crumb={crumb}>
-        <Offline />
-      </CodeShell>
-    );
-  if (missing)
-    return (
-      <CodeShell crumb={crumb}>
-        <EmptyPanel>
-          <HorizonMark state="sleep" size={40} />
-          <h2 className="text-[15px] font-medium">No owner {name}</h2>
-          <p className="max-w-md text-[13px] text-muted">Owner names are case-insensitive; check the spelling.</p>
-        </EmptyPanel>
-      </CodeShell>
-    );
-  if (!owner || !info)
-    return (
-      <CodeShell crumb={crumb}>
-        <Connecting />
-      </CodeShell>
-    );
-
-  const manage = canWrite(info, { owner: owner.name });
+  const { busy, error, run } = useAction(onChanged);
+  const manage = canWrite(info, { owner });
   return (
-    <CodeShell
-      crumb={crumb}
-      actions={
-        <Link href={`/${owner.name}`} className={btn}>
-          <ExternalLink className="size-3.5" /> View on roll.sh
-        </Link>
-      }
-    >
-      <div className="flex items-center gap-4">
-        <Monogram name={owner.name} size={48} org={owner.kind === "org"} />
-        <div className="min-w-0">
-          <h1 className="truncate text-2xl font-semibold tracking-[-0.04em]">{owner.display_name || owner.name}</h1>
-          <p className="font-mono text-[12px] text-subtle">
-            {owner.name} · {owner.kind === "org" ? "organisation" : "user"} · {owner.repos_count} repositor
-            {owner.repos_count === 1 ? "y" : "ies"}
-          </p>
-        </div>
-      </div>
+    <div className="space-y-4">
       <ErrorNote error={error} />
-
-      <div className="mt-6 space-y-4">
-        <Panel title="Repositories" aside={<span className="font-mono text-[12px] text-subtle">{owner.repos.length}</span>}>
-          {owner.repos.length === 0 ? (
-            <p className="px-5 py-4 text-[12px] text-subtle">No repositories yet.</p>
-          ) : (
-            <ul>
-              {owner.repos.map((r) => (
-                <li key={r.id} className="border-b border-line last:border-0">
-                  <Link href={`/dashboard/code/${r.full_name}`} className="flex items-center gap-3 px-5 py-3 transition hover:bg-panel-2/60">
-                    <span className="grid size-6 place-items-center rounded-md border border-line text-muted">
-                      {r.source !== "native" ? <HostIcon kind={r.source} className="size-3.5" /> : <HorizonMark size={14} interactive={false} />}
-                    </span>
-                    <span title={r.name} className="min-w-0 flex-1 truncate text-[13px]">{r.name}</span>
-                    <VisibilityBadge visibility={r.visibility} />
-                    <ChevronRight className="size-3.5 text-subtle" />
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          )}
-        </Panel>
-
-        {manage && <HostConnections owner={owner.name} repos={owner.repos} onMade={() => void refresh()} />}
-        <ConnectAgent owner={owner.name} info={info} manage={manage} onTokensChanged={() => setTokensTick((n) => n + 1)} />
-        {manage && <AccessTokens owner={owner.name} reload={tokensTick} />}
-        <ReviewApps owner={owner.name} repos={owner.repos} manage={manage} busy={busy} run={run} />
-        {manage && (
-          <>
-            <BillingUsage owner={owner.name} busy={busy} run={run} />
-            <ProviderCard owner={owner.name} busy={busy} run={run} />
-          </>
-        )}
-        <PricingPanel />
+      {manage && <HostConnections owner={owner} repos={repos} onMade={() => void onChanged()} />}
+      <ConnectAgent owner={owner} info={info} manage={manage} onTokensChanged={() => setTokensTick((n) => n + 1)} />
+      {manage && <AccessTokens owner={owner} reload={tokensTick} />}
+      <div id="review-apps" className="scroll-mt-24">
+        <ReviewApps owner={owner} repos={repos} manage={manage} busy={busy} run={run} />
       </div>
-    </CodeShell>
+      {manage && (
+        <div id="billing" className="scroll-mt-24 space-y-4">
+          <BillingUsage owner={owner} busy={busy} run={run} />
+          <ProviderCard owner={owner} busy={busy} run={run} />
+        </div>
+      )}
+      <PricingPanel />
+    </div>
   );
 }
 

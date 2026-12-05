@@ -6,6 +6,7 @@
  * anything that gets a 401 calls `requestSignIn` to open the prompt.
  */
 import { forgetEarly } from "./prefetch";
+import { writeHint } from "./signed-in-hint";
 
 const KEY = "roll.code.token";
 /** "1" while the saved token is the operator's. */
@@ -31,6 +32,8 @@ export function setToken(token: string | null, operator = false) {
   const t = token?.trim();
   if (t) s.setItem(KEY, t);
   else s.removeItem(KEY);
+  // A saved token is signed in (lib/signed-in-hint.ts); dropping one leaves it to the session's answer.
+  if (t) writeHint(true);
   markOperator(Boolean(t) && operator);
   // Who's asking changed: nothing read for the last caller may be shown to this one (lib/prefetch.ts).
   forgetEarly();

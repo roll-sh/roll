@@ -24,7 +24,7 @@ pub struct Kind {
 pub const KINDS: &[Kind] = &[
     Kind { kind: "project", list: "workspace_list_projects", read: "workspace_get_project", param: "id", id: &["id"], page: Some("/dashboard/projects/{}") },
     Kind { kind: "service", list: "apps_list_services", read: "apps_get_service", param: "service", id: &["id"], page: Some("/dashboard/apps/{}") },
-    Kind { kind: "repo", list: "code_list_repos", read: "code_list_changes", param: "repo", id: &["full_name"], page: Some("/dashboard/code/{}") },
+    Kind { kind: "repo", list: "code_list_repos", read: "code_list_changes", param: "repo", id: &["full_name"], page: Some("/{}") },
     Kind { kind: "postgres", list: "postgres_list_projects", read: "postgres_get_project", param: "project", id: &["id"], page: Some("/dashboard/databases?project={}") },
     Kind { kind: "redis", list: "redis_list_databases", read: "redis_get_database", param: "database", id: &["id"], page: Some("/dashboard/redis/{}") },
     Kind { kind: "nosql", list: "nosql_list_databases", read: "nosql_get_database", param: "database", id: &["id"], page: Some("/dashboard/nosql/{}") },
@@ -92,11 +92,11 @@ fn deploy_page(d: &Value) -> Option<(String, String, String)> {
     Some((format!("/dashboard/apps/{}?env={}", seg(service), seg(env)), id.into(), format!("deploy {id} of {service} ({env})")))
 }
 
-/// A change: `/dashboard/code/<owner>/<repo>/changes/<n>`.
+/// A change: its public page, `/<owner>/<repo>/changes/<n>`.
 fn change_page(c: &Value) -> Option<(String, String, String)> {
     let (repo, n) = (text(c, "repo")?, c["number"].as_u64()?);
     let (owner, name) = repo.split_once('/')?;
-    Some((format!("/dashboard/code/{}/{}/changes/{n}", seg(owner), seg(name)), format!("{repo}#{n}"), format!("{repo}#{n}")))
+    Some((format!("/{}/{}/changes/{n}", seg(owner), seg(name)), format!("{repo}#{n}"), format!("{repo}#{n}")))
 }
 
 /// The dashboard page of the resource `tool` answered with `answer`, as MCP's `resource_link`
@@ -138,16 +138,6 @@ pub type Query = std::collections::HashMap<String, String>;
 pub static PAGES: &[Page] = &[
     Page { path: "/dashboard/projects/", exact: false, kind: "project", read: "workspace_get_project", args: |s, _| Some(json!({ "id": s.first()? })), shape: "/dashboard/projects/<id>", not: &[] },
     Page { path: "/dashboard/apps/", exact: false, kind: "service", read: "apps_get_service", args: |s, _| Some(json!({ "service": s.first()? })), shape: "/dashboard/apps/<id>", not: &["visit"] },
-    // A change's page reads the change (`owner/repo#N`); a repo's, its changes.
-    Page {
-        path: "/dashboard/code/",
-        exact: false,
-        kind: "change",
-        read: "code_get_change",
-        args: |s, _| (s.len() >= 4 && s[2] == "changes" && s[3].bytes().all(|b| b.is_ascii_digit())).then(|| json!({ "change": format!("{}/{}#{}", s[0], s[1], s[3]) })),
-        shape: "/dashboard/code/<owner>/<repo>/changes/<n>", not: &[],
-    },
-    Page { path: "/dashboard/code/", exact: false, kind: "repo", read: "code_list_changes", args: |s, _| (s.len() >= 2).then(|| json!({ "repo": format!("{}/{}", s[0], s[1]) })), shape: "/dashboard/code/<owner>/<repo>", not: &[] },
     Page { path: "/dashboard/redis/", exact: false, kind: "redis", read: "redis_get_database", args: |s, _| Some(json!({ "database": s.first()? })), shape: "/dashboard/redis/<id>", not: &[] },
     Page { path: "/dashboard/nosql/", exact: false, kind: "nosql", read: "nosql_get_database", args: |s, _| Some(json!({ "database": s.first()? })), shape: "/dashboard/nosql/<id>", not: &[] },
     Page { path: "/dashboard/search/", exact: false, kind: "search", read: "search_get_cluster", args: |s, _| Some(json!({ "cluster": s.first()? })), shape: "/dashboard/search/<id>", not: &[] },
@@ -161,7 +151,27 @@ pub static PAGES: &[Page] = &[
     Page { path: "/dashboard/databases", exact: true, kind: "postgres", read: "postgres_get_project", args: |_, q| Some(json!({ "project": q.get("project")? })), shape: "/dashboard/databases?project=<id>", not: &[] },
     Page { path: "/dashboard/streams", exact: true, kind: "stream", read: "streams_get", args: |_, q| Some(json!({ "stream": q.get("stream")? })), shape: "/dashboard/streams?stream=<id>", not: &[] },
     Page { path: "/dashboard/queues/queues", exact: true, kind: "vhost", read: "queues_list_queues", args: |_, q| Some(json!({ "vhost": q.get("vhost")? })), shape: "/dashboard/queues/queues?vhost=<vhost>", not: &[] },
+    // Repositories are public pages at the top level (`/<owner>/<repo>/…`), last: the app's own
+    // routes there are never an owner. A change's page reads the change (`owner/repo#N`); any other
+    // page of a repo, its changes.
+    Page {
+        path: "/",
+        exact: false,
+        kind: "change",
+        read: "code_get_change",
+        args: |s, _| (owner_seg(s) && s.len() >= 4 && s[2] == "changes" && s[3].bytes().all(|b| b.is_ascii_digit())).then(|| json!({ "change": format!("{}/{}#{}", s[0], s[1], s[3]) })),
+        shape: "/<owner>/<repo>/changes/<n>", not: APP_ROUTES,
+    },
+    Page { path: "/", exact: false, kind: "repo", read: "code_list_changes", args: |s, _| (owner_seg(s) && s.len() >= 2).then(|| json!({ "repo": format!("{}/{}", s[0], s[1]) })), shape: "/<owner>/<repo>", not: APP_ROUTES },
 ];
+
+/// The dashboard's own top-level routes (apps/dashboard/src/routes), which no owner can be named.
+const APP_ROUTES: &[&str] = &["dashboard", "agents", "brand", "oauth", "products", "request", "share", "signin"];
+
+/// Whether a path's first segment can be an owner: no file (`icon.svg`) or internal path (`_serverfn`).
+fn owner_seg(s: &[String]) -> bool {
+    s.first().is_some_and(|o| !o.starts_with('_') && !o.contains('.'))
+}
 
 /// The fields a name is matched on.
 const NAMES: &[&str] = &["name", "full_name", "title", "id"];
@@ -382,7 +392,9 @@ mod tests {
             assert_eq!((&deploy["uri"], &deploy["name"]), (&json!("https://roll.sh/dashboard/apps/svc_1?env=pr%207"), &json!("dpl_1")));
             assert_eq!(resolve(deploy["uri"].as_str().unwrap()).map(|(p, a)| (p.read, a)), Some(("apps_get_service", json!({ "service": "svc_1" }))));
             let change = page_link("code_get_change", &json!({ "repo": "acme/api", "number": 12, "title": "x" }), "https://roll.sh").unwrap();
-            assert_eq!(change["uri"], "https://roll.sh/dashboard/code/acme/api/changes/12");
+            assert_eq!(change["uri"], "https://roll.sh/acme/api/changes/12");
+            let repo = KINDS.iter().find(|k| k.kind == "repo").unwrap();
+            assert_eq!(page_url(repo, "acme/api", "https://roll.sh").as_deref(), Some("https://roll.sh/acme/api"));
             assert_eq!(resolve(change["uri"].as_str().unwrap()).map(|(p, a)| (p.read, a)), Some(("code_get_change", json!({ "change": "acme/api#12" }))));
             assert!(page_link("code_get_change", &json!({ "repo": "acme/api" }), "https://roll.sh").is_none());
             // Each tool exists: roll's own, or one roll code fronts (docs/code/mcp.md lists them without
@@ -396,14 +408,15 @@ mod tests {
         {
             let read = |link: &str| resolve(link).map(|(p, a)| (p.read, a));
             assert_eq!(read("https://roll.sh/dashboard/apps/svc_1?env=production"), Some(("apps_get_service", json!({ "service": "svc_1" }))));
-            assert_eq!(read("http://127.0.0.1:3000/dashboard/code/acme/api/changes/12"), Some(("code_get_change", json!({ "change": "acme/api#12" }))));
-            assert_eq!(read("https://roll.sh/dashboard/code/acme/api#settings"), Some(("code_list_changes", json!({ "repo": "acme/api" }))));
+            assert_eq!(read("http://127.0.0.1:3000/acme/api/changes/12"), Some(("code_get_change", json!({ "change": "acme/api#12" }))));
+            assert_eq!(read("https://roll.sh/acme/api/settings#landing"), Some(("code_list_changes", json!({ "repo": "acme/api" }))));
+            assert_eq!(read("https://roll.sh/acme/api/blob/main/src/a.rs"), Some(("code_list_changes", json!({ "repo": "acme/api" }))));
             assert_eq!(read("https://roll.sh/dashboard/storage/my%20bucket"), Some(("storage_get_bucket", json!({ "bucket": "my bucket" }))));
             assert_eq!(read("https://roll.sh/dashboard/access/approvals?id=apr_1"), Some(("access_wait_approval", json!({ "approval_id": "apr_1", "wait": 0 }))));
             assert_eq!(read("https://roll.sh/dashboard/access/audit?grant=tok_1&product=x"), Some(("access_get_token", json!({ "id": "tok_1" }))));
             assert_eq!(read("https://roll.sh/dashboard/queues/queues/%2F/orders"), Some(("queues_get_queue", json!({ "vhost": "/", "queue": "orders" }))));
             assert_eq!(read("https://roll.sh/dashboard/queues/queues?vhost=prod"), Some(("queues_list_queues", json!({ "vhost": "prod" }))));
-            for nothing in ["https://roll.sh/dashboard/apps/visit?service=svc_1", "https://roll.sh/dashboard/storage/-/iam", "https://roll.sh/dashboard/code/acme", "https://roll.sh/dashboard/access", "https://roll.sh/dashboard/access/approvals", "https://roll.sh/dashboard/access/approvalsx?id=a", "file:///dashboard/apps/x"] {
+            for nothing in ["https://roll.sh/dashboard/apps/visit?service=svc_1", "https://roll.sh/dashboard/storage/-/iam", "https://roll.sh/acme", "https://roll.sh/dashboard/code/acme/api", "https://roll.sh/agents/s/shr_1", "https://roll.sh/_serverfn/x", "https://roll.sh/dashboard/access", "https://roll.sh/dashboard/access/approvals", "https://roll.sh/dashboard/access/approvalsx?id=a", "file:///dashboard/apps/x"] {
                 assert!(resolve(nothing).is_none(), "{nothing}");
             }
         }
