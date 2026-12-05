@@ -168,7 +168,7 @@ export function DrainsPanel({ project, projectName, runner }: { project: string;
           <div className="rise rounded-lg border border-line bg-bg px-3 py-2">
             <p className="text-[11px] text-subtle">Its signing secret, shown once: check X-Roll-Signature-256 with it.</p>
             <div className="mt-1 flex items-center gap-1">
-              <code className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{secret}</code>
+              <code className="min-w-0 flex-1 break-all font-mono text-[11.5px]">{secret}</code>
               <CopyButton id="drain-secret" text={secret} copied={copied} onCopy={copy} />
             </div>
           </div>

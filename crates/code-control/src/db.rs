@@ -803,6 +803,16 @@ impl Db {
             .optional()?)
     }
 
+    /// The names `repo_id` was renamed away from that still lead to it (`owner/name`, the name
+    /// lowercase, as redirects keep it).
+    pub fn old_names(&self, repo_id: &str) -> Result<Vec<String>> {
+        Ok(self.sql.query(
+            "SELECT o.name, d.name_lower FROM repo_redirects d JOIN owners o ON o.id = d.owner_id WHERE d.repo_id = ? ORDER BY d.name_lower",
+            [repo_id],
+            |r| Ok(format!("{}/{}", r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )?)
+    }
+
     pub fn repos(&self, owner_id: Option<&str>) -> Result<Vec<RepoRow>> {
         let sql = format!(
             "SELECT {REPO_COLS} FROM repos r JOIN owners o ON o.id = r.owner_id WHERE (CAST(?1 AS TEXT) IS NULL OR r.owner_id = ?1) \

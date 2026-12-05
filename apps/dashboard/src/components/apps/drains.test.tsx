@@ -8,7 +8,7 @@ import type { Runner } from "./shared";
 const api = vi.hoisted(() => ({ drains: vi.fn(), services: vi.fn(), updateDrain: vi.fn(), addDrain: vi.fn() }));
 vi.mock("@/lib/apps-api", async (orig) => ({ ...(await orig<typeof import("@/lib/apps-api")>()), appsApi: api }));
 
-const runner: Runner = { busy: null, error: null, failed: null, setError: () => {}, run: async (_k, fn) => fn() } as Runner;
+const runner: Runner = { busy: null, error: null, failed: null, setError: () => {}, moved: null, setMoved: () => {}, run: async (_k, fn) => fn() } as Runner;
 const drain = { id: "drn_1", host: "http-intake.logs.example.com", sources: ["runtime"], environments: ["production"], services: ["svc_gone"], previews: false, headers: ["DD-API-KEY"], created_at: 1 } as unknown as LogDrain;
 
 describe("DrainsPanel", () => {

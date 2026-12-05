@@ -3,11 +3,12 @@
 //! organisation's clients (GitHub Copilot's "Registry only", VS Code's gallery) can be set to the
 //! servers roll fronts for them.
 //!
-//! - **Only what the caller reaches.** An upstream is an entry when it was reviewed and the caller
-//!   is offered at least one of its pinned tools, prompts or resources ([`Reach`], what
-//!   `GET /v1/mcp/upstreams` and `/v1/mcp` decide by): an unreviewed upstream, one whose pins are
-//!   all hidden, and one the caller's rules don't reach aren't there, and `{serverName}` for one of
-//!   them is the registry's own 404.
+//! - **Only what the caller is allowed outright.** An upstream is an entry when it was reviewed
+//!   and the caller's rules allow at least one of its pinned tools, prompts or resources without
+//!   asking anyone ([`Reach::outright`]; the catalogue's `never_asks` rows, so the gate never holds
+//!   a read): an unreviewed upstream, one whose pins are all hidden, and one the caller's rules
+//!   don't reach or only ask about aren't there, and `{serverName}` for one of them is the
+//!   registry's own 404.
 //! - **roll is the remote.** An entry's only remote is roll's gateway narrowed to that upstream
 //!   (`/v1/mcp?upstream=<name>`), never the upstream's own URL, and it has no header to fill in,
 //!   no credential and no origin.
@@ -70,7 +71,9 @@ fn plural(n: usize, one: &str) -> String {
 
 /// Every entry the caller reaches, by name.
 async fn entries(g: &super::Gateway, ext: &Extensions) -> Result<Vec<Entry>, roll_access::Error> {
-    let (a, reach) = (g.access.clone(), Reach::of(g, ext));
+    // Never what the caller would have to ask for: an IDE polling the registry would make an
+    // approval per poll, and the gate keeps only the entries allowed outright.
+    let (a, reach) = (g.access.clone(), Reach::outright(g, ext));
     let (api, web) = (g.settings.api_url.trim_end_matches('/').to_string(), g.settings.web_url.trim_end_matches('/').to_string());
     let ns = namespace(&api);
     let mut out = blocking(move || {

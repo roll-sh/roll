@@ -12,7 +12,7 @@ const T0 = 1_760_000_000_000;
 const dep = (id: string, status: Deployment["status"], over: Partial<Deployment> = {}): Deployment =>
   ({ id, service: "svc_1", environment: "production", status, trigger: "manual", actor: null, revision: null, message: id, image: `img@${id}`, plan: null, rollback_of: null, error: null, created_at: T0, started_at: T0, finished_at: T0, ready_ms: 900, ...over }) as Deployment;
 const env = { name: "production", active: { id: "dep_live", revision: null, created_at: T0 } } as unknown as Environment;
-const runner: Runner = { busy: null, error: null, failed: null, setError: () => {}, run: async (_k, fn) => fn() } as Runner;
+const runner: Runner = { busy: null, error: null, failed: null, setError: () => {}, moved: null, setMoved: () => {}, run: async (_k, fn) => fn() } as Runner;
 
 describe("Deployments", () => {
   beforeEach(() => {
