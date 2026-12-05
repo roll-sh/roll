@@ -542,8 +542,10 @@ Ranked by what a person notices first. The top item is in progress.
 4. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
-   the three marks shown are 5 of it, and the file is generated). Measure with `tools/srctop.cjs`
-   over the chunks the manifest says the shell and Home load (`review-1204/closure.mjs`).
+   the three marks shown are 5 of it, and the file is generated), `hosts.ts` on Home (4.6, for
+   `hostName`; with the hosts thread once #1905 lands). Measure with `tools/srctop.cjs` over the
+   chunks the manifest says a route loads (`review-1204/closure.mjs`; a route's key is
+   `src/routes/…?tsr-split=component`, so `routes/dashboard/index\.tsx` is Home).
 
 Looked at and fixed on 2026-12-05, driving the last of the 12-04 flows on real daemons (previews'
 own `scripts/preview-cost.sh` kept running, people signed in through a mail outbox):
@@ -641,8 +643,10 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   `code-call.ts`; the shell's calls and the loaders' early GETs are `code-shell.ts`; short ids
   and first lines are `code-names.ts`; GitHub's calls in the agents' new project load the client
   when first asked. `code-api` is in `SHELL_PARTS_ONLY` and out of the route definitions' allowed
-  imports. Home's closure went from 20 chunks, 448 KiB (145 gzipped) to 18, 438 KiB (141), and
-  every page but the code pages and the project canvas lost the same. `hosts.ts` went with it.
+  imports. The entry every page loads went from 448 KiB (144 gzipped) to 438 (141): code-api's
+  9.6 KiB minified out, 1.2 KiB of the small modules in; Home's closure from 874 KiB (305) to 866
+  (303). Measured by source (`tools/srctop.cjs` over a `--sourcemap` build), not by chunk name: on
+  main the client sat inside the entry's own chunk. `hosts.ts` (4.6 KiB) is still on Home.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
