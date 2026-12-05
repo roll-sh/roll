@@ -59,8 +59,11 @@ where a real server could disagree with the documents are listed at the end.
 - **Deletion, visibility and the default branch.** No webhook event reports them. `repo:modified`
   reports a rename or a move to another project. roll notices the rest the next time it reads the
   repository (every ten minutes): it finds the repository by its numeric id among the ones the
-  token reads, so a project's key changing doesn't lose it. A token that reads more than 2,000
-  repositories makes that search stop there; roll then follows renames from the webhook only.
+  token reads, so a project's key changing doesn't lose it. It calls the repository gone only when
+  the token reads at most 100 repositories (one page: across pages, a repository can move from a
+  page not yet read to one already read). A token that reads more (a person's, on a big server)
+  finds a moved repository but never proves one gone, and roll follows renames from the webhook
+  then. A project's or a repository's token reads few, which is one more reason to prefer it.
 - **roll's verdict with a project's or a repository's token.** The status call names the account
   by its slug, and a project's or repository's token acts as an account that has none. Its reviews
   still post comments, and their verdict is said in the text. Use a personal token on an account
@@ -99,7 +102,10 @@ roll asks the server for the users who hold `REPO_WRITE` on the repository, filt
 commenter's username (`/rest/api/latest/users?filter=…&permission.1=REPO_WRITE&permission.1.projectKey=…&permission.1.repositorySlug=…`),
 and counts them as inside only on an exact, active match. The server evaluates the permission
 however the user holds it: their own grant on the repository, a group's, the project's, or a
-global one. Anything else, or an error, counts as outside.
+global one. Anything else, or an error, counts as outside. Lists page by offset and can change
+between pages, so a "no" that decides something (this, a protected branch, finding roll's own
+hook or account) is believed only from one page the server says is the last; past that the
+answer is unknown.
 
 ## Who roll is on the server
 

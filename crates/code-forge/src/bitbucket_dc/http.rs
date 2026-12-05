@@ -2,7 +2,7 @@
 //! into [`ForgeError`]s by what the caller does next, and `start`/`limit` paging. No retries here:
 //! the caller's queue retries what [`ForgeError::retryable`] says.
 
-use super::model::Paged;
+use super::model::{After, Paged};
 use super::Client;
 use crate::error::ForgeError;
 use crate::{Result, MAX_BODY, MAX_PAGE};
@@ -12,6 +12,17 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::time::Duration;
 use url::Url;
+
+/// How much of a list a [`Client::scan`] read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Read {
+    /// One page, the last: what isn't in it isn't in the list.
+    Atomic,
+    /// To its end over several pages: rows may have moved between them.
+    Paged,
+    /// Not to its end.
+    Cut,
+}
 
 /// A successful answer.
 pub(super) struct Answer {
@@ -49,28 +60,31 @@ impl Client {
 
     /// One page of a list at `url` from `start`, `limit` rows at most ([`MAX_PAGE`] whatever is
     /// asked): the rows and where the next page starts.
-    pub(super) async fn page<T: DeserializeOwned>(&self, mut url: Url, start: u64, limit: usize) -> Result<(Vec<T>, Option<u64>)> {
+    pub(super) async fn page<T: DeserializeOwned>(&self, mut url: Url, start: u64, limit: usize) -> Result<(Vec<T>, After)> {
         let limit = if limit == 0 { MAX_PAGE } else { limit.min(MAX_PAGE) };
         url.query_pairs_mut().append_pair("start", &start.to_string()).append_pair("limit", &limit.to_string());
         let p: Paged<T> = self.get(url).await?;
         Ok(p.take(start))
     }
 
-    /// Every row of a short list (hooks, restrictions, a user search), up to `pages` pages; whether
-    /// it was read to its end.
-    pub(super) async fn scan<T: DeserializeOwned>(&self, url: Url, pages: usize) -> Result<(Vec<T>, bool)> {
+    /// Every row of a list, up to `pages` pages, and how far it can be believed. A list is read
+    /// by offset, so rows can move between pages while others change it: only one page the
+    /// server said was the last ([`Read::Atomic`]) proves something isn't in it.
+    pub(super) async fn scan<T: DeserializeOwned>(&self, url: Url, pages: usize) -> Result<(Vec<T>, Read)> {
         let mut out = Vec::new();
         let mut start = 0;
-        for _ in 0..pages {
-            let (rows, next) = self.page::<T>(url.clone(), start, MAX_PAGE).await?;
+        for n in 0..pages {
+            let (rows, after) = self.page::<T>(url.clone(), start, MAX_PAGE).await?;
             out.extend(rows);
-            match next {
-                Some(n) => start = n,
-                None => return Ok((out, true)),
+            match after {
+                After::Next(next) => start = next,
+                After::End if n == 0 => return Ok((out, Read::Atomic)),
+                After::End => return Ok((out, Read::Paged)),
+                After::Unproven => return Ok((out, Read::Cut)),
             }
         }
         tracing::warn!(pages, "a Bitbucket Data Center list cut short");
-        Ok((out, false))
+        Ok((out, Read::Cut))
     }
 
     pub(super) async fn send(&self, method: Method, url: Url, body: Option<&Value>) -> Result<Answer> {

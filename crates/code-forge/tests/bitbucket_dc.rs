@@ -190,7 +190,13 @@ async fn a_repository_is_read_by_path_or_id_and_listed() {
     m.on("GET", &format!("{REST}/repos"), 200, page(vec![repository(&m, "PROJ", "other", 7), repository(&m, "PROJ", "widgets", 84)], true, None));
     assert_eq!(c.repository(&RepoPath("84".into())).await.unwrap().path.as_str(), "PROJ/widgets");
     assert!(matches!(c.repository(&RepoPath("85".into())).await, Err(ForgeError::NotFound)), "read to its end and not there: gone");
-    // Past what roll reads to find it: it can't say, which isn't "gone".
+    // Across pages it can't say, which isn't "gone": a repository can move between pages read.
+    m.reply("GET", &format!("{REST}/repos"), vec![
+        Reply { status: 200, headers: vec![], body: serde_json::to_vec(&page(vec![repository(&m, "PROJ", "other", 7)], false, Some(1))).unwrap() },
+        Reply { status: 200, headers: vec![], body: serde_json::to_vec(&page(vec![repository(&m, "PROJ", "more", 8)], true, None)).unwrap() },
+    ]);
+    assert!(matches!(c.repository(&RepoPath("85".into())).await, Err(ForgeError::Unsupported { .. })));
+    // Nor past what roll reads.
     let full = |k: u64| Reply { status: 200, headers: vec![], body: serde_json::to_vec(&page((0..100).map(|i| repository(&m, "PROJ", &format!("r{i}"), 1000 + i)).collect(), false, Some((k + 1) * 100))).unwrap() };
     m.reply("GET", &format!("{REST}/repos"), (0..30).map(full).collect());
     assert!(matches!(c.repository(&RepoPath("85".into())).await, Err(ForgeError::Unsupported { .. })));
@@ -273,6 +279,9 @@ async fn protection_and_push_rights() {
     // A rule on the branching model, which no REST call reads: unknown, not unprotected.
     m.on("GET", restrictions, 200, page(vec![rule("read-only", "MODEL_BRANCH", "production")], true, None));
     assert_eq!(c.branch_protected(&repo(), "topic").await.unwrap(), None);
+    // A list that doesn't prove it's whole proves nothing unprotected.
+    m.on("GET", restrictions, 200, json!({ "values": [rule("no-deletes", "ANY_REF", "")], "isLastPage": false }));
+    assert_eq!(c.branch_protected(&repo(), "topic").await.unwrap(), None);
     // Without repository admin the server won't say (401 naming a missing permission).
     m.on("GET", restrictions, 401, json!({ "errors": [{ "message": "You are not permitted to access this resource", "exceptionName": "com.atlassian.bitbucket.AuthorisationException" }] }));
     assert_eq!(c.branch_protected(&repo(), "main").await.unwrap(), None);
@@ -292,6 +301,9 @@ async fn protection_and_push_rights() {
     assert!(!c.can_push(&repo(), "ada").await.unwrap());
     m.on("GET", &users, 200, page(vec![json!({ "name": "ada", "id": 1, "active": false })], true, None));
     assert!(!c.can_push(&repo(), "ada").await.unwrap());
+    // "No" comes only from one page the server says is the last: past it, the answer is unknown.
+    m.on("GET", &users, 200, page(vec![user("ada-lovelace", 9)], false, Some(100)));
+    assert!(matches!(c.can_push(&repo(), "ada").await, Err(ForgeError::TooMany(_))));
     // A server that can't answer is an error: the caller treats the author as outside.
     m.on("GET", &users, 500, json!({}));
     assert!(c.can_push(&repo(), "ada").await.is_err());

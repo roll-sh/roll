@@ -15,7 +15,11 @@
 //!   it in `X-AUSERID` and `X-AUSERNAME` (what Atlassian's own front end reads); [`Client::whoami`]
 //!   reads those, then finds the account's slug among users.
 //! - No REST call finds a repository by its id: [`Client::repository`] given one looks through
-//!   the repositories the token reads, up to [`ID_PAGES`] pages.
+//!   the repositories the token reads, up to [`ID_PAGES`] pages, and says it's gone only when one
+//!   page the server called the last didn't have it.
+//! - Lists page by offset, so a row can move between pages while someone changes the list: a
+//!   "no" that decides something (who can push, a protected branch, roll's hook) comes only from
+//!   one page the server called the last; anything else is unknown ([`ForgeError::TooMany`]).
 //! - Writes to a comment or a pull request carry the `version` they change; a stale one is
 //!   refused (409) and read again once.
 
@@ -34,6 +38,7 @@ use crate::forge::{
 };
 use crate::Result;
 use async_trait::async_trait;
+use http::Read;
 use model::{Comment, PullRequest, Repository, User};
 use reqwest::Method;
 use serde::Deserialize;
@@ -98,11 +103,13 @@ impl Client {
         match Client::at(repo)? {
             At::Path(key, slug) => Ok((key.to_owned(), slug.to_owned())),
             At::Id(id) => {
-                let (all, whole) = self.scan::<Repository>(self.rest("api", &["repos"], &[]), ID_PAGES).await?;
+                let (all, read) = self.scan::<Repository>(self.rest("api", &["repos"], &[]), ID_PAGES).await?;
                 match all.into_iter().find(|r| r.id == Some(id)) {
                     Some(r) => Ok((r.project.key, r.slug)),
-                    None if whole => Err(ForgeError::NotFound),
-                    None => Err(ForgeError::Unsupported { what: "finding a repository by its id past 2,000 repositories", host: HostKind::BitbucketDc }),
+                    // Gone only by one page the server said was the last: across pages, a repository
+                    // can move from one not yet read to one already read while others change.
+                    None if read == Read::Atomic => Err(ForgeError::NotFound),
+                    None => Err(ForgeError::Unsupported { what: "proving a repository gone among more than 100 repositories", host: HostKind::BitbucketDc }),
                 }
             }
         }
@@ -136,8 +143,8 @@ impl Client {
         let url = self.rest("api", &["repos"], &query);
         match self.scan::<Repository>(url, SCAN_PAGES).await {
             Ok((rows, _)) if rows.iter().any(|x| x.id.is_some() && x.id == r.id) => Ok(Some(true)),
-            Ok((_, true)) => Ok(Some(false)),
-            Ok((_, false)) | Err(ForgeError::Refused { .. }) => Ok(None),
+            Ok((_, Read::Atomic)) => Ok(Some(false)),
+            Ok(_) | Err(ForgeError::Refused { .. }) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -169,8 +176,11 @@ impl Client {
         let id: u64 = id.parse().map_err(|_| ForgeError::Invalid("X-AUSERID isn't a number".into()))?;
         // The login, percent-encoded in the header.
         let name = url::form_urlencoded::parse(format!("n={}", name.replace('+', "%2B")).as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or(name);
-        let (users, _) = self.scan::<User>(self.rest("api", &["users"], &[("filter", name.clone())]), 2).await?;
+        let (users, read) = self.scan::<User>(self.rest("api", &["users"], &[("filter", name.clone())]), SCAN_PAGES).await?;
         let found = users.into_iter().find(|u| u.id == Some(id));
+        if found.is_none() && read != Read::Atomic {
+            return Err(ForgeError::TooMany(format!("more users match {name:?} than roll reads to find its own account")));
+        }
         let me = Me { name: found.as_ref().and_then(User::login).unwrap_or(name), id: Some(id.to_string()), product: None };
         let known = (me, found.map(|u| u.slug).filter(|s| !s.is_empty()));
         *self.me.lock().expect("me") = Some(known.clone());
@@ -234,8 +244,8 @@ impl Client {
         struct MatcherType {
             id: String,
         }
-        let rules: Vec<Restriction> = match self.scan(self.repo_url("branch-permissions", at, &["restrictions"], &[]), SCAN_PAGES).await {
-            Ok((r, _)) => r,
+        let (rules, read): (Vec<Restriction>, Read) = match self.scan(self.repo_url("branch-permissions", at, &["restrictions"], &[]), SCAN_PAGES).await {
+            Ok(r) => r,
             Err(ForgeError::Refused { status: 401 | 403, .. }) => return Ok(None),
             Err(e) => return Err(e),
         };
@@ -257,7 +267,8 @@ impl Client {
                 return Ok(Some(true));
             }
         }
-        Ok(if unknown { None } else { Some(false) })
+        // Only one whole page says no restriction matches.
+        Ok(if unknown || read != Read::Atomic { None } else { Some(false) })
     }
 }
 
@@ -288,8 +299,8 @@ impl Forge for Client {
         if let Some(s) = page.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             query.push(("name", s.to_owned()));
         }
-        let (rows, next) = self.page::<Repository>(self.rest("api", &["repos"], &query), start, page.limit).await?;
-        Ok(Page { items: rows.iter().map(|r| r.remote(&self.base, None)).collect(), next: next.map(|n| n.to_string()) })
+        let (rows, after) = self.page::<Repository>(self.rest("api", &["repos"], &query), start, page.limit).await?;
+        Ok(Page { items: rows.iter().map(|r| r.remote(&self.base, None)).collect(), next: after.next().map(|n| n.to_string()) })
     }
 
     /// A person's token goes with their username (given, else the one the server names); a
@@ -331,8 +342,15 @@ impl Forge for Client {
                 ("permission.1.repositorySlug", at.1.clone()),
             ],
         );
-        let (rows, _) = self.scan::<User>(url, SCAN_PAGES).await?;
-        Ok(rows.iter().any(|u| u.name.eq_ignore_ascii_case(user) && u.active != Some(false)))
+        let (rows, read) = self.scan::<User>(url, SCAN_PAGES).await?;
+        if rows.iter().any(|u| u.name.eq_ignore_ascii_case(user) && u.active != Some(false)) {
+            return Ok(true);
+        }
+        // "No" only from one whole page: anything else says nothing (the caller counts them outside).
+        if read != Read::Atomic {
+            return Err(ForgeError::TooMany(format!("more users with write access match {user:?} than roll reads")));
+        }
+        Ok(false)
     }
 
     async fn whoami(&self) -> Result<Me> {
@@ -354,7 +372,11 @@ impl Forge for Client {
             "events": HOOK_EVENTS,
             "configuration": { "secret": hook.secret.expose() },
         });
-        let (hooks, _) = self.scan::<Hook>(self.repo_url("api", &at, &["webhooks"], &[]), SCAN_PAGES).await?;
+        let (hooks, read) = self.scan::<Hook>(self.repo_url("api", &at, &["webhooks"], &[]), SCAN_PAGES).await?;
+        if read != Read::Atomic && !hooks.iter().any(|h| h.url == hook.url) {
+            // roll's may be past what was read: making another would leave two.
+            return Err(ForgeError::TooMany("the repository has more webhooks than roll reads".into()));
+        }
         let made: Hook = match hooks.iter().find(|h| h.url == hook.url).and_then(|h| h.id) {
             Some(id) => self.send(Method::PUT, self.repo_url("api", &at, &["webhooks", &id.to_string()], &[]), Some(&body)).await?.json()?,
             None => self.send(Method::POST, self.repo_url("api", &at, &["webhooks"], &[]), Some(&body)).await?.json()?,
@@ -381,7 +403,8 @@ impl Forge for Client {
             .transpose()?;
         let state = if since.is_some() { "ALL" } else { "OPEN" };
         let url = self.repo_url("api", &at, &["pull-requests"], &[("state", state.into()), ("order", "NEWEST".into())]);
-        let (rows, mut next) = self.page::<PullRequest>(url, start, page.limit).await?;
+        let (rows, after) = self.page::<PullRequest>(url, start, page.limit).await?;
+        let mut next = after.next();
         let mut items = Vec::with_capacity(rows.len());
         for pr in &rows {
             match (since, pr.updated_date) {

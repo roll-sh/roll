@@ -23,15 +23,35 @@ pub(super) struct Paged<T> {
 }
 
 impl<T> Paged<T> {
-    /// At most [`MAX_PAGE`] rows, whatever the host sent, and where the next page starts. A page
-    /// that doesn't say it's the last, or whose next start doesn't move past `start`, is the last.
-    pub fn take(mut self, start: u64) -> (Vec<T>, Option<u64>) {
+    /// At most [`MAX_PAGE`] rows, whatever the host sent, and what comes after them: a next page
+    /// that moves past `start`, the end (the host said `isLastPage` and sent no more than a page),
+    /// or neither proven (no next page is followed then).
+    pub fn take(mut self, start: u64) -> (Vec<T>, After) {
+        let over = self.values.len() > MAX_PAGE;
         self.values.truncate(MAX_PAGE);
-        let next = match (self.is_last_page, self.next_page_start) {
-            (Some(false), Some(n)) if n > start => Some(n),
-            _ => None,
+        let after = match (self.is_last_page, self.next_page_start) {
+            (Some(true), _) if !over => After::End,
+            (Some(false), Some(n)) if n > start => After::Next(n),
+            _ => After::Unproven,
         };
-        (self.values, next)
+        (self.values, after)
+    }
+}
+
+/// What follows a page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum After {
+    Next(u64),
+    End,
+    Unproven,
+}
+
+impl After {
+    pub fn next(self) -> Option<u64> {
+        match self {
+            After::Next(n) => Some(n),
+            _ => None,
+        }
     }
 }
 
