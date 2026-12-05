@@ -38,11 +38,9 @@ import { AuditLog } from "./audit-log";
 import { IndexBrowser } from "./index-browser";
 import { SampleData } from "./sample-data";
 import { Remotes } from "./remotes";
+import { ClusterNav, useClusterTab, useClusterUse, type Tab } from "./cluster-nav";
 import { CredentialsOnce, keptNote, SearchStateDot, settingsOf, SettingsFields, stateLabel, useAction, useSearchClusters, type Run } from "./shared";
 import { presentSamples, type SampleId } from "@/lib/search-samples";
-
-const TABS = ["overview", "indices", "discover", "console", "playground", "analyze", "relevance", "inference", "pipelines", "alerts", "snapshots", "connectors", "branches", "performance", "usage", "settings"] as const;
-type Tab = (typeof TABS)[number];
 
 /** Placeholder while the route's params resolve. */
 export function SearchClusterLoading() {
@@ -71,7 +69,7 @@ export function SearchClusterPage({ id }: { id: string }) {
   const navigate = useNavigate();
   const { info, clusters, offline, refresh } = useSearchClusters();
   const { busy, error, setError, run } = useAction(refresh);
-  const [tab, setTabRaw] = useState<Tab>("overview");
+  const [tab, setTabRaw] = useClusterTab(id);
   const [revealed, setRevealed] = useState<SearchCluster | null>(null);
   const [restoring, setRestoring] = useState(false);
   const [restored, setRestored] = useState<Restored | null>(null);
@@ -90,19 +88,14 @@ export function SearchClusterPage({ id }: { id: string }) {
     setScrollTo(null);
   });
 
-  useEffect(() => {
-    // A tab's own state may follow its name (`#discover?view=…`).
-    const h = window.location.hash.slice(1).split("?")[0] as Tab;
-    if (TABS.includes(h)) setTabRaw(h);
-  }, []);
   useWarm(TAB_CODE, !!info);
   const setTab = (t: Tab) => {
     setTabRaw(t);
     setError(null);
-    window.history.replaceState(null, "", t === "overview" ? window.location.pathname : `#${t}`);
   };
 
   const cluster = clusters?.find((c) => c.id === id || c.name === id) ?? null;
+  const use = useClusterUse(cluster);
   const crumb = (
     <>
       <Link href="/dashboard/search" className="text-muted hover:text-fg">
@@ -182,7 +175,7 @@ export function SearchClusterPage({ id }: { id: string }) {
             title="Put its data back to how it was at an earlier moment"
           >
             <History className="size-3.5" strokeWidth={1.5} />
-            Restore to a moment
+            <span className="max-sm:sr-only">Restore to a moment</span>
           </button>
           {loaded && (
             <button
@@ -191,8 +184,8 @@ export function SearchClusterPage({ id }: { id: string }) {
               className={`${btn} shrink-0`}
               title="Unload from memory now; the next request wakes it"
             >
-              {busy === "unload" ? <HorizonMark state="thinking" size={14} interactive={false} /> : <Moon className="size-3.5" />}
-              Sleep now
+              {busy === "unload" ? <HorizonMark state="thinking" size={14} interactive={false} /> : <Moon className="size-3.5" strokeWidth={1.5} />}
+              <span className="max-sm:sr-only">Sleep now</span>
             </button>
           )}
         </>
@@ -246,25 +239,7 @@ export function SearchClusterPage({ id }: { id: string }) {
         </p>
       </div>
 
-      {/* overflow-x-auto turns overflow-y to auto too: a tab overlapping the hairline (-mb-px)
-          would make the bar scroll by a pixel and show a scrollbar on classic-scrollbar systems. */}
-      <nav className="mt-6 flex gap-1 overflow-x-auto scroll-fade-x overflow-y-hidden border-b border-line" aria-label="Cluster sections">
-        {TABS.filter((t) => t !== "alerts" || cluster.flavor !== "opensearch").map((t) => (
-          <button
-            key={t}
-            onClick={() => setTab(t)}
-            aria-current={t === tab ? "page" : undefined}
-            className={`shrink-0 border-b px-3 py-2 text-[13px] capitalize transition ${
-              t === tab ? "border-fg text-fg" : "border-transparent text-muted hover:text-fg"
-            }`}
-          >
-            {t}
-            {t === "branches" && cluster.branches.length > 0 && (
-              <span className="ml-1.5 font-mono text-[11px] text-subtle">{cluster.branches.length}</span>
-            )}
-          </button>
-        ))}
-      </nav>
+      <ClusterNav cluster={cluster} tab={tab} use={use} onTab={setTab} />
 
       <ErrorNote error={error} />
       {revealed && <CredentialsOnce cluster={revealed} title={`New password for ${revealed.name}`} onDone={() => setRevealed(null)} />}
@@ -1029,8 +1004,9 @@ function RestoreDialog({
             word={cluster.name}
             action="Restore"
             busy={busy}
+            disabled={!inWindow}
             onCancel={close}
-            onConfirm={() => inWindow && onRestore(at)}
+            onConfirm={() => onRestore(at)}
           >
             Restore <span className="text-fg">{cluster.name}</span> to <span className="font-mono text-fg">{formatTime(at)}</span>?
           </Confirm>

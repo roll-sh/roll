@@ -1999,7 +1999,9 @@ on the watchdog's machine, are folded in):
   pages against a real rolld, as `scripts/agents-e2e.mjs` does for the agents, and the map's
   dashboard gaps, Restore to a moment first); a path from roll streams into search (11); region, uptime and a status page (12); a
   version policy, with Elasticsearch 9.6 out (13); a cluster's metrics, slow logs and audit to
-  the outside (14); the cluster page's sixteen tabs (15);
+  the outside (14); the cluster page's sixteen tabs (15: in review, #1949, grouped as
+  Overview, Data, Search, Logs and Operate, the cluster's use ordering them: a `logs-*` data
+  stream, a search application or a crawler connector);
 - the review LOWs left open: #1299's L-3 and L-8, #1354's H2, a pattern in
   `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, #1551's
   LOW-5 (a drop recorded in the index's metadata), #1632's mapping cache rebuilt on every state

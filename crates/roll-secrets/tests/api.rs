@@ -3989,11 +3989,20 @@ async fn legacy_digests_still_verify_and_the_issuers_emergency_rotation_leaves_d
     assert_eq!((v["ok"].as_bool(), v["digests"].as_i64(), v["legacy"].clone()), (Some(true), Some(2), json!({ "signer": "issuer key", "digests": 1, "through": 1 })), "{v}");
     assert!(verify_offline(&api, &[jwks]).await.ok, "the digest JWKS carries the legacy keys");
 
-    // Pulling the issuer key changes nothing the log rests on: its digest is covered by the next.
+    // The schedule retires the issuer key (the next one signs now): out of the JWKS, still on the
+    // digests' legacy list. Pulling it (it may have leaked) needs no new key, and changes nothing
+    // the log rests on: its digest is covered by the next.
     let through = v["through"].clone();
-    api.ok(Method::POST, "/v1/secrets/issuer/rotate", Some(json!({ "now": true, "retire": issuer }))).await;
+    let next = api.ok(Method::POST, "/v1/secrets/issuer/rotate", Some(json!({}))).await["kid"].as_str().unwrap().to_string();
+    api.db.write(|c| c.execute("UPDATE oidc_keys SET signs_from = 0, retired_at = 2000 WHERE kid = ?", [issuer.as_str()])).unwrap();
+    api.db.write(|c| c.execute("UPDATE oidc_keys SET signs_from = 1000 WHERE kid = ?", [next.as_str()])).unwrap();
+    let p = api.ok(Method::POST, "/v1/secrets/issuer/rotate", Some(json!({ "now": true, "retire": issuer }))).await;
+    assert_eq!((p["kid"].clone(), p["pulled"].as_str()), (Value::Null, Some(issuer.as_str())), "{p}");
+    let jwks = api.ok(Method::GET, "/v1/secrets/audit/jwks", None).await;
+    assert_eq!(jwks["legacy"], json!([]), "{jwks}");
     let v = api.ok(Method::GET, "/audit/verify", None).await;
-    assert_eq!((v["ok"].as_bool(), v["through"].clone(), v["pulled"][0]["kid"].as_str(), v["pulled"][0]["countersigned"].as_i64()), (Some(true), through, Some(issuer.as_str()), Some(4)), "{v}");
+    assert_eq!((v["ok"].as_bool(), v["through"].clone(), v["pulled"][0]["kid"].as_str()), (Some(true), through, Some(issuer.as_str())), "{v}");
+    assert_eq!(api.call(Method::POST, "/v1/secrets/issuer/rotate", Some(json!({ "now": true, "retire": issuer }))).await.0, StatusCode::CONFLICT, "pulled once");
 
     // The issuer key signing now (made since the digest key) vouches for no digest.
     api.db.write(|c| c.execute("UPDATE audit_heads SET digest_at = 0", ())).unwrap();
@@ -7416,7 +7425,7 @@ async fn a_workload_logs_in_with_its_oidc_token_for_a_short_lived_scoped_token()
     let health = api.ok(Method::GET, "/health", None).await;
     assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "identity_by_name" && f["key"] == id.as_str() && f["level"] == "warning" && f["detail"].as_str().unwrap().contains("repository_owner_id")), "{health}");
 
-    let claims = |sub: &str, git_ref: &str, exp: i64| json!({ "iss": ISSUER, "aud": "roll", "sub": sub, "ref": git_ref, "exp": exp, "iat": now });
+    let claims = |sub: &str, git_ref: &str, exp: i64| json!({ "iss": ISSUER, "aud": "roll", "sub": sub, "ref": git_ref, "exp": exp, "iat": now, "event_name": "push", "run_id": 4242 });
     let login = |token: String| api.call(Method::POST, "/v1/secrets/login", Some(json!({ "identity": id, "token": token })));
     let (s, l) = login(issuer.sign(claims("repo:acme/web:ref:refs/heads/main", "refs/heads/main", now + 300))).await;
     assert_eq!(s, StatusCode::OK, "{l}");
@@ -7439,8 +7448,15 @@ async fn a_workload_logs_in_with_its_oidc_token_for_a_short_lived_scoped_token()
     ] {
         assert_eq!(login(bad).await.0, want);
     }
+    // A pull_request_target run (the base repo's workflow, started by a fork's pull request) has
+    // the base branch's sub: taken only by an identity whose claims name event_name.
+    let mut prt = claims("repo:acme/web:ref:refs/heads/main", "refs/heads/main", now + 300);
+    prt["event_name"] = json!("pull_request_target");
+    let (s, e) = login(issuer.sign(prt.clone())).await;
+    assert!(s == StatusCode::FORBIDDEN && e.to_string().contains("pull_request_target") && e.to_string().contains("event_name"), "{e}");
     let audit = api.ok(Method::GET, &format!("/audit?actor=identity:{id}"), None).await;
     assert_eq!(audit.as_array().unwrap().iter().map(|a| a["action"].as_str().unwrap()).collect::<Vec<_>>(), ["secrets.export", "identity.login"]);
+    assert!(audit[1]["summary"].as_str().unwrap().ends_with("; run: event_name=push, run_id=4242"), "which run, never the token: {audit}");
     let listed = api.ok(Method::GET, "/identities", None).await;
     assert_eq!(listed[0]["last_subject"], "repo:acme/web:ref:refs/heads/main");
 

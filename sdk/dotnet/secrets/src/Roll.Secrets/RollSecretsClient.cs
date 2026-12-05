@@ -102,7 +102,9 @@ public sealed class RollSecretsClient : IDisposable
         }
         else
         {
-            _http = new HttpClient(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(2), ConnectTimeout = TimeSpan.FromSeconds(10) })
+            // Never a redirect, as the Go client's noRedirects: a followed 307 or 308 sends the body
+            // again wherever it points (a login's OIDC token, any host).
+            _http = new HttpClient(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(2), ConnectTimeout = TimeSpan.FromSeconds(10), AllowAutoRedirect = false })
             {
                 Timeout = System.Threading.Timeout.InfiniteTimeSpan, // each request has its own
             };
@@ -110,7 +112,10 @@ public sealed class RollSecretsClient : IDisposable
         }
         if (_token is null)
         {
-            var source = o.OidcToken ?? (ct => Oidc.TokenAsync(_http, _api, Env, ct));
+            // GitHub Actions' token is another service's: asked through the caller's HTTP client, or
+            // one of its own (which follows redirects as before), never the client's own for roll.
+            var oidcHttp = _ownsHttp ? null : _http;
+            var source = o.OidcToken ?? (ct => Oidc.TokenAsync(oidcHttp, _api, Env, ct));
             _login = new Relogin(this, identity!, source);
         }
     }
@@ -169,7 +174,18 @@ public sealed class RollSecretsClient : IDisposable
         cts.CancelAfter(_timeout + wait);
         try
         {
+            var sent = req.RequestUri;
             using var res = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+            if ((int)res.StatusCode is 301 or 302 or 303 or 307 or 308)
+            {
+                throw new RollSecretsException((int)res.StatusCode, "redirect", $"roll secrets answered {(int)res.StatusCode} {res.ReasonPhrase}".TrimEnd() + ": a redirect is never followed (the token would go with it), so set the API's URL to where it points");
+            }
+            if (res.RequestMessage?.RequestUri is { } at && !at.Equals(sent))
+            {
+                // A caller's HttpClient that follows redirects (it can't be changed from here): its
+                // answer is never read.
+                throw new RollSecretsException(0, "redirect", "roll secrets answered a redirect and the HttpClient followed it: give RollSecretsOptions an HttpClient whose handler has AllowAutoRedirect = false, and set the API's URL to where it points");
+            }
             byte[] data = await ReadBoundedAsync(res, cts.Token).ConfigureAwait(false);
             string? etag = res.Headers.ETag?.Tag.Trim('"');
             int status = (int)res.StatusCode;

@@ -3,7 +3,7 @@
 //! caps. This module only joins it to roll secrets: its guarded fetcher ([`crate::Deliver::get`])
 //! and its errors.
 
-pub(crate) use roll_oidc::{Jwt, Keys, Window, pinned_keys, wildcard};
+pub(crate) use roll_oidc::{Jwt, Keys, Window, pinned_keys};
 
 use crate::Error;
 

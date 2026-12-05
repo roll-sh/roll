@@ -3319,6 +3319,34 @@ impl roll_secrets::Workloads for Workloads {
         self.0.revoke_decoy(id, "its decoy key was changed or deleted").map(|_| ()).map_err(|e| Error::Internal(format!("revoking a decoy token: {e}")))
     }
 
+    fn decoys_revoked(&self, ids: &[String]) -> roll_secrets::Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        for id in ids {
+            match self.0.store.get(id) {
+                Ok(g) if g.revoked_at.is_some() => out.push((id.clone(), g.revoked_why.unwrap_or_else(|| "revoked".into()))),
+                Ok(_) => {}
+                Err(roll_access::Error::NotFound(_)) => out.push((id.clone(), "gone".into())),
+                Err(e) => return Err(Error::Internal(format!("reading a decoy token: {e}"))),
+            }
+        }
+        Ok(out)
+    }
+
+    /// roll's own secrets in text roll secrets saw leave: what roll code's landings and GitHub's
+    /// secret scanning do with theirs (`Access::revoke_leaked`: audited, its person mailed).
+    fn revoke_leaked(&self, text: &[String], found_at: &str) -> usize {
+        let mut found: Vec<String> = text.iter().flat_map(|t| roll_access::find_secrets(t)).collect();
+        found.sort();
+        found.dedup();
+        if found.is_empty() {
+            return 0;
+        }
+        self.0.revoke_leaked(&found, found_at).map(|g| g.len()).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "revoking leaked tokens");
+            0
+        })
+    }
+
     /// An incident's cut-off: `Access::revoke_many`, one write, all or none, an audit row per grant
     /// with why and who. Called from roll secrets' blocking threads, as `mint` is.
     fn revoke_many(&self, ids: &[String], why: &str, by: &str) -> roll_secrets::Result<()> {
@@ -4317,7 +4345,9 @@ mod tests {
     }
 
     /// A decoy key's token, used where it was planted: roll-access refuses it and roll secrets
-    /// raises `decoy_used` on the key; deleting the key revokes the token (rolld's wiring).
+    /// raises `decoy_used` on the key; deleting the key revokes the token (rolld's wiring). Text
+    /// reported published revokes roll's own tokens in it, but never disarms a decoy; a decoy
+    /// revoked on roll access's tokens page ends in roll secrets too.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_decoy_keys_token_raises_decoy_used_and_dies_with_its_key() {
         use tower::ServiceExt;
@@ -4376,9 +4406,39 @@ mod tests {
         assert_eq!((first.issue, first.key.as_str()), (roll_secrets::health::Issue::DecoyUsed, "OLD_DEPLOY_TOKEN"));
         assert!(first.detail.contains("198.51.100.4"), "{}", first.detail);
         assert_eq!(first.decoy.as_ref().and_then(|d| d.used_route.as_deref()), Some("/v1/secrets/whoami"));
+
+        // Text someone reports published: a live roll token in it is revoked (roll-access's
+        // leak path); the decoy beside it stays armed, and a token's answer is a normal key's.
+        let rule = roll_secrets::access::rule(&project, None, None, &[roll_secrets::Action::Read]);
+        let new = roll_access::store::NewGrant { name: "ci deploy".into(), rules: roll_auth::scope::Scope(vec![rule]), ..Default::default() };
+        let (live, secret) = access.store.create(&new, roll_auth::GrantKind::Token, "operator", None, None).unwrap();
+        let (s2, p2) = (secrets.clone(), project.clone());
+        let (report, decoy) = (vec![format!("ROLL_TOKEN={secret}"), value.expose().to_string()], value.expose().to_string());
+        let found = tokio::task::spawn_blocking(move || s2.scan_as(&p2, &report, &roll_secrets::Caller::operator(), false, true)).await.unwrap().unwrap();
+        assert_eq!(found.iter().map(|f| f.leak.key.as_str()).collect::<Vec<_>>(), ["OLD_DEPLOY_TOKEN"]);
+        assert!(access.store.get(&live.id).unwrap().revoked_at.is_some() && access.store.by_secret(&secret).unwrap().is_none(), "the leaked token is revoked");
+        let armed = access.store.by_secret(&decoy).unwrap().expect("the decoy is still there");
+        assert!(armed.decoy && armed.revoked_at.is_none(), "found is what a decoy is for");
+        let health = secrets.project_health(&project, &operator, false).unwrap();
+        assert!(!health.iter().any(|f| f.issue == roll_secrets::health::Issue::Leaked), "no one rotates a decoy: {health:?}");
+
         assert!(call("DELETE", "/secrets/OLD_DEPLOY_TOKEN", None).await.unwrap().status().is_success());
         assert!(access.store.by_secret(value.expose()).unwrap().is_none());
         assert!(access.store.get(&g.id).unwrap().revoked_at.is_some());
+
+        // Another decoy, revoked on roll access's tokens page: roll secrets shows it armed no more.
+        let made = call("POST", "/decoys", Some(json!({ "key": "SPARE_DEPLOY_TOKEN", "kind": "rlt" }))).await.unwrap();
+        assert_eq!(made.status(), axum::http::StatusCode::CREATED);
+        let (spare, _) = secrets.reveal(&project, "production", "/", "SPARE_DEPLOY_TOKEN", false, &operator).unwrap();
+        let sg = access.store.by_secret(spare.expose()).unwrap().expect("a decoy grant");
+        let shown = |s: &Arc<roll_secrets::Secrets>| s.secret(&project, "production", "/", "SPARE_DEPLOY_TOKEN", None, &operator).unwrap().decoy.is_some();
+        assert!(shown(&secrets));
+        access.store.revoke(&sg.id).unwrap();
+        let s2 = secrets.clone();
+        tokio::task::spawn_blocking(move || s2.sweep().unwrap()).await.unwrap();
+        assert!(!shown(&secrets), "ended with its token");
+        let audit = secrets.audit(&project, roll_secrets::AuditFilter::default(), &operator).unwrap();
+        assert!(audit.iter().any(|a| a.action == "secrets.alert.decoy_ended" && a.summary.contains("SPARE_DEPLOY_TOKEN")), "{audit:?}");
     }
 
     /// A frozen folder stops roll's own readers, which do everything in-process: a service's

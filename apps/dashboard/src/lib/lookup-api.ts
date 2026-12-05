@@ -9,7 +9,7 @@
  */
 
 import type { Call } from "./automations-api";
-import { ApiError } from "./code-api";
+import { ApiError } from "./code-call";
 import { array, decode, int, obj, optional, str, tagged, withDefault } from "./decode";
 
 /** One row: `id` is what a field stores, `key` another value naming the same thing (a team's key). */

@@ -3,8 +3,10 @@
 A pod's volume gets a roll secrets environment's values as files, with no Kubernetes Secret
 in etcd. Each pod logs in with its own service account token through a workload identity. A
 login is reused for 5 minutes by mounts with the same token (rotation polls, a pod's other
-volumes), so a scale-up stays within an identity's 120 logins a minute; a token roll refuses is
-dropped and the pod logs in again. A login's last answers are kept in memory for as long, for
+volumes). The driver's tokens are bound to their pod, so every pod logs in once: a rollout of more
+than 120 pods a minute behind one identity (roll's cap; 240 a minute per client address) waits on
+429s while kubelet retries the mounts. A token roll refuses is dropped and the pod logs in again.
+No call follows a redirect: a 307 or 308 fails the mount, and the pod's token goes nowhere else. A login's last answers are kept in memory for as long, for
 that login alone, so a rotation poll after a change reads only the keys that changed
 (`…/values/delta`); every mount still asks roll, and reads strictly. With `dynamic: "true"`, each
 mount reads in full.

@@ -6,9 +6,8 @@
  * Repos are addressed by full name, `owner/name`, everywhere.
  */
 
-import { getToken, requestSignIn, withSession } from "./code-token";
-import { startEarly, viaEarly } from "./prefetch";
-import { reaching } from "./reach";
+import { getToken, requestSignIn } from "./code-token";
+import { ApiError, codeCall } from "./code-call";
 import { ROLL_API } from "./roll-api";
 import { streamSse } from "./sse";
 
@@ -1487,15 +1486,7 @@ export interface CodeEvents {
 
 // ── client ──
 
-export class ApiError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-    readonly body: unknown,
-  ) {
-    super(message);
-  }
-}
+export { ApiError } from "./code-call";
 
 const enc = encodeURIComponent;
 /** `owner/name` → `/v1/code/repos/owner/name`. */
@@ -1526,45 +1517,7 @@ export function createCodeApi(
   before?: () => Promise<unknown>,
   onUnauthorized?: () => void,
 ) {
-  const auth = (): Record<string, string> => {
-    const t = typeof token === "function" ? token() : token;
-    return t ? { authorization: `Bearer ${t}` } : {};
-  };
-  const request = async (method: string, path: string, body?: unknown): Promise<Response> => {
-    await before?.();
-    const headers: Record<string, string> = auth();
-    if (body !== undefined) headers["content-type"] = "application/json";
-    return reaching(fetch(
-      `${base}${path}`,
-      withSession({
-        method,
-        headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
-        cache: "no-store",
-      }),
-    ));
-  };
-
-  // `quiet`: a GET started ahead of the page (`prefetch`), which must never ask for sign-in itself.
-  const send = async <T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> => {
-    const res = await request(method, path, body);
-    const text = await res.text();
-    let data: unknown = null;
-    try {
-      data = text ? JSON.parse(text) : null;
-    } catch {
-      data = text;
-    }
-    if (!res.ok) {
-      if (res.status === 401 && !quiet) onUnauthorized?.();
-      const message = (data as { error?: string } | null)?.error ?? `${res.status} ${res.statusText}`;
-      throw new ApiError(message, res.status, data);
-    }
-    return data as T;
-  };
-
-  /** A GET a route started early (`prefetch`, lib/prefetch.ts) is taken instead of asked again; any write drops those. */
-  const call = <T>(method: string, path: string, body?: unknown): Promise<T> => viaEarly(method, `${base}${path}`, () => send<T>(method, path, body));
+  const { auth, request, call, prefetch } = codeCall(base, token, before, onUnauthorized);
 
   /**
    * Landing answers 409 with the conflicting paths and 422 with blockers; those are results, not
@@ -1583,9 +1536,7 @@ export function createCodeApi(
 
   return {
     /** Start the GETs a page will make (a route's `loader`: on hover, and as its navigation starts). */
-    prefetch: (...paths: string[]) => {
-      for (const path of paths) startEarly(`${base}${path}`, () => send("GET", path, undefined, true));
-    },
+    prefetch,
     info: () => call<CodeInfo>("GET", "/v1/code"),
     checkName: (name: string) => call<NameCheck>("GET", `/v1/code/names/${enc(name)}`),
 
@@ -1864,21 +1815,6 @@ export function validRepoName(name: string) {
 // ── formatting ──
 
 /** `cs_` + 12 hex chars, the way ids are shown everywhere. */
-export function shortId(id: string | null | undefined) {
-  if (!id) return "—";
-  const hex = id.replace(/^cs_/, "");
-  return `cs_${hex.slice(0, 12)}`;
-}
-
-export function shortGit(sha: string | null | undefined) {
-  return sha ? sha.slice(0, 7) : "—";
-}
-
-export function firstLine(message: string) {
-  const i = message.indexOf("\n");
-  return (i === -1 ? message : message.slice(0, i)).trim();
-}
-
 /** Merges per second. */
 export function formatMergeRate(n: number | null | undefined) {
   if (n == null || !Number.isFinite(n)) return "—";
