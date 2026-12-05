@@ -12,7 +12,8 @@ import { useShownOwner } from "../agents/use-connection";
 import { KindTile } from "../workspace/kind";
 import { openNewProject } from "../workspace/new-project-open";
 import { ProjectIcon } from "../workspace/project-icon";
-import { RepoMark } from "../workspace/repo-picker";
+import { RepoMark } from "./host-mark";
+import { remoteHost } from "@/lib/hosts";
 import { POLL_MS } from "./shared";
 
 /** Poll the control plane: code info and every repo. */
@@ -170,7 +171,7 @@ export function CodeRepos() {
                   <Plus className="size-4" />
                 </span>
                 <b className="mt-1 text-[12.5px] font-medium text-fg">Add a repository</b>
-                <span className="max-w-[230px] text-subtle">From GitHub, or a new one on roll, in the project it&apos;s for.</span>
+                <span className="max-w-[230px] text-subtle">From GitHub, GitLab or any git host, or a new one on roll, in the project it&apos;s for.</span>
               </AddRepository>
             </li>
           )}
@@ -192,13 +193,13 @@ function RepoCard({ repo: r, project, projects, onAdd }: { repo: Repo; project: 
   return (
     <li className="group relative flex min-h-[148px] flex-col rounded-xl border border-line-2 bg-sheet p-3 shadow-card inset-shadow-highlight transition-[border-color,box-shadow] duration-150 hover:border-line-3 hover:shadow-card-hover">
       <div className="flex items-center gap-2.5">
-        <RepoMark github={!!r.github} size={32} />
+        <RepoMark host={r.source} size={32} />
         <div className="min-w-0 flex-1 leading-tight">
           {/* The link covers the card; what else can be pressed sits above it. */}
           <Link href={`/dashboard/code/${r.full_name}`} title={r.full_name} className="block truncate text-[13px] font-semibold tracking-[-0.015em] outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-accent/60">
             {r.name}
           </Link>
-          <div className="truncate text-[11px] text-subtle">{r.github ? `${r.github.owner}/${r.github.repo} on GitHub` : r.owner}</div>
+          <div className="truncate text-[11px] text-subtle">{r.remote ? `${r.remote.path} on ${remoteHost(r.remote)}` : r.owner}</div>
         </div>
         <span className="relative z-10 hidden group-hover:block focus-within:block max-md:!hidden">
           <CopyButton id={r.id} text={cloneCommand(r)} copied={copied} onCopy={copy} />

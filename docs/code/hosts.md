@@ -159,6 +159,24 @@ roll code hosts remove acme hc_…                  # its repos stay, disconnect
 A plain git remote needs no connection: its URL, and a username and token if it isn't public,
 go with the repo.
 
+### In the dashboard
+
+- **Connect a repository.** A project's *Add a repository* (and *New project*) lists GitHub
+  first, then the owner's connections, then every other host this server connects to, then *Any
+  git remote*. Choosing a host asks for exactly what it needs (an address only where it has no
+  public one, the credential fields it takes) and says which token to create, with which scopes,
+  linking to the host's own page for it. The token is a password field, sent once and never shown
+  again or kept in the browser. Then the connection's repositories are listed, searchable and a
+  page at a time, with the ones the owner already connected marked.
+- **Remote.** A connected repository's *Settings → General → Remote* shows the host and path, the
+  mirror (in sync, pushing, failing or paused, with the host's or roll's reason), what's left to
+  push, the last push, whether the host protects the default branch, and whether roll hears by
+  webhook or polls. A disconnected or paused repository offers *Reconnect* there. The overview's
+  rail carries the same in three lines.
+- **Connected hosts.** The owner's page lists its connections (host, address, account, the
+  repositories using each), adds one, and removes one after saying what happens to its
+  repositories.
+
 Every base URL and remote URL is the tenant's choice. Requests go only to public addresses, over
 HTTPS, without following redirects, and git's fetches and pushes follow the same rules.
 `ROLL_CODE_HOSTS_ALLOW_PRIVATE=1` allows private addresses and plain HTTP, for local development
