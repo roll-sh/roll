@@ -2141,6 +2141,26 @@ The candidate:
 The dropped `zip_two` (on `643b19381a`): `zip_rows` 0.349 → 0.332 G, the DELETE 3.661 → 3.645,
 every other step, TPC-H and the OLTP reads level.
 
+## Bulk writes, round 41: the UPDATE's old version not laid out (2026-12-05, agent 351)
+
+HANDOFF "Bulk writes, round 41" has what changed and why. Lane C, plain dist builds:
+- **b25**: `11cb893b8b`, sha256 `eb349c9f...`.
+- **n46**: the candidate on it, `42d44c00...`.
+
+| | b25 | n46 | % |
+|---|---:|---:|---:|
+| UPDATE half | 11.443-11.444 | 11.340-11.341 | -0.90 |
+| DELETE a quarter | 3.660 | 3.660 | 0 |
+| count after | 0.271 | 0.271 | 0 |
+| the whole script (two runs an arm) | 63.994 | 63.912 | -0.13 |
+| TPC-H's 22 once (two runs an arm) | 11.3759 | 11.3528 | level* |
+
+\* b25's two runs are 11.3966 and 11.3551. n46's are 11.3524 and 11.3532. TPC-H runs no UPDATE.
+
+- Every other step of the whole script is level. `CREATE INDEX` varies on both, as a parallel
+  build.
+- Rows, sums, ctid hashes and TPC-H's hashes are equal.
+
 ## Stored filters: q20's lineitem filter (2026-12-05, agent 351)
 
 HANDOFF "Stored filters: the columns before a comparison stepped over by a table; outer integers

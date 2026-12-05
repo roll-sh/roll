@@ -10797,6 +10797,62 @@ owns the run loop.
   per entry for other two-source scans. About 300-400 lines in `sst.rs`, tested by the merge
   model tests plus a property test against the cursor merge.
 
+## Bulk writes, round 41: an UPDATE that keeps every varlena column doesn't lay out the old version (agent 351)
+
+`cand/a351-19`: one code commit on origin's `893341df0f` and this section, measured on `11cb893b8b`.
+(This section sits below round 39 so it doesn't touch the same lines as round 40's, which
+`cand/a351-18` puts above round 39.)
+
+**The UPDATE's size model** (plain dist on `11cb893b8b`, `prof4.sh`, the UPDATE 11.42 G): about
+2.1 G.
+- `untracked_write` 0.54, spread over its whole body (about 1,080 instructions a row)
+- `est_entries` 0.26
+- `row_len` 0.25
+- `BtEst::insert` 0.19
+- `EstHeap::rowid_tid` 0.12
+- smaller parts: `same`, `updated`, `columns_unchanged`, `note_compression_len`, `ensure`,
+  `datum_bytes` and others
+
+A call graph showed `row_len` twice a row: once in `updated` for the new version, and once
+through `untracked_write` → `toast_gone` → `layout` for the old one.
+
+**Built** (meaning unchanged): **`sizing::toast_gone(old, Some(new))`**.
+- Before: for every row of an untracked table with a value that may be toasted, it laid out the
+  old version (its tuple length, `row_len`) to list its out-of-line values, then asked whether the
+  update changes one.
+- Now it first asks whether any column of a varlena type differs between the versions. Only
+  such a column goes out of line (`toast_layout_full`: `typlen` −1, not NULL, storage not
+  plain). If none differs, the answer is false without the layout.
+- Columns stored as NULL whatever their value (virtual generated, dropped) can only send an
+  update to the layout, as before.
+- Deletions and other updates go on as before.
+- Sizing edits: `toast_gone` alone.
+
+**Results** (plain dist, lane C; b25 = `11cb893b8b`, n46 = the candidate on it):
+- **The bulk script.**
+  - The UPDATE (`SET c = c + 1`, a float8): 11.443 → 11.340 G (−0.9%), the same every run.
+  - Every other step level. The whole script: 63.994 → 63.912.
+  - Rows, sums and ctid hashes equal. Disk use within the builds' runs.
+- **TPC-H SF 0.1:** the 22 once, two runs an arm. b25 11.3966 and 11.3551, n46 11.3524 and
+  11.3532. Level, hashes equal.
+
+Verification:
+- Debug: the size model's lib tests (`sizing relsize btsim`), `big_tables bulk_delete`.
+- `tools/quick-check.sh` (`QC_CHECKED=1`, `QC_TESTS="big_tables crash_bulk storage_linked_gc
+  disk_full"`) on the candidate on `893341df0f`: 144 tests in 10 binaries (`crash_bulk` among them), the
+  checked build too, regress 51,148 / 51,150, isolation 1,647 / 1,648, pg_dump_tap 14,609: all ok.
+  (No crash stage: the change touches no storage file.)
+
+**Left in the size model** (about 2.0 G of the UPDATE):
+- `untracked_write`'s body
+- the btree entries' estimate for every btree index of every row (`est_entries` and
+  `BtEst::insert`), even where the update is heap-only
+- the old version's page found by `rowid_tid`
+- each index's columns compared once by the UPDATE and again by the model (`columns_unchanged`)
+
+Passing the UPDATE's own per-index answer down would end that comparison. Skipping the estimate
+on heap-only updates needs a closer look at what the model keeps them for.
+
 ## Stored filters: the columns before a comparison stepped over by a table; outer integers compared as i64s (agent 351)
 
 `cand/a351-16`: one code commit on origin's `643b19381a` and this section, measured on `8a3f298f87`.
