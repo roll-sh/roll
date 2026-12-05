@@ -533,11 +533,10 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The sweep and axe pass, then by hand what other threads changed since 09:00**: search's
-   cluster tabs grouped by job (#1949), secrets' rotators testing a new value and TOTP verify
-   (#1937), SSH keys added with proof of possession (#1933), a preview replay's frames and
-   canvases (#1929). Needs a rolld from main (`build-rolld-paced.sh`: three readings over 70 GB,
-   load under 48, stopped under 55).
+1. **Drive #1933's SSH key proof as a person would**: a signed-in person on a rolld with accounts,
+   a mail outbox and `ROLL_APPS_SSH_LISTEN`, the shown `ssh-keygen -Y sign` line run for real,
+   its signature pasted (read, not yet driven: the flow reads right). #1929's replay frames want a
+   recorded session with an iframe and a canvas (previews' tests hold it).
 2. **⌘K and secrets' environments**: "production" finds nothing. The workspace store doesn't hold
    a project's environments, and ⌘K fetches nothing to search; the secrets canvas panel has them
    once it has loaded, so the store could keep the names it last saw.
@@ -668,6 +667,24 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   their own head (it closes) over skeleton rows until then (`SheetLoading` in inspector.tsx),
   checked with the sheet's module held back 2.5 s. The MCP server sheet and project settings
   warm with the Add sheets now; settings had loaded only on its first click.
+- The sweep at 15:15 (after #1946–#1956 and other threads' afternoon), now over a search
+  cluster's 15 tabs too (they open by hash; the sweep had seen only Overview): Performance's two
+  pickers ran 34 px off a phone (they wrap). Search's tabs grouped by job (#1949) read well at both
+  widths. A stream's and a Postgres project's card and ⌘K row opened the product's list, though both
+  pages open one from their address (`?stream=`, `?project=`); they open that one now.
+- Copying over plain http (this server's own preview links, a roll on its LAN address): the
+  Clipboard API exists only in a secure context, and 29 copies called it directly, so they copied
+  nothing and some still said Copied. Every copy goes through `copyPlain` (lib/clipboard.ts:
+  a selection and the copy command where there's no API, connect-agent-body's fallback shared),
+  which rejects when neither worked, so "Copied" shows only for a copy. A codemod moved them
+  (`review-1205/clipboard-codemod.mjs`); `conventions.test.ts` fails a `navigator.clipboard` outside
+  lib/clipboard.ts. Checked by copying the install command from `http://172.17.0.1`.
+- axe in both schemes after the 15:15 sweep: every page clean, search's tabs and a stream added
+  to it. Search's console, with its suggestions open (Ctrl+Space; a static scan never opens them):
+  a textarea carried `aria-expanded` (critical), the list had no name, and each option held a
+  button. The editor names the open list and its pick (`aria-activedescendant`), the list is
+  "Suggestions", and the option takes the click itself. #1937's rotator form reads right; its
+  "Test each new value" says why only on hover, and the list shows "tests each value".
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who

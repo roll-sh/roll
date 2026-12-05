@@ -5,7 +5,7 @@
 //! before anything switches. roll's own builds aren't images from a registry and pass (roll built
 //! them from the source); a sidecar's image isn't checked yet.
 
-use crate::{Apps, Error, Result};
+use crate::{Apps, Audit, Error, Result};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -24,7 +24,7 @@ impl Apps {
     }
 
     /// `PUT /v1/apps/projects/{project}/signing`: `{ keys, required? }` (required by default).
-    pub async fn set_signing(self: &Arc<Self>, project: &str, body: Value) -> Result<Value> {
+    pub async fn set_signing(self: &Arc<Self>, project: &str, body: Value, actor: Option<String>) -> Result<Value> {
         let o = body.as_object().cloned().unwrap_or_default();
         crate::only_fields(&o, &["keys", "required"])?;
         let keys: Vec<String> = o.get("keys").and_then(Value::as_array).filter(|k| !k.is_empty() && k.len() <= MAX_KEYS).ok_or_else(|| Error::BadRequest(format!("keys is 1–{MAX_KEYS} public keys in PEM (cosign.pub)")))?.iter().map(|k| k.as_str().unwrap_or_default().trim().to_string()).collect();
@@ -44,13 +44,14 @@ impl Apps {
             tokio::task::spawn_blocking(move || this.project_name(&p)).await.map_err(|e| Error::Internal(e.to_string()))??;
         }
         let (p, k) = (project.to_string(), keys.clone());
-        self.db(move |s| s.set_project_signing(&p, &k, required)).await?;
+        let entry = Audit::project("signing.set", project, actor, json!({ "keys": keys.len(), "required": required }));
+        self.audited([entry], move |s| s.set_project_signing(&p, &k, required)).await?;
         Ok(json!({ "keys": keys, "required": required }))
     }
 
-    pub async fn delete_signing(self: &Arc<Self>, project: &str) -> Result<()> {
+    pub async fn delete_signing(self: &Arc<Self>, project: &str, actor: Option<String>) -> Result<()> {
         let p = project.to_string();
-        self.db(move |s| s.delete_project_signing(&p)).await
+        self.audited([Audit::project("signing.removed", project, actor, json!({}))], move |s| s.delete_project_signing(&p)).await
     }
 
     /// Whether the project requires signed images.

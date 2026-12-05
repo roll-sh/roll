@@ -534,6 +534,9 @@ impl Secrets {
             return Err(Error::BadRequest("a guard's check is of text not written yet: it reports no leak".into()));
         }
         self.project(project)?;
+        if leaked {
+            self.revoke_rolls(candidates, &format!("text {} reported published (roll secrets project {project})", caller.principal));
+        }
         // Shared values and the caller's own personal ones: never someone else's personal value,
         // which no other caller ever sees.
         let matched: Vec<Match> = self
@@ -585,6 +588,7 @@ impl Secrets {
         let found = self.scanned(project, candidates, caller, push)?;
         // What break glass lets through is in the server's history now: a leak, answered as one.
         if push.breakglass {
+            self.revoke_rolls(candidates, &format!("a push let through with break glass{} (roll secrets project {project})", push.said(&caller.principal)));
             self.respond(&found, &Whence::Breakglass { by: caller.clone(), project: project.to_string(), pusher: push.pusher.clone(), refs: push.refs.clone() });
         }
         Ok(found
@@ -606,7 +610,12 @@ impl Secrets {
     /// match names its key, as a `secret_leak` blocker does: the pusher holds the value.
     pub fn scan_pushed(&self, project: &str, repo: &str, principal: &str, candidates: &[String], push: &Push) -> Result<Vec<(usize, Leak, bool)>> {
         let caller = Caller::acting(principal.to_string(), std::sync::Arc::new(ScanOnly(project.to_string())));
-        let found = self.scanned(project, candidates, &caller, push)?;
+        let found = self.scanned(project, candidates, &caller, push);
+        // The push is on GitHub already, whatever the scan's budget says.
+        if push.check().is_ok() {
+            self.revoke_rolls(&candidates[..candidates.len().min(SCAN_MAX)], &format!("GitHub repository {repo}{}", push.said(principal)));
+        }
+        let found = found?;
         let (settings, _) = self.respond(&found, &Whence::Code { repo: repo.to_string(), project: project.to_string() });
         Ok(found
             .into_iter()
@@ -615,6 +624,17 @@ impl Secrets {
                 (m.index, m.leak, offer)
             })
             .collect())
+    }
+
+    /// roll's own tokens in `text`, which has left (a report, break glass, a push to GitHub):
+    /// revoked as leaks by roll-access ([`crate::Workloads::revoke_leaked`]), outside any write.
+    fn revoke_rolls(&self, text: &[String], found_at: &str) {
+        if let Some(w) = &self.workloads {
+            let n = w.revoke_leaked(text, found_at);
+            if n > 0 {
+                tracing::warn!(revoked = n, "roll tokens in leaked text were revoked");
+            }
+        }
     }
 
     /// [`Secrets::scan_only`]'s check, audited: the candidates that are values the caller may

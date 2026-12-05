@@ -1083,7 +1083,7 @@ impl Code {
     async fn runs_on(&self, r: &RepoRow, settings: &Settings, base: &ChangesetId, check: &str) -> anyhow::Result<bool> {
         let Some(runner) = self.runner.read().clone() else { return Ok(false) };
         let only: BTreeSet<String> = [check.to_string()].into();
-        let job = Job { repo: r, settings, stage: Stage::Main, cs: *base, trusted: true, change: None, base: None, only: Some(&only), fresh: true };
+        let job = Job { repo: r, settings, stage: Stage::Main, cs: *base, trusted: true, change: None, base: None, only: Some(&only), probe: true };
         let timeout = Duration::from_secs(settings.queue.timeout_s);
         let Ok(checks) = tokio::time::timeout(timeout, self.ci_check(&job, &*runner, &|| true, &|_| {})).await else { return Ok(false) };
         Ok(checks.unwrap_or_default().iter().any(|k| k.name == check && k.ran() && !k.decision.as_ref().is_some_and(|d| d.unrunnable)))
@@ -1273,7 +1273,7 @@ impl Code {
                 absent.push(k);
             }
         }
-        let job = Job { repo: r, settings, stage: under.stage, cs: *cs, trusted: under.trusted, change: None, base: under.base, only: run_only.as_ref(), fresh: false };
+        let job = Job { repo: r, settings, stage: under.stage, cs: *cs, trusted: under.trusted, change: None, base: under.base, only: run_only.as_ref(), probe: false };
         let timeout = Duration::from_secs(settings.queue.timeout_s);
         let mut incomplete = false;
         let mut checks = match tokio::time::timeout(timeout, self.ci_check(&job, &*runner, &|| true, &report)).await {

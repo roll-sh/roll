@@ -86,7 +86,7 @@ pub struct Job<'a> {
     pub only: Option<&'a BTreeSet<String>>,
     /// Run every check, taking no substitute (no skip, reuse, tested tree or deferral): the
     /// merge queue asking whether a check runs on the default branch at all, now.
-    pub fresh: bool,
+    pub probe: bool,
 }
 
 /// One check, decided.
@@ -413,7 +413,7 @@ impl Code {
             let tables = checks.iter().map(|(n, t)| (n.clone(), canonical(&serde_json::to_value(t).unwrap_or(Value::Null)))).collect();
             let ctx = self.ci_context(job, tables);
             for name in checks.keys().filter(|n| job.only.is_none_or(|o| o.contains(*n))) {
-                let d = if job.fresh {
+                let d = if job.probe {
                     Decided { check: queued(name, decision(DecisionKind::Run, format!("runs: does it run on {} at all?", job.repo.default_branch))), key: None, rank: 0.0 }
                 } else {
                     self.decide(job, &ctx, name)

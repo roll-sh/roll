@@ -23,7 +23,7 @@
 
 use crate::access::{Action, Caller, Scope};
 use crate::issuer::Subject;
-use crate::oidc::{Jwt, wildcard};
+use crate::oidc::Jwt;
 use crate::{Error, Result, Secrets, audit, from_json, json, names};
 use code_sql::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -722,6 +722,7 @@ impl Secrets {
         // Who logged in: the token's `sub`, the ARN STS answered, or the machine's chain (and the
         // credential's grant, whose chain the token joins).
         let mut via = None;
+        let mut run = String::new();
         let sub = match (i.kind, proof) {
             (IdentityKind::Oidc, Proof::Oidc(token)) => {
                 let jwt = Jwt::parse(&token)?;
@@ -739,12 +740,16 @@ impl Secrets {
                     self.oidc.verify(via.as_ref().map(|v| v as &dyn roll_oidc::Fetch), jwks.as_deref(), &jwt, &i.issuer, &i.audience, now / 1000)?;
                 }
                 let sub = jwt.str("sub").unwrap_or_default().to_string();
-                if !wildcard(&i.subject, &sub) {
-                    return Err(Error::Forbidden(format!("{sub} doesn't match identity {}'s subject", i.name)));
+                match roll_oidc::admits(&i.issuer, &i.subject, &i.claims, &jwt) {
+                    Ok(()) => {}
+                    Err(roll_oidc::Unadmitted::Subject) => return Err(Error::Forbidden(format!("{sub} doesn't match identity {}'s subject", i.name))),
+                    Err(roll_oidc::Unadmitted::Claim(k)) => return Err(Error::Forbidden(format!("the identity token's {k} doesn't match identity {}", i.name))),
+                    Err(roll_oidc::Unadmitted::Event(e)) => {
+                        return Err(Error::Forbidden(format!("the identity token is a {e} run's (the base repository's workflow, started from a pull request): identity {} takes one only with a claim rule on event_name", i.name)));
+                    }
                 }
-                if let Some(k) = jwt.unmatched(&i.claims) {
-                    return Err(Error::Forbidden(format!("the identity token's {k} doesn't match identity {}", i.name)));
-                }
+                // Which run it was, for the audit row: listed claims only, never the token.
+                run = roll_oidc::run_claims(&jwt).into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ");
                 sub
             }
             (IdentityKind::Aws, Proof::Aws(signed)) => self.aws_caller(&i, &signed, now / 1000)?,
@@ -801,7 +806,7 @@ impl Secrets {
                 return Ok(false);
             }
             c.execute("INSERT INTO identity_logins (grant_id, identity, project_id, expires_at) VALUES (?, ?, ?, ?)", params![m.id, i.id, project, m.expires_at])?;
-            audit::record(c, self.keys()?, &project, &caller, "identity.login", None, None, &[], &format!("{sub} logged in as {} for {} min (token {})", i.name, i.ttl_minutes, m.id), now)?;
+            audit::record(c, self.keys()?, &project, &caller, "identity.login", None, None, &[], &format!("{sub} logged in as {} for {} min (token {}){}", i.name, i.ttl_minutes, m.id, if run.is_empty() { String::new() } else { format!("; run: {run}") }), now)?;
             Ok::<_, Error>(true)
         })?;
         if !kept {

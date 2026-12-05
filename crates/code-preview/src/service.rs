@@ -251,7 +251,7 @@ impl Service {
         }
         let settings = self.code.settings(&r).await;
         // A fork's head (approved to run) neither reads nor keeps passes.
-        let job = Job { repo: &r, settings: &settings, stage: Stage::Change, cs, trusted: c.trusted && !c.outside, change: Some(&c), base: None, only: None, fresh: false };
+        let job = Job { repo: &r, settings: &settings, stage: Stage::Change, cs, trusted: c.trusted && !c.outside, change: Some(&c), base: None, only: None, probe: false };
         let live = || self.current(&c.id, head).is_some();
         let report = |k: &Check| self.report(&c.id, head, k);
         self.code.ci_check(&job, &*self.runner, &live, &report).await?;
@@ -346,7 +346,7 @@ impl Service {
     async fn check_main(&self, repo_id: &str, cs: ChangesetId) -> anyhow::Result<Option<(String, String)>> {
         let r = self.code.repo_by_id(repo_id)?;
         let settings = self.code.settings(&r).await;
-        let job = Job { repo: &r, settings: &settings, stage: Stage::Main, cs, trusted: true, change: None, base: None, only: None, fresh: false };
+        let job = Job { repo: &r, settings: &settings, stage: Stage::Main, cs, trusted: true, change: None, base: None, only: None, probe: false };
         let results = match self.code.ci_check(&job, &*self.runner, &|| true, &|_| {}).await {
             Ok(results) => results,
             // The runner couldn't plan: roll's side.

@@ -312,8 +312,15 @@ endpoint for an hour's access token, rather than holding a long-lived token in a
 - **In the audit log** (source `access`, on the client's grant): `create_client`, `rotate_client`,
   `revoke_client` with who did it, and a `sign_in` row for every token a client gets. That row
   holds the client, the kind of credential (`secret`, `key`, or `oidc` with the CI token's issuer
-  and subject, such as `repo:acme/web:ref:refs/heads/main`), whether it was read-only, and the
-  address it came from. It never holds a secret or a token.
+  and subject, such as `repo:acme/web:ref:refs/heads/main`, and `run`, the few claims that say
+  which run it was: `roll_oidc::run_claims`, as roll secrets' logins keep), whether it was
+  read-only, and the address it came from. It never holds a secret or a token.
+- **Runs from a pull request, in the base repository:** a GitHub token from a
+  `pull_request_target` or `workflow_run` run (the base repo's workflow, with the base branch's
+  `sub`, started by anyone's pull request) signs in only when the trusted identity's claims name
+  `event_name` (`--claim event_name=pull_request_target`, or `=*`). Otherwise it's refused, saying
+  so. The rule is `roll_oidc::admits`, the one roll secrets' identities, roll apps and roll
+  previews use (docs/secrets.md, "Runs from a pull request, in the base repository").
 - **In the checkup:** a client that signs in with a secret is `secret_client`, with the fix to
   rotate to a key or to CI's own identity, as GitHub nudges secrets toward OIDC. One whose CI
   identity the shared-issuer rule refuses now (an issuer that became shared, CircleCI's or
@@ -1527,7 +1534,11 @@ type Approval = {
 - An approval not decided in its wait expires: 10 minutes, or what the policy says
   (`approval_wait_minutes`, 1 to 1,440, as Stripe's confirmations wait a day for agents nobody is
   watching), or an approval rule covering the request (`wait_minutes`; the shortest of those that
-  cover it). Once approved, it runs within 10 minutes, once. The product sees that one request
+  cover it). Once approved, it runs within 10 minutes, once. The approval is used (`used`) before
+  the request is sent on, and it's never sent twice: when sending it fails after that (the node
+  that owns what it names doesn't answer a forward, a product errors), roll doesn't send it again,
+  since a request must never run twice; the request answers its error, and the person approves
+  again (sending the request again asks again). Decided 2026-12-05 (gap review 6). The product sees that one request
   allowed: its grant carries the approval's rule (its action on its one resource, where it was), so
   a product that asks the grant again inside (roll secrets' reveal) lets it through, as it does a
   remembered approval's. Not for a route that answers per environment or index, nor a lend's (its
@@ -2074,12 +2085,20 @@ and writes it in one statement (`Store::queue_audit`): a write per request, seri
 token's requests to ~9k a second on one node; batched, ~110k (`gate_latency`, release, 32
 callers), every row kept.
 
-- A full queue (4,096 rows, which drain well inside sinks' 30-second settling time, so no row lands
-  behind a sink's cursor) has the request write its own row: nothing is dropped.
-- A batch that fails is written row by row, so one bad row loses only itself; a NUL (a path's
-  `%00`) is dropped from text, since Postgres refuses it.
+- A batch the database refuses (an outage, a failover longer than code-sql's own retries of about
+  10 seconds) is kept and tried again, from 100 ms between tries doubling to 5 seconds, for as
+  long as it takes: no row is dropped. When the batch fails but its first row alone goes in, the
+  database is answering, so the rest are tried one at a time and only a row it refuses waits. A
+  NUL (a path's `%00`) is dropped from text, since Postgres refuses it.
+- What a node holds is bounded: the writer's batch (512 rows) and its queue (4,096). A full queue
+  has the request write its own row; if the database refuses that too, the request waits for
+  room in the queue. At the bound, requests wait; rows are never dropped. Decided 2026-12-05
+  (gap review 6: a 60-second failover lost every row written meanwhile).
+- With the chain on, a row written late keeps its time but takes its `seq` when it's committed,
+  so a sink still gets it ("Audit sinks").
 - At shutdown, rolld waits (up to 5 seconds) for the queue to be written. As before, these writes
-  aren't synced: a crash can lose the last moment's rows.
+  aren't synced: a crash, or a shutdown while the database is refusing rows, can lose the last
+  moment's rows.
 
 ### Tamper evidence
 
@@ -2224,10 +2243,20 @@ A sink's `kind` is `webhook` (the default) or `otlp`.
   the operator's only and in
   the audit log as `skip_sink_batch`. roll never skips one on its own. Decided 2026-12-05 (gap
   review 5: a collector refusing one batch held every later row back with no way past it).
-- Each sink keeps a cursor (the last row's time and id). Every node sweeps every 10 seconds, sending batches until a
-  sink has no full one waiting (up to 5,000 rows a sink a sweep); a claim in the store keeps a
-  batch to one node, and only rows 30 seconds old go (a row is written
-  just after its request, so a cursor never passes one still being written). A failed batch is
+- Each sink keeps a cursor. With the chain on (`ROLL_SECRET_KEY`), it's the last row's `seq`:
+  `seq` is taken under the chain's claim in the row's own transaction, so it follows commit order
+  with no gaps, and a row written late (held through a database failover, or from a node whose
+  clock lags) still comes after the cursor and is sent. Without the chain it's the last row's time
+  and id, and only rows 30 seconds old go (a row is written just after its request, so a cursor
+  never passes one still being written); a row written later than that, or by a node whose clock
+  is more than 30 seconds behind, is never sent. A sink made before the chain was on sends the
+  unchained rows it hasn't yet, then moves onto the chain just before the first chained row past
+  its old cursor (a row it already had may come again; none is lost). Decided 2026-12-05 (gap
+  review 6).
+- Every node sweeps every 10 seconds, sending batches until a sink has no full one waiting (up to
+  5,000 rows a sink a sweep). A node claims a sink's batch in the store before sending it (a
+  compare-and-swap on its cursor), and claims and waits are on the database's clock, so one batch
+  goes from one node whatever the nodes' clocks say (a claim lasts 2 minutes). A failed batch is
   sent again 5 minutes later, or at once with "Retry now" (`POST …/sinks/{id}/retry`). Rows the
   log prunes before a sink catches up are gone. At most 10 sinks.
 
@@ -2266,7 +2295,8 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   never takes rules the admin didn't see. A person's OAuth connection waits the same way. One
   their token makes stays within that token, so it doesn't wait. A person's token made before the
   policy asked keeps working, and an admin's checkup lists it as `unapproved` to approve or deny.
-  Admins are mailed at most once an hour per waiting token.
+  Admins are mailed at most once an hour per waiting token, across nodes (each mail is claimed
+  through the store before it's sent).
 - **It acts as them, never as more.** On every request the evaluator looks the person up as they
   are now (`roll_auth::Sessions::person`, never cached): disabled or gone, the token answers 401.
   A product's own background work that looks a stored grant up (`roll_auth::Grants::grant`: a
@@ -2307,8 +2337,9 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
     resource or the request's arguments (a request can name anything), and why it asked only in
     roll's fixed words ("Who is told, and why it asked"); a leak's mail doesn't say
     where it was found (the token's page does). No secret, and every link is to roll's own pages.
-  - **No floods:** one approval mail per token per person every ten minutes (more show on the approvals page),
-    and at most 20 mails a person an hour on a node.
+  - **No floods:** one approval mail per token per person every ten minutes, across every node
+    (each is claimed through the store before it's sent; more show on the approvals page), and at
+    most 20 mails a person an hour on a node besides.
 
 ## Managing grants
 
@@ -2572,7 +2603,8 @@ moved its redirects, or changed its keys or its look.
   error="invalid_token"`, so an MCP client refreshes. Its refresh is answered `400
   client_changed` with the same approval, and the refresh token isn't spent. roll asks once per
   version of the client: a new approval, mailed to its person (to the admins for the operator's
-  own connection) and posted where approvals go. It waits a day, and the next use after that asks
+  own connection; once every ten minutes per connection across nodes) and posted where approvals
+  go. It waits a day, and the next use after that asks
   again. The connection can't step up while it's held.
 - **Deciding.** The connection's own person, or an admin, approves or denies it on the approvals
   page, from chat, or through the approvals API and tools. The approval shows each field that
@@ -3044,14 +3076,18 @@ look (an old repo, a wiki page, a backup's config):
 - It never allows anything, whatever its rules say, and never waits for an admin's approval.
 - Any use answers exactly as a revoked or made-up token does (401 `invalid_token`), so whoever
   holds it learns nothing, and the gate checks it before anything else (the idle-token rule would
-  otherwise retire a token nobody uses).
+  otherwise retire a token nobody uses). The refusal goes out first: what follows is recorded on
+  a blocking thread after it (`spawn_blocking`, the gate's and the token exchange's), so its
+  timing is an unknown token's, never a decoy's.
 - Each use is written on the token (`last_used_at`, `last_used_ip`), to the audit log
   (`source: "decoy"`, the route and the client), mailed to its owner and every admin (once an
-  hour per decoy and person), and kept on the operator's alert feed (`GET /v1/access/alerts`, MCP
+  hour per decoy and person across nodes: each mail is claimed through the store), and kept on the operator's alert feed (`GET /v1/access/alerts`, MCP
   Events' `access.alert`, `decoy_used`, once an hour per decoy across nodes). A decoy can't be
   turned into a working token.
-- It's checksummed like any `rlt_`, so scanners report a leaked decoy too (roll revokes it, which
-  ends the trap: plant another).
+- It's checksummed like any `rlt_`, so scanners report a leaked decoy too. `Access::revoke_leaked`
+  leaves it armed: it allows nothing, and being found is what it's for. Where it was seen goes in
+  the audit log (`source: "leak"`, `decision: "decoy"`); its use, wherever it was found, still
+  alerts as above. Revoking it by hand ends the trap (roll secrets' decoy key ends too).
 - roll secrets plants them as decoy keys (docs/secrets.md, "Decoys"). rolld mints each with
   `Access::mint_decoy`, owned by whoever planted it, and revokes it with `Access::revoke_decoy`
   when its key changes or goes. A product hears each use through `Access::on_decoy`, after the
@@ -3085,6 +3121,12 @@ it's found, as GitHub does for its own tokens:
   a minute and one fetch at a time, and a failed fetch leaves the keys there were). roll revokes the live tokens and answers each with its
   `token_hash` and `true_positive` or `false_positive`. An unsigned or wrongly signed report
   changes nothing.
+- **From roll secrets.** Text roll secrets sees leave goes to `Access::revoke_leaked` too (rolld's
+  `Workloads::revoke_leaked`, docs/secrets.md "When a value leaks"): a report of published text
+  (`POST /v1/secrets/projects/{id}/leaks` with `leaked: true`), a push let through a pre-receive
+  hook with break glass, and every push roll code's GitHub App reads, private repositories too.
+  A plain scan or a refused push is text that hasn't left, and revokes nothing.
+- A decoy is never revoked as a leak ("Decoy tokens").
 - A revoked token answers 401 on its next request. The grant keeps `revoked_why` ("found in
   acme/site .env at 1a2b…", shown in the dashboard), and the audit log gets a row (`source:
   "leak"`, `decision: "revoke"`).

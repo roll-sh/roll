@@ -44,6 +44,7 @@ import { machineColor, machineKind } from "@/lib/agents-identity";
 import { cn, Segmented, Select, Switch } from "./ui";
 import { useAgents } from "./use-agents";
 import { useEscapeLayer } from "./escape-layers";
+import { copyPlain } from "@/lib/clipboard";
 
 const OS_NAMES: Record<string, string> = { macos: "macOS", linux: "Linux", windows: "Windows" };
 
@@ -404,7 +405,7 @@ function ConfigPath({ path }: { path: string }) {
         type="button"
         aria-label="Copy the config file's path"
         title={copied ? "Copied" : "Copy"}
-        onClick={() => void navigator.clipboard?.writeText(path).then(() => setCopied(true))}
+        onClick={() => void copyPlain(path).then(() => setCopied(true), () => {})}
         className="grid size-5 shrink-0 place-items-center rounded hover:bg-fg/[0.06] hover:text-fg"
       >
         <Copy className="size-3" />

@@ -1,15 +1,18 @@
-//! Checks in containers, on whichever [`Isolation`] the node uses. A tree is copied in, the
-//! check runs as `sh -c <run>` with resource limits and a timeout, and the tail of its output
-//! becomes the check's summary. Whatever happens, everything made for the run is removed. A run
+//! Checks in containers (docs/code/ci.md). With Docker on this host every check runs in a
+//! container of its own on the [`Pool`]: warm on the repo's blessed state when the tree is the
+//! repo's own, cold otherwise. Elsewhere (Fargate) on the node's [`Isolation`]: a tree is copied
+//! in, the check runs as `sh -c <run>` with resource limits and a timeout. Either way the tail of
+//! its output becomes the check's summary, everything made for the run is removed, and a run
 //! that never started says why and whose that is ([`code_control::RunOutcome::CouldntRun`]).
 
 use crate::config::{CheckSpec, FILE, RollToml};
 use crate::docker::{self, Tail};
 use crate::isolation::{Couldnt, Isolation, Job, Kind};
+use crate::pool::{self, Cold, End, Key, Pool, Size, Warmth};
 use async_trait::async_trait;
-use code_control::{About, Cause, Ran, Refused, RunOutcome, Runner, SecretEnv, Timings, Tree};
 use code_control::db::now;
 use code_control::model::{Change, Check, CheckStatus, RepoRow};
+use code_control::{About, Cause, Ran, Refused, RunOutcome, Runner, SecretEnv, Timings, Tree};
 use parking_lot::Mutex;
 use std::future::Future;
 use std::path::Path;
@@ -24,20 +27,32 @@ const SUMMARY_BYTES: usize = 3500;
 
 pub struct CheckRunner {
     isolation: Arc<dyn Isolation>,
+    /// Docker on this host: every check on the pool. `None` where each run is a task of its own.
+    pool: Option<Arc<Pool>>,
+    /// Runs at once from this node without a pool.
     slots: Semaphore,
     secrets: Option<Arc<dyn SecretEnv>>,
 }
 
 impl CheckRunner {
-    /// `concurrency`: checks running at once from this node (each gets its own memory limit).
+    /// Every run a container (or task) of its own on `isolation`, `concurrency` at once.
     pub fn new(isolation: Arc<dyn Isolation>, concurrency: usize) -> CheckRunner {
-        CheckRunner { isolation, slots: Semaphore::new(concurrency.max(1)), secrets: None }
+        CheckRunner { isolation, pool: None, slots: Semaphore::new(concurrency.max(1)), secrets: None }
+    }
+
+    /// Every run on `pool` (`isolation` only clears what an older process left).
+    pub fn pooled(isolation: Arc<dyn Isolation>, pool: Arc<Pool>) -> CheckRunner {
+        CheckRunner { isolation, pool: Some(pool), slots: Semaphore::new(1), secrets: None }
     }
 
     /// roll secrets, for checks that name an environment (`secrets = "development"`).
     pub fn with_secrets(mut self, s: Arc<dyn SecretEnv>) -> CheckRunner {
         self.secrets = Some(s);
         self
+    }
+
+    pub fn pool(&self) -> Option<&Arc<Pool>> {
+        self.pool.as_ref()
     }
 }
 
@@ -68,6 +83,26 @@ fn couldnt_run(name: &str, cause: Cause, about: Option<About>, why: String, star
     Ran::couldnt_run(finished(name, CheckStatus::Failure, line, started), cause, about)
 }
 
+/// How a pooled run got its workspace, for its summary: `warm, 3 paths written`.
+fn how(w: Warmth) -> String {
+    match w {
+        Warmth::Warm { files: 0 } => "warm, nothing to write".into(),
+        Warmth::Warm { files: 1 } => "warm, 1 path written".into(),
+        Warmth::Warm { files } => format!("warm, {files} paths written"),
+        Warmth::Cold(why) => format!(
+            "cold: {}",
+            match why {
+                Cold::Untrusted => "code from outside the repo",
+                Cold::Fresh => "fresh = true",
+                Cold::Fallback => "layered volumes don't work on this node",
+                Cold::NoHead => "the repo has no default branch head yet",
+                Cold::Ignores => "it changes a .gitignore",
+                Cold::Deep => "the blessed state is being flattened",
+            }
+        ),
+    }
+}
+
 #[async_trait]
 impl Runner for CheckRunner {
     async fn plan(&self, _repo: &RepoRow, tree: &Tree<'_>) -> anyhow::Result<Vec<Check>> {
@@ -84,6 +119,15 @@ impl Runner for CheckRunner {
 
     async fn remove_leftovers(&self) {
         self.isolation.remove_leftovers(Kind::Check).await;
+        if let Some(p) = &self.pool {
+            p.adopt().await;
+        }
+    }
+
+    async fn drop_repo(&self, repo: &str) {
+        if let Some(p) = &self.pool {
+            p.drop_repo(repo).await;
+        }
     }
 
     async fn run(&self, repo: &RepoRow, change: Option<&Change>, tree: &Tree<'_>, check: &Check) -> anyhow::Result<Ran> {
@@ -97,8 +141,6 @@ impl Runner for CheckRunner {
             return Ok(finished(&check.name, CheckStatus::Skipped, format!("{FILE} no longer declares this check"), now()).into());
         };
         let begun = Instant::now();
-        let _slot = self.slots.acquire().await?;
-        let queued = begun.elapsed();
         // An environment's secrets go under roll.toml's own env, which wins.
         let mut spec = spec;
         let mut masks: Vec<String> = vec![];
@@ -139,32 +181,61 @@ impl Runner for CheckRunner {
             env.push(("ROLL_CHANGESET".into(), c.head.clone()));
         }
         let started = now();
-        let before = begun.elapsed();
-        // The work tree is leased only while it's copied in.
-        let out = run_check(&self.isolation, &spec, tree.checkout(), &env).await;
-        let timings = Timings {
-            queued,
-            sync: out.prepare,
-            run: out.run,
-            first_output: out.first_output.map(|d| d + before),
-            cpus: spec.cpus,
-            memory_mb: spec.memory_mb,
-        };
-        let log = mask(&out.log, &masks);
-        let with_log = |line: String| if log.is_empty() { line } else { format!("{line}\n\n{log}") };
-        let took = secs(out.prepare + out.run);
-        let (status, line, outcome) = match out.result {
-            Outcome::Exited(0) => (CheckStatus::Success, format!("passed in {took}"), RunOutcome::Ran),
-            Outcome::Exited(code) => (CheckStatus::Failure, format!("failed with exit code {code} after {took}"), RunOutcome::Ran),
-            Outcome::TimedOut => (CheckStatus::Failure, format!("timed out after {}", secs(spec.timeout)), RunOutcome::Ran),
-            Outcome::CouldntRun(c) => {
-                let mut ran = couldnt_run(&check.name, c.cause, c.about, mask(&c.why, &masks), started);
-                ran.check.summary = ran.check.summary.map(with_log);
-                ran.timings = Some(timings);
-                return Ok(ran);
+        let tail = Arc::new(Mutex::new(Tail::new(SUMMARY_BYTES)));
+        let (end, how, mut timings) = match &self.pool {
+            Some(pool) => {
+                let key = Key { repo: repo.id.clone(), check: check.name.clone(), image: spec.image.clone(), secrets: spec.secrets.clone() };
+                let job = pool::Job {
+                    image: spec.image.clone(),
+                    run: spec.run.clone(),
+                    env: spec.env.iter().map(|(k, v)| (k.clone(), v.clone())).chain(env.iter().cloned()).collect(),
+                    size: Size::new(spec.cpus, spec.memory_mb),
+                    timeout: spec.timeout,
+                };
+                let r = pool.run(&key, tree, &repo.default_branch, &job, spec.fresh, tail.clone()).await;
+                let t = Timings { queued: r.queued, sync: r.sync, run: r.run, first_output: None, cpus: spec.cpus, memory_mb: spec.memory_mb };
+                let how = r.warmth.map(how).map(|h| match r.note {
+                    Some(n) => format!("{h}; {n}"),
+                    None => h,
+                });
+                (r.end, how, t)
+            }
+            None => {
+                let _slot = self.slots.acquire().await?;
+                let queued = begun.elapsed();
+                // The work tree is leased only while it's copied in.
+                let out = run_job(&self.isolation, &spec, tree.checkout(), &env, None, true, &tail).await;
+                let end = match out.result {
+                    Outcome::Exited(c) => End::Exited(c.into()),
+                    Outcome::TimedOut => End::TimedOut,
+                    Outcome::OutOfMemory => End::OutOfMemory,
+                    Outcome::CouldntRun(c) => End::Couldnt(c),
+                };
+                (end, None, Timings { queued, sync: out.prepare, run: out.run, first_output: None, cpus: spec.cpus, memory_mb: spec.memory_mb })
             }
         };
-        Ok(Ran { check: finished(&check.name, status, with_log(line), started), timings: Some(timings), outcome })
+        timings.first_output = tail.lock().first().map(|t| t.saturating_duration_since(begun));
+        let log = mask(&tail.lock().text(), &masks);
+        let with_log = |line: String| if log.is_empty() { line } else { format!("{line}\n\n{log}") };
+        // What the check took: preparing its container and running it.
+        let took = secs(timings.sync + timings.run);
+        let (status, line) = match end {
+            End::Exited(0) => (CheckStatus::Success, format!("passed in {took}")),
+            End::Exited(code) => (CheckStatus::Failure, format!("failed with exit code {code} after {took}")),
+            End::TimedOut => (CheckStatus::Failure, format!("timed out after {}", secs(spec.timeout))),
+            End::OutOfMemory => (CheckStatus::Failure, format!("ran out of memory (memory = {} MiB) after {took}", spec.memory_mb)),
+            End::Couldnt(c) => {
+                let mut r = couldnt_run(&check.name, c.cause, c.about, mask(&c.why, &masks), started);
+                r.check.summary = r.check.summary.map(with_log);
+                r.timings = Some(timings);
+                return Ok(r);
+            }
+        };
+        let line = match how {
+            Some(h) => format!("{line}, {h}"),
+            None => line,
+        };
+        Ok(Ran { check: finished(&check.name, status, with_log(line), started), timings: Some(timings), outcome: RunOutcome::Ran })
     }
 }
 
@@ -191,6 +262,8 @@ pub enum Outcome {
     /// The job's process started and ended with this code.
     Exited(i32),
     TimedOut,
+    /// Killed for its memory limit.
+    OutOfMemory,
     /// It never started.
     CouldntRun(Couldnt),
 }
@@ -209,21 +282,31 @@ pub struct RunOutput {
 /// Longest preparing a check's container (pulling its image, copying the tree in) may take.
 pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Prepare the container from `tree` (a lease on a work tree, or a directory, held only while it's
-/// copied in), run it attached, and always remove it. The check's timeout covers the run, not
-/// preparing: a timeout that cut `docker create` (or `RunTask`) short could let the container
-/// appear after it was removed, so it's removed again once it could have.
-pub async fn run_check<T: AsRef<Path>>(isolation: &Arc<dyn Isolation>, spec: &CheckSpec, tree: impl Future<Output = anyhow::Result<T>>, env: &[(String, String)]) -> RunOutput {
-    run_check_on(isolation, spec, tree, env, None).await
-}
-
-/// [`run_check`] on `network` (a preview's own, with no route out) when one is given.
+/// [`run_check`] on `network` (a preview's own, with no route out) when one is given, with the
+/// flags roll previews' seeds always had (hardening them is roll previews' call).
 pub async fn run_check_on<T: AsRef<Path>>(
     isolation: &Arc<dyn Isolation>,
     spec: &CheckSpec,
     tree: impl Future<Output = anyhow::Result<T>>,
     env: &[(String, String)],
     network: Option<crate::isolation::Network>,
+) -> RunOutput {
+    let tail = Arc::new(Mutex::new(Tail::new(SUMMARY_BYTES)));
+    run_job(isolation, spec, tree, env, network, false, &tail).await
+}
+
+/// Prepare the container from `tree` (a lease on a work tree, or a directory, held only while it's
+/// copied in), run it attached, and always remove it. The check's timeout covers the run, not
+/// preparing: a timeout that cut `docker create` (or `RunTask`) short could let the container
+/// appear after it was removed, so it's removed again once it could have.
+async fn run_job<T: AsRef<Path>>(
+    isolation: &Arc<dyn Isolation>,
+    spec: &CheckSpec,
+    tree: impl Future<Output = anyhow::Result<T>>,
+    env: &[(String, String)],
+    network: Option<crate::isolation::Network>,
+    hardened: bool,
+    tail: &Arc<Mutex<Tail>>,
 ) -> RunOutput {
     let job = Job {
         kind: Kind::Check,
@@ -238,9 +321,9 @@ pub async fn run_check_on<T: AsRef<Path>>(
         deadline: PREPARE_TIMEOUT + spec.timeout + Duration::from_secs(60),
         cache: None,
         network,
+        hardened,
     };
     let name = job.name.clone();
-    let tail = Arc::new(Mutex::new(Tail::new(SUMMARY_BYTES)));
     let start = Instant::now();
     let prepare = async {
         let tree = tree.await?;
@@ -250,6 +333,7 @@ pub async fn run_check_on<T: AsRef<Path>>(
         Ok(Ok(())) => {
             let prepared = start.elapsed();
             let result = match tokio::time::timeout(spec.timeout, isolation.attach(&name, tail.clone())).await {
+                Ok(Ok(137)) if isolation.oom_killed(&name).await => Outcome::OutOfMemory,
                 Ok(Ok(code)) => Outcome::Exited(code),
                 Ok(Err(e)) => Outcome::CouldntRun(Couldnt::of(e)),
                 Err(_) => Outcome::TimedOut,

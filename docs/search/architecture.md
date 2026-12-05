@@ -1425,6 +1425,14 @@ search and indexing slow logs, in the dashboard's Performance tab and through
   cluster holds nothing in memory, has no timer, and writes no row: an idle minute costs
   nothing anywhere. The routes read the catalog and add what the owner recorded since the
   last pass.
+- **Outside roll** (`search-control` `openmetrics.rs`): `GET …/metrics/prometheus` answers the
+  same figures as OpenMetrics 1.0 text for Prometheus, Grafana and Datadog
+  ([guides/metrics-prometheus-datadog.md](guides/metrics-prometheus-datadog.md)). It reads only
+  the catalog: today's hour buckets (at most 24 rows) and usage rows, as counters since 00:00 UTC
+  with `_created` there. What the owner holds before its next pass is left out, because a pass
+  takes it from the node before it's in the catalog and a scrape between the two would see a
+  counter go down, which a scraper reads as a restart. The latency histogram folds the 256 log
+  buckets into 13 bounds, a log bucket counting under a bound once it ends there.
 - **On a fleet** the owner records (requests run there), and every node's pass writes to the
   shared catalog, so a cluster that moves (a drain, a takeover) keeps its history: the old
   owner's last minutes go in with its next pass, or its shutdown's. Two owners writing the same

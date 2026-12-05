@@ -7,6 +7,7 @@ import type { ResourceKind } from "@/lib/workspace-api";
 import { SkeletonList } from "../loading";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../agents/ui/menu";
 import { KindTile } from "./kind";
+import { copyPlain } from "@/lib/clipboard";
 
 /**
  * The sheet that slides in over the canvas's right side for the selected card: a resource's
@@ -139,10 +140,10 @@ export function CopyField({ shown, value }: { shown: string; value: string }) {
       <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{shown}</span>
       <button
         onClick={() =>
-          navigator.clipboard.writeText(value).then(() => {
+          copyPlain(value).then(() => {
             setDone(true);
             setTimeout(() => setDone(false), 1200);
-          })
+          }, () => {})
         }
         aria-label="Copy"
         className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg"

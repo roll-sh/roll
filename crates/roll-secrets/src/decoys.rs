@@ -55,7 +55,10 @@ const ALERT_EVERY_MS: i64 = 3_600_000;
 /// The audit actions only [`Secrets::sees_decoys`] callers see (and only sinks they made get): they
 /// say a decoy was used. `secrets.decoy` is a plant's row from before plants wrote none: a plant's
 /// only row is its key's `secrets.write`, as any key's, so no gap in a token's view points at it.
-pub(crate) const DECOY_ACTIONS: [&str; 2] = ["secrets.decoy", "secrets.alert.decoy_used"];
+pub(crate) const DECOY_ACTIONS: [&str; 3] = ["secrets.decoy", "secrets.alert.decoy_used", "secrets.alert.decoy_ended"];
+
+/// At most this many live `rlt` decoys are checked against roll-access a sweep.
+const CHECKED_PER_SWEEP: i64 = 1_000;
 
 /// `POST …/environments/{env}/decoys`.
 #[derive(Debug, Deserialize)]
@@ -274,6 +277,44 @@ impl Secrets {
             }
         }
         Ok(revoked)
+    }
+
+    /// `rlt` decoys whose token roll-access no longer holds (revoked on its tokens page, or gone):
+    /// ended here too, so no admin sees one armed that isn't, with a `secrets.alert.decoy_ended`
+    /// row saying why (only [`Secrets::sees_decoys`] callers see it). The sweeper's. How many.
+    pub(crate) fn end_revoked_decoys(&self) -> Result<usize> {
+        let Some(workloads) = self.workloads.clone() else { return Ok(0) };
+        type Row = (String, String, String, String, String, String);
+        let live: Vec<Row> = self.db.read(|c| {
+            c.query(
+                "SELECT id, ref, project_id, env_id, path, key FROM decoys WHERE kind = 'rlt' AND ended_at IS NULL ORDER BY created_at LIMIT ?",
+                [CHECKED_PER_SWEEP],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+        })?;
+        if live.is_empty() {
+            return Ok(0);
+        }
+        let refs: Vec<String> = live.iter().map(|r| r.1.clone()).collect();
+        let gone: HashMap<String, String> = workloads.decoys_revoked(&refs)?.into_iter().collect();
+        let mut ended = 0;
+        for (id, handle, project, env_id, path, key) in live {
+            let Some(why) = gone.get(&handle) else { continue };
+            let why: String = why.chars().filter(|c| !c.is_control()).take(200).collect();
+            let now = self.db.now_ms()?;
+            let done = self.db.write(|c| {
+                if c.execute("UPDATE decoys SET ended_at = ?, revoked_at = ?, revoke_error = NULL WHERE id = ? AND ended_at IS NULL", params![now, now, id])? == 0 {
+                    return Ok(false);
+                }
+                let slug: Option<String> = c.query_row("SELECT slug FROM environments WHERE id = ?", [&env_id], |r| r.get(0)).optional()?;
+                let slug = slug.unwrap_or_else(|| "(deleted)".into());
+                let text = format!("decoy {key} in {slug}:{path} traps no one now: its token was revoked in roll access ({why}). Plant another");
+                audit::record(c, self.keys()?, &project, &Caller::consumer("roll:decoys"), "secrets.alert.decoy_ended", Some(&slug), Some(&path), std::slice::from_ref(&key), &text, now)?;
+                Ok::<_, Error>(true)
+            })?;
+            ended += usize::from(done);
+        }
+        Ok(ended)
     }
 
     /// End one decoy at its product: roll-access's token, or what a link provider planted.
