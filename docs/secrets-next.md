@@ -4,6 +4,40 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-05 19:45.** The sixty-seventh review is done, and every finding from it is fixed on main, including its four live security bugs. Landed since 15:05, each with main's CI green:
+- #1941: `roll secrets rotators` and `placeholders` got help headings. #1915 had left main's roll-cli test red.
+- #1945, security (the 67th's Kubernetes items):
+  - the operator logs in as a service account only when its `roll.sh/rollsecrets` annotation names the RollSecret or `*`, checked on every pass; a refused RollSecret keeps its Secret's data and shows `ServiceAccountNotOptedIn` and the command that fixes it;
+  - the Go client, and with it the CSI provider and the operator, never follows a redirect, and its default HTTP client times out after 60 s.
+- #1947: no client follows a redirect (TypeScript, Python, Java, .NET, Ruby). A .NET caller's own `HttpClient` must set `AllowAutoRedirect = false`.
+- #1957, security (the 67th's server items):
+  - `roll_oidc::admits` is the one rule for all four workload gates (secrets' identities, roll-access's machine clients, roll apps, roll previews): a GitHub `pull_request_target` or `workflow_run` run passes only when the rule names `event_name`. Login audit rows keep capped run claims, never the token;
+  - a `leaked: true` report, a break-glass push and every GitHub App push roll code reads revoke roll's own tokens through `Access::revoke_leaked`;
+  - a decoy token's 401 answers first and records the hit afterwards;
+  - a leak scan never revokes a decoy (a push holding one is still blocked as a leak);
+  - a retired issuer key can be pulled from the audit digests' legacy list.
+
+In flight: nothing of roll secrets'. FIPS past step 1 waits on the user's four decisions:
+- MD5 and SHA-1 for non-security uses;
+- argon2 or PBKDF2;
+- Ed25519 or P-256;
+- the P-256 sealed box in all six clients at once.
+
+Ranked next:
+1. The sixty-eighth review (cold, read only). Candidates with no cold read lately:
+   - syncs to outside platforms (`syncs.rs` and its providers) and exports (`exports.rs`, `dead_exports`);
+   - the gateways and the intercept proxy's connection handling (`gateways.rs`, `intercept.rs`);
+   - Terraform, Ansible and the operator chart's defaults.
+2. Follow-ups:
+   - GitHub App pushes to repos not linked to a secrets project aren't scanned, so a roll token there isn't revoked (code-control);
+   - a Health warning for GitHub identities that name neither `event_name` nor `job_workflow_ref`;
+   - .NET: take a handler instead of an `HttpClient`, so redirects are off whatever the caller passes.
+3. The 65th's remaining gaps:
+   - transit RSA and ECDSA P-256 keys, and `auto_rotate_period`;
+   - renewing or cross-signing a root CA;
+   - one maker lookup per placeholder swap.
+4. FIPS past step 1, once the user decides.
+
 **State, 2026-12-05 15:05.** The sixty-fourth, sixty-fifth and sixty-sixth reviews are done. Every finding from them is fixed on main, including the sixty-sixth's five live security bugs. Landed since 09:05, each with main's CI green:
 - #1920, security (the 64th's item 4): environment protection and folder policies are a standing admin's, from a signed-in session (`.standing()` and `session_only`). So are applying and rolling back with `bypass`; rollback had no standing check before.
 - #1922: docs, the approval policies refuse a call through roll MCP too.

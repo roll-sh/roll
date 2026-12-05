@@ -21,6 +21,15 @@ roll:
   # How often environments' digests are checked.
   syncEvery: 30s
 
+# The namespaces whose RollSecrets the operator reconciles. Least privilege: list them, and the
+# chart grants a Role and RoleBinding in each and nothing cluster-wide (the operator lists
+# RollSecrets in those namespaces alone, ROLL_WATCH_NAMESPACES). Empty (the default, as before):
+# every namespace's, through a ClusterRole, which lets the operator read and write any Secret and
+# request a token for any service account in the cluster; keep it only for RollSecrets in
+# namespaces you can't list. With a list, roll.namespaces names which of them may use the
+# operator's own login (it defaults to the release's namespace, which you may not watch).
+watchNamespaces: []
+
 image:
   repository: ghcr.io/roll-sh/roll-secrets-operator
   tag: ""   # the chart's appVersion when empty

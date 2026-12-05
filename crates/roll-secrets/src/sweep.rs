@@ -202,9 +202,9 @@ pub struct Swept {
 }
 
 impl Secrets {
-    /// Every managed credential the caller may read, one per environment and credential: what it
-    /// links to, its keys, when it was issued and is next due, and why its last scheduled rotation
-    /// failed (as Infisical's rotation page shows them).
+    /// Every managed credential the caller may read, one per environment, credential and folder:
+    /// what it links to, its keys, when it was issued and is next due, and why its last scheduled
+    /// rotation failed (as Infisical's rotation page shows them).
     pub fn rotations(&self, project: &str, caller: &Caller) -> Result<Vec<Rotation>> {
         caller.need(Action::Read, &Scope::project(project))?;
         self.project(project)?;
@@ -225,7 +225,9 @@ impl Secrets {
             }
             let (Ok(link), Ok(state)) = (serde_json::from_str::<Link>(&link), serde_json::from_str::<Json>(&state)) else { continue };
             let credential = state.get("credential").and_then(Json::as_str).unwrap_or_default().to_string();
-            if let Some(r) = out.iter_mut().find(|r| r.environment == environment && r.credential == credential) {
+            // One rotation per credential, and per folder ([`Secrets::shared_within`]).
+            let within = self.shared_within(&link, &path);
+            if let Some(r) = out.iter_mut().find(|r| r.environment == environment && r.credential == credential && within.is_none_or(|w| r.path == w)) {
                 r.keys.push(key);
                 r.last_error = r.last_error.take().or(error);
                 r.failed_at = r.failed_at.or(failed_at);
@@ -859,8 +861,12 @@ impl Secrets {
                     asked.options.insert(crate::links::LEAK.into(), serde_json::json!(true));
                 }
                 let supersedes = provider.supersedes(&link);
+                // The keys it rewrites: those on the credential in its folder (or the environment's,
+                // [`Secrets::shared_within`]). A leak's, every key on it: a credential two folders
+                // shared before credentials were per folder ends everywhere (docs/secrets.md).
+                let within = if leak { None } else { self.shared_within(&link, &path) };
                 // Asked before issuing too: a self-rotating vendor's issue already ends the old key.
-                let shared = self.db.read(|c| sharing(c, &env.id, &path, key, old.as_deref()))?;
+                let shared = self.db.read(|c| sharing(c, &env.id, &path, key, old.as_deref(), within))?;
                 reaches_sharing(caller, project, slug, &path, key, &shared, leak)?;
                 let now = self.db.now_ms()?;
                 let issued = match provider.issue(&link.r#ref, &cred, &asked, &format!("roll secrets {slug} {key} (rotated)"), None) {
@@ -901,7 +907,7 @@ impl Secrets {
                         Some(now_cred) if supersedes && now_state.as_ref().is_some_and(raced) => Some(now_cred),
                         _ => return Err(Error::Conflict("stale", format!("{key} was rotated or changed meanwhile"))),
                     };
-                    let sharing = sharing(c, &env.id, &path, key, replacing.as_deref())?;
+                    let sharing = sharing(c, &env.id, &path, key, replacing.as_deref(), within)?;
                     reaches_sharing(caller, project, slug, &path, key, &sharing, leak)?;
                     let mut items = vec![];
                     for (p, k, l) in sharing {
@@ -1084,8 +1090,9 @@ impl Secrets {
             let (Ok(link), Ok(state)) = (serde_json::from_str::<Link>(&link), serde_json::from_str::<Json>(&state)) else { continue };
             let Some(next) = state.get("issued_at").and_then(Json::as_i64).and_then(|at| link.next_rotation(at, now)) else { continue };
             let cred = state.get("credential").and_then(Json::as_str).unwrap_or_default().to_string();
-            // Due, and with a window, inside it now (`next_rotation` is its next opening otherwise).
-            if next > now || !seen.insert(cred) {
+            // Due, and with a window, inside it now (`next_rotation` is its next opening otherwise),
+            // and not rewritten already by this pass's rotation of a key sharing its credential.
+            if next > now || !self.first_of(&mut seen, &project, &slug, &path, &key, &cred)? {
                 continue;
             }
             match self.rotate(&project, &slug, &path, &key, &Caller::consumer(ROTATION)) {
@@ -1168,6 +1175,21 @@ impl Secrets {
             }
         }
     }
+
+    /// Whether a pass that rotates each managed credential once (scheduled rotations, renewed
+    /// certificates, recoveries) rotates `key`, on credential `cred`: the first key of it, or one
+    /// that still holds it after the others' rotations (a credential two folders shared from before
+    /// credentials were per folder: each folder's rotation rewrites only its own keys).
+    pub(crate) fn first_of(&self, seen: &mut std::collections::BTreeSet<String>, project: &str, slug: &str, path: &str, key: &str, cred: &str) -> Result<bool> {
+        if seen.insert(cred.to_string()) {
+            return Ok(true);
+        }
+        let state: Option<String> = self.db.read(|c| {
+            let env = envs::by_slug(c, project, slug)?;
+            Ok::<_, Error>(c.query_row("SELECT link_state FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [&env.id, path, key], |r| r.get(0)).optional()?.flatten())
+        })?;
+        Ok(state.and_then(|s| serde_json::from_str::<Json>(&s).ok()).is_some_and(|s| s.get("credential").and_then(Json::as_str) == Some(cred)))
+    }
 }
 
 /// [`Secrets::managed_where`] on `c` (inside a write that retires them).
@@ -1182,11 +1204,16 @@ pub(crate) fn managed_in(c: &code_sql::Conn<'_>, cond: &str, arg: &str) -> Resul
 }
 
 /// The secrets of environment `env` that a rotation of `key` rewrites: every one on credential
-/// `cred`, in any folder (`key` alone without one), as `(path, key, link)`.
-fn sharing(c: &code_sql::Conn<'_>, env: &str, path: &str, key: &str, cred: Option<&str>) -> Result<Vec<(String, String, String)>> {
-    Ok(match cred {
-        Some(cred) => c.query("SELECT path, key, link FROM secrets WHERE env_id = ? AND link_state LIKE ?", [env, &format!("%\"credential\":\"{cred}\"%")], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?,
-        None => c.query("SELECT path, key, link FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [env, path, key], |r| {
+/// `cred` in folder `within` (any folder: none), `key` alone without one, as `(path, key, link)`.
+/// A credential shared across folders before they were split (docs/secrets.md) keeps working for
+/// the other folders, and is retired once none holds it.
+fn sharing(c: &code_sql::Conn<'_>, env: &str, path: &str, key: &str, cred: Option<&str>, within: Option<&str>) -> Result<Vec<(String, String, String)>> {
+    let held = |cred: &str| format!("%\"credential\":\"{cred}\"%");
+    let row = |r: &code_sql::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
+    Ok(match (cred, within) {
+        (Some(cred), Some(within)) => c.query("SELECT path, key, link FROM secrets WHERE env_id = ? AND path = ? AND link_state LIKE ?", [env, within, &held(cred)], row)?,
+        (Some(cred), None) => c.query("SELECT path, key, link FROM secrets WHERE env_id = ? AND link_state LIKE ?", [env, &held(cred)], row)?,
+        (None, _) => c.query("SELECT path, key, link FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [env, path, key], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_default()))
         })?,
     })
