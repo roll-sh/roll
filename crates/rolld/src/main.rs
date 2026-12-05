@@ -966,9 +966,12 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         .info_route(cluster.node_id().to_string())
         .merge(on.off_routes())
         .merge(roll_access::oauth::public_router(access.clone()))
-        .merge(roll_mcp::card::routes(&access::api_url(&args), &args.web_url, Some(access.clone())))
         .merge(auth.gate("api", router));
-    let mut router = auth.cors(router).layer(axum::middleware::from_fn(logs::access));
+    // MCP's server card and the AI Catalog answer any origin with CORS of their own (a browser's
+    // preflight for `If-None-Match` too), so they sit outside the dashboard's, which would answer
+    // that preflight for the dashboard's origins only. `/v1/mcp` itself keeps the dashboard's.
+    let card = roll_mcp::card::routes(&access::api_url(&args), &args.web_url, Some(access.clone()));
+    let mut router = auth.cors(router).merge(card).layer(axum::middleware::from_fn(logs::access));
     if let Some(c) = &code {
         router = c.router(router);
     }

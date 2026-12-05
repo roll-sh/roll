@@ -2426,11 +2426,22 @@ policy. Give a client the base URL; it adds `/v0.1/servers` itself. "MCP servers
 What it never holds (decided 2026-12-04, the safest of each): a credential or a header to fill
 in, the upstream's own URL or origin (the remote is roll's gateway), an upstream the caller can't
 reach, and one that wasn't approved. An upstream is an entry only when it was reviewed and the
-caller is offered at least one of its pinned tools, prompts or resources, decided as
-`GET /v1/mcp/upstreams` and `/v1/mcp` decide it (not hidden, reached by the grant's rules and, for
-a person's token, their session; a person sees the deployment's `oauth` upstreams and their
-projects'). An upstream that's down stays listed: the registry reads what was reviewed, never the
-upstream.
+caller is allowed at least one of its pinned tools, prompts or resources outright: not hidden, and
+allowed by the grant's rules without asking anyone and, for a person's token, by their session
+too; a person sees the deployment's `oauth` upstreams and their projects'. An upstream that's down
+stays listed: the registry reads what was reviewed, never the upstream.
+
+**It never holds or asks** (decided 2026-12-05, safest): clients poll it, and an approval per poll
+is noise that teaches people to ignore approvals. Where a token's rules would ask about the read
+(`"read": "ask"` on `mcp`, or "ask for anything else"), the gate answers at once and keeps only the
+entries the rules allow outright, so a token whose rules only ask sees an empty registry, and an
+entry they ask about is the registry's 404. Its catalogue rows say so (`never_asks`, in
+`crates/roll-access/src/catalog.rs`): the gate turns the list's ask into a filtered answer, as it
+filters a person's session's lists; past a rule's quota the read is refused, an agent the policy
+makes ask (`agents_ask`) is refused, unusual use is told about without asking, and `/check` answers
+the same. The gateway counts what it lists the same way (`allows_tool`, beside `reaches_tool`, which
+still offers a tool a call would ask about on `/v1/mcp`), so `metadata.count`, the list and one
+entry by its name agree.
 
 It takes a token or a session like every other route: the catalogue decides it as a `read` of
 `mcp`'s list (rows for all three, each entry kept by `_meta`'s upstream id, a JSON pointer), and
@@ -2450,8 +2461,10 @@ carrying a read-only registry key, never an anonymous list.
 Its tests are in `crates/roll-mcp/tests/gateway.rs`: a token sees only the upstream its rule
 reaches, with roll's URL as the remote and no credential or upstream URL, the operator pages
 through both reviewed ones, and the remote's connection lists that upstream's tools alone; one
-never reviewed and one reviewed with nothing pinned aren't there; and an entry the caller can't
-reach is the registry's 404.
+never reviewed and one reviewed with nothing pinned aren't there; an entry the caller can't
+reach is the registry's 404; and a token whose rules ask is answered at once with only what they
+allow outright and makes no approval, while a person's session and their own token list the
+deployment's `oauth` upstreams and their projects' alike.
 
 ### As code
 
@@ -2966,7 +2979,10 @@ project, is theirs to make).
   learns before connecting, public and the same for everyone. Both documents below answer any
   origin (`Access-Control-Allow-Origin: *`, `GET`, `If-None-Match` allowed, `ETag` exposed, as the
   card's discovery rules require) with an `ETag` of their bytes and a 304 for a matching
-  `If-None-Match`; `/v1/mcp` itself never answers other origins.
+  `If-None-Match`; `/v1/mcp` itself never answers other origins. Their CORS is their own, a
+  browser's preflight too (`If-None-Match` isn't a simple header): rolld serves them outside the
+  dashboard's CORS layer, which answers its own origins only (`crates/rolld/src/main.rs`; tested
+  through rolld's router in `crates/rolld/tests/auth.rs`).
   - `GET /v1/mcp/server-card` (`application/mcp-server-card+json`, the location MCP reserves)
     holds roll's name (`sh.roll/roll`), version, title, description, icon and website, and one
     `streamable-http` remote: `/v1/mcp`, an optional `Authorization: Bearer` header (without one,

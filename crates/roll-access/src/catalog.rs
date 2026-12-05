@@ -153,6 +153,11 @@ pub struct Row {
     /// write itself with the caller's grant where it happens, never the gate: `/check` and the
     /// what-if name it (`also`, [`crate::decide::Also`]) and decide nothing by it.
     pub writes_too: Option<WritesToo>,
+    /// A list read that never holds or asks (the MCP registry, which clients poll): where the
+    /// grant's rules would ask about it, it answers only the items they allow outright, and
+    /// anything else that would ask (an agent's policy, a quota, unusual use) refuses or lets it
+    /// through instead. Clients don't make a person approve a poll.
+    pub never_asks: bool,
 }
 
 /// What a route writes as the caller in another product ([`Row::writes_too`]).
@@ -426,7 +431,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -515,6 +520,11 @@ impl Row {
     /// a rule limited to some indices matches it too.
     const fn filters_index(mut self) -> Row {
         self.filters_index = true;
+        self
+    }
+
+    const fn never_asks(mut self) -> Row {
+        self.never_asks = true;
         self
     }
     /// See [`Row::secret_key`].
@@ -1467,11 +1477,12 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/mcp/upstreams/{id}/resources/{resource}/curation", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     // The upstreams as a private MCP Registry (docs/mcp.md, "Private registry"): a read of the
     // upstreams' list, each entry kept by its upstream's id (`_meta`), and the gateway answers
-    // only the upstreams whose tools, prompts or resources the caller is offered. One entry by
-    // its name is the same list's: the gateway's 404 for one it doesn't reach.
-    row("GET", "/v1/mcp/registry/{api}/servers", "mcp", R, REGISTRY).filters_index(),
-    row("GET", "/v1/mcp/registry/{api}/servers/{name}/versions", "mcp", R, REGISTRY).filters_index(),
-    row("GET", "/v1/mcp/registry/{api}/servers/{name}/versions/{version}", "mcp", R, REGISTRY).filters_index(),
+    // only the upstreams with tools, prompts or resources the caller is allowed outright. One entry
+    // by its name is the same list's: the gateway's 404 for one it doesn't reach. Clients poll it,
+    // so it never asks: a rule that asks leaves its entries out.
+    row("GET", "/v1/mcp/registry/{api}/servers", "mcp", R, REGISTRY).filters_index().never_asks(),
+    row("GET", "/v1/mcp/registry/{api}/servers/{name}/versions", "mcp", R, REGISTRY).filters_index().never_asks(),
+    row("GET", "/v1/mcp/registry/{api}/servers/{name}/versions/{version}", "mcp", R, REGISTRY).filters_index().never_asks(),
     // rolld's own.
     row("GET", "/v1/info", "access", R, Tgt::AnyGrant),
     // ── workspace projects ──
