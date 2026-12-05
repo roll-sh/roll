@@ -174,7 +174,7 @@ describe("an owner's connected hosts", () => {
   it("brings a repository in from a connection that has none yet, under that owner and on no project", async () => {
     const u = user();
     const onMade = vi.fn();
-    const forgejo = connection({ id: "hc_9", kind: "gitea", base_url: "https://git.example.com", scheme: null });
+    const forgejo = connection({ id: "hc_9", kind: "gitea", base_url: "https://git.example.com", scheme: null, product: "forgejo" });
     api.hostConnections.mockResolvedValue({ connections: [forgejo] });
     api.hostRepos.mockResolvedValue({ repos: [hostRepo({ path: "acme/site", id: "7" }), hostRepo({ path: "acme/web", id: "8", connected_repo: "acme/web" })], next: null });
     api.repo.mockRejectedValue(new ApiError("not found", 404, { error: "not found" }));
@@ -183,6 +183,8 @@ describe("an owner's connected hosts", () => {
     render(<HostConnections owner="acme" onMade={onMade} />);
 
     expect(await screen.findByText("No repository yet.")).toBeInTheDocument();
+    // roll learned which product the server is: named as it is, not "Gitea or Forgejo".
+    expect(screen.getAllByText("Forgejo").length).toBeGreaterThan(0);
     await u.click(screen.getByRole("button", { name: /Bring in a repository/ }));
     await act(() => vi.advanceTimersByTimeAsync(0));
     expect(await screen.findByText("Connected as acme/web")).toBeInTheDocument();
