@@ -57,6 +57,14 @@ impl Engine {
     }
 
     async fn call(&self, method: Method, path: &str) -> anyhow::Result<Bytes> {
+        match self.call_or_missing(method, path).await? {
+            Some(b) => Ok(b),
+            None => bail!("docker {path}: 404"),
+        }
+    }
+
+    /// `None` for a 404.
+    async fn call_or_missing(&self, method: Method, path: &str) -> anyhow::Result<Option<Bytes>> {
         let run = async {
             let stream = UnixStream::connect(&self.socket).await.with_context(|| format!("connecting to {}", self.socket.display()))?;
             let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
@@ -65,10 +73,13 @@ impl Engine {
             let res = tx.send_request(req).await?;
             let status = res.status();
             let body = Limited::new(res.into_body(), ANSWER_MAX).collect().await.map_err(|e| anyhow::anyhow!("reading {path}: {e}"))?.to_bytes();
+            if status == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
             if !status.is_success() && status != StatusCode::NOT_MODIFIED {
                 bail!("docker {path}: {status} {}", String::from_utf8_lossy(&body).trim());
             }
-            Ok(body)
+            Ok(Some(body))
         };
         tokio::time::timeout(QUICK, run).await.map_err(|_| anyhow::anyhow!("docker didn't answer {path} within {} s", QUICK.as_secs()))?
     }
@@ -93,7 +104,8 @@ impl Engine {
         Ok(Container { running: c.state.running, pid: c.state.pid, execs: c.execs.unwrap_or_default() })
     }
 
-    pub async fn exec(&self, id: &str) -> anyhow::Result<Exec> {
+    /// `None` when Docker doesn't know it (any more).
+    pub async fn exec(&self, id: &str) -> anyhow::Result<Option<Exec>> {
         anyhow::ensure!(name_ok(id), "not an exec id: {id:?}");
         #[derive(Deserialize)]
         struct E {
@@ -110,8 +122,9 @@ impl Engine {
             #[serde(default)]
             arguments: Vec<String>,
         }
-        let e: E = serde_json::from_slice(&self.call(Method::GET, &format!("/exec/{id}/json")).await?)?;
-        Ok(Exec { running: e.running, pid: e.pid, entrypoint: e.process.entrypoint, arguments: e.process.arguments })
+        let Some(body) = self.call_or_missing(Method::GET, &format!("/exec/{id}/json")).await? else { return Ok(None) };
+        let e: E = serde_json::from_slice(&body)?;
+        Ok(Some(Exec { running: e.running, pid: e.pid, entrypoint: e.process.entrypoint, arguments: e.process.arguments }))
     }
 
     /// Every process in the container as (pid, parent's pid) on the host. Anything that isn't

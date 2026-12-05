@@ -170,6 +170,8 @@ struct Job {
 struct Runner {
     slots: HashMap<usize, Slot>,
     jobs: HashMap<usize, Job>,
+    /// Tokens of job execs the host has started whose jobs aren't recorded yet (syncing).
+    starting: HashSet<String>,
     /// Its own processes on the host: its init and the shell it keeps running.
     own: Vec<u32>,
 }
@@ -184,6 +186,9 @@ pub struct DockerRunners {
     dir: Option<PathBuf>,
     pids: u32,
     engine: Engine,
+    /// Per runner: held exclusively while it's frozen and looked at ([`DockerRunners::verify`]),
+    /// shared while an exec is being started in it (an exec can't start in a frozen container).
+    gates: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
 }
 
 /// The cache volume of a repo's runners of one stage.
@@ -311,7 +316,7 @@ impl DockerRunners {
     /// Runners on the local Docker daemon, checked through its socket.
     pub fn new(engine: Engine) -> DockerRunners {
         let dir = cli::home_dir().map(|h| h.join("code").join("runners"));
-        DockerRunners { runners: Mutex::default(), persisting: Mutex::new(()), tools: tokio::sync::OnceCell::new(), dir, pids: PIDS, engine }
+        DockerRunners { runners: Mutex::default(), persisting: Mutex::new(()), tools: tokio::sync::OnceCell::new(), dir, pids: PIDS, engine, gates: Mutex::default() }
     }
 
     /// Runners with this process limit (tests).
@@ -339,6 +344,17 @@ impl DockerRunners {
             })
             .await
             .map(|_| ())
+    }
+
+    fn gate(&self, runner: &str) -> Arc<tokio::sync::RwLock<()>> {
+        self.gates.lock().entry(runner.to_string()).or_default().clone()
+    }
+
+    /// [`exec_out`] with the runner's gate held shared: never while it's frozen.
+    async fn helper(&self, runner: &str, cmd: &[&str], max: usize, within: Duration) -> anyhow::Result<String> {
+        let gate = self.gate(runner);
+        let _open = gate.read().await;
+        exec_out(runner, cmd, max, within).await
     }
 
     fn slot(&self, runner: &str, slot: usize) -> Option<Slot> {
@@ -404,9 +420,13 @@ impl DockerRunners {
         let (own, live): (Vec<u32>, HashSet<String>) = {
             let rs = self.runners.lock();
             let r = rs.get(runner).context("a runner roll doesn't know")?;
-            (r.own.clone(), r.jobs.iter().filter(|(s, _)| Some(**s) != except).map(|(_, j)| j.token.clone()).collect())
+            let jobs = r.jobs.iter().filter(|(s, _)| Some(**s) != except).map(|(_, j)| j.token.clone());
+            (r.own.clone(), jobs.chain(r.starting.iter().cloned()).collect())
         };
         anyhow::ensure!(own.len() == 2, "the runner's own processes aren't known");
+        // One look at a time, and no exec starting while it's frozen.
+        let gate = self.gate(runner);
+        let _frozen = gate.write().await;
         self.engine.pause(runner).await?;
         let read = async {
             let c = self.engine.container(runner).await?;
@@ -414,7 +434,9 @@ impl DockerRunners {
             let mut roots = HashSet::new();
             let mut ended_running = false;
             for id in &c.execs {
-                let e = self.engine.exec(id).await?;
+                // Gone since the container listed it: it isn't running (whatever of it were left
+                // would be in the listing, unaccounted for).
+                let Some(e) = self.engine.exec(id).await? else { continue };
                 if !e.running {
                     continue;
                 }
@@ -448,8 +470,23 @@ impl DockerRunners {
     /// One exec: a new stamp, a scan of the slot, the host's answers, the sync, the job.
     /// `Ok(Err)`: the sync was refused before the job started (something on disk isn't what it
     /// should be).
-    async fn launch(&self, runner: &str, slot: usize, tree: &Tree<'_>, job: &PoolJob, fresh: bool) -> anyhow::Result<Result<(Started, Slot, Job), String>> {
-        let known = if fresh { Some(Slot::Empty) } else { self.slot(runner, slot) };
+    async fn launch(&self, runner: &str, slot: usize, tree: &Tree<'_>, job: &PoolJob, known: Option<Slot>) -> anyhow::Result<Result<(Started, Slot, Job), String>> {
+        let token = cli::random_suffix();
+        // Live from the moment its exec is asked for: its processes are accounted for while it
+        // syncs, before its job is recorded.
+        self.runners.lock().entry(runner.to_string()).or_default().starting.insert(token.clone());
+        let launched = self.launch_as(runner, slot, tree, job, known, &token).await;
+        // From starting to recorded in one step: never neither.
+        if let Some(r) = self.runners.lock().get_mut(runner) {
+            if let Ok(Ok((_, _, j))) = &launched {
+                r.jobs.insert(slot, j.clone());
+            }
+            r.starting.remove(&token);
+        }
+        launched
+    }
+
+    async fn launch_as(&self, runner: &str, slot: usize, tree: &Tree<'_>, job: &PoolJob, known: Option<Slot>, token: &str) -> anyhow::Result<Result<(Started, Slot, Job), String>> {
         let (mode, stamp, from, prunes) = match &known {
             Some(Slot::Empty) => ("fresh", String::new(), None, Prunes::default()),
             Some(Slot::Known { cs, stamp, prunes }) => match cs.parse::<ChangesetId>() {
@@ -459,14 +496,18 @@ impl DockerRunners {
             },
             None => ("all", String::new(), None, Prunes::default()),
         };
-        let token = cli::random_suffix();
+        let token = token.to_string();
         let slot_s = slot.to_string();
         let script = script(RUN);
         let mut cmd: Vec<String> = [INIT, "-s", "--", BUSYBOX, "sh", "-c", &script, "roll", &slot_s, mode, &job.run, &token].iter().map(|s| s.to_string()).collect();
         cmd.extend(prunes.find_args());
         let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
+        // Held until the exec says where it runs: it has started by then.
+        let gate = self.gate(runner);
+        let starting = gate.read().await;
         let (mut child, env_file) = exec(runner, &job.env, true, &argv)?;
-        let mut stdin = child.stdin.take().expect("piped");
+        // Closed (dropped) once the tar is written: busybox's tar reads to the end of its input.
+        let mut stdin = Some(child.stdin.take().expect("piped"));
         let mut out = BufReader::new(child.stdout.take().expect("piped"));
         let stderr = child.stderr.take().expect("piped");
         let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(64);
@@ -482,6 +523,7 @@ impl DockerRunners {
         let synced = tokio::time::timeout(SYNC_TIMEOUT, async {
             // Where the job runs, and the new stamp.
             let first = read_line(&mut out, 4096).await?;
+            drop(starting);
             let Some((pid, start)) = first.strip_prefix("pid ").and_then(|r| r.split_once(' ')).and_then(|(p, s)| Some((p.parse::<u32>().ok()?, s.to_string()))) else {
                 return Ok(Err(first));
             };
@@ -503,9 +545,10 @@ impl DockerRunners {
             if hl.len() > LIST_MAX {
                 return Ok(Err("too much to compare".into()));
             }
-            stdin.write_all(&answer(&format!("hash {}", hl.len()))).await?;
-            stdin.write_all(&hl).await?;
-            stdin.flush().await?;
+            let w = stdin.as_mut().expect("open until the tar is written");
+            w.write_all(&answer(&format!("hash {}", hl.len()))).await?;
+            w.write_all(&hl).await?;
+            w.flush().await?;
             let mut same = HashSet::new();
             for (p, want, exec_bit) in &candidates {
                 let got = read_line(&mut out, 64).await?;
@@ -556,11 +599,12 @@ impl DockerRunners {
             let what = if emptied { "fresh" } else { "apply" };
             let mut files = 0;
             let wrote: anyhow::Result<()> = async {
-                stdin.write_all(&answer(&format!("{what} {} {} {}", chk.len(), rm.len(), u8::from(has_tar)))).await?;
-                stdin.write_all(&chk).await?;
-                stdin.write_all(&rm).await?;
+                let mut w = stdin.take().expect("open until the tar is written");
+                w.write_all(&answer(&format!("{what} {} {} {}", chk.len(), rm.len(), u8::from(has_tar)))).await?;
+                w.write_all(&chk).await?;
+                w.write_all(&rm).await?;
                 if has_tar {
-                    let mut t = TarOut::new(&mut stdin);
+                    let mut t = TarOut::new(&mut w);
                     match &plan.write {
                         Writes::Paths(p) => t.paths(tree, p).await?,
                         Writes::Tree => t.tree(checkout.as_ref().expect("a work tree").path()).await?,
@@ -569,7 +613,7 @@ impl DockerRunners {
                     files = t.files;
                     t.finish().await?;
                 }
-                stdin.shutdown().await?;
+                w.flush().await?;
                 Ok(())
             }
             .await;
@@ -599,7 +643,13 @@ impl DockerRunners {
         .await;
         let (plan, files, new_stamp, j) = match synced {
             Ok(Ok(Ok(v))) => v,
-            Ok(Ok(Err(line))) => return Ok(Err(refused(&mut child, line))),
+            Ok(Ok(Err(line))) => {
+                // The runner refused before any job started and ends the exec itself: it's
+                // waited for, so it's never seen running once its token isn't live any more.
+                drop(stdin);
+                let _ = tokio::time::timeout(Duration::from_secs(30), child.wait()).await;
+                return Ok(Err(refused(&mut child, line)));
+            }
             Ok(Err(e)) => {
                 let _ = child.start_kill();
                 return Err(e);
@@ -609,7 +659,6 @@ impl DockerRunners {
                 bail!("its sync took over {} s", SYNC_TIMEOUT.as_secs());
             }
         };
-        drop(stdin);
         started_flag.store(true, Ordering::SeqCst);
         let synced = plan.synced(files);
         let marker = format!("roll-job-end-{token} ");
@@ -751,6 +800,7 @@ impl Backend for DockerRunners {
     async fn remove(&self, name: &str) {
         cli::remove(name).await;
         self.runners.lock().remove(name);
+        self.gates.lock().remove(name);
         self.persist(name, false);
     }
 
@@ -793,29 +843,30 @@ impl Backend for DockerRunners {
         if self.runners.lock().get(runner).is_some_and(|r| r.jobs.contains_key(&slot)) {
             bail!("a job is still recorded in this slot");
         }
-        // Unknown until the sync says otherwise.
+        // What the host knows of the slot decides the sync; it's unknown until the sync says
+        // otherwise.
+        let known = self.slot(runner, slot);
         self.set_slot(runner, slot, None);
-        let (started, known, j) = match self.launch(runner, slot, tree, job, false).await? {
+        let (started, known, _job) = match self.launch(runner, slot, tree, job, known).await? {
             Ok(s) => s,
             Err(why) => {
                 // Something on disk wasn't what it should be; refused before any job started:
                 // the slot copied fresh, by a second exec that's the only one to start the job.
                 tracing::debug!(runner, slot, why, "a runner's sync was refused; copying the slot fresh");
-                match self.launch(runner, slot, tree, job, true).await? {
+                match self.launch(runner, slot, tree, job, Some(Slot::Empty)).await? {
                     Ok(s) => s,
                     Err(why) => bail!("its tree couldn't be written: {why}"),
                 }
             }
         };
         self.set_slot(runner, slot, Some(known));
-        self.runners.lock().entry(runner.to_string()).or_default().jobs.insert(slot, j);
         Ok(started)
     }
 
     async fn stop(&self, runner: &str, slot: usize) -> bool {
         let Some(j) = self.runners.lock().get(runner).and_then(|r| r.jobs.get(&slot).cloned()) else { return false };
         let (pid, script) = (j.pid.to_string(), script(STOP));
-        exec_out(runner, &[BUSYBOX, "sh", "-c", &script, "stop", &pid, &j.start], 4096, Duration::from_secs(60)).await.is_ok_and(|o| o.lines().any(|l| l == "ended"))
+        self.helper(runner, &[BUSYBOX, "sh", "-c", &script, "stop", &pid, &j.start], 4096, Duration::from_secs(60)).await.is_ok_and(|o| o.lines().any(|l| l == "ended"))
     }
 
     async fn release(&self, runner: &str, slot: usize) -> After {
@@ -836,7 +887,7 @@ impl Backend for DockerRunners {
                 return After { limit: None, gone, stray: !gone };
             }
         };
-        let now = exec_out(runner, &[BUSYBOX, "sh", "-c", &script("events")], 4096, Duration::from_secs(60)).await.ok().and_then(|o| o.lines().find_map(parse_events));
+        let now = self.helper(runner, &[BUSYBOX, "sh", "-c", &script("events")], 4096, Duration::from_secs(60)).await.ok().and_then(|o| o.lines().find_map(parse_events));
         let limit = match (job.and_then(|j| j.events), now) {
             (Some((oom0, pids0)), Some((oom1, pids1))) => Some(oom1 > oom0 || pids1 > pids0),
             _ => None,
@@ -846,7 +897,7 @@ impl Backend for DockerRunners {
 
     async fn usage(&self, runner: &str) -> Option<Usage> {
         let s = "cd /workspace 2>/dev/null && for d in [0-9]*; do [ -d \"$d\" ] && /roll/tools/busybox du -sk \"$d\"; done; /roll/tools/busybox du -sk /roll-cache";
-        let out = exec_out(runner, &[BUSYBOX, "sh", "-c", s], 1 << 20, Duration::from_secs(300)).await.ok()?;
+        let out = self.helper(runner, &[BUSYBOX, "sh", "-c", s], 1 << 20, Duration::from_secs(300)).await.ok()?;
         let mut u = Usage::default();
         for l in out.lines() {
             let Some((kb, path)) = l.split_once(char::is_whitespace) else { continue };
@@ -865,13 +916,13 @@ impl Backend for DockerRunners {
 
     async fn evict(&self, runner: &str, slot: usize) {
         let d = format!("/workspace/{slot}");
-        let _ = exec_out(runner, &[BUSYBOX, "rm", "-rf", &d], 4096, Duration::from_secs(300)).await;
+        let _ = self.helper(runner, &[BUSYBOX, "rm", "-rf", &d], 4096, Duration::from_secs(300)).await;
         self.set_slot(runner, slot, Some(Slot::Empty));
     }
 
     async fn clear_cache(&self, runner: &str) {
         let s = "/roll/tools/busybox find /roll-cache -mindepth 1 -maxdepth 1 -exec /roll/tools/busybox rm -rf {} +";
-        let _ = exec_out(runner, &[BUSYBOX, "sh", "-c", s], 4096, Duration::from_secs(300)).await;
+        let _ = self.helper(runner, &[BUSYBOX, "sh", "-c", s], 4096, Duration::from_secs(300)).await;
     }
 
     async fn drop_cache(&self, repo: &str, stage: Option<Stage>) {
