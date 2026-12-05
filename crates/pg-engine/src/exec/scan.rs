@@ -1671,9 +1671,11 @@ impl Node for Reordered {
 struct IosEntries {
     entries: Vec<(crate::catalog::heapsim::Tid, bool)>,
     at: std::collections::HashMap<crate::catalog::heapsim::Tid, usize>,
-    next: usize,
-    /// The rows the scan returned (`upto_row`).
-    rows: u64,
+    /// The next entry not passed, and the rows the scan returned (`upto_row`). (u32s: a
+    /// modelled index's entries, far below 4G; `ScanNode` holds this inline, at its size
+    /// before `rows`.)
+    next: u32,
+    rows: u32,
 }
 
 impl IosEntries {
@@ -1682,6 +1684,7 @@ impl IosEntries {
         for (i, (t, _)) in entries.iter().enumerate() {
             at.entry(*t).or_insert(i);
         }
+        debug_assert!(u32::try_from(entries.len()).is_ok(), "a modelled index's entries");
         IosEntries { entries, at, next: 0, rows: 0 }
     }
 
@@ -1691,11 +1694,11 @@ impl IosEntries {
         self.rows += 1;
         let root = super::sizing::row_roots(t, &[key.to_vec()], ctx)?.into_iter().next()??;
         let i = *self.at.get(&root)?;
-        if i < self.next {
+        if i < self.next as usize {
             return Some(0);
         }
-        let n = self.entries[self.next..=i].iter().filter(|(_, f)| *f).count() as u64;
-        self.next = i + 1;
+        let n = self.entries[self.next as usize..=i].iter().filter(|(_, f)| *f).count() as u64;
+        self.next = (i + 1) as u32;
         Some(n)
     }
 
@@ -1703,13 +1706,13 @@ impl IosEntries {
     /// which PostgreSQL's index scan returns too (idx_tup_read) before kill_prior_tuple marks
     /// them (`index_scanned` marks them as it lists them: a scan after this one reads none).
     fn read_past_rows(&self) -> u64 {
-        (self.next.min(self.entries.len()) as u64).saturating_sub(self.rows)
+        ((self.next as usize).min(self.entries.len()) as u64).saturating_sub(self.rows as u64)
     }
 
     /// The heap fetches of the entries not passed yet.
     fn rest(&mut self) -> u64 {
-        let n = self.entries[self.next.min(self.entries.len())..].iter().filter(|(_, f)| *f).count();
-        self.next = self.entries.len();
+        let n = self.entries[(self.next as usize).min(self.entries.len())..].iter().filter(|(_, f)| *f).count();
+        self.next = self.entries.len() as u32;
         n as u64
     }
 }
