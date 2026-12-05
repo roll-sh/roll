@@ -186,6 +186,19 @@ impl Built {
     }
 
     fn keyed(rows: Vec<Row>, keys: Keys, table: super::pghash::JoinTable, merge: bool) -> Built {
+        // (One integer a row, every one different, a primary key's: each row is its key's one
+        // candidate, so the map's ranges are the rows' places and nothing is grouped. Found
+        // out by the insertions themselves; the first key seen twice ends the try and the
+        // general way starts over.)
+        if let Keys::Ints(ints) = &keys {
+            let mut m: super::fasthash::HashMap<i64, Span> = Default::default();
+            m.reserve(ints.len());
+            if ints.iter().enumerate().all(|(i, &x)| m.insert(x, (i as u32, 1)).is_none()) {
+                let filter = Some(KeyFilter::new(ints.iter().copied(), ints.len()));
+                let cands = (0..ints.len() as u32).collect();
+                return Built { rows, map: KeyMap::Int(m), filter, cands, table, cols: None };
+            }
+        }
         // (Each key's group, the groups' sizes, then each group's rows put in its range of
         // `cands` in chain order (a merge join's: row order); the map's values made the
         // ranges at the end. No vector per key.)

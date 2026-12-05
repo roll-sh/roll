@@ -47,6 +47,14 @@ SELECT d.id, d.name, d.note, d.extra, f.v FROM a362_fact f JOIN a362_dim d ON f.
 -- each joined row's strings: a column of few values (name), of many (a), a default (note)
 SELECT count(*), md5(string_agg(d.id || '=' || d.name || '/' || coalesce(d.a, '-') || '/' || d.note, ',' ORDER BY f.v)) FROM a362_fact f JOIN a362_dim d ON f.k = d.id;
 SELECT d.name, count(*), min(d.id), max(d.id) FROM a362_fact f JOIN a362_dim d ON f.k = d.id WHERE d.name LIKE 'name 9%' OR d.name LIKE 'na_ve%' GROUP BY d.name ORDER BY d.name;
+-- the build side's scan in the statistics: every row read once (not seq_scan: PostgreSQL
+-- counts a parallel scan once a participant, the engine once; HANDOFF, "pg_stat")
+SELECT pg_stat_force_next_flush();
+CREATE TEMP TABLE a362_before AS SELECT seq_tup_read FROM pg_stat_user_tables WHERE relname = 'a362_dim';
+SELECT count(*), sum(d.d) FROM a362_fact f JOIN a362_dim d ON f.k = d.id;
+SELECT pg_stat_force_next_flush();
+SELECT s.seq_tup_read - b.seq_tup_read AS read FROM pg_stat_user_tables s, a362_before b WHERE s.relname = 'a362_dim';
+DROP TABLE a362_before;
 SET work_mem = '64kB';
 SELECT count(*), sum(length(d.name)), sum(d.extra), max(d.note) FROM a362_fact f JOIN a362_dim d ON f.k = d.id;
 SELECT count(*), count(d.id), count(f.k), sum(d.d) FROM a362_fact f FULL JOIN a362_dim d ON f.k = d.id;

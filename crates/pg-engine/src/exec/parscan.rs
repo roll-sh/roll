@@ -2446,22 +2446,34 @@ impl Decode {
     }
 
     /// The row of `cols` alone (`Decode::proj`): the columns listed and no other, a column the
-    /// row was stored without as its `missing` value (they follow the stored ones). With
-    /// `strings`, a string a worker's rows repeat is shared, not made again (`Strings`).
-    fn row_proj(&self, cols: &[u32], bytes: &[u8], strings: Option<&mut Strings>) -> Result<Row> {
+    /// row was stored without as its `missing` value (they follow the stored ones).
+    fn row_proj(&self, cols: &[u32], bytes: &[u8]) -> Result<Row> {
         let data = match super::scan::row_data_fast(bytes) {
             Some(d) => d,
             None => super::scan::row_data(bytes)?,
         };
         let mut row = Vec::with_capacity(cols.len() + self.extra.len());
-        match strings {
-            Some(s) => crate::storage::row::decode_cols_with(data, cols, &mut row, |place, b| s.get(place, b))?,
-            None => crate::storage::row::decode_cols(data, cols, &mut row)?,
-        };
+        crate::storage::row::decode_cols(data, cols, &mut row)?;
         for &c in &cols[row.len()..] {
             row.push(self.missing.get(c as usize).cloned().flatten().unwrap_or(Value::Null));
         }
         Ok(row)
+    }
+
+    /// `row_proj`'s values pushed to `out` (a batch's rows one after another,
+    /// `run_rows_proj`), a string a worker's rows repeat shared, not made again (`Strings`).
+    /// On an error `out` may hold some of the row's values: the caller cuts it back.
+    fn proj_into(&self, cols: &[u32], bytes: &[u8], strings: &mut Strings, out: &mut Vec<Value>) -> Result<()> {
+        let data = match super::scan::row_data_fast(bytes) {
+            Some(d) => d,
+            None => super::scan::row_data(bytes)?,
+        };
+        let at = out.len();
+        crate::storage::row::decode_cols_with(data, cols, out, |place, b| strings.get(place, b))?;
+        for &c in &cols[out.len() - at..] {
+            out.push(self.missing.get(c as usize).cloned().flatten().unwrap_or(Value::Null));
+        }
+        Ok(())
     }
 
     /// The row with the columns `need` marks decoded (None: all).
@@ -2483,7 +2495,7 @@ impl Decode {
             return Ok(row);
         }
         if let Some(cols) = &self.proj {
-            return self.row_proj(cols, bytes, None);
+            return self.row_proj(cols, bytes);
         }
         // (The header's numbers stepped over, not read: nothing here reads them.)
         let data = match super::scan::row_data_fast(bytes) {
@@ -2678,7 +2690,7 @@ pub(super) struct LazyBuf {
     spare: usize,
     /// The worker's reader of the rows' out-of-line values (`Decode::toast`).
     reader: std::cell::RefCell<Option<crate::txn::toast::Reader>>,
-    /// The strings shared among the rows made of some columns alone (`Decode::row_proj`).
+    /// The strings shared among the rows made of some columns alone (`Decode::proj_into`).
     strings: Strings,
 }
 
@@ -2875,6 +2887,9 @@ pub enum Piece {
 
 enum Msg {
     Rows(Vec<Item>),
+    /// Rows of one width, their values one after another (`run_rows_proj`): the values, the
+    /// width, and the rows read besides them.
+    Flat(Vec<Value>, u32, u32),
     Seg(super::partial::Seg),
     Err(Error),
     /// The chunk's end, after this many dropped rows.
@@ -3095,12 +3110,102 @@ fn run_rows<'d>(
     lazy: &mut LazyBuf,
     held: Option<&mut Option<super::partial::Partials<'d>>>,
 ) -> bool {
+    // (Rows of some columns alone, each value computed one of them: their own loop.)
+    if let Some(cols) = &d.proj
+        && scan.lazy.is_none()
+        && let Some(keys) = proj_keys(d, cols.len())
+    {
+        return run_rows_proj(scan, out, d, cols, &keys, stopped, lazy);
+    }
     // (Storage format 5: a filtered scan of column blocks whose rows the filter is done with in
     // place has its own instance, the rows the batch filter passed decoded from the columns.)
     match scan.lazy.is_some() && d.spec.is_none() && cols_passed_fit(d) {
         true => run_rows_passed(scan, out, d, stopped, scratch, lazy),
         false => run_rows_in::<false>(scan, out, d, stopped, scratch, lazy, held),
     }
+}
+
+/// The places, in a row of `Decode::proj`'s `width` columns, of the values the scan computes
+/// over it, when each is one of the row's columns (None: some value is not; `ScanNode::projects`
+/// gives a scan the columns only where every one is).
+fn proj_keys(d: &Decode, width: usize) -> Option<Vec<usize>> {
+    d.extra
+        .iter()
+        .map(|k| match k {
+            K::Col(i) if *i < width => Some(*i),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `run_rows` of a scan that makes its rows of some columns alone (`Decode::proj`: a hash
+/// join's inner rows, no filter, no stage): the rows' values go one after another into one
+/// buffer a batch (`Msg::Flat`), each row its `cols` and then the values at `keys`. No
+/// vector is made a row here: the thread that takes the batch makes them (`rows_of`), and
+/// frees them, where a row made here was freed across threads when the join's table was
+/// dropped. A string a column repeats is shared (`Strings`).
+#[inline(never)]
+fn run_rows_proj(scan: &mut Reader<'_>, out: Sender<Msg>, d: &Decode, cols: &[u32], keys: &[usize], stopped: &dyn Fn() -> bool, lazy: &mut LazyBuf) -> bool {
+    let width = cols.len() + keys.len();
+    let mut flat: Vec<Value> = Vec::with_capacity(BATCH * width);
+    // (Rows in `flat`, and rows read besides them since the last batch sent.)
+    let (mut rows, mut over, mut n, mut err) = (0usize, 0u32, 0u32, None);
+    let fill_passed = scan.passed();
+    let mask = d.need.as_ref();
+    while let Some(r) = scan.next_row() {
+        n = n.wrapping_add(1);
+        if n % 1024 == 1023 && stopped() {
+            return false;
+        }
+        over += fill_passed.take() as u32;
+        let at = flat.len();
+        let made = r.and_then(|(key, bytes)| match lazy.splice(key, bytes, mask.map(|m| &m[..])) {
+            Ok(b) => d.proj_into(cols, &b, &mut lazy.strings, &mut flat),
+            Err(e) => Err(e),
+        });
+        if let Err(e) = made {
+            flat.truncate(at);
+            err = Some(e);
+            break;
+        }
+        for &k in keys {
+            let v = flat[at + k].clone();
+            flat.push(v);
+        }
+        rows += 1;
+        if rows >= BATCH {
+            let full = std::mem::replace(&mut flat, Vec::with_capacity(BATCH * width));
+            if out.send(Msg::Flat(full, width as u32, std::mem::take(&mut over))).is_err() {
+                return false;
+            }
+            rows = 0;
+        }
+    }
+    if rows > 0 && out.send(Msg::Flat(flat, width as u32, std::mem::take(&mut over))).is_err() {
+        return false;
+    }
+    scan.credit_all();
+    over += fill_passed.take() as u32;
+    let _ = out.send(match err {
+        Some(e) => Msg::Err(e),
+        None => Msg::Done(over, 0),
+    });
+    true
+}
+
+/// The rows of a `Msg::Flat` as `next_piece` hands rows out: each a vector of `width` values
+/// made here, read (`Item`'s last field) once, the first with the rows read besides.
+fn rows_of(vals: Vec<Value>, width: usize, over: u32) -> Vec<Item> {
+    let n = vals.len() / width.max(1);
+    let mut out = Vec::with_capacity(n);
+    let mut vals = vals.into_iter();
+    let mut read = 1 + over;
+    for _ in 0..n {
+        let mut row = Vec::with_capacity(width);
+        row.extend(vals.by_ref().take(width));
+        out.push((row, 0, true, std::mem::replace(&mut read, 1)));
+    }
+    out
 }
 
 /// Whether `run_rows_in::<true>` takes a scan's rows: a filter with nothing computed over the
@@ -3264,12 +3369,7 @@ fn run_rows_in<'d, const C: bool>(
                     }
                     _ => {
                         let mask = d.need_raw.as_ref().or(d.need.as_ref());
-                        let made = match (&d.proj, lazy.splice(key, bytes, mask.map(|m| &m[..]))) {
-                            (None, Ok(b)) => d.row_with(key, &b, mask),
-                            // (Rows of some columns alone: their repeated strings shared.)
-                            (Some(cols), Ok(b)) => d.row_proj(cols, &b, Some(&mut lazy.strings)),
-                            (_, Err(e)) => Err(e),
-                        };
+                        let made = lazy.splice(key, bytes, mask.map(|m| &m[..])).and_then(|b| d.row_with(key, &b, mask));
                         let row = match made {
                             Ok(row) => row,
                             Err(e) => {
@@ -4028,6 +4128,7 @@ impl ParScan {
             };
             match rx.recv() {
                 Ok(Msg::Rows(rows)) => self.batch = rows.into_iter(),
+                Ok(Msg::Flat(vals, width, over)) => self.batch = rows_of(vals, width as usize, over).into_iter(),
                 Ok(Msg::Seg(Seg::Part(p))) => return Ok(Some(Piece::Part(p))),
                 Ok(Msg::Seg(Seg::Rows(rows))) => self.seg = rows.into_iter(),
                 Ok(Msg::Err(e)) => {
