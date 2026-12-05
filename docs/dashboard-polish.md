@@ -528,14 +528,9 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The by-hand half of the 2026-12-05 review** (the scans are clean, #1909): code hosting's
-   "connect any git host" Remote pane (c17bf88ee5: GitLab, Bitbucket, Gitea/Forgejo, Azure DevOps)
-   and secrets' change requests that mail their approvers and expire (`approval_ttl_days`,
-   d660454bb7), each driven as a person uses it at 390 and 1440 px, against GitHub's and Vercel's
-   equivalents.
-2. **The next sweep and axe pass** once more threads land: `review-1203/sweep.mjs`, `a11y.mjs` in
+1. **The next sweep and axe pass** once more threads land: `review-1203/sweep.mjs`, `a11y.mjs` in
    both schemes, then by hand what they changed.
-3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+2. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
    the three marks shown are 5 of it, and the file is generated). Measure with `tools/srctop.cjs`
@@ -571,6 +566,12 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   asks "Replace and move" now, tested. A folder whose keys are all in folders below said
   "Staging has no secrets yet" beside a tab saying 4; it names the folders. On a phone a change
   request hid a set value's dots, so "after" read nearly empty beside "now not set".
+- By hand after the 06:00 sweep: code hosting's connections, on a real Forgejo 11 on loopback
+  (`ROLL_CODE_HOSTS_ALLOW_PRIVATE=1`, `review-1205/hosts.mjs`): connecting works, the token never
+  shows again, and a home without `ROLL_SECRET_KEY` is told so. A dead end after connecting (no way
+  to bring a repository in from the owner page), Forgejo named "Gitea" and the bare `hc_` id went
+  to the hosts thread. Secrets' expiring approvals: "An approval counts for 7 days" stood on every
+  open request, approved or not; it shows once a request has an approval that could run out.
 - The sweep and axe again on 2026-12-05 06:00 (after the git-host Remote pane, secrets' approver
   mail and MCP's search mode landed): a stream's HTTP endpoint was cut on a phone with no way to
   read it whole, and so were about 30 more `<code>` values across the app (ids, commands, URLs);
