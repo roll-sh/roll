@@ -2,7 +2,7 @@ import { ArrowLeft, Check, ChevronRight, ExternalLink, Link2, Lock, Plus, Search
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { walkArrows } from "@/components/ui";
 import { codeApi, validOwnerName, validRepoName, type GithubRepo, type HostConnection, type HostKind, type Owner, type Repo } from "@/lib/code-api";
-import { connectionName, connectionWhere, HOST_ORDER, HOSTS, hostName } from "@/lib/hosts";
+import { connectionName, HOST_ORDER, HOSTS, hostName, remoteHost } from "@/lib/hosts";
 import { pickKey, type RepoPick } from "@/lib/project-repos";
 import { resourceKey } from "@/lib/workspace-resources";
 import { useWorkspace } from "@/lib/workspace-store";
@@ -232,7 +232,7 @@ export function RepoPicker({
               : flow.at === "host"
                 ? `Connect ${HOSTS[flow.kind].name}`
                 : flow.at === "repos"
-                  ? `${hostName(flow.connection.kind)} · ${connectionWhere(flow.connection)}`
+                  ? connectionName(flow.connection)
                   : "Any git remote"}
           </span>
         </div>
@@ -341,7 +341,7 @@ export function RepoPicker({
               key={r.id}
               mark={<RepoMark host={r.source} />}
               title={r.full_name}
-              sub={`${r.default_branch} · ${r.source === "native" ? r.visibility : `mirrors ${hostName(r.source)}`}`}
+              sub={`${r.default_branch} · ${r.source === "native" ? r.visibility : `mirrors ${r.remote ? remoteHost(r.remote) : hostName(r.source)}`}`}
               done={has(pick)}
               onClick={() => onPick(pick)}
             />

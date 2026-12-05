@@ -6,7 +6,7 @@ import type { WorkspaceProject } from "@/lib/workspace-api";
 import { freeSpot, KIND_LABEL, resourceKey, suggestName, type ResourceView } from "@/lib/workspace-resources";
 import { PlaceError, refreshInventory, useWorkspace, workspace } from "@/lib/workspace-store";
 import { ImportPane } from "./import";
-import { LINKABLE } from "./variables";
+import { LINKABLE } from "@/lib/linkable";
 import { CopyField, Head, Label, Rows } from "../workspace/inspector";
 import { KindTile } from "../workspace/kind";
 import { FolderDeploy } from "./folder-deploy";

@@ -26,6 +26,10 @@ inputs:
     description: The folder (default /).
     required: false
     default: /
+  insecure-http:
+    description: Allow a plain http:// api-url on another machine (the job's tokens cross the network in the clear), as ROLL_INSECURE_HTTP=1 does. Without it, only https:// or loopback.
+    required: false
+    default: "false"
   audience:
     description: The OIDC token's audience (default the API's URL, as the identity expects).
     required: false

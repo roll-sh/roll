@@ -574,7 +574,10 @@ export type TransitKey = { id: string; name: string; latest_version: number; min
 /** A project's certificate authority: what it signs for, and its certificate (PEM) for clients to trust. */
 /** A certificate a CA signed for a CSR (`POST …/cas/{id}/sign`): the device keeps its key. */
 /** A certificate a CA signed and that hasn't expired (`GET …/cas/{id}/certificates`). */
-export type CaCertificate = { serial: string; names: string[]; source: "csr" | "link" | "acme"; not_after: number; issued_at: number; issued_by: string; revoked_at?: number };
+/** RFC 5280's reasons a project's CA takes on `…/cas/{id}/revoke` (the CRL's `reasonCode`, OCSP's `revocationReason`). */
+export type CaRevokeReason = "keyCompromise" | "caCompromise" | "affiliationChanged" | "superseded" | "cessationOfOperation";
+/** `reason`: why it was revoked, when one was given (ACME's revocations may give RFC 5280's other codes too). */
+export type CaCertificate = { serial: string; names: string[]; source: "csr" | "link" | "acme"; not_after: number; issued_at: number; issued_by: string; revoked_at?: number; reason?: string };
 /** `ca_chain`: the CA's certificate and, for an intermediate, every one above it up to the root (PEM). */
 export type SignedCertificate = { certificate: string; ca: string; ca_chain: string; serial: string; names: string[]; not_after: number };
 /**

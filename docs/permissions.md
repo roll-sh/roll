@@ -1515,7 +1515,9 @@ type Approval = {
   unless the policy asks for someone else ("Two-person approvals"). A grant never approves its own request, not even with `admin` on
   `access`.
 - A product's second pair of eyes is a person's too: a catalogue row marked `session_only` (roll
-  secrets' change-request review) is decided only from a person's signed-in session. Every token
+  secrets' change-request review, an environment's protection and approvers, a folder's policy) is
+  decided only from a person's signed-in session. roll secrets asks the same of applying or rolling
+  back without approval (`bypass`, a body field, so it decides it itself). Every token
   (their own, `roll login`'s `rlo_…`, an agent's, a workload's) gets 403 `needs_session` with the
   dashboard page to do it in (`url`, which `roll` prints); the operator's token is unchanged. A call
   through roll's MCP server is refused too, even on the person's own session: an agent would be
@@ -1823,7 +1825,8 @@ not a second system:
   for a group the project gives a role, or one the admin naming it is in (D11's rule).
 - **It does the work, never decides for others (D16).** Rows marked standing in the catalogue
   (a change request's review, planting decoys, previews' accepts and `approve`, the elevation
-  policy) are decided by the person's standing rules alone; roll secrets' bypass, `role:`
+  policy, an environment's protection and approvers, a folder's policy) are decided by the
+  person's standing rules alone; roll secrets' bypass, `role:`
   approvers and decoys ask `Grants::try_standing`; members, invites and groups are workspace rules,
   which an elevation never has.
 - `GET /v1/access/elevations?project=&state=&mine=1` (their own, plus what they may decide; the

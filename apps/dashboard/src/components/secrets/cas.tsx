@@ -1,8 +1,8 @@
 import { Check, Copy, FileSignature, ListChecks, Plus, ShieldCheck, Trash2, Workflow } from "lucide-react";
 import { useState } from "react";
-import type { AcmeBinding, Ca, NewAcmeKey, SignedCertificate } from "@/lib/secrets-api";
+import type { AcmeBinding, Ca, CaRevokeReason, NewAcmeKey, SignedCertificate } from "@/lib/secrets-api";
 import { useSecrets } from "./secrets-page";
-import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Section, textareaField, useLoad } from "./ui";
+import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Section, sized, textareaField, useLoad } from "./ui";
 import { copySecret, copyText } from "@/lib/clipboard";
 
 const DOMAIN = /^(?!-)[a-z0-9-]{1,63}(\.(?!-)[a-z0-9-]{1,63})*$/;
@@ -237,15 +237,27 @@ function SignCsr({ ca }: { ca: Ca }) {
   );
 }
 
-/** What a CA signed that hasn't expired; revoking one puts it on the CA's CRL. */
+/** RFC 5280's reasons, as the Revoke confirm offers them; none: the CRL and OCSP carry no reason. */
+const REASONS: { value: CaRevokeReason; label: string }[] = [
+  { value: "keyCompromise", label: "Key compromised" },
+  { value: "affiliationChanged", label: "Affiliation changed" },
+  { value: "superseded", label: "Superseded" },
+  { value: "cessationOfOperation", label: "No longer used" },
+  { value: "caCompromise", label: "CA compromised" },
+];
+
+const reasonField = sized.replace("h-8 ", "h-7 ").replace("text-[12.5px]", "text-[11.5px]");
+
+/** What a CA signed that hasn't expired; revoking one puts it on the CA's CRL, with its reason. */
 function Certificates({ ca }: { ca: Ca }) {
   const { api } = useSecrets();
   const list = useLoad(() => api.caCertificates(ca.id), [api, ca.id]);
   const [confirm, setConfirm] = useState<string | null>(null);
+  const [reason, setReason] = useState<CaRevokeReason | "">("");
   const [error, setError] = useState<string | null>(null);
   const revoke = (serial: string) =>
-    api.revokeCertificate(ca.id, serial).then(
-      () => (setConfirm(null), list.reload()),
+    api.revokeCertificate(ca.id, serial, reason || undefined).then(
+      () => (setConfirm(null), setReason(""), list.reload()),
       (e) => (setConfirm(null), setError(errorText(e))),
     );
   const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
@@ -263,16 +275,27 @@ function Certificates({ ca }: { ca: Ca }) {
                 {x.serial.slice(0, 12)}…
               </span>
               {x.revoked_at ? (
-                <span className="ml-auto text-danger">revoked {day(x.revoked_at)}</span>
+                <span className="ml-auto text-danger">
+                  revoked {day(x.revoked_at)}
+                  {x.reason && <span className="text-subtle"> · {REASONS.find((r) => r.value === x.reason)?.label.toLowerCase() ?? x.reason}</span>}
+                </span>
               ) : (
                 <>
                   <span className="ml-auto text-subtle">until {day(x.not_after)}</span>
                   {confirm === x.serial ? (
                     <span className="flex gap-1">
+                      <select value={reason} onChange={(e) => setReason(e.target.value as CaRevokeReason | "")} aria-label="Why it's revoked" title="On the CA's revocation list and OCSP answers" className={reasonField}>
+                        <option value="">No reason given</option>
+                        {REASONS.map((r) => (
+                          <option key={r.value} value={r.value}>
+                            {r.label}
+                          </option>
+                        ))}
+                      </select>
                       <button className={dangerButton} onClick={() => void revoke(x.serial)}>
                         Revoke
                       </button>
-                      <button className={ghost} onClick={() => setConfirm(null)}>
+                      <button className={ghost} onClick={() => (setConfirm(null), setReason(""))}>
                         Keep
                       </button>
                     </span>
