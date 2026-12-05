@@ -525,6 +525,9 @@ function SshKeys() {
   const [challenge, setChallenge] = useState<SshKeyChallenge | null>(null);
   const [signature, setSignature] = useState("");
   const [copied, setCopied] = useState(false);
+  // Which key the nonce is for, as the person knows it: a saved key's name and fingerprint, or
+  // the comment at the end of the line just pasted.
+  const [proving, setProving] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const load = useCallback(() => accountsApi.sshKeys().then(setList, (e) => setError(errorText(e))), []);
@@ -550,9 +553,11 @@ function SshKeys() {
     }
   };
   // Step one: the nonce for this key. Step two: its signature, and the key is added.
-  const start = (key: string) =>
+  const start = (key: string, known?: SshKey) =>
     run(async () => {
       setLine(key);
+      const [kind, , comment] = key.trim().split(/\s+/);
+      setProving(known ? `${known.name} (${known.fingerprint})` : comment ? `the key ${comment}` : `the ${kind} key you pasted`);
       setChallenge(await accountsApi.sshKeyChallenge(key.trim()));
       setSignature("");
       setCopied(false);
@@ -588,7 +593,7 @@ function SshKeys() {
                 </span>
               </span>
               {!k.verified && (
-                <button onClick={() => void start(k.public_key)} disabled={busy} className={btn}>
+                <button onClick={() => void start(k.public_key, k)} disabled={busy} className={btn}>
                   Prove
                 </button>
               )}
@@ -620,7 +625,7 @@ function SshKeys() {
             }}
           >
             <p className="text-[12px] text-muted">
-              Sign roll's nonce with this key, on the computer that has its private half (<code className="font-mono">-f</code> names it):
+              Sign roll's nonce with <span className="break-all font-medium text-fg">{proving}</span>, on the computer that has its private half (<code className="font-mono">-f</code> names its file):
             </p>
             <div className="flex items-start gap-2 rounded-lg border border-line-2 bg-canvas px-2.5 py-2">
               <code className="min-w-0 flex-1 break-all font-mono text-[11.5px]">{challenge.command}</code>
