@@ -2122,7 +2122,6 @@ async fn an_external_skipped_neither_satisfies_nor_erases_a_deferral() {
     check_change_head(&a, &r, &runner, &c).await;
     // Required from now on (a required check is never deferred, so after A's head deferred it).
     a.ok("PATCH", P, Some(json!({ "required_checks": ["test"] }))).await;
-    let r = a.code.find_repo("acme", "api").unwrap();
     let path = format!("/v1/code/changes/{}/checks", c.id);
     let (s, _) = a.req("POST", &path, Some(json!({ "name": "test", "status": "success", "source": "runner" })), None).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);

@@ -814,6 +814,8 @@ export interface QueueEvent {
   paused: boolean;
   depth: number;
   batch: QueueBatch | null;
+  /** roll couldn't run a check itself: what it says (`Queue.trouble.said`). */
+  trouble: string | null;
 }
 
 // ── reviews ──
