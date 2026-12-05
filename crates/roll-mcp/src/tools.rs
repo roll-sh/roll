@@ -451,8 +451,9 @@ fn secrets_area(method: &str, path: &str) -> Area {
         ["findings", ..] | ["deleted"] => "security",
         ["search", ..] => "values",
         ["projects", "environments", s, ..] => match *s {
-            "secrets" | "changes" | "diff" | "folders" | "import" | "imports" | "exports" | "order" | "promote" | "rollback" | "requests" | "value-requests" | "values" => "values",
-            "reach" | "insights" | "folder-policies" => "security",
+            "secrets" | "changes" | "diff" | "folders" | "import" | "imports" | "exports" | "order" | "promote" | "rollback" | "value-requests" | "values" => "values",
+            // Change requests sit with what decides them: who must approve (folder policies).
+            "reach" | "insights" | "folder-policies" | "requests" => "security",
             _ => return Area::Unplaced,
         },
         ["projects", "environments"] | ["projects"] => "values",

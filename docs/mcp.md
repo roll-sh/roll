@@ -89,9 +89,9 @@ events: 31 tools, ~5.3k tokens), `apps.deploy` (deploys, promotions, rollbacks, 
 restarts: 49, ~8.3k), `apps.configure` (services, environments, variables, domains, volumes,
 forms, links, runtime config: 39, ~9.5k) and `apps.project` (drains, notifications, alerts and
 silences, limits, the status page, the preview domain: 43, ~6.5k); secrets is `secrets.values` (keys, folders,
-environments, changes, change and value requests, promotion, imports: 49, ~9.3k),
+environments, changes, value requests, promotion, imports: 44, ~8.5k),
 `secrets.security` (audit, findings, leaks, reach, insights, shares, rotations, the backup
-schedule: 21, ~3.2k) and `secrets.integrations` (transit, leases, CAs, clouds, syncs and the other
+schedule, change requests and folders' approval policies: 27, ~4.3k) and `secrets.integrations` (transit, leases, CAs, clouds, syncs and the other
 outside systems: 38, ~5.2k). The lookups every area needs (apps' overview, services and environments; secrets' project and
 environments) are in each. An area comes from its tool's route (`tools::apps_area`, `tools::secrets_area`), and a test
 fails on a route of theirs it doesn't place; `GET /v1/mcp/toolsets` answers each area's cost under `areas`. An
