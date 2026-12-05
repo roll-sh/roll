@@ -32,6 +32,8 @@ struct Refusing {
     no_user: bool,
     /// The job's container never ends.
     hang: bool,
+    /// No volume exists yet (a node that never ran a warm check).
+    no_store: bool,
 }
 
 /// A fake Docker daemon: what a check's run needs, answering the way the real one does, and the
@@ -76,6 +78,7 @@ async fn fake(refusing: Refusing) -> Fake {
                         answer(StatusCode::CREATED, json!({}))
                     }
                 }
+                (Method::GET, _) if p.starts_with("/volumes/") && refusing.no_store => answer(StatusCode::NOT_FOUND, json!({ "message": "get roll-ci-fake-store: no such volume" })),
                 (Method::GET, _) if p.starts_with("/volumes/") => answer(StatusCode::OK, json!({ "Mountpoint": "/var/lib/docker/volumes/store/_data" })),
                 (Method::POST, "/containers/create") => {
                     if refusing.create { answer(StatusCode::INTERNAL_SERVER_ERROR, json!({ "message": "the daemon is out of something" })) } else { answer(StatusCode::CREATED, json!({ "Id": "c0ffee" })) }
@@ -260,4 +263,20 @@ async fn a_dropped_run_leaves_no_container_volume_or_layer() {
     assert!(seen.iter().any(|r| r.starts_with("BODY") && r.contains("rm -rf") && r.contains(&run)), "{seen:?}");
     // And its room is back: the whole node can be reserved at once.
     tokio::time::timeout(Duration::from_secs(5), pool.reserve(Size { millicpus: 2000, memory_mb: 4096 })).await.expect("the room is given back").unwrap();
+}
+
+/// A daemon that starts the pool and adopts what an earlier one left, but runs no check, makes
+/// nothing on the host: no store volume, no helper container (one per roll home would outlive
+/// every test daemon).
+#[tokio::test]
+async fn a_pool_that_runs_no_check_makes_nothing_on_the_host() {
+    let f = fake(Refusing { no_store: true, ..Default::default() }).await;
+    let (_runner, pool) = runner(&f);
+    // What `Runner::remove_leftovers` does on the pool (its other half sweeps the host's check
+    // containers through the CLI, not this daemon).
+    pool.adopt().await;
+    pool.settled().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let seen = f.seen.lock().clone();
+    assert!(!seen.iter().any(|r| r.starts_with("POST /volumes/create") || r.starts_with("POST /containers/create")), "{seen:?}");
 }

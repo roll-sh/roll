@@ -169,7 +169,8 @@ fresh = true
 ```
 
 **Fallback.** When the pool starts, it pulls the helper's image (`Backend::prefetch`), and makes
-nothing else: a process that never runs a check leaves nothing on the host. The first warm run
+nothing else: a process that never runs a check leaves nothing on the host (adopting after a
+restart makes nothing either where there's no store yet). The first warm run
 probes, with the mount options runs get (`DockerBackend::ready`): an overlay volume over a layer, a whiteout the helper
 makes in it hiding a file below, a container's write landing in the writable layer, and a
 directory it renames copied up whole, and the options it was mounted with. If any of that fails,

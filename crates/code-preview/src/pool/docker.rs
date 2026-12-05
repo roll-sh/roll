@@ -654,6 +654,13 @@ mkdir "$l"; mv "$r/ws/up" "$l/ws"; mv "$r/cache/up" "$l/cache"; rm -rf "$r"; tou
     }
 
     async fn layers(&self) -> anyhow::Result<Vec<String>> {
+        // No store yet (a node that never ran a warm check, as most of roll's own test daemons):
+        // nothing to adopt, and nothing made to find that out.
+        match self.engine.volume_mountpoint(&self.store()).await {
+            Err(e) if e.downcast_ref::<DockerError>().is_some_and(|d| d.status == 404) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
         let out = self.sh("cd /s/layers && for d in *; do [ -f \"$d/ok\" ] && printf '%s\\n' \"$d\"; done; true", &[], 1 << 20).await?;
         Ok(String::from_utf8_lossy(&out).lines().filter(|l| is_id(l)).map(str::to_string).collect())
     }
