@@ -1,0 +1,373 @@
+//! The machines backend: sandboxes are machines on roll's own fleet (the `machines` service,
+//! `https://machines.roll.sh/v1/machines`), the hosted product. A machine runs the agent sandbox
+//! image (`deploy/agent/Dockerfile`, pinned by digest: `ROLL_MACHINES_IMAGE`) with its home disk on
+//! `/home/roll`, so it boots straight into `roll agent up`. Its size's tier says what it runs as:
+//! `shared` (gVisor) or `vm` (a microVM with its own kernel, where Docker runs natively).
+//!
+//! - The machine's `env` carries the machine token and the owner's provider env (write-only: the
+//!   service never returns it); `metadata.roll_sandbox` names roll's sandbox, so a create whose
+//!   answer was lost is found again (`GET /v1/machines?metadata.roll_sandbox=<id>`).
+//! - Sleeping is the service's own (`POST …/sleep`: a memory checkpoint that wakes in about
+//!   200 ms); a start wakes it. A start that changes the env (`start_with`: copied secrets read
+//!   again, or taken out) sends only that change (`env_change`, merged into what the machine was
+//!   made with; roll never keeps a sandbox's full env), and stops a sleeping machine first, so the
+//!   change reaches a fresh boot and never a memory checkpoint that still holds the old values.
+//! - What a sandbox costs is the service's list prices ([`MonthlyRates::MACHINES_SHARED`],
+//!   [`MonthlyRates::MACHINES_VM`], or `ROLL_SANDBOX_RATES`/`ROLL_SANDBOX_VM_RATES`): compute and
+//!   disk while it runs, the disk alone while it sleeps or is stopped. They include roll's margin,
+//!   so the markup on them is 0% unless the operator sets one.
+//!
+//! Every call has timeouts, follows no redirects and reads at most a bounded body. The API key is
+//! sent as a bearer token and never logged, returned or put in an error (`Debug` leaves it out).
+
+use super::{BackendError, BackendState, EnvChange, HourlyCost, MonthlyRates, ResourceRates, SandboxBackend, SandboxSpec, Size, Tagged, Tier};
+use async_trait::async_trait;
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+/// Bodies read from the service at most: one machine, or the list of them.
+const MAX_BODY: usize = 1 << 20;
+const MAX_LIST_BODY: usize = 16 << 20;
+
+/// Where a sandbox's disk is mounted: the image user's home.
+pub const HOME: &str = "/home/roll";
+
+#[derive(Clone)]
+pub struct MachinesConfig {
+    /// `ROLL_MACHINES_API_KEY` (`mk_…`), a tenant key of the machines service.
+    pub api_key: String,
+    /// `ROLL_MACHINES_URL` (`https://machines.roll.sh`; tests point it at a mock).
+    pub url: String,
+    /// `ROLL_MACHINES_IMAGE`: the agent sandbox image, `registry/repo@sha256:<64 hex>`.
+    pub image: String,
+    /// `ROLL_MACHINES_REGION`; the service picks when unset.
+    pub region: Option<String>,
+    pub timeout: Duration,
+}
+
+impl MachinesConfig {
+    /// Refuses an image that isn't pinned by digest: every machine of a sandbox must boot the
+    /// same bytes, whatever a tag points at later.
+    pub fn new(api_key: String, image: String) -> anyhow::Result<MachinesConfig> {
+        check_image(&image)?;
+        Ok(MachinesConfig { api_key, url: "https://machines.roll.sh".into(), image, region: None, timeout: Duration::from_secs(30) })
+    }
+}
+
+impl std::fmt::Debug for MachinesConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MachinesConfig").field("url", &self.url).field("image", &self.image).field("region", &self.region).finish_non_exhaustive()
+    }
+}
+
+/// `registry/repo@sha256:<64 lowercase hex>`.
+pub fn check_image(image: &str) -> anyhow::Result<()> {
+    let (name, digest) = image.split_once("@sha256:").ok_or_else(|| anyhow::anyhow!("{image:?} isn't pinned by digest (registry/repo@sha256:…)"))?;
+    let hex = digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let name_ok = name.contains('/') && !name.is_empty() && !name.contains(char::is_whitespace) && !name.contains('@');
+    if !(hex && name_ok) {
+        anyhow::bail!("{image:?} isn't registry/repo@sha256:<64 hex digits>");
+    }
+    Ok(())
+}
+
+/// A tier's rates: the service's list prices by the month, or the operator's by the hour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rates {
+    List(MonthlyRates),
+    Hourly(ResourceRates),
+}
+
+impl Rates {
+    fn of(&self, size: &Size) -> HourlyCost {
+        match self {
+            Rates::List(r) => r.of(size),
+            Rates::Hourly(r) => r.of(size),
+        }
+    }
+}
+
+pub struct Machines {
+    config: MachinesConfig,
+    shared: Rates,
+    vm: Rates,
+    http: reqwest::Client,
+}
+
+/// What a call answered: the status and the JSON body (`Null` when empty or not JSON).
+struct Answer {
+    status: StatusCode,
+    body: Value,
+}
+
+impl Answer {
+    fn code(&self) -> &str {
+        self.body["error"]["code"].as_str().unwrap_or("")
+    }
+
+    /// The service's code and message, never anything of ours.
+    fn describe(&self) -> String {
+        let message: String = self.body["error"]["message"].as_str().unwrap_or("").chars().take(300).collect();
+        match (self.code(), message.is_empty()) {
+            ("", _) => format!("machines answered {}", self.status),
+            (code, true) => format!("machines: {code}"),
+            (code, false) => format!("machines: {code}: {message}"),
+        }
+    }
+
+    /// Worth retrying: its side failing or out of capacity (5xx, 503 `no_capacity`), a state in
+    /// transition (409 `invalid_state`), rate limits. A refusal (400 `invalid_spec`, 401, 403) isn't.
+    fn error(&self) -> BackendError {
+        match self.status {
+            StatusCode::UNAUTHORIZED => BackendError::Permanent("machines refused roll's API key (ROLL_MACHINES_API_KEY)".into()),
+            s if s.is_server_error() || s == StatusCode::CONFLICT || s == StatusCode::TOO_MANY_REQUESTS => BackendError::Transient(self.describe()),
+            _ => BackendError::Permanent(self.describe()),
+        }
+    }
+}
+
+/// Machine ids are short lowercase alphanumerics and `_` (`m_…`); anything else isn't put in a path.
+fn check_id(id: &str) -> Result<&str, BackendError> {
+    if !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+        Ok(id)
+    } else {
+        Err(BackendError::Permanent(format!("{id:?} isn't a machine id")))
+    }
+}
+
+/// A machine as roll sees it. While its `desired` and `state` disagree (asked to run but still
+/// stopped or asleep, asked to stop or sleep but still running) it's on its way: `Busy`.
+pub fn state_of(machine: &Value) -> BackendState {
+    let desired = machine["desired"].as_str().unwrap_or("");
+    match machine["state"].as_str().unwrap_or("") {
+        "creating" => BackendState::Creating,
+        "running" if matches!(desired, "stopped" | "sleeping") => BackendState::Busy,
+        "running" => BackendState::Running,
+        "sleeping" | "stopped" if desired == "running" => BackendState::Busy,
+        "sleeping" | "stopped" => BackendState::Stopped,
+        "unreachable" => BackendState::Busy,
+        "failed" => {
+            let why = machine["error"]["message"].as_str().unwrap_or("the machine failed");
+            BackendState::Failed(format!("machines: {}", why.chars().take(300).collect::<String>()))
+        }
+        "deleting" => BackendState::Gone,
+        other => BackendState::Failed(format!("machines reports an unknown state {other:?}")),
+    }
+}
+
+/// Being deleted, or asked to be: not roll's to adopt or sweep any more.
+fn going(machine: &Value) -> bool {
+    machine["state"] == "deleting" || machine["desired"] == "deleted"
+}
+
+impl Machines {
+    pub fn new(config: MachinesConfig, shared: Rates, vm: Rates) -> anyhow::Result<Machines> {
+        let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build()?;
+        Ok(Machines { config, shared, vm, http })
+    }
+
+    async fn call(&self, method: Method, path: &str, query: &[(&str, &str)], body: Option<&Value>, cap: usize) -> Result<Answer, BackendError> {
+        let mut url = format!("{}{path}", self.config.url.trim_end_matches('/'));
+        if !query.is_empty() {
+            url.push('?');
+            url.push_str(&url::form_urlencoded::Serializer::new(String::new()).extend_pairs(query).finish());
+        }
+        let mut req = self.http.request(method, &url).bearer_auth(&self.config.api_key).timeout(self.config.timeout).header("accept", "application/json");
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        // reqwest's errors name the URL, never headers: the key stays out of them.
+        let mut resp = req.send().await.map_err(|e| BackendError::Transient(format!("machines is unreachable: {}", e.without_url())))?;
+        let status = resp.status();
+        let mut bytes = Vec::new();
+        loop {
+            match resp.chunk().await {
+                Ok(Some(c)) => {
+                    if bytes.len() + c.len() > cap {
+                        return Err(BackendError::Transient(format!("machines answered more than {cap} bytes")));
+                    }
+                    bytes.extend_from_slice(&c);
+                }
+                Ok(None) => break,
+                Err(e) => return Err(BackendError::Transient(format!("reading machines' answer: {}", e.without_url()))),
+            }
+        }
+        Ok(Answer { status, body: serde_json::from_slice(&bytes).unwrap_or(Value::Null) })
+    }
+
+    /// The tenant's machines (those tagged with `sandbox`, or every one), leaving out what's going.
+    async fn list(&self, sandbox: Option<&str>) -> Result<Vec<Tagged>, BackendError> {
+        let query: Vec<(&str, &str)> = sandbox.map(|s| ("metadata.roll_sandbox", s)).into_iter().collect();
+        let a = self.call(Method::GET, "/v1/machines", &query, None, MAX_LIST_BODY).await?;
+        if !a.status.is_success() {
+            return Err(a.error());
+        }
+        let machines = a.body["machines"].as_array().ok_or_else(|| BackendError::Transient("machines' list has no machines".into()))?;
+        let mut out = Vec::new();
+        for m in machines {
+            let (Some(tag), Some(id)) = (m["metadata"]["roll_sandbox"].as_str(), m["id"].as_str()) else { continue };
+            if !going(m) && sandbox.is_none_or(|s| s == tag) {
+                out.push(Tagged { backend_id: check_id(id)?.to_string(), sandbox_id: tag.to_string() });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn get(&self, id: &str) -> Result<Option<Value>, BackendError> {
+        let a = self.call(Method::GET, &format!("/v1/machines/{}", check_id(id)?), &[], None, MAX_BODY).await?;
+        match a.status {
+            s if s.is_success() => Ok(Some(a.body)),
+            StatusCode::NOT_FOUND => Ok(None),
+            _ => Err(a.error()),
+        }
+    }
+
+    async fn action(&self, id: &str, action: &str, body: &Value) -> Result<(), BackendError> {
+        let a = self.call(Method::POST, &format!("/v1/machines/{}/{action}", check_id(id)?), &[], Some(body), MAX_BODY).await?;
+        match a.status {
+            s if s.is_success() => Ok(()),
+            StatusCode::NOT_FOUND => Err(BackendError::Permanent(format!("machines has no machine {id}"))),
+            _ => Err(a.error()),
+        }
+    }
+}
+
+#[async_trait]
+impl SandboxBackend for Machines {
+    fn name(&self) -> &'static str {
+        "machines"
+    }
+
+    fn hourly_cost(&self, size: &Size) -> HourlyCost {
+        match size.tier {
+            Tier::Shared => self.shared.of(size),
+            Tier::Vm => self.vm.of(size),
+        }
+    }
+
+    async fn create(&self, spec: &SandboxSpec) -> Result<String, BackendError> {
+        if let Some(id) = self.find(&spec.id).await? {
+            return Ok(id);
+        }
+        let mut body = json!({
+            "image": self.config.image,
+            "size": { "vcpus": spec.size.cpu, "memory_mb": spec.size.memory_gb as u64 * 1024, "disk_gb": spec.size.disk_gb },
+            "tier": spec.size.tier.as_str(),
+            "env": spec.env,
+            "home": HOME,
+            "metadata": { "roll_sandbox": spec.id },
+            // machined-proto's NetworkPolicy: the public internet (private, metadata and other
+            // machines' addresses stay blocked whatever this says).
+            "network": { "egress": "public" },
+        });
+        if let Some(r) = &self.config.region {
+            body["region"] = json!(r);
+        }
+        let a = self.call(Method::POST, "/v1/machines", &[], Some(&body), MAX_BODY).await?;
+        if !a.status.is_success() {
+            return Err(a.error());
+        }
+        let id = a.body["id"].as_str().ok_or_else(|| BackendError::Transient("machines' create answer has no machine id".into()))?;
+        Ok(check_id(id)?.to_string())
+    }
+
+    /// One filtered list: the service matches `metadata.roll_sandbox` itself.
+    async fn find(&self, sandbox_id: &str) -> Result<Option<String>, BackendError> {
+        Ok(self.list(Some(sandbox_id)).await?.into_iter().next().map(|t| t.backend_id))
+    }
+
+    async fn tagged(&self) -> Result<Vec<Tagged>, BackendError> {
+        self.list(None).await
+    }
+
+    async fn status(&self, backend_id: &str) -> Result<BackendState, BackendError> {
+        Ok(self.get(backend_id).await?.map_or(BackendState::Gone, |m| state_of(&m)))
+    }
+
+    /// A sleeping machine wakes.
+    async fn start(&self, backend_id: &str) -> Result<(), BackendError> {
+        self.action(backend_id, "start", &json!({})).await
+    }
+
+    /// Start it with `change` merged into its env (only the changed keys go). A sleeping machine
+    /// is stopped first: its memory checkpoint holds the old values, and a wake would keep them.
+    async fn start_with(&self, backend_id: &str, _spec: &SandboxSpec, change: &EnvChange) -> Result<bool, BackendError> {
+        if change.set.is_empty() && change.unset.is_empty() {
+            self.start(backend_id).await?;
+            return Ok(true);
+        }
+        if let Some(m) = self.get(backend_id).await?
+            && m["state"] == "sleeping"
+        {
+            self.action(backend_id, "stop", &json!({})).await?;
+        }
+        let env_change = json!({ "set": change.set, "unset": change.unset });
+        self.action(backend_id, "start", &json!({ "env_change": env_change })).await?;
+        Ok(true)
+    }
+
+    async fn stop(&self, backend_id: &str) -> Result<(), BackendError> {
+        self.action(backend_id, "stop", &json!({})).await
+    }
+
+    async fn sleep(&self, backend_id: &str) -> Result<(), BackendError> {
+        self.action(backend_id, "sleep", &json!({})).await
+    }
+
+    async fn delete(&self, backend_id: &str) -> Result<(), BackendError> {
+        let a = self.call(Method::DELETE, &format!("/v1/machines/{}", check_id(backend_id)?), &[], None, MAX_BODY).await?;
+        match a.status {
+            // Repeatable; a 404 is gone either way.
+            s if s.is_success() || s == StatusCode::NOT_FOUND => Ok(()),
+            _ => Err(a.error()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn states_map_to_roll_states() {
+        let s = |state: &str, desired: &str| state_of(&json!({ "state": state, "desired": desired, "error": { "code": "boot", "message": "boom" } }));
+        assert_eq!(s("creating", "running"), BackendState::Creating);
+        assert_eq!(s("running", "running"), BackendState::Running);
+        assert_eq!(s("sleeping", "sleeping"), BackendState::Stopped);
+        assert_eq!(s("stopped", "stopped"), BackendState::Stopped);
+        assert_eq!(s("failed", "running"), BackendState::Failed("machines: boom".into()));
+        assert_eq!(s("unreachable", "running"), BackendState::Busy);
+        assert_eq!(s("deleting", "deleted"), BackendState::Gone);
+        // Mid-transition: asked one thing, still the other.
+        for (state, desired) in [("stopped", "running"), ("sleeping", "running"), ("running", "stopped"), ("running", "sleeping")] {
+            assert_eq!(s(state, desired), BackendState::Busy, "{state} asked {desired}");
+        }
+    }
+
+    #[test]
+    fn images_must_be_pinned_and_ids_checked() {
+        let digest = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        assert!(check_image(&format!("ghcr.io/roll-sh/agent@sha256:{digest}")).is_ok());
+        for bad in ["ghcr.io/roll-sh/agent:latest", "ghcr.io/roll-sh/agent", &format!("agent@sha256:{digest}"), "ghcr.io/roll-sh/agent@sha256:abc", &format!("ghcr.io/roll-sh/agent@sha256:{}", digest.to_uppercase())] {
+            assert!(check_image(bad).is_err(), "{bad}");
+        }
+        assert!(check_id("m_0123456789abcdefghijklmnop").is_ok());
+        for bad in ["", "../x", "M_1", "a/b", "a?b"] {
+            assert!(check_id(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn errors_say_whether_to_retry() {
+        let a = |status: u16, code: &str| Answer { status: StatusCode::from_u16(status).unwrap(), body: json!({ "error": { "code": code, "message": "m" } }) };
+        for (status, code) in [(503, "no_capacity"), (409, "invalid_state"), (500, "internal"), (502, "")] {
+            assert!(matches!(a(status, code).error(), BackendError::Transient(_)), "{status}");
+        }
+        for (status, code) in [(400, "invalid_spec"), (403, "forbidden")] {
+            assert!(matches!(a(status, code).error(), BackendError::Permanent(_)), "{status}");
+        }
+        assert!(matches!(a(400, "invalid_spec").error(), BackendError::Permanent(m) if m == "machines: invalid_spec: m"));
+        assert!(matches!(a(401, "unauthorized").error(), BackendError::Permanent(m) if m.contains("ROLL_MACHINES_API_KEY") && !m.contains("mk_")));
+    }
+}
