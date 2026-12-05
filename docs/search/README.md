@@ -1294,9 +1294,9 @@ the earliest one, never a reset to nothing. What it decides:
   read in the copy's log) and, when the copy's list differs from the cluster's, admin on the copy,
   as giving a branch its own list does (#1539). rolld's own calls are roll's, which no list
   filters: in process (`search_control::audit::InProcess`, carried across a forward as
-  `INTERNAL_CLIENT`), and for now the operator's token from a loopback peer, which is how roll
-  previews call (over HTTP: their restore points). The operator's token from anywhere else is
-  filtered like any caller.
+  `INTERNAL_CLIENT`), as roll previews' restore points and roll apps' branch adapters call. The
+  operator's token over HTTP is filtered like any caller, from loopback too: a same-host proxy
+  would make every caller look local (#1642's L5).
 - *Crashes*: the reset is marked on the cluster's row before it makes anything (when, in ms, and
   the undo copy's name). What a crash midway leaves (the point-in-time copy, stored as
   `reset_<id>_<ms>`, which no cluster can be named; an undo copy's storage made before its row) is
@@ -1979,9 +1979,6 @@ on the watchdog's machine, are folded in):
 - the fleet front's HTTP/2 limits (#1514's LOW-1) and the audit follow-ups in item 36 (refused
   reads coalesced, rolld's in-process calls attributed, a failed forward recorded): #1656, on
   `fix/search-h2-limits-audit`, waits for the user's OK to finish it with a new agent;
-- rolld's loopback rules out of `search-control/src/audit.rs`: the loopback-operator rule in
-  `Via::of` once apps' #1834 calls in process (#1642's L5, and #1642's test flips), and the
-  `loopback_own` exemption once previews' #1863 is on main; one PR;
 - Discover's Logs link from an app keys on the drain's `cluster` and `stream` fields once apps'
   #1826 is on main (it matches the drain's host until then);
 - what cost that follows use (#1604) leaves: the price and any free tier (the user's call),
