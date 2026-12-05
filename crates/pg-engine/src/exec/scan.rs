@@ -6921,6 +6921,29 @@ impl Node for ScanNode {
         Ok(self.next(ctx)?.map(|r| super::pipe::Item::Row(r, super::pipe::ALL)))
     }
 
+    /// (`next`, then the rest of the workers' batch its row came in, where `next` does nothing
+    /// to a row but count it: no filter left to this thread, no limit, no columns picked.
+    /// The reads counted once for the run; a cancel is seen at the next run.)
+    fn next_run(&mut self, out: &mut Vec<Row>, ctx: &ExecCtx) -> Result<bool> {
+        let Some(r) = self.next(ctx)? else { return Ok(false) };
+        out.push(r);
+        if self.plan.filter.is_none()
+            && self.plan.limit.is_none()
+            && self.proj.is_none()
+            && let Some(par) = &mut self.par
+        {
+            let (mut read, mut level) = (0i64, 0usize);
+            for (row, lvl, _, rd) in par.rest_of_batch() {
+                read += rd as i64;
+                level += usize::from(lvl == 0);
+                out.push(row);
+            }
+            self.emitted += level;
+            self.count_read(read, ctx);
+        }
+        Ok(true)
+    }
+
     fn rescan(&mut self, ctx: &ExecCtx) -> Result<bool> {
         self.rescan_index(ctx)
     }

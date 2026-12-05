@@ -44,6 +44,9 @@ SELECT count(*), count(d.id), count(f.k), sum(d.d), min(d.name) FROM a362_fact f
 SELECT count(*), count(f.k), sum(d.extra), max(d.name) FROM a362_fact f RIGHT JOIN a362_dim d ON f.k = d.id;
 SELECT count(*), count(d.id), max(d.note) FROM a362_fact f LEFT JOIN a362_dim d ON f.k = d.id;
 SELECT d.id, d.name, d.note, d.extra, f.v FROM a362_fact f JOIN a362_dim d ON f.k = d.id WHERE f.v IN (3, 3457, 20000) ORDER BY f.v;
+-- each joined row's strings: a column of few values (name), of many (a), a default (note)
+SELECT count(*), md5(string_agg(d.id || '=' || d.name || '/' || coalesce(d.a, '-') || '/' || d.note, ',' ORDER BY f.v)) FROM a362_fact f JOIN a362_dim d ON f.k = d.id;
+SELECT d.name, count(*), min(d.id), max(d.id) FROM a362_fact f JOIN a362_dim d ON f.k = d.id WHERE d.name LIKE 'name 9%' OR d.name LIKE 'na_ve%' GROUP BY d.name ORDER BY d.name;
 SET work_mem = '64kB';
 SELECT count(*), sum(length(d.name)), sum(d.extra), max(d.note) FROM a362_fact f JOIN a362_dim d ON f.k = d.id;
 SELECT count(*), count(d.id), count(f.k), sum(d.d) FROM a362_fact f FULL JOIN a362_dim d ON f.k = d.id;

@@ -7943,7 +7943,17 @@ impl HashJoinNode {
                 [Expr::Col(c, _)] => Some(*c),
                 _ => None,
             };
-            while let Some(mut r) = node.next(ctx)? {
+            // (A scan's workers' rows a batch at a call, `Node::next_run`, read from its end.)
+            let mut run: Vec<Row> = Vec::new();
+            while let Some(mut r) = match run.pop() {
+                Some(r) => Some(r),
+                None if base.is_some() => {
+                    node.next_run(&mut run, ctx)?;
+                    run.reverse();
+                    run.pop()
+                }
+                None => node.next(ctx)?,
+            } {
                 // (The workers' one key, while the keys are kept as integers: taken off the
                 // row's end, no vector made for it.)
                 let tail = match (base, &preints) {

@@ -2445,6 +2445,25 @@ impl Decode {
         self.row_with(key, bytes, self.need.as_ref())
     }
 
+    /// The row of `cols` alone (`Decode::proj`): the columns listed and no other, a column the
+    /// row was stored without as its `missing` value (they follow the stored ones). With
+    /// `strings`, a string a worker's rows repeat is shared, not made again (`Strings`).
+    fn row_proj(&self, cols: &[u32], bytes: &[u8], strings: Option<&mut Strings>) -> Result<Row> {
+        let data = match super::scan::row_data_fast(bytes) {
+            Some(d) => d,
+            None => super::scan::row_data(bytes)?,
+        };
+        let mut row = Vec::with_capacity(cols.len() + self.extra.len());
+        match strings {
+            Some(s) => crate::storage::row::decode_cols_with(data, cols, &mut row, |place, b| s.get(place, b))?,
+            None => crate::storage::row::decode_cols(data, cols, &mut row)?,
+        };
+        for &c in &cols[row.len()..] {
+            row.push(self.missing.get(c as usize).cloned().flatten().unwrap_or(Value::Null));
+        }
+        Ok(row)
+    }
+
     /// The row with the columns `need` marks decoded (None: all).
     fn row_with(&self, key: &[u8], bytes: &[u8], need: Option<&Arc<[bool]>>) -> Result<Row> {
         if let Some(cols) = &self.ios {
@@ -2463,21 +2482,14 @@ impl Decode {
             }
             return Ok(row);
         }
+        if let Some(cols) = &self.proj {
+            return self.row_proj(cols, bytes, None);
+        }
         // (The header's numbers stepped over, not read: nothing here reads them.)
         let data = match super::scan::row_data_fast(bytes) {
             Some(d) => d,
             None => super::scan::row_data(bytes)?,
         };
-        if let Some(cols) = &self.proj {
-            // (The columns listed and no other, a column the row was stored without as its
-            // `missing` value: they follow the stored ones.)
-            let mut row = Vec::with_capacity(cols.len() + self.extra.len());
-            crate::storage::row::decode_cols(data, cols, &mut row)?;
-            for &c in &cols[row.len()..] {
-                row.push(self.missing.get(c as usize).cloned().flatten().unwrap_or(Value::Null));
-            }
-            return Ok(row);
-        }
         let mut row = match need {
             Some(n) => crate::storage::row::decode_row_need_spare(data, n, self.extra.len() + super::pipe::spare(&self.stages, 0))?,
             None => crate::storage::row::decode_row(data)?,
@@ -2578,6 +2590,77 @@ impl Decode {
     }
 }
 
+/// The strings a worker made for the rows of a scan that makes some columns alone
+/// (`Decode::proj`: a hash join's inner rows, held until the join ends), by their bytes: a
+/// column of few values (TPC-H's p_type: 150 in 200,000 rows) gets each value's string once
+/// and a reference a row after, where each row's own string was an allocation in the worker
+/// and a free on the thread that drops the table, the costlier kind. Per column of the rows
+/// made, a table of 1,024 places, a string in the place its bytes hash to (the last one made
+/// there); strings over 64 bytes are not looked up. A column is tried on 512 strings at a
+/// time and given up for the scan's rest in this worker when fewer than half were found (a
+/// column of mostly different values).
+#[derive(Default)]
+pub(super) struct Strings {
+    cols: Vec<Shared>,
+}
+
+/// One column's `Strings`.
+#[derive(Default)]
+struct Shared {
+    slots: Vec<Option<Arc<str>>>,
+    tried: u32,
+    found: u32,
+    off: bool,
+}
+
+impl Strings {
+    const SLOTS: usize = 1024;
+    const LONGEST: usize = 64;
+    const WINDOW: u32 = 512;
+
+    /// The string of bytes `b` for the column at `place` of the rows made.
+    fn get(&mut self, place: usize, b: &[u8]) -> Result<Arc<str>> {
+        if b.is_empty() || b.len() > Strings::LONGEST {
+            return crate::storage::row::text(b);
+        }
+        if self.cols.len() <= place {
+            self.cols.resize_with(place + 1, Shared::default);
+        }
+        let col = &mut self.cols[place];
+        if col.off {
+            return crate::storage::row::text(b);
+        }
+        if col.slots.is_empty() {
+            col.slots.resize(Strings::SLOTS, None);
+        }
+        // (The bytes eight at a time, the length first.)
+        let mut h = b.len() as u64;
+        for c in b.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            h = (h ^ u64::from_le_bytes(w)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        let i = (h >> 54) as usize;
+        col.tried += 1;
+        if let Some(s) = &col.slots[i]
+            && s.as_bytes() == b
+        {
+            col.found += 1;
+            return Ok(s.clone());
+        }
+        let s = crate::storage::row::text(b)?;
+        col.slots[i] = Some(s.clone());
+        if col.tried >= Strings::WINDOW {
+            if col.found * 2 < col.tried {
+                col.off = true;
+                col.slots = Vec::new();
+            }
+            (col.tried, col.found) = (0, 0);
+        }
+        Ok(s)
+    }
+}
+
 /// A worker's buffers for reading stored rows in place (`Lazy`), kept from row to row.
 pub(super) struct LazyBuf {
     /// Per column walked, where its value starts (`u32::MAX`: not stored, added since).
@@ -2595,6 +2678,8 @@ pub(super) struct LazyBuf {
     spare: usize,
     /// The worker's reader of the rows' out-of-line values (`Decode::toast`).
     reader: std::cell::RefCell<Option<crate::txn::toast::Reader>>,
+    /// The strings shared among the rows made of some columns alone (`Decode::row_proj`).
+    strings: Strings,
 }
 
 impl LazyBuf {
@@ -2611,6 +2696,7 @@ impl LazyBuf {
             upto,
             spare: d.extra.len() + super::pipe::spare(&d.stages, 0),
             reader: std::cell::RefCell::new(d.toast.clone().map(crate::txn::toast::Reader::new)),
+            strings: Strings::default(),
         }
     }
 
@@ -3178,7 +3264,12 @@ fn run_rows_in<'d, const C: bool>(
                     }
                     _ => {
                         let mask = d.need_raw.as_ref().or(d.need.as_ref());
-                        let made = lazy.splice(key, bytes, mask.map(|m| &m[..])).and_then(|b| d.row_with(key, &b, mask));
+                        let made = match (&d.proj, lazy.splice(key, bytes, mask.map(|m| &m[..]))) {
+                            (None, Ok(b)) => d.row_with(key, &b, mask),
+                            // (Rows of some columns alone: their repeated strings shared.)
+                            (Some(cols), Ok(b)) => d.row_proj(cols, &b, Some(&mut lazy.strings)),
+                            (_, Err(e)) => Err(e),
+                        };
                         let row = match made {
                             Ok(row) => row,
                             Err(e) => {
@@ -3388,6 +3479,12 @@ fn run_ios_ahead(scan: &mut Reader<'_>, out: Sender<Msg>, d: &Decode, a: &IosAhe
 }
 
 impl ParScan {
+    /// The rows left of the batch `next_piece` is handing out, as it would give them one by
+    /// one (`Piece::Row`'s fields; none: the batch is at its end, or the scan gives parts).
+    pub fn rest_of_batch(&mut self) -> std::vec::IntoIter<Item> {
+        std::mem::replace(&mut self.batch, Vec::new().into_iter())
+    }
+
     /// Rows dropped after the last row returned (at the scan's end).
     pub fn trailing(&mut self) -> u32 {
         std::mem::take(&mut self.carry).saturating_add(self.passed())

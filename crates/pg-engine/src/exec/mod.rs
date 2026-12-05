@@ -135,6 +135,19 @@ pub trait Rest {
 pub trait Node {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>>;
 
+    /// `next`'s row and, after it, the rows the node holds ready that the next calls of
+    /// `next` would give (a parallel scan: the rest of the batch its workers sent), pushed to
+    /// `out` in that order: what `next` alone gives, a run at a call. False: no row is left.
+    fn next_run(&mut self, out: &mut Vec<Row>, ctx: &ExecCtx) -> Result<bool> {
+        Ok(match self.next(ctx)? {
+            Some(r) => {
+                out.push(r);
+                true
+            }
+            None => false,
+        })
+    }
+
     /// How many rows `next` would still return, counted without making them, by a node that
     /// can (its filter evaluated on each as `next` would; None: it can't, and nothing was
     /// read). What `count(*)` over a catalog scan reads.

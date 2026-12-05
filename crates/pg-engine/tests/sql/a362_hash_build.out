@@ -148,6 +148,34 @@ id:int4 | name:text | note:text | extra:int4 | v:int4
 17500 | name 40 | né | 7 | 20000
 -- SELECT 3
 
+> SELECT count(*), md5(string_agg(d.id || '=' || d.name || '/' || coalesce(d.a, '-') || '/' || d.note, ',' ORDER BY f.v)) FROM a362_fact f JOIN a362_dim d ON f.k = d.id
+count:int8 | md5:text
+29656 | 6b59605ad0a8de27f48b89185f86901a
+-- SELECT 1
+
+> SELECT d.name, count(*), min(d.id), max(d.id) FROM a362_fact f JOIN a362_dim d ON f.k = d.id WHERE d.name LIKE 'name 9%' OR d.name LIKE 'na_ve%' GROUP BY d.name ORDER BY d.name
+name:text | count:int8 | min:int4 | max:int4
+name 9 | 309 | 203 | 23968
+name 90 | 300 | 672 | 23758
+name 91 | 309 | 91 | 23856
+name 92 | 309 | 189 | 23954
+name 93 | 301 | 287 | 23373
+name 94 | 301 | 385 | 23471
+name 95 | 300 | 483 | 23569
+name 96 | 300 | 581 | 23667
+naïve 0 | 24 | 24024 | 24178
+naïve 1 | 24 | 24003 | 24157
+naïve 10 | 24 | 24045 | 24199
+naïve 2 | 16 | 24059 | 24136
+naïve 3 | 24 | 24038 | 24192
+naïve 4 | 24 | 24017 | 24171
+naïve 5 | 16 | 24073 | 24150
+naïve 6 | 16 | 24052 | 24129
+naïve 7 | 24 | 24031 | 24185
+naïve 8 | 24 | 24010 | 24164
+naïve 9 | 16 | 24066 | 24143
+-- SELECT 19
+
 > SET work_mem = '64kB'
 -- SET
 

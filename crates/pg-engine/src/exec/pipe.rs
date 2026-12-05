@@ -238,22 +238,32 @@ impl Built {
             at += s;
         }
         let mut cands = vec![0u32; at as usize];
-        let mut fill = starts.clone();
-        let mut place = |i: usize, group: &mut [u32]| {
-            let g = std::mem::replace(&mut group[i], u32::MAX);
-            if g != u32::MAX {
-                cands[fill[g as usize] as usize] = i as u32;
-                fill[g as usize] += 1;
+        if sizes.len() == n {
+            // (Every key its own group, a primary key's: each group's one row is its range,
+            // with no chain to order them by.)
+            for (i, &g) in group.iter().enumerate() {
+                if g != u32::MAX {
+                    cands[g as usize] = i as u32;
+                }
             }
-        };
-        if !merge {
-            for i in table.scan() {
+        } else {
+            let mut fill = starts.clone();
+            let mut place = |i: usize, group: &mut [u32]| {
+                let g = std::mem::replace(&mut group[i], u32::MAX);
+                if g != u32::MAX {
+                    cands[fill[g as usize] as usize] = i as u32;
+                    fill[g as usize] += 1;
+                }
+            };
+            if !merge {
+                for i in table.scan() {
+                    place(i, &mut group);
+                }
+            }
+            // (A merge join's rows, and any row the chains don't have, in row order.)
+            for i in 0..rows.len() {
                 place(i, &mut group);
             }
-        }
-        // (A merge join's rows, and any row the chains don't have, in row order.)
-        for i in 0..rows.len() {
-            place(i, &mut group);
         }
         let span = |v: &mut Span| *v = (starts[v.0 as usize], sizes[v.0 as usize]);
         match &mut map {
