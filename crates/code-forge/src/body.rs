@@ -297,8 +297,7 @@ fn reference_at(rest: &[char]) -> bool {
 }
 
 /// Prose into `out`: its top-level code blocks fenced again by roll, fenced code blocks inside
-/// lists and quotes kept as they are (their info string as roll writes it), every other line
-/// escaped.
+/// lists kept as they are (their info string as roll writes it), every other line escaped.
 fn prose(kind: HostKind, s: &str, out: &mut String) {
     let text = lines_of(s);
     let lines: Vec<&str> = text.split('\n').collect();
@@ -314,11 +313,13 @@ fn prose(kind: HostKind, s: &str, out: &mut String) {
             let (a, b) = (data.sourcepos.start.line, data.sourcepos.end.line.max(data.sourcepos.start.line));
             if node.parent().is_some_and(|p| p.same_node(root)) {
                 blocks.push((a, b, cb.info.clone(), cb.literal.clone()));
-            } else if cb.fenced {
-                // A fence ends only at its closing fence or its container's end, and nothing roll
-                // escapes elsewhere opens a container: the host reads these lines as code too.
-                // (An indented block could become a paragraph's lines once an HTML block before
-                // it is escaped: those lines are escaped as prose.)
+            } else if cb.fenced && node.ancestors().skip(1).all(|a| matches!(a.data.borrow().value, NodeValue::Document | NodeValue::List(_) | NodeValue::Item(_) | NodeValue::TaskItem(_))) {
+                // In lists only: a fence ends at its closing fence or its item's end, which is
+                // indentation and markers roll never changes, so the host reads these lines as
+                // code too. A quote is another matter: escaping a `>>>` opener ends the quote, and
+                // the fence with it. (An indented block could become a paragraph's lines once an
+                // HTML block before it is escaped: those lines, like anything in a quote, are
+                // escaped as prose.)
                 let opener = lines.get(a - 1).copied().unwrap_or("");
                 let fence = (cb.fence_char as char).to_string().repeat(cb.fence_length);
                 let at = data.sourcepos.start.column.saturating_sub(1);
@@ -378,8 +379,8 @@ fn prose(kind: HostKind, s: &str, out: &mut String) {
     }
 }
 
-/// A fenced code block inside a list or a quote, 1-based lines: kept as written, but for its
-/// opening line (`opener`: the containers' markers, the fence, the info string as roll writes it).
+/// A fenced code block inside a list, 1-based lines: kept as written, but for its
+/// opening line (`opener`: the list's markers, the fence, the info string as roll writes it).
 struct Nested {
     first: usize,
     last: usize,
@@ -585,7 +586,7 @@ mod tests {
         assert!(gitea.contains("closes \u{200b}<") && gitea.contains("Fixes: \u{200b}x"), "{gitea}");
         // Mentions spelled as character entities.
         let ent = Body::new().prose("&#64;all @&#97;ll &commat;all").render(HostKind::GitLab);
-        assert!(ent.contains("\\&#64;all") && ent.contains("@\u{200b}&#97;ll") && ent.contains("\\&commat;all"), "{ent}");
+        assert!(ent.contains("\\&#64;all") && ent.contains("@\u{200b}\\&#97;ll") && ent.contains("\\&commat;all"), "{ent}");
         // Only real character references, and never in code: there nothing is decoded, and a
         // backslash would show.
         let code = Body::new().prose("fn f(&self) -> `&str` and `&#64;all`, &amp; &#x40;all &#64;all @\\_bob\n\n```rust\nlet y = &mut x; &#64;all\n```\n").render(HostKind::Gitea);
@@ -604,7 +605,7 @@ mod tests {
         assert!(gitea.contains("  ```suggestion:-0+1\n  /label ~x\n  <b>&self</b>\n  ```\n"), "{gitea}");
         // On GitLab a suggestion holding a command-shaped line goes as plain code, applied by hand.
         let gitlab = Body::new().prose(src).render(HostKind::GitLab);
-        assert!(gitlab.contains("  ```\n  /label ~x\n") && gitlab.contains("_A suggestion above is to apply by hand"), "{gitlab}");
+        assert!(gitlab.contains("  ```\n  /\u{200b}label ~x\n") && gitlab.contains("_A suggestion above is to apply by hand"), "{gitlab}");
     }
 
     #[test]
