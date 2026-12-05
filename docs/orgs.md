@@ -150,7 +150,7 @@ before the org is written; if the workspace write fails, the code owner is remov
 
 1. An admin invites a **handle** or an **email** with a role: `POST /v1/orgs/{org}/invites
    {handle | email, role}`. The role must be covered by the inviter's. The answer has a link
-   `<web>/dashboard/invites?org_invite=rlv_…` once (checksummed: leak scanning knows it); it's
+   `<web>/app/invites?org_invite=rlv_…` once (checksummed: leak scanning knows it); it's
    stored hashed, mailed to the person's address when they have an account, and expires in 7 days.
 2. The invitee lists theirs (`GET /v1/org-invites`) and accepts or declines one by its id or its
    token, with their **session** only (never a token): `POST /v1/org-invites/{invite}/accept`.

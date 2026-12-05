@@ -753,7 +753,7 @@ impl Workspace {
             Ok(name)
         })?;
         self.run_events();
-        let url = format!("{}/dashboard/invites?org_invite={token}", self.web_url.get().map_or("", String::as_str));
+        let url = format!("{}/app/invites?org_invite={token}", self.web_url.get().map_or("", String::as_str));
         if let (Some(p), Some(to)) = (self.people.get(), &mail_to) {
             let text = format!("You're invited to the org {name} on roll as a {}. Sign in and accept it within 7 days:\n\n{url}\n", role.as_str());
             p.mail(to, &format!("You're invited to {name} on roll"), &text);
