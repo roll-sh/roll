@@ -5,7 +5,7 @@
  * disconnected, how to connect it again (`PUT …/remote`).
  */
 
-import { ArrowUpRight, CirclePause, PlugZap, RefreshCw, Unplug } from "lucide-react";
+import { ArrowUpRight, CirclePause, PlugZap, RefreshCw, ShieldAlert, ShieldCheck, Unplug } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { codeApi, type HostConnection, type HostKind, type Remote, type Repo } from "@/lib/code-api";
 import { formatCount } from "@/lib/redis-api";
@@ -50,8 +50,18 @@ export function MirrorState({ remote: r, compact = false }: { remote: Remote; co
 /** Whether the host keeps the default branch to roll's pushes. */
 export function Protection({ remote: r }: { remote: Remote }) {
   const v = r.default_branch_protected;
-  if (v === true) return <span className="text-ok">protected on {remoteHost(r)}</span>;
-  if (v === false) return <span className="text-muted">not protected</span>;
+  if (v === true)
+    return (
+      <span className="inline-flex items-center gap-1.5">
+        <ShieldCheck className="size-3.5 shrink-0 text-ok" strokeWidth={1.5} /> protected on {remoteHost(r)}
+      </span>
+    );
+  if (v === false)
+    return (
+      <span className="inline-flex items-center gap-1.5 text-muted">
+        <ShieldAlert className="size-3.5 shrink-0 text-subtle" strokeWidth={1.5} /> not protected
+      </span>
+    );
   return <span className="text-subtle">unknown</span>;
 }
 
@@ -350,6 +360,7 @@ function ThroughConnection({
         <HostCredentials
           owner={repo.owner}
           kind={kind}
+          base={r.base_url}
           footer={cancel}
           onConnected={(c) => {
             setMade(c);

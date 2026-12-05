@@ -131,9 +131,12 @@ export function HostCredentials({
   kind,
   onConnected,
   footer,
+  base: initialBase,
 }: {
   owner: string;
   kind: Exclude<HostKind, "github" | "git">;
+  /** The address to start from (reconnecting a repository on a known server). */
+  base?: string;
   onConnected: (c: HostConnection) => void;
   /** Beside the submit button (a Back or Cancel). */
   footer?: ReactNode;
@@ -141,7 +144,8 @@ export function HostCredentials({
   const host = HOSTS[kind];
   const [scheme, setScheme] = useState(0);
   const cred = host.credentials[scheme];
-  const [base, setBase] = useState("");
+  // gitlab.com is the API's default and stays unsaid; any other known address is kept.
+  const [base, setBase] = useState(host.base && initialBase && initialBase !== "https://gitlab.com" ? initialBase : "");
   const [workspace, setWorkspace] = useState("");
   const [email, setEmail] = useState("");
   const [token, setToken] = useState("");
