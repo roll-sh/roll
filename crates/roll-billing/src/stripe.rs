@@ -64,7 +64,7 @@ pub struct StripeConfig {
     pub webhook_secret: String,
     /// Plan id → Stripe price id (`ROLL_STRIPE_PRICE_PRO`, `_TEAM`, `_SCALE`).
     pub prices: BTreeMap<String, String>,
-    /// `https://api.stripe.com`.
+    /// `https://api.stripe.com`, or `ROLL_STRIPE_API_URL`.
     pub api_url: String,
 }
 
@@ -107,7 +107,10 @@ impl StripeConfig {
                     secret_key,
                     webhook_secret,
                     prices,
-                    api_url: "https://api.stripe.com".into(),
+                    // A stand-in only for local development (docs/billing.md, "Local
+                    // development"): the operator's setting, never a tenant's.
+                    api_url: val("ROLL_STRIPE_API_URL")
+                        .unwrap_or_else(|| "https://api.stripe.com".into()),
                 }))
             }
         }
