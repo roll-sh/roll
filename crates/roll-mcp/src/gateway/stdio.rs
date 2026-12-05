@@ -210,21 +210,43 @@ pub async fn narrow(access: Arc<roll_access::Access>, upstream: String, req: Req
     }
 }
 
-/// Whether the caller may also run code in `project`, as a stdio server is: the bar is `deploy` on
-/// apps' production there (the strictest), though it runs in [`ENV`]. apps' routes are called as
-/// the operator, so a token (a scoped grant, a person's token within their
-/// session) registers or changes one only when it also allows `deploy` on apps there: managing
-/// upstreams is never a way into a project's production. A person in their own session is the
-/// project's admin, as the gate decided (apps isn't a member product: a role holds no apps rule);
-/// no grant is the operator.
-pub(super) fn may_deploy(ext: &axum::http::Extensions, project: &str) -> Result<(), Error> {
-    use roll_auth::scope::{Action, Outcome, Resource};
+/// Whether the caller may put an upstream on roll apps in `project`: a stdio server, or one on a
+/// service of the project ([`super::service`]). One rule for both, and the same for a person in
+/// their session as by their own token.
+///
+/// - **The operator, and a person in their session:** the gate decided the request by the
+///   project (`admin` on mcp there: its admin). A role holds no apps rule (apps isn't a member
+///   product), so nothing about apps is asked of them.
+/// - **A person's own token:** what their session may, never more. It acts within that person
+///   (their session's grant is on the request), and its own rules and their session both allow
+///   `admin` on mcp in the project, as the gate asked of the request.
+/// - **Any other token** (one the operator made): `action` on apps' `there` too, as apps' own
+///   route would decide; `lacks` says so when it isn't.
+pub(super) fn may_use_apps(ext: &axum::http::Extensions, project: &str, there: roll_auth::scope::Resource, action: roll_auth::scope::Action, lacks: impl FnOnce() -> String) -> Result<(), Error> {
+    use roll_auth::scope::{Action, Outcome, Target};
     let Some(token) = roll_auth::Grant::on(ext).filter(|g| g.kind != roll_auth::GrantKind::Session) else { return Ok(()) };
-    let there = Resource { product: "apps".into(), project: Some(project.to_string()), environment: Some("production".into()), protected: Some(true), ..Default::default() };
-    if [Some(token), roll_auth::SessionGrant::on(ext)].into_iter().flatten().all(|g| g.allows(&there, Action::Deploy) == Outcome::Allow) {
+    if token.user.is_some() {
+        let admin_there = Target::Create { product: "mcp".into(), project: Some(project.to_string()), environment: None };
+        let session = roll_auth::SessionGrant::on(ext);
+        if session.is_some_and(|s| [token, s].iter().all(|g| g.scope.outcome(&admin_there, Action::Admin) == Outcome::Allow)) {
+            return Ok(());
+        }
+        return Err(Error::Forbidden(format!("an upstream on roll apps in project {project} takes being its admin, and a token of theirs that may admin mcp there")));
+    }
+    if token.allows(&there, action) == Outcome::Allow {
         return Ok(());
     }
-    Err(Error::Forbidden(format!("a stdio server runs as a roll apps service in project {project}: a token registers or changes one only with deploy on apps' production there too (or its admin does, signed in)")))
+    Err(Error::Forbidden(lacks()))
+}
+
+/// Whether the caller may register or change what a stdio server runs in `project` ([`may_use_apps`]).
+/// It runs code there, so a token no person made needs `deploy` on apps' production there, the
+/// strictest bar though it runs in [`ENV`]: apps' routes are called as the operator, and managing
+/// upstreams is never a way for a token into a project's production.
+pub(super) fn may_deploy(ext: &axum::http::Extensions, project: &str) -> Result<(), Error> {
+    use roll_auth::scope::{Action, Resource};
+    let there = Resource { product: "apps".into(), project: Some(project.to_string()), environment: Some("production".into()), protected: Some(true), ..Default::default() };
+    may_use_apps(ext, project, there, Action::Deploy, || format!("a stdio server runs as a roll apps service in project {project}: a token no person made registers or changes one only with deploy on apps' production there too"))
 }
 
 impl Gateway {

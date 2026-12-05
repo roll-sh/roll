@@ -260,6 +260,9 @@ httpdate = "1"
 ipnet = "2"
 # SigV4a (ECDSA P-256), and the local backend's at-rest encryption for SSE-C.
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+# roll accounts: ECDSA P-521 SSH keys' signatures (proof of possession; ring has no P-521). Already
+# in the tree through russh.
+p521 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 # STS web identity: RS256/ES256 JWT signatures (verification only).
 ring = "0.17"
 # Tests only: RSA keys to sign web identity tokens with, and the STS client.

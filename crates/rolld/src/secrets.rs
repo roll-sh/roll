@@ -34,16 +34,22 @@ mod syncs;
 /// roll search's inference endpoints keyed by a project's secret (`syncs::search`).
 pub use syncs::search::router as search_inference;
 
-/// `X-Roll-Guard` (a credential guard's scan, audited apart as `secrets.guard`) is roll MCP's
-/// alone: kept only on a request its guard tool makes in process (`McpCall` with tool `guard`),
-/// removed from anyone else's, so no caller can file deliberate scans under the guard's name.
-pub async fn guard_header(req: Request<Body>) -> Request<Body> {
-    keep_guard_header(req)
+/// What roll secrets knows of a call through roll's MCP server (roll-access's `McpCall`, which only
+/// roll MCP's in-process requests carry). Every such call is [`roll_secrets::ThroughMcp`]: a
+/// person's own call for others refuses it, even on their session. `X-Roll-Guard` (a credential
+/// guard's scan, audited apart as `secrets.guard`) is kept only on a request its guard tool makes
+/// (`McpCall` with tool `guard`), removed from anyone else's, so no caller can file deliberate scans
+/// under the guard's name.
+pub async fn from_roll_mcp(req: Request<Body>) -> Request<Body> {
+    mark_roll_mcp(req)
 }
 
-fn keep_guard_header(mut req: Request<Body>) -> Request<Body> {
-    let from_guard = req.extensions().get::<roll_access::evaluate::McpCall>().is_some_and(|m| &*m.tool == "guard");
-    if !from_guard {
+fn mark_roll_mcp(mut req: Request<Body>) -> Request<Body> {
+    let call = req.extensions().get::<roll_access::evaluate::McpCall>().map(|m| &*m.tool == "guard");
+    if call.is_some() {
+        req.extensions_mut().insert(roll_secrets::ThroughMcp);
+    }
+    if call != Some(true) {
         req.headers_mut().remove("x-roll-guard");
     }
     req
@@ -2305,6 +2311,29 @@ fn over_root(mut root: roll_secrets::Values, own: roll_secrets::Values) -> (roll
     (root, mine)
 }
 
+/// Of a service's resolve's `problems`, those that aren't roll apps' link keys in its folder (its
+/// own `no-inherit` links, docs/apps/links-in-secrets.md). Those are left out: a linked resource
+/// deleted or not answering leaves the link's variables out of the deploy, and roll apps, reading
+/// the link itself when the folder's keys are missing, says so in its notices, as before the keys
+/// moved. Names only, never a value.
+fn not_app_links(secrets: &Secrets, project: &str, env: &str, service: &str, problems: Vec<roll_secrets::Problem>) -> Vec<roll_secrets::Problem> {
+    if problems.is_empty() {
+        return problems;
+    }
+    let folder = apps_control::model::service_folder(service);
+    let listed = secrets.secrets(project, env, &folder, &roll_secrets::Caller::consumer("roll:apps")).unwrap_or_default();
+    let app_links: std::collections::HashSet<String> = listed
+        .into_iter()
+        .filter(|s| s.link.is_some() && s.source == roll_secrets::Source::Own && s.tags.iter().any(|t| t == roll_secrets::names::NO_INHERIT))
+        .map(|s| s.key)
+        .collect();
+    let (left_out, rest): (Vec<_>, Vec<_>) = problems.into_iter().partition(|p| app_links.contains(&p.key));
+    for p in &left_out {
+        tracing::info!(%project, %env, key = %p.key, "apps: a link key in the service's folder didn't resolve, so it's left out: {}", p.problem);
+    }
+    rest
+}
+
 /// A CA kept no closer than this to its end: a newer one is asked for, and apps redeploys to it.
 const CA_RENEW_MS: i64 = 3 * 3_600_000;
 
@@ -2345,7 +2374,8 @@ impl apps_control::integrations::SecretSource for ForApps {
             };
             // roll secrets narrows an untrusted environment's reader itself (no protected
             // environment, no sensitive key); dynamic keys are left out here.
-            let (v, own) = read_service(&service, |path| secrets.values_for(&project, &env, path, true, Some(&consumer), !untrusted, &caller))?;
+            let (mut v, own) = read_service(&service, |path| secrets.values_for(&project, &env, path, true, Some(&consumer), !untrusted, &caller))?;
+            v.problems = not_app_links(&secrets, &project, &env, &service, std::mem::take(&mut v.problems));
             if untrusted {
                 for p in &v.problems {
                     tracing::info!(%project, %env, key = %p.key, "apps: an untrusted preview's secret didn't resolve, so it's left out: {}", p.problem);
@@ -2456,7 +2486,8 @@ impl apps_control::integrations::SecretSource for ForApps {
                 }
                 Err(e) => return Err(e.into()),
             };
-            let (v, own) = v;
+            let (mut v, own) = v;
+            v.problems = not_app_links(&secrets, &project, &env, &service, std::mem::take(&mut v.problems));
             if untrusted {
                 for p in &v.problems {
                     tracing::info!(%project, %env, key = %p.key, "apps: a closed preview's secret didn't resolve, so it's left out: {}", p.problem);
@@ -2633,7 +2664,15 @@ impl apps_control::integrations::SecretSource for ForApps {
                 message: Some(message.clone()),
                 ops: set
                     .iter()
-                    .map(|v| roll_secrets::Op::Set { key: v.name.clone(), value: Some(v.value.clone()), comment: None, tags: v.sensitive.then(|| vec![roll_secrets::names::SENSITIVE.to_string()]), kind: None, link: None, path: None, expires_at: None, if_version: None })
+                    .map(|v| match &v.link {
+                        // A link's key (docs/apps/links-in-secrets.md): roll secrets' own live link,
+                        // never inherited by an environment based on this one (a preview's).
+                        Some(l) => {
+                            let link = roll_secrets::Link { kind: l.kind.as_str().to_string(), r#ref: l.r#ref.clone(), field: l.field.clone(), mode: roll_secrets::links::Mode::Live, options: Default::default() };
+                            roll_secrets::Op::Set { key: v.name.clone(), value: None, comment: None, tags: Some(vec![roll_secrets::names::NO_INHERIT.to_string()]), kind: None, link: Some(Some(link)), path: None, expires_at: None, if_version: None }
+                        }
+                        None => roll_secrets::Op::Set { key: v.name.clone(), value: Some(v.value.clone()), comment: None, tags: v.sensitive.then(|| vec![roll_secrets::names::SENSITIVE.to_string()]), kind: None, link: None, path: None, expires_at: None, if_version: None },
+                    })
                     .chain(unset.iter().map(|k| roll_secrets::Op::Delete { key: k.clone(), kind: None, path: None, if_version: None }))
                     .collect(),
                 if_seq: None,
@@ -2648,6 +2687,33 @@ impl apps_control::integrations::SecretSource for ForApps {
                 Err(roll_secrets::Error::Conflict("approval_required", _)) => Ok(FolderWrite::Requested { id: secrets.open_request(&project, &env, batch(), &caller).map_err(|e| anyhow::anyhow!("{e}"))?.id }),
                 Err(e) => Err(anyhow::anyhow!("{e}")),
             }
+        })
+        .await?
+    }
+
+    /// The root's and the service's folder's keys as roll apps lists them (no value read).
+    async fn service_keys(&self, project: &str, env: &str, service: &str) -> anyhow::Result<Vec<apps_control::integrations::ServiceKey>> {
+        let Some((secrets, _)) = self.0.get().cloned() else { return Ok(Vec::new()) };
+        let (project, env, service) = (project.to_string(), env.to_string(), service.to_string());
+        tokio::task::spawn_blocking(move || {
+            let caller = roll_secrets::Caller::consumer("roll:apps");
+            let [root, folder] = service_paths(&service);
+            let mut out = Vec::new();
+            for (path, mine) in [(root, false), (folder, true)] {
+                let listed = match secrets.secrets(&project, &env, &path, &caller) {
+                    Ok(l) => l,
+                    Err(roll_secrets::Error::NotFound(_)) => Vec::new(),
+                    Err(e) => return Err(anyhow::anyhow!("{e}")),
+                };
+                out.extend(listed.into_iter().map(|s| apps_control::integrations::ServiceKey {
+                    folder: mine,
+                    own: s.source == roll_secrets::Source::Own,
+                    no_inherit: s.tags.iter().any(|t| t == roll_secrets::names::NO_INHERIT),
+                    link: s.link.and_then(|l| Some((apps_control::model::LinkKind::parse(&l.kind).ok()?, l.r#ref))),
+                    name: s.key,
+                }));
+            }
+            Ok(out)
         })
         .await?
     }
@@ -3717,16 +3783,20 @@ mod tests {
     }
 
     #[test]
-    fn only_roll_mcps_guard_keeps_the_guard_header() {
+    fn only_roll_mcps_guard_keeps_the_guard_header_and_mcp_calls_are_marked() {
         let req = || super::Request::builder().uri("/v1/secrets/projects/p/leaks").header("x-roll-guard", "1").body(super::Body::empty()).unwrap();
-        assert!(super::keep_guard_header(req()).headers().get("x-roll-guard").is_none(), "a caller's own header is dropped");
+        let own = super::mark_roll_mcp(req());
+        assert!(own.headers().get("x-roll-guard").is_none(), "a caller's own header is dropped");
+        assert!(own.extensions().get::<roll_secrets::ThroughMcp>().is_none(), "a caller's own request isn't MCP's");
         let call = |tool: &str| roll_access::evaluate::McpCall { tool: tool.into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false };
         let mut other = req();
         other.extensions_mut().insert(call("secrets_scan"));
-        assert!(super::keep_guard_header(other).headers().get("x-roll-guard").is_none(), "another tool's isn't the guard");
+        let other = super::mark_roll_mcp(other);
+        assert!(other.headers().get("x-roll-guard").is_none(), "another tool's isn't the guard");
+        assert!(other.extensions().get::<roll_secrets::ThroughMcp>().is_some(), "a tool's call is MCP's (a person's own calls refuse it)");
         let mut guard = req();
         guard.extensions_mut().insert(call("guard"));
-        assert!(super::keep_guard_header(guard).headers().get("x-roll-guard").is_some(), "the guard's stays");
+        assert!(super::mark_roll_mcp(guard).headers().get("x-roll-guard").is_some(), "the guard's stays");
     }
 
     use axum::http::HeaderMap;

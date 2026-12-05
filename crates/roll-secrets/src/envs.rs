@@ -239,6 +239,10 @@ pub struct EnvChange {
     /// Flag keys unchanged for longer (insights); `Some(None)`: never.
     #[serde(default, deserialize_with = "some")]
     pub max_age_days: Option<Option<i64>>,
+    /// `?confirm=<new slug>`: rename even though memberships, tokens or identities name the old or
+    /// the new slug ([`Secrets::named_by`]); they follow the name, not the environment.
+    #[serde(skip)]
+    pub confirm: Option<String>,
 }
 
 /// A protection's `bypass` list checked: at most 50, each a person (`usr_…`), `group:<id>` or
@@ -684,6 +688,28 @@ impl Secrets {
         if let Some(n) = &change.name {
             names::env_name(n)?;
         }
+        if let Some(new) = change.slug.as_deref().filter(|s| *s != slug) {
+            // Rules name environments by slug, so a rename changes what they reach (D16): a
+            // standing admin's own call, of both names, from their session. Its name, expiry and
+            // max age stay any admin's.
+            let page = format!("/dashboard/projects/{project}/secrets?env={slug}");
+            for at in [slug, new] {
+                self.decides_for_others(caller, &Scope::env(project, at), &page, "renaming an environment")?;
+            }
+            if change.confirm.as_deref() != Some(new) {
+                let mut named = self.named_by(project, slug)?;
+                named.extend(self.named_by(project, new)?);
+                if !named.is_empty() {
+                    const SHOWN: usize = 5;
+                    let more = named.len().saturating_sub(SHOWN);
+                    named.truncate(SHOWN);
+                    if more > 0 {
+                        named.push(format!("{more} more"));
+                    }
+                    return Err(Error::Conflict("confirm_required", format!("{} name {slug} or {new} by its slug, so renaming re-points them: change them first, or confirm with ?confirm={new}", named.join(", "))));
+                }
+            }
+        }
         let dek = self.project(project)?;
         let now = self.db.now_ms()?;
         self.db.write(|c| {
@@ -748,6 +774,7 @@ impl Secrets {
 
     pub fn set_policy(&self, project: &str, slug: &str, p: Policy, caller: &Caller) -> Result<Environment> {
         caller.need(Action::Admin, &Scope::env(project, slug))?;
+        self.decides_for_others(caller, &Scope::env(project, slug), &format!("/dashboard/projects/{project}/secrets?env={slug}"), "changing who must approve an environment's changes")?;
         let approvals = p.approvals.unwrap_or(if p.protected { 1 } else { 0 });
         if !(0..=10).contains(&approvals) {
             return Err(Error::BadRequest("approvals is 0–10".into()));
@@ -1114,6 +1141,7 @@ pub(crate) fn drop_env(c: &Conn<'_>, env: &EnvRow) -> Result<()> {
     // do their consumers' CAs naming those hosts, at their next ask.
     c.execute(&format!("{}env_id = ?)", crate::intercept::RECHECK_HOLDERS), [&env.id])?;
     c.execute("DELETE FROM key_hosts WHERE secret_id IN (SELECT id FROM secrets WHERE env_id = ?)", [&env.id])?;
+    c.execute("DELETE FROM totp_checks WHERE secret_id IN (SELECT id FROM secrets WHERE env_id = ?)", [&env.id])?;
     for t in ["secrets", "versions", "requests", "leases", "folders", "imports", "exports", "folder_policies", "placeholders", "freezes", "syncs", "notices", "read_bursts", "shares", "value_requests"] {
         c.execute(&format!("DELETE FROM {t} WHERE env_id = ?"), [&env.id])?;
     }

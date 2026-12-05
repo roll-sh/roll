@@ -914,6 +914,17 @@ pub enum AppsCmd {
     /// The SSH listener's host key as a `known_hosts` line, to pin before the first `ssh`:
     /// `roll apps ssh-keyscan >> ~/.ssh/known_hosts`.
     SshKeyscan,
+    /// Sign the nonce your account page shows when you add an SSH key (the proof the key is
+    /// yours): runs `ssh-keygen -Y sign` with the key and prints the signature to paste back
+    /// there. Without a key file here it prints the command to run where the key is.
+    SshKeySign {
+        /// The challenge's nonce.
+        nonce: String,
+        /// The key's private half (default: ~/.ssh/id_ed25519, id_ecdsa or id_rsa, the first
+        /// that exists).
+        #[arg(short = 'i', long)]
+        key: Option<PathBuf>,
+    },
     /// Run a one-off command in a fresh container of the live deployment, with its variables
     /// and on its network (no port, no volume): `roll apps run -- npx prisma db seed`. Its output
     /// streams here; the CLI exits with the command's exit code. `-i` makes it a console
@@ -2406,6 +2417,46 @@ pub(crate) async fn carry(req: tokio_tungstenite::tungstenite::handshake::client
 
 /// A shell over `…/shell`: the terminal raw, keystrokes and the screen copied both ways, the
 /// window's size sent when it changes.
+/// `roll apps ssh-key-sign` (docs/accounts.md, "SSH keys"): an SSH key's challenge signed by
+/// `ssh-keygen -Y sign` in roll's namespace, its armored signature printed.
+fn ssh_key_sign(nonce: &str, key: Option<PathBuf>) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    // roll's nonces are base64url: anything else isn't one, and never reaches a shell line.
+    if nonce.is_empty() || nonce.len() > 128 || !nonce.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        bail!("that isn't the nonce of an SSH key challenge (your account page shows it when you add a key)");
+    }
+    let command = |key: &str| format!("printf '%s' '{nonce}' | ssh-keygen -Y sign -n roll-ssh-key -f {key}");
+    let key = key.or_else(|| {
+        let ssh = crate::sys::home()?.join(".ssh");
+        ["id_ed25519", "id_ecdsa", "id_rsa"].into_iter().map(|f| ssh.join(f)).find(|p| p.is_file())
+    });
+    let Some(key) = key else {
+        println!("{}", command("~/.ssh/id_ed25519"));
+        eprintln!("No SSH key here: run that where the key's private half is (-f names it), and paste what it prints on your account page.");
+        return Ok(());
+    };
+    let child = std::process::Command::new("ssh-keygen")
+        .args(["-Y", "sign", "-n", "roll-ssh-key", "-f"])
+        .arg(&key)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn();
+    let Ok(mut child) = child else {
+        println!("{}", command(&key.display().to_string()));
+        eprintln!("ssh-keygen isn't here: run that where OpenSSH is, and paste what it prints on your account page.");
+        return Ok(());
+    };
+    // Dropped once written: ssh-keygen signs what it read up to the end.
+    child.stdin.take().context("ssh-keygen's stdin")?.write_all(nonce.as_bytes())?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!("ssh-keygen couldn't sign with {} (its message is above)", key.display());
+    }
+    print!("{}", String::from_utf8_lossy(&out.stdout));
+    eprintln!("Paste that on your account page to add the key.");
+    Ok(())
+}
+
 async fn ssh(api: &Api, env: &str, query: &str) -> anyhow::Result<()> {
     use futures::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -5556,6 +5607,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             eprintln!("Its host key is {} (`roll apps ssh-keyscan >> ~/.ssh/known_hosts` pins it); add your public key on your account page first.", s(&info["fingerprint"]));
             return Ok(());
         }
+        AppsCmd::SshKeySign { nonce, key } => return ssh_key_sign(&nonce, key),
         AppsCmd::SshKeyscan => {
             let info = api.get("/v1/apps/ssh").await?;
             let Some(line) = info["known_hosts"].as_str() else { bail!("this roll has no SSH listener (ROLL_APPS_SSH_LISTEN)") };

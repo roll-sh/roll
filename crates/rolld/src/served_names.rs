@@ -86,6 +86,7 @@ mod tests {
         "queues-vhost-publish-bytes-rate",
         "addr-file", // where rolld writes its listeners' addresses
         "nosql-cluster-name", // what NoSQL clients are told the cluster is called
+        "code-hosts-allow-private", // a switch: whether roll code may reach git hosts on private addresses
     ];
 
     /// Every argument that names a host is either one roll serves (and its value reaches the
