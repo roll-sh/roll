@@ -733,6 +733,21 @@ async fn every_control_plane_route_needs_the_operator_token() {
     assert!(ok.headers()["access-control-allow-headers"].to_str().unwrap().contains("authorization"));
     let foreign = preflight("https://evil.example").await.unwrap();
     assert!(foreign.headers().get("access-control-allow-origin").is_none(), "a foreign origin gets no CORS grant");
+    // MCP's server card and the AI Catalog are any origin's (their own CORS, a conditional GET's
+    // preflight too); `/v1/mcp` itself stays the dashboard's.
+    for path in ["/v1/mcp/server-card", "/.well-known/ai-catalog.json"] {
+        let pre = http.request(reqwest::Method::OPTIONS, format!("{api}{path}")).header("origin", "https://client.example").header("access-control-request-method", "GET").header("access-control-request-headers", "if-none-match").send().await.unwrap();
+        let h = pre.headers();
+        assert!(pre.status().is_success(), "{path}: {}", pre.status());
+        assert_eq!(h.get("access-control-allow-origin").map(|v| v.to_str().unwrap()), Some("*"), "{path}");
+        assert!(h.get("access-control-allow-headers").is_some_and(|v| v.to_str().unwrap().to_ascii_lowercase().contains("if-none-match")), "{path}: {h:?}");
+        let got = http.get(format!("{api}{path}")).header("origin", "https://client.example").send().await.unwrap();
+        assert_eq!(got.status(), 200, "{path}");
+        assert_eq!(got.headers().get("access-control-allow-origin").map(|v| v.to_str().unwrap()), Some("*"), "{path}");
+        assert!(got.headers().get("access-control-expose-headers").is_some_and(|v| v.to_str().unwrap().contains("ETag")), "{path}");
+    }
+    let mcp = http.request(reqwest::Method::OPTIONS, format!("{api}/v1/mcp")).header("origin", "https://client.example").header("access-control-request-method", "POST").header("access-control-request-headers", "authorization,content-type").send().await.unwrap();
+    assert!(mcp.headers().get("access-control-allow-origin").is_none(), "/v1/mcp keeps the dashboard's CORS");
     // A path no route serves answers the dashboard too: a 404 without CORS reads as rolld being
     // unreachable.
     let missing = http.get(format!("{api}/v1/no-such-route")).header("origin", DASHBOARD).bearer_auth(TOKEN).send().await.unwrap();

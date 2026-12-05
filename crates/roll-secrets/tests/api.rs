@@ -4476,7 +4476,7 @@ async fn a_leaked_managed_key_is_offered_for_rotation_or_rotated_at_once_without
 async fn a_leaked_key_in_an_environment_with_approvals_gets_a_change_request_instead() {
     let api = Api::new().await;
     sendgrid_in_production(&api).await;
-    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1, "approvers": ["operator", "usr_fake_lead"] }))).await;
     api.ok(Method::PATCH, "", Some(json!({ "leaks": { "rotate": "managed" } }))).await;
     let start = api.ok(Method::GET, "/events?latest=1", None).await["next"].as_i64().unwrap();
     leak_in_code(&api, "SG.key-1").await;
@@ -4489,6 +4489,12 @@ async fn a_leaked_key_in_an_environment_with_approvals_gets_a_change_request_ins
     assert_eq!((&r["action"], &r["items"][0]["key"], &r["items"][0]["what"], &r["by"]), (&json!("rotate"), &json!("SENDGRID_API_KEY"), &json!(["rotated"]), &json!("roll:leaks")), "{r}");
     let leaked = api.ok(Method::GET, &format!("/events?after={start}&kinds=secret.leaked"), None).await;
     assert_eq!(leaked["events"][0]["data"]["requests"], json!([id]), "{leaked}");
+    // Its approvers are mailed as any request's are: the key's name, never its value.
+    let mails = Arc::new(FakeNotifier::default());
+    api.secrets.set_notifier(mails.clone());
+    api.secrets.sweep_notifications().unwrap();
+    let sent = mails.mails.lock().unwrap().clone();
+    assert!(sent.len() == 1 && sent[0].0 == "usr_fake_lead" && sent[0].2.starts_with("SENDGRID_API_KEY's value leaked") && !format!("{sent:?}").contains("SG."), "{sent:?}");
 
     let (s, _) = api.call(Method::POST, &format!("/environments/production/requests/{id}/apply"), None).await;
     assert_eq!(s, StatusCode::CONFLICT, "not before its approvals");
@@ -5896,7 +5902,11 @@ async fn a_projects_ca_signs_short_lived_certificates_for_its_names_only() {
     let devices = api.ok(Method::POST, "/cas", Some(json!({ "name": "devices", "domains": ["dev.internal"] }))).await;
     let dev_id = devices["id"].as_str().unwrap();
     let one = api.ok(Method::POST, &format!("/cas/{dev_id}/sign"), Some(json!({ "csr": csr(&["d1.dev.internal"]), "days": 2 }))).await;
-    api.call(Method::POST, &format!("/cas/{dev_id}/revoke"), Some(json!({ "serial": one["serial"] }))).await;
+    // A lost device's key: revoked with RFC 5280's reason, which the listing, the CRL and OCSP carry.
+    assert_eq!(api.call(Method::POST, &format!("/cas/{dev_id}/revoke"), Some(json!({ "serial": one["serial"], "reason": "certificateHold" }))).await.0, StatusCode::BAD_REQUEST, "a revocation is for good");
+    assert_eq!(api.call(Method::POST, &format!("/cas/{dev_id}/revoke"), Some(json!({ "serial": one["serial"], "reason": "keyCompromise" }))).await.0, StatusCode::NO_CONTENT);
+    let listed = api.ok(Method::GET, &format!("/cas/{dev_id}/certificates"), None).await;
+    assert_eq!(listed.as_array().unwrap().iter().find(|c| c["serial"] == one["serial"]).unwrap()["reason"], "keyCompromise", "{listed}");
     let (s, e) = api.call(Method::DELETE, &format!("/cas/{dev_id}"), None).await;
     assert!(s == StatusCode::CONFLICT && e.to_string().contains("revocation list"), "{e}");
     // A CSR's certificate ending within two weeks is health's to say (nothing renews it); a
@@ -5931,6 +5941,8 @@ async fn a_projects_ca_signs_short_lived_certificates_for_its_names_only() {
         let basic = x509_ocsp::BasicOcspResponse::from_der(answer.response_bytes.unwrap().response.as_bytes()).unwrap();
         let statuses: Vec<&str> = basic.tbs_response_data.responses.iter().map(|r| match r.cert_status { x509_ocsp::CertStatus::Good(_) => "good", x509_ocsp::CertStatus::Revoked(_) => "revoked", x509_ocsp::CertStatus::Unknown(_) => "unknown" }).collect();
         assert_eq!(statuses, ["revoked", "good"]);
+        let x509_ocsp::CertStatus::Revoked(info) = &basic.tbs_response_data.responses[0].cert_status else { unreachable!() };
+        assert_eq!(info.revocation_reason, Some(x509_cert::ext::pkix::CrlReason::KeyCompromise), "the reason given");
         let public = ca.tbs_certificate.subject_public_key_info.subject_public_key.raw_bytes();
         ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, public).verify(&basic.tbs_response_data.to_der().unwrap(), basic.signature.raw_bytes()).expect("signed by the CA");
     }
@@ -6457,9 +6469,21 @@ async fn an_encryption_key_encrypts_for_apps_and_never_leaves_roll() {
     assert_eq!(open(&ct, "order:43").await.0, StatusCode::BAD_REQUEST);
     // Rotation: new ciphertexts use v2, old ones still open, rewrap moves them without the plaintext.
     assert_eq!(api.ok(Method::POST, "/transit/cards/rotate", None).await["latest_version"], 2);
-    let re = api.ok(Method::POST, "/transit/cards/rewrap", Some(json!({ "items": [{ "ciphertext": ct, "context": "order:42" }] }))).await;
+    // A batch answers per item: a ciphertext of another key fails alone, saying why but never what it held.
+    let foreign = api.ok(Method::POST, "/transit", Some(json!({ "name": "other" }))).await;
+    assert_eq!(foreign["name"], "other");
+    let stray = api.ok(Method::POST, "/transit/other/encrypt", Some(json!({ "plaintext": b64(b"not a card at all"), "context": "order:42" }))).await["ciphertext"].as_str().unwrap().to_string();
+    let re = api.ok(Method::POST, "/transit/cards/rewrap", Some(json!({ "items": [{ "ciphertext": ct, "context": "order:42" }, { "ciphertext": stray, "context": "order:42" }] }))).await;
     let ct2 = re["items"][0]["ciphertext"].as_str().unwrap().to_string();
     assert!(ct2.starts_with("roll:v2:") && open(&ct2, "order:42").await.1["plaintext"] == b64(b"4111 1111 1111 1111"));
+    let err = re["items"][1]["error"].as_str().unwrap();
+    assert!(err.contains("doesn't open") && !err.contains(&stray) && re["items"][1].get("ciphertext").is_none(), "{re}");
+    let both = api.ok(Method::POST, "/transit/cards/decrypt", Some(json!({ "items": [{ "ciphertext": ct2, "context": "order:42" }, { "ciphertext": stray, "context": "order:42" }] }))).await;
+    assert_eq!((both["items"][0]["plaintext"].as_str(), both["items"][1]["error"].is_string()), (Some(b64(b"4111 1111 1111 1111").as_str()), true), "{both}");
+    assert_eq!(open(&stray, "order:42").await.0, StatusCode::BAD_REQUEST, "one item alone is still a 400");
+    let audit = api.ok(Method::GET, "/audit", None).await.to_string();
+    assert!(audit.contains("failed to rewrap 1 of 2 ciphertexts with cards") && audit.contains("decrypted 1 of 2 ciphertexts with cards; 1 failed"), "{audit}");
+    assert_eq!(api.call(Method::DELETE, "/transit/other?confirm=other", None).await.0, StatusCode::NO_CONTENT);
     // Retiring v1: what it encrypted no longer opens.
     api.ok(Method::PATCH, "/transit/cards", Some(json!({ "min_decrypt_version": 2 }))).await;
     let (s, e) = open(&ct, "order:42").await;
@@ -7650,7 +7674,8 @@ async fn a_project_backs_up_sealed_to_a_key_and_restores_into_another() {
     api.ok(Method::PUT, "/environments/production/secrets/STRIPE?path=/pay", Some(json!({ "value": "sk_live_backup", "comment": "payments" }))).await;
     api.ok(Method::PUT, "/environments/development/imports?path=/", Some(json!([{ "environment": "staging", "path": "/" }]))).await;
     api.ok(Method::PUT, "/required", Some(json!([{ "key": "API", "type": "url" }]))).await;
-    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1, "approval_ttl_days": 3, "bypass": ["role:owner"] }))).await;
+    api.ok(Method::PUT, "/environments/production/folder-policies?path=/pay", Some(json!({ "approvals": 1, "approval_ttl_days": 14 }))).await;
     // A CA and a certificate from it: the backup carries the CA's key.
     let ca = api.ok(Method::POST, "/cas", Some(json!({ "name": "internal", "domains": ["svc.internal"] }))).await;
     let link = json!({ "kind": "pki", "ref": ca["id"], "field": "certificate", "mode": "managed", "options": { "names": "api.svc.internal", "rotate_days": 7 } });
@@ -7753,14 +7778,31 @@ async fn a_project_backs_up_sealed_to_a_key_and_restores_into_another() {
     assert!(leaf.issuer() == root.subject() && leaf.verify_signature(Some(root.public_key())).is_ok());
     assert_eq!(api.ok(Method::GET, &to("/environments/production/values?path=/pay"), None).await["values"]["STRIPE"], "sk_live_backup");
     assert_eq!(api.ok(Method::GET, &to("/environments/development/values"), None).await["values"]["API"], "https://staging", "imports restored");
-    assert_eq!(api.ok(Method::GET, &to("/environments/production"), None).await["protected"], true, "protection last");
+    // Protection last, as it was: how long an approval counts, who bypasses, a folder's own.
+    let protection = |at: &dyn Fn(&str) -> String| {
+        let (api, env, folders) = (&api, at("/environments/production"), at("/environments/production/folder-policies"));
+        async move {
+            let (e, f) = (api.ok(Method::GET, &env, None).await, api.ok(Method::GET, &folders, None).await);
+            json!([e["protected"], e["approval_ttl_days"], e["bypass"], f[0]["approval_ttl_days"]])
+        }
+    };
+    assert_eq!(protection(&to).await, json!([true, 3, ["role:owner"], 14]));
     assert_eq!(api.ok(Method::GET, &to("/required"), None).await[0]["type"], "url");
     let (s, _) = api.call(Method::POST, &to("/restore"), Some(archive)).await;
     assert_eq!(s, StatusCode::CONFLICT, "only into a project with no secrets");
     // A token's archive brings the sync back paused until it's made again with its credential.
     let (_, third) = api.call(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "from-a-token" }))).await;
     let at = |p: &str| format!("/v1/secrets/projects/{}{p}", third["id"].as_str().unwrap());
+    // As a backup from before approval_ttl_days and bypass: they come back at their defaults.
+    let mut theirs = theirs;
+    for e in theirs["environments"].as_array_mut().unwrap() {
+        e.as_object_mut().unwrap().retain(|k, _| k != "approval_ttl_days" && k != "bypass");
+        for p in e.get_mut("folder_policies").and_then(Value::as_array_mut).into_iter().flatten() {
+            p.as_array_mut().unwrap().truncate(3);
+        }
+    }
     api.ok(Method::POST, &at("/restore"), Some(theirs)).await;
+    assert_eq!(protection(&at).await, json!([true, 7, null, 7]));
     let restored = api.ok(Method::GET, &at("/syncs"), None).await["syncs"][0].clone();
     assert!(restored["paused_why"].as_str().unwrap().contains("without its credential"), "{restored}");
     let (s, _) = api.call(Method::PATCH, &at(&format!("/syncs/{}", restored["id"].as_str().unwrap())), Some(json!({ "paused": false }))).await;
@@ -9331,6 +9373,15 @@ async fn members_reach_secrets_by_their_role() {
     let mut to: Vec<String> = mails.mails.lock().unwrap().iter().map(|m| m.0.clone()).collect();
     to.sort();
     assert_eq!(to, ["usr_ada", "usr_cat"], "{:?}", mails.mails.lock().unwrap());
+    // An environment's delete mails them the same way, saying what it does: cat, not ada who asks.
+    let (s, d) = api.as_ada(Method::DELETE, &at("/environments/production?confirm=production"), None).await;
+    assert_eq!((s, d["request"]["action"].as_str()), (StatusCode::ACCEPTED, Some("delete_environment")), "{d}");
+    mails.mails.lock().unwrap().clear();
+    api.secrets.sweep_notifications().unwrap();
+    let sent = mails.mails.lock().unwrap().clone();
+    assert!(sent.len() == 1 && sent[0].0 == "usr_cat" && sent[0].1 == "Deleting production in team waits on your approval", "{sent:?}");
+    let close = at(&format!("/environments/production/requests/{}/close", d["request"]["id"].as_str().unwrap()));
+    assert!(api.as_ada(Method::POST, &close, None).await.0.is_success());
     let request = at(&format!("/environments/production/requests/{id}"));
     assert_eq!(api.signed_in("cat", false, Method::GET, &request, None).await.1["waiting_on_you"], true);
     assert_eq!(api.signed_in("bob", false, Method::GET, &request, None).await.1["waiting_on_you"], false);

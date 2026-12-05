@@ -979,6 +979,8 @@ impl Secrets {
                 Whence::Report { by } | Whence::Breakglass { by, .. } => (by.allows(Action::Write, &Scope::at(holder, env, path)), by.allows(Action::Admin, &Scope::at(holder, env, path))),
             };
             let may_rotate = |cred: &str| if cred.starts_with("live:") { may_admin } else { may_write };
+            // Who a rotation request mails, looked up outside the write.
+            let st = self.standing(holder, env, None);
             let res = self.db.write(|c| {
                 // Claims first, so the event says what happens next.
                 let mut now_rotating: Vec<(String, String, String)> = vec![];
@@ -1006,7 +1008,7 @@ impl Secrets {
                             continue;
                         }
                         if approvals {
-                            let id = self.open_rotate_request(c, holder, &e, path, key, cred, &leaks, now)?;
+                            let id = self.open_rotate_request(c, holder, &e, path, key, cred, &leaks, &st, now)?;
                             c.execute("UPDATE leak_rotations SET state = 'requested', request_id = ? WHERE env_id = ? AND credential = ?", params![id, e.id, cred])?;
                             requested.push(id);
                         } else {

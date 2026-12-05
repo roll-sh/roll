@@ -338,8 +338,9 @@ async fn a_required_rule_holds_a_change_whose_preview_goes() {
 }
 
 /// The canvas keeps the name a repo was put on it by: renamed since, the project's `required`
-/// rules still hold its changes, and its previews stay (anyone who manages the repo can rename it,
-/// which must not free its changes from the project's rules).
+/// rules still hold its changes, its previews stay (anyone who manages the repo can rename it,
+/// which must not free its changes from the project's rules), and the repo's changes under its new
+/// name are the project's.
 #[tokio::test]
 async fn a_renamed_repo_stays_held_by_its_projects_rules() {
     let dir = tempfile::tempdir().unwrap();
@@ -363,12 +364,32 @@ async fn a_renamed_repo_stays_held_by_its_projects_rules() {
     code.update_repo(&admin, "acme", "web", &json!({ "name": "site" })).await.unwrap();
     drop(engine);
     let engine = roll_previews::Engine::new(config, store.clone(), ws, source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
-    roll_previews::code::Backend::new(Arc::new(NoPreviews), source).attach(&engine);
+    let backend = roll_previews::code::Backend::new(Arc::new(NoPreviews), source);
+    backend.attach(&engine);
     for _ in 0..3 {
         engine.want(&shop.id);
         engine.pass().await.unwrap();
     }
     assert_eq!(held_by(&code, &repo, &c.id).await, ["visual"], "renamed, the project's rule still holds it");
+    // The canvas follows the new name: a new change's event reaches the project at once, not at
+    // the next sweep, and roll code's own call makes the project's preview.
+    let site = code.repo_by_id(&repo.id).unwrap();
+    let heard = code.create_change(&site, &admin, &json!({ "title": "four", "message": "four", "author": "ada", "files": { "index.html": { "content": "four" } } }), None).await.unwrap();
+    // `tick`, as an event wakes the engine: only the projects something named (`pass` sweeps them all).
+    for _ in 0..50 {
+        engine.tick().await.unwrap();
+        if store.row_by_change(&heard.id).unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(store.row_by_change(&heard.id).unwrap().is_some(), "an event under the new name finds the canvas");
+    // roll code's previews go through roll previews from here (it makes a change's preview as
+    // the change is made, so the event above had to find the project by itself).
+    code.set_preview_backend(backend);
+    let asked = code.create_change(&site, &admin, &json!({ "title": "three", "message": "three", "author": "ada", "files": { "index.html": { "content": "three" } } }), None).await.unwrap();
+    code.create_preview(&site, &asked).await.unwrap();
+    assert_eq!(store.row_by_change(&asked.id).unwrap().expect("the project's preview").project_id, shop.id);
     assert_eq!(store.row(&p.id).unwrap().desired, Desired::Active, "and its preview stays");
 
     // Its old name can't be taken while the rules stand (the canvas would follow it to the new
@@ -378,6 +399,14 @@ async fn a_renamed_repo_stays_held_by_its_projects_rules() {
     code.create_repo(&admin, &json!({ "owner": "acme", "name": "blog" })).await.unwrap();
     assert!(taken(code.update_repo(&admin, "acme", "blog", &json!({ "name": "Web" })).await), "nor a rename");
     assert_eq!(held_by(&code, &repo, &c.id).await, ["visual"]);
+
+    // Back to its first name in another case: no redirect leads from `acme/web` now (the canvas's
+    // name is the repo's own but for case), and the canvas still has it.
+    code.update_repo(&admin, "acme", "site", &json!({ "name": "Web" })).await.unwrap();
+    let web = code.repo_by_id(&repo.id).unwrap();
+    let cased = code.create_change(&web, &admin, &json!({ "title": "five", "message": "five", "author": "ada", "files": { "index.html": { "content": "five" } } }), None).await.unwrap();
+    code.create_preview(&web, &cased).await.unwrap();
+    assert_eq!(store.row_by_change(&cased.id).unwrap().expect("the project's preview, whatever the case").project_id, shop.id);
 }
 
 /// A change the project's own filters leave out (`ignore_paths`, `skip_authors`) has no preview

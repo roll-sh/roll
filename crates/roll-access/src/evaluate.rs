@@ -1331,6 +1331,12 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             return refusal;
         }
     }
+    // A list that never asks (`Row::never_asks`: the MCP registry, which clients poll) where the
+    // rules would: answered, keeping only the items they allow outright (`post_process`).
+    let quiet_list = row.never_asks && outcome == Outcome::Ask;
+    if quiet_list {
+        outcome = Outcome::Allow;
+    }
     let resource = lent.as_ref().map(|(_, id)| id.clone()).or_else(|| describe(&target));
     let about = lent.as_ref().map_or(row.product, |(p, _)| p);
     ctx.about = lent.as_ref().map(|(p, _)| *p);
@@ -1355,6 +1361,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let mut over_quota: Option<crate::store::Over> = None;
     if outcome == Outcome::Allow
         && !session
+        && !quiet_list
         && !decided_before
         && guard.hit().is_none()
         && !matches!(row.target, Tgt::AnyGrant)
@@ -1372,8 +1379,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         }
         own_rule = r;
         if let Some(over) = settled.over {
-            // A read-only token never asks: past its quota it's refused until the day ends.
-            if ctx.grant.read_only {
+            // A read-only token never asks, nor a list that never does: past its quota it's refused
+            // until the day ends.
+            if ctx.grant.read_only || row.never_asks {
                 ctx.audit(Some(row), Some(over.action), resource.clone(), "deny", None, StatusCode::FORBIDDEN);
                 return deny(StatusCode::FORBIDDEN, "over_quota", format!("this token is {}", over.words()), json!({ "quota": over.json(now) }));
             }
@@ -1446,7 +1454,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let held = !session && !decided_before && !matches!(row.target, Tgt::AnyGrant) && ctx.mcp.as_ref().is_none_or(|m| !m.quiet || m.unattended);
     if held && (outcome == Outcome::Allow || flow.is_some()) {
         let tool = crate::unusual::tool_of(row.route, own.1.as_deref());
-        let asks = policy.unusual == crate::unusual::Unusual::Ask && outcome == Outcome::Allow && !ctx.grant.read_only && ctx.mcp.as_ref().is_none_or(|m| !m.unattended);
+        let asks = policy.unusual == crate::unusual::Unusual::Ask && outcome == Outcome::Allow && !ctx.grant.read_only && !row.never_asks && ctx.mcp.as_ref().is_none_or(|m| !m.unattended);
         let mut found = access.unusual(&ctx.grant.id, row.product, own.0, tool.as_deref(), now, false).await.unwrap_or_else(|e| {
             tracing::warn!(error = %e, grant = %ctx.grant.id, "reading a grant's month for unusual behaviour");
             Vec::new()
@@ -1480,6 +1488,11 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         if goes_on {
             access.unusual_used(&ctx.grant.id, row.product, own.0, tool.as_deref(), now);
         }
+    }
+    // What else would ask about a list that never asks (the policy's `agents_ask`) refuses it.
+    if row.never_asks && outcome == Outcome::Ask {
+        ctx.audit_decided(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN, decided(rule));
+        return deny(StatusCode::FORBIDDEN, "forbidden", format!("roll's policy asks a person first when an agent does this, and {} never asks: refused", ctx.route), json!({}));
     }
     let mut approved: Option<roll_auth::Approved> = None;
     let mut approved_rule: Option<roll_auth::scope::Rule> = None;
@@ -1792,7 +1805,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // A list filtered, an answer's credentials redacted, a create placed: the answer is read.
     // A guardrail about the product takes its items out of a list, and its credentials out of an
     // answer, as a narrower rule would.
-    let filter_list = matches!(row.target, Tgt::List { .. }) && (narrowed(&scope, row.product, action) || guard.about(row.product, action));
+    let filter_list = matches!(row.target, Tgt::List { .. }) && (quiet_list || narrowed(&scope, row.product, action) || guard.about(row.product, action));
     let redact_fields = !row.reveals.is_empty() && (scope.outcome(&target, Action::Reveal) != Outcome::Allow || !guard.keeps(&target, Action::Reveal));
     // A list's items are each their own resource: a token that may reveal some of them, not all of
     // the product's, sees credentials in only those (redact_fields can't tell, it judges the list).
