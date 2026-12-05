@@ -5051,8 +5051,31 @@ reaches the project at once, and roll code's own preview call makes the project'
 roll code's (#1870; roll secrets' repo bindings still go by name, which is roll secrets' to
 follow).
 
-1. **A twenty-fifth review**: everything since the twenty-fourth (#1844 on), and the product
-   against the same competitors.
+Ranked again on 2026-12-05, after a twenty-fifth review: everything since the twenty-fourth
+(#1844 on), and the product against the same competitors (Vercel, Netlify, Render, Railway; Neon;
+Signadot, Bunnyshell, Release; Chromatic; LogRocket, PostHog and Meticulous for replays). It found
+no way past a landing rule. It found an element inside a `<style>` that skipped the replay CSS
+cleaner and the copy cap of shared sheets (the copy took the element's text as a stylesheet), a
+rename that only changes case not followed, and a lookup that read every project's canvas; all
+three were fixed before they landed (#1865, #1870). Landed since: a sheet many shadow roots adopt
+sent once and slots walked once (#1865); a search restore point keeping its branch's credentials
+(it lost them, and the preview failed until reset) and a project's members whose role opens its
+previews counting as the team for a note's mentions and mail though they can't push (#1878, both
+found by the dashboard thread driving `scripts/preview-cost.sh`); and a private preview's replay
+showing its pictures, served by roll to whoever reads the note (#1887).
+
+1. **Replays of same-origin frames and canvases**, in progress: a checkout's same-origin frame and
+   a chart's `<canvas>` play as empty boxes; rrweb, LogRocket and PostHog record both.
+2. **Replays on roll apps' `pv-…` previews**: their pages aren't recorded at all
+   (`__ROLL_RECORDER__` is never filled there); needs roll apps' proxy to inject the recorder as
+   roll's runtime does.
+3. **Sessions kept without a note**: a recording is kept only when a note is left on it, and the
+   rest age out. LogRocket and PostHog keep sessions with an error, and let a team browse who
+   used the preview.
+4. **Recorded sessions as regression tests**: Meticulous replays real recorded flows against each
+   head and diffs what they show; roll has only the team's hand-written `states`.
+5. **Fonts that weren't inlined and pictures over 256 KiB in replays** still show as the page's
+   fallback and grey boxes.
 
 Blocked on other threads or unowned:
 
