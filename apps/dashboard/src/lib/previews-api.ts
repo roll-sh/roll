@@ -4,7 +4,7 @@
  */
 
 import { withSession } from "./code-token";
-import type { NoteRecording } from "./preview-recording";
+import type { NoteRecording, ReplayData } from "./preview-recording";
 
 /** The image types a served picture may be (roll's `PICTURE_TYPES`): what a replay lets in as `data:`.
  * Here, not in preview-recording.ts: that module is the player, which the canvas doesn't load. */
@@ -708,6 +708,8 @@ export interface PreviewSettings {
   mail?: "catch" | "deliver";
   /** Its `roll.toml` services get the OpenTelemetry SDK's variables, their spans kept on the preview a few hours. */
   traces?: boolean;
+  /** Team visitors' sessions kept without a note where something went wrong, for `days` (off, 3). */
+  sessions?: { on: boolean; days: number };
   /** What its services' code may reach: `open` (default) anything; `roll` only roll's own products (a network with no route out). */
   egress?: "open" | "roll";
   /** With `egress: "roll"` (or `egress_forks: "roll"`, for forks): hosts outside roll its code may still reach (`api.stripe.com`, `*.sentry.io`), through a proxy that refuses anything else. */
@@ -863,7 +865,27 @@ export async function noteRecording(id: string, note: string): Promise<NoteRecor
  * as a `data:` URL for its player, or `null` when roll serves none (not an image, too big, gone):
  * a private preview's host answers the player's frame nothing, so roll reads its pictures. */
 export async function notePicture(id: string, note: string, n: number): Promise<string | null> {
-  const res = await fetch(`${ROLL_API}${one(id)}/notes/${encodeURIComponent(note)}/recording/pictures/${n}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  return replayPicture(`${ROLL_API}${one(id)}/notes/${encodeURIComponent(note)}/recording/pictures/${n}`);
+}
+
+/** A kept session's replay (`GET …/sessions/{session}`), or `null` when it's gone (past the
+ * project's days, or the rule turned off). Untrusted, for the sandboxed player only. */
+export async function sessionRecording(id: string, session: string): Promise<SessionRecording | null> {
+  const res = await fetch(`${ROLL_API}${one(id)}/sessions/${encodeURIComponent(session)}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  onApiStatus(res.status);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`.trim());
+  return (await res.json()) as SessionRecording;
+}
+
+/** The `n`th picture a kept session's replay shows (`GET …/sessions/{session}/pictures/{n}`), as
+ * `notePicture`. */
+export async function sessionPicture(id: string, session: string, n: number): Promise<string | null> {
+  return replayPicture(`${ROLL_API}${one(id)}/sessions/${encodeURIComponent(session)}/pictures/${n}`);
+}
+
+async function replayPicture(url: string): Promise<string | null> {
+  const res = await fetch(url, withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   const type = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
   if (!res.ok || !PICTURE_TYPES.includes(type)) return null;
@@ -871,6 +893,27 @@ export async function notePicture(id: string, note: string, n: number): Promise<
   let bin = "";
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return `data:${type};base64,${btoa(bin)}`;
+}
+
+/** A team member's visit kept without a note (`GET …/sessions`, the project's `sessions` rule):
+ * who, the page, what the page said went wrong (`error`, `request`, `rage`; none: a sample), how
+ * long it runs (ms), its size, and when it was kept. `outside`: a fork's preview's (its path is
+ * the fork's code's words). */
+export interface PreviewSession {
+  id: string;
+  by: string;
+  service: string;
+  path: string;
+  why: ("error" | "request" | "rage")[];
+  ms: number;
+  size: number;
+  at: number;
+  outside?: boolean;
+}
+
+/** `GET …/sessions/{session}`. */
+export interface SessionRecording extends ReplayData {
+  session: string;
 }
 
 /** A note waiting on roll for its window (`GET …/drafts/{draft}`), as its reviewer's page sent
@@ -975,6 +1018,11 @@ export const previewsApi = {
   /** Its reviewer's session replay (`fb_recording`, a token the page's button got when the note
    * was sent), kept as the note's: its author's only, once. */
   attachRecording: (id: string, note: string, recording: string) => call<{ note: string; recording: true }>("POST", `${one(id)}/notes/${encodeURIComponent(note)}/recording`, { recording }),
+  /** A kept session's replay up to `at` (its clock, ms) kept as the note's ("Note this moment"):
+   * its author's only, once. */
+  attachSession: (id: string, note: string, session: string, at: number) => call<{ note: string; recording: true }>("POST", `${one(id)}/notes/${encodeURIComponent(note)}/recording`, { session, at: Math.max(0, Math.round(at)) }),
+  /** The team's sessions kept without a note, newest first, and the project's rule (`on`, `days`). */
+  sessions: (id: string) => call<{ sessions: PreviewSession[]; on: boolean; days: number }>("GET", `${one(id)}/sessions`),
   /** Its reviewer's own requests through roll (`fb_through`, a token the page's button got),
    * kept as the note's: its author's only, once. How many lines. */
   attachRequests: (id: string, note: string, through: string) => call<{ note: string; requests: number }>("POST", `${one(id)}/notes/${encodeURIComponent(note)}/requests`, { through }),
