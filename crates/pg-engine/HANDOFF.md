@@ -27488,6 +27488,84 @@ pair's ratio. The rest of q11 (h7's profile): the lookup's multi-get and row dec
 spill (17%), the InitPlan's second run of the same join (35% of the query: not approved). The HashAggregate's
 EXPLAIN ANALYZE batches (above) are agent 362's area.
 
+## Analytic CPU, round 28: a hash join's build reads a scan's batches whole, unique keys need no chain order, the workers share repeated strings; q14's build side (`cand/a362-9`, agent 362)
+
+`cand/a362-9`: one code commit on `cand/a362-8` (`890d09b7ed`, round 27) and this section; BENCH
+"Analytic CPU, round 28" has the tables. Round 27 left q14's build side at about 0.43 G for part's
+200,000 rows; the coordinator named three parts of it: the loop a row through `Node::next`, the
+tuple's length, and the 400,000 allocations the workers make that the connection thread frees.
+
+**What changed.**
+1. *A batch at a call* (`exec/mod.rs` `Node::next_run`, `exec/scan.rs` `ScanNode::next_run`,
+   `exec/parscan.rs` `ParScan::rest_of_batch`, `exec/nodes.rs` `build_hashed`). `next_run` gives
+   `next`'s row and, after it, the rows the node holds ready that the next calls would give; the
+   default is `next` alone. A parallel scan gives the rest of the batch its workers sent where
+   `next` does nothing to a row but count it: no filter left to this thread, no limit, no
+   columns picked (`proj`); the reads are counted once for the run (the same total in pg_stat),
+   and a cancel is seen at the next run (a batch is at most 512 rows). `build_hashed` reads a
+   scan whose workers compute its keys through it (a vector filled a run at a time and read
+   from its end); every other inner node through `next` as before. A row cost about 150
+   instructions on its way through `next`, `next_par`, `next_piece` and `count_read`.
+2. *Unique keys* (`exec/pipe.rs` `Built::keyed`). Where the keys make as many groups as there
+   are keys (a primary key's side: part, customer, orders, supplier), each group's one row is
+   its range of `cands`, written in one pass over the rows; the walk of PostgreSQL's bucket
+   chains (`table.scan()`, which orders a group's several rows) is only made when some key
+   repeats. The map, the ranges and the filter are the ones the general path gives.
+3. *Shared strings* (`exec/parscan.rs` `Strings`, `Decode::row_proj`; `storage/row.rs`
+   `decode_cols_with`). A worker making a hash join's narrowed inner rows (`Decode::proj`,
+   round 27) looks each string up by its bytes in a table of 1,024 places a column (the place
+   its bytes hash to holds the last string made there; the bytes are compared) and gives the
+   row a reference to the string found. p_type has 150 values in 200,000 rows: 150 strings a
+   worker, where each row's own was an allocation in the worker and, when the table is
+   dropped, a free on another thread than the one that made it (mimalloc's costlier kind). A
+   column is tried on 512 strings at a time and given up for the scan's rest in that worker
+   when fewer than half were found; strings over 64 bytes and empty ones are never looked up.
+   Only the rows `row_proj` makes in `run_rows`' unfiltered arm: nothing else shares strings.
+   The values are immutable and counted by their bytes (the tuple's length reads the string's
+   length), so nothing else sees the sharing. Cycles fell with the instructions (BENCH): the
+   shared reference counts are not fought over (the probe reads the strings in place).
+4. *An int4 in place* (`row::decode_cols_with`): the two commonest tags of a narrowed row are
+   read without `decode_value`'s dispatch.
+
+Not done, the tuple's length (`workmem::minimal_tuple_len_order`, 0.03 G, agent 360's file): two
+values cost about 150 instructions there; a layout worked out once a build (fixed-width columns'
+offsets, a varlena's header by its length) would take perhaps a third off, 0.01 G. Left for its
+owner, with the number.
+
+**The lines of `exec/nodes.rs` touched** (agent 360's file; by the candidate's line numbers):
+7876-7886, the build loop's head (`while let Some(mut r) = node.next(ctx)?` became the loop over
+`run`, fed by `next_run` where the workers compute the keys and by `next` elsewhere). Nothing
+else in the file.
+
+**Measured** (TPC-H SF1, plain dist, lane C, user instructions, two pairs in both orders, base
+`cand/a362-8`): q14 1.115 -> 1.030 and 1.127 -> 1.037 G (-7.7 / -8.0%; cycles -12 / -6%), q13
+-1.0 / -1.4% and q02 -0.8% (unique keys), q08 -0.2%, the 22 -0.23 / -0.23%, the largest rise q12
++0.04 / +0.11%; every hash equal. Point selects level (six runs alternating, 39.1k to 42.4k
+instructions a read on both builds), the 100-row range level (+6.6% under 2.7 to 3.0 foreign
+cores, -2.1% under 0.9 to 1.4; no line of its path changed). `tools/crash-binary.py` ok. With
+round 27, q14 on plain dist is 1.326 -> 1.030 G (-22%) against origin's `ca62a3a28d`. The
+merged-profile PGO pair (`cand/a362-8` against this on it, both merged with origin's
+`3e6d745298`; both orders): q14 1.021 -> 0.930 and 1.008 -> 0.932 G (-8.9 / -7.5%), q13 -1.1 /
+-1.6%, q02 -0.7%, the 22 -0.26 / -0.24%, the largest rise q10 +0.12 / +0.04%, hashes equal: q14
+at 1.37x pgrust's 0.68, from 1.72x before round 27. Quick-check with the checked build passed on
+the code commit and on the merged heads of both branches.
+
+**Tests.** Golden `a362_hash_build` (PostgreSQL 18.6) gains each joined row's strings in one
+digest (a column of 97 values, one of 24,000, a default) and groups by a shared string; its
+earlier queries cover a build over several batches of the workers and unique and repeated keys.
+Four mutants fail it: a string shared by its length alone, a batch's second row dropped, a
+unique key's range pointing at the row beside it, the int4 read in place off by a bit.
+
+**Left in q14** (1.03 G plain). The build side is about 0.34 G: in the workers the row made
+(`row_proj` 0.08 with the lookup, and 0.02 more in libc for it: the found string's bytes
+compared, and the last, partial word of a string copied out for its hash, which could be read
+in place as the string's last eight bytes, about 0.008 G; not rebuilt for that alone), the block
+walk 0.03, the loop 0.04; on the connection thread
+the loop of `build_hashed` (0.04), the table's map (0.03), the tuple's length (0.03), the insert
+(0.04) and the rows' vectors freed across threads (0.03: a row is still a vector of its own;
+a table that held its rows' values in one buffer would end that, a change of `Built::rows` and
+every reader of it). The rest is lineitem's side, round 26's items 3 to 5.
+
 ## Analytic CPU, round 27: a Parallel Hash's inner rows made narrowed in the scan's workers, integer join keys kept as integers; q14 on format 4 (`cand/a362-8`, agent 362)
 
 `cand/a362-8`: one code commit and this section, built and measured on origin's `ca62a3a28d`,

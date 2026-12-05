@@ -4404,6 +4404,89 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Analytic CPU, round 28: a hash join's build reads a scan's batches whole, unique keys need no chain order, the workers share repeated strings (2026-12-04, agent 362)
+
+HANDOFF "Analytic CPU, round 28" has what changed and why. Lane C, `~/.cache/a362/bench/pair22.sh`.
+G user instructions of the server's cgroup, plain dist: **b8** `cand/a362-8` (`890d09b7ed`, sha256
+`d6366273afa7...`), **n12** the candidate on it (sha256 `8e755ef627ab...`). TPC-H SF1 loaded by b8
+(`l0=0`, 59 files in the last level). Two pairs, the second with n12 first (2026-12-04 17:46 and
+17:50 UTC):
+
+| query | b8 | n12 | % | b8 (n12 first) | n12 | % |
+|---|---:|---:|---:|---:|---:|---:|
+| q01 | 6.146 | 6.146 | -0.00 | 6.146 | 6.146 | +0.00 |
+| q02 | 1.643 | 1.629 | -0.83 | 1.643 | 1.630 | -0.85 |
+| q03 | 3.472 | 3.473 | +0.03 | 3.471 | 3.473 | +0.05 |
+| q04 | 0.954 | 0.954 | -0.01 | 0.954 | 0.954 | -0.00 |
+| q05 | 1.827 | 1.826 | -0.08 | 1.828 | 1.826 | -0.11 |
+| q06 | 2.763 | 2.763 | -0.02 | 2.763 | 2.763 | +0.00 |
+| q07 | 2.291 | 2.290 | -0.04 | 2.290 | 2.290 | -0.00 |
+| q08 | 1.054 | 1.052 | -0.16 | 1.055 | 1.052 | -0.20 |
+| q09 | 7.205 | 7.202 | -0.05 | 7.205 | 7.203 | -0.02 |
+| q10 | 4.336 | 4.338 | +0.05 | 4.337 | 4.337 | +0.01 |
+| q11 | 0.590 | 0.589 | -0.21 | 0.590 | 0.590 | -0.00 |
+| q12 | 5.741 | 5.743 | +0.04 | 5.741 | 5.747 | +0.11 |
+| q13 | 3.649 | 3.612 | -1.03 | 3.655 | 3.604 | -1.41 |
+| q14 | 1.115 | 1.030 | -7.69 | 1.127 | 1.037 | -8.01 |
+| q15 | 1.077 | 1.077 | -0.02 | 1.077 | 1.077 | +0.01 |
+| q16 | 1.966 | 1.967 | +0.07 | 1.966 | 1.967 | +0.04 |
+| q17 | 1.370 | 1.369 | -0.07 | 1.369 | 1.369 | +0.01 |
+| q18 | 14.202 | 14.187 | -0.10 | 14.202 | 14.195 | -0.05 |
+| q19 | 0.372 | 0.372 | +0.03 | 0.372 | 0.372 | +0.01 |
+| q20 | 0.594 | 0.594 | +0.03 | 0.594 | 0.594 | -0.00 |
+| q21 | 4.894 | 4.892 | -0.04 | 4.894 | 4.894 | -0.00 |
+| q22 | 0.465 | 0.465 | +0.00 | 0.465 | 0.465 | -0.01 |
+| the 22 | 67.726 | 67.570 | -0.23 | 67.744 | 67.586 | -0.23 |
+
+Result hashes and row counts equal. q14's user cycles: 1.469 -> 1.288 and 1.475 -> 1.385 G.
+Foreign load 1.8-3.4 cores on the server CPUs, 5.0 and 7.0 on the lane: instruction counts only.
+
+Reads (user instructions a read; each line a run, in the order run). Select-only, 8 clients, lane
+A: b8 36,384 (47.9k tps, 1.7 foreign cores), n12 41,634 (25.2k, 2.7); n12 41,737 (23.2k, 2.7), b8
+39,968 (36.8k, 2.1); n12 39,657 (20.7k, 2.8), b8 42,396 (35.5k, 2.2), n12 41,649 (34.6k, 2.3), b8
+39,050 (29.5k, 2.5): b8 36.4k to 42.4k, n12 39.7k to 41.7k, by the load. The 100-row range, lane
+B: n12 304,061 (8.3k tps, 2.7), b8 285,102 (6.0k, 3.0); b8 295,142 (18.0k, 1.4), n12 288,821
+(22.2k, 0.9). `tools/crash-binary.py` on n12 (seed 3631): ok.
+
+**The merged-profile PGO pair** (the change adds functions: `Strings::get`, `Decode::row_proj`,
+`ScanNode::next_run`). Both branches merged with origin's `3e6d745298` first (`cand/a351-13` is in
+it; the one conflict was `scan::row_data_fast`'s visibility, `pub(crate)` kept): **pB3**
+`cand/a362-8` so merged (`49e2866777`, sha256 `4161bcb363f8...`), **pN3** `cand/a362-9` on it
+(`74348b15e0`, sha256 `5b99f05b49cb...`), each built with the two profiles merged
+(`~/.cache/a362/keep/tb3-49e2866777.profdata`, `tn3-74348b15e0.profdata`). The same data, lane C,
+2026-12-05 00:56 and 01:00 UTC, the second with pN3 first; 2.8-3.2 foreign cores:
+
+| query | pB3 | pN3 | % | pB3 (pN3 first) | pN3 | % |
+|---|---:|---:|---:|---:|---:|---:|
+| q02 | 1.453 | 1.443 | -0.67 | 1.453 | 1.442 | -0.74 |
+| q10 | 4.072 | 4.077 | +0.12 | 4.074 | 4.076 | +0.04 |
+| q11 | 0.513 | 0.511 | -0.37 | 0.513 | 0.512 | -0.16 |
+| q13 | 3.235 | 3.201 | -1.05 | 3.246 | 3.194 | -1.61 |
+| q14 | 1.021 | 0.930 | -8.93 | 1.008 | 0.932 | -7.54 |
+| the other 17, each | | | -0.18 to +0.05 | | | -0.13 to +0.04 |
+| the 22 | 61.803 | 61.640 | -0.26 | 61.807 | 61.657 | -0.24 |
+
+Hashes equal. q14 on a PGO build 0.93 G: 1.37x pgrust's 0.68 (1.72x before round 27).
+
+q14 by part, before and after (b8 twelve runs, 3,383 samples; n12 twelve runs, 3,112; self shares
+by sampled address, G a run):
+
+| part's 200,000 rows | b8 | n12 |
+|---|---:|---:|
+| workers: the row made (`row_with`, `decode_cols`, `decode_value`, `text` / `row_proj`) | 0.111 | 0.078 |
+| workers: libc's compare and copy, all of the scan threads' | 0.034 | 0.053 |
+| workers: mimalloc, all of the scan threads' | 0.028 | 0.026 |
+| connection: `next_par`, `ScanNode::next`, `count_read` / `next_run` | 0.035 | 0.006 |
+| connection: `Built::keyed` | 0.047 | 0.033 |
+| connection: `build_hashed`'s loop of its own | 0.038 | 0.037 |
+| connection: `minimal_tuple_len_order`, `OrderLen::of` | 0.033 | 0.029 |
+| connection: `insert_entry`, `build_insert`, `take_batch`, `hash32` | 0.034 | 0.041 |
+| connection: mimalloc, all of the thread's | 0.073 | 0.052 |
+| connection: the values' and the table's drop | 0.014 | 0.012 |
+| q14 | 1.118 | 1.030 |
+
+(A sample is 0.0003 G: rows differing by under 0.01 are within the sampling.)
+
 ## Analytic CPU, round 27: a Parallel Hash's inner rows made narrowed in the scan's workers, integer join keys kept as integers; q14 on format 4 (2026-12-04, agent 362)
 
 HANDOFF "Analytic CPU, round 27" has what changed and why. Lane C, `~/.cache/a362/bench/pair22.sh`.
