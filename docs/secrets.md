@@ -1687,6 +1687,9 @@ the folder again, asking or sharing again, adding the gateway again, or making a
 as `operator` too, and one an admin's session took before leases were the person's ends at its
 expiry (revoke it to end it sooner). `key` is its id, an identity's, share's, gateway's or
 binding's environment and folder empty),
+`syncs_faked` (serious: the server sends every sync to a local fake, `ROLL_SECRETS_SYNC_FAKE`,
+so nothing reaches the real platforms; `environment`, `path` and `key` empty, the detail names the
+fake; see "A local fake for every platform"),
 `stored_cloud_key` (a recommendation: a sync that signs in to AWS, Google or Azure with a key
 stored in roll where it could sign in without one; `key` is the sync's id, the detail says what to
 use instead; see "Syncing without a cloud key"),
@@ -6984,6 +6987,24 @@ Both POST JSON to a public HTTPS `url` the creator chose: fetched through the `P
 a literal private host refused, no redirects, 15 s timeout, at most 64 KiB of the answer read (and
 ignored). Any 2xx is success. `ROLL_CODE_WEBHOOK_ALLOW_PRIVATE` (local development only) allows
 `http` and private addresses.
+
+#### A local fake for every platform
+
+`ROLL_SECRETS_SYNC_FAKE=http://127.0.0.1:<port>` (local development only, like
+`ROLL_CODE_WEBHOOK_ALLOW_PRIVATE`) sends every sync to one fake on this machine, so the dashboard's
+Syncs tab (create, run, delete) can be driven with nothing leaving it.
+- Every sync target's outside host (GitHub's API, Vercel, Cloudflare, AWS (ACM, SSM, Secrets
+  Manager), Azure's login and Key Vault, Google, the rest, and a `webhook` or `notify` URL) is
+  replaced by the fake's scheme, host and port. The provider's path and query stay as they are, and
+  `x-roll-sync-host` names the host the request was for (not on GitHub's calls, which take the fake
+  as roll's GitHub App's API base), so one fake can answer them all. Nothing else roll calls
+  (audit sinks, OIDC issuers, links' products) changes.
+- Only a loopback URL with a port is taken: `http(s)://127.0.0.1:<port>`, `[::1]:<port>` or
+  `localhost:<port>` (read as `127.0.0.1`), with nothing after the port. Anything else stops rolld
+  at startup with an error saying so, so it can never point a real deployment's syncs at another
+  machine.
+- Never silent: rolld logs a warning at startup, and every project's Health has a serious
+  `syncs_faked` finding while it's set.
 
 Each sync of these kinds has a **signing secret** (`whsec_…`), made when the sync is created, shown
 once in the answer, and stored sealed with the project's data key. Every request carries:

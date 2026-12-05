@@ -22,16 +22,77 @@ mod certs;
 mod platforms;
 pub(super) mod search;
 
+/// Where every sync's outside host goes instead (`ROLL_SECRETS_SYNC_FAKE`, local development
+/// only): set once at startup by [`check_fake`].
+static FAKE: std::sync::OnceLock<url::Url> = std::sync::OnceLock::new();
+
+/// `ROLL_SECRETS_SYNC_FAKE`, checked at startup: a loopback `http(s)://` base URL with a port
+/// (`127.0.0.1`, `[::1]` or `localhost`), so it can never send a real deployment's syncs to another
+/// machine. Set, every sync target's outside host (GitHub, Vercel, Cloudflare, ACM, Key Vault, the
+/// rest, a webhook's) is replaced by it, the provider's path kept, so one fake answers them all;
+/// rolld warns, and Health says so (`syncs_faked`).
+pub fn check_fake() -> anyhow::Result<()> {
+    let Some(raw) = std::env::var("ROLL_SECRETS_SYNC_FAKE").ok().filter(|v| !v.trim().is_empty()) else { return Ok(()) };
+    let fake = fake_base(&raw).map_err(|why| anyhow::anyhow!("ROLL_SECRETS_SYNC_FAKE: {why}"))?;
+    tracing::warn!(fake = %fake, "ROLL_SECRETS_SYNC_FAKE is set: every sync goes to this local fake, never to the real platforms (local development only)");
+    let _ = FAKE.set(fake);
+    Ok(())
+}
+
+/// [`check_fake`]'s rule: `localhost` becomes `127.0.0.1`, so a guarded client (`PublicOnly`)
+/// never resolves it.
+fn fake_base(raw: &str) -> std::result::Result<url::Url, String> {
+    let u = url::Url::parse(raw.trim()).map_err(|e| format!("{e}: it's a loopback http(s)://127.0.0.1:<port> URL"))?;
+    let loopback = match u.host() {
+        Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    let bare = u.username().is_empty() && u.password().is_none() && u.query().is_none() && u.fragment().is_none() && u.path() == "/";
+    if !matches!(u.scheme(), "http" | "https") || !loopback || u.port().is_none() || !bare {
+        return Err("only a loopback http(s)://127.0.0.1:<port>, [::1]:<port> or localhost:<port> URL, with nothing after the port: it stands in for the platforms on this machine only".into());
+    }
+    let mut u = u;
+    if matches!(u.host(), Some(url::Host::Domain(_))) {
+        u.set_host(Some("127.0.0.1")).map_err(|e| e.to_string())?;
+    }
+    Ok(u)
+}
+
+/// A sync's request to `u`, sent to the fake instead when there is one: its path and query kept,
+/// and the host it stood for in `x-roll-sync-host`.
+fn faked(req: &mut reqwest::Request) {
+    let Some(fake) = FAKE.get() else { return };
+    let host = req.url().host_str().unwrap_or_default().to_string();
+    let mut to = fake.clone();
+    to.set_path(req.url().path());
+    to.set_query(req.url().query());
+    *req.url_mut() = to;
+    if let Ok(h) = reqwest::header::HeaderValue::from_str(&host) {
+        req.headers_mut().insert("x-roll-sync-host", h);
+    }
+}
+
 /// The kinds rolld offers. `allow_private`: webhooks may go to private addresses and plain
 /// `http` (`ROLL_CODE_WEBHOOK_ALLOW_PRIVATE`, local development only).
 pub fn kinds(api: Api, allow_private: bool) -> Syncs {
     let github = match code_github::AppConfig::from_env() {
-        Ok(Some(config)) => GitHub::new(config).map_err(|e| e.to_string()),
+        Ok(Some(mut config)) => {
+            if let Some(fake) = FAKE.get() {
+                config.api_base = fake.as_str().trim_end_matches('/').to_string();
+            }
+            GitHub::new(config).map_err(|e| e.to_string())
+        }
         Ok(None) => Err("roll's GitHub App isn't configured on this server (ROLL_GITHUB_APP_ID and the rest): connect it first".into()),
         Err(e) => Err(e.to_string()),
     };
-    let hooks = Hooks::new(allow_private);
+    let mut hooks = Hooks::new(allow_private);
+    hooks.sync = true;
     let mut s = Syncs::default();
+    if let Some(fake) = FAKE.get() {
+        s.faked(fake.as_str());
+    }
     s.register(Arc::new(GitHubSync { api: api.clone(), github }));
     s.register(Arc::new(Webhook(hooks.clone())));
     s.register(Arc::new(Notify(hooks)));
@@ -342,6 +403,8 @@ impl SyncTarget for GitHubSync {
 struct Hooks {
     client: reqwest::Client,
     allow_private: bool,
+    /// A sync's (webhook, notify): sent to `ROLL_SECRETS_SYNC_FAKE` when it's set.
+    sync: bool,
 }
 
 /// The most of an answer read (and dropped).
@@ -353,7 +416,7 @@ impl Hooks {
         if !allow_private {
             b = b.dns_resolver(roll_net::PublicOnly).no_proxy();
         }
-        Hooks { client: b.build().expect("an HTTP client"), allow_private }
+        Hooks { client: b.build().expect("an HTTP client"), allow_private, sync: false }
     }
 
     fn url(&self, raw: &str) -> Result<url::Url> {
@@ -442,7 +505,7 @@ impl Hooks {
         mac.update(&body);
         let sig: String = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
         block_on(async {
-            let mut resp = self
+            let mut req = self
                 .client
                 .post(url.clone())
                 .header("content-type", "application/json")
@@ -451,7 +514,14 @@ impl Hooks {
                 .header("x-roll-signature-256", format!("sha256={sig}"))
                 .header("x-roll-delivery", delivery)
                 .body(body)
-                .send()
+                .build()
+                .map_err(|e| Error::Link(format!("{host}: {}", e.without_url())))?;
+            if self.sync {
+                faked(&mut req);
+            }
+            let mut resp = self
+                .client
+                .execute(req)
                 .await
                 // Without the URL: it may carry a token of the receiver's.
                 .map_err(|e| Error::Link(format!("{host}: {}", e.without_url())))?;
@@ -609,7 +679,7 @@ impl roll_secrets::Deliver for AuditDeliver {
             b = b.dns_resolver(roll_net::PublicOnly).no_proxy();
         }
         let client = b.build().map_err(|_| bad(format!("the CA for {host} isn't one roll can use")))?;
-        AuditDeliver(Hooks { client, allow_private: self.0.allow_private }, self.1.clone()).request(method, url, headers, body, limit)
+        AuditDeliver(Hooks { client, allow_private: self.0.allow_private, sync: false }, self.1.clone()).request(method, url, headers, body, limit)
     }
 
     /// A rotator's call: the same guards and signature, and its answer. Each call is its own
@@ -1060,5 +1130,15 @@ mod github_org {
         let to = |method: &str, name: &str| seen.iter().filter(|s| s.0 == method && s.1 == format!("/orgs/acme/actions/secrets/{name}")).count();
         assert_eq!((to("PUT", "NEW"), to("DELETE", "NEW"), to("DELETE", "STAY")), (2, 1, 1), "the sync's own: made, updated, deleted");
         assert_eq!((to("GET", "NPM_TOKEN"), to("PUT", "NPM_TOKEN"), to("DELETE", "NPM_TOKEN")), (1, 0, 0), "the org owner's: never written or deleted");
+    }
+}
+
+#[cfg(test)]
+mod fake {
+    /// `ROLL_SECRETS_SYNC_FAKE` takes a loopback URL with a port only: never another machine.
+    #[test]
+    fn a_sync_fake_off_this_machine_is_refused() {
+        let refused = ["http://10.0.0.5:8080", "https://fake.example.com:443", "http://127.0.0.1", "ftp://127.0.0.1:21", "http://127.0.0.1:9/path", "http://169.254.169.254:80"];
+        assert!(refused.iter().all(|v| super::fake_base(v).is_err()) && super::fake_base("http://localhost:5199").is_ok_and(|u| u.as_str() == "http://127.0.0.1:5199/"));
     }
 }
