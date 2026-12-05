@@ -39,16 +39,14 @@ client sees (then the fixtures it changes are captured again). 9.5.6 (2026-11-02
 opensearch dialect gives 3.9.0 with `distribution: opensearch`. The number is a promise about
 behaviour: every suite, fixture and client run on this page is measured against that release.
 Tools also key on it. Kibana refuses an Elasticsearch older than its own minor, and Beats,
-Logstash and libraries read it when they connect. roll's own build never
-appears there. Fixes and roll's `_roll` extensions ship between targets without changing the
+Logstash and libraries read it when they connect. roll's own build never appears there. Fixes and roll's `_roll` extensions ship between targets without changing the
 number.
 
 **Clients of a newer minor** (a 9.6 client against roll's 9.5.5). The official clients compare
 only the major. They check the `X-Elastic-Product: Elasticsearch` header and send
 `compatible-with=9`, so a newer minor's client connects and its existing calls work. A call to an
-API or parameter that only the newer minor has gets the answer a real 9.5.5 cluster gives (404,
-or 400 `unrecognized parameter`). Kibana is the exception: Kibana 9.6 refuses roll until roll
-targets 9.6, so keep Kibana on the target's minor. Measured below:
+API or parameter that only the newer minor has gets the answer a real 9.5.5 cluster gives, usually a 400 (`no handler found` or `unrecognized
+parameter`). Kibana is the exception: Kibana 9.6 will refuse roll until roll targets 9.6, so keep Kibana on the target's minor. Measured below:
 [Elasticsearch 9.6](#elasticsearch-96).
 
 **Clients of an older major** (8.x). 8.x clients send
@@ -82,7 +80,77 @@ stateful cluster of that release.
 
 ### Elasticsearch 9.6
 
-@@ES96@@
+**9.6.0 hasn't shipped yet** (checked 2026-12-05). Elasticsearch has no `v9.6.0` tag and no 9.6
+REST resources. Its 2026-11-23 releases were 9.5.7, 9.4.10 and 8.19.26. PyPI and Maven Central have
+no 9.6 client, and npm has only `9.6.0-unstable` builds. So the numbers below are a preview, taken
+from the `9.6` release branches, and the adoption steps start again when 9.6.0 ships. "Universal
+Alerting" isn't in Elasticsearch's 9.6 changelog (790 entries) or its REST spec. Its server side
+there is Kibana workflow executions stored as queryable data, plus reserved roles for Kibana's
+AlertZero workers. ES|QL Data Federation (`FROM` datasets in S3: Parquet, NDJSON, CSV) is
+enabled by default in 9.6, in technical preview with an Enterprise or trial license. roll
+already serves its `_query/data_source` and `_query/dataset` APIs behind `esql.federation.enabled`,
+but querying a dataset isn't implemented (`xpack/esql/datasources.rs`).
+
+*Clients* (2026-12-05, against search-dev, each run from its own image; the clients' scenarios
+plus an index template, bulk, search with an aggregation, and an ES|QL query):
+
+| client | version | result |
+|---|---|---|
+| elasticsearch-py | `9.6` branch at `468dfa0f` (no 9.6 release yet) | pass: the matrix's scenario and the 9.6 checks |
+| @elastic/elasticsearch | `9.6.0-unstable.20261123151107` | pass: the matrix's scenario and the 9.6 checks, including the `helpers.esql` records helper |
+| elasticsearch-java | none: no 9.6 artifact exists, and building the generated client from its branch isn't cheap | not run |
+
+Neither client checks the server's minor version. Both connect to roll's `9.5.5` without a
+warning. Nothing needed a fix.
+
+*The YAML suite.* The 9.6 suite comes from the `9.6` branch at `7c15ea6b5b` (2026-12-05). It's
+assembled as `x-pack/rest-resources-zip/build.gradle` assembles `test/free`: `rest-api-spec` plus
+the `aggregations`, `analysis-common`, `data-streams`, `ip-location`, `reindex` and `streams`
+modules. The same assembly at `v9.5.5` gives exactly the 702 files of 9.5.5's zip. The suite was
+downloaded at test time and is never committed. There's no 9.6 clients-tests branch, so the
+comparison is `test/free` only:
+
+| `test/free` | tests | roll passes | fails | skipped |
+|---|---|---|---|---|
+| 9.5.5 (the baseline: 3,611 pass on Elasticsearch) | 3,685 | 3,612 | 0 | 73 |
+| 9.6 branch | 3,878 (200 new, 7 removed) | 3,592 | 32 | 254 |
+
+The 9.5.5 run is the same one that gave the gate's total: 3,810 of 3,905 with clients-tests, 0
+regressions. There's no Elasticsearch 9.6 image to make a baseline from. So a 9.6 failure means
+roll doesn't do what the branch's test expects. A skip means the test needs a 9.6 cluster feature
+or capability that roll doesn't claim. Of the 3,678 tests in both suites, roll passes 3,572,
+skips 102 and fails 4. Of the 200 new tests, it passes 20, skips 152 and fails 28. The failures
+by feature:
+
+- **Slices** (20; `index.slice.enabled`, `/{index}/{_slice}/_doc|_search|_bulk|_count|…` paths,
+  and `_id` scoped by slice): `delete_by_query/90_slice_path` (4), `update_by_query/110_slice_path`
+  (4), `reindex/52_slice` (10), and `reindex/85_scripting`'s two slice tests. They run because
+  9.5.5 already publishes the `index.slice_indexing` feature for its `_slice` routing alias, which
+  roll claims. Another 6 tests skip: `index/120_slice` and `search/351_point_in_time_slice`.
+- **Highlighting limits** (4): the new index setting `index.highlight.max_number_of_fragments`,
+  and new errors for negative and too-large `number_of_fragments`
+  (`search.highlight/70_number_of_fragments`).
+- **Changed error text** (6): `dense_vector` with `copy_to` (2), a base64 vector of the wrong
+  length, a TSDB bulk item whose routing fails, and the `repository_integrity` health symptom (2).
+  roll keeps 9.5.5's text until it answers 9.6.
+- **Data streams** (2): a write-blocked TSDB backing index sending documents to the failure
+  store, and `_lifecycle/explain`'s `frozen_transition_status`.
+
+The 181 tests that skip on 9.6 but are new or passed on 9.5.5, by feature, largest first: the
+`dense_vector` query for exact kNN (28), `index.mapping.doc_values.on_failure` (22), and doc
+values' `multi_value` / `nullability` attributes (17). Then columnar index modes' unmapped-field
+sink and `vectordb` mode (11), text fields searched without indexed terms (11), `_source` of
+columnar-stored and non-indexed vectors and flattened fields (11), kNN filters across nested
+levels (10), columnar `ignore_above` and flattened root values (10), and unified `dense_vector`
+value formats (8). Then slices (6), text doc values without the feature flag (5), field caps for
+`passthrough` (4), and 38 more across recovery stats, profile's rescore, duplicate dynamic
+template warnings, template simulation, data stream index modes, the lifecycle explain and
+restores over open indices.
+The 9.6 REST spec also adds `esql.stats`, `esql.test_data_source_connection`,
+`inference.decision`, `inference.document_extraction`, `knn_eval` and the user-managed service
+account APIs (`security.put_`/`delete_user_managed_service_account`,
+`security.query_service_accounts`). No `test/free` test covers them. What's worth doing is
+ranked in the README's [Next](README.md#next), item 37.
 
 ## Totals
 
