@@ -2527,6 +2527,7 @@ impl Apps {
             paused: r.paused,
             attack_mode: attack.mode,
             challenge_until: attack.until.filter(|u| *u > code_sql::now_ms()),
+            credentials_ending: self.credentials_ending(&r.service, &r.name).await,
             held_after: r.held_by.clone().filter(|h| h != crate::deploy::MANUAL_HOLD),
             held: r.held_by.as_deref() == Some(crate::deploy::MANUAL_HOLD),
             pages: r.pages.clone(),
@@ -4087,7 +4088,7 @@ impl Apps {
             }
         }
         let (sid, e) = (svc.id.clone(), env.name.clone());
-        let (links, own_data, branches, wrote) = self.db(move |s| Ok((s.links_minted(&sid)?, s.env_data(&sid, &e)?, s.env_branches(&sid, &e)?, s.link_keys(&sid, &e)?))).await?;
+        let (links, own_data, branches, wrote, handed) = self.db(move |s| Ok((s.links_minted(&sid)?, s.env_data(&sid, &e)?, s.env_branches(&sid, &e)?, s.link_keys(&sid, &e)?, s.links_handed_over(&sid)?))).await?;
         // A closed environment's keys bound to hosts come as placeholders its egress proxy swaps.
         let mut secret_notice = None;
         let resolved = match env.egress.closed() {
@@ -4120,6 +4121,10 @@ impl Apps {
         let own_links: BTreeSet<(&'static str, String)> = links.iter().filter(|l| l.0 != LinkKind::Service).map(|l| (l.0.as_str(), l.1.clone())).collect();
         for (kind, r, prefix, minted) in links {
             if in_secrets.contains(&(kind, r.clone())) {
+                // A deploy reading its keys from the folder: the link's shared credential may go.
+                if mint && minted.is_some() && kind.issued_in_secrets() {
+                    self.retire_shared(&svc.id, kind, &r).await;
+                }
                 continue;
             }
             // A preview (an ephemeral environment) never gets a resource's production variables:
@@ -4142,7 +4147,23 @@ impl Apps {
                     }
                 }
             } else {
-                self.link_values(svc, kind, &r, &env.name, minted).await
+                match minted {
+                    // A managed link whose shared credential went to roll secrets: here, where its
+                    // keys are in the folder but didn't resolve (the resource deleted or not
+                    // answering), its variables are left out; elsewhere (an environment made since,
+                    // one whose move was refused) a deploy gets the link one again.
+                    None if handed.contains(&(kind, r.clone())) => {
+                        if wrote.get(&(kind, r.clone())).is_some_and(|w| w.request.is_none() && !w.names.is_empty()) {
+                            branch_notices.push(format!("{} {r}'s keys in roll secrets didn't resolve, so its variables are left out", kind.as_str()));
+                            continue;
+                        }
+                        match self.remint(svc, kind, &r, mint).await {
+                            Ok(m) => self.link_values(svc, kind, &r, &env.name, m).await,
+                            Err(e) => Err(e),
+                        }
+                    }
+                    minted => self.link_values(svc, kind, &r, &env.name, minted).await,
+                }
             };
             match read {
                 Ok(vs) => {
@@ -4980,11 +5001,13 @@ impl Apps {
         let sid = service.to_string();
         let svc = self.db(move |s| s.service(&sid)).await?;
         let sid = service.to_string();
-        let (rows, options, pending) = self.db(move |s| Ok((s.links_minted(&sid)?, s.link_options(&sid)?, s.revocations_pending(&sid)?))).await?;
+        let (rows, options, pending, handed) = self.db(move |s| Ok((s.links_minted(&sid)?, s.link_options(&sid)?, s.revocations_pending(&sid)?, s.links_handed_over(&sid)?))).await?;
         let mut out = Vec::new();
         for (kind, r, prefix, minted) in rows {
-            let rotates = minted.is_some() && kind != LinkKind::Service;
-            let names = self.link_values(&svc, kind, &r, "production", minted).await;
+            // A managed link's keys in roll secrets rotate there, once its shared one went.
+            let handed_over = handed.contains(&(kind, r.clone()));
+            let rotates = (minted.is_some() || handed_over) && kind != LinkKind::Service;
+            let names = self.link_listed(&svc, kind, &r, minted, handed_over).await;
             let vars = names
                 .map(|mut v| {
                     integrations::pg_parts(kind, &mut v);
@@ -5056,13 +5079,17 @@ impl Apps {
             self.revoke_link(service, kind, r#ref, &old.kept).await;
         }
         let (sid, r) = (service.to_string(), r#ref.to_string());
-        let had = self.db(move |s| s.links_minted(&sid)).await?.into_iter().find(|(k, rr, _, _)| *k == kind && *rr == r).and_then(|(_, _, _, m)| m);
-        let fresh = had.is_none();
+        let (had, handed_over) = self.db(move |s| Ok((s.links_minted(&sid)?.into_iter().find(|(k, rr, _, _)| *k == kind && *rr == r).and_then(|(_, _, _, m)| m), s.links_handed_over(&sid)?.contains(&(kind, r))))).await?;
+        // A managed link that handed its credential over to roll secrets makes none here: an
+        // environment whose keys aren't in the folder gets one at its deploy ([`Apps::remint`]).
+        let handed_over = had.is_none() && handed_over;
+        let fresh = had.is_none() && !handed_over;
         let minted = match had {
             Some(m) => Some(m),
+            None if handed_over => None,
             None => self.deps.resources.link(kind, r#ref, service, &options).await.map_err(|e| Error::BadRequest(e.to_string()))?,
         };
-        let vars = self.link_values(&svc, kind, r#ref, "production", minted.clone()).await.map_err(|e| Error::BadRequest(e.to_string()))?;
+        let vars = self.link_listed(&svc, kind, r#ref, minted.clone(), handed_over).await.map_err(|e| Error::BadRequest(e.to_string()))?;
         let (sid, r, p, m, o) = (service.to_string(), r#ref.to_string(), prefix.clone(), minted.clone(), opts_text.clone());
         let vars = match self.db(move |s| s.put_link(&sid, kind, &r, &p, m.as_ref(), &o)).await {
             Ok(true) => vars,
@@ -5085,8 +5112,17 @@ impl Apps {
         };
         let mut vars = vars;
         integrations::pg_parts(kind, &mut vars);
-        let rotates = minted.is_some() && kind != LinkKind::Service;
+        let rotates = (minted.is_some() || handed_over) && kind != LinkKind::Service;
         Ok(Link { kind, r#ref: r#ref.to_string(), vars: vars.into_iter().map(|(k, _)| format!("{prefix}{k}")).collect(), prefix, indices: None, access: None, rotates, revoking: None }.narrowed(&options))
+    }
+
+    /// What a link sets, as production gets it, for its listing: a managed link whose credential
+    /// went to roll secrets by its provider's names (nothing is made for a listing).
+    async fn link_listed(self: &Arc<Self>, svc: &ServiceRow, kind: LinkKind, r#ref: &str, minted: Option<integrations::Minted>, handed_over: bool) -> anyhow::Result<Vec<(String, String)>> {
+        match minted {
+            None if handed_over => Ok(self.deps.resources.link_fields(kind, r#ref).await?.into_iter().map(|f| (f.name, String::new())).collect()),
+            m => self.link_values(svc, kind, r#ref, "production", m).await,
+        }
     }
 
     /// A link's variables now, as `service` gets them in `env`: another service's URLs (apps'
@@ -5143,6 +5179,26 @@ impl Apps {
         Ok(v)
     }
 
+    /// A managed link's own credential made again, for an environment whose keys aren't in the
+    /// service's folder after its shared one went to roll secrets ([`Apps::retire_shared`]); it
+    /// goes the same way once that environment's keys are there. Only for a deploy (`mint`): a
+    /// listing makes nothing. Another request's, if it came first.
+    async fn remint(self: &Arc<Self>, svc: &ServiceRow, kind: LinkKind, r#ref: &str, mint: bool) -> anyhow::Result<Option<integrations::Minted>> {
+        if !mint {
+            return Ok(None);
+        }
+        let sid = svc.id.clone();
+        let options: integrations::LinkOptions = self.db(move |s| s.link_options(&sid)).await?.remove(&(kind.as_str().to_string(), r#ref.to_string())).and_then(|o| serde_json::from_str(&o).ok()).unwrap_or_default();
+        let Some(m) = self.deps.resources.link(kind, r#ref, &svc.id, &options).await? else { return Ok(None) };
+        let (sid, r, mm) = (svc.id.clone(), r#ref.to_string(), m.clone());
+        if self.db(move |s| s.remint_link(&sid, kind, &r, &mm)).await? {
+            return Ok(Some(m));
+        }
+        self.revoke_link(&svc.id, kind, r#ref, &m.kept).await;
+        let (sid, r) = (svc.id.clone(), r#ref.to_string());
+        Ok(self.db(move |s| s.links_minted(&sid)).await?.into_iter().find(|(k, rr, _, _)| *k == kind && *rr == r).and_then(|(_, _, _, m)| m))
+    }
+
     pub async fn delete_link(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str) -> Result<()> {
         let kind = LinkKind::parse(kind)?;
         let sid = service.to_string();
@@ -5161,12 +5217,14 @@ impl Apps {
     }
 
     /// What `svc`'s links put in `env`'s own folder now (docs/apps/links-in-secrets.md), one
-    /// [`LinkPlan`] each: Postgres's `DATABASE_URL` and Redis's URLs, each roll secrets' live link
-    /// to the resource's field, never inherited by an environment based on `env` (a preview).
-    /// None in a preview's environment or one with data of its own (their branches come through
-    /// roll apps), none for a link with credentials of its own (they stay roll apps' until roll
-    /// secrets issues them per environment), and no key for a name roll secrets holds for the
-    /// service already (it wins over the link, as it did). A link waiting on a change request is
+    /// [`LinkPlan`] each, never inherited by an environment based on `env` (a preview):
+    /// Postgres's `DATABASE_URL` and Redis's URLs, each roll secrets' live link to the resource's
+    /// field; a bucket's, a stream's, a queue's or a search cluster's keys as its roll secrets
+    /// provider suggests them, the credential `managed` (issued for this environment's keys, with
+    /// the link's options and the longest grace) and the rest live. None in a preview's
+    /// environment or one with data of its own (their branches come through roll apps), none for
+    /// a tasks link (roll secrets has no provider for it), and no key for a name roll secrets holds
+    /// for the service already (it wins over the link, as it did). A link waiting on a change request is
     /// left alone (a deploy doesn't open another), and so is one roll secrets refused `refused_by`
     /// (a deploy's caller) or whose request ended unapplied; None: asked for, so asked again.
     async fn link_plan(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, only: Option<(LinkKind, &str)>, refused_by: Option<&str>) -> Result<Vec<LinkPlan>> {
@@ -5175,8 +5233,12 @@ impl Apps {
             return Ok(Vec::new());
         }
         let (sid, e) = (svc.id.clone(), env.name.clone());
-        let (links, own_data, mut wrote) = self.db(move |s| Ok((s.links_minted(&sid)?, s.env_data(&sid, &e)?, s.link_keys(&sid, &e)?))).await?;
-        let links: Vec<_> = links.into_iter().filter(|(k, r, _, m)| m.is_none() && matches!(k, LinkKind::Postgres | LinkKind::Redis) && only.is_none_or(|(ok, or)| ok == *k && or == r)).collect();
+        let (links, own_data, mut wrote, options) = self.db(move |s| Ok((s.links_minted(&sid)?, s.env_data(&sid, &e)?, s.link_keys(&sid, &e)?, s.link_options(&sid)?))).await?;
+        let moves = |k: &LinkKind, m: &Option<integrations::Minted>| match k {
+            LinkKind::Postgres | LinkKind::Redis => m.is_none(),
+            k => k.issued_in_secrets(),
+        };
+        let links: Vec<_> = links.into_iter().filter(|(k, r, _, m)| moves(k, m) && only.is_none_or(|(ok, or)| ok == *k && or == r)).collect();
         if own_data || links.is_empty() {
             return Ok(Vec::new());
         }
@@ -5206,16 +5268,45 @@ impl Apps {
                 continue;
             }
             // Redis's REST pair only where the database has one (as the link gives it).
-            let names: Vec<String> = match kind {
+            let fields: Vec<integrations::LinkField> = match kind {
                 LinkKind::Redis => self.link_vars(svc, kind, &r, &env.name).await.map(|v| v.into_iter().map(|(k, _)| k).collect()).unwrap_or_else(|_| vec!["REDIS_URL".into()]),
-                _ => vec!["DATABASE_URL".into()],
+                LinkKind::Postgres => vec!["DATABASE_URL".into()],
+                _ => Vec::new(),
+            }
+            .into_iter()
+            .filter_map(|name: String| Some(integrations::LinkField { field: link_field(kind, &name)?.into(), name, managed: false }))
+            .collect();
+            // A managed kind's, as its provider suggests them; not listed (the resource gone, or
+            // not answering), the link stays roll apps' here for now.
+            let fields = match kind.issued_in_secrets() {
+                false => fields,
+                true => match self.deps.resources.link_fields(kind, &r).await {
+                    Ok(f) if f.iter().any(|f| f.managed) => f,
+                    Ok(_) => continue,
+                    Err(e) => {
+                        tracing::info!(service = %svc.id, kind = kind.as_str(), r#ref = %r, error = %e, "apps: a link's keys couldn't be listed, so it stays roll apps' for now");
+                        continue;
+                    }
+                },
             };
+            // A managed key's options: the link's own, and the longest grace roll secrets keeps a
+            // rotated credential for, which roll apps ends sooner once nothing holds it.
+            let mut managed_options: integrations::LinkOptions = options.get(&(kind.as_str().to_string(), r.clone())).and_then(|o| serde_json::from_str(o).ok()).unwrap_or_default();
+            managed_options.insert("grace_minutes".into(), json!(crate::rotate::GRACE_MINUTES));
+            // One credential's keys are issued together (a key pair is one access key): a name of
+            // it someone else holds keeps the link roll apps' here, and one of them missing writes
+            // them all again.
+            let credential: Vec<String> = fields.iter().filter(|f| f.managed).map(|f| format!("{prefix}{}", f.name)).collect();
+            if credential.iter().any(|n| listed.iter().any(|k| k.name == *n && !k.link_key_of(kind, &r))) {
+                continue;
+            }
+            let reissue = credential.iter().any(|n| !listed.iter().any(|k| k.name == *n));
             let mut plan = LinkPlan { kind, r#ref: r.clone(), names: Vec::new(), write: Vec::new(), stale: Vec::new(), rec };
-            for name in names {
-                let Some(field) = link_field(kind, &name) else { continue };
-                let name = format!("{prefix}{name}");
-                if !listed.iter().any(|k| k.name == name) {
-                    plan.write.push(integrations::FolderVar { name: name.clone(), value: String::new(), sensitive: false, link: Some(integrations::FolderLink { kind, r#ref: r.clone(), field: field.into() }) });
+            for f in fields {
+                let name = format!("{prefix}{}", f.name);
+                if !listed.iter().any(|k| k.name == name) || (f.managed && reissue) {
+                    let options = if f.managed { managed_options.clone() } else { Default::default() };
+                    plan.write.push(integrations::FolderVar { name: name.clone(), value: String::new(), sensitive: false, link: Some(integrations::FolderLink { kind, r#ref: r.clone(), field: f.field, managed: f.managed, options }) });
                 }
                 plan.names.push(name);
             }
@@ -5253,6 +5344,12 @@ impl Apps {
             let (sid, e, r) = (svc.id.clone(), env.to_string(), p.r#ref.clone());
             let kind = p.kind;
             self.db(move |s| s.put_link_keys(&sid, &e, kind, &r, &rec)).await?;
+        }
+        // A managed link's shared credential goes once every environment has its own.
+        if matches!(wrote, Ok(FolderWrite::Applied { .. })) {
+            for p in plans.iter().filter(|p| p.kind.issued_in_secrets()) {
+                self.retire_shared(&svc.id, p.kind, &p.r#ref).await;
+            }
         }
         Ok(())
     }

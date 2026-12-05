@@ -2659,10 +2659,12 @@ impl apps_control::integrations::SecretSource for ForApps {
                 ops: set
                     .iter()
                     .map(|v| match &v.link {
-                        // A link's key (docs/apps/links-in-secrets.md): roll secrets' own live link,
-                        // never inherited by an environment based on this one (a preview's).
+                        // A link's key (docs/apps/links-in-secrets.md): roll secrets' own link, live
+                        // or issued for this environment's keys (`managed`), never inherited by an
+                        // environment based on this one (a preview's).
                         Some(l) => {
-                            let link = roll_secrets::Link { kind: l.kind.as_str().to_string(), r#ref: l.r#ref.clone(), field: l.field.clone(), mode: roll_secrets::links::Mode::Live, options: Default::default() };
+                            let mode = if l.managed { roll_secrets::links::Mode::Managed } else { roll_secrets::links::Mode::Live };
+                            let link = roll_secrets::Link { kind: l.kind.as_str().to_string(), r#ref: l.r#ref.clone(), field: l.field.clone(), mode, options: l.options.clone() };
                             roll_secrets::Op::Set { key: v.name.clone(), value: None, comment: None, tags: Some(vec![roll_secrets::names::NO_INHERIT.to_string()]), kind: None, link: Some(Some(link)), path: None, expires_at: None, if_version: None }
                         }
                         None => roll_secrets::Op::Set { key: v.name.clone(), value: Some(v.value.clone()), comment: None, tags: v.sensitive.then(|| vec![roll_secrets::names::SENSITIVE.to_string()]), kind: None, link: None, path: None, expires_at: None, if_version: None },
@@ -2703,7 +2705,9 @@ impl apps_control::integrations::SecretSource for ForApps {
                     folder: mine,
                     own: s.source == roll_secrets::Source::Own,
                     no_inherit: s.tags.iter().any(|t| t == roll_secrets::names::NO_INHERIT),
+                    managed: s.link.as_ref().is_some_and(|l| l.mode == roll_secrets::links::Mode::Managed),
                     link: s.link.and_then(|l| Some((apps_control::model::LinkKind::parse(&l.kind).ok()?, l.r#ref))),
+                    version: s.version,
                     name: s.key,
                 }));
             }
@@ -2774,6 +2778,29 @@ impl apps_control::integrations::SecretSource for ForApps {
             Ok(out)
         })
         .await?
+    }
+
+    /// A managed link key in the service's folder rotated as the person or token asking
+    /// (`caller_of`), with the keys sharing its credential: its version before, read as roll apps
+    /// just before, and who asked as roll secrets records a maker.
+    async fn rotate_key(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, key: &str) -> anyhow::Result<apps_control::integrations::RotatedKey> {
+        let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
+        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let (project, env, key, folder) = (project.to_string(), env.to_string(), key.to_string(), apps_control::model::service_folder(service));
+        tokio::task::spawn_blocking(move || {
+            let apps = roll_secrets::Caller::consumer("roll:apps");
+            let version = secrets.secrets(&project, &env, &folder, &apps)?.into_iter().find(|s| s.key == key && s.source == roll_secrets::Source::Own).map(|s| s.version).ok_or_else(|| anyhow::anyhow!("no key {key} in {env}'s {folder}"))?;
+            secrets.rotate(&project, &env, &folder, &key, &caller).map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(apps_control::integrations::RotatedKey { version, by: caller.made_by().to_string() })
+        })
+        .await?
+    }
+
+    /// roll secrets' `retire_previous_now` in the service's folder, as `by`.
+    async fn retire_previous(&self, project: &str, env: &str, service: &str, key: &str, version: i64, by: &str) -> anyhow::Result<bool> {
+        let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
+        let (project, env, key, by, folder) = (project.to_string(), env.to_string(), key.to_string(), by.to_string(), apps_control::model::service_folder(service));
+        tokio::task::spawn_blocking(move || Ok(secrets.retire_previous_now(&project, &env, &folder, &key, version, &by).map_err(|e| anyhow::anyhow!("{e}"))?.revoked)).await?
     }
 
     async fn folder_request(&self, project: &str, env: &str, id: &str) -> anyhow::Result<apps_control::integrations::RequestState> {

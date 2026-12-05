@@ -28,7 +28,8 @@ resources.
    the link's keys into `/services/<id>` of each standard environment the service has, with
    `link: {kind, ref, field, mode, options}` and the existing providers. These are:
    - Postgres `url` (the owner role, `live`), Redis and NoSQL `live`;
-   - bucket, stream, search, queue and tasks `managed` (issued per key, so per environment).
+   - bucket, stream, search and queue `managed` (issued per key, so per environment); tasks
+     stays roll apps' own, as roll secrets has no provider for it ("Managed kinds", below).
    Parts such as `PGHOST` aren't keys: roll apps derives them from the folder's URL at each
    deploy, and a roll secrets key of the same name wins over a part. A link with a prefix writes
    prefixed names; changing the prefix deletes the old names in the same change. apps keeps its link row as the declaration: the canvas draws it, previews
@@ -123,5 +124,43 @@ resources.
   It's in the same roll secrets PR.
 - **C.** Agreed: apps writes link keys as the caller, and unlinking makes roll secrets revoke.
 
-Build order: this PR is Postgres and Redis (live, nothing minted) on top of A, with the flow
-test. Managed kinds and B's use come in the next one.
+Build order: #1899 was Postgres and Redis (live, nothing minted) on top of A, with the flow
+test. The managed kinds and B's use came next (below).
+
+## Managed kinds (decided while building them)
+
+- **Which kinds.** Bucket, stream, search and queue: roll secrets' providers for them issue a
+  credential (`managed`). **Tasks stays roll apps'**: roll secrets has no tasks provider, and its
+  signing keys are read with the link's own key at each deploy, which no provider field covers.
+  NoSQL is live in roll secrets, like Redis; it isn't moved yet (no one asked for it here).
+- **Which keys.** The provider's suggested fields for the resource, under the names roll apps'
+  link already sets (`LinkField`, `Resources::link_fields`): the credential's fields `managed`,
+  the rest (an endpoint, a region, a bootstrap address) `live`. A managed key carries the link's
+  options (a search key's indices and access) and `grace_minutes: 10080`, roll secrets' longest.
+  One credential's keys are written together, so they share one issue: one of them missing
+  writes them all again, and one of them that someone else holds keeps the link roll apps' in
+  that environment (its keys would name two credentials).
+- **The shared credential is handed over, not rotated.** Once every environment that uses the
+  link (standard, without data of its own) has its keys in the folder (written, no request open),
+  `Store::retire_link_minted` drops the link's own credential and records it in
+  `link_revocations` in one write. Its window ends at the last change of the link's `link_keys`
+  (deploys made after it read their keys from the folder), so a deploy that hands it over isn't
+  counted as holding it. It's revoked once nothing made in that window runs, and at the
+  `deadline` (7 days) whatever runs. An environment made since, or one whose move was refused,
+  gets the link's own credential minted again at its deploy (`links.handed_over` says which links
+  make none until then); it's handed over again once that environment's keys are in.
+- **Rotation.** `POST …/links/{kind}/{ref}/rotate` rotates each moved environment's keys in roll
+  secrets first, as the caller (one key: those sharing its credential rotate with it), then
+  redeploys. Refused there, nothing else changes (403). Each rotated environment gets a
+  `link_revocations` row whose kept value is a `Retire` (environment, key, previous version, who
+  rotated it as roll secrets names a maker) instead of a credential's handles. `revoke_pass`
+  checks only that environment's deployments for it, then calls `retire_previous_now` as that
+  maker. Whatever roll secrets answers, the row goes: a refusal means the grace ends it.
+  A rotation roll secrets makes on its own (scheduled, a person's in roll secrets) keeps its
+  grace: roll apps doesn't know it happened.
+- **Saying it.** An environment's view lists `credentials_ending`: each deployment (or an instance
+  or template, no deployment named) still holding a credential whose deadline is within a day,
+  with the time. The dashboard shows it among the environment's conditions, with Redeploy.
+- **Not done.** Changing a moved search link's options (`indices`, `access`) doesn't rewrite the
+  folder's keys: unlink and link it again. Moving a service to another owner leaves the managed
+  keys in the old project's folders, as #1899 leaves the live ones.

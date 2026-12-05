@@ -1289,6 +1289,24 @@ impl Resources for RollResources {
         Ok(vars)
     }
 
+    /// A managed kind's keys as roll secrets' provider suggests them, the same names
+    /// [`Self::provided`] sets (docs/apps/links-in-secrets.md).
+    async fn link_fields(&self, kind: LinkKind, r#ref: &str) -> anyhow::Result<Vec<apps_control::integrations::LinkField>> {
+        let Some(p) = crate::secrets::link_provider(&self.products, kind.as_str(), self.search_guard.clone()) else { return Ok(Vec::new()) };
+        let r = r#ref.to_string();
+        blocking(move || {
+            let fields = p.fields_for(&r);
+            Ok(p.suggested_for(&r)
+                .into_iter()
+                .filter_map(|(field, mode)| {
+                    let f = fields.iter().find(|f| f.field == field)?;
+                    Some(apps_control::integrations::LinkField { name: f.suggest.to_string(), field: field.to_string(), managed: mode == roll_secrets::links::Mode::Managed })
+                })
+                .collect())
+        })
+        .await
+    }
+
     async fn link(&self, kind: LinkKind, r#ref: &str, service: &str, options: &apps_control::integrations::LinkOptions) -> anyhow::Result<Option<apps_control::integrations::Minted>> {
         // A tasks tenant: an API key of the service's own, never the tenant's first one.
         if kind == LinkKind::Tasks {

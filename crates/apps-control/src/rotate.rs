@@ -25,6 +25,16 @@
 //! The rotation runs on a task of its own that the request waits on, so a client that goes away
 //! never stops it between the swap and the redeploys' rollback; `audit.link.rotated` is written as
 //! soon as the swap commits.
+//!
+//! A managed link whose keys are in an environment's roll secrets folder
+//! (docs/apps/links-in-secrets.md) rotates there instead: roll secrets issues that environment's
+//! new credential as the caller and keeps the previous one through the key's grace
+//! ([`GRACE_MINUTES`]). [`Apps::revoke_pass`] ends it sooner, through roll secrets'
+//! `retire_previous_now` as whoever rotated it, once no deployment of that environment made
+//! before the rotation runs: a [`Retire`] row. The link's own credential, shared by every
+//! environment, is handed over the same way once every environment has its own
+//! (`Store::retire_link_minted`). Neither hold is open-ended: at the grace's end it goes whatever
+//! runs, and the environment's view says so a day before ([`Apps::credentials_ending`]).
 
 use crate::model::{DeployStatus, LinkKind};
 use crate::store::Revocation;
@@ -37,6 +47,36 @@ use std::time::Duration;
 
 /// How long a rotation follows its redeploys before it answers that they're still going.
 const FOLLOW: Duration = Duration::from_secs(15 * 60);
+
+/// The grace a credential handed over to roll secrets keeps after a rotation (roll secrets'
+/// longest, 7 days): ended sooner once nothing holds it, never later.
+pub const GRACE_MINUTES: i64 = 7 * 24 * 60;
+const GRACE_MS: i64 = GRACE_MINUTES * 60_000;
+
+/// How long before a credential's end an environment's view says a deployment still holds it.
+const ENDING_SAID_MS: i64 = 24 * 3_600_000;
+
+/// A previous version of an environment's managed link key in the service's roll secrets
+/// folder, retired once nothing made before its rotation runs there: what a revocation row keeps
+/// in place of a credential's handles.
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct Retire {
+    pub env: String,
+    pub key: String,
+    pub version: i64,
+    /// Who rotated it, as roll secrets names a maker: the retirement acts as them.
+    pub by: String,
+}
+
+impl Retire {
+    fn kept(&self) -> String {
+        json!({ "retire": self }).to_string()
+    }
+
+    fn of(kept: &str) -> Option<Retire> {
+        serde_json::from_value(serde_json::from_str::<Value>(kept).ok()?.get("retire")?.clone()).ok()
+    }
+}
 
 /// What a rotation did.
 #[derive(Clone, Debug, Serialize)]
@@ -126,12 +166,18 @@ impl Apps {
 
     /// `POST …/links/{kind}/{ref}/rotate`, on a task of its own: the request waits for it, but a
     /// dropped connection doesn't cancel it.
-    pub async fn rotate_link(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str, body: Value, actor: Option<String>) -> Result<Rotation> {
+    pub async fn rotate_link(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str, body: Value, who: crate::integrations::Asker<'_>, actor: Option<String>) -> Result<Rotation> {
         let (this, service, kind, r) = (self.clone(), service.to_string(), kind.to_string(), r#ref.to_string());
-        tokio::spawn(async move { this.rotate(&service, &kind, &r, body, actor).await }).await.map_err(|e| Error::Internal(format!("the rotation stopped: {e}")))?
+        let (operator, user, grant) = (who.operator, who.user.cloned(), who.grant.cloned());
+        tokio::spawn(async move {
+            let who = crate::integrations::Asker { operator, user: user.as_ref(), grant: grant.as_ref() };
+            this.rotate(&service, &kind, &r, body, who, actor).await
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("the rotation stopped: {e}")))?
     }
 
-    async fn rotate(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str, body: Value, actor: Option<String>) -> Result<Rotation> {
+    async fn rotate(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str, body: Value, who: crate::integrations::Asker<'_>, actor: Option<String>) -> Result<Rotation> {
         let kind = LinkKind::parse(kind)?;
         let o = body.as_object().ok_or_else(|| Error::BadRequest("the body is an object".into()))?;
         crate::only_fields(o, &["environment"])?;
@@ -144,22 +190,31 @@ impl Apps {
             return Err(Error::BadRequest("a service link has no credential of its own to rotate: its URLs are read at each deploy".into()));
         }
         let (sid, r) = (service.to_string(), r#ref.to_string());
-        let (old, options, envs) = self
+        let (old, options, envs, moved) = self
             .db(move |s| {
                 let (_, _, _, minted) = s.links_minted(&sid)?.into_iter().find(|(k, rr, _, _)| *k == kind && *rr == r).ok_or_else(|| Error::NotFound(format!("service {sid} has no {} link {r:?}", kind.as_str())))?;
                 let options = s.link_options(&sid)?.remove(&(kind.as_str().to_string(), r.clone()));
                 let mut envs = Vec::new();
+                // Those whose keys roll secrets issued in the service's folder.
+                let mut moved = Vec::new();
                 for e in s.environments(&sid)? {
                     let uses = !e.ephemeral && !s.env_data(&sid, &e.name)?;
+                    if uses && kind.issued_in_secrets() && s.link_keys(&sid, &e.name)?.remove(&(kind, r.clone())).is_some_and(|w| w.request.is_none() && !w.names.is_empty()) {
+                        moved.push(e.name.clone());
+                    }
                     envs.push((e, uses));
                 }
-                Ok((minted, options, envs))
+                Ok((minted, options, envs, moved))
             })
             .await?;
         // A Postgres link hands out the database's own role, read at each deploy: that role's
         // password is what's rotated, at the database.
         let held = old.is_none() && kind == LinkKind::Postgres;
-        if old.is_none() && !held {
+        // The environments roll secrets rotates the keys of, and whether the link's own
+        // credential is rotated too (some environment still runs with it).
+        let in_secrets: Vec<String> = moved.iter().filter(|e| named.as_ref().is_none_or(|n| n == *e)).cloned().collect();
+        let old = old.filter(|_| named.as_ref().is_none_or(|n| !moved.contains(n)));
+        if old.is_none() && !held && in_secrets.is_empty() {
             return Err(Error::BadRequest(format!("a {} link has no credential of its own to rotate: its variables are the resource's, read at each deploy", kind.as_str())));
         }
         if let Some(n) = &named {
@@ -187,7 +242,14 @@ impl Apps {
             }
         }
         let options: crate::integrations::LinkOptions = options.and_then(|o| serde_json::from_str(&o).ok()).unwrap_or_default();
+        // roll secrets first: what it refuses the caller stops the rotation before anything else
+        // changes (those it rotated by then keep their new credential, the old one retired as
+        // for any rotation).
+        for env in &in_secrets {
+            self.rotate_in_secrets(service, kind, r#ref, env, who).await?;
+        }
         let (cred, until) = match old {
+            None if !held => (None, self.db(|s| s.now()).await?),
             Some(old) => {
                 let new = self.deps.resources.link(kind, r#ref, service, &options).await.map_err(|e| Error::BadRequest(e.to_string()))?.ok_or_else(|| Error::BadRequest(format!("{} made no credential for the link", kind.as_str())))?;
                 // Every deployment made up to now may hold the old one (the database's clock, as
@@ -203,7 +265,7 @@ impl Apps {
                     swapped?;
                     return Err(Error::Refused(Code::Stale, "the link changed meanwhile: try again".into()));
                 }
-                (Credential::Minted { old, new: new.kept }, until)
+                (Some(Credential::Minted { old, new: new.kept }), until)
             }
             None => {
                 let rotated = self.deps.resources.rotate(kind, r#ref).await.map_err(|e| Error::BadRequest(e.to_string()))?.ok_or_else(|| Error::BadRequest(format!("{} has no credential to rotate", kind.as_str())))?;
@@ -218,7 +280,7 @@ impl Apps {
                     }
                     return Err(e);
                 }
-                (Credential::Held(rotated), until)
+                (Some(Credential::Held(rotated)), until)
             }
         };
         self.settings_changed();
@@ -248,7 +310,8 @@ impl Apps {
         if let Some(why) = failed {
             // The old one back, and the new one revoked once what went live with it is gone.
             let (back, message) = match cred {
-                Credential::Minted { old, new } => {
+                None => (false, format!("{why}: roll secrets' new credential stays; the old one works until nothing runs with it, {} days at most", GRACE_MINUTES / 1440)),
+                Some(Credential::Minted { old, new }) => {
                     let now = self.db(|s| s.now()).await?;
                     let (sid, r) = (service.to_string(), r#ref.to_string());
                     let back = self.db(move |s| s.roll_back_link_minted(&sid, kind, &r, &old, &new, (until, now))).await?;
@@ -257,7 +320,7 @@ impl Apps {
                         false => format!("{why}, and the link changed meanwhile (rotated again or unlinked): its old credential isn't revoked while anything runs with it"),
                     })
                 }
-                Credential::Held(rotated) => self.roll_back_held(service, kind, r#ref, rotated, &settled, until, why).await?,
+                Some(Credential::Held(rotated)) => self.roll_back_held(service, kind, r#ref, rotated, &settled, until, why).await?,
             };
             self.settings_changed();
             self.changed(service);
@@ -266,6 +329,89 @@ impl Apps {
         }
         let live = settled.iter().all(|d| !d.status.pending() && d.status != DeployStatus::Ready);
         Ok(Rotation { kind, r#ref: r#ref.to_string(), deployments: settled, waiting, live })
+    }
+
+    /// `env`'s keys of a managed link in the service's roll secrets folder rotated there, as `who`
+    /// (one key: those sharing its credential rotate with it), and its previous version retired
+    /// once nothing made before now runs there ([`Retire`]).
+    async fn rotate_in_secrets(self: &Arc<Self>, service: &str, kind: LinkKind, r#ref: &str, env: &str, who: crate::integrations::Asker<'_>) -> Result<()> {
+        let (sid, e, r) = (service.to_string(), env.to_string(), r#ref.to_string());
+        let (svc, rec) = self.db(move |s| Ok((s.service(&sid)?, s.link_keys(&sid, &e)?.remove(&(kind, r)).unwrap_or_default()))).await?;
+        let listed = self.deps.secrets.service_keys(&svc.project, env, service).await.map_err(|e| Error::Internal(format!("roll secrets' keys for {env} couldn't be listed: {e:#}")))?;
+        let folder = crate::model::service_folder(service);
+        let key = rec.names.iter().find(|n| listed.iter().any(|k| k.name == **n && k.managed && k.link_key_of(kind, r#ref))).ok_or_else(|| Error::Conflict(format!("{}'s {} {ref} keys aren't in its {folder} any more: move its variables again (POST …/variables/move) or unlink and link it", env, kind.as_str())))?;
+        let rotated = self.deps.secrets.rotate_key(who, &svc.project, env, service, key).await.map_err(|e| Error::Forbidden(format!("{} {ref}'s credential in {env}'s {folder} wasn't rotated: roll secrets refused it as you ({e:#})", kind.as_str())))?;
+        let retire = Retire { env: env.to_string(), key: key.clone(), version: rotated.version, by: rotated.by };
+        let (sid, r) = (service.to_string(), r#ref.to_string());
+        self.db(move |s| {
+            let now = s.now()?;
+            s.retire_after(&sid, kind, &r, &retire.kept(), now, now + GRACE_MS)
+        })
+        .await?;
+        // Counted, never named: the log's readers may not read the environment in roll secrets.
+        self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System).line(format!(
+            "links: roll secrets rotated {} {ref}'s credential in {folder}; the old one ends once nothing deployed before now runs, {} days at most",
+            kind.as_str(),
+            GRACE_MINUTES / 1440
+        ));
+        Ok(())
+    }
+
+    /// A managed link's own credential, shared by every environment, handed over to roll secrets
+    /// once every environment that used it has its keys in the service's folder (an environment
+    /// still waiting on a change request, or refused, keeps it): revoked once no deployment made
+    /// up to now runs, and at the grace's end whatever runs. Nothing to do otherwise.
+    pub(crate) async fn retire_shared(self: &Arc<Self>, service: &str, kind: LinkKind, r#ref: &str) {
+        let (sid, r) = (service.to_string(), r#ref.to_string());
+        let ready = self
+            .db(move |s| {
+                let Some((_, _, _, Some(m))) = s.links_minted(&sid)?.into_iter().find(|(k, rr, _, _)| *k == kind && *rr == r) else { return Ok(None) };
+                let mut envs = Vec::new();
+                for e in s.environments(&sid)? {
+                    if e.ephemeral || s.env_data(&sid, &e.name)? {
+                        continue;
+                    }
+                    if !s.link_keys(&sid, &e.name)?.remove(&(kind, r.clone())).is_some_and(|w| w.request.is_none() && !w.names.is_empty()) {
+                        return Ok(None);
+                    }
+                    envs.push(e.name);
+                }
+                // Deployments made since the last of them was written read their keys there; a
+                // deploy that asked for this after the fact (its own resolve) isn't counted.
+                let now = s.now()?;
+                Ok(Some((m.kept, s.link_keys_at(&sid, kind, &r)?.min(now), now, envs)))
+            })
+            .await;
+        let Ok(Some((kept, until, now, envs))) = ready else { return };
+        let (sid, r) = (service.to_string(), r#ref.to_string());
+        match self.db(move |s| s.retire_link_minted(&sid, kind, &r, &kept, until, now + GRACE_MS)).await {
+            Ok(true) => {
+                self.settings_changed();
+                for env in envs {
+                    self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System).line(format!(
+                        "links: every environment has its own {} {ref} credential from roll secrets now; the link's shared one ends once nothing deployed before now runs, {} days at most",
+                        kind.as_str(),
+                        GRACE_MINUTES / 1440
+                    ));
+                }
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(service, kind = kind.as_str(), r#ref, error = %e, "apps: a link's shared credential couldn't be handed over to roll secrets"),
+        }
+    }
+
+    /// The link credentials `env`'s deployments still hold that end within a day whatever runs
+    /// ([`crate::model::Environment::credentials_ending`]).
+    pub(crate) async fn credentials_ending(self: &Arc<Self>, service: &str, env: &str) -> Vec<crate::model::CredentialEnding> {
+        let sid = service.to_string();
+        let Ok(rows) = self.db(move |s| s.revocations_ending(&sid, s.now()? + ENDING_SAID_MS)).await else { return Vec::new() };
+        let mut out = Vec::new();
+        for r in rows {
+            for (_, deployment) in self.holding(&r).await.unwrap_or_default().into_iter().filter(|(e, _)| e == env) {
+                out.push(crate::model::CredentialEnding { kind: r.kind, r#ref: r.r#ref.clone(), deployment, at: r.deadline.unwrap_or_default() });
+            }
+        }
+        out
     }
 
     /// A rotation of the database's own credential whose redeploy failed (`why`). The role has one
@@ -366,8 +512,10 @@ impl Apps {
             if !(self.owns(&r.service) || (gone && self.deps.cluster.singleton("apps:link-revocations"))) {
                 continue;
             }
-            if !gone {
-                match self.holds(&r).await {
+            // Past its grace it goes whatever runs: no hold is open-ended.
+            let due = r.deadline.is_some_and(|d| d <= now);
+            if !gone && !due {
+                match self.holding(&r).await.map(|h| !h.is_empty()) {
                     Ok(false) => {}
                     Ok(true) => continue,
                     Err(e) => {
@@ -381,12 +529,26 @@ impl Apps {
             if !self.db(move |s| s.claim_revocation(&claim, now)).await.unwrap_or(false) {
                 continue;
             }
-            let ok = match self.deps.resources.unlink(row.kind, &row.r#ref, &row.kept).await {
-                Ok(()) => true,
-                Err(e) => {
-                    tracing::warn!(service = %row.service, kind = row.kind.as_str(), r#ref = %row.r#ref, error = %e, "apps: a link's old credential couldn't be revoked; tried again");
-                    false
+            let ok = match Retire::of(&row.kept) {
+                // roll secrets' to end, as whoever rotated it. Whatever it answers, its own grace
+                // ends it anyway, so the row goes: a refusal (they can't reach it any more, the
+                // key changed or went) is in the log.
+                Some(ret) => {
+                    let sid = row.service.clone();
+                    if let Ok(svc) = self.db(move |s| s.service(&sid)).await
+                        && let Err(e) = self.deps.secrets.retire_previous(&svc.project, &ret.env, &row.service, &ret.key, ret.version, &ret.by).await
+                    {
+                        tracing::info!(service = %row.service, kind = row.kind.as_str(), r#ref = %row.r#ref, env = %ret.env, error = %e, "apps: roll secrets didn't retire a link key's previous credential early; its grace ends it");
+                    }
+                    true
                 }
+                None => match self.deps.resources.unlink(row.kind, &row.r#ref, &row.kept).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!(service = %row.service, kind = row.kind.as_str(), r#ref = %row.r#ref, error = %e, "apps: a link's old credential couldn't be revoked; tried again");
+                        false
+                    }
+                },
             };
             let done = row.clone();
             match self.db(move |s| s.finish_revocation(&done, ok, now)).await {
@@ -425,19 +587,21 @@ impl Apps {
         }
     }
 
-    /// Whether anything may still run with `r`'s credential: a deployment made in its window in
-    /// an environment that uses the link that's live there, still to go live, or still has an
-    /// instance (one draining, a run, one asked for at its own URL); or a template or instance of
-    /// such an environment whose variables were read in its window, whatever its deployment (an
-    /// old one's template made again while it slept).
-    async fn holds(self: &Arc<Self>, r: &Revocation) -> Result<bool> {
+    /// What may still run with `r`'s credential, by environment: a deployment made in its window
+    /// in an environment that uses the link (one environment's, for a [`Retire`]) that's live
+    /// there, still to go live, or still has an instance (one draining, a run, one asked for at
+    /// its own URL); or a template or instance of such an environment whose variables were read
+    /// in its window, whatever its deployment (an old one's template made again while it slept;
+    /// no deployment named). Empty: nothing.
+    async fn holding(self: &Arc<Self>, r: &Revocation) -> Result<Vec<(String, Option<String>)>> {
         let (sid, since, until) = (r.service.clone(), r.since, r.until);
+        let only = Retire::of(&r.kept).map(|x| x.env);
         let (uses, actives, made) = self
             .db(move |s| {
                 let mut uses = HashSet::new();
                 let mut actives = HashSet::new();
                 for e in s.environments(&sid)? {
-                    if !e.ephemeral && !s.env_data(&sid, &e.name)? {
+                    if !e.ephemeral && !s.env_data(&sid, &e.name)? && only.as_ref().is_none_or(|o| *o == e.name) {
                         uses.insert(e.name.clone());
                         actives.extend(e.active);
                     }
@@ -446,25 +610,24 @@ impl Apps {
                 Ok((uses, actives, made))
             })
             .await?;
-        if made.iter().any(|(id, _, st)| actives.contains(id) || st.pending() || *st == DeployStatus::Ready) {
-            return Ok(true);
-        }
-        let lives: Vec<_> = uses.iter().filter_map(|env| self.lives.lock().get(&crate::env_key(&r.service, env)).cloned()).collect();
-        if lives.iter().any(|l| l.built_within(since, until)) {
-            return Ok(true);
+        let mut out: Vec<(String, Option<String>)> = made.iter().filter(|(id, _, st)| actives.contains(id) || st.pending() || *st == DeployStatus::Ready).map(|(id, env, _)| (env.clone(), Some(id.clone()))).collect();
+        for env in &uses {
+            if self.lives.lock().get(&crate::env_key(&r.service, env)).is_some_and(|l| l.built_within(since, until)) {
+                out.push((env.clone(), None));
+            }
         }
         let names = self.deps.runtime.list(Some(&r.service)).await;
         for (id, env, _) in &made {
-            let prefix = crate::live::instance_prefix(&r.service, env, id);
-            if names.iter().any(|n| n.starts_with(&prefix)) {
-                return Ok(true);
+            if out.iter().any(|(_, d)| d.as_ref() == Some(id)) {
+                continue;
             }
+            let prefix = crate::live::instance_prefix(&r.service, env, id);
             let live = self.lives.lock().get(&crate::env_key(&r.service, env)).cloned();
-            if live.is_some_and(|l| l.serving(id).is_some() || l.draining().contains(id)) {
-                return Ok(true);
+            if names.iter().any(|n| n.starts_with(&prefix)) || live.is_some_and(|l| l.serving(id).is_some() || l.draining().contains(id)) {
+                out.push((env.clone(), Some(id.clone())));
             }
         }
-        Ok(false)
+        Ok(out)
     }
 }
 

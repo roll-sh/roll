@@ -1250,6 +1250,8 @@ pub struct Revocation {
     pub kept: String,
     pub since: i64,
     pub until: i64,
+    /// Revoked then even if something still holds it; None: only once nothing does.
+    pub deadline: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1899,6 +1901,10 @@ impl Store {
         db.add_column("link_revocations", "next_at", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("link_revocations", "failing_since", "INTEGER")?;
         db.add_column("link_revocations", "reported", "INTEGER NOT NULL DEFAULT 0")?;
+        // When it goes whatever still runs with it (unix ms): a credential handed over to roll
+        // secrets has a grace, never an open-ended hold (docs/apps/links-in-secrets.md). None:
+        // only once nothing holds it.
+        db.add_column("link_revocations", "deadline", "INTEGER")?;
         db.add_column("environments", "wait_for_ci", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("environments", "run", "TEXT NOT NULL DEFAULT '{}'")?;
         db.add_column("environments", "hook_hash", "TEXT")?;
@@ -1920,6 +1926,9 @@ impl Store {
         db.add_column("links", "minted", "TEXT")?;
         // A link's options (a search key's indices and access), as JSON: what its key was made with.
         db.add_column("links", "options", "TEXT")?;
+        // A managed link whose shared credential went to roll secrets (each environment's keys
+        // issued in the service's folder): it makes none for itself until a deploy needs one.
+        db.add_column("links", "handed_over", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("environments", "maintenance", "TEXT")?;
         db.add_column("environments", "allow_ips", "TEXT")?;
         db.add_column("environments", "rate_limit", "TEXT")?;
@@ -4502,6 +4511,12 @@ impl Store {
         Ok(rows.into_iter().filter_map(|(k, r, keys)| Some(((LinkKind::parse(&k).ok()?, r), keys))).collect())
     }
 
+    /// When a link's [`LinkKeys`] last changed in any environment (unix ms, the database's clock):
+    /// a deploy made after that read its keys from roll secrets wherever they're written.
+    pub fn link_keys_at(&self, service: &str, kind: LinkKind, r#ref: &str) -> Result<i64> {
+        Ok(self.db.query_row("SELECT COALESCE(MAX(at), 0) FROM link_keys WHERE service = ? AND kind = ? AND ref = ?", [service, kind.as_str(), r#ref], |r| r.get(0))?)
+    }
+
     /// A link's [`LinkKeys`] in `env` kept; nothing to keep (no name, no request, no refusal)
     /// deletes them.
     pub fn put_link_keys(&self, service: &str, env: &str, kind: LinkKind, r#ref: &str, keys: &LinkKeys) -> Result<()> {
@@ -4621,17 +4636,73 @@ impl Store {
 
     /// Every link credential waiting to be revoked whose next try is due at `now`, opened.
     pub fn link_revocations(&self, now: i64) -> Result<Vec<Revocation>> {
-        let rows: Vec<(String, String, String, String, String, i64, i64)> = self.db.query(
-            "SELECT service, kind, ref, hash, sealed, since, until FROM link_revocations WHERE next_at <= ? ORDER BY until",
-            params![now],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        self.revocation_rows("next_at <= ?", params![now])
+    }
+
+    /// A service's link credentials waiting to be revoked by a deadline at or before `by`, opened:
+    /// what an environment's view warns of ([`crate::model::CredentialEnding`]).
+    pub fn revocations_ending(&self, service: &str, by: i64) -> Result<Vec<Revocation>> {
+        self.revocation_rows("service = ? AND deadline IS NOT NULL AND deadline <= ?", params![service, by])
+    }
+
+    fn revocation_rows(&self, filter: &str, p: impl code_sql::Params) -> Result<Vec<Revocation>> {
+        type Row = (String, String, String, String, String, i64, i64, Option<i64>);
+        let rows: Vec<Row> = self.db.query(
+            &format!("SELECT service, kind, ref, hash, sealed, since, until, deadline FROM link_revocations WHERE {filter} ORDER BY until"),
+            p,
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
         )?;
         rows.into_iter()
-            .map(|(service, k, r, hash, sealed, since, until)| {
+            .map(|(service, k, r, hash, sealed, since, until, deadline)| {
                 let kept = self.sealer.open(&format!("link-revoke:{service}:{k}:{r}"), &sealed)?;
-                Ok(Revocation { kind: LinkKind::parse(&k)?, service, r#ref: r, hash, kept, since, until })
+                Ok(Revocation { kind: LinkKind::parse(&k)?, service, r#ref: r, hash, kept, since, until, deadline })
             })
             .collect()
+    }
+
+    /// A link's own credential `old`, shared by every environment, handed over to roll secrets
+    /// once each environment that used it has its own in the service's folder: the link keeps
+    /// none (if it still has `old`: a compare-and-swap), and `old` waits to be revoked once no
+    /// deployment made up to `until` runs, or at `deadline` whatever runs, in the same write.
+    pub fn retire_link_minted(&self, service: &str, kind: LinkKind, r#ref: &str, old: &str, until: i64, deadline: i64) -> Result<bool> {
+        let (hash, kept) = self.revocation_row(service, kind, r#ref, old);
+        self.db.write(|c| {
+            if self.link_kept(c, service, kind, r#ref)?.as_deref() != Some(old) {
+                return Ok(false);
+            }
+            c.execute("UPDATE links SET minted = NULL, handed_over = 1 WHERE service = ? AND kind = ? AND ref = ?", params![service, kind.as_str(), r#ref])?;
+            c.execute(
+                "INSERT INTO link_revocations (service, kind, ref, hash, sealed, since, until, deadline) VALUES (?, ?, ?, ?, ?, 0, ?, ?) ON CONFLICT (service, kind, ref, hash) DO UPDATE SET until = excluded.until, deadline = excluded.deadline",
+                params![service, kind.as_str(), r#ref, hash, kept, until, deadline],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// A credential roll secrets rotated for one environment's link keys (`kept`: what
+    /// [`crate::rotate::Retire`] names): its previous version is retired once no deployment made
+    /// up to `until` runs there, and at `deadline` (its grace's end) whatever runs.
+    pub fn retire_after(&self, service: &str, kind: LinkKind, r#ref: &str, kept: &str, until: i64, deadline: i64) -> Result<()> {
+        let (hash, sealed) = self.revocation_row(service, kind, r#ref, kept);
+        self.db.execute(
+            "INSERT INTO link_revocations (service, kind, ref, hash, sealed, since, until, deadline) VALUES (?, ?, ?, ?, ?, 0, ?, ?) ON CONFLICT (service, kind, ref, hash) DO UPDATE SET until = excluded.until, deadline = excluded.deadline",
+            params![service, kind.as_str(), r#ref, hash, sealed, until, deadline],
+        )?;
+        Ok(())
+    }
+
+    /// A link that handed its credential over to roll secrets gets one of its own again, for an
+    /// environment whose keys aren't in the folder (a new one, one whose move was refused):
+    /// whether `minted` is the one it keeps (another request's may have come first).
+    pub fn remint_link(&self, service: &str, kind: LinkKind, r#ref: &str, minted: &crate::integrations::Minted) -> Result<bool> {
+        let sealed = self.sealer.seal(&format!("link:{service}:{}:{ref}", kind.as_str()), &serde_json::to_string(minted).expect("JSON"));
+        Ok(self.db.execute("UPDATE links SET minted = ?, handed_over = 0 WHERE service = ? AND kind = ? AND ref = ? AND minted IS NULL", params![sealed, service, kind.as_str(), r#ref])? == 1)
+    }
+
+    /// A service's links whose shared credential went to roll secrets ([`Store::retire_link_minted`]).
+    pub fn links_handed_over(&self, service: &str) -> Result<BTreeSet<(LinkKind, String)>> {
+        let rows: Vec<(String, String)> = self.db.query("SELECT kind, ref FROM links WHERE service = ? AND handed_over = 1", [service], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.into_iter().filter_map(|(k, r)| Some((LinkKind::parse(&k).ok()?, r))).collect())
     }
 
     /// One pass's claim on a revocation (another's lapses after five minutes): whether it's this

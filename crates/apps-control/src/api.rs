@@ -761,7 +761,8 @@ async fn put_link(State(apps): S, Path((id, kind, r)): Path<(String, String, Str
 /// nothing runs with it (`rotate.rs`). 202 while a redeploy is still going.
 async fn rotate_link(State(apps): S, Path((id, kind, r)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
     // Audited by the rotation itself, once the swap commits.
-    let rot = apps.rotate_link(&id, &kind, &r, if b.is_empty() { json!({}) } else { body(&b)? }, actor(&ext)).await?;
+    // Keys roll secrets issued in the service's folder rotate there as the caller.
+    let rot = apps.rotate_link(&id, &kind, &r, if b.is_empty() { json!({}) } else { body(&b)? }, asker(&ext), actor(&ext)).await?;
     Ok((if rot.live { StatusCode::OK } else { StatusCode::ACCEPTED }, Json(rot)).into_response())
 }
 

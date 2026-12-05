@@ -248,6 +248,21 @@ pub trait SecretSource: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Rotate the managed link key `key` in `service`'s own folder of `env` (with every key that
+    /// shares its credential), as `who`: roll secrets issues a new credential and keeps the
+    /// previous one through the key's grace. The key's version before the rotation, and who
+    /// asked as roll secrets names a maker ([`SecretSource::retire_previous`] acts as them).
+    async fn rotate_key(&self, _who: Asker<'_>, _project: &str, _env: &str, _service: &str, _key: &str) -> anyhow::Result<RotatedKey> {
+        anyhow::bail!("roll secrets isn't on this node")
+    }
+
+    /// End `key`'s previous `version`'s credential in `service`'s folder of `env` now, before its
+    /// grace (roll secrets' `retire_previous_now`), as `by`, who rotated it: once nothing that may
+    /// hold it runs. Whether it's revoked (false: roll secrets' sweeper retries).
+    async fn retire_previous(&self, _project: &str, _env: &str, _service: &str, _key: &str, _version: i64, _by: &str) -> anyhow::Result<bool> {
+        anyhow::bail!("roll secrets isn't on this node")
+    }
+
     /// Where a change request [`SecretSource::write_folder`] opened stands (read as roll apps).
     async fn folder_request(&self, _project: &str, _env: &str, _id: &str) -> anyhow::Result<RequestState> {
         anyhow::bail!("roll secrets isn't on this node")
@@ -763,6 +778,10 @@ pub struct ServiceKey {
     pub no_inherit: bool,
     /// The resource it's linked to, when it's a link to one roll apps links too.
     pub link: Option<(LinkKind, String)>,
+    /// A `managed` link: roll secrets issued its credential, and rotating it issues another.
+    pub managed: bool,
+    /// Its current version.
+    pub version: i64,
 }
 
 impl ServiceKey {
@@ -780,8 +799,23 @@ impl ServiceKey {
 pub struct FolderLink {
     pub kind: LinkKind,
     pub r#ref: String,
-    /// The provider's field (`url`, `rest_url`…).
+    /// The provider's field (`url`, `rest_url`, `access_key_id`…).
     pub field: String,
+    /// roll secrets issues it for this key (`managed`), with `options`; else it's read at each
+    /// resolve (`live`).
+    pub managed: bool,
+    /// The link's options, as roll secrets' links take them (a search key's indices, a managed
+    /// key's `grace_minutes`).
+    pub options: LinkOptions,
+}
+
+/// A managed link key rotated ([`SecretSource::rotate_key`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RotatedKey {
+    /// Its version before the rotation: the one whose credential is retired.
+    pub version: i64,
+    /// Who rotated it, as roll secrets names a maker (a person, `token:<id>`, `operator`).
+    pub by: String,
 }
 
 /// What a write into a service's folder did.
@@ -837,6 +871,14 @@ impl SecretSource for NoSecrets {
     }
 }
 
+/// One key of a link's in a service's folder ([`Resources::link_fields`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkField {
+    pub name: String,
+    pub field: String,
+    pub managed: bool,
+}
+
 /// The data products' connection details, for links.
 #[async_trait]
 pub trait Resources: Send + Sync {
@@ -864,6 +906,14 @@ pub trait Resources: Send + Sync {
     /// its indices, and `permission`, `read` or `append`).
     async fn link(&self, _kind: LinkKind, _ref: &str, _service: &str, _options: &LinkOptions) -> anyhow::Result<Option<Minted>> {
         Ok(None)
+    }
+    /// The keys a link to this resource puts in a service's roll secrets folder, as roll
+    /// secrets' provider for the kind suggests them (docs/apps/links-in-secrets.md): each
+    /// variable's unprefixed name, the provider's field, and whether roll secrets issues it per
+    /// key (`managed`) or reads it at each resolve (`live`). The same names [`Resources::link`]
+    /// and [`Resources::link_vars`] give. Empty: the kind has no provider here.
+    async fn link_fields(&self, _kind: LinkKind, _ref: &str) -> anyhow::Result<Vec<LinkField>> {
+        Ok(Vec::new())
     }
     /// A search cluster's data stream for a log drain made or kept as asked: roll apps' index
     /// template for `logs-roll.apps-*` (ECS mappings, no ILM policy, compressed), the stream, and
