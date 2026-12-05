@@ -1213,7 +1213,7 @@ fn sharing(c: &code_sql::Conn<'_>, env: &str, path: &str, key: &str, cred: Optio
     Ok(match (cred, within) {
         (Some(cred), Some(within)) => c.query("SELECT path, key, link FROM secrets WHERE env_id = ? AND path = ? AND link_state LIKE ?", [env, within, &held(cred)], row)?,
         (Some(cred), None) => c.query("SELECT path, key, link FROM secrets WHERE env_id = ? AND link_state LIKE ?", [env, &held(cred)], row)?,
-        None => c.query("SELECT path, key, link FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [env, path, key], |r| {
+        (None, _) => c.query("SELECT path, key, link FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [env, path, key], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_default()))
         })?,
     })
