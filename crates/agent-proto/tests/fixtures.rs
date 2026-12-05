@@ -1190,16 +1190,25 @@ fn machine() -> Machine {
         name: "ada-mbp".into(),
         online: true,
         info: Some(info()),
-        sandbox: Some(SandboxInfo { backend: "agent37".into(), size: "2cpu-4gb".into(), status: SandboxStatus::Running, hourly_cents: 3, stopped_reason: None }),
+        sandbox: Some(SandboxInfo { backend: "agent37".into(), size: "2cpu-4gb".into(), status: SandboxStatus::Running, hourly: Some(hourly()), stopped_reason: None }),
         appearance: MachineAppearance { color: Some(IdentityColor::Violet), kind: Some(MachineKind::Cloud) },
         created_at: T,
         last_seen: Some(T),
     }
 }
 
+/// agent37's standard size: its cost and roll's 20%.
+fn hourly() -> SandboxPrice {
+    SandboxPrice {
+        markup_percent: 20,
+        running: HourlyPrice { cost_usd: 0.007014, price_usd: 0.008416 },
+        stopped: HourlyPrice { cost_usd: 0.000986, price_usd: 0.001184 },
+    }
+}
+
 /// A sandbox asleep (stopped while idle), and one on its way up again.
 fn asleep() -> Vec<Machine> {
-    let sandbox = |status, stopped_reason| Some(SandboxInfo { backend: "agent37".into(), size: "standard".into(), status, hourly_cents: 3, stopped_reason });
+    let sandbox = |status, stopped_reason| Some(SandboxInfo { backend: "agent37".into(), size: "standard".into(), status, hourly: Some(hourly()), stopped_reason });
     vec![
         Machine { online: false, sandbox: sandbox(SandboxStatus::Stopped, Some(StopReason::Idle)), ..machine() },
         Machine { online: false, sandbox: sandbox(SandboxStatus::Stopped, Some(StopReason::Owner)), ..machine() },

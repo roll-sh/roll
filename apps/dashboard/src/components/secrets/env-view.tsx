@@ -1,4 +1,5 @@
 import { ArrowLeft, Clock, Copy, CornerDownRight, Dices, Download, Folder, FolderPlus, Globe, History, Import as ImportIcon, Inbox, Link2, Lock, MoreHorizontal, Pencil, Plus, RotateCw, Search, Send, ShieldAlert, SlidersHorizontal, Trash2, Upload, User, Users } from "lucide-react";
+import { copyText } from "@/lib/clipboard";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { canRotate, needsApproval, SECRET_KEY, TAG, type Batch, type Environment, type ExportFormat, type Import, type KeyInsight, type Op, type Secret, type SecretType } from "@/lib/secrets-api";
@@ -219,7 +220,11 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
       </span>
     ) : env.protected ? (
       <span className="flex items-center gap-1">
-        <Lock className="size-3.5" /> Protected: writes open a change request ({Math.max(1, env.approvals)} {env.approvals > 1 ? "approvals" : "approval"})
+        {/* With no approvals asked for (a new project's production), whoever may write here writes at once (docs/secrets.md, "Protected environments and approvals"). */}
+        <Lock className="size-3.5" />{" "}
+        {env.approvals > 0
+          ? `Protected: writes open a change request (${env.approvals} ${env.approvals > 1 ? "approvals" : "approval"})`
+          : "Protected: checks, sandboxes and previews never reach it; writes apply at once"}
       </span>
     ) : null;
   // The folders' line, in the compact bar: only where there's something on it.
@@ -467,7 +472,7 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
                 onCancel={() => setAdding(false)}
                 onAdd={async (op) => {
                   const batch: Batch = { path, ops: [op], message: `added ${op.key}` };
-                  const ok = await write(() => api.set(env.slug, op.key, { value: op.op === "set" ? op.value : undefined, comment: op.op === "set" ? op.comment : undefined, tags: op.op === "set" ? op.tags : undefined, type: op.type }, path), batch, `Added ${op.key}`);
+                  const ok = await write(() => api.set(env.slug, op.key, { value: op.op === "set" ? op.value : undefined, comment: op.op === "set" ? op.comment : undefined, tags: op.op === "set" ? op.tags : undefined, type: op.op === "move" ? undefined : op.type }, path), batch, `Added ${op.key}`);
                   if (ok) setAdding(false);
                   return ok;
                 }}
@@ -481,7 +486,7 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
                 install
               >
                 Add one, paste a .env file, or link a resource so its connection string and credentials stay correct when it changes.{" "}
-                {env.protected ? "Writes here open a change request and apply once it's approved," : "Writes here apply at once,"} each one a change you can roll back.
+                {env.protected && env.approvals > 0 ? "Writes here open a change request and apply once it's approved," : "Writes here apply at once,"} each one a change you can roll back.
                 {standard.length > 1 && " Compare promotes keys from another environment."} From the CLI:
               </Teach>
             ) : (
@@ -884,7 +889,11 @@ function SecretRow({
             </span>
           )}
           {s.tags.map((t) => (
-            <span key={t} className="shrink-0 rounded border border-line-2 px-1 font-mono text-[10px] text-subtle">
+            <span
+              key={t}
+              className="shrink-0 rounded border border-line-2 px-1 font-mono text-[10px] text-subtle"
+              title={t === "no-inherit" ? "Kept to this environment: an environment based on it doesn't inherit it" : undefined}
+            >
               {t}
             </span>
           ))}
@@ -950,7 +959,7 @@ function SecretRow({
                       onClick={() => {
                         const ref = rollRef(env.slug, path, s.key) ?? "";
                         // No clipboard on a page that isn't https: then the note shows it to copy.
-                        const copy = navigator.clipboard?.writeText(ref) ?? Promise.reject(new Error("no clipboard"));
+                        const copy = copyText(ref);
                         copy.then(
                           () => onCopied(`Copied ${ref}: in an env file, roll run --env-file reads it`),
                           () => onCopied(`${ref}: in an env file, roll run --env-file reads it`),

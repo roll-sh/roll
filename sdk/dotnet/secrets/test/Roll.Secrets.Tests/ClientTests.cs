@@ -19,6 +19,18 @@ public class ClientTests
     private static async Task<T> Next<T>(BlockingCollection<T> q, int ms = 5000) =>
         await Task.Run(() => q.TryTake(out var v, ms) ? v : throw new TimeoutException("nothing arrived"));
 
+    /// <summary>No answer is a RollSecretsException (status 0, io) that never names the token.</summary>
+    [Fact]
+    public async Task NoAnswerIsARollSecretsExceptionNeverNamingTheToken()
+    {
+        // Nothing listens on port 1: the connection is refused at once.
+        using var c = new RollSecretsClient(new RollSecretsOptions { Api = "http://127.0.0.1:1", Token = "rlt_fake_token", Project = "prj_a", Retries = 0 }, _ => null);
+        var e = await Assert.ThrowsAsync<RollSecretsException>(() => c.ValuesAsync("staging"));
+        Assert.Equal((0, "io"), (e.Status, e.Code));
+        Assert.DoesNotContain("rlt_fake_token", e.Message);
+        Assert.Equal("config", Assert.Throws<RollSecretsException>(() => new RollSecretsClient(new RollSecretsOptions { Api = "http://api.roll.example", Token = "rlt_fake", InsecureHttp = false }, _ => null)).Code);
+    }
+
     /// <summary>
     /// A workload identity's login, a sealed resolve, a watch whose long poll brings a change at
     /// once, and a refused roll token that the client replaces with a new login.

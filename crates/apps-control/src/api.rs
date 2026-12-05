@@ -84,6 +84,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/projects/{project}/export", post(export_project))
         .route("/v1/apps/projects/{project}/status-page", get(status_page).put(put_status_page).delete(delete_status_page))
         .route("/v1/apps/projects/{project}/board", get(board).put(put_board))
+        .route("/v1/apps/projects/{project}/traffic", get(project_traffic))
         .route("/v1/apps/services/{id}/environments/{env}/silences", get(silences).post(add_silence))
         .route("/v1/apps/services/{id}/environments/{env}/silences/{sid}", axum::routing::delete(end_silence))
         .route("/v1/apps/services/{id}/environments/{env}/domains/{host}/configure", post(configure_domain))
@@ -336,6 +337,17 @@ async fn board(State(apps): S, Path(project): Path<String>) -> R {
 
 async fn put_board(State(apps): S, Path(project): Path<String>, b: Bytes) -> R {
     ok(apps.put_board(&project, body(&b)?).await?)
+}
+
+#[derive(Deserialize)]
+struct TrafficQuery {
+    /// Since when (unix ms; default an hour ago).
+    since: Option<i64>,
+}
+
+/// The calls between a project's services ([`crate::flows`]).
+async fn project_traffic(State(apps): S, Path(project): Path<String>, Query(q): Query<TrafficQuery>) -> R {
+    ok(apps.project_traffic(&project, q.since).await?)
 }
 
 async fn status_domain(State(apps): S, Path(project): Path<String>) -> R {

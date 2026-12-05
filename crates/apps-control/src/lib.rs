@@ -104,6 +104,7 @@ pub mod checks;
 pub mod forms;
 pub mod track;
 pub mod traffic;
+pub mod flows;
 
 use integrations::{DomainTls, Resolver, Resources, SecretSource, Sources};
 use live::{EnvLive, LiveConfig};
@@ -667,6 +668,8 @@ pub struct Apps {
     pub(crate) secret_watches: Mutex<std::collections::HashSet<String>>,
     /// Scaling workers' backlogs are being read (on their own task).
     scaling: std::sync::atomic::AtomicBool,
+    /// Instances' traffic counters are being read ([`flows`], on their own task).
+    sampling_flows: std::sync::atomic::AtomicBool,
     /// The App's queued events are being run on this node.
     github_running: std::sync::atomic::AtomicBool,
     /// Web services' answers a shared cache may keep, per environment (`resp_cache`).
@@ -1093,6 +1096,7 @@ impl Apps {
             watching_secrets: std::sync::atomic::AtomicBool::new(false),
             secret_watches: Mutex::new(std::collections::HashSet::new()),
             scaling: std::sync::atomic::AtomicBool::new(false),
+            sampling_flows: std::sync::atomic::AtomicBool::new(false),
             github_running: std::sync::atomic::AtomicBool::new(false),
             responses: resp_cache::ResponseCache::default(),
             images: images::ImageCache::default(),
@@ -6160,7 +6164,8 @@ impl Apps {
         for l in self.lives() {
             let minutes = l.meter.lock().take(now, all);
             let routes = l.route_meter.lock().take(now, all);
-            if minutes.is_empty() && routes.is_empty() {
+            let traffic = l.flows.lock().take(now, all);
+            if minutes.is_empty() && routes.is_empty() && traffic.is_empty() {
                 continue;
             }
             // The same minutes to search drains that take metrics, for a service of a project that has one.
@@ -6174,6 +6179,7 @@ impl Apps {
                 .db(move |s| {
                     s.put_minutes(&svc, &env, &minutes.iter().map(|m| m.row()).collect::<Vec<_>>())?;
                     s.put_route_minutes(&svc, &env, &routes)?;
+                    s.put_traffic_minutes(&svc, &env, &traffic)?;
                     for m in &minutes {
                         s.add_usage(&svc, &env, m.minute / 60, &m.usage())?;
                     }

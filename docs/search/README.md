@@ -1969,71 +1969,49 @@ filtered listing; and the auth matrix's probe of storage's nested route (also br
 
 Ranked; the top item is in progress. Updated as work lands (the watchdog reads this list).
 
-Working order (2026-12-02; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
-on the watchdog's machine, are folded in). Work in review or fixing first:
-- **the reset's follow-ups** (#1642, in round-1 review: the fleet's history window kept by every
-  node, read before the config moves);
-- **cost that follows use** (gap 1; #1604, round-1 fixes in, for round 2: background work
-  metered and stopped at the cap, the cap decided by the node for roll's own requests too, strangers
-  told nothing, owner-only judging on a monthly rollup, scoped tokens' totals left out, cap changes
-  audited, a deleted cluster's usage kept). Left after it: the price and any free tier (the user's
-  call), a cap per person across their clusters, background jobs metered as CPU;
-- **email, Slack and PagerDuty actions** (gap 7; #1619, round-1 fixes: the recipient allowlist read
-  from its own key, an action's own password refused, every send under a total deadline and
-  scheduled watches off the job loop, SMTP credentials bound to their server, `roll://` refused,
-  the 9.5.5 capture committed with its script; compatibility.md "Watcher's `slack`, `pagerduty`
-  and `email` actions"). Left after it: health alerts' PagerDuty and email targets, `roll://`
+Working order (2026-12-05; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
+on the watchdog's machine, are folded in):
+- **searches ahead of bulk work on a busy node** (gap 5, the size ceiling's follow-up; in
+  progress on `feature/search-ahead-of-bulk`: a top-10 match takes 91 ms at 20,000 docs/s and
+  2.4 ms idle; find what the search waits on first, then keep it off bulk's path);
+- then the size ceiling's runs on S3 and with several shards and tenants, and #1677's
+  before/after rerun on its final version when the disk allows;
+- the fleet front's HTTP/2 limits (#1514's LOW-1) and the audit follow-ups in item 36 (refused
+  reads coalesced, rolld's in-process calls attributed, a failed forward recorded): #1656, on
+  `fix/search-h2-limits-audit`, waits for the user's OK to finish it with a new agent;
+- rolld's loopback rules out of `search-control/src/audit.rs`: the loopback-operator rule in
+  `Via::of` once apps' #1834 calls in process (#1642's L5, and #1642's test flips), and the
+  `loopback_own` exemption once previews' #1863 is on main; one PR;
+- Discover's Logs link from an app keys on the drain's `cluster` and `stream` fields once apps'
+  #1826 is on main (it matches the drain's host until then);
+- what cost that follows use (#1604) leaves: the price and any free tier (the user's call),
+  whether merge CPU is billed (the user's call), a cap per person across their clusters;
+- what the actions (#1619) leave: health alerts' PagerDuty and email targets, `roll://`
   references for the accounts' secrets through roll's API, `http` and `reporting` email
   attachments, Jira actions, SNS channels and SES accounts;
-- item 34's slice 1b (#1607, round-1 fixes: a resume re-checks the leader's grant, settings
-  checked at parse time);
-- **single sign-on on the data plane** (gap 6; #1632, slice 1 the JWT realm, round-1 fixes: the
-  realm matches `iss` exactly (roll-oidc's shared-issuer spellings closed in #1650), a JWT user's
-  jobs stop with the realm);
-- the fleet front's HTTP/2 limits (#1514's LOW-1) and the audit follow-ups in item 36 (refused
-  reads coalesced, rolld's in-process calls attributed, a failed forward recorded), on
-  `fix/search-h2-limits-audit`;
-- ES|QL's `JSON_EXTRACT` (Kibana's alerting v2 preview needs it, #1576) and OpenSearch Dashboards'
-  multitenancy.
-
-Then:
-- the size ceiling's follow-ups (gap 5; measured in docs/benchmarks/search.md, "Size ceiling":
-  one shard to 65.9M documents / 9.7 GiB on 4 cores, nothing broke; segments pile up past ~20,000
-  docs/s a shard):
-  - persistent shards merging on more than one thread, with a fleet fairness rule: in review
-    (#1677: a node pool of `cores / 2` threads beside each merging shard's own, split by payer,
-    tenant, cluster and shard, with merge memory reserved (within 1.0× of a 2^18-document
-    merge's measured peak), own threads capped per node, failed merges backing off, and
-    `_forcemerge` off the async workers; docs/search/architecture.md, "Write path"; at 1 GiB,
-    14–50 segments against 308–461 on one thread);
-  - searches ahead of bulk work on a busy node (a top-10 match: 91 ms at 20,000 docs/s, 2.4 ms
-    idle);
-  - then the same runs on S3 and with several shards and tenants;
 - single sign-on's next slices: OIDC (the browser flow, for Kibana and Dashboards) and SAML;
 - item 16 (cold start at size): the lazy-sections build rerun under one load before deciding;
-- **app search without a designed mapping** (gap 8; #1683, round-3 fixes gated, `q` on one catch-all field with `index_prefixes`: the `app` preset
-  in the CLI, the new-index editor, `/v1/search` and MCP, a search application a browser key calls
-  once, guides/app-search.md; a browser key's highlight work charged as the highlighter works and
-  its queries capped at 1,024 clauses, search applications' dictionaries checked on save and on
-  search with every keyword Elasticsearch checks, a wildcard highlight skipping non-text fields as
-  Elasticsearch's does);
-- the review's other gaps, in its order: a live tail
-  and export in Discover, and an app's logs one click from the app (9); dashboard component tests
-  and a search coverage map (10); a path from roll streams into search (11); region, uptime and a
-  status page (12); a version policy, with Elasticsearch 9.6 out (13); a cluster's metrics, slow
-  logs and audit to the outside (14); the cluster page's sixteen tabs (15);
+- the review's other gaps, in its order: dashboard component tests and a search coverage map
+  (10); a path from roll streams into search (11); region, uptime and a status page (12); a
+  version policy, with Elasticsearch 9.6 out (13); a cluster's metrics, slow logs and audit to
+  the outside (14); the cluster page's sixteen tabs (15);
 - the review LOWs left open: #1299's L-3 and L-8, #1354's H2, a pattern in
   `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, #1551's
-  LOW-5 (a drop recorded in the index's metadata), and #1642's L5: the operator's token from a
-  loopback peer counts as rolld's own call (no IP allowlist filters it) because roll previews call
-  over loopback HTTP; the rule goes once previews call in process with
-  `search_control::audit::InProcess` (until then a same-host proxy makes every caller look
-  local, though the operator's token can rewrite the list anyway).
+  LOW-5 (a drop recorded in the index's metadata), #1632's mapping cache rebuilt on every state
+  change, and clusters an older roll gave hidden `.kibana*` indices (compatibility.md's OSD
+  section has the one-line fix; roll can't tell which it hid itself).
 
-In review (#1664): the node's memory is its cgroup's `memory.max`
-when that is lower than the host's (search-dev and rolld: the breakers' budget and heap follow);
-judgment-list routes authorized by the list's index (item 15); `roll search chat` on a TTY shows
-word joiners as `·` (item 11).
+Landed 2026-12-03 to 05: the reset's follow-ups (#1642, #1724: the fleet's history window kept
+by every node, read before the config moves); cost that follows use (#1604, gap 1: CPU metered
+per request, usage across clusters, an opt-in spend cap); email, Slack and PagerDuty actions
+(#1619, gap 7); cross-cluster replication slice 1b (#1607, #1706: resume, stats, metadata sync);
+single sign-on slice 1, the JWT realm (#1632, gap 6); node memory from the cgroup, judgment
+lists by index, visible joiners in chat (#1664); app search with no designed mapping (#1683, gap
+8); persistent shards merging on more than one thread under a fair node budget (#1677, gap 5);
+Discover's live tail and export, and an app's logs one click away (#1821, #1860, gap 9); a
+search during another search's refresh waits for it (#1846); ES|QL's `JSON_EXTRACT` and
+OpenSearch Dashboards' multitenancy (#1659, after four reviews: tenants enforced on resolved
+names, no template on the dashboards family, private tenant indices behind no alias).
 
 Landed 2026-12-01 and 02: an undo in place and backups by default (#1559, gap 3: `reset --at`
 inside the history actually kept, the pre-reset state kept as an undo copy, history per cluster,
@@ -2978,8 +2956,86 @@ deterministic (#396).
    - The chart's and the surrounding documents' requests are shown and open in the console, one
      at a time, like the view's.
 
+   Slice 3, in review (#1821, the product review's gap 9):
+   - Live (the bar's Live, or `live=1` in the hash): a KQL or DQL view with a time field and a
+     range up to now, followed as documents arrive, new ones rising in at the top
+     (`components/search/discover-live.tsx`, its polls in `lib/search-tail.ts`). A poll searches
+     through the table's own route: the view's query, pills and range, newest first, 100 at a
+     time, from 10 s before the newest row shown (once 500 rows are kept, nothing older than the
+     oldest of them) up to `now+5s` on the cluster's clock. The ahead bound stays under the
+     overlap, so a host whose clock runs fast can't lift the cursor past everyone else's lines.
+     - Every page leaves out the rows already shown, by index and id (a `must_not` clause per
+       index, `_index` and `ids`, so another index's document of the same id still shows: at most
+       500 ids plus the 300 the poll has read, about 20 KB), so each page is "the newest lines not
+       shown yet", new and late alike. There's no cursor to page by: no `search_after`, and no
+       `_doc`, whose numbers are per shard and change when segments merge. roll bounds an `ids`
+       query by the index's `max_result_window` (10,000 by default): Live needs it at 1,000 or
+       more on the view's indices.
+     - A poll reads at most 4 pages. One whose last page is still full has left lines unread: a
+       gap, shown as a row where the lines are missing ("Lines not shown (1,234 in that range)
+       between …", both ends included), counted with one `size: 0` search less the rows kept,
+       with Open in Discover for that range. A gap that touches an earlier one joins it, one whose
+       lines later polls show is counted again, so it shrinks and goes, and one the 500 cap starts
+       cutting into goes with the rows. 4 pages stay under
+       the 500 rows kept, so a gap always has the rows from before it underneath.
+     - A late line shows when it lands within 10 s of the newest row, and is newer than the
+       oldest row kept (at R lines/s the 500 rows hold 500/R s: 5 s at 100 lines/s); older ones
+       would go with the 500 cap at once.
+
+     It isn't a strict `search_after` cursor on purpose: a log drain's batch lands after its lines'
+     own times, and nothing a search can sort by follows arrival, so reading the overlap again,
+     minus what's shown, is what catches late lines. `lib/search-tail-flows.test.ts` runs the cases
+     against a simulated cluster (arrival times, per-shard `_doc`, counts): a busy stream, a pause,
+     a burst of one millisecond, late lines, a fast host, and a drain's traffic (4 instances × 50
+     lines/s, batched each second): every line shown, no gap, 4 searches a poll.
+
+     Every 1.5 s while documents arrive, half again slower each quiet poll to 10 s, to 30 s after
+     errors. Nothing polls while the tab is hidden or Live is paused (Pause stops reading, and
+     stays available while polls fail; Resume catches up from the newest row). The bar's Live
+     button pulses only while Live is following. Live stops after 15 minutes with nothing new,
+     and pauses after an hour of following ("Still watching?"), busy or not; its bar says once
+     that it keeps the cluster awake. An hour of polls is 2,400 at most, each one search a page
+     of new lines: 1 up to about 60 lines/s, 2 at 100, 3 at 150, 4 at 200, plus a count when a
+     gap is made or shown lines land in one. So up to about 10,000 small searches an hour on a
+     busy stream, metered as any search. The rows hold still (polling
+     goes on, new ones counted, "4 new") while the pointer or the keyboard's focus is on them,
+     the newest are scrolled out of sight or a document is open. The bar's live region speaks
+     only when Live's state changes. Under reduced motion rows appear without rising.
+   - Export (the bar's Export): the view's documents as CSV (with a UTF-8 byte order mark, for
+     Excel) or NDJSON, the time field (UTC, ISO 8601) and the visible columns (the whole document
+     when none is chosen), at most 100,000 rows (`components/search/discover-export.tsx`,
+     `lib/search-export.ts`). Pages of 500 go through the same per-index search route as the
+     table, so the caller's read access to the view decides (the console's point in time is the
+     cluster admin's). The range is pinned on the cluster's clock: the first page reads the view's
+     own range up to `now` and resolves the same date math in a `date_range` aggregation; later
+     pages read between those numbers. Pages follow with `search_after` on the table's order, the
+     time field and `_doc`, sort values sent back as the cluster's text, each from its edge
+     inclusively (`_doc` -1) with the ties already written dropped, and past them (from one below
+     the last `_doc`, so another shard's document of that number isn't skipped) when a page is
+     nothing but those: without a point in time `_doc` is per shard and a merge renumbers
+     it, so a strict edge could skip or repeat ties. A view without a time field pages by `from`
+     (then `_doc`), to 10,000. The file is written page by page where the browser has a save
+     picker (Chromium); elsewhere it's put together in the browser, at most 200 MB (said in the
+     panel and when it stops). An export runs outside the panel: closing it, switching to ES|QL,
+     clearing the view or leaving the tab doesn't stop it (only Cancel does), and the panel shows
+     it again on return; the browser asks before the tab itself closes or reloads while one runs.
+     Its panel and Cancel are on its own cluster's Discover, with "Export running on <cluster>"
+     on the others. A CSV text cell that
+     would start a formula (`=`, `+`, `-`, `@`, a tab or a carriage return) gets a leading `'`, as
+     does a header that starts with `@` and reads as a call.
+   - An app's logs: a roll apps service's Logs tab links to roll search when the project drains
+     its output into a search cluster ([../apps/README.md](../apps/README.md), "Log drains"). It
+     opens Discover on the drain's `logs-roll.apps-<namespace>`, filtered to the service
+     (`roll.service_id`), the environment and the deployment picked there, the last 15 minutes,
+     live (`components/apps/search-logs.tsx`, `appLogsHref`). A drain's answer doesn't name its
+     cluster yet, so it's the project's search cluster whose address has the drain's host; nothing
+     is asked of a cluster (a search would wake a sleeping one). With no such cluster, or several
+     sharing the node's address, the link goes to the search page instead. roll apps is adding the
+     drain's `cluster` and `stream` to its answer; the link will read those.
+
    Left for later: `roll search` commands for saved searches, Kibana's disabled and pinned pills,
-   and Discover on several clusters at once. Smaller items from review round 2:
+   Discover on several clusters at once, the drains' answer naming their cluster and stream (roll
+   apps'), and a histogram that follows Live. Smaller items from review round 2:
    - Saved search names still accept a few invisible characters (soft hyphen, Hangul fillers,
      U+180E, U+2800, variation selectors, the tag block): widen `saved.rs`'s `invisible`.
    - The number chart is one tab stop per bar, marked only by its fill. Make it one focusable

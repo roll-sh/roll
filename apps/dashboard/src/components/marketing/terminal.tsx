@@ -1,7 +1,7 @@
 import { useReducedMotion, type MarkState } from "@roll/brand";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { Line, Scene } from "@/lib/marketing";
-import { useMarkState } from "../mark-state";
+import { useMarkActions } from "../mark-state";
 import { useInView } from "./in-view";
 
 const TYPE_MS = 26;
@@ -46,7 +46,7 @@ export function Terminal({ scenes, className }: { scenes: Scene[]; className?: s
   const input = useRef<HTMLInputElement>(null);
   const inView = useInView(ref);
   const reduced = useReducedMotion();
-  const { play } = useMarkState();
+  const { play } = useMarkActions();
   const [scene, setScene] = useState(0);
   // How far the scene has played: lines fully shown, and characters of the line being typed.
   const [shown, setShown] = useState({ lines: 0, chars: 0 });

@@ -130,7 +130,9 @@ export type SetSecret = { value?: string; comment?: string; tags?: string[]; typ
 /** `path`: another folder for this one operation (default: the batch's). */
 export type Op =
   | { op: "set"; key: string; value?: string; comment?: string; tags?: string[]; type?: SecretType; link?: Link | null; path?: string; expires_at?: number | null; if_version?: number }
-  | { op: "delete"; key: string; type?: SecretType; path?: string; if_version?: number };
+  | { op: "delete"; key: string; type?: SecretType; path?: string; if_version?: number }
+  /** A shared key moved to the folder `to` on the server (value, history, version and all; a sensitive one too). `path`: where it is; `replace`: a key already at `to` goes. */
+  | { op: "move"; key: string; to: string; path?: string; if_version?: number; replace?: boolean };
 /** `confirm`: the public certificate ids a 409 `confirm_required` named, to share one's private key between a protected environment and one that isn't anyway. */
 export type Batch = { path?: string; message?: string; ops: Op[]; if_seq?: number; confirm?: string };
 export type ChangeKind = "write" | "rollback" | "promote" | "rotate" | "request" | "rename";
@@ -550,7 +552,7 @@ export type DismissReason = "revoked" | "false_positive" | "used_in_tests" | "wo
 export type Dismissal = { reason: DismissReason; comment?: string; by: string; at: number };
 /** A finding as Health lists it: what `…/health/dismiss` and `…/health/reopen` name. */
 export type FindingRef = { issue: Finding["issue"]; environment: string; path: string; key: string };
-export type Finding = { issue: "leaked" | "decoy_used" | "production_unprotected" | "backup_left" | "off_policy" | "identity_refused" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "public_repo_no_leak_rotation" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "sync_stopped" | "stored_cloud_key" | "identity_by_name" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; level: FindingLevel; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; leak?: LeakAlert; dismissed?: Dismissal };
+export type Finding = { issue: "leaked" | "decoy_used" | "production_unprotected" | "backup_left" | "off_policy" | "identity_refused" | "backup_failing" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "public_repo_no_leak_rotation" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "sync_stopped" | "stored_cloud_key" | "identity_by_name" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; level: FindingLevel; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; leak?: LeakAlert; dismissed?: Dismissal; /** The key's version when the finding was made: a fix sends it as `if_version`. */ version?: number };
 /** roll secrets' policy (`GET`/`PUT /v1/secrets/policy`, the operator's or an admin account's): floors every project may only tighten; `null` is no floor. */
 export type Guardrails = { production_approvals: number | null; leaks_rotate: "managed" | null; sync_kinds: string[] | null; no_stored_cloud_keys: boolean; max_token_days: number | null; no_breakglass: boolean; updated_at: number | null; updated_by: string | null };
 /** One project's findings (`GET /v1/secrets/findings`). */

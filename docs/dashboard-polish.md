@@ -528,14 +528,11 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **What blocks the main thread while a page starts.** At rest it's done, and Home renders a
-   third less while it loads (both below). Next is the project canvas, which re-renders whole as
-   each card's data arrives. Today's work took 100 KiB minified off every page (839 → 739; Home
-   958 → 850), but bytes are only half of it: what a person feels is the time before the first
-   click answers. Measure the long tasks (`PerformanceObserver` `longtask`, Chromium at 4× CPU
-   slowdown) from navigation to idle on Home, a product page and the agents popup's first open,
-   name the code in each (a profile's bottom-up view; `review-1204/commits.mjs` counts React's
-   commits and what each one rendered), and cut the largest.
+1. **The last two of today's flows, driven**: a certificate sync and a preview's subset and
+   mention. Both need what the seeded rolld hasn't (a certificate issued; a preview built in
+   Docker, with free disk near 100G): use the owning threads' harnesses (previews' `shot.js` and
+   gates, secrets' fake providers) rather than building one here, and check each at 390 and
+   1440 px.
 2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
    `workspace-resources` lists clusters through `searchApi` (7 KiB) and brings its relevance
    tooling (`search-analytics` → `search-relevance`, 5). Same split as `storage-buckets.ts`; add the
@@ -744,6 +741,72 @@ Looked at and fixed on 2026-12-02:
   is shown together. 15 commits and 3,700-3,900 renders. Left: TanStack's `Link`s re-render on
   the router's own state changes during load, and the canvas re-renders whole as its cards' data
   arrives.
+- The project canvas re-rendered whole (about 500 components) on every agents event, for the
+  Agents button's dot, and the sidebar's project list did too, for each row's "agents working";
+  both read the agents' context where only a dot and a line show it. Those are components of
+  their own now (`AgentsWorking`, `ProjectRowLine`), and `useMarkActions` lets the twenty
+  components that only drive the marks (Ask, consoles, deploys) stop re-rendering when the marks
+  change. The header's roll.toml drift listed the project's services a second time and read
+  everything again each time the canvas's inventory grew; it takes the services the page already
+  polls and reads again only when the repos, names or databases it compares change. The canvas
+  re-renders whole twice after mounting, not five times, and asks for its services once.
+- The agents canvas looked for the prompt bar every frame until it mounted, and it mounts only
+  once a machine is connected: with none (everyone before `roll agent up`), an open popup ran a
+  frame loop for as long as it was open, 578 callbacks and 838 ms of main-thread time every 10 s.
+  It looks four times a second now: 21 ms, and the demo's canvas still keeps clear of its bar.
+- Every page's start built two Intl formatters it didn't need: the month's name (`monthOf`, asked
+  on every render of the sidebar, Home and the canvas, `toLocaleString` with options each time)
+  and search's counts and the spend lines (`toLocaleString("en-US")`). The first one loads the
+  locale's data: 89-139 ms of one long task at 4× CPU slowdown on storage, a search cluster and a
+  service. The month comes from a list once a day now, and the numbers through `groupDigits`
+  (`lib/digits.ts`, the same output); neither shows in those pages' profiles.
+- What a page does to start, closed: at rest nothing draws; Home and the canvas render less
+  while they load; no formatter is built to start. The agents popup's first open mounts 142
+  components (one long task, about 120 ms on a laptop, most of it evaluating its code and the
+  first layout), so mounting less wouldn't buy anything. React's own work on a product page (about
+  400 ms at 4×, 15-20 commits) is what a page of that size costs.
+- The project canvas spent 500 ms of its start (at 4× slowdown) drawing its dot field dot by dot:
+  a card that only appeared as the page loaded (the secrets card once the project's secrets were
+  read) counted as one that had just arrived, and an arrival's ripple lifts every dot for 2.5 s. A
+  card ripples now only when it's staged or was placed in the last 10 s (`addedAt`); the field
+  draws from its pattern while the page loads (36 ms). What's left is the first layout, read a
+  little early by `fit`.
+- The fresh look at other threads' work on main since the morning (a rolld from main at 16:00 UTC):
+  the sweep at 390 and 1440 px and axe in both themes over 30 pages found nothing new; the MCP
+  connect panel now starts in search mode (23 tools, ~3,900 tokens). The secrets page's link
+  suggestions were a box of rows with no name above an empty state ("No secrets in shop yet"),
+  read as the page's first thing; they're a section headed "Link what's on the canvas" with a
+  count now. (The sweep's two "clipped" fields on a service's settings are `sr-only` checkboxes.)
+- A secrets change request driven from asking to applying (`review-1204/change-request.mjs`):
+  Production said "Protected: writes open a change request (1 approval)" and its empty state
+  "Writes here open a change request", while the write went straight in. Since #688 a new
+  project's production is protected with `approvals: 0`, and whoever may write there writes at
+  once; the dashboard still counted 0 as 1 (`Math.max(1, …)`). It says so now ("checks, sandboxes
+  and previews never reach it; writes apply at once"), and the protect switch's tooltip follows
+  the environment's own approvals. With one approval asked for: the offer said "Production is
+  protected. production is protected: open a change request." (the server's reason repeating the
+  heading; a folder gate's reason, which names its approvers, still shows); a request's added key
+  read "now ••••••••", a hidden value that isn't there ("not set" now, in Compare too); and a
+  request an admin applied without its approvals read like any applied one ("without approval"
+  now, the reason being in the audit log).
+- An MCP upstream's recorded calls and sensitive-data masking, driven (`review-1204/mcp-record.mjs`,
+  `mcp-read.mjs`; a fake upstream answering with a card number, a rolld on a fresh home with
+  `ROLL_SECRET_KEY`): added, pinned, Card numbers masked, recording on, `tracker__search` called
+  through `/v1/mcp`. The agent read `[card ••••4242]`, and the record reads well (what was sent with
+  credentials taken out, the answer, its audit row). Two things went to the MCP thread rather than
+  into the dashboard: a record's row can't say it carried sensitive data (the list has no counts;
+  opening one is an audited reveal), and a pinned server's Review tab holds its limits, hook and
+  masking above the tools it's for. Without `ROLL_SECRET_KEY`, adding a server says so plainly.
+- Apps' MySQL (#1800) is a template, and the canvas offered templates only while it was empty: a
+  project with anything on it had no way to MySQL from Add (typing "mysql" said "Nothing
+  matches"), where Railway's New lists its databases whatever the canvas holds. The Add menu offers
+  the templates in both places now, and a database one (MySQL, `database: true` in
+  `lib/templates.ts`) among Databases and storage, opening its deploy page. That page said "What it
+  asks is asked below" over a template that asks nothing; it says it asks below if it needs
+  anything. Driven to the plan, not applied (it pulls MySQL's image).
+- The change request again at 390 px (`WIDTH=390` on `change-request.mjs`): the offer's message
+  field shared its row with the two buttons and showed "added PH"; on a phone it takes the row now
+  and the buttons go under it. The request, its "not set", and the bypass dialog read well there.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

@@ -23,7 +23,7 @@ import {
   type SimulationDraft,
 } from "@/lib/storage-iam";
 import { errorMessage } from "@/lib/storage-session";
-import { useMarkState } from "../../mark-state";
+import { useMarkActions } from "../../mark-state";
 import { iconBtn } from "../../tasks/ui";
 import { btn, ErrorNote, input, Panel, primary } from "../../ui";
 import { Chip, Field, Segmented } from "../shared";
@@ -60,7 +60,7 @@ export function SimulatorTab() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [results, setResults] = useState<{ draft: SimulationDraft; results: EvaluationResult[] } | null>(null);
-  const { setState, play } = useMarkState();
+  const { setState, play } = useMarkActions();
 
   const full: SimulationDraft = {
     ...draft,

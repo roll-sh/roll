@@ -44,6 +44,7 @@ url.workspace = true
 
 [dev-dependencies]
 code-store.workspace = true
+cssparser.workspace = true
 pg-storage.workspace = true
 ring.workspace = true
 tempfile.workspace = true

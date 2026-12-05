@@ -3,7 +3,7 @@ import { ArrowUp, Check, CornerDownLeft } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { answerFor, suggestions } from "@/lib/ask";
 import type { Jump } from "@/lib/jump";
-import { useMarkState } from "./mark-state";
+import { useMarkActions, useMarkState } from "./mark-state";
 
 type Phase = "idle" | "thinking" | "answering" | "done";
 
@@ -13,7 +13,7 @@ const TICK_MS = 16;
 
 /** Drives the simulated assistant and the shared logo state: thinking → (stream) → success. */
 export function useAsk() {
-  const { setState, play } = useMarkState();
+  const { setState, play } = useMarkActions();
   const [phase, setPhase] = useState<Phase>("idle");
   const [question, setQuestion] = useState("");
   const [steps, setSteps] = useState<string[]>([]);

@@ -2016,7 +2016,8 @@ impl roll_access::sinks::SinkTransport for Loopback {
 /// An audit sink of kind `otlp` (docs/permissions.md, "Audit sinks"): a collector gets OTLP/HTTP
 /// JSON logs, a record a row with its chain `seq` and `hash` and never its arguments, the hourly
 /// digest a record too, with its sealed header, which the sink's GET never shows; a 2xx whose
-/// `partialSuccess` rejected records fails, and the same batch goes again.
+/// `partialSuccess` rejected records is never sent again (OTLP's rule): the cursor moves on, the
+/// sink says `partial` with the collector's words, and the operator's feed hears of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn audit_rows_reach_an_otlp_collector_with_its_sealed_header() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -2058,19 +2059,18 @@ async fn audit_rows_reach_an_otlp_collector_with_its_sealed_header() {
     let days90 = 90 * 86_400_000;
     assert!(d.access.store.sweep_audit_chain_at(old + 10, days90, days90).unwrap());
 
-    // Taken only in part: failed, kept, and sent again whole.
-    assert_eq!(d.access.sweep_sinks().await.unwrap(), (0, 1));
-    let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/audit/sinks", None).await;
-    assert_eq!((list[0]["status"].as_str(), list[0]["error"].as_str()), (Some("error"), Some("127.0.0.1 rejected 2 of 3 log records")), "{list}");
-    reject.store(false, SeqCst);
-    assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/audit/sinks/{id}/retry"), None).await.0, StatusCode::NO_CONTENT);
+    // Taken only in part: never again (OTLP's rule), past it, and said so.
     assert_eq!(d.access.sweep_sinks().await.unwrap(), (1, 0));
+    let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/audit/sinks", None).await;
+    assert_eq!((list[0]["status"].as_str(), list[0]["error"].as_str()), (Some("partial"), Some("127.0.0.1 rejected 2 of 3 log records: over quota")), "{list}");
     assert_eq!(d.access.sweep_sinks().await.unwrap(), (0, 0), "nothing twice");
+    let (_, feed) = d.call(OPERATOR, Method::GET, "/v1/access/alerts?after=0", None).await;
+    assert!(feed["events"].as_array().unwrap().iter().any(|e| e["kind"] == "sink_partial" && e["sink"] == id.as_str()), "{feed}");
+    reject.store(false, SeqCst);
     let sent = got.lock().unwrap().clone();
-    assert_eq!(sent.len(), 2);
-    assert_eq!(sent[0].1, sent[1].1, "the same batch again");
+    assert_eq!(sent.len(), 1, "the batch went once");
 
-    let (headers, body) = &sent[1];
+    let (headers, body) = &sent[0];
     let h = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
     assert_eq!((h("authorization"), h("content-type")), (Some("Bearer otlp-key-1"), Some("application/json")));
     assert!(h("x-roll-signature-256").is_none() && h("x-roll-sink").is_none(), "the collector's key authenticates it");
@@ -2081,9 +2081,10 @@ async fn audit_rows_reach_an_otlp_collector_with_its_sealed_header() {
     assert_eq!(resource["scopeLogs"][0]["scope"]["name"], "roll.access");
     let records = resource["scopeLogs"][0]["logRecords"].as_array().unwrap();
     let attr = |r: &Value, k: &str| r["attributes"].as_array().unwrap().iter().find(|a| a["key"] == k).map(|a| a["value"].clone());
-    // Their places in the chain, in order (the daemon's own first row is before them).
+    // Their places in the chain, in order (the daemon's own first row is before them; rows this
+    // test's own calls wrote may follow, once a slow run has let them settle).
     let seqs: Vec<i64> = records.iter().map(|r| attr(r, "seq").unwrap()["intValue"].as_str().unwrap().parse().unwrap()).collect();
-    assert_eq!(seqs, [seqs[0], seqs[0] + 1, seqs[0] + 2], "{logs}");
+    assert!(seqs.len() >= 3 && seqs.windows(2).all(|w| w[1] == w[0] + 1), "{logs}");
     assert!(records.iter().all(|r| attr(r, "hash").is_some() && attr(r, "args").is_none()), "{logs}");
     assert_eq!((&records[0]["timeUnixNano"], &records[0]["body"]), (&json!((i128::from(old) * 1_000_000).to_string()), &json!({ "stringValue": "allow tool postgres_query (200)" })));
     assert_eq!((attr(&records[0], "id"), attr(&records[0], "status")), (Some(json!({ "stringValue": "aud_000" })), Some(json!({ "intValue": "200" }))));
@@ -3540,6 +3541,25 @@ async fn the_checkup_names_what_needs_attention() {
     d.access.checkup_alerts_every(0).unwrap();
     let (_, again) = d.call(OPERATOR, Method::GET, &format!("/v1/access/alerts?after={before}"), None).await;
     assert!(!again["events"].as_array().unwrap().iter().any(|e| e["grant"] == broad.as_str()), "not again: {again}");
+}
+
+/// A machine client trusting a CI identity that the shared-issuer rule refuses now (CircleCI became
+/// shared after it was made, and its subject names every project in the organization) is named in
+/// the checkup, with the fix to rotate it, before its next sign-in fails.
+#[tokio::test]
+async fn the_checkup_names_a_machine_client_a_shared_issuer_now_refuses() {
+    use roll_access::store::{ClientKey, Issuer, NewGrant};
+    let d = Daemon::new(50);
+    let new = |name: &str| serde_json::from_value::<NewGrant>(json!({ "name": name, "rules": [{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }] })).unwrap();
+    let identity = |subject: &str| ClientKey::Oidc(json!({ "issuer": "https://oidc.circleci.com/org/0f1e2d3c", "audience": "roll", "subject": subject }).to_string());
+    let by = || Issuer { created_by: "operator", user: None };
+    let broad = d.access.store.create_machine_client(&new("every project"), identity("org/0f1e2d3c/project/*"), by()).unwrap().1.id;
+    let one = d.access.store.create_machine_client(&new("one project"), identity("org/0f1e2d3c/project/9a8b7c6d/user/*"), by()).unwrap().1.id;
+    let (s, rows) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
+    assert_eq!(s, StatusCode::OK, "{rows}");
+    let kinds = |id: &str| rows.as_array().unwrap().iter().find(|r| r["grant"]["id"] == id).map(|r| r["findings"].as_array().unwrap().iter().map(|f| (f["kind"].as_str().unwrap().to_string(), f["fix"].as_str().unwrap().to_string())).collect::<Vec<_>>()).unwrap_or_default();
+    assert!(kinds(&broad).contains(&("refused_identity".to_string(), "rotate_client".to_string())), "{rows}");
+    assert!(!kinds(&one).iter().any(|(k, _)| k == "refused_identity"), "{rows}");
 }
 
 /// What a product asks to list the tokens made for, or that may reach, one of its resources (roll

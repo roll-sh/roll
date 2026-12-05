@@ -25,7 +25,8 @@ var version = "dev"
 
 func main() {
 	endpoint := flag.String("endpoint", "/provider/roll.sock", "the unix socket the driver connects to (in its provider directory)")
-	apis := flag.String("api", "", "the roll API URLs SecretProviderClasses may name, comma-separated (empty: any https:// one)")
+	apis := flag.String("api", "", "the roll API URL pods' tokens go to (required; comma-separated for several, of which a SecretProviderClass picks one)")
+	audiences := flag.String("audience", "", "the service account token audiences that are roll's, comma-separated (default: the API's URL): a class never picks another")
 	allowHTTP := flag.Bool("allow-http", false, "let SecretProviderClasses name a plain http:// API (a cluster-local rolld only)")
 	flag.Parse()
 	if err := os.MkdirAll(filepath.Dir(*endpoint), 0o755); err != nil {
@@ -40,9 +41,22 @@ func main() {
 		log.Fatalf("roll-csi-provider: %v", err)
 	}
 	p := &provider{http: &http.Client{Timeout: 30 * time.Second}, version: version, allowHTTP: *allowHTTP}
+	// The Go client refuses plain http:// elsewhere unless told: -allow-http is that, for the
+	// cluster-local rolld its operator named.
+	if *allowHTTP {
+		_ = os.Setenv("ROLL_INSECURE_HTTP", "1")
+	}
 	for _, a := range strings.Split(*apis, ",") {
 		if a = strings.TrimRight(strings.TrimSpace(a), "/"); a != "" {
 			p.apis = append(p.apis, a)
+		}
+	}
+	if len(p.apis) == 0 {
+		log.Fatalf("roll-csi-provider: -api is required: the roll API URL pods' tokens go to (the chart's apiUrl)")
+	}
+	for _, a := range strings.Split(*audiences, ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			p.audiences = append(p.audiences, a)
 		}
 	}
 	srv := serve(l, p)

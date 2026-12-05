@@ -1,7 +1,8 @@
 //! A note's session replay (docs/previews.md, "Feedback on the preview page"): what its reviewer's
 //! page looked like and what they did on it in about the minute before the note, as the page's
 //! own recorder (`recorder.js`) kept it: one full snapshot of the DOM, then its mutations,
-//! scrolls, pointer moves, clicks and viewport changes.
+//! scrolls, pointer moves, clicks and viewport changes. An open shadow root is a node of its own
+//! under its host (`r`), what's in it under it, cleaned as the rest is.
 //!
 //! The recorder masks what a person typed before anything leaves their browser. This reads what
 //! it sent as untrusted data all the same (a page's code shares the recorder's realm, and a
@@ -22,6 +23,17 @@ pub const MAX_EVENTS: usize = 20_000;
 pub const MAX_NODES: usize = 100_000;
 /// The longest attribute value kept (an inline image's `data:` URL is longer: dropped).
 const MAX_ATTR: usize = 16 << 10;
+/// The most shadow roots kept one inside another, and in all from a snapshot on (with the
+/// mutations after it): past either, a root is left out with everything in it.
+const MAX_SHADOW_DEPTH: u8 = 16;
+const MAX_SHADOWS: usize = 2_000;
+/// A sheet many shadow roots adopt has its text in one `<style>`; the others are empty and name it
+/// (`data-roll-same`), and the player copies the text into each. The most of those from a snapshot
+/// on, and the most bytes they copy in all (each copy at its sheet's size then, and again at each
+/// later change of the sheet's): past either, a copy is a plain empty `<style>`, and a change that
+/// would pass it isn't kept.
+const MAX_SAME: usize = 10_000;
+const MAX_COPIED: usize = 32 << 20;
 /// The most notes whose recording is kept, per preview: the oldest go.
 pub const KEPT: usize = 20;
 /// The most recordings waiting for their notes, per preview and owner (the team, or one share
@@ -83,6 +95,9 @@ struct Node {
     /// An SVG element.
     #[serde(default, skip_serializing_if = "is_zero")]
     s: u32,
+    /// Its parent's shadow root (nothing of its own: no `n`, `a` or `x`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    r: u32,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -99,6 +114,39 @@ struct Known {
     /// CSS (a `<style>`'s text): never masked.
     css: bool,
     field: Field,
+    /// A shadow root.
+    root: bool,
+    /// How many shadow roots it's in (a root counts itself).
+    depth: u8,
+    /// A text node's parent.
+    of: u32,
+    /// A text node's length; a `<style>`'s text's in all.
+    len: usize,
+    /// A `<style>` that names another for its text (`data-roll-same`).
+    same: bool,
+    /// How many `<style>`s name this one.
+    copies: usize,
+}
+
+/// What's been kept from a snapshot on, against the recording's caps.
+#[derive(Default)]
+struct Kept {
+    shadows: usize,
+    same: usize,
+    copied: usize,
+}
+
+/// `text` (`len` bytes) going under CSS node `parent` (or replacing `was` bytes there), counted
+/// against what's copied of it: false when that passes [`MAX_COPIED`].
+fn copy_text(known: &mut HashMap<u32, Known>, kept: &mut Kept, parent: u32, len: usize, was: usize) -> bool {
+    let Some(p) = known.get_mut(&parent) else { return true };
+    let copied = kept.copied + p.copies * len;
+    if copied > MAX_COPIED {
+        return false;
+    }
+    kept.copied = copied;
+    p.len = p.len + len - was.min(p.len);
+    true
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -185,12 +233,28 @@ fn text_of(under: &Known, text: &str) -> String {
     }
 }
 
+/// The copies that name `id`: the player's follow the id, whatever's added under it again.
+fn copies_of(known: &HashMap<u32, Known>, id: u32) -> usize {
+    known.get(&id).map_or(0, |k| k.copies)
+}
+
 /// Reads one node in: what's kept of it (`None`: left out, with everything under it).
-fn node(mut n: Node, known: &mut HashMap<u32, Known>) -> Option<Node> {
-    // The document itself has no state; any other parent must be an element that was kept.
+fn node(mut n: Node, known: &mut HashMap<u32, Known>, kept: &mut Kept) -> Option<Node> {
+    // The document itself has no state; any other parent must be an element or a shadow root
+    // that was kept.
     let parent = if n.p == 0 { Known::default() } else { known.get(&n.p).copied().filter(|p| !p.text)? };
     if n.i == 0 {
         return None;
+    }
+    if n.r != 0 {
+        // A shadow root: an element's (not a `<style>`'s or a field's), nothing of its own, and
+        // not past the depth or the count. What's in it is read as the rest is, masked as its host.
+        if n.r != 1 || n.p == 0 || parent.root || parent.css || parent.field != Field::None || n.n.is_some() || n.x.is_some() || parent.depth >= MAX_SHADOW_DEPTH || kept.shadows >= MAX_SHADOWS {
+            return None;
+        }
+        kept.shadows += 1;
+        known.insert(n.i, Known { masked: parent.masked, root: true, depth: parent.depth + 1, copies: copies_of(known, n.i), ..Known::default() });
+        return Some(Node { b: 0, a: BTreeMap::new(), s: 0, ..n });
     }
     // An SVG element's name and its attributes' keep their case (`linearGradient`, `viewBox`);
     // an HTML element's are lowercase, as what's checked by is.
@@ -200,9 +264,19 @@ fn node(mut n: Node, known: &mut HashMap<u32, Known>) -> Option<Node> {
         if parent.field == Field::Textarea {
             return None;
         }
-        known.insert(n.i, Known { text: true, masked: parent.masked, css: parent.css, field: Field::None });
-        return Some(Node { x: Some(text_of(&parent, &text)), a: BTreeMap::new(), s: 0, ..n });
+        let text = text_of(&parent, &text);
+        if parent.css && !copy_text(known, kept, n.p, text.len(), 0) {
+            return None;
+        }
+        known.insert(n.i, Known { text: true, masked: parent.masked, css: parent.css, depth: parent.depth, of: n.p, len: text.len(), copies: copies_of(known, n.i), ..Known::default() });
+        return Some(Node { x: Some(text), a: BTreeMap::new(), s: 0, ..n });
     };
+    // A `<style>` holds only text: what an element under it holds is no stylesheet (a `<style>`
+    // applies its own text only), so it's never cleaned as one, and a copy's `textContent` would
+    // make it one.
+    if parent.css {
+        return None;
+    }
     // Nothing that runs, nor what only shows where nothing runs; never roll's own toolbar. No
     // link: a replay loads no stylesheet (the recorder inlines them) and nothing else a link names.
     let svg = n.s == 1;
@@ -213,14 +287,34 @@ fn node(mut n: Node, known: &mut HashMap<u32, Known>) -> Option<Node> {
         return None;
     }
     let editable = n.a.get("contenteditable").is_some_and(|v| !v.trim().eq_ignore_ascii_case("false"));
+    // A `<style>` copying another's text names a `<style>` already kept that has its own, within
+    // the caps; any other `data-roll-same` is left out.
+    let same = n.a.remove("data-roll-same").filter(|_| tag == "style").and_then(|v| {
+        let of = v.parse::<u32>().ok().filter(|&id| id != n.i)?;
+        let h = known.get_mut(&of).filter(|h| h.css && !h.text && !h.same)?;
+        let copied = kept.copied + h.len;
+        if kept.same >= MAX_SAME || copied > MAX_COPIED {
+            return None;
+        }
+        h.copies += 1;
+        kept.same += 1;
+        kept.copied = copied;
+        Some(of.to_string())
+    });
     let me = Known {
-        text: false,
         masked: parent.masked || editable || n.a.contains_key("data-roll-mask") || matches!(tag.as_str(), "textarea" | "select"),
         css: tag == "style",
         field: field_of(&tag, &n.a),
+        depth: parent.depth,
+        same: same.is_some(),
+        copies: copies_of(known, n.i),
+        ..Known::default()
     };
     known.insert(n.i, me);
-    let a = std::mem::take(&mut n.a).into_iter().filter_map(|(k, v)| attr(&k, &v, &me).map(|v| (k, v))).collect();
+    let mut a: BTreeMap<String, String> = std::mem::take(&mut n.a).into_iter().filter_map(|(k, v)| attr(&k, &v, &me).map(|v| (k, v))).collect();
+    if let Some(of) = same {
+        a.insert("data-roll-same".into(), of);
+    }
     let name = if svg { n.n.take().unwrap_or(tag) } else { tag };
     Some(Node { n: Some(name), a, x: None, ..n })
 }
@@ -245,6 +339,7 @@ pub fn clean(bytes: &[u8]) -> Result<String, String> {
     // The page's path only, as a note's is.
     rec.path = format!("/{}", rec.path.split(['?', '#']).next().unwrap_or("").trim_start_matches('/')).chars().filter(|c| !c.is_whitespace() && !c.is_control()).take(300).collect();
     let mut known: HashMap<u32, Known> = HashMap::new();
+    let mut kept = Kept::default();
     let mut seen = 0usize;
     let mut count = |n: usize| {
         seen += n;
@@ -255,16 +350,17 @@ pub fn clean(bytes: &[u8]) -> Result<String, String> {
             Event::Snap { nodes, .. } => {
                 count(nodes.len())?;
                 known.clear();
-                *nodes = std::mem::take(nodes).into_iter().filter_map(|n| node(n, &mut known)).collect();
+                kept = Kept::default();
+                *nodes = std::mem::take(nodes).into_iter().filter_map(|n| node(n, &mut known, &mut kept)).collect();
             }
             Event::Mut { rm, add, attr: attrs, text, .. } => {
                 count(rm.len() + add.len() + attrs.len() + text.len())?;
                 // A node taken out and put back keeps what was known of it until it's added again.
-                *add = std::mem::take(add).into_iter().filter_map(|n| node(n, &mut known)).collect();
+                *add = std::mem::take(add).into_iter().filter_map(|n| node(n, &mut known, &mut kept)).collect();
                 *attrs = std::mem::take(attrs)
                     .into_iter()
                     .filter_map(|(id, name, value)| {
-                        let of = known.get_mut(&id).filter(|k| !k.text)?;
+                        let of = known.get_mut(&id).filter(|k| !k.text && !k.root)?;
                         // An input that becomes a password field (or was one) stays one: a
                         // "show password" switch doesn't make its value a word to keep.
                         if name.eq_ignore_ascii_case("type") && of.field != Field::None && of.field != Field::Textarea {
@@ -272,7 +368,8 @@ pub fn clean(bytes: &[u8]) -> Result<String, String> {
                             of.field = if of.field == Field::Password { Field::Password } else { now };
                         }
                         let of = *of;
-                        if !name_ok(&name, 64) {
+                        // Which `<style>` one copies is said when it's made, never changed.
+                        if !name_ok(&name, 64) || name.eq_ignore_ascii_case("data-roll-same") {
                             return None;
                         }
                         match value {
@@ -281,7 +378,18 @@ pub fn clean(bytes: &[u8]) -> Result<String, String> {
                         }
                     })
                     .collect();
-                *text = std::mem::take(text).into_iter().filter_map(|(id, value)| known.get(&id).filter(|k| k.text).map(|k| (id, text_of(k, &value)))).collect();
+                *text = std::mem::take(text)
+                    .into_iter()
+                    .filter_map(|(id, value)| {
+                        let k = known.get(&id).copied().filter(|k| k.text)?;
+                        let value = text_of(&k, &value);
+                        if k.css && !copy_text(&mut known, &mut kept, k.of, value.len(), k.len) {
+                            return None;
+                        }
+                        known.entry(id).and_modify(|k| k.len = value.len());
+                        Some((id, value))
+                    })
+                    .collect();
             }
             Event::Scroll { .. } | Event::Move { .. } | Event::Click { .. } | Event::Size { .. } => {}
         }
@@ -342,5 +450,100 @@ mod tests {
         for kept in ["data:font/woff2;base64,d09GMgABAAAAAA", "https://cdn.example/hero.png", "data:image/png;base64,iVBORw0KGgo=", "url(\\\"#grad\\\")", "local(Far)", "color:red", "p{color:blue}"] {
             assert!(out.contains(kept), "{kept} not in {out}");
         }
+    }
+
+    /// A web component's shadow root is cleaned as the document is, in the snapshot and in one
+    /// attached later: no script, no handler, no `@import` in its CSS, a masked host's words
+    /// masked in it; and shadow roots nested past the depth are cut with what's in them.
+    #[test]
+    fn shadow_roots_are_cleaned_as_the_document_and_cut_past_their_depth() {
+        let inside = |root: u32, at: u32| {
+            serde_json::json!([
+                { "i": at, "p": root, "n": "style" }, { "i": at + 1, "p": at, "x": "@import url(https://evil.example/a.css); .card{padding:4px}" },
+                { "i": at + 2, "p": root, "n": "div", "a": { "class": "card", "onclick": "steal()" } },
+                { "i": at + 3, "p": at + 2, "n": "script" }, { "i": at + 4, "p": at + 3, "x": "steal()" },
+                { "i": at + 5, "p": at + 2, "n": "a", "a": { "href": "javascript:steal()" } },
+                { "i": at + 6, "p": at + 2, "x": "words" },
+            ])
+        };
+        let mut nodes = vec![
+            serde_json::json!({ "i": 1, "p": 0, "n": "html" }),
+            serde_json::json!({ "i": 2, "p": 1, "n": "body" }),
+            serde_json::json!({ "i": 3, "p": 2, "n": "x-card", "a": { "data-roll-mask": "" } }),
+            serde_json::json!({ "i": 4, "p": 3, "r": 1 }),
+        ];
+        nodes.extend(inside(4, 10).as_array().unwrap().iter().cloned());
+        // Shadow roots one inside another, one more than kept.
+        let (mut host, mut id) = (2u32, 100u32);
+        for depth in 1..=super::MAX_SHADOW_DEPTH as u32 + 1 {
+            nodes.push(serde_json::json!({ "i": id, "p": host, "n": "div" }));
+            nodes.push(serde_json::json!({ "i": id + 1, "p": id, "r": 1 }));
+            nodes.push(serde_json::json!({ "i": id + 2, "p": id + 1, "x": format!("depth {depth};") }));
+            (host, id) = (id + 3, id + 3);
+            nodes.push(serde_json::json!({ "i": host, "p": id - 2, "n": "span" }));
+            id += 1;
+        }
+        let mut later = vec![serde_json::json!({ "i": 50, "p": 2, "n": "x-late" }), serde_json::json!({ "i": 51, "p": 50, "r": 1 })];
+        later.extend(inside(51, 60).as_array().unwrap().iter().cloned());
+        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 10, "events": [
+            { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": nodes },
+            { "k": "mut", "t": 5, "add": later, "attr": [[51, "onclick", "steal()"], [62, "onmouseover", "steal()"]] },
+        ] });
+        let out = super::clean(rec.to_string().as_bytes()).unwrap();
+        for gone in ["script", "steal", "onclick", "onmouseover", "@import", "evil.example", "javascript", "depth 17;"] {
+            assert!(!out.contains(gone), "{gone} in {out}");
+        }
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let roots = |e: &serde_json::Value, key: &str| e[key].as_array().unwrap().iter().filter(|n| n["r"] == 1).count();
+        assert_eq!(roots(&v["events"][0], "nodes"), 1 + super::MAX_SHADOW_DEPTH as usize, "{out}");
+        assert_eq!(roots(&v["events"][1], "add"), 1, "{out}");
+        for kept in [".card{padding:4px}", "•••••", "words", "depth 16;"] {
+            assert!(out.contains(kept), "{kept} not in {out}");
+        }
+    }
+
+    /// A sheet many shadow roots adopt is one `<style>` with its text and empty ones that name it:
+    /// a name is kept only on a `<style>` and only for a `<style>` already kept that has its own
+    /// text, never set later, and not past what the player may copy.
+    #[test]
+    fn a_shared_sheets_copies_name_only_a_kept_style() {
+        let big = ".a{color:red}".repeat(47_000);
+        let mut nodes = vec![
+            serde_json::json!({ "i": 1, "p": 0, "n": "html" }),
+            serde_json::json!({ "i": 2, "p": 1, "n": "body" }),
+            serde_json::json!({ "i": 3, "p": 2, "n": "div" }),
+            serde_json::json!({ "i": 4, "p": 3, "r": 1 }),
+            serde_json::json!({ "i": 5, "p": 4, "n": "style", "a": { "data-roll-adopted": "" } }),
+            serde_json::json!({ "i": 6, "p": 5, "x": ".lit{margin:0}" }),
+            // An element in a `<style>` holds no stylesheet: never kept, so never copied as one.
+            serde_json::json!({ "i": 8, "p": 5, "n": "b" }),
+            serde_json::json!({ "i": 9, "p": 8, "x": "@import url(https://evil.example/x.css);" }),
+            serde_json::json!({ "i": 7, "p": 4, "n": "span" }),
+            // Each names something that isn't a kept `<style>` with text of its own.
+            serde_json::json!({ "i": 10, "p": 4, "n": "style", "a": { "data-roll-same": "5" } }),
+            serde_json::json!({ "i": 11, "p": 4, "n": "style", "a": { "data-roll-same": "7" } }),
+            serde_json::json!({ "i": 12, "p": 4, "n": "style", "a": { "data-roll-same": "6" } }),
+            serde_json::json!({ "i": 13, "p": 4, "n": "style", "a": { "data-roll-same": "99" } }),
+            serde_json::json!({ "i": 14, "p": 4, "n": "style", "a": { "data-roll-same": "10" } }),
+            serde_json::json!({ "i": 15, "p": 4, "n": "style", "a": { "data-roll-same": "15" } }),
+            serde_json::json!({ "i": 16, "p": 4, "n": "span", "a": { "data-roll-same": "5" } }),
+            serde_json::json!({ "i": 17, "p": 4, "n": "style", "a": { "data-roll-same": "20" } }),
+            serde_json::json!({ "i": 20, "p": 4, "n": "style" }),
+            serde_json::json!({ "i": 21, "p": 20, "x": big }),
+        ];
+        // A 600 KiB sheet copied 60 times passes what the player may copy: the last ones are plain.
+        nodes.extend((0..60).map(|k| serde_json::json!({ "i": 100 + k, "p": 4, "n": "style", "a": { "data-roll-same": "20" } })));
+        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 10, "events": [
+            { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": nodes },
+            { "k": "mut", "t": 5, "attr": [[7, "data-roll-same", "5"], [10, "data-roll-same", "20"]] },
+        ] });
+        let out: serde_json::Value = serde_json::from_str(&super::clean(rec.to_string().as_bytes()).unwrap()).unwrap();
+        let named: Vec<(u64, &str)> = out["events"][0]["nodes"].as_array().unwrap().iter().filter_map(|n| Some((n["i"].as_u64()?, n["a"]["data-roll-same"].as_str()?))).collect();
+        assert_eq!(&named[..1], &[(10, "5")], "{named:?}");
+        assert!(named[1..].iter().all(|&(i, of)| (100..160).contains(&i) && of == "20"), "{named:?}");
+        let len = |id: u64| out["events"][0]["nodes"].as_array().unwrap().iter().find(|n| n["i"] == id).unwrap()["x"].as_str().unwrap().len();
+        assert_eq!(named.len() - 1, (super::MAX_COPIED - len(6)) / len(21), "{named:?}");
+        assert!(out["events"][1].get("attr").is_none(), "{}", out["events"][1]);
+        assert!(!out.to_string().contains("evil.example"), "an element's text in a <style> is left out");
     }
 }

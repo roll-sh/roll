@@ -41,9 +41,11 @@ const fake = vi.hoisted(() => ({
   leave: vi.fn(),
   register: vi.fn(),
   projects: vi.fn(),
+  services: vi.fn(),
 }));
 vi.mock("@/lib/mcp-gateway-api", async (orig) => ({ ...(await orig<typeof import("@/lib/mcp-gateway-api")>()), gatewayApi: fake, browser: { leave: fake.leave } }));
 vi.mock("@/lib/workspace-api", async (orig) => ({ ...(await orig<typeof import("@/lib/workspace-api")>()), workspaceApi: { projects: fake.projects } }));
+vi.mock("@/lib/apps-services", async (orig) => ({ ...(await orig<typeof import("@/lib/apps-services")>()), servicesApi: { services: fake.services } }));
 
 beforeEach(() => {
   for (const f of Object.values(fake)) f.mockReset();
@@ -111,6 +113,39 @@ describe("the MCP servers panel", () => {
     expect(await screen.findByRole("checkbox", { name: "Offer docs__search" })).not.toBeChecked();
     expect(fake.upstream).toHaveBeenCalledWith("mcpu_docs");
     expect(screen.getByRole("link", { name: "shop" })).toHaveAttribute("href", "/dashboard/projects/prj_shop");
+  });
+
+  it("registers one of the project's roll apps services as a server, by its id and path, with no URL", async () => {
+    const shop = { id: "prj_shop", name: "shop", description: "", icon: null, created_at: 0, role: "admin" as const, resources: [] };
+    fake.projects.mockResolvedValue([shop]);
+    fake.upstreams.mockResolvedValue([]);
+    fake.services.mockResolvedValue([
+      { id: "svc_worker", name: "worker", run: { type: "worker" } },
+      { id: "svc_tracker", name: "tracker", run: { type: "web" } },
+    ]);
+    const made: Upstream = { ...upstream("tracker", undefined), auth: "shared", oauth: null, origin: "apps-service://svc_tracker/production", reviewed_at: null, reviewed_by: null, tools: [], project: "prj_shop" };
+    fake.register.mockResolvedValue(made);
+    fake.upstream.mockResolvedValue({ ...made, reachable: true, error: null, tools: [], unpinned: [] });
+    window.history.replaceState(null, "", "/dashboard/access");
+    render(<McpServers admin={false} />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Add a server" }));
+    await userEvent.click(screen.getByRole("radio", { name: /A service in this project/ }));
+    expect(fake.services).toHaveBeenCalledWith("prj_shop");
+    // Only a web service has an endpoint; no URL and no person's own sign-in for it.
+    await waitFor(() => expect(screen.getByRole("combobox", { name: /^Service/ })).toHaveValue("svc_tracker"));
+    expect(screen.queryByRole("option", { name: "worker" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/^URL/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("radio", { name: /Each person's own sign-in/ })).not.toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText(/^Name/), "tracker");
+    const path = screen.getByLabelText(/^Path/);
+    await userEvent.clear(path);
+    await userEvent.type(path, "/v1/mcp");
+    await userEvent.type(screen.getByLabelText(/^Value/), "key-1");
+    await userEvent.click(screen.getByRole("button", { name: "Add server" }));
+    await waitFor(() =>
+      expect(fake.register).toHaveBeenCalledWith({ name: "tracker", service: "svc_tracker", path: "/v1/mcp", credential: { header: "Authorization", scheme: "Bearer", value: "key-1" }, project: "prj_shop" }),
+    );
   });
 
   it("fills the register form from a known server, every field still editable, and sends nothing until Add", async () => {
@@ -188,8 +223,9 @@ describe("the MCP servers panel", () => {
     await waitFor(() => expect(fake.curate).toHaveBeenCalledWith("mcpu_github", "search", { alias: "find", action: "write", resource_arg: "q", constraints: { open: { q: { glob: "is:open *" } } } }));
     expect(await screen.findByRole("checkbox", { name: "Offer github__find" })).toBeChecked();
 
-    // Its health is beside its limits (a failure's reason is the server's words: text, nothing
-    // unseen in it), and saving a limit sends only the one that moved.
+    // Its health is beside its limits on its Settings (a failure's reason is the server's words:
+    // text, nothing unseen in it), and saving a limit sends only the one that moved.
+    await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
     const health = within(screen.getByRole("region", { name: "github's limits and health" }));
     expect(health.getByText("Calls").parentElement).toHaveTextContent("1,204");
     expect(health.getByText("p95").parentElement).toHaveTextContent("2.4 s");
@@ -199,6 +235,7 @@ describe("the MCP servers panel", () => {
     await userEvent.click(health.getByRole("button", { name: "Save limits" }));
     await waitFor(() => expect(fake.limit).toHaveBeenCalledWith("mcpu_github", { calls_per_minute: 120 }));
     await waitFor(() => expect(health.getByRole("button", { name: "Save limits" })).toBeDisabled());
+    await userEvent.click(screen.getByRole("tab", { name: "Review" }));
 
     // What's offered starts ticked; the changed and the new ones are ticked by the reviewer, prompts
     // and resources beside tools.
@@ -284,6 +321,7 @@ describe("the MCP servers panel", () => {
     fake.setHook.mockResolvedValue({ upstream: "mcpu_github", name: "github", hook, secret: "whsec_c2VjcmV0LXNpZ25pbmcta2V5LTAxMjM0NTY3" });
     fake.removeHook.mockResolvedValue(null);
     render(<UpstreamReview upstream={upstream("github", connected)} refresh={async () => {}} onGone={() => {}} />);
+    await userEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     const panel = within(await screen.findByRole("region", { name: "github's hook" }));
     expect(panel.getByText(/No hook/)).toBeInTheDocument();
     // Anything but https isn't sent.
@@ -306,6 +344,7 @@ describe("the MCP servers panel", () => {
     fake.upstream.mockResolvedValue(detail);
     fake.setMask.mockImplementation(async (_id: string, mask: string[]) => ({ ...detail, mask }));
     render(<UpstreamReview upstream={upstream("github", connected)} refresh={async () => {}} onGone={() => {}} />);
+    await userEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     const panel = within(await screen.findByRole("region", { name: "github's masking" }));
     expect(panel.getByText(/Nothing is masked/)).toBeInTheDocument();
     expect(panel.getByRole("button", { name: "Save masking" })).toBeDisabled();
@@ -325,7 +364,7 @@ describe("the MCP servers panel", () => {
     const detail: UpstreamDetail = { ...upstream("github", connected), auth: "shared", reachable: true, error: null, tools: [], prompts: [], resources: [], unpinned: [], recording: null };
     fake.upstream.mockResolvedValue(detail);
     const recording = { retention_days: 7, set_at: Date.now(), set_by: "operator" };
-    const call = { id: "rec_1", upstream: "mcpu_github", at: Date.now(), expires_at: Date.now() + 1, kind: "tool" as const, name: "search", method: "tools/call", caller: { grant: "tok_1", person: null, operator: false }, outcome: "answered", status: 200, duration_ms: 12, audit: "aud_1", bytes: 300, cut_bytes: 0 };
+    const call = { id: "rec_1", upstream: "mcpu_github", at: Date.now(), expires_at: Date.now() + 1, kind: "tool" as const, name: "search", method: "tools/call", caller: { grant: "tok_1", person: null, operator: false }, outcome: "answered", status: 200, duration_ms: 12, audit: "aud_1", bytes: 300, cut_bytes: 0, sensitive: { card: 1, national_id: 2 } };
     let records: (typeof call)[] = [];
     fake.recordings.mockImplementation(async () => ({ upstream: "mcpu_github", name: "github", recording: records.length ? recording : null, whose: "all", records }));
     fake.setRecording.mockImplementation(async () => {
@@ -348,6 +387,9 @@ describe("the MCP servers panel", () => {
     await userEvent.click(panel.getByRole("button", { name: "Record its calls" }));
     await waitFor(() => expect(fake.setRecording).toHaveBeenCalledWith("mcpu_github", 7));
     expect(await panel.findByText(/each kept 7 days/)).toBeInTheDocument();
+
+    // Each record says what sensitive data it carried, by kind, before anyone reads it.
+    expect(await panel.findByText("card ×1, national id ×2")).toBeInTheDocument();
 
     // A record read is text: nothing in it is an element, and what a reader can't see is written out.
     await userEvent.click(await panel.findByRole("button", { name: "Read record rec_1" }));

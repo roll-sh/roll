@@ -10,14 +10,14 @@ import {
   type RedisSettings,
   type RedisStatus,
 } from "@/lib/redis-api";
-import { useMarkState } from "../mark-state";
+import { useMarkActions } from "../mark-state";
 import { input } from "../ui";
 
 export const POLL_MS = 2500;
 
 /** Run a control-plane action with every mark reflecting it: deploying → success | error. */
 export function useAction(refresh: () => Promise<unknown>) {
-  const { play, setState } = useMarkState();
+  const { play, setState } = useMarkActions();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 

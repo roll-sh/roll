@@ -7,6 +7,7 @@ import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -20,6 +21,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -45,6 +47,7 @@ public final class RollSecrets {
     private final String api;
     private final HttpClient http;
     private final Duration timeout;
+    private final int retries;
     private final Duration cacheTtl;
     private final int cacheSize;
     private final Clock clock;
@@ -94,6 +97,7 @@ public final class RollSecrets {
         this.api = b.api.replaceAll("/+$", "");
         this.http = b.http != null ? b.http : HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
         this.timeout = b.timeout;
+        this.retries = b.retries;
         this.cacheTtl = b.cacheTtl;
         this.cacheSize = b.cacheSize;
         this.clock = b.clock;
@@ -127,6 +131,8 @@ public final class RollSecrets {
         private Supplier<String> oidcToken;
         private HttpClient http;
         private Duration timeout = Duration.ofSeconds(30);
+        private int retries = 2;
+        private Boolean insecureHttp;
         private Duration cacheTtl = Duration.ZERO;
         private int cacheSize;
         private Clock clock = Clock.systemUTC();
@@ -187,6 +193,26 @@ public final class RollSecrets {
             return this;
         }
 
+        /**
+         * How many times a read (a GET) is tried again when roll didn't answer or answered 5xx,
+         * after 250 ms and then 500 ms (with jitter), as every roll client does: 2 by default, 0 for
+         * none. Never a write, and never a 4xx.
+         */
+        public Builder retries(int retries) {
+            this.retries = Math.max(0, retries);
+            return this;
+        }
+
+        /**
+         * Lets the API be plain {@code http://} on another machine, the token in the clear (a
+         * network you trust; default: {@code ROLL_INSECURE_HTTP=1}). Without it, only
+         * {@code https://} or loopback: {@link #build} refuses anything else (400, {@code config}).
+         */
+        public Builder insecureHttp(boolean insecureHttp) {
+            this.insecureHttp = insecureHttp;
+            return this;
+        }
+
         /** Each request's timeout (default 30 s); a long poll gets its wait on top. */
         public Builder timeout(Duration timeout) {
             this.timeout = Objects.requireNonNull(timeout);
@@ -227,6 +253,11 @@ public final class RollSecrets {
             if (api == null || api.isBlank()) {
                 throw new RollSecretsException(400, "config", "set api, or ROLL_API_URL");
             }
+            String allow = env.apply("ROLL_INSECURE_HTTP");
+            boolean insecure = insecureHttp != null ? insecureHttp : allow != null && List.of("1", "true", "yes").contains(allow.trim().toLowerCase(java.util.Locale.ROOT));
+            if (!insecure && plainHttpElsewhere(api)) {
+                throw new RollSecretsException(400, "config", api + " is plain http:// to another machine: the token would cross the network in the clear. Use https://, or insecureHttp (ROLL_INSECURE_HTTP=1) on a network you trust");
+            }
             if (token == null && identity == null) {
                 throw new RollSecretsException(400, "config", "set a token (ROLL_TOKEN), or an identity (ROLL_IDENTITY) for a workload identity");
             }
@@ -238,12 +269,51 @@ public final class RollSecrets {
         }
     }
 
+    /**
+     * Whether {@code api} is plain {@code http://} to anything but this machine: a token sent there
+     * crosses the network in the clear. Read from the URL alone (no name is looked up).
+     */
+    static boolean plainHttpElsewhere(String api) {
+        URI u;
+        try {
+            u = URI.create(api.trim());
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        if (u.getScheme() == null || !u.getScheme().equalsIgnoreCase("http")) {
+            return false;
+        }
+        String host = u.getHost() == null ? "" : u.getHost().toLowerCase(java.util.Locale.ROOT).replaceAll("^\\[|\\]$", "");
+        return !(host.equals("localhost") || host.equals("::1") || host.equals("0:0:0:0:0:0:0:1") || host.matches("127\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}"));
+    }
+
     // Requests.
 
     /** What one request answered: its status, its body and its ETag. */
     private record Answer(int status, String body, String etag) { }
 
+    /** {@link #sendOnce}, a read tried again {@code retries} times when roll didn't answer or answered 5xx. */
     private Answer send(String token, String method, String path, Map<String, Object> body, Map<String, String> headers, Duration wait) {
+        boolean read = "GET".equals(method);
+        for (int n = 0; ; n++) {
+            try {
+                return sendOnce(token, method, path, body, headers, wait);
+            } catch (RollSecretsException e) {
+                boolean unanswered = e.status() == 0 && ("io".equals(e.code()) || "timeout".equals(e.code()));
+                if (!read || n >= retries || !(unanswered || e.status() >= 500)) {
+                    throw e;
+                }
+            }
+            try {
+                Thread.sleep((long) (250L * (1L << n) * (0.5 + ThreadLocalRandom.current().nextDouble())));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RollSecretsException(0, "interrupted", "interrupted");
+            }
+        }
+    }
+
+    private Answer sendOnce(String token, String method, String path, Map<String, Object> body, Map<String, String> headers, Duration wait) {
         HttpRequest.Builder r = HttpRequest.newBuilder(URI.create(api + path)).timeout(timeout.plus(wait));
         if (token != null && !token.isEmpty()) {
             r.header("Authorization", "Bearer " + token);
@@ -265,6 +335,9 @@ public final class RollSecrets {
             Throwable cause = e.getCause() != null ? e.getCause() : e;
             if (cause instanceof RuntimeException re) {
                 throw re;
+            }
+            if (cause instanceof HttpTimeoutException) {
+                throw new RollSecretsException(0, "timeout", "roll secrets didn't answer in time", cause);
             }
             throw new RollSecretsException(0, "io", "roll secrets didn't answer: " + cause.getClass().getSimpleName(), cause);
         } catch (InterruptedException e) {

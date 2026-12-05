@@ -72,7 +72,11 @@ export function BulkBar({ env, path, picked, onWrite, onDone, onClear, onNote }:
       return onWrite(() => api.batch(env.slug, batch), batch, what[0].toUpperCase() + what.slice(1));
     });
 
-  /** Each shared secret deleted here and set at `dest` with its own value (revealed unresolved, audited) or its link. */
+  /**
+   * The shared secrets moved to `dest` by the server, one change: each keeps its value (never in
+   * the browser; a sensitive one too), link, comment, tags, expiry and history, at the version it
+   * was listed at (`if_version`). Keys already in `dest` are replaced only once confirmed.
+   */
   const move = (confirmed: boolean) =>
     run(async () => {
       if (!confirmed) {
@@ -80,18 +84,10 @@ export function BulkBar({ env, path, picked, onWrite, onDone, onClear, onNote }:
         const clash = shared.filter((s) => there.has(s.key)).map((s) => s.key);
         if (clash.length) return void setReplace(clash);
       }
-      const sets = await Promise.all(
-        shared.map(async (s): Promise<Op> => {
-          // A linked secret keeps its link and stores no value of its own here (a managed one is issued anew).
-          const value = s.link ? undefined : (await api.value(env.slug, s.key, path, false)).value;
-          return { op: "set", key: s.key, path: dest, value, comment: s.comment, tags: s.tags, link: s.link ?? undefined };
-        }),
-      );
-      const ops: Op[] = [...shared.map((s): Op => ({ op: "delete", key: s.key, path })), ...sets];
-      const what = `moved ${plural(shared.length, "key")} to ${dest}`;
+      const ops: Op[] = shared.map((s): Op => ({ op: "move", key: s.key, path, to: dest, if_version: s.version, replace: confirmed || undefined }));
+      const what = `moved ${plural(shared.length, "key")} from ${path} to ${dest}`;
       const batch: Batch = { path, ops, message: what };
-      const ok = await onWrite(() => api.batch(env.slug, batch), batch, `Moved ${plural(shared.length, "key")} to ${dest}${personal ? ` (${plural(personal, "personal override")} skipped)` : ""}`);
-      return ok;
+      return onWrite(() => api.batch(env.slug, batch), batch, `Moved ${plural(shared.length, "key")} to ${dest}${personal ? ` (${plural(personal, "personal override")} left in ${path}: they're their owners')` : ""}`);
     });
 
   // Promoting goes through Compare's review: what it adds and overwrites there, then a confirm.

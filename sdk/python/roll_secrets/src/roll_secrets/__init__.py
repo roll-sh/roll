@@ -19,7 +19,9 @@ import base64
 import copy
 import hashlib
 import hmac as _hmac
+import http.client
 import json
+import socket
 import os
 import random
 import threading
@@ -54,13 +56,51 @@ __all__ = [
 
 class SecretsError(Exception):
     """An answer that wasn't a success: its status, roll's code and message. Never a value.
-    ``retry_after`` is a 429's ``Retry-After`` in seconds, when it gave one."""
+    ``retry_after`` is a 429's ``Retry-After`` in seconds, when it gave one. No answer at all (the
+    network, a timeout) is status 0 with the code ``io`` or ``timeout``, the transport's error as
+    ``__cause__``, as in the other clients."""
 
     def __init__(self, message: str, status: int, code: Optional[str] = None, retry_after: Optional[int] = None):
         super().__init__(message)
         self.status = status
         self.code = code
         self.retry_after = retry_after
+
+
+def _unanswered(e: BaseException) -> SecretsError:
+    """A request that got no answer as a ``SecretsError`` (status 0): named by its kind only, never
+    with the URL or a token."""
+    reason = getattr(e, "reason", None) if isinstance(e, urllib.error.URLError) else e
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        err = SecretsError("roll secrets didn't answer in time", 0, "timeout")
+    else:
+        err = SecretsError("roll secrets didn't answer: " + type(reason).__name__, 0, "io")
+    err.__cause__ = e
+    return err
+
+
+_RETRY = 0.25
+
+
+def plain_http_elsewhere(api: str) -> bool:
+    """Whether ``api`` is plain ``http://`` to anything but this machine: a token sent there
+    crosses the network in the clear."""
+    u = urllib.parse.urlsplit(api)
+    if u.scheme.lower() != "http":
+        return False
+    host = (u.hostname or "").lower()
+    if host == "localhost":
+        return False
+    try:
+        import ipaddress
+
+        return not ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return True
+
+
+def _insecure_from_env() -> bool:
+    return (os.environ.get("ROLL_INSECURE_HTTP") or "").strip().lower() in ("1", "true", "yes")
 
 
 def _failure(e: urllib.error.HTTPError) -> SecretsError:
@@ -280,19 +320,27 @@ class Client:
         # Never the token.
         return f"Client(api={self.api!r}, project={self.project!r})"
 
-    def __init__(self, api: str, token: str, project: Optional[str] = None, timeout: float = 30.0, cache_ttl: float = 0.0, clock: Callable[[], float] = time.monotonic, cache_size: int = 0):
+    def __init__(self, api: str, token: str, project: Optional[str] = None, timeout: float = 30.0, cache_ttl: float = 0.0, clock: Callable[[], float] = time.monotonic, cache_size: int = 0, retries: int = 2, insecure_http: Optional[bool] = None):
         """``cache_ttl`` (seconds) keeps ``values`` answers that long and answers from memory
         meanwhile; after that it asks again with the answer's digest and every key's stamp
         (``…/values/delta``): an unchanged folder costs what a 304 does, and a changed one only its
         changed keys. A folder holding dynamic credentials is never kept (they end with their lease). ``cache_size`` caps how many
         folders are kept (past it, the one read longest ago goes; 0: no cap). ``clock`` is for
-        tests."""
+        tests. ``retries``: how many times a read (a GET) is tried again when roll didn't answer or
+        answered 5xx, after 0.25 s and then 0.5 s (with jitter), as every roll client does; never a
+        write, and never a 4xx. ``insecure_http`` lets ``api`` be plain ``http://`` on another
+        machine, the token in the clear (a network you trust; default: ROLL_INSECURE_HTTP=1);
+        without it only ``https://`` or loopback, else ``SecretsError`` (400, ``config``)."""
+        self.insecure_http = _insecure_from_env() if insecure_http is None else insecure_http
+        if not self.insecure_http and plain_http_elsewhere(api):
+            raise SecretsError(f"{api} is plain http:// to another machine: the token would cross the network in the clear. Use https://, or insecure_http=True (ROLL_INSECURE_HTTP=1) on a network you trust", 400, "config")
         self.api = api.rstrip("/")
         self.token = token
         self.project = project
         self.timeout = timeout
         self.cache_ttl = cache_ttl
         self.cache_size = cache_size
+        self.retries = max(0, retries)
         self._clock = clock
         self._cache: Dict[str, Any] = {}
         self._lock = threading.Lock()
@@ -325,13 +373,33 @@ class Client:
         if data is not None:
             req.add_header("Content-Type", "application/json")
         try:
-            with _opener.open(req, timeout=self.timeout) as res:
+            with self._open(req) as res:
                 text = _read_answer(res)
         except urllib.error.HTTPError as e:
             raise _failure(e) from None
+        except (OSError, http.client.HTTPException) as e:
+            raise _unanswered(e) from e
         if raw:
             return text.decode()
         return json.loads(text) if text else None
+
+    def _open(self, req: urllib.request.Request) -> Any:
+        """``req`` sent, a read tried again ``retries`` times when roll didn't answer or answered
+        5xx. No answer is a ``SecretsError``; an answer that isn't a success is its ``HTTPError``."""
+        read = req.get_method() == "GET"
+        for n in range(self.retries + 1):
+            last = n >= self.retries
+            try:
+                return _opener.open(req, timeout=self.timeout)
+            except urllib.error.HTTPError as e:
+                if not read or last or e.code < 500:
+                    raise
+                e.close()
+            except (OSError, http.client.HTTPException) as e:
+                if not read or last:
+                    raise _unanswered(e) from e
+            time.sleep(_RETRY * 2**n * (0.5 + random.random()))
+        raise AssertionError("unreachable")
 
     def project_id(self) -> str:
         """The project: as given, or the token's own (GET /v1/secrets/whoami)."""
@@ -534,13 +602,15 @@ class Client:
         if hit and hit[0].digest:
             req.add_header("If-None-Match", '"' + hit[0].digest + '"')
         try:
-            with _opener.open(req, timeout=self.timeout) as res:
+            with self._open(req) as res:
                 text, etag = _read_answer(res), res.headers.get("ETag") or ""
         except urllib.error.HTTPError as e:
             if e.code == 304 and hit:
                 self._keep(url, replace(hit[0], off=off), keep_dynamic)
                 return hit[0].values
             raise _failure(e) from None
+        except (OSError, http.client.HTTPException) as e:
+            raise _unanswered(e) from e
         v = Values._of(json.loads(text))
         etag = etag.removeprefix("W/").strip('"')
         v.digest = v.digest or etag
@@ -789,13 +859,13 @@ def login(api: str, identity: str, oidc_token: str) -> Client:
     return login_with_identity(api, identity, lambda: oidc_token)
 
 
-def login_with_identity(api: str, identity: str, token_source: Callable[[], str], project: Optional[str] = None, timeout: float = 30.0, cache_ttl: float = 0.0) -> Client:
+def login_with_identity(api: str, identity: str, token_source: Callable[[], str], project: Optional[str] = None, timeout: float = 30.0, cache_ttl: float = 0.0, insecure_http: Optional[bool] = None) -> Client:
     """A client logged in as the workload identity ``identity``, as ``from_env`` makes one:
     ``token_source`` is called for a fresh OIDC token at each login (this first one, then before the
     roll token ends and when the server refuses it), so a token file that's replaced on disk keeps
     working. ``oidc_token_from_env`` is the source ``from_env`` uses. Raises ``SecretsError`` when
-    the first login fails."""
-    return _login_with_proof(api, identity, lambda: {"token": token_source().strip()}, project, timeout, cache_ttl)
+    the first login fails. ``insecure_http`` as ``Client``'s."""
+    return _login_with_proof(api, identity, lambda: {"token": token_source().strip()}, project, timeout, cache_ttl, insecure_http)
 
 
 def login_aws(api: str, identity: str, region: str = "", server_id: str = "") -> Client:
@@ -812,9 +882,9 @@ def _aws_proof(api: str, region: str, server_id: str, env: Callable[[str], str])
     return lambda: {"aws": aws_signed_request(_aws_credentials(env), region, server_id, time.time())}
 
 
-def _login_with_proof(api: str, identity: str, source: Callable[[], Dict[str, Any]], project: Optional[str] = None, timeout: float = 30.0, cache_ttl: float = 0.0) -> Client:
+def _login_with_proof(api: str, identity: str, source: Callable[[], Dict[str, Any]], project: Optional[str] = None, timeout: float = 30.0, cache_ttl: float = 0.0, insecure_http: Optional[bool] = None) -> Client:
     """A client logged in with what ``source`` gives at each login: an OIDC token or a signed AWS request."""
-    c = Client(api, "", project=project, timeout=timeout, cache_ttl=cache_ttl)
+    c = Client(api, "", project=project, timeout=timeout, cache_ttl=cache_ttl, insecure_http=insecure_http)
     c._login = _Relogin(identity, source)
     c._login.token(c, stale="")
     return c
@@ -842,7 +912,7 @@ class _Relogin:
             refused = stale == c.token
             if refused or ending:
                 try:
-                    r = Client(c.api, "", timeout=c.timeout)._send("", "POST", "/v1/secrets/login", {"identity": self.identity, **self.source()})
+                    r = Client(c.api, "", timeout=c.timeout, insecure_http=c.insecure_http)._send("", "POST", "/v1/secrets/login", {"identity": self.identity, **self.source()})
                 except Exception:
                     # Renewing early that fails keeps the token it has until it really ends.
                     if refused or time.time() >= self.expires:

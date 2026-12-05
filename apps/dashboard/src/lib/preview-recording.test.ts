@@ -86,3 +86,117 @@ it("plays a stylesheet sent again from its moment on", () => {
   stage.seek(200);
   expect(sheets()).toEqual([before, ".lit { margin: 0; }"]);
 });
+
+/** A web component's shadow root plays as an open shadow root of the frame's, its `<style>`s and
+ * adopted sheets inside it (inline: the frame's policy allows nothing else), a `<style>` added
+ * later going before the adopted ones, and a shadow root attached after the snapshot from its
+ * moment on. */
+it("plays a shadow root with its styles inside it", () => {
+  const doc = new DOMParser().parseFromString(shell(ORIGIN), "text/html");
+  const recording: Recording = {
+    v: 1,
+    path: "/",
+    at: 2000,
+    events: [
+      {
+        k: "snap",
+        t: 0,
+        w: 1280,
+        h: 800,
+        x: 0,
+        y: 0,
+        nodes: [
+          { i: 1, p: 0, n: "html" },
+          { i: 2, p: 1, n: "body" },
+          { i: 3, p: 2, n: "x-card" },
+          { i: 4, p: 3, r: 1 },
+          { i: 5, p: 4, n: "style" },
+          { i: 6, p: 5, x: ".card { padding: 4px; }" },
+          { i: 7, p: 4, n: "div", a: { class: "card" } },
+          { i: 8, p: 7, x: "Inside" },
+          { i: 9, p: 4, n: "style", a: { "data-roll-adopted": "" } },
+          { i: 10, p: 9, x: ".card { border: 1px solid; }" },
+          { i: 11, p: 3, n: "span", a: { slot: "title" } },
+          { i: 12, p: 11, x: "Light" },
+          { i: 13, p: 2, n: "div" },
+        ],
+      },
+      {
+        k: "mut",
+        t: 1000,
+        add: [
+          { i: 20, p: 4, n: "style" },
+          { i: 21, p: 20, x: ".late { color: blue; }" },
+          { i: 22, p: 13, r: 1 },
+          { i: 23, p: 22, x: "Attached later" },
+        ],
+      },
+    ],
+  };
+  const stage = new Stage(doc, recording, ORIGIN);
+  const card = () => doc.querySelector("x-card")?.shadowRoot;
+  const styles = () => [...(card()?.querySelectorAll("style") ?? [])].map((s) => s.textContent);
+  stage.seek(500);
+  expect(card()?.mode).toBe("open");
+  expect(card()?.querySelector(".card")?.textContent).toBe("Inside");
+  expect(styles()).toEqual([".card { padding: 4px; }", ".card { border: 1px solid; }"]);
+  // Its styles are in it, not the document's; the host keeps its own children.
+  expect([...doc.querySelectorAll("style")].some((s) => s.textContent?.includes(".card"))).toBe(false);
+  expect(doc.querySelector("x-card")?.textContent).toBe("Light");
+  expect(doc.querySelector("body > div")?.shadowRoot).toBeNull();
+  stage.seek(1500);
+  expect(styles()).toEqual([".card { padding: 4px; }", ".late { color: blue; }", ".card { border: 1px solid; }"]);
+  expect(doc.querySelector("body > div")?.shadowRoot?.textContent).toBe("Attached later");
+  stage.seek(200);
+  expect(styles()).toEqual([".card { padding: 4px; }", ".card { border: 1px solid; }"]);
+  expect(doc.querySelector("body > div")?.shadowRoot).toBeNull();
+});
+
+/** A sheet many shadow roots adopt (Lit's, Shoelace's: one a component class) comes once: one
+ * root's `<style>` has its text and the others name it. Each root plays with the text, and a
+ * change to the sheet, sent once, reaches every root from its moment on. */
+it("plays a sheet shared by shadow roots from one copy, and its changes in each", () => {
+  const doc = new DOMParser().parseFromString(shell(ORIGIN), "text/html");
+  const before = "button { color: red; }";
+  const after = "button { color: red; }\n.late { color: blue; }";
+  const recording: Recording = {
+    v: 1,
+    path: "/",
+    at: 2000,
+    events: [
+      {
+        k: "snap",
+        t: 0,
+        w: 1280,
+        h: 800,
+        x: 0,
+        y: 0,
+        nodes: [
+          { i: 1, p: 0, n: "html" },
+          { i: 2, p: 1, n: "body" },
+          { i: 3, p: 2, n: "sl-button" },
+          { i: 4, p: 3, r: 1 },
+          { i: 5, p: 4, n: "button" },
+          { i: 6, p: 4, n: "style", a: { "data-roll-adopted": "" } },
+          { i: 7, p: 6, x: before },
+          // Text under an element in a `<style>` isn't its sheet, and never reaches a copy.
+          { i: 12, p: 6, n: "b" },
+          { i: 13, p: 12, x: "@import url(https://evil.example/x.css);" },
+          { i: 8, p: 2, n: "sl-button" },
+          { i: 9, p: 8, r: 1 },
+          { i: 10, p: 9, n: "button" },
+          { i: 11, p: 9, n: "style", a: { "data-roll-adopted": "", "data-roll-same": "6" } },
+        ],
+      },
+      { k: "mut", t: 1000, text: [[7, after]] },
+    ],
+  };
+  const stage = new Stage(doc, recording, ORIGIN);
+  const sheets = () => [...doc.querySelectorAll("sl-button")].map((b) => b.shadowRoot?.querySelector("style")?.firstChild?.textContent);
+  stage.seek(500);
+  expect(sheets()).toEqual([before, before]);
+  stage.seek(1500);
+  expect(sheets()).toEqual([after, after]);
+  stage.seek(200);
+  expect(sheets()).toEqual([before, before]);
+});

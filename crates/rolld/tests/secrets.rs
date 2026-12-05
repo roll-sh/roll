@@ -1471,6 +1471,110 @@ async fn each_service_reads_its_own_folder_and_its_variables_move_there_as_the_c
     assert!(audit.to_string().contains("may not delete"), "the audit log names it: {audit}");
 }
 
+/// A production deploy writes roll secrets as its caller (the env store): roll apps moves the
+/// environment's variables into the service's folder with the deploying token's grant, which the
+/// gate decided only as apps `deploy`. A token whose roll secrets rule there asks, only reads, or
+/// isn't there deploys all the same and writes nothing in roll secrets: nothing holds a deploy for
+/// the second write, the answer says why it was refused (no value in it), and every variable stays
+/// roll apps' own, what the deploy runs with. One that may write moves them. `/v1/access/check`
+/// names that second write (`also`) as roll secrets decides it, and the policy what-if lists a
+/// deploy whose second write a rules change would let through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deploy_writes_roll_secrets_only_where_its_caller_may() {
+    // With search: the harness reads every rolld's search address.
+    let rolld = Rolld::start("apps,search", false).await;
+    let r = &rolld;
+    let project = Project::new(r).await.id;
+    let secrets = format!("/v1/secrets/projects/{project}/environments/production");
+    // An image no registry has: the deploys are accepted and never start a container.
+    let svc = r.post("/v1/apps/services", json!({ "project": project, "name": "web", "source": { "kind": "image", "image": "busybox:0.0.0-roll-test-none" } })).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    r.call(reqwest::Method::PATCH, &format!("{env}/variables"), Some(json!({ "set": { "LOG_LEVEL": "debug", "SIGNING_KEY": "fake-signing-key" }, "seal": ["SIGNING_KEY"] }))).await;
+    let folder = format!("/services/{id}");
+    let folder_keys = || {
+        let url = format!("{secrets}/secrets?path={folder}");
+        async move { r.get(&url).await.as_array().unwrap().iter().map(|s| s["key"].as_str().unwrap().to_string()).collect::<Vec<_>>() }
+    };
+    let token = |name: &str, secrets_actions: Option<Value>| {
+        let mut rules = vec![json!({ "product": "apps", "resources": "*", "actions": { "read": "allow", "deploy": "allow" } })];
+        if let Some(a) = secrets_actions {
+            rules.push(json!({ "product": "secrets", "resources": [{ "project": project }], "environments": ["production"], "actions": a }));
+        }
+        let body = json!({ "name": name, "rules": rules });
+        async move {
+            let t = r.post("/v1/access/tokens", body).await;
+            (t["grant"]["id"].as_str().unwrap().to_string(), t["token"].as_str().unwrap().to_string())
+        }
+    };
+    let deploy = |token: String| {
+        let req = r.http.post(format!("{}{env}/deploys", r.api)).bearer_auth(token).json(&json!({}));
+        async move {
+            let a = req.send().await.unwrap();
+            (a.status().as_u16(), a.text().await.unwrap())
+        }
+    };
+    let also = |grant: String| {
+        let check = json!({ "method": "POST", "path": format!("{env}/deploys"), "token": grant });
+        async move {
+            let c = r.post("/v1/access/check", check).await;
+            assert_eq!((&c["decision"], &c["product"], &c["action"]), (&json!("allow"), &json!("apps"), &json!("deploy")), "the deploy itself: {c}");
+            c["also"].clone()
+        }
+    };
+    let second = format!("{project}:production:{folder}");
+
+    let mut reads = String::new();
+    for (name, actions, why) in [("asks", Some(json!({ "read": "allow", "write": "ask" })), "ask"), ("reads", Some(json!({ "read": "allow", "reveal": "allow" })), "don't allow"), ("no-secrets", None, "don't allow")] {
+        let (grant, secret) = token(name, actions).await;
+        if name == "reads" {
+            reads = grant.clone();
+        }
+        let a = also(grant).await;
+        assert_eq!((&a[0]["product"], &a[0]["action"], &a[0]["resource"], &a[0]["outcome"]), (&json!("secrets"), &json!("write"), &json!(second), &json!("deny")), "{name}: {a}");
+        assert!(a[0]["why"].as_str().unwrap().contains(why), "{name}: {a}");
+        let (s, d) = deploy(secret).await;
+        assert_eq!(s, 202, "{name}: the deploy goes on: {d}");
+        assert!(!d.contains("fake-signing-key") && !d.contains("debug"), "{name}: never a value: {d}");
+        let d: Value = serde_json::from_str(&d).unwrap();
+        let moved = &d["variables_move"];
+        assert!(moved["state"] == "apps" && moved["refused"].is_string() && moved["message"].as_str().unwrap().contains("stay in roll apps, untouched"), "{name}: {moved}");
+        assert!(folder_keys().await.is_empty(), "{name}: nothing written in roll secrets");
+        // Nothing dropped: both still roll apps' own, and what the deploy resolves.
+        let listed = r.get(&format!("{env}/variables")).await;
+        assert_eq!(listed["store"]["state"], "apps", "{name}: {listed}");
+        let values = r.get(&format!("{env}/variables/values")).await;
+        assert_eq!(values["LOG_LEVEL"], "debug", "{name}: {values}");
+        let sources: Vec<(&str, &str)> = listed["vars"].as_array().unwrap().iter().map(|v| (v["name"].as_str().unwrap(), v["source"].as_str().unwrap())).collect();
+        assert!(sources.contains(&("LOG_LEVEL", "service")) && sources.contains(&("SIGNING_KEY", "service")), "{name}: {listed}");
+    }
+
+    // The what-if: letting the read-only token write there would let its deploy's second write
+    // through; the deploy itself was allowed either way.
+    let rules = json!([
+        { "product": "apps", "resources": "*", "actions": { "read": "allow", "deploy": "allow" } },
+        { "product": "secrets", "resources": [{ "project": project }], "actions": { "read": "allow", "write": "allow" } },
+    ]);
+    let sim = r.post("/v1/access/simulate", json!({ "token": reads, "rules": rules })).await;
+    let row = sim["rows"].as_array().unwrap().iter().find(|row| row["route"] == "POST /v1/apps/services/{id}/environments/{env}/deploys").unwrap_or_else(|| panic!("{sim}"));
+    assert_eq!((&row["was"], &row["would_be"]), (&json!("allow"), &json!("allow")), "{row}");
+    assert_eq!(row["also"], json!([{ "product": "secrets", "action": "write", "resource": format!("{project}:{folder}"), "was": "deny", "would_be": "allow" }]), "{row}");
+    assert_eq!(sim["totals"]["gained"], 1, "{sim}");
+
+    // One that may write: its deploy moves them, as one change of its own.
+    let (grant, secret) = token("writes", Some(json!({ "read": "allow", "write": "allow" }))).await;
+    assert_eq!(also(grant).await, json!([{ "product": "secrets", "action": "write", "resource": second, "outcome": "allow" }]));
+    let (s, d) = deploy(secret).await;
+    assert_eq!(s, 202, "{d}");
+    let d: Value = serde_json::from_str(&d).unwrap();
+    assert_eq!((&d["variables_move"]["state"], &d["variables_move"]["moved"]), (&json!("moved"), &json!(["LOG_LEVEL", "SIGNING_KEY"])), "{d}");
+    let mut keys = folder_keys().await;
+    keys.sort();
+    assert_eq!(keys, ["LOG_LEVEL", "SIGNING_KEY"]);
+    let change = &r.get(&format!("{secrets}/changes?limit=1")).await[0];
+    assert!(change["path"] == folder.as_str() && change["by"] != "operator", "made as the deploying token: {change}");
+}
+
 /// A roll apps log drain into roll search, end to end: rolld makes the drain's data stream (roll
 /// apps' template, the stream, its retention) through search's console as the operator, mints a
 /// key that may only append to that stream through the search link's provider, and the drain's

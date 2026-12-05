@@ -14,7 +14,8 @@ import { type SealFixed, sealTo } from "./agents-seal";
 import { ROLL_API } from "./roll-api";
 
 /** What a request's page shows (`GET /v1/secrets/value-requests/{token}`); `id` is what the boxes are bound to. */
-export type ValuePeek = { id: string; note: string; keys: string[]; expires_at: number; public_key: string };
+/** `asked_by`: who asked, as roll knows them (a person's handle, or "the operator"); `project`: its name. */
+export type ValuePeek = { id: string; note: string; keys: string[]; expires_at: number; public_key: string; asked_by?: string; project?: string };
 
 /** The associated data of `key`'s box for request `id` (`value_requests::answer_context`). */
 export const answerContext = (id: string, key: string) => `roll-secret-request:${id}:${key}`;

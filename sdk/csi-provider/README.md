@@ -15,12 +15,25 @@ protocol's seven messages encoded in `wire.go`.
 1. Install the [Secrets Store CSI Driver](https://secrets-store-csi-driver.sigs.k8s.io) with
    the API's URL in its `tokenRequests`:
    `helm install csi-secrets-store secrets-store-csi-driver/secrets-store-csi-driver -n kube-system --set "tokenRequests[0].audience=https://api.roll.example"`.
-2. Install the provider: `helm install roll-csi ./chart -n kube-system`, or
-   `kubectl apply -f deploy/provider.yaml`.
+2. Install the provider with your API's URL:
+   `helm install roll-csi ./chart -n kube-system --set apiUrl=https://api.roll.example`, or
+   `kubectl apply -f deploy/provider.yaml` after setting its `-api`.
 3. Let a service account log in:
    `roll secrets identities add web --issuer <the cluster's issuer> --audience https://api.roll.example --subject system:serviceaccount:default:web --for-env production`.
    Add `--jwks <(kubectl get --raw /openid/v1/jwks)` when roll can't reach the issuer.
 4. Mount a SecretProviderClass with `provider: roll` (parameters in docs/secrets.md).
+
+Where a pod's token goes is the provider's to say, not a SecretProviderClass's. The driver hands
+every provider on the node the pods' tokens for all of its `tokenRequests` (AWS's
+`sts.amazonaws.com`, Azure's `api://AzureADTokenExchange`, a Vault role's), and anyone who may
+edit a class in a namespace could otherwise send those to a URL of their choosing:
+
+- **The API** is the provider's `-api` (the chart's `apiUrl`, plus `apis`), set by whoever
+  installs it, and required. A class leaves `api` out, or picks one of those; any other URL is
+  refused.
+- **The audience** is roll's: the provider's `-audience` (the chart's `audiences`), or the API's
+  URL when unset. A class leaves `audience` out, or picks one of those; another provider's is
+  refused, so only a token minted for roll is ever sent to roll.
 
 Tests: `go test -race ./...` here (CI's `sdk-go` job), or without Go installed:
 `docker run --rm -v "$PWD/..":/src -w /src/csi-provider golang:1.24-bookworm go test -race ./...`.

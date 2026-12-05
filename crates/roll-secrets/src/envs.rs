@@ -508,7 +508,7 @@ impl Secrets {
         let mut ops = e.secrets;
         if e.replace {
             let named: std::collections::HashSet<String> = ops.iter().map(|o| match o {
-                crate::Op::Set { key, .. } | crate::Op::Delete { key, .. } => key.clone(),
+                crate::Op::Set { key, .. } | crate::Op::Delete { key, .. } | crate::Op::Move { key, .. } => key.clone(),
             }).collect();
             let own = self.secrets(project, slug, &path, caller)?;
             ops.extend(own.into_iter().filter(|s| s.source == crate::read::Source::Own && s.kind == crate::SecretType::Shared && s.link.is_none() && !named.contains(&s.key)).map(|s| crate::Op::Delete { key: s.key, kind: None, path: None, if_version: None }));

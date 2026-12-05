@@ -4,10 +4,17 @@
  * and reviews. Change both together.
  */
 
+import { mcpUrl } from "./access-api";
 import { upstreamsApi } from "./mcp-upstreams";
 import { call } from "./roll-api";
 
 export { upstreamsApi } from "./mcp-upstreams";
+
+/**
+ * The upstreams a caller reaches as a private MCP Registry (docs/mcp.md, "Private registry"):
+ * the base URL Copilot's and VS Code's registry settings take (they add `/v0.1/servers`).
+ */
+export const registryUrl = (api?: string) => `${mcpUrl(api)}/registry`;
 
 export type UpstreamAuth = "shared" | "oauth";
 /**
@@ -230,6 +237,12 @@ export interface RecordedCall {
   bytes: number;
   /** Bytes cut past what a record keeps (256 KiB). */
   cut_bytes: number;
+  /**
+   * What roll's sensitive-data detectors found in what the call sent and answered, `{kind: count}`
+   * (`{}`: nothing): never a value. Left out for a record kept before they were, and for a call
+   * made with a person's own sign-in.
+   */
+  sensitive?: Record<string, number>;
 }
 
 export interface RecordingList {
@@ -298,6 +311,8 @@ export interface Upstream {
   recording?: UpstreamRecording | null;
   /** The kinds of sensitive data masked in its answers (`[]`: none). Absent from a rolld before masking. */
   mask?: SensitiveKind[];
+  /** An MCP server deployed as a roll apps service of its project, reached privately: the service, its environment and the path its endpoint is on. */
+  service?: { id: string; environment: string; path: string };
 }
 
 /**
@@ -316,6 +331,14 @@ export const SENSITIVE_KINDS: readonly { kind: SensitiveKind; label: string; mas
   { kind: "ssn", label: "US SSNs", masked: "[ssn ••••]" },
   { kind: "national_id", label: "National ids", masked: "[national id ••••]" },
 ];
+
+/** A record's sensitive counts as a list says them, `card ×1, email ×20`; empty for none. */
+export function sensitiveCounts(counts: Record<string, number> | undefined): string {
+  return Object.entries(counts ?? {})
+    .filter(([, n]) => n > 0)
+    .map(([kind, n]) => `${kind.replace("_", " ")} ×${n.toLocaleString("en-US")}`)
+    .join(", ");
+}
 
 /** A pinned prompt or resource, as the list names it. */
 export interface OfferedItem {
@@ -419,7 +442,10 @@ export interface UpstreamConnection extends OwnConnection {
 
 export interface NewUpstream {
   name: string;
-  url: string;
+  /** Its endpoint, or `service` (a roll apps service of `project`, with `path`, `/mcp` when left out): one of them. */
+  url?: string;
+  service?: string;
+  path?: string;
   auth?: UpstreamAuth;
   credential?: { header?: string; scheme?: string; value: string };
   oauth?: { issuer?: string; client_id?: string; client_secret?: string; scopes?: string };
@@ -542,8 +568,14 @@ export function newUpstream(f: {
   clientId: string;
   clientSecret: string;
   scopes: string;
+  /** A roll apps service of the upstream's project in place of `url`, and the path its endpoint is on. */
+  service?: string;
+  path?: string;
 }): NewUpstream {
-  const base = { name: f.name.trim(), url: f.url.trim() };
+  const path = f.path?.trim();
+  const base = f.service ? { name: f.name.trim(), service: f.service, ...(path && path !== "/mcp" ? { path } : {}) } : { name: f.name.trim(), url: f.url.trim() };
+  // Reached privately with its project's credential: never each person's own sign-in.
+  if (f.service && f.auth === "oauth") return base;
   if (f.auth === "oauth") {
     const filled = Object.entries({ issuer: f.issuer.trim(), client_id: f.clientId.trim(), client_secret: f.clientSecret, scopes: f.scopes.trim() }).filter(([, v]) => v);
     return { ...base, auth: "oauth", ...(filled.length ? { oauth: Object.fromEntries(filled) } : {}) };

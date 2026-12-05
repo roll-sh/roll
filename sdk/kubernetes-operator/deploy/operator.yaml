@@ -23,6 +23,12 @@ rules:
   - apiGroups: [roll.sh]
     resources: [rollsecrets/status]
     verbs: [patch]
+  # A Secret names its RollSecret as owner with blockOwnerDeletion, which needs update on the
+  # owner's finalizers where OwnerReferencesPermissionEnforcement is on (OpenShift, hardened
+  # clusters); without it no Secret is made there.
+  - apiGroups: [roll.sh]
+    resources: [rollsecrets/finalizers]
+    verbs: [update]
   - apiGroups: [""]
     resources: [secrets]
     verbs: [get, create, update]
@@ -70,6 +76,9 @@ spec:
           image: ghcr.io/roll-sh/roll-secrets-operator:latest
           env:
             - { name: ROLL_API_URL, value: "https://api.roll.example" }
+            # An in-cluster rolld over plain http:// (not loopback) is refused unless you allow it:
+            # the operator's token then crosses the cluster network in the clear.
+            # - { name: ROLL_INSECURE_HTTP, value: "1" }
             - { name: ROLL_IDENTITY, value: "idn_…" }
             - { name: ROLL_OIDC_TOKEN_FILE, value: /var/run/secrets/roll/token }
             # Where RollSecrets may use the operator's own login; elsewhere they log in as a
