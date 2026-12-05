@@ -183,6 +183,12 @@ fn mailed(gates: &[crate::folder_policy::Gate], author: &str, st: &Standing) -> 
     who.into_iter().take(MAILED_MAX).collect()
 }
 
+/// Queue the mails of a request just opened (round 0) to who may approve it, in its transaction:
+/// every kind of request, a change, an environment's delete or a leak's rotation, the same way.
+fn mail_approvers(c: &Conn<'_>, env: &EnvRow, row: &RequestRow, author: &str, st: &Standing, now: i64) -> Result<()> {
+    queue_mails(c, env, &row.id, 0, &mailed(&request_gates(c, env, row)?, author, st), now)
+}
+
 /// Queue the mails of request `id`'s `round`, in the caller's transaction.
 fn queue_mails(c: &Conn<'_>, env: &EnvRow, id: &str, round: i64, to: &[String], now: i64) -> Result<()> {
     for u in to {
@@ -723,7 +729,7 @@ impl Secrets {
             hook(c, &id)?;
             // Each person who may approve it is mailed (by the notifications worker), once.
             let row = load(c, &env, &id)?;
-            queue_mails(c, &env, &id, 0, &mailed(&request_gates(c, &env, &row)?, &author, &st), now)?;
+            mail_approvers(c, &env, &row, &author, &st, now)?;
             view(c, &env, row, &st, caller)
         })
     }
@@ -815,6 +821,18 @@ impl Secrets {
         })
     }
 
+    /// A person's own call for others (`what`: applying or rolling back without approval), as #1807
+    /// made reviewing: their signed-in session or the operator's token decides it, never a token
+    /// of any kind (their own, `roll login`'s, an agent's, a workload's). 403 `needs_session`,
+    /// saying where to do it signed in.
+    pub(crate) fn needs_session(&self, caller: &Caller, project: &str, slug: &str, what: &str) -> Result<()> {
+        if caller.in_session() {
+            return Ok(());
+        }
+        let page = self.web_url.as_ref().map(|w| format!(": do it signed in, at {}/dashboard/projects/{project}/secrets?env={slug}&tab=requests", w.trim_end_matches('/'))).unwrap_or_else(|| ": do it signed in, in the dashboard".into());
+        Err(Error::NeedsSession(format!("{what} needs your signed-in session, never a token{page}")))
+    }
+
     /// Apply an approved request (or any open one, with `bypass` and `admin`) as one change.
     /// `bypass` takes a reason, audited with it when the bypass skips approvals.
     pub fn apply_request(&self, project: &str, slug: &str, id: &str, bypass: Option<&str>, caller: &Caller) -> Result<Request> {
@@ -826,6 +844,7 @@ impl Secrets {
                 if !self.standing_allows(caller, Action::Admin, &Scope::env(project, slug))? {
                     return Err(Error::Forbidden("applying without approval takes an admin's own role here: a time-boxed elevation does the work, never decides for others".into()));
                 }
+                self.needs_session(caller, project, slug, "applying a change request without approval")?;
                 self.on_bypass_list(project, slug, caller)?;
                 Some(names::bypass_reason(Some(why))?)
             }
@@ -934,7 +953,7 @@ impl Secrets {
     /// With a `bypass` list on the environment's protection, only those on it apply without
     /// approval: the person behind the caller, named, in a named group, or with a named role or
     /// higher (as they are now). Without one, any standing admin there, as before.
-    fn on_bypass_list(&self, project: &str, slug: &str, caller: &Caller) -> Result<()> {
+    pub(crate) fn on_bypass_list(&self, project: &str, slug: &str, caller: &Caller) -> Result<()> {
         let env = self.db.read(|c| envs::by_slug(c, project, slug))?;
         let Some(list) = &env.bypass else { return Ok(()) };
         let me = self.approver_of(caller);
@@ -1021,15 +1040,27 @@ impl Secrets {
                 Some(w) => format!("Review it at {}/dashboard/projects/{project}/secrets?env={}&tab=requests&request={id}.", w.trim_end_matches('/'), env.slug),
                 None => "Review it in the dashboard's Requests.".into(),
             };
-            let subject = format!("A change to {} in {project_name} waits on your approval", env.slug);
-            let said = if message.is_empty() { String::new() } else { format!(" (\"{message}\")") };
-            let text = format!(
-                "{} asks to change {named} in {project_name}, {}{}{said}. {link} An approval counts for {} days.\n",
-                r.shown_by(),
-                env.slug,
-                if r.path == "/" { String::new() } else { format!(":{}", r.path) },
-                env.approval_ttl_days,
-            );
+            let at = if r.path == "/" { String::new() } else { format!(":{}", r.path) };
+            let ttl = env.approval_ttl_days;
+            // A rotation's and an environment's delete say what they do (their message is roll's
+            // own); the rest, the author's message.
+            let (subject, text) = match r.action.as_deref() {
+                Some(DELETE_ENVIRONMENT) => (
+                    format!("Deleting {} in {project_name} waits on your approval", env.slug),
+                    format!("{} asks to delete the environment {} in {project_name}. {link} An approval counts for {ttl} days.\n", r.shown_by(), env.slug),
+                ),
+                Some(ROTATE) => (
+                    format!("Rotating a leaked key in {} of {project_name} waits on your approval", env.slug),
+                    format!("{named}'s value leaked: rotating it in {project_name}, {}{at} needs approval. {link} An approval counts for {ttl} days.\n", env.slug),
+                ),
+                _ => {
+                    let said = if message.is_empty() { String::new() } else { format!(" (\"{message}\")") };
+                    (
+                        format!("A change to {} in {project_name} waits on your approval", env.slug),
+                        format!("{} asks to change {named} in {project_name}, {}{at}{said}. {link} An approval counts for {ttl} days.\n", r.shown_by(), env.slug),
+                    )
+                }
+            };
             match notifier.mail(&user, &subject, &text) {
                 Ok(()) => sent += 1,
                 Err(e) => tracing::warn!(%project, request = %id, "mailing a request's approver failed: {e}"),
@@ -1087,16 +1118,19 @@ impl Secrets {
                 let link = self.web_url.as_ref().map(|w| format!("{}/dashboard/projects/{project}/secrets?env={}", w.trim_end_matches('/'), env.slug));
                 crate::notices::queue(c, project, &env.id, &env.slug, &id, caller.did(), &message, &[], link, now)?;
             }
-            view(c, &env, load(c, &env, &id)?, &st, caller)
+            let row = load(c, &env, &id)?;
+            mail_approvers(c, &env, &row, &author, &st, now)?;
+            view(c, &env, row, &st, caller)
         })
     }
 
     /// A leaked key's rotation as a change request, in the leak's write (`c`): the environment, or
     /// the key's folder, needs approvals, and a rotation is a change like any other there. Its
     /// one item is the key, `rotated`; nothing is issued until it's applied, and only while the
-    /// key is still on `credential`, the one that leaked.
+    /// key is still on `credential`, the one that leaked. `st`: the project's standing, looked up
+    /// before the write, for who is mailed.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open_rotate_request(&self, c: &Conn<'_>, project: &str, env: &EnvRow, path: &str, key: &str, credential: &str, by: &Caller, now: i64) -> Result<String> {
+    pub(crate) fn open_rotate_request(&self, c: &Conn<'_>, project: &str, env: &EnvRow, path: &str, key: &str, credential: &str, by: &Caller, st: &Standing, now: i64) -> Result<String> {
         let id = names::new_id("req", 12);
         let message = format!("rotate {key}: its value leaked");
         let item = ItemDiff { key: key.to_string(), path: path.to_string(), kind: SecretType::Shared, what: vec!["rotated".into()], from_fp: None, to_fp: None, owner: String::new() };
@@ -1113,6 +1147,7 @@ impl Secrets {
             let link = self.web_url.as_ref().map(|w| format!("{}/dashboard/projects/{project}/secrets?env={}", w.trim_end_matches('/'), env.slug));
             crate::notices::queue(c, project, &env.id, &env.slug, &id, by.did(), &message, &keys, link, now)?;
         }
+        mail_approvers(c, env, &load(c, env, &id)?, by.made_by(), st, now)?;
         Ok(id)
     }
 

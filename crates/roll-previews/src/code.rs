@@ -451,6 +451,10 @@ impl Source for CodeSource {
         Ok(out)
     }
 
+    fn same_repo(&self, a: &str, b: &str) -> bool {
+        a == b || matches!((self.repo(a), self.repo(b)), (Ok(x), Ok(y)) if x.id == y.id)
+    }
+
     async fn change(&self, id: &str) -> anyhow::Result<Option<ChangeInfo>> {
         let Some(c) = self.code.db.change(id)? else { return Ok(None) };
         let Some(r) = self.code.db.repo_by_id(&c.repo_id)? else { return Ok(None) };
@@ -665,10 +669,19 @@ impl Source for CodeSource {
 
     fn repos_changed(&self) -> crate::ports::ReposChanged {
         let (ids, mut missed) = std::mem::take(&mut *self.repos_changed.lock());
-        let mut repos = Vec::with_capacity(ids.len());
+        let (mut repos, mut old_names) = (Vec::with_capacity(ids.len()), Vec::new());
         for id in ids {
             match self.code.db.repo_by_id(&id) {
-                Ok(Some(r)) => repos.push(r.full_name()),
+                Ok(Some(r)) => {
+                    repos.push(r.full_name());
+                    match self.code.db.old_names(&id) {
+                        Ok(names) => old_names.extend(names),
+                        Err(e) => {
+                            tracing::warn!(repo = %id, error = %e, "previews: reading a repo's old names");
+                            missed = true;
+                        }
+                    }
+                }
                 // Gone from roll code: its previews go at the next sweep.
                 Ok(None) => {}
                 Err(e) => {
@@ -683,7 +696,7 @@ impl Source for CodeSource {
                 pushes.push(crate::ports::BranchPush { repo: r.full_name(), branch, pusher });
             }
         }
-        crate::ports::ReposChanged { repos, missed, pushes }
+        crate::ports::ReposChanged { repos, old_names, missed, pushes }
     }
 }
 
@@ -723,14 +736,20 @@ impl Backend {
         let _ = self.engine.set(Arc::downgrade(engine));
     }
 
-    /// The engine and the project of a repo, when its project has previews on.
-    fn environment_for(&self, repo: &RepoRow) -> Option<(Arc<Engine>, String)> {
+    /// The engine, the project of a repo when its project has previews on, and the name the
+    /// project's canvas has the repo by (an old one, renamed since).
+    fn environment_for(&self, repo: &RepoRow) -> Option<(Arc<Engine>, String, String)> {
         let engine = self.engine.get().and_then(Weak::upgrade)?;
-        let full = repo.full_name();
         // The project that speaks for the repo (one that stands for it, `Workspace::trusts`, with
         // previews on): the same one whose preview reports to the change.
-        let (project, _) = engine.speaker(roll_workspace::Kind::Repo, &full)?;
-        Some((engine, project))
+        let full = repo.full_name();
+        if let Some((project, _)) = engine.speaker(roll_workspace::Kind::Repo, &full) {
+            return Some((engine, project, full));
+        }
+        let old = self.source.code.db.old_names(&repo.id).ok()?;
+        let names: Vec<String> = std::iter::once(full).chain(old).collect();
+        let (project, canvas) = engine.canvas_repos(&names).ok()?.into_iter().find_map(|r| engine.speaker(roll_workspace::Kind::Repo, &r).map(|(p, _)| (p, r)))?;
+        Some((engine, project, canvas))
     }
 }
 
@@ -756,13 +775,13 @@ impl PreviewBackend for Backend {
     }
 
     async fn create(&self, repo: &RepoRow, change: &code_control::model::Change, dir: &Path) -> anyhow::Result<code_control::model::Preview> {
-        let Some((engine, project)) = self.environment_for(repo) else { return self.inner.create(repo, change, dir).await };
+        let Some((engine, project, canvas)) = self.environment_for(repo) else { return self.inner.create(repo, change, dir).await };
         // roll code's own call: the change's preview, whichever project made it (one per change).
         if let Some(existing) = engine.store.row_by_change(&change.id)? {
             let s = engine.store.settings(&existing.project_id)?;
             return Ok(self.source.summary(&engine.store.view(existing)?, &s));
         }
-        let (p, _) = engine.create(&project, &repo.full_name(), None, Some(&change.id), "roll").await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let (p, _) = engine.create(&project, &canvas, None, Some(&change.id), "roll").await.map_err(|e| anyhow::anyhow!("{e}"))?;
         let s = engine.store.settings(&project)?;
         Ok(self.source.summary(&p, &s))
     }

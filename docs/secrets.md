@@ -2196,7 +2196,8 @@ Postgres, Redis, streams, buckets and NoSQL.
 
 Some values live outside roll and still need rotating: a vendor's API key, a database roll doesn't
 run. A **rotator** is a URL the project names (`POST …/rotators {name, url}`, `admin`; the answer
-holds its signing secret, once), and a link kind like a product's: a key linked to it in `managed`
+holds its signing secret, once; `roll secrets rotators add NAME`, the URL on stdin since it may
+carry a token), and a link kind like a product's: a key linked to it in `managed`
 mode (`{kind: "rotator", ref: "rot_…", field: "value", mode: "managed"}`, from the dashboard's Link
 a resource too) gets its value from the rotator and then behaves as every managed link does. It
 rotates every `rotate_days` or on demand, the old value is revoked after `grace_minutes`, keys of one
@@ -2216,10 +2217,11 @@ only the host is shown. An answer is read once, never logged, and never part of 
 a key still links to can't be deleted, nor one with a retired credential still waiting out its
 grace period (its revocation goes through the rotator).
 
-A rotator is edited in place (`PATCH …/rotators/{id} {name?, url?}`, the pencil; a new URL is
+A rotator is edited in place (`PATCH …/rotators/{id} {name?, url?}`, the pencil, `roll secrets
+rotators update ID [--name N] [--url]`; a new URL is
 checked as adding one is, and makes the caller the rotator's maker, as a new credential does for
 every registration: see below) and its signing secret rotated (`POST …/rotators/{id}/rotate-secret`,
-the key button): the new `whsec_…` is shown once and signs every call from then on. Put it in the
+the key button, `roll secrets rotators rotate ID`): the new `whsec_…` is shown once and signs every call from then on. Put it in the
 endpoint right away; a call the endpoint refuses in between fails, changes nothing (the value in
 use stays) and is retried, as any failed rotation or revocation is.
 
@@ -3612,8 +3614,13 @@ TLS certificates for services (mTLS between them), with no CA to run.
   OpenSSL's CSRs (P-256 and RSA): `openssl verify -x509_strict` passes against the CA.
 - Every certificate a CA signs is listed until it expires (`GET …/cas/{id}/certificates`: serial,
   names, `csr`, `link` or `acme`, its end, who asked, when it was revoked; `roll secrets cas certs NAME`).
-  `…/cas/{id}/revoke {serial}` (`write`, audited; `roll secrets cas revoke NAME SERIAL`, the
-  dashboard's Revoke) takes one back, a lost device's, say; roll revokes a lease's certificate
+  `…/cas/{id}/revoke {serial, reason?}` (`write`, audited; `roll secrets cas revoke NAME SERIAL
+  [--reason keyCompromise]`, the dashboard's Revoke) takes one back, a lost device's, say. `reason`
+  is RFC 5280's: `keyCompromise` (relying parties distrust what the key signed after it was
+  exposed), `caCompromise`, `affiliationChanged`, `superseded` or `cessationOfOperation`
+  (`certificateHold` isn't taken: a revocation is for good). It's kept, carried by the CRL entry's
+  `reasonCode` and OCSP's `revocationReason`, named in the audit row and in the listing; without
+  one, neither carries a reason. roll revokes a lease's certificate
   when the lease ends and a managed one's when its grace runs out. The CA signs a CRL of the
   revoked certificates that haven't expired, good for an hour and signed at most once a minute per
   node (a revocation shows in that node's next one at once, another node's within a minute):
@@ -4288,12 +4295,16 @@ numbers, tokens, notes) in its own database without holding a key.
   same ciphertext under another context won't open. `{items: […]}` encrypts a batch (1,000 items,
   4 MiB at most; 64 KiB each) and answers `{items: [{ciphertext}]}`.
 - `…/decrypt {ciphertext, context?}` (`reveal`, audited) answers `{plaintext}` (or a batch);
-  `…/datakey {context?}` (`reveal`) a fresh 256-bit data key and its ciphertext, for encrypting large
-  data locally (envelope encryption).
+  `…/datakey {context?}` (`reveal`; `roll secrets transit datakey NAME --key-file F`) a fresh
+  256-bit data key and its ciphertext, for encrypting large data locally (envelope encryption).
 - `…/rotate` (admin) adds a version new encryptions use; older ones keep decrypting.
-  `…/rewrap` (`write`) re-encrypts under the newest without the plaintext leaving roll, and
-  `PATCH …/transit/{name} {min_decrypt_version}` retires older versions. `DELETE …/transit/{name}?confirm=<name>`
-  deletes a key for good: what it encrypted can't be decrypted again.
+  `…/rewrap` (`write`; `roll secrets transit rewrap NAME`, one ciphertext per line on stdin, sent
+  in batches) re-encrypts under the newest without the plaintext leaving roll, and
+  `PATCH …/transit/{name} {min_decrypt_version}` (`roll secrets transit retire NAME --min-version N`,
+  the dashboard's archive button) retires older versions; a lower one brings them back.
+  `DELETE …/transit/{name}?confirm=<name>` (`roll secrets transit rm NAME --confirm NAME`, the
+  dashboard's delete, its name typed) deletes a key for good: what it encrypted can't be decrypted
+  again.
 - Every key also signs and computes HMACs, each with its own key derived from the version's
   bytes (HKDF-SHA256, one label per use). `…/sign {input (base64)}` (`write`) answers
   `{signature}`: `roll:v<version>:<base64url>`, Ed25519 over the input exactly as given, so a
@@ -4301,11 +4312,23 @@ numbers, tokens, notes) in its own database without holding a key.
   issues). `…/verify {input, signature}` (`read`) answers `{valid}`; `GET …/public` (`read`) is
   every version's public key as raw base64, PEM (SPKI) and a JWK (`kid` `<name>:v<version>`).
   `…/hmac {input}` (`write`) answers `{hmac}`, HMAC-SHA256, stable for one input: a lookup column
-  over encrypted fields (a blind index). `…/hmac/verify {input, hmac}` answers `{valid}` and is
+  over encrypted fields (a blind index). `…/hmac/verify {input, hmac}` (`roll secrets transit hmac-verify NAME HMAC`) answers `{valid}` and is
   `write`, not `read`: it answers guesses about the input. All take batches, as encrypt does; a
   signature or HMAC by a retired (`min_decrypt_version`) or unknown version is `valid: false`, a
-  malformed one a 400. Signing is `write` on the project, as encrypting is: a grant can't yet be
-  narrowed to one key, so anyone who may write the project's secrets may sign with its keys.
+  malformed one a 400.
+- **Batches answer per item.** `{items: […]}` answers 200 with one entry per item, in order:
+  `{ciphertext}` (or `plaintext`, `signature`, `valid`, `hmac`), or `{error}` for an item that
+  failed (a ciphertext that doesn't open under this key and context, a retired version, input
+  that isn't base64), so a migration rewrapping a table skips the rows that don't open rather than
+  losing the batch. An `error` says why in roll's words, never an input, a plaintext or a key. A
+  batch's decrypt is audited with how many failed ("decrypted 2 of 3 ciphertexts with cards; 1
+  failed"), and so is a rewrap with failures. The single-item form keeps its 400, and a batch
+  past the limits, a key the caller can't reach or no such key fails the whole call.
+- **One key, not the project.** Signing is `write`, as encrypting is, and every call on a key
+  (`…/encrypt`, `…/decrypt`, `…/sign`, `…/rotate`, `PATCH`, `DELETE`…) asks for the action on that
+  key: a grant can be narrowed to one key with the rule's `index`, `{"id": "prj_x", "index":
+  "payments"}` (docs/permissions.md). A rule on the whole project reaches every key. Making a key
+  stays the project's (`admin` on it), and the list shows a one-key grant only the keys it names.
 - A key can be brought from outside, as Vault's and Infisical's KMS imports: `POST …/transit {name,
   key, vault_version?}` or `…/rotate {key, vault_version?}` (admin and reveal on the key; `roll
   secrets transit import NAME [--vault-version N]` with the key on stdin) takes 32 bytes (base64) as
@@ -5567,12 +5590,13 @@ the binding, issues placeholders, decides each swap and audits it, and ships the
   The placeholder keeps working for its bound hosts through its own consumer's proxy: off it it's
   useless, and the alert says who to look at. An expired, revoked or unknown placeholder is refused
   quietly.
-- **Ending.** A placeholder ends as a lease does: when it expires, with `DELETE …/placeholders/{id}`,
-  and with its consumer. `Secrets::end_consumer(consumer)` (or `DELETE …/placeholders?consumer=`)
+- **Ending.** A placeholder ends as a lease does: when it expires, with `DELETE …/placeholders/{id}`
+  (`roll secrets placeholders revoke ID`), and with its consumer. `Secrets::end_consumer(consumer)`
+  (or `DELETE …/placeholders?consumer=`, `roll secrets placeholders end --consumer C`)
   ends every placeholder issued to it, when a sandbox stops or a preview is torn down
   (`end_consumer` ends its interception CAs too). A preview's
   ephemeral environment going ends its placeholders too, and so does the project going.
-  `GET …/placeholders` lists them (never the placeholder itself). Each placeholder records the
+  `GET …/placeholders` (`roll secrets placeholders ls`) lists them (never the placeholder itself). Each placeholder records the
   secret it stands for, so **Reach** lists the live ones of a folder's keys (or one key's) wherever
   they were resolved (here, a folder importing it, an environment based on it), and an incident's
   **cut-off** ends them in its transaction, freeze or not (`"placeholders": false` keeps them).
@@ -7198,7 +7222,14 @@ review replaces the first); two admin accounts are two approvers, and one can re
 request. **A review needs a person's signed-in session** (or the operator's own token): any
 other token, a person's own, `roll login`'s, an agent's MCP connection or a workload's, gets 403
 `needs_session` from roll-access's gate with the dashboard page to review it in (`url`; `roll
-secrets requests approve` prints it), so no agent approves what it holds a token for. The same
+secrets requests approve` prints it), so no agent approves what it holds a token for. **So does
+deciding who must approve, or skipping them**: changing an environment's protection, approvals,
+approvers or notify URL (`PUT …/policy`), a folder's policy (`PUT`/`DELETE …/folder-policies`),
+and applying or rolling back without approval (`bypass`). Each is a standing admin's own call
+(D16: a time-boxed elevation does the work, so an elevated admin can't drop production's approvals,
+write, and put them back) from their signed-in session or the operator's token: any other token
+gets 403 `needs_session` (from the gate for the policies, with `url`; from roll secrets for a
+bypass, its message naming the page), and an elevated admin's session gets 403. The same
 goes for agents' requests: a request a person's MCP connection or
 token proposes is theirs, so **another person approves it**; the one who connected the agent can't
 (an admin can apply it with bypass, audited). There's no self-approval setting. Requests and
@@ -7867,12 +7898,13 @@ approval). A request:
   principal with `admin`). An approver named by role, `role:admin`, is anyone with that role **or a
   higher one** (an owner is above an admin, so `role:admin` counts owners; `role:owner` is owners
   alone);
-- **mails each person who may approve it** when it opens, and again when it's reopened after a
-  reject: the people named, those with a named role or higher, or (no approvers named) the
+- **mails each person who may approve it** when it opens (every kind: a change, an environment's
+  delete, a leak's rotation), and again when it's reopened after a reject: the people named, those with a named role or higher, or (no approvers named) the
   project's admins and owners; never its author, at most 20, once per request and person each time,
   queued in the request's own transaction and sent by the notifications worker through the
   person's own account address (as an elevation mails its approvers). The mail names the keys, the
-  environment, the folder and the request's message, with a link to it, never a value. No
+  environment, the folder and the request's message, with a link to it, never a value (a delete
+  names the environment; a rotation, the key that leaked). No
   preference turns it off (none exists); tokens and identities aren't mailed. A request shows
   `waiting_on_you` to a caller who may approve a gate that still needs approvals and hasn't
   approved it yet (the dashboard's list marks it "waiting on you");
@@ -7894,7 +7926,9 @@ approval). A request:
   is that role or higher), only those on it may, as they are now; without one, the environment's
   standing admins, as before. An empty list lets nobody bypass. The reason is required (a 400
   without one; at most 500 characters) and the audit log's `approval.bypass` row carries it
-  ("applied req_… without approval: <reason>"); a rollback's `bypass` takes one the same way. The
+  ("applied req_… without approval: <reason>"); a rollback's `bypass` takes one the same way, and
+  the same list. Either is a standing admin's from their signed-in session or the operator's token
+  (403 for an elevation; 403 `needs_session` for any other token, `roll login`'s too). The
   dashboard asks for it in a confirm step, never on a plain click;
 - names its author as the audit log does: `by` is an admin's session as its person (`usr_…`), a
   token as itself (a request an admin opened before this was recorded as `operator` and answers
@@ -7943,7 +7977,9 @@ reviewer needs `admin` on each folder the request changes (a folder's own admin 
 folder's requests), and a review counts only for the gates whose scope its reviewer is admin of:
 an admin of `/payments` approves for `/payments`' gate, never for a protected environment's own
 (`gates` on each review); applying checks the gates in the applying transaction, and a bypass of gates
-that aren't met is audited. Backups carry folder policies, and a restore sets them last. Only who
+that aren't met is audited. Backups carry folder policies, and each environment's protection with
+its `approval_ttl_days` and `bypass` list (a backup from before them restores the defaults: 7 days,
+the standing admins), and a restore sets them last. Only who
 may change what is per folder: reading (untrusted readers, exposure in health) stays the
 environment's.
 
@@ -8442,10 +8478,10 @@ isn't in the workspace is 404.
 | `DELETE /environments/{env}?confirm=` | | 204 for an ephemeral one; 200 `{environment, deleted_at, purge_at}` for a standard one, kept for the window; 202 `{request}` when its policy asks for approvals (409 `confirm_required`, naming what breaks, until `confirm` repeats the slug of a protected or referenced one) |
 | `GET /environments/{env}/deletion` | | `{environment, secrets, window_days, confirm, needs_request, approvals, breaks: {project?, environment, path, key?, via: "reference" \| "import" \| "service" \| "sandbox" \| "sync" \| "identity" \| "token", name?, id?}[]}` (`delete`; `name`: the service, sandbox, identity or token's, or a sync's `kind target`; an identity's or token's `name` and `id` only for a project admin) |
 | `POST /environments/{env}/recover` | | `{project, environment, recovered_at, rotated, rotation_failed: string[]}`: a deleted environment back within its window (`admin`; audited as `environment.recover`) |
-| `PUT /environments/{env}/policy` | `{protected, approvals?, approvers?, notify_url?, approval_ttl_days?, bypass?}` | `Environment` (`approval_ttl_days` 1–30; `bypass` people, `group:<id>` or `role:X`, at most 50. Both kept when absent, as `notify_url` is; `null` resets them: 7 days, the standing admins) |
+| `PUT /environments/{env}/policy` | `{protected, approvals?, approvers?, notify_url?, approval_ttl_days?, bypass?}` | `Environment` (`approval_ttl_days` 1–30; `bypass` people, `group:<id>` or `role:X`, at most 50. Both kept when absent, as `notify_url` is; `null` resets them: 7 days, the standing admins. A standing admin's signed-in session or the operator; any other token 403 `needs_session`) |
 | `GET /environments/{env}/folder-policies` | | `FolderPolicy[]` |
-| `PUT /environments/{env}/folder-policies?path=` | `{approvals?, approvers?, approval_ttl_days?}` | `FolderPolicy` (`admin`; `approval_ttl_days` 1–30, kept when absent, 7 for a new policy) |
-| `DELETE /environments/{env}/folder-policies?path=` | | 204; 404 when the folder has none (`admin`) |
+| `PUT /environments/{env}/folder-policies?path=` | `{approvals?, approvers?, approval_ttl_days?}` | `FolderPolicy` (`admin`: a standing admin's signed-in session or the operator, any other token 403 `needs_session`; `approval_ttl_days` 1–30, kept when absent, 7 for a new policy) |
+| `DELETE /environments/{env}/folder-policies?path=` | | 204; 404 when the folder has none (`admin`, as `PUT`) |
 | `GET /environments/{env}/folders?path=` | | `{path, folders: Folder[]}` |
 | `POST /environments/{env}/folders` | `{path}` | 201 `Folder` |
 | `DELETE /environments/{env}/folders?path=` | | `{change: Change \| null}` (other people's personal values under it go too, but `keys` counts only shared keys and the caller's own, and `change` is `null` when it deleted only others', as the change view shows it) |
@@ -8488,7 +8524,7 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/diff` | `{dotenv} \| {json}, path?` | `{added, changed, same, missing, references, linked}`: a local copy against the folder by fingerprint, names only (`reveal`, audited) |
 | `POST /environments/{env}/import` | `{dotenv \| json, path?, overwrite?, replace?, message?, request?, if_seq?}` (`json`'s array items may say `sensitive: true`: the key gets the tag) | 201 `Applied & {skipped}` or `{request, skipped}` |
 | `GET /environments/{env}/changes/{seq}?state=` | | `ChangeDetail` (a personal value's item only for its owner; 404 for a change that only wrote another person's; fingerprints only where the caller may reveal the key: `null` in an item, `""` in `state`) |
-| `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?, reason?}` (`reason` required with `bypass`, audited) | 201 `Applied` (shared keys and the caller's own personal values) |
+| `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` is a standing admin's from their signed-in session or the operator: an elevation 403, any other token 403 `needs_session`) | 201 `Applied` (shared keys and the caller's own personal values) |
 | `GET /compare?from=&to=&path=` | | `Compare` |
 | `POST /environments/{env}/promote?from=` | `{path?, keys?, message?, dry_run?}` | 201 `Applied`; with `dry_run`, 200 `PromotePlan` and nothing written |
 | `GET /environments/{env}/requests?state=&limit=&before=` | | `Request[]`, newest first (200 at most); with `limit` (1-200) or `before`: `{requests: Request[], next?}`, `next` the next page's `before` while more may follow (`state` filters in SQL, one of `Request.state`'s or a 400, folder reach after it: a page is read again, 10 times at most, until it's full) |
@@ -8496,7 +8532,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/requests/{id}` | | `Request` |
 | `GET /environments/{env}/requests/{id}/values?key=&path=` | | `RequestValue[]` (`reveal`; audited: the value now and the one proposed; `key`: that item alone, 404 when the request doesn't change it) |
 | `POST /environments/{env}/requests/{id}/review` | `{verdict: "approve"\|"reject", comment?}` | `Request` |
-| `POST /environments/{env}/requests/{id}/apply` | `{bypass?, reason?}` (`reason` required with `bypass`, audited) | `Request` |
+| `POST /environments/{env}/requests/{id}/apply` | `{bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` as rollback's) | `Request` |
 | `POST /environments/{env}/requests/{id}/close` | | `Request` |
 | `POST /environments/{env}/requests/{id}/reopen` | | `Request` (its author or an admin; 409 unless it's `rejected`: the rejects dropped, `open` or `approved`, its approvers mailed again) |
 | `GET /links` | | `LinkTarget[]` |
@@ -8620,8 +8656,8 @@ isn't in the workspace is 404.
 | `POST /cas` | `{name, domains, allow_ip?, max_days?, environments?, intermediate?}` | 201 `Ca` (`admin`): `{id, name, certificate, status, intermediate, csr?, ca_chain?, unconstrained, domains, allow_ip, max_days, environments?, created_at, created_by}` (`unconstrained`: installed without name constraints, `PUT …/chain`); an intermediate is `pending` with an empty `certificate` and its `csr` |
 | `PUT /cas/{id}/chain` | `{certificate, chain?, unconstrained?}` | `Ca`, now `active` with `ca_chain` (`admin`, audited); 400 for a certificate that isn't for the CA's key, isn't a CA's (`keyCertSign`, `cRLSign`), isn't valid now, doesn't chain to a self-signed root, or has no critical name constraints within the CA's domains (in it or below the root) without `unconstrained: true`; 409 for a root CA |
 | `DELETE /cas/{id}` | | 204; 409 while a key links to it (`admin`) |
-| `GET /cas/{id}/certificates` | | `CaCertificate[]`: `{serial, names, source, not_after, issued_at, issued_by, revoked_at?}`, what it signed that hasn't expired, newest first (`read`) |
-| `POST /cas/{id}/revoke` | `{serial}` | 204; 404 for a serial it didn't sign or that has expired (`write`, audited) |
+| `GET /cas/{id}/certificates` | | `CaCertificate[]`: `{serial, names, source, not_after, issued_at, issued_by, revoked_at?, reason?}`, what it signed that hasn't expired, newest first (`read`) |
+| `POST /cas/{id}/revoke` | `{serial, reason?: CaRevokeReason}` | 204; 404 for a serial it didn't sign or that has expired (`write`, audited; `reason` is on the CRL and OCSP) |
 | `GET /v1/secrets/crl/{id}` | | the CA's CRL, DER (`application/pkix-crl`) or `?format=pem`; no token |
 | `POST /v1/secrets/ocsp/{id}` | an OCSP request (DER) | an OCSP response (`application/ocsp-response`); no token |
 | `GET /v1/secrets/ocsp/{id}/{request}` | | the same, the request base64 and URL-encoded (RFC 6960 A.1); no token |
@@ -8653,8 +8689,8 @@ isn't in the workspace is 404.
 | `PATCH /transit/{name}` | `{min_decrypt_version}` | `TransitKey` (`admin`) |
 | `DELETE /transit/{name}?confirm=` | | 204; 400 unless `confirm` repeats the name (`admin`) |
 | `POST /transit/{name}/rotate` | `{key, vault_version?}` or nothing | `TransitKey` (`admin`; with `key`, `reveal` too); 409 for a Vault version it has, or a `key` into a key with a version roll made |
-| `POST /transit/{name}/encrypt` | `{plaintext, context?}` or `{items: […]}` | `{ciphertext}` or `{items: [{ciphertext}]}` (`write`) |
-| `POST /transit/{name}/rewrap` | `{ciphertext, context?}` or `{items: […]}` | `{ciphertext}` or `{items}` (`write`) |
+| `POST /transit/{name}/encrypt` | `{plaintext, context?}` or `{items: […]}` | `{ciphertext}` or `{items: [{ciphertext} \| {error}]}` (`write`); a batch answers per item (200), the single form's failure is a 400 |
+| `POST /transit/{name}/rewrap` | `{ciphertext, context?}` or `{items: […]}` | `{ciphertext}` or `{items}` (`write`; failures audited with their count) |
 | `POST /transit/{name}/decrypt` | `{ciphertext, context?}` or `{items: […]}` | `{plaintext}` or `{items}` (`reveal`, audited) |
 | `POST /transit/{name}/datakey` | `{context?}` | `{plaintext, ciphertext}` (`reveal`, audited) |
 | `POST /transit/{name}/sign` | `{input}` or `{items: […]}` | `{signature}` or `{items}` (`write`; Ed25519) |
@@ -8761,6 +8797,7 @@ type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "
 type SaasRotatorChange = { name?: string; credential?: string; credential_expires_at?: number | null };
 type PublicCert = { id: string; name: string; directory_url: string; domains: string[]; dns_provider: "cloudflare" | "route53" | "rfc2136"; aws_role?: string; rfc2136?: Rfc2136Target; eab_kid?: string; rotate_days?: number; status: "pending" | "issued" | "failing"; serial?: string; not_after?: number; issued_at?: number; renews_at?: number; renewals_asked: number /* in the last 7 days, of 3 */; renew_after?: number /* while the caps hold one asked for now */; last_error?: string; failed_at?: number; previous_serial?: string; revocations?: { serial: string; reason: RevokeReason; state: "revoked" | "pending" | "held"; asked_at: number; asked_by: string; revoked_at?: number; last_error?: string }[]; created_at: number; created_by: string };
 type RevokeReason = "unspecified" | "keyCompromise" | "affiliationChanged" | "superseded" | "cessationOfOperation";
+type CaRevokeReason = "keyCompromise" | "caCompromise" | "affiliationChanged" | "superseded" | "cessationOfOperation"; // POST …/cas/{id}/revoke; a listing's `reason` may also hold ACME's others
 type NewPublicCert = { name: string; directory_url: string; domains: string[]; dns_provider: "cloudflare" | "route53" | "rfc2136"; dns_credential?: string /* Route 53: ACCESS_KEY_ID:SECRET_ACCESS_KEY; RFC 2136: the TSIG secret, base64 */; aws_role?: string /* Route 53 instead of a key */; rfc2136?: Rfc2136Target /* RFC 2136 only */; eab_kid?: string; eab_hmac_key?: string /* base64url */; rotate_days?: number };
 type PublicCertChange = { name?: string; domains?: string[]; dns_credential?: string; aws_role?: string; rfc2136?: Rfc2136Target; rotate_days?: number | null /* null: the default */ };
 type Rfc2136Target = { server: string /* host:port, port 53 unless given */; zone: string; key_name: string; algorithm?: "hmac-sha256" | "hmac-sha512" /* default hmac-sha256 */ };

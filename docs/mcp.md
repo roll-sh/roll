@@ -89,10 +89,10 @@ events: 31 tools, ~5.3k tokens), `apps.deploy` (deploys, promotions, rollbacks, 
 restarts: 49, ~8.3k), `apps.configure` (services, environments, variables, domains, volumes,
 forms, links, runtime config: 39, ~9.5k) and `apps.project` (drains, notifications, alerts and
 silences, limits, the status page, the preview domain: 43, ~6.5k); secrets is `secrets.values` (keys, folders,
-environments, changes, change and value requests, promotion, imports: 49, ~9.3k),
+environments, changes, change and value requests, promotion, .env imports: 47, ~9.1k),
 `secrets.security` (audit, findings, leaks, reach, insights, shares, rotations, the backup
-schedule: 21, ~3.2k) and `secrets.integrations` (transit, leases, CAs, clouds, syncs and the other
-outside systems: 38, ~5.2k). The lookups every area needs (apps' overview, services and environments; secrets' project and
+schedule and folders' approval policies: 21, ~3.2k) and `secrets.integrations` (transit, leases, CAs, clouds, syncs, imports from
+and exports to other managers, and the other outside systems: 41, ~5.7k). The lookups every area needs (apps' overview, services and environments; secrets' project and
 environments) are in each. An area comes from its tool's route (`tools::apps_area`, `tools::secrets_area`), and a test
 fails on a route of theirs it doesn't place; `GET /v1/mcp/toolsets` answers each area's cost under `areas`. An
 unknown name is `400`, naming the toolsets and areas there are. The dashboard's connect
@@ -3552,6 +3552,7 @@ previews are listed once those products are on.
 | `secrets_get_request` | One change request: what it changes, reviews, whether approvals are met. | `GET /v1/secrets/projects/{project}/environments/{env}/requests/{id}` |
 | `secrets_apply_request` | Apply an approved change request (never with bypass). | `POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/apply` |
 | `secrets_close_request` | Withdraw a change request. | `POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/close` |
+| `secrets_reopen_request` | Ask the reviewers again after a reject (its author, or an admin): rejects dropped, approvals kept, approvers mailed again. | `POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/reopen` |
 | `secrets_propose` | Propose changes for another person to review and apply: the way to change a protected environment. The person who connected the agent can't approve what it proposes (it's theirs); an admin can apply it with bypass, audited. | `POST …/environments/{env}/requests` |
 | `secrets_transit_encrypt` | Encrypt with a project's encryption key (the key never leaves roll). | `POST /v1/secrets/projects/{project}/transit/{name}/encrypt` |
 | `secrets_transit_decrypt` | Decrypt a `roll:v<n>:` (or Vault's `vault:v<n>:`) ciphertext; reveal, audited. | `POST /v1/secrets/projects/{project}/transit/{name}/decrypt` |
