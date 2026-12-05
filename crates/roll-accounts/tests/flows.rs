@@ -2470,7 +2470,8 @@ async fn a_failed_offboarding_hook_is_retried_alone() {
     let (flaky, hook) = counting(&ada, 1, Duration::ZERO);
     env.accounts.on_offboarded("flaky", hook);
     let n = |c: &Arc<std::sync::atomic::AtomicUsize>| c.load(std::sync::atomic::Ordering::SeqCst);
-    let disabled = |on: bool| env.operator(Method::PATCH, &format!("/v1/accounts/users/{ada}"), json!({ "disabled": on }));
+    let path = format!("/v1/accounts/users/{ada}");
+    let disabled = |on: bool| env.operator(Method::PATCH, &path, json!({ "disabled": on }));
     assert_eq!(disabled(true).await.status, StatusCode::OK);
     assert_eq!((n(&ok), n(&flaky)), (1, 1));
     env.accounts.run_offboardings();
