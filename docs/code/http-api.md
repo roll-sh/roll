@@ -998,19 +998,23 @@ shows is a `machine` event. Times are milliseconds.
 ```
 GET    /v1/code/agents/{owner}/sandboxes → {sandboxes: [Sandbox] /* oldest first */, sizes: [Size & {hourly: SandboxPrice}]
        /* the first is the default; hourly: what an hour of it is charged now */, markup_percent /* roll's */,
-       max /* per owner */, backend: "agent37" | "docker" | "fargate" | null /* null: sandboxes are off */}
+       max /* per owner */, backend: "machines" | "agent37" | "docker" | "fargate" | null /* null: sandboxes are off */}
 POST   /v1/code/agents/{owner}/sandboxes {name?, size? /* a Size name */, env?: {NAME: "value"},
-       secrets?: {project /* id or name */, environment /* "development" or "staging:/api" */}}
+       secrets?: {project /* id or name */, environment /* "development" or "staging:/api" */},
+       project?: string /* a workspace project (prj_…) of the owner's own namespace: its namespace pays */}
        → 201 {sandbox: Sandbox /* status "creating" */, machine: Machine}
        env is passed to the sandbox only (e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY): sealed with ROLL_SECRET_KEY
        until the backend has it, then dropped; never returned. At most 32 names (uppercase, digits, _),
-       values one line of at most 4096 characters, 32 KiB in all; ROLL_*, AGENT37_*, HOME, USER, PATH,
+       values one line of at most 4096 characters, 32 KiB in all; ROLL_*, AGENT37_*, OPENCLAW_*, HOME, USER, PATH,
        SHELL and IS_SANDBOX are reserved. secrets adds a roll secrets environment's values under env (docs/secrets.md):
        the project must have one of the owner's repos on its canvas, the environment can't be protected, the
        caller must be able to reveal it in roll secrets (a session, a roll token's rules or the operator; never
        a code owner token), and its values follow env's rules. 400 bad name, size, env or secrets; 403 the
-       caller can't reveal secrets.environment (nothing is made); 422 at the owner's limit (deleting
-       ones count until gone) or without ROLL_SECRET_KEY on the server; 503 sandboxes are off.
+       caller can't reveal secrets.environment (nothing is made); 402 {error, code: "spend_cap_reached",
+       plan_limit: PlanLimit} the account that would pay (roll's machines) has reached its spend cap (nothing
+       is made); 422 at the owner's limit (deleting ones count until gone), without ROLL_SECRET_KEY on the
+       server, or a project that isn't of the owner's namespace (an org's owner on the org's projects, a
+       person's on their own); 503 sandboxes are off, or project without the workspace.
 POST   /v1/code/agents/{owner}/sandboxes/{id}/start → Sandbox   desired "running" (asleep ones too: a wake now);
        409 while it's being deleted
 POST   /v1/code/agents/{owner}/sandboxes/{id}/stop  → Sandbox   desired "stopped" (billed from then at its stopped
@@ -1037,11 +1041,20 @@ Sandbox = {id /* sbx_… */, name, machine /* mch_… */, backend, size: Size, h
            created_at, updated_at, last_active_at? /* its machine last did something; it sleeps a window after */,
            secrets_by? /* who copied secrets into its env: roll secrets' maker (usr_…, token:…, operator; an admin's session is the person) */,
            secrets_dropped? /* why the copied secrets were taken out: secrets_by may no longer reveal them */,
-           secrets_unset? /* the copied variables it last started without, as they don't resolve for secrets_by, and why (names only) */}
-SandboxInfo = {backend, size /* a Size name */, status /* as Sandbox.status */, hourly?: SandboxPrice,
+           secrets_unset? /* the copied variables it last started without, as they don't resolve for secrets_by, and why (names only) */,
+           project? /* the workspace project it was made for */,
+           account? /* roll's machines: the billing account its machine is in (org_…, usr_…, roll), as last made or moved */,
+           plan_limit?: PlanLimit /* the plan limit behind error, when it was one */}
+PlanLimit = {code: "limit_reached" | "rate_limited" /* 429s: tried again, no sooner than retry_after */
+                   | "size_not_allowed" | "account_suspended" /* 403s */ | "spend_cap_reached" /* 402 */,
+             limit?: "awake" | "machines" | "vm_memory_gb" | "creates_per_minute" | "creates_per_day" | "tiers"
+                     | "max_shared" | "max_vm" | "max_disk_gb" | "spend_cap",
+             account? /* whose plan: org_… or usr_… */, retry_after? /* seconds */}
+SandboxInfo = {backend, size /* a Size name */, tier /* as Size.tier */, status /* as Sandbox.status */, hourly?: SandboxPrice,
                stopped_reason? /* as Sandbox.stopped_reason */}   (Machine.sandbox)
-Size = {name /* "standard" */, cpu, memory_gb, disk_gb}
-SandboxPrice = {markup_percent /* roll's, on the provider's cost */,
+Size = {name /* "standard" */, cpu, memory_gb, disk_gb, tier: "shared" | "vm" /* vm: a microVM with its own kernel (Docker
+        runs natively), on the machines backend only; "shared" when a client reads one from before tiers */}
+SandboxPrice = {markup_percent /* roll's, on the provider's cost (0 on the machines backend: roll billing's list price is the price) */,
                 running: {cost_usd /* what the provider charges roll an hour */, price_usd /* cost + markup */},
                 stopped: {cost_usd, price_usd} /* stopped or asleep: the provider's charge for its disk, or 0 */}
                /* dollars to the micro-dollar; unset for one look after an upgrade from roll's own prices */

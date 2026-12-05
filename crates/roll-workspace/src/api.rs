@@ -111,6 +111,7 @@ pub fn router(ws: Arc<Workspace>) -> Router {
         .route("/v1/orgs/{org}/members/{user}", patch(set_org_role).delete(remove_org_member))
         .route("/v1/orgs/{org}/invites", get(org_invites).post(org_invite))
         .route("/v1/orgs/{org}/invites/{invite}", delete(revoke_org_invite))
+        .route("/v1/orgs/{org}/invites/{invite}/resend", post(resend_org_invite))
         .route("/v1/org-invites", get(my_org_invites))
         .route("/v1/org-invites/{invite}/accept", post(accept_org_invite))
         .route("/v1/org-invites/{invite}/decline", post(decline_org_invite))
@@ -203,14 +204,23 @@ async fn create(State(ws): S, me: Caller, b: Bytes) -> crate::Result<Response> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TransferBody {
-    org: String,
+    #[serde(default)]
+    org: Option<String>,
+    #[serde(default)]
+    to: Option<String>,
 }
 
-/// `{org}`: the project moves into the org's namespace (docs/orgs.md, "Transfer").
+/// `{org}`: the project moves into the org's namespace; `{"to": "me"}`: out of its org, to the
+/// person asking (docs/orgs.md, "Transfer").
 async fn transfer(State(ws): S, me: Caller, Path(id): Path<String>, b: Bytes) -> crate::Result<Response> {
-    let TransferBody { org } = body(&b)?;
+    let TransferBody { org, to } = body(&b)?;
     let actor = me.actor();
-    Ok(Json(blocking(ws, move |ws| ws.transfer_project(&actor, &id, &org)).await?).into_response())
+    let p = match (org, to.as_deref()) {
+        (Some(org), None) => blocking(ws, move |ws| ws.transfer_project(&actor, &id, &org)).await?,
+        (None, Some("me")) => blocking(ws, move |ws| ws.transfer_project_out(&actor, &id)).await?,
+        _ => return Err(Error::BadRequest(r#"a transfer names an org ({"org"}) or moves out of one ({"to": "me"})"#.into())),
+    };
+    Ok(Json(p).into_response())
 }
 
 async fn get_one(State(ws): S, me: Caller, Path(id): Path<String>) -> crate::Result<Response> {
@@ -581,6 +591,15 @@ async fn org_invite(State(ws): S, me: Caller, Path(org): Path<String>, b: Bytes)
     let OrgInviteBody { handle, email, role } = body(&b)?;
     let actor = me.actor();
     let (invite, url) = blocking(ws, move |ws| ws.org_invite(&actor, &org, handle.as_deref(), email.as_deref(), &role)).await?;
+    let mut v = serde_json::to_value(invite).expect("JSON");
+    v["url"] = json!(url);
+    Ok((StatusCode::CREATED, Json(v)).into_response())
+}
+
+/// A fresh link for a pending invite (the old one stops working), mailed again.
+async fn resend_org_invite(State(ws): S, me: Caller, Path((org, invite)): Path<(String, String)>) -> crate::Result<Response> {
+    let actor = me.actor();
+    let (invite, url) = blocking(ws, move |ws| ws.resend_org_invite(&actor, &org, &invite)).await?;
     let mut v = serde_json::to_value(invite).expect("JSON");
     v["url"] = json!(url);
     Ok((StatusCode::CREATED, Json(v)).into_response())

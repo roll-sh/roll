@@ -1,0 +1,216 @@
+/**
+ * Client for rolld's billing (`crates/roll-billing/src/api.rs`, docs/billing.md, "API"): a monthly
+ * plan per org whose price comes back as included usage across every product, pay as you go at
+ * list price above it, up to a spend cap. A person's own namespace is their personal org
+ * (`/v1/billing/me`). Change both together.
+ *
+ * Amounts are decimal strings in dollars with nine places (`"20.000000000"`), exact to the
+ * nano-dollar: format them for display, never add them as floats. Without Stripe on this roll
+ * every route answers 503 `billing_off`.
+ */
+
+import { call } from "./roll-api";
+
+export const PLAN_IDS = ["free", "pro", "team", "scale", "enterprise"] as const;
+/** The default plans; an operator's own roll may name others (`ROLL_BILLING_PLANS`). */
+export type PlanId = (typeof PLAN_IDS)[number] | (string & {});
+
+/** The paid plans a person buys through Stripe Checkout. */
+export const CHECKOUT_PLANS = ["pro", "team", "scale"] as const;
+export type CheckoutPlan = (typeof CHECKOUT_PLANS)[number];
+
+/** Dollars, nine decimal places: `"23.100000000"`. */
+export type Usd = string;
+
+/** A month, `YYYY-MM` (UTC), or `current` / `last`. */
+export type Period = string;
+
+/** The largest machine of a tier. */
+export interface MaxSize {
+  vcpus: number;
+  memory_gb: number;
+}
+
+/** An account's limits on roll's machines (unset: unlimited). */
+export interface Quotas {
+  awake?: number;
+  machines?: number;
+  /** Memory of awake VMs, in GB. */
+  vm_memory_gb?: number;
+  tiers?: ("shared" | "vm")[];
+  max_shared?: MaxSize;
+  max_vm?: MaxSize;
+  max_disk_gb?: number;
+  creates_per_minute?: number;
+  creates_per_day?: number;
+  /** Idle machines sleep after this long (free: 300). */
+  idle_sleep_secs?: number;
+}
+
+/** What the spend cap is when the account sets none. */
+export type CapDefault =
+  /** Overage up to twice the plan's price. */
+  | "twice_price"
+  /** No overage: it stops at its included usage (free). */
+  | "included"
+  /** None unless set (enterprise). */
+  | "none";
+
+export interface Plan {
+  id: PlanId;
+  name: string;
+  price_usd: Usd;
+  included_usd: Usd;
+  cap: CapDefault;
+  /** Bought through Checkout; the rest are the operator's to set. */
+  checkout: boolean;
+  quotas: Quotas;
+}
+
+export interface TierRates {
+  vcpu_usd: Usd;
+  memory_gb_usd: Usd;
+  disk_gb_usd: Usd;
+}
+
+/** `GET /v1/billing/plans`: public. */
+export interface PlansAndPrices {
+  plans: Plan[];
+  machines: {
+    per: string;
+    shared: TierRates;
+    vm: TierRates;
+    /** On vCPU and memory, by the machine's memory. */
+    premium: { up_to_memory_gb: number; factor: string }[];
+    minimum_per_start_minutes: number;
+    minimum_from_memory_gb: number;
+  };
+}
+
+/** Where an account stands this month: what an org's members read. */
+export interface BillingSummary {
+  /** `org_…`, or `usr_…` for a person's own. */
+  account: string;
+  kind: "org" | "person" | "other";
+  plan: PlanId;
+  plan_name: string;
+  price_usd: Usd;
+  included_usd: Usd;
+  period: string;
+  usage_usd: Usd;
+  included_applied_usd: Usd;
+  /** Never past the cap. */
+  overage_usd: Usd;
+  /** Overage allowed past the included usage; `null`: no cap (enterprise). Free's is `"0…"`. */
+  cap_usd: Usd | null;
+  /** The plan's default cap, not one the account set. */
+  cap_default: boolean;
+  /** At the cap: machines suspended, other paid usage answers 402 `spend_cap_reached`. */
+  capped: boolean;
+  /** A Stripe subscription: change plan in the portal, not Checkout. */
+  subscribed: boolean;
+  past_due_since: number | null;
+  /** Past due for over 7 days: held to free's limits until paid. */
+  on_free_limits: boolean;
+  /** VMs of 64 GB and up allowed (a paid invoice, or the operator's approval). */
+  big_vms: boolean;
+  /** The operator set its price, included usage or quotas. */
+  custom: boolean;
+}
+
+export interface StatementLine {
+  /** `machines`, … */
+  product: string;
+  resource: string;
+  description: string;
+  quantity: number;
+  unit: string;
+  amount_usd: Usd;
+}
+
+/** A month's statement, exact to the nano-dollar. */
+export interface Statement {
+  account: string;
+  period: string;
+  plan: PlanId;
+  /** `settled`: frozen an hour after the month ended, its overage invoiced. */
+  state: "open" | "settled";
+  lines: StatementLine[];
+  usage_usd: Usd;
+  price_usd: Usd;
+  included_usd: Usd;
+  included_applied_usd: Usd;
+  overage_usd: Usd;
+  cap_usd: Usd | null;
+  capped: boolean;
+  /** The overage charged, in whole cents (free: never). */
+  overage_due_usd: Usd;
+  total_due_usd: Usd;
+  invoice: { state: "pending" | "sent" | "manual"; stripe_item: string | null } | null;
+}
+
+/** An account in the operator's list. */
+export interface BillingAccount {
+  account: string;
+  kind: "org" | "person" | "other";
+  plan: PlanId;
+  subscribed: boolean;
+  past_due_since: number | null;
+  suspended: boolean;
+}
+
+/** The operator's terms for an account: fields given change, `null` goes back to the plan's. */
+export interface AccountTerms {
+  plan?: PlanId;
+  price_usd?: Usd | number | null;
+  included_usd?: Usd | number | null;
+  quotas?: Quotas | null;
+  cap_usd?: Usd | number | null;
+  big_vms?: boolean;
+}
+
+/** Whose billing: an org (name or `org_…`), or the signed-in person's own (`"me"`). */
+export type BillingOwner = { org: string } | "me";
+
+const base = (o: BillingOwner) => (o === "me" ? "/v1/billing/me" : `/v1/orgs/${encodeURIComponent(o.org)}/billing`);
+
+/** The page Checkout and the portal come back to. */
+export const billingPage = (o: BillingOwner) => (o === "me" ? "/app/settings/billing" : `/app/orgs/${encodeURIComponent(o.org)}/billing`);
+
+export const billingApi = {
+  /** Plans, their quotas and machines' list prices. */
+  plans: () => call<PlansAndPrices>("GET", "/v1/billing/plans"),
+  /** Any member of the org (a person: their own). */
+  summary: (o: BillingOwner) => call<BillingSummary>("GET", base(o)),
+  /** An org's owners and admins. */
+  statement: (o: BillingOwner, period: Period = "current") => call<Statement>("GET", `${base(o)}/statements/${encodeURIComponent(period)}`),
+  /** An amount, or `null` for the plan's default (twice its price). 409 on free: it has none. */
+  setCap: (o: BillingOwner, cap_usd: Usd | number | null) => call<BillingSummary>("PUT", `${base(o)}/cap`, { cap_usd }),
+  /**
+   * Stripe Checkout for a paid plan: go to `url`. A signed-in session's only; 409 when the account
+   * already has a subscription (change it in the portal) or the plan has no Stripe price here.
+   */
+  checkout: (o: BillingOwner, plan: CheckoutPlan) => call<{ url: string }>("POST", `${base(o)}/checkout`, { plan }),
+  /** Stripe's billing portal: payment methods, invoices, plan changes. A signed-in session's only. */
+  portal: (o: BillingOwner) => call<{ url: string }>("POST", `${base(o)}/portal`),
+  /** The operator's. */
+  accounts: () => call<BillingAccount[]>("GET", "/v1/billing/accounts"),
+  account: (account: string) => call<BillingSummary>("GET", `/v1/billing/accounts/${encodeURIComponent(account)}`),
+  setTerms: (account: string, terms: AccountTerms) => call<BillingSummary>("PATCH", `/v1/billing/accounts/${encodeURIComponent(account)}`, terms),
+  accountStatement: (account: string, period: Period = "current") =>
+    call<Statement>("GET", `/v1/billing/accounts/${encodeURIComponent(account)}/statements/${encodeURIComponent(period)}`),
+};
+
+/**
+ * `"23.105000000"` as `$23.11`: rounded half up to the cent for reading (statements keep every
+ * digit), without going through a float.
+ */
+export function formatUsd(amount: Usd | null | undefined): string {
+  if (amount == null) return "—";
+  const [whole = "0", frac = ""] = amount.split(".");
+  const nanos = BigInt(whole) * 1_000_000_000n + BigInt(frac.padEnd(9, "0").slice(0, 9) || "0");
+  const cents = (nanos + 5_000_000n) / 10_000_000n;
+  const dollars = cents / 100n;
+  const rest = (cents % 100n).toString().padStart(2, "0");
+  return `$${dollars.toLocaleString("en-US")}.${rest}`;
+}

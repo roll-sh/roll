@@ -973,6 +973,10 @@ static TOOLS: &[Tool] = &[
     t("workspace_list_orgs", "List orgs", "The orgs the caller is in: name, display name, their role (member, admin, owner), the base repo permission and base project role members get, and the member count.", "workspace", "GET", "/v1/orgs", &[]),
     t("workspace_get_org", "Get an org", "One org by name or id (org_…): its settings and the caller's role in it.", "workspace", "GET", "/v1/orgs/{org}", &[ORG]),
     t("workspace_list_org_members", "List an org's members", "Who is in an org: handle, role (member, admin, owner), who added them and when.", "workspace", "GET", "/v1/orgs/{org}/members", &[ORG]),
+    // An org's billing (docs/billing.md): reading it is a tool; the spend cap is money and Checkout
+    // and the portal answer a Stripe link, so they're a person's calls.
+    t("workspace_get_org_billing", "Get an org's billing", "Where an org's billing stands this month: its plan, price, included usage, usage so far at list prices, overage past the included amount, the spend cap and whether it's reached, and whether it's past due. Amounts are US dollars as decimal strings with nine places.", "workspace", "GET", "/v1/orgs/{org}/billing", &[ORG]),
+    t("workspace_get_org_statement", "Get an org's statement", "An org's statement for a month: a line per product, resource and kind of use at list prices (exact to the nano-dollar), the included usage applied, the overage, what's due in whole cents, and its Stripe invoice item once the month is settled. Its owners' and admins'.", "workspace", "GET", "/v1/orgs/{org}/billing/statements/{period}", &[ORG, req("period", "The month, YYYY-MM, or current or last")]),
     // ── Postgres ──
     t("postgres_list_projects", "List Postgres projects", "Postgres projects with their branches and endpoints.", "postgres", "GET", "/v1/projects", &[]),
     t("postgres_get_project", "Get a Postgres project", "A Postgres project with its branches and endpoints (connection strings need reveal).", "postgres", "GET", "/v1/projects/{project}", &[PROJECT]),

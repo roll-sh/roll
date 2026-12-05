@@ -5,6 +5,8 @@ import { remoteHost } from "@/lib/hosts";
 import { managesOrg, orgsApi, type Org } from "@/lib/orgs-api";
 import { auditLabel, canManageRepo } from "@/lib/queue";
 import { Picker } from "../agents/ui/picker";
+import { Select } from "../agents/ui/select";
+import { Monogram } from "../repo/avatar";
 import { ago, btn, Confirm, Connecting, input, SaveBar } from "../ui";
 import { ReviewSettingsPanel } from "./review-settings";
 import { LearningsPanel, ReviewerPanel } from "./reviewer-settings";
@@ -428,13 +430,13 @@ function TransferSheet({ repo, busy, run, onMoved }: { repo: Repo; busy: string 
         ) : (
           <div className="flex flex-wrap items-center gap-2">
             <p className="w-full text-[12.5px] leading-relaxed text-muted">Move it into an organisation you own or administer. Links to its old address keep working.</p>
-            <select aria-label="Move to" value={target} onChange={(e) => setTo(e.target.value)} className={`${input} h-8 min-w-0 flex-1 py-0`}>
-              {orgs.map((o) => (
-                <option key={o.id} value={o.name}>
-                  {o.display_name && o.display_name !== o.name ? `${o.name} · ${o.display_name}` : o.name}
-                </option>
-              ))}
-            </select>
+            <Select
+              label="Move to"
+              value={target}
+              onChange={setTo}
+              options={orgs.map((o) => ({ value: o.name, label: o.name, hint: o.display_name && o.display_name !== o.name ? o.display_name : undefined, icon: <Monogram name={o.name} size={16} org /> }))}
+              className="h-8 min-w-0 flex-1"
+            />
             <button type="button" onClick={() => setConfirming(true)} className={`${btn} shrink-0`}>
               Transfer
             </button>

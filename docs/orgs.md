@@ -163,6 +163,10 @@ before the org is written; if the workspace write fails, the code owner is remov
    for an email) and that the inviter may still give the role.
 3. A failed accept answers the same 404 whatever the reason, so an invite can't be used to learn
    who has an account.
+4. **Resending**: `POST /v1/orgs/{org}/invites/{invite}/resend`, by an admin who could give its
+   role. In one write the old invite is revoked (`org.invite_revoke`, why `resent`) and a new one
+   made for the same person and role with a fresh link and 7 days (`org.invite`); the new link is
+   in the answer and mailed as an invite is. The old link no longer accepts.
 
 ### Change a role, remove, leave
 
@@ -185,6 +189,12 @@ reach, exactly as a group change does (`group.lost`).
   the project's admin **and** the org's admin. Its name must be free in the org's namespace, and
   the org mustn't have any of its resources on another of its canvases (409 naming it). Members and
   homes stay; the namespace changes in one write.
+- **A project out of an org**: `POST /v1/workspace/projects/{id}/transfer {"to": "me"}`, by an
+  owner or admin of the org who is the project's admin, to their own namespace, with the same
+  checks as moving in (the name free in theirs, none of its resources on another of their
+  canvases). In one write they become its owner member, the namespace changes, and every other org
+  member who reached it only through the org gets `org.lost` for it (their confined tokens and
+  leases end, as a removal does). Its other members stay.
 - **A repo into an org** (or any owner): `POST /v1/code/repos/{owner}/{repo}/transfer {owner}`, by
   someone who manages the repo and manages the target owner. Its name must be free there. The old
   `owner/name` redirects (301 at the API, 308 on the web) to the new one, as a rename does.
@@ -204,7 +214,7 @@ owner (with its tokens) go with it, and its name is free again.
 
 ## The billing seam
 
-Billing isn't built. What it will key on:
+Billing is docs/billing.md (`crates/roll-billing`). What it keys on:
 
 - **An account** is `(kind, id)`: `("org", "org_…")` for an org, `("person", "usr_…")` for a
   person's own namespace, their "personal org". The operator's namespace is roll's own.
@@ -212,8 +222,8 @@ Billing isn't built. What it will key on:
   (`Namespace::Person`, `Namespace::Org`, `Namespace::Operator`), and `Org::kind` says `org`.
 - A repo's account is its roll code owner's: kind `org` maps to the org that has that
   `code_owner`, kind `user` to the person whose `code_owner` it is.
-- roll code's per-owner billing (`/v1/code/owners/{owner}/billing`) stays as it is; a billing crate
-  will move it onto the account.
+- roll code's per-owner billing (`/v1/code/owners/{owner}/billing`) stays as it is; roll-billing
+  will move it onto the account (docs/billing.md, "Products that plug in next").
 
 ## API
 
@@ -242,11 +252,13 @@ OrgInvite = {id /* oin_… */, org, org_name, handle: string | null, email: stri
 | `GET /v1/orgs/{org}/invites` | `admin` | `OrgInvite[]` |
 | `POST /v1/orgs/{org}/invites {handle | email, role}` | `admin` | 201 `OrgInvite & {url}` |
 | `DELETE /v1/orgs/{org}/invites/{invite}` | `admin` | 204 |
+| `POST /v1/orgs/{org}/invites/{invite}/resend` | `admin` | 201 `OrgInvite & {url}`: a fresh link, the old one revoked; 403 past your role |
 | `GET /v1/org-invites` | a person's session only | `OrgInvite[]` for them |
 | `POST /v1/org-invites/{invite}/accept` | a person's session only | `OrgMember` |
 | `POST /v1/org-invites/{invite}/decline` | a person's session only | 204 |
 | `POST /v1/workspace/projects {name, …, org?}` | a person's own | 201 `Project` in the org's namespace (org admin) |
 | `POST /v1/workspace/projects/{id}/transfer {org}` | workspace `admin` on the project | `Project` (org admin too) |
+| `POST /v1/workspace/projects/{id}/transfer {"to": "me"}` | workspace `admin` on the project | `Project` in the caller's namespace (org admin too; a person only) |
 | `POST /v1/code/repos/{owner}/{repo}/transfer {owner}` | code `admin` on the repo | `Repo` (manages the target too) |
 
 A project's `owner` is `org_…` for an org's. `GET /v1/workspace/projects` lists the org's projects
@@ -292,15 +304,14 @@ roll code keeps an owner's old names in `owner_redirects(name_lower, owner_id)`.
 - **Teams**: groups of an org's members with roles on its repos and projects (members-v1-1.md's
   groups are the model).
 - **SSO and SCIM for an org**: roll accounts' SSO connections are server-wide today.
-- **Billing**: the seam above; plans, seats and invoices are a billing crate's.
+- **Billing**: plans and invoices are docs/billing.md; seats aren't planned.
 - **Outside collaborators** on one repo, and members' per-repo permissions.
 - A base permission lowered doesn't end secrets leases at once (a removal does, through `org.lost`);
   the next request already sees the lower role.
-- Transferring a project **out** of an org, or into a person's namespace.
 - A person's own `rlc_` code tokens don't carry their orgs; their roll tokens do.
 - Deleting an org leaves its code owner's review apps, host connections and billing rows; it
   refuses while repos remain, so those are empty in practice.
-- Resending an invite is revoking it and inviting again (a fresh link); there's no resend route.
+- The CLI has no `resend` or move-out command yet; the API and the dashboard do both.
 
 ## In the dashboard
 
@@ -317,4 +328,8 @@ roll code keeps an owner's old names in `owner_redirects(name_lower, owner_id)`.
 - **The context switcher** atop the app's sidebar (`lib/org-scope.ts`): you or one of your orgs,
   scoping the sidebar's and Home's projects and Code's repositories; remembered per browser.
 - **Owner pickers**: New project and New repository offer you and the orgs you own or administer;
-  a repo's settings (Transfer) and a project's settings (Move to an organisation) move one in.
+  a repo's settings (Transfer) and a project's settings (Move to an organisation) move one in, and
+  an org's project's settings move it out to the owner or admin who takes it ("Move to me"). The
+  pickers and role menus are the dashboard's own select (`components/agents/ui/select.tsx`).
+- **Billing**: the org's settings link its billing page, `/app/orgs/<org>/billing` (docs/billing.md,
+  "The dashboard").

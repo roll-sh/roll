@@ -1,0 +1,169 @@
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { MarkStateProvider } from "@/components/mark-state";
+import type { BillingSummary, Plan, PlansAndPrices, Statement } from "@/lib/billing-api";
+import type { Org, OrgRole } from "@/lib/orgs-api";
+import { BillingPage, leave } from "./billing-page";
+
+const { billing, orgs } = vi.hoisted(() => ({
+  billing: { plans: vi.fn(), summary: vi.fn(), statement: vi.fn(), setCap: vi.fn(), checkout: vi.fn(), portal: vi.fn() },
+  orgs: { get: vi.fn() },
+}));
+vi.mock("@/lib/billing-api", async (orig) => ({ ...(await orig()), billingApi: billing }));
+vi.mock("@/lib/orgs-api", async (orig) => ({ ...(await orig()), orgsApi: orgs }));
+vi.mock("@/lib/accounts-session", async (orig) => ({
+  ...(await orig()),
+  useSession: () => ({ status: "signed_in", user: { id: "usr_grace", handle: "grace" } }),
+}));
+
+const plan = (id: string, name: string, price: string, included: string, checkout = true): Plan => ({
+  id,
+  name,
+  price_usd: price,
+  included_usd: included,
+  cap: id === "free" ? "included" : id === "enterprise" ? "none" : "twice_price",
+  checkout,
+  quotas: { awake: 2, machines: 10 },
+});
+const plans: PlansAndPrices = {
+  plans: [
+    plan("free", "Free", "0.000000000", "5.000000000", false),
+    plan("pro", "Pro", "20.000000000", "20.000000000"),
+    plan("team", "Team", "100.000000000", "100.000000000"),
+    plan("scale", "Scale", "500.000000000", "500.000000000"),
+    plan("enterprise", "Enterprise", "0.000000000", "0.000000000", false),
+  ],
+  machines: {
+    per: "second",
+    shared: { vcpu_usd: "0", memory_gb_usd: "0", disk_gb_usd: "0" },
+    vm: { vcpu_usd: "0", memory_gb_usd: "0", disk_gb_usd: "0" },
+    premium: [],
+    minimum_per_start_minutes: 1,
+    minimum_from_memory_gb: 1,
+  },
+};
+const summary = (p: "free" | "team", over: Partial<BillingSummary> = {}): BillingSummary => ({
+  account: "org_1",
+  kind: "org",
+  plan: p,
+  plan_name: p === "free" ? "Free" : "Team",
+  price_usd: p === "free" ? "0.000000000" : "100.000000000",
+  included_usd: p === "free" ? "5.000000000" : "100.000000000",
+  period: "2026-12",
+  usage_usd: "42.123456789",
+  included_applied_usd: "42.123456789",
+  overage_usd: "0.000000000",
+  cap_usd: p === "free" ? "0.000000000" : "200.000000000",
+  cap_default: true,
+  capped: false,
+  subscribed: p !== "free",
+  past_due_since: null,
+  on_free_limits: false,
+  big_vms: false,
+  custom: false,
+  ...over,
+});
+const org = (role: OrgRole): Org => ({
+  id: "org_1",
+  name: "rollhq",
+  display_name: "roll HQ",
+  kind: "org",
+  base_repo_permission: "read",
+  base_project_role: "viewer",
+  created_by: "usr_ada",
+  created_at: 0,
+  role,
+  members: 3,
+});
+const november: Statement = {
+  account: "org_1",
+  period: "2026-11",
+  plan: "team",
+  state: "settled",
+  lines: [
+    { product: "machines", resource: "mch_web", description: "shared-1x, 512 MB", quantity: 2_592_000, unit: "second", amount_usd: "96.330000001" },
+    { product: "machines", resource: "mch_db", description: "vm-2x, 4 GB", quantity: 1_296_000, unit: "second", amount_usd: "31.001234567" },
+  ],
+  usage_usd: "127.331234568",
+  price_usd: "100.000000000",
+  included_usd: "100.000000000",
+  included_applied_usd: "100.000000000",
+  overage_usd: "27.331234568",
+  cap_usd: "200.000000000",
+  capped: false,
+  overage_due_usd: "27.330000000",
+  total_due_usd: "127.330000000",
+  invoice: { state: "sent", stripe_item: "ii_1" },
+};
+const empty = (period: string): Statement => ({ ...november, period, state: "open", lines: [], usage_usd: "0", overage_usd: "0", overage_due_usd: "0", total_due_usd: "0" });
+
+const show = () =>
+  render(
+    <MarkStateProvider>
+      <BillingPage owner={{ org: "rollhq" }} />
+    </MarkStateProvider>,
+  );
+
+describe("an org's billing page", () => {
+  beforeEach(() => {
+    [...Object.values(billing), ...Object.values(orgs)].forEach((f) => f.mockReset());
+    billing.plans.mockResolvedValue(plans);
+    billing.statement.mockImplementation(async (_o: unknown, p: string) => (p === "2026-11" ? november : empty(p)));
+  });
+
+  it("sends an admin on free to Checkout for the plan they choose", async () => {
+    orgs.get.mockResolvedValue(org("admin"));
+    billing.summary.mockResolvedValue(summary("free"));
+    billing.checkout.mockResolvedValue({ url: "http://127.0.0.1:12111/checkout/cs_1" });
+    const to = vi.spyOn(leave, "to").mockImplementation(() => {});
+
+    show();
+    await userEvent.click(await screen.findByRole("button", { name: "Choose Team" }));
+    await vi.waitFor(() => expect(to).toHaveBeenCalledWith("http://127.0.0.1:12111/checkout/cs_1"));
+    expect(billing.checkout).toHaveBeenCalledWith({ org: "rollhq" }, "team");
+    to.mockRestore();
+  });
+
+  it("lets an admin change the cap, and shows a member the cap without the editor", async () => {
+    orgs.get.mockResolvedValue(org("admin"));
+    billing.summary.mockResolvedValue(summary("team"));
+    billing.setCap.mockResolvedValue(summary("team", { cap_usd: "250.000000000", cap_default: false }));
+    const admin = show();
+    await userEvent.click(await screen.findByRole("button", { name: "Change the cap" }));
+    const field = screen.getByRole("textbox", { name: "Spend cap in dollars" });
+    await userEvent.clear(field);
+    await userEvent.type(field, "250");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await vi.waitFor(() => expect(billing.setCap).toHaveBeenCalledWith({ org: "rollhq" }, "250"));
+    admin.unmount();
+
+    billing.statement.mockClear();
+    orgs.get.mockResolvedValue(org("member"));
+    show();
+    expect(await screen.findByText("Owners and admins change the cap.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Change the cap" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Choose / })).toBeNull();
+    // A member reads the summary only: statements are the admins' (the API's 403).
+    expect(billing.statement).not.toHaveBeenCalled();
+  });
+
+  it("opens a past month to the API's lines and totals, to the cent", async () => {
+    orgs.get.mockResolvedValue(org("owner"));
+    billing.summary.mockResolvedValue(summary("team"));
+    show();
+    await userEvent.click(await screen.findByRole("button", { name: /November 2026/ }));
+    expect(await screen.findByText("mch_web")).toBeInTheDocument();
+    expect(screen.getByText("mch_db")).toBeInTheDocument();
+    const total = (label: string) => document.querySelector(`[data-total="${label}"]`) as HTMLElement;
+    // Each figure is the API's own amount (in its title) shown rounded to the cent, never re-added.
+    expect(total("Usage")).toHaveAttribute("title", "$127.331234568");
+    expect(total("Usage")).toHaveTextContent("$127.33");
+    expect(total("Included usage")).toHaveTextContent("−$100.00");
+    expect(total("Overage")).toHaveAttribute("title", "$27.331234568");
+    expect(total("Overage due")).toHaveTextContent("$27.33");
+    expect(total("Plan (team)")).toHaveTextContent("$100.00");
+    expect(total("Total due")).toHaveAttribute("title", "$127.330000000");
+    expect(total("Total due")).toHaveTextContent("$127.33");
+  });
+});

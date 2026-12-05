@@ -8,6 +8,9 @@ import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
 import { projectInScope, useOrgs } from "@/lib/org-scope";
+import { formatUsd, type BillingSummary } from "@/lib/billing-api";
+import { useContextBilling } from "@/lib/billing-summary";
+import { monthName, monthView, ratio, usdOf } from "@/lib/billing-view";
 import { OrgSwitcher } from "./org-switcher";
 import { Skeleton } from "../loading";
 import { MarkLogo } from "../mark-state";
@@ -32,7 +35,10 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
   const pathname = useLocation({ select: (l) => l.pathname });
   const { open: agentsOpen } = useAgentsSurface();
   const month = monthOf(new Date());
-  const all = ws.projects.flatMap((p) => p.resources);
+  const { scope } = useOrgs();
+  // The context's month: billing's own figures, else the workspace's estimate of its projects.
+  const billing = useContextBilling();
+  const all = ws.projects.filter((p) => projectInScope(p, scope)).flatMap((p) => p.resources);
   const total = spendOf(ws, all);
 
   return (
@@ -64,31 +70,74 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
       <Projects pathname={pathname} covered={agentsOpen} />
       <SidebarAgents />
 
-      <Link
-        href="/app#usage"
-        // Two lines: the month's spend and where it's heading, then how far through the month (the rest is on Home).
-        title={`Day ${month.elapsed} of ${month.days} · on track for ≈ ${usd(projectMonth(total.usd, month))} by ${month.end}`}
-        className="mt-auto block rounded-[10px] border border-line bg-sheet px-2.5 py-2 inset-shadow-highlight transition-colors hover:border-line-2"
-      >
-        <div className="flex h-[18px] items-center justify-between gap-2 text-[11px] text-muted">
-          <span>{month.label}</span>
-          {ws.status === "ready" ? (
-            <span className="font-mono tabular-nums">
-              <b className="text-[12.5px] font-semibold tracking-[-0.03em] text-fg">{usd(total.usd)}</b>
-              <span className="text-subtle"> · ≈ {usd(projectMonth(total.usd, month))}</span>
-            </span>
-          ) : ws.status === "loading" ? (
-            <Skeleton className="h-2.5 w-20" />
-          ) : (
-            <span className="font-mono text-subtle">—</span>
-          )}
-        </div>
-        <MonthMeter elapsed={month.elapsed} days={month.days} />
-      </Link>
+      {billing.status === "ready" ? (
+        <BilledMonth summary={billing.summary} href={billing.href} />
+      ) : (
+        <Link
+          href="/app#usage"
+          // Two lines: the month's spend and where it's heading, then how far through the month (the rest is on Home).
+          title={`Day ${month.elapsed} of ${month.days} · on track for ≈ ${usd(projectMonth(total.usd, month))} by ${month.end}`}
+          className={MONTH_CARD}
+        >
+          <div className="flex h-[18px] items-center justify-between gap-2 text-[11px] text-muted">
+            <span>{month.label}</span>
+            {ws.status === "ready" && billing.status !== "loading" ? (
+              <span className="font-mono tabular-nums">
+                <b className="text-[12.5px] font-semibold tracking-[-0.03em] text-fg">{usd(total.usd)}</b>
+                <span className="text-subtle"> · ≈ {usd(projectMonth(total.usd, month))}</span>
+              </span>
+            ) : ws.status === "loading" || billing.status === "loading" ? (
+              <Skeleton className="h-2.5 w-20" />
+            ) : (
+              <span className="font-mono text-subtle">—</span>
+            )}
+          </div>
+          <MonthMeter elapsed={month.elapsed} days={month.days} />
+        </Link>
+      )}
       <ElevationOfferNote />
       <ActiveElevations />
       <AccountMenu />
     </div>
+  );
+}
+
+const MONTH_CARD = "mt-auto block rounded-[10px] border border-line bg-sheet px-2.5 py-2 inset-shadow-highlight transition-colors hover:border-line-2";
+
+/**
+ * The context's month as billing has it (docs/billing.md): what's used and where it's heading,
+ * then the included usage as the meter (solid as it's used); past it, the overage. Opens billing.
+ */
+function BilledMonth({ summary, href }: { summary: BillingSummary; href: string }) {
+  const v = monthView(summary, Date.now());
+  const label = monthName(summary.period).split(" ")[0];
+  const over = v.overage > 0n;
+  return (
+    <Link
+      href={href}
+      title={`${formatUsd(summary.usage_usd)} of ${formatUsd(summary.included_usd)} included on ${summary.plan_name} · ≈ ${formatUsd(usdOf(v.projected))} by the month's end${summary.capped ? " · at the spend cap" : ""}`}
+      className={MONTH_CARD}
+    >
+      <div className="flex h-[18px] items-center justify-between gap-2 text-[11px] text-muted">
+        <span className="truncate">
+          {label} · {summary.plan_name}
+        </span>
+        <b className="shrink-0 font-mono text-[12.5px] font-semibold tracking-[-0.03em] text-fg tabular-nums">{formatUsd(summary.usage_usd)}</b>
+      </div>
+      <div className="relative mt-2 h-1 overflow-hidden rounded-full bg-fg/[0.06]">
+        <i
+          className={`absolute inset-y-0 left-0 rounded-full ${summary.capped ? "bg-danger" : "bg-fg"}`}
+          style={{ width: `${Math.min(1, ratio(v.usage, v.included || 1n)) * 100}%` }}
+        />
+      </div>
+      <div className={`mt-1.5 truncate text-[10.5px] ${summary.capped ? "text-danger" : "text-subtle"}`}>
+        {summary.capped
+          ? "At the spend cap: machines asleep"
+          : over
+            ? `${formatUsd(summary.overage_usd)} past included`
+            : `≈ ${formatUsd(usdOf(v.projected))} by the month's end`}
+      </div>
+    </Link>
   );
 }
 

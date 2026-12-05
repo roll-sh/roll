@@ -1,0 +1,1078 @@
+//! roll's billing (docs/billing.md): a monthly plan per org (a person's own namespace is their
+//! personal org), whose price comes back as included usage across every roll product, with pay as
+//! you go at list prices above it up to a spend cap.
+//!
+//! - **Accounts** are `roll_workspace::Namespace`s: `org_…` for an org, `usr_…` for a person's
+//!   own. The same id is the account roll's machines bill usage to.
+//! - **Usage** is priced line items ([`Usage`]) products report, each once by its key: pushed
+//!   ([`Billing::record`]) or pulled from a [`Feed`] with a durable cursor on one node (the
+//!   cluster's singleton `billing`). Machines are the first feed ([`machines::MachinesFeed`]).
+//! - **Money** is integer nano-dollars, each amount rounded once from the exact product
+//!   ([`money`]).
+//! - **Stripe** sells the paid plans' subscriptions (Checkout, the portal) and charges overage as
+//!   an invoice item once per account and month ([`stripe`]).
+
+pub mod api;
+pub mod machines;
+pub mod money;
+pub mod plans;
+mod store;
+pub mod stripe;
+
+use crate::machines::MachinesApi;
+use crate::money::{Nanos, Rate, to_cents, usd};
+use crate::plans::{CapDefault, Plan, Plans, Quotas};
+use crate::stripe::Stripe;
+use async_trait::async_trait;
+use code_sql::Db;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub use store::Line;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{0}")]
+    Forbidden(String),
+    /// 402 `spend_cap_reached`: no new paid usage until the cap is raised or the month turns.
+    #[error("{0}'s spend cap is reached: raise it, or wait for the month to turn")]
+    SpendCap(String),
+    /// Billing isn't set up on this node (no Stripe): 503.
+    #[error("billing isn't set up here (ROLL_STRIPE_SECRET_KEY and ROLL_STRIPE_WEBHOOK_SECRET)")]
+    Off,
+    #[error("{0}")]
+    Upstream(String),
+    #[error("{0}")]
+    Db(#[from] code_sql::Error),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// A priced line item a product reports: what was used, by which account, and what it costs at
+/// list price. Recorded once by `key` (a retry is a no-op), in the calendar month (UTC) of `at_ms`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Usage {
+    /// Unique per item, prefixed with the product: `machines:<cursor>:<period>`.
+    pub key: String,
+    /// The billing account: `org_…` or `usr_…`.
+    pub account: String,
+    /// `machines`, `storage`, `postgres`, …
+    pub product: String,
+    /// The product's id of what was used (a machine, a bucket).
+    pub resource: String,
+    pub description: String,
+    pub quantity: f64,
+    pub unit: String,
+    /// At list price, rounded once; never negative.
+    pub amount_nanos: Nanos,
+    pub at_ms: i64,
+    /// A minimum this item counts toward (a VM's 10 minutes per start).
+    pub floor: Option<Floor>,
+}
+
+impl Usage {
+    fn check(&self) -> Result<()> {
+        if self.key.is_empty()
+            || self.key.len() > 256
+            || self.account.is_empty()
+            || self.account.len() > 128
+            || self.product.is_empty()
+        {
+            return Err(Error::BadRequest(format!(
+                "usage {:?} needs a key, an account and a product",
+                self.key
+            )));
+        }
+        if self.amount_nanos < 0 || !self.quantity.is_finite() {
+            return Err(Error::BadRequest(format!(
+                "usage {:?} has a negative amount",
+                self.key
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// A minimum charge shared by the items with the same `key`: when their quantities add up to
+/// less than `minimum`, the rest is charged at `rate` per unit, once, in the period the first of
+/// them fell in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Floor {
+    pub key: String,
+    pub description: String,
+    pub quantity: i64,
+    pub minimum: i64,
+    pub rate: Rate,
+}
+
+/// A product's usage, pulled after a cursor (docs/billing.md, "The usage interface").
+#[async_trait]
+pub trait Feed: Send + Sync {
+    /// The product's name; its cursor is kept under it.
+    fn product(&self) -> &'static str;
+    /// The items after `after` (`""` at first): reading a page changes nothing, so a retry gets
+    /// the same items, and the cursor moves only with them, in one write.
+    async fn page(&self, after: &str) -> Result<FeedPage, String>;
+}
+
+pub struct FeedPage {
+    pub items: Vec<Usage>,
+    pub next: String,
+    /// Another page is waiting now.
+    pub more: bool,
+}
+
+/// An org by its id or name: its id (`org_…`), or `None`.
+pub trait Directory: Send + Sync {
+    fn org_id(&self, org: &str) -> Result<Option<String>, String>;
+}
+
+/// Whether this node runs billing's background work (the cluster's singleton `billing`).
+#[async_trait]
+pub trait Leader: Send + Sync {
+    async fn singleton(&self, name: &str) -> bool;
+}
+
+/// One node alone: it always runs.
+pub struct Alone;
+
+#[async_trait]
+impl Leader for Alone {
+    async fn singleton(&self, _: &str) -> bool {
+        true
+    }
+}
+
+/// `YYYY-MM` (UTC) of a time in ms.
+pub fn period_of(ms: i64) -> String {
+    use chrono::Datelike;
+    let t = chrono::DateTime::from_timestamp_millis(ms).unwrap_or_default();
+    format!("{:04}-{:02}", t.year(), t.month())
+}
+
+/// The first millisecond of a period.
+pub fn period_start_ms(period: &str) -> Option<i64> {
+    let (y, m) = parse_period(period)?;
+    chrono::NaiveDate::from_ymd_opt(y, m, 1)
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|t| t.and_utc().timestamp_millis())
+}
+
+fn parse_period(p: &str) -> Option<(i32, u32)> {
+    let (y, m) = p.split_once('-')?;
+    if y.len() != 4 || m.len() != 2 {
+        return None;
+    }
+    let (y, m) = (y.parse::<i32>().ok()?, m.parse::<u32>().ok()?);
+    ((2000..=2200).contains(&y) && (1..=12).contains(&m)).then_some((y, m))
+}
+
+pub fn next_period(p: &str) -> String {
+    match parse_period(p) {
+        Some((y, 12)) => format!("{:04}-01", y + 1),
+        Some((y, m)) => format!("{y:04}-{:02}", m + 1),
+        None => p.to_string(),
+    }
+}
+
+fn previous_period(p: &str) -> String {
+    match parse_period(p) {
+        Some((y, 1)) => format!("{:04}-12", y - 1),
+        Some((y, m)) => format!("{y:04}-{:02}", m - 1),
+        None => p.to_string(),
+    }
+}
+
+/// The kind of account an id is.
+pub fn kind_of(account: &str) -> &'static str {
+    if account.starts_with("org_") {
+        "org"
+    } else if account.starts_with("usr_") {
+        "person"
+    } else {
+        "other"
+    }
+}
+
+/// Stripe as billing uses it: the API, the webhook secret and the paid plans' prices.
+pub struct StripeSetup {
+    pub api: Arc<dyn Stripe>,
+    pub webhook_secret: String,
+    /// Plan id → Stripe price id.
+    pub prices: BTreeMap<String, String>,
+}
+
+pub struct Config {
+    pub plans: Plans,
+    pub prices: machines::Prices,
+    pub stripe: StripeSetup,
+    pub machines: Option<Arc<dyn MachinesApi>>,
+    /// The dashboard's origin, for Checkout's and the portal's return links.
+    pub web_url: String,
+    /// How long after a month ends its usage may still arrive before it's settled.
+    pub settle_after_ms: i64,
+    /// How long a past-due account keeps its plan's limits.
+    pub past_due_grace_ms: i64,
+}
+
+pub const DAY_MS: i64 = 86_400_000;
+
+impl Config {
+    pub fn new(
+        stripe: StripeSetup,
+        machines: Option<Arc<dyn MachinesApi>>,
+        web_url: &str,
+    ) -> Config {
+        Config {
+            plans: Plans::default(),
+            prices: machines::Prices::default(),
+            stripe,
+            machines,
+            web_url: web_url.trim_end_matches('/').to_string(),
+            settle_after_ms: 3_600_000,
+            past_due_grace_ms: 7 * DAY_MS,
+        }
+    }
+}
+
+pub struct Billing {
+    db: Db,
+    cfg: Config,
+    dir: Arc<dyn Directory>,
+    leader: Arc<dyn Leader>,
+    feeds: Mutex<Vec<Arc<dyn Feed>>>,
+    /// Quotas are pushed to every account on this process's first pass ("at boot").
+    booted: AtomicBool,
+    /// Tests move time.
+    now: Mutex<Option<i64>>,
+}
+
+/// An account's terms now: its plan with the operator's overrides.
+#[derive(Clone, Debug)]
+pub struct Terms {
+    pub plan: Plan,
+    pub price: Nanos,
+    pub included: Nanos,
+    /// Overage allowed past the included usage; `None` is no cap.
+    pub cap: Option<Nanos>,
+}
+
+/// Where an account stands in a period.
+#[derive(Clone, Debug)]
+pub struct Standing {
+    pub usage: Nanos,
+    pub included_applied: Nanos,
+    pub overage: Nanos,
+    pub capped: bool,
+}
+
+impl Billing {
+    pub fn open(
+        db: Db,
+        cfg: Config,
+        dir: Arc<dyn Directory>,
+        leader: Arc<dyn Leader>,
+    ) -> Result<Arc<Billing>> {
+        db.ensure_schema(store::SCHEMA)?;
+        let machines = cfg.machines.clone();
+        let prices = cfg.prices;
+        let b = Arc::new(Billing {
+            db,
+            cfg,
+            dir,
+            leader,
+            feeds: Mutex::new(Vec::new()),
+            booted: AtomicBool::new(false),
+            now: Mutex::new(None),
+        });
+        if let Some(api) = machines {
+            b.add_feed(Arc::new(machines::MachinesFeed {
+                api,
+                prices,
+                page_size: 500,
+            }));
+        }
+        Ok(b)
+    }
+
+    pub fn add_feed(&self, feed: Arc<dyn Feed>) {
+        self.feeds.lock().unwrap().push(feed);
+    }
+
+    pub fn now(&self) -> i64 {
+        self.now.lock().unwrap().unwrap_or_else(code_sql::now_ms)
+    }
+
+    /// Tests: the clock billing reads (`None`: the real one).
+    pub fn set_now(&self, ms: Option<i64>) {
+        *self.now.lock().unwrap() = ms;
+    }
+
+    pub fn plans(&self) -> &Plans {
+        &self.cfg.plans
+    }
+
+    pub fn prices(&self) -> &machines::Prices {
+        &self.cfg.prices
+    }
+
+    /// An org (id or name) as its account id.
+    pub fn org_account(&self, org: &str) -> Result<String> {
+        match self.dir.org_id(org).map_err(Error::Upstream)? {
+            Some(id) => Ok(id),
+            None => Err(Error::NotFound(format!("no org {org}"))),
+        }
+    }
+
+    pub fn terms(&self, a: &store::AccountRow) -> Terms {
+        let plan = self
+            .cfg
+            .plans
+            .get(&a.plan)
+            .unwrap_or(self.cfg.plans.free())
+            .clone();
+        let price = a.price_nanos.unwrap_or(plan.price_nanos);
+        let included = a.included_nanos.unwrap_or(plan.included_nanos);
+        let cap = match plan.cap {
+            CapDefault::Included => Some(0),
+            CapDefault::TwicePrice => Some(a.cap_nanos.unwrap_or(2 * price)),
+            CapDefault::None => a.cap_nanos,
+        };
+        Terms {
+            plan,
+            price,
+            included,
+            cap,
+        }
+    }
+
+    fn past_due_over(&self, a: &store::AccountRow, now: i64) -> bool {
+        a.past_due_since
+            .is_some_and(|t| now >= t + self.cfg.past_due_grace_ms)
+    }
+
+    /// The machines quotas an account is held to now: its plan's (or the operator's), free's once
+    /// it has been past due for the grace, and its largest VM under 64 GB until it has earned big
+    /// VMs.
+    pub fn quotas(&self, a: &store::AccountRow, now: i64) -> Quotas {
+        let mut q = match (&a.quotas, self.past_due_over(a, now)) {
+            (_, true) => self.cfg.plans.free().quotas.clone(),
+            (Some(json), false) => {
+                serde_json::from_str(json).unwrap_or_else(|_| self.terms(a).plan.quotas)
+            }
+            (None, false) => self.terms(a).plan.quotas,
+        };
+        if !a.big_vms {
+            q = q.without_big_vms();
+        }
+        q
+    }
+
+    fn standing_in(
+        &self,
+        c: &code_sql::Conn<'_>,
+        a: &store::AccountRow,
+        period: &str,
+    ) -> Result<Standing> {
+        let usage = store::usage_total(c, &a.id, period)?;
+        let t = self.terms(a);
+        let included_applied = usage.min(t.included);
+        // Never more than the cap: what runs between reaching it and the suspension is roll's.
+        let overage = t.cap.map_or(usage - included_applied, |cap| {
+            (usage - included_applied).min(cap)
+        });
+        let capped = t.cap.is_some_and(|cap| usage >= t.included + cap);
+        Ok(Standing {
+            usage,
+            included_applied,
+            overage,
+            capped,
+        })
+    }
+
+    fn account_or_free(&self, id: &str) -> Result<store::AccountRow> {
+        Ok(self
+            .db
+            .read(|c| store::account(c, id))?
+            .unwrap_or_else(|| store::AccountRow {
+                id: id.into(),
+                plan: "free".into(),
+                ..Default::default()
+            }))
+    }
+
+    /// Whether `account` may start new paid usage: `Err(SpendCap)` (402 `spend_cap_reached`) once
+    /// its spend cap is reached this month. Products call it before anything that costs.
+    pub fn check_spend(&self, account: &str) -> Result<()> {
+        if kind_of(account) == "other" {
+            return Ok(());
+        }
+        let a = self.account_or_free(account)?;
+        let period = period_of(self.now());
+        let s = self.db.read(|c| self.standing_in(c, &a, &period))?;
+        if s.capped {
+            Err(Error::SpendCap(account.to_string()))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Record pushed usage (each item once by key), then bring new accounts' quotas into line.
+    pub async fn record(&self, items: &[Usage]) -> Result<()> {
+        let (now, open) = (self.now(), period_of(self.now()));
+        let made = self.db.write(|c| store::record(c, items, &open, now))?;
+        for a in made {
+            self.sync_account(&a, false).await;
+        }
+        Ok(())
+    }
+
+    /// Makes `account`'s row on `free` if it has none and pushes its quotas: before roll makes
+    /// anything on machines for an account, so machines never holds it to nothing (unset quotas
+    /// are unlimited there). An account that isn't an org's or a person's (roll's own) is left
+    /// alone: it isn't billed.
+    pub async fn ensure_account(&self, account: &str) -> Result<()> {
+        machines::check_account(account).map_err(|e| Error::BadRequest(e.message))?;
+        if kind_of(account) == "other" {
+            return Ok(());
+        }
+        let now = self.now();
+        let made = self.db.write(|c| store::ensure(c, account, now))?;
+        let pushed = self
+            .db
+            .read(|c| store::account(c, account))?
+            .and_then(|a| a.pushed);
+        if made || pushed.is_none() {
+            self.sync_account(account, false).await;
+        }
+        Ok(())
+    }
+
+    /// Pull a feed: pages after its cursor, each recorded with the cursor's move in one write.
+    pub async fn poll(&self, feed: &dyn Feed) -> Result<usize> {
+        let mut n = 0;
+        for _ in 0..20 {
+            let after = self.db.read(|c| store::cursor(c, feed.product()))?;
+            let page = feed.page(&after).await.map_err(Error::Upstream)?;
+            let (now, open) = (self.now(), period_of(self.now()));
+            let product = feed.product();
+            let made = self.db.write(|c| {
+                // Another node moved the cursor meanwhile: this page is already in.
+                if store::cursor(c, product)? != after {
+                    return Ok(Vec::new());
+                }
+                let made = store::record(c, &page.items, &open, now)?;
+                store::set_cursor(c, product, &page.next, now)?;
+                Ok::<_, Error>(made)
+            })?;
+            n += page.items.len();
+            for a in made {
+                self.sync_account(&a, false).await;
+            }
+            if !page.more {
+                break;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Bring machines into line with an account: its quotas pushed when they changed (or `force`),
+    /// suspended at its spend cap and resumed under it, and its machines put to sleep once when
+    /// it falls back to free's limits. Errors are logged; the next pass tries again.
+    pub async fn sync_account(&self, id: &str, force: bool) {
+        if let Err(e) = self.try_sync(id, force).await {
+            tracing::warn!(account = id, error = %e, "billing: bringing machines into line");
+        }
+    }
+
+    async fn try_sync(&self, id: &str, force: bool) -> Result<()> {
+        let Some(m) = self.cfg.machines.clone() else {
+            return Ok(());
+        };
+        let now = self.now();
+        let Some(a) = self.db.read(|c| store::account(c, id))? else {
+            return Ok(());
+        };
+        let q = self.quotas(&a, now);
+        let json = serde_json::to_string(&q).unwrap_or_default();
+        if force || a.pushed.as_deref() != Some(json.as_str()) {
+            m.set_quotas(id, &q)
+                .await
+                .map_err(|e| Error::Upstream(e.message))?;
+            self.db.write(|c| {
+                c.execute(
+                    "UPDATE billing_accounts SET pushed = ?, updated_at = ? WHERE id = ?",
+                    code_sql::params![json, now, id],
+                )
+            })?;
+        }
+        let period = period_of(now);
+        let capped = self.db.read(|c| self.standing_in(c, &a, &period))?.capped;
+        if capped != a.suspended {
+            if capped {
+                m.suspend(id, "spend_cap")
+                    .await
+                    .map_err(|e| Error::Upstream(e.message))?;
+                tracing::info!(
+                    account = id,
+                    "billing: spend cap reached, machines suspended"
+                );
+            } else {
+                m.resume(id).await.map_err(|e| Error::Upstream(e.message))?;
+                tracing::info!(
+                    account = id,
+                    "billing: under its spend cap again, machines resumed"
+                );
+            }
+            self.db.write(|c| {
+                c.execute(
+                    "UPDATE billing_accounts SET suspended = ?, updated_at = ? WHERE id = ?",
+                    code_sql::params![capped as i64, now, id],
+                )
+            })?;
+        }
+        if self.past_due_over(&a, now) && !a.fell_back {
+            // Free's limits are pushed above; what's awake past them sleeps (nothing is deleted),
+            // and wakes again within them.
+            if !capped {
+                m.suspend(id, "past_due")
+                    .await
+                    .map_err(|e| Error::Upstream(e.message))?;
+                m.resume(id).await.map_err(|e| Error::Upstream(e.message))?;
+            }
+            tracing::info!(
+                account = id,
+                "billing: past due for the grace, on free's limits"
+            );
+            self.db.write(|c| {
+                c.execute(
+                    "UPDATE billing_accounts SET fell_back = 1, updated_at = ? WHERE id = ?",
+                    code_sql::params![now, id],
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// One pass of billing's background work, on the singleton's node only: pull every feed,
+    /// bring every account's machines into line, settle the months that are over.
+    pub async fn tick(&self) -> Result<()> {
+        if !self.leader.singleton("billing").await {
+            return Ok(());
+        }
+        let feeds = self.feeds.lock().unwrap().clone();
+        for f in feeds {
+            if let Err(e) = self.poll(&*f).await {
+                tracing::warn!(product = f.product(), error = %e, "billing: polling usage");
+            }
+        }
+        let boot = !self.booted.swap(true, Ordering::SeqCst);
+        let ids: Vec<String> = self
+            .db
+            .read(store::accounts)?
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        for id in ids {
+            self.sync_account(&id, boot).await;
+        }
+        self.settle().await
+    }
+
+    /// Run [`Billing::tick`] every `every` until the process ends.
+    pub fn spawn(self: &Arc<Self>, every: std::time::Duration) {
+        let b = self.clone();
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(every);
+            t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                t.tick().await;
+                if let Err(e) = b.tick().await {
+                    tracing::warn!(error = %e, "billing: a pass failed");
+                }
+            }
+        });
+    }
+
+    /// Settle every month that ended more than `settle_after_ms` ago: its terms and overage are
+    /// frozen, and the overage (in whole cents) goes to Stripe as one invoice item, idempotent
+    /// per account and month.
+    async fn settle(&self) -> Result<()> {
+        let now = self.now();
+        let ripe = period_of(now - self.cfg.settle_after_ms);
+        let due = self.db.read(|c| store::unsettled(c, &ripe))?;
+        for (account, period) in due {
+            self.db.write(|c| {
+                if store::settled(c, &account, &period)?.is_some() {
+                    return Ok(());
+                }
+                let a = store::account(c, &account)?.unwrap_or_else(|| store::AccountRow { id: account.clone(), plan: "free".into(), ..Default::default() });
+                let t = self.terms(&a);
+                let s = self.standing_in(c, &a, &period)?;
+                let cents = due_cents(&t, s.overage);
+                let state = match (cents, &a.stripe_customer) {
+                    (0, _) => "none",
+                    (_, Some(_)) => "pending",
+                    (_, None) => "manual",
+                };
+                c.execute(
+                    "INSERT INTO billing_settled (account, period, plan, price_nanos, included_nanos, cap_nanos, overage_nanos, due_cents, state, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (account, period) DO NOTHING",
+                    code_sql::params![account, period, t.plan.id, t.price, t.included, t.cap, s.overage, cents, state, now],
+                )?;
+                Ok::<_, Error>(())
+            })?;
+        }
+        for (account, period, cents) in self.db.read(store::pending_invoices)? {
+            let Some(customer) = self
+                .db
+                .read(|c| store::account(c, &account))?
+                .and_then(|a| a.stripe_customer)
+            else {
+                continue;
+            };
+            let item = stripe::InvoiceItem {
+                customer,
+                cents,
+                description: format!("roll usage past your plan's included amount, {period}"),
+                account: account.clone(),
+                period: period.clone(),
+                idempotency_key: format!("roll-overage-{account}-{period}"),
+            };
+            match self.cfg.stripe.api.invoice_item(&item).await {
+                Ok(id) => {
+                    self.db.write(|c| c.execute("UPDATE billing_settled SET state = 'sent', stripe_item = ? WHERE account = ? AND period = ? AND state = 'pending'", code_sql::params![id, account, period]))?;
+                }
+                Err(e) => {
+                    tracing::warn!(account, period, error = %e, "billing: sending overage to Stripe")
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A period's statement (`period`: `YYYY-MM`), exact to the nano-dollar.
+    pub fn statement(&self, account: &str, period: &str) -> Result<Value> {
+        if parse_period(period).is_none() {
+            return Err(Error::BadRequest(format!(
+                "{period:?} isn't a month (YYYY-MM)"
+            )));
+        }
+        let a = self.account_or_free(account)?;
+        let (lines, settled, live) = self.db.read(|c| {
+            Ok::<_, Error>((
+                store::lines(c, account, period)?,
+                store::settled(c, account, period)?,
+                self.standing_in(c, &a, period)?,
+            ))
+        })?;
+        let t = self.terms(&a);
+        let (plan, price, included, cap) = match &settled {
+            Some(s) => (s.plan.clone(), s.price_nanos, s.included_nanos, s.cap_nanos),
+            None => (t.plan.id.clone(), t.price, t.included, t.cap),
+        };
+        let usage: Nanos = lines.iter().map(|l| l.amount_nanos).sum();
+        let applied = usage.min(included);
+        let overage = settled.as_ref().map_or(live.overage, |s| s.overage_nanos);
+        let cents = match &settled {
+            Some(s) => s.due_cents,
+            None => due_cents(
+                &Terms {
+                    plan: self.cfg.plans.get(&plan).unwrap_or(&t.plan).clone(),
+                    price,
+                    included,
+                    cap,
+                },
+                overage,
+            ),
+        };
+        let due = cents * money::NANOS_PER_CENT;
+        Ok(json!({
+            "account": account,
+            "period": period,
+            "plan": plan,
+            "state": settled.as_ref().map_or("open", |_| "settled"),
+            "lines": lines.iter().map(|l| json!({
+                "product": l.product, "resource": l.resource, "description": l.description,
+                "quantity": l.quantity, "unit": l.unit, "amount_usd": usd(l.amount_nanos),
+            })).collect::<Vec<_>>(),
+            "usage_usd": usd(usage),
+            "price_usd": usd(price),
+            "included_usd": usd(included),
+            "included_applied_usd": usd(applied),
+            "overage_usd": usd(overage),
+            "cap_usd": cap.map(usd),
+            "capped": settled.is_none() && live.capped,
+            "overage_due_usd": usd(due),
+            "total_due_usd": usd(price + due),
+            "invoice": settled.as_ref().filter(|s| s.state != "none").map(|s| json!({ "state": s.state, "stripe_item": s.stripe_item })),
+        }))
+    }
+
+    /// Where an account stands this month: its plan, included usage, usage so far and cap. What
+    /// an org's members read.
+    pub fn summary(&self, account: &str) -> Result<Value> {
+        let now = self.now();
+        let period = period_of(now);
+        let a = self.account_or_free(account)?;
+        let s = self.db.read(|c| self.standing_in(c, &a, &period))?;
+        let t = self.terms(&a);
+        Ok(json!({
+            "account": account,
+            "kind": kind_of(account),
+            "plan": t.plan.id,
+            "plan_name": t.plan.name,
+            "price_usd": usd(t.price),
+            "included_usd": usd(t.included),
+            "period": period,
+            "usage_usd": usd(s.usage),
+            "included_applied_usd": usd(s.included_applied),
+            "overage_usd": usd(s.overage),
+            "cap_usd": t.cap.map(usd),
+            "cap_default": a.cap_nanos.is_none(),
+            "capped": s.capped,
+            "subscribed": a.stripe_subscription.is_some(),
+            "past_due_since": a.past_due_since,
+            "on_free_limits": self.past_due_over(&a, now),
+            "big_vms": a.big_vms,
+            "custom": a.price_nanos.is_some() || a.included_nanos.is_some() || a.quotas.is_some(),
+        }))
+    }
+
+    /// Every account (the operator's).
+    pub fn list(&self) -> Result<Value> {
+        let all = self.db.read(store::accounts)?;
+        Ok(Value::Array(all.iter().map(|a| json!({ "account": a.id, "kind": kind_of(&a.id), "plan": a.plan, "subscribed": a.stripe_subscription.is_some(), "past_due_since": a.past_due_since, "suspended": a.suspended })).collect()))
+    }
+
+    /// The monthly overage cap past the included usage: an amount, or `None` for the plan's
+    /// default (twice its price). `free` has none: it stops at its included usage.
+    pub async fn set_cap(&self, account: &str, cap: Option<Nanos>) -> Result<Value> {
+        let now = self.now();
+        let plans = &self.cfg.plans;
+        self.db.write(|c| {
+            store::ensure(c, account, now)?;
+            let a = store::account(c, account)?.ok_or_else(|| Error::NotFound(account.into()))?;
+            if plans
+                .get(&a.plan)
+                .is_none_or(|p| p.cap == CapDefault::Included)
+            {
+                return Err(Error::Conflict(format!(
+                    "{} stops at its included usage and has no spend cap: choose a paid plan",
+                    a.plan
+                )));
+            }
+            c.execute(
+                "UPDATE billing_accounts SET cap_nanos = ?, updated_at = ? WHERE id = ?",
+                code_sql::params![cap, now, account],
+            )?;
+            Ok(())
+        })?;
+        self.sync_account(account, false).await;
+        self.summary(account)
+    }
+
+    /// The operator's: a plan (`enterprise` and custom ones too), its price, included usage and
+    /// quotas, the cap, and big VMs approved. Fields left out stay; `null` goes back to the plan's.
+    pub async fn set_terms(&self, account: &str, body: &Value) -> Result<Value> {
+        machines::check_account(account).map_err(|e| Error::BadRequest(e.message))?;
+        let o = body
+            .as_object()
+            .ok_or_else(|| Error::BadRequest("a JSON object".into()))?;
+        for k in o.keys() {
+            if ![
+                "plan",
+                "price_usd",
+                "included_usd",
+                "quotas",
+                "cap_usd",
+                "big_vms",
+            ]
+            .contains(&k.as_str())
+            {
+                return Err(Error::BadRequest(format!("unknown field {k}")));
+            }
+        }
+        let amount = |k: &str| -> Result<Option<Option<Nanos>>> {
+            match o.get(k) {
+                None => Ok(None),
+                Some(Value::Null) => Ok(Some(None)),
+                Some(v) => money::usd_from_json(v)
+                    .map(|n| Some(Some(n)))
+                    .map_err(Error::BadRequest),
+            }
+        };
+        let plan = match o.get("plan") {
+            None => None,
+            Some(Value::String(p)) if self.cfg.plans.get(p).is_some() => Some(p.clone()),
+            Some(v) => {
+                return Err(Error::BadRequest(format!(
+                    "plan {v} isn't one of {}",
+                    self.cfg
+                        .plans
+                        .0
+                        .iter()
+                        .map(|p| p.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+        };
+        let (price, included, cap) = (
+            amount("price_usd")?,
+            amount("included_usd")?,
+            amount("cap_usd")?,
+        );
+        let quotas = match o.get("quotas") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(v) => Some(Some(
+                serde_json::to_string(
+                    &serde_json::from_value::<Quotas>(v.clone())
+                        .map_err(|e| Error::BadRequest(format!("quotas: {e}")))?,
+                )
+                .unwrap_or_default(),
+            )),
+        };
+        let big = match o.get("big_vms") {
+            None => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return Err(Error::BadRequest("big_vms is true or false".into())),
+        };
+        let now = self.now();
+        self.db.write(|c| {
+            store::ensure(c, account, now)?;
+            if let Some(p) = &plan {
+                c.execute(
+                    "UPDATE billing_accounts SET plan = ? WHERE id = ?",
+                    code_sql::params![p, account],
+                )?;
+            }
+            for (col, v) in [
+                ("price_nanos", price),
+                ("included_nanos", included),
+                ("cap_nanos", cap),
+            ] {
+                if let Some(v) = v {
+                    c.execute(
+                        &format!("UPDATE billing_accounts SET {col} = ? WHERE id = ?"),
+                        code_sql::params![v, account],
+                    )?;
+                }
+            }
+            if let Some(q) = &quotas {
+                c.execute(
+                    "UPDATE billing_accounts SET quotas = ? WHERE id = ?",
+                    code_sql::params![q, account],
+                )?;
+            }
+            if let Some(b) = big {
+                c.execute(
+                    "UPDATE billing_accounts SET big_vms = ? WHERE id = ?",
+                    code_sql::params![b as i64, account],
+                )?;
+            }
+            c.execute(
+                "UPDATE billing_accounts SET updated_at = ? WHERE id = ?",
+                code_sql::params![now, account],
+            )?;
+            Ok::<_, Error>(())
+        })?;
+        self.sync_account(account, false).await;
+        self.summary(account)
+    }
+
+    fn customer(&self, account: &str) -> Result<Option<store::AccountRow>> {
+        Ok(self.db.read(|c| store::account(c, account))?)
+    }
+
+    /// The account's Stripe customer, made once.
+    async fn customer_for(&self, account: &str) -> Result<String> {
+        if let Some(c) = self.customer(account)?.and_then(|a| a.stripe_customer) {
+            return Ok(c);
+        }
+        let made = self
+            .cfg
+            .stripe
+            .api
+            .create_customer(account, &format!("roll-customer-{account}"))
+            .await
+            .map_err(|e| Error::Upstream(e.0))?;
+        let now = self.now();
+        self.db.write(|c| {
+            store::ensure(c, account, now)?;
+            c.execute("UPDATE billing_accounts SET stripe_customer = ?, updated_at = ? WHERE id = ? AND stripe_customer IS NULL", code_sql::params![made, now, account])?;
+            Ok::<_, Error>(())
+        })?;
+        // Another request may have set one first: that one is the account's.
+        Ok(self
+            .customer(account)?
+            .and_then(|a| a.stripe_customer)
+            .unwrap_or(made))
+    }
+
+    /// Where the dashboard shows an account's billing.
+    pub fn page(&self, account: &str, org_name: Option<&str>) -> String {
+        match (kind_of(account), org_name) {
+            ("org", Some(n)) => format!("{}/app/orgs/{n}/billing", self.cfg.web_url),
+            _ => format!("{}/app/settings/billing", self.cfg.web_url),
+        }
+    }
+
+    /// A Stripe Checkout session for a paid plan's subscription: its URL.
+    pub async fn checkout(&self, account: &str, plan: &str, page: &str) -> Result<Value> {
+        let p = self
+            .cfg
+            .plans
+            .get(plan)
+            .filter(|p| p.checkout)
+            .ok_or_else(|| {
+                Error::BadRequest(format!(
+                    "{plan} isn't a plan to buy here (pro, team or scale)"
+                ))
+            })?;
+        let price = self.cfg.stripe.prices.get(&p.id).cloned().ok_or_else(|| {
+            Error::Conflict(format!(
+                "{} has no Stripe price on this roll (ROLL_STRIPE_PRICE_{})",
+                p.id,
+                p.id.to_uppercase()
+            ))
+        })?;
+        if self
+            .customer(account)?
+            .is_some_and(|a| a.stripe_subscription.is_some())
+        {
+            return Err(Error::Conflict(
+                "this account has a subscription: change its plan in the billing portal".into(),
+            ));
+        }
+        let customer = self.customer_for(account).await?;
+        let url = self
+            .cfg
+            .stripe
+            .api
+            .checkout(&stripe::Checkout {
+                customer,
+                price,
+                account: account.into(),
+                success_url: format!("{page}?checkout=done"),
+                cancel_url: page.to_string(),
+            })
+            .await
+            .map_err(|e| Error::Upstream(e.0))?;
+        Ok(json!({ "url": url }))
+    }
+
+    /// A Stripe billing portal session (payment methods, invoices, plan changes): its URL.
+    pub async fn portal(&self, account: &str, page: &str) -> Result<Value> {
+        let customer = self.customer_for(account).await?;
+        let url = self
+            .cfg
+            .stripe
+            .api
+            .portal(&customer, page)
+            .await
+            .map_err(|e| Error::Upstream(e.0))?;
+        Ok(json!({ "url": url }))
+    }
+
+    /// Stripe's webhook: checked against its signature (5 minutes' tolerance), applied once per
+    /// event id. Subscriptions set the plan; invoices paid or failed set past due.
+    pub async fn webhook(&self, signature: Option<&str>, body: &[u8]) -> Result<()> {
+        let now = self.now();
+        let sig =
+            signature.ok_or_else(|| Error::BadRequest("no Stripe-Signature header".into()))?;
+        stripe::verify(&self.cfg.stripe.webhook_secret, sig, body, now / 1000)
+            .map_err(Error::BadRequest)?;
+        let ev: Value = serde_json::from_slice(body)
+            .map_err(|_| Error::BadRequest("the event isn't JSON".into()))?;
+        let (Some(id), Some(kind)) = (ev["id"].as_str(), ev["type"].as_str()) else {
+            return Err(Error::BadRequest("the event has no id or type".into()));
+        };
+        let obj = &ev["data"]["object"];
+        let plan_of_price = |price: &str| {
+            self.cfg
+                .stripe
+                .prices
+                .iter()
+                .find(|(_, v)| v.as_str() == price)
+                .map(|(k, _)| k.clone())
+        };
+        let touched = self.db.write(|c| {
+            if c.execute("INSERT INTO billing_stripe_events (id, type, at) VALUES (?, ?, ?) ON CONFLICT (id) DO NOTHING", code_sql::params![id, kind, now])? == 0 {
+                return Ok(None);
+            }
+            let customer = obj["customer"].as_str().unwrap_or("");
+            let by_meta = obj["metadata"]["roll_account"].as_str().filter(|a| machines::check_account(a).is_ok()).map(String::from);
+            let account = match by_meta {
+                Some(a) => {
+                    store::ensure(c, &a, now)?;
+                    Some(a)
+                }
+                None => store::account_by_customer(c, customer)?.map(|a| a.id),
+            };
+            let Some(account) = account else { return Ok(None) };
+            let set = |sql: &str, p: &[&dyn code_sql::ToValue]| -> code_sql::Result<usize> { c.execute(sql, p) };
+            match kind {
+                "customer.subscription.created" | "customer.subscription.updated" => {
+                    let status = obj["status"].as_str().unwrap_or("");
+                    let plan = obj["items"]["data"][0]["price"]["id"].as_str().and_then(plan_of_price);
+                    let sub = obj["id"].as_str().unwrap_or("");
+                    match (status, plan) {
+                        ("active" | "trialing", Some(p)) => {
+                            set("UPDATE billing_accounts SET plan = ?, stripe_subscription = ?, stripe_customer = COALESCE(stripe_customer, ?), updated_at = ? WHERE id = ?", &[&p, &sub, &customer, &now, &account])?;
+                        }
+                        ("past_due" | "unpaid", _) => {
+                            set("UPDATE billing_accounts SET past_due_since = COALESCE(past_due_since, ?), updated_at = ? WHERE id = ?", &[&now, &now, &account])?;
+                        }
+                        ("canceled" | "incomplete_expired", _) => {
+                            set("UPDATE billing_accounts SET plan = 'free', stripe_subscription = NULL, updated_at = ? WHERE id = ?", &[&now, &account])?;
+                        }
+                        _ => {}
+                    }
+                }
+                "customer.subscription.deleted" => {
+                    set("UPDATE billing_accounts SET plan = 'free', stripe_subscription = NULL, updated_at = ? WHERE id = ?", &[&now, &account])?;
+                }
+                "invoice.paid" => {
+                    let paid = obj["amount_paid"].as_i64().unwrap_or(0) > 0;
+                    set("UPDATE billing_accounts SET past_due_since = NULL, fell_back = 0, updated_at = ? WHERE id = ?", &[&now, &account])?;
+                    if paid {
+                        // A paid invoice earns big VMs (docs/billing.md, "Big VMs").
+                        set("UPDATE billing_accounts SET big_vms = 1 WHERE id = ?", &[&account])?;
+                    }
+                }
+                "invoice.payment_failed" => {
+                    set("UPDATE billing_accounts SET past_due_since = COALESCE(past_due_since, ?), updated_at = ? WHERE id = ?", &[&now, &now, &account])?;
+                }
+                _ => return Ok(None),
+            }
+            Ok::<_, Error>(Some(account))
+        })?;
+        if let Some(a) = touched {
+            self.sync_account(&a, false).await;
+        }
+        Ok(())
+    }
+}
+
+/// The overage charged, in whole cents: none on a plan that stops at its included usage.
+fn due_cents(t: &Terms, overage: Nanos) -> i64 {
+    if t.plan.cap == CapDefault::Included {
+        0
+    } else {
+        to_cents(overage)
+    }
+}
+
+/// Previous periods, for tests and the CLI's default.
+pub fn last_period(now: i64) -> String {
+    previous_period(&period_of(now))
+}

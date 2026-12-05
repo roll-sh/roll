@@ -1,0 +1,187 @@
+//! `roll billing …` (docs/billing.md): an org's plan, where its month stands, its statements and
+//! its spend cap; with no `--org`, the signed-in person's own account. Choosing a plan and the
+//! billing portal are a person's signed-in session's (their URLs act as the account), so the CLI
+//! hands back the dashboard's billing page when the token can't open them. `accounts` and `terms`
+//! are the operator's.
+
+use crate::{Api, s};
+use clap::{Args, Subcommand};
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+
+#[derive(Args)]
+pub struct Billing {
+    /// The org (name or `org_…`); without it, your own account.
+    #[arg(long, global = true)]
+    org: Option<String>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// The plan, this month's usage against its included usage, and the spend cap.
+    Show,
+    /// A month's statement: every line, included usage, overage and what's due.
+    Statement {
+        /// `YYYY-MM`, `current` or `last`.
+        #[arg(default_value = "current")]
+        period: String,
+    },
+    /// Set the monthly spend cap past included usage, in dollars, or `default` (twice the plan's
+    /// price).
+    Cap { usd: String },
+    /// Choose a paid plan (pro, team or scale): Stripe Checkout's URL, or the dashboard's billing page.
+    Plan { plan: String },
+    /// Payment methods, invoices, plan changes and cancelling: Stripe's billing portal.
+    Portal,
+    /// roll's plans and machines' list prices.
+    Plans,
+    /// Every billing account (the operator's).
+    Accounts,
+    /// Set an account's terms (the operator's): the plan (enterprise too), its price, included
+    /// usage, cap and big VMs. `default` puts one back to the plan's.
+    ///   roll billing terms org_… --plan enterprise --price 5000 --included 5000 --cap default
+    Terms {
+        account: String,
+        #[arg(long)]
+        plan: Option<String>,
+        #[arg(long)]
+        price: Option<String>,
+        #[arg(long)]
+        included: Option<String>,
+        #[arg(long)]
+        cap: Option<String>,
+        /// Allow VMs of 64 GB and up before a paid invoice.
+        #[arg(long)]
+        big_vms: Option<bool>,
+    },
+}
+
+/// `"23.100000000"` as `$23.10` (rounded to the cent for reading; statements keep every digit).
+fn usd(v: &Value) -> String {
+    let Some(t) = v.as_str() else { return "-".into() };
+    let (whole, frac) = t.split_once('.').unwrap_or((t, ""));
+    let nanos = whole.parse::<i128>().unwrap_or(0) * 1_000_000_000 + format!("{frac:0<9}")[..9].parse::<i128>().unwrap_or(0);
+    let cents = (nanos + 5_000_000) / 10_000_000;
+    format!("${}.{:02}", cents / 100, cents % 100)
+}
+
+/// An amount, or `null` for `default`.
+fn amount(a: &str) -> Value {
+    if a == "default" { Value::Null } else { json!(a.trim_start_matches('$')) }
+}
+
+fn print_summary(v: &Value) {
+    let past_due = match (&v["past_due_since"], v["on_free_limits"].as_bool()) {
+        (Value::Null, _) => String::new(),
+        (_, Some(true)) => "  past due: on free's limits until it's paid".into(),
+        _ => "  past due: pay in the portal within 7 days".into(),
+    };
+    println!("{}  {} ({}/month){past_due}", s(&v["account"]), s(&v["plan_name"]), usd(&v["price_usd"]));
+    let cap = match &v["cap_usd"] {
+        _ if v["plan"] == "free" => "stops at its included usage".to_string(),
+        Value::Null => "no cap".to_string(),
+        c => format!("cap {}{}", usd(c), if v["cap_default"].as_bool() == Some(true) { " (default)" } else { "" }),
+    };
+    println!("{}: {} used of {} included, overage {}, {cap}", s(&v["period"]), usd(&v["usage_usd"]), usd(&v["included_usd"]), usd(&v["overage_usd"]));
+    if v["capped"].as_bool() == Some(true) {
+        println!("spend cap reached: machines are suspended and new paid usage is refused until the cap is raised or the month turns");
+    }
+}
+
+fn print_statement(v: &Value) {
+    println!("{} {} ({}, {})", s(&v["account"]), s(&v["period"]), s(&v["plan"]), s(&v["state"]));
+    for l in v["lines"].as_array().into_iter().flatten() {
+        let q = l["quantity"].as_f64().unwrap_or(0.0);
+        println!("  {:<10} {:<24} {:<52} {:>10.3} {:<6} {:>12}", s(&l["product"]), s(&l["resource"]), s(&l["description"]), q, s(&l["unit"]), s(&l["amount_usd"]));
+    }
+    println!("usage {}  included {} (applied {})  overage {}  cap {}", s(&v["usage_usd"]), s(&v["included_usd"]), s(&v["included_applied_usd"]), s(&v["overage_usd"]), s(&v["cap_usd"]));
+    println!("due: plan {} + overage {} = {}", usd(&v["price_usd"]), usd(&v["overage_due_usd"]), usd(&v["total_due_usd"]));
+}
+
+pub async fn billing(api: &Api, as_json: bool, b: Billing) -> anyhow::Result<()> {
+    let base = match &b.org {
+        Some(org) => format!("/v1/orgs/{org}/billing"),
+        None => "/v1/billing/me".to_string(),
+    };
+    let web = std::env::var("ROLL_WEB_URL").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| api.base.clone());
+    let page = match &b.org {
+        Some(org) => format!("{}/app/orgs/{org}/billing", web.trim_end_matches('/')),
+        None => format!("{}/app/settings/billing", web.trim_end_matches('/')),
+    };
+    // Your own account is your signed-in session's: a token is pointed at the page.
+    let mine = |e: anyhow::Error| if b.org.is_none() { e.context(format!("your own account's billing is read signed in ({page}); for an org's, pass --org")) } else { e };
+    let (out, print): (Value, fn(&Value)) = match b.cmd {
+        Cmd::Show => (api.get(&base).await.map_err(mine)?, print_summary),
+        Cmd::Statement { period } => (api.get(&format!("{base}/statements/{period}")).await.map_err(mine)?, print_statement),
+        Cmd::Cap { usd } => (api.call(Method::PUT, &format!("{base}/cap"), Some(json!({ "cap_usd": amount(&usd) }))).await.map_err(mine)?, print_summary),
+        Cmd::Plan { plan } => return session_page(api, as_json, b.org.is_none(), &format!("{base}/checkout"), json!({ "plan": plan }), &format!("{page}?plan={plan}"), "pay for it at").await,
+        Cmd::Portal => return session_page(api, as_json, b.org.is_none(), &format!("{base}/portal"), json!({}), &page, "open").await,
+        Cmd::Plans => {
+            let v = api.get("/v1/billing/plans").await?;
+            if !as_json {
+                for p in v["plans"].as_array().into_iter().flatten() {
+                    let q = &p["quotas"];
+                    println!("{:<12} {:>9}/month  included {:>9}  awake {:<4} machines {:<6} {}", s(&p["id"]), usd(&p["price_usd"]), usd(&p["included_usd"]), s(&q["awake"]), s(&q["machines"]), if p["checkout"].as_bool() == Some(true) { "" } else { "(the operator's)" });
+                }
+                let m = &v["machines"];
+                for t in ["shared", "vm"] {
+                    let r = &m[t];
+                    println!("{t:<6} vCPU {} · memory {}/GB · disk {}/GB per {}", usd(&r["vcpu_usd"]), usd(&r["memory_gb_usd"]), usd(&r["disk_gb_usd"]), s(&m["per"]));
+                }
+                return Ok(());
+            }
+            (v, |_| {})
+        }
+        Cmd::Accounts => {
+            let v = api.get("/v1/billing/accounts").await?;
+            if !as_json {
+                for a in v.as_array().into_iter().flatten() {
+                    let flags = [("subscribed", a["subscribed"].as_bool() == Some(true)), ("past due", !a["past_due_since"].is_null()), ("suspended", a["suspended"].as_bool() == Some(true))];
+                    let flags: Vec<&str> = flags.iter().filter(|(_, on)| *on).map(|(f, _)| *f).collect();
+                    println!("{:<32} {:<6} {:<12} {}", s(&a["account"]), s(&a["kind"]), s(&a["plan"]), flags.join(", "));
+                }
+                return Ok(());
+            }
+            (v, |_| {})
+        }
+        Cmd::Terms { account, plan, price, included, cap, big_vms } => {
+            let mut body = serde_json::Map::new();
+            if let Some(p) = plan {
+                body.insert("plan".into(), json!(p));
+            }
+            for (k, v) in [("price_usd", price), ("included_usd", included), ("cap_usd", cap)] {
+                if let Some(v) = v {
+                    body.insert(k.into(), amount(&v));
+                }
+            }
+            if let Some(b) = big_vms {
+                body.insert("big_vms".into(), json!(b));
+            }
+            (api.call(Method::PATCH, &format!("/v1/billing/accounts/{account}"), Some(Value::Object(body))).await?, print_summary)
+        }
+    };
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        print(&out);
+    }
+    Ok(())
+}
+
+/// Checkout and the portal: Stripe's URL when this credential may open it, else (`needs_session`,
+/// or a token at a person's own account) the dashboard's page, where the person does it signed in.
+async fn session_page(api: &Api, as_json: bool, own: bool, path: &str, body: Value, page: &str, verb: &str) -> anyhow::Result<()> {
+    let url = match api.refusal(Method::POST, path, Some(body)).await? {
+        Ok(v) => s(&v["url"]),
+        Err(r) if r.code.as_deref() == Some("needs_session") || (own && r.status == StatusCode::FORBIDDEN) => page.to_string(),
+        Err(r) => return Err(anyhow::Error::new(r)),
+    };
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&json!({ "url": url }))?);
+    } else {
+        println!("{verb}: {url}");
+    }
+    Ok(())
+}

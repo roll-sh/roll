@@ -753,12 +753,57 @@ impl Workspace {
             Ok(name)
         })?;
         self.run_events();
-        let url = format!("{}/app/invites?org_invite={token}", self.web_url.get().map_or("", String::as_str));
-        if let (Some(p), Some(to)) = (self.people.get(), &mail_to) {
-            let text = format!("You're invited to the org {name} on roll as a {}. Sign in and accept it within 7 days:\n\n{url}\n", role.as_str());
-            p.mail(to, &format!("You're invited to {name} on roll"), &text);
-        }
+        let url = self.mail_org_invite(mail_to.as_deref(), &name, role, &token);
         let out = OrgInvite { id: invite, org: id, org_name: name, handle: shown_handle, email, role, state: "pending".into(), created_by: actor.id.clone(), created_at: now, expires_at: expires };
+        Ok((out, url))
+    }
+
+    /// An org invite's link (the token in it), mailed to `to` when there's an address.
+    fn mail_org_invite(&self, to: Option<&str>, org_name: &str, role: OrgRole, token: &str) -> String {
+        let url = format!("{}/app/invites?org_invite={token}", self.web_url.get().map_or("", String::as_str));
+        if let (Some(p), Some(to)) = (self.people.get(), to) {
+            let text = format!("You're invited to the org {org_name} on roll as a {}. Sign in and accept it within 7 days:\n\n{url}\n", role.as_str());
+            p.mail(to, &format!("You're invited to {org_name} on roll"), &text);
+        }
+        url
+    }
+
+    /// Send pending invite `invite` again: a fresh link (the old one stops working) for the same
+    /// person and role, good for another 7 days, mailed again. In one write: the old invite is
+    /// revoked and its successor made, by someone who may give its role.
+    pub fn resend_org_invite(&self, actor: &Actor, r: &str, invite: &str) -> Result<(OrgInvite, String)> {
+        let token = roll_auth::credentials::new_secret("rlv_");
+        let fresh = format!("oin_{}", random(12));
+        let now = self.db.now_ms()?;
+        let expires = now + members::INVITE_TTL_MS;
+        let (org, name, user, email, role) = self.db.write(|c| {
+            let id = org_for(c, actor.scope(), r)?;
+            let found: Option<(Option<String>, Option<String>, String)> = c
+                .query_row("SELECT user_id, email, role FROM org_invites WHERE id = ? AND org_id = ? AND state = 'pending'", [invite, id.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?;
+            let Some((user, email, role)) = found else { return Err(Error::NotFound(format!("no pending invite {invite}"))) };
+            let role = OrgRole::stored(&role);
+            if !actor.may_grant(&id, role.rules_role(), None) {
+                return Err(Error::Forbidden(format!("you can't resend an invite as {}: it's more than your own role gives", role.as_str())));
+            }
+            let name: String = c.query_row("SELECT name FROM orgs WHERE id = ?", [id.as_str()], |r| r.get(0))?;
+            c.execute("UPDATE org_invites SET state = 'revoked' WHERE id = ?", [invite])?;
+            record(c, now, "org.invite_revoke", &id, actor, None, json!({ "invite": invite, "why": "resent" }))?;
+            c.execute(
+                "INSERT INTO org_invites (id, org_id, token_hash, user_id, email, role, state, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
+                params![fresh, id, hash_token(&token), user, email, role.as_str(), actor.id, now, expires],
+            )?;
+            record(c, now, "org.invite", &id, actor, user.as_deref(), json!({ "invite": fresh, "email": email, "role": role, "resends": invite }))?;
+            Ok((id, name, user, email, role))
+        })?;
+        self.run_events();
+        let mail_to = match &user {
+            Some(u) => self.person(u).and_then(|p| p.email),
+            None => email.clone(),
+        };
+        let url = self.mail_org_invite(mail_to.as_deref(), &name, role, &token);
+        let handle = user.as_deref().map(|u| self.handle(u));
+        let out = OrgInvite { id: fresh, org, org_name: name, handle, email, role, state: "pending".into(), created_by: actor.id.clone(), created_at: now, expires_at: expires };
         Ok((out, url))
     }
 
@@ -960,6 +1005,66 @@ impl Workspace {
             if let Some(u) = &user {
                 p.role = crate::groups::effective_role(c, project, u)?;
             }
+            Ok::<_, Error>(p)
+        })?;
+        self.run_events();
+        Ok(p)
+    }
+
+    /// Move org project `project` out of its org, into the namespace of the person asking, who
+    /// owns it from then on: by someone who is the project's admin and the org's owner or admin,
+    /// as moving one in. Its name must be free among theirs, and none of its canvas may be on
+    /// another of their projects already. Its own members and homes stay; the org's members keep
+    /// only what they were given on the project itself (each an `org.lost`).
+    pub fn transfer_project_out(&self, actor: &Actor, project: &str) -> Result<crate::Project> {
+        let actor = self.with_session(actor.clone())?;
+        let Some(user) = actor.user.clone() else {
+            return Err(Error::BadRequest("a project moves out of an org to a person: the operator isn't one".into()));
+        };
+        let org = self.db.read(|c| owner_of(c, actor.scope(), project))?;
+        if !org.starts_with(roles::ORG_PREFIX) {
+            return Err(Error::Conflict("the project isn't in an org".into()));
+        }
+        if !actor.manages(project) {
+            return Err(Error::Forbidden("only the project's owners and admins transfer it".into()));
+        }
+        if !actor.allowed(&org, Action::Admin) {
+            return Err(Error::Forbidden("a project moves out of an org only for its owners and admins".into()));
+        }
+        let now = self.db.now_ms()?;
+        let p = self.db.write(|c| {
+            // Asked again in the write: it may have moved since.
+            let from: String = c.query_row("SELECT owner FROM projects WHERE id = ?", [project], |r| r.get(0)).optional()?.ok_or_else(|| crate::not_found(project))?;
+            if from != org {
+                return Err(Error::Conflict("the project moved meanwhile: look again".into()));
+            }
+            let name: String = c.query_row("SELECT name FROM projects WHERE id = ?", [project], |r| r.get(0))?;
+            name_free(c, &user, &name, None)?;
+            let clash: Option<(String, String)> = c
+                .query_row(
+                    "SELECT r.kind, r.ref FROM resources r WHERE r.project_id = ?1 AND EXISTS (SELECT 1 FROM resources x WHERE x.owner = ?2 AND x.kind = r.kind AND x.ref = r.ref) ORDER BY r.kind, r.ref LIMIT 1",
+                    [project, user.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((kind, r#ref)) = clash {
+                return Err(Error::Conflict(format!("{kind} {ref} is on another of your projects: take it off there first")));
+            }
+            // Who reached it through the org, before it leaves: each may have lost it.
+            let members: Vec<String> = c.query("SELECT user_id FROM org_members WHERE org_id = ? AND user_id <> ? ORDER BY user_id", [org.as_str(), user.as_str()], |r| r.get(0))?;
+            c.execute("UPDATE resources SET owner = ? WHERE project_id = ?", [user.as_str(), project])?;
+            c.execute("UPDATE projects SET owner = ? WHERE id = ?", [user.as_str(), project])?;
+            // Theirs now, as a project's maker is (`members::first_owner`).
+            c.execute(
+                "INSERT INTO members (project_id, user_id, role, environments, added_by, added_at) VALUES (?, ?, 'owner', NULL, ?, ?) ON CONFLICT (project_id, user_id) DO UPDATE SET role = 'owner', environments = NULL",
+                params![project, user, user, now],
+            )?;
+            record(c, now, "project.transfer", project, &actor, None, json!({ "from": org, "to": user }))?;
+            for m in &members {
+                record(c, now, "org.lost", &org, &actor, Some(m), json!({ "projects": [project] }))?;
+            }
+            let mut p = load(c, project)?;
+            p.role = crate::groups::effective_role(c, project, &user)?;
             Ok::<_, Error>(p)
         })?;
         self.run_events();
