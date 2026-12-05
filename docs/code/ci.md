@@ -342,10 +342,12 @@ Not done yet:
 
 ## Measured
 
-On ai-server, 2026-12-04 at 23:05: 36 cores shared with other tenants, load 45–51 during the run.
+On ai-server, 2026-12-05 at 08:00: 36 cores shared with other tenants, load 44–59 during the run.
 Docker 29.9 with runc (no gVisor), image `busybox:1.37`, a repo of 200 small files, debug build.
-Every warm sync starts with a scan of its slot, and every warm run waits for the after-job look
-at its runner before its result counts (see [Trust](#trust)).
+Everything in [Trust](#trust) is on:
+
+- Every warm sync takes its stamp first, lists the whole slot and hashes what changed.
+- Every warm run waits for the host's after-job look at its runner before its result counts.
 
 Method: `cargo test -p code-preview --test docker measure_cold_and_warm -- --ignored --nocapture`
 (`MEASURE_ROUNDS=10`). It runs one check (`echo hi`) two ways:
@@ -365,17 +367,25 @@ arms take turns:
 
 | | cold: median (min–max) | warm: median (min–max) |
 |---|---|---|
-| first output (n = 10 each) | 612 ms (518–780) | 120 ms (100–221) |
-| 20 checks (n = 3 each) | 38.6 s (28.0–43.9) | 8.2 s (6.8–10.8) |
+| first output (n = 10 each) | 561 ms (486–693) | 105 ms (99–296) |
+| 20 checks (n = 3 each) | 20.6 s (20.5–20.6) | 7.0 s (5.5–7.8) |
+
+What the warm run's checks cost:
+
+| | median or mean (min–max) |
+|---|---|
+| warm sync: stamp, full listing, hashes of what changed, answer, start (n = 71) | 106 ms median (78–345) |
+| after-job look: freeze, processes and execs through the Engine API, unfreeze, counters (n = 71) | 178 ms mean |
 
 The 70 warm runs synced 71 files in all: one changed file each, plus the first run's copy of the
-200-file tree.
+200-file tree. Taking the stamp before the scan costs nothing measurable here: it's the same one
+file and one `stat` the sync took after its writes before. What it changes is the next sync, which
+hashes the files the last one wrote. Here that's one file a sync: one `sha1sum` process, a millisecond or two.
 
-An earlier run (before the scan moved into every sync and the after-job look became blocking) at
-load 50–62 measured 874 → 314 ms and 34.9 → 10.4 s. The two runs differ more by the machine's
-foreign load than by those changes. Load moved times by 3–4× between neighbouring runs of one arm.
+The after-job look is on the way to every warm result. About 100 ms of it is the one `docker exec`
+that reads the cgroup's counters. Through the Engine API, as the rest of the look already is,
+it's the next step down, along with the job's own exec (as roll apps' `runtime/engine.rs` does).
 
-On a loaded host, most of a warm start is the `docker` CLI: about 150–250 ms per call at load 70+,
-against about 70 ms for the same exec through the Engine API socket. A warm run makes one call
-to scan, sync and start, and one more to look at the runner after the job. Moving the exec onto
-the socket (as roll apps' `runtime/engine.rs` does) is the next step down.
+Earlier runs, before the review's changes, at higher load: 874 → 314 ms and 34.9 → 10.4 s (load
+50–62), then 612 → 120 ms and 38.6 → 8.2 s (load 45–51). Load moves times by 2–4× between runs on
+this machine. Compare the arms within one run, not runs with each other.
