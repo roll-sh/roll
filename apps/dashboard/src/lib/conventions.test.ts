@@ -282,10 +282,11 @@ const SHELL_PARTS_ONLY = [
 
 // Every page loads the app shell's static imports first, and Home is the page most visits start
 // on; a bundle keeps a module whole, so what they import is all of it. These stay out: the motion
-// library, and the product clients whose few calls the shell makes are in a file of their own
+// library, Base UI (the shell's dialogs and Home's Connect an agent load it when they first open,
+// components/lazy-dialogs.tsx), and the product clients whose few calls the shell makes are in a file of their own
 // (`SHELL_PARTS_ONLY`: access, accounts, apps, storage, NoSQL, Redis, search, code, secrets, the MCP gateway, a project's elevation
 // panel).
-it("nothing every page or Home loads imports the motion library or a whole product client", () => {
+it("nothing every page or Home loads imports the motion library, Base UI or a whole product client", () => {
   const src = fileURLToPath(new URL("..", import.meta.url));
   const resolve = (from: string, spec: string): string | null => {
     const base = spec.startsWith("@/") ? join(src, spec.slice(2)) : spec.startsWith(".") ? join(dirname(from), spec) : null;
@@ -308,7 +309,7 @@ it("nothing every page or Home loads imports the motion library or a whole produ
     const text = readFileSync(file, "utf8");
     for (const [, spec] of text.matchAll(/^import(?!\s+type\b)[^;]*?from\s+"([^"]+)";/gm)) {
       const next = resolve(file, spec);
-      if (spec === "motion/react" || spec === "motion" || spec === "framer-motion" || (next && SHELL_PARTS_ONLY.some((m) => next === join(src, m)))) {
+      if (spec === "motion/react" || spec === "motion" || spec === "framer-motion" || spec.startsWith("@base-ui/") || (next && SHELL_PARTS_ONLY.some((m) => next === join(src, m)))) {
         const chain = [];
         for (let f = file; f; f = from.get(f)!) chain.unshift(relative(src, f));
         found.push(`${chain.join(" → ")} → ${spec}`);

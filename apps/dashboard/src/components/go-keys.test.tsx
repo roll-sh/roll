@@ -12,7 +12,7 @@ vi.mock("@tanstack/react-router", async (original) => ({
   },
 }));
 
-it("G then a letter goes there (the project's own pages too); typed in a field it doesn't; ? lists the keys", () => {
+it("G then a letter goes there (the project's own pages too); typed in a field it doesn't; ? lists the keys", async () => {
   render(
     <>
       <input aria-label="Name" />
@@ -31,5 +31,6 @@ it("G then a letter goes there (the project's own pages too); typed in a field i
   expect(navigate).not.toHaveBeenCalled();
 
   fireEvent.keyDown(window, { key: "?" });
-  expect(screen.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeInTheDocument();
+  // The list's dialog loads on its first opening (components/lazy-dialogs.tsx).
+  expect(await screen.findByRole("dialog", { name: "Keyboard shortcuts" })).toBeInTheDocument();
 });
