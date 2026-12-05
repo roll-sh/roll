@@ -905,7 +905,7 @@ impl Code {
             // Only a run answers for the change: an owed check roll couldn't run, that timed out
             // or whose plan failed is retried like any check roll couldn't run, never ejected.
             if let Some(k) = res.checks.iter().find(|k| k.errored()).or_else(|| res.checks.iter().find(|k| failed.contains(&k.name) && !k.ran())) {
-                return self.couldnt_run(&r, &members, w, k).await;
+                return self.couldnt_run(&r, &settings, head, &members, w, k).await;
             }
             if !failed.is_empty() {
                 let names = failed.iter().cloned().collect::<Vec<_>>().join(", ");
@@ -936,11 +936,11 @@ impl Code {
         // roll couldn't run a check (its runner, not the change): no one is blamed. The batch
         // goes back in line and is tried again a little later.
         if let Some(k) = result.checks.iter().find(|k| k.errored()) {
-            return self.couldnt_run(&r, &members, w, k).await;
+            return self.couldnt_run(&r, &settings, head, &members, w, k).await;
         }
         let regressions = match self.regressions(&r, &settings, head.as_ref(), &result).await? {
             Judged::Against(failed) => failed,
-            Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, &members, w, &k).await,
+            Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, &settings, head, &members, w, &k).await,
         };
         if regressions.is_empty() {
             // Green only when nothing was excused and the result is whole.
@@ -976,14 +976,14 @@ impl Code {
             let removed = self.removed_by(&r, head, &members[..mid], &paid).await?;
             let result = self.test_at(&r, &settings, &members[mid - 1].tip, None, Some(w), Under { trusted: trusted(mid), removed: Some(&removed), ..under }).await?;
             if let Some(k) = result.checks.iter().find(|k| k.errored()) {
-                return self.couldnt_run(&r, &members, w, k).await;
+                return self.couldnt_run(&r, &settings, head, &members, w, k).await;
             }
             if self.restart_if_dirty(&r, &members, w)? {
                 return Ok(true);
             }
             let against = match self.regressions(&r, &settings, head.as_ref(), &result).await? {
                 Judged::Against(failed) => failed,
-                Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, &members, w, &k).await,
+                Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, &settings, head, &members, w, &k).await,
             };
             if against.is_empty() {
                 lo = mid;
@@ -1006,7 +1006,7 @@ impl Code {
         let culprit = &members[hi - 1];
         let failed = match self.regressions(&r, &settings, head.as_ref(), &failure).await? {
             Judged::Against(failed) => failed,
-            Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, &members, w, &k).await,
+            Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, &settings, head, &members, w, &k).await,
         };
         let why = format!("failed the queue's checks: {}", failed.iter().cloned().collect::<Vec<_>>().join(", "));
         let mut output = String::new();
@@ -1035,9 +1035,12 @@ impl Code {
     /// batch goes back in line; the queue says so (state, event, a blocker on each waiting change)
     /// and tries again, `[ci_retry]` attempts apart and doubling. Past the bound a batch of more
     /// than one is halved and tried again (a tree-specific failure the runner took for roll's ends
-    /// up alone, naming its change, and the changes before it land); a batch of one is `stalled`,
-    /// probing until a run works. A wake-up doesn't cut the wait short: only time does.
-    async fn couldnt_run(&self, r: &RepoRow, members: &[Member], w: &Worker, k: &Check) -> anyhow::Result<bool> {
+    /// up alone, naming its change, and the changes before it land). A change alone past the
+    /// bound is compared with the batch's base: when the same check runs there, what roll can't
+    /// run is the change's (a registry host it misspelled fails like an outage) and it's ejected
+    /// saying so; when it can't run on the base either, the queue is `stalled`, probing until a
+    /// run works. A wake-up doesn't cut the wait short: only time does.
+    async fn couldnt_run(&self, r: &RepoRow, settings: &Settings, base: Option<ChangesetId>, members: &[Member], w: &Worker, k: &Check) -> anyhow::Result<bool> {
         for m in members {
             self.db.set_entry(&m.entry.id, EntryState::Waiting, None, None)?;
         }
@@ -1046,6 +1049,17 @@ impl Code {
         let before = self.ci_trouble(&r.id).into_iter().find(|t| t.scope == "queue");
         let since = before.as_ref().map_or(now(), |t| t.since);
         let mut attempt = before.as_ref().map_or(1, |t| t.attempt + 1);
+        if let ([m], Some(base)) = (members, base)
+            && attempt > retry.attempts
+            && self.runs_on(r, settings, &base, &k.name).await?
+        {
+            let why: String = k.summary.as_deref().unwrap_or("").chars().take(1500).collect();
+            let message = format!("roll couldn't run {} on this change, while it runs on {}", k.name, r.default_branch);
+            self.eject_with(r, &m.entry, &m.change, &message, Some(&why).filter(|w| !w.is_empty()).map(|w| w.as_str()), None)?;
+            info!(repo = %r.full_name(), change = m.change.number, check = %k.name, "merge queue ejected a change whose check runs only on the default branch");
+            self.trouble_over(r);
+            return Ok(true);
+        }
         let mut why: String = k.summary.as_deref().unwrap_or("").chars().take(300).collect();
         if attempt > retry.attempts && members.len() > 1 {
             let half = (members.len() / 2).max(1);
@@ -1061,6 +1075,14 @@ impl Code {
         self.emit_queue(r);
         tokio::time::sleep(retry.wait(attempt)).await;
         Ok(true)
+    }
+
+    /// Whether `check` actually runs on `base` (it ran there, passing or failing: not roll's
+    /// failure, not one its table makes impossible, not a timeout).
+    async fn runs_on(&self, r: &RepoRow, settings: &Settings, base: &ChangesetId, check: &str) -> anyhow::Result<bool> {
+        let only: BTreeSet<String> = [check.to_string()].into();
+        let b = self.test_at(r, settings, base, Some(&only), None, Under::main()).await?;
+        Ok(b.checks.iter().any(|k| k.name == check && k.ran() && !k.decision.as_ref().is_some_and(|d| d.unrunnable)))
     }
 
     /// A batch ended (it landed, a change was ejected, or nothing waits any more): whatever roll
