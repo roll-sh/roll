@@ -2063,7 +2063,7 @@ async fn no_change_can_hold_the_queue() {
     let z = a.wait_change(&id(&z), "open").await;
     assert_eq!(z["queue"]["error"], "failed the queue's checks: roll.toml", "{z}");
     assert!(z["queue"]["output"].as_str().unwrap().contains("would hold the merge queue once it lands"), "{z}");
-    assert_eq!(queue(&a).await["state"], "idle");
+    wait_queue(&a, "the queue to go back to idle, not held", |q| q["state"] == "idle").await;
 }
 
 /// roll CI: a check that can't run because of its tree's own roll.toml (an image that doesn't
