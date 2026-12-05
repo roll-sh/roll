@@ -27884,7 +27884,7 @@ path did the same work.
 - `size_of` const asserts on both commits (above).
 - On n51's code (`c69167a4b`): the golden `a352_ios_counts`, `explain` and `stat` files, `parallel_scan` (15
   passed) and `exec::` lib (37 passed), verify profile.
-- On the candidate's code (`2c5eca74e`, on `037ad0038`): the pg-engine lib tests (288 passed, 5 ignored), the golden
+- On the candidate's code (`2c5eca74e`, on `037ad0038`): the pg-engine lib tests (289 passed, 5 ignored), the golden
   `a352_ios_counts`, `explain` and `stat` files, and `tools/quick-check.sh` with `QC_CHECKED=1` and
   `QC_TESTS="parallel_scan crash_bulk storage_linked_gc crash_ctids big_tables heap_order_scan pk_clustered
   stored_filters disk_full index_key_format storage_format storage_read_once"`. Results: clippy 16 warnings, none
