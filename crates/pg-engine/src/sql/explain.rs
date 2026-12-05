@@ -8945,6 +8945,10 @@ impl Builder<'_, '_> {
                                 "Presorted Key",
                                 ord[..common].iter().map(|k| presorted_name(k)).collect(),
                             ));
+                            // (Under ANALYZE: its sorts' figures, and the rows it returned
+                            // counted apart from its input's, `nodes::UniqueNode`.)
+                            sn.details.push(Detail::IncSortInfo);
+                            sn.counted_at = input_node.key.map(|k| k + 1);
                             let pre_cols: Vec<ColInfo> = ord[..common]
                                 .iter()
                                 .filter_map(|k| named.iter().find(|x| x.1 == *k).map(|x| x.0))
