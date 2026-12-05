@@ -539,13 +539,12 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Drive #1933's SSH key proof as a person would**: a signed-in person on a rolld with accounts,
-   a mail outbox and `ROLL_APPS_SSH_LISTEN`, the shown `ssh-keygen -Y sign` line run for real,
-   its signature pasted (read, not yet driven: the flow reads right). #1929's replay frames want a
-   recorded session with an iframe and a canvas (previews' tests hold it).
-2. **⌘K and secrets' environments**: "production" finds nothing. The workspace store doesn't hold
-   a project's environments, and ⌘K fetches nothing to search; the secrets canvas panel has them
-   once it has loaded, so the store could keep the names it last saw.
+1. **A tasks tenant has no page of its own**: its canvas card and its ⌘K row open the tasks list,
+   as a stream's and a Postgres project's did before #1960. The tasks page could open one tenant
+   from its address (`?tenant=`), as streams (`?stream=`) and databases (`?project=`) do.
+2. **The next sweep and axe pass** once more threads land (`review-1203/sweep.mjs` and `a11y.mjs`,
+   both now over a search cluster's tabs; `axe-console.mjs` for the console's suggestions open),
+   then by hand what they changed.
 3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
@@ -691,6 +690,14 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   button. The editor names the open list and its pick (`aria-activedescendant`), the list is
   "Suggestions", and the option takes the click itself. #1937's rotator form reads right; its
   "Test each new value" says why only on hover, and the list shows "tests each value".
+- #1933's SSH key proof, driven as a person (`review-1205/sshproof.mjs`: an invite from the mail
+  outbox, the code signed in, a throwaway ed25519 key, the shown `ssh-keygen -Y sign` line run for
+  real, its signature pasted): the key is added and proved. The prompt said "this key" even after
+  Prove on one of several; it names the key now (#1965). The first try crashed Account: a
+  `useState` added after the section's early `return null`, which no check caught (the dashboard
+  has no lint). `conventions.test.ts` fails a hook called after a component's or hook's first
+  return now, proved on that mistake; today's code had none. #1929's replay frames want a
+  recorded session with an iframe and a canvas, and previews' own tests hold them.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
