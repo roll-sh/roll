@@ -268,8 +268,15 @@ The rule lives in two functions in `model.rs`:
   and roll tries again (`ci_retry`: 5 tries, 5 s apart and doubling; a wake-up doesn't cut a wait
   short). Past the bound, a batch of more than one change is halved and the count starts again, so
   a failure the runner took for roll's but that really belongs to one change's tree ends up alone,
-  and the changes before it land. A batch of one past the bound is `stalled`, probing every 2
-  minutes until a run works. The trouble ends only when a batch ends: it lands, a change is
+  and the changes before it land. A change alone past the bound is compared with the batch's base,
+  the default branch's own tree and table: the same check runs there once.
+  - If it **runs** on the base (it passes or fails there, as a run), the inability is the change's:
+    the runner can't tell some of a change's own mistakes from roll's (a misspelled registry host
+    fails DNS like an outage). Its check fails as "roll couldn't run <check> on this change, while
+    it runs on <branch>", the change is ejected with the runner's words, and the queue goes on.
+  - If it can't run on the base either, it's roll's (or the default branch's own table): the queue
+    is `stalled`, ejects nothing, and probes every 2 minutes until a run works. A check the
+    default branch doesn't declare can't be compared, so a new check stalls too, naming its change. The trouble ends only when a batch ends: it lands, a change is
   ejected, or nothing waits any more (the worker going idle, or the repo moving to another node,
   clears it too). Meanwhile:
   - the queue's state says `retrying` or `stalled`, with `trouble` (the check, the attempt, why, and

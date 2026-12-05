@@ -2021,11 +2021,12 @@ async fn a_vanished_image_ejects_nobody_and_its_fix_lands() {
     wait_queue(&a, "the trouble to be over once the batch landed", |q| q["trouble"].is_null()).await;
 }
 
-/// roll CI: the retry bound reaches `stalled` even when the batch's tip runs fine and only a
-/// bisecting step can't: the trouble lasts until a batch lands or ejects someone, and the batch
-/// is halved down to the change it's about before stalling.
+/// roll CI: the retry bound ends even when the batch's tip runs fine and only a bisecting step
+/// can't: the trouble lasts until a batch lands or ejects someone (a run of the tip doesn't end
+/// it), the batch is halved down to the change it's about, and that change, whose check runs on
+/// the default branch, is ejected saying so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_bisect_step_roll_cant_run_stalls_on_its_change() {
+async fn a_bisect_step_roll_cant_run_ends_at_its_change() {
     let runner = Arc::new(QueueRunner::default());
     let a = common::app_with(|c| c.ci_retry = code_control::ci::Retry { first: Duration::from_millis(50), attempts: 2, probe: Duration::from_millis(200) });
     a.repo("acme", "api").await;
@@ -2038,18 +2039,17 @@ async fn a_bisect_step_roll_cant_run_stalls_on_its_change() {
     let m2 = change(&a, "fails ci", json!({ "runner-fixed": { "content": "x\n" }, "bad-ci": { "content": "x\n" } })).await;
     enqueue(&a, &m2, "normal").await;
     a.code.start_queues().unwrap();
-    let q = wait_queue(&a, "the queue to stall", |q| q["state"] == "stalled").await;
-    let n1 = a.ok("GET", &format!("/v1/code/changes/{}", id(&m1)), None).await["number"].clone();
-    assert_eq!(q["trouble"]["changes"], json!([n1]), "halved down to the change it's about: {q}");
-    for m in [&m1, &m2] {
-        let c = a.ok("GET", &format!("/v1/code/changes/{}", id(m)), None).await;
-        assert_eq!(c["state"], "queued", "nobody ejected: {c}");
-    }
+    let m1 = a.wait_change(&id(&m1), "open").await;
+    assert_eq!(m1["queue"]["error"], "roll couldn't run ci on this change, while it runs on main", "{m1}");
+    let m2 = a.wait_change(&id(&m2), "open").await;
+    assert_eq!(m2["queue"]["error"], "failed the queue's checks: ci", "its own real failure: {m2}");
 }
 
-/// roll CI: a failure that belongs to one change's tree but that the runner calls roll's doesn't
-/// hold everyone silently: the batch is halved until it's alone, the changes before it land, and
-/// the queue stalls naming it.
+/// roll CI: a failure that belongs to one change's tree but that the runner calls roll's (a
+/// registry host it misspelled fails like an outage) doesn't hold everyone: the batch is halved
+/// until it's alone, the changes before it land, and since its check runs on the default branch
+/// it's ejected saying so. (When the check can't run on the default branch either, the queue
+/// stalls instead: `the_tree_answers_for_what_cant_run_and_roll_for_its_own_failures`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_mislabelled_tree_failure_is_isolated_and_the_others_land() {
     let runner = Arc::new(QueueRunner::default());
@@ -2067,9 +2067,60 @@ async fn a_mislabelled_tree_failure_is_isolated_and_the_others_land() {
     a.code.start_queues().unwrap();
     a.wait_change(&id(&g1), "landed").await;
     a.wait_change(&id(&g2), "landed").await;
-    let q = wait_queue(&a, "the queue to stall on it", |q| q["state"] == "stalled").await;
-    let n = a.ok("GET", &format!("/v1/code/changes/{}", id(&bad)), None).await;
-    assert_eq!((q["trouble"]["changes"].clone(), n["state"].as_str()), (json!([n["number"]]), Some("queued")), "{q}");
+    let bad = a.wait_change(&id(&bad), "open").await;
+    assert_eq!(bad["queue"]["error"], "roll couldn't run ci on this change, while it runs on main", "{bad}");
+    assert!(bad["queue"]["output"].as_str().unwrap().contains("couldn't pull the image"), "{bad}");
+    wait_queue(&a, "the trouble to be over", |q| q["trouble"].is_null() && q["state"] == "idle").await;
+}
+
+/// roll CI: a check a batch member owes (deferred from its head, run there by the queue) that
+/// roll couldn't run is retried as roll's, never ejecting the change; once it runs and fails, the
+/// change is ejected for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owed_check_roll_couldnt_run_is_retried_not_ejected() {
+    let runner = Arc::new(QueueRunner::default());
+    let (a, _, _) = plain(runner.clone(), json!({ "roll.toml": { "content": format!("{TWO}[ci]\nselect = \"auto\"\n") } })).await;
+    a.ok("PATCH", P, Some(json!({ "land_policy": "queue" }))).await;
+    let r = a.code.find_repo("acme", "api").unwrap();
+    a.code.db.update_ci_stats(&r.id, "test", |s| {
+        s.runs = 200;
+        s.failures = 1;
+        s.prefixes.insert("a.txt".into(), [40, 0]);
+        s.prefixes.insert("bad-test".into(), [40, 0]);
+    }).unwrap();
+    let remover = change(&a, "B drops test", json!({ "roll.toml": { "content": "[checks.ci]\nimage = \"busybox\"\nrun = \"true\"\n[ci]\nselect = \"auto\"\n" } })).await;
+    let ca = a.code.change_or_404(&id(&change(&a, "A", json!({ "a.txt": { "content": "a\n" }, "bad-test": { "content": "x\n" } })).await)).unwrap();
+    check_change_head(&a, &r, &runner, &ca).await;
+    enqueue(&a, &remover, "normal").await;
+    enqueue(&a, &json!({ "id": ca.id }), "normal").await;
+    runner.broken.store(true, Ordering::SeqCst);
+    a.code.start_queues().unwrap();
+    let q = wait_queue(&a, "the owed run retried as roll's", |q| q["state"] == "retrying").await;
+    assert_eq!(q["trouble"]["check"], "test", "{q}");
+    let c = a.ok("GET", &format!("/v1/code/changes/{}", ca.id), None).await;
+    assert_eq!(c["state"], "queued", "not ejected for roll's failure: {c}");
+    runner.broken.store(false, Ordering::SeqCst);
+    let ejected = a.wait_change(&ca.id, "open").await;
+    assert!(ejected["queue"]["error"].as_str().unwrap().contains("(test)"), "{ejected}");
+    a.wait_change(&id(&remover), "landed").await;
+}
+
+/// roll CI: with no runner there's nothing to run, but no change lands settings that would hold
+/// the queue: the tip's roll.toml is still read as the default branch's will be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_runner_the_tips_settings_are_still_checked() {
+    let a = app(None);
+    a.repo("acme", "api").await;
+    a.ok("POST", &format!("{P}/land"), Some(json!({ "message": "init", "files": { "roll.toml": { "content": toml("") } } }))).await;
+    a.ok("PATCH", P, Some(json!({ "land_policy": "queue" }))).await;
+    a.code.start_queues().unwrap();
+    let z = change(&a, "batch_size 0", json!({ "roll.toml": { "content": toml("[queue]\nbatch_size = 0\n") } })).await;
+    enqueue(&a, &z, "normal").await;
+    let z = a.wait_change(&id(&z), "open").await;
+    assert!(z["queue"]["output"].as_str().unwrap().contains("would hold the merge queue once it lands"), "{z}");
+    let y = change(&a, "fine", json!({ "y": { "content": "y\n" } })).await;
+    enqueue(&a, &y, "normal").await;
+    a.wait_change(&id(&y), "landed").await;
 }
 
 /// roll CI: removing checks. A check listed in `[queue] checks` can't be removed by the change
