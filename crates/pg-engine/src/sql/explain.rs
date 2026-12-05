@@ -7,7 +7,7 @@
 
 mod parallel;
 mod overexplain;
-pub use parallel::analyzed_plan;
+pub use parallel::{analyzed_plan, ordered_plan};
 pub(crate) mod pwagg;
 
 use super::binder::ast::{const_str, inner, with_pos};

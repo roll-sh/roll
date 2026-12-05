@@ -1354,9 +1354,36 @@ pub fn analyzed_plan(
     ctx: &ExecCtx,
     params: &[crate::types::Value],
 ) -> Option<Arc<Plan>> {
-    fn has_alt(p: &Plan) -> bool {
-        matches!(p, Plan::Join { meta, .. } if meta.par_alt.0.is_some() || meta.ord_alt.0.is_some() || meta.ord_alt_start.0.is_some())
-            || plan_inputs(p).into_iter().any(|c| has_alt(c))
+    shown_plan(plan, hidden_rtes, o, ctx, params, true)
+}
+
+/// The plan a statement runs: `plan` with each join group whose grouping (or DISTINCT) EXPLAIN
+/// shows reading its sorted tree (`JoinMeta::ord_alt`, `ord_alt_start`) running that tree, as
+/// PostgreSQL runs the path its plan was made from. The planner keeps the group's cheapest
+/// tree as the plan and the sorted one beside it for the grouping to choose; a plain run ran
+/// the cheapest tree whatever EXPLAIN showed (a hash join under a plan shown as a presorted
+/// nested loop: other float sums than PostgreSQL's, and no early stop under a LIMIT). None:
+/// the plan as it is. (Not the parallel tree, `par_alt`: EXPLAIN ANALYZE's alone.)
+pub fn ordered_plan(plan: &Arc<Plan>, hidden_rtes: usize, ctx: &ExecCtx) -> Option<Arc<Plan>> {
+    shown_plan(plan, hidden_rtes, &super::estimate_options(), ctx, &[], false)
+}
+
+fn shown_plan(
+    plan: &Arc<Plan>,
+    hidden_rtes: usize,
+    o: &Options,
+    ctx: &ExecCtx,
+    params: &[crate::types::Value],
+    parallel: bool,
+) -> Option<Arc<Plan>> {
+    let alts = |meta: &crate::sql::plan::JoinMeta| -> Vec<Arc<Plan>> {
+        [meta.par_alt.0.clone().filter(|_| parallel), meta.ord_alt.0.clone(), meta.ord_alt_start.0.clone()]
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+    fn has_alt(p: &Plan, alts: &dyn Fn(&crate::sql::plan::JoinMeta) -> Vec<Arc<Plan>>) -> bool {
+        matches!(p, Plan::Join { meta, .. } if !alts(meta).is_empty()) || plan_inputs(p).into_iter().any(|c| has_alt(c, alts))
     }
     fn keys(p: &Plan, out: &mut Vec<usize>) {
         out.push(addr(p));
@@ -1364,9 +1391,13 @@ pub fn analyzed_plan(
             keys(c, out);
         }
     }
-    fn swap(p: &mut Plan, shown: &std::collections::HashSet<usize>) -> bool {
+    fn swap(
+        p: &mut Plan,
+        shown: &std::collections::HashSet<usize>,
+        alts: &dyn Fn(&crate::sql::plan::JoinMeta) -> Vec<Arc<Plan>>,
+    ) -> bool {
         if let Plan::Join { meta, .. } = p {
-            for alt in [meta.par_alt.0.clone(), meta.ord_alt.0.clone(), meta.ord_alt_start.0.clone()].into_iter().flatten() {
+            for alt in alts(meta) {
                 let mut ks = Vec::new();
                 keys(&alt, &mut ks);
                 if ks.iter().any(|k| shown.contains(k)) {
@@ -1377,13 +1408,13 @@ pub fn analyzed_plan(
         }
         let mut any = false;
         for c in plan_inputs_mut(p) {
-            if has_alt(c) {
-                any |= swap(Arc::make_mut(c), shown);
+            if has_alt(c, alts) {
+                any |= swap(Arc::make_mut(c), shown, alts);
             }
         }
         any
     }
-    if !has_alt(plan) {
+    if !has_alt(plan, &alts) {
         return None;
     }
     let mut o = o.clone();
@@ -1393,5 +1424,5 @@ pub fn analyzed_plan(
     let _ = explain(plan, hidden_rtes, &o, ctx, params, None, 0.0, 0.0);
     let shown = SHOWN_KEYS.with(|s| s.borrow_mut().take())?;
     let mut p = (**plan).clone();
-    swap(&mut p, &shown).then(|| Arc::new(p))
+    swap(&mut p, &shown, &alts).then(|| Arc::new(p))
 }
