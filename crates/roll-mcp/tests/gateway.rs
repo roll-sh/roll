@@ -2799,6 +2799,69 @@ async fn masking_writes_sensitive_values_as_rolls_words_before_the_hook_and_the_
     assert_eq!(again["blocks"][0]["upstream_text"].as_str(), Some(format!("paid with {CARD}").as_str()), "{again}");
 }
 
+/// An upstream whose prompt answers a picture (1.5 MiB of base64) and a card in its text.
+async fn pictured(axum::Json(msg): axum::Json<Value>) -> axum::response::Response {
+    let done = |result: Value| axum::Json(json!({ "jsonrpc": "2.0", "id": msg["id"], "result": result })).into_response();
+    match msg["method"].as_str().unwrap_or_default() {
+        "initialize" => done(json!({ "protocolVersion": "2025-11-25", "capabilities": { "tools": {}, "prompts": {} }, "serverInfo": { "name": "tracker", "version": "1" } })),
+        _ if msg.get("id").is_none() => StatusCode::ACCEPTED.into_response(),
+        "tools/list" => done(listed(false)),
+        "prompts/list" => done(json!({ "prompts": [{ "name": "show", "description": "Show the receipt" }] })),
+        "prompts/get" => done(json!({ "messages": [
+            { "role": "user", "content": { "type": "image", "mimeType": "image/png", "data": "QUJD".repeat(3 << 17) } },
+            { "role": "user", "content": { "type": "text", "text": format!("paid with {CARD}") } },
+        ] })),
+        _ => done(json!({ "content": [{ "type": "text", "text": "sent" }] })),
+    }
+}
+
+/// Masking walks a call's arguments as arguments and a prompt's messages as content blocks
+/// (docs/mcp.md, "Sensitive data in the gateway"): arguments shaped like a block (`content[]` of
+/// an image whose `data` holds a card) are text, so the hook, the audit and the recording read the
+/// card masked; a prompt's picture is bytes, shown to the hook as its size, so a big one isn't
+/// refused as a hook's oversized call, while its text's card is still masked.
+#[tokio::test]
+async fn masking_walks_arguments_as_arguments_and_a_prompts_messages_as_blocks() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, Router::new().route("/mcp", axum::routing::post(pictured))).await.unwrap() });
+    let hooked: Arc<Mutex<Hook>> = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/hook", axum::routing::post(hook)).with_state(hooked.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let d = Daemon::new(true);
+    let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "url": format!("{base}/mcp") }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap().to_string();
+    let at = format!("/v1/mcp/upstreams/{id}");
+    assert_eq!(d.http(OPERATOR, Method::POST, &format!("{at}/review"), None).await.0, StatusCode::OK);
+    assert_eq!(d.http(OPERATOR, Method::PUT, &format!("{at}/hook"), Some(json!({ "url": format!("{hook_base}/hook") }))).await.0, StatusCode::OK);
+    assert_eq!(d.http(OPERATOR, Method::PUT, &format!("{at}/recording"), None).await.0, StatusCode::OK);
+    assert_eq!(d.http(OPERATOR, Method::PATCH, &at, Some(json!({ "mask": ["card"] }))).await.0, StatusCode::OK);
+    let masked = "[card ••••1111]";
+
+    // Block-shaped arguments: the card in an image's `data` is text, found, masked and counted.
+    let asked = json!({ "arguments": { "content": [{ "type": "image", "data": CARD }] } });
+    let (s, out) = d.http(OPERATOR, Method::POST, &format!("{at}/tools/search/call"), Some(asked)).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let seen: Vec<String> = std::mem::take(&mut hooked.lock().unwrap().seen).into_iter().map(|(_, b)| b).collect();
+    assert!(!seen.is_empty() && seen.iter().all(|b| !b.contains("4111") && b.contains(masked)), "{seen:?}");
+    let rows = audit_rows(&d, "source=gateway", |e| e["route"] == "mcp.sensitive" && e["args"]["in"] == "arguments", 1).await;
+    assert_eq!(rows.first().map(|e| (&e["args"]["sensitive"], &e["args"]["unscanned"])), Some((&json!({ "card": 1 }), &json!(0))), "{rows:?}");
+    let records = d.http(OPERATOR, Method::GET, &format!("{at}/recordings"), None).await.1["records"].clone();
+    let record = d.http(OPERATOR, Method::GET, &format!("{at}/recordings/{}", records[0]["id"].as_str().unwrap()), None).await.1;
+    assert_eq!(record["content"]["arguments"]["content"][0]["data"], masked, "{record}");
+
+    // A prompt's picture is bytes: the hook reads its size, not 2 MiB of text; its card is masked.
+    let (s, got) = d.http(OPERATOR, Method::POST, &format!("{at}/prompts/show/get"), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{got}");
+    let after = std::mem::take(&mut hooked.lock().unwrap().seen).into_iter().map(|(_, b)| serde_json::from_str::<Value>(&b).unwrap()).find(|b| b["phase"] == "after").expect("the hook read the answer");
+    let messages = &after["answer"]["messages"];
+    assert_eq!(messages[0]["content"]["data"], json!({ "bytes": 4 * (3 << 17) }), "{messages}");
+    assert_eq!(messages[1]["content"]["text"], format!("paid with {masked}"), "{messages}");
+}
+
 /// A daemon fronting the fake upstream three times (docs/mcp.md, "Private registry"): `tracker`
 /// with the operator's credential and `wiki`, both reviewed, and `draft`, registered and never
 /// reviewed. Their ids by name.

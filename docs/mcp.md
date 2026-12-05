@@ -1900,9 +1900,11 @@ It answers one of:
 - `{"decision": "redact", "replace": [{"text": "…"}, …]}`, after the call only: every occurrence of
   each span in the answer's strings is replaced with roll's own `[redacted]` (at most 256 spans,
   each 1 to 4,096 bytes). Keys are left alone, and so are the bytes a content block carries: an
-  `image` or `audio` block's `data`, a resource's `blob` (`roll_auth::sensitive::At`, the one rule
-  the hook, recordings and masking share). A field named `data` anywhere else (structured content)
-  is text: the hook is shown it and its spans are redacted.
+  `image` or `audio` block's `data` (a tool's `content[]`, a prompt's `messages[].content`), a
+  resource's `blob` (`roll_auth::sensitive::At`, the one rule the hook, recordings and masking
+  share). A field named `data` anywhere else (structured content) is text: the hook is shown it and
+  its spans are redacted. A call's arguments are never an answer: walked from `At::Inside`, a
+  block's shape in them is text like the rest.
 
 Decided 2026-12-03, each the safest choice:
 
@@ -2126,9 +2128,11 @@ Decided 2026-12-03, each the safest choice:
 - **Marking feeds the existing flow guard as `private`.** There's no new decision path: the flow
   guard's rules, policy (`flow_guard`) and approvals decide, as for any other private read.
 - **Text only.** The detectors read the parsed text of what was sent and answered (each string,
-  never an object's keys); the bytes a content block carries (an `image` or `audio` block's
-  `data`, a resource's `blob`) aren't scanned and are counted as `unscanned`. A field named `data`
-  anywhere else is text, scanned and masked like any other.
+  never an object's keys); the bytes a content block carries in an answer (an `image` or `audio`
+  block's `data` in a tool's `content[]` or a prompt's `messages[].content`, a resource's `blob`)
+  aren't scanned and are counted as `unscanned`. A field named `data` anywhere else is text,
+  scanned and masked like any other, and so is every string of a call's arguments, whatever its
+  shape: arguments are walked as arguments, never as an answer.
 - **No model judges.** Each kind is a format and its check digit: deterministic, so the same text
   always finds the same, and nothing in an answer can talk a detector out of a finding (a model
   reading the upstream's text could be prompt-injected by it).
@@ -3817,7 +3821,9 @@ server card (MCP Events, "Webhook signatures").
 From a 2026-12-05 review (gap review 5: every flow landed on 2026-12-04 driven on a local rolld,
 through the API, `/v1/mcp` and the dashboard at 375 and 1440 px, both themes; plus the clients'
 and the spec's changes since): eight bugs, the worst a held request that ran once approved after
-its person was disabled (item 1). Decided 2026-12-05 where a choice was open (each item says so).
+its person was disabled (fixed with this list: a held request is decided again after its wait,
+docs/permissions.md, "Suspending a grant"; masking walks arguments as arguments and a prompt's
+messages as blocks, [Sensitive data in the gateway](#sensitive-data-in-the-gateway)). Decided 2026-12-05 where a choice was open (each item says so).
 
 **Maintenance (not ranked):** every sibling PR's catalogue rows and tools are reviewed as they
 open (`~/.local/share/roll-mcp/review-open.py`, which also flags a PR deleting far more than it
@@ -3831,28 +3837,25 @@ each page uses those words when it's next touched. Storage's routes are one nest
 rolld's side, decided by its prefix row; the S3 requests inside are S3's own (IAM), not the
 catalogue's.
 
-1. **Held requests decided again as the gate would now; a disabled person's approvals end**
-   (in progress). `still_honoured` (roll-access `evaluate.rs`) re-read only the grant's standing
-   and lineage: a held request whose person was disabled, whose rules were narrowed or that a new
-   `never` covers still ran once approved; and disabling a person left their own tokens' approvals
-   open. Decided 2026-12-05 (safest): after the wait the request is decided again through
-   `decide_as_gate` (one evaluator), and only Allow or the approval it waited on lets it through;
-   disabling a person ends their tokens' pending approvals in the same write. Also: tool arguments
-   and prompt messages masked block by block, as answers are (an image's bytes skipped, never
-   text read as blocks or blocks as text).
-2. **The server card's preflight and a registry that never asks** (in progress). rolld wraps the
+1. **The server card's preflight and a registry that never asks** (in progress). rolld wraps the
    card's routes in the dashboard's CORS layer, so a browser's preflight from any other origin got
    no `Access-Control-Allow-Origin`; and a registry read by a token whose `mcp` read asks held for
    55 s and made an approval per poll. Decided 2026-12-05 (safest): the card's routes sit outside
    the dashboard's CORS layer with their own; a registry listing never holds and lists only what the
    grant is allowed outright (an approval for a poll is noise that teaches people to ignore them).
-3. **Search mode on the last connect paths, and the small fixes** (in progress): `roll mcp plugin`
+2. **Search mode on the last connect paths, and the small fixes** (in progress): `roll mcp plugin`
    (with `--all-tools`), `policy export`'s `managedMcpServers`, the connect panel's first render
    and its fallback, docs/mcp.md's snippets; `refused_identity` gets its own fix
    (`rotate_identity`, an `--issuer/--subject` example) and the sign-in refusal says how; a sink
    keeps its last partial; token rows wrap at 375 px; the checkup skips a disabled person's tokens;
    an OTLP sink shows the collector's message and honours `Retry-After` (a 4xx still holds the
    batch; an admin may skip it, audited, never on its own); the docs gap review 5 found stale.
+3. **Stdio servers on roll apps for a project's admins' own tokens** (found with #1891). The
+   stdio upstream's deploy check (`may_deploy`, `gateway/stdio.rs`) asks a person's session for an
+   apps rule a session never holds, so a person's own token can't register a stdio server (their
+   session can). Decided 2026-12-05 (safest): the same rule #1891 gives service upstreams: a
+   person's token passes when it's within that person and both its rules and their session allow
+   `admin` on mcp in the project; a token no person made still needs apps `deploy` on the service.
 4. **Approvals and tasks against the clients that shipped them** (a live check: Claude made
    elicitation GA in its apps 2026-11-24; Claude Code runs MCP tasks without a flag since 2.1.319,
    in VS Code and Desktop since 2.1.331). Run `~/.local/share/roll-mcp/live/mcpc-tasks.sh` and the

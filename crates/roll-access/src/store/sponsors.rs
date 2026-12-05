@@ -145,6 +145,22 @@ impl Store {
         ids.iter().map(|id| self.get(id)).collect()
     }
 
+    /// Every pending approval of `user`'s own tokens (and of tokens exchanged from them) ended in one
+    /// write, why [`ENDED_PERSON`]: they can't sign in any more. How many.
+    pub fn end_approvals_of_person(&self, user: &str) -> Result<usize> {
+        let now = code_sql::now_ms();
+        let n = self.db.write(|c| {
+            let ids: Vec<String> = c.query("SELECT id FROM grants WHERE user_id = ?", [user], |r| r.get(0))?;
+            let mut n = 0;
+            for id in &ids {
+                n += end_approvals(c, id, now, ENDED_PERSON)?;
+            }
+            Ok::<_, Error>(n)
+        })?;
+        self.db.notify_after_commit(crate::APPROVALS_CHANNEL);
+        Ok(n)
+    }
+
     /// Live grants `sponsor` sponsors (revoked ones aren't theirs to answer for any more).
     pub fn sponsored_by(&self, sponsor: &str) -> Result<Vec<Grant>> {
         Ok(self.db.read(|c| c.query(&format!("SELECT {GRANT_COLUMNS} FROM {GRANT_FROM} WHERE g.sponsor = ? AND g.revoked_at IS NULL ORDER BY g.created_at DESC, g.id"), [sponsor], grant_row))?)
