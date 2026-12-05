@@ -527,7 +527,8 @@ impl Pool {
                 let head_then = tree.code.store.get_ref(tree.repo, branch).ok().flatten();
                 let id = new_id();
                 let (out, files) = layers::tar_pipe();
-                let (sent, made) = tokio::join!(layers::send_files(src, &delta.files, out), self.backend.new_upper(&id, files, &delta.whiteouts.iter().cloned().collect::<Vec<_>>()));
+                let whiteouts: Vec<String> = delta.whiteouts.iter().cloned().collect();
+                let (sent, made) = tokio::join!(layers::send_files(src, &delta.files, out), self.backend.new_upper(&id, files, &whiteouts));
                 if let Err(e) = made.and(sent) {
                     self.drop_upper(&id);
                     return failed(Couldnt::roll(format!("writing the changeset: {e:#}")), queued, preparing.elapsed());
@@ -549,10 +550,10 @@ impl Pool {
                 if why == Cold::Fallback {
                     self.counts.add(FALLBACK, 1);
                 }
-                let mut whole = Layer::default();
-                if let Err(e) = layers::base(src).map(|l| whole = l) {
-                    return failed(Couldnt::roll(format!("reading the tree: {e:#}")), queued, preparing.elapsed());
-                }
+                let whole = match layers::base(src) {
+                    Ok(l) => l,
+                    Err(e) => return failed(Couldnt::roll(format!("reading the tree: {e:#}")), queued, preparing.elapsed()),
+                };
                 let (out, files) = layers::tar_pipe();
                 let (_, f) = tokio::join!(layers::send_files(src, &whole.files, out), self.backend.run(job, Fs::Copied(files), tail));
                 PoolRun { end: f.end, warmth: Some(Warmth::Cold(why)), queued, sync: preparing.elapsed().saturating_sub(f.run), run: f.run }
@@ -715,7 +716,8 @@ impl Pool {
         self.backend.keep_upper(&c.run, &kept).await?;
         let kept = self.layer(kept);
         let (out, files) = layers::tar_pipe();
-        let (sent, put) = tokio::join!(layers::send_files(src, &fix.files, out), self.backend.put_layer(&fixed, files, &fix.whiteouts.iter().cloned().collect::<Vec<_>>()));
+        let whiteouts: Vec<String> = fix.whiteouts.iter().cloned().collect();
+        let (sent, put) = tokio::join!(layers::send_files(src, &fix.files, out), self.backend.put_layer(&fixed, files, &whiteouts));
         if let Err(e) = put.and(sent) {
             self.backend.drop_layer(&fixed).await;
             return Err(e.context("writing the fixup"));

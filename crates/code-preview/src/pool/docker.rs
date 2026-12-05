@@ -351,17 +351,19 @@ impl Backend for DockerBackend {
         self.dirs(&[(format!("runs/{id}/l/ws"), 0o755), (format!("runs/{id}/ws/up"), 0o755), (format!("runs/{id}/ws/work"), 0o700)]).await?;
         let r = async {
             let root = self.root().await?;
-            self.sh("touch \"$1/l/ws/gone\"", &[&format!("/s/runs/{id}")], 0).await?;
+            let dir = format!("/s/runs/{id}");
+            self.sh("touch \"$1/l/ws/gone\"", &[dir.as_str()], 0).await?;
             self.apply(&format!("/s/runs/{id}/ws/up"), &["gone".to_string()], None).await?;
             let o = format!("lowerdir={root}/runs/{id}/l/ws,upperdir={root}/runs/{id}/ws/up,workdir={root}/runs/{id}/ws/work");
             self.engine.volume_create(&probe, Some(json!({ "type": "overlay", "device": "overlay", "o": o })), self.labels("ci")).await?;
             self.throwaway("probe", vec![volume(&probe, "/m", false)], "echo ok > /m/f && ! test -e /m/gone").await?;
-            self.sh("test -f \"$1\"", &[&format!("/s/runs/{id}/ws/up/f")], 0).await.map_err(|_| anyhow::anyhow!("a write through an overlay volume didn't land in its upper layer"))?;
+            self.sh("test -f \"$1/ws/up/f\"", &[dir.as_str()], 0).await.map_err(|_| anyhow::anyhow!("a write through an overlay volume didn't land in its upper layer"))?;
             anyhow::Ok(())
         }
         .await;
         self.remove_volumes(&[probe]).await;
-        let _ = self.sh("rm -rf \"$1\"", &[&format!("/s/runs/{id}")], 0).await;
+        let dir = format!("/s/runs/{id}");
+        let _ = self.sh("rm -rf \"$1\"", &[dir.as_str()], 0).await;
         r
     }
 
@@ -486,7 +488,7 @@ impl Backend for DockerBackend {
 
     async fn list_upper(&self, run: &str) -> anyhow::Result<Vec<Listed>> {
         let root = format!("{S}/runs/{run}/ws/up");
-        let out = self.sh(LIST, &["", &root], LISTING_MAX).await?;
+        let out = self.sh(LIST, &["", root.as_str()], LISTING_MAX).await?;
         layers::parse_listing(&out, &root).ok_or_else(|| anyhow::anyhow!("the run's layer holds names roll can't read"))
     }
 
@@ -535,7 +537,8 @@ mkdir "$l"; mv "$r/ws/up" "$l/ws"; mv "$r/cache/up" "$l/cache"; rm -rf "$r"; tou
         let helper = self.helper().await?;
         let ws = format!("{S}/{l}/ws");
         self.engine.archive(&helper, &ws, files).await?;
-        self.apply(&ws, whiteouts, Some(&format!("{S}/{l}/ok"))).await
+        let seal = format!("{S}/{l}/ok");
+        self.apply(&ws, whiteouts, Some(seal.as_str())).await
     }
 
     async fn flatten(&self, lowers: &[String], layer: &str) -> anyhow::Result<()> {

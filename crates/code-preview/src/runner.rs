@@ -219,7 +219,7 @@ impl Runner for CheckRunner {
             End::OutOfMemory => (CheckStatus::Failure, format!("ran out of memory (memory = {} MiB) after {ran}", spec.memory_mb)),
             End::Couldnt(c) => {
                 let mut r = couldnt_run(&check.name, c.cause, c.about, c.why, started);
-                r.check.summary = r.check.summary.map(&with_log);
+                r.check.summary = r.check.summary.map(with_log);
                 r.timings = Some(timings);
                 return Ok(r);
             }

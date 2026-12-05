@@ -175,7 +175,7 @@ impl Engine {
     /// that's an error fails the upload: the producer never leaves a shorter tree.
     pub async fn archive(&self, container: &str, path: &str, tar: tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>) -> anyhow::Result<()> {
         let stream = tokio_stream_from(tar).map(|b| b.map(Frame::data));
-        let body = StreamBody::new(stream).boxed();
+        let body = BodyExt::boxed(StreamBody::new(stream));
         let path = format!("/containers/{}/archive?path={}&noOverwriteDirNonDir=true", enc(container), enc(path));
         let res = tokio::time::timeout(Duration::from_secs(1800), self.send(Method::PUT, &path, body, Some("application/x-tar"))).await.map_err(|_| refused(0, "an archive took over 30 minutes"))??;
         let status = res.status();

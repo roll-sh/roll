@@ -566,7 +566,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_QUEUES_USER`, `ROLL_QUEUES_PASSWORD` | `roll-admin`, generated in Secrets Manager | roll queues' admin login (guest/guest is refused behind the edge) |
 | `ROLL_CODE_PREVIEW_DOMAIN` | `roll.site` | previews answer on `chg-<id>.roll.site` |
 | `ROLL_CODE_RUNNER` | `fargate` | where checks and previews run: `docker` (this host, the default) or `fargate` ("Isolated work") |
-| `ROLL_CODE_RUNNER_CONCURRENCY` | `16` | checks running at once from one node (each its own Fargate task; on Docker, warm runners within `ROLL_CODE_NODE_*` instead: docs/code/ci.md) |
+| `ROLL_CODE_RUNNER_CONCURRENCY` | `16` | checks running at once from one node (each its own Fargate task; on Docker, containers packed within `ROLL_CODE_NODE_*` instead: docs/code/ci.md) |
 | `ROLL_CODE_FARGATE_CLUSTER`, `_SUBNETS`, `_SECURITY_GROUP` | the stack's cluster, isolated subnets (comma separated) and `IsolatedSecurityGroup` | where tasks run |
 | `ROLL_CODE_FARGATE_CHECK_TASK`, `_PREVIEW_TASK`, `_SANDBOX_TASK` | `<stack>-check`, `-preview`, `-sandbox` | the template task definitions |
 | `ROLL_CODE_FARGATE_PUBLIC_IP` | `1` | a public IP per task: their only way out without a NAT gateway |

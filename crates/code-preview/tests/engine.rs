@@ -139,6 +139,9 @@ async fn secrets_roll_secrets_refuses_are_the_tables() {
         async fn for_owner(&self, _: &str, _: &str, _: &str, _: &str, _: code_control::Asker<'_>) -> anyhow::Result<code_control::Revealed> {
             anyhow::bail!("not in this test")
         }
+        async fn leaks(&self, _: &str, _: Vec<String>) -> anyhow::Result<Vec<code_control::FoundLeak>> {
+            Ok(Vec::new())
+        }
     }
     let f = fake(Refusing::default()).await;
     let (code, repo, cs, _dir) = repo(&format!("{CHECK}secrets = \"production\"\n")).await;

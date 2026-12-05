@@ -102,7 +102,7 @@ timeout = 900          # seconds
 secrets = "development"  # roll secrets: this environment's values (or "staging:/api"); never a protected one
 cpus = 2               # what the check asks for (default 1 CPU, 1024 MiB): checks are packed by it
 memory = 2048
-fresh = true           # a container of its own every run instead of a slot in a warm runner
+fresh = true           # cold every run: the tree copied in, nothing of the blessed state
 
 [preview]
 image = "node:22"
@@ -115,10 +115,10 @@ redis = "rdb_…"        # roll Redis database to branch
 - **Checks** run on every revision of a change, and on main after landings, coalesced so only
   the latest head runs. A red main opens one P0 `broken-main` work item, which closes itself when
   main is green again.
-- **Runners.** Checks run in warm runners kept for the repo: several checks share one, each gets
-  only the files that changed since its slot's last check, and what `.gitignore` covers (build
-  outputs, `node_modules`) stays between checks. A fork's head and a check with `fresh = true`
-  get a container of their own. See [ci.md](ci.md).
+- **Where checks run.** Each check gets a container of its own, over the repo's blessed state:
+  the default branch's tree with the build outputs (`node_modules`, `target/`) and cache of its
+  passing landed runs. A run sees only its changeset's changes on top, and whatever it writes is
+  thrown away. A fork's head and a check with `fresh = true` run cold. See [ci.md](ci.md).
 - **Previews** start on the first request to `chg-<id>.preview.localhost:7070`.
   - The container gets `DATABASE_URL`, `REDIS_URL`, `PORT`, `ROLL_REPO`, `ROLL_CHANGE` and
     `ROLL_CHANGESET`.
