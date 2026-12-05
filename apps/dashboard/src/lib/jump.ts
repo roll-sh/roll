@@ -86,7 +86,7 @@ export function jumpTargets(
   }
   for (const [key, v] of inventory) {
     const project = home.get(key);
-    out.push({ id: `resource:${key}`, label: v.name, hint: project ? `${KIND_LABEL[v.kind]} · ${project}` : KIND_LABEL[v.kind], href: v.href });
+    if (v.href) out.push({ id: `resource:${key}`, label: v.name, hint: project ? `${KIND_LABEL[v.kind]} · ${project}` : KIND_LABEL[v.kind], href: v.href });
   }
   out.push(...views);
   return out;

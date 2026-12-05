@@ -82,6 +82,8 @@ url.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+# Leaves for a fake interception.
+rcgen.workspace = true
 code-review.workspace = true
 # roll storage in process, for the layer cache's tests.
 s3-store.workspace = true

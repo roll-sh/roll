@@ -1,7 +1,7 @@
 import { Check, Copy, ExternalLink, MoreHorizontal, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
-import { KIND_BLURB, KIND_LABEL, metered, monthOf, projectMonth, usd, type ResourceView } from "@/lib/workspace-resources";
+import { KIND_BLURB, KIND_LABEL, metered, monthOf, projectMonth, tenantKey, usd, type ResourceView } from "@/lib/workspace-resources";
 import type { Staged } from "@/lib/workspace-store";
 import type { ResourceKind } from "@/lib/workspace-api";
 import { SkeletonList } from "../loading";
@@ -133,6 +133,58 @@ export function Rows({ rows }: { rows: [string, ReactNode][] }) {
   );
 }
 
+/**
+ * A tasks tenant the dashboard can't show (its API takes only its own keys, never a person's
+ * session): a key for it, made here and shown once, wrapped whole (never in a tooltip).
+ */
+function TenantKey({ tenant }: { tenant: string }) {
+  const [token, setToken] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const make = () => {
+    setBusy(true);
+    setError(null);
+    tenantKey(tenant).then(
+      (k) => (setToken(k.token), setBusy(false)),
+      (e) => (setError(e instanceof Error ? e.message : String(e)), setBusy(false)),
+    );
+  };
+  return (
+    <div className="mt-3 rounded-lg border border-line-2 bg-raised p-2.5 inset-shadow-highlight">
+      {token ? (
+        <>
+          <p className="text-[11.5px] text-muted">
+            Shown once: copy it now. Requests to <code className="font-mono">/t/{tenant}/v1/tasks</code> send it as <code className="font-mono">Authorization: Bearer</code>.
+          </p>
+          <div className="mt-2 flex items-start gap-2">
+            <code className="min-w-0 flex-1 break-all font-mono text-[11.5px]">{token}</code>
+            <button
+              onClick={() => void copyPlain(token).then(() => setCopied(true), () => {})}
+              aria-label="Copy the key"
+              className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg"
+            >
+              {copied ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
+            </button>
+          </div>
+        </>
+      ) : (
+        <div className="flex items-center gap-3">
+          <p className="min-w-0 flex-1 text-[11.5px] text-muted">The tasks page is the default tenant's. This one's API takes its own keys.</p>
+          <button
+            onClick={make}
+            disabled={busy}
+            className="flex h-6 shrink-0 items-center rounded-md border border-line-2 bg-raised px-2 text-[11px] text-muted inset-shadow-highlight hover:border-line-3 hover:text-fg disabled:opacity-50"
+          >
+            {busy ? "Making…" : "Make an API key"}
+          </button>
+        </div>
+      )}
+      {error && <p className="mt-2 text-[11.5px] text-danger">{error}</p>}
+    </div>
+  );
+}
+
 export function CopyField({ shown, value }: { shown: string; value: string }) {
   const [done, setDone] = useState(false);
   return (
@@ -188,7 +240,7 @@ export function ResourceSheet({
         }
         actions={
           <>
-            {view.state !== "missing" && (
+            {view.state !== "missing" && view.href && (
               <Link
                 href={view.href}
                 className="flex h-6 items-center gap-1 rounded-md border border-line-2 bg-raised px-2 text-[11px] text-muted inset-shadow-highlight hover:border-line-3 hover:text-fg"
@@ -220,7 +272,7 @@ export function ResourceSheet({
           </p>
         ) : (
           <>
-            {view.kind === "service" && (view.state === "starting" || view.stateLabel === "Deploy failed") && (
+            {view.kind === "service" && view.href && (view.state === "starting" || view.stateLabel === "Deploy failed") && (
               <Link
                 href={view.href}
                 className="mb-3 flex items-center gap-2 rounded-lg border border-line-2 bg-raised px-2.5 py-2 text-[12px] inset-shadow-highlight transition-colors hover:border-line-3"
@@ -271,6 +323,7 @@ export function ResourceSheet({
                 ))}
               </dl>
             )}
+            {view.kind === "tasks" && !view.href && <TenantKey tenant={view.ref} />}
             {links.length > 0 && (
               <>
                 <Label>{view.kind === "service" ? "Uses" : "Used by"}</Label>

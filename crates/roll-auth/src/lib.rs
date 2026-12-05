@@ -251,6 +251,39 @@ impl SessionGrant {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InProject(pub String);
 
+/// The header naming the storage account a request acts in ([`account_named`]).
+pub const ACCOUNT_HEADER: &str = "x-roll-account";
+
+/// The storage account a request names: `X-Roll-Account`, else `?account=`, else none (the
+/// default account). The one reader of it: roll-access decides by what this returns and storage
+/// acts in it, so the two never read a request differently.
+///
+/// Refused (a 400, with why): an empty or non-text `X-Roll-Account`, more than one, an empty or
+/// repeated `?account=`, and a header and a query that name different accounts.
+pub fn account_named(headers: &axum::http::HeaderMap, query: Option<&str>) -> Result<Option<String>, String> {
+    let mut sent = headers.get_all(ACCOUNT_HEADER).iter();
+    let header = match (sent.next(), sent.next()) {
+        (None, _) => None,
+        (Some(_), Some(_)) => return Err("X-Roll-Account is given more than once".into()),
+        (Some(v), None) => match v.to_str().map(str::trim) {
+            Ok("") => return Err("X-Roll-Account names no account: send an account id, or leave it out for the default account".into()),
+            Ok(v) => Some(v.to_string()),
+            Err(_) => return Err("X-Roll-Account isn't an account id".into()),
+        },
+    };
+    let mut named = query.into_iter().flat_map(|q| url::form_urlencoded::parse(q.as_bytes())).filter(|(k, _)| k == "account").map(|(_, v)| v.trim().to_string());
+    let query = match (named.next(), named.next()) {
+        (None, _) => None,
+        (Some(_), Some(_)) => return Err("?account= is given more than once".into()),
+        (Some(v), None) if v.is_empty() => return Err("?account= names no account: give an account id, or leave it out for the default account".into()),
+        (Some(v), None) => Some(v),
+    };
+    match (header, query) {
+        (Some(h), Some(q)) if h != q => Err(format!("X-Roll-Account names {h}, ?account= {q}: they must name the same account")),
+        (h, q) => Ok(h.or(q)),
+    }
+}
+
 /// In a person's request the gate decided (their session's, or a token of theirs): whether that
 /// same decision allows an action on another resource of the route's product, named by id. The
 /// gate resolves it as it resolves the route's own resource: its projects, counting only those
@@ -1197,6 +1230,39 @@ pub fn cors(origins: &Origins) -> CorsLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The account a storage request names, as the gate decides by it and storage acts in it (both
+    /// call this): the header, else the query, else the default; anything ambiguous is refused.
+    #[test]
+    fn a_storage_account_is_named_once_or_refused() {
+        let named = |h: &[&[u8]], q: Option<&str>| {
+            let mut headers = axum::http::HeaderMap::new();
+            for v in h {
+                headers.append(ACCOUNT_HEADER, axum::http::HeaderValue::from_bytes(v).unwrap());
+            }
+            account_named(&headers, q)
+        };
+        let ok = |a: &str| -> Result<Option<String>, String> { Ok(Some(a.to_string())) };
+        assert_eq!(named(&[], None), Ok(None));
+        assert_eq!(named(&[], Some("prefix=a")), Ok(None));
+        assert_eq!(named(&[b" 111 "], None), ok("111"));
+        assert_eq!(named(&[], Some("account=+222+")), ok("222"));
+        assert_eq!(named(&[b"111"], Some("account=111")), ok("111"));
+        // Each of these was a way to be decided in one account and act in another.
+        for (h, q) in [
+            (&[&b""[..]][..], Some("account=222")),
+            (&[&b"  "[..]][..], None),
+            (&[&b"111"[..], &b"222"[..]][..], None),
+            (&[&b"111"[..], &b""[..]][..], None),
+            (&[&b"\xff"[..]][..], Some("account=222")),
+            (&[][..], Some("account=")),
+            (&[][..], Some("account=111&account=222")),
+            (&[][..], Some("account=&account=222")),
+            (&[&b"111"[..]][..], Some("account=222")),
+        ] {
+            assert!(named(h, q).is_err(), "{h:?} {q:?}");
+        }
+    }
 
     /// A signed hop's acting slot names a grant or a person roll acts for (`person:usr_…`: a
     /// press in chat sent on to a service's owner): the owner's gate takes each as what it is.

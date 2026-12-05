@@ -540,14 +540,9 @@ means a different structure, not a label.
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The next sweep and axe pass** once more threads land (`review-1203/sweep.mjs` and `a11y.mjs`,
-   both now over a search cluster's tabs; `axe-console.mjs` for the console's suggestions open),
-   then by hand what they changed.
-2. **A tasks tenant other than `default` opens the default's page**: its canvas card and ⌘K row
-   link to `/dashboard/tasks`, which reads `/v1/tasks` (the `default` tenant). It can't have a page
-   of its own: `/t/{tenant}/v1/tasks` takes the tenant's own API key (rolld's auth rules), never a
-   person's session. Its inspector could say so, with its API and how to reach it, instead of
-   linking to another tenant's data. Rare: tenants are a platform's, few deployments have them.
-3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+   both now over a search cluster's tabs; `axe-console.mjs` for the console's suggestions open;
+   `axe-open.mjs` for ⌘K open, both schemes, desktop and phone), then by hand what they changed.
+2. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
    the three marks shown are 5 of it, and the file is generated), `hosts.ts` on Home (4.6, for
@@ -692,6 +687,10 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   button. The editor names the open list and its pick (`aria-activedescendant`), the list is
   "Suggestions", and the option takes the click itself. #1937's rotator form reads right; its
   "Test each new value" says why only on hover, and the list shows "tests each value".
+- roll secrets' client was on Home for four calls (findings across projects, recently deleted
+  projects, recovering one). Its call layer is `secrets-call.ts`, Home's calls `secrets-home.ts`,
+  and `secrets-api` is in `SHELL_PARTS_ONLY`: Home's closure went from 870 KiB (304 gzipped) to
+  856 (300), measured by source. Home's "Secrets to fix" and recovery read the same answers.
 - #1933's SSH key proof, driven as a person (`review-1205/sshproof.mjs`: an invite from the mail
   outbox, the code signed in, a throwaway ed25519 key, the shown `ssh-keygen -Y sign` line run for
   real, its signature pasted): the key is added and proved. The prompt said "this key" even after
@@ -705,6 +704,16 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   it for one constant previews-api took from it; that constant lives in previews-api now:
   1,015 KiB (355 gzipped) became 1,004 (351). A tasks tenant's own page, Next's first item, turned
   out not to be possible (above).
+- A tasks tenant other than `default` linked to the tasks page, which is the default's: its card's
+  Open, its Home row and its ⌘K row showed another tenant's data. A resource may have no page now
+  (`href` optional): such a tenant has none, and its inspector says the tasks page is the
+  default's and makes the tenant an API key (`POST /_roll/tenants/{id}/keys`), shown once, wrapped
+  whole. Driven on a second tenant: the key copies, and the tenant's own API answers 200 with it.
+- axe with ⌘K open (`review-1203/axe-open.mjs`; the page scans never open it): the picked row's
+  hint ("Stream · shop") failed contrast in both schemes, on desktop and phone, since ⌘K first had
+  hints; in light mode on a phone the Recent label and a suggestion pill over the page did too.
+  Hints and the label are `text-muted`, the pills sit on the panel like the list. Clean in all
+  eight runs after.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who

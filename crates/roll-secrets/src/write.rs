@@ -1213,18 +1213,18 @@ impl Secrets {
         }
         let resources = self.members(project)?;
         let dek = self.project(project)?;
-        // Existing credentials of the environment, by (kind, ref, credential): a new secret that
-        // links to one shares it.
-        let existing: Vec<(Link, Json)> = self.db.read(|c| {
+        // Existing credentials of the environment, with their folders: a new secret that links to
+        // one shares it ([`Secrets::shared_within`]).
+        let existing: Vec<(String, Link, Json)> = self.db.read(|c| {
             let env = envs::by_slug(c, project, env_slug);
             let Ok(env) = env else { return Ok::<_, Error>(vec![]) };
-            Ok(c.query("SELECT link, link_state FROM secrets WHERE env_id = ? AND link_state IS NOT NULL", [&env.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            Ok(c.query("SELECT path, link, link_state FROM secrets WHERE env_id = ? AND link_state IS NOT NULL", [&env.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
                 .into_iter()
-                .filter_map(|(l, s)| Some((serde_json::from_str(&l).ok()?, serde_json::from_str(&s).ok()?)))
+                .filter_map(|(p, l, s)| Some((p, serde_json::from_str(&l).ok()?, serde_json::from_str(&s).ok()?)))
                 .collect())
         })?;
-        // Credentials issued or shared in this batch, by (kind, ref, credential).
-        let mut issued: BTreeMap<(String, String, String), Credential> = BTreeMap::new();
+        // Credentials issued or shared in this batch, by (kind, ref, credential, folder).
+        let mut issued: BTreeMap<(String, String, String, String), Credential> = BTreeMap::new();
         let mut result = Ok(());
         for item in &mut out.items {
             let ItemAction::Set { link: Some(Some(link)), value, .. } = &item.action else { continue };
@@ -1254,12 +1254,16 @@ impl Secrets {
                 continue;
             }
             let cred = self.links.credential(&link).unwrap_or("default").to_string();
-            // Options (a branch, a permission) are part of what's issued: only equal links share.
-            let group = (link.kind.clone(), link.r#ref.clone(), format!("{cred}:{}", json(&link.options)));
+            // Options (a branch, a permission) are part of what's issued: only equal links share,
+            // and only within one folder.
+            let within = self.shared_within(&link, &item.path);
+            let group = (link.kind.clone(), link.r#ref.clone(), format!("{cred}:{}", json(&link.options)), within.unwrap_or_default().to_string());
             if !issued.contains_key(&group) {
-                let shared = existing.iter().find(|(l, _)| l.kind == link.kind && l.r#ref == link.r#ref && l.mode == Mode::Managed && l.options == link.options && self.links.credential(l) == Some(cred.as_str()));
+                let shared = existing.iter().find(|(p, l, _)| {
+                    within.is_none_or(|w| p == w) && l.kind == link.kind && l.r#ref == link.r#ref && l.mode == Mode::Managed && l.options == link.options && self.links.credential(l) == Some(cred.as_str())
+                });
                 let entry = match shared {
-                    Some((_, state)) => (open_parts(&dek, project, state)?, state.clone()),
+                    Some((_, _, state)) => (open_parts(&dek, project, state)?, state.clone()),
                     None => {
                         if let Ok(p) = self.provider_for(&link.kind, &link.r#ref)
                             && p.exclusive_for(&link.r#ref)
@@ -1299,6 +1303,14 @@ impl Secrets {
             return Err(e);
         }
         Ok(out)
+    }
+
+    /// Where a managed link's credential is shared: among the keys of `path` only (a folder is one
+    /// consumer, so two services linking one bucket get keys of their own, and rotating or
+    /// retiring one's never touches the other's), or the whole environment (none) for a resource
+    /// that has one credential per project ([`crate::links::LinkProvider::exclusive_for`]).
+    pub(crate) fn shared_within<'a>(&self, link: &Link, path: &'a str) -> Option<&'a str> {
+        (!self.links.get(&link.kind).is_ok_and(|p| p.exclusive_for(&link.r#ref))).then_some(path)
     }
 
     /// What linking `link` in `env` asks beyond writing the key ([`crate::links::LinkProvider::link_needs`]),
