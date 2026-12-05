@@ -34,16 +34,22 @@ mod syncs;
 /// roll search's inference endpoints keyed by a project's secret (`syncs::search`).
 pub use syncs::search::router as search_inference;
 
-/// `X-Roll-Guard` (a credential guard's scan, audited apart as `secrets.guard`) is roll MCP's
-/// alone: kept only on a request its guard tool makes in process (`McpCall` with tool `guard`),
-/// removed from anyone else's, so no caller can file deliberate scans under the guard's name.
-pub async fn guard_header(req: Request<Body>) -> Request<Body> {
-    keep_guard_header(req)
+/// What roll secrets knows of a call through roll's MCP server (roll-access's `McpCall`, which only
+/// roll MCP's in-process requests carry). Every such call is [`roll_secrets::ThroughMcp`]: a
+/// person's own call for others refuses it, even on their session. `X-Roll-Guard` (a credential
+/// guard's scan, audited apart as `secrets.guard`) is kept only on a request its guard tool makes
+/// (`McpCall` with tool `guard`), removed from anyone else's, so no caller can file deliberate scans
+/// under the guard's name.
+pub async fn from_roll_mcp(req: Request<Body>) -> Request<Body> {
+    mark_roll_mcp(req)
 }
 
-fn keep_guard_header(mut req: Request<Body>) -> Request<Body> {
-    let from_guard = req.extensions().get::<roll_access::evaluate::McpCall>().is_some_and(|m| &*m.tool == "guard");
-    if !from_guard {
+fn mark_roll_mcp(mut req: Request<Body>) -> Request<Body> {
+    let call = req.extensions().get::<roll_access::evaluate::McpCall>().map(|m| &*m.tool == "guard");
+    if call.is_some() {
+        req.extensions_mut().insert(roll_secrets::ThroughMcp);
+    }
+    if call != Some(true) {
         req.headers_mut().remove("x-roll-guard");
     }
     req
@@ -3399,6 +3405,10 @@ impl ForCode {
         let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
         let (slug, path) = environment.split_once(':').unwrap_or((environment, "/"));
         let (slug, path, consumer) = (slug.to_string(), path.to_string(), consumer.to_string());
+        // A check (no asker) names its environment in its repo's roll.toml: one that's missing,
+        // protected or doesn't resolve is refused, so the check says it's the table's.
+        let check = asker.is_none();
+        let refuse = move |m: String| -> anyhow::Error { if check { code_control::Refused(m).into() } else { anyhow::anyhow!(m) } };
         tokio::task::spawn_blocking(move || {
             let (base, consumer) = match asker {
                 // As the person or token that asked: managing a code owner isn't revealing a
@@ -3423,14 +3433,15 @@ impl ForCode {
             let principal = base.made_by().to_string();
             let caller = secrets.untrusted(&project, &base.not_runtime())?;
             if !caller.allows(roll_secrets::Action::Reveal, &roll_secrets::Scope::at(&project, &slug, &path)) {
-                anyhow::bail!("{slug} is protected: protected environments never go to checks or sandboxes");
+                return Err(refuse(format!("{slug} is protected: protected environments never go to checks or sandboxes")));
             }
             let v = secrets.values(&project, &slug, &path, true, Some(&consumer), &caller).map_err(|e| match e {
                 roll_secrets::Error::Forbidden(m) => code_control::Refused(m).into(),
+                roll_secrets::Error::NotFound(m) => refuse(m),
                 e => anyhow::Error::from(e),
             })?;
             if let Some(p) = v.problems.first() {
-                anyhow::bail!("{} of {slug} didn't resolve ({}: {})", v.problems.len(), p.key, p.problem);
+                return Err(refuse(format!("{} of {slug} didn't resolve ({}: {})", v.problems.len(), p.key, p.problem)));
             }
             Ok((principal, v.values.into_iter().map(|(k, v)| (k, v.expose().to_string())).collect()))
         })
@@ -3488,7 +3499,7 @@ impl code_control::SecretEnv for ForCode {
         // on their canvas, and its checks and previews would get their values.
         let project = tokio::task::spawn_blocking(move || ws.projects_of(roll_workspace::Kind::Repo.as_str(), &r).map(|ps| ps.into_iter().find(|p| secrets.counts_for_repo(p, &r))))
             .await??
-            .ok_or_else(|| anyhow::anyhow!("{repo} isn't on a workspace project's canvas, so it has no secrets"))?;
+            .ok_or_else(|| code_control::Refused(format!("{repo} isn't on a workspace project's canvas, so it has no secrets")))?;
         Ok(self.resolve(project, environment, consumer, None).await?.1)
     }
 
@@ -3777,16 +3788,20 @@ mod tests {
     }
 
     #[test]
-    fn only_roll_mcps_guard_keeps_the_guard_header() {
+    fn only_roll_mcps_guard_keeps_the_guard_header_and_mcp_calls_are_marked() {
         let req = || super::Request::builder().uri("/v1/secrets/projects/p/leaks").header("x-roll-guard", "1").body(super::Body::empty()).unwrap();
-        assert!(super::keep_guard_header(req()).headers().get("x-roll-guard").is_none(), "a caller's own header is dropped");
+        let own = super::mark_roll_mcp(req());
+        assert!(own.headers().get("x-roll-guard").is_none(), "a caller's own header is dropped");
+        assert!(own.extensions().get::<roll_secrets::ThroughMcp>().is_none(), "a caller's own request isn't MCP's");
         let call = |tool: &str| roll_access::evaluate::McpCall { tool: tool.into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false };
         let mut other = req();
         other.extensions_mut().insert(call("secrets_scan"));
-        assert!(super::keep_guard_header(other).headers().get("x-roll-guard").is_none(), "another tool's isn't the guard");
+        let other = super::mark_roll_mcp(other);
+        assert!(other.headers().get("x-roll-guard").is_none(), "another tool's isn't the guard");
+        assert!(other.extensions().get::<roll_secrets::ThroughMcp>().is_some(), "a tool's call is MCP's (a person's own calls refuse it)");
         let mut guard = req();
         guard.extensions_mut().insert(call("guard"));
-        assert!(super::keep_guard_header(guard).headers().get("x-roll-guard").is_some(), "the guard's stays");
+        assert!(super::mark_roll_mcp(guard).headers().get("x-roll-guard").is_some(), "the guard's stays");
     }
 
     use axum::http::HeaderMap;

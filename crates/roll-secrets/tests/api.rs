@@ -11378,7 +11378,8 @@ async fn every_due_subscription_is_served_within_two_passes() {
 /// decoys, can't review a change request or apply one without approval, and the operator's apply
 /// doesn't count an approval of hers. Nor, elevated on every environment, does she restore a
 /// backup that sets protection, rename an environment, open break-glass or lift a freeze (66th
-/// review). As a standing admin she does all of it.
+/// review). As a standing admin she does all of it, from her session, never an agent's call
+/// through roll MCP on it.
 #[tokio::test]
 async fn an_elevated_admin_does_the_work_and_never_decides_for_others() {
     let api = Api::new().await;
@@ -11451,6 +11452,17 @@ async fn an_elevated_admin_does_the_work_and_never_decides_for_others() {
     let (s, e) = vic(Method::PATCH, "/environments/staging", Some(json!({ "slug": "staging-old" }))).await;
     assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("confirm_required")), "{e}");
     assert!(e["error"].as_str().is_some_and(|m| m.contains("token ci-staging")), "{e}");
+    // An agent's tool call through roll MCP on her standing admin's session decides nothing for
+    // others either (`secrets_update_environment` with `confirm`): told to do it signed in.
+    let mut mcp = Request::builder().method(Method::PATCH).uri(format!("{base}/environments/staging?confirm=staging-old")).header("content-type", "application/json").body(Body::from(json!({ "slug": "staging-old" }).to_string())).unwrap();
+    mcp.extensions_mut().insert(roll_auth::SignedIn { user: "usr_vic".into(), handle: "vic".into(), admin: false, code_owner: None, session: "ses_vic".into() });
+    mcp.extensions_mut().insert(api.gate.elevate(session_of(&api.ws, "usr_vic")));
+    mcp.extensions_mut().insert(roll_secrets::ThroughMcp);
+    let resp = api.router.clone().oneshot(mcp).await.unwrap();
+    let s = resp.status();
+    let e: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{e}");
+    assert!(e["error"].as_str().is_some_and(|m| m.contains("signed in")), "{e}");
     assert_eq!(vic(Method::PATCH, "/environments/staging?confirm=staging-old", Some(json!({ "slug": "staging-old" }))).await.0, StatusCode::OK);
     assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p2}/members/usr_vic"), Some(json!({ "role": "admin" }))).await.0, StatusCode::OK);
     let (s, e) = api.signed_in("vic", false, Method::POST, &restore, Some(archive)).await;
