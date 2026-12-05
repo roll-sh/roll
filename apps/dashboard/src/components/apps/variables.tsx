@@ -9,6 +9,7 @@ import { needsApproval, secretsApi } from "@/lib/secrets-api";
 import type { RefCatalog } from "@/lib/var-refs";
 import { RefInput } from "./ref-input";
 import { message, SureButton, type Runner } from "./shared";
+import { LINKABLE } from "@/lib/linkable";
 
 const SOURCE_LABEL: Record<VariableSource, string> = { service: "service", secret: "secret", link: "link", roll: "roll", reference: "reference" };
 const SOURCE_TONE: Record<VariableSource, string> = {
@@ -24,7 +25,7 @@ const SOURCE_TONE: Record<VariableSource, string> = {
  * a stream and a search cluster credentials of their own (a search key has data access only), a
  * NoSQL database its login, another service its URLs.
  */
-export const LINKABLE: Partial<Record<ResourceView["kind"], LinkKind>> = { postgres: "postgres", redis: "redis", bucket: "bucket", stream: "stream", nosql: "nosql", search: "search", queue: "queue", tasks: "tasks", service: "service" };
+export { LINKABLE };
 
 /** `sealSet`: the seal was chosen by hand (a secret-looking name no longer decides it). */
 type Edit = { name: string; value: string; seal?: boolean; sealSet?: boolean };
@@ -400,7 +401,7 @@ export function VariablesTab({
                     <button
                       disabled={!editable || gone}
                       onClick={() => setEdits((x) => ({ ...x, [v.name]: v.sealed ? "" : (v.reference ?? values?.[v.name] ?? "") }))}
-                      className="min-w-0 flex-1 truncate text-left font-mono text-[12px] text-muted enabled:hover:text-fg"
+                      className="min-w-0 flex-1 truncate text-left font-mono text-[12px] text-muted enabled:hover:text-fg max-sm:basis-full"
                       title={editable ? "Edit" : `Set by ${v.source === "link" ? "a link" : v.source === "secret" ? "the project's secrets" : "roll"}`}
                     >
                       {v.sealed ? v.masked : (v.reference ?? values?.[v.name] ?? v.masked)}

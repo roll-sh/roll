@@ -174,15 +174,23 @@ async fn refuse_protected(api: &Api, project: &str, at: &At) -> anyhow::Result<(
         return Ok(());
     }
     let e = api.get(&format!("/v1/secrets/projects/{}/environments/{}", enc(project), enc(&at.env))).await.with_context(|| format!("checking whether {} (from roll.toml) is protected", at.env))?;
-    if e["protected"] == true || e["trusted"] == true {
-        let by = at.repo.as_ref().and_then(|r| r.pattern.as_deref()).map(|p| format!(" for branch {p}")).unwrap_or_default();
-        bail!(
-            "roll.toml's [secrets] chooses {env}{by}, which is protected: a repo never chooses a protected environment, even approved. Choose it yourself: -e {env}, ROLL_ENV={env}, or roll secrets setup -p {} -e {env}",
-            at.label.as_deref().unwrap_or(project),
-            env = at.env
-        );
+    match repo_refusal(project, at, &e) {
+        Some(why) => bail!("{why}"),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// Why a repo can't choose `at`'s environment, as `e` (its record) is now: it's protected.
+fn repo_refusal(project: &str, at: &At, e: &Value) -> Option<String> {
+    if at.from.1 != Source::Repo || !(e["protected"] == true || e["trusted"] == true) {
+        return None;
+    }
+    let by = at.repo.as_ref().and_then(|r| r.pattern.as_deref()).map(|p| format!(" for branch {p}")).unwrap_or_default();
+    Some(format!(
+        "roll.toml's [secrets] chooses {env}{by}, which is protected: a repo never chooses a protected environment, even approved. Choose it yourself: -e {env}, ROLL_ENV={env}, or roll secrets setup -p {} -e {env}",
+        at.label.as_deref().unwrap_or(project),
+        env = at.env
+    ))
 }
 
 /// Resolve, say what the repo suggests when it isn't used, find the project, and refuse a
@@ -756,6 +764,15 @@ pub enum Secrets {
     /// options.repositories and options.permissions): list, add, remove.
     #[command(subcommand, name = "github-apps")]
     GithubApps(GithubAppsCmd),
+    /// Rotators: endpoints of your own that mint and revoke a value roll can't make itself
+    /// (docs/secrets.md, "Rotators"): list, add (the URL on stdin; its signing secret printed
+    /// once), update, rotate its signing secret, remove.
+    #[command(subcommand)]
+    Rotators(RotatorsCmd),
+    /// Placeholders roll's proxy swaps for values (docs/secrets.md, "Using a key without seeing
+    /// it"): list them (never a placeholder itself), revoke one, or end every one of a consumer.
+    #[command(subcommand)]
+    Placeholders(PlaceholdersCmd),
     /// AWS roles for dynamic AWS credentials: list, add (roll assumes it to check), remove.
     #[command(subcommand, name = "aws-roles")]
     AwsRoles(AwsRolesCmd),
@@ -1247,9 +1264,18 @@ pub enum Envs {
         /// Only this folder (a change policy of its own; the rest of the environment as before).
         #[arg(long)]
         folder: Option<String>,
-        /// Who may approve (repeatable; default anyone who may, other than the author).
+        /// Who may approve (repeatable; default anyone who may, other than the author). `role:admin`
+        /// is admins and owners: a role or higher.
         #[arg(long = "approver")]
         approvers: Vec<String>,
+        /// How long an approval counts, in days (1–30; 7 by default): an older one doesn't when the
+        /// request is applied. Kept as it is when not given.
+        #[arg(long = "approval-ttl-days")]
+        approval_ttl_days: Option<i64>,
+        /// Who alone may apply without approval (repeatable: usr_…, group:<id>, role:owner; the
+        /// whole environment only). Not given: kept as it is (by default, its admins).
+        #[arg(long = "bypasser", conflicts_with = "folder")]
+        bypassers: Vec<String>,
     },
     Unprotect {
         slug: String,
@@ -1287,6 +1313,8 @@ pub enum Requests {
         reason: Option<String>,
     },
     Close { id: String },
+    /// Ask the reviewers again after a reject (its author, or an admin): the rejects are dropped.
+    Reopen { id: String },
 }
 
 #[derive(Subcommand)]
@@ -1313,6 +1341,44 @@ pub enum KmsCmd {
     Set { key: String },
     /// Back to roll's deployment key alone (the KMS key must still answer).
     Rm,
+}
+
+#[derive(Subcommand)]
+pub enum RotatorsCmd {
+    #[command(alias = "list")]
+    Ls,
+    /// Register a rotator. Its URL is read from stdin, never an argument (it may carry a token).
+    /// Prints its signing secret (`whsec_…`) once: put it in the endpoint.
+    Add { name: String },
+    /// Rename a rotator (its id or name), or point it at a new URL (`--url`: read from stdin,
+    /// checked as adding one is; you become its maker).
+    Update {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// Read a new URL from stdin.
+        #[arg(long)]
+        url: bool,
+    },
+    /// A new signing secret, printed once: it signs every call from now on.
+    Rotate { id: String },
+    #[command(alias = "remove")]
+    Rm { id: String },
+}
+
+#[derive(Subcommand)]
+pub enum PlaceholdersCmd {
+    /// The project's placeholders, newest first: the key each stands for, its consumer, and
+    /// until when it swaps (never the placeholder itself).
+    #[command(alias = "list")]
+    Ls,
+    /// End one placeholder (`phd_…`): the proxy stops swapping it at once.
+    Revoke { id: String },
+    /// End every live placeholder of a consumer (a sandbox or preview that stopped).
+    End {
+        #[arg(long)]
+        consumer: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1895,8 +1961,14 @@ pub enum CasCmd {
     },
     /// The certificates a CA signed that haven't expired.
     Certs { id: String },
-    /// Revoke a certificate (on the CA's CRL until it expires).
-    Revoke { id: String, serial: String },
+    /// Revoke a certificate (on the CA's CRL until it expires), with RFC 5280's reason if given:
+    /// the CRL and OCSP answers carry it.
+    Revoke {
+        id: String,
+        serial: String,
+        #[arg(long, value_parser = ["keyCompromise", "caCompromise", "affiliationChanged", "superseded", "cessationOfOperation"])]
+        reason: Option<String>,
+    },
     /// ACME on the CA (cert-manager, certbot, lego, Caddy): its directory URL and External Account
     /// Bindings.
     #[command(subcommand)]
@@ -2085,6 +2157,34 @@ pub enum TransitCmd {
     Verify { name: String, signature: String },
     /// HMAC-SHA256 of stdin; the same input always gives the same HMAC (a blind index).
     Hmac { name: String },
+    /// Check an HMAC of stdin; fails when it doesn't match.
+    HmacVerify { name: String, hmac: String },
+    /// Re-encrypt ciphertexts (one per line on stdin: `roll:v…`, or Vault's `vault:v…` under a key
+    /// brought from Vault) under the key's newest version; prints one per line, in order. The
+    /// plaintext never leaves roll. A line that doesn't open prints empty, says why on stderr, and
+    /// the command fails at the end.
+    Rewrap {
+        name: String,
+        #[arg(long)]
+        context: Option<String>,
+    },
+    /// A fresh 256-bit data key, for encrypting large data locally: its ciphertext on stdout (keep
+    /// it beside the data; `decrypt` gives the key back), the key itself (base64) in --key-file,
+    /// made readable only by you and never overwritten. --json prints both instead.
+    Datakey {
+        name: String,
+        #[arg(long)]
+        key_file: Option<std::path::PathBuf>,
+        #[arg(long)]
+        context: Option<String>,
+    },
+    /// Stop versions before --min-version decrypting and checking signatures (rewrap what you keep
+    /// first); a lower one brings them back.
+    Retire {
+        name: String,
+        #[arg(long)]
+        min_version: u32,
+    },
     /// The key's public signing keys, one per version (PEM; --json: raw, PEM and JWK).
     Public { name: String },
     /// Delete a key for good (what it encrypted can't be decrypted again).
@@ -3692,6 +3792,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 Requests::Reject { id, comment } => (format!("{id}/review"), json!({ "verdict": "reject", "comment": comment })),
                 Requests::Apply { id, bypass, reason } => (format!("{id}/apply"), json!({ "bypass": bypass, "reason": reason })),
                 Requests::Close { id } => (format!("{id}/close"), json!({})),
+                Requests::Reopen { id } => (format!("{id}/reopen"), json!({})),
             };
             let v = c.call(Method::POST, &format!("{env}/requests/{}", path.split('/').map(enc).collect::<Vec<_>>().join("/")), Some(body)).await?;
             if json_out {
@@ -4318,13 +4419,17 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 }
                 for x in v.as_array().into_iter().flatten() {
                     let names: Vec<&str> = x["names"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                    let state = x["revoked_at"].as_i64().map_or_else(|| format!("until {}", day(x["not_after"].as_i64().unwrap_or_default())), |t| format!("revoked {}", day(t)));
+                    let state = x["revoked_at"].as_i64().map_or_else(|| format!("until {}", day(x["not_after"].as_i64().unwrap_or_default())), |t| format!("revoked {}{}", day(t), x["reason"].as_str().map(|r| format!(" ({r})")).unwrap_or_default()));
                     println!("{}  {:<4} {}  {}", s(&x["serial"]), s(&x["source"]), names.join(","), state);
                 }
             }
-            CasCmd::Revoke { id, serial } => {
-                c.call(Method::POST, &format!("{}/cas/{}/revoke", c.base(), enc(&ca_id(&c, &id).await?)), Some(json!({ "serial": serial }))).await?;
-                println!("Revoked {serial}: on the CA's CRL until it expires");
+            CasCmd::Revoke { id, serial, reason } => {
+                let mut body = json!({ "serial": serial });
+                if let Some(r) = &reason {
+                    body["reason"] = json!(r);
+                }
+                c.call(Method::POST, &format!("{}/cas/{}/revoke", c.base(), enc(&ca_id(&c, &id).await?)), Some(body)).await?;
+                println!("Revoked {serial}{}: on the CA's CRL until it expires", reason.map(|r| format!(" ({r})")).unwrap_or_default());
             }
             CasCmd::Rm { id } => {
                 c.call(Method::DELETE, &format!("{}/cas/{}", c.base(), enc(&id)), None).await?;
@@ -4408,6 +4513,68 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             TransitCmd::Rm { name, confirm } => {
                 c.call(Method::DELETE, &format!("{}/transit/{}?confirm={}", c.base(), enc(&name), enc(&confirm)), None).await?;
                 println!("Deleted {name}");
+            }
+            TransitCmd::HmacVerify { name, hmac } => {
+                use base64::Engine;
+                let mut input = Vec::new();
+                std::io::stdin().read_to_end(&mut input).context("reading stdin")?;
+                let v = c.call(Method::POST, &format!("{}/transit/{}/hmac/verify", c.base(), enc(&name)), Some(json!({ "input": base64::engine::general_purpose::STANDARD.encode(&input), "hmac": hmac }))).await?;
+                if v["valid"] != true {
+                    bail!("the HMAC doesn't match");
+                }
+                eprintln!("the HMAC matches");
+            }
+            TransitCmd::Rewrap { name, context } => transit_rewrap(&c, &name, context, json_out).await?,
+            TransitCmd::Datakey { name, key_file, context } => {
+                if key_file.is_none() && !json_out {
+                    bail!("the data key goes to --key-file (or --json prints it with its ciphertext)");
+                }
+                let v = c.call(Method::POST, &format!("{}/transit/{}/datakey", c.base(), enc(&name)), Some(json!({ "context": context }))).await?;
+                if json_out {
+                    return print(&v);
+                }
+                if let Some(path) = key_file {
+                    write_private(&path, &s(&v["plaintext"])).with_context(|| format!("writing the data key to {}", path.display()))?;
+                    println!("{}", s(&v["ciphertext"]));
+                    eprintln!("The data key is in {} (base64); keep its ciphertext beside the data.", path.display());
+                }
+            }
+            TransitCmd::Retire { name, min_version } => {
+                let v = c.call(Method::PATCH, &format!("{}/transit/{}", c.base(), enc(&name)), Some(json!({ "min_decrypt_version": min_version }))).await?;
+                if json_out {
+                    return print(&v);
+                }
+                println!("{} decrypts from version {} (newest {})", s(&v["name"]), v["min_decrypt_version"], v["latest_version"]);
+            }
+        },
+        Secrets::Rotators(cmd) => rotators(&c, cmd, json_out).await?,
+        Secrets::Placeholders(cmd) => match cmd {
+            PlaceholdersCmd::Ls => {
+                let v = c.call(Method::GET, &format!("{}/placeholders", c.base()), None).await?;
+                if json_out {
+                    return print(&v);
+                }
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+                for p in v.as_array().into_iter().flatten() {
+                    let state = match (p["revoked_at"].as_i64(), p["expires_at"].as_i64().unwrap_or_default()) {
+                        (Some(at), _) => format!("ended {}", ago(at)),
+                        (None, at) if at <= now => "expired".to_string(),
+                        (None, at) => format!("until {}", day(at)),
+                    };
+                    println!("{}  {}:{}{}  {}  {state}", s(&p["id"]), s(&p["environment"]), s(&p["path"]), s(&p["key"]), s(&p["consumer"]));
+                }
+            }
+            PlaceholdersCmd::Revoke { id } => {
+                c.call(Method::DELETE, &format!("{}/placeholders/{}", c.base(), enc(&id)), None).await?;
+                println!("Revoked {id}: the proxy no longer swaps it");
+            }
+            PlaceholdersCmd::End { consumer } => {
+                let v = c.call(Method::DELETE, &format!("{}/placeholders?consumer={}", c.base(), enc(&consumer)), None).await?;
+                if json_out {
+                    return print(&v);
+                }
+                let n = v["ended"].as_u64().unwrap_or_default();
+                println!("Ended {n} placeholder{} of {consumer}", if n == 1 { "" } else { "s" });
             }
         },
         // A project's tokens are roll-access's (docs/permissions.md): one rule on this project's
@@ -5431,15 +5598,24 @@ async fn envs(c: &Client<'_>, e: Envs, json_out: bool) -> anyhow::Result<()> {
             return Ok(());
         }
         Envs::Order { slugs } => c.call(Method::PUT, &format!("{base}/environments/order"), Some(json!({ "order": slugs }))).await?,
-        Envs::Protect { slug, approvals, folder: Some(folder), approvers } => {
-            let p = c.call(Method::PUT, &format!("{}/folder-policies?path={}", c.env(&slug), enc(&folder)), Some(json!({ "approvals": approvals, "approvers": approvers }))).await?;
+        Envs::Protect { slug, approvals, folder: Some(folder), approvers, approval_ttl_days, .. } => {
+            let p = c.call(Method::PUT, &format!("{}/folder-policies?path={}", c.env(&slug), enc(&folder)), Some(json!({ "approvals": approvals, "approvers": approvers, "approval_ttl_days": approval_ttl_days }))).await?;
             if !json_out {
                 println!("Changes to {} in {slug} need {} approval{}", s(&p["path"]), p["approvals"], if p["approvals"] == 1 { "" } else { "s" });
                 return Ok(());
             }
             p
         }
-        Envs::Protect { slug, approvals, folder: None, approvers } => c.call(Method::PUT, &format!("{}/policy", c.env(&slug)), Some(json!({ "protected": true, "approvals": approvals, "approvers": approvers }))).await?,
+        Envs::Protect { slug, approvals, folder: None, approvers, approval_ttl_days, bypassers } => {
+            let mut body = json!({ "protected": true, "approvals": approvals, "approvers": approvers });
+            if let Some(d) = approval_ttl_days {
+                body["approval_ttl_days"] = json!(d);
+            }
+            if !bypassers.is_empty() {
+                body["bypass"] = json!(bypassers);
+            }
+            c.call(Method::PUT, &format!("{}/policy", c.env(&slug)), Some(body)).await?
+        }
         Envs::Unprotect { slug, folder: Some(folder) } => {
             c.call(Method::DELETE, &format!("{}/folder-policies?path={}", c.env(&slug), enc(&folder)), None).await?;
             if !json_out {
@@ -8147,6 +8323,27 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                 },
             };
             let which = moved(c, &last, &now);
+            // A repo-chosen environment that became protected while this ran: its values stop
+            // reaching the command, as a new `roll run` would refuse them, and the command's group
+            // is stopped. A check that fails is tried again as a failed read is.
+            if at.from.1 == Source::Repo {
+                match c.api.get(&format!("/v1/secrets/projects/{}/environments/{}", enc(&c.project), enc(&at.env))).await {
+                    Ok(e) => {
+                        if let Some(why) = repo_refusal(&c.project, at, &e) {
+                            run.stop().await;
+                            run.drain().await;
+                            bail!("{why} (it became protected while this ran: stopped {})", r.command[0]);
+                        }
+                    }
+                    Err(e) => {
+                        refused!(&e);
+                        let wait = backoff.next();
+                        eprintln!("roll run: {which} changed, but couldn't check whether {} is protected ({e}); keeping the running command, trying again in {}", at.env, secs(wait));
+                        retry = Some((now, tokio::time::Instant::now() + wait));
+                        continue;
+                    }
+                }
+            }
             // `last` moves only once the read worked: a failed one is tried again.
             match run_env(c, at, r, &mut held).await {
                 Ok((next, next_leases, next_follow)) => {
@@ -8546,6 +8743,133 @@ mod tests {
 }
 
 /// Sign or HMAC stdin's bytes with a transit key; the answer's `field`.
+/// `transit rewrap`: stdin's ciphertexts in batches (1,000 items and 3 MiB at most each, under the
+/// route's limits), each answered on its own line.
+async fn transit_rewrap(c: &Client<'_>, name: &str, context: Option<String>, json_out: bool) -> anyhow::Result<()> {
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text).context("reading stdin")?;
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() {
+        bail!("no ciphertext on stdin (one per line)");
+    }
+    let mut answers: Vec<Value> = Vec::with_capacity(lines.len());
+    let mut batch: Vec<&str> = vec![];
+    let mut bytes = 0;
+    let mut send = async |batch: &mut Vec<&str>| -> anyhow::Result<()> {
+        let items: Vec<Value> = batch.iter().map(|ct| json!({ "ciphertext": ct, "context": context })).collect();
+        let v = c.call(Method::POST, &format!("{}/transit/{}/rewrap", c.base(), enc(name)), Some(json!({ "items": items }))).await?;
+        answers.extend(v["items"].as_array().cloned().unwrap_or_default());
+        batch.clear();
+        Ok(())
+    };
+    for ct in lines {
+        if batch.len() == 1000 || (!batch.is_empty() && bytes + ct.len() > 3 << 20) {
+            send(&mut batch).await?;
+            bytes = 0;
+        }
+        bytes += ct.len();
+        batch.push(ct);
+    }
+    send(&mut batch).await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&Value::Array(answers))?);
+        return Ok(());
+    }
+    let mut failed = 0;
+    for (n, a) in answers.iter().enumerate() {
+        match a["ciphertext"].as_str() {
+            Some(ct) => println!("{ct}"),
+            None => {
+                failed += 1;
+                println!();
+                eprintln!("line {}: {}", n + 1, s(&a["error"]));
+            }
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} of {} didn't rewrap", answers.len());
+    }
+    Ok(())
+}
+
+/// `roll secrets rotators …` (docs/secrets.md, "Rotators").
+async fn rotators(c: &Client<'_>, cmd: RotatorsCmd, json_out: bool) -> anyhow::Result<()> {
+    let print = |v: &Value| -> anyhow::Result<()> {
+        println!("{}", serde_json::to_string_pretty(v)?);
+        Ok(())
+    };
+    let url_from_stdin = || -> anyhow::Result<String> {
+        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            eprint!("The rotator's URL, then Enter and Ctrl-D: ");
+        }
+        let mut url = String::new();
+        std::io::stdin().read_to_string(&mut url).context("reading the URL from stdin")?;
+        let url = url.trim().to_string();
+        if url.is_empty() {
+            bail!("no URL on stdin");
+        }
+        Ok(url)
+    };
+    let id_of = async |id: &str| -> anyhow::Result<String> {
+        let list = c.call(Method::GET, &format!("{}/rotators", c.base()), None).await?;
+        let r = list.as_array().into_iter().flatten().find(|r| r["id"] == id || r["name"] == id).ok_or_else(|| anyhow::anyhow!("no rotator {id}"))?;
+        Ok(s(&r["id"]).to_string())
+    };
+    let shown_once = |v: &Value, what: &str| {
+        println!("{}", s(&v["secret"]));
+        eprintln!("{what} {} ({}), calling {}. That's its signing secret, shown this once: put it in the endpoint.", s(&v["name"]), s(&v["id"]), s(&v["host"]));
+    };
+    match cmd {
+        RotatorsCmd::Ls => {
+            let v = c.call(Method::GET, &format!("{}/rotators", c.base()), None).await?;
+            if json_out {
+                return print(&v);
+            }
+            for r in v.as_array().into_iter().flatten() {
+                println!("{}  {:<20} {}  by {}", s(&r["id"]), s(&r["name"]), s(&r["host"]), s(&r["created_by"]));
+            }
+        }
+        RotatorsCmd::Add { name } => {
+            let url = url_from_stdin()?;
+            let v = c.call(Method::POST, &format!("{}/rotators", c.base()), Some(json!({ "name": name, "url": url }))).await?;
+            if json_out {
+                return print(&v);
+            }
+            shown_once(&v, "Added");
+            eprintln!("Link a key to it (kind rotator, mode managed) and roll asks it for each new value.");
+        }
+        RotatorsCmd::Update { id, name, url } => {
+            if name.is_none() && !url {
+                bail!("nothing to change: --name NAME, or --url with the new URL on stdin");
+            }
+            let mut body = json!({});
+            if let Some(n) = name {
+                body["name"] = json!(n);
+            }
+            if url {
+                body["url"] = json!(url_from_stdin()?);
+            }
+            let v = c.call(Method::PATCH, &format!("{}/rotators/{}", c.base(), enc(&id_of(&id).await?)), Some(body)).await?;
+            if json_out {
+                return print(&v);
+            }
+            println!("{} ({}) calls {}, made by {}", s(&v["name"]), s(&v["id"]), s(&v["host"]), s(&v["created_by"]));
+        }
+        RotatorsCmd::Rotate { id } => {
+            let v = c.call(Method::POST, &format!("{}/rotators/{}/rotate-secret", c.base(), enc(&id_of(&id).await?)), None).await?;
+            if json_out {
+                return print(&v);
+            }
+            shown_once(&v, "Rotated the signing secret of");
+        }
+        RotatorsCmd::Rm { id } => {
+            c.call(Method::DELETE, &format!("{}/rotators/{}", c.base(), enc(&id_of(&id).await?)), None).await?;
+            println!("Removed {id}");
+        }
+    }
+    Ok(())
+}
+
 async fn transit_stdin(c: &Client<'_>, name: &str, route: &str, field: &str) -> anyhow::Result<String> {
     use base64::Engine;
     use std::io::Read;

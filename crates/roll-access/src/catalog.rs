@@ -153,6 +153,11 @@ pub struct Row {
     /// write itself with the caller's grant where it happens, never the gate: `/check` and the
     /// what-if name it (`also`, [`crate::decide::Also`]) and decide nothing by it.
     pub writes_too: Option<WritesToo>,
+    /// A list read that never holds or asks (the MCP registry, which clients poll): where the
+    /// grant's rules would ask about it, it answers only the items they allow outright, and
+    /// anything else that would ask (an agent's policy, a quota, unusual use) refuses or lets it
+    /// through instead. Clients don't make a person approve a poll.
+    pub never_asks: bool,
 }
 
 /// What a route writes as the caller in another product ([`Row::writes_too`]).
@@ -426,7 +431,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -517,6 +522,11 @@ impl Row {
         self.filters_index = true;
         self
     }
+
+    const fn never_asks(mut self) -> Row {
+        self.never_asks = true;
+        self
+    }
     /// See [`Row::secret_key`].
     const fn secret_key(mut self) -> Row {
         self.secret_key = true;
@@ -605,6 +615,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/mcp/upstreams/{id}/connection", "a token never ends a person's connection to an upstream MCP server: the person does, signed in, or the operator drops it"),
     ("/v1/access/audit/sinks/{id}", "where the audit log is sent is the operator's choice"),
     ("/v1/access/audit/sinks/{id}/retry", "where the audit log is sent is the operator's choice"),
+    ("/v1/access/audit/sinks/{id}/skip", "what the audit log's receivers never get is the operator's choice"),
     ("/v1/secrets/issuer/rotate", "roll's OIDC issuer key signs for every project: rotating it is the operator's"),
     ("/v1/secrets/audit/key/rotate", "the audit log's digest key signs every project's digests: rotating or pulling it is the operator's"),
     ("/v1/secrets/policy", "roll secrets' guardrails are floors for every project: reading and setting them is the operator's (or an admin account's)"),
@@ -1429,6 +1440,9 @@ static ROWS: &[Row] = &[
     // rule on every upstream, as before; the route homes and places it itself.
     row("GET", "/v1/mcp/upstreams", "mcp", R, list_of(crate::upstreams::KIND, "id")).filters_index(),
     row("POST", "/v1/mcp/upstreams", "mcp", ADMIN, Tgt::Create { project: None, place: None, id_field: "id" }).project_in_body("project"),
+    // The web services an upstream may be registered on in a project: decided as registering one
+    // there is (a create in the project), never a read of apps' own list.
+    row("GET", "/v1/mcp/projects/{project}/services", "mcp", ADMIN, Tgt::Create { project: Some("project"), place: None, id_field: "id" }),
     row("GET", "/v1/mcp/upstreams/{id}", "mcp", R, one(&["id"], crate::upstreams::KIND)),
     // Its limits (how many calls a minute roll lets through to it): the operator's, like a review.
     row("PATCH", "/v1/mcp/upstreams/{id}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
@@ -1467,11 +1481,12 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/mcp/upstreams/{id}/resources/{resource}/curation", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     // The upstreams as a private MCP Registry (docs/mcp.md, "Private registry"): a read of the
     // upstreams' list, each entry kept by its upstream's id (`_meta`), and the gateway answers
-    // only the upstreams whose tools, prompts or resources the caller is offered. One entry by
-    // its name is the same list's: the gateway's 404 for one it doesn't reach.
-    row("GET", "/v1/mcp/registry/{api}/servers", "mcp", R, REGISTRY).filters_index(),
-    row("GET", "/v1/mcp/registry/{api}/servers/{name}/versions", "mcp", R, REGISTRY).filters_index(),
-    row("GET", "/v1/mcp/registry/{api}/servers/{name}/versions/{version}", "mcp", R, REGISTRY).filters_index(),
+    // only the upstreams with tools, prompts or resources the caller is allowed outright. One entry
+    // by its name is the same list's: the gateway's 404 for one it doesn't reach. Clients poll it,
+    // so it never asks: a rule that asks leaves its entries out.
+    row("GET", "/v1/mcp/registry/{api}/servers", "mcp", R, REGISTRY).filters_index().never_asks(),
+    row("GET", "/v1/mcp/registry/{api}/servers/{name}/versions", "mcp", R, REGISTRY).filters_index().never_asks(),
+    row("GET", "/v1/mcp/registry/{api}/servers/{name}/versions/{version}", "mcp", R, REGISTRY).filters_index().never_asks(),
     // rolld's own.
     row("GET", "/v1/info", "access", R, Tgt::AnyGrant),
     // ── workspace projects ──
@@ -2091,10 +2106,15 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/secrets/projects/{project}/backup/schedule", "secrets", ADMIN, one(&["project"], "project")),
     row("DELETE", "/v1/secrets/projects/{project}/backup/schedule", "secrets", ADMIN, one(&["project"], "project")),
     row("POST", "/v1/secrets/projects/{project}/restore", "secrets", ADMIN, one(&["project"], "project")),
-    row("PUT", "/v1/secrets/projects/{project}/environments/{env}/policy", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
+    // Who must approve a change, and whether one is needed (protection, its approvals and
+    // approvers, a folder's policy): deciding for others, so a person's standing rules alone (D16:
+    // an elevated admin could drop the approvals, write, and put them back) and their own signed-in
+    // session, never a token (theirs, `roll login`'s, an agent's). Applying or rolling back
+    // without approval (`bypass`) is decided in roll secrets, by its body.
+    row("PUT", "/v1/secrets/projects/{project}/environments/{env}/policy", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("changing who must approve an environment's changes", "/dashboard/projects/{project}/secrets?env={env}"),
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")),
-    row("PUT", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
-    row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
+    row("PUT", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("changing a folder's approvals", "/dashboard/projects/{project}/secrets?env={env}"),
+    row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("removing a folder's approvals", "/dashboard/projects/{project}/secrets?env={env}"),
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/review", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("reviewing a change request", "/dashboard/projects/{project}/secrets?env={env}&tab=requests"),
     // Values and a folder's list answer only the keys the grant reaches (a rule limited to some
     // keys reads those alone).
@@ -2551,6 +2571,8 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/repos/{owner}/{repo}/queue/pause", "code", ADMIN, one(REPO, "repo")),
     row("POST", "/v1/code/repos/{owner}/{repo}/queue/resume", "code", ADMIN, one(REPO, "repo")),
     row("*", "/v1/code/repos/{owner}/{repo}/webhooks", "code", ADMIN, one(REPO, "repo")),
+    // Connecting a repo to its host again: the owner's connection (its token) or a remote's login.
+    row("PUT", "/v1/code/repos/{owner}/{repo}/remote", "code", ADMIN, one(REPO, "repo")),
     row("*", "/v1/code/repos/{owner}/{repo}/webhooks/", "code", ADMIN, one(REPO, "repo")),
     row("PATCH", "/v1/code/repos/{owner}/{repo}/reviewer", "code", ADMIN, one(REPO, "repo")),
     row("PATCH", "/v1/code/repos/{owner}/{repo}/review-settings", "code", ADMIN, one(REPO, "repo")),
@@ -2579,6 +2601,8 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/review-apps/{id}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}/", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/github", "code", R, Tgt::Product),
+    // The hosts roll code connects to and what each can do: static, nobody's.
+    row("GET", "/v1/code/hosts", "code", R, Tgt::Product),
     row("GET", "/v1/code/github/installations", "code", ADMIN, Tgt::Product),
     // A person's own GitHub authorization for an owner (roll code checks the owner is the caller's
     // to manage): who it is and what it reaches are reads; starting one, and dropping it, connect

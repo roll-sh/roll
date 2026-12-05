@@ -25,14 +25,15 @@ class ConfigError(Exception):
     """Settings that can't make a client. Never holds a value or a token."""
 
 
-def connect(api_url, token=None, project=None, identity=None, oidc_token=None, oidc_token_file=None, cache_ttl=0.0, timeout=30.0):
+def connect(api_url, token=None, project=None, identity=None, oidc_token=None, oidc_token_file=None, cache_ttl=0.0, timeout=30.0, insecure_http=None):
     """A ``roll_secrets.Client`` as ``roll_secrets.from_env`` makes one, from explicit settings:
     a roll token, or a workload identity's login with the workload's own OIDC token (given, read
-    from a file for each login, or GitHub Actions')."""
+    from a file for each login, or GitHub Actions'). ``insecure_http`` is the client's own (None:
+    ``ROLL_INSECURE_HTTP``): a plain http:// API that isn't loopback is refused without it."""
     if not api_url:
         raise ConfigError("set api_url (or ROLL_API_URL)")
     if token:
-        return roll_secrets.Client(api_url, token, project=project or None, timeout=timeout, cache_ttl=cache_ttl)
+        return roll_secrets.Client(api_url, token, project=project or None, timeout=timeout, cache_ttl=cache_ttl, insecure_http=insecure_http)
     if not identity:
         raise ConfigError("set token (ROLL_TOKEN), or identity (ROLL_IDENTITY) for a workload identity")
 
@@ -46,7 +47,7 @@ def connect(api_url, token=None, project=None, identity=None, oidc_token=None, o
         return roll_secrets.oidc_token_from_env(api_url)
 
     # Called for each login, so a projected token replaced on disk is read afresh, as from_env does.
-    return roll_secrets.login_with_identity(api_url, identity, source, project=project or None, timeout=timeout, cache_ttl=cache_ttl)
+    return roll_secrets.login_with_identity(api_url, identity, source, project=project or None, timeout=timeout, cache_ttl=cache_ttl, insecure_http=insecure_http)
 
 
 def read_values(client, environment, path="/", dynamic=False):

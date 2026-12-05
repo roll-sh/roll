@@ -196,6 +196,9 @@ export function BypassDialog({ open, onClose, title, what, onConfirm }: { open: 
   );
 }
 
+/** An approval older than its gate's `approval_ttl_days` doesn't count any more. */
+const expired = (at: number, days: number) => Date.now() - at > days * 86_400_000;
+
 function RequestCard({ env, request: r, name, onChanged }: { env: Environment; request: ChangeRequest; name: (who: string) => string; onChanged: (r: ChangeRequest) => void }) {
   const { api } = useSecrets();
   const [comment, setComment] = useState("");
@@ -215,6 +218,9 @@ function RequestCard({ env, request: r, name, onChanged }: { env: Environment; r
     }
   };
   const live = r.state === "open" || r.state === "approved";
+  // A reject is a review like any other: a rejected request can still be reviewed, or asked again.
+  const reviewable = r.state === "open" || r.state === "rejected";
+  const ttl = Math.min(...r.gates.map((g) => g.approval_ttl_days ?? 7));
   // One item's values, now and after, for a reviewer who may reveal it (it has fingerprints):
   // revealed and audited alone, masked again like Reveal.
   const reveal = (i: Item) => async () => {
@@ -227,6 +233,7 @@ function RequestCard({ env, request: r, name, onChanged }: { env: Environment; r
       <header className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <span className="font-mono text-[11px] text-subtle">{r.id}</span>
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium">{r.message || "No message"}</span>
+        {r.waiting_on_you && <span className="rounded border border-accent/40 px-1 text-[10.5px] font-medium text-accent">waiting on you</span>}
         <span className={`text-[11.5px] font-medium ${STATE_TONE[r.state]}`}>{r.state}</span>
         <span className="font-mono text-[11px] text-muted tabular-nums" title="Approvals">
           {r.approvals}/{r.approvals_needed}
@@ -267,6 +274,11 @@ function RequestCard({ env, request: r, name, onChanged }: { env: Environment; r
             <li key={`${v.by}:${v.at}`} className="flex items-center gap-1.5 text-muted">
               {v.verdict === "approve" ? <Check className="size-3.5 text-ok" /> : <X className="size-3.5 text-danger" />}
               <Who who={v.by} name={name} />
+              {v.verdict === "approve" && (r.state === "open" || r.state === "approved") && expired(v.at, ttl) && (
+                <span className="text-subtle" title={`An approval counts for ${ttl} days here; this one no longer does`}>
+                  · expired
+                </span>
+              )}
               {v.comment && <span className="truncate text-soft">“{v.comment}”</span>}
               <span className="ml-auto text-subtle">{ago(v.at)}</span>
             </li>
@@ -274,10 +286,20 @@ function RequestCard({ env, request: r, name, onChanged }: { env: Environment; r
         </ul>
       )}
       {r.state === "stale" && <p className="mt-2 text-[11.5px] text-danger">A key it touches changed since it was opened. Close it and open a fresh one.</p>}
-      {live && (
+      {/* Said where it matters: once the request has an approval that could run out. */}
+      {live && r.reviews.some((v) => v.verdict === "approve") && <p className="mt-2 text-[11px] text-subtle">An approval counts for {ttl} days: an older one doesn't when it's applied.</p>}
+      {(live || r.state === "rejected") && (
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
           {r.state === "open" && r.yours && <span className="text-[11.5px] text-muted">You opened this: waiting for another person to approve it.</span>}
-          {r.state === "open" && !r.yours && (
+          {r.state === "rejected" && r.yours && (
+            <>
+              <span className="text-[11.5px] text-muted">Rejected. Ask the reviewers again once you've answered them; their approvals stand.</span>
+              <button disabled={busy} className={button} onClick={() => act(() => api.reopen(env.slug, r.id))}>
+                Reopen
+              </button>
+            </>
+          )}
+          {reviewable && !r.yours && (
             <>
               <input value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Comment (optional)" className={`${field} h-7 w-full min-w-40 flex-1 sm:max-w-xs`} />
               <button disabled={busy} className={button} onClick={() => act(() => api.review(env.slug, r.id, "approve", comment || undefined))}>
@@ -293,11 +315,11 @@ function RequestCard({ env, request: r, name, onChanged }: { env: Environment; r
             <button disabled={busy} className={primary} onClick={() => act(() => api.apply(env.slug, r.id))}>
               Apply
             </button>
-          ) : (
-            <button disabled={busy} className={button} onClick={() => setBypassing(true)} title="Admins only: asks why, and records it in the audit log">
+          ) : r.state === "open" ? (
+            <button disabled={busy} className={button} onClick={() => setBypassing(true)} title={env.bypass ? "Only those on this environment's bypass list: asks why, and records it in the audit log" : "Admins only: asks why, and records it in the audit log"}>
               <ShieldAlert className="size-3.5" /> Apply without approval…
             </button>
-          )}
+          ) : null}
           <button disabled={busy} className={ghost} onClick={() => act(() => api.close(env.slug, r.id))}>
             Close
           </button>

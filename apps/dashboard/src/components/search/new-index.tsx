@@ -44,6 +44,7 @@ export function NewIndexPanel({
   existing,
   onClose,
   onCreated,
+  onMade,
   onOpenConsole,
   onBrowserKeys,
 }: {
@@ -51,6 +52,8 @@ export function NewIndexPanel({
   existing: string[];
   onClose: () => void;
   onCreated: (index: string) => void;
+  /** An app preset index made, its next step still showing: the list reads it at once. */
+  onMade: () => void;
   onOpenConsole: (text: string) => void;
   onBrowserKeys: () => void;
 }) {
@@ -105,7 +108,8 @@ export function NewIndexPanel({
             <span className="font-mono">{made.index}</span> is ready: push any JSON to it. A page searches it through the search application{" "}
             <span className="font-mono">{made.application}</span>:
           </p>
-          <pre className="overflow-auto rounded-lg border border-line px-3 py-2 font-mono text-[12px] leading-relaxed">
+          {/* Wraps rather than running off a phone's edge, as the secrets pages' commands do. */}
+          <pre className="rounded-lg border border-line px-3 py-2 font-mono text-[12px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">
             {`POST /_application/search_application/${made.application}/_search
 {"params": {"q": "…", "facets": ["brand"], "highlight": ["name"]}}`}
           </pre>
@@ -145,6 +149,7 @@ export function NewIndexPanel({
             if (app) {
               const r = await searchApi.createPresetIndex(cluster.id, trimmed, "app");
               setMade({ index: r.index, application: r.application });
+              onMade();
               return;
             }
             await esRaw(cluster.id, "PUT", indexPath(trimmed), body);

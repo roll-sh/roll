@@ -10,7 +10,9 @@ import { BillingUsage, PricingPanel, ProviderCard } from "./billing";
 import { AccessTokens, ConnectAgent } from "./connect-agent";
 import { DeliveryLog } from "./deliveries";
 import { CodeShell } from "./shell";
-import { Field, GitHubMark, POLL_MS, useAction, VisibilityBadge, type Run } from "./shared";
+import { HostConnections } from "./host-connections";
+import { HostIcon } from "./host-mark";
+import { Field, POLL_MS, useAction, VisibilityBadge, type Run } from "./shared";
 
 const EVENTS: { value: string; hint: string }[] = [
   { value: "change.opened", hint: "a change is opened" },
@@ -117,7 +119,7 @@ export function CodeOwner({ name }: { name: string }) {
                 <li key={r.id} className="border-b border-line last:border-0">
                   <Link href={`/dashboard/code/${r.full_name}`} className="flex items-center gap-3 px-5 py-3 transition hover:bg-panel-2/60">
                     <span className="grid size-6 place-items-center rounded-md border border-line text-muted">
-                      {r.github ? <GitHubMark className="size-3.5" /> : <HorizonMark size={14} interactive={false} />}
+                      {r.source !== "native" ? <HostIcon kind={r.source} className="size-3.5" /> : <HorizonMark size={14} interactive={false} />}
                     </span>
                     <span title={r.name} className="min-w-0 flex-1 truncate text-[13px]">{r.name}</span>
                     <VisibilityBadge visibility={r.visibility} />
@@ -129,6 +131,7 @@ export function CodeOwner({ name }: { name: string }) {
           )}
         </Panel>
 
+        {manage && <HostConnections owner={owner.name} />}
         <ConnectAgent owner={owner.name} info={info} manage={manage} onTokensChanged={() => setTokensTick((n) => n + 1)} />
         {manage && <AccessTokens owner={owner.name} reload={tokensTick} />}
         <ReviewApps owner={owner.name} repos={owner.repos} manage={manage} busy={busy} run={run} />
@@ -162,7 +165,7 @@ function SecretsOnce({ title, secrets, onDone }: { title: string; secrets: Revie
       ).map(([k, v]) => (
         <div key={k} className="flex items-center gap-2">
           <span className="w-12 shrink-0 text-[11px] text-subtle">{k}</span>
-          <code className="min-w-0 flex-1 truncate rounded-lg border border-line bg-bg px-2.5 py-1.5 font-mono text-[11px]">{v}</code>
+          <code className="min-w-0 flex-1 break-all rounded-lg border border-line bg-bg px-2.5 py-1.5 font-mono text-[11px]">{v}</code>
           <CopyButton id={k} text={v} copied={copied} onCopy={copy} />
         </div>
       ))}

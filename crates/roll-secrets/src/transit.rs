@@ -174,30 +174,81 @@ fn parse(ct: &str) -> Result<(u32, Vec<u8>)> {
     Ok((v.parse().map_err(|_| bad())?, URL_SAFE_NO_PAD.decode(b).map_err(|_| bad())?))
 }
 
-/// A key's id, versions (opened) and the oldest version that still decrypts.
+/// One batch item's answer, or why it failed: a 400's words, which never hold an input.
+pub type Item<T> = std::result::Result<T, String>;
+
+/// A 400 fails one item of a batch; anything else (a damaged key, the store) fails the call.
+fn item<T>(r: Result<T>) -> Result<Item<T>> {
+    match r {
+        Ok(t) => Ok(Ok(t)),
+        Err(Error::BadRequest(m)) => Ok(Err(m)),
+        Err(e) => Err(e),
+    }
+}
+
+fn failed<T>(out: &Result<Vec<Item<T>>>, given: usize) -> usize {
+    out.as_ref().map_or(given, |v| v.iter().filter(|r| r.is_err()).count())
+}
+
+/// A key's id, its versions as stored, and the oldest version that still decrypts. A version is
+/// opened when a call first needs it (the newest to encrypt, the one a ciphertext names to
+/// decrypt), not all of them on every call.
 struct Opened {
     id: String,
-    versions: Vec<(u32, zeroize::Zeroizing<[u8; 32]>)>,
+    project: String,
+    dek: crate::crypto::Dek,
+    stored: Vec<Stored>,
     min: u32,
     /// (Vault version, roll version) for keys brought from Vault.
     vault: Vec<(u32, u32)>,
+    open: std::cell::RefCell<Vec<(u32, zeroize::Zeroizing<[u8; 32]>)>>,
 }
 
 impl Opened {
-    fn latest(&self) -> &(u32, zeroize::Zeroizing<[u8; 32]>) {
-        self.versions.last().expect("a key has a version")
+    fn latest_version(&self) -> u32 {
+        self.stored.last().expect("a key has a version").v
     }
 
-    fn version(&self, v: u32) -> Result<&zeroize::Zeroizing<[u8; 32]>> {
+    /// A version's key, opened once per call.
+    fn open(&self, v: u32) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+        if let Some((_, k)) = self.open.borrow().iter().find(|(n, _)| *n == v) {
+            return Ok(k.clone());
+        }
+        let damaged = || Error::Internal("a key version is damaged".into());
+        let s = self.stored.iter().find(|s| s.v == v).ok_or_else(|| Error::BadRequest(format!("no version {v}")))?;
+        let sealed = URL_SAFE_NO_PAD.decode(&s.key).map_err(|_| damaged())?;
+        let raw = zeroize::Zeroizing::new(URL_SAFE_NO_PAD.decode(self.dek.open(&version_aad(&self.project, &self.id, v), &sealed)?.expose()).map_err(|_| damaged())?);
+        let key: [u8; 32] = raw.as_slice().try_into().map_err(|_| damaged())?;
+        let key = zeroize::Zeroizing::new(key);
+        self.open.borrow_mut().push((v, key.clone()));
+        Ok(key)
+    }
+
+    fn latest(&self) -> Result<(u32, zeroize::Zeroizing<[u8; 32]>)> {
+        let v = self.latest_version();
+        Ok((v, self.open(v)?))
+    }
+
+    /// Every version, opened (a backup, the public keys).
+    fn all(&self) -> Result<Vec<(u32, zeroize::Zeroizing<[u8; 32]>)>> {
+        self.stored.iter().map(|s| Ok((s.v, self.open(s.v)?))).collect()
+    }
+
+    /// Whether a version still decrypts and checks signatures.
+    fn usable(&self, v: u32) -> bool {
+        v >= self.min && self.stored.iter().any(|s| s.v == v)
+    }
+
+    fn version(&self, v: u32) -> Result<zeroize::Zeroizing<[u8; 32]>> {
         if v < self.min {
             return Err(Error::BadRequest(format!("version {v} is retired (the oldest that decrypts is {})", self.min)));
         }
-        self.versions.iter().find(|(n, _)| *n == v).map(|(_, k)| k).ok_or_else(|| Error::BadRequest(format!("no version {v}")))
+        self.open(v)
     }
 
-    fn encrypt(&self, plain: &[u8], context: Option<&str>) -> String {
-        let (v, key) = self.latest();
-        format!("roll:v{v}:{}", URL_SAFE_NO_PAD.encode(seal_with(key, &data_aad(context), plain)))
+    fn encrypt(&self, plain: &[u8], context: Option<&str>) -> Result<String> {
+        let (v, key) = self.latest()?;
+        Ok(format!("roll:v{v}:{}", URL_SAFE_NO_PAD.encode(seal_with(&key, &data_aad(context), plain))))
     }
 
     fn decrypt(&self, ct: &str, context: Option<&str>) -> Result<zeroize::Zeroizing<Vec<u8>>> {
@@ -205,7 +256,8 @@ impl Opened {
             return self.decrypt_vault(rest, context);
         }
         let (v, raw) = parse(ct)?;
-        open_with(self.version(v)?, &data_aad(context), &raw).map_err(|_| Error::BadRequest("the ciphertext doesn't open under this key and context".into()))
+        let key = self.version(v)?;
+        open_with(&key, &data_aad(context), &raw).map_err(|_| Error::BadRequest("the ciphertext doesn't open under this key and context".into()))
     }
 
     /// Vault's `vault:v<n>:<base64>` (aes256-gcm96: nonce, then ciphertext and tag; no AAD).
@@ -218,32 +270,39 @@ impl Opened {
         let n: u32 = n.parse().map_err(|_| bad())?;
         let raw = base64::engine::general_purpose::STANDARD.decode(b).map_err(|_| bad())?;
         let v = self.vault.iter().find(|(vv, _)| *vv == n).map(|(_, v)| *v).ok_or_else(|| Error::BadRequest(format!("no version of this key was Vault's version {n}: bring it with vault_version {n}")))?;
-        open_with(self.version(v)?, "", &raw).map_err(|_| Error::BadRequest("the ciphertext doesn't open under this key".into()))
+        let key = self.version(v)?;
+        open_with(&key, "", &raw).map_err(|_| Error::BadRequest("the ciphertext doesn't open under this key".into()))
     }
 
     fn sign(&self, input: &[u8]) -> Result<String> {
-        let (v, key) = self.latest();
-        Ok(format!("roll:v{v}:{}", URL_SAFE_NO_PAD.encode(signer(key)?.sign(input).as_ref())))
+        let (v, key) = self.latest()?;
+        Ok(format!("roll:v{v}:{}", URL_SAFE_NO_PAD.encode(signer(&key)?.sign(input).as_ref())))
     }
 
     /// Whether `sig` is this key's signature of `input`. A malformed one is an error; one by a
     /// retired or unknown version doesn't verify.
     fn verify(&self, input: &[u8], sig: &str) -> Result<bool> {
         let (v, raw) = parse(sig)?;
-        let Ok(key) = self.version(v) else { return Ok(false) };
-        let public = ring::signature::KeyPair::public_key(&signer(key)?).as_ref().to_vec();
+        if !self.usable(v) {
+            return Ok(false);
+        }
+        let key = self.open(v)?;
+        let public = ring::signature::KeyPair::public_key(&signer(&key)?).as_ref().to_vec();
         Ok(ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public).verify(input, &raw).is_ok())
     }
 
-    fn hmac(&self, input: &[u8]) -> String {
-        let (v, key) = self.latest();
-        format!("roll:v{v}:{}", URL_SAFE_NO_PAD.encode(ring::hmac::sign(&mac_key(key), input).as_ref()))
+    fn hmac(&self, input: &[u8]) -> Result<String> {
+        let (v, key) = self.latest()?;
+        Ok(format!("roll:v{v}:{}", URL_SAFE_NO_PAD.encode(ring::hmac::sign(&mac_key(&key), input).as_ref())))
     }
 
     fn hmac_verify(&self, input: &[u8], mac: &str) -> Result<bool> {
         let (v, raw) = parse(mac)?;
-        let Ok(key) = self.version(v) else { return Ok(false) };
-        Ok(ring::hmac::verify(&mac_key(key), input, &raw).is_ok())
+        if !self.usable(v) {
+            return Ok(false);
+        }
+        let key = self.open(v)?;
+        Ok(ring::hmac::verify(&mac_key(&key), input, &raw).is_ok())
     }
 }
 
@@ -301,15 +360,23 @@ impl Secrets {
         let row: Option<(String, String, i64)> = self.db.read(|c| c.query_row("SELECT id, versions, min_decrypt_version FROM transit_keys WHERE project_id = ? AND name = ?", [project, name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional())?;
         let (id, versions, min) = row.ok_or_else(|| Error::NotFound(format!("no key {name}")))?;
         let stored: Vec<Stored> = serde_json::from_str(&versions).map_err(|_| Error::Internal("a key's versions aren't JSON".into()))?;
-        let vault = stored.iter().filter_map(|s| Some((s.vault?, s.v))).collect();
-        let mut out = Vec::with_capacity(stored.len());
-        for s in stored {
-            let sealed = URL_SAFE_NO_PAD.decode(&s.key).map_err(|_| Error::Internal("a key version is damaged".into()))?;
-            let raw = URL_SAFE_NO_PAD.decode(dek.open(&version_aad(project, &id, s.v), &sealed)?.expose()).map_err(|_| Error::Internal("a key version is damaged".into()))?;
-            let key: [u8; 32] = raw.as_slice().try_into().map_err(|_| Error::Internal("a key version is damaged".into()))?;
-            out.push((s.v, zeroize::Zeroizing::new(key)));
+        if stored.is_empty() {
+            return Err(Error::Internal("a key has no version".into()));
         }
-        Ok(Opened { id, versions: out, min: min as u32, vault })
+        let vault = stored.iter().filter_map(|s| Some((s.vault?, s.v))).collect();
+        Ok(Opened { id, project: project.to_string(), dek, stored, min: min as u32, vault, open: Default::default() })
+    }
+
+    /// One key as listed, read from its row (an admin call's answer).
+    fn transit_key(&self, project: &str, name: &str) -> Result<TransitKey> {
+        let row = self.db.read(|c| {
+            c.query_row("SELECT id, versions, min_decrypt_version, created_at, created_by FROM transit_keys WHERE project_id = ? AND name = ?", [project, name], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get(3)?, r.get(4)?))
+            })
+            .optional()
+        })?;
+        let (id, versions, min, created_at, created_by) = row.ok_or_else(|| Error::NotFound(format!("no key {name}")))?;
+        Ok(listed(id, name.to_string(), &versions, min, created_at, created_by))
     }
 
     /// A new version's key, sealed for the store: random, or the one brought.
@@ -337,10 +404,7 @@ impl Secrets {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get(4)?, r.get(5)?))
             })?
             .into_iter()
-            .map(|(id, name, versions, min, created_at, created_by)| {
-                let versions: Vec<KeyVersion> = serde_json::from_str::<Vec<Stored>>(&versions).unwrap_or_default().into_iter().map(|s| KeyVersion { version: s.v, created_at: s.at, imported: s.imported, vault_version: s.vault }).collect();
-                TransitKey { id, name, latest_version: versions.last().map_or(0, |v| v.version), min_decrypt_version: min as u32, versions, created_at, created_by }
-            })
+            .map(|(id, name, versions, min, created_at, created_by)| listed(id, name, &versions, min, created_at, created_by))
             .collect())
         })?;
         if whole {
@@ -374,7 +438,7 @@ impl Secrets {
             let what = if first.imported { "brought" } else { "made" };
             audit::record(c, self.keys()?, project, caller, "transit.add", None, None, &[], &format!("{what} encryption key {name}{}", vault_note(first.vault)), now)
         })?;
-        self.transit_keys(project, caller)?.into_iter().find(|k| k.name == name).ok_or_else(|| Error::Internal("the key vanished".into()))
+        self.transit_key(project, name)
     }
 
     /// A new version that encryptions use from now on.
@@ -383,7 +447,7 @@ impl Secrets {
         if brought.is_some() {
             caller.need_key(Action::Reveal, project, name)?;
         }
-        let (id, latest, vault) = self.transit_open(project, name).map(|o| (o.id.clone(), o.latest().0, o.vault))?;
+        let (id, latest, vault) = self.transit_open(project, name).map(|o| (o.id.clone(), o.latest_version(), o.vault))?;
         if let Some(n) = brought.as_ref().and_then(|b| b.vault)
             && vault.iter().any(|(vv, _)| *vv == n)
         {
@@ -408,14 +472,14 @@ impl Secrets {
             let how = if next.imported { "brought a key for" } else { "rotated" };
             audit::record(c, self.keys()?, project, caller, "transit.rotate", None, None, &[], &format!("{how} encryption key {name}, version {}{}", next.v, vault_note(next.vault)), now)
         })?;
-        self.transit_keys(project, caller)?.into_iter().find(|k| k.name == name).ok_or_else(|| Error::Internal("the key vanished".into()))
+        self.transit_key(project, name)
     }
 
     /// Retire every version older than `min` (it no longer decrypts; ciphertexts under it should
     /// be rewrapped first).
     pub fn set_min_decrypt_version(&self, project: &str, name: &str, min: u32, caller: &Caller) -> Result<TransitKey> {
         caller.need_key(Action::Admin, project, name)?;
-        let latest = self.transit_open(project, name)?.latest().0;
+        let latest = self.transit_open(project, name)?.latest_version();
         if !(1..=latest).contains(&min) {
             return Err(Error::BadRequest(format!("min_decrypt_version is 1–{latest}")));
         }
@@ -424,7 +488,7 @@ impl Secrets {
             c.execute("UPDATE transit_keys SET min_decrypt_version = ? WHERE project_id = ? AND name = ?", params![min, project, name])?;
             audit::record(c, self.keys()?, project, caller, "transit.config", None, None, &[], &format!("encryption key {name} decrypts from version {min}"), now)
         })?;
-        self.transit_keys(project, caller)?.into_iter().find(|k| k.name == name).ok_or_else(|| Error::Internal("the key vanished".into()))
+        self.transit_key(project, name)
     }
 
     /// Delete a key for good: what it encrypted can't be decrypted again. `confirm` repeats its name.
@@ -443,59 +507,58 @@ impl Secrets {
         })
     }
 
-    pub fn transit_encrypt(&self, project: &str, name: &str, items: Vec<Plain>, caller: &Caller) -> Result<Vec<String>> {
+    /// Each item's ciphertext, or why that item failed (a batch answers per item).
+    pub fn transit_encrypt(&self, project: &str, name: &str, items: Vec<Plain>, caller: &Caller) -> Result<Vec<Item<String>>> {
         caller.need_key(Action::Write, project, name)?;
         batch_limits(items.iter().map(|i| i.plaintext.len()))?;
         let key = self.transit_open(project, name)?;
-        items
-            .iter()
-            .map(|i| {
-                check_context(i.context.as_deref())?;
-                let plain = zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.decode(&i.plaintext).map_err(|_| Error::BadRequest("plaintext is base64".into()))?);
-                if plain.len() > ITEM_MAX {
-                    return Err(Error::BadRequest(format!("a plaintext is {} KiB at most", ITEM_MAX / 1024)));
-                }
-                Ok(key.encrypt(&plain, i.context.as_deref()))
-            })
-            .collect()
+        let one = |i: &Plain| {
+            check_context(i.context.as_deref())?;
+            let plain = zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.decode(&i.plaintext).map_err(|_| Error::BadRequest("plaintext is base64".into()))?);
+            if plain.len() > ITEM_MAX {
+                return Err(Error::BadRequest(format!("a plaintext is {} KiB at most", ITEM_MAX / 1024)));
+            }
+            key.encrypt(&plain, i.context.as_deref())
+        };
+        items.iter().map(|i| item(one(i))).collect()
     }
 
-    pub fn transit_decrypt(&self, project: &str, name: &str, items: Vec<Cipher>, caller: &Caller) -> Result<Vec<Value>> {
+    pub fn transit_decrypt(&self, project: &str, name: &str, items: Vec<Cipher>, caller: &Caller) -> Result<Vec<Item<Value>>> {
         caller.need_key(Action::Reveal, project, name)?;
         batch_limits(items.iter().map(|i| i.ciphertext.len()))?;
         let key = self.transit_open(project, name)?;
-        let out: Result<Vec<Value>> = items
-            .iter()
-            .map(|i| {
-                check_context(i.context.as_deref())?;
-                let plain = key.decrypt(&i.ciphertext, i.context.as_deref())?;
-                Ok(Value::new(base64::engine::general_purpose::STANDARD.encode(plain.as_slice())))
-            })
-            .collect();
+        let one = |i: &Cipher| {
+            check_context(i.context.as_deref())?;
+            let plain = key.decrypt(&i.ciphertext, i.context.as_deref())?;
+            Ok(Value::new(base64::engine::general_purpose::STANDARD.encode(plain.as_slice())))
+        };
+        let out: Result<Vec<Item<Value>>> = items.iter().map(|i| item(one(i))).collect();
         // A failure is audited too: probing contexts or ciphertexts leaves a trace.
-        let summary = match &out {
-            Ok(v) => format!("decrypted {} with {name}", crate::write::plural(v.len(), "ciphertext")),
-            Err(_) => format!("failed to decrypt with {name} ({} given)", crate::write::plural(items.len(), "ciphertext")),
+        let (given, failed) = (items.len(), failed(&out, items.len()));
+        let summary = match failed {
+            0 => format!("decrypted {} with {name}", crate::write::plural(given, "ciphertext")),
+            f if f == given => format!("failed to decrypt with {name} ({} given)", crate::write::plural(given, "ciphertext")),
+            f => format!("decrypted {} of {} with {name}; {f} failed", given - f, crate::write::plural(given, "ciphertext")),
         };
         self.audit_now(project, caller, "transit.decrypt", None, None, &[], &summary);
         out
     }
 
     /// Re-encrypt under the newest version, without the plaintext leaving roll.
-    pub fn transit_rewrap(&self, project: &str, name: &str, items: Vec<Cipher>, caller: &Caller) -> Result<Vec<String>> {
+    pub fn transit_rewrap(&self, project: &str, name: &str, items: Vec<Cipher>, caller: &Caller) -> Result<Vec<Item<String>>> {
         caller.need_key(Action::Write, project, name)?;
         batch_limits(items.iter().map(|i| i.ciphertext.len()))?;
         let key = self.transit_open(project, name)?;
-        let out: Result<Vec<String>> = items
-            .iter()
-            .map(|i| {
-                check_context(i.context.as_deref())?;
-                let plain = key.decrypt(&i.ciphertext, i.context.as_deref())?;
-                Ok(key.encrypt(&plain, i.context.as_deref()))
-            })
-            .collect();
-        if out.is_err() {
-            self.audit_now(project, caller, "transit.rewrap", None, None, &[], &format!("failed to rewrap with {name} ({} given)", crate::write::plural(items.len(), "ciphertext")));
+        let one = |i: &Cipher| {
+            check_context(i.context.as_deref())?;
+            let plain = key.decrypt(&i.ciphertext, i.context.as_deref())?;
+            key.encrypt(&plain, i.context.as_deref())
+        };
+        let out: Result<Vec<Item<String>>> = items.iter().map(|i| item(one(i))).collect();
+        let (given, failed) = (items.len(), failed(&out, items.len()));
+        if failed > 0 {
+            let what = if failed == given { crate::write::plural(given, "ciphertext") } else { format!("{failed} of {}", crate::write::plural(given, "ciphertext")) };
+            self.audit_now(project, caller, "transit.rewrap", None, None, &[], &format!("failed to rewrap {what} with {name}"));
         }
         out
     }
@@ -508,39 +571,39 @@ impl Secrets {
         let key = self.transit_open(project, name)?;
         let mut data = zeroize::Zeroizing::new([0u8; 32]);
         getrandom::fill(data.as_mut()).map_err(|e| Error::Internal(e.to_string()))?;
-        let ciphertext = key.encrypt(data.as_ref(), context.as_deref());
+        let ciphertext = key.encrypt(data.as_ref(), context.as_deref())?;
         self.audit_now(project, caller, "transit.datakey", None, None, &[], &format!("made a data key with {name}"));
         Ok(json!({ "plaintext": base64::engine::general_purpose::STANDARD.encode(data.as_ref()), "ciphertext": ciphertext }))
     }
 }
 
 impl Secrets {
-    pub fn transit_sign(&self, project: &str, name: &str, items: Vec<Input>, caller: &Caller) -> Result<Vec<String>> {
+    pub fn transit_sign(&self, project: &str, name: &str, items: Vec<Input>, caller: &Caller) -> Result<Vec<Item<String>>> {
         caller.need_key(Action::Write, project, name)?;
         batch_limits(items.iter().map(|i| i.input.len()))?;
         let key = self.transit_open(project, name)?;
-        items.iter().map(|i| key.sign(&decode_input(&i.input)?)).collect()
+        items.iter().map(|i| item(decode_input(&i.input).and_then(|b| key.sign(&b)))).collect()
     }
 
-    pub fn transit_verify(&self, project: &str, name: &str, items: Vec<Signed>, caller: &Caller) -> Result<Vec<bool>> {
+    pub fn transit_verify(&self, project: &str, name: &str, items: Vec<Signed>, caller: &Caller) -> Result<Vec<Item<bool>>> {
         caller.need_key(Action::Read, project, name)?;
         batch_limits(items.iter().map(|i| i.input.len() + i.signature.len()))?;
         let key = self.transit_open(project, name)?;
-        items.iter().map(|i| key.verify(&decode_input(&i.input)?, &i.signature)).collect()
+        items.iter().map(|i| item(decode_input(&i.input).and_then(|b| key.verify(&b, &i.signature)))).collect()
     }
 
-    pub fn transit_hmac(&self, project: &str, name: &str, items: Vec<Input>, caller: &Caller) -> Result<Vec<String>> {
+    pub fn transit_hmac(&self, project: &str, name: &str, items: Vec<Input>, caller: &Caller) -> Result<Vec<Item<String>>> {
         caller.need_key(Action::Write, project, name)?;
         batch_limits(items.iter().map(|i| i.input.len()))?;
         let key = self.transit_open(project, name)?;
-        items.iter().map(|i| Ok(key.hmac(&decode_input(&i.input)?))).collect()
+        items.iter().map(|i| item(decode_input(&i.input).and_then(|b| key.hmac(&b)))).collect()
     }
 
-    pub fn transit_hmac_verify(&self, project: &str, name: &str, items: Vec<Signed>, caller: &Caller) -> Result<Vec<bool>> {
+    pub fn transit_hmac_verify(&self, project: &str, name: &str, items: Vec<Signed>, caller: &Caller) -> Result<Vec<Item<bool>>> {
         caller.need_key(Action::Write, project, name)?;
         batch_limits(items.iter().map(|i| i.input.len() + i.signature.len()))?;
         let key = self.transit_open(project, name)?;
-        items.iter().map(|i| key.hmac_verify(&decode_input(&i.input)?, &i.signature)).collect()
+        items.iter().map(|i| item(decode_input(&i.input).and_then(|b| key.hmac_verify(&b, &i.signature)))).collect()
     }
 
     /// Every version's public signing key, retired ones too (old signatures may still need
@@ -548,7 +611,7 @@ impl Secrets {
     pub fn transit_public(&self, project: &str, name: &str, caller: &Caller) -> Result<Vec<PublicKey>> {
         caller.need_key(Action::Read, project, name)?;
         let key = self.transit_open(project, name)?;
-        key.versions
+        key.all()?
             .iter()
             .map(|(v, k)| {
                 let raw = ring::signature::KeyPair::public_key(&signer(k)?).as_ref().to_vec();
@@ -568,8 +631,8 @@ impl Secrets {
 }
 
 /// A key in a backup (backup.rs): its versions' bytes, in an archive sealed to its taker's key, so
-/// a restore opens what it encrypted.
-#[derive(Debug, Serialize, Deserialize)]
+/// a restore opens what it encrypted. Its `Debug` names versions, never their bytes.
+#[derive(Serialize, Deserialize)]
 pub struct ArchivedKey {
     pub name: String,
     pub min_decrypt_version: u32,
@@ -583,19 +646,27 @@ pub struct ArchivedKey {
     pub imported: Vec<u32>,
 }
 
+impl std::fmt::Debug for ArchivedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArchivedKey")
+            .field("name", &self.name)
+            .field("min_decrypt_version", &self.min_decrypt_version)
+            .field("versions", &self.versions.iter().map(|(v, _, at)| (v, "[redacted]", at)).collect::<Vec<_>>())
+            .field("vault", &self.vault)
+            .field("imported", &self.imported)
+            .finish()
+    }
+}
+
 impl Secrets {
     pub(crate) fn transit_export(&self, project: &str) -> Result<Vec<ArchivedKey>> {
         let names: Vec<String> = self.db.read(|c| c.query("SELECT name FROM transit_keys WHERE project_id = ? ORDER BY name", [project], |r| r.get(0)))?;
         let mut out = vec![];
         for name in names {
             let o = self.transit_open(project, &name)?;
-            let stored: Vec<Stored> = {
-                let s: String = self.db.read(|c| c.query_row("SELECT versions FROM transit_keys WHERE id = ?", [&o.id], |r| r.get(0)))?;
-                serde_json::from_str(&s).unwrap_or_default()
-            };
-            let imported = stored.iter().filter(|s| s.imported).map(|s| s.v).collect();
-            let at: Vec<i64> = stored.into_iter().map(|s| s.at).collect();
-            out.push(ArchivedKey { name, min_decrypt_version: o.min, versions: o.versions.iter().zip(at).map(|((v, k), at)| (*v, URL_SAFE_NO_PAD.encode(k.as_ref()), at)).collect(), vault: o.vault.iter().map(|(vv, v)| (*v, *vv)).collect(), imported });
+            let imported = o.stored.iter().filter(|s| s.imported).map(|s| s.v).collect();
+            let versions = o.all()?.iter().zip(&o.stored).map(|((v, k), s)| (*v, URL_SAFE_NO_PAD.encode(k.as_ref()), s.at)).collect();
+            out.push(ArchivedKey { name, min_decrypt_version: o.min, versions, vault: o.vault.iter().map(|(vv, v)| (*v, *vv)).collect(), imported });
         }
         Ok(out)
     }
@@ -637,6 +708,12 @@ impl Secrets {
         }
         Ok(warnings)
     }
+}
+
+/// A key as listed: its versions' numbers and dates, never their bytes.
+fn listed(id: String, name: String, versions: &str, min: i64, created_at: i64, created_by: String) -> TransitKey {
+    let versions: Vec<KeyVersion> = serde_json::from_str::<Vec<Stored>>(versions).unwrap_or_default().into_iter().map(|s| KeyVersion { version: s.v, created_at: s.at, imported: s.imported, vault_version: s.vault }).collect();
+    TransitKey { id, name, latest_version: versions.last().map_or(0, |v| v.version), min_decrypt_version: min as u32, versions, created_at, created_by }
 }
 
 fn batch_limits(sizes: impl Iterator<Item = usize>) -> Result<()> {

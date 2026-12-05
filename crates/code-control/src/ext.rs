@@ -242,11 +242,12 @@ pub struct FoundLeak {
     pub rotatable: bool,
 }
 
-/// A push to a GitHub repo that roll code's GitHub App checks ([`SecretEnv::scan_push`]): the
-/// App's installation, who pushed (their GitHub login) and the ref, for roll secrets' audit log.
+/// A push to a connected repo that roll code checks ([`SecretEnv::scan_push`]): who asks (the
+/// GitHub App's installation, `github:<id>`, or a host connection, `<kind>:<connection>`), who
+/// pushed (their login on the host) and the ref, for roll secrets' audit log.
 #[derive(Clone, Debug)]
 pub struct PushScan {
-    pub installation: u64,
+    pub principal: String,
     pub pusher: Option<String>,
     pub r#ref: String,
 }

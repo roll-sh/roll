@@ -47,6 +47,21 @@ it("asks in roll's own dialog, never the browser's confirm(), alert() or prompt(
   expect(found, "Ask with `await confirmAction(\"Delete …? What happens.\")` from components/confirm-dialog.tsx.").toEqual([]);
 });
 
+it("a value cut to its row shows whole on hover (a title), and a credential shown once wraps whole", () => {
+  const found: string[] = [];
+  for (const f of files) {
+    if (!f.src.includes("<code")) continue;
+    const s = ast(f);
+    walk(s, (n) => {
+      if (!ts.isJsxOpeningElement(n) || n.tagName.getText() !== "code") return;
+      const attrs = n.attributes.properties.filter(ts.isJsxAttribute);
+      const cls = attrs.find((a) => a.name.getText() === "className")?.initializer?.getText() ?? "";
+      if (/\btruncate\b/.test(cls) && !attrs.some((a) => a.name.getText() === "title")) found.push(`${f.rel}:${line(s, n)}`);
+    });
+  }
+  expect(found, "A `<code>` with `truncate` cuts what people need (a host, a port, an id): give it `title={…}` with what it shows, or, for a secret or token shown once, `break-all` so it shows whole (never in a tooltip).").toEqual([]);
+});
+
 it("a solid red button's label is on the fill that reads (AA)", () => {
   const found = files.flatMap((f) => f.src.split("\n").flatMap((l, i) => (/\bbg-danger\b(?![/-])/.test(l) && /\btext-white\b/.test(l) ? [`${f.rel}:${i + 1}`] : [])));
   expect(found, "White text on `bg-danger` is 3.5:1 in dark mode: use `bg-danger-fill` (globals.css).").toEqual([]);
@@ -200,14 +215,14 @@ it("server functions live in src/lib, and loaders import them on demand", () => 
  */
 /** Modules the shell and Home use only a part of, that part kept in a file of its own. */
 const SHELL_PARTS_ONLY = [
-  ...["access-api", "accounts-api", "apps-api", "storage-api", "nosql-api", "redis-api", "mcp-gateway-api"].map((c) => `lib/${c}.ts`),
+  ...["access-api", "accounts-api", "apps-api", "storage-api", "nosql-api", "redis-api", "mcp-gateway-api", "search-api"].map((c) => `lib/${c}.ts`),
   "components/workspace/elevation.tsx", // the sidebar's part: elevation-notes.tsx
 ];
 
 // Every page loads the app shell's static imports first, and Home is the page most visits start
 // on; a bundle keeps a module whole, so what they import is all of it. These stay out: the motion
 // library, and the product clients whose few calls the shell makes are in a file of their own
-// (`SHELL_PARTS_ONLY`: access, accounts, apps, storage, NoSQL, Redis, the MCP gateway, a project's elevation
+// (`SHELL_PARTS_ONLY`: access, accounts, apps, storage, NoSQL, Redis, search, the MCP gateway, a project's elevation
 // panel).
 it("nothing every page or Home loads imports the motion library or a whole product client", () => {
   const src = fileURLToPath(new URL("..", import.meta.url));

@@ -528,20 +528,89 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The last two of today's flows, driven**: a certificate sync and a preview's subset and
-   mention. Both need what the seeded rolld hasn't (a certificate issued; a preview built in
-   Docker, with free disk near 100G): use the owning threads' harnesses (previews' `shot.js` and
-   gates, secrets' fake providers) rather than building one here, and check each at 390 and
-   1440 px.
-2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
-   `workspace-resources` lists clusters through `searchApi` (7 KiB) and brings its relevance
-   tooling (`search-analytics` → `search-relevance`, 5). Same split as `storage-buckets.ts`; add the
-   file to `SHELL_PARTS_ONLY`.
+1. **The next sweep and axe pass** once more threads land: `review-1203/sweep.mjs`, `a11y.mjs` in
+   both schemes, then by hand what they changed.
+2. **The code client off every page**: the shell reaches `code-api.ts` (10 KiB minified) for four
+   calls (`info`, `owners`, `repos`, `createOwner`: `code/sign-in.tsx`, `agents/use-connection.ts`,
+   `workspace-resources.ts`, the sidebar's account). Its call layer lives inside `createCodeApi`, so
+   the split (as `storage-buckets.ts`) moves that layer into a module of its own first: code
+   hosting's file, mid-change in their hosts wave, so with them once it settles. `hosts.ts` (4.5 KiB,
+   reached for `hostName`) the same.
 3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
    the three marks shown are 5 of it, and the file is generated). Measure with `tools/srctop.cjs`
    over the chunks the manifest says the shell and Home load (`review-1204/closure.mjs`).
+
+Looked at and fixed on 2026-12-05, driving the last of the 12-04 flows on real daemons (previews'
+own `scripts/preview-cost.sh` kept running, people signed in through a mail outbox):
+- A preview's notes: a project developer who can't push to the repo got `@` suggestions that
+  mentioned nobody (no mail, plain text). Previews counts such a member's words for mentions in
+  #1878; the dashboard shows a mention as roll mails it (a member's words, never a guest's; never a
+  viewer's handle).
+- A restore point put a search branch back without its credentials (the preview failed with
+  "reset it"): previews' bug, fixed in #1878.
+- Preview rules: the subset, relations and masks fields grew when they were taken in on blur,
+  so a click on "Estimate its size" right after typing landed nowhere. They keep the typed
+  height. "About 1 rows" says row; the estimate's 409 names the row ("shop-db is asleep"), not
+  roll's ref.
+- Search's client was on Home (not on every page, as Next said: the entry's chunks never had it).
+  `workspace-resources` listed clusters through `searchApi`, which brought the whole client and its
+  relevance tooling. The three calls the canvas makes and `formatCount` are `search-clusters.ts`,
+  and `search-api` is in `SHELL_PARTS_ONLY` (#1882). Home's closure went from 879 to 864 KiB (305
+  to 300 gzipped), measured on `vite build --manifest` of each.
+- MCP's #1875, driven on a rolld from main with it (the fake upstream sending a card): a recorded
+  call's row says `card ×1` without a reveal, an older record says nothing, and the Settings tab
+  holds health, limits, hook and masking. Both tabs hold at 390 px. Nothing to change.
+- The sweep and axe over every page in both schemes, on main with this week's work (#1884): the
+  secrets keys' `role="table"` carried `aria-multiselectable` and the select-all checkbox (axe
+  critical; the table holds rows only now), `text-faint` and `text-danger/80` text under 4.5:1 on
+  secrets (older, shown by new data), and connection strings and the enterprise audience cut
+  with no way to read them whole (on hover now). Both scans clean after.
+- Secrets' bulk Move, by hand (#1892): moving onto a folder that already had one of the keys
+  closed the bar, cleared the selection and moved nothing (its question was taken for done); it
+  asks "Replace and move" now, tested. A folder whose keys are all in folders below said
+  "Staging has no secrets yet" beside a tab saying 4; it names the folders. On a phone a change
+  request hid a set value's dots, so "after" read nearly empty beside "now not set".
+- The project page's first load, measured on `vite build --manifest` (#1916): 140 chunks, 1,402 KiB
+  (480 gzipped), with apps' domains, roll MCP's upstream review and the whole access client in it
+  before any click. Project settings and the new MCP server sheet load when first opened, and the
+  link kinds (`LINKABLE`) are a module of their own instead of the variables editor: 117 chunks,
+  1,169 KiB (409 gzipped). Every page's shell and Home held steady (734 KiB minified; 869 raw).
+- By hand after the 06:00 sweep: code hosting's connections, on a real Forgejo 11 on loopback
+  (`ROLL_CODE_HOSTS_ALLOW_PRIVATE=1`, `review-1205/hosts.mjs`): connecting works, the token never
+  shows again, and a home without `ROLL_SECRET_KEY` is told so. A dead end after connecting (no way
+  to bring a repository in from the owner page), Forgejo named "Gitea" and the bare `hc_` id went
+  to the hosts thread. Secrets' expiring approvals: "An approval counts for 7 days" stood on every
+  open request, approved or not; it shows once a request has an approval that could run out.
+- The sweep and axe again on 2026-12-05 06:00 (after the git-host Remote pane, secrets' approver
+  mail and MCP's search mode landed): a stream's HTTP endpoint was cut on a phone with no way to
+  read it whole, and so were about 30 more `<code>` values across the app (ids, commands, URLs);
+  they show whole on hover now. The credentials shown once (tokens, signing secrets, share links,
+  client secrets) wrap whole instead, never copied into a tooltip (owner.test.tsx counts a review
+  app's secret once on the page, and caught the first try). `conventions.test.ts` fails a new
+  `truncate` `<code>` without a `title`. A key's read line in light mode was `text-faint` (axe).
+- Apps' traffic between services (#1824), driven with two services in Docker (`api` serving,
+  `caller` fetching it every second, in a `flows` project): two cards placed side by side put the
+  rate on top of a card's numbers; it sits just outside the pair when the middle is on a card. A
+  phone's list showed no calls at all; it lists them under the cards. The numbers didn't say who
+  called whom; they're headed "caller → api".
+- A certificate sync end to end, on secrets' `ROLL_SECRETS_SYNC_FAKE` (a66d0cf703) with a fake
+  Cloudflare (`review-1205/fake-cloudflare.mjs`): Create, the first push, Run now, a refused token
+  and Delete with "also remove it" all reached the fake as they would Cloudflare. A new sync's row
+  said "pending · never synced" after its push had worked until the page was reloaded; it reads
+  again while one is pending. A refusal showed only "403 Forbidden 10000"; it says whose
+  credential was refused and what it needs. "error 5m ago" was the last success's time; it says
+  "last synced".
+- Apps, by hand (#1896): on a phone a variable's value was cut to "pr…" beside its name while a
+  roll secrets one wrapped; it takes its own line now. Its mask drew a value's length (4 to 12
+  dots); apps changed it to one mask for every set value.
+- Search's app preset, by hand (#1897): after "Create index" the list said "No indices yet" beside
+  "catalog is ready" until the panel closed; it's listed at once. Its request ran off a phone's
+  edge; it wraps.
+- A certificate sync's form: its preview said "It would push 1 name"; it says the key's
+  certificate, private key and chain go. Two keys say "One key only" instead of only greying the
+  buttons.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who

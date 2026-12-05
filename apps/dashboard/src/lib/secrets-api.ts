@@ -7,7 +7,7 @@
  * revealed value for as long as it's shown and no longer.
  */
 
-import type { Action, SecretType, Environment, NewEnvironment, Overview, Folder, Import, Link, Secret, SetSecret, Batch, Change, Written, Applied, ChangeDetail, Version, Problem, Values, HeldValues, ValuesDelta, Grid, Compare, PromotePlan, RequestState, RequestValue, Insights, ChangeRequest, LinkTarget, Lease, Hosts, PlaceholderRecord, Token, Export, Ensure, Ensured, Suggestion, Identity, NewIdentity, NewBootstrap, MadeBootstrap, MachineChain, Required, KeyType, Totp, Share, NewShare, ValueRequest, NewValueRequest, NewToken, AuditEntry, AuditFilter, AuditVerification, AuditFormat, EventsQuery, EventPage, NewNotification, SecretsNotification, Sink, Imported, ImportedAsRequest, ExportFormat, Sync, NewSync, SyncKind, Health, WhoAmI, Place, Rotator, SaasRotator, NewSaasRotator, SaasRotatorChange, PublicCert, NewPublicCert, PublicCertChange, RevokePublicCert, AwsRole, Finding, FindingRef, Dismissal, DismissReason, ProjectFindings, SyncPreview, FileDiff, OutsideDatabase, Directory, NewDirectory, SnowflakeAccount, NewSnowflakeAccount, AtlasProject, NewAtlasProject, AwsUser, CloudAccount, NewCloudAccount, KubernetesCluster, NewKubernetesCluster, KubernetesClusterChange, SignedCertificate, CaCertificate, Ca, AcmeSettings, NewAcmeKey, SshCa, HostCertificate, UserCertificate, TransitKey, TransitPublicKey, Rotation, FolderPolicy, Reach, GitHubApp, SinkFormat, Gateway, MadeGateway, NewDecoy, CutOff, CutOffRequest, ValidityProbe, CheckedCredential, LeakRotate, DeletedProject, Recovered, EnvironmentDeletion, EnvironmentDeleted, RecoveredEnvironment, Guardrails } from "@roll/secrets/types";
+import type { Action, SecretType, Environment, NewEnvironment, Overview, Folder, Import, Link, Secret, SetSecret, Batch, Change, Written, Applied, ChangeDetail, Version, Problem, Values, HeldValues, ValuesDelta, Grid, Compare, PromotePlan, RequestState, RequestValue, Insights, ChangeRequest, LinkTarget, Lease, Hosts, PlaceholderRecord, Token, Export, Ensure, Ensured, Suggestion, Identity, NewIdentity, NewBootstrap, MadeBootstrap, MachineChain, Required, KeyType, Totp, Share, NewShare, ValueRequest, NewValueRequest, NewToken, AuditEntry, AuditFilter, AuditVerification, AuditFormat, EventsQuery, EventPage, NewNotification, SecretsNotification, Sink, Imported, ImportedAsRequest, ExportFormat, Sync, NewSync, SyncKind, Health, WhoAmI, Place, Rotator, SaasRotator, NewSaasRotator, SaasRotatorChange, PublicCert, NewPublicCert, PublicCertChange, RevokePublicCert, AwsRole, Finding, FindingRef, Dismissal, DismissReason, ProjectFindings, SyncPreview, FileDiff, OutsideDatabase, Directory, NewDirectory, SnowflakeAccount, NewSnowflakeAccount, AtlasProject, NewAtlasProject, AwsUser, CloudAccount, NewCloudAccount, KubernetesCluster, NewKubernetesCluster, KubernetesClusterChange, SignedCertificate, CaCertificate, CaRevokeReason, Ca, AcmeSettings, NewAcmeKey, SshCa, HostCertificate, UserCertificate, TransitKey, TransitPublicKey, Rotation, FolderPolicy, Reach, GitHubApp, SinkFormat, Gateway, MadeGateway, NewDecoy, CutOff, CutOffRequest, ValidityProbe, CheckedCredential, LeakRotate, DeletedProject, Recovered, EnvironmentDeletion, EnvironmentDeleted, RecoveredEnvironment, Guardrails } from "@roll/secrets/types";
 import type { Grant } from "./access-api";
 import { withSession } from "./code-token";
 import { grantFor, tokenOf } from "./secrets-tokens";
@@ -145,9 +145,9 @@ export function secretsApi(project: string) {
     /** What deleting `env` would do: its secrets, the window, whether it needs a confirm or a change request, and what breaks. */
     environmentDeletion: (env: string) => req<EnvironmentDeletion>("GET", `${E(env)}/deletion`),
     /** `notify_url`: where opened change requests are announced (null stops it, absent keeps it). */
-    policy: (env: string, p: { protected: boolean; approvals?: number; approvers?: string[]; notify_url?: string | null }) => req<Environment>("PUT", `${E(env)}/policy`, p),
+    policy: (env: string, p: { protected: boolean; approvals?: number; approvers?: string[]; notify_url?: string | null; approval_ttl_days?: number | null; bypass?: string[] | null }) => req<Environment>("PUT", `${E(env)}/policy`, p),
     folderPolicies: (env: string) => req<FolderPolicy[]>("GET", `${E(env)}/folder-policies`),
-    setFolderPolicy: (env: string, path: string, p: { approvals?: number; approvers?: string[] } = {}) => req<FolderPolicy>("PUT", `${E(env)}/folder-policies${qs({ path })}`, p),
+    setFolderPolicy: (env: string, path: string, p: { approvals?: number; approvers?: string[]; approval_ttl_days?: number } = {}) => req<FolderPolicy>("PUT", `${E(env)}/folder-policies${qs({ path })}`, p),
     deleteFolderPolicy: (env: string, path: string) => req<null>("DELETE", `${E(env)}/folder-policies${qs({ path })}`),
     /** Destroys older versions' values of a key (all but the current one by default). */
     /** Binds a key to hosts (an admin's): its value then reaches placeholder-taking consumers only through roll's proxy, only in
@@ -244,6 +244,7 @@ export function secretsApi(project: string) {
     /** `bypassReason`: apply without its approvals (an admin's), audited with the reason. */
     apply: (env: string, id: string, bypassReason?: string) => req<ChangeRequest>("POST", `${E(env)}/requests/${enc(id)}/apply`, bypassReason === undefined ? {} : { bypass: true, reason: bypassReason }),
     close: (env: string, id: string) => req<ChangeRequest>("POST", `${E(env)}/requests/${enc(id)}/close`),
+    reopen: (env: string, id: string) => req<ChangeRequest>("POST", `${E(env)}/requests/${enc(id)}/reopen`),
 
     links: () => req<LinkTarget[]>("GET", `${P}/links`),
     leases: () => req<Lease[]>("GET", `${P}/leases`),
@@ -355,6 +356,10 @@ export function secretsApi(project: string) {
     transitKeys: () => req<TransitKey[]>("GET", `${P}/transit`),
     addTransitKey: (name: string) => req<TransitKey>("POST", `${P}/transit`, { name }),
     rotateTransitKey: (name: string) => req<TransitKey>("POST", `${P}/transit/${enc(name)}/rotate`),
+    /** Versions before `min` stop decrypting and verifying (rewrap first); a lower `min` brings them back. */
+    retireTransitVersions: (name: string, min: number) => req<TransitKey>("PATCH", `${P}/transit/${enc(name)}`, { min_decrypt_version: min }),
+    /** For good: what the key encrypted can't be decrypted again. `confirm` repeats its name. */
+    deleteTransitKey: (name: string, confirm: string) => req<null>("DELETE", `${P}/transit/${enc(name)}${qs({ confirm })}`),
     /** Every version's public signing key: what a service checks `…/sign`'s signatures with. */
     transitPublicKeys: (name: string) => req<TransitPublicKey[]>("GET", `${P}/transit/${enc(name)}/public`),
     /** The project's certificate authorities (pki links). */
@@ -375,7 +380,8 @@ export function secretsApi(project: string) {
     signCsr: (id: string, csr: string, days?: number) => req<SignedCertificate>("POST", `${P}/cas/${enc(id)}/sign`, { csr, days }),
     caCertificates: (id: string) => req<CaCertificate[]>("GET", `${P}/cas/${enc(id)}/certificates`),
     /** On the CA's CRL until it expires. */
-    revokeCertificate: (id: string, serial: string) => req<null>("POST", `${P}/cas/${enc(id)}/revoke`, { serial }),
+    /** `reason` goes on the CA's CRL and OCSP answers; none: they carry no reason. */
+    revokeCertificate: (id: string, serial: string, reason?: CaRevokeReason) => req<null>("POST", `${P}/cas/${enc(id)}/revoke`, reason ? { serial, reason } : { serial }),
     /** ACME on the CA: its directory URL, pre-authorized names and External Account Bindings. */
     caAcme: (id: string) => req<AcmeSettings>("GET", `${P}/cas/${enc(id)}/acme`),
     setCaAcme: (id: string, preAuthorize: boolean) => req<AcmeSettings>("PATCH", `${P}/cas/${enc(id)}/acme`, { pre_authorize: preAuthorize }),

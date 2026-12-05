@@ -1482,6 +1482,7 @@ type Approval = {
   grant_id: string; grant_name: string;
   product: Product; action: Action; resource: string | null;
   method: string; route: string; path: string;
+  query?: string;        // the request's query string (without ?), bound to the approval as the path is; the card shows it
   summary: string;       // "DELETE /v1/projects/{id}: drop Postgres project acme-db"
   args: Json;            // the body, secrets redacted
   tool?: string;         // the MCP tool that made the call
@@ -1514,7 +1515,9 @@ type Approval = {
   unless the policy asks for someone else ("Two-person approvals"). A grant never approves its own request, not even with `admin` on
   `access`.
 - A product's second pair of eyes is a person's too: a catalogue row marked `session_only` (roll
-  secrets' change-request review) is decided only from a person's signed-in session. Every token
+  secrets' change-request review, an environment's protection and approvers, a folder's policy) is
+  decided only from a person's signed-in session. roll secrets asks the same of applying or rolling
+  back without approval (`bypass`, a body field, so it decides it itself). Every token
   (their own, `roll login`'s `rlo_…`, an agent's, a workload's) gets 403 `needs_session` with the
   dashboard page to do it in (`url`, which `roll` prints); the operator's token is unchanged. A call
   through roll's MCP server is refused too, even on the person's own session: an agent would be
@@ -1558,6 +1561,7 @@ type AskedBecause = {
     | "agents_ask"      // the policy's agents_ask: an agent's call its token allows
     | "over_quota"      // the rule that allowed it used its daily quota ("Quotas")
     | "flow_guard"      // docs/mcp.md, "Flow guard"
+    | "unusual"         // unusual for its token, which the policy asks about under the policy's `unusual: ask` ("Unusual behaviour")
     | "access_request"  // the token asked for one more rule for a while ("Access requests")
     | "client_changed"  // a connection's client changed ("When a client changes")
     | "elevation";      // a person asked for a role ("Time-boxed elevation for people")
@@ -1582,7 +1586,9 @@ type AskedBecause = {
   before roll kept it have none. Two-person rules and a fresh second factor never make a request
   ask: they're what deciding it takes, shown beside it (`gates`, `fresh_factor_required`).
   A request that's unusual for its token under the policy's `unusual: ask` ("Unusual behaviour")
-  is `unusual`; when the flow guard also holds it, the flow guard is named.
+  is `unusual`; when the flow guard also holds it, the flow guard is named. For `agents_ask` and
+  `over_quota` the rule named is the one that allowed the request (the policy or the quota then
+  asked), and the card says so ("Allowed by the token's rule 1: …").
 
 Decided 2026-12-04:
 
@@ -1819,7 +1825,8 @@ not a second system:
   for a group the project gives a role, or one the admin naming it is in (D11's rule).
 - **It does the work, never decides for others (D16).** Rows marked standing in the catalogue
   (a change request's review, planting decoys, previews' accepts and `approve`, the elevation
-  policy) are decided by the person's standing rules alone; roll secrets' bypass, `role:`
+  policy, an environment's protection and approvers, a folder's policy) are decided by the
+  person's standing rules alone; roll secrets' bypass, `role:`
   approvers and decoys ask `Grants::try_standing`; members, invites and groups are workspace rules,
   which an elevation never has.
 - `GET /v1/access/elevations?project=&state=&mine=1` (their own, plus what they may decide; the
@@ -2198,11 +2205,21 @@ A sink's `kind` is `webhook` (the default) or `otlp`.
   in part. OTLP says a client must never send such a batch again (it would duplicate what was taken
   and still not take the rest), so the cursor moves past it: the sink's status is `partial` and its
   `error` says `<host> rejected N of M log records: <the collector's errorMessage>`, and the
-  operator's feed gets `sink_partial` (at most once an hour a sink). The rejected rows stay in
-  roll's own audit log and its chain. Decided 2026-12-04 (OTLP's rule; the 2026-12-04 review found
-  the first version re-sending such a batch forever, holding every later row back). Any other
-  failure, a 4xx or a 5xx, holds the batch and tries again below: for an audit log, holding beats
-  skipping, and fixing the collector resumes it.
+  operator's feed gets `sink_partial` (at most once an hour a sink). The sink keeps its last
+  partial (`last_partial_at`, `last_partial_rejected`) through later failures, until a later batch
+  is taken whole. The rejected rows stay in roll's own audit log and its chain. Decided 2026-12-04
+  (OTLP's rule; the 2026-12-04 review found the first version re-sending such a batch forever,
+  holding every later row back).
+- Any other failure, a 4xx or a 5xx, holds the batch and tries again below: for an audit log,
+  holding beats skipping, and fixing the collector resumes it. A collector's own message (OTLP's
+  `google.rpc.Status` `message`, or a short plain-text body; never markup) follows the status in
+  `error`, at most 200 characters. A 429 or 503 with `Retry-After` (seconds or a date) waits that
+  long, at most 6 hours, instead of 5 minutes.
+- A receiver that refuses a batch for good: an admin skips it with "Skip this batch"
+  (`roll mcp sinks skip <id>`, `POST …/sinks/{id}/skip` → `{skipped: N}`, the rows it never gets),
+  the operator's only and in
+  the audit log as `skip_sink_batch`. roll never skips one on its own. Decided 2026-12-05 (gap
+  review 5: a collector refusing one batch held every later row back with no way past it).
 - Each sink keeps a cursor (the last row's time and id). Every node sweeps every 10 seconds, sending batches until a
   sink has no full one waiting (up to 5,000 rows a sink a sweep); a claim in the store keeps a
   batch to one node, and only rows 30 seconds old go (a row is written
@@ -2432,15 +2449,20 @@ most serious first, and its fix.
 | finding | when | fix |
 | --- | --- | --- |
 | `everything` | a rule allows delete, reveal or admin on every product's resources, without asking | tighten |
+| `refused_identity` | a machine client trusts a CI identity that roll's shared-issuer rule refuses at sign-in now (roll-oidc's, as sign-in checks it): its next sign-in fails | rotate it to an identity that names one project or repository (`rotate_identity`; `roll token client rotate <mcl_…> --issuer … --subject …`) |
 | `never_expires` | no expiry | give it one |
+| `secret_client` | a machine client that signs in with a secret | rotate it to a key or CI's own identity (`rotate_client`) |
 | `unused` | no request in 30 days (or never, 30 days after it was made) | revoke |
 | `narrower` | its requests in the last 30 days needed less than its rules allow (its tighten proposal is narrower; checked for up to 200 recently used tokens) | tighten |
 | `roams` | used from five or more networks, with no address limit | limit its addresses |
 | `suspended` | suspended (first: it doesn't work) | resume it, or (its sponsor offboarded) name a sponsor |
+| `pending` | a person's token waits for an admin's approval: it doesn't work until one decides (left out of the person's own checkup) | approve or deny it |
+| `unapproved` | a person's token that reaches what the policy has an admin approve, made before the policy asked | approve or deny it |
 | `review_due` | its sponsor's access review is due ("Access reviews") | its sponsor confirms it |
 | `no_sponsor` | no person owns it and nobody sponsors it | an admin names a sponsor |
 
-A person's checkup is their own tokens' and the ones they sponsor: it's their attention list. The
+A disabled or deleted person's tokens are left out: they're dead already, so there's nothing to
+fix on them. A person's checkup is their own tokens' and the ones they sponsor: it's their attention list. The
 hourly look for new findings (`checkup_finding` on `access.alert`) leaves out `suspended` and
 `review_due` (each is its own alert when it happens) and `no_sponsor` (it would be news about every
 old token at once).
@@ -2930,6 +2952,12 @@ losing it, and is looked at again on a schedule (`crates/roll-access/src/sponsor
   exchanged from it, in the same write (`store::end_approvals`): each turns `expired`, decided by
   `roll`, with why on its card (the dashboard's list, a chat card), so nobody approves what can't
   run. Resuming brings none back: the request is sent again.
+- **Approved, it's decided again** as the gate would decide it now (`evaluate::decided_again`,
+  through the one evaluator, `Access::decide_as_gate`), before the approval is used: its person as
+  the gate finds them (disabled or gone while it waited: 401 `invalid_token`), then the guardrails
+  and its rules as they are now. Only Allow, or Ask (the approval it waited on is that ask's), lets
+  it through; a `never` added while it waited is 403 `policy_never`, rules narrowed 403 `forbidden`.
+  An approval never lets through what changed while it waited.
 - **Who:** an admin (`why: "admin"`); a person for a grant they own or sponsor, themselves or with a
   token of theirs (`why: "person"`); a token of no person's with `admin` on `access` for a grant it
   covers, as it may revoke it (counted as an admin's). Anyone else gets 404.
@@ -2966,6 +2994,11 @@ docs/accounts.md), every live grant they sponsor is suspended in one write, why
 stays suspended until an admin names a new sponsor (which resumes it) or resumes it. Someone who
 only stopped being an admin can still sign in, so they still answer for theirs.
 
+The same outbox ends the pending approvals of the person's own tokens (and of tokens exchanged from
+them) in one write (`Access::person_offboarded`): each turns `expired`, decided by `roll`, its card
+saying their person can't sign in any more. A request one held is refused anyway (401, "Suspending a
+grant"); the card going away means nobody is asked to approve what can't run.
+
 ### Decided (2026-12-03, the safest option each time)
 
 - **A missed review suspends, never revokes:** a person can resume it, and nothing is lost.
@@ -2992,7 +3025,10 @@ only stopped being an admin can still sign in, so they still answer for theirs.
   token takes no sponsor), `a_missed_access_review_suspends_the_token_with_an_alert`,
   `a_sponsors_offboarding_suspends_what_they_sponsor`,
   `a_held_request_is_refused_once_its_token_is_suspended_or_revoked` (a request held for an
-  approval, its token suspended or revoked meanwhile, approved after: refused, the approval ended);
+  approval, its token suspended or revoked meanwhile, approved after: refused, the approval ended),
+  `a_held_request_is_decided_again_after_its_wait` (its person disabled, a `never` added or its
+  rules narrowed while it waited, approved after: refused as the gate would now; offboarding ends a
+  person's tokens' approvals);
   `roll-cli/tests/token.rs::suspending_from_the_cli_stops_a_token_until_it_is_resumed`.
 
 ## Decoy tokens
@@ -3128,9 +3164,10 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `GET /v1/access/audit` | access read | `?grant=&user=&connection=&product=&action=&decision=&source=&resource=&before=&since=&after=&limit=`; `since` is rows at or after a time (unix ms); `after` answers the chain from after that `seq` on, in its order, from where the log starts, up to 10,000 rows (`limit`), rows without a place left out; a `jsonl` export's rows carry `seq`, `hash` and a digest row's `digest` ("Tamper evidence"); `user` is who did it (a person's `usr_…`: their sessions' requests and their own tokens'); `connection` is one MCP connection's rows (`conn_…`, "Audit"); `resource` is who touched it: that resource or anything under it (`cl_1` finds `cl_1/logs-a`); `&format=jsonl` answers one event per line and `&format=csv` a row each (UTC times, every cell quoted; a formula character is defused with `'` at a cell's start and after a `;`, tab or `|` inside it, which some spreadsheets split on), as a download (the audit page and `roll mcp audit --format csv` or `jsonl`). Rows that name people (`usr_` ids: an account event's actor, a change's `by`, a resource) carry `actor_handle` and `resource_handle`, disabled and deleted people too, looked up for each answer; the CSV has them, then `user`, then `connection`, as its last columns |
 | `POST /v1/access/leaks/github` | public (GitHub's signature) | GitHub secret scanning reports: `[{token, type, url, source}]` → `[{token_hash, token_type, label}]`; live tokens are revoked |
 | `GET /v1/access/audit/digests` | access read (a person who isn't an admin: 404) | `?limit=` (default 100): `{chain, chained, head, jwks, digests}`, what `roll mcp audit verify` checks with ("Tamper evidence") |
-| `GET /v1/access/audit/sinks` | operator | where the log streams: `Sink[]` (`{id, url, status, error, cursor_at, delivered_at, created_at, created_by}`) |
-| `POST /v1/access/audit/sinks` | operator | `{url, from_start?}` → 201 `{sink, secret}`; the secret is shown this once |
+| `GET /v1/access/audit/sinks` | operator | where the log streams: `Sink[]` (`{id, kind, url, headers, status, error, last_partial_at, last_partial_rejected, cursor_at, delivered_at, created_at, created_by}`; `kind` `webhook` or `otlp`, `headers` an `otlp` sink's header names, `status` `new`, `ok`, `partial` or `error`) |
+| `POST /v1/access/audit/sinks` | operator | `{url, from_start?, kind?, headers?}` → 201 `{sink, secret}`; a webhook's secret is shown this once (`null` for `otlp`) |
 | `POST /v1/access/audit/sinks/{id}/retry` | operator | a failed sink's batch at the next sweep → 204 |
+| `POST /v1/access/audit/sinks/{id}/skip` | operator | move a failed sink past the batch it holds → `{skipped}` (409 when it holds none); audited |
 | `DELETE /v1/access/audit/sinks/{id}` | operator | stop streaming → 204 |
 | `GET /v1/access/enterprise` | operator | `{idps, apps}`: the trusted identity providers and apps (never a secret) |
 | `PUT /v1/access/enterprise/idps` | operator | `{idps: [{issuer, jwks?, matching?, name?}]}` |
@@ -3171,6 +3208,11 @@ The MCP gateway's routes are product `mcp` (its resources are upstream MCP serve
 | `PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation` | mcp admin | how one pinned tool is offered: another name, the operator's own description, hidden, or a stricter action than its annotations gave it, never a looser one ([mcp.md](mcp.md#curating)); the pin doesn't move |
 | `GET /v1/mcp/upstreams/{id}/connections` | mcp admin | who signed in to an upstream with their own account (never a token) |
 | `DELETE /v1/mcp/upstreams/{id}/connections/{user}` | mcp admin | drop one person's connection |
+| `PUT`, `DELETE /v1/mcp/upstreams/{id}/hook` | mcp admin, and only the operator or a project admin in their own session (403 for a token) | its [hook](mcp.md#hooks): `{url}` → `{upstream, hook, secret}`, the secret answered this once; `DELETE` takes it off |
+| `PUT`, `DELETE /v1/mcp/upstreams/{id}/recording` | mcp admin, as for its hook | record its calls (`{retention_days?}`), or record nothing more ([mcp.md](mcp.md#recording-an-upstreams-calls)) |
+| `GET /v1/mcp/upstreams/{id}/recordings` | mcp read | the records that haven't expired, newest first, never their content: all of them for whoever manages the upstream or may reveal on it, else the caller's own |
+| `GET /v1/mcp/upstreams/{id}/recordings/{rec}` | mcp reveal | one record with its content |
+| `GET /v1/mcp/registry/{api}/servers`, `…/servers/{name}/versions`, `…/versions/{version}` | mcp read (each entry kept to the upstreams the caller's rules reach) | the upstreams as a private MCP Registry, `{api}` `v0.1` or `v0` ([mcp.md](mcp.md#private-registry)) |
 | `POST /v1/mcp/upstreams/{id}/connect`, its `/callback`, `DELETE /v1/mcp/upstreams/{id}/connection` | a person, in their session | sign in to an upstream with their own account, and end it: never a token (no row; the gate refuses one) |
 
 `mcp` is a product a person's own token can name (`USER_REACH`), for the upstreams that take

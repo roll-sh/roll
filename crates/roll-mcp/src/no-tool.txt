@@ -5,6 +5,7 @@
 GET /v1/access/approvals/decided                                               an MCP Events feed (access.approval): events/poll and webhooks read it, access_wait_approval waits on one
 GET /v1/access/alerts                                                          an MCP Events feed (access.alert): a failing tool, read by events/poll, streams and webhooks
 GET /v1/access/audit/digests                                                   what `roll mcp audit verify` checks an export with (the chain's head, its keys and signed digests): a person's audit, never an agent's step
+POST /v1/access/audit/sinks/{id}/skip                                          the operator's call (what the audit log's receiver never gets), never an agent's
 GET /v1/access/catalog                                                         the dashboard's (the permission catalogue; tools carry their own actions)
 GET /v1/access/oauth/clients                                                   the dashboard's (the OAuth clients a person registered)
 GET /v1/access/oauth/clients/{id}                                              the dashboard's (one registered OAuth client)
@@ -89,6 +90,7 @@ POST /v1/previews/{id}/notes/{note}/screen                                     a
 POST /v1/previews/{id}/notes/{note}/requests                                   a person's call (their own requests through roll, attached to their own note by roll's window)
 GET /v1/previews/{id}/notes/{note}/recording                                   the dashboard's (a note's session replay: a page's DOM for its sandboxed player, megabytes of a page's own words)
 POST /v1/previews/{id}/notes/{note}/recording                                  a person's call (their own session replay, attached to their own note by roll's window)
+GET /v1/previews/{id}/notes/{note}/recording/pictures/{n}                      the dashboard's (a session replay's picture, for its sandboxed player)
 POST /v1/previews/{id}/notes/{note}/draft                                      a person's call (the draft their own note was posted from, claimed by roll's window so their page lets go of the text)
 GET /v1/previews/{id}/drafts/{draft}                                           the dashboard's (a note a person hasn't posted yet, read by roll's window from the token their page handed it)
 POST /v1/projects/{id}/branches/{branch}/app-role                              answers or sets a credential
@@ -272,6 +274,7 @@ GET /v1/apps/services/{id}/environments/{env}/deploys/{dep}/image              a
 GET /v1/mcp/registry/{api}/servers                                             the private MCP registry, for clients' settings (Copilot's and VS Code's registry URL), not an agent's step: mcp_list_upstreams is the tool
 GET /v1/mcp/registry/{api}/servers/{name}/versions                             the private MCP registry, for clients' settings (Copilot's and VS Code's registry URL), not an agent's step: mcp_list_upstreams is the tool
 GET /v1/mcp/registry/{api}/servers/{name}/versions/{version}                   the private MCP registry, for clients' settings (Copilot's and VS Code's registry URL), not an agent's step: mcp_list_upstreams is the tool
+GET /v1/mcp/projects/{project}/services                                        the dashboard's picker for registering an upstream on a roll apps service, which is a person's call (POST /v1/mcp/upstreams has no tool either)
 POST /v1/mcp/upstreams                                                         a person's call (it decides what every agent is offered), and it sets a credential (the upstream's)
 GET /v1/mcp/upstreams/{id}                                                     the operator's (an upstream's definitions, read to review them: text from outside roll)
 PATCH /v1/mcp/upstreams/{id}                                                   a person's call (how many calls of an upstream every caller gets, and what's masked in its answers, is the operator's to say)

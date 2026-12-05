@@ -90,6 +90,7 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{E}/requests/{{id}}/review"), post(review))
         .route(&format!("{E}/requests/{{id}}/apply"), post(apply_request))
         .route(&format!("{E}/requests/{{id}}/close"), post(close_request))
+        .route(&format!("{E}/requests/{{id}}/reopen"), post(reopen_request))
         .route(&format!("{P}/links"), get(links))
         .route(&format!("{P}/leases"), get(leases))
         .route(&format!("{P}/leases/{{id}}"), axum::routing::delete(revoke_lease))
@@ -214,6 +215,7 @@ pub fn status_of(e: &Error) -> (StatusCode, Option<&'static str>) {
         Error::Unauthorized(_) => (StatusCode::UNAUTHORIZED, Some("unauthorized")),
         Error::Forbidden(_) => (StatusCode::FORBIDDEN, Some("forbidden")),
         Error::MakerUnreachable(_) => (StatusCode::FORBIDDEN, Some("maker_unreachable")),
+        Error::NeedsSession(_) => (StatusCode::FORBIDDEN, Some("needs_session")),
         Error::NotFound(_) => (StatusCode::NOT_FOUND, None),
         Error::Gone(_) => (StatusCode::GONE, Some("gone")),
         Error::Conflict(code, _) => (StatusCode::CONFLICT, Some(*code)),
@@ -528,7 +530,7 @@ async fn folder_policies(State(s): S, Who(c): Who, Path((project, env)): Path<(S
 }
 
 async fn set_folder_policy(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, Query(q): Q, b: Bytes) -> crate::Result<Response> {
-    let p: crate::folder_policy::SetFolderPolicy = if b.is_empty() { crate::folder_policy::SetFolderPolicy { approvals: None, approvers: None } } else { body(&b)? };
+    let p: crate::folder_policy::SetFolderPolicy = if b.is_empty() { crate::folder_policy::SetFolderPolicy { approvals: None, approvers: None, approval_ttl_days: None } } else { body(&b)? };
     Ok(ok(blocking(s, move |s| s.set_folder_policy(&project, &env, &path_of(&q), p, &c)).await?))
 }
 
@@ -1280,6 +1282,10 @@ async fn close_request(State(s): S, Who(c): Who, Path((project, env, id)): Path<
     Ok(ok(blocking(s, move |s| s.close_request(&project, &env, &id, &c)).await?))
 }
 
+async fn reopen_request(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>) -> crate::Result<Response> {
+    Ok(ok(blocking(s, move |s| s.reopen_request(&project, &env, &id, &c)).await?))
+}
+
 async fn links(State(s): S, Who(c): Who, Path(project): Path<String>) -> crate::Result<Response> {
     Ok(ok(blocking(s, move |s| s.link_targets(&project, &c)).await?))
 }
@@ -1976,11 +1982,13 @@ async fn ca_certificates(State(s): S, Who(c): Who, Path((project, id)): Path<(St
 #[serde(deny_unknown_fields)]
 struct Revoke {
     serial: String,
+    #[serde(default)]
+    reason: Option<crate::pki::CaRevokeReason>,
 }
 
 async fn revoke_certificate(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<StatusCode> {
     let r: Revoke = body(&b)?;
-    blocking(s, move |s| s.revoke_certificate(&project, &id, &r.serial, &c)).await?;
+    blocking(s, move |s| s.revoke_certificate(&project, &id, &r.serial, r.reason, &c)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2117,50 +2125,59 @@ impl<T> OneOrMany<T> {
     }
 }
 
-fn shaped(field: &str, out: Vec<serde_json::Value>, many: bool) -> serde_json::Value {
-    if many { json!({ "items": out.into_iter().map(|v| json!({ field: v })).collect::<Vec<_>>() }) } else { json!({ field: out.into_iter().next().unwrap_or_default() }) }
+/// A batch answers per item, 200 with `{field}` or `{error}` in each, so one ciphertext that
+/// doesn't open doesn't fail the rest; one item's failure is the call's 400.
+fn shaped<T>(field: &str, out: Vec<crate::transit::Item<T>>, many: bool, json: impl Fn(T) -> serde_json::Value) -> crate::Result<serde_json::Value> {
+    if many {
+        return Ok(json!({ "items": out.into_iter().map(|r| match r { Ok(v) => json!({ field: json(v) }), Err(e) => json!({ "error": e }) }).collect::<Vec<_>>() }));
+    }
+    match out.into_iter().next() {
+        Some(Ok(v)) => Ok(json!({ field: json(v) })),
+        Some(Err(e)) => Err(Error::BadRequest(e)),
+        None => Err(Error::Internal("no answer".into())),
+    }
 }
 
 async fn transit_encrypt(State(s): S, Who(c): Who, Path((project, name)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
     let (items, many) = body::<OneOrMany<crate::transit::Plain>>(&b)?.split();
     let out = blocking(s, move |s| s.transit_encrypt(&project, &name, items, &c)).await?;
-    Ok(ok(shaped("ciphertext", out.into_iter().map(serde_json::Value::String).collect(), many)))
+    Ok(ok(shaped("ciphertext", out, many, serde_json::Value::String)?))
 }
 
 async fn transit_decrypt(State(s): S, Who(c): Who, Path((project, name)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
     let (items, many) = body::<OneOrMany<crate::transit::Cipher>>(&b)?.split();
     let out = blocking(s, move |s| s.transit_decrypt(&project, &name, items, &c)).await?;
-    Ok(secret_response(ok(shaped("plaintext", out.iter().map(|v| serde_json::Value::String(v.expose().to_string())).collect(), many))))
+    Ok(secret_response(ok(shaped("plaintext", out, many, |v| serde_json::Value::String(v.expose().to_string()))?)))
 }
 
 async fn transit_rewrap(State(s): S, Who(c): Who, Path((project, name)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
     let (items, many) = body::<OneOrMany<crate::transit::Cipher>>(&b)?.split();
     let out = blocking(s, move |s| s.transit_rewrap(&project, &name, items, &c)).await?;
-    Ok(ok(shaped("ciphertext", out.into_iter().map(serde_json::Value::String).collect(), many)))
+    Ok(ok(shaped("ciphertext", out, many, serde_json::Value::String)?))
 }
 
 async fn transit_sign(State(s): S, Who(c): Who, Path((project, name)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
     let (items, many) = body::<OneOrMany<crate::transit::Input>>(&b)?.split();
     let out = blocking(s, move |s| s.transit_sign(&project, &name, items, &c)).await?;
-    Ok(ok(shaped("signature", out.into_iter().map(serde_json::Value::String).collect(), many)))
+    Ok(ok(shaped("signature", out, many, serde_json::Value::String)?))
 }
 
 async fn transit_verify(State(s): S, Who(c): Who, Path((project, name)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
     let (items, many) = body::<OneOrMany<crate::transit::Signed>>(&b)?.split();
     let out = blocking(s, move |s| s.transit_verify(&project, &name, items, &c)).await?;
-    Ok(ok(shaped("valid", out.into_iter().map(serde_json::Value::Bool).collect(), many)))
+    Ok(ok(shaped("valid", out, many, serde_json::Value::Bool)?))
 }
 
 async fn transit_hmac(State(s): S, Who(c): Who, Path((project, name)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
     let (items, many) = body::<OneOrMany<crate::transit::Input>>(&b)?.split();
     let out = blocking(s, move |s| s.transit_hmac(&project, &name, items, &c)).await?;
-    Ok(ok(shaped("hmac", out.into_iter().map(serde_json::Value::String).collect(), many)))
+    Ok(ok(shaped("hmac", out, many, serde_json::Value::String)?))
 }
 
 async fn transit_hmac_verify(State(s): S, Who(c): Who, Path((project, name)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
     let (items, many) = body::<OneOrMany<crate::transit::Signed>>(&b)?.split();
     let out = blocking(s, move |s| s.transit_hmac_verify(&project, &name, items, &c)).await?;
-    Ok(ok(shaped("valid", out.into_iter().map(serde_json::Value::Bool).collect(), many)))
+    Ok(ok(shaped("valid", out, many, serde_json::Value::Bool)?))
 }
 
 async fn transit_public(State(s): S, Who(c): Who, Path((project, name)): Path<(String, String)>) -> crate::Result<Response> {

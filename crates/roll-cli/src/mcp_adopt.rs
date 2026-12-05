@@ -503,7 +503,9 @@ pub fn policy(client: PolicyClient, server: &str) -> anyhow::Result<(String, Vec
             ];
             // `managedMcpServers` takes https only: a plain-http roll is allowed, not provided.
             if server.starts_with("https://") {
-                doc["managedMcpServers"] = json!({ "roll": { "type": "http", "url": server } });
+                // In search mode, as every other connect path (docs/mcp.md, "Toolsets"); the
+                // allowlist's pattern above still matches it.
+                doc["managedMcpServers"] = json!({ "roll": { "type": "http", "url": format!("{server}?tools=search") } });
                 notes.push("it also provides roll's server to every user (managedMcpServers; Claude Code 2.1.259 or later), who signs in with OAuth".into());
             } else {
                 notes.push(format!("{server} isn't https, so it isn't provided to users (managedMcpServers takes https only): they add it with `roll mcp install`"));

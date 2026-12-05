@@ -1848,7 +1848,7 @@
     },
     "/v1/apps/services/{id}": {
       "delete": {
-        "description": "Answers 204: the service stops (pending deploys cancelled, instances removed) and is hidden, kept 48 hours for a restore with its environments, volumes, images, backups, domains, links and name; every other route of it is a 404. A deleted service's `DELETE` deletes it for good now (frees its name); the prune sweep does after 48 hours.",
+        "description": "Answers 204: the service stops (pending deploys cancelled, instances removed) and is hidden, kept 48 hours for a restore with its environments, volumes, images, backups, domains, links and name; every other route of it is a 404. A deleted service's `DELETE` deletes it for good now (frees its name; its roll secrets folders as the caller); the prune sweep does after 48 hours (its folders as whoever deleted it). For good, when it had folders: 200 `{secrets: {deleted: [env], kept: [{environment, kept}]}}`, `kept` a folder the caller may not delete and why (the service goes either way).",
         "operationId": "deleteServicesId",
         "parameters": [
           {
@@ -1862,7 +1862,7 @@
         ],
         "responses": {
           "204": {
-            "description": "204: the service stops (pending deploys cancelled, instances removed) and is hidden, kept 48 hours for a restore with its environments, volumes, images, backups, domains, links and name; every other route of it is a 404. A deleted service's `DELETE` deletes it for good now (frees its name); the prune sweep does after 48 hours"
+            "description": "204: the service stops (pending deploys cancelled, instances removed) and is hidden, kept 48 hours for a restore with its environments, volumes, images, backups, domains, links and name; every other route of it is a 404. A deleted service's `DELETE` deletes it for good now (frees its name; its roll secrets folders as the caller); the prune sweep does after 48 hours (its folders as whoever deleted it). For good, when it had folders: 200 `{secrets: {deleted: [env], kept: [{environment, kept}]}}`, `kept` a folder the caller may not delete and why (the service goes either way)"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -2758,7 +2758,7 @@
         "x-roll-action": "read"
       },
       "post": {
-        "description": "Answers 202 `Deployment`, with `variables_move: VariablesMove` when moving the environment's variables into roll secrets did something on the way (the caller's: `POST …/variables/move`'s, which a deploy goes on from whatever it says; an environment roll secrets doesn't hold stays quiet, and a request that ended unapplied isn't asked again).",
+        "description": "Answers 202 `Deployment`, with `variables_move: VariablesMove` when moving the environment's variables into roll secrets did something on the way (the caller's: `POST …/variables/move`'s, which a deploy goes on from whatever it says; an environment roll secrets doesn't hold stays quiet, a request that ended unapplied isn't asked again, and neither is a caller roll secrets refused, until the variables change or `POST …/variables/move` asks).",
         "operationId": "postServicesIdEnvironmentsEnvDeploys",
         "parameters": [
           {
@@ -2790,7 +2790,7 @@
         },
         "responses": {
           "202": {
-            "description": "202 `Deployment`, with `variables_move: VariablesMove` when moving the environment's variables into roll secrets did something on the way (the caller's: `POST …/variables/move`'s, which a deploy goes on from whatever it says; an environment roll secrets doesn't hold stays quiet, and a request that ended unapplied isn't asked again)"
+            "description": "202 `Deployment`, with `variables_move: VariablesMove` when moving the environment's variables into roll secrets did something on the way (the caller's: `POST …/variables/move`'s, which a deploy goes on from whatever it says; an environment roll secrets doesn't hold stays quiet, a request that ended unapplied isn't asked again, and neither is a caller roll secrets refused, until the variables change or `POST …/variables/move` asks)"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -6422,7 +6422,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/variables/move": {
       "post": {
-        "description": "Answers `VariablesMove`: the environment's plain variables written into the service's own roll secrets folder, `/services/<service id>`, as one change made as the caller (roll secrets' `write` there, by their grant; never the operator's for them), each sealed one as a `sensitive` key; on a protected environment or under a folder policy, a change request opened as them (`requested`: the variables stay roll apps' until it's applied, which the next call or deploy notices). `kept` names what stays roll apps' own, with why: `${{ … }}` and `roll://` references, files, runtime-only ones, ones another service's `${{ <this>.NAME }}` reads. Written, they're read from the folder (`moved`); roll apps' sealed copies are deleted when an instance's variables next resolve from it (`folder`), and from then a plain variable `PATCH …/variables` sets (a new one, or one only the folder has) is written there as the caller (403 when roll secrets refuses them; `request` in the answer when it opened a change request), an unset deletes it there. 403 when roll secrets refuses the move, in its words (no value), with the variables untouched; 400 for a preview's environment; 409 where roll secrets doesn't hold the environment for the service. Audited as `audit.variables.moved`, `.move_requested` or `.move_refused` (names, never a value).",
+        "description": "Answers `VariablesMove`: the environment's plain variables written into the service's own roll secrets folder, `/services/<service id>`, as one change made as the caller (roll secrets' `write` there, by their grant; never the operator's for them), each sealed one as a `sensitive` key; on a protected environment or under a folder policy, a change request opened as them (`requested`: the variables stay roll apps' until it's applied, which the next call or deploy notices). `kept` names what stays roll apps' own, with why: `${{ … }}` and `roll://` references, files, runtime-only ones (another service's `${{ <this>.NAME }}` and a link to a template's database read the folder too). Written, they're read from the folder (`moved`); roll apps' sealed copies are deleted when an instance's variables next resolve from it (`folder`), and from then a plain variable `PATCH …/variables` sets (a new one, or one only the folder has) is written there as the caller (403 when roll secrets refuses them; `request` in the answer when it opened a change request), an unset deletes it there. 403 when roll secrets refuses the move, in its words (no value), with the variables untouched (deploys by that caller then don't ask again until the variables change or this is called); 400 for a preview's environment; 409 where roll secrets doesn't hold the environment for the service. Audited as `audit.variables.moved`, `.move_requested` or `.move_refused` (names, never a value).",
         "operationId": "postServicesIdEnvironmentsEnvVariablesMove",
         "parameters": [
           {
@@ -6444,7 +6444,7 @@
         ],
         "responses": {
           "200": {
-            "description": "`VariablesMove`: the environment's plain variables written into the service's own roll secrets folder, `/services/<service id>`, as one change made as the caller (roll secrets' `write` there, by their grant; never the operator's for them), each sealed one as a `sensitive` key; on a protected environment or under a folder policy, a change request opened as them (`requested`: the variables stay roll apps' until it's applied, which the next call or deploy notices). `kept` names what stays roll apps' own, with why: `${{ … }}` and `roll://` references, files, runtime-only ones, ones another service's `${{ <this>.NAME }}` reads. Written, they're read from the folder (`moved`); roll apps' sealed copies are deleted when an instance's variables next resolve from it (`folder`), and from then a plain variable `PATCH …/variables` sets (a new one, or one only the folder has) is written there as the caller (403 when roll secrets refuses them; `request` in the answer when it opened a change request), an unset deletes it there. 403 when roll secrets refuses the move, in its words (no value), with the variables untouched; 400 for a preview's environment; 409 where roll secrets doesn't hold the environment for the service. Audited as `audit.variables.moved`, `.move_requested` or `.move_refused` (names, never a value)"
+            "description": "`VariablesMove`: the environment's plain variables written into the service's own roll secrets folder, `/services/<service id>`, as one change made as the caller (roll secrets' `write` there, by their grant; never the operator's for them), each sealed one as a `sensitive` key; on a protected environment or under a folder policy, a change request opened as them (`requested`: the variables stay roll apps' until it's applied, which the next call or deploy notices). `kept` names what stays roll apps' own, with why: `${{ … }}` and `roll://` references, files, runtime-only ones (another service's `${{ <this>.NAME }}` and a link to a template's database read the folder too). Written, they're read from the folder (`moved`); roll apps' sealed copies are deleted when an instance's variables next resolve from it (`folder`), and from then a plain variable `PATCH …/variables` sets (a new one, or one only the folder has) is written there as the caller (403 when roll secrets refuses them; `request` in the answer when it opened a change request), an unset deletes it there. 403 when roll secrets refuses the move, in its words (no value), with the variables untouched (deploys by that caller then don't ask again until the variables change or this is called); 400 for a preview's environment; 409 where roll secrets doesn't hold the environment for the service. Audited as `audit.variables.moved`, `.move_requested` or `.move_refused` (names, never a value)"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"

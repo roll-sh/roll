@@ -369,6 +369,8 @@ fn keyring(args: &crate::Args, home: &Path, shared: bool) -> (Result<Keyring, St
 }
 
 /// Refuse to start with two wrappers' settings: the deployment key comes from one at a time.
+pub use syncs::check_fake;
+
 pub fn check_wrappers() -> anyhow::Result<()> {
     roll_secrets_wrap::Chosen::from_env(|k| std::env::var(k).ok()).map(drop).map_err(anyhow::Error::msg)
 }
@@ -2650,6 +2652,70 @@ impl apps_control::integrations::SecretSource for ForApps {
         .await?
     }
 
+    /// The service's folder in each of the project's environments that has one, deleted through
+    /// roll secrets' folder delete as `who`: the asker's grant (`caller_of`), or whoever deleted
+    /// the service at their rights now (`Secrets::delete_folder_as_maker`, audited as the purge
+    /// `apps:purge:<id>` acting for them). Its syncs pause in the same write. Where they can't, or
+    /// the project no longer stands for the service, the folder stays and roll secrets' refusal
+    /// (never a value) says why.
+    async fn delete_folders(&self, who: apps_control::integrations::Deleter<'_>, project: &str, service: &str) -> anyhow::Result<Vec<apps_control::integrations::FolderGone>> {
+        use apps_control::integrations::{Deleter, FolderGone};
+        let (secrets, ws) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
+        enum By {
+            Caller(Result<roll_secrets::Caller, String>),
+            Maker(String),
+            Nobody,
+        }
+        let by = match who {
+            Deleter::Asking(a) => By::Caller(secrets.caller_of(a.operator, a.user, a.grant).map_err(|e| e.to_string())),
+            Deleter::Maker(m) => By::Maker(m.to_string()),
+            Deleter::Nobody => By::Nobody,
+        };
+        let (project, service) = (project.to_string(), service.to_string());
+        tokio::task::spawn_blocking(move || {
+            let apps = roll_secrets::Caller::consumer("roll:apps");
+            let envs = match secrets.environments(&project, &apps) {
+                Ok(e) => e,
+                Err(roll_secrets::Error::NotFound(_)) => return Ok(Vec::new()),
+                Err(e) => return Err(anyhow::anyhow!("{e}")),
+            };
+            let folder = apps_control::model::service_folder(&service);
+            // Only where it is: a listing roll apps can't read (a frozen environment) is tried.
+            let there = |slug: &str| secrets.folders(&project, slug, "/services", &apps).map_or(true, |fs| fs.iter().any(|f| f.path == folder));
+            let present: Vec<String> = envs.into_iter().map(|e| e.slug).filter(|slug| there(slug)).collect();
+            if present.is_empty() {
+                return Ok(Vec::new());
+            }
+            let stands = ws.get(roll_workspace::Scope::All, &project).is_ok_and(|p| ws.trusts(&p, roll_workspace::Kind::Service, &service));
+            let caller = match by {
+                _ if !stands => Err(format!("project {project} doesn't stand for {service}, so nothing deletes its folder through it")),
+                By::Caller(c) => c,
+                By::Maker(m) => {
+                    let done = secrets.delete_folder_as_maker(&project, &folder, &m, &format!("apps:purge:{service}"))?;
+                    let deleted = done.deleted.into_iter().map(|environment| FolderGone { environment, kept: None });
+                    let kept = done.kept.into_iter().map(|k| FolderGone { kept: Some(format!("{}: {}", k.kept.name(), k.kept.why())), environment: k.environment });
+                    return Ok(deleted.chain(kept).collect());
+                }
+                By::Nobody => Err("roll apps doesn't know who deleted the service, so nobody's rights can delete its folder".to_string()),
+            };
+            let mut out = Vec::new();
+            for slug in present {
+                let kept = match &caller {
+                    Err(why) => Some(why.clone()),
+                    Ok(c) => match secrets.delete_folder(&project, &slug, &folder, c) {
+                        Ok(_) => None,
+                        // Gone meanwhile; else the caller can't see the project (its 404).
+                        Err(roll_secrets::Error::NotFound(_)) if !there(&slug) => continue,
+                        Err(e) => Some(e.to_string()),
+                    },
+                };
+                out.push(FolderGone { environment: slug, kept });
+            }
+            Ok(out)
+        })
+        .await?
+    }
+
     async fn folder_request(&self, project: &str, env: &str, id: &str) -> anyhow::Result<apps_control::integrations::RequestState> {
         use apps_control::integrations::RequestState;
         let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
@@ -3490,9 +3556,9 @@ impl code_control::SecretEnv for ForCode {
         let (secrets, ws) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
         let (r, push) = (repo.to_string(), push.clone());
         tokio::task::spawn_blocking(move || {
-            // One principal per installation and repo: an installation spans tenants, so one
-            // repo's pushes never spend another's scan limits.
-            let principal = format!("github:{}:{r}", push.installation);
+            // One principal per installation (or host connection) and repo: an installation spans
+            // tenants, so one repo's pushes never spend another's scan limits.
+            let principal = format!("{}:{r}", push.principal);
             let said = roll_secrets::leaks::Push { breakglass: false, pusher: push.pusher.clone(), refs: vec![push.r#ref.clone()] };
             let mut out = Vec::new();
             for p in ws.projects_of(roll_workspace::Kind::Repo.as_str(), &r)?.into_iter().filter(|p| secrets.counts_for_repo(p, &r)) {
@@ -3618,7 +3684,7 @@ fn for_code(e: Error) -> code_control::Error {
     match e {
         Error::BadRequest(m) => C::Invalid(m),
         Error::Unauthorized(_) => C::Unauthorized,
-        Error::Forbidden(m) | Error::MakerUnreachable(m) => C::Forbidden(m),
+        Error::Forbidden(m) | Error::MakerUnreachable(m) | Error::NeedsSession(m) => C::Forbidden(m),
         // "no environment staging" reads "environment staging not found".
         Error::NotFound(m) => C::NotFound(m.strip_prefix("no ").map(str::to_string).unwrap_or(m)),
         Error::Conflict("no_project", m) => C::Unprocessable(m),

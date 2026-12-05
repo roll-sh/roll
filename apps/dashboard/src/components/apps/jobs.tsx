@@ -41,7 +41,7 @@ function Schedules({ service, env, schedules, states, runner, onRan }: { service
             <li key={s.name} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-5 py-2.5 text-[12.5px]">
               <span className="font-medium">{s.name}</span>
               <code className="font-mono text-[12px] text-muted">{s.schedule}{s.timezone ? ` (${s.timezone})` : ""}</code>
-              <code className="min-w-0 flex-1 truncate font-mono text-[12px]">{s.path ? `GET ${s.path}` : s.command}</code>
+              <code title={s.path ? `GET ${s.path}` : s.command} className="min-w-0 flex-1 truncate font-mono text-[12px]">{s.path ? `GET ${s.path}` : s.command}</code>
               {(() => {
                 const st = states?.find((x) => x.name === s.name);
                 return (

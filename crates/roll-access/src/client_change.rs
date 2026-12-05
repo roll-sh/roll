@@ -163,6 +163,7 @@ impl Access {
             method: CLIENT_CHANGED,
             route: ROUTE,
             path: ROUTE,
+            query: None,
             summary: format!("{client} changed since you consented ({fields}): approve to keep the connection, or deny to revoke it"),
             args: json!({
                 "client": client,

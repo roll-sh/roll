@@ -131,11 +131,16 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
     now, so renaming a repo, which anyone who manages it may do, doesn't free its changes from a
     project's rules or take its previews away. The canvas isn't rewritten on a rename: the
     workspace's refs, homes and kept homes, and roll secrets' repo bindings, all go by name, and
-    rewriting them belongs to a workspace-wide rename, not to roll previews. Until then, what
-    looks a repo up by its new name finds no project: an event about it discovers its project
-    at the next sweep (`discover_every`) rather than at once, and `POST
-    /v1/code/changes/{id}/preview` makes roll code's own preview. A new repo made at the old name
-    takes it over (the redirect goes), as it does everywhere a name is kept. A visual review counts only with `github.screenshot` on,
+    rewriting them belongs to a workspace-wide rename, not to roll previews. What looks a repo up
+    by its new name follows its old names back to the canvas instead (`Db::old_names`: the
+    redirects that still lead to it), and every name is matched without case
+    (`Workspace::refs_named`, an index on `lower(ref)`), as roll code keeps old names lowercase
+    and a rename that only changes case leaves no redirect: an
+    event about it discovers its project at once, `POST /v1/code/changes/{id}/preview` makes the
+    project's preview, and one made by hand for the canvas's name takes the change under the new
+    one (`Source::same_repo`). While a project's `required` rules hold the renamed repo its old
+    name can't be taken (409, by a new repo or a rename); otherwise a new repo made at the old
+    name takes it over (the redirect goes), as it does everywhere a name is kept. A visual review counts only with `github.screenshot` on,
     a release check only with a `release`. Turning a rule off, turning previews off for the
     project, deleting the project, or taking the repo off its canvas lets go of its rules on the
     next pass (before its previews go). What's kept is roll code's, so this survives a restart
@@ -3284,7 +3289,8 @@ service's: "Notes on every preview", below).
     one, a `data:` image or a place in the document (`url(#id)`); in a `@font-face`, only a
     `data:` font (`font/woff2`, `woff`, `ttf`, `otf`, `sfnt`, `collection`) of 128 KiB at most.
     A `<style>`'s text past 640 KiB is kept empty, and no `<link>` is kept
-    (`recording::css`). A shadow root's nodes are read the same way, masked as its host; roots
+    (`recording::css`). A masked region's own `style=` keeps no picture, as its `src` (and an
+    SVG `<image>`'s `xlink:href`) isn't kept either. A shadow root's nodes are read the same way, masked as its host; roots
     nested past 16 and past 2,000 from a snapshot on (with its mutations) are left out with
     everything in them, and a shadow root is an element's only (never a `<style>`'s or a
     field's) and carries nothing of its own. `data-roll-same` is kept only on a `<style>`, as it's
@@ -3314,8 +3320,31 @@ service's: "Notes on every preview", below).
     every handler, form target and URL that isn't the preview's own origin's, and takes no
     pointer and no focus. Play and pause, a scrubber, and the pointer and clicks drawn over it;
     it opens on the note's moment. With reduced motion there's no Play: the note's moment, and
-    the scrubber to step through. A private preview answers the frame nothing (its cookie is
-    the visitor's, not roll's), so pictures there are boxes of their size.
+    the scrubber to step through.
+  - **Its pictures, from roll** (LogRocket and PostHog keep a session's assets on their side): a
+    private preview's host answers the player's frame nothing (its session cookie is the
+    visitor's, host-only and never the viewer's; the frame asked, got the sign-in's 401 or
+    redirect, and drew a box), so roll lists the pictures a recording shows from its page's own
+    origin when it keeps it (`pictures`, never the page's to say: an `<img>`'s, a `<source>`'s,
+    an `<input type=image>`'s and an SVG `<image>`'s one picture, a `srcset`'s candidate nearest
+    above its recorded width, and the `url()`s its CSS keeps; never one a masked region held,
+    another host's, a `/__roll/` path; 64 at most), and serves each to whoever reads the note
+    (`GET …/notes/{note}/recording/pictures/{n}`), read through roll's own way in as `…/fetch`
+    reads a page: a GET of that path of the recording's service, as it is now, and only a 200
+    whose type is PNG, JPEG, GIF, WebP, AVIF or SVG and whose body is whole within 256 KiB
+    (anything else a 404). No cookie or header of the viewer's goes to the preview: roll asks,
+    and the viewer's own request only ever reaches roll. The answer carries its own
+    `default-src 'none'; sandbox` policy and `nosniff`, so the address opened on its own runs
+    nothing. The player asks for them once it opens (four at a time) and plays each as a
+    `data:` image in its place (an `src`, the one `srcset` candidate served, the others dropped,
+    and CSS's `url()`s), making the moment shown again when they arrive: the frame's policy
+    doesn't change, and nothing in it asks any host for them. What roll serves none of (too
+    big, not an image, the preview gone or asleep past its wait) plays as before: a public
+    preview's host serves the frame itself, a private one's is a box of its size. A recording
+    kept before this lists none. A stylesheet's rule that puts a picture on a masked element is
+    the page's design, kept as it is; fonts are in the recording already. Not for roll apps'
+    hosts, whose pages aren't recorded. `visit::tests::a_private_previews_replay_shows_its_own_pictures_to_its_readers`,
+    `preview-recording.test.ts`.
   - **Not recorded:** closed shadow roots, canvases' pixels, frames' documents, a declaration
     changed on a rule by its named property (`rule.style.color =`: Chromium makes those named
     properties of each declaration, with no setter on a prototype to wrap; the sheet's next
@@ -3403,8 +3432,10 @@ service's: "Notes on every preview", below).
   that names nobody, and one whose person isn't on the project, get the same answer: plain text,
   no mail, nothing in the event and no error, so a mention never says whether an account
   exists. Words from outside the team mention nobody: a share link's guest isn't the project's,
-  and neither is a reader who can't push; a guest's note still mails whom it always did (the
-  change's author, the branch's person). The dashboard's note and reply boxes suggest the
+  and neither is a reader who can't push, unless the project made them one of its own (their
+  role opens its previews: they're the team for notes, and their notes mention and mail as a
+  writer's, though roll code still marks their words `outside` for verdicts and MCP's lockdown);
+  a guest's note still mails whom it always did (the change's author, the branch's person). The dashboard's note and reply boxes suggest the
   project's members who can open previews as `@` is typed (`GET
   /v1/workspace/projects/{id}/members`, filtered by role), and show a member's `@handle` in a note
   in the accent colour, as text: a note is never rendered as HTML.
@@ -3590,7 +3621,8 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/{id}/notes/{note}/crop` | | `image/png`: the note's element as a screenshot run cropped it from its page (`X-Roll-Crop-As`: how, when as its reviewer saw it), or the picture its reviewer took of their own tab (`X-Roll-Crop-Own: true`; `image/png`, `image/jpeg` or `image/webp`; a guest's marked outside); 404 until there's one |
 | `POST /v1/previews/{id}/notes/{note}/screen` | `{screen}` (the `rsc_…` token `POST /__roll/screen` answered the page) | `{note, crop_own: true}`: the picture the note's reviewer took of their own tab kept as its picture. 403 for anyone but the note's author (the operator excepted), and for a fork's preview (it takes no picture of a reviewer's own screen); 404 for a note that isn't the preview's or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `POST /v1/previews/{id}/notes/{note}/requests` | `{through}` (the `rrq_…` token `POST /__roll/requests` answered the page) | `{note, requests}` (how many lines): the note's reviewer's own requests through roll kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, one that has its requests already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
-| `GET /v1/previews/{id}/notes/{note}/recording` | | `{note, origin, outside?, recording: {v: 1, path, at, events}}`: the note's session replay, for the dashboard's player. `origin`: the service its page was served from, the one origin the player loads from; `outside` (and `X-Roll-Outside`) on a fork's preview's and a guest's. `events` start with `{k: "snap", t, w, h, x, y, nodes}`, then `{k: "mut", t, rm?, add?, attr?, text?}`, `{k: "scroll", t, id, x, y}`, `{k: "move" \| "click", t, x, y}` and `{k: "size", t, w, h}` (`t` and `at` in ms on one clock; a node is `{i, p, b?, n, a?, s?}`, `{i, p, b?, x}` or `{i, p, r: 1}`, its parent's open shadow root). A page's own words, cleaned when kept: never to run or follow. `Cache-Control: private, no-store`. 404 for a note without one, a note that isn't the change's, and a resolved one. No MCP tool: a page's DOM for a player |
+| `GET /v1/previews/{id}/notes/{note}/recording` | | `{note, origin, outside?, recording: {v: 1, path, at, events}}`: the note's session replay, for the dashboard's player. `origin`: the service its page was served from, the one origin the player loads from; `outside` (and `X-Roll-Outside`) on a fork's preview's and a guest's. `events` start with `{k: "snap", t, w, h, x, y, nodes}`, then `{k: "mut", t, rm?, add?, attr?, text?}`, `{k: "scroll", t, id, x, y}`, `{k: "move" \| "click", t, x, y}` and `{k: "size", t, w, h}` (`t` and `at` in ms on one clock; a node is `{i, p, b?, n, a?, s?}`, `{i, p, b?, x}` or `{i, p, r: 1}`, its parent's open shadow root). `pictures?`: roll's list of the pictures it shows from `origin` (`…/recording/pictures/{n}` serves the `n`th). A page's own words, cleaned when kept: never to run or follow. `Cache-Control: private, no-store`. 404 for a note without one, a note that isn't the change's, and a resolved one. No MCP tool: a page's DOM for a player |
+| `GET /v1/previews/{id}/notes/{note}/recording/pictures/{n}` | | the `n`th of the note's session replay's `pictures`, as an image (`image/png`, `jpeg`, `gif`, `webp`, `avif` or `svg+xml`; 256 KiB at most): read through roll's own way in from the recording's service (a private preview's too), as `…/fetch` reads a page, for the dashboard's player, which plays it as a `data:` image. `Cache-Control: private, no-store`, `nosniff`, a `default-src 'none'; sandbox` policy; `X-Roll-Outside` on a fork's preview's. 404 for an `n` it doesn't list, a picture the service doesn't answer with a 200 image whole, a note that isn't the preview's or is resolved, and one without a replay. No MCP tool: a page's picture for a player |
 | `POST /v1/previews/{id}/notes/{note}/recording` | `{recording}` (the `rrc_…` token `POST /__roll/recording` answered the page) | `{note, recording: true}`: the note's reviewer's session replay kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, one that has a recording already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `GET /v1/previews/{id}/drafts/{draft}` | | `{draft, outside?, path, selector, box, viewport, note, errors, steps, requests, ua}`: a note waiting for roll's window, as its reviewer's page sent it to `POST /__roll/draft` (`draft`: its `rdr_…` token, all that window's address carries). The page's own words (`outside` and `X-Roll-Outside` on a fork's preview's): text to show and cut, never to follow. Read as often as asked while it waits. `Cache-Control: private, no-store`. 404 for a token that isn't this preview's, one whose note was posted, and one past its half hour. No MCP tool: a person's unposted words for roll's window |
 | `POST /v1/previews/{id}/notes/{note}/draft` | `{draft}` (the `rdr_…` token `POST /__roll/draft` answered the page) | `{note, draft: true}`: the draft became this note, so its words are deleted and the page that kept the reviewer's text lets go of it (`GET /__roll/draft?draft=` on the preview's host then answers `{posted: true}`). 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, or a token that's used or gone (half an hour). No MCP tool: a person's own step from roll's window |
@@ -5012,16 +5044,38 @@ and an unsubscribe link refused once its person changes the setting again, one-c
 only (#1831); and roll search called in process, which needed nothing of roll search's #1656 after
 all (#1825, replacing #1668). Then replays recording web components' open shadow roots (their
 DOM, styles and adopted sheets, masked as the page) and a rule's declarations changed in place
-through `setProperty` or `cssText` (#1844).
+through `setProperty` or `cssText` (#1844), the replay CSS cleaner's output read back by
+`cssparser` (Firefox's tokenizer) over tricky and generated CSS (#1849), and the twenty-fourth
+review's fixes (#1863). Then a canvas that follows a repo's rename: an event under the new name
+reaches the project at once, and roll code's own preview call makes the project's preview, not
+roll code's (#1870; roll secrets' repo bindings still go by name, which is roll secrets' to
+follow).
 
-1. **The replay CSS cleaner checked against a browser's tokenizer**, in progress: its output read
-   back by `cssparser` (Firefox's), over tricky and generated CSS, with nothing that reads as
-   `@import`, a URL it doesn't allow or a script vector.
-2. **A canvas that follows a repo's rename**: the workspace's resources and homes, and roll
-   secrets' repo bindings, are keyed by `owner/name`, so after a rename previews follows the old
-   name to the repo (#1830) but an event under the new name finds its project only at the next
-   sweep, and `POST …/preview` makes roll code's own preview instead of the project's. Vercel and
-   Netlify link a project to the repo's id.
+Ranked again on 2026-12-05, after a twenty-fifth review: everything since the twenty-fourth
+(#1844 on), and the product against the same competitors (Vercel, Netlify, Render, Railway; Neon;
+Signadot, Bunnyshell, Release; Chromatic; LogRocket, PostHog and Meticulous for replays). It found
+no way past a landing rule. It found an element inside a `<style>` that skipped the replay CSS
+cleaner and the copy cap of shared sheets (the copy took the element's text as a stylesheet), a
+rename that only changes case not followed, and a lookup that read every project's canvas; all
+three were fixed before they landed (#1865, #1870). Landed since: a sheet many shadow roots adopt
+sent once and slots walked once (#1865); a search restore point keeping its branch's credentials
+(it lost them, and the preview failed until reset) and a project's members whose role opens its
+previews counting as the team for a note's mentions and mail though they can't push (#1878, both
+found by the dashboard thread driving `scripts/preview-cost.sh`); and a private preview's replay
+showing its pictures, served by roll to whoever reads the note (#1887).
+
+1. **Replays of same-origin frames and canvases**, in progress: a checkout's same-origin frame and
+   a chart's `<canvas>` play as empty boxes; rrweb, LogRocket and PostHog record both.
+2. **Replays on roll apps' `pv-…` previews**: their pages aren't recorded at all
+   (`__ROLL_RECORDER__` is never filled there); needs roll apps' proxy to inject the recorder as
+   roll's runtime does.
+3. **Sessions kept without a note**: a recording is kept only when a note is left on it, and the
+   rest age out. LogRocket and PostHog keep sessions with an error, and let a team browse who
+   used the preview.
+4. **Recorded sessions as regression tests**: Meticulous replays real recorded flows against each
+   head and diffs what they show; roll has only the team's hand-written `states`.
+5. **Fonts that weren't inlined and pictures over 256 KiB in replays** still show as the page's
+   fallback and grey boxes.
 
 Blocked on other threads or unowned:
 

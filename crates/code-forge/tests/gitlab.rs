@@ -151,7 +151,7 @@ async fn a_project_reads_by_path_or_id_with_the_token_in_its_header() {
     assert_eq!(seen[1].private_token, None);
     assert_eq!(seen[1].authorization.as_deref(), Some(format!("Bearer {TOKEN}").as_str()));
 
-    let creds = client(&m).git_credentials(&repo()).await.unwrap();
+    let creds = client(&m).git_credentials(&repo()).await.unwrap().unwrap();
     assert_eq!((creds.username.as_str(), creds.password.expose()), ("oauth2", TOKEN));
     assert!(!format!("{creds:?} {:?}", client(&m)).contains(TOKEN));
     assert!(matches!(client(&m).repository(&RepoPath("group/../x".into())).await, Err(ForgeError::Invalid(_))));
@@ -507,10 +507,10 @@ fn deliveries_need_the_token_and_a_good_signature() {
     assert!(verify(&signed, body).is_ok());
     assert!(verify(&signed, br#"{"object_kind":"note"}"#).is_err(), "a changed body");
 
-    assert_eq!(gitlab::delivery_id(&Headers(&signed)), Some("msg_1"));
+    assert_eq!(gitlab::delivery_id(&Headers(&signed), b"").as_deref(), Some("msg_1"));
     let old = h(&[("Idempotency-Key", "k-1"), ("X-Gitlab-Event-UUID", "u-1")]);
-    assert_eq!(gitlab::delivery_id(&Headers(&old)), Some("k-1"));
-    assert_eq!(gitlab::delivery_id(&Headers(&old[1..])), Some("u-1"));
+    assert_eq!(gitlab::delivery_id(&Headers(&old), b"").as_deref(), Some("k-1"));
+    assert_eq!(gitlab::delivery_id(&Headers(&old[1..]), b"").as_deref(), Some("u-1"));
 }
 
 #[test]

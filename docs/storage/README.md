@@ -324,11 +324,11 @@ The same as S3 Standard list prices (us-east-1):
 
 ## Limits
 
-These are the same as S3 (roll reserves bucket names starting `chg-` too):
+These are the same as S3 (roll reserves bucket names starting `chg-` too, and `roll-apps-` outside the deployment's own account):
 
 | limit | value |
 |---|---|
-| bucket name | 3–63 characters: lowercase letters, digits, `-` and `.`; not starting `chg-` (code previews' hostnames) |
+| bucket name | 3–63 characters: lowercase letters, digits, `-` and `.`; not starting `chg-` (code previews' hostnames), nor `roll-apps-` outside the default account (roll apps' own buckets) |
 | key | up to 1024 bytes (UTF-8) |
 | user metadata (`x-amz-meta-*`) | 2 KB |
 | single `PUT` | 5 GiB |
