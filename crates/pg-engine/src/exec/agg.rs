@@ -4149,7 +4149,10 @@ impl AggNode {
     /// the rest sorted within its runs) and the input comes in that path's order: the sort's
     /// keys and how many of them are presorted. The grouping then streams over that sort
     /// (`start_stream`), reading its input a run at a time as PostgreSQL's does, so a LIMIT
-    /// above stops it early.
+    /// above stops it early. Only right under a LIMIT, or under EXPLAIN ANALYZE (the sort's
+    /// figures): read to its end, the sort of the whole input `sorted_stream` makes costs
+    /// less a row than the Incremental Sort's runs (152 against 188 M instructions for 20,000
+    /// rows in 10,000 groups), and gives the groups in the same order.
     fn incr_stream(&self, input: &BoxNode, colls: &[Option<KeyNorm>], ctx: &ExecCtx) -> Option<(Vec<SortKey>, usize)> {
         if self.sets.is_some()
             || self.groups.is_empty()
@@ -4163,6 +4166,9 @@ impl AggNode {
         let e = super::pghash::agg_estimate(plan, ctx);
         let sorted = e.sorted.as_ref()?;
         if e.incr == 0 || e.incr >= sorted.len() || e.incr > order.len() || e.presort.is_some() {
+            return None;
+        }
+        if !(e.under_limit || ctx.instrumented()) {
             return None;
         }
         let presorted = sorted[..e.incr].iter().zip(&order).all(|(&(g, desc, nf), &(col, idesc, inf))| {

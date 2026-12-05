@@ -5211,6 +5211,9 @@ struct UniqueNode {
     /// ANALYZE's key for an Incremental Sort's figures.
     below: Option<usize>,
     counted: Option<usize>,
+    /// Right under a LIMIT: an Incremental Sort's runs are read as they are needed (else,
+    /// read to its end, the input is sorted whole, which costs less a row).
+    early: bool,
 }
 
 impl UniqueNode {
@@ -5265,7 +5268,8 @@ impl UniqueNode {
             }
         };
         let counted = ctx.instrumented().then(|| shown_key(input));
-        Ok(Some(Box::new(UniqueNode { input: Some(open(input, ctx)?), keys, types, norms, sorted: None, prev: None, below, counted })))
+        let early = noted.as_ref().is_some_and(|e| e.under_limit);
+        Ok(Some(Box::new(UniqueNode { input: Some(open(input, ctx)?), keys, types, norms, sorted: None, prev: None, below, counted, early })))
     }
 }
 
@@ -5286,7 +5290,7 @@ impl Node for UniqueNode {
             let types = std::mem::take(&mut self.types);
             self.sorted = Some(match self.below {
                 None if ordered == self.keys.len() => input,
-                Some(pre) if pre > 0 && pre <= ordered && pre < self.keys.len() => {
+                Some(pre) if pre > 0 && pre <= ordered && pre < self.keys.len() && (self.early || self.counted.is_some()) => {
                     sort_presorted(input, &self.keys, types, None, pre, self.counted, ctx)
                 }
                 _ => sort_all(input, &self.keys, types, None, None, ctx)?,

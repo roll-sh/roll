@@ -737,6 +737,9 @@ pub struct AggEstimate {
     /// The plan's grouping reads an Incremental Sort: how many of `sorted`'s keys its input
     /// comes sorted on already (0: no such sort).
     pub incr: usize,
+    /// The node is right under a LIMIT (`note_limit_grouping`, `note_limit_distinct`): its
+    /// input is read only as far as the rows the LIMIT takes need.
+    pub under_limit: bool,
 }
 
 /// `AggEstimate` of plan node `plan` (EXPLAIN's), kept for the statement.
@@ -770,8 +773,9 @@ pub fn note_limit_grouping(
         Some(under) if under.group_sort.is_some() && own.group_sort.is_none() => under,
         _ => own,
     };
-    let made = std::rc::Rc::new(agg_estimate_of(e, agg, ctx));
-    ctx.agg_estimates.borrow_mut().insert(key, made);
+    let mut made = agg_estimate_of(e, agg, ctx);
+    made.under_limit = true;
+    ctx.agg_estimates.borrow_mut().insert(key, std::rc::Rc::new(made));
 }
 
 /// Before the plain DISTINCT `distinct` right under the LIMIT `limit` is opened: when the
@@ -789,10 +793,17 @@ pub fn note_limit_distinct(
         return;
     }
     let own = crate::sql::explain::estimate(distinct, ctx);
-    if own.unique_keys.is_some() || !own.has_alt {
+    // (A Unique already, or one beside the hashed form that the LIMIT takes.)
+    let e = if own.unique_keys.is_some() {
+        own
+    } else if own.has_alt {
+        match crate::sql::explain::grouping_under_limit(limit, ctx) {
+            Some(under) => under,
+            None => return,
+        }
+    } else {
         return;
-    }
-    let Some(e) = crate::sql::explain::grouping_under_limit(limit, ctx) else { return };
+    };
     let Some(cols) = e.unique_keys.clone() else { return };
     let sorted: Vec<(usize, bool, bool)> = cols.into_iter().map(|c| (c, false, false)).collect();
     let made = AggEstimate {
@@ -801,6 +812,7 @@ pub fn note_limit_distinct(
         presort: (e.input_type == "Sort").then(|| sorted.clone()),
         incr: if e.input_type == "Incremental Sort" { e.input_presorted } else { 0 },
         sorted: Some(sorted),
+        under_limit: true,
     };
     ctx.agg_estimates.borrow_mut().insert(key, std::rc::Rc::new(made));
 }
@@ -827,6 +839,7 @@ fn agg_estimate_of(
             if s.input_type == "Sort" { s.group_sort.clone() } else { None }
         },
         incr: if e.input_type == "Incremental Sort" { e.input_presorted } else { 0 },
+        under_limit: false,
     }
 }
 
