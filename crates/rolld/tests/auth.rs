@@ -1494,6 +1494,17 @@ async fn an_orgs_private_repo_is_its_members_and_follows_its_base_and_name() {
     assert_eq!(s, 200, "the org's owner places its repo on its project: {v}");
     let (s, v, _) = does(bob, reqwest::Method::PUT, place, Some(serde_json::json!({ "x": 40, "y": 0 }))).await;
     assert_eq!(s, 403, "a member doesn't: {v}");
+    // Moving the project out of the org: its owners and admins only, to themselves.
+    let out = format!("/v1/workspace/projects/{}/transfer", p["id"].as_str().unwrap());
+    assert_eq!(does(bob, reqwest::Method::POST, out.clone(), Some(serde_json::json!({ "to": "me" }))).await.0, 403, "a member doesn't take it");
+    let (s, v, _) = does(ada, reqwest::Method::POST, out, Some(serde_json::json!({ "to": "me" }))).await;
+    assert_eq!((s, v["owner"].as_str().map(|o| o.starts_with("usr_")), v["role"].as_str()), (200, Some(true), Some("owner")), "{v}");
+    // Resending an invite is an admin's, as inviting is.
+    let (_, inv, _) = does(ada, reqwest::Method::POST, "/v1/orgs/acme/invites".into(), Some(serde_json::json!({ "email": "cat@example.com", "role": "member" }))).await;
+    let resend = format!("/v1/orgs/acme/invites/{}/resend", inv["id"].as_str().unwrap());
+    assert_eq!(does(bob, reqwest::Method::POST, resend.clone(), None).await.0, 403, "a member doesn't resend");
+    let (s, v, _) = does(ada, reqwest::Method::POST, resend, None).await;
+    assert_eq!((s, v["url"].as_str().is_some_and(|u| u.contains("org_invite=rlv_"))), (201, true), "{v}");
     // Base `none`: on his very next request the repo is gone for him.
     let (s, v, _) = does(ada, reqwest::Method::PATCH, "/v1/orgs/acme".into(), Some(serde_json::json!({ "base_repo_permission": "none" }))).await;
     assert_eq!(s, 200, "{v}");

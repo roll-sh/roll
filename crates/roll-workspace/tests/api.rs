@@ -870,6 +870,76 @@ async fn an_orgs_projects_follow_its_roles_base_transfers_and_renames() {
     assert_eq!(s, StatusCode::FORBIDDEN, "only an owner deletes it");
 }
 
+/// Resending an org invite (docs/orgs.md, "Invite and accept"): a fresh link for the same person
+/// and role, the old one dead at once; only someone who may give its role resends it.
+#[tokio::test]
+async fn an_org_invite_is_resent_with_a_fresh_link_and_the_old_one_stops() {
+    let api = Api::new();
+    let (ann, bob, cat) = (Some("usr_ann"), Some("usr_bob"), Some("usr_cat"));
+    api.call_as(ann, Method::POST, "/v1/orgs", Some(json!({ "name": "acme" }))).await;
+    let (_, inv) = api.call_as(ann, Method::POST, "/v1/orgs/acme/invites", Some(json!({ "handle": "bob", "role": "admin" }))).await;
+    api.call_as(bob, Method::POST, &format!("/v1/org-invites/{}/accept", inv["id"].as_str().unwrap()), None).await;
+    let (s, owner_inv) = api.call_as(ann, Method::POST, "/v1/orgs/acme/invites", Some(json!({ "email": "dan@example.com", "role": "owner" }))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (_, cat_inv) = api.call_as(ann, Method::POST, "/v1/orgs/acme/invites", Some(json!({ "email": "cat@example.com", "role": "member" }))).await;
+    let old_token = cat_inv["url"].as_str().unwrap().split("org_invite=").nth(1).unwrap().to_string();
+
+    let resend = |i: &Value| format!("/v1/orgs/acme/invites/{}/resend", i["id"].as_str().unwrap());
+    let (s, _) = api.call_as(bob, Method::POST, &resend(&owner_inv), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "an admin can't resend an owner's invite");
+    let (s, again) = api.call_as(bob, Method::POST, &resend(&cat_inv), None).await;
+    assert_eq!((s, again["email"].as_str(), again["role"].as_str()), (StatusCode::CREATED, Some("cat@example.com"), Some("member")), "{again}");
+    assert_ne!(again["id"], cat_inv["id"]);
+    let (_, pending) = api.call_as(ann, Method::GET, "/v1/orgs/acme/invites", None).await;
+    let ids: Vec<&str> = pending.as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&again["id"].as_str().unwrap()) && !ids.contains(&cat_inv["id"].as_str().unwrap()), "{pending}");
+    let (s, _) = api.call_as(bob, Method::POST, &resend(&cat_inv), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "the old one is gone");
+
+    let (s, _) = api.call_as(cat, Method::POST, &format!("/v1/org-invites/{old_token}/accept"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "the old link stopped working");
+    let token = again["url"].as_str().unwrap().split("org_invite=").nth(1).unwrap().to_string();
+    let (s, m) = api.call_as(cat, Method::POST, &format!("/v1/org-invites/{token}/accept"), None).await;
+    assert_eq!((s, m["role"].as_str()), (StatusCode::OK, Some("member")), "{m}");
+}
+
+/// Moving a project out of an org (docs/orgs.md, "Transfer"): to the org owner or admin asking,
+/// who owns it from then on; the org's members keep only what they were given on it.
+#[tokio::test]
+async fn a_project_moves_out_of_an_org_to_the_admin_who_takes_it() {
+    let api = Api::new();
+    let (ann, bob, cat) = (Some("usr_ann"), Some("usr_bob"), Some("usr_cat"));
+    api.call_as(ann, Method::POST, "/v1/orgs", Some(json!({ "name": "acme" }))).await;
+    for (handle, role) in [("bob", "admin"), ("cat", "member")] {
+        let (_, inv) = api.call_as(ann, Method::POST, "/v1/orgs/acme/invites", Some(json!({ "handle": handle, "role": role }))).await;
+        api.call_as(Some(&*format!("usr_{handle}")), Method::POST, &format!("/v1/org-invites/{}/accept", inv["id"].as_str().unwrap()), None).await;
+    }
+    let (_, web) = api.call_as(ann, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "web", "org": "acme" }))).await;
+    let web = web["id"].as_str().unwrap().to_string();
+    let out = format!("/v1/workspace/projects/{web}/transfer");
+
+    let (s, _) = api.call_as(cat, Method::POST, &out, Some(json!({ "to": "me" }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a member doesn't take the org's projects");
+    let (s, _) = api.call_as(bob, Method::POST, &out, Some(json!({ "to": "someone" }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (_, mine) = api.call_as(bob, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "web" }))).await;
+    let (s, _) = api.call_as(bob, Method::POST, &out, Some(json!({ "to": "me" }))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "bob has a web already");
+    api.call_as(bob, Method::DELETE, &format!("/v1/workspace/projects/{}", mine["id"].as_str().unwrap()), None).await;
+
+    let (s, moved) = api.call_as(bob, Method::POST, &out, Some(json!({ "to": "me" }))).await;
+    assert_eq!((s, moved["owner"].as_str(), moved["role"].as_str()), (StatusCode::OK, Some("usr_bob"), Some("owner")), "{moved}");
+    let (s, _) = api.call_as(cat, Method::GET, &format!("/v1/workspace/projects/{web}"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "the org's base role went with the org");
+    let (s, _) = api.call_as(ann, Method::GET, &format!("/v1/workspace/projects/{web}"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "so did its owners'");
+    let (s, _) = api.call_as(bob, Method::POST, &out, Some(json!({ "to": "me" }))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "it isn't in an org any more");
+    // And back in, as before.
+    let (s, back) = api.call_as(bob, Method::POST, &out, Some(json!({ "org": "acme" }))).await;
+    assert_eq!((s, back["owner"].as_str().map(|o| o.starts_with("org_"))), (StatusCode::OK, Some(true)), "{back}");
+}
+
 /// Two nodes changing roles in one project while a follower on each reads after its cursor: rows
 /// commit in `seq` order, so no follower ever passes one that commits later.
 #[test]

@@ -1546,6 +1546,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/orgs/{org}/invites", "workspace", ADMIN, one(&["org"], "org")),
     row("POST", "/v1/orgs/{org}/invites", "workspace", ADMIN, one(&["org"], "org")),
     row("DELETE", "/v1/orgs/{org}/invites/{invite}", "workspace", ADMIN, one(&["org"], "org")),
+    row("POST", "/v1/orgs/{org}/invites/{invite}/resend", "workspace", ADMIN, one(&["org"], "org")),
     // An org's billing (docs/billing.md): its members read where it stands this month; its owners
     // and admins read statements (every resource's line) and set the spend cap. Checkout and the
     // portal answer a Stripe link that manages the org's payment: a person's signed-in session's,
