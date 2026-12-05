@@ -1750,9 +1750,9 @@ fn modelled_index_only_counts() {
 /// one on a page that isn't a heap fetch, as PostgreSQL 18.6 takes them. The counts and
 /// statistics are 18.6's on the same table (recorded there: `SELECT count(*)` after VACUUM,
 /// after an UPDATE of 200 rows, and with 100 rows updated by another session after the
-/// scan's snapshot and before it read an entry, a cursor's scan in 18.6). idx_tup_read leaves
-/// out the entries no row version the scan sees is behind (18.6 reads the new entries of
-/// those updates that weren't HOT too: +84 there), as the row-at-a-time scan does.
+/// scan's snapshot and before it read an entry, a cursor's scan in 18.6). idx_tup_read counts
+/// the entries of versions the scan doesn't see too, as 18.6's index scan returns them: the
+/// new entries of those updates that weren't HOT (+84), from the btree model (`Kills`).
 fn modelled_index_only_counts_inner() {
     use std::sync::atomic::Ordering::Relaxed;
     let dir = tempfile::tempdir().unwrap();
@@ -1814,5 +1814,5 @@ fn modelled_index_only_counts_inner() {
     pg_engine::exec::parscan::resume_index_only();
     paused.expect("the scan stopped before its entries");
     assert_eq!(scan.join().unwrap(), ["[Int8(200000)]"]);
-    assert_eq!(delta(a, ios_stats(&mut s)), [1, 200000, 4888, 4888]);
+    assert_eq!(delta(a, ios_stats(&mut s)), [1, 200084, 4888, 4888]);
 }

@@ -1,0 +1,140 @@
+> CREATE TABLE a352i_t (id int PRIMARY KEY, v int NOT NULL, pad text)
+-- CREATE TABLE
+
+> INSERT INTO a352i_t SELECT g, g % 97, repeat('x', 100) FROM generate_series(1, 200000) g
+-- INSERT 0 200000
+
+> VACUUM (ANALYZE) a352i_t
+-- VACUUM
+
+> SELECT relpages, reltuples, relallvisible FROM pg_class WHERE relname = 'a352i_t'
+relpages:int4 | reltuples:float4 | relallvisible:int4
+3449 | 200000 | 3449
+-- SELECT 1
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM a352i_t
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Index Only Scan using a352i_t_pkey on a352i_t (actual rows=200000.00 loops=1)
+        Heap Fetches: 0
+        Index Searches: 1
+-- EXPLAIN
+
+> SELECT count(*) FROM a352i_t
+count:int8
+200000
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a352i_t_pkey'
+idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+2 | 400000 | 0
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_fetch FROM pg_stat_user_tables WHERE relname = 'a352i_t'
+idx_scan:int8 | idx_tup_fetch:int8
+2 | 0
+-- SELECT 1
+
+> UPDATE a352i_t SET v = v + 1 WHERE id % 1000 = 7
+-- UPDATE 200
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM a352i_t
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Index Only Scan using a352i_t_pkey on a352i_t (actual rows=200000.00 loops=1)
+        Heap Fetches: 11816
+        Index Searches: 1
+-- EXPLAIN
+
+> SELECT count(*) FROM a352i_t
+count:int8
+200000
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a352i_t_pkey'
+idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+4 | 800200 | 23232
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_fetch FROM pg_stat_user_tables WHERE relname = 'a352i_t'
+idx_scan:int8 | idx_tup_fetch:int8
+4 | 23232
+-- SELECT 1
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(t.id) FROM generate_series(1, 5) s JOIN a352i_t t ON t.id BETWEEN s * 1000 AND s * 1000 + 999
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Nested Loop (actual rows=5000.00 loops=1)
+        ->  Function Scan on generate_series s (actual rows=5.00 loops=1)
+        ->  Index Only Scan using a352i_t_pkey on a352i_t t (actual rows=1000.00 loops=5)
+              Index Cond: ((id >= (s.s * 1000)) AND (id <= ((s.s * 1000) + 999)))
+              Heap Fetches: 302
+              Index Searches: 5
+-- EXPLAIN
+
+> VACUUM a352i_t
+-- VACUUM
+
+> SET max_parallel_workers_per_gather = 2
+-- SET
+
+> SET parallel_setup_cost = 0
+-- SET
+
+> SET parallel_tuple_cost = 0
+-- SET
+
+> SET min_parallel_index_scan_size = 0
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM a352i_t
+QUERY PLAN:text
+Finalize Aggregate (actual rows=1.00 loops=1)
+  ->  Gather (actual rows=3.00 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        ->  Partial Aggregate (actual rows=1.00 loops=3)
+              ->  Parallel Index Only Scan using a352i_t_pkey on a352i_t (actual rows=66666.67 loops=3)
+                    Heap Fetches: 0
+                    Index Searches: 1
+-- EXPLAIN
+
+> SELECT count(*) FROM a352i_t
+count:int8
+200000
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a352i_t_pkey'
+idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+11 | 1205200 | 23534
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_fetch FROM pg_stat_user_tables WHERE relname = 'a352i_t'
+idx_scan:int8 | idx_tup_fetch:int8
+11 | 23534
+-- SELECT 1
+

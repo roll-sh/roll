@@ -3903,6 +3903,11 @@ impl Fetcher {
         self.temp.is_none() && self.visible.as_ref().is_some_and(heapsim::VisWatch::holds)
     }
 
+    /// Whether every page is all-visible, as last found (no lock: `VisWatch::holds`).
+    pub fn all_visible(&self) -> bool {
+        self.visible.as_ref().is_some_and(heapsim::VisWatch::holds)
+    }
+
     /// The scan starts over (a nested loop's rescan): the next fetch reaches its page anew.
     pub fn restart(&mut self) {
         self.last = None;
@@ -4194,7 +4199,7 @@ pub fn index_scanned(
     let xids = ctx.sess.db.xids();
     let v = vis_for(xids, table, ctx);
     let ranges: Vec<_> = ranges.iter().map(|(lo, hi)| (lo.strip_prefix(prefix), hi.strip_prefix(prefix))).collect();
-    mark_passed(&ctx.sess.db, table, index, &v, &ranges, entries)
+    mark_passed(&ctx.sess.db, table, index, &v, &ranges, entries, entries)
 }
 
 /// `index_scanned`'s marks over model key ranges (None: unbounded).
@@ -4205,7 +4210,9 @@ fn mark_passed(
     v: &Vis,
     ranges: &[(Option<&[u8]>, Option<&[u8]>)],
     entries: bool,
+    wait: bool,
 ) -> Option<Vec<(Tid, bool)>> {
+    // (Each entry's page not all-visible, where `wait`: a scan's marks count them only.)
     // First under the read lock: an index whose entries have nothing to kill (the usual
     // case) changes nothing, and concurrent scans of it don't serialize. (A scan's marks
     // alone, entries not wanted, are left while a writer holds the lock or waits for it, as
@@ -4213,7 +4220,9 @@ fn mark_passed(
     // writers each scan's mark waited behind the table's writes, and a writer preempted
     // holding the lock stopped every scan of the table.)
     {
-        let rf = if entries { Some(db.relfiles.of(table).read()) } else { db.relfiles.of(table).try_read() }?;
+        // (`wait`: the entries wanted whatever the writers do; else, a scan's marks with the
+        // entries they walk (`Kills`, for idx_tup_read), left as marks alone are.)
+        let rf = if wait { Some(db.relfiles.of(table).read()) } else { db.relfiles.of(table).try_read() }?;
         let (Some(heap), Some(bt)) = (rf.heaps.get(&table), rf.btrees.get(&index)) else {
             return None;
         };
@@ -4227,13 +4236,13 @@ fn mark_passed(
             }
         }
         if !kill {
-            return seen.map(|s| s.into_iter().map(|t| (t, !heap.page_all_visible(t.0))).collect());
+            return seen.map(|s| s.into_iter().map(|t| (t, wait && !heap.page_all_visible(t.0))).collect());
         }
     }
     // (While someone holds the lock, nothing is marked: _bt_killitems marks only what it
     // can. The entries returned are still each range's.)
     let Some(mut rf) = db.relfiles.of(table).try_write() else {
-        if !entries {
+        if !wait {
             return None;
         }
         let rf = db.relfiles.of(table).read();
@@ -4255,7 +4264,7 @@ fn mark_passed(
     for (lo, hi) in ranges {
         bt.kill(*lo, *hi, &all_dead, seen.as_mut());
     }
-    seen.map(|s| s.into_iter().map(|t| (t, !heap.page_all_visible(t.0))).collect())
+    seen.map(|s| s.into_iter().map(|t| (t, wait && !heap.page_all_visible(t.0))).collect())
 }
 
 /// `index_scanned` as the scan goes: kill_prior_tuple marks only the entries an index scan
@@ -4290,6 +4299,12 @@ pub struct Kills {
     /// leaves it.
     queued: Option<(Option<Vec<u8>>, Option<Vec<u8>>)>,
     queued_once: bool,
+    /// The entries its marks walked (those not LP_DEAD already: what _bt_readpage returns,
+    /// idx_tup_read), the rows the scan reported (`passed`, `rows_read`), and the entries
+    /// past those rows it has counted (`take_read`).
+    walked: u64,
+    rows: u64,
+    counted: u64,
 }
 
 impl Kills {
@@ -4322,7 +4337,7 @@ impl Kills {
             .then(|| ctx.txn.borrow().xid_if_assigned());
         let strip = |k: &[u8]| k.strip_prefix(prefix).map(<[u8]>::to_vec);
         let ranges = ranges.iter().map(|(lo, hi)| (strip(lo), strip(hi))).collect();
-        let mut k = Kills { db: ctx.sess.db.clone(), table, index, prefix: prefix.to_vec(), temp, rev, ranges, from: None, at: None, since: 0, every: 1, visible, queued: None, queued_once: false };
+        let mut k = Kills { db: ctx.sess.db.clone(), table, index, prefix: prefix.to_vec(), temp, rev, ranges, from: None, at: None, since: 0, every: 1, visible, queued: None, queued_once: false, walked: 0, rows: 0, counted: 0 };
         k.from = k.start();
         Some(k)
     }
@@ -4357,6 +4372,7 @@ impl Kills {
                 k.since = 0;
                 k.every = 1;
                 k.queued_once = false;
+                (k.walked, k.rows, k.counted) = (0, 0, 0);
                 if k.temp.is_some() {
                     k.temp = Some(ctx.txn.borrow().xid_if_assigned());
                 }
@@ -4388,6 +4404,7 @@ impl Kills {
     /// A row whose entry's key columns are `key` (a storage key, the index's prefix first)
     /// comes out: the entries before it were passed.
     pub fn passed(&mut self, key: &[u8]) {
+        self.rows += 1;
         if self.visible.as_ref().is_some_and(crate::catalog::heapsim::VisWatch::holds) {
             return;
         }
@@ -4462,13 +4479,28 @@ impl Kills {
         }
     }
 
+    /// `n` rows the scan returned without `passed` (a parallel scan's chunks').
+    pub fn rows_read(&mut self, n: u64) {
+        self.rows += n;
+    }
+
+    /// The index tuples its marks walked past the rows the scan returned, not taken yet:
+    /// those of row versions the snapshot doesn't see (dead ones not marked LP_DEAD yet,
+    /// new ones), which PostgreSQL's index scan reads and counts in idx_tup_read too. (The
+    /// rows whose entries no mark has walked yet count against them: never more than were.)
+    pub fn take_read(&mut self) -> u64 {
+        let n = self.walked.saturating_sub(self.rows).saturating_sub(self.counted);
+        self.counted += n;
+        n
+    }
+
     /// Nothing left to mark: dropping it now or later does nothing (a scan that ended,
     /// `done`, or passed nothing).
     pub fn idle(&self) -> bool {
         self.at.is_none() && self.queued.is_none()
     }
 
-    fn mark(&self, (lo, hi): (Option<Vec<u8>>, Option<Vec<u8>>)) {
+    fn mark(&mut self, (lo, hi): (Option<Vec<u8>>, Option<Vec<u8>>)) {
         if let (Some(l), Some(h)) = (&lo, &hi)
             && l >= h
         {
@@ -4482,7 +4514,8 @@ impl Kills {
             Some(xid) => Vis::temp(xids, xid),
             None => Vis::new(xids).with_multis(&self.db.multis),
         };
-        mark_passed(&self.db, self.table, self.index, &v, &[(lo.as_deref(), hi.as_deref())], false);
+        let walked = mark_passed(&self.db, self.table, self.index, &v, &[(lo.as_deref(), hi.as_deref())], true, false);
+        self.walked += walked.map_or(0, |e| e.len() as u64);
     }
 }
 

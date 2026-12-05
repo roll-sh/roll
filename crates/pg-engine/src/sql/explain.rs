@@ -19995,11 +19995,11 @@ impl Render<'_> {
                     let v = self.instr.and_then(|i| i.get(*k)).map_or(0, |s| s.searches);
                     self.w.prop("Index Searches", &v.to_string(), true);
                 }
+                // (The scan's total over its loops and workers, as 18.6 shows instrument->ntuples2:
+                // a nested loop's inner scan of 5 loops 307, a parallel one's three workers 11,811.)
                 Detail::HeapFetches(k) if self.o.analyze => {
                     let v = self.instr.and_then(|i| i.get(*k)).map_or(0, |s| s.fetches);
-                    let loops = self.stats(n.key).map_or(1, |s| s.loops.max(1));
-                    let v = (v as f64 / loops as f64).round();
-                    self.w.prop("Heap Fetches", &format!("{v:.0}"), true);
+                    self.w.prop("Heap Fetches", &v.to_string(), true);
                 }
                 Detail::MergeTuples(k) if self.o.analyze => {
                     let s = self.instr.and_then(|i| i.get(*k)).unwrap_or_default();
