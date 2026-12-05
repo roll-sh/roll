@@ -118,6 +118,7 @@ POST /v1/search/clusters/{id}/browser-keys/from-parent/prune                   r
 POST /v1/search/clusters/{id}/browser-keys/{key}/rotate                        answers or sets a credential (a derivable browser key's signing secret)
 GET /v1/search/clusters/{id}/indices/{index}/docs                              no such handler (only POST exists)
 POST /v1/search/clusters/{id}/keys                                             answers or sets a credential
+GET /v1/search/clusters/{id}/metrics/prometheus                                a scrape target (OpenMetrics text, for Prometheus and Datadog); search_cluster_metrics answers the same numbers as JSON
 POST /v1/search/clusters/{id}/migrate                                          an outside integration's setup: an admin's, with the remote's credentials (#485)
 POST /v1/search/clusters/{id}/migrate/inspect                                  sets a credential: the remote's credentials go in its body (#485)
 POST /v1/search/clusters/{id}/password                                         answers or sets a credential
