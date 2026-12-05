@@ -27488,6 +27488,110 @@ pair's ratio. The rest of q11 (h7's profile): the lookup's multi-get and row dec
 spill (17%), the InitPlan's second run of the same join (35% of the query: not approved). The HashAggregate's
 EXPLAIN ANALYZE batches (above) are agent 362's area.
 
+## Analytic CPU, round 27: a Parallel Hash's inner rows made narrowed in the scan's workers, integer join keys kept as integers; q14 on format 4 (`cand/a362-8`, agent 362)
+
+`cand/a362-8`: one code commit and this section, built and measured on origin's `ca62a3a28d`,
+rebased onto `1b1f65b0f6` (the merged-profile PGO pair is of that head) and then merged with
+`802e070bce` (the plain pair, the reads and crash-binary run again there; quick-check with the
+checked build passed on each of the three); BENCH "Analytic CPU, round 27" has the tables. The coordinator gave agent 362 two rows of round 26's q14 table that their
+owners would not reach soon: the hash join's build (`exec/nodes.rs`, agent 360's file: the lines
+touched are listed below) and part's scan on format 4's row path (`exec/parscan.rs`,
+`storage/row.rs`; format 5's paths are not touched).
+
+**Where q14's build side went** (plain dist `ca62a3a28d`, 1.33 G; `perf record -e instructions:upp
+-c 4000003` of the server's cgroup, twelve runs, 3,985 samples; self shares by the sampled
+address, LBR callers where the stack held). part's 200,000 rows cost about 0.64 G, 3,200
+instructions a row, in two halves:
+- the scan's workers, 0.26: a row of the table's nine columns made for each stored row
+  (`row::decode_row_need_spare` 0.06 of its own, seven of the values NULL, `Vec::resize` 0.02),
+  p_type made a string (0.07: `from_utf8` 0.033, the allocation), the row header's three
+  numbers decoded for nothing (`scan::split_header_tid` 0.03), the block walk 0.03;
+- the connection thread, 0.38: each row narrowed to its two columns (`Narrow::shrink`: a second
+  vector, the first dropped, 0.05 with its allocation and drop), its key split off into a
+  vector of its own, kept (`prekeys`), normalised into another (`nodes::normed` 0.03) and
+  dropped, the table's map built from those (`pipe::Built::new` 0.05), the tuple's length
+  (`workmem::minimal_tuple_len_order` 0.03), the rows and strings freed on another thread than
+  the one that allocated them (mimalloc's cross-thread free, 0.03 to 0.04).
+
+**What changed.**
+1. *The workers make the narrowed rows* (`exec/mod.rs` `Computed::proj`, `exec/parscan.rs`
+   `Decode::proj`, `exec/scan.rs` `ScanNode::projects` / `compute_in_workers`). `build_hashed`
+   passes the columns its table keeps (`Narrow`'s) with the keys it asks the scan's workers to
+   compute. The scan takes them when its workers only decode rows and every key is one of those
+   columns: a sequential scan by the table's rows, no filter (a filter's kernel reads columns by
+   their places in the table's row), no stage, no bounded sort, nothing read from stored bytes,
+   every column among those the scan decodes, and not column blocks (`Store::colblocks`: format
+   5's `run_rows_cols` makes whole rows from a block's columns and is left exactly as it was;
+   `cols_rows_fit` refuses a `proj` besides). `Decode::row_with` then makes the row with
+   `row::decode_cols` (the columns listed, the values between stepped over, a column the row was
+   stored without as its `missing` value) and `with_extra` reads the key from it (the key
+   kernels' column numbers are turned into places in the narrowed row). The scan says it did so
+   by the length it returns (`Node::compute_in_workers`: the length of `proj`, the table's width
+   where it didn't); `build_hashed` then takes the rows as they are (`picked`).
+2. *One integer key stays an integer* (`exec/nodes.rs` `build_hashed` / `load_batch`,
+   `exec/pipe.rs` `Built::of_ints`). Where the join has one key normalised as an integer
+   (`Norm::Int`), the key is read from the workers' value (popped off the row's end: no
+   `split_off`) or, where no worker computed it, from its column of the row (the serial Hash, a
+   Parallel Hash over anything but a scan), hashed in place (`pghash::combine` over the one
+   value) and pushed to a `Vec<i64>` (`preints`) while every key is an int2, int4 or int8.
+   `load_batch` builds the table's map from them (`Built::of_ints`: the same `KeyMap::Int`, the
+   same candidates' order). A key of another type, or a NULL where NULL keys are kept (right
+   and full joins), turns the integers so far into the key vectors the general path keeps
+   (`prekeys`) and that path goes on; a NULL key of an inner join is dropped as before. Several
+   batches drop both (`hj.batched()`), as before.
+3. *ASCII text is not validated* (`storage/row.rs` `text`): `b.is_ascii()` (a word at a time),
+   then `from_utf8_unchecked` (the file's one `unsafe`: ASCII is valid UTF-8); anything else
+   goes through `from_utf8` as before. Every string a row path decodes.
+4. *The header's numbers are stepped over* (`Decode::row_with`: `scan::row_data_fast`, already
+   used by the stored compares, now `pub(super)`; `row_data` where it gives up).
+
+**The lines of `exec/nodes.rs` touched** (agent 360's file; by the candidate's line numbers on
+`1b1f65b0f6`, which has `cand/a360-7`): 3106 (`proj: None` in ProjectNode's `Computed`),
+7372-7373 (`Batching::preints`), 7833-7836 (`preints` made), 7852-7856 (`proj` passed),
+7861-7867 (`picked` also where the scan made the rows narrowed), 7870-7875 (`kcol`), 7877-7882
+(`tail`), 7894-7927 (the integer path and the fallback; the general path's lines after it are as
+they were, its key from `computed`, `tail` or `eval_all`), 7945 and 7970 (`preints` dropped with
+`prekeys`, handed to `Batching`), 7979-7983 and 8004-8007 (`load_batch`: the map from
+`preints`). Nothing else in the file; `cand/a360-7`'s lines (`open_node`, `ProjectNode`) are
+not among them.
+
+**Measured** (TPC-H SF1, plain dist, lane C, user instructions, two pairs in both orders): q14
+1.326 -> 1.118 and 1.332 -> 1.130 G (-15.7 / -15.2%); q13 -3.5 / -3.6% and q10 -2.3 / -2.1%
+(their hash joins' integer keys: customer, orders), q08 -1.3 / -1.4%, q16 -0.9%, q19 -0.8%, q05
+-0.7%, q04 -0.6%, q03 -0.4%; the 22 -0.79 / -0.77%; q02 +0.17 / +0.14% (0.002 G; nothing of the
+change is on its path that the others don't share); every hash equal. The first three changes
+alone (an earlier build): q14 -14.2%, the 22 -0.76%; the header step is the rest. The 100-row
+range read -2.0% (its rows' filler through `text`), point selects level (+5.1% and -2.8% in the
+two orders, the load's doing). `tools/crash-binary.py` ok. The merged-profile PGO pair (origin's
+`1b1f65b0f6` against the candidate on it, both orders): q14 1.168 -> 1.025 and 1.174 -> 1.025 G
+(-12.3 / -12.7%), q13 -2.8 / -3.2%, q10 -1.8 / -1.9%, q08 -1.1 / -1.2%, the 22 -0.60 / -0.64%,
+nothing up past its spread: q14 at 1.51x pgrust's 0.68, from 1.72x. The plain pair again on
+origin's `802e070bce`: q14 -15.7 / -15.9%, the 22 -0.82 / -0.84%.
+
+**Tests.** Golden `a362_hash_build` (recorded from PostgreSQL 18.6): Parallel Hash Join and Hash
+Join builds over a dimension table of 24,202 rows (1,500 pages: read by the workers' threads) with
+int4, int8, int2, text, two-column and expression keys, an int4 key against an int8 one, NULL
+keys dropped (inner) and kept (right, full: NULLs among integer keys), a column added after the
+rows were stored and read as its default, text that isn't ASCII (also as a `missing` value),
+`work_mem = '64kB'` for several batches, and the same with workers off. Three mutants fail it:
+the `missing` value of a narrowed row made NULL, the integer keys off by one bit, the key
+kernels' columns mapped to the wrong place.
+
+**Left in q14** (the candidate, 1.12 G). The build side is now about 0.43 G, 2,100 a row: on the
+connection thread the table's map (`Built::keyed` 0.05), the loop itself with `Node::next`
+through `next_par` (0.07), the tuple's length (0.03), the insert (0.04), and freeing 400,000
+allocations made by the workers (0.04; a table freed where it was made, or strings kept in a
+chunk's arena, would save it); in the workers `decode_cols` and `decode_value` (0.07), the
+string (0.02), the walk. The rest of q14 is round 26's items 3 to 5 (the keyed fetch of
+lineitem's rows, the bitmap's keys, the probe: agents 356, 352, 351), about 0.6 G. pgrust's whole q14
+is 0.68.
+
+**q10's part groups' normalised keys** (round 26's "left", 0.04 G): looked at, not built. The
+key is seven columns; the cost is a vector, six reference counts and one trimmed string a part
+group. A cache of the trimmed n_name (25 values) would save about a third of it, 0.3% of q10;
+the whole needs a lookup over the borrowed key with the made key's hash, a new lookup path in
+`AggNode::run` for 0.9%. Not cheap for what it gives.
+
 ## Analytic CPU, round 23, fourth part: a correlated SubPlan's later runs through the lookup (agent 360)
 
 BENCH "Analytic CPU, round 23, fourth part" has the tables. The brief's item 4: q20's SubPlan (8,332 runs of a sum over

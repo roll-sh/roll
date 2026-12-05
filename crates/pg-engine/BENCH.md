@@ -4404,6 +4404,116 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Analytic CPU, round 27: a Parallel Hash's inner rows made narrowed in the scan's workers, integer join keys kept as integers; q14 on format 4 (2026-12-04, agent 362)
+
+HANDOFF "Analytic CPU, round 27" has what changed and why. Lane C, `~/.cache/a362/bench/pair22.sh`.
+G user instructions of the server's cgroup, plain dist: **b6** origin's `ca62a3a28d` (sha256
+`57826bb73a10...`), **n10** the candidate on it (sha256 `edb66358d85e...`). TPC-H SF1 loaded by b6
+(`l0=0`, 59 files in the last level). Two pairs, the second with n10 first (2026-12-04 08:12 and
+08:17 UTC):
+
+| query | b6 | n10 | % | b6 (n10 first) | n10 | % |
+|---|---:|---:|---:|---:|---:|---:|
+| q01 | 6.270 | 6.269 | -0.00 | 6.270 | 6.270 | +0.00 |
+| q02 | 1.648 | 1.650 | +0.17 | 1.648 | 1.650 | +0.14 |
+| q03 | 3.512 | 3.497 | -0.43 | 3.511 | 3.497 | -0.39 |
+| q04 | 0.961 | 0.955 | -0.63 | 0.961 | 0.955 | -0.64 |
+| q05 | 1.842 | 1.828 | -0.73 | 1.842 | 1.828 | -0.76 |
+| q06 | 2.785 | 2.785 | +0.01 | 2.785 | 2.785 | -0.01 |
+| q07 | 2.295 | 2.294 | -0.02 | 2.295 | 2.294 | -0.03 |
+| q08 | 1.074 | 1.059 | -1.34 | 1.074 | 1.059 | -1.40 |
+| q09 | 7.232 | 7.226 | -0.08 | 7.231 | 7.228 | -0.05 |
+| q10 | 4.514 | 4.410 | -2.28 | 4.506 | 4.413 | -2.07 |
+| q11 | 0.638 | 0.639 | +0.04 | 0.640 | 0.638 | -0.31 |
+| q12 | 5.940 | 5.921 | -0.31 | 5.940 | 5.921 | -0.33 |
+| q13 | 3.861 | 3.727 | -3.48 | 3.864 | 3.726 | -3.59 |
+| q14 | 1.326 | 1.118 | -15.66 | 1.332 | 1.130 | -15.19 |
+| q15 | 1.081 | 1.081 | +0.01 | 1.081 | 1.081 | -0.01 |
+| q16 | 1.989 | 1.972 | -0.86 | 1.989 | 1.972 | -0.86 |
+| q17 | 1.370 | 1.370 | +0.01 | 1.369 | 1.369 | -0.01 |
+| q18 | 14.396 | 14.388 | -0.05 | 14.398 | 14.388 | -0.07 |
+| q19 | 0.380 | 0.377 | -0.82 | 0.380 | 0.377 | -0.80 |
+| q20 | 0.600 | 0.600 | +0.03 | 0.600 | 0.600 | -0.01 |
+| q21 | 4.894 | 4.893 | -0.02 | 4.894 | 4.898 | +0.08 |
+| q22 | 0.475 | 0.473 | -0.39 | 0.475 | 0.473 | -0.40 |
+| the 22 | 69.081 | 68.535 | -0.79 | 69.085 | 68.550 | -0.77 |
+
+Result hashes and row counts equal. Foreign load 3.1-3.3 cores on the server CPUs, 6.8 and 6.9 on
+the lane (`lane.sh`): instruction counts only, no times. An earlier build without the header step
+(**n9**, one pair, 07:21 UTC): q14 1.326 -> 1.138 (-14.16%), q13 -3.90%, q10 -1.98%, the 22
+-0.76%, hashes equal.
+
+Reads (b6 / n10; user instructions a read): the 100-row range, 8 clients, 295,139 / 289,268
+(-2.0%; lane B, 1.7 / 0.8 foreign cores on the server CPUs, 16.7k / 22.9k tps); select-only, 8
+clients, 39,419 / 41,432 with b6 first (2.5 / 1.4 foreign cores, 31.0k / 51.5k tps) and 39,921 /
+38,809 with n10 first (2.6 / 2.0, 25.5k / 37.7k tps): a point read's count moves with the load
+more than between the builds. `tools/crash-binary.py` on n10 (seed 3629): ok. No shipped (PGO)
+pair yet: the change adds functions (`ScanNode::projects`, `Built::keyed` / `of_ints`) and a
+branch in `Decode::row_with`; the merged-profile pair is below.
+
+**The merged-profile PGO pair** (`tools/dist-pgo.sh`; both builds use the two profiles merged,
+one trained on each: `~/.cache/a362/keep/tb2-1b1f65b0f6.profdata`, `tn2-4ac795373d.profdata`):
+**pB2** origin's `1b1f65b0f6` (sha256 `383bf4ae9396...`), **pN2** the candidate rebased on it,
+`4ac795373d` (sha256 `42abc44e58b8...`). The same data, lane C, 2026-12-04 13:19 and 13:26 UTC,
+the second with pN2 first; foreign load 3.0-3.1 cores on the server CPUs:
+
+| query | pB2 | pN2 | % | pB2 (pN2 first) | pN2 | % |
+|---|---:|---:|---:|---:|---:|---:|
+| q01 | 5.847 | 5.847 | +0.00 | 5.847 | 5.847 | -0.00 |
+| q02 | 1.460 | 1.457 | -0.14 | 1.460 | 1.457 | -0.15 |
+| q03 | 3.170 | 3.161 | -0.29 | 3.171 | 3.162 | -0.29 |
+| q04 | 0.871 | 0.866 | -0.58 | 0.871 | 0.866 | -0.60 |
+| q05 | 1.653 | 1.642 | -0.66 | 1.653 | 1.642 | -0.66 |
+| q06 | 2.656 | 2.657 | +0.00 | 2.656 | 2.656 | +0.00 |
+| q07 | 2.030 | 2.030 | +0.01 | 2.030 | 2.030 | -0.00 |
+| q08 | 0.930 | 0.919 | -1.14 | 0.931 | 0.920 | -1.18 |
+| q09 | 6.316 | 6.317 | +0.02 | 6.329 | 6.320 | -0.14 |
+| q10 | 4.097 | 4.022 | -1.82 | 4.100 | 4.022 | -1.90 |
+| q11 | 0.512 | 0.512 | -0.04 | 0.511 | 0.513 | +0.41 |
+| q12 | 5.805 | 5.792 | -0.22 | 5.806 | 5.792 | -0.24 |
+| q13 | 3.356 | 3.264 | -2.75 | 3.366 | 3.259 | -3.19 |
+| q14 | 1.168 | 1.025 | -12.27 | 1.174 | 1.025 | -12.65 |
+| q15 | 1.027 | 1.027 | -0.00 | 1.027 | 1.027 | +0.01 |
+| q16 | 1.688 | 1.675 | -0.75 | 1.688 | 1.675 | -0.76 |
+| q17 | 1.245 | 1.245 | -0.03 | 1.244 | 1.244 | +0.02 |
+| q18 | 12.856 | 12.851 | -0.04 | 12.856 | 12.864 | +0.06 |
+| q19 | 0.359 | 0.356 | -0.82 | 0.359 | 0.356 | -0.84 |
+| q20 | 0.523 | 0.523 | -0.02 | 0.523 | 0.523 | +0.01 |
+| q21 | 4.556 | 4.561 | +0.10 | 4.557 | 4.557 | +0.01 |
+| q22 | 0.428 | 0.426 | -0.37 | 0.428 | 0.426 | -0.41 |
+| the 22 | 62.554 | 62.176 | -0.60 | 62.586 | 62.183 | -0.64 |
+
+Hashes equal. q14 on a PGO build 1.168 -> 1.025 G: 1.51x pgrust's 0.68 (1.72x before). No query
+up by more than its own spread (q11 -0.04 / +0.41%, q21 +0.10 / +0.01%).
+
+**On origin's `802e070bce`** (the candidate merged with it, `90ae7b480f`; plain dist **b7**
+sha256 `149e0ea772ab...`, **n11** `cacdece1c280...`; 14:24 and 14:27 UTC, the second with n11
+first; 2.5-3.3 foreign cores): q14 1.323 -> 1.116 and 1.329 -> 1.118 G (-15.70 / -15.93%), q13
+-3.55 / -4.12%, q10 -2.38 / -2.33%, q08 -1.37 / -1.24%, q16 -0.86 / -0.84%, q19 -0.82 / -0.83%,
+q05 -0.72%, q04 -0.63 / -0.61%, q03 -0.44 / -0.43%, the 22 68.324 -> 67.767 and 68.301 -> 67.727
+(-0.82 / -0.84%); the largest rise q02 +0.13 / +0.01%; hashes equal. Reads (b7 / n11):
+select-only, 8 clients, 37,830 / 35,992 user instructions a read (1.2 / 1.1 foreign cores, 54.4k
+/ 56.9k tps); the 100-row range 297,517 / 295,136 (n11 first; 2.7 / 2.3, 7.2k / 10.0k tps).
+`tools/crash-binary.py` on n11 (seed 3630): ok.
+
+q14 by thread and part, before and after (b6 twelve runs, 3,985 samples; n9 twelve runs, 3,419;
+self shares by sampled address, G a run):
+
+| part's 200,000 rows | b6 | n9 |
+|---|---:|---:|
+| workers: the row decoded (`decode_row_need_spare` + `Vec::resize` / `decode_cols`) | 0.075 | 0.036 |
+| workers: `decode_value`, `text`, `from_utf8` | 0.057 | 0.053 |
+| workers: the header (`split_header_tid`, `get_varint_long`) | 0.032 | 0.029 (n10: stepped over) |
+| connection: `Narrow::shrink`, its allocation and drop | 0.053 | - |
+| connection: `nodes::normed` | 0.029 | - |
+| connection: `Built::new` / `Built::keyed` | 0.053 | 0.047 |
+| connection: `build_hashed`'s loop of its own | 0.032 | 0.032 |
+| connection: `minimal_tuple_len_order`, `OrderLen::of` | 0.027 | 0.033 |
+| connection: `insert_entry`, `build_insert`, `take_batch`, `hash32` | 0.043 | 0.043 |
+| connection: `next_par`, `ScanNode::next`, `count_read` | 0.040 | 0.037 |
+| connection: mimalloc, all of the thread's (allocation, the cross-thread frees) | 0.071 | 0.051 |
+| q14 | 1.326 | 1.138 |
+
 ## Analytic CPU, round 23, fourth part: a correlated SubPlan's later runs through the lookup (2026-12-02, agent 360)
 
 HANDOFF "Analytic CPU, round 23, fourth part" has what it means. Plain dist builds: **b3** = origin's `02ea0b529c`,
