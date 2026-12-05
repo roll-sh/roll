@@ -1061,6 +1061,22 @@ someone looked can steer an agent (a "rug pull"). roll offers only what was revi
   answer, every 10). A tool is listed and callable only while it hashes to its pin. One that
   changed, is new, or is gone is held: not listed, and a call answers 409. An upstream that can't be
   read offers nothing.
+- A call reads its own upstream alone. `tools/call`, `prompts/get`, `resources/read` and
+  `completion/complete` naming `X__…` (or `roll://upstream/X/…`) read upstream X's row, its pins
+  and what it lists in the caller's lane, never another upstream's. One that hangs holds up calls
+  to itself only. The whole offer, every upstream, is read for `tools/list` and the other lists
+  (and search mode's `roll_find` and run tools). What a call can do is the same either way: the
+  same refusals for a tool that isn't offered, the same lockdown and constraints.
+- A lane's re-list is single-flight on each node. The first request that finds the listing
+  expired reads it again, and requests that find it expired meanwhile wait for that read and take
+  its answer, so C agents calling one upstream ask it once at each expiry, not C times. When an
+  upstream fails to list in its shared lane (unreachable, an error, a 401 or a 429), the node
+  records how long it's left alone in the store (`mcp_upstream_down`, 10 s), and every node reads
+  that record when its own listing has expired instead of asking the upstream again. A person's
+  own lane (an `oauth` upstream) stays per node. A new URL or a new review asks again at once.
+- The gateway's lists (`GET /v1/mcp/upstreams`, the registry, a review's names to check against,
+  the whole offer) read every upstream's pins and items in one query each, grouped in memory. Pins
+  aren't cached: a review or a grant counts on the next request.
 - The operator reviews again to offer it (`GET` shows what's pinned and what it is now).
 - At most 256 tools are pinned per upstream, each definition at most 64 KiB, with names of
   letters, digits, `_`, `-` and `.` (up to 94 characters). What isn't is listed as `unpinned` with why.
