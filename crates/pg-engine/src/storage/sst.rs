@@ -5632,7 +5632,13 @@ fn prefetch(b: &[u8], lines: usize) {
     let _ = (b, lines);
 }
 
+#[inline]
 fn word(b: &[u8]) -> u64 {
+    // (8 bytes there: one load. A copy of up to 8 was a call to memcpy, the length in a register:
+    // a seek's restart search and its block index's took one or two a key.)
+    if let Some(x) = b.first_chunk::<8>() {
+        return u64::from_be_bytes(*x);
+    }
     let mut w = [0u8; 8];
     let n = b.len().min(8);
     w[..n].copy_from_slice(&b[..n]);
