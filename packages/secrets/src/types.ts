@@ -645,7 +645,7 @@ export type Gateway = {
 export type MadeGateway = { gateway: Gateway; token?: string };
 /** A GitHub App's installation; `repositories` and `permissions` are the most its tokens may reach. */
 export type GitHubApp = { id: string; name: string; app_id: number; installation_id: number; api_base: string; repositories: string[]; permissions: Record<string, string>; created_at: number; created_by: string };
-export type Rotator = { id: string; name: string; host: string; created_at: number; created_by: string };
+export type Rotator = { id: string; name: string; host: string; /** Each value it issues is tested (`{"action": "test"}`) before it's served. */ test: boolean; created_at: number; created_by: string };
 /** A vendor roll issues and revokes keys at itself (`saas` links): its account, never the credential. */
 export type SaasVendor = "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle" | "cognito";
 /** `credential_expires_at`: when the registered credential ends at the vendor (ms), if the admin gave it; health warns two weeks before. `retire_original` (Cognito, the maker's opt-in): a rotation that finds the app client's two slots full deletes the secret that isn't roll's current one, once that one's grace period has passed. */

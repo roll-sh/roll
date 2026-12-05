@@ -107,8 +107,8 @@ pub struct CheckSpec {
     /// A roll secrets environment (`development`, `staging:/api`) of the repo's workspace project
     /// whose values the check gets (docs/secrets.md); never a protected one.
     pub secrets: Option<String>,
-    /// A container of its own for every run (`fresh = true`), instead of a slot in the repo's
-    /// warm runners (docs/code/ci.md).
+    /// Every run cold (`fresh = true`): the tree copied in, nothing of the repo's blessed state
+    /// seen or kept (docs/code/ci.md).
     pub fresh: bool,
 }
 

@@ -231,6 +231,14 @@ pub trait SecretSource: Send + Sync {
         anyhow::bail!("roll secrets isn't on this node")
     }
 
+    /// The keys `service` reads in `env` (the root's and its own folder's), no value read: what a
+    /// link's move leaves alone (a name roll secrets holds already wins over the link) and which
+    /// of the folder's an unlink deletes. Listed as roll apps, not as anyone: its names never go
+    /// to a person (an answer, a log line, an audit row) unless they may read `env` themselves.
+    async fn service_keys(&self, _project: &str, _env: &str, _service: &str) -> anyhow::Result<Vec<ServiceKey>> {
+        Ok(Vec::new())
+    }
+
     /// Delete `service`'s own folder (`/services/<id>`) in each of the project's environments that
     /// has one, through roll secrets' folder delete, as `who` (never the operator for them): a
     /// service deleted for good. Its syncs pause and their targets keep what they were pushed. A
@@ -368,6 +376,15 @@ pub trait FeedbackNotes: Send + Sync {
     /// preview's, or one that doesn't run on `service` (roll apps' service id: a preview found by
     /// its environment's name alone could be someone else's).
     async fn notes(&self, service: &str, env: &str, path: &str) -> anyhow::Result<Vec<Note>>;
+    /// Whether roll previews keeps notes' session replays here (only sealed: roll previews'
+    /// `Store::keeps_recordings`). Until it does, the button's script records nothing.
+    fn keeps_recordings(&self) -> bool;
+    /// A team visitor's session replay from `env` (`pv-<id>`)'s page (`POST /__roll/recording`),
+    /// at most [`crate::feedback::RECORDING_MAX`] bytes, cleaned and kept sealed by roll previews
+    /// (`Engine::keep_recording`) for the note `visitor` (who sent it, counted per visitor) is
+    /// leaving: the token the note claims, `None` where nothing is kept, or why not (an HTTP
+    /// status and a line). Refused for a preview that doesn't run on `service`.
+    async fn keep_recording(&self, service: &str, env: &str, visitor: &str, bytes: Vec<u8>) -> Result<Option<String>, (u16, String)>;
 }
 
 /// roll previews' share links (someone outside the team, until the link ends) for a preview
@@ -730,12 +747,50 @@ pub struct FolderVar {
     pub value: String,
     /// A sealed variable: roll secrets' `sensitive` (runtimes read it, nothing shows it, for good).
     pub sensitive: bool,
+    /// A link's key (docs/apps/links-in-secrets.md): roll secrets' own live link to the resource's
+    /// field, read at each resolve, and never inherited by an environment based on this one
+    /// (`no-inherit`), so a preview never reads production's. `value` is unused.
+    pub link: Option<FolderLink>,
 }
 
 impl std::fmt::Debug for FolderVar {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FolderVar").field("name", &self.name).field("value", &"<redacted>").field("sensitive", &self.sensitive).finish()
+        f.debug_struct("FolderVar").field("name", &self.name).field("value", &"<redacted>").field("sensitive", &self.sensitive).field("link", &self.link).finish()
     }
+}
+
+/// A key a service reads in roll secrets ([`SecretSource::service_keys`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceKey {
+    pub name: String,
+    /// In the service's own folder (`/services/<id>`), not the environment's root.
+    pub folder: bool,
+    /// The environment's own row there, not one inherited from a base or imported: the only kind
+    /// a write in this environment can delete.
+    pub own: bool,
+    /// Tagged `no-inherit`, as every link key roll apps writes is.
+    pub no_inherit: bool,
+    /// The resource it's linked to, when it's a link to one roll apps links too.
+    pub link: Option<(LinkKind, String)>,
+}
+
+impl ServiceKey {
+    /// One of the keys roll apps writes for a link to `kind`/`ref` in the service's folder: the
+    /// folder's own, a `no-inherit` link to that resource. Never a root's, inherited or imported
+    /// key, and never one linked to another resource; whether roll apps wrote this name is its
+    /// record's to say (`link_keys`).
+    pub fn link_key_of(&self, kind: LinkKind, r#ref: &str) -> bool {
+        self.folder && self.own && self.no_inherit && self.link.as_ref().is_some_and(|(k, r)| *k == kind && r == r#ref)
+    }
+}
+
+/// Which resource field a link's key in a service's folder reads ([`FolderVar::link`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderLink {
+    pub kind: LinkKind,
+    pub r#ref: String,
+    /// The provider's field (`url`, `rest_url`…).
+    pub field: String,
 }
 
 /// What a write into a service's folder did.

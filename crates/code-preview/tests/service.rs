@@ -17,11 +17,13 @@ use std::time::{Duration, Instant};
 const TOML: &str = "[checks.test]\nimage = \"busybox\"\nrun = \"true\"\n";
 
 /// Plans one check, `test`. A run fails when the tree's `status` file says `fail`, sleeps for the
-/// milliseconds in `delay`, and records which change it ran for and the tree's `n`.
+/// milliseconds in `delay`, and records which change it ran for and the tree's `n` (and, in
+/// `untrusted`, the `n` of trees it was told aren't the repo's own).
 #[derive(Default)]
 struct FakeRunner {
     plans: Mutex<usize>,
     runs: Mutex<Vec<(Option<String>, String)>>,
+    untrusted: Mutex<Vec<String>>,
 }
 
 async fn read(tree: &Tree<'_>, name: &str) -> String {
@@ -43,6 +45,9 @@ impl Runner for FakeRunner {
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
         let n = read(tree, "n").await;
+        if !tree.trusted {
+            self.untrusted.lock().push(n.clone());
+        }
         self.runs.lock().push((change.map(|c| c.id.clone()), n));
         let fail = read(tree, "status").await == "fail";
         Ok(Check {
@@ -286,6 +291,8 @@ async fn approved_fork_changes_and_queued_changes_run_their_checks() {
     a.code.approve_run(&a.repo, &code_control::Caller::Admin, &fork).unwrap();
     until("the approved fork's check", 10, || a.get(&fork.id).checks.into_iter().find(|k| k.status == CheckStatus::Success)).await;
     assert!(a.runner.runs.lock().iter().any(|(_, n)| n == "fork"));
+    let untrusted = a.runner.untrusted.lock().clone();
+    assert!(!untrusted.is_empty() && untrusted.iter().all(|n| n == "fork"), "only the fork's tree is untrusted: {untrusted:?}");
 
     // A queued change's checks run as well (and their results stay with it).
     let c = a.change(json!({ "x": { "content": "q" } })).await;
@@ -404,4 +411,158 @@ async fn checks_pack_onto_the_node_by_what_they_ask_for() {
     // 5 CPUs of work on 3: two rounds at least.
     assert!(started.elapsed() >= Duration::from_millis(600), "{:?}", started.elapsed());
     assert_eq!(pool.counts().fallback, 4);
+}
+
+// ── the check runner on a fake isolation ──
+
+/// Containers that start at once: `prepare` fails with `fail` when set, and `attach` waits for
+/// `release` (and says when it's begun) before the job exits 0.
+#[derive(Default)]
+struct FakeIsolation {
+    fail: Mutex<Option<fn() -> anyhow::Error>>,
+    attached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    hold: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl code_preview::Isolation for FakeIsolation {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+    async fn prepare(&self, _job: &code_preview::Job, tree: &Path) -> anyhow::Result<()> {
+        assert!(tree.join("roll.toml").exists(), "the tree is checked out to copy");
+        match *self.fail.lock() {
+            Some(e) => Err(e()),
+            None => Ok(()),
+        }
+    }
+    async fn attach(&self, _name: &str, tail: Arc<Mutex<code_preview::docker::Tail>>) -> anyhow::Result<i32> {
+        tail.lock().push(b"ran\n");
+        if self.hold.load(std::sync::atomic::Ordering::SeqCst) {
+            self.attached.notify_one();
+            self.release.notified().await;
+        }
+        Ok(0)
+    }
+    async fn start(&self, _name: &str, _port: u16) -> anyhow::Result<std::net::SocketAddr> {
+        anyhow::bail!("no previews here")
+    }
+    async fn running(&self, _name: &str) -> bool {
+        false
+    }
+    async fn logs_tail(&self, _name: &str, _lines: usize) -> String {
+        String::new()
+    }
+    async fn remove(&self, _name: &str) {}
+    async fn release(&self, _name: &str) {}
+    async fn remove_leftovers(&self, _kind: code_preview::Kind) {}
+    fn reach(&self, url: &str) -> String {
+        url.to_string()
+    }
+}
+
+/// roll secrets answering every environment with `answer`.
+struct FakeSecrets(fn() -> anyhow::Result<Vec<(String, String)>>);
+
+#[async_trait]
+impl code_control::SecretEnv for FakeSecrets {
+    async fn for_repo(&self, _: &str, _: &str, _: &str) -> anyhow::Result<Vec<(String, String)>> {
+        (self.0)()
+    }
+    async fn for_owner(&self, _: &str, _: &str, _: &str, _: &str, _: code_control::Asker<'_>) -> anyhow::Result<code_control::Revealed> {
+        anyhow::bail!("not in this test")
+    }
+    async fn leaks(&self, _: &str, _: Vec<String>) -> anyhow::Result<Vec<code_control::FoundLeak>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Check `t` of acme/web's head (its `roll.toml` is `toml`) through the real runner on `iso`.
+async fn run_on(iso: Arc<FakeIsolation>, secrets: Option<FakeSecrets>, toml: &str) -> Ran {
+    let a = app(false, toml).await;
+    let mut runner = code_preview::CheckRunner::new(iso, 2);
+    if let Some(s) = secrets {
+        runner = runner.with_secrets(Arc::new(s));
+    }
+    let cs = a.code.head(&a.repo).unwrap().unwrap();
+    let tree = Tree { code: &a.code, repo: &a.repo.id, cs, stage: code_control::Stage::Change, trusted: true };
+    runner.run(&a.repo, None, &tree, &code_preview::runner::queued("test")).await.unwrap()
+}
+
+fn couldnt(r: &Ran) -> (code_control::Cause, Option<code_control::About>) {
+    match r.outcome {
+        code_control::RunOutcome::CouldntRun { cause, about } => {
+            assert_eq!(r.check.status, CheckStatus::Failure);
+            (cause, about)
+        }
+        code_control::RunOutcome::Ran => panic!("it ran: {:?}", r.check.summary),
+    }
+}
+
+const SECRETS_TOML: &str = "[checks.test]\nimage = \"busybox\"\nrun = \"true\"\nsecrets = \"staging\"\n";
+
+/// A check's work tree is leased only while it's copied in: while the check runs, every one of
+/// the repo's work trees is free for other jobs (no throwaway checkout).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_check_holds_no_work_tree() {
+    let a = app(false, TOML).await;
+    let iso = Arc::new(FakeIsolation::default());
+    iso.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    let runner = code_preview::CheckRunner::new(iso.clone(), 2);
+    let cs = a.code.head(&a.repo).unwrap().unwrap();
+    let (code, repo) = (a.code.clone(), a.repo.clone());
+    let run = tokio::spawn(async move {
+        let tree = Tree { code: &code, repo: &repo.id, cs, stage: code_control::Stage::Change, trusted: true };
+        runner.run(&repo, None, &tree, &code_preview::runner::queued("test")).await.unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(10), iso.attached.notified()).await.expect("the check to start");
+    let mut held = Vec::new();
+    for _ in 0..code_control::checkout::TREES_PER_REPO {
+        held.push(a.code.checkout(&a.repo.id, &cs).await.unwrap());
+    }
+    assert_eq!(a.code.checkout_counts().2, 0, "a work tree was still leased by the running check");
+    drop(held);
+    iso.release.notify_one();
+    let ran = run.await.unwrap();
+    assert_eq!((ran.check.status, ran.outcome), (CheckStatus::Success, code_control::RunOutcome::Ran));
+    assert!(ran.timings.is_some_and(|t| t.first_output.is_some()));
+}
+
+/// An image the registry refuses is the table's; the isolation says so, typed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_image_the_registry_refuses_is_the_tables() {
+    let iso = Arc::new(FakeIsolation::default());
+    *iso.fail.lock() = Some(|| code_preview::isolation::Couldnt::spec(code_control::About::Image, "pulling nope:1: pull access denied for nope".into()).into());
+    let r = run_on(iso, None, TOML).await;
+    assert_eq!(couldnt(&r), (code_control::Cause::Spec, Some(code_control::About::Image)));
+    assert!(r.check.summary.unwrap().starts_with("this check can't run: pulling nope:1"));
+}
+
+/// Docker not answering is roll's, whatever it says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_docker_daemon_that_doesnt_answer_is_rolls() {
+    let iso = Arc::new(FakeIsolation::default());
+    *iso.fail.lock() = Some(|| anyhow::anyhow!("docker info: Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"));
+    let r = run_on(iso, None, TOML).await;
+    assert_eq!(couldnt(&r), (code_control::Cause::Roll, None));
+    assert!(r.check.summary.unwrap().starts_with("roll couldn't run this check: "));
+}
+
+/// roll secrets refusing the environment (missing, protected, not the repo's) is the table's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secrets_refused_are_the_tables() {
+    let refused = FakeSecrets(|| Err(code_control::Refused("staging is protected: protected environments never go to checks or sandboxes".into()).into()));
+    let r = run_on(Arc::new(FakeIsolation::default()), Some(refused), SECRETS_TOML).await;
+    assert_eq!(couldnt(&r), (code_control::Cause::Spec, Some(code_control::About::Secrets)));
+}
+
+/// roll secrets starting, erroring or not on this server is roll's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secrets_unavailable_are_rolls() {
+    let starting = FakeSecrets(|| Err(anyhow::anyhow!("roll secrets is starting")));
+    let r = run_on(Arc::new(FakeIsolation::default()), Some(starting), SECRETS_TOML).await;
+    assert_eq!(couldnt(&r), (code_control::Cause::Roll, None));
+    let r = run_on(Arc::new(FakeIsolation::default()), None, SECRETS_TOML).await;
+    assert_eq!(couldnt(&r), (code_control::Cause::Roll, None));
 }

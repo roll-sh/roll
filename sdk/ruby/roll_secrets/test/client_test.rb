@@ -48,6 +48,34 @@ class SealedBoxesTest < Minitest::Test
     assert_equal "config", assert_raises(RollSecrets::SecretsError) { RollSecrets::Client.new("http://api.roll.example", "rlt_fake", insecure_http: false) }.code, "plain http:// elsewhere is refused"
   end
 
+  def test_a_login_answered_307_is_an_error_and_where_it_points_gets_nothing
+    reached = Queue.new
+    elsewhere = FakeServer.new { |*req| reached << req && FakeServer.json(200, {}) }
+    server = FakeServer.new { |*| FakeServer.json(307, { "error" => "fake-s3cr3t body" }, "Location" => "#{elsewhere.url}/v1/secrets/login") }
+    e = assert_raises(RollSecrets::SecretsError) { RollSecrets.login(server.url, "idn_fake", "fake-oidc") }
+    assert_equal [307, "redirect"], [e.status, e.code]
+    assert_includes e.message, "never followed"
+    refute_includes e.message, "s3cr3t"
+    assert reached.empty?, "the OIDC token goes nowhere else"
+  ensure
+    server&.close
+    elsewhere&.close
+  end
+
+  def test_a_malformed_answer_is_a_secrets_error_quoting_none_of_it
+    # A 200 cut short (a proxy closed it): JSON::ParserError's message would quote the rest.
+    server = FakeServer.new { |*| [200, { "Content-Type" => "application/json" }, '{"values":{"FAKE":"fake-s3cr3t'] }
+    [0.0, 60.0].each do |ttl|
+      c = RollSecrets::Client.new(server.url, "rlt_fake", project: "prj_a", cache_ttl: ttl)
+      e = assert_raises(RollSecrets::SecretsError) { c.values("staging") }
+      assert_equal [0, "invalid"], [e.status, e.code]
+      assert_nil e.cause
+      refute_includes "#{e.message} #{e.inspect} #{e.full_message}", "s3cr3t"
+    end
+  ensure
+    server&.close
+  end
+
   def test_a_box_sealed_by_roll_opens_only_for_its_context
     assert_equal "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw", RollSecrets.public_key(VECTOR_KEY)
     assert_equal '{"DATABASE_URL":"postgres://app:hunter2@db/main"}', RollSecrets.open_sealed(FROM_RUST, VECTOR_KEY, FROM_RUST_CONTEXT)

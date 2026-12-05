@@ -67,6 +67,18 @@ class SecretsError(Exception):
         self.retry_after = retry_after
 
 
+def _parse_answer(text: bytes) -> Any:
+    """A success's body, parsed. One that doesn't parse (a proxy's page, a body cut short) is a
+    ``SecretsError`` that holds none of it: ``JSONDecodeError`` keeps the whole body in ``.doc``
+    (and ``UnicodeDecodeError`` in ``.object``), so it's raised outside the ``except``, with
+    neither ``__cause__`` nor ``__context__``."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    raise SecretsError("the answer isn't JSON", 0, "invalid")
+
+
 def _unanswered(e: BaseException) -> SecretsError:
     """A request that got no answer as a ``SecretsError`` (status 0): named by its kind only, never
     with the URL or a token."""
@@ -104,7 +116,11 @@ def _insecure_from_env() -> bool:
 
 
 def _failure(e: urllib.error.HTTPError) -> SecretsError:
-    """An answer that wasn't a success as a ``SecretsError``: roll's message and code, or the status."""
+    """An answer that wasn't a success as a ``SecretsError``: roll's message and code, or the status.
+    A redirect is named by its status, nothing of its body."""
+    if e.code in _REDIRECTS:
+        e.close()
+        return SecretsError(f"roll secrets answered {e.code} {e.reason}: a redirect is never followed (the token would go with it), so set the API's URL to where it points", e.code, "redirect")
     try:
         err = json.loads(e.read(1 << 16) or b"{}")
     except ValueError:
@@ -155,8 +171,9 @@ def _origin(url: str) -> tuple:
 
 
 class _Redirects(urllib.request.HTTPRedirectHandler):
-    """Follows a redirect with ``Authorization`` only to the same origin, as fetch and Go's client
-    do: a token never goes to a host the server sent the client to."""
+    """Follows a redirect with ``Authorization`` only to the same origin, for calls to other
+    services (GitHub Actions' OIDC token, AWS's credentials and region): a token never goes to a
+    host the server sent the client to."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -165,7 +182,20 @@ class _Redirects(urllib.request.HTTPRedirectHandler):
         return new
 
 
-_opener = urllib.request.build_opener(_Redirects)
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Never follows a redirect, as the Go client's ``noRedirects``: a followed 307 or 308 sends the
+    body again wherever it points (a login's OIDC token, any host). The 3xx is raised as its
+    ``HTTPError``, which ``_failure`` names."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
+        return None
+
+
+# Every call to roll goes through ``_opener``; ``_outside`` is for other services only.
+_opener = urllib.request.build_opener(_NoRedirects)
+_outside = urllib.request.build_opener(_Redirects)
+
+_REDIRECTS = (301, 302, 303, 307, 308)
 
 
 @dataclass
@@ -381,7 +411,7 @@ class Client:
             raise _unanswered(e) from e
         if raw:
             return text.decode()
-        return json.loads(text) if text else None
+        return _parse_answer(text) if text else None
 
     def _open(self, req: urllib.request.Request) -> Any:
         """``req`` sent, a read tried again ``retries`` times when roll didn't answer or answered
@@ -611,7 +641,10 @@ class Client:
             raise _failure(e) from None
         except (OSError, http.client.HTTPException) as e:
             raise _unanswered(e) from e
-        v = Values._of(json.loads(text))
+        parsed = _parse_answer(text)
+        if not isinstance(parsed, dict):
+            raise SecretsError("the answer isn't a JSON object", 0, "invalid")
+        v = Values._of(parsed)
         etag = etag.removeprefix("W/").strip('"')
         v.digest = v.digest or etag
         self._keep(url, _Held(values=v, digest=etag, off=off), keep_dynamic)
@@ -669,6 +702,10 @@ class Client:
         """Pushes a dynamic lease's expiry out by ``ttl_minutes`` (its link's TTL by default)."""
         body = {"ttl_minutes": ttl_minutes} if ttl_minutes else {}
         return self._call("POST", f"/v1/secrets/projects/{urllib.parse.quote(self.project_id(), safe='')}/leases/{urllib.parse.quote(lease, safe='')}/renew", body)
+
+    def revoke(self, lease: str) -> None:
+        """Ends a dynamic lease now (``DELETE …/leases/{id}``): its credential stops working."""
+        self._call("DELETE", f"/v1/secrets/projects/{urllib.parse.quote(self.project_id(), safe='')}/leases/{urllib.parse.quote(lease, safe='')}")
 
     def watch(
         self,
@@ -975,7 +1012,7 @@ def oidc_token_from_env(api: str, getenv: Optional[Callable[[str], str]] = None)
     req = urllib.request.Request(url + ("&" if "?" in url else "?") + "audience=" + urllib.parse.quote(audience, safe=""))
     req.add_header("Authorization", "Bearer " + bearer)
     try:
-        with _opener.open(req, timeout=30) as res:
+        with _outside.open(req, timeout=30) as res:
             value = json.loads(res.read(64 << 10)).get("value")
     except (urllib.error.URLError, ValueError):
         value = None
@@ -1090,7 +1127,7 @@ def _container_url_ok(url: str) -> bool:
 
 def _fetch(req: urllib.request.Request, what: str, timeout: float) -> bytes:
     try:
-        with _opener.open(req, timeout=timeout) as res:
+        with _outside.open(req, timeout=timeout) as res:
             return res.read(64 << 10)
     except urllib.error.HTTPError as e:
         raise SecretsError(f"{what} answered {e.code}", 502, "aws") from None

@@ -82,6 +82,11 @@ host's module defaults, because what a layer holds depends on them:
 - `index=off`: nothing ties a layer to the inodes of the stack it was made on, so it can sit under
   later runs and be flattened.
 
+The probe ([Fallback](#cold-runs)) reads them back from the kernel: the mount's line in
+`/proc/self/mountinfo`, which shows an option only when it differs from the overlay module's
+default, and the module's defaults for the rest. A node whose kernel ignores or rewrites them runs
+cold.
+
 ### Promotion
 
 A run's writable layer becomes part of the next generation only when all of these hold
@@ -153,7 +158,7 @@ fresh = true
 **Fallback.** When the pool starts, it pulls the helper's image and probes, with the mount
 options runs get (`DockerBackend::ready`): an overlay volume over a layer, a whiteout the helper
 makes in it hiding a file below, a container's write landing in the writable layer, and a
-directory it renames copied up whole. If any of that fails, roll logs it and the node's checks
+directory it renames copied up whole, and the options it was mounted with. If any of that fails, roll logs it and the node's checks
 run cold; the probe runs again after 30 s, doubling to 30 minutes, until it passes
 (`Pool::layered`). `PoolCounts::fallback` counts the cold runs and `PoolCounts::probes_failed`
 the failed probes, so a node stuck cold shows in both.
@@ -244,8 +249,10 @@ A run reports facts (`code_control::Ran::outcome`):
 
 Whose it is comes from what Docker answered: its status codes and the container's state. The one
 message read is Docker's fixed one for a missing user, which its exit code (128, its default for
-any start failure) doesn't tell apart; only its fixed parts are compared
-(`pool::docker::no_such_user`).
+any start failure) doesn't tell apart; only its fixed parts are compared. Both paths (the
+pool's Engine API and the CLI's single-use containers) use one rule for a refused start
+(`docker::start_refused`), and the pool's pulls take Docker's refusals the CLI path reads too
+(`docker::image_refused`) besides the statuses.
 
 | What happened | `cause`, `about` |
 |---|---|

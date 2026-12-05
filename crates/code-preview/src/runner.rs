@@ -215,14 +215,15 @@ impl Runner for CheckRunner {
         timings.first_output = tail.lock().first().map(|t| t.saturating_duration_since(begun));
         let log = mask(&tail.lock().text(), &masks);
         let with_log = |line: String| if log.is_empty() { line } else { format!("{line}\n\n{log}") };
-        let ran = secs(timings.run);
+        // What the check took: preparing its container and running it.
+        let took = secs(timings.sync + timings.run);
         let (status, line) = match end {
-            End::Exited(0) => (CheckStatus::Success, format!("passed in {ran}")),
-            End::Exited(code) => (CheckStatus::Failure, format!("failed with exit code {code} after {ran}")),
+            End::Exited(0) => (CheckStatus::Success, format!("passed in {took}")),
+            End::Exited(code) => (CheckStatus::Failure, format!("failed with exit code {code} after {took}")),
             End::TimedOut => (CheckStatus::Failure, format!("timed out after {}", secs(spec.timeout))),
-            End::OutOfMemory => (CheckStatus::Failure, format!("ran out of memory (memory = {} MiB) after {ran}", spec.memory_mb)),
+            End::OutOfMemory => (CheckStatus::Failure, format!("ran out of memory (memory = {} MiB) after {took}", spec.memory_mb)),
             End::Couldnt(c) => {
-                let mut r = couldnt_run(&check.name, c.cause, c.about, c.why, started);
+                let mut r = couldnt_run(&check.name, c.cause, c.about, mask(&c.why, &masks), started);
                 r.check.summary = r.check.summary.map(with_log);
                 r.timings = Some(timings);
                 return Ok(r);
@@ -340,13 +341,14 @@ async fn run_job<T: AsRef<Path>>(
         Ok(Err(e)) => (Outcome::CouldntRun(Couldnt::of(e)), start.elapsed()),
         Err(_) => (Outcome::CouldntRun(Couldnt::roll(format!("preparing its container took over {}", secs(PREPARE_TIMEOUT)))), start.elapsed()),
     };
+    let ended = start.elapsed();
     isolation.remove(&name).await;
     if matches!(result, Outcome::TimedOut | Outcome::CouldntRun(_)) {
         late_remove(isolation, name);
     }
     let tail = tail.lock();
     let first_output = tail.first().map(|t| t.saturating_duration_since(start));
-    RunOutput { result, log: tail.text(), prepare: prepared, run: start.elapsed().saturating_sub(prepared), first_output }
+    RunOutput { result, log: tail.text(), prepare: prepared, run: ended.saturating_sub(prepared), first_output }
 }
 
 /// Remove a run again a minute later: a create (or `RunTask`) cut short may still finish.

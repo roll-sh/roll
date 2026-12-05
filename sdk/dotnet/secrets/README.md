@@ -86,10 +86,17 @@ nor `SecretValues.ToString()` hold a value (nor, for transit, a plaintext, ciphe
 input, nor `Totp.ToString()` its code), and `RollSecretsOptions` is a class whose `ToString()`
 doesn't print the token.
 
+No request to roll follows a redirect: a 3xx is a `RollSecretsException` with the code `redirect`
+(set the API's URL to where it points). The client's own `HttpClient` follows none; one you pass in
+`RollSecretsOptions.HttpClient` can't be changed from outside, so build it on a handler with
+`AllowAutoRedirect = false` (an answer it got by following one is the same error, never read, but
+the request went there). GitHub Actions' OIDC token is another service's and follows redirects as
+before.
+
 `DigestAsync(env, path)` reads the digest; `DigestSinceAsync(env, path, since, wait)` long-polls
 it (`…/digest?since=&wait=`, at most 25 s) and answers as soon as it moves. A server without long
 polls answers at once, and the watch then asks again every `WatchOptions.Every` (5 s).
-`RenewAsync(lease)` keeps a dynamic credential.
+`RenewAsync(lease)` keeps a dynamic credential; `RevokeAsync(lease)` ends it now.
 
 ## `IConfiguration`
 

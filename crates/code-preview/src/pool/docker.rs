@@ -59,6 +59,18 @@ for p; do
 done
 [ -z "$seal" ] || touch "$seal""#;
 
+/// The probe's container: a write, a whiteout seen, a directory renamed, and the options the
+/// kernel actually mounted with. It shows an option only when it differs from the module's
+/// default, so `metacopy` and `index` are off when said so or when the module's default is off;
+/// `redirect_dir=nofollow` is never a default, so it must be there. A kernel that ignores or
+/// rewrites them fails the probe, and the node runs cold.
+const PROBE: &str = r#"echo ok > /m/f && ! test -e /m/gone && mv /m/d /m/e && test -f /m/e/a || exit 2
+o=",$(grep ' /m ' /proc/self/mountinfo | sed 's/.* - //'),"
+case "$o" in *,redirect_dir=nofollow,*) ;; *) exit 4 ;; esac
+for k in metacopy index; do
+  case "$o" in *,$k=off,*) ;; *,$k=*) exit 5 ;; *) [ "$(cat /sys/module/overlay/parameters/$k)" = N ] || exit 5 ;; esac
+done"#;
+
 /// The apparent size (bytes) of every file under the roots given: what copying them writes, a
 /// sparse file whole. Only numbers are printed, never a name.
 const APPARENT: &str = r#"set -o pipefail; find "$@" -type f -exec stat -c %s {} + | awk '{ s += $1 } END { printf "%.0f\n", s }'"#;
@@ -350,13 +362,6 @@ fn status(e: &anyhow::Error) -> Option<u16> {
     e.downcast_ref::<DockerError>().map(|d| d.status)
 }
 
-/// Docker's own words for an image whose `USER` (or group) isn't in its `/etc/passwd` (or
-/// `/etc/group`): the one start failure its exit code (128, its default) doesn't tell apart. Only
-/// the fixed parts are read; the name between them is the image's.
-fn no_such_user(error: &str) -> bool {
-    (error.starts_with("unable to find user ") && error.ends_with(": no matching entries in passwd file")) || (error.starts_with("unable to find group ") && error.ends_with(": no matching entries in group file"))
-}
-
 fn is_id(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -383,7 +388,7 @@ impl Backend for DockerBackend {
             self.apply(&format!("/s/runs/{id}/ws/up"), &["gone".to_string()], None).await?;
             let o = format!("lowerdir={root}/runs/{id}/l/ws,upperdir={root}/runs/{id}/ws/up,workdir={root}/runs/{id}/ws/work,{MOUNT_OPTIONS}");
             self.engine.volume_create(&probe, Some(json!({ "type": "overlay", "device": "overlay", "o": o })), self.labels("ci")).await?;
-            self.throwaway("probe", vec![volume(&probe, "/m", false)], "echo ok > /m/f && ! test -e /m/gone && mv /m/d /m/e && test -f /m/e/a").await?;
+            self.throwaway("probe", vec![volume(&probe, "/m", false)], PROBE).await?;
             self.sh("test -f \"$1/ws/up/f\" && test -f \"$1/ws/up/e/a\"", &[dir.as_str()], 0)
                 .await
                 .map_err(|_| anyhow::anyhow!("a write or a directory's rename through an overlay volume didn't land whole in its upper layer"))?;
@@ -410,8 +415,11 @@ impl Backend for DockerBackend {
         }
         match self.engine.pull(image).await {
             Ok(()) => Ok(()),
-            // The registry says it doesn't exist or isn't ours, or the name isn't one.
-            Err(e) if matches!(status(&e), Some(400 | 401 | 403 | 404)) => Err(Couldnt::spec(About::Image, format!("pulling {image}: {e:#}"))),
+            // The registry says it doesn't exist or isn't ours, or the name isn't one: Docker's
+            // status, or the same refusals the CLI path reads (`docker::image_refused`).
+            Err(e) if matches!(status(&e), Some(400 | 401 | 403 | 404)) || e.downcast_ref::<DockerError>().is_some_and(|d| crate::docker::image_refused(&d.message)) => {
+                Err(Couldnt::spec(About::Image, format!("pulling {image}: {e:#}")))
+            }
             Err(e) => Err(Couldnt::roll(format!("pulling {image}: {e:#}"))),
         }
     }
@@ -454,8 +462,8 @@ impl Backend for DockerBackend {
             let _ = self.engine.remove(&id).await;
             let why = format!("Docker couldn't start it: {e:#}");
             let c = match state {
-                Some(s) if matches!(s.exit_code, 126 | 127) || no_such_user(&s.error) => Couldnt::spec(About::Image, why),
-                _ => Couldnt::roll(why),
+                Some(s) => crate::docker::start_refused(s.exit_code, &s.error, why),
+                None => Couldnt::roll(why),
             };
             return Finished { end: End::Couldnt(c), prepare, run: Duration::ZERO };
         }

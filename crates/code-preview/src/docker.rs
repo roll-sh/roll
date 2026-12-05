@@ -480,11 +480,23 @@ async fn never_started(name: &str) -> anyhow::Result<Option<Couldnt>> {
         return Ok(None);
     }
     let why = format!("Docker couldn't start it: {}", if error.is_empty() { "it never started" } else { &error });
-    // 126 and 127 are Docker's for a command it can't execute: the image has no usable `sh`.
-    Ok(Some(match code {
-        "126" | "127" => Couldnt::spec(About::Image, why),
+    Ok(Some(start_refused(code.parse().unwrap_or(-1), &error, why)))
+}
+
+/// Whose a start Docker refused is, from the container's state after it (both paths: the CLI's
+/// and the pool's Engine API). 126 and 127 are Docker's codes for a command it can't execute:
+/// the image has no usable `sh`. An image whose `USER` (or group) isn't in its `/etc/passwd` gets
+/// Docker's default code (128), so its fixed words tell it apart; only the fixed parts are
+/// compared, the name between them is the image's. Both are the table's `image`; anything else
+/// is roll's.
+pub fn start_refused(exit_code: i64, error: &str, why: String) -> Couldnt {
+    let no_such_user = (error.starts_with("unable to find user ") && error.ends_with(": no matching entries in passwd file"))
+        || (error.starts_with("unable to find group ") && error.ends_with(": no matching entries in group file"));
+    match exit_code {
+        126 | 127 => Couldnt::spec(About::Image, why),
+        _ if no_such_user => Couldnt::spec(About::Image, why),
         _ => Couldnt::roll(why),
-    }))
+    }
 }
 
 /// Containers on this host through the `docker` CLI. A tree is copied in (`docker cp`, never
@@ -671,4 +683,42 @@ pub fn random_suffix() -> String {
     let mut b = [0u8; 10];
     getrandom::fill(&mut b).expect("system randomness");
     b.iter().map(|x| ALPHABET[(*x as usize) % ALPHABET.len()] as char).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::image_refused;
+
+    // Docker 29's own words, as `docker pull` prints them.
+
+    #[test]
+    fn a_repository_that_doesnt_exist_is_refused() {
+        assert!(image_refused("Error response from daemon: pull access denied for nope, repository does not exist or may require 'docker login'\n"));
+    }
+
+    #[test]
+    fn a_tag_that_doesnt_exist_is_refused() {
+        assert!(image_refused("Error response from daemon: failed to resolve reference \"docker.io/library/alpine:3.99\": docker.io/library/alpine:3.99: not found\n"));
+        assert!(image_refused("Error response from daemon: manifest for alpine:3.99 not found: manifest unknown: manifest unknown\n"));
+    }
+
+    #[test]
+    fn a_registry_denying_it_is_refused() {
+        assert!(image_refused("Error response from daemon: error from registry: denied\ndenied\n"));
+        assert!(image_refused("Error response from daemon: error from registry: unauthorized: authentication required\n"));
+    }
+
+    #[test]
+    fn a_name_that_isnt_a_reference_is_refused() {
+        assert!(image_refused("invalid reference format: repository name (library/Bad) must be lowercase\n"));
+    }
+
+    #[test]
+    fn anything_on_the_way_is_not() {
+        assert!(!image_refused("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n"));
+        assert!(!image_refused("Error response from daemon: Get \"https://registry-1.docker.io/v2/\": dial tcp: lookup registry-1.docker.io: i/o timeout\n"));
+        assert!(!image_refused("Error response from daemon: error from registry: internal server error\n"));
+        // An image named for the words still has no space in it.
+        assert!(!image_refused("Error response from daemon: Get \"https://r.example/v2/denied/not-found/manifests/x\": EOF\n"));
+    }
 }

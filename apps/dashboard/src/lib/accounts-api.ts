@@ -288,6 +288,17 @@ export interface SshKey {
   public_key: string;
   created_at: number;
   last_used_at: number | null;
+  /** Added with a signature by its private half. Keys from before that proof existed aren't, and stop signing in on 2027-03-01 unless proved. */
+  verified: boolean;
+}
+
+/** What to sign to add an SSH key (docs/accounts.md, "SSH keys"): `nonce`, in `namespace`, with the key, before `expires_at`. */
+export interface SshKeyChallenge {
+  nonce: string;
+  namespace: string;
+  expires_at: number;
+  /** The `ssh-keygen -Y sign` line that signs it. */
+  command: string;
 }
 
 /** Hardware keys only (docs/accounts.md, "Passkeys"): which authenticator models count. */
@@ -386,7 +397,9 @@ export const accountsApi = {
   removePasskey: (id: string) => call<null>("DELETE", `/me/passkeys/${encodeURIComponent(id)}`),
   sshKeys: () => call<{ ssh_keys: SshKey[] }>("GET", "/me/ssh-keys").then((r) => r.ssh_keys),
   /** Add the line of an `id_….pub` file (sudo mode); `name` defaults to its comment. */
-  addSshKey: (public_key: string, name?: string) => call<SshKey>("POST", "/me/ssh-keys", { public_key, ...(name ? { name } : {}) }),
+  sshKeyChallenge: (public_key: string) => call<SshKeyChallenge>("POST", "/me/ssh-keys/challenge", { public_key }),
+  /** `signature`: the armored `ssh-keygen -Y sign` output over the challenge's nonce. */
+  addSshKey: (public_key: string, signature: string, name?: string) => call<SshKey>("POST", "/me/ssh-keys", { public_key, signature, ...(name ? { name } : {}) }),
   removeSshKey: (id: string) => call<null>("DELETE", `/me/ssh-keys/${encodeURIComponent(id)}`),
   /** Your data as one JSON document (sudo mode): a file to save. */
   exportData: () => call<Record<string, unknown>>("POST", "/me/export"),

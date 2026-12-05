@@ -95,7 +95,7 @@ public final class RollSecrets {
 
     private RollSecrets(Builder b) {
         this.api = b.api.replaceAll("/+$", "");
-        this.http = b.http != null ? b.http : HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+        this.http = noRedirects(b.http != null ? b.http : HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build());
         this.timeout = b.timeout;
         this.retries = b.retries;
         this.cacheTtl = b.cacheTtl;
@@ -187,7 +187,11 @@ public final class RollSecrets {
             return this;
         }
 
-        /** The HTTP client requests go through. */
+        /**
+         * The HTTP client requests go through. One that follows redirects is copied with
+         * {@code Redirect.NEVER} (the caller's own is left as it is): roll never redirects, and a 3xx
+         * is a {@link RollSecretsException} with the code {@code redirect}.
+         */
         public Builder httpClient(HttpClient http) {
             this.http = http;
             return this;
@@ -289,6 +293,32 @@ public final class RollSecrets {
 
     // Requests.
 
+    private static final java.util.Set<Integer> REDIRECTS = java.util.Set.of(301, 302, 303, 307, 308);
+
+    /**
+     * {@code h}, or a copy of it that never follows a redirect, as the Go client's
+     * {@code noRedirects}: a followed 307 or 308 sends the body again wherever it points (a login's
+     * OIDC token, any host).
+     */
+    static HttpClient noRedirects(HttpClient h) {
+        if (h.followRedirects() == HttpClient.Redirect.NEVER) {
+            return h;
+        }
+        HttpClient.Builder c = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).version(h.version());
+        h.connectTimeout().ifPresent(c::connectTimeout);
+        h.cookieHandler().ifPresent(c::cookieHandler);
+        h.proxy().ifPresent(c::proxy);
+        h.authenticator().ifPresent(c::authenticator);
+        h.executor().ifPresent(c::executor);
+        if (h.sslContext() != null) {
+            c.sslContext(h.sslContext());
+        }
+        if (h.sslParameters() != null) {
+            c.sslParameters(h.sslParameters());
+        }
+        return c.build();
+    }
+
     /** What one request answered: its status, its body and its ETag. */
     private record Answer(int status, String body, String etag) { }
 
@@ -346,6 +376,14 @@ public final class RollSecrets {
             throw new RollSecretsException(0, "interrupted", "interrupted");
         } catch (CancellationException e) {
             throw new RollSecretsException(0, "interrupted", "interrupted");
+        }
+        if (REDIRECTS.contains(res.statusCode())) {
+            try {
+                res.body().close();
+            } catch (IOException ignored) {
+                // nothing of a redirect is read
+            }
+            throw new RollSecretsException(res.statusCode(), "redirect", "roll secrets answered " + res.statusCode() + ": a redirect is never followed (the token would go with it), so set the API's URL to where it points");
         }
         String text;
         try (InputStream in = res.body()) {
@@ -900,6 +938,11 @@ public final class RollSecrets {
             body.put("ttl_minutes", (long) ttlMinutes);
         }
         return Lease.of(call("POST", "/v1/secrets/projects/" + seg(projectId()) + "/leases/" + seg(lease) + "/renew", body));
+    }
+
+    /** Ends a dynamic lease now ({@code DELETE …/leases/{id}}): its credential stops working. */
+    public void revoke(String lease) {
+        call("DELETE", "/v1/secrets/projects/" + seg(projectId()) + "/leases/" + seg(lease), null);
     }
 
     // Encryption keys.

@@ -9,8 +9,9 @@ import type { Upstream } from "./mcp-gateway-api";
 import { upstreamsApi } from "./mcp-upstreams";
 import type { Service, TrafficEdge } from "./apps-api";
 import { deployStatus, hostOf, instanceStateLabel, instanceTone, mainEnvironment, PRODUCTION, servicesApi, sourceLabel } from "./apps-services";
-import { codeApi, type Repo } from "./code-api";
-import { hostName } from "./hosts";
+import type { Repo } from "./code-api";
+import { codeShell } from "./code-shell";
+import { hostLabel, hostName } from "./hosts";
 import type { NosqlDb } from "./nosql-api";
 import { DIALECT_LABEL, nosqlDatabasesApi } from "./nosql-databases";
 import type { RedisDb } from "./redis-api";
@@ -265,7 +266,7 @@ export function repo(r: Repo): ResourceView {
     sub: r.full_name,
     state: importing ? "starting" : "online",
     stateLabel: importing ? "Importing" : r.default_branch,
-    meta: r.source === "native" ? r.visibility : hostName(r.source),
+    meta: r.source === "native" ? r.visibility : r.remote ? hostLabel(r.remote) : hostName(r.source),
     // An import's progress, while it runs (open changes are one of the card's figures).
     attached: importing ? `${formatCount(r.import!.commits)}${r.import!.total ? ` of ${formatCount(r.import!.total)}` : ""} commits` : undefined,
     stats: [
@@ -278,7 +279,7 @@ export function repo(r: Repo): ResourceView {
     href: `/dashboard/code/${r.full_name}`,
     facts: [
       ["default branch", r.default_branch],
-      ["source", r.source === "native" ? "roll" : `${hostName(r.source)}, mirrored`],
+      ["source", r.source === "native" ? "roll" : `${r.remote ? hostLabel(r.remote) : hostName(r.source)}, mirrored`],
       ["visibility", r.visibility],
       ["changes", changes],
       ["work items", `${r.stats.open_work} open`],
@@ -435,7 +436,7 @@ export async function loadInventory(): Promise<Inventory> {
     on("search") ? clustersApi.list().then((l) => l.map(search), () => []) : [],
     on("queue") ? qapi.vhosts().then((l) => l.map(vhost), () => []) : [],
     on("tasks") ? call<{ tenants: string[] }>("GET", "/_roll/tenants").then((t) => t.tenants.map(tenant), () => []) : [],
-    on("repo") ? codeApi.repos().then((l) => l.map(repo), () => []) : [],
+    on("repo") ? codeShell.repos().then((l) => l.map(repo), () => []) : [],
     on("service") ? servicesApi.services().then((l) => l.map(service), () => []) : [],
     // Only a project's upstreams are its resources: the deployment's stay the operator's registry.
     upstreamsApi.upstreams().then((l) => l.filter((u) => u.project).map(mcpUpstream), () => []),

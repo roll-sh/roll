@@ -12,12 +12,14 @@ import { MarkLogo } from "./mark-state";
 import { ReauthDialog } from "./reauth-dialog";
 import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-session";
-import { findJumps, jumpTargets } from "@/lib/jump";
+import { findJumps, jumpTargets, type JumpAction } from "@/lib/jump";
+import { showAgents } from "@/lib/agents-surface";
 import { useUnreachableSince } from "@/lib/reach";
 import { useWorkspace } from "@/lib/workspace-store";
 import { ROLL_API } from "@/lib/roll-api";
 import { ConfirmHost } from "./confirm-dialog";
-import { NewProjectHost } from "./workspace/new-project-open";
+import { NewProjectHost, openNewProject } from "./workspace/new-project-open";
+import { signOutHere } from "./workspace/account";
 import { Sidebar } from "./workspace/sidebar";
 
 /**
@@ -191,18 +193,26 @@ function SecondFactorNotice() {
   );
 }
 
-/** ⌘K: go to a page, a project, its secrets or a resource by name (lib/jump.ts), or ask roll. */
+/** ⌘K: go to a page, a project's page or a resource by name, or do one of the shell's actions (lib/jump.ts), or ask roll. */
 function PaletteAsk({ onClose }: { onClose: () => void }) {
   const ws = useWorkspace();
+  const session = useSession();
   const navigate = useNavigate();
   const targets = useMemo(() => jumpTargets(ws.projects, ws.inventory, ws.kinds), [ws.projects, ws.inventory, ws.kinds]);
+  const act: Record<JumpAction, () => void> = {
+    "new-project": openNewProject,
+    "agent-settings": () => showAgents({ kind: "settings", target: "owner" }),
+    "sign-out": () => void signOutHere(session.status === "signed_in").then(() => navigate({ href: "/signin" })),
+  };
   return (
     <AskPanel
       autoFocus
       jumps={(q) => findJumps(targets, q)}
-      onJump={(href) => {
+      onEscape={onClose}
+      onJump={(j) => {
         onClose();
-        void navigate({ href });
+        if ("href" in j) void navigate({ href: j.href });
+        else act[j.action]();
       }}
     />
   );

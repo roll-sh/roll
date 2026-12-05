@@ -74,6 +74,9 @@ impl Secrets {
     pub fn caller(&self, parts: &axum::http::request::Parts) -> Result<Caller> {
         let mut caller = self.caller_of(roll_auth::Operator::on(&parts.extensions), parts.extensions.get::<roll_auth::SignedIn>(), roll_auth::Grant::on(&parts.extensions))?;
         caller.ip = self.client_ip(parts);
+        if parts.extensions.get::<crate::access::ThroughMcp>().is_some() {
+            caller = caller.through_mcp();
+        }
         // Only with a grant: the gate sets it beside the grant whose request an approval let through.
         if roll_auth::Grant::on(&parts.extensions).is_some() {
             caller.approval = roll_auth::Approved::on(&parts.extensions).map(crate::access::approval);

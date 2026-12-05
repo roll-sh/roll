@@ -10,7 +10,11 @@ export type ClientOptions = {
   token: string;
   /** The project's id (`prj_…`). A scoped token knows its own project, so it may be left out. */
   project?: string;
-  /** For tests and other runtimes; the global `fetch` by default. */
+  /**
+   * For tests and other runtimes; the global `fetch` by default. Every call to roll goes through it
+   * with `redirect: "manual"`, whatever it would do: roll never redirects, and a 3xx is a
+   * `SecretsError` (code `redirect`).
+   */
   fetch?: typeof fetch;
   /**
    * Keep `values()` answers this long (ms) and answer from memory meanwhile; after that, ask
@@ -97,6 +101,23 @@ function unanswered(e: unknown, signal?: AbortSignal | null): unknown {
 
 const RETRY_MS = 250;
 
+const REDIRECTS = new Set([301, 302, 303, 307, 308]);
+
+/**
+ * `f` never following a redirect, as the Go client's `noRedirects`: a followed 307 or 308 sends the
+ * body again wherever it points (a login's OIDC token, any host). A 3xx (a browser's opaque
+ * redirect too) is a `SecretsError` naming the status, nothing of its body.
+ */
+function noRedirects(f: typeof fetch): typeof fetch {
+  return (async (url: string | URL | Request, init?: RequestInit) => {
+    const res = await f(url, { ...init, redirect: "manual" });
+    if (res.type !== "opaqueredirect" && !REDIRECTS.has(res.status)) return res;
+    await res.body?.cancel().catch(() => {});
+    const status = res.type === "opaqueredirect" ? "a redirect" : `${res.status} ${res.statusText}`.trim();
+    throw new SecretsError(`roll secrets answered ${status}: a redirect is never followed (the token would go with it), so set the API's URL to where it points`, res.status, "redirect");
+  }) as typeof fetch;
+}
+
 /** `doFetch` with a read tried again `retries` times when roll didn't answer or answered 5xx (`ClientOptions.retries`). */
 async function fetchRetrying(doFetch: typeof fetch, retries: number, url: string, init: RequestInit): Promise<Response> {
   const read = (init.method ?? "GET") === "GET";
@@ -106,7 +127,7 @@ async function fetchRetrying(doFetch: typeof fetch, retries: number, url: string
       res = await doFetch(url, init);
     } catch (e) {
       const err = unanswered(e, init.signal);
-      if (!read || n >= retries || !(err instanceof SecretsError)) throw err;
+      if (!read || n >= retries || !(err instanceof SecretsError) || err.status !== 0 || err.code === "redirect") throw err;
       await new Promise((r) => setTimeout(r, RETRY_MS * 2 ** n * (0.5 + Math.random())));
       continue;
     }
@@ -116,6 +137,19 @@ async function fetchRetrying(doFetch: typeof fetch, retries: number, url: string
       continue;
     }
     return res;
+  }
+}
+
+/**
+ * A success's body, parsed. One that doesn't parse (a proxy's page, a body cut short) is a
+ * `SecretsError` that holds none of it: `JSON.parse`'s `SyntaxError` can quote the text, so it's
+ * neither the message nor the `cause`.
+ */
+function parseAnswer(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new SecretsError("the answer isn't JSON", 0, "invalid");
   }
 }
 
@@ -190,7 +224,7 @@ function relogin(base: string, identity: string, source: TokenSource, doFetch: t
     });
     const text = await res.text();
     if (!res.ok) throw failure(res, text);
-    const a = JSON.parse(text) as { token?: string; project?: string | null; expires_at?: number | null };
+    const a = parseAnswer(text) as { token?: string; project?: string | null; expires_at?: number | null };
     if (!a.token) throw new SecretsError("the login answered no token", 502);
     [token, issued, expires, project] = [a.token, Date.now(), a.expires_at ?? 0, a.project ?? null];
     return token;
@@ -228,7 +262,7 @@ function relogin(base: string, identity: string, source: TokenSource, doFetch: t
  */
 export async function loginWithIdentity(options: LoginOptions): Promise<SecretsClient> {
   const { identity, tokenSource, ...rest } = options;
-  const login = relogin(checkedApi(options.api, options.insecureHttp).replace(/\/+$/, ""), identity, tokenSource, options.fetch ?? fetch);
+  const login = relogin(checkedApi(options.api, options.insecureHttp).replace(/\/+$/, ""), identity, tokenSource, noRedirects(options.fetch ?? fetch));
   await login.renew();
   return makeClient({ ...rest, token: "", project: options.project ?? login.project() ?? undefined }, login);
 }
@@ -301,7 +335,7 @@ type Held = { last: { values: Values; digest: string; basis?: string; stamps: Re
 
 function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) {
   const base = checkedApi(options.api, options.insecureHttp).replace(/\/+$/, "");
-  const rawFetch = options.fetch ?? fetch;
+  const rawFetch = noRedirects(options.fetch ?? fetch);
   const retries = Math.max(0, options.retries ?? 2);
   const doFetch = ((url: string, init: RequestInit) => fetchRetrying(rawFetch, retries, url, init)) as typeof fetch;
   let project: Promise<string> | null = options.project ? Promise.resolve(options.project) : null;
@@ -328,7 +362,7 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
     );
     const text = await res.text();
     if (!res.ok) throw failure(res, text);
-    return raw ? text : text ? JSON.parse(text) : null;
+    return raw ? text : text ? parseAnswer(text) : null;
   }
 
   /** The project: as given, or the scoped token's own (`GET /v1/secrets/whoami`). */
@@ -388,7 +422,7 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
     }
     const text = await res.text();
     if (!res.ok) throw failure(res, text);
-    const v = JSON.parse(text) as Values;
+    const v = parseAnswer(text) as Values;
     const etag = res.headers.get("etag")?.replace(/^W\//, "").replace(/"/g, "") ?? null;
     // Never kept: dynamic credentials (they end with their lease; with `dynamic=false` there are
     // none, only their names) or a key that didn't resolve (the digest may not move when the link
@@ -535,6 +569,11 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
     return (await call("POST", `/v1/secrets/projects/${enc(await projectId())}/leases/${enc(lease)}/renew`, ttlMinutes ? { ttl_minutes: ttlMinutes } : {})) as Lease;
   }
 
+  /** Ends a dynamic lease now (`DELETE …/leases/{id}`): its credential stops working. */
+  async function revoke(lease: string): Promise<void> {
+    await call("DELETE", `/v1/secrets/projects/${enc(await projectId())}/leases/${enc(lease)}`);
+  }
+
   /**
    * Calls `onChange` with the values now, then follows the digest and calls it again whenever they
    * change, renewing the dynamic leases of the latest values every 10 minutes meanwhile (as
@@ -663,7 +702,7 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
     return redacted({ ...rest, values });
   }
 
-  return { values, export: exportValues, secret, storedValue, set, delete: del, resolve, resolveSealed, digest, totp, renew, watch, open, transit, project: projectId };
+  return { values, export: exportValues, secret, storedValue, set, delete: del, resolve, resolveSealed, digest, totp, renew, revoke, watch, open, transit, project: projectId };
 }
 
 export type SecretsClient = ReturnType<typeof createClient>;

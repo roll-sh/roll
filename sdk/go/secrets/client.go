@@ -42,7 +42,8 @@ type Client struct {
 	// Project is the project's id (prj_…). A token with a rule on one project knows it, so it may
 	// be left empty.
 	Project string
-	// HTTP is the client requests go through; http.DefaultClient when nil.
+	// HTTP is the client requests go through (default: one with a 60 s timeout). A redirect is
+	// never followed, whatever its CheckRedirect says: the 3xx is answered as an *Error.
 	HTTP *http.Client
 	// CacheTTL keeps Values answers this long and answers from memory meanwhile; after that it asks
 	// again with the answer's digest and every key's stamp (`…/values/delta`): an unchanged folder
@@ -234,10 +235,7 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 	if !c.InsecureHTTP && PlainHTTPElsewhere(c.API) && !insecureFromEnv() {
 		return nil, &Error{Status: 400, Code: "config", Message: c.API + " is plain http:// to another machine: the token would cross the network in the clear. Use https://, or InsecureHTTP (ROLL_INSECURE_HTTP=1) on a network you trust"}
 	}
-	h := c.HTTP
-	if h == nil {
-		h = http.DefaultClient
-	}
+	h := noRedirects(c.HTTP)
 	tries := c.Retries
 	if tries == 0 {
 		tries = 2
@@ -264,6 +262,21 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 			return nil, req.Context().Err()
 		}
 	}
+}
+
+// defaultHTTP is what a Client without HTTP sends through.
+var defaultHTTP = &http.Client{Timeout: 60 * time.Second}
+
+// noRedirects is h (nil: defaultHTTP) never following a redirect. A followed 307 or 308 sends the
+// body again wherever it points (a login's OIDC token, any host), and Go keeps the Authorization
+// header on a redirect to the same host.
+func noRedirects(h *http.Client) *http.Client {
+	if h == nil {
+		h = defaultHTTP
+	}
+	own := *h
+	own.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &own
 }
 
 // New is a client for api with token.
@@ -335,7 +348,16 @@ func (c *Client) send(ctx context.Context, token, method, path string, body, out
 		*text = string(data)
 		return nil
 	}
-	return json.Unmarshal(data, out)
+	if json.Unmarshal(data, out) != nil {
+		return notJSON()
+	}
+	return nil
+}
+
+// notJSON is a success whose body doesn't parse (a proxy's page, a body cut short). The parser's
+// error can quote the body (a byte of it, a number), so it's dropped, never wrapped.
+func notJSON() *Error {
+	return &Error{Code: "invalid", Message: "the answer isn't JSON"}
 }
 
 // failure is an answer that isn't a success as an *Error: roll's message and code, or the status.
@@ -347,6 +369,10 @@ func failure(res *http.Response, data []byte) *Error {
 	_ = json.Unmarshal(data, &e)
 	if e.Error == "" {
 		e.Error = res.Status
+	}
+	switch res.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		e.Code, e.Error = "redirect", "roll secrets answered "+res.Status+": a redirect is never followed (the token would go with it), so set the API's URL to where it points"
 	}
 	out := &Error{Status: res.StatusCode, Code: e.Code, Message: e.Error}
 	if res.StatusCode == http.StatusTooManyRequests {
@@ -935,8 +961,8 @@ func (c *Client) revalidate(ctx context.Context, token, path string, hit cached,
 		return nil, failure(res, data)
 	}
 	var v Values
-	if err := json.Unmarshal(data, &v); err != nil {
-		return nil, err
+	if json.Unmarshal(data, &v) != nil {
+		return nil, notJSON()
 	}
 	etag := strings.Trim(strings.TrimPrefix(res.Header.Get("ETag"), "W/"), `"`)
 	if v.Digest == "" {
@@ -1039,6 +1065,16 @@ func (c *Client) Renew(ctx context.Context, lease string, ttlMinutes int) (*Leas
 	}
 	var l Lease
 	return &l, c.call(ctx, http.MethodPost, "/v1/secrets/projects/"+url.PathEscape(p)+"/leases/"+url.PathEscape(lease)+"/renew", body, &l)
+}
+
+// Revoke ends a dynamic lease now (`DELETE …/leases/{id}`): its credential stops working, for a
+// consumer that's done with it before its TTL.
+func (c *Client) Revoke(ctx context.Context, lease string) error {
+	p, err := c.ProjectID(ctx)
+	if err != nil {
+		return err
+	}
+	return c.call(ctx, http.MethodDelete, "/v1/secrets/projects/"+url.PathEscape(p)+"/leases/"+url.PathEscape(lease), nil, nil)
 }
 
 // Watch is what Client.Watch follows and how often.

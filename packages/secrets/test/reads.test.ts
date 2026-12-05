@@ -101,3 +101,41 @@ test("no answer is a SecretsError (status 0, io); a read is tried again on 5xx, 
   await assert.rejects(client.totp("staging", "FAKE"), (e: unknown) => e instanceof SecretsError && e.status === 404);
   assert.equal(seen.length - before, 1, "a 4xx isn't tried again");
 });
+
+test("a 200 that isn't JSON is a SecretsError holding none of the body, read fresh or through the cache", async () => {
+  // V8's SyntaxError quotes the start of a body like this one.
+  const page = (async () => new Response("fake-s3cr3t page from a proxy", { status: 200 })) as typeof globalThis.fetch;
+  for (const cacheTtlMs of [0, 60_000]) {
+    const err = await createClient({ api: "http://127.0.0.1", token: "rlt_fake", project: "prj_a", fetch: page, cacheTtlMs }).values("staging").catch((e: unknown) => e);
+    assert.ok(err instanceof SecretsError && err.status === 0 && err.code === "invalid" && err.cause === undefined, String(err));
+    assert.ok(!`${err.message} ${err.stack} ${JSON.stringify(err)}`.includes("s3cr3t"), "never the body");
+  }
+});
+
+test("a login answered 307 is a SecretsError, and where it points gets nothing", async () => {
+  const { createServer } = await import("node:http");
+  const listen = (handler: Parameters<typeof createServer>[1]) =>
+    new Promise<{ url: string; close: () => void }>((ok) => {
+      const s = createServer(handler).listen(0, "127.0.0.1", () => {
+        const { port } = s.address() as { port: number };
+        ok({ url: `http://127.0.0.1:${port}`, close: () => s.close() });
+      });
+    });
+  let reached = 0;
+  const elsewhere = await listen((_req, res) => {
+    reached++;
+    res.end("{}");
+  });
+  const api = await listen((_req, res) => {
+    res.writeHead(307, { location: `${elsewhere.url}/v1/secrets/login` }).end("fake-s3cr3t body");
+  });
+  try {
+    const err = await loginWithIdentity({ api: api.url, identity: "idn_fake", tokenSource: () => "fake-oidc" }).catch((e: unknown) => e);
+    assert.ok(err instanceof SecretsError && err.status === 307 && err.code === "redirect" && /never followed/.test(err.message), String(err));
+    assert.ok(!err.message.includes("s3cr3t"), "never the body");
+    assert.equal(reached, 0, "the OIDC token goes nowhere else");
+  } finally {
+    api.close();
+    elsewhere.close();
+  }
+});

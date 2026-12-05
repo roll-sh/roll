@@ -19,7 +19,9 @@ import (
 // client's to keep (CacheTTL, then a delta read: only what changed since, `…/values/delta`, and
 // an unchanged folder decrypts nothing; a full read against an older rolld); a folder holding
 // dynamic credentials, which the client never keeps, is kept here until a while before its first
-// lease ends, and never past the TTL.
+// lease ends, and never past the TTL. One read per folder is in flight at a time: concurrent
+// requests for a folder share its answer, so a dynamic folder issues one credential, not one per
+// request (the DB_USER and DB_PASSWORD asked for together belong to the same one).
 type store struct {
 	connect func(context.Context) (*secrets.Client, error)
 	ttl     time.Duration
@@ -30,9 +32,26 @@ type store struct {
 	connMu sync.Mutex
 	client *secrets.Client
 
-	mu  sync.Mutex
-	dyn map[folder]keptDynamic
+	mu    sync.Mutex
+	dyn   map[folder]keptDynamic
+	calls map[folder]*call
+	// leases are the dynamic leases issued to this sandbox, revoked at SHUTDOWN: each one's end
+	// once a renewal said it (zero until then), and when it was issued.
+	leases map[string]heldLease
 }
+
+// call is a read of a folder in flight; done closes once v and err are set.
+type call struct {
+	done chan struct{}
+	v    *secrets.Values
+	err  error
+}
+
+type heldLease struct{ issued, ends time.Time }
+
+// maxLeases bounds the leases remembered for SHUTDOWN: past it, the one issued longest ago is
+// forgotten (it ends at its TTL as before).
+const maxLeases = 1024
 
 type keptDynamic struct {
 	values *secrets.Values
@@ -40,7 +59,7 @@ type keptDynamic struct {
 }
 
 func newStore(cfg config, connect func(context.Context) (*secrets.Client, error), now func() time.Time) *store {
-	return &store{connect: connect, ttl: cfg.ttl, size: cfg.size, now: now, http: &http.Client{Timeout: 10 * time.Second}, dyn: map[folder]keptDynamic{}}
+	return &store{connect: connect, ttl: cfg.ttl, size: cfg.size, now: now, http: &http.Client{Timeout: 10 * time.Second}, dyn: map[folder]keptDynamic{}, calls: map[folder]*call{}, leases: map[string]heldLease{}}
 }
 
 // logIn is the client, logged in on first use (and again after a failure: roll or the identity
@@ -60,7 +79,8 @@ func (s *store) logIn(ctx context.Context) (*secrets.Client, error) {
 	return c, nil
 }
 
-// values are f's values, from memory when they may be.
+// values are f's values, from memory when they may be, or the answer of a read of f already in
+// flight.
 func (s *store) values(ctx context.Context, f folder) (*secrets.Values, error) {
 	s.mu.Lock()
 	k, ok := s.dyn[f]
@@ -69,7 +89,28 @@ func (s *store) values(ctx context.Context, f folder) (*secrets.Values, error) {
 		return k.values, nil
 	}
 	delete(s.dyn, f)
+	if c, ok := s.calls[f]; ok {
+		s.mu.Unlock()
+		select {
+		case <-c.done:
+			return c.v, c.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	c := &call{done: make(chan struct{})}
+	s.calls[f] = c
 	s.mu.Unlock()
+	c.v, c.err = s.read(ctx, f)
+	s.mu.Lock()
+	delete(s.calls, f)
+	s.mu.Unlock()
+	close(c.done)
+	return c.v, c.err
+}
+
+// read asks roll for f's values, remembering the leases they hold and keeping a dynamic folder.
+func (s *store) read(ctx context.Context, f folder) (*secrets.Values, error) {
 	c, err := s.logIn(ctx)
 	if err != nil {
 		return nil, err
@@ -78,10 +119,80 @@ func (s *store) values(ctx context.Context, f folder) (*secrets.Values, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.hold(v.Leases)
 	if len(v.Dynamic) > 0 && len(v.Problems) == 0 {
 		s.keepDynamic(ctx, c, f, v)
 	}
 	return v, nil
+}
+
+// hold remembers leases for SHUTDOWN, forgetting those a renewal said have ended.
+func (s *store) hold(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	for id, l := range s.leases {
+		if !l.ends.IsZero() && !now.Before(l.ends) {
+			delete(s.leases, id)
+		}
+	}
+	for _, id := range ids {
+		if _, ok := s.leases[id]; ok {
+			continue
+		}
+		if len(s.leases) >= maxLeases {
+			var oldest string
+			for g, l := range s.leases {
+				if oldest == "" || l.issued.Before(s.leases[oldest].issued) {
+					oldest = g
+				}
+			}
+			delete(s.leases, oldest)
+		}
+		s.leases[id] = heldLease{issued: now}
+	}
+}
+
+// revokeAll ends every lease issued to this sandbox (SHUTDOWN: the function is done with them),
+// a few at a time until ctx ends: best effort, each logged by its id only.
+func (s *store) revokeAll(ctx context.Context) {
+	s.mu.Lock()
+	ids := make([]string, 0, len(s.leases))
+	for id := range s.leases {
+		ids = append(ids, id)
+	}
+	s.leases = map[string]heldLease{}
+	s.mu.Unlock()
+	s.connMu.Lock()
+	c := s.client
+	s.connMu.Unlock()
+	if c == nil || len(ids) == 0 {
+		return
+	}
+	slots := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for i, id := range ids {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			log.Printf("shutdown: out of time, %d leases left to end at their TTL", len(ids)-i)
+			wg.Wait()
+			return
+		}
+		wg.Add(1)
+		go func() {
+			defer func() { <-slots; wg.Done() }()
+			if err := c.Revoke(ctx, id); err != nil {
+				log.Printf("shutdown: revoking lease %s: %v", id, err)
+				return
+			}
+			log.Printf("shutdown: revoked lease %s", id)
+		}()
+	}
+	wg.Wait()
 }
 
 // keepDynamic keeps a folder with dynamic credentials until a fifth of its first lease's life (at
@@ -100,9 +211,16 @@ func (s *store) keepDynamic(ctx context.Context, c *secrets.Client, f folder, v 
 			log.Printf("%s: not kept: renewing lease %s: %v", f, id, err)
 			return
 		}
-		if e := time.UnixMilli(l.ExpiresAt); ends.IsZero() || e.Before(ends) {
+		e := time.UnixMilli(l.ExpiresAt)
+		if ends.IsZero() || e.Before(ends) {
 			ends = e
 		}
+		s.mu.Lock()
+		if h, ok := s.leases[id]; ok {
+			h.ends = e
+			s.leases[id] = h
+		}
+		s.mu.Unlock()
 	}
 	margin := max(ends.Sub(now)/5, time.Minute)
 	until := ends.Add(-margin)

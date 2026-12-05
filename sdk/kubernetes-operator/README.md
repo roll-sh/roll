@@ -54,6 +54,19 @@ spec:
   So whoever may create a RollSecret in a namespace reaches only what that namespace's
   identities allow, never the operator's own identity or another team's (as Vault Secrets
   Operator's per-namespace auth and External Secrets' namespaced stores do).
+- **A service account opts in.** The operator may request a token for any service account, so it
+  logs in as one only when the service account's `roll.sh/rollsecrets` annotation names the
+  RollSecret (names, comma-separated), or is `*`:
+  ```
+  kubectl annotate serviceaccount -n apps app roll.sh/rollsecrets=web
+  ```
+  Only whoever may edit the service account can grant it, as only a workload's owner can opt it in
+  to restarts. So `create rollsecrets` in a namespace means "may act, through roll, as the service
+  accounts there that opted in", never as all of them. The annotation is read on every pass:
+  taking it away stops the RollSecret on the next one. A RollSecret whose service account hasn't
+  opted in stops syncing and its Secret keeps what it had: its `Ready` condition is `False` with
+  reason `ServiceAccountNotOptedIn`, `status.error` names the annotation to add, and a Warning event
+  says the same (`kubectl describe rollsecret`).
 
 Install with Helm:
 
@@ -75,5 +88,20 @@ since the operator's token would cross the cluster network in the clear: set `ro
 `https://`, and loopback, need nothing.
 
 Outside a cluster: `KUBE_API`, `KUBE_TOKEN` and `KUBE_CA_FILE` (the cluster's CA).
+
+## Upgrading to service accounts that opt in
+
+Before this release a RollSecret could log in as any service account of its namespace. After it,
+a RollSecret with `spec.serviceAccountName` stops syncing until that service account opts in
+(above); nothing is deleted, and each one says so in its status and an event. Before upgrading:
+
+1. List the RollSecrets that name a service account:
+   `kubectl get rollsecrets -A -o jsonpath='{range .items[?(@.spec.serviceAccountName)]}{.metadata.namespace} {.spec.serviceAccountName} {.metadata.name}{"\n"}{end}'`.
+2. Annotate each service account with the RollSecrets that should use it:
+   `kubectl annotate serviceaccount -n <namespace> <service account> roll.sh/rollsecrets=<name>,<name>`.
+3. Apply the CRD (`kubectl apply -f chart/crds/rollsecrets.yaml`: Helm doesn't upgrade CRDs) for
+   `status.conditions` and the `Ready` column, and the new ClusterRole (`get serviceaccounts`,
+   `create events`; Helm does that, or `deploy/operator.yaml`). With the old CRD the condition is
+   dropped, and `status.error` and the event still say it.
 
 Tests: `go test ./...` (a fake Kubernetes API and a fake rolld).
