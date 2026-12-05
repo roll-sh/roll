@@ -13898,6 +13898,15 @@ impl Builder<'_, '_> {
                     sa.add_qual(label, removed, text.clone(), Some(Removed::Diff(input_key)));
                     sa.key = Some(key);
                 }
+                // (And a grouping's other forms, `ExNode::alt`: a LIMIT above may take one.)
+                if having {
+                    let mut other = c.node.alt.as_deref_mut();
+                    while let Some(a) = other {
+                        a.add_qual(label, removed, text.clone(), Some(Removed::Diff(input_key)));
+                        a.key = Some(key);
+                        other = a.alt.as_deref_mut();
+                    }
+                }
                 c.node
                     .add_qual(label, removed, text, Some(Removed::Diff(input_key)));
                 c.node.key = Some(key);
@@ -13925,6 +13934,14 @@ impl Builder<'_, '_> {
                 if let Some(sa) = &mut c.node.safe_alt {
                     sa.total_cost += sa.rows * qc;
                     sa.rows = costs::clamp_rows(sa.rows * sel);
+                }
+                if having {
+                    let mut other = c.node.alt.as_deref_mut();
+                    while let Some(a) = other {
+                        a.total_cost += a.rows * qc;
+                        a.rows = costs::clamp_rows(a.rows * sel);
+                        other = a.alt.as_deref_mut();
+                    }
                 }
                 // (A relation's distinct counts are no more than its rows.)
                 if scan_like {
@@ -15589,6 +15606,14 @@ impl Builder<'_, '_> {
         // Or partly in parallel workers (its partial forms count as it).
         if n.key.is_none() {
             n.key = my_key;
+        }
+        // (Its other forms are the same plan node: a LIMIT that takes one shows its counts.)
+        let mut other = n.alt.as_deref_mut();
+        while let Some(a) = other {
+            if a.key.is_none() {
+                a.key = my_key;
+            }
+            other = a.alt.as_deref_mut();
         }
         if sets.is_none()
             && let Some(pi) = part_in
@@ -20333,6 +20358,8 @@ pub struct PlanEstimate {
     /// The top node has other paths beside it (`ExNode::alt`: a grouping's sorted form, a
     /// relation's paths in other orders).
     pub has_alt: bool,
+    /// A Unique on top: the columns its input comes sorted on (`ExNode::unique_keys`).
+    pub unique_keys: Option<Vec<usize>>,
 }
 
 /// cost_subplan for the sub-selects in `exprs`: (startup, per evaluation). A hashed one
@@ -21591,7 +21618,29 @@ fn estimate_in(plan: &Arc<Plan>, ctx: &ExecCtx, sublevel: bool, parallel: bool) 
         b.outer_depth = vec![usize::MAX; 16];
     }
     let n = b.level(plan);
-    let width_of = super::binder::plan_width(plan);
+    plan_estimate(n, super::binder::plan_width(plan))
+}
+
+/// The grouping or DISTINCT right under the LIMIT `limit` (a plan node; through projections
+/// and the grouping's HAVING) as the LIMIT's plan has it: its cheapest-to-start form
+/// (`ExNode::alt`) when the LIMIT's fraction of it costs less than its cheapest form's. None:
+/// none shown there.
+pub fn grouping_under_limit(limit: &Arc<Plan>, ctx: &ExecCtx) -> Option<PlanEstimate> {
+    let o = estimate_options();
+    let mut b = estimate_builder(limit, ctx, &o);
+    let mut n = b.level(limit);
+    if n.node_type != "Limit" || n.children.is_empty() {
+        return None;
+    }
+    let child = n.children.swap_remove(0);
+    matches!(child.node_type, "Aggregate" | "Group" | "Unique").then(|| {
+        let w = child.cols.len();
+        plan_estimate(child, w)
+    })
+}
+
+/// `PlanEstimate` of the EXPLAIN node `n`, of `width_of` columns.
+fn plan_estimate(n: ExNode, width_of: usize) -> PlanEstimate {
     let cols = if n.cols.len() == width_of {
         n.cols
             .iter()
@@ -21631,6 +21680,7 @@ fn estimate_in(plan: &Arc<Plan>, ctx: &ExecCtx, sublevel: bool, parallel: bool) 
             .unwrap_or(0),
         disabled: parallel::disabled_nodes(&n),
         has_alt: n.alt.is_some(),
+        unique_keys: n.unique_keys.clone(),
         cols,
     }
 }

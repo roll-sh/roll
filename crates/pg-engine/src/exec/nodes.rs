@@ -707,6 +707,18 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             with_ties,
         } => Box::new(LimitNode {
             input: {
+                // (A grouping right below runs in the form the LIMIT's plan has of it.)
+                {
+                    let mut q = input;
+                    while let Plan::Project { input: i, .. } | Plan::Filter { input: i, .. } = &**q {
+                        q = i;
+                    }
+                    match &**q {
+                        Plan::Agg { sets: None, .. } => super::pghash::note_limit_grouping(plan, q, ctx),
+                        Plan::Distinct { on: None, .. } => super::pghash::note_limit_distinct(plan, q, ctx),
+                        _ => {}
+                    }
+                }
                 // ExecSetTupleBound: a sort right below needs only LIMIT + OFFSET rows; a
                 // scan right below is read for them (its choice of workers).
                 ctx.sort_bound.set(tuple_bound(input, limit, offset, with_ties, ctx));
@@ -5213,7 +5225,15 @@ impl UniqueNode {
         if types.is_empty() || types.iter().any(|t| *t == crate::types::DataType::Unknown || !equal_is_identical(t)) {
             return Ok(None);
         }
-        let Some(cols) = crate::sql::explain::distinct_order(plan, ctx) else { return Ok(None) };
+        // (Right under a LIMIT whose plan has it so: `pghash::note_limit_distinct`.)
+        let noted = ctx.agg_estimates.borrow().get(&(Arc::as_ptr(plan) as usize)).cloned();
+        let cols = match noted.as_ref().and_then(|e| e.sorted.as_ref()) {
+            Some(s) => s.iter().map(|k| k.0).collect(),
+            None => match crate::sql::explain::distinct_order(plan, ctx) {
+                Some(cols) => cols,
+                None => return Ok(None),
+            },
+        };
         let mut covered = vec![false; types.len()];
         for &c in &cols {
             if let Some(x) = covered.get_mut(c) {
@@ -5232,11 +5252,17 @@ impl UniqueNode {
             .iter()
             .map(|t| matches!(t, crate::types::DataType::Bpchar(_)).then_some(super::agg::KeyNorm::Bpchar(None)))
             .collect();
-        let e = crate::sql::explain::estimate(plan, ctx);
-        let below = match e.input_type {
-            "Sort" => Some(0),
-            "Incremental Sort" => Some(e.input_presorted),
-            _ => None,
+        let below = match &noted {
+            Some(e) if e.incr > 0 => Some(e.incr),
+            Some(e) => e.presort.as_ref().map(|_| 0),
+            None => {
+                let e = crate::sql::explain::estimate(plan, ctx);
+                match e.input_type {
+                    "Sort" => Some(0),
+                    "Incremental Sort" => Some(e.input_presorted),
+                    _ => None,
+                }
+            }
         };
         let counted = ctx.instrumented().then(|| shown_key(input));
         Ok(Some(Box::new(UniqueNode { input: Some(open(input, ctx)?), keys, types, norms, sorted: None, prev: None, below, counted })))
