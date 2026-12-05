@@ -129,7 +129,7 @@ pub struct NodeConfig {
     /// disks, so clusters report synthetic figures.
     pub host_metrics: bool,
     /// Requests running at once on the node, granted fairly across clusters (0: twice the
-    /// cores; `usize::MAX`: no node-wide cap).
+    /// cores; `usize::MAX`: no node-wide cap). Writes have as many slots of their own.
     pub max_running: usize,
     /// Lease time to live, with [`Node::set_leases`].
     pub lease_ttl: Duration,
@@ -470,6 +470,9 @@ pub struct Node {
     /// holds or waits for them ([`Transition`] removes the last one).
     transitions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     fair: Option<Arc<FairScheduler>>,
+    /// Writes' own running slots (`_bulk`, index, update, delete: Elasticsearch's `write`
+    /// pool), so a node busy indexing never makes searches or anything else wait for a slot.
+    fair_write: Option<Arc<FairScheduler>>,
     leases: OnceLock<Arc<dyn Leases>>,
     /// Spec updates that arrived while their cluster was loading ([`Node::update_spec`]).
     pending_specs: Mutex<HashMap<String, ClusterSpec>>,
@@ -916,11 +919,13 @@ impl Lease {
                 p.map_err(|_| Rejected { error: EsError::internal("cluster closed"), dialect: self.dialect })?
             }
         };
-        if let Some(pool) = search_es::thread_pool::pool_for(&loaded.cluster, &req.method, &req.uri) {
+        let pool = search_es::thread_pool::pool_for(&loaded.cluster, &req.method, &req.uri);
+        if let Some(pool) = pool {
             let admitted = pool.admit().await;
             *self.admitted.lock() = Some(admitted);
         }
-        if let Some(f) = &self.node.fair {
+        let writes = pool.is_some_and(|p| p.name == search_es::thread_pool::PoolName::Write);
+        if let Some(f) = if writes { &self.node.fair_write } else { &self.node.fair } {
             let p = f.acquire(&loaded.name).await;
             *self.fair.lock() = Some(p);
         }
@@ -1316,6 +1321,7 @@ impl Node {
             catalog,
             stores,
             fair: (running != usize::MAX).then(|| FairScheduler::new(running)),
+            fair_write: (running != usize::MAX).then(|| FairScheduler::new(running)),
             cfg,
             hooks,
             clusters: parking_lot::RwLock::new(HashMap::new()),
@@ -1358,6 +1364,11 @@ impl Node {
     /// The node-wide fair scheduler, if any.
     pub fn scheduler(&self) -> Option<&Arc<FairScheduler>> {
         self.fair.as_ref()
+    }
+
+    /// The node-wide fair scheduler of writes, if any.
+    pub fn write_scheduler(&self) -> Option<&Arc<FairScheduler>> {
+        self.fair_write.as_ref()
     }
 
     fn now_ms(&self) -> u64 {

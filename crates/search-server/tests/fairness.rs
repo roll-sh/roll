@@ -1,6 +1,7 @@
 //! A noisy tenant can't starve a quiet one: requests run in node-wide slots granted
 //! round-robin across clusters, and each tenant's own budgets (in flight, rate, bytes) turn its
-//! excess away with 429.
+//! excess away with 429. Writes run in slots of their own, so bulk work never holds the slots
+//! searches run in, the noisy tenant's own included.
 
 // Spawned tasks hold the node's request futures, which hold reqwest's HTTP/2 client state (h2,
 // on in builds with crates that enable it); their `Send` proof nests past the default 128.
@@ -56,8 +57,8 @@ async fn a_quiet_tenant_is_served_while_a_noisy_one_saturates_the_node() {
     }
     // Let the flood build its queue.
     tokio::time::sleep(alone * 4 + Duration::from_millis(50)).await;
-    // Its requests queue for its write pool (holding no running slot) or for a running slot.
-    let sched = t.node.scheduler().unwrap();
+    // Its requests queue for its write pool (holding no running slot) or for a write slot.
+    let sched = t.node.write_scheduler().unwrap();
     let pool = send(t.addr, "GET", "/_cat/thread_pool/write?h=queue", &[("Authorization", &noisy)], b"").await;
     let pool_queue: usize = pool.text().trim().parse().unwrap_or(0);
     assert!(sched.waiting() + pool_queue > 4, "the noisy tenant queues ({} waiting for a slot, {pool_queue} for its pool)", sched.waiting());
@@ -68,12 +69,20 @@ async fn a_quiet_tenant_is_served_while_a_noisy_one_saturates_the_node() {
         assert_eq!(r.status, 200);
         worst = worst.max(s.elapsed());
     }
+    // The noisy tenant's own searches don't queue behind its bulks either.
+    for _ in 0..10 {
+        let s = Instant::now();
+        let r = send(t.addr, "POST", "/n/_search?size=1", &[("Authorization", &noisy), ("Content-Type", "application/json")], b"{\"query\":{\"match\":{\"title\":\"words\"}}}").await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        worst = worst.max(s.elapsed());
+    }
     stop.store(true, Ordering::Relaxed);
     for f in flood {
         f.await.unwrap();
     }
     assert!(done.load(Ordering::Relaxed) > 0);
-    // A quiet request waits for at most about one running heavy request, not the whole queue.
+    // A quiet request or a search waits for at most about one running heavy request, not the
+    // whole queue.
     let bound = alone * 3 + Duration::from_millis(200);
     assert!(worst < bound, "quiet tenant waited {worst:?} (one heavy request alone: {alone:?})");
 }

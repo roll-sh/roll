@@ -807,14 +807,26 @@ fn runs_by_query(api: Api) -> bool {
     matches!(api, Api::DeleteByQuery | Api::UpdateByQuery | Api::Reindex)
 }
 
+/// `_bulk`: hundreds of milliseconds of indexing a request, which the reactor's workers must
+/// not run. On them, a node indexing as fast as its bulk clients send held every worker, and a
+/// search's request waited for one to be read at all (a top-10 match at 23 ms p50 and 406 ms
+/// p99 with the search itself taking 36 ms at p99; docs/benchmarks/search.md, "Searches ahead
+/// of bulk"). Off the reactor like searches, on threads of their own (Elasticsearch's `write`
+/// pool, gated by [`crate::thread_pool`]); like a by-query run, a client that disconnects
+/// doesn't cancel it.
+fn runs_bulk(api: Api) -> bool {
+    matches!(api, Api::Bulk)
+}
+
 /// Whether this thread is a tokio worker that may hand its other tasks to another thread.
 pub(crate) fn can_block_in_place() -> bool {
     tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
 }
 
-/// Runs the API handler. A search or by-query run runs with its worker thread taken out of the
-/// reactor (`block_in_place`): the worker's other connections move to another thread, so a
-/// long search doesn't stall `GET /`, `_cluster/health` or other searches behind it. Run on the
+/// Runs the API handler. A search, a by-query run or a bulk runs with its worker thread taken
+/// out of the reactor (`block_in_place`): the worker's other connections move to another
+/// thread, so a long search or bulk doesn't stall `GET /`, `_cluster/health` or searches
+/// behind it. Run on the
 /// worker itself, it would also stall the runtime's I/O and timers when that worker was the
 /// last to poll them: other workers take the I/O driver over only when there is work to steal.
 ///
@@ -824,7 +836,7 @@ pub(crate) fn can_block_in_place() -> bool {
 /// that can't block in place, the searches fix their own limits: a guard held across an
 /// `.await` there would hand this request's limit to the next one on the thread.
 async fn dispatch_off_reactor(ctx: &Ctx<'_>) -> EsResult<Reply> {
-    if (runs_searches(ctx.api) || runs_by_query(ctx.api)) && can_block_in_place() {
+    if (runs_searches(ctx.api) || runs_by_query(ctx.api) || runs_bulk(ctx.api)) && can_block_in_place() {
         return tokio::task::block_in_place(|| {
             // Registered on the thread the search runs on (the task is thread-bound).
             let _task = crate::tasks::RequestTask::start(ctx);

@@ -140,6 +140,7 @@ def main(out, label):
                    "refreshes": after["refreshes"] - before["refreshes"], "refresh_ms": after["refresh_ms"] - before["refresh_ms"]}
     res["idle_after"] = summary(probe(IDLE_S))
     res["load_end"] = load()
+    req(conn, "POST", f"/{INDEX}/_refresh")
     st, b = req(conn, "GET", f"/{INDEX}/_count")
     res["count_ok"] = json.loads(b)["count"] == res["preload"]["docs"] + n
     with open(out, "a") as f:
