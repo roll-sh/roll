@@ -295,5 +295,21 @@ roll code keeps an owner's old names in `owner_redirects(name_lower, owner_id)`.
 - A person's own `rlc_` code tokens don't carry their orgs; their roll tokens do.
 - Deleting an org leaves its code owner's review apps, host connections and billing rows; it
   refuses while repos remain, so those are empty in practice.
-- The dashboard's org pages (settings, members, the invites page's org invites) build on
-  `lib/orgs-api.ts`.
+- Resending an invite is revoking it and inviting again (a fresh link); there's no resend route.
+
+## In the dashboard
+
+- **The org's page** (`/<org>`, public): its members see Projects and People (members with their
+  roles; Leave on their own row); its owners and admins see Settings: the profile, Members (roles
+  up to the viewer's own, `coversOrgRole`), Invitations (by handle or email; resend, revoke), Base
+  permissions, Rename (the page 308s from the old name) and, for owners, Delete (typed, refused
+  while it holds anything). `lib/orgs-seam.ts` decides the tabs; `GET /v1/code`'s `caller.orgs`
+  says what a person reaches of each org's owner, so repo pages show their actions too.
+- **Making one**: `/app/orgs/new`, from the account menu and the app's context switcher; the name
+  is checked as it's typed (`GET /v1/code/names/{name}`).
+- **Accepting**: an invite's link is `/app/invites?org_invite=…`; the page also lists the person's
+  pending org invites to accept or decline by id.
+- **The context switcher** atop the app's sidebar (`lib/org-scope.ts`): you or one of your orgs,
+  scoping the sidebar's and Home's projects and Code's repositories; remembered per browser.
+- **Owner pickers**: New project and New repository offer you and the orgs you own or administer;
+  a repo's settings (Transfer) and a project's settings (Move to an organisation) move one in.
