@@ -4410,6 +4410,75 @@ reordered heap through a sequential scan.
 
 `tools/crash-binary.py` on n3 (seed 1, 7 rounds): ok.
 
+## Index-only scans' pg_stat counters and Heap Fetches (2026-12-05, agent 352)
+
+HANDOFF "Index-only scans' pg_stat counters and Heap Fetches as PostgreSQL 18.6 counts them" explains these numbers.
+They come from plain dist builds (`tools/dist.sh`):
+
+- **b48** = cand/a352-13's code (`d32935164`).
+- **n50** = the change on it (`06b5279d4`). It is the candidate's code: the candidate adds only a comment.
+
+User instructions; sums and hashes equal in every run.
+
+### The probe table's counters
+
+Table `t_pkey`: idx_scan, idx_tup_read and idx_tup_fetch after each statement, parallel. 18.6 ran in my own container.
+
+| after | PostgreSQL 18.6 | b48 | n50 |
+|---|---|---|---|
+| a parallel `count(*)`, VACUUMed | 1 / 200,000 / 0 | 1 / 200,000 / 0 | 1 / 200,000 / 0 |
+| UPDATE of 200 rows, EXPLAIN ANALYZE (Heap Fetches 11,816 / 3,939 / 11,816) | 2 / 400,200 / 11,616 | 2 / 400,000 / 200,000 | 2 / 400,200 / 11,616 |
+| `count(*)` | 3 / 600,200 / 23,232 | 3 / 600,000 / 211,616 | 3 / 600,200 / 23,232 |
+| EXPLAIN ANALYZE (Heap Fetches 11,616 / 3,872 / 11,616) | 4 / 800,200 / 34,848 | 4 / 800,000 / 411,616 | 4 / 800,200 / 34,848 |
+
+### `SELECT count(*) FROM part` (TPC-H SF1, lane C, warm)
+
+M a run, 10 runs under perf stat, B / N / N / B.
+
+| b48 | b48 | n50 | n50 | |
+|---:|---:|---:|---:|---:|
+| 237.496 | 237.461 | 237.286 | 237.394 | -0.06% |
+
+### TPC-H SF1, the 22 (lane C, B / N / N / B)
+
+67.685 -> 67.675 G (-0.01%), with hashes equal. Every query is within 0.1% except q14 (-0.25%).
+
+### The bulk script by step (B / N / N / B)
+
+The whole script went 64.580 -> 64.592 G (+0.02%). Every step is within 0.2% except `create_index` (2.212 -> 2.224 G,
++0.5%, in its spread). Checks, sums and ctid hashes are equal.
+
+### `tools/bench/l0probe.sh` (lane B, B / N / N / B; each phase's manifest checked)
+
+| phase | read | b48 | n50 |
+|---|---|---:|---:|
+| none | point_cold | 44,234 / 44,351 | 44,731 / 43,667 (-0.21%) |
+| none | point | 33,359 / 33,336 | 33,459 / 33,461 (+0.34%) |
+| none | range100 | 264,576 / 264,493 | 264,725 / 264,804 (+0.09%) |
+| none | range1k | 1,667,597 / 1,667,648 | 1,668,657 / 1,668,292 (+0.05%) |
+| l0_30 | point | 34,036 / 33,998 | 34,242 / 34,098 (+0.45%) |
+| l0_30 | range100 | 271,235 / 271,542 | 271,601 / 271,348 (+0.03%) |
+| l0_30 | range1k | 1,708,039 / 1,708,264 | 1,709,203 / 1,709,167 (+0.06%) |
+| l0mem | point | 34,258 / 34,241 | 34,237 / 34,369 (+0.16%) |
+| l0mem | range100 | 277,267 / 277,294 | 277,441 / 277,608 (+0.09%) |
+| l0mem | range1k | 1,752,497 / 1,752,420 | 1,753,647 / 1,753,363 (+0.06%) |
+
+The forms before, in their own pairs against b48 (range1k none / `l0_30` / `l0mem`; point none / `l0_30` / `l0mem`):
+
+| form | range1k | point |
+|---|---|---|
+| n48, counted a row at a time | +0.31 / +0.31 / +0.28% | +0.32 / +0.40 / -0.08% |
+| n49, counted inline at `each_picked`'s exits | +0.17 / +0.18 / +0.17% | +0.33 / +0.47 / +0.29% |
+
+### `tools/bench/lsm-states.sh oltp` (lane A, scale 10)
+
+| read | b48 a | b48 b | n50 a | n50 b |
+|---|---:|---:|---:|---:|
+| point_simple | 38,263 | 39,006 | 38,443 (+0.47%) | 38,937 (-0.18%) |
+| point | 33,718 | 33,835 | 33,666 (-0.15%) | 33,866 (+0.09%) |
+| range100 | 265,776 | 267,828 | 266,045 (+0.10%) | 268,219 (+0.15%) |
+| range1k | 1,662,023 | 1,665,190 | 1,663,140 (+0.07%) | 1,666,776 (+0.10%) |
+
 ## Index-only counts of a modelled heap in the workers (2026-12-05, agent 352)
 
 HANDOFF "Index-only counts of a modelled heap in the workers" has what it means. Plain dist builds (`tools/dist.sh`):
