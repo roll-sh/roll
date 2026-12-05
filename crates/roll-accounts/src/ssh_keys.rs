@@ -1,13 +1,19 @@
 //! A person's SSH public keys (docs/accounts.md, "SSH keys"): what they sign in to roll apps' SSH
 //! listener with (`ssh`, `scp`, `sftp` and `rsync` to an instance). Only public keys come to roll;
 //! each is one person's (a key on two accounts couldn't say who signed in), found by its SHA-256
-//! fingerprint as OpenSSH prints it. Adding one needs a fresh session, as a passkey does.
+//! fingerprint as OpenSSH prints it. Adding one needs a fresh session, as a passkey does, and a
+//! signature by the key's private half over a nonce roll issued for that person and that key
+//! ([`Accounts::ssh_key_challenge`], [`crate::sshsig`]), as GitHub's verified keys do: anyone can
+//! read someone's public key (GitHub shows them), and without the proof they could add it and
+//! have its connections counted as theirs. Keys added before the proof existed stay usable,
+//! marked `verified: false`; proving one marks it.
 //!
 //! The listener asks [`Accounts::ssh_key_person`] on every connection: a person who can't sign in
 //! any more (disabled, deleted, outside the allowed domains) has no key. Failed attempts count per
 //! address in the durable throttle ([`Accounts::ssh_failed`]), as other sign-ins do.
 
-use crate::{Accounts, Error, Result, new_id};
+use crate::sshsig::{self, Digests};
+use crate::{Accounts, Error, Result, new_id, random};
 use base64::Engine as _;
 use code_sql::{OptionalExtension, params};
 use serde::Serialize;
@@ -20,6 +26,8 @@ const FAILS: i64 = 30;
 const WINDOW_MS: i64 = 10 * 60_000;
 /// How often [`Accounts::ssh_failed`] removes counters past their window, at most.
 const PRUNE_EVERY_MS: i64 = 60_000;
+/// How long a challenge's nonce may be signed and sent back.
+const CHALLENGE_MS: i64 = 10 * 60_000;
 
 /// The key types roll takes: OpenSSH's current ones. Not DSA, not certificates, and not the `sk-`
 /// hardware forms yet: their signatures carry whether the key was touched, and neither the key
@@ -39,6 +47,18 @@ pub struct SshKey {
     pub public_key: String,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
+    /// Added with a signature by its private half; keys from before the proof existed aren't.
+    pub verified: bool,
+}
+
+/// What a person signs to add a key: [`sshsig::NAMESPACE`]'s signature over `nonce`, by the key.
+#[derive(Clone, Debug, Serialize)]
+pub struct SshChallenge {
+    pub nonce: String,
+    pub namespace: &'static str,
+    pub expires_at: i64,
+    /// The `ssh-keygen` line that signs it, with the key type's usual file.
+    pub command: String,
 }
 
 /// A public key as `id_ed25519.pub` holds it, read: its type, its blob's base64 and the blob's
@@ -99,45 +119,104 @@ fn name_ok(name: &str) -> Result<String> {
 impl Accounts {
     pub fn ssh_keys(&self, user: &str) -> Result<Vec<SshKey>> {
         Ok(self.db.read(|c| {
-            c.query("SELECT id, name, fingerprint, public_key, created_at, last_used_at FROM ssh_keys WHERE user_id = ? ORDER BY created_at, id", [user], |r| {
+            c.query("SELECT id, name, fingerprint, public_key, created_at, last_used_at, verified FROM ssh_keys WHERE user_id = ? ORDER BY created_at, id", [user], |r| {
                 let line: String = r.get(3)?;
-                Ok(SshKey { id: r.get(0)?, name: r.get(1)?, fingerprint: r.get(2)?, kind: line.split(' ').next().unwrap_or_default().to_string(), public_key: line, created_at: r.get(4)?, last_used_at: r.get(5)? })
+                Ok(SshKey { id: r.get(0)?, name: r.get(1)?, fingerprint: r.get(2)?, kind: line.split(' ').next().unwrap_or_default().to_string(), public_key: line, created_at: r.get(4)?, last_used_at: r.get(5)?, verified: r.get::<_, Option<bool>>(6)?.unwrap_or(false) })
             })
         })?)
     }
 
-    /// `user` adds the key on `line`, named `name` (default: its comment).
-    pub fn ssh_key_add(&self, user: &str, name: Option<&str>, line: &str) -> Result<SshKey> {
+    /// A nonce for `user` to sign with the key on `line`, good for [`CHALLENGE_MS`] and once. Only
+    /// its digests are kept; a newer challenge for the same key replaces it.
+    pub fn ssh_key_challenge(&self, user: &str, line: &str) -> Result<SshChallenge> {
+        let (kind, _, fingerprint) = parse(line.trim()).map_err(|e| Error::BadRequest(e.into(), Some("public_key")))?;
+        let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random::<32>());
+        let d = Digests::of(nonce.as_bytes());
+        let (now, sha256, sha512) = (self.db.now_ms()?, hex::encode(d.sha256), hex::encode(d.sha512));
+        let open = self.db.write(|c| {
+            c.execute("DELETE FROM ssh_key_challenges WHERE expires_at <= ? OR (user_id = ? AND fingerprint = ?)", params![now, user, fingerprint])?;
+            if c.query_row("SELECT COUNT(*) FROM ssh_key_challenges WHERE user_id = ?", [user], |r| r.get::<_, i64>(0))? >= PER_PERSON as i64 {
+                return Ok(false);
+            }
+            c.execute("INSERT INTO ssh_key_challenges (nonce_sha256, nonce_sha512, user_id, fingerprint, expires_at) VALUES (?, ?, ?, ?, ?)", params![sha256, sha512, user, fingerprint, now + CHALLENGE_MS])?;
+            Ok::<_, code_sql::Error>(true)
+        })?;
+        if !open {
+            return Err(Error::BadRequest("too many keys are waiting for their signatures: finish one, or wait ten minutes".into(), None));
+        }
+        let file = match kind.as_str() {
+            "ssh-ed25519" => "id_ed25519",
+            "ssh-rsa" => "id_rsa",
+            _ => "id_ecdsa",
+        };
+        let command = format!("printf '%s' '{nonce}' | ssh-keygen -Y sign -n {} -f ~/.ssh/{file}", sshsig::NAMESPACE);
+        Ok(SshChallenge { nonce, namespace: sshsig::NAMESPACE, expires_at: now + CHALLENGE_MS, command })
+    }
+
+    /// `user` adds the key on `line`, named `name` (default: its comment), with `signature`: the
+    /// key's SSHSIG over the nonce of `user`'s open challenge for it, which this uses up. Proving
+    /// a key `user` already has marks it verified; proving one another account holds unverified
+    /// moves it here (they couldn't prove it).
+    pub fn ssh_key_add(&self, user: &str, name: Option<&str>, line: &str, signature: &str) -> Result<SshKey> {
         let (kind, b64, fingerprint) = parse(line.trim()).map_err(|e| Error::BadRequest(e.into(), Some("public_key")))?;
+        let blob = base64::engine::general_purpose::STANDARD.decode(&b64).map_err(|_| Error::Internal("a parsed key's base64".into()))?;
         let comment = line.split_whitespace().skip(2).collect::<Vec<_>>().join(" ");
         let name = name_ok(name.unwrap_or(&comment))?;
         let name = if name.is_empty() { kind.clone() } else { name };
         let (id, now, public_key) = (new_id("ssh"), self.db.now_ms()?, format!("{kind} {b64}"));
+        let challenge = self.db.read(|c| {
+            c.query_row("SELECT nonce_sha256, nonce_sha512 FROM ssh_key_challenges WHERE user_id = ? AND fingerprint = ? AND expires_at > ?", params![user, fingerprint, now], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()
+        })?;
+        let Some((sha256, sha512)) = challenge else {
+            return Err(Error::BadRequest("this key has no challenge waiting (they last ten minutes, once): ask for one and sign its nonce".into(), Some("no_challenge")));
+        };
+        let digests = match (hex::decode(&sha256).ok().and_then(|d| d.try_into().ok()), hex::decode(&sha512).ok().and_then(|d| d.try_into().ok())) {
+            (Some(sha256), Some(sha512)) => Digests { sha256, sha512 },
+            _ => return Err(Error::Internal("a stored SSH key challenge".into())),
+        };
+        sshsig::verify(signature, &blob, &digests).map_err(|e| Error::BadRequest(e.into(), Some("bad_signature")))?;
         enum Out {
             Added,
+            Proved(String),
             Mine,
             Theirs,
             Full,
+            Used,
         }
         let out = self.db.write(|c| {
-            match c.query_row("SELECT user_id FROM ssh_keys WHERE fingerprint = ?", [&fingerprint], |r| r.get::<_, String>(0)).optional()? {
-                Some(u) if u == user => return Ok(Out::Mine),
-                Some(_) => return Ok(Out::Theirs),
-                None => {}
-            }
-            if c.query_row("SELECT COUNT(*) FROM ssh_keys WHERE user_id = ?", [user], |r| r.get::<_, i64>(0))? >= PER_PERSON as i64 {
+            let held = c.query_row("SELECT id, user_id, verified FROM ssh_keys WHERE fingerprint = ?", [&fingerprint], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<bool>>(2)?.unwrap_or(false)))).optional()?;
+            let mine = match &held {
+                Some((_, u, true)) if u == user => return Ok(Out::Mine),
+                Some((_, _, true)) => return Ok(Out::Theirs),
+                Some((held_id, u, false)) => (u == user).then(|| held_id.clone()),
+                None => None,
+            };
+            if mine.is_none() && c.query_row("SELECT COUNT(*) FROM ssh_keys WHERE user_id = ?", [user], |r| r.get::<_, i64>(0))? >= PER_PERSON as i64 {
                 return Ok(Out::Full);
+            }
+            // The nonce is used up here, with the key: a replay finds nothing.
+            if c.execute("DELETE FROM ssh_key_challenges WHERE nonce_sha256 = ? AND user_id = ? AND fingerprint = ? AND expires_at > ?", params![sha256, user, fingerprint, now])? == 0 {
+                return Ok(Out::Used);
+            }
+            if let Some(held_id) = mine {
+                c.execute("UPDATE ssh_keys SET verified = ? WHERE id = ?", params![true, held_id])?;
+                return Ok(Out::Proved(held_id));
+            }
+            if let Some((theirs, _, _)) = &held {
+                c.execute("DELETE FROM ssh_keys WHERE id = ?", [theirs])?;
             }
             // Another write took the fingerprint since the check: someone's (a write that re-runs
             // finds it above).
-            let added = c.execute("INSERT INTO ssh_keys (id, user_id, fingerprint, public_key, name, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (fingerprint) DO NOTHING", params![id, user, fingerprint, public_key, name, now])?;
+            let added = c.execute("INSERT INTO ssh_keys (id, user_id, fingerprint, public_key, name, created_at, verified) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (fingerprint) DO NOTHING", params![id, user, fingerprint, public_key, name, now, true])?;
             Ok::<_, code_sql::Error>(if added == 1 { Out::Added } else { Out::Theirs })
         })?;
         match out {
-            Out::Added => Ok(SshKey { id, name, fingerprint, kind, public_key, created_at: now, last_used_at: None }),
+            Out::Added => Ok(SshKey { id, name, fingerprint, kind, public_key, created_at: now, last_used_at: None, verified: true }),
+            Out::Proved(id) => self.ssh_keys(user)?.into_iter().find(|k| k.id == id).ok_or_else(|| Error::NotFound(format!("no SSH key {id}"))),
             Out::Mine => Err(Error::Conflict("this key is already on your account".into())),
             Out::Theirs => Err(Error::Conflict("this key is on another roll account: a key signs in one person, so make another (ssh-keygen -t ed25519)".into())),
             Out::Full => Err(Error::BadRequest(format!("an account keeps at most {PER_PERSON} SSH keys: remove one first"), None)),
+            Out::Used => Err(Error::BadRequest("this key's challenge was already used: ask for another and sign its nonce".into(), Some("no_challenge"))),
         }
     }
 

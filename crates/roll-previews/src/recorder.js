@@ -33,9 +33,19 @@
 // shadow root isn't recorded: keeping it would hand it to whatever the page put on the builtins
 // the recorder would keep it in, and the component said nothing outside it sees in (roll's own
 // toolbar is one). Not past SHADOW_DEPTH roots deep.
+//
+// A same-origin frame's document is a node of its own under its `<iframe>` (`d: 1`), recorded as
+// the page's is (its DOM, styles, adopted sheets, mutations, scrolls and pointer, masking from
+// the frame's own ancestors on), and sent again when the frame loads another; it counts as a root
+// for SHADOW_DEPTH. Another origin's frame can't be read: an empty box, said to be one
+// (`data-roll-frame="other"`). A `<canvas>` is a small picture of what it draws (`{k: "canvas"}`,
+// WebP or JPEG, CANVAS_SIDE px a side at most): when it changes, once a CANVAS_MS at most, within
+// CANVAS_SEG bytes a segment; never one in a masked region, nor one another origin's pictures
+// tainted.
 (skip) => {
   const MAX = 2 << 20, SNAP_MAX = 1280 << 10, SEG_MAX = 640 << 10, SEG_MS = 30000, PAST_MS = 60000, ATTR_MAX = 16 << 10, SHADOW_DEPTH = 16;
   const CSS_MAX = 256 << 10, CSS_ALL = 384 << 10, FONT_MAX = 96 << 10, FONTS_MAX = 256 << 10, FONT_WAIT = 3000;
+  const CANVAS_MS = 1000, CANVAS_SIDE = 480, CANVAS_FRAME = 48 << 10, CANVAS_SEG = 192 << 10, CANVAS_TICK = 16;
   const SVG = "http://www.w3.org/2000/svg";
   const enc = new TextEncoder();
   const bytes = (s) => enc.encode(s).length;
@@ -60,8 +70,32 @@
   const mask = (s) => s.replace(/\S/g, "•");
   const runs = (v) => /^(javascript:|vbscript:|data:text\/html)/i.test(v.replace(/[\u0000- ]/g, ""));
   const region = (el) => el.hasAttribute("data-roll-mask") || (el.hasAttribute("contenteditable") && el.getAttribute("contenteditable").trim().toLowerCase() !== "false") || el.localName === "textarea" || el.localName === "select";
-  // A node's parent, a shadow root's being its host.
-  const parentOf = (n) => n.parentNode || (n.nodeType === 11 && n.host) || null;
+  // A node's parent, a shadow root's being its host and a frame's document its `<iframe>`.
+  const parentOf = (n) => n.parentNode || (n.nodeType === 11 && n.host) || (n.nodeType === 9 && n !== document && n.defaultView && n.defaultView.frameElement) || null;
+  // Whether `n` is in the page: in its document, or in a frame's that's in it.
+  const connected = (n) => {
+    for (let e = n; e; e = parentOf(e)) if (e === document) return true;
+    return false;
+  };
+  // How many shadow roots and frames' documents `n` is in.
+  const depthOf = (n) => {
+    let d = 0;
+    for (let r = n.getRootNode(); r !== document; d++) {
+      const up = r.nodeType === 11 ? r.host : r.defaultView && r.defaultView.frameElement;
+      if (!up) break;
+      r = up.getRootNode();
+    }
+    return d;
+  };
+  // A frame's document, when it's this origin's (another's is null, or throws).
+  const frameDoc = (el) => {
+    try {
+      const d = el.contentDocument;
+      return d && d.documentElement && d.defaultView ? d : null;
+    } catch {
+      return null;
+    }
+  };
   // Whether text in `n` is masked: by an element it's in, across shadow roots, or by the slot it
   // shows in. One walk up the composed tree (a slotted node's slot, not its parent: the host is
   // above the slot anyway), so slots nested in slots cost their depth, not twice that each level.
@@ -83,7 +117,7 @@
       if (n.startsWith("on") || n === "srcdoc" || n === "value" || n === "checked" || n === "selected" || value.length > ATTR_MAX || runs(value)) continue;
       if (hide && (n === "src" || n === "srcset" || n === "poster" || n === "data" || n === "href")) continue;
       // An SVG attribute's name keeps its case (`viewBox`).
-      a[name] = hide && (n === "alt" || n === "title" || n === "aria-label" || n === "placeholder" || n === "label") ? mask(value) : n === "style" ? whole(value, location.href) : value;
+      a[name] = hide && (n === "alt" || n === "title" || n === "aria-label" || n === "placeholder" || n === "label") ? mask(value) : n === "style" ? whole(value, el.baseURI) : value;
     }
     if (tag === "input") {
       const type = (el.getAttribute("type") || "text").trim().toLowerCase();
@@ -104,6 +138,7 @@
       const r = el.getBoundingClientRect();
       if (r.width && r.height) a["data-roll-box"] = `${Math.round(r.width)}x${Math.round(r.height)}`;
     }
+    if (tag === "iframe" && !frameDoc(el)) a["data-roll-frame"] = "other";
     if (el.scrollTop || el.scrollLeft) a["data-roll-scroll"] = `${Math.round(el.scrollLeft)},${Math.round(el.scrollTop)}`;
     return a;
   };
@@ -131,7 +166,7 @@
   };
   // A sheet's rules and the URL its relative ones are against, or null when they can't be read.
   const rulesOf = (sheet) => {
-    try { if (sheet && sheet.cssRules) return [sheet.cssRules, sheet.href || location.href]; } catch {}
+    try { if (sheet && sheet.cssRules) return [sheet.cssRules, sheet.href || (sheet.ownerNode ? sheet.ownerNode.baseURI : location.href)]; } catch {}
     const got = sheet && sheet.href ? remote.get(sheet.href) : null;
     return got ? [got.cssRules, sheet.href] : null;
   };
@@ -217,7 +252,7 @@
     await Promise.all(sheets);
     const unq = (f) => f.trim().replace(/^["']|["']$/g, "").toLowerCase();
     const used = new Set();
-    for (const f of document.fonts || []) if (f.status === "loaded") used.add(unq(f.family));
+    for (const root of [document, ...adopted.keys()]) if (root.nodeType === 9) for (const f of root.fonts || []) if (f.status === "loaded") used.add(unq(f.family));
     const wanted = [];
     for (const s of all)
       eachSheet(s, null, (r, base) => {
@@ -323,7 +358,10 @@
   // played with, and is made again (with whichever has the text now) when the sheet changes.
   const adopted = new Map();
   let shared = new WeakMap();
-  const alive = (h) => (h.root === document || h.root.host.isConnected) && !!adopted.get(h.root)?.includes(h);
+  // A recorded root still in the page: the document, a shadow root whose host is, a frame's
+  // document its frame still holds.
+  const rootLive = (root) => root === document || (root.nodeType === 11 ? connected(root.host) : !!root.defaultView && !!root.defaultView.frameElement && frameDoc(root.defaultView.frameElement) === root && connected(root.defaultView.frameElement));
+  const alive = (h) => rootLive(h.root) && !!adopted.get(h.root)?.includes(h);
   const moved = (root) => {
     const now = root.adoptedStyleSheets || [], was = adopted.get(root);
     return now.length !== was.length || was.some(({ sheet }, i) => sheet !== now[i]);
@@ -331,13 +369,13 @@
   const adoptedMoved = () => {
     for (const root of [...adopted.keys()]) {
       // A shadow root taken out with its host is forgotten (put back, it's walked again).
-      if (root !== document && !root.host.isConnected) adopted.delete(root);
+      if (!rootLive(root)) adopted.delete(root);
       else if (moved(root)) return true;
     }
     return false;
   };
   const adoptedNodes = (root, into) => {
-    const parent = ids.get(root === document ? document.documentElement : root);
+    const parent = ids.get(root.nodeType === 9 ? root.documentElement : root);
     adopted.delete(root);
     if (!parent) return;
     const list = [];
@@ -370,7 +408,7 @@
       if (s.text !== undefined) e.text.push([tid, s.text]);
     };
     // A shadow root taken out with its host is forgotten (put back, it's walked again).
-    for (const root of [...adopted.keys()]) if (root !== document && !root.host.isConnected) adopted.delete(root);
+    for (const root of [...adopted.keys()]) if (!rootLive(root)) adopted.delete(root);
     const orphans = new Set();
     for (const sheet of dirty) {
       const el = sheet.ownerNode;
@@ -397,9 +435,7 @@
   const shadowOf = (host, id, hide, into) => {
     const root = host.shadowRoot;
     if (!root || host === skip) return;
-    let depth = 1;
-    for (let r = host.getRootNode(); r.host; r = r.host.getRootNode()) depth++;
-    if (depth > SHADOW_DEPTH) return;
+    if (depthOf(host) + 1 > SHADOW_DEPTH) return;
     if (!heard.has(root)) {
       heard.add(root);
       observer.observe(root, OBSERVE);
@@ -409,6 +445,26 @@
     into.push({ i: rid, p: id, r: 1 });
     for (let c = root.firstChild; c; c = c.nextSibling) walk(c, rid, 0, hide, into);
     adoptedNodes(root, into);
+  };
+  // A same-origin frame's document as a node of its own under its `<iframe>` (`d: 1`), with what's
+  // in it and its adopted sheets, heard from then on (its observer, its events, its realm's CSSOM
+  // and `attachShadow`). Masked as its frame is; none past SHADOW_DEPTH roots deep.
+  const framed = new WeakMap();
+  const frameOf = (el, id, hide, into) => {
+    const doc = frameDoc(el);
+    framed.delete(el);
+    if (!doc || depthOf(el) + 1 > SHADOW_DEPTH) return;
+    if (!heard.has(doc)) {
+      heard.add(doc);
+      observer.observe(doc, OBSERVE);
+      hear(doc, true);
+      patch(doc.defaultView);
+    }
+    const did = idOf(doc);
+    framed.set(el, did);
+    into.push({ i: did, p: id, d: 1 });
+    walk(doc.documentElement, did, 0, hide, into);
+    adoptedNodes(doc, into);
   };
   // `node` and everything under it, in document order, into `into`.
   const walk = (node, parent, before, hide, into) => {
@@ -435,6 +491,8 @@
     if (tag === "style") return styleNodes(node, id, parent, at, attrs(node, false), into);
     into.push({ i: id, p: parent, ...at, n: tag, a: attrs(node, h), ...svg });
     if (tag === "textarea") return;
+    if (tag === "canvas" && !h) canvases.add(node);
+    if (tag === "iframe") frameOf(node, id, h, into);
     shadowOf(node, id, h, into);
     for (let c = node.firstChild; c; c = c.nextSibling) walk(c, id, 0, h, into);
   };
@@ -444,6 +502,7 @@
     adopted.clear();
     shared = new WeakMap();
     attached.clear();
+    canvases.clear();
     walk(document.documentElement, 0, 0, false, nodes);
     adoptedNodes(document, nodes);
     dirty.clear();
@@ -472,9 +531,11 @@
     const size = snap ? bytes(snap) : Infinity;
     // A page too big to keep whole isn't recorded.
     if (size > SNAP_MAX) return stop();
-    // `bytes`: its events' (the snapshot's are counted against SNAP_MAX).
-    segs.push({ t: now(), snap, events: [], bytes: 0 });
+    // `bytes`: its events' (the snapshot's are counted against SNAP_MAX); `canvas`: its canvases'.
+    segs.push({ t: now(), snap, events: [], bytes: 0, canvas: 0 });
     if (segs.length > 2) segs.shift();
+    // Each canvas's picture again, so the segment plays without the one before it.
+    shoot(true);
   };
   const push = (e) => {
     const cur = segs[segs.length - 1];
@@ -516,17 +577,17 @@
     }
     cssLeft = CSS_ALL;
     const e = { k: "mut", t: now(), rm: [], add: [], attr: [], text: [] };
-    for (const n of gone) if (ids.has(n) && (!n.isConnected || fresh.has(n))) e.rm.push(ids.get(n));
+    for (const n of gone) if (ids.has(n) && (!connected(n) || fresh.has(n))) e.rm.push(ids.get(n));
     const under = (n) => { for (let p = parentOf(n); p; p = parentOf(p)) if (fresh.has(p)) return true; return false; };
     // A shadow root attached to an element the recording has (one walked with its host isn't).
-    const shadows = [...attached].filter((h) => h.shadowRoot && !ids.has(h.shadowRoot) && ids.has(h) && h.isConnected && !fresh.has(h) && !under(h) && !out(h));
+    const shadows = [...attached].filter((h) => h.shadowRoot && !ids.has(h.shadowRoot) && ids.has(h) && connected(h) && !fresh.has(h) && !under(h) && !out(h));
     attached.clear();
     for (const h of shadows) fresh.add(h.shadowRoot);
-    const roots = [...fresh].filter((n) => n.nodeType !== 11 && n.isConnected && !out(n) && !under(n)).sort((a, b) => (a.compareDocumentPosition(b) & 4 ? -1 : 1));
+    const roots = [...fresh].filter((n) => n.nodeType !== 11 && connected(n) && !out(n) && !under(n)).sort((a, b) => (a.compareDocumentPosition(b) & 4 ? -1 : 1));
     for (const h of shadows) shadowOf(h, ids.get(h), hidden(h), e.add);
     for (const n of roots) place(n, fresh, e.add);
     for (const [el, names] of changed) {
-      if (!el.isConnected || !ids.has(el) || fresh.has(el) || under(el) || out(el)) continue;
+      if (!connected(el) || !ids.has(el) || fresh.has(el) || under(el) || out(el)) continue;
       const a = attrs(el, hidden(el));
       for (const name of names) {
         const n = name.toLowerCase();
@@ -537,12 +598,12 @@
     }
     for (const n of texts) {
       const parent = n.parentNode;
-      if (!n.isConnected || !ids.has(n) || !parent || fresh.has(n) || under(n) || out(n) || parent.localName === "textarea") continue;
+      if (!connected(n) || !ids.has(n) || !parent || fresh.has(n) || under(n) || out(n) || parent.localName === "textarea") continue;
       e.text.push([ids.get(n), hidden(n) ? mask(n.nodeValue) : n.nodeValue]);
     }
     // A `<style>` whose text changed: its rules again, as its one text node's.
     for (const el of restyled) {
-      if (!el.isConnected || !styles.has(el) || fresh.has(el) || under(el) || out(el)) continue;
+      if (!connected(el) || !styles.has(el) || fresh.has(el) || under(el) || out(el)) continue;
       e.text.push([styles.get(el), sheetText(el).text ?? ""]);
       dirty.delete(el.sheet);
     }
@@ -570,19 +631,32 @@
   const scrolls = every(100, () => {
     for (const t of scrolled) {
       if (t === document) push({ k: "scroll", t: now(), id: 0, x: Math.round(scrollX), y: Math.round(scrollY) });
-      else if (ids.has(t) && t.isConnected) push({ k: "scroll", t: now(), id: ids.get(t), x: Math.round(t.scrollLeft), y: Math.round(t.scrollTop) });
+      // A frame's document: its window's scroll.
+      else if (t.nodeType === 9) { if (ids.has(t) && rootLive(t)) push({ k: "scroll", t: now(), id: ids.get(t), x: Math.round(t.defaultView.scrollX), y: Math.round(t.defaultView.scrollY) }); }
+      else if (ids.has(t) && connected(t)) push({ k: "scroll", t: now(), id: ids.get(t), x: Math.round(t.scrollLeft), y: Math.round(t.scrollTop) });
     }
     scrolled.clear();
   });
-  const onScroll = (e) => { if (!elsewhere(e) && (e.target === document || (e.target instanceof Element && !out(e.target)))) { scrolled.add(e.target); scrolls(); } };
+  // (Nodes of a frame's are another realm's: told by their type, never `instanceof`.)
+  const onScroll = (e) => { const t = e.target; if (!elsewhere(e) && t && (t.nodeType === 9 || (t.nodeType === 1 && !out(t)))) { scrolled.add(t); scrolls(); } };
+  // Where a frame's window is in the page's viewport: what a pointer in it is offset by.
+  const offset = (win) => {
+    let x = 0, y = 0;
+    for (let w = win, f; w && w !== window && (f = w.frameElement); w = w.parent) {
+      const r = f.getBoundingClientRect();
+      x += r.left + f.clientLeft;
+      y += r.top + f.clientTop;
+    }
+    return [x, y];
+  };
   const onMove = every(80, (x, y) => push({ k: "move", t: now(), x, y }));
-  const onPointer = (e) => onMove(Math.round(e.clientX), Math.round(e.clientY));
-  const onClick = (e) => { if (!mine(e)) push({ k: "click", t: now(), x: Math.round(e.clientX), y: Math.round(e.clientY) }); };
+  const onPointer = (e) => { const [x, y] = offset(e.view); onMove(Math.round(e.clientX + x), Math.round(e.clientY + y)); };
+  const onClick = (e) => { if (mine(e)) return; const [x, y] = offset(e.view); push({ k: "click", t: now(), x: Math.round(e.clientX + x), y: Math.round(e.clientY + y) }); };
   const onSize = every(150, () => push({ k: "size", t: now(), w: innerWidth, h: innerHeight }));
   // A field changed: how much is in it now, as dots (a password field says nothing).
   const onInput = (e) => {
     const el = e.target;
-    if (mine(e) || elsewhere(e) || !(el instanceof Element) || !ids.has(el) || out(el)) return;
+    if (mine(e) || elsewhere(e) || !el || el.nodeType !== 1 || !ids.has(el) || out(el)) return;
     const id = ids.get(el), tag = el.localName, attr = [];
     if (tag === "input") {
       const type = (el.getAttribute("type") || "text").trim().toLowerCase();
@@ -593,11 +667,25 @@
     else if (tag === "select") { for (const o of el.options) if (ids.has(o)) attr.push([ids.get(o), "selected", o.selected ? "" : null]); }
     if (attr.length) push({ k: "mut", t: now(), attr });
   };
+  // A frame that loaded a document: its document again (or none, another origin's now).
+  const reframe = (el) => {
+    try { flush(observer.takeRecords()); } catch { return stop(); }
+    if (!connected(el) || out(el) || !ids.has(el)) return;
+    const id = ids.get(el), was = framed.get(el), add = [];
+    // The document it had (its mutations have said what changed in it).
+    const doc = frameDoc(el);
+    if (was && doc && ids.get(doc) === was) return;
+    frameOf(el, id, hidden(el), add);
+    const other = !framed.has(el);
+    push({ k: "mut", t: now(), ...(was ? { rm: [was] } : {}), ...(add.length ? { add } : {}), attr: [[id, "data-roll-frame", other ? "other" : null]] });
+  };
   // A stylesheet added after the snapshot has no rules to keep until it loads: said again then,
   // as its rules, once its fonts are fetched too.
   const onLoad = (e) => {
     const el = e.target;
-    if (dead || elsewhere(e) || !(el instanceof Element) || el.localName !== "link" || !ids.has(el)) return;
+    if (dead || elsewhere(e) || !el || el.nodeType !== 1 || !ids.has(el)) return;
+    if (el.localName === "iframe") return reframe(el);
+    if (el.localName !== "link") return;
     prefetched().then(() => {
       if (dead || !el.isConnected || out(el)) return;
       try { flush(observer.takeRecords()); } catch { return stop(); }
@@ -607,16 +695,26 @@
       if (add.length) push({ k: "mut", t: now(), rm: [ids.get(el)], add });
     });
   };
-  const listen = (on) => {
-    const f = on ? addEventListener : removeEventListener;
+  // What a person does in a document (the page's, a frame's), heard or no longer.
+  const hearing = new Set();
+  const hear = (doc, on) => {
+    const win = doc.defaultView;
+    if (!win) return;
+    const verb = on ? "addEventListener" : "removeEventListener";
     // A load doesn't reach the window: heard on the document, on its way down.
-    (on ? document.addEventListener : document.removeEventListener).call(document, "load", onLoad, true);
-    f("scroll", onScroll, { capture: true, passive: true });
-    f("pointermove", onPointer, { capture: true, passive: true });
-    f("click", onClick, true);
-    f("resize", onSize);
-    f("input", onInput, true);
-    f("change", onInput, true);
+    doc[verb]("load", onLoad, true);
+    win[verb]("scroll", onScroll, { capture: true, passive: true });
+    win[verb]("pointermove", onPointer, { capture: true, passive: true });
+    win[verb]("click", onClick, true);
+    win[verb]("input", onInput, true);
+    win[verb]("change", onInput, true);
+    if (on) hearing.add(doc);
+    else hearing.delete(doc);
+  };
+  const listen = (on) => {
+    if (on) hear(document, true);
+    else for (const doc of [...hearing]) try { hear(doc, false); } catch {}
+    (on ? addEventListener : removeEventListener)("resize", onSize);
   };
   // The CSSOM's writes, heard where a page makes them (rrweb's way): each marks its sheet changed
   // and asks for a flush, half a second apart at most. Put back as they were when it stops.
@@ -650,23 +748,88 @@
     Object.defineProperty(proto, name, { ...d, set(v) { d.set.call(this, v); try { if (!dead) after(this); } catch {} } });
     setters.push([proto, name, d]);
   };
-  const W = window;
-  for (const name of ["insertRule", "deleteRule", "addRule", "removeRule", "replace", "replaceSync"]) wrap(W.CSSStyleSheet && CSSStyleSheet.prototype, name, mark);
-  for (const name of ["insertRule", "deleteRule"]) wrap(W.CSSGroupingRule && CSSGroupingRule.prototype, name, (t) => mark(t.parentStyleSheet));
   // A rule's declaration changed in place (an element's own `style` has no rule: nothing).
   const ruleSheet = (t) => (t.parentRule ? t.parentRule.parentStyleSheet : null);
-  for (const name of ["setProperty", "removeProperty"]) wrap(W.CSSStyleDeclaration && CSSStyleDeclaration.prototype, name, (t) => mark(ruleSheet(t)));
-  wrapSet(W.CSSStyleDeclaration && CSSStyleDeclaration.prototype, "cssText", (t) => mark(ruleSheet(t)));
-  // A new list of adopted sheets, the document's or a shadow root's (one pushed to the list in
-  // place is seen at the next flush).
-  for (const P of [W.Document, W.ShadowRoot]) wrapSet(P && P.prototype, "adoptedStyleSheets", () => later());
-  // A shadow root attached after the snapshot: sent at the next flush.
-  wrap(W.Element && Element.prototype, "attachShadow", (host, root) => {
-    if (!dead && root && host.shadowRoot === root) { attached.add(host); later(); }
-  });
+  // A realm's builtins wrapped (the page's, and each frame's of its origin: their own prototypes).
+  const patchedIn = new WeakSet();
+  const patch = (W) => {
+    if (!W || patchedIn.has(W)) return;
+    patchedIn.add(W);
+    for (const name of ["insertRule", "deleteRule", "addRule", "removeRule", "replace", "replaceSync"]) wrap(W.CSSStyleSheet && W.CSSStyleSheet.prototype, name, mark);
+    for (const name of ["insertRule", "deleteRule"]) wrap(W.CSSGroupingRule && W.CSSGroupingRule.prototype, name, (t) => mark(t.parentStyleSheet));
+    for (const name of ["setProperty", "removeProperty"]) wrap(W.CSSStyleDeclaration && W.CSSStyleDeclaration.prototype, name, (t) => mark(ruleSheet(t)));
+    wrapSet(W.CSSStyleDeclaration && W.CSSStyleDeclaration.prototype, "cssText", (t) => mark(ruleSheet(t)));
+    // A new list of adopted sheets, the document's or a shadow root's (one pushed to the list in
+    // place is seen at the next flush).
+    for (const P of [W.Document, W.ShadowRoot]) wrapSet(P && P.prototype, "adoptedStyleSheets", () => later());
+    // A shadow root attached after the snapshot: sent at the next flush.
+    wrap(W.Element && W.Element.prototype, "attachShadow", (host, root) => {
+      if (!dead && root && host.shadowRoot === root) { attached.add(host); later(); }
+    });
+  };
+  patch(window);
+
+  // Canvases: each recorded one (not in a masked region), and what was last sent of it.
+  const canvases = new Set(), shots = new WeakMap(), tainted = new WeakSet();
+  // A canvas's picture as a `data:` URL, CANVAS_SIDE px a side at most and CANVAS_FRAME bytes, or
+  // null (nothing drawn yet, another origin's pictures in it, too big). Drawn into a canvas of the
+  // recorder's, new each time (one another origin's pixels taint stays tainted). `first`: none
+  // was sent of it, so a blank one isn't either (a WebGL canvas read outside its frame is blank
+  // unless it keeps its buffer: it stays a box).
+  const picture = (c, first) => {
+    const w = c.width, h = c.height;
+    if (tainted.has(c) || !w || !h) return null;
+    const k = Math.min(1, CANVAS_SIDE / Math.max(w, h));
+    const to = document.createElement("canvas");
+    to.width = Math.max(1, Math.round(w * k));
+    to.height = Math.max(1, Math.round(h * k));
+    const g = to.getContext("2d");
+    if (!g) return null;
+    let d = null;
+    try {
+      g.drawImage(c, 0, 0, to.width, to.height);
+      if (first) {
+        const px = g.getImageData(0, 0, to.width, to.height).data;
+        let i = 3;
+        while (i < px.length && !px[i]) i += 4;
+        if (i >= px.length) return null;
+      }
+      d = to.toDataURL("image/webp", 0.6);
+      // A browser that can't write WebP gives PNG: JPEG when that's too big.
+      if (!d.startsWith("data:image/webp") && d.length > CANVAS_FRAME) d = to.toDataURL("image/jpeg", 0.6);
+      if (d.length > CANVAS_FRAME) d = to.toDataURL("image/jpeg", 0.35);
+    } catch {
+      tainted.add(c);
+      return null;
+    }
+    return d.length <= CANVAS_FRAME && /^data:image\/(png|jpeg|webp);base64,/.test(d) ? d : null;
+  };
+  // Each canvas's picture, when it's changed (`all`: every one's, as it is), CANVAS_TICK canvases a
+  // round, each once a CANVAS_MS at most, within the segment's CANVAS_SEG.
+  const shoot = (all) => {
+    const cur = segs[segs.length - 1];
+    if (dead || !cur || (!all && document.hidden)) return;
+    let n = 0;
+    for (const c of [...canvases]) {
+      if (!connected(c) || !ids.has(c)) { canvases.delete(c); continue; }
+      const last = shots.get(c);
+      if (hidden(c) || out(c) || (!all && last && now() - last.t < CANVAS_MS)) continue;
+      if (++n > CANVAS_TICK) break;
+      // Last in the set once looked at: the next round starts with the others.
+      canvases.delete(c);
+      canvases.add(c);
+      const d = picture(c, !last);
+      if (!d || (!all && last && last.d === d) || cur.canvas + d.length > CANVAS_SEG) continue;
+      cur.canvas += d.length;
+      shots.set(c, { t: now(), d });
+      push({ k: "canvas", t: now(), id: ids.get(c), d });
+    }
+  };
+  const shooting = setInterval(() => { try { shoot(false); } catch {} }, CANVAS_MS);
   function stop() {
     dead = true;
     segs = [];
+    clearInterval(shooting);
     observer.disconnect();
     listen(false);
     for (const [proto, name, f, w] of patched) if (proto[name] === w) proto[name] = f;

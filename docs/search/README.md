@@ -1972,8 +1972,12 @@ Ranked; the top item is in progress. Updated as work lands (the watchdog reads t
 Working order (2026-12-05; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
 on the watchdog's machine, are folded in):
 - **searches ahead of bulk work on a busy node** (gap 5, the size ceiling's follow-up; in
-  progress on `feature/search-ahead-of-bulk`: a top-10 match takes 91 ms at 20,000 docs/s and
-  2.4 ms idle; find what the search waits on first, then keep it off bulk's path);
+  review, #1888: scheduled refreshes on refresh threads of their own, `_bulk` off the reactor,
+  writes holding at most half the node's running slots; a top-10 match at 20,000 docs/s: p90
+  173 → 12–13 ms, p99 392 → 31–34 ms, the same as with refreshes off; at full speed p99
+  0.70–1.24 s → 0.09–0.32 s, the rest CPU; docs/benchmarks/search.md, "Searches ahead of bulk").
+  Left after it: bulk preparation on a pool of its own if a sliced search shows it queueing
+  there;
 - then the size ceiling's runs on S3 and with several shards and tenants, and #1677's
   before/after rerun on its final version when the disk allows;
 - the fleet front's HTTP/2 limits (#1514's LOW-1) and the audit follow-ups in item 36 (refused

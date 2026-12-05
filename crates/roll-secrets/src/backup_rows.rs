@@ -102,7 +102,7 @@ pub(crate) const REGISTRATIONS: &[Table] = &[
         what: "rotator",
         prefix: "rot",
         len: 16,
-        plain: &["name", "host"],
+        plain: &["name", "host", "test"],
         sealed: &[("url", |p, id, _| crate::rotators::aad(p, id, "url")), ("secret", |p, id, _| crate::rotators::aad(p, id, "secret"))],
     },
     Table {

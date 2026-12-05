@@ -15,11 +15,12 @@ export function Rotators() {
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
+  const [test, setTest] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [made, setMade] = useState<{ name: string; secret: string; rekeyed?: boolean } | null>(null);
   const [rekeying, setRekeying] = useState<string | null>(null);
-  const [editing, setEditing] = useState<{ id: string; name: string; url: string } | null>(null);
+  const [editing, setEditing] = useState<{ id: string; name: string; url: string; test: boolean } | null>(null);
   const [copied, setCopied] = useState(false);
   const [deleting, setDeleting] = useState<string | null>(null);
   const ok = /^[A-Za-z0-9_-]{1,64}$/.test(name) && /^https:\/\/[^\s/]+/.test(url.trim());
@@ -28,11 +29,12 @@ export function Rotators() {
     setBusy(true);
     setError(null);
     try {
-      const r = await api.addRotator({ name, url: url.trim() });
+      const r = await api.addRotator({ name, url: url.trim(), test });
       setMade({ name: r.name, secret: r.secret });
       setAdding(false);
       setName("");
       setUrl("");
+      setTest(false);
       list.reload();
     } catch (e) {
       setError(errorText(e));
@@ -53,7 +55,7 @@ export function Rotators() {
     if (!editing || !editOk) return;
     setBusy(true);
     setError(null);
-    api.updateRotator(r.id, { ...(editing.name !== r.name && { name: editing.name }), ...(editing.url.trim() && { url: editing.url.trim() }) }).then(
+    api.updateRotator(r.id, { ...(editing.name !== r.name && { name: editing.name }), ...(editing.url.trim() && { url: editing.url.trim() }), ...(editing.test !== r.test && { test: editing.test }) }).then(
       () => (setEditing(null), setBusy(false), list.reload()),
       (e) => (setBusy(false), setError(errorText(e))),
     );
@@ -127,6 +129,9 @@ export function Rotators() {
             <span className="mb-1 block text-[11px] font-medium text-subtle">HTTPS endpoint (kept sealed)</span>
             <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://rotate.example.com/stripe" spellCheck={false} className={`${field} font-mono text-[12px]`} />
           </label>
+          <label className="flex h-8 items-center gap-1.5 text-[12px] text-muted" title="roll asks the endpoint to test each value it issues before serving it; a refusal revokes the value and keeps the old one">
+            <input type="checkbox" checked={test} onChange={(e) => setTest(e.target.checked)} /> Test each new value
+          </label>
           <button type="submit" className={primary} disabled={!ok || busy}>
             {busy ? "Adding…" : "Add rotator"}
           </button>
@@ -145,6 +150,7 @@ export function Rotators() {
                 <RotateCw className="size-3.5 text-muted" />
                 <span className="font-mono text-[12px]">{r.name}</span>
                 <span className="font-mono text-[11.5px] text-subtle">{r.host}</span>
+                {r.test && <span className="text-[11px] text-subtle">tests each value</span>}
                 <span className="ml-auto text-[11px] text-subtle">
                   added {ago(r.created_at)} · <ActorMark who={r.created_by} />
                 </span>
@@ -171,7 +177,7 @@ export function Rotators() {
                     <button className={ghost} onClick={() => setRekeying(r.id)} aria-label={`Rotate ${r.name}'s signing secret`} title="Rotate the signing secret">
                       <KeyRound className="size-3.5" />
                     </button>
-                    <button className={ghost} onClick={() => setEditing(editing?.id === r.id ? null : { id: r.id, name: r.name, url: "" })} aria-label={`Edit the rotator ${r.name}`} title="Edit">
+                    <button className={ghost} onClick={() => setEditing(editing?.id === r.id ? null : { id: r.id, name: r.name, url: "", test: r.test })} aria-label={`Edit the rotator ${r.name}`} title="Edit">
                       <Pencil className="size-3.5" />
                     </button>
                     <button className={ghost} onClick={() => setDeleting(r.id)} aria-label={`Delete the rotator ${r.name}`}>
@@ -181,7 +187,7 @@ export function Rotators() {
                 )}
                 {editing?.id === r.id && (
                   <form
-                    className="rise grid w-full gap-2 pt-1 sm:grid-cols-[11rem_1fr_auto]"
+                    className="rise grid w-full gap-2 pt-1 sm:grid-cols-[11rem_1fr_auto_auto]"
                     onSubmit={(e) => {
                       e.preventDefault();
                       save(r);
@@ -189,6 +195,9 @@ export function Rotators() {
                   >
                     <input value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })} aria-label="Name" spellCheck={false} className={`${field} font-mono text-[12px]`} />
                     <input value={editing.url} onChange={(e) => setEditing({ ...editing, url: e.target.value })} placeholder="A new HTTPS endpoint; empty keeps it" aria-label="Endpoint" spellCheck={false} autoComplete="off" className={`${field} font-mono text-[12px]`} />
+                    <label className="flex h-8 items-center gap-1.5 text-[12px] text-muted">
+                      <input type="checkbox" checked={editing.test} onChange={(e) => setEditing({ ...editing, test: e.target.checked })} /> Test each new value
+                    </label>
                     <span className="flex gap-1">
                       <button type="submit" className={primary} disabled={!editOk || busy}>
                         Save

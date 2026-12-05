@@ -12,7 +12,7 @@ use crate::{Accounts, Error, Mail, Result};
 use code_sql::{OptionalExtension, params};
 
 /// What a deleted account's rows hold about the person: everything keyed by them.
-const THEIRS: [&str; 12] = ["sessions", "identities", "email_codes", "email_changes", "oauth_states", "totp", "recovery_codes", "passkeys", "passkey_challenges", "reset_requests", "sign_in_places", "ssh_keys"];
+const THEIRS: [&str; 13] = ["sessions", "identities", "email_codes", "email_changes", "oauth_states", "totp", "recovery_codes", "passkeys", "passkey_challenges", "reset_requests", "sign_in_places", "ssh_keys", "ssh_key_challenges"];
 
 /// Acts on a deleted account (`usr_…`) after its deletion's write. An error leaves it to be tried
 /// again ([`Accounts::run_deletions`]).

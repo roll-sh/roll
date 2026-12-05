@@ -50,7 +50,8 @@ it("asks in roll's own dialog, never the browser's confirm(), alert() or prompt(
 it("a value cut to its row shows whole on hover (a title), and a credential shown once wraps whole", () => {
   const found: string[] = [];
   for (const f of files) {
-    if (!f.src.includes("<code")) continue;
+    // Parsed only where a cut <code> could be: the whole tree under load timed this test out.
+    if (!/<code\b[^>]*\btruncate\b/.test(f.src)) continue;
     const s = ast(f);
     walk(s, (n) => {
       if (!ts.isJsxOpeningElement(n) || n.tagName.getText() !== "code") return;
@@ -60,7 +61,8 @@ it("a value cut to its row shows whole on hover (a title), and a credential show
     });
   }
   expect(found, "A `<code>` with `truncate` cuts what people need (a host, a port, an id): give it `title={…}` with what it shows, or, for a secret or token shown once, `break-all` so it shows whole (never in a tooltip).").toEqual([]);
-});
+  // It parses files: on a loaded machine that takes longer than the default 5 s.
+}, 30_000);
 
 it("a solid red button's label is on the fill that reads (AA)", () => {
   const found = files.flatMap((f) => f.src.split("\n").flatMap((l, i) => (/\bbg-danger\b(?![/-])/.test(l) && /\btext-white\b/.test(l) ? [`${f.rel}:${i + 1}`] : [])));

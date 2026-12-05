@@ -95,7 +95,8 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="grid grid-cols-[7.5rem_minmax(0,1fr)] items-baseline gap-3 py-1.5">
       <dt className="text-[12px] text-subtle">{label}</dt>
-      <dd className="min-w-0 truncate font-mono text-[12px]">{children}</dd>
+      {/* A plain value cut to the row (a host id on a phone) reads whole on hover. */}
+      <dd title={typeof children === "string" ? children : undefined} className="min-w-0 truncate font-mono text-[12px]">{children}</dd>
     </div>
   );
 }
