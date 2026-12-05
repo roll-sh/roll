@@ -4213,7 +4213,7 @@ impl AggNode {
                 // rows it returns to the key after it.)
                 let counted = ctx.instrumented().then_some(Arc::as_ptr(plan_in) as usize);
                 let input = self.input.take().unwrap();
-                let mut input = super::nodes::sort_presorted(input, &keys, types, presorted, counted);
+                let mut input = super::nodes::sort_presorted(input, &keys, types, self.sort_held(), presorted, counted);
                 if let Some(k) = counted {
                     ctx.count(k + 1, |s| s.loops += 1);
                     input = Box::new(CountedRows { input, key: k + 1 });
@@ -4315,9 +4315,16 @@ impl AggNode {
                 },
                 false => s.input.next(ctx)?,
             };
+            // (A grouping with no aggregates is PostgreSQL's Group: ExecGroup returns a group's
+            // row at its first row and reads on only when asked for the next, so a LIMIT above
+            // stops it a group earlier than a GroupAggregate.)
+            let group_only = self.aggs.is_empty() && !s.parts;
             let Some(row) = row else {
                 s.done = true;
-                s.ready.extend(s.open.take());
+                let last = s.open.take();
+                if !group_only {
+                    s.ready.extend(last);
+                }
                 continue;
             };
             ctx.check()?;
@@ -4330,6 +4337,10 @@ impl AggNode {
                 continue;
             }
             let key = std::mem::replace(&mut s.key, Vec::with_capacity(self.groups.len()));
+            if group_only {
+                s.open = Some((key.clone(), Vec::new()));
+                return Ok(Some(key));
+            }
             // (The last group is finished before the new one's first row is fed, as
             // Postgres finalizes it first.)
             let states = self.stream_states(&key, &s.presorted, ctx)?;
