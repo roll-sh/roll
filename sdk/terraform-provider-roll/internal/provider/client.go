@@ -35,7 +35,13 @@ func notFound(err error) bool {
 }
 
 func newClient(api, token, project string) *client {
-	return &client{api: strings.TrimRight(api, "/"), token: token, project: project, http: &http.Client{Timeout: 60 * time.Second}}
+	return &client{api: strings.TrimRight(api, "/"), token: token, project: project, http: &http.Client{
+		Timeout: 60 * time.Second,
+		// Never follow a redirect, as sdk/go/secrets doesn't: Go keeps Authorization on one to the
+		// same host whatever its scheme (https to http sends the token in the clear), and a 307 or
+		// 308 sends a PUT's body, a value, again wherever it points. The 3xx is answered as an error.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
 }
 
 func (c *client) call(ctx context.Context, method, path string, body, out any) error {
@@ -63,6 +69,9 @@ func (c *client) call(ctx context.Context, method, path string, body, out any) e
 	data, err := io.ReadAll(io.LimitReader(res.Body, 16<<20))
 	if err != nil {
 		return err
+	}
+	if res.StatusCode >= 300 && res.StatusCode < 400 {
+		return &apiError{status: res.StatusCode, code: "redirect", message: "rolld answered a redirect, which the provider never follows (it would send the token and the body again): set api_url to rolld's own URL"}
 	}
 	if res.StatusCode >= 300 {
 		var e struct {
