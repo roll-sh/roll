@@ -10,7 +10,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { codeApi, type HostConnection, type HostKind, type Remote, type Repo } from "@/lib/code-api";
 import { formatCount } from "@/lib/redis-api";
 import { connectionName, hears, HOSTS, hostOf, remoteHost } from "@/lib/hosts";
-import { ago } from "../ui";
+import { ago, Connecting } from "../ui";
 import { field, GitRemoteForm, HostCredentials, Labelled, Problem, Submit, useConnections } from "./connect-host";
 import { HostIcon } from "./host-mark";
 import { MirrorDot, Sheet } from "./shared";
@@ -37,7 +37,7 @@ export function MirrorState({ remote: r, compact = false }: { remote: Remote; co
   return (
     <span className="inline-flex min-w-0 items-center gap-1.5">
       <MirrorDot state={r.connected ? r.mirror.state : "paused"} />
-      <span className={r.connected ? "" : "text-danger"}>{compact && r.mirror.state === "ok" && r.connected ? "In sync" : mirrorWords(r)}</span>
+      <span className={!r.connected || r.mirror.state === "paused" || r.mirror.state === "error" ? "text-danger" : ""}>{compact && r.mirror.state === "ok" && r.connected ? "In sync" : mirrorWords(r)}</span>
       {r.mirror.behind > 0 && (
         <span className="font-mono text-[11px] text-subtle tabular-nums">
           {formatCount(r.mirror.behind)} to push
@@ -154,7 +154,7 @@ export function RemoteSheet({ repo, manage, onChanged }: { repo: Repo; manage: b
       hint={`roll lands here and pushes every landing to ${name}.`}
       aside={
         manage && !troubled && !reconnecting && r.kind !== "github" ? (
-          <button type="button" onClick={() => setReconnecting(true)} className="text-[12px] text-muted transition-colors hover:text-fg">
+          <button type="button" onClick={() => setReconnecting(true)} className="shrink-0 text-[12px] whitespace-nowrap text-muted transition-colors hover:text-fg">
             Change credentials
           </button>
         ) : undefined
@@ -345,7 +345,7 @@ function ThroughConnection({
   const current = same.find((c) => c.id === r.connection)?.id;
   const pick: string = chosen ?? current ?? same[0]?.id ?? NEW;
   const [made, setMade] = useState<HostConnection | null>(null);
-  if (connections === null) return <p className="text-[12px] text-subtle">Reading {repo.owner}&apos;s connections…</p>;
+  if (connections === null) return <Connecting shape="lines" rows={2} label={`Reading ${repo.owner}'s connections…`} />;
   if (pick === NEW && !made)
     return (
       <div>

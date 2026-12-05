@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Link } from "@/components/link";
 import { codeApi, type HostConnection, type HostKind } from "@/lib/code-api";
 import { connectionWhere, HOST_ORDER, HOSTS, hostName } from "@/lib/hosts";
-import { ago, btn, danger, Panel } from "../ui";
+import { ago, btn, Connecting, danger, Panel } from "../ui";
 import { HostCredentials, Problem, useConnections, useHostKinds } from "./connect-host";
 import { HostIcon } from "./host-mark";
 
@@ -115,7 +115,9 @@ export function HostConnections({ owner }: { owner: string }) {
         </div>
       )}
       {connections === null ? (
-        <p className="px-5 py-4 text-[12px] text-subtle">Reading connections…</p>
+        <div className="px-5 py-4">
+          <Connecting shape="lines" rows={2} label="Reading connections…" />
+        </div>
       ) : loadError ? (
         <p className="px-5 py-4 text-[12px] text-danger">{loadError}</p>
       ) : connections.length === 0 ? (
