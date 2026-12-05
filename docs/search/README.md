@@ -2006,8 +2006,12 @@ Then:
     merge's measured peak), own threads capped per node, failed merges backing off, and
     `_forcemerge` off the async workers; docs/search/architecture.md, "Write path"; at 1 GiB,
     14–50 segments against 308–461 on one thread);
-  - searches ahead of bulk work on a busy node (a top-10 match: 91 ms at 20,000 docs/s, 2.4 ms
-    idle);
+  - searches ahead of bulk work on a busy node: in review (#PR: scheduled refreshes on refresh
+    threads of their own, `_bulk` off the reactor, writes in node-wide running slots of their
+    own; a top-10 match at 20,000 docs/s: p90 173 → 12–13 ms, p99 392 → 31–34 ms, the same as
+    with refreshes off; at full speed p99 0.76–1.24 s → 0.31 s, the rest CPU; docs/benchmarks/
+    search.md, "Searches ahead of bulk"). Left after it: bulk preparation on a pool of its own
+    if a sliced search shows it queueing there;
   - then the same runs on S3 and with several shards and tenants;
 - single sign-on's next slices: OIDC (the browser flow, for Kibana and Dashboards) and SAML;
 - item 16 (cold start at size): the lazy-sections build rerun under one load before deciding;

@@ -303,7 +303,8 @@ First and second query after the port opens; two starts each.
    threads" below).
 2. **Searches wait behind indexing on a busy node.** Elasticsearch gives searches and writes
    separate thread pools. On roll, while a shard indexed at full speed, a top-10 match took
-   0.3–0.6 s, and 91 ms at 20,000 docs/s, against 2.4 ms with nothing writing.
+   0.3–0.6 s, and 91 ms at 20,000 docs/s, against 2.4 ms with nothing writing. Done since:
+   "Searches ahead of bulk" below (at 20,000 docs/s, a p90 of 12–13 ms against 173).
 3. **`search-dev`'s memory budget ignored the cgroup** (fixed since). The breakers' node budget
    was half of `/proc/meminfo`'s total, not the container's limit, so in an 8 GiB container they
    believed they had 62 GiB. The node's memory is now the lower of `MemTotal` and the lowest
@@ -410,6 +411,104 @@ The run writes `<work dir>/out/<RUN>/`:
 - `bulk-*.log`: every bulk's latency;
 - `coldstart.jsonl`;
 - `summary.md`: the tables above (`bench-search-size.py summary <out>`).
+
+## Searches ahead of bulk (2026-12-05)
+
+The size ceiling's follow-up 2: on a shard indexing 20,000 documents a second, a top-10 `match`
+took 91 ms at p50 where the same index answered in 2.4 ms with nothing writing. Elasticsearch
+keeps searches apart from bulk work with separate `search`, `write` and `refresh` thread pools.
+
+### What made searches slow
+
+Three things, each found before anything changed:
+
+1. **The search paid for the refresh.** roll had no refresh timer: a search on a shard whose
+   writes were older than `index.refresh_interval` (1 s) refreshed it first, writing a second of
+   buffered documents into a segment on the search's own thread. At 20,000 documents a second
+   that is a 20,000-document segment, 90–400 ms. The size ceiling's probe ran once a second, so
+   every probe paid it. **Deciding check:** the same paced bulk with `index.refresh_interval: -1`
+   (arm B below): the probe's p90 fell from 173 ms to 12 ms and the server's `took` p99 from
+   381 ms to 4 ms.
+2. **`_bulk` ran on the reactor.** A bulk's indexing (hundreds of milliseconds) ran on the tokio
+   worker that read the request. At full speed, 8 bulk clients held all 8 workers, and a search's
+   request waited for one to be read: with the refresh fixed, the probe's p99 was 406 ms while
+   the server's `took` p99 was 36 ms.
+3. **Writes held the slots searches run in** (rolld only; `search-dev` sets no node-wide cap):
+   the node's `FairScheduler` gives every request one of `2 × cores` running slots, round-robin
+   by cluster but FIFO within one. On a 4-core node, 8 bulk connections hold every slot and a
+   search of the same cluster queues behind all of them. `search-server/tests/fairness.rs`
+   reproduces it (2 slots, 24 bulk connections).
+
+Ruled out: lock contention between the writer and searchers (at 20,000 docs/s the server's
+`took` stayed at 4–9 ms at p99 whenever no refresh ran in the search), the shared search pool (a top-10 `match` on one
+shard runs on its own thread; only `function_score`/`script_score` and multi-shard requests fan
+out onto the pool that bulk preparation also uses), and merges (#1677's pool kept 8–44 segments
+in every arm).
+
+### The fix
+
+- **Scheduled refreshes on refresh threads** (`search_es::engine::refresh`): a shard searched
+  in the last 30 s and written since its last refresh is refreshed `index.refresh_interval`
+  after its first unrefreshed write, on up to `clamp(cores / 2, 1, 10)` threads started on
+  demand (gone after 2 s with nothing scheduled). A search on such a shard reads what was
+  published and never waits for a refresh; it refreshes itself only when the writes are due and
+  no refresh is running (the threads fell behind). Search-idle shards keep the old behaviour:
+  their next search refreshes and waits, and searches that come meanwhile wait for it (#1846).
+  A shard nobody reads still does no work. A refresh's CPU is charged to the cluster that wrote.
+- **`_bulk` off the reactor** (`search_es::rest`, as searches and by-query runs already were).
+- **Write slots of their own** (`search_server::Node`): writes take running slots from a second
+  `FairScheduler` of the same size, so they never hold the slots searches and everything else
+  run in.
+
+### Measured
+
+`scripts/bench-search-busy.sh`: `search-dev` (release) pinned to the size ceiling's 8 CPUs
+(14-17,32-35, 8 GiB), clients on 10-13,28-31. Each arm creates the size ceiling's ECS index (one
+shard), indexes 2M documents, force-merges it to one segment, probes a top-10 `match` on
+`message` 5 times a second for 10 s idle, for 30 s while 8 bulk clients send 5,000-document
+`_bulk`s (paced to 20,000 docs/s, or as fast as the server takes them), and for 10 s idle again.
+`took` is the server's own time for the search. The host was shared (load 64–189).
+
+| arm | build | probe p50 | p90 | p99 | `took` p99 | docs/s during the probe | load |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A: 20,000 docs/s, refresh 1 s | before | 5.4 ms | 173 ms | 392 ms | 381 ms | 18,643 | 79 → 68 |
+| B: 20,000 docs/s, refresh off | before | 3.5 ms | 12.2 ms | 44.4 ms | 4 ms | 18,546 | 75 → 189 |
+| A | refresh threads only | 4.9 ms | 12.3 ms | 31.4 ms | 7 ms | 18,737 | 155 → 97 |
+| A | the fix | 5.5 ms | 12.9 ms | 34.2 ms | 9 ms | 18,791 | 89 → 76 |
+| D: as fast as it takes, refresh 1 s | before | 17.3 ms | 367 ms | 762 ms | 482 ms | 41,119 | 189 → 144 |
+| D | before (again) | 19.4 ms | 360 ms | 1,237 ms | 800 ms | 39,718 | 92 → 88 |
+| D | refresh threads only | 23.3 ms | 192 ms | 406 ms | 36 ms | 52,436 | 97 → 84 |
+| D | the fix | 20.7 ms | 97 ms | 307 ms | 49 ms | 35,293 | 64 → 89 |
+
+The same index answered the probe in 1.9–8.3 ms at p50 with nothing writing, before each arm.
+
+- **At 20,000 docs/s** the probe's p90 fell from 173 ms to 12–13 ms and its p99 from 392 ms to
+  31–34 ms: the same as with refreshes switched off (arm B), so nothing the refresh did is left
+  in a search. The size ceiling's 91 ms p50 was the case where every search paid a refresh (one
+  probe a second); at 5 probes a second, one in five paid it, which is the p90.
+- **At full speed** the fix cut the p90 from 360–367 ms to 97 ms and the p99 from 0.76–1.24 s to
+  0.31 s; the server's own time stayed at 36–49 ms at p99. What is left is CPU: 8 bulk handlers,
+  bulk preparation on the pool, up to 4 merges and 4–6 foreign cores on 8 CPUs.
+  Elasticsearch shares the CPU the same way; the pools only stop searches from queueing.
+- **Bulk throughput** is within this host's noise: 18,546–18,791 docs/s paced (the target was
+  20,000; the clients' pacing is the limit) in every arm, and 35,000–52,000 at full speed against
+  39,700–41,100 before, under loads of 64–189. Every bulk returned 200, and `_count` matched the
+  acknowledged documents in every arm.
+- **Guards:** `search-es`'s `a_searched_shard_refreshes_off_the_search_path` (a write is
+  published with no search asking; a search during a running refresh doesn't wait for it), and
+  `search-server/tests/fairness.rs` (a tenant's own searches are served within about one bulk's
+  time while 24 of its bulk connections fill the node's slots).
+
+Not measured: several shards and tenants on one node, and a sliced search (`function_score`,
+several shards) whose slices queue on the search pool behind bulk preparation
+(`api/bulk_ahead.rs` runs on the same pool): a separate pool for bulk preparation is the next
+step if that shows.
+
+```sh
+cargo build --release -p search-server --bin search-dev
+scripts/bench-search-busy.sh target/release/search-dev ~/busy A RATE=20000 -- D RATE=0
+# arms: label then env (RATE, REFRESH, EXT_REFRESH_S, PRELOAD, BUSY_S, PROBE_HZ); results in ~/busy/busy.jsonl
+```
 
 ## Round 13: nested and http_logs rerun, nested date histograms from the points tree (2026-11-19)
 

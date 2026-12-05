@@ -104,9 +104,19 @@ server.
 4. **Refresh** turns the buffer into an immutable in-memory segment and opens a new reader. It
    runs on `_refresh`, `?refresh=true|wait_for`, or every `index.refresh_interval` — but only for
    shards that were searched in the last `index.search.idle.after` (30 s), as in Elasticsearch's
-   search-idle mode. A shard nobody searches does no periodic work. One refresh runs per shard
-   at a time, and a search that comes while it runs waits for it, as Elasticsearch's searches on
-   a search-idle shard wait for its pending refresh: none reads the searcher from before it.
+   search-idle mode. A shard nobody searches does no periodic work. Scheduled refreshes run on
+   refresh threads of their own (`search_es::engine::refresh`, Elasticsearch's `refresh` pool:
+   up to `clamp(cores / 2, 1, 10)`, started on demand), so a search on a searched shard reads
+   the searcher already published and never pays for or waits on a refresh. A search on a
+   search-idle shard refreshes it first, and searches that come while that refresh runs wait for
+   it, as Elasticsearch's searches on a search-idle shard wait for its pending refresh: none
+   reads the searcher from before it.
+
+   Searches stay ahead of bulk work on a busy node the way Elasticsearch's separate `search` and
+   `write` pools keep them apart: `_bulk` runs off the reactor's workers (as searches do), and
+   writes take node-wide running slots of their own, so a node indexing as fast as its clients
+   send neither stalls a search's request nor holds the slots searches run in
+   (docs/benchmarks/search.md, "Searches ahead of bulk").
 5. **Flush** writes refreshed segments to the local cache and object storage, writes the shard
    manifest (the commit point: segments, live-docs generations, max seq_no, mapping version) and
    trims the WAL. It runs when the WAL holds `index.translog.flush_threshold_size` (512 MiB) for
