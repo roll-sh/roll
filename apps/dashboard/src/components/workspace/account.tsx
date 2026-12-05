@@ -131,15 +131,15 @@ export function AccountMenu() {
           </>
         )}
         {user && (
-          <Link href="/dashboard/account" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
+          <Link href="/app/account" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
             <UserRound className="size-3.5" /> Account
           </Link>
         )}
-        <Link href="/dashboard/access" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
+        <Link href="/app/access" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
           <KeyRound className="size-3.5" /> MCP &amp; access
         </Link>
         {user?.admin && (
-          <Link href="/dashboard/testers" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
+          <Link href="/app/testers" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
             <FlaskConical className="size-3.5" /> Testers
           </Link>
         )}

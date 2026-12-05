@@ -45,7 +45,7 @@ export function PreviewsOverlay({ projectId, placed }: { projectId: string; plac
   const { list } = usePreviews(projectId);
   usePreviewMark(list);
   if (!list) return null;
-  const tab = `/dashboard/projects/${encodeURIComponent(projectId)}/previews`;
+  const tab = `/app/projects/${encodeURIComponent(projectId)}/previews`;
   const by = branchesByCard(list, placed);
   return (
     <>

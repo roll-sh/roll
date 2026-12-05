@@ -8,7 +8,7 @@ import { Sinks } from "./sinks";
 const PAGE = 100;
 
 /**
- * `/dashboard/access/audit`: every request a token made, every MCP tool call and every change a
+ * `/app/access/audit`: every request a token made, every MCP tool call and every change a
  * signed-in person made, newest first, with the decision, the resource, and the arguments as
  * stored (secrets redacted).
  */

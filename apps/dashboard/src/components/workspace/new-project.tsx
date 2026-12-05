@@ -94,7 +94,7 @@ function Form({ onDone }: { onDone: () => void }) {
       const names = new Set([...ws.inventory.values()].map((v) => v.name));
       for (const k of offered.filter((k) => kinds.has(k))) names.add(workspace.stage(p.id, k, suggestName(k, p.name, names)).name);
       onDone();
-      navigate({ href: `/dashboard/projects/${p.id}` });
+      navigate({ href: `/app/projects/${p.id}` });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setBusy(false);

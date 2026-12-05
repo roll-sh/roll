@@ -140,7 +140,7 @@ function Form({ project, onDone }: { project: WorkspaceProject; onDone: () => vo
           <input value={confirm} onChange={(e) => setConfirm(e.target.value)} placeholder={project.name} aria-label="Type the project's name to delete it" className={`${field} h-8 flex-1 font-mono text-[12px]`} />
           <button
             disabled={confirm !== project.name || busy}
-            onClick={() => workspace.removeProject(project.id, confirm).then(() => navigate({ href: "/dashboard" }), (e) => setError(e instanceof Error ? e.message : String(e)))}
+            onClick={() => workspace.removeProject(project.id, confirm).then(() => navigate({ href: "/app" }), (e) => setError(e instanceof Error ? e.message : String(e)))}
             className="h-8 rounded-lg border border-danger/50 px-3 text-[12px] text-danger transition-colors hover:bg-danger/10 disabled:opacity-40"
           >
             Delete

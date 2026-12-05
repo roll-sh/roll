@@ -36,7 +36,7 @@ const TABS = [
 type Tab = (typeof TABS)[number]["value"];
 const TAB_VALUES = TABS.map((t) => t.value);
 
-const href = (name: string) => `/dashboard/storage/${encodeURIComponent(name)}`;
+const href = (name: string) => `/app/storage/${encodeURIComponent(name)}`;
 
 /** Placeholder while the route's params resolve. */
 export function StorageBucketLoading() {
@@ -59,7 +59,7 @@ export function StorageBucket({ name }: { name: string }) {
 
   const crumb = (
     <>
-      <Link href="/dashboard/storage" className="text-muted hover:text-fg">
+      <Link href="/app/storage" className="text-muted hover:text-fg">
         Storage
       </Link>{" "}
       <span className="text-subtle">/</span> <span className="font-mono">{name}</span>
@@ -92,7 +92,7 @@ export function StorageBucket({ name }: { name: string }) {
           <p className="max-w-md text-[13px] text-muted">
             {denied ?? "It may have been deleted, or the link is wrong — or it belongs to another account."}
           </p>
-          <Link href="/dashboard/storage" className={btn}>
+          <Link href="/app/storage" className={btn}>
             <ArrowLeft className="size-3.5" /> All buckets
           </Link>
         </EmptyPanel>
@@ -173,7 +173,7 @@ export function StorageBucket({ name }: { name: string }) {
             busy={busy}
             run={run}
             onChanged={refresh}
-            onDeleted={() => navigate({ href: "/dashboard/storage" })}
+            onDeleted={() => navigate({ href: "/app/storage" })}
           />
         )}
       </div>
@@ -447,7 +447,7 @@ function ConnectTab({ bucket, info }: { bucket: Bucket; info: StorageInfo }) {
             ))}
             <p className="text-[12px] text-muted">
               Credentials are access keys —{" "}
-              <Link href="/dashboard/storage#keys" className="text-accent hover:underline">
+              <Link href="/app/storage#keys" className="text-accent hover:underline">
                 create one
               </Link>{" "}
               (optionally scoped to this bucket).

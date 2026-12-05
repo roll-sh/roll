@@ -27,7 +27,7 @@ function Section({ title, lead, children }: { title: string; lead?: ReactNode; c
 /** "roll.sh, @roll.dev" as domains (the API checks them). */
 const parseDomains = (text: string) => [...new Set(text.split(/[\s,]+/).map((d) => d.trim().toLowerCase().replace(/^@/, "")).filter(Boolean))];
 
-/** `/dashboard/testers` (admins): whose addresses sign in while roll is tested, the people added,
+/** `/app/testers` (admins): whose addresses sign in while roll is tested, the people added,
  *  and everyone with an account. */
 export function TestersPage() {
   const session = useSession();
@@ -277,7 +277,7 @@ function People({ users, invites, policy, me, reload }: { users: User[]; invites
       )}
       <p className="mt-3 text-[12px] text-muted">
         Each person&apos;s security log and sessions, and the CSV export, are under People on{" "}
-        <Link href="/dashboard/account" className="text-accent hover:underline">
+        <Link href="/app/account" className="text-accent hover:underline">
           your account page
         </Link>
         .

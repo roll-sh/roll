@@ -91,7 +91,7 @@ export function RepoGate({
           <HorizonMark state="sleep" size={40} />
           <h2 className="text-[15px] font-medium">No repository {id}</h2>
           <p className="max-w-md text-[13px] text-muted">It may have been deleted, or the link is wrong.</p>
-          <Link href="/dashboard/code" className={btn}>
+          <Link href="/app/code" className={btn}>
             <ArrowLeft className="size-3.5" /> All repositories
           </Link>
         </EmptyPanel>
@@ -126,7 +126,7 @@ function RepoCrumb({ fullName, rest }: { fullName: string; rest?: ReactNode }) {
     <>
       {project ? (
         <>
-          <Link href={`/dashboard/projects/${project.id}`} className="inline-flex items-center gap-1.5 align-bottom text-muted hover:text-fg">
+          <Link href={`/app/projects/${project.id}`} className="inline-flex items-center gap-1.5 align-bottom text-muted hover:text-fg">
             <ProjectIcon project={project} className="size-4" />
             {project.name}
           </Link>{" "}
@@ -134,7 +134,7 @@ function RepoCrumb({ fullName, rest }: { fullName: string; rest?: ReactNode }) {
         </>
       ) : (
         <>
-          <Link href="/dashboard/code" className="text-muted hover:text-fg">
+          <Link href="/app/code" className="text-muted hover:text-fg">
             Repositories
           </Link>{" "}
           <span className="text-subtle">/</span> <OwnerCrumb owner={owner} />

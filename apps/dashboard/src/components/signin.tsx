@@ -28,7 +28,7 @@ const ERRORS: Record<string, string> = {
 };
 
 /** Where to go after: a path on this site only (not `//host` or `/\\host`, which browsers take as another host). */
-const safeReturn = (r: string | undefined) => (r && r.startsWith("/") && !/^\/[/\\]/.test(r) ? r : "/dashboard");
+const safeReturn = (r: string | undefined) => (r && r.startsWith("/") && !/^\/[/\\]/.test(r) ? r : "/app");
 
 type Step =
   | { kind: "start" }

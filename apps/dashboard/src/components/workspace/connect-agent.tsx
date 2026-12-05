@@ -73,7 +73,7 @@ export function ConnectAgent({ prominent }: { prominent: boolean }) {
             <Body key={turn} popup={popup} loaded={loaded} onLoaded={setLoaded} />
           </Suspense>
           <Link
-            href="/dashboard/access"
+            href="/app/access"
             onClick={() => toggle(false)}
             className="flex items-center gap-2 border-t border-line px-4 py-2.5 text-[11.5px] text-muted transition-colors duration-150 hover:text-fg"
           >

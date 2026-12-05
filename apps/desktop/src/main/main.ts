@@ -1,7 +1,7 @@
 /**
  * roll desktop: two windows on the roll web app, a tray with this machine's status, and
  * `roll agent up` supervised in the background. The main window shows roll (the dashboard and
- * roll code, `settings.url`); the Agents window shows the canvas (`/dashboard/agents`) and opens
+ * roll code, `settings.url`); the Agents window shows the canvas (`/app/agents`) and opens
  * from the dashboard's header control, `roll://` links, notifications, the tray and the menu.
  * The shell's logic lives in the modules next to this one (`windows.ts` decides which window a
  * link goes to); this file wires them to Electron.

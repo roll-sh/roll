@@ -98,7 +98,7 @@ const user = () => userEvent.setup({ delay: null, advanceTimers: vi.advanceTimer
 
 function picker() {
   const onPick = vi.fn<(p: RepoPick) => void>();
-  render(<RepoPicker owner="acme" suggest="app" returnTo="/dashboard" onPick={onPick} />);
+  render(<RepoPicker owner="acme" suggest="app" returnTo="/app" onPick={onPick} />);
   return onPick;
 }
 

@@ -61,13 +61,13 @@ export function Invites({ token: linked }: { token?: string }) {
       {!signedIn && session.status !== "loading" && (
         <EmptyPanel>
           <span className="text-[13px] text-muted">
-            Sign in as the address the invite went to, then open its link again. <Link href={`/signin?return_to=${encodeURIComponent("/dashboard/invites")}`} className="text-accent">Sign in</Link>
+            Sign in as the address the invite went to, then open its link again. <Link href={`/signin?return_to=${encodeURIComponent("/app/invites")}`} className="text-accent">Sign in</Link>
           </span>
         </EmptyPanel>
       )}
       {joined && (
         <div className="rise rounded-xl border border-line bg-panel px-4 py-3 text-[13px]">
-          You're in. <Link href={`/dashboard/projects/${encodeURIComponent(joined.project)}`} className="text-accent">Open the project</Link>
+          You're in. <Link href={`/app/projects/${encodeURIComponent(joined.project)}`} className="text-accent">Open the project</Link>
         </div>
       )}
       {signedIn && token && !joined && (

@@ -36,7 +36,7 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
   return (
     <div className="flex h-full flex-col px-2.5 pt-3 pb-2.5">
       <div className="flex items-center gap-2 px-1.5 pb-2.5">
-        <Link href="/dashboard" aria-label="roll home" className="py-0.5">
+        <Link href="/app" aria-label="roll home" className="py-0.5">
           <MarkLogo size={17} />
         </Link>
       </div>
@@ -50,7 +50,7 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
         <kbd className="ml-auto font-mono text-[10px]">⌘K</kbd>
       </button>
 
-      <SideLink href="/dashboard" icon={<House className="size-3.5" />} active={!agentsOpen && pathname === "/dashboard"}>
+      <SideLink href="/app" icon={<House className="size-3.5" />} active={!agentsOpen && pathname === "/app"}>
         Home
       </SideLink>
       <AgentsLink open={agentsOpen} />
@@ -59,7 +59,7 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
       <SidebarAgents />
 
       <Link
-        href="/dashboard#usage"
+        href="/app#usage"
         // Two lines: the month's spend and where it's heading, then how far through the month (the rest is on Home).
         title={`Day ${month.elapsed} of ${month.days} · on track for ≈ ${usd(projectMonth(total.usd, month))} by ${month.end}`}
         className="mt-auto block rounded-[10px] border border-line bg-sheet px-2.5 py-2 inset-shadow-highlight transition-colors hover:border-line-2"
@@ -178,7 +178,7 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
         ) : null}
         {ws.status === "loading" && <ProjectRowsSkeleton />}
         {ws.projects.map((p) => {
-          const base = `/dashboard/projects/${p.id}`;
+          const base = `/app/projects/${p.id}`;
           const inside = pathname === base || pathname.startsWith(`${base}/`);
           const active = !covered && pathname === base;
           const spend = spendOf(ws, p.resources);

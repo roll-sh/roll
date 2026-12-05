@@ -496,7 +496,7 @@ export function exchangeLabel(name: string) {
 
 /** Dashboard URL of a queue's detail page. */
 export function queueHref(vhost: string, name: string) {
-  return `/dashboard/queues/queues/${e(vhost)}/${e(name)}`;
+  return `/app/queues/queues/${e(vhost)}/${e(name)}`;
 }
 
 export function errorMessage(err: unknown) {
