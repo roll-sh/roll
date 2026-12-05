@@ -16,8 +16,10 @@ import { Tour } from "@/components/marketing/shot";
 import { useMarkState } from "@/components/mark-state";
 import { pageHead } from "@/lib/head";
 import { PRODUCTS, productHref } from "@/lib/marketing";
+import { homeOrApp, signedInHint } from "@/lib/public-pages";
 
 export const Route = createFileRoute("/")({
+  beforeLoad: () => homeOrApp(signedInHint()),
   head: () =>
     pageHead({
       description:

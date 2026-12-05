@@ -8,7 +8,8 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 import type { SessionState, SignInAnswer } from "./accounts-api";
-import { notifyTokenChanged, setCsrf, withSession } from "./code-token";
+import { getToken, notifyTokenChanged, setCsrf, withSession } from "./code-token";
+import { writeHint } from "./signed-in-hint";
 import { withReauth } from "./reauth";
 import { ROLL_API } from "./roll-api";
 
@@ -65,6 +66,8 @@ const listeners = new Set<() => void>();
 function set(next: Loaded) {
   state = next;
   setCsrf("csrf" in next ? next.csrf : null);
+  // The server's hint (lib/signed-in-hint.ts): only once the API has answered either way.
+  if (next.status !== "loading" && next.status !== "offline") writeHint(next.status === "signed_in" || Boolean(getToken()));
   for (const l of listeners) l();
 }
 

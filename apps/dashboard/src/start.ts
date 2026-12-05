@@ -1,5 +1,6 @@
 import { createCsrfMiddleware, createMiddleware, createStart } from "@tanstack/react-start";
 import { ROLL_API } from "@/lib/roll-api";
+import { hintIn } from "@/lib/signed-in-hint";
 
 /** `/dashboard/` is `/dashboard`: a permanent redirect without the trailing slash, query kept. */
 const trailingSlash = createMiddleware().server(({ request, next }) => {
@@ -49,10 +50,12 @@ function connectSources(api: string): string {
  * 'strict-dynamic'). React's `style=` needs inline styles. Enforced; `ROLL_DASHBOARD_CSP=report-only`
  * (read per request) only reports it, should a page turn out to need something it doesn't allow.
  */
-const contentSecurityPolicy = createMiddleware().server(async ({ next, handlerType }) => {
+const contentSecurityPolicy = createMiddleware().server(async ({ request, next, handlerType }) => {
   if (handlerType !== "router") return next();
   const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
-  const result = await next({ context: { nonce } });
+  // With it, whether the browser says it's signed in (lib/signed-in-hint.ts): the session cookie is
+  // the API host's alone, so routes decide from this (`signedInHint()`, public-pages.ts) before they render.
+  const result = await next({ context: { nonce, signedIn: hintIn(request.headers.get("cookie")) } });
   const policy = [
     "default-src 'self'",
     `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'`,
