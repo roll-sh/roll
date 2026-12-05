@@ -55,6 +55,31 @@ pub(super) fn fuzzy_better(a: &ExNode, b: &ExNode) -> bool {
     }
 }
 
+/// add_path over two paths in one order (the ORDER BY's: a Sort over the cheapest path and a
+/// path that comes sorted), compare_path_costs_fuzzily: `a` stays when `b` is more than 1%
+/// dearer in total; within 1% of each other, when `b` is more than 1% dearer to start; within
+/// that too, the cheaper.
+pub(super) fn fuzzy_better_ordered(a: &ExNode, b: &ExNode) -> bool {
+    const FUZZ: f64 = 1.01;
+    let (da, db) = (disabled_nodes(a), disabled_nodes(b));
+    if da != db {
+        return da < db;
+    }
+    if b.total_cost > a.total_cost * FUZZ {
+        return true;
+    }
+    if a.total_cost > b.total_cost * FUZZ {
+        return false;
+    }
+    if b.startup_cost > a.startup_cost * FUZZ {
+        return true;
+    }
+    if a.startup_cost > b.startup_cost * FUZZ {
+        return false;
+    }
+    cheaper(a, b)
+}
+
 /// A plan with a Gather (or Gather Merge) in it.
 pub(super) fn has_gather(n: &ExNode) -> bool {
     matches!(n.node_type, "Gather" | "Gather Merge") || n.children.iter().any(has_gather)
@@ -836,6 +861,19 @@ impl Builder<'_, '_> {
                 _ => "GroupAggregate",
             };
             a.title = format!("{mode} {base}");
+            // (A Partial Aggregate returns its states: an aggregate's column as wide as its
+            // transition type, set_pathtarget_cost_width over the partial Aggref.)
+            if mode == "Partial" {
+                let extra: i64 = aggs
+                    .iter()
+                    .enumerate()
+                    .map(|(k, x)| match crate::sql::paths::parallel::partial_state_width(x) {
+                        Some(w) => w as i64 - serial.cols.get(groups.len() + k).map_or(w as i64, |c| c.width as i64),
+                        None => 0,
+                    })
+                    .sum();
+                a.width = (a.width as i64 + extra).max(0) as u32;
+            }
             a.details.retain(|d| {
                 !matches!(d, Detail::HashAggInfo(_) | Detail::List("Group Key", _))
             });
@@ -1004,12 +1042,23 @@ impl Builder<'_, '_> {
         }
         // (add_path: fuzzily the same cost, the one in order stays.)
         let mut best: Option<ExNode> = None;
+        // (And the cheapest one in order beside an unordered best: more than 1% dearer, it
+        // stays for its pathkeys, which an ORDER BY above may take without a Sort.)
+        let mut ordered: Option<ExNode> = None;
         for f in finals {
+            if !f.order.is_empty() && ordered.as_ref().is_none_or(|o| cheaper(&f, o)) {
+                ordered = Some(f.clone());
+            }
             if best.as_ref().is_none_or(|b| fuzzy_better(&f, b)) {
                 best = Some(f);
             }
         }
-        let f = best?;
+        let mut f = best?;
+        if f.order.is_empty()
+            && let Some(o) = ordered
+        {
+            f.alt = Some(Box::new(o));
+        }
         // (Over a Gather already, the serial plan isn't parallel safe either: plain cost
         // decides.)
         par_beats(&f, serial).then_some(f)
