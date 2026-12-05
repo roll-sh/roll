@@ -4495,8 +4495,11 @@ impl Store {
 
     /// The keys each of `env`'s links put in the service's roll secrets folder ([`LinkKeys`]).
     pub fn link_keys(&self, service: &str, env: &str) -> Result<BTreeMap<(LinkKind, String), LinkKeys>> {
-        let rows: Vec<(String, String, String, Option<String>, Option<String>)> = self.db.query("SELECT kind, ref, names, request, refused FROM link_keys WHERE service = ? AND env = ?", [service, env], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
-        Ok(rows.into_iter().filter_map(|(k, r, names, request, refused)| Some(((LinkKind::parse(&k).ok()?, r), LinkKeys { names: serde_json::from_str(&names).unwrap_or_default(), request, refused }))).collect())
+        let rows: Vec<(String, String, LinkKeys)> = self.db.query("SELECT kind, ref, names, request, refused FROM link_keys WHERE service = ? AND env = ?", [service, env], |r| {
+            let names: String = r.get(2)?;
+            Ok((r.get(0)?, r.get(1)?, LinkKeys { names: serde_json::from_str(&names).unwrap_or_default(), request: r.get(3)?, refused: r.get(4)? }))
+        })?;
+        Ok(rows.into_iter().filter_map(|(k, r, keys)| Some(((LinkKind::parse(&k).ok()?, r), keys))).collect())
     }
 
     /// A link's [`LinkKeys`] in `env` kept; nothing to keep (no name, no request, no refusal)
