@@ -98,6 +98,9 @@ Remote = {kind: "github" | "gitlab" | "bitbucket" | "gitea" | "azure" | "git",
           default_branch_protected: bool | null, hook_id: string | null /* roll's webhook on the host; null: roll polls */,
           catching_up: string | null /* set while roll is still reading the host's merge requests and issues: a look reads
             at most a budget of them, page by page, and the next goes on from the host's cursor */,
+          notes?: string[] /* what roll couldn't do on the host that a person should know, by merge request ("#12: roll's approval on
+            Gitea could not be withdrawn: …"); absent when none */,
+          product?: "gitea" | "forgejo" /* which product a gitea-kind host is, as its connection learned; absent when unknown */,
           installation_id?: number /* GitHub only */}
 GET    /v1/code/repos?owner= → Repo[]
 POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken, or the old name of a renamed repo a project's required previews rules hold (the error names it); a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub); a host or git source needs someone who manages the owner (see Hosts)
@@ -238,6 +241,7 @@ Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "needs_approval"
                    | "visual" /* its preview's pages differ from main's and nobody accepted them (visual_review = "required") */
                    | "secret_leak" /* it adds a roll secrets value; names keys, never values (docs/secrets.md) */
                    | "secret_missing" /* a notice, on a trusted change in a repo that isn't public: it reads an environment variable some roll secrets environment doesn't set (the key only) */
+                   | "host_verdict" /* a notice, on a change from a host's merge request: roll's account's approval there couldn't be taken back (why), retried */
                    | "secret_unstored" /* a notice, or a blocker with roll.toml's [secrets] unstored_credentials = "block": it adds a credential
                                           roll secrets doesn't hold (kind, path and line, never the value; the first 20, then one counting the rest);
                                           one its provider said is revoked or invalid (validity.result "invalid") stays a notice */
@@ -344,6 +348,7 @@ Reviewer = {kind: "user" | "agent" | "app" | "roll", name, app: string | null /*
 Review   = {id /* rv_… */, change, revision /* the change revision it reviewed */, head, reviewer: Reviewer,
             verdict: "approve" | "request_changes" | "comment", body, source: "roll" | "github", url: string | null,
             outside: bool /* its author can't push to the repo (GitHub's author_association, or a roll caller without write access); MCP's lockdown withholds it */,
+            decides: bool /* its verdict counts toward the rules; false for reviews shown for information (Gitea's and Forgejo's: hosts/gitea.md) */,
             stale: bool /* reviewed an older revision */, dismissed: bool, dismissed_by: string | null,
             dismiss_reason: string | null, created_at, updated_at,
             ai: null | ReviewAi /* roll's reviewer only, see "roll's reviewer" */,
@@ -1339,7 +1344,13 @@ GET    /v1/code/hosts → {hosts: [{kind, name, available /* this server can con
 # or the admin); writes are 401 anonymous and 403 to agent tokens, review apps and other owners;
 # reads are 404 to them. Tokens are sealed with ROLL_SECRET_KEY (422 without it) and never answered.
 Connection = {id /* hc_… */, kind, base_url, scheme: string | null, username: string | null, workspace: string | null,
-              label: string | null, created_by: string | null, created_at, repos: string[] /* owner/name connected through it (in lists) */}
+              label: string | null, created_by: string | null, created_at,
+              account: string | null /* who the token acts as on the host, as its records name them (GitLab's and Gitea's
+                                        username, Bitbucket's {uuid}, Azure's unique name); null until the host says */,
+              product: "gitea" | "forgejo" | null /* which product a gitea-kind host is (Forgejo answers /api/forgejo/v1/version); null when unknown */,
+              account_note: string | null /* why the host can't say who the token is, when it can't: until it can,
+                                             comments and verdicts on its repos aren't read (no @roll, no host approvals) */,
+              repos: string[] /* owner/name connected through it (in lists) */}
 GET    /v1/code/owners/{owner}/hosts → {connections: Connection[]}
 POST   /v1/code/owners/{owner}/hosts {kind, base_url? /* default the host's public one; required for gitea, and for azure
        (https://dev.azure.com/<organization>) */, token,

@@ -7,8 +7,8 @@ use super::ingest::{self, Endpoint, Side};
 use super::{Remote, forge_error, mirror, remote_of, update_remote};
 use crate::model::RepoRow;
 use crate::{Code, Error, Result};
-use code_forge::event::RepositoryChange;
-use code_forge::{ChangeDraft, ChangeState as MrState, Event, Forge, HookSpec, HostKind, PageRequest, PushDraft, WorkItemDraft};
+use code_forge::event::{CommentDraft, RepositoryChange};
+use code_forge::{ChangeDraft, ChangeState as MrState, Event, Forge, HookSpec, HostKind, PageRequest, PushDraft, Thread, WorkItemDraft};
 use std::sync::Arc;
 
 /// How far back a repo never reconciled looks for merge requests and issues.
@@ -21,6 +21,13 @@ pub(crate) struct HostSide {
     pub forge: Arc<dyn Forge>,
     pub remote: Remote,
     pub git: code_git::Client,
+    /// The account roll's credentials act as on the host, once known ([`super::trust::account`]),
+    /// and the host's stable id for it where it has one.
+    pub account: Option<String>,
+    pub account_id: Option<String>,
+    /// What the host said when it was last asked who the token is: learned (an account, or a
+    /// note that it can't say), so it isn't asked again.
+    pub learned: Option<std::result::Result<(), String>>,
 }
 
 impl HostSide {
@@ -31,7 +38,26 @@ impl HostSide {
         // Where git goes is the host's answer, so the tenant's: never a private address written
         // as a literal (the guarded resolver never sees one).
         code.check_host_url(&remote.clone_url)?;
-        Ok(HostSide { forge, remote, git })
+        let conn = match remote.connection.as_deref() {
+            Some(id) => super::connections::get(code, id)?,
+            None => None,
+        };
+        let learned = conn.as_ref().filter(|c| c.learned_at.is_some()).map(|c| match &c.account_note {
+            Some(note) => Err(note.clone()),
+            None => Ok(()),
+        });
+        // Which product the host is (Gitea or Forgejo) is the connection's: the repo's link says it too.
+        let product = conn.as_ref().and_then(|c| c.product.clone());
+        if product.is_some() && product != remote.product {
+            update_remote(code, &r.id, |rm| rm.product = product.clone())?;
+        }
+        Ok(HostSide { forge, remote, git, account: conn.as_ref().and_then(|c| c.account.clone()), account_id: conn.and_then(|c| c.account_id), learned })
+    }
+
+    /// The host said who roll's account is.
+    pub(crate) fn knows(&mut self, me: &code_forge::Me) {
+        self.account = Some(me.name.clone());
+        self.account_id = me.id.clone();
     }
 }
 
@@ -56,6 +82,11 @@ impl Side for HostSide {
 
     fn observed(&self, code: &Code, repo_id: &str, sha: Option<String>) {
         mirror::observed(code, repo_id, sha);
+    }
+
+    /// roll's own account opened it (an agent's fallback, chat ops): nobody the host vouches for.
+    fn opener(&self, d: &ChangeDraft) -> Option<Option<String>> {
+        d.author.clone().map(|a| (!super::trust::is_ours(self, &a, None)).then_some(a))
     }
 
     fn pause(&self, code: &Code, repo_id: &str, why: String) -> Result<()> {
@@ -130,8 +161,11 @@ async fn import(code: &Arc<Code>, repo_id: &str) -> Result<bool> {
     update_remote(code, repo_id, |rm| rm.remote_head = remote_head.clone())?;
     // The hook first: what happens on the host from here on is delivered, and kept until the
     // import is done ([`super::inbox`] leaves it pending till then).
-    let side = HostSide::of(code, &r)?;
+    let mut side = HostSide::of(code, &r)?;
     hook(code, &r, &side).await;
+    if let super::trust::Account::Known(me) = super::trust::account(code, &side).await? {
+        side.knows(&me);
+    }
     // Merge requests and issues under the repo's lock, so a delivery about one waits for them.
     let lock = code.hosts.lock(repo_id);
     let _one = lock.lock().await;
@@ -144,6 +178,10 @@ async fn import(code: &Arc<Code>, repo_id: &str) -> Result<bool> {
     crate::github::set_mark(code, &mark_key(repo_id), &started.to_string())?;
     Ok(true)
 }
+
+/// What roll's hooks ask hosts for, as a version: a hook made with an older list is brought up to
+/// date by the next reconcile (Bitbucket's approvals and resolved comments came with 2).
+const HOOK_VERSION: &str = "2";
 
 /// Make sure roll's webhook is on the repository, where the host has them and roll has a public
 /// address; without one roll polls ([`super::Options::poll_every`]).
@@ -159,6 +197,7 @@ pub(crate) async fn hook(code: &Code, r: &RepoRow, side: &HostSide) {
     match made.await {
         Ok(id) => {
             let _ = update_remote(code, &r.id, |rm| rm.hook_id = Some(id.clone()));
+            let _ = crate::github::set_mark(code, &format!("host-hook:{}", r.id), HOOK_VERSION);
         }
         Err(e) => tracing::warn!(repo = %r.full_name(), error = %e, "making roll's webhook on the host; polling instead"),
     }
@@ -166,11 +205,15 @@ pub(crate) async fn hook(code: &Code, r: &RepoRow, side: &HostSide) {
 
 /// A merge request into a change: re-read from the host when the delivery's draft is partial (a
 /// short or missing head sha).
-async fn change(code: &Code, side: &HostSide, r: &RepoRow, mut d: ChangeDraft) -> Result<()> {
+/// Its verdicts are read with it, by the caller (`Some(number)`): each person's verdict comes with
+/// the merge request (Gitea sends nothing when a review is dismissed), only once roll knows its
+/// own account, so its own approval never counts.
+async fn change(code: &Code, side: &HostSide, r: &RepoRow, mut d: ChangeDraft) -> Result<Option<u64>> {
     if d.head_sha.len() != 40 && d.head_sha.len() != 64 {
         d = side.forge.change(&side.remote.repo_path(), d.number).await.map_err(forge_error)?;
     }
-    ingest::upsert_change(code, side, r, &d).await
+    ingest::upsert_change(code, side, r, &d).await?;
+    Ok((d.state == MrState::Open && side.account.is_some()).then_some(d.number))
 }
 
 /// A listed merge request, when roll has something to do with it: one roll never had and the
@@ -183,7 +226,9 @@ async fn listed_change(code: &Code, side: &HostSide, r: &RepoRow, d: ChangeDraft
     if (!known && d.state != MrState::Open) || (known && ingest::change_in_sync(code, r, &d)?) {
         return Ok(false);
     }
-    change(code, side, r, d).await?;
+    if let Some(number) = change(code, side, r, d).await? {
+        super::reviews::read_verdicts(code, side, r, number, &[]).await?;
+    }
     Ok(true)
 }
 
@@ -327,17 +372,97 @@ async fn listings(code: &Code, side: &HostSide, r: &RepoRow, since: Option<Strin
 /// A verified delivery's events, on the repo's owner, holding the repo's lock, once its import
 /// is done ([`super::inbox`] keeps deliveries until then).
 pub(crate) async fn handle(code: &Arc<Code>, r: &RepoRow, events: Vec<Event>) -> Result<()> {
-    let side = HostSide::of(code, r)?;
+    let mut side = HostSide::of(code, r)?;
+    // Someone's words (a comment, a verdict, a resolve) are read only once roll knows which
+    // account on the host is its own: else its own approval would count as a person's. Not known
+    // yet: the delivery is tried again later. A host that can't say: they aren't read at all.
+    let words = |e: &Event| matches!(e, Event::Comment(_) | Event::Review(_) | Event::Resolved { .. });
+    let mut read_words = true;
+    if side.account.is_none() && events.iter().any(|e| words(e) || matches!(e, Event::Change(_))) {
+        match super::trust::account(code, &side).await? {
+            super::trust::Account::Known(me) => side.knows(&me),
+            super::trust::Account::Later(why) if events.iter().any(words) => {
+                return Err(Error::Internal(anyhow::anyhow!("the host didn't say which account is roll's yet ({why}); the delivery is tried again")));
+            }
+            super::trust::Account::Later(_) => {}
+            super::trust::Account::Never(why) => {
+                if events.iter().any(words) {
+                    tracing::info!(repo = %r.full_name(), "not reading comments and verdicts from the host: {why}");
+                }
+                read_words = false;
+            }
+        }
+    }
+    // A review event is only a reason to read the merge request's verdicts (once a delivery, after
+    // its other events): what it says of the verdict is never applied, only the head it names.
+    let mut reads: Vec<(u64, Vec<super::reviews::Hint>)> = Vec::new();
     for event in events {
+        if !read_words && words(&event) {
+            continue;
+        }
         match event {
-            Event::Ping | Event::Ignored(_) | Event::Comment(_) => {}
+            Event::Ping | Event::Ignored(_) => {}
+            Event::Comment(cm) => comment(code, &side, r, cm).await?,
+            Event::Review(d) => {
+                let hint = super::reviews::Hint {
+                    author: d.author.clone().unwrap_or_default(),
+                    author_id: d.author_id.clone(),
+                    head: d.head.clone(),
+                    asked_for_changes: d.verdict == code_forge::Verdict::RequestChanges,
+                };
+                match reads.iter_mut().find(|(n, _)| *n == d.change) {
+                    Some((_, hints)) => hints.push(hint),
+                    None => reads.push((d.change, vec![hint])),
+                }
+            }
+            Event::Resolved { thread, resolved, by, .. } => super::reviews::resolved(code, &side, r, &thread, resolved, by.as_deref()).await?,
             Event::Push(p) => push(code, &side, r, &p).await?,
-            Event::Change(d) => change(code, &side, r, d).await?,
+            Event::Change(d) => {
+                if let Some(number) = change(code, &side, r, d).await?
+                    && !reads.iter().any(|(n, _)| *n == number)
+                {
+                    reads.push((number, Vec::new()));
+                }
+            }
             Event::Issue(d) => {
                 listed_issue(code, side.kind(), r, &d)?;
             }
-            Event::Repository(c) => repository_changed(code, r, c)?,
+            Event::Repository(c) => {
+                super::trust::forget(code, &r.id);
+                repository_changed(code, r, c)?
+            }
         }
+    }
+    for (number, hints) in reads {
+        super::reviews::read_verdicts(code, &side, r, number, &hints).await?;
+    }
+    Ok(())
+}
+
+/// A comment on the host. On lines, or in a thread roll keeps, it goes in the thread
+/// ([`super::reviews::comment`]). In a merge request's conversation, `@roll …` from someone the
+/// host vouches can push runs and is answered there; comments on issues are ignored, as on
+/// GitHub. roll's own, coming back, are never anything.
+async fn comment(code: &Arc<Code>, side: &HostSide, r: &RepoRow, cm: CommentDraft) -> Result<()> {
+    let Thread::Change(number) = cm.on else { return Ok(()) };
+    let Some(author) = cm.author.as_deref().map(str::trim).filter(|a| !a.is_empty()) else { return Ok(()) };
+    if super::trust::is_ours(side, author, cm.author_id.as_deref()) || code_forge::body::said_by_roll(&cm.body) {
+        return Ok(());
+    }
+    // An edit changes the words roll keeps, and never runs anything (as on GitHub).
+    if cm.edited {
+        return super::reviews::edited(code, side, r, &cm);
+    }
+    if super::reviews::comment(code, side, r, &cm, author).await? {
+        return Ok(());
+    }
+    if code_review::commands::parse(&cm.body).is_none() || !super::trust::first_command(code, &r.id, &cm.id)? {
+        return Ok(());
+    }
+    let by = crate::review::Reviewer::user(author);
+    let vouched = super::trust::inside(code, side, &r.id, Some(author), cm.author_id.as_deref(), cm.outside);
+    if let Some(reply) = super::commands::conversation(code, r, side.kind().as_str(), number, &by, &cm.body, vouched).await? {
+        super::outbox::queue_answer(code, &r.id, number, &reply)?;
     }
     Ok(())
 }
@@ -360,6 +485,40 @@ fn repository_changed(code: &Arc<Code>, r: &RepoRow, c: RepositoryChange) -> Res
         super::forget(code, &r.id);
     }
     Ok(())
+}
+
+/// How many open merge requests' verdicts one reconcile reads again.
+const VERDICTS_A_LOOK: usize = 50;
+
+/// Each person's verdict on open merge requests, read again from the host in rotation: what no
+/// webhook announces (a dismissal on Gitea, a review deleted on any host) or a delivery that never
+/// arrived. Every open merge request in turn, by change id, [`VERDICTS_A_LOOK`] a look, going on
+/// where the last look stopped (a cursor in memory: a restart starts over), so each is read again
+/// at least every ceil(N / 50) looks with N open merge requests. Only once roll knows its own
+/// account, so its own approval never counts.
+async fn verdicts_again(code: &Arc<Code>, side: &HostSide, r: &RepoRow) {
+    if side.account.is_none() {
+        return;
+    }
+    let after = code.hosts.verdict_cursor.lock().get(&r.id).cloned().unwrap_or_default();
+    let found = code.db.sql().query(
+        "SELECT id, github_pr FROM changes WHERE repo_id = ? AND state NOT IN ('landed', 'closed') AND github_pr IS NOT NULL AND id > ? \
+         ORDER BY id LIMIT ?",
+        code_sql::params![r.id, after, VERDICTS_A_LOOK as i64],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+    );
+    let page = match found {
+        Ok(p) => p,
+        Err(e) => return tracing::warn!(repo = %r.full_name(), error = %e, "listing open merge requests to read their verdicts"),
+    };
+    // A short page is the end of the rotation: the next look starts over.
+    let next = if page.len() < VERDICTS_A_LOOK { String::new() } else { page.last().map(|(id, _)| id.clone()).unwrap_or_default() };
+    code.hosts.verdict_cursor.lock().insert(r.id.clone(), next);
+    for (_, number) in page {
+        if let Err(e) = super::reviews::read_verdicts(code, side, r, number as u64, &[]).await {
+            tracing::warn!(repo = %r.full_name(), number, error = %e, "reading a merge request's reviews; the next look tries again");
+        }
+    }
 }
 
 // ── reconciling ──
@@ -471,7 +630,13 @@ pub(crate) async fn reconcile(code: &Arc<Code>, repo_id: &str) -> Result<Reconci
         }
     }
     let r = code.repo_by_id(repo_id)?;
-    let side = HostSide::of(code, &r)?;
+    let mut side = HostSide::of(code, &r)?;
+    if let super::trust::Account::Known(me) = super::trust::account(code, &side).await? {
+        side.knows(&me);
+    }
+    if side.remote.hook_id.is_some() && crate::github::mark(code, &format!("host-hook:{repo_id}"))?.as_deref() != Some(HOOK_VERSION) {
+        hook(code, &r, &side).await;
+    }
     let mut failed = 0;
     for p in ingest::stale_refs(code, &side, &r).await? {
         match push(code, &side, &r, &p).await {
@@ -485,6 +650,7 @@ pub(crate) async fn reconcile(code: &Arc<Code>, repo_id: &str) -> Result<Reconci
     let r = code.repo_by_id(repo_id)?;
     let mut look = Look::default();
     listings(code, &side, &r, Some(since), started, &mut look).await?;
+    verdicts_again(code, &side, &r).await;
     (done.changes, done.issues, done.cut) = (look.changes, look.issues, look.cut);
     if failed == 0 && look.failed == 0 && !look.cut {
         crate::github::set_mark(code, &mark_key(repo_id), &look.began.unwrap_or(started).to_string())?;

@@ -20,6 +20,12 @@ What a connection does:
 - **Issues** become work items, with their labels and state, and roll closes or reopens them.
   Issues closed as a duplicate count as "not planned".
 - **Comments** (notes) on issues and merge requests come in, and roll posts and edits its own.
+  `@roll` in a merge request's conversation runs for a Developer or above.
+- **Reviews**: roll's reviews become diff discussions on the merge request (positioned on GitLab's
+  current diff), a note with their text, and an approval of the head; roll resolves and reopens
+  its discussions. Approvals and diff notes from GitLab become reviews and threads in roll. GitLab's
+  REST API has no request for changes, so roll's says so in its note, and resolving a discussion
+  on GitLab sends no event, so roll doesn't see it.
 - **Checks**: each of roll's checks shows on the commit as an external status named after the
   check (`roll/test`), in GitLab's pipeline view.
 - **Pushes** to GitLab reach roll at once through a project webhook.
@@ -48,7 +54,7 @@ on the instance works too.
 | setting | value        | why |
 | ------- | ------------ | --- |
 | Role    | Maintainer   | adding the project's webhook needs Maintainer. Developer is enough for everything else, but then roll registers no hook and can only poll. |
-| Scope   | `api`        | read and write merge requests, issues, comments, commit statuses and the webhook. It also lets git fetch and push over HTTPS. |
+| Scope   | `api`        | read and write merge requests, issues, comments, approvals, commit statuses and the webhook, and read who the token is (`/user`). It also lets git fetch and push over HTTPS. |
 | Expiry  | your policy  | access tokens expire. When it does, the connection shows as disconnected until you give roll a new token. |
 
 `read_api` with `read_repository` is enough to import and keep a read-only copy, with no

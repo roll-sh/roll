@@ -165,6 +165,14 @@ impl Verdict {
     }
 }
 
+/// Whether reviews from `source` decide. Gitea's and Forgejo's (`gitea`) are shown but don't:
+/// their list can't yet be read whole with certainty, and a missed review could leave an older
+/// verdict standing (docs/code/hosts/gitea.md). Every rule reads verdicts through
+/// [`Review::decides`], set from this one place.
+pub fn decides(source: &str) -> bool {
+    source != "gitea"
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Review {
     pub id: String,
@@ -179,6 +187,9 @@ pub struct Review {
     pub source: String,
     /// Written by someone who can't push to the repo: roll's MCP server in lockdown withholds it.
     pub outside: bool,
+    /// Its verdict counts toward the change's rules. `false` for reviews shown for information
+    /// only ([`decides`]).
+    pub decides: bool,
     pub url: Option<String>,
     /// It reviewed an older revision than the change's current one.
     pub stale: bool,
@@ -552,6 +563,7 @@ impl Code {
             .db
             .reviews(&c.id)?
             .into_iter()
+            .filter(|v| v.decides)
             .map(|v| rules::Rec {
                 id: v.id,
                 reviewer: v.reviewer,

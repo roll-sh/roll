@@ -17,7 +17,11 @@ repository and lands changes itself; Bitbucket keeps a copy. The client is
 - **Webhooks.** roll registers one hook on the repository, so it hears about pushes and pull
   requests at once instead of polling.
 - **Who is inside.** A pull request from a fork is outside code (`trusted: false`). A commenter
-  counts as inside only when Bitbucket says they can write to the repository.
+  counts as inside only when Bitbucket says they can write to the repository: their `@roll`
+  commands run, and their approvals and requests for changes decide.
+- **Reviews.** roll's reviews become inline comments, a comment with their text, and an approval
+  or a request for changes; roll resolves and reopens its comments. Bitbucket's approvals, requests
+  for changes, inline comments, replies and resolved comments come into roll.
 
 ## What it can't do
 
@@ -101,7 +105,10 @@ rather than adding a second.
 | `pullrequest:updated`         | the change's title, description, branches or head            |
 | `pullrequest:fulfilled`       | merged on Bitbucket                                          |
 | `pullrequest:rejected`        | declined on Bitbucket                                        |
-| `pullrequest:comment_created` | `@roll` commands and review notes                            |
+| `pullrequest:comment_created` | `@roll` commands, inline comments and replies                |
+| `pullrequest:comment_resolved`, `pullrequest:comment_reopened` | a thread resolved or reopened |
+| `pullrequest:approved`, `pullrequest:unapproved` | a person's approval, given or taken back |
+| `pullrequest:changes_request_created`, `pullrequest:changes_request_removed` | a person's request for changes |
 | `repo:updated`                | a rename: roll follows the new path                          |
 | `repo:transfer`               | moved to another workspace: roll follows the new path        |
 | `repo:deleted`                | Bitbucket deleted the repository (up to 30 days after it was removed) |
