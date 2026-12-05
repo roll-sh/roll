@@ -8462,6 +8462,15 @@ impl Builder<'_, '_> {
                     next = a.alt.take();
                     forms.push(*a);
                 }
+                // (A DISTINCT's other form, a Unique beside the hashed one, is the same plan
+                // node: its counts under ANALYZE are that node's.)
+                if let Some(k) = forms[0].key.filter(|_| matches!(forms[0].node_type, "Aggregate" | "Unique")) {
+                    for f in forms.iter_mut().skip(1) {
+                        if f.key.is_none() && matches!(f.node_type, "Aggregate" | "Unique") {
+                            f.key = Some(k);
+                        }
+                    }
+                }
                 forms.extend(serial);
                 // (A Gather Merge of sorted partial plans: also as create_ordered_paths
                 // costs it for the rows the LIMIT reads.)
