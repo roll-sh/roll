@@ -11,7 +11,9 @@ import { Languages } from "../repo/meta";
 import { changesetHref } from "../repo/paths";
 import { ago } from "../ui";
 import { ProjectIcon } from "../workspace/project-icon";
-import { GitHubMark, MirrorDot, Protection, type RatePoint } from "./shared";
+import { HOSTS, remoteHost } from "@/lib/hosts";
+import { RemoteRows } from "./remote-panel";
+import type { RatePoint } from "./shared";
 
 const sheet = "min-w-0 rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
 const heading = "text-[12.5px] font-semibold tracking-[-0.015em]";
@@ -46,7 +48,7 @@ export function RepoOverview({
   return (
     <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_19rem] 2xl:grid-cols-[minmax(0,1fr)_22rem]">
       <div className="min-w-0 space-y-4">
-        {repo.import && repo.import.state !== "done" && <Importing repo={repo} />}
+        {((repo.import && repo.import.state !== "done") || repo.remote?.catching_up) && <Importing repo={repo} />}
         {repo.head ? (
           // On a very wide panel the README sits beside the files, so its lines stay a readable length.
           <div className={`grid items-start gap-4 ${head.readme ? "min-[2000px]:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]" : ""}`}>
@@ -228,22 +230,37 @@ function GetStarted({ repo, onAgent }: { repo: Repo; onAgent: () => void }) {
   );
 }
 
+/**
+ * An import from the repository's host, while it runs: its commits, then, once history is in, the
+ * host's merge requests and issues, which roll reads a budget at a time (`remote.catching_up`).
+ */
 function Importing({ repo }: { repo: Repo }) {
-  const im = repo.import!;
-  if (im.state === "error") return <p className="rounded-xl border border-danger/40 bg-danger/10 px-3.5 py-2.5 text-[12.5px] text-danger">The import from GitHub failed: {im.error}</p>;
-  const share = im.total ? Math.min(1, im.commits / im.total) : null;
+  const im = repo.import;
+  const from = repo.remote ? remoteHost(repo.remote) : "its host";
+  const host = repo.remote && repo.remote.kind in HOSTS ? HOSTS[repo.remote.kind] : null;
+  if (im?.state === "error") return <p role="alert" className="rounded-xl border border-danger/40 bg-danger/10 px-3.5 py-2.5 text-[12.5px] text-danger">The import from {from} failed: {im.error}</p>;
+  const history = im?.state === "importing";
+  const share = history && im.total ? Math.min(1, im.commits / im.total) : null;
   return (
     <section className={`${sheet} px-3.5 py-3`} role="status">
       <div className="flex items-center gap-2 text-[12.5px]">
-        <span className="shimmer font-medium">Importing history from GitHub</span>
-        <span className="ml-auto font-mono text-[11px] text-subtle tabular-nums">
-          {formatCount(im.commits)}
-          {im.total ? ` / ${formatCount(im.total)}` : ""} commits
+        <span className="shimmer font-medium">
+          {history ? `Importing history from ${from}` : `Still reading ${host?.change ?? "merge request"}s${host?.issues === false ? "" : " and issues"} from ${from}`}
         </span>
+        {im && (
+          <span className="ml-auto font-mono text-[11px] text-subtle tabular-nums">
+            {formatCount(im.commits)}
+            {im.total ? ` / ${formatCount(im.total)}` : ""} commits
+          </span>
+        )}
       </div>
-      <div className="mt-2.5 h-1 overflow-hidden rounded-full bg-fg/[0.07]">
-        <div className="h-full rounded-full bg-accent transition-[width] duration-300" style={{ width: share === null ? "12%" : `${Math.max(2, share * 100)}%` }} />
-      </div>
+      {history ? (
+        <div className="mt-2.5 h-1 overflow-hidden rounded-full bg-fg/[0.07]">
+          <div className="h-full rounded-full bg-accent transition-[width] duration-300" style={{ width: share === null ? "12%" : `${Math.max(2, share * 100)}%` }} />
+        </div>
+      ) : (
+        <p className="mt-1 text-[12px] text-muted">History is in and landing works. roll reads the rest a batch per look, a few seconds apart, and picks up where the last look stopped.</p>
+      )}
     </section>
   );
 }
@@ -263,7 +280,6 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
 function About({ repo, onSettings }: { repo: Repo; onSettings: () => void }) {
   const ws = useWorkspace();
   const project = ws.projects.find((p) => p.resources.some((r) => r.kind === "repo" && r.ref === repo.full_name));
-  const gh = repo.github;
   return (
     <section className={sheet}>
       <div className="flex h-10 items-center px-3.5">
@@ -290,32 +306,9 @@ function About({ repo, onSettings }: { repo: Repo; onSettings: () => void }) {
           </Row>
           <Row label="Visibility">{repo.visibility === "private" ? "Private" : "Public"}</Row>
           <Row label="Lands">{repo.land_policy === "post_merge" ? "When it merges cleanly" : "Through the merge queue"}</Row>
-          {gh ? (
-            <>
-              <Row label="GitHub">
-                <a href={gh.url} target="_blank" rel="noreferrer" className="flex min-w-0 items-center gap-1.5 hover:underline">
-                  <GitHubMark className="size-3.5 shrink-0" />
-                  <span className="truncate">
-                    {gh.owner}/{gh.repo}
-                  </span>
-                  <ExternalLink className="size-3.5 shrink-0 text-subtle" />
-                </a>
-              </Row>
-              <Row label="Mirror">
-                <MirrorDot state={gh.mirror.state} />
-                {gh.mirror.state === "ok" ? "In sync" : gh.mirror.state}
-                {gh.mirror.behind > 0 && <span className="font-mono text-[11px] text-subtle">{formatCount(gh.mirror.behind)} behind</span>}
-              </Row>
-              <Row label={repo.default_branch}>
-                <Protection value={gh.default_branch_protected} />
-              </Row>
-            </>
-          ) : (
-            <Row label="Kept">On roll</Row>
-          )}
+          <RemoteRows repo={repo} Row={Row} onSettings={onSettings} />
           <Row label="Created">{formatDate(repo.created_at)}</Row>
         </dl>
-        {gh?.mirror.error && <p className="mt-2 text-[11.5px] text-danger">{gh.mirror.error}</p>}
         {Object.keys(repo.languages).length > 0 && (
           <div className="mt-2 border-t border-line pt-3.5">
             <Languages languages={repo.languages} />

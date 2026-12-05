@@ -1,7 +1,8 @@
 import { Check, Lock, Plus, X } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
-import { addRepo, needsOwner, pickKey, type RepoPick } from "@/lib/project-repos";
+import { hostName } from "@/lib/hosts";
+import { addRepo, needsOwner, pickKey, pickName, type RepoPick } from "@/lib/project-repos";
 import { DESCRIPTION_MAX, PROJECT_NAME, type ResourceKind, type WorkspaceIcon, type WorkspaceProject } from "@/lib/workspace-api";
 import { CREATABLE, freeSpot, KIND_BLURB, KIND_LABEL, suggestName } from "@/lib/workspace-resources";
 import { useWorkspace, workspace } from "@/lib/workspace-store";
@@ -9,7 +10,8 @@ import { Dialog } from "../agents/ui/dialog";
 import { KindTile } from "./kind";
 import { RESUME, resumed, resuming, setNewProjectOpen, useNewProjectOpen } from "./new-project-open";
 import { IconEditor } from "./project-icon";
-import { OwnerField, RepoMark, RepoPicker, useRepoOwner, type RepoOwner } from "./repo-picker";
+import { RepoMark } from "../code/host-mark";
+import { OwnerField, RepoPicker, useRepoOwner, type RepoOwner } from "./repo-picker";
 
 /** What was typed before the trip, so the dialog comes back as it was left. */
 const DRAFT = "roll:new-project:draft";
@@ -23,8 +25,8 @@ function draft(): { name?: string; description?: string } {
   }
 }
 /**
- * "New project": a name, how it looks, the repositories it's built from (connected from GitHub or
- * made on roll as the project is) and what it starts with (staged on its canvas, made on Deploy).
+ * "New project": a name, how it looks, the repositories it's built from (connected from GitHub,
+ * another host or a git remote, or made on roll as the project is) and what it starts with (staged on its canvas, made on Deploy).
  */
 export function NewProjectDialog() {
   const shown = useNewProjectOpen();
@@ -173,6 +175,7 @@ function Form({ onDone }: { onDone: () => void }) {
                   taken={new Set(picks.map(pickKey))}
                   autoFocus
                   className="h-[232px] bg-canvas"
+                  flowClassName="max-h-[min(440px,58vh)] bg-canvas"
                   onPick={(p) => {
                     setPicks((l) => (l.some((x) => pickKey(x) === pickKey(p)) ? l : [...l, p]));
                     setPicking(false);
@@ -186,12 +189,12 @@ function Form({ onDone }: { onDone: () => void }) {
                 className={`flex h-9 w-full items-center gap-2 px-2.5 text-left text-[12.5px] text-muted transition-colors hover:bg-fg/[0.03] hover:text-fg ${picks.length ? "border-t border-line" : ""}`}
               >
                 <Plus className="size-3.5" />
-                {picks.length ? "Add another" : "Connect a GitHub repository, or start a new one"}
+                {picks.length ? "Add another" : "Connect a repository from GitHub, GitLab or any git host, or start a new one"}
               </button>
             )}
           </div>
           {making && <Under at={at} />}
-          <p className="mt-1.5 text-[11px] text-subtle">Agents work in them and services deploy from them. One on GitHub stays there: roll mirrors it.</p>
+          <p className="mt-1.5 text-[11px] text-subtle">Agents work in them and services deploy from them. One on another host stays there: roll mirrors it.</p>
         </div>
       )}
 
@@ -245,28 +248,37 @@ function Form({ onDone }: { onDone: () => void }) {
 
 /** A repository picked for the project: where it's from, what roll will call it, and a way to take it back. */
 function Picked({ pick, owner, onVisibility, onRemove }: { pick: RepoPick; owner: string; onVisibility: (v: "public" | "private") => void; onRemove: () => void }) {
-  const github = pick.type === "github" || (pick.type === "existing" && pick.repo.source === "github");
-  const locked = pick.type === "github" ? pick.repo.private : pick.type === "existing" ? pick.repo.visibility === "private" : false;
+  const host = pick.type === "existing" ? pick.repo.source : pick.type === "github" ? "github" : pick.type === "host" ? pick.connection.kind : pick.type === "git" ? "git" : "native";
+  const locked = pick.type === "github" || pick.type === "host" ? pick.repo.private : pick.type === "existing" ? pick.repo.visibility === "private" : false;
+  const title = pick.type === "existing" ? pick.repo.full_name : pick.type === "github" ? pick.repo.full_name : pick.type === "host" ? pick.repo.path : pickName(pick);
+  const sub =
+    pick.type === "new"
+      ? "New, on roll"
+      : pick.type === "github"
+        ? `Imported from GitHub · ${pick.repo.default_branch}`
+        : pick.type === "host"
+          ? `Imported from ${hostName(pick.connection.kind)} as ${pick.owner}/${pickName(pick)}`
+          : pick.type === "git"
+            ? `Imported from ${pick.url.replace(/^https:\/\//, "")}`
+            : `On roll · ${pick.repo.default_branch}`;
   return (
     <div className="flex items-center gap-2.5 border-t border-line px-2.5 py-1.5 first:border-t-0">
-      <RepoMark github={github} size={22} />
+      <RepoMark host={host} size={22} />
       <span className="min-w-0 flex-1 leading-tight">
         <span className="flex items-center gap-1.5 text-[12.5px] font-medium">
           <span className="truncate">
-            {pick.type === "new" ? (
+            {pick.type === "new" || pick.type === "git" ? (
               <>
                 {owner && <span className="text-muted">{owner}/</span>}
-                {pick.name}
+                {title}
               </>
             ) : (
-              pick.repo.full_name
+              title
             )}
           </span>
           {locked && <Lock className="size-3.5 shrink-0 text-subtle" aria-label="private" />}
         </span>
-        <span className="block truncate text-[10.5px] text-subtle">
-          {pick.type === "new" ? "New, on roll" : pick.type === "github" ? `Imported from GitHub · ${pick.repo.default_branch}` : `On roll · ${pick.repo.default_branch}`}
-        </span>
+        <span className="block truncate text-[10.5px] text-subtle">{sub}</span>
       </span>
       {pick.type === "new" && (
         <button
@@ -279,7 +291,7 @@ function Picked({ pick, owner, onVisibility, onRemove }: { pick: RepoPick; owner
           {pick.visibility}
         </button>
       )}
-      <button type="button" onClick={onRemove} aria-label={`Remove ${pick.type === "new" ? pick.name : pick.repo.full_name}`} className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg">
+      <button type="button" onClick={onRemove} aria-label={`Remove ${title}`} className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg">
         <X className="size-3.5" />
       </button>
     </div>

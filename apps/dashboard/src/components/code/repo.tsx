@@ -7,7 +7,7 @@ import { canWrite, queueStripText, summaryFromEvent, summaryFromStats, type Queu
 import { Dialog } from "../agents/ui/dialog";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../agents/ui/popover";
 import { CopyBlock, CopyLine } from "../repo/clone-box";
-import { RepoMark } from "../workspace/repo-picker";
+import { RepoMark } from "./host-mark";
 import { CodeShell } from "./shell";
 import { ago, ErrorNote } from "../ui";
 import { CodeBrowser } from "./browser";
@@ -65,7 +65,7 @@ export function CodeRepo({ fullName }: { fullName: string }) {
           <CodeShell crumb={repoCrumb(r.full_name)}>
             <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
               <div className="flex min-w-0 items-center gap-3">
-                <RepoMark github={!!r.github} size={40} />
+                <RepoMark host={r.source} size={40} />
                 <div className="min-w-0">
                   <h1 className="flex items-center gap-2.5 text-[20px] leading-tight font-semibold tracking-[-0.035em]">
                     <span className="truncate">

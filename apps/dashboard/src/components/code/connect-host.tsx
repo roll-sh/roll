@@ -1,0 +1,453 @@
+/**
+ * Connecting roll code to a git host other than GitHub's App (docs/code/hosts.md): an owner's
+ * connection made with a token, the repositories one reaches, and a plain git remote by its URL.
+ * The workspace's repository picker, a repository's Reconnect and the owner's connections all use
+ * these, so a host is set up the same way wherever it starts.
+ *
+ * A token is typed into a password field, sent once to the API, and dropped with the form: never
+ * echoed back, never kept in browser storage.
+ */
+
+import { ArrowUpRight, Check, CircleSlash, LoaderCircle, Lock, Search } from "lucide-react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { codeApi, type HostConnection, type HostInfo, type HostKind, type HostRepo } from "@/lib/code-api";
+import { HOSTS, hostName, remoteUrlProblem } from "@/lib/hosts";
+import { walkArrows } from "../ui";
+import { HostIcon } from "./host-mark";
+
+export const field =
+  "h-8 w-full rounded-lg border border-line-2 bg-canvas px-2.5 font-mono text-[12px] outline-none transition-colors placeholder:text-subtle focus:border-accent/60";
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** The hosts this server connects to (`null` while asking; empty when the server can't say). */
+export function useHostKinds(): HostInfo[] | null {
+  const [hosts, setHosts] = useState<HostInfo[] | null>(null);
+  useEffect(() => {
+    let live = true;
+    codeApi.hosts().then(
+      (r) => live && setHosts(r.hosts),
+      () => live && setHosts([]),
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
+  return hosts;
+}
+
+/** An owner's connections (`null` while asking; empty for someone who can't manage the owner). */
+export function useConnections(owner: string) {
+  const [list, setList] = useState<HostConnection[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [n, setN] = useState(0);
+  useEffect(() => {
+    if (!owner) return setList([]);
+    let live = true;
+    codeApi.hostConnections(owner).then(
+      (r) => live && (setList(r.connections), setError(null)),
+      (e) => live && (setList([]), setError(message(e))),
+    );
+    return () => {
+      live = false;
+    };
+  }, [owner, n]);
+  return { connections: list, error, reload: useCallback(() => setN((x) => x + 1), []) };
+}
+
+function Labelled({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
+  return (
+    <label className="block">
+      <span className="mb-1 block text-[11px] font-medium text-subtle">{label}</span>
+      {children}
+      {hint && <span className="mt-1 block text-[11px] leading-snug text-pretty text-subtle">{hint}</span>}
+    </label>
+  );
+}
+
+/** A token's field: a password field the browser won't offer to save or fill. */
+function TokenField({ label, value, onChange, placeholder, hint }: { label: string; value: string; onChange: (v: string) => void; placeholder: string; hint?: ReactNode }) {
+  return (
+    <Labelled label={label} hint={hint}>
+      <input
+        type="password"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        autoComplete="new-password"
+        spellCheck={false}
+        data-1p-ignore
+        data-lpignore="true"
+        className={field}
+      />
+    </Labelled>
+  );
+}
+
+export function Problem({ children }: { children: ReactNode }) {
+  return (
+    <p role="alert" className="rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-[11.5px] leading-relaxed text-danger">
+      {children}
+    </p>
+  );
+}
+
+export function Submit({ busy, disabled, children, busyLabel }: { busy: boolean; disabled: boolean; children: ReactNode; busyLabel: string }) {
+  return (
+    <button
+      type="submit"
+      disabled={disabled || busy}
+      className="flex h-7 items-center gap-1.5 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-50"
+    >
+      {busy && <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />}
+      {busy ? busyLabel : children}
+    </button>
+  );
+}
+
+/**
+ * A connection to `kind` for `owner`: the host's address where it has no single public one, exactly
+ * the credential fields it takes, and beside them which token to create where. The API checks the
+ * token with the host before keeping it; what it says when it doesn't is shown as it said it.
+ */
+export function HostCredentials({
+  owner,
+  kind,
+  onConnected,
+  footer,
+}: {
+  owner: string;
+  kind: Exclude<HostKind, "github" | "git">;
+  onConnected: (c: HostConnection) => void;
+  /** Beside the submit button (a Back or Cancel). */
+  footer?: ReactNode;
+}) {
+  const host = HOSTS[kind];
+  const [scheme, setScheme] = useState(0);
+  const cred = host.credentials[scheme];
+  const [base, setBase] = useState("");
+  const [workspace, setWorkspace] = useState("");
+  const [email, setEmail] = useState("");
+  const [token, setToken] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // GitLab's public address is the default; Gitea's and Azure's are always the person's own.
+  const baseNeeded = !!host.base && kind !== "gitlab";
+  const ready = !!token.trim() && (!baseNeeded || !!base.trim()) && (!host.workspace || !!workspace.trim()) && (!cred.email || !!email.trim());
+
+  const submit = async () => {
+    if (!ready || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const made = await codeApi.createHostConnection(owner, {
+        kind,
+        token: token.trim(),
+        ...(base.trim() ? { base_url: base.trim() } : {}),
+        ...(cred.scheme ? { scheme: cred.scheme } : {}),
+        ...(cred.email ? { username: email.trim() } : {}),
+        ...(host.workspace ? { workspace: workspace.trim() } : {}),
+      });
+      onConnected({ ...made, repos: [] });
+    } catch (e) {
+      setError(message(e));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form
+      className="space-y-3"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void submit();
+      }}
+    >
+      {host.base && (
+        <Labelled label={host.base.label} hint={host.base.hint}>
+          <input value={base} onChange={(e) => setBase(e.target.value)} placeholder={host.base.placeholder} inputMode="url" spellCheck={false} autoComplete="off" className={field} />
+        </Labelled>
+      )}
+      {host.workspace && (
+        <Labelled label="Workspace" hint="The workspace whose repositories roll lists: its id in bitbucket.org/<workspace>.">
+          <input value={workspace} onChange={(e) => setWorkspace(e.target.value)} placeholder="acme" spellCheck={false} autoComplete="off" className={field} />
+        </Labelled>
+      )}
+      {host.credentials.length > 1 && (
+        <div className="flex rounded-lg border border-line-2 bg-canvas p-0.5" role="radiogroup" aria-label="Credential">
+          {host.credentials.map((c, i) => (
+            <button
+              key={c.label}
+              type="button"
+              role="radio"
+              aria-checked={i === scheme}
+              onClick={() => setScheme(i)}
+              className={`h-7 flex-1 rounded-md text-[12px] transition-colors duration-150 ${i === scheme ? "bg-raised text-fg inset-shadow-highlight" : "text-muted hover:text-fg"}`}
+            >
+              {c.label}
+            </button>
+          ))}
+        </div>
+      )}
+      <Guide kind={kind} scheme={scheme} base={base} workspace={workspace} />
+      {cred.email && (
+        <Labelled label="Atlassian account email">
+          <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" spellCheck={false} autoComplete="email" className={field} />
+        </Labelled>
+      )}
+      <TokenField label={cred.label} value={token} onChange={setToken} placeholder={cred.placeholder} hint="roll checks it with the host, then keeps it sealed. It's never shown again." />
+      {error && <Problem>{error}</Problem>}
+      <div className="flex items-center gap-2">
+        {footer}
+        <span className="ml-auto" />
+        <Submit busy={busy} disabled={!ready} busyLabel={`Checking with ${host.name}…`}>
+          Connect {host.name}
+        </Submit>
+      </div>
+    </form>
+  );
+}
+
+/** Which token to create, with which scopes, and a link to the host's own page for it. */
+function Guide({ kind, scheme, base, workspace }: { kind: Exclude<HostKind, "github" | "git">; scheme: number; base: string; workspace: string }) {
+  const cred = HOSTS[kind].credentials[scheme];
+  return (
+    <div className="rounded-lg border border-line-2 bg-raised px-2.5 py-2 text-[11.5px] leading-relaxed text-muted inset-shadow-highlight">
+      <p className="text-pretty">{cred.create}</p>
+      <ul className="mt-1.5 flex flex-wrap gap-1" aria-label="Scopes">
+        {cred.scopes.map((s) => (
+          <li key={s} className="rounded border border-line-2 px-1.5 py-px font-mono text-[10.5px] text-fg">
+            {s}
+          </li>
+        ))}
+      </ul>
+      {cred.note && <p className="mt-1.5 text-[11px] text-pretty text-subtle">{cred.note}</p>}
+      <a href={cred.page({ base, workspace })} target="_blank" rel="noreferrer" className="mt-1.5 inline-flex items-center gap-1 text-accent hover:underline">
+        Create it on {HOSTS[kind].name} <ArrowUpRight className="size-3.5" />
+      </a>
+    </div>
+  );
+}
+
+/**
+ * What one connection reaches, a page at a time, searched on the host. One this owner already
+ * connected says so (picking it is that repository on roll); one the token can't push to can't be
+ * mirrored, so it isn't offered.
+ */
+export function HostRepoList({ owner, connection, onPick, className = "" }: { owner: string; connection: HostConnection; onPick: (r: HostRepo) => void; className?: string }) {
+  const [q, setQ] = useState("");
+  const [repos, setRepos] = useState<HostRepo[] | null>(null);
+  const [next, setNext] = useState<string | null>(null);
+  const [more, setMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [n, setN] = useState(0);
+  const input = useRef<HTMLInputElement>(null);
+  const host = HOSTS[connection.kind];
+  useEffect(() => {
+    requestAnimationFrame(() => input.current?.focus());
+  }, []);
+  useEffect(() => {
+    let live = true;
+    const t = setTimeout(
+      () =>
+        codeApi.hostRepos(owner, connection.id, { search: q.trim() || undefined }).then(
+          (r) => live && (setRepos(r.repos), setNext(r.next), setError(null)),
+          (e) => live && (setRepos([]), setNext(null), setError(message(e))),
+        ),
+      q ? 250 : 0,
+    );
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+  }, [owner, connection.id, q, n]);
+  const loadMore = () => {
+    if (!next) return;
+    setMore(true);
+    codeApi.hostRepos(owner, connection.id, { search: q.trim() || undefined, cursor: next }).then(
+      (r) => {
+        setRepos((l) => [...(l ?? []), ...r.repos.filter((x) => !(l ?? []).some((y) => y.id === x.id))]);
+        setNext(r.next);
+        setMore(false);
+      },
+      (e) => {
+        setError(message(e));
+        setMore(false);
+      },
+    );
+  };
+  const first = repos?.find((r) => offered(r));
+
+  return (
+    <div className={`flex min-h-0 flex-col ${className}`} onKeyDown={walkArrows}>
+      <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2.5 text-subtle">
+        <Search className="size-3.5 shrink-0" />
+        <input
+          ref={input}
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter") return;
+            e.preventDefault();
+            if (first) onPick(first);
+          }}
+          placeholder={`Search ${host.name}…`}
+          aria-label={`Search ${host.name} repositories`}
+          spellCheck={false}
+          autoComplete="off"
+          className="min-w-0 flex-1 bg-transparent text-[12.5px] text-fg outline-none placeholder:text-subtle"
+        />
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto p-1 [scrollbar-width:none]" aria-busy={repos === null}>
+        {repos === null && (
+          <p className="flex items-center gap-2 px-2 py-3 text-[12px] text-subtle" role="status">
+            <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" /> Asking {host.name}…
+          </p>
+        )}
+        {repos?.map((r) => {
+          const ok = offered(r);
+          return (
+            <button
+              key={r.id}
+              type="button"
+              disabled={!ok}
+              onClick={() => onPick(r)}
+              className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-fg/[0.05] focus-visible:bg-fg/[0.07] disabled:hover:bg-transparent"
+            >
+              <span className="grid size-6 shrink-0 place-items-center rounded-md border border-line-2 bg-raised text-muted inset-shadow-highlight">
+                <HostIcon kind={connection.kind} />
+              </span>
+              <span className={`min-w-0 flex-1 leading-tight ${ok ? "" : "opacity-60"}`}>
+                <span className="flex items-center gap-1.5 text-[12.5px] font-medium">
+                  <span className="truncate font-mono text-[12px]">{r.path}</span>
+                  {r.private && <Lock className="size-3.5 shrink-0 text-subtle" aria-label="private" />}
+                </span>
+                <span className="block truncate text-[11px] text-subtle">
+                  {r.connected_repo
+                    ? `Connected as ${r.connected_repo}`
+                    : r.archived
+                      ? `Archived on ${host.name}`
+                      : r.can_push === false
+                        ? "This token can't push to it, so roll couldn't send landings back"
+                        : (r.description ?? r.default_branch ?? "")}
+                </span>
+              </span>
+              {r.connected_repo ? <Check className="size-3.5 shrink-0 text-accent" aria-hidden /> : !ok && <CircleSlash className="size-3.5 shrink-0 text-subtle" aria-hidden />}
+            </button>
+          );
+        })}
+        {repos?.length === 0 && !error && (
+          <p className="px-2 py-3 text-[12px] text-subtle">{q.trim() ? `Nothing on ${host.name} matches “${q.trim()}”.` : `This token reaches no repository on ${host.name} yet.`}</p>
+        )}
+        {next && (
+          <button type="button" onClick={loadMore} disabled={more} className="mt-1 w-full rounded-lg px-2 py-1.5 text-[12px] text-muted hover:bg-fg/[0.05] hover:text-fg disabled:opacity-60">
+            {more ? <span className="shimmer">Loading more…</span> : "Show more"}
+          </button>
+        )}
+        {error && (
+          <div className="px-1 py-1">
+            <Problem>{error}</Problem>
+            <button type="button" onClick={() => setN((x) => x + 1)} className="mt-1.5 px-1 text-[11.5px] text-muted hover:text-fg">
+              Try again
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** A host repository roll can take: already connected (it's that repository), or one it can mirror. */
+const offered = (r: HostRepo) => !!r.connected_repo || (!r.archived && r.can_push !== false);
+
+/**
+ * Any git remote by its URL, with a login when it isn't public. What it can't do is said before
+ * anything is made: no merge requests or issues, and roll looks every minute.
+ */
+export function GitRemoteForm({
+  onSubmit,
+  submitLabel = "Continue",
+  busyLabel = "Checking the remote…",
+  url: fixedUrl,
+  footer,
+}: {
+  onSubmit: (login: { url: string; username?: string; token?: string }) => Promise<void> | void;
+  submitLabel?: string;
+  busyLabel?: string;
+  /** Reconnecting: the URL is the repository's, only the login is new. */
+  url?: string;
+  footer?: ReactNode;
+}) {
+  const [url, setUrl] = useState(fixedUrl ?? "");
+  const [username, setUsername] = useState("");
+  const [token, setToken] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const id = useId();
+  const problem = remoteUrlProblem(url);
+  const ready = !!url.trim() && !problem;
+  return (
+    <form
+      className="space-y-3"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        if (!ready || busy) return;
+        setBusy(true);
+        setError(null);
+        try {
+          await onSubmit({ url: url.trim(), ...(username.trim() ? { username: username.trim() } : {}), ...(token ? { token } : {}) });
+        } catch (err) {
+          setError(message(err));
+        }
+        setBusy(false);
+      }}
+    >
+      {fixedUrl === undefined && (
+        <>
+          <Labelled label="Remote URL" hint={problem ? <span className="text-danger">{problem}</span> : undefined}>
+            <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://git.example.com/acme/app.git" inputMode="url" spellCheck={false} autoComplete="off" aria-describedby={`${id}-what`} className={field} />
+          </Labelled>
+          <RemoteTerms id={`${id}-what`} />
+        </>
+      )}
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Labelled label="Username (optional)">
+          <input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="git" spellCheck={false} autoComplete="off" className={field} />
+        </Labelled>
+        <TokenField label="Token or password (optional)" value={token} onChange={setToken} placeholder="Only if it isn't public" />
+      </div>
+      <p className="text-[11px] leading-snug text-pretty text-subtle">Sent as HTTP Basic. roll needs to push to the default branch, so give a login that can; it&apos;s kept sealed with the repository and never shown again.</p>
+      {error && <Problem>{error}</Problem>}
+      <div className="flex items-center gap-2">
+        {footer}
+        <span className="ml-auto" />
+        <Submit busy={busy} disabled={!ready} busyLabel={busyLabel}>
+          {submitLabel}
+        </Submit>
+      </div>
+    </form>
+  );
+}
+
+/** What a plain remote gives and what it can't, in two lines. */
+export function RemoteTerms({ id }: { id?: string }) {
+  return (
+    <div id={id} className="grid gap-1.5 rounded-lg border border-line-2 bg-raised px-2.5 py-2 text-[11.5px] leading-relaxed text-muted inset-shadow-highlight sm:grid-cols-2">
+      <p>
+        <span className="font-medium text-fg">Gives</span> its history, imported byte for byte, and every landing pushed back to its default branch.
+      </p>
+      <p>
+        <span className="font-medium text-fg">Can&apos;t</span> bring merge requests or issues, and has no webhook: roll looks every minute.
+      </p>
+    </div>
+  );
+}
+
+/** A host's name with its icon, as text runs say it. */
+export function HostName({ kind, className = "" }: { kind: HostKind | string; className?: string }) {
+  return (
+    <span className={`inline-flex min-w-0 items-center gap-1.5 ${className}`}>
+      <HostIcon kind={kind} className="size-3.5 shrink-0" />
+      <span className="truncate">{hostName(kind)}</span>
+    </span>
+  );
+}
