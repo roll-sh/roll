@@ -51,7 +51,7 @@ describe("a project's actions", () => {
 });
 
 describe("a new sandbox for a project", () => {
-  const BOX: Machine = { ...machine(), id: "mch_box", name: "roll-sandbox", online: false, info: null, sandbox: { backend: "docker", size: "standard", status: "creating" } };
+  const BOX: Machine = { ...machine(), id: "mch_box", name: "roll-sandbox", online: false, info: null, sandbox: { backend: "docker", size: "standard", tier: "shared", status: "creating" } };
 
   function setup() {
     const create = vi.fn(async () => ({ sandbox: { id: "sbx_1" } as never, machine: BOX }));

@@ -5,7 +5,7 @@ import { ApiError } from "@/lib/code-api";
 import type { AgentsData } from "@/lib/agents-store";
 import type { AgentsServices } from "@/lib/agents-services";
 import { formatUsd } from "@/lib/roll-api";
-import { canStart, canStop, formatBreakdown, formatHourly, formatRate, type Sandbox, type SandboxList, type SandboxUsageRow } from "@/lib/sandboxes-api";
+import { canStart, canStop, formatBreakdown, formatHourly, formatRate, tierNote, type Sandbox, type SandboxList, type SandboxUsageRow } from "@/lib/sandboxes-api";
 import { useAgents } from "./use-agents";
 import { useEscapeLayer } from "./escape-layers";
 
@@ -161,7 +161,7 @@ export function SandboxPanel({ machine }: { machine: Machine }) {
       <div className="flex items-center gap-2 text-[12px]">
         <span className={`size-1.5 shrink-0 rounded-full ${moving ? "bg-accent" : status === "running" ? "bg-ok" : status === "failed" ? "bg-danger" : "bg-subtle"}`} aria-hidden />
         {/* Running is the machine's "online": then the line is what's rented. */}
-        <span data-line className={`min-w-0 truncate ${moving || busy ? "shimmer" : ""} ${status === "running" && !busy ? "font-mono text-[11px] text-muted" : ""}`} title={[size && `${size.name}: ${size.cpu} vCPU, ${size.memory_gb} GB, ${size.disk_gb} GB disk`, used && `${used.running_hours.toFixed(1)} h this month, ${formatUsd(used.price_usd)}`].filter(Boolean).join(" · ") || undefined}>
+        <span data-line className={`min-w-0 truncate ${moving || busy ? "shimmer" : ""} ${status === "running" && !busy ? "font-mono text-[11px] text-muted" : ""}`} title={[size && `${size.name}: ${size.cpu} vCPU, ${size.memory_gb} GB, ${size.disk_gb} GB disk, ${tierNote(size.tier)}`, used && `${used.running_hours.toFixed(1)} h this month, ${formatUsd(used.price_usd)}`].filter(Boolean).join(" · ") || undefined}>
           {busy === "start"
             ? "Starting…"
             : busy === "stop"
@@ -170,7 +170,7 @@ export function SandboxPanel({ machine }: { machine: Machine }) {
                 ? "Deleting…"
                 : status === "running"
                   ? size
-                    ? `${size.cpu} vCPU · ${size.memory_gb} GB`
+                    ? `${size.tier === "vm" ? "VM · " : ""}${size.cpu} vCPU · ${size.memory_gb} GB`
                     : info.size
                   : sandboxLabel(info)}
         </span>
