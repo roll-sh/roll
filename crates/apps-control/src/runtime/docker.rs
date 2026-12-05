@@ -262,7 +262,7 @@ impl Docker {
                             if let Err(e) = engine.create(&waker_name(&spec.name), &waker_config(spec, &sandbox)).await {
                                 tracing::debug!(instance = %spec.name, error = %e, "apps: no waker; private callers can't wake it");
                             }
-                            self.create_flows(engine, spec, &sandbox).await;
+                            self.create_flows(engine, spec, &sandbox);
                             return Ok(());
                         }
                         Err(e) => {
@@ -435,10 +435,10 @@ impl Docker {
         Ok(d)
     }
 
-    /// The traffic counter in a new web instance's sandbox: made now, started off the
-    /// instance's path. Its image not here yet: pulled once in the background, and this
-    /// instance goes uncounted. Never fails the instance.
-    async fn create_flows(&self, engine: &Engine, spec: &InstanceSpec, sandbox: &str) {
+    /// The traffic counter in a new web instance's sandbox, made and started off the instance's
+    /// path. Its image not here yet: pulled once in the background, and this instance goes
+    /// uncounted. Never fails the instance.
+    fn create_flows(&self, engine: &Engine, spec: &InstanceSpec, sandbox: &str) {
         if !self.flows_on() {
             return;
         }
@@ -446,29 +446,28 @@ impl Docker {
             Ok(d) => d,
             Err(e) => return tracing::warn!(instance = %spec.name, error = %e, "apps: no traffic counter (its directory)"),
         };
-        let name = flows_name(&spec.name);
-        match engine.create(&name, &flows_config(spec, sandbox, &dir)).await {
-            Ok(_) => {
-                let engine = engine.clone();
-                tokio::spawn(async move {
+        // Made and started off the instance's create path: a new instance never waits on its
+        // counter. Removed with its instance (`remove`); one made after that has no sandbox to join.
+        let (name, config, instance) = (flows_name(&spec.name), flows_config(spec, sandbox, &dir), spec.name.clone());
+        let (engine, pulling) = (engine.clone(), self.flows_pulling.clone());
+        tokio::spawn(async move {
+            match engine.create(&name, &config).await {
+                Ok(_) => {
                     if let Err(e) = engine.start(&name).await {
                         tracing::debug!(name, error = %e, "apps: the traffic counter didn't start");
                     }
-                });
-            }
-            Err(e) if e.to_string().contains("No such image") => {
-                if !self.flows_pulling.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    let pulling = self.flows_pulling.clone();
-                    tokio::spawn(async move {
+                }
+                Err(e) if e.to_string().contains("No such image") => {
+                    if !pulling.swap(true, std::sync::atomic::Ordering::SeqCst) {
                         if let Err(e) = docker_within(&["pull", "-q", super::flows::IMAGE], Some(Duration::from_secs(600))).await {
                             tracing::warn!(error = %e, "apps: the traffic counter's image didn't pull");
                         }
                         pulling.store(false, std::sync::atomic::Ordering::SeqCst);
-                    });
+                    }
                 }
+                Err(e) => tracing::debug!(instance, error = %e, "apps: no traffic counter"),
             }
-            Err(e) => tracing::debug!(instance = %spec.name, error = %e, "apps: no traffic counter"),
-        }
+        });
     }
 
     /// Its networks' subnets from `pool` (`ROLL_APPS_NETWORKS`) instead of `10.252.0.0/16`.
