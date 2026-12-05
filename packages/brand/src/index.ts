@@ -10,7 +10,8 @@ export {
   type MarkSvgOptions,
   type Node,
 } from "./geometry";
-export { RollMarkEngine, markStates, resolveColor, type MarkEngineOptions, type MarkState } from "./engine";
+export { resolveColor } from "./color";
+export { RollMarkEngine, markStates, type MarkEngineOptions, type MarkState } from "./engine";
 export { RollMark, type RollMarkProps } from "./roll-mark";
 export { RollLogo, type RollLogoProps } from "./roll-logo";
 export { HorizonMark, type HorizonMarkProps } from "./horizon-mark";

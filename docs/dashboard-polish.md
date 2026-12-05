@@ -539,17 +539,13 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The entry every page loads**: 440 KiB minified (142 gzipped), never broken down by source.
-   It holds the router, every route's loader and head (`ENTRY_ALLOWED` in conventions.test.ts),
-   React and the shell's own modules. Measure it by source (`review-1204/closure.mjs` with a
-   regex that matches no route, `tools/srctop-deep.cjs`) and take out what only some pages use.
+1. **The project canvas's Base UI**: 113 KiB of the canvas's 1,009 (its menus, the Inspector's
+   More menu, the dock's popovers and its sheets' dialogs). Which of them the canvas shows before
+   any click, and whether the rest can load on first open as the shell's dialogs do now.
 2. **The next sweep and axe pass** once more threads land (`review-1203/sweep.mjs` and `a11y.mjs`,
    both over a search cluster's tabs; `axe-console.mjs` for the console's suggestions open;
    `axe-open.mjs` for ⌘K open, both schemes, desktop and phone), then by hand what they changed.
-3. **The project canvas's Base UI**: 113 KiB of the canvas's 1,009 (its menus, the Inspector's
-   More menu, the dock's popovers and its sheets' dialogs). Which of them the canvas shows before
-   any click, and whether the rest can load on first open as the shell's dialogs do now.
-4. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
    the three marks shown are 5 of it, and the file is generated), `hosts.ts` on Home (4.6, for
@@ -740,6 +736,13 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   Home reaches, proved on the old ⌘K wiring. Driven on a production build (vite's dev server at
   load 50 was too slow to time): ⌘K at once, `?`, Escape, Connect an agent pressed while its code
   was held back 1.5 s (it opens as it arrives), by keyboard (focus kept; Enter opens).
+- The entry every page loads, by source (431 KiB after this): React DOM 202 KiB, TanStack Router
+  75, seroval (the server's data for hydration) 23, React 8; roll's own about 40, of which the
+  brand package was 16: the Horizon mark took `resolveColor` from the globe's engine, and
+  `@roll/brand` declared no `sideEffects`, so the dot field and the globe came with the barrel.
+  `resolveColor` is `packages/brand/src/color.ts` and the package is side-effect free: brand on
+  every page 16 KiB became 6.8, the entry 440 KiB (142 gzipped) became 431 (139), Home 734 (256)
+  became 729 (254). The marks, the globe on sign-in and the not-found page render as before.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
