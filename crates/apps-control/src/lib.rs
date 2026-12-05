@@ -187,6 +187,14 @@ fn db_failed(whose: &str, e: &code_sql::Error) -> String {
     reference
 }
 
+/// A purge's roll secrets folders as its answer and audit entries say them: the environments
+/// whose `/services/<id>` folder went, and those where it stays, with why.
+fn folders_answer(folders: &[integrations::FolderGone]) -> Value {
+    let deleted: Vec<&str> = folders.iter().filter(|f| f.kept.is_none()).map(|f| f.environment.as_str()).collect();
+    let kept: Vec<&integrations::FolderGone> = folders.iter().filter(|f| f.kept.is_some()).collect();
+    json!({ "deleted": deleted, "kept": kept })
+}
+
 /// The workspace's failure as apps': its database's own words stay in the log too.
 pub(crate) fn workspace_failed(e: roll_workspace::Error) -> Error {
     match e {
@@ -1315,6 +1323,7 @@ impl Apps {
         let row = ServiceRow { id: new_id("svc"), project: project.clone(), name: name.clone(), source: source.clone(), build, run, created_at: self.store.now()?, template: template.map(|t| t.name().to_string()) };
         let r = row.clone();
         self.db(move |s| s.create_service(&r)).await?;
+        self.drains_wanted().await;
         if let Some(ws) = self.deps.workspace.clone() {
             let (id, project) = (row.id.clone(), project.clone());
             let spot = (x.unwrap_or(0.0), y.unwrap_or(0.0));
@@ -1334,21 +1343,21 @@ impl Apps {
         for (kind, r, body) in links {
             // A link that doesn't check out makes no service: nothing to clean up by hand.
             if let Err(e) = self.put_link(&row.id, &kind, &r, body).await {
-                let _ = self.purge_service(&row.id).await;
+                let _ = self.purge_service(&row.id, integrations::Deleter::Nobody, None).await;
                 return Err(e);
             }
         }
         if let Some((g, _)) = git_login
             && let Err(e) = self.put_git_login(&row.id, g, None).await
         {
-            let _ = self.purge_service(&row.id).await;
+            let _ = self.purge_service(&row.id, integrations::Deleter::Nobody, None).await;
             return Err(e);
         }
         if let Some(r) = registry
             && let Err(e) = self.put_registry(&row.id, r).await
         {
             // A login that doesn't check out makes no service: nothing to clean up by hand.
-            let _ = self.purge_service(&row.id).await;
+            let _ = self.purge_service(&row.id, integrations::Deleter::Nobody, None).await;
             return Err(e);
         }
         // The project's owner hears what needs someone from its first service on.
@@ -2005,13 +2014,15 @@ impl Apps {
 
     /// `DELETE …/services/{id}`: the service stops and is hidden, kept for
     /// [`DELETED_KEPT_MS`] (its environments, volumes, images, backups, domains and name) for
-    /// [`Apps::restore_service`]; the prune sweep deletes it for good after that. A deleted
-    /// service's delete deletes it for good now.
-    pub async fn delete_service(self: &Arc<Self>, id: &str, actor: Option<String>) -> Result<()> {
+    /// [`Apps::restore_service`]; the prune sweep deletes it for good after that, its roll secrets
+    /// folders as `by` (who deletes it now). A deleted service's delete deletes it for good now,
+    /// its folders as `who`: what it did with them, when it had any (`{secrets: {deleted, kept}}`).
+    pub async fn delete_service(self: &Arc<Self>, id: &str, actor: Option<String>, who: integrations::Asker<'_>, by: Option<String>) -> Result<Option<Value>> {
         let sid = id.to_string();
         let (_, deleted) = self.db(move |s| s.service_any(&sid)).await?;
         if deleted.is_some() {
-            return self.purge_service(id).await;
+            let folders = self.purge_service(id, integrations::Deleter::Asking(who), actor).await?;
+            return Ok((!folders.is_empty()).then(|| json!({ "secrets": folders_answer(&folders) })));
         }
         // Not while a copy follows a source into it: only its environment reaches the source to
         // drop the slot there.
@@ -2027,8 +2038,8 @@ impl Apps {
             let _ = self.db(move |s| s.end_release_wait(&dep, DeployStatus::Canceled, "the service was deleted")).await;
         }
         let (sid, now) = (id.to_string(), self.store.now()?);
-        if !self.db(move |s| s.set_deleted(&sid, Some(now))).await? {
-            return Ok(());
+        if !self.db(move |s| s.set_deleted(&sid, Some(now), by.as_deref())).await? {
+            return Ok(None);
         }
         // From here no request, hostname, hook or sweep finds it: what runs stops.
         self.hosts_changed();
@@ -2044,7 +2055,7 @@ impl Apps {
         self.settings_changed();
         self.audit("deleted", id, "", actor, json!({})).await;
         self.unplace(id).await;
-        Ok(())
+        Ok(None)
     }
 
     /// `POST …/services/{id}/restore`: a deleted service back as it was, its environments'
@@ -2056,7 +2067,7 @@ impl Apps {
             return Err(Error::Refused(Code::Stale, format!("{} isn't deleted", row.name)));
         }
         let sid = id.to_string();
-        if !self.db(move |s| s.set_deleted(&sid, None)).await? {
+        if !self.db(move |s| s.set_deleted(&sid, None, None)).await? {
             return Err(Error::Refused(Code::Stale, format!("{} isn't deleted", row.name)));
         }
         self.hosts_changed();
@@ -2097,8 +2108,21 @@ impl Apps {
         }
     }
 
-    /// Delete a service for good, and everything that belongs to it.
-    pub async fn purge_service(self: &Arc<Self>, id: &str) -> Result<()> {
+    /// Delete a service for good, and everything that belongs to it. Its roll secrets folders
+    /// (`/services/<id>`) go first, as `who`, while its project still stands for it: what
+    /// happened to each, in its activity and the project's audit log (`audit.purged`).
+    pub async fn purge_service(self: &Arc<Self>, id: &str, who: integrations::Deleter<'_>, actor: Option<String>) -> Result<Vec<integrations::FolderGone>> {
+        let sid = id.to_string();
+        let (row, _) = self.db(move |s| s.service_any(&sid)).await?;
+        let project = row.project.clone();
+        let folders = match self.deps.secrets.delete_folders(who, &project, id).await {
+            Ok(f) => f,
+            Err(e) => vec![integrations::FolderGone { environment: "*".into(), kept: Some(format!("roll secrets couldn't be asked: {}", outward(&e))) }],
+        };
+        // In its activity and the project's audit log (entries keep their project).
+        if !folders.is_empty() {
+            self.audit("purged", id, "", actor, json!({ "name": row.name, "secrets": folders_answer(&folders) })).await;
+        }
         // Gone for good: its home goes too (docs/members.md, "The canvas rule").
         if let Some(ws) = self.deps.workspace.clone() {
             let sid = id.to_string();
@@ -2106,9 +2130,6 @@ impl Apps {
         }
         let sid = id.to_string();
         let envs = self.db(move |s| s.environments(&sid)).await?;
-        let sid = id.to_string();
-        let (row, _) = self.db(move |s| s.service_any(&sid)).await?;
-        let project = row.project.clone();
         // Its jobs' ids, for their logs: the rows go with the service.
         let mut jobs = Vec::new();
         for e in &envs {
@@ -2192,7 +2213,7 @@ impl Apps {
         self.drop_builders_if_empty(&project).await;
         self.unplace(id).await;
         self.deps.cluster.retire(&lease_key(id));
-        Ok(())
+        Ok(folders)
     }
 
     /// The project's builders (closed builds' and the others') once it has no service left, a

@@ -2562,6 +2562,8 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/repos/{owner}/{repo}/queue/pause", "code", ADMIN, one(REPO, "repo")),
     row("POST", "/v1/code/repos/{owner}/{repo}/queue/resume", "code", ADMIN, one(REPO, "repo")),
     row("*", "/v1/code/repos/{owner}/{repo}/webhooks", "code", ADMIN, one(REPO, "repo")),
+    // Connecting a repo to its host again: the owner's connection (its token) or a remote's login.
+    row("PUT", "/v1/code/repos/{owner}/{repo}/remote", "code", ADMIN, one(REPO, "repo")),
     row("*", "/v1/code/repos/{owner}/{repo}/webhooks/", "code", ADMIN, one(REPO, "repo")),
     row("PATCH", "/v1/code/repos/{owner}/{repo}/reviewer", "code", ADMIN, one(REPO, "repo")),
     row("PATCH", "/v1/code/repos/{owner}/{repo}/review-settings", "code", ADMIN, one(REPO, "repo")),
@@ -2590,6 +2592,8 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/review-apps/{id}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}/", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/github", "code", R, Tgt::Product),
+    // The hosts roll code connects to and what each can do: static, nobody's.
+    row("GET", "/v1/code/hosts", "code", R, Tgt::Product),
     row("GET", "/v1/code/github/installations", "code", ADMIN, Tgt::Product),
     // A person's own GitHub authorization for an owner (roll code checks the owner is the caller's
     // to manage): who it is and what it reaches are reads; starting one, and dropping it, connect

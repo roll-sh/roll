@@ -218,6 +218,7 @@ impl Apps {
         self.db(move |s| s.move_service(&sid, &old, &new, &name)).await?;
         // Its lines go to its new project's drains from here.
         self.services_moved.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.drains_wanted().await;
         let (redeployed, failed) = self.settle_move(&ws, &svc, &envs, &target).await;
         self.drop_builders_if_empty(&svc.project).await;
         self.audit("service.moved", &svc.id, "", actor, json!({ "from": svc.project, "to": target })).await;
@@ -361,6 +362,7 @@ impl Apps {
         }
         // Its lines go to its new project's drains from here, never its old one's.
         self.services_moved.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.drains_wanted().await;
         // Its entries as drains read them (best effort, as drains are; the trail has them).
         let line = |text: String| crate::logs::LogLine { t: code_sql::now_ms(), stream: crate::logs::Stream::System, instance: None, deployment: None, text, level: None, trace: None };
         self.logs.to_drains(&format!("audit:{}/", svc.id), line(json!({ "event": "audit.service.transferred", "data": { "transfer": t.id, "service": svc.id, "from": svc.project, "to": t.to_project, "actor": actor } }).to_string()));

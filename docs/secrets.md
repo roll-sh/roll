@@ -1300,7 +1300,10 @@ Deleting a folder deletes what is under it, as one change.
 roll apps owns `/services/<service id>` in every environment: each service's own variables live
 there (docs/apps/README.md, "roll secrets as the env store"), and a service's deploy reads `/` and
 that folder only. Don't make folders under `/services` by hand; a key put in a service's folder
-is that service's variable. Deleting the service leaves its folder in place.
+is that service's variable. Deleting the service keeps its folder while it can be restored (48
+hours); the folder goes at purge, in every environment, as the person who deleted the service
+(the one who deletes it for good, for Delete now), with their rights then, and its syncs pause.
+One they may not delete stays, and roll apps says why.
 
 ### Secrets
 
@@ -5342,7 +5345,7 @@ own repos block a value at landing. GitLab.com has only the Action's equivalent 
 
 #### On GitHub.com: roll code's GitHub App
 
-A repository connected to roll code through its GitHub App ("GitHub-connected repositories" in
+A repository connected to roll code through its GitHub App ("Connected repositories" in
 docs/code/architecture.md), and on the canvas of a project roll secrets trusts for it, gets each
 push checked: **after the push, reported, rotated and a failing check**. It's not a block: GitHub
 has the commit before roll hears of it, so a value found is a leak.
@@ -8661,12 +8664,15 @@ type Op =
 // move: a shared key to the folder `to` of the same environment, on the server (path: where it is, default the batch's;
 // if_version: checked there). The row goes as it is: its value (never leaving the server, a sensitive key's too), comment,
 // tags, link, expiry, host bindings, and its history (its versions are read at the new folder); its version goes on by one.
-// The caller needs write and delete where it is and write where it goes (delete there too with replace: a key already at
-// `to` is deleted in the same change, else 409 exists). Refused: a key with personal overrides where it is (409
-// personal_overrides: they're their owners'), a decoy (409 decoy), a value referencing what the caller may not reveal
-// (403, as a set). A protected environment or a folder policy covering either folder makes it a change request, as any
-// write. One change; Item.what is "moved from <path>" (and "replaced"). Between environments: not offered (a key moving
-// there would cross a protection or a permission the batch can't see whole).
+// The caller needs reveal, write and delete where it is (moving a value copies it, as a reveal then a set would: write
+// and delete never add up to reading it) and write where it goes (delete there too with replace: a key already at `to`
+// is deleted in the same change, else 409 exists). Refused: a key with personal overrides where it is (409
+// personal_overrides: they're their owners'), a value referencing what the caller may not reveal (403, as a set). A decoy
+// moves as any key does and stays a decoy where it goes (its record follows it): nothing a writer sees tells one apart.
+// A protected environment or a folder policy covering either folder makes it a change request, as any write; applied,
+// it's stale (409) if the key changed where it is or where it goes since it was opened, so what moves is what was
+// approved. One change; Item.what is "moved from <path>" (and "replaced"). Between environments: not offered (a key
+// moving there would cross a protection or a permission the batch can't see whole).
 type Batch = { path?: string; message?: string; ops: Op[]; if_seq?: number; confirm?: string /* public certificate ids a 409 confirm_required named, comma separated */ };
 type Written = { change: Change | null; secret: Secret | null; warnings: string[] };
 type Applied = { change: Change | null; items: Item[]; warnings: string[]; request?: Request }; // change: null when nothing changed; request: opened instead (promote into a protected environment)

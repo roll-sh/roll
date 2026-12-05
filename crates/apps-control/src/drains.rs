@@ -404,8 +404,9 @@ impl Apps {
 
     /// What the drains ask for, read again: the tap's gate (requests, builds, traces and data
     /// points reach it only while some drain takes them) and whose finished minutes are handed to
-    /// the drainer.
-    async fn drains_wanted(self: &Arc<Self>) {
+    /// the drainer. Also when a service is made or changes project: its project's drains take its
+    /// minutes from its first, not from the drainer's next read.
+    pub(crate) async fn drains_wanted(self: &Arc<Self>) {
         if let Ok(((http, build, traces, metrics), minutes)) = self.db(|s| Ok((s.drain_sources_wanted()?, s.services_draining_minutes()?))).await {
             self.logs.set_tapped(http, build, traces, metrics);
             *self.drain_minutes_for.lock() = minutes;
