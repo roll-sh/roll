@@ -6739,6 +6739,18 @@ impl Relogin {
     }
 }
 
+/// Flags that keep an editor from copying the values into files of its own beside the temporary
+/// one, or after a crash (as sops does): vim's swap, backup, undo and viminfo files, emacs' backups,
+/// auto-saves and lock files. Other editors run as configured.
+fn editor_private_flags(editor: &str) -> &'static str {
+    let program = editor.split_whitespace().next().unwrap_or_default();
+    match std::path::Path::new(program).file_stem().and_then(|n| n.to_str()).unwrap_or_default() {
+        "vim" | "nvim" | "gvim" | "mvim" => " -n -i NONE --cmd \"set nobackup nowritebackup noundofile\"",
+        "emacs" => " --eval \"(setq make-backup-files nil auto-save-default nil create-lockfiles nil)\"",
+        _ => "",
+    }
+}
+
 /// `roll secrets edit`: the folder's own keys as a `.env` in `$EDITOR` (a 0600 file under
 /// `$XDG_RUNTIME_DIR` when there is one, removed afterwards), and what changed as one change.
 async fn edit(c: &Client<'_>, env: &str, request: bool, json_out: bool) -> anyhow::Result<()> {
@@ -6748,9 +6760,9 @@ async fn edit(c: &Client<'_>, env: &str, request: bool, json_out: bool) -> anyho
     std::fs::write(file.path(), &text)?;
     let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| (if cfg!(windows) { "notepad" } else { "vi" }).into());
     #[cfg(windows)]
-    let status = crate::sys::shell(&format!("{editor} \"{}\"", file.path().display())).status().with_context(|| format!("running {editor}"))?;
+    let status = crate::sys::shell(&format!("{editor}{} \"{}\"", editor_private_flags(&editor), file.path().display())).status().with_context(|| format!("running {editor}"))?;
     #[cfg(not(windows))]
-    let status = std::process::Command::new("sh").arg("-c").arg(format!("{editor} \"$1\"")).arg("sh").arg(file.path()).status().with_context(|| format!("running {editor}"))?;
+    let status = std::process::Command::new("sh").arg("-c").arg(format!("{editor}{} \"$1\"", editor_private_flags(&editor))).arg("sh").arg(file.path()).status().with_context(|| format!("running {editor}"))?;
     anyhow::ensure!(status.success(), "{editor} exited with {status}: nothing applied");
     let edited = std::fs::read_to_string(file.path())?;
     drop(file);

@@ -4672,7 +4672,9 @@ roll completions bash|zsh|fish|powershell
     outlive it. Anything else (no answer, a 5xx, a refusal of one read) keeps it running and
     trying. `roll secrets render --watch` does the same, its file left as it was.
 - `roll secrets edit` opens the folder's own keys as a `.env` in `$EDITOR` (a 0600 file under
-  `$XDG_RUNTIME_DIR` when there is one, removed after) and applies what changed as one change
+  `$XDG_RUNTIME_DIR` when there is one, removed after; vim and emacs started without their swap,
+  backup, undo, viminfo, auto-save and lock files, which would keep values beside it or past a
+  crash; other editors as they're configured) and applies what changed as one change
   (`import` with `replace`: a removed line deletes its key; linked and personal keys aren't in the
   file and never deleted). `set KEY --generate N` makes a random value of N letters and digits.
 - `roll run` fetches the resolved values (`…/values`), adds them to the child's environment and
