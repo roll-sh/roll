@@ -8,7 +8,7 @@
 
 import { ApiError, apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
 import { withSession } from "./code-token";
-import { groupDigits } from "./digits";
+import { clusterPath as cl, clustersApi } from "./search-clusters";
 import { analyticsQuery, type AnalyticsRange, type SearchAnalytics } from "./search-analytics";
 import type { EvalConfiguration, Evaluation, Judgment, JudgmentList } from "./search-evaluate";
 import type { SuggestionsStatus } from "./search-suggestions";
@@ -523,17 +523,12 @@ export type SiteVerification = {
 /** The role `access: "data"` keys carry (search-control's `link_role`). */
 export const DATA_ROLE = "roll_link";
 
-const cl = (id: string) => `/v1/search/clusters/${encodeURIComponent(id)}`;
+export { clustersApi, formatCount } from "./search-clusters";
 
 export const searchApi = {
+  ...clustersApi,
   info: () => call<SearchInfo>("GET", "/v1/search"),
-  list: () => call<SearchCluster[]>("GET", "/v1/search/clusters"),
   get: (id: string) => call<SearchCluster>("GET", cl(id)),
-  /** A cluster of your own, or with `projectId` one made in that project (`X-Roll-Project`): your
-   * role there decides it (admin and owner), and the project is its home, so its members reach it.
-   * `backups: false` leaves out the daily snapshot policy new clusters get. */
-  create: (name: string, settings: Partial<SearchSettings> & { backups?: false }, projectId?: string) =>
-    call<SearchCluster>("POST", "/v1/search/clusters", { name, ...settings }, projectId ? { "x-roll-project": projectId } : undefined),
   update: (id: string, settings: SearchClusterPatch) => call<SearchCluster>("PATCH", cl(id), settings),
   remove: (id: string) => call<{ deleted: string; name: string }>("DELETE", cl(id)),
   deleted: () => call<DeletedSearchCluster[]>("GET", "/v1/search/clusters?deleted=true"),
@@ -547,7 +542,6 @@ export const searchApi = {
   /** A string body is sent as is (the control plane passes it through byte for byte). */
   request: (id: string, method: string, path: string, body?: unknown) =>
     call<ConsoleResponse>("POST", `${cl(id)}/request`, { method, path, body }),
-  usage: (id: string, days = 30) => call<SearchUsage>("GET", `${cl(id)}/usage?days=${days}`),
   /** Usage summed over every cluster the caller reaches, with each cluster's own. */
   usageAll: (days = 30) => call<SearchUsageAll>("GET", `/v1/search/usage?days=${days}`),
   metrics: (id: string, range: MetricsRange) => call<SearchMetrics>("GET", `${cl(id)}/metrics?range=${range}`),
@@ -813,14 +807,6 @@ export const BODY_MB_STEPS = [1, 10, 50, 100, 200, 500, 1024];
 
 export const METHODS = ["GET", "POST", "PUT", "DELETE", "HEAD"] as const;
 export type Method = (typeof METHODS)[number];
-
-export function formatCount(n: number | null | undefined) {
-  if (n == null) return "—";
-  if (n < 10_000) return groupDigits(n);
-  if (n < 1e6) return `${(n / 1e3).toFixed(1)}k`;
-  if (n < 1e9) return `${(n / 1e6).toFixed(n < 1e7 ? 2 : 1)}M`;
-  return `${(n / 1e9).toFixed(2)}B`;
-}
 
 export function formatDuration(s: number) {
   if (s === 0) return "0s";
