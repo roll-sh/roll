@@ -91,6 +91,12 @@ pub struct PoolConfig {
     /// The most a run's writable layer may hold, by apparent size (a sparse file counts whole),
     /// for it to be promoted (MiB).
     pub promote_max_mb: u64,
+    /// The most entries (files, directories, links) a run's writable layer may hold, workspace
+    /// and cache together, for it to be promoted.
+    pub promote_max_entries: u64,
+    /// The most entries the blessed states and runs' layers may hold: past it, as past
+    /// `disk_mb`, the least recently used keys' states go (inodes run out before bytes do).
+    pub disk_max_entries: u64,
 }
 
 impl PoolConfig {
@@ -106,6 +112,8 @@ impl PoolConfig {
             max_layers: 16,
             keep: Duration::from_secs(7 * 24 * 3600),
             promote_max_mb: 8 << 10,
+            promote_max_entries: 600_000,
+            disk_max_entries: 5_000_000,
         }
     }
 
@@ -129,6 +137,12 @@ impl PoolConfig {
         }
         if let Some(n) = num("ROLL_CODE_RUNNER_PROMOTE_MAX_MB")? {
             c.promote_max_mb = n as u64;
+        }
+        if let Some(n) = num("ROLL_CODE_RUNNER_PROMOTE_MAX_ENTRIES")? {
+            c.promote_max_entries = n as u64;
+        }
+        if let Some(n) = num("ROLL_CODE_RUNNER_DISK_ENTRIES")? {
+            c.disk_max_entries = n as u64;
         }
         if let Some(n) = num("ROLL_CODE_RUNNER_PROMOTE_S")? {
             c.promote_every = Duration::from_secs_f64(n);
@@ -194,17 +208,20 @@ pub trait Backend: Send + Sync {
     fn max_lowers(&self) -> usize;
     /// The image on this node: a registry refusing it is the table's `image`.
     async fn ensure_image(&self, image: &str) -> Result<(), Couldnt>;
-    /// Run a job to its end, its output into `tail`, and remove its container.
-    async fn run(&self, job: &Job, fs: Fs<'_>, tail: Arc<Mutex<Tail>>) -> Finished;
+    /// Run a job to its end in a container named `name`, its output into `tail`, and remove the
+    /// container.
+    async fn run(&self, name: &str, job: &Job, fs: Fs<'_>, tail: Arc<Mutex<Tail>>) -> Finished;
+    /// Remove container `name` and whatever runs in it, if it's there (a run that was dropped).
+    async fn abort(&self, name: &str);
     /// A run's writable layer, with `files` (a tar of the workspace's paths) and `whiteouts`
     /// written in before anything runs on it.
     async fn new_upper(&self, run: &str, files: TarIn, whiteouts: &[String]) -> anyhow::Result<()>;
     /// What a run wrote into its workspace's writable layer: a [`TooBig`] error when the listing
     /// passes the backend's bound.
     async fn list_upper(&self, run: &str) -> anyhow::Result<Vec<Listed>>;
-    /// The apparent size of a run's writable layer, workspace and cache (a sparse file counts
-    /// whole: copying it writes it whole).
-    async fn upper_bytes(&self, run: &str) -> anyhow::Result<u64>;
+    /// What a run's writable layer holds, workspace and cache: apparent bytes (a sparse file
+    /// counts whole: copying it writes it whole) and entries.
+    async fn upper_usage(&self, run: &str) -> anyhow::Result<Usage>;
     /// The children of `dirs` as the run's workspace shows them (its layer over the lowers).
     async fn list_merged(&self, run: &str, dirs: &[String]) -> anyhow::Result<Vec<Listed>>;
     /// The run's writable layer (workspace and cache) becomes layer `layer`.
@@ -219,8 +236,17 @@ pub trait Backend: Send + Sync {
     async fn layers(&self) -> anyhow::Result<Vec<String>>;
     /// Remove every container, run and unsealed layer a previous process left.
     async fn remove_leftovers(&self);
-    /// What the layers and runs hold, by apparent size (MiB).
-    async fn usage_mb(&self) -> Option<u64>;
+    /// What the layers and runs hold: apparent bytes and entries.
+    async fn usage(&self) -> Option<Usage>;
+}
+
+/// What a layer (or the whole store) holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// Apparent bytes: a sparse file counts whole.
+    pub bytes: u64,
+    /// Files, directories, links and whiteouts.
+    pub entries: u64,
 }
 
 /// A run's writable layer too big to promote.
@@ -239,9 +265,16 @@ impl std::error::Error for TooBig {}
 pub struct Generation {
     pub head: ChangesetId,
     layers: Vec<Arc<LayerRef>>,
+    /// How far up the default branch's first-parent history no revert has landed since `head`:
+    /// what [`Pool::reverted_since`] has already walked.
+    clean_to: Mutex<ChangesetId>,
 }
 
 impl Generation {
+    fn new(head: ChangesetId, layers: Vec<Arc<LayerRef>>) -> Arc<Generation> {
+        Arc::new(Generation { head, layers, clean_to: Mutex::new(head) })
+    }
+
     pub fn layers(&self) -> Vec<String> {
         self.layers.iter().map(|l| l.id.clone()).collect()
     }
@@ -263,6 +296,8 @@ impl Drop for LayerRef {
 #[derive(Default)]
 struct Probe {
     ok: bool,
+    /// Why the last probe failed: what an operator fixes.
+    why: Option<String>,
     /// When to probe again after a failure.
     next: Option<Instant>,
     wait: Duration,
@@ -322,7 +357,6 @@ pub struct PoolRun {
     pub note: Option<String>,
     pub end: End,
     pub warmth: Option<Warmth>,
-    pub queued: Duration,
     pub sync: Duration,
     pub run: Duration,
 }
@@ -348,10 +382,15 @@ pub struct PoolCounts {
     pub too_big: u64,
     /// Probes of layered volumes that failed (each retried later, with backoff).
     pub probes_failed: u64,
+    /// Blessed states started again because a revert landed (or the head moved too far to tell).
+    pub reverted: u64,
+    /// Runs dropped part-way (a queue's timeout, a stopped queue): their container, writable
+    /// layer and volumes removed before their room was given back.
+    pub aborted: u64,
 }
 
 #[derive(Default)]
-struct Counts([AtomicU64; 11]);
+struct Counts([AtomicU64; 13]);
 
 impl Counts {
     fn add(&self, i: usize, n: u64) {
@@ -370,6 +409,8 @@ const FLATTENED: usize = 7;
 const COLLECTED: usize = 8;
 const TOO_BIG: usize = 9;
 const PROBES_FAILED: usize = 10;
+const REVERTED: usize = 11;
+const ABORTED: usize = 12;
 
 /// How long a candidate waits for its tree to be the default head.
 const HOLD: Duration = Duration::from_secs(600);
@@ -386,6 +427,8 @@ pub struct Pool {
     slots: Mutex<HashMap<Key, Arc<Slot>>>,
     /// Whether layered volumes work here, and when to ask again if they didn't.
     layered: tokio::sync::Mutex<Probe>,
+    /// Why this node's checks run cold, while they do ([`Pool::cold_because`]).
+    cold_because: Mutex<Option<String>>,
     graveyard: Arc<Mutex<Vec<String>>>,
     /// Background work (promotions, flattening, writable layers removed) still under way.
     tasks: AtomicUsize,
@@ -407,6 +450,7 @@ impl Pool {
             changed: Notify::new(),
             slots: Mutex::new(HashMap::new()),
             layered: tokio::sync::Mutex::new(Probe::default()),
+            cold_because: Mutex::new(None),
             graveyard: Arc::new(Mutex::new(Vec::new())),
             tasks: AtomicUsize::new(0),
             idle: Notify::new(),
@@ -444,7 +488,15 @@ impl Pool {
             collected: c(COLLECTED),
             too_big: c(TOO_BIG),
             probes_failed: c(PROBES_FAILED),
+            reverted: c(REVERTED),
+            aborted: c(ABORTED),
         }
+    }
+
+    /// Why this node's checks run cold, while they do: the last probe's failure, as the backend
+    /// said it (the log line says it too, each time).
+    pub fn cold_because(&self) -> Option<String> {
+        self.cold_because.lock().clone()
     }
 
     /// The blessed state runs of `key` start on now.
@@ -496,8 +548,8 @@ impl Pool {
                 continue;
             }
             kept.extend(r.layers.iter().cloned());
-            let g = Generation { head, layers: r.layers.into_iter().map(|id| self.layer(id)).collect() };
-            *self.slot(&r.key).current.lock() = Some(Arc::new(g));
+            let g = Generation::new(head, r.layers.into_iter().map(|id| self.layer(id)).collect());
+            *self.slot(&r.key).current.lock() = Some(g);
         }
         for l in sealed.into_iter().filter(|l| !kept.contains(l)) {
             self.backend.drop_layer(&l).await;
@@ -543,14 +595,19 @@ impl Pool {
                 if p.next.is_some() {
                     tracing::info!(backend = self.backend.name(), "roll CI: layered volumes work on this node again");
                 }
-                *p = Probe { ok: true, next: None, wait: Duration::ZERO };
+                *p = Probe::default();
+                p.ok = true;
+                *self.cold_because.lock() = None;
                 true
             }
             Err(e) => {
                 self.counts.add(PROBES_FAILED, 1);
                 p.wait = (p.wait * 2).clamp(Duration::from_secs(30), Duration::from_secs(1800));
                 p.next = Some(Instant::now() + p.wait);
-                tracing::warn!(backend = self.backend.name(), error = %format!("{e:#}"), retry_s = p.wait.as_secs(), "roll CI: layered volumes don't work on this node; checks run cold until a probe passes");
+                let why = format!("{e:#}");
+                tracing::warn!(backend = self.backend.name(), why = %why, retry_s = p.wait.as_secs(), "roll CI: layered volumes don't work on this node ({why}); checks run cold until a probe passes");
+                *self.cold_because.lock() = Some(why.clone());
+                p.why = Some(why);
                 false
             }
         }
@@ -585,64 +642,77 @@ impl Pool {
         }
     }
 
-    /// Run `job` for check `key.check` on `tree`: warm on the blessed state when the tree is the
-    /// repo's own, else cold. `branch` is the repo's default branch.
-    pub async fn run(self: &Arc<Self>, key: &Key, tree: &Tree<'_>, branch: &str, job: &Job, fresh: bool, tail: Arc<Mutex<Tail>>) -> PoolRun {
-        let begun = Instant::now();
-        let failed = |c: Couldnt, queued: Duration, sync: Duration| PoolRun { end: End::Couldnt(c), warmth: None, queued, sync, run: Duration::ZERO, note: None };
-        let _room = match self.reserve(job.size).await {
-            Ok(r) => r,
-            Err(c) => return failed(c, begun.elapsed(), Duration::ZERO),
-        };
-        let queued = begun.elapsed();
+    /// Room on the node for `job` and its image on the node: everything that refuses a job
+    /// without its secrets, decided before any is read. The room is held until the returned
+    /// [`Reservation`] (handed to [`Pool::run`]) goes.
+    pub async fn admit(self: &Arc<Self>, size: Size, image: &str) -> Result<Reservation, Couldnt> {
+        let room = self.reserve(size).await?;
+        self.backend.ensure_image(image).await?;
+        Ok(room)
+    }
+
+    /// Run `job` for check `key.check` on `tree` in `room` ([`Pool::admit`]): warm on the blessed
+    /// state when the tree is the repo's own, else cold. `branch` is the repo's default branch.
+    /// Dropped part-way (a queue's timeout), its container, writable layer and volumes are removed
+    /// before its room is given back ([`Inflight`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run(self: &Arc<Self>, key: &Key, tree: &Tree<'_>, branch: &str, job: &Job, fresh: bool, room: Reservation, tail: Arc<Mutex<Tail>>) -> PoolRun {
+        let mut g = Inflight { pool: self.clone(), name: format!("roll-check-{}", crate::docker::random_suffix()), run: None, room: Some(room), armed: false };
         let preparing = Instant::now();
-        if let Err(c) = self.backend.ensure_image(&job.image).await {
-            return failed(c, queued, preparing.elapsed());
-        }
+        let failed = |c: Couldnt, sync: Duration| PoolRun { end: End::Couldnt(c), warmth: None, sync, run: Duration::ZERO, note: None };
         let src = Src::of(tree);
         let warm = match self.warm(key, tree, branch, fresh).await {
             Ok(w) => w,
-            Err(e) => return failed(Couldnt::roll(format!("{e:#}")), queued, preparing.elapsed()),
+            Err(e) => return failed(Couldnt::roll(format!("{e:#}")), preparing.elapsed()),
         };
         match warm {
             Ok((generation, delta)) => {
                 let head_then = tree.code.store.get_ref(tree.repo, branch).ok().flatten();
                 let id = new_id();
+                g.armed = true;
+                g.run = Some(id.clone());
                 let (out, files) = layers::tar_pipe();
                 let whiteouts: Vec<String> = delta.whiteouts.iter().cloned().collect();
                 let (sent, made) = tokio::join!(layers::send_files(src, &delta, out), self.backend.new_upper(&id, files, &whiteouts));
                 if let Err(e) = made.and(sent) {
-                    self.drop_upper(&id);
-                    return failed(Couldnt::roll(format!("writing the changeset: {e:#}")), queued, preparing.elapsed());
+                    if let Some(id) = g.run.take() {
+                        self.drop_upper(&id);
+                    }
+                    g.armed = false;
+                    return failed(Couldnt::roll(format!("writing the changeset: {e:#}")), preparing.elapsed());
                 }
                 self.counts.add(WARM, 1);
                 self.counts.add(FILES, delta.len());
                 let sync = preparing.elapsed();
-                let f = self.backend.run(job, Fs::Layered { run: &id, lowers: generation.layers() }, tail).await;
+                let f = self.backend.run(&g.name, job, Fs::Layered { run: &id, lowers: generation.layers() }, tail).await;
                 let passed = matches!(f.end, End::Exited(0));
                 let mut note = None;
                 if passed && tree.stage == Stage::Landing {
-                    // Its size first, by what copying it would write: a sparse file counts whole.
-                    let max = self.config.promote_max_mb << 20;
-                    match self.backend.upper_bytes(&id).await {
-                        Ok(n) if n <= max => {
+                    // Its size first, by what copying it would write (a sparse file counts whole)
+                    // and by its entries (inodes run out before bytes do).
+                    let (max, max_entries) = (self.config.promote_max_mb << 20, self.config.promote_max_entries);
+                    match self.backend.upper_usage(&id).await {
+                        Ok(u) if u.bytes <= max && u.entries <= max_entries => {
+                            g.run = None;
                             self.offer(key, Candidate { run: id, from: generation, store: tree.code.store.clone(), repo: tree.repo.to_string(), branch: branch.to_string(), cs: tree.cs, head_then, at: Instant::now() });
                         }
                         r => {
                             let why = match r {
-                                Ok(n) => format!("what it wrote ({} MiB) is past ROLL_CODE_RUNNER_PROMOTE_MAX_MB ({} MiB)", n >> 20, self.config.promote_max_mb),
+                                Ok(u) if u.bytes > max => format!("what it wrote ({} MiB) is past ROLL_CODE_RUNNER_PROMOTE_MAX_MB ({} MiB)", u.bytes >> 20, self.config.promote_max_mb),
+                                Ok(u) => format!("what it wrote ({} entries) is past ROLL_CODE_RUNNER_PROMOTE_MAX_ENTRIES ({max_entries})", u.entries),
                                 Err(e) => format!("its layer couldn't be measured: {e:#}"),
                             };
                             tracing::warn!(repo = %key.repo, check = %key.check, "roll CI: a passing landed run isn't kept: {why}");
                             self.counts.add(TOO_BIG, 1);
-                            self.drop_upper(&id);
                             note = Some(format!("not kept for the next runs: {why}"));
                         }
                     }
-                } else {
+                }
+                if let Some(id) = g.run.take() {
                     self.drop_upper(&id);
                 }
-                PoolRun { end: f.end, warmth: Some(Warmth::Warm { files: delta.len() }), queued, sync: sync + f.prepare, run: f.run, note }
+                g.armed = false;
+                PoolRun { end: f.end, warmth: Some(Warmth::Warm { files: delta.len() }), sync: sync + f.prepare, run: f.run, note }
             }
             Err(why) => {
                 self.counts.add(COLD, 1);
@@ -651,13 +721,32 @@ impl Pool {
                 }
                 let whole = match layers::base(src) {
                     Ok(l) => l,
-                    Err(e) => return failed(Couldnt::roll(format!("reading the tree: {e:#}")), queued, preparing.elapsed()),
+                    Err(e) => return failed(Couldnt::roll(format!("reading the tree: {e:#}")), preparing.elapsed()),
                 };
+                g.armed = true;
                 let (out, files) = layers::tar_pipe();
-                let (_, f) = tokio::join!(layers::send_files(src, &whole, out), self.backend.run(job, Fs::Copied(files), tail));
-                PoolRun { end: f.end, warmth: Some(Warmth::Cold(why)), queued, sync: preparing.elapsed().saturating_sub(f.run), run: f.run, note: None }
+                let (_, f) = tokio::join!(layers::send_files(src, &whole, out), self.backend.run(&g.name, job, Fs::Copied(files), tail));
+                g.armed = false;
+                PoolRun { end: f.end, warmth: Some(Warmth::Cold(why)), sync: preparing.elapsed().saturating_sub(f.run), run: f.run, note: None }
             }
         }
+    }
+
+    /// Whether a revert landed on the default branch between `since` (exclusive) and `head`: a
+    /// changeset whose message has a line starting `This reverts ` (roll's own reverts,
+    /// `Code::revert`, and `git revert`'s message). An outcome it can't tell (`since` more than 200
+    /// first-parent steps down, or not an ancestor) counts as one: the state starts again.
+    fn reverted_since(store: &Store, repo: &str, since: &ChangesetId, head: &ChangesetId) -> anyhow::Result<bool> {
+        let log = store.log(repo, head, &code_store::LogQuery { limit: 200, ..Default::default() })?;
+        for c in log {
+            if c.id == *since {
+                return Ok(false);
+            }
+            if c.message.lines().any(|l| l.starts_with("This reverts ")) {
+                return Ok(true);
+            }
+        }
+        Ok(true)
     }
 
     /// The generation a run of `tree` starts on and what to write over it, or why it's cold.
@@ -690,6 +779,28 @@ impl Pool {
             }
         }
         let mut generation = generation.expect("made above");
+        // A revert landed since the state's head: what it carries may be the reverted change's
+        // (a cache entry, an output), so it starts again from the head's tree.
+        if let Some(h) = head()? {
+            let clean = *generation.clean_to.lock();
+            if h != clean {
+                if Self::reverted_since(&tree.code.store, tree.repo, &clean, &h)? {
+                    let _busy = slot.busy.lock().await;
+                    let now = slot.current.lock().clone();
+                    generation = match now {
+                        // Started again (or promoted past a check of its own) meanwhile.
+                        Some(g) if !Arc::ptr_eq(&g, &generation) => g,
+                        _ => {
+                            tracing::info!(repo = %key.repo, check = %key.check, "roll CI: a revert landed; the blessed state starts again from the head");
+                            self.counts.add(REVERTED, 1);
+                            self.base(key, &slot, tree, h).await?
+                        }
+                    };
+                } else {
+                    *generation.clean_to.lock() = h;
+                }
+            }
+        }
         if layers::ignores_changed(src, &generation.head)? {
             // The head moved past a `.gitignore` change: its outputs are another set, so the
             // state starts again from the head's tree.
@@ -726,7 +837,7 @@ impl Pool {
             self.backend.drop_layer(&id).await;
             return Err(e.context("writing the blessed state"));
         }
-        let g = Arc::new(Generation { head, layers: vec![self.layer(id)] });
+        let g = Generation::new(head, vec![self.layer(id)]);
         *slot.current.lock() = Some(g.clone());
         self.counts.add(BASED, 1);
         self.write_record();
@@ -786,6 +897,17 @@ impl Pool {
             self.backend.drop_upper(&c.run).await;
             return;
         }
+        let clean = *c.from.clean_to.lock();
+        if clean != c.cs && Self::reverted_since(&c.store, &c.repo, &clean, &c.cs).unwrap_or(true) {
+            // A revert landed since the state's head: neither the state nor what this run built on
+            // it is kept; the next run starts from the head's tree.
+            tracing::info!(repo = %c.repo, check = %key.check, "roll CI: a revert landed; the blessed state starts again from the head");
+            self.counts.add(REVERTED, 1);
+            self.backend.drop_upper(&c.run).await;
+            *slot.current.lock() = None;
+            self.write_record();
+            return;
+        }
         match self.promote(&c).await {
             Ok(g) => {
                 let deep = g.layers.len() > self.config.max_layers.min(self.backend.max_lowers().saturating_sub(2));
@@ -824,7 +946,7 @@ impl Pool {
         }
         let mut layers = c.from.layers.clone();
         layers.extend([kept, self.layer(fixed)]);
-        Ok(Arc::new(Generation { head: c.cs, layers }))
+        Ok(Generation::new(c.cs, layers))
     }
 
     fn flatten_later(self: &Arc<Self>, key: &Key) {
@@ -849,7 +971,8 @@ impl Pool {
             self.backend.drop_layer(&id).await;
             return Err(e);
         }
-        let flat = Arc::new(Generation { head: g.head, layers: vec![self.layer(id)] });
+        let flat = Generation::new(g.head, vec![self.layer(id)]);
+        *flat.clean_to.lock() = *g.clean_to.lock();
         *slot.current.lock() = Some(flat);
         self.counts.add(FLATTENED, 1);
         self.write_record();
@@ -888,13 +1011,14 @@ impl Pool {
 
     /// Past the disk bound: the least recently used key's state goes (one per look).
     async fn check_disk(self: &Arc<Self>) {
-        let Some(used) = self.backend.usage_mb().await else { return };
-        if used <= self.config.disk_mb {
+        let Some(used) = self.backend.usage().await else { return };
+        let (mb, entries) = (used.bytes >> 20, used.entries);
+        if mb <= self.config.disk_mb && entries <= self.config.disk_max_entries {
             return;
         }
         let lru = self.slots.lock().iter().filter(|(_, s)| s.current.lock().is_some()).min_by_key(|(_, s)| *s.used.lock()).map(|(k, _)| k.clone());
         if let Some(k) = lru {
-            tracing::info!(used_mb = used, bound_mb = self.config.disk_mb, check = %k.check, "roll CI: over the disk bound; removing a blessed state");
+            tracing::info!(used_mb = mb, bound_mb = self.config.disk_mb, entries, bound_entries = self.config.disk_max_entries, check = %k.check, "roll CI: over the disk bound; removing a blessed state");
             let gone = self.slots.lock().remove(&k);
             if let Some(s) = gone {
                 self.retire(&s);
@@ -956,6 +1080,40 @@ async fn tend(pool: Weak<Pool>) {
             disk = Instant::now();
             p.check_disk().await;
         }
+    }
+}
+
+/// A run under way, holding its room. Dropped while `armed` (its future dropped part-way: a
+/// queue's timeout, a stopped queue), it removes the run's container, writable layer and volumes,
+/// and only then gives the room back; the container is removed once more a minute later, as a
+/// create cut short may still finish.
+struct Inflight {
+    pool: Arc<Pool>,
+    name: String,
+    run: Option<String>,
+    room: Option<Reservation>,
+    armed: bool,
+}
+
+impl Drop for Inflight {
+    fn drop(&mut self) {
+        if !self.armed || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let (name, run, room) = (std::mem::take(&mut self.name), self.run.take(), self.room.take());
+        self.pool.counts.add(ABORTED, 1);
+        let backend = self.pool.backend.clone();
+        self.pool.spawn(async move {
+            backend.abort(&name).await;
+            if let Some(run) = run {
+                backend.drop_upper(&run).await;
+            }
+            drop(room);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                backend.abort(&name).await;
+            });
+        });
     }
 }
 

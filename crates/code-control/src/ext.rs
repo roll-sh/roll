@@ -168,7 +168,8 @@ pub trait Runner: Send + Sync {
     }
     /// Remove what a previous process of this node left running; called before checks resume.
     async fn remove_leftovers(&self) {}
-    /// The repo was deleted, or this node no longer owns it: remove what is kept for it here.
+    /// The repo was deleted, this node no longer owns it, or someone who manages it reset its CI
+    /// state (`POST …/ci/reset`): remove what is kept for it here.
     async fn drop_repo(&self, _repo: &str) {}
 }
 

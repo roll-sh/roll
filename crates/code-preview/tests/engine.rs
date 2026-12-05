@@ -30,6 +30,8 @@ struct Refusing {
     overlay: bool,
     /// Starts: the image's `USER` isn't in its passwd file.
     no_user: bool,
+    /// The job's container never ends.
+    hang: bool,
 }
 
 /// A fake Docker daemon: what a check's run needs, answering the way the real one does, and the
@@ -52,6 +54,9 @@ async fn fake(refusing: Refusing) -> Fake {
             let query = req.uri().query().unwrap_or_default().to_string();
             let body = axum::body::to_bytes(req.into_body(), 64 << 20).await.unwrap_or_default();
             log.lock().push(format!("{method} {path}?{query}"));
+            if path.ends_with("/exec") || path == "/volumes/create" {
+                log.lock().push(format!("BODY {}", String::from_utf8_lossy(&body)));
+            }
             let answer = |status: StatusCode, v: Value| Response::builder().status(status).header("content-type", "application/json").body(Body::from(v.to_string())).unwrap();
             let p = path.as_str();
             match (method, p) {
@@ -78,6 +83,11 @@ async fn fake(refusing: Refusing) -> Fake {
                     if refusing.no_user { answer(StatusCode::INTERNAL_SERVER_ERROR, json!({ "message": NO_USER })) } else { Response::builder().status(StatusCode::NO_CONTENT).body(Body::empty()).unwrap() }
                 }
                 (Method::GET, _) if p.ends_with("/logs") => Response::builder().status(StatusCode::OK).body(Body::from(vec![1, 0, 0, 0, 0, 0, 0, 3, b'h', b'i', b'\n'])).unwrap(),
+                // The job's container is created as `c0ffee`; roll's own are waited for by name.
+                (Method::POST, "/containers/c0ffee/wait") if refusing.hang => {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    answer(StatusCode::OK, json!({ "StatusCode": 0 }))
+                }
                 (Method::POST, _) if p.ends_with("/wait") => answer(StatusCode::OK, json!({ "StatusCode": 0 })),
                 (Method::GET, _) if p.starts_with("/containers/") && p.ends_with("/json") => {
                     // Docker's state after a start it refused: its default code, its own words.
@@ -98,7 +108,7 @@ async fn fake(refusing: Refusing) -> Fake {
 }
 
 fn runner(f: &Fake) -> (CheckRunner, Arc<Pool>) {
-    let config = PoolConfig { node: Size { millicpus: 2000, memory_mb: 4096 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10 };
+    let config = PoolConfig { node: Size { millicpus: 2000, memory_mb: 4096 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000 };
     let pool = Pool::new(DockerBackend::with_prefix(Engine::at(f.socket.clone()), "roll-ci-fake"), config);
     (CheckRunner::pooled(Arc::new(docker::Docker), pool.clone()), pool)
 }
@@ -204,8 +214,48 @@ async fn without_layered_volumes_checks_run_cold() {
     }
     let c = pool.counts();
     assert_eq!((c.fallback, c.cold, c.warm), (2, 2, 0));
-    // Probed once at start; the next try waits for its backoff, and the counters say so.
+    // Probed once at start; the next try waits for its backoff, and the counters say so, as does
+    // the pool's reason, in Docker's words.
     assert_eq!(c.probes_failed, 1);
+    assert!(pool.cold_because().is_some_and(|w| w.contains("invalid argument")), "{:?}", pool.cold_because());
     // The tree went into the check's own container.
     assert!(f.seen.lock().iter().any(|r| r.starts_with("PUT /containers/c0ffee/archive?path=%2Fworkspace")), "{:?}", f.seen.lock());
+}
+
+/// A run dropped part-way (a queue's timeout, a stopped queue) leaves nothing: its container, its
+/// writable layer and its volumes are removed, and only then is its room given back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_run_leaves_no_container_volume_or_layer() {
+    let f = fake(Refusing { hang: true, ..Default::default() }).await;
+    let (code, repo, cs, _dir) = repo(CHECK).await;
+    let (runner, pool) = runner(&f);
+    let runner = Arc::new(runner);
+    let task = {
+        let (runner, code, repo) = (runner.clone(), code.clone(), repo.clone());
+        tokio::spawn(async move { ran(&runner, &code, &repo, cs).await })
+    };
+    let started = || f.seen.lock().iter().any(|r| r.starts_with("POST /containers/c0ffee/start"));
+    for _ in 0..200 {
+        if started() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(started(), "{:?}", f.seen.lock());
+    task.abort();
+    let _ = task.await;
+    pool.settled().await;
+    assert_eq!(pool.counts().aborted, 1);
+    let seen = f.seen.lock().clone();
+    // The job's container, by the name roll gave it.
+    let created = seen.iter().find_map(|r| r.strip_prefix("POST /containers/create?name=roll-check-").map(|n| format!("roll-check-{n}"))).expect("a job container");
+    assert!(seen.iter().any(|r| r.starts_with(&format!("DELETE /containers/{created}?"))), "{seen:?}");
+    // Its run's volumes and writable layer.
+    let run = seen.iter().find_map(|r| r.split("\"Name\":\"roll-ci-fake-run-").nth(1).and_then(|t| t.split('-').next()).map(str::to_string)).expect("a run volume");
+    for part in ["ws", "cache"] {
+        assert!(seen.iter().any(|r| r.starts_with(&format!("DELETE /volumes/roll-ci-fake-run-{run}-{part}"))), "{part}: {seen:?}");
+    }
+    assert!(seen.iter().any(|r| r.starts_with("BODY") && r.contains("rm -rf") && r.contains(&run)), "{seen:?}");
+    // And its room is back: the whole node can be reserved at once.
+    tokio::time::timeout(Duration::from_secs(5), pool.reserve(Size { millicpus: 2000, memory_mb: 4096 })).await.expect("the room is given back").unwrap();
 }

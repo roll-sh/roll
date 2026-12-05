@@ -17,6 +17,13 @@ the Docker backend) and `crates/code-preview/src/runner.rs` (the checks runner o
    CPU and 1 GiB) against the node's bound (`ROLL_CODE_NODE_CPUS`, `ROLL_CODE_NODE_MEMORY_MB`).
    Runs are packed by what they ask for; there are no slots.
 2. **Image.** The check's image is pulled if it isn't on the node.
+   Everything that refuses a check without its secrets (its size, its image) is decided here,
+   before any secret is read (`Pool::admit`). Only then are the values of its `secrets`
+   environment read, for a run about to start: a check waiting for room holds none, so an
+   environment made protected or unlinked meanwhile, or a value rotated, isn't missed, and no
+   audit row is written for a check that never ran (`CheckRunner::run`). On the CLI and Fargate
+   paths a check takes its slot first too; its size and image are checked when its container is
+   prepared, after its secrets, as before.
 3. **Workspace.** Warm: roll writes the difference between the blessed state's head and the
    run's changeset into a new, empty writable layer of the run's own (below). Cold: the whole
    tree is copied into the run's container.
@@ -84,8 +91,11 @@ host's module defaults, because what a layer holds depends on them:
 
 The probe ([Fallback](#cold-runs)) reads them back from the kernel: the mount's line in
 `/proc/self/mountinfo`, which shows an option only when it differs from the overlay module's
-default, and the module's defaults for the rest. A node whose kernel ignores or rewrites them runs
-cold.
+default, and the module's defaults for the rest (`/sys/module/overlay/parameters`). So
+`metacopy` and `index` are in force when the mount says `off` or their parameters are `N`, and
+`redirect_dir=nofollow` when the mount says so or both `redirect_dir` and `redirect_always_follow`
+are `N` (the kernel's default is then `nofollow`, and the mount line leaves it out). A node whose
+kernel ignores or rewrites them runs cold, and says why.
 
 ### Promotion
 
@@ -113,14 +123,17 @@ promoted; `layers::parse_listing`) and writes a **fixup** layer from the store o
 - every tracked directory the job's layer holds is written again as `0755`, root's (a job's
   `chmod 000 src` doesn't survive).
 
-Two bounds keep a promotion from filling the node, and a run that passes one is not promoted
+Bounds keep a promotion from filling the node, and a run that passes one is not promoted
 (logged, counted in `PoolCounts::too_big`, and said on the run: `not kept for the next runs: …`):
 
 - **Apparent size** (`ROLL_CODE_RUNNER_PROMOTE_MAX_MB`, default 8 GiB): what the run's layer,
   workspace and cache, would take written out, a sparse file counted whole
-  (`Backend::upper_bytes`). A 1 TiB sparse file is a few KiB on disk but would be written whole
+  (`Backend::upper_usage`). A 1 TiB sparse file is a few KiB on disk but would be written whole
   by a flatten. A Rust `target/` past 8 GiB isn't kept either: raise this with
   `ROLL_CODE_RUNNER_DISK_MB`.
+- **Entries** (`ROLL_CODE_RUNNER_PROMOTE_MAX_ENTRIES`, default 600,000): files, directories and
+  links in the run's layer, workspace and cache together. A cache of millions of empty files has
+  no bytes to speak of, but every one is an inode, and inodes run out before bytes do.
 - **The listing** (64 MiB, about 600,000 paths at 100 bytes each): a `node_modules` or `target/`
   with more entries than that isn't promoted. Such a repo's runs stay warm on the tracked tree and
   the last state that was kept, but rebuild what they'd otherwise have kept each time.
@@ -158,10 +171,12 @@ fresh = true
 **Fallback.** When the pool starts, it pulls the helper's image and probes, with the mount
 options runs get (`DockerBackend::ready`): an overlay volume over a layer, a whiteout the helper
 makes in it hiding a file below, a container's write landing in the writable layer, and a
-directory it renames copied up whole, and the options it was mounted with. If any of that fails, roll logs it and the node's checks
-run cold; the probe runs again after 30 s, doubling to 30 minutes, until it passes
-(`Pool::layered`). `PoolCounts::fallback` counts the cold runs and `PoolCounts::probes_failed`
-the failed probes, so a node stuck cold shows in both.
+directory it renames copied up whole, and the options it was mounted with. If any of that fails,
+roll logs why (the probe's exit says which step: an overlay that doesn't behave, `redirect_dir`
+or `metacopy`/`index` not in force, or Docker's own error) and the node's checks run cold; the
+probe runs again after 30 s, doubling to 30 minutes, until it passes (`Pool::layered`).
+`PoolCounts::fallback` counts the cold runs, `PoolCounts::probes_failed` the failed probes, and
+`Pool::cold_because` says what to fix while the node is cold.
 
 Rootless Docker and `userns-remap` change what the probe can do:
 
@@ -192,7 +207,9 @@ Each consequence below names the one function that enforces it, so it can be che
   request (`trusted: false`), run only after a writer's `approve-run`, one head at a time, and a
   queue batch, bisect step or baseline that holds one. Such a tree always runs cold
   (`Pool::warm`). The caller says so on the tree (`code_control::Tree::trusted`, set in
-  `Code::test_at` and `Service::check_change`); nothing infers it.
+  `Code::test_at` and `Service::check_change`); nothing infers it. Once such a batch lands, its
+  tree is the repo's own: the post-merge run of the default branch is `trusted: true`
+  (`Service::check_main`) and can be promoted like any landed tree's.
 - **A job's processes end with its container.** Each run is its own container with its own PID
   namespace and Docker's init; when the job's shell exits, the container stops and every process
   in it is killed. Nothing runs in a container another run uses (`DockerBackend::run`).
@@ -231,7 +248,11 @@ Roll CI's check containers, warm or cold, get (`DockerBackend::config`, and
     `SYS_CHROOT`, `SETFCAP`, `SETPCAP`, `AUDIT_WRITE`, `NET_BIND_SERVICE`). Without `MKNOD` a
     job can't make the character devices overlayfs uses for whiteouts.
 
-`ROLL_CODE_RUNNER_CAPS` replaces the kept list (`none` keeps nothing). roll previews' seed runs
+`ROLL_CODE_RUNNER_CAPS` replaces the kept list (`none` keeps nothing). It can't keep `MKNOD` or
+`SYS_ADMIN`: rolld refuses to start with either (`Hardening::from_env`), as with them a check
+could make what roll reads as overlayfs' own in its layer (a whiteout device, a
+`trusted.overlay.*` attribute), and a promotion would carry it into the blessed state. Refusing
+says what's wrong where running cold would hide it. roll previews' seed runs
 and preview jobs start through the CLI path with the flags they always had (`Job::hardened`
 false).
 
@@ -275,15 +296,44 @@ Out of memory comes from the container's own cgroup event (Docker's `OOMKilled`)
 - **Disk.** Every five minutes the store is measured by apparent size (a sparse file counts
   whole). Past `ROLL_CODE_RUNNER_DISK_MB`, the least recently used key's blessed state goes, one
   per look, with any candidate's layer (`Pool::check_disk`, `Pool::retire`).
+- **Disk entries.** The same look counts the store's entries: past
+  `ROLL_CODE_RUNNER_DISK_ENTRIES` (default 5,000,000), the least recently used state goes too.
 - **Candidates.** Every path that replaces or drops a waiting candidate (a newer one, the head
   moving on, the state moving, its slot going) removes its layer and volumes.
+- **A dropped run.** A run whose caller gives up part-way (the queue's timeout, a stopped queue)
+  removes its container, its writable layer and its volumes before its room is given back, and
+  its container once more a minute later, as a create cut short may still finish (`Inflight`,
+  `PoolCounts::aborted`).
+- **Containers' own volumes.** A check's container is removed with the anonymous volumes its
+  image's `VOLUME`s made (`v=1`).
 - **Unused keys.** A key unused for a week loses its blessed state.
 - **On the owner only.** Checks run on the node that owns the repo (`Code::owns_repo`). When a
   node loses a repo, its blessed states go (`Runner::drop_repo`).
 
 The pool exposes counters (`Pool::counts`: warm and cold runs, fallbacks, paths written, states
-made, promotions, candidates passed over, runs too big to keep, failed probes, flattenings,
-layers collected).
+made, promotions, candidates passed over, runs too big to keep, failed probes, states started
+again after a revert, dropped runs, flattenings, layers collected), and `Pool::cold_because`.
+
+## What a blessed state carries, and when to reset it
+
+A blessed state carries whatever passing landed runs left in ignored paths and in the cache: build
+outputs, `node_modules`, a `CARGO_HOME/config.toml`, a tool's binary. Its tracked files are always
+the head's ([Promotion](#promotion)), but an output or a cache entry a landed change wrote stays
+after that change is undone: a `rustc` wrapper in `CARGO_HOME`, a replaced
+`node_modules/.bin/jest`. It never leaves its key (the repo, check, image and secrets
+environment), and code from outside the repo never sees it.
+
+- **A revert starts it again.** Before a run starts on a state, and before a promotion, roll
+  walks the default branch's first-parent history from the head down to the state's head. A
+  changeset whose message has a line starting `This reverts ` (roll's own reverts, `Code::revert`,
+  which the broken-main bisect and `[main] auto_revert` land, and `git revert`'s message) makes
+  the state start again from the head's tree; so does a state more than 200 changesets behind, or
+  off the branch (`Pool::reverted_since`, `PoolCounts::reverted`). A revert made by hand, without
+  that line, can't be told from any other change.
+- **Reset it yourself** when something it carries is wrong and no revert says so: `roll code ci
+  reset owner/repo` (`POST /v1/code/repos/{owner}/{repo}/ci/reset`, the repo's managers, not
+  agent tokens; audited as `ci_reset`). Every key of the repo starts again from the default
+  branch's tree on its next run. On a cluster it runs on the repo's owner, where the states are.
 
 ## Limits and settings
 
@@ -294,6 +344,8 @@ layers collected).
 | `ROLL_CODE_RUNNER_DISK_MB` | `20480` | the most the blessed states and runs' layers hold on disk before the least recently used state goes |
 | `ROLL_CODE_RUNNER_PROMOTE_S` | `60` | at most one promotion per key this often |
 | `ROLL_CODE_RUNNER_PROMOTE_MAX_MB` | `8192` | the most a run's layer may hold, by apparent size, to be promoted |
+| `ROLL_CODE_RUNNER_PROMOTE_MAX_ENTRIES` | `600000` | the most entries a run's layer may hold, workspace and cache, to be promoted |
+| `ROLL_CODE_RUNNER_DISK_ENTRIES` | `5000000` | the most entries the blessed states and runs' layers hold before the least recently used state goes |
 | `ROLL_CODE_RUNNER_RUNTIME` | `auto` | `auto` (`runsc` when Docker has it), `default`, or a runtime's name |
 | `ROLL_CODE_RUNNER_CAPS` | `CHOWN,DAC_OVERRIDE,FOWNER,FSETID,SETUID,SETGID,KILL` | the capabilities check containers keep (`none`: none) |
 | `ROLL_CODE_RUNNER_CONCURRENCY` | `2` | on Fargate only: checks at once from one node (each its own task) |
