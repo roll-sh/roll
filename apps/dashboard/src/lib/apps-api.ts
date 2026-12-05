@@ -2205,7 +2205,9 @@ export const appsApi = {
   service: (id: string) => call<Service>("GET", svc(id)),
   update: (id: string, patch: ServicePatch) => call<Service>("PATCH", svc(id), patch),
   /** Deletes it until it's restored (48 hours); a deleted service's delete deletes it for good. */
-  remove: (id: string) => call<null>("DELETE", svc(id)),
+  /** 204 (null) for a delete; a deleted service's is for good, and says what became of its roll secrets folders when it had any. */
+  remove: (id: string) =>
+    call<{ secrets: { deleted: string[]; kept: { environment: string; kept: string }[] } } | null>("DELETE", svc(id)),
   /** Move it to another project of the same owner (refused, naming them, while it's tied to its own). */
   move: (id: string, project: string) => call<{ id: string; project: string; redeployed: { environment: string; deployment: string }[] }>("POST", `${svc(id)}/move`, { project }),
   /** Offer it to a project of another owner, whose admin accepts it within 7 days. */
