@@ -50,6 +50,11 @@ pub enum Op {
         path: Option<String>,
         #[serde(default)]
         if_version: Option<i64>,
+        /// End the managed credential the key held at once rather than after its link's grace
+        /// (an unlinked resource, a deleted service): every one it held, a previous version's still
+        /// in its grace too, once no remaining key holds it. Revoked after the change commits.
+        #[serde(default)]
+        retire_now: bool,
     },
     /// A shared key moved to another folder of the same environment, on the server: its row (value,
     /// comment, tags, link, expiry, host bindings) and its history go with it, its version goes on
@@ -84,7 +89,7 @@ impl std::fmt::Debug for Op {
                 .field("expires_at", expires_at)
                 .field("if_version", if_version)
                 .finish(),
-            Op::Delete { key, kind, path, if_version } => f.debug_struct("Delete").field("key", key).field("kind", kind).field("path", path).field("if_version", if_version).finish(),
+            Op::Delete { key, kind, path, if_version, retire_now } => f.debug_struct("Delete").field("key", key).field("kind", kind).field("path", path).field("if_version", if_version).field("retire_now", retire_now).finish(),
             Op::Move { key, to, path, if_version, replace } => f.debug_struct("Move").field("key", key).field("to", to).field("path", path).field("if_version", if_version).field("replace", replace).finish(),
         }
     }
@@ -183,7 +188,7 @@ impl Item {
     /// Where the item's key is read before the change: a move's source, else its own slot.
     pub(crate) fn as_read(&self) -> Item {
         match &self.action {
-            ItemAction::Move { from, .. } => Item { path: from.clone(), key: self.key.clone(), owner: self.owner.clone(), action: ItemAction::Delete },
+            ItemAction::Move { from, .. } => Item { path: from.clone(), key: self.key.clone(), owner: self.owner.clone(), action: ItemAction::Delete { retire_now: false } },
             _ => self.clone(),
         }
     }
@@ -202,7 +207,8 @@ impl Item {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum ItemAction {
     Set { value: Option<Value>, comment: Option<String>, tags: Option<Vec<String>>, link: Option<Option<Link>>, link_state: Option<Json>, expires_at: Option<Option<i64>> },
-    Delete,
+    /// `retire_now`: [`Op::Delete`]'s.
+    Delete { retire_now: bool },
     /// The key moved here from the folder `from` ([`Op::Move`]); the item's slot is where it goes.
     /// `replace`: a key already here is deleted in the same change.
     Move { from: String, replace: bool },
@@ -335,9 +341,9 @@ pub(crate) fn items(path: &str, ops: &[Op], caller: &Caller) -> Result<Vec<Item>
                     action: ItemAction::Set { value: value.clone().map(Value::new), comment: comment.clone(), tags: tags.clone(), link: link.clone(), link_state: None, expires_at: *expires_at },
                 }
             }
-            Op::Delete { key, kind, path: p, .. } => {
+            Op::Delete { key, kind, path: p, retire_now, .. } => {
                 names::key(key)?;
-                Item { path: names::path(p.as_deref().unwrap_or(path))?, key: key.clone(), owner: owner(kind, true)?, action: ItemAction::Delete }
+                Item { path: names::path(p.as_deref().unwrap_or(path))?, key: key.clone(), owner: owner(kind, true)?, action: ItemAction::Delete { retire_now: *retire_now } }
             }
             Op::Move { key, to, path: p, replace, .. } => {
                 names::key(key)?;
@@ -696,15 +702,16 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
     // depends on another's write.
     let (mut ended, mut gone, mut folders, mut writes): (Vec<String>, Vec<String>, BTreeSet<String>, Vec<Write<'_>>) = (vec![], vec![], BTreeSet::new(), vec![]);
     let mut diffs: Vec<ItemDiff> = vec![];
-    // By credential: its link, its state, and the key versions that held it.
-    let mut dropped_credentials: BTreeMap<String, (Link, Json, Vec<Held>)> = BTreeMap::new();
+    // By credential: its link, its state, the key versions that held it, and whether a delete
+    // ends it now ([`Op::Delete`]'s `retire_now`).
+    let mut dropped_credentials: BTreeMap<String, (Link, Json, Vec<Held>, bool)> = BTreeMap::new();
     // Keys opted in for one of roll's uses, or no longer: named in the audit row.
     let mut opted: Vec<String> = vec![];
     for item in items {
         let cur = now_at.remove(&item.slot());
         let kind_of = if item.owner.is_empty() { SecretType::Shared } else { SecretType::Personal };
         match &item.action {
-            ItemAction::Delete => {
+            ItemAction::Delete { retire_now } => {
                 let cur = cur.ok_or_else(|| Error::NotFound(format!("no secret {} in {}:{}", item.key, env.slug, item.path)))?;
                 writes.push(Write {
                     item,
@@ -728,8 +735,9 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                 // A decoy ends with its key (its token is revoked after the write: `end_decoys`).
                 ended.push(cur.id.clone());
                 if let (Some(l), Some(id)) = (&cur.link, credential_id(&cur.link_state)) {
-                    let d = dropped_credentials.entry(id).or_insert_with(|| (l.clone(), cur.link_state.clone().unwrap_or_default(), vec![]));
+                    let d = dropped_credentials.entry(id).or_insert_with(|| (l.clone(), cur.link_state.clone().unwrap_or_default(), vec![], false));
                     d.2.push((item.path.clone(), item.key.clone(), cur.version));
+                    d.3 |= *retire_now;
                 }
                 // A sensitive key's fingerprint is in no diff: nothing tests a guess against it.
                 let from_fp = (!names::sensitive(&cur.tags)).then_some(cur.fp);
@@ -765,7 +773,7 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                     gone.push(cur.id.clone());
                     ended.push(cur.id.clone());
                     if let (Some(l), Some(id)) = (&cur.link, credential_id(&cur.link_state)) {
-                        let d = dropped_credentials.entry(id).or_insert_with(|| (l.clone(), cur.link_state.clone().unwrap_or_default(), vec![]));
+                        let d = dropped_credentials.entry(id).or_insert_with(|| (l.clone(), cur.link_state.clone().unwrap_or_default(), vec![], false));
                         d.2.push((item.path.clone(), item.key.clone(), cur.version));
                     }
                 }
@@ -895,7 +903,7 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                     && credential_id(&state).as_deref() != Some(old.as_str())
                     && let Some(l) = &cur.link
                 {
-                    let d = dropped_credentials.entry(old).or_insert_with(|| (l.clone(), cur.link_state.clone().unwrap_or_default(), vec![]));
+                    let d = dropped_credentials.entry(old).or_insert_with(|| (l.clone(), cur.link_state.clone().unwrap_or_default(), vec![], false));
                     d.2.push((item.path.clone(), item.key.clone(), cur.version));
                 }
                 let (id, version) = match &cur {
@@ -996,11 +1004,35 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
         steps.run(c)?;
     }
     // A managed credential no secret uses any more keeps working for its grace period, then
-    // the sweeper revokes it.
-    for (cred, (link, state, held)) in dropped_credentials {
+    // the sweeper revokes it; a delete with `retire_now` makes it due now (revoked once this
+    // commits: [`Secrets::revoke_retired_now`]).
+    let mut ended_now: BTreeSet<String> = BTreeSet::new();
+    for (cred, (link, state, held, now_)) in dropped_credentials {
         let still: i64 = c.query_row("SELECT COUNT(*) FROM secrets WHERE env_id = ? AND link_state LIKE ?", [env.id.as_str(), &format!("%\"credential\":\"{cred}\"%")], |r| r.get(0))?;
         if still == 0 && let Some(handle) = state.get("handle") {
-            retire(c, env, &link, handle, &held, &caller.principal, now + link.grace_minutes() as i64 * 60_000, now)?;
+            let at = if now_ { now } else { now + link.grace_minutes() as i64 * 60_000 };
+            retire(c, env, &link, handle, &held, &caller.principal, at, now)?;
+            if now_ {
+                ended_now.extend(held.into_iter().map(|(_, k, _)| k));
+            }
+        }
+    }
+    // Previous versions' credentials still in their grace, of the keys deleted with `retire_now`:
+    // due now too, once no key that held one is left.
+    let retiring: Vec<&Item> = items.iter().filter(|i| i.owner.is_empty() && matches!(i.action, ItemAction::Delete { retire_now: true })).collect();
+    if !retiring.is_empty() {
+        let leases: Vec<(String, String)> = c.query("SELECT id, held FROM leases WHERE env_id = ? AND kind = 'retired' AND revoked_at IS NULL AND expires_at > ? AND held IS NOT NULL", params![env.id, now], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        for (id, held) in leases {
+            let Ok(held) = serde_json::from_str::<Vec<Held>>(&held) else { continue };
+            let Some(i) = retiring.iter().find(|i| held.iter().any(|(p, k, _)| *p == i.path && *k == i.key)) else { continue };
+            let mut left = false;
+            for (p, k, _) in &held {
+                left |= c.query_row("SELECT 1 FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [env.id.as_str(), p, k], |_| Ok(())).optional()?.is_some();
+            }
+            if !left {
+                c.execute("UPDATE leases SET expires_at = ? WHERE id = ? AND revoked_at IS NULL", params![now, id])?;
+                ended_now.insert(i.key.clone());
+            }
         }
     }
     let paths = items.iter().flat_map(Item::paths).collect::<BTreeSet<_>>();
@@ -1036,6 +1068,10 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
         rows.push(audit::Row { keys, summary, event, personal_of: (!owner.is_empty()).then(|| owner.to_string()) });
     }
     audit::record_rows(c, mac, project, caller, &action, Some(&env.slug), Some(&change.path), rows, now)?;
+    if !ended_now.is_empty() {
+        let keys: Vec<String> = ended_now.into_iter().collect();
+        audit::record(c, mac, project, caller, "secrets.rotate", Some(&env.slug), Some(&change.path), &keys, &format!("#{seq} ended the credential(s) {} held now, with the delete, before their grace", keys.join(", ")), now)?;
+    }
     Ok((change, diffs))
 }
 
@@ -1448,6 +1484,24 @@ impl Secrets {
         }
     }
 
+    /// After a change that deleted keys with `retire_now` commits: revoke the retirements it made
+    /// due (the sweeper retries a failure, at once). Outside the transaction, as a rotation's.
+    pub(crate) fn revoke_retired_now(&self, project: &str, env_slug: &str, items: &[Item]) {
+        if !items.iter().any(|i| matches!(i.action, ItemAction::Delete { retire_now: true })) {
+            return;
+        }
+        let Ok(now) = self.db.now_ms() else { return };
+        let due = self.db.read(|c| {
+            let env = envs::by_slug(c, project, env_slug)?;
+            Ok::<_, Error>(c.query("SELECT id FROM leases WHERE env_id = ? AND kind = 'retired' AND revoked_at IS NULL AND expires_at <= ?", params![env.id, now], |r| r.get::<_, String>(0))?)
+        });
+        for id in due.unwrap_or_default() {
+            if let Err(e) = self.revoke_one(&id) {
+                tracing::warn!(project, env = %env_slug, "revoking a deleted key's credential failed (the sweeper retries): {e}");
+            }
+        }
+    }
+
     /// Prepare and apply `items` to `env_slug` as one change, refusing a protected environment
     /// unless `force` (an approved request, a rotation).
     #[allow(clippy::too_many_arguments)]
@@ -1514,6 +1568,7 @@ impl Secrets {
         match res {
             Ok((change, items)) => {
                 self.settle(&prepared);
+                self.revoke_retired_now(project, env_slug, &prepared.items);
                 // A decoy whose key this changed or deleted: its token goes now.
                 if items.iter().any(|d| d.what.iter().any(|w| w == "deleted" || w == "changed" || w == "link"))
                     && let Err(e) = self.end_decoys()
@@ -1548,7 +1603,7 @@ impl Secrets {
             let outside: Vec<&str> = items
                 .iter()
                 .filter(|i| {
-                    let action = if matches!(i.action, ItemAction::Delete) { Action::Delete } else { Action::Write };
+                    let action = if matches!(i.action, ItemAction::Delete { .. }) { Action::Delete } else { Action::Write };
                     let from_ok = match &i.action {
                         ItemAction::Move { from, .. } => [Action::Reveal, Action::Delete].into_iter().all(|a| caller.allows(a, &Scope::at(project, env, from).key(&i.key))),
                         _ => true,
@@ -1564,7 +1619,7 @@ impl Secrets {
         for i in items {
             let at = Scope::at(project, env, &i.path).key(&i.key);
             match &i.action {
-                ItemAction::Delete => caller.need(Action::Delete, &at)?,
+                ItemAction::Delete { .. } => caller.need(Action::Delete, &at)?,
                 // Taken from one folder and written in another: write and delete where it is, write
                 // where it goes.
                 ItemAction::Move { from, replace } => {
@@ -1729,11 +1784,12 @@ impl Secrets {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn delete_secret(&self, project: &str, env: &str, path: &str, key: &str, kind: Option<SecretType>, if_version: Option<i64>, caller: &Caller) -> Result<Written> {
+    pub fn delete_secret(&self, project: &str, env: &str, path: &str, key: &str, kind: Option<SecretType>, if_version: Option<i64>, retire_now: bool, caller: &Caller) -> Result<Written> {
         let path = names::path(path)?;
         caller.need(Action::Delete, &Scope::at(project, env, &path).key(key))?;
-        let items = items(&path, &[Op::Delete { key: key.into(), kind, path: None, if_version }], caller)?;
-        let expect = expectations(&[Op::Delete { key: key.into(), kind, path: None, if_version }])?;
+        let op = [Op::Delete { key: key.into(), kind, path: None, if_version, retire_now }];
+        let items = items(&path, &op, caller)?;
+        let expect = expectations(&op)?;
         let a = self.commit_with(project, env, items, &expect, Via::Write, &format!("deleted {key}"), None, false, caller)?;
         Ok(Written { change: a.change, secret: None, warnings: vec![] })
     }
@@ -1810,7 +1866,7 @@ impl Secrets {
             }
             for n in now.iter().filter(|n| !theirs(&n.2)) {
                 if !state.iter().any(|v| v.path == n.0 && v.key == n.1 && v.owner == n.2) {
-                    items.push(Item { path: n.0.clone(), key: n.1.clone(), owner: n.2.clone(), action: ItemAction::Delete });
+                    items.push(Item { path: n.0.clone(), key: n.1.clone(), owner: n.2.clone(), action: ItemAction::Delete { retire_now: false } });
                 }
             }
             Ok((target, items))
