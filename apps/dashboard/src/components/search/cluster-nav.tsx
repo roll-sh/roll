@@ -58,29 +58,34 @@ const CRAWLERS = ["roll_web_crawler", "elastic-crawler"];
 
 /** What the cluster is for: a crawler connector makes it site search, a search application an
  * app's search, a `logs-*` data stream a logs cluster. Asked only of a loaded cluster (it never
- * wakes one to sort tabs) and remembered per cluster in this browser for when it sleeps. */
+ * wakes one to sort tabs) and remembered per cluster in this browser. The order shown stays put
+ * for the visit: what the cluster says orders the groups from the next visit on, so the groups
+ * never move under a pointer about to click one. */
 export function useClusterUse(cluster: SearchCluster | null): ClusterUse {
   const [use, setUse] = useState<ClusterUse>("search");
   const loaded = cluster?.status.state === "loaded";
   const id = cluster?.id;
   const flavor = cluster?.flavor;
+  // The order this visit shows: what was remembered when the cluster opened, or the default.
   useEffect(() => {
     if (!id) return;
-    const key = `roll.search.use.${id}`;
+    let kept: string | null = null;
     try {
-      const kept = localStorage.getItem(key) as ClusterUse | null;
-      if (kept && kept in BY_USE) setUse(kept);
+      kept = localStorage.getItem(`roll.search.use.${id}`);
     } catch {
-      // No storage (a private window): the order follows what the cluster says once loaded.
+      // No storage (a private window): the default order.
     }
-    if (!loaded) return;
-    let alive = true;
+    setUse(kept && kept in BY_USE ? (kept as ClusterUse) : "search");
+  }, [id]);
+  // What the cluster says it's for, kept for the next visit.
+  useEffect(() => {
+    if (!id || !loaded) return;
     void Promise.all([
       esJson<{ data_streams?: { name: string }[] }>(id, "GET", "/_data_stream/logs-*").catch(() => null),
       esJson<{ results?: { service_type?: string | null }[] }>(id, "GET", "/_connector?size=100").catch(() => null),
       flavor === "opensearch" ? null : esJson<{ count?: number }>(id, "GET", "/_application/search_application?size=1").catch(() => null),
     ]).then(([streams, connectors, apps]) => {
-      if (!alive || (!streams && !connectors && !apps)) return;
+      if (!streams && !connectors && !apps) return;
       const found: ClusterUse = connectors?.results?.some((c) => CRAWLERS.includes(c.service_type ?? ""))
         ? "site"
         : (apps?.count ?? 0) > 0
@@ -88,16 +93,12 @@ export function useClusterUse(cluster: SearchCluster | null): ClusterUse {
           : (streams?.data_streams?.length ?? 0) > 0
             ? "logs"
             : "search";
-      setUse(found);
       try {
-        localStorage.setItem(key, found);
+        localStorage.setItem(`roll.search.use.${id}`, found);
       } catch {
         // As above.
       }
     });
-    return () => {
-      alive = false;
-    };
   }, [id, flavor, loaded]);
   return use;
 }

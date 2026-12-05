@@ -232,35 +232,40 @@ export const RequestEditor = forwardRef<
         autoCapitalize="off"
         autoCorrect="off"
         aria-label="Request: method and path on the first line, body below. Ctrl+Space for suggestions."
+        // A text box with suggestions (a textarea can't be a combobox): it names the list while it's
+        // open and the suggestion ↑ ↓ are on, so a screen reader reads the pick.
         aria-autocomplete="list"
-        aria-expanded={comp !== null}
-        aria-controls="search-console-completions"
+        aria-controls={comp ? "search-console-completions" : undefined}
+        aria-activedescendant={comp ? `search-console-completion-${sel}` : undefined}
         className="min-h-80 w-full flex-1 resize-y bg-transparent px-5 py-4 font-mono text-[12px] leading-relaxed outline-none"
       />
       {comp && pos && (
         <ul
           id="search-console-completions"
           role="listbox"
+          aria-label="Suggestions"
           className="rise absolute z-20 max-h-56 min-w-56 max-w-[min(28rem,90%)] overflow-auto rounded-lg border border-line-2 bg-panel py-1 font-mono text-[12px]"
           style={{ left: pos.left, top: pos.top }}
           // Keep the textarea focused while picking with the mouse.
           onMouseDown={(e) => e.preventDefault()}
         >
           {comp.items.map((s, i) => (
-            <li key={`${s.kind}:${s.label}`} role="option" aria-selected={i === sel}>
-              <button
-                type="button"
-                tabIndex={-1}
-                onMouseEnter={() => setSel(i)}
-                onClick={() => accept(i)}
-                className={`flex w-full items-baseline gap-2 px-2.5 py-1 text-left ${i === sel ? "bg-panel-2 text-fg" : "text-muted"}`}
-              >
-                <span className="w-3 shrink-0 text-center text-[10px] text-subtle">
-                  {KIND_MARK[s.kind]}
-                </span>
-                <span title={s.label} className="min-w-0 flex-1 truncate">{s.label}</span>
-                {s.detail && <span className="shrink-0 font-sans text-[11px] text-subtle">{s.detail}</span>}
-              </button>
+            // The option itself takes the pointer (a button inside an option is a control inside a
+            // control); the keyboard stays in the editor, which names the pick.
+            <li
+              key={`${s.kind}:${s.label}`}
+              id={`search-console-completion-${i}`}
+              role="option"
+              aria-selected={i === sel}
+              onMouseEnter={() => setSel(i)}
+              onClick={() => accept(i)}
+              className={`flex w-full cursor-default items-baseline gap-2 px-2.5 py-1 text-left ${i === sel ? "bg-panel-2 text-fg" : "text-muted"}`}
+            >
+              <span className="w-3 shrink-0 text-center text-[10px] text-subtle">
+                {KIND_MARK[s.kind]}
+              </span>
+              <span title={s.label} className="min-w-0 flex-1 truncate">{s.label}</span>
+              {s.detail && <span className="shrink-0 font-sans text-[11px] text-subtle">{s.detail}</span>}
             </li>
           ))}
         </ul>

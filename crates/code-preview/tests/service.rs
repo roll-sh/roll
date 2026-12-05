@@ -322,6 +322,97 @@ async fn auto_revert_undoes_the_change_that_broke_main() {
     until("the item to finish", 10, || (a.code.work_or_404(&item.id).unwrap().state == code_control::model::WorkState::Done).then_some(())).await;
 }
 
+// ── the node bound, with a fake backend (no Docker) ──
+
+/// A backend without layered volumes (every run is cold) whose jobs take the milliseconds their
+/// `run` says, counting how many run at once.
+#[derive(Default)]
+struct Counting {
+    running: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl code_preview::pool::Backend for Counting {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+    async fn ready(&self) -> anyhow::Result<()> {
+        anyhow::bail!("no layered volumes here")
+    }
+    fn max_lowers(&self) -> usize {
+        16
+    }
+    async fn ensure_image(&self, _image: &str) -> Result<(), code_preview::isolation::Couldnt> {
+        Ok(())
+    }
+    async fn run(&self, job: &code_preview::pool::Job, _fs: code_preview::pool::Fs<'_>, _tail: Arc<Mutex<code_preview::docker::Tail>>) -> code_preview::pool::Finished {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = self.running.fetch_add(1, SeqCst) + 1;
+        self.most.fetch_max(now, SeqCst);
+        tokio::time::sleep(Duration::from_millis(job.run.parse().unwrap_or(0))).await;
+        self.running.fetch_sub(1, SeqCst);
+        code_preview::pool::Finished { end: code_preview::pool::End::Exited(0), prepare: Duration::ZERO, run: Duration::ZERO }
+    }
+    async fn new_upper(&self, _: &str, _: code_preview::pool::layers::TarIn, _: &[String]) -> anyhow::Result<()> {
+        unreachable!("every run is cold")
+    }
+    async fn list_upper(&self, _: &str) -> anyhow::Result<Vec<code_preview::pool::layers::Listed>> {
+        unreachable!()
+    }
+    async fn list_merged(&self, _: &str, _: &[String]) -> anyhow::Result<Vec<code_preview::pool::layers::Listed>> {
+        unreachable!()
+    }
+    async fn keep_upper(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        unreachable!()
+    }
+    async fn drop_upper(&self, _: &str) {}
+    async fn put_layer(&self, _: &str, _: code_preview::pool::layers::TarIn, _: &[String]) -> anyhow::Result<()> {
+        unreachable!()
+    }
+    async fn flatten(&self, _: &[String], _: &str) -> anyhow::Result<()> {
+        unreachable!()
+    }
+    async fn drop_layer(&self, _: &str) {}
+    async fn layers(&self) -> anyhow::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    async fn remove_leftovers(&self) {}
+    async fn upper_bytes(&self, _: &str) -> anyhow::Result<u64> {
+        unreachable!()
+    }
+    async fn usage_mb(&self) -> Option<u64> {
+        None
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checks_pack_onto_the_node_by_what_they_ask_for() {
+    use code_preview::pool::Size;
+    // Three checks of 1 CPU and one of 2, on a node of 3 CPUs.
+    let toml = "[checks.a]\nimage = \"busybox\"\nrun = \"300\"\n[checks.b]\nimage = \"busybox\"\nrun = \"300\"\n\
+                [checks.c]\nimage = \"busybox\"\nrun = \"300\"\n[checks.big]\nimage = \"busybox\"\nrun = \"300\"\ncpus = 2\n";
+    let a = app(false, toml).await;
+    let backend = Arc::new(Counting::default());
+    let config = code_preview::PoolConfig { node: Size { millicpus: 3000, memory_mb: 65536 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10 };
+    let pool = code_preview::Pool::new(backend.clone(), config);
+    let runner = code_preview::CheckRunner::pooled(Arc::new(code_preview::docker::Docker), pool.clone());
+    let cs = a.code.head(&a.repo).unwrap().unwrap();
+    let tree = Tree { code: &a.code, repo: &a.repo.id, cs, stage: code_control::Stage::Change, trusted: true };
+    let run = |n: &'static str| {
+        let (runner, tree, repo) = (&runner, &tree, &a.repo);
+        async move { runner.run(repo, None, tree, &code_preview::runner::queued(n)).await.unwrap().check }
+    };
+    let started = Instant::now();
+    let all = futures::future::join_all(["a", "b", "c", "big"].map(run)).await;
+    assert!(all.iter().all(|k| k.status == CheckStatus::Success), "{all:?}");
+    use std::sync::atomic::Ordering::SeqCst;
+    assert!(backend.most.load(SeqCst) <= 3, "{}", backend.most.load(SeqCst));
+    // 5 CPUs of work on 3: two rounds at least.
+    assert!(started.elapsed() >= Duration::from_millis(600), "{:?}", started.elapsed());
+    assert_eq!(pool.counts().fallback, 4);
+}
+
 // ── the check runner on a fake isolation ──
 
 /// Containers that start at once: `prepare` fails with `fail` when set, and `attach` waits for

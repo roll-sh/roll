@@ -1,0 +1,637 @@
+//! The pool's [`Backend`] on this host's Docker, through the Engine API ([`Engine`]): every
+//! error carries Docker's status, so whose a failure is comes from what Docker said.
+//!
+//! Layers and runs' writable layers are directories of one named volume (the store), written
+//! only by roll's helper container: a long-lived `alpine` with no network that has the store at
+//! `/s` and runs nothing a job wrote (tar extraction by Docker, `mknod` for whiteouts, `mv`,
+//! `rm`, and `find` for listings). A run's workspace and cache are `local` volumes of type
+//! `overlay` over directories of the store, so the kernel does the layering:
+//!
+//! ```text
+//! /s/layers/<id>/{ws,cache}            a layer (sealed by /s/layers/<id>/ok)
+//! /s/runs/<id>/{ws,cache}/{up,work}    a run's writable layer and overlayfs' work directory
+//! ```
+//!
+//! A job's container is made per run and removed when it ends, with the checks' hardening
+//! ([`Hardening`]) and the overlay volumes at `/workspace` and `/roll-cache`. A cold run gets the
+//! tree extracted into its own container instead, and no cache.
+
+use super::layers::{self, Listed, TarIn};
+use super::{Backend, End, Finished, Fs, Job, TooBig};
+use crate::docker::{Hardening, LABEL, Tail, home_dir, home_label, random_suffix};
+use crate::engine::{DockerError, Engine, TooMuch};
+use crate::isolation::{CACHE_DIR, CACHE_ENV, Couldnt};
+use async_trait::async_trait;
+use bytes::Bytes;
+use code_control::About;
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// The helper's image: a shell, `find`, `mknod`, `cp`, `stat`. Alpine 3 as of 2026-12, pinned by
+/// digest: what writes every layer never changes under roll.
+pub const HELPER_IMAGE: &str = "alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf";
+/// What the helper (and its throwaway containers) keep: `MKNOD` for whiteouts, and writing
+/// layers whatever owns their files. Nothing else.
+const HELPER_CAPS: [&str; 4] = ["MKNOD", "CHOWN", "DAC_OVERRIDE", "FOWNER"];
+/// Every overlay mount's options beyond its directories, pinned rather than left to the host's
+/// module defaults: with `redirect_dir=on` a job's `mv` of a directory leaves only a redirect in
+/// its layer, which the listing can't see and a promotion would carry into the next generation;
+/// `nofollow` makes the kernel copy the directory up instead. `metacopy=off`: a changed file's
+/// data is always in the layer that changed it. `index=off`: nothing ties a layer to the inodes
+/// of the stack it was made on, so it can sit under another run.
+pub const MOUNT_OPTIONS: &str = "redirect_dir=nofollow,metacopy=off,index=off";
+/// Where the helper has the store.
+const S: &str = "/s";
+/// The most a listing of a run's layer may print.
+const LISTING_MAX: usize = 64 << 20;
+
+/// Whiteouts under `$1` (each `$3…` made a character device 0:0, after its directories), then
+/// `$2` touched when it's set. A path whose directory resolves outside `$1` stops it.
+const APPLY: &str = r#"base=$1; seal=$2; shift 2
+cd "$base" || exit 1
+for p; do
+  p="./$p"; d=$(dirname "$p")
+  mkdir -p "$d" || exit 1
+  case "$(cd "$d" && pwd -P)/" in "$base"/*) ;; *) exit 3 ;; esac
+  rm -rf "$p" && mknod "$p" c 0 0 || exit 1
+done
+[ -z "$seal" ] || touch "$seal""#;
+
+/// The probe's container: a write, a whiteout seen, a directory renamed, and the options the
+/// kernel actually mounted with. It shows an option only when it differs from the module's
+/// default, so `metacopy` and `index` are off when said so or when the module's default is off;
+/// `redirect_dir=nofollow` is never a default, so it must be there. A kernel that ignores or
+/// rewrites them fails the probe, and the node runs cold.
+const PROBE: &str = r#"echo ok > /m/f && ! test -e /m/gone && mv /m/d /m/e && test -f /m/e/a || exit 2
+o=",$(grep ' /m ' /proc/self/mountinfo | sed 's/.* - //'),"
+case "$o" in *,redirect_dir=nofollow,*) ;; *) exit 4 ;; esac
+for k in metacopy index; do
+  case "$o" in *,$k=off,*) ;; *,$k=*) exit 5 ;; *) [ "$(cat /sys/module/overlay/parameters/$k)" = N ] || exit 5 ;; esac
+done"#;
+
+/// The apparent size (bytes) of every file under the roots given: what copying them writes, a
+/// sparse file whole. Only numbers are printed, never a name.
+const APPARENT: &str = r#"set -o pipefail; find "$@" -type f -exec stat -c %s {} + | awk '{ s += $1 } END { printf "%.0f\n", s }'"#;
+
+/// Everything under the roots given (`-mindepth 1`, and `$1` more find arguments), each kind
+/// after its marker, NUL-separated, ending in `@end` ([`layers::parse_listing`]).
+const LIST: &str = r#"depth=$1; shift
+for t in d f l c; do
+  printf '@%s\0' "$t"; find "$@" -mindepth 1 $depth -type "$t" -print0 || exit 1
+done
+printf '@o\0'; find "$@" -mindepth 1 $depth ! -type d ! -type f ! -type l ! -type c -print0 || exit 1
+printf '@end\0'"#;
+
+pub struct DockerBackend {
+    engine: Engine,
+    prefix: String,
+    /// The store's directory on the daemon's host (what overlay options name).
+    root: tokio::sync::OnceCell<String>,
+    helper: tokio::sync::Mutex<bool>,
+    runtime: tokio::sync::OnceCell<Option<String>>,
+    network: tokio::sync::OnceCell<()>,
+}
+
+impl DockerBackend {
+    /// The backend of this roll home (its names carry a digest of the home's path).
+    pub fn new(engine: Engine) -> Arc<DockerBackend> {
+        use sha2::Digest;
+        let home = home_dir().map(|h| h.display().to_string()).unwrap_or_default();
+        let digest = hex::encode(&sha2::Sha256::digest(home.as_bytes())[..4]);
+        Self::with_prefix(engine, &format!("roll-ci-{digest}"))
+    }
+
+    /// One whose volumes and containers are all named `<prefix>-…` (tests: one each).
+    pub fn with_prefix(engine: Engine, prefix: &str) -> Arc<DockerBackend> {
+        Arc::new(DockerBackend {
+            engine,
+            prefix: prefix.to_string(),
+            root: tokio::sync::OnceCell::new(),
+            helper: tokio::sync::Mutex::new(false),
+            runtime: tokio::sync::OnceCell::new(),
+            network: tokio::sync::OnceCell::new(),
+        })
+    }
+
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    fn store(&self) -> String {
+        format!("{}-store", self.prefix)
+    }
+
+    fn helper_name(&self) -> String {
+        // Versioned: a helper an older roll made (another image or flags) is a leftover.
+        format!("{}-helper-2", self.prefix)
+    }
+
+    /// The helper's and its throwaways' host config: no network, a read-only root, only
+    /// [`HELPER_CAPS`].
+    fn helper_host(&self, mounts: Vec<Value>) -> Value {
+        json!({
+            "Init": true,
+            "NetworkMode": "none",
+            "ReadonlyRootfs": true,
+            "Tmpfs": { "/tmp": "size=16m" },
+            "SecurityOpt": ["no-new-privileges"],
+            "CapDrop": ["ALL"],
+            "CapAdd": HELPER_CAPS,
+            "Mounts": mounts,
+        })
+    }
+
+    fn labels(&self, kind: &str) -> Value {
+        let mut l = json!({ LABEL: kind, format!("{LABEL}.ci"): self.prefix });
+        if let Some((k, v)) = home_label().as_deref().and_then(|h| h.split_once('=')) {
+            l[k] = v.into();
+        }
+        l
+    }
+
+    fn ours(&self) -> String {
+        format!("{LABEL}.ci={}", self.prefix)
+    }
+
+    /// The store volume and the helper, made or started as needed.
+    async fn helper(&self) -> anyhow::Result<String> {
+        let mut up = self.helper.lock().await;
+        let name = self.helper_name();
+        if *up && self.engine.state(&name).await?.is_some_and(|s| s.running) {
+            return Ok(name);
+        }
+        self.engine.volume_create(&self.store(), None, self.labels("ci")).await?;
+        let root = self.engine.volume_mountpoint(&self.store()).await?;
+        let _ = self.root.set(root);
+        if !self.engine.image_present(HELPER_IMAGE).await? {
+            self.engine.pull(HELPER_IMAGE).await?;
+        }
+        match self.engine.state(&name).await? {
+            Some(s) if s.running => {}
+            Some(_) => self.engine.start(&name).await?,
+            None => {
+                let mut host = self.helper_host(vec![json!({ "Type": "volume", "Source": self.store(), "Target": S })]);
+                host["RestartPolicy"] = json!({ "Name": "unless-stopped" });
+                let config = json!({ "Image": HELPER_IMAGE, "Cmd": ["sleep", "2147483647"], "Labels": self.labels("ci"), "HostConfig": host });
+                self.engine.create(&name, &config).await?;
+                self.engine.start(&name).await?;
+            }
+        }
+        let (code, _) = self.engine.exec(&name, &["mkdir", "-p", "/s/layers", "/s/runs"], 0).await?;
+        anyhow::ensure!(code == 0, "the helper couldn't make the store's directories");
+        *up = true;
+        Ok(name)
+    }
+
+    /// A shell script in the helper: its stdout.
+    async fn sh(&self, script: &str, args: &[&str], max: usize) -> anyhow::Result<Vec<u8>> {
+        let helper = self.helper().await?;
+        let mut cmd = vec!["sh", "-c", script, "sh"];
+        cmd.extend_from_slice(args);
+        let (code, out) = self.engine.exec(&helper, &cmd, max).await?;
+        anyhow::ensure!(code == 0, "the helper's command exited with {code}");
+        Ok(out)
+    }
+
+    async fn root(&self) -> anyhow::Result<&str> {
+        if self.root.get().is_none() {
+            self.helper().await?;
+        }
+        self.root.get().map(String::as_str).ok_or_else(|| anyhow::anyhow!("the store has no mountpoint"))
+    }
+
+    /// Directories (with modes) extracted at `/s`.
+    async fn dirs(&self, dirs: &[(String, u32)]) -> anyhow::Result<()> {
+        let helper = self.helper().await?;
+        let mut b = tar::Builder::new(Vec::new());
+        for (p, mode) in dirs {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Directory);
+            h.set_mode(*mode);
+            h.set_size(0);
+            h.set_mtime(0);
+            b.append_data(&mut h, p, std::io::empty())?;
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(Ok(Bytes::from(b.into_inner()?))).await.ok();
+        drop(tx);
+        self.engine.archive(&helper, S, rx).await
+    }
+
+    /// Whiteouts under `base` in batches the command line holds, then `seal`.
+    async fn apply(&self, base: &str, whiteouts: &[String], seal: Option<&str>) -> anyhow::Result<()> {
+        let mut batches: Vec<Vec<&str>> = vec![Vec::new()];
+        let mut bytes = 0;
+        for w in whiteouts {
+            if bytes + w.len() > 256 << 10 {
+                batches.push(Vec::new());
+                bytes = 0;
+            }
+            bytes += w.len() + 1;
+            batches.last_mut().expect("one at least").push(w);
+        }
+        let n = batches.len();
+        for (i, batch) in batches.into_iter().enumerate() {
+            let seal = if i + 1 == n { seal.unwrap_or("") } else { "" };
+            let mut args = vec![base, seal];
+            args.extend(batch);
+            self.sh(APPLY, &args, 0).await?;
+        }
+        Ok(())
+    }
+
+    /// An overlay volume over `lowers` (bottom first) for `part` (`ws` or `cache`), with a run's
+    /// writable layer when `upper` names one.
+    async fn overlay(&self, name: &str, lowers: &[String], part: &str, upper: Option<&str>) -> anyhow::Result<()> {
+        let root = self.root().await?;
+        let lower = lowers.iter().rev().map(|l| format!("{root}/layers/{l}/{part}")).collect::<Vec<_>>().join(":");
+        let mut o = format!("lowerdir={lower}");
+        if let Some(run) = upper {
+            o.push_str(&format!(",upperdir={root}/runs/{run}/{part}/up,workdir={root}/runs/{run}/{part}/work"));
+        }
+        o.push_str(&format!(",{MOUNT_OPTIONS}"));
+        // The kernel takes mount options up to a page.
+        anyhow::ensure!(o.len() < 4000, "{} layers don't fit one mount", lowers.len());
+        self.engine.volume_create(name, Some(json!({ "type": "overlay", "device": "overlay", "o": o })), self.labels("ci")).await
+    }
+
+    fn run_volumes(&self, run: &str) -> [String; 2] {
+        [format!("{}-run-{run}-ws", self.prefix), format!("{}-run-{run}-cache", self.prefix)]
+    }
+
+    async fn remove_volumes(&self, names: &[String]) {
+        for v in names {
+            if let Err(e) = self.engine.volume_remove(v).await {
+                tracing::warn!(volume = %v, error = %format!("{e:#}"), "roll CI: couldn't remove a volume");
+            }
+        }
+    }
+
+    /// `/info`'s runtimes: `runsc` when Docker has it, unless the hardening names one.
+    async fn runtime(&self) -> Option<String> {
+        let h = Hardening::current();
+        match &h.runtime {
+            Some(r) if r.is_empty() => None,
+            Some(r) => Some(r.clone()),
+            None => self
+                .runtime
+                .get_or_init(|| async {
+                    let info = self.engine.info().await.unwrap_or_default();
+                    info.get("Runtimes").and_then(|r| r.get("runsc")).map(|_| "runsc".to_string())
+                })
+                .await
+                .clone(),
+        }
+    }
+
+    /// A job's container config: the hardening, its limits, its environment as values over the
+    /// socket.
+    async fn config(&self, job: &Job, mounts: Vec<Value>) -> anyhow::Result<Value> {
+        let h = Hardening::current();
+        let net = h.network.clone();
+        self.network
+            .get_or_try_init(|| async {
+                let config = json!({
+                    "Name": net,
+                    "Driver": "bridge",
+                    "Options": { "com.docker.network.bridge.enable_icc": "false" },
+                    "Labels": { LABEL: "network" },
+                });
+                self.engine.network_ensure(&config).await
+            })
+            .await?;
+        // The cache's variables first: the job's own env wins.
+        let mut env: Vec<(String, String)> = CACHE_ENV.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        for (k, v) in &job.env {
+            env.retain(|(o, _)| o != k);
+            env.push((k.clone(), v.clone()));
+        }
+        let memory = i64::from(job.size.memory_mb) << 20;
+        let mut host = json!({
+            "Init": true,
+            "SecurityOpt": ["no-new-privileges"],
+            "CapDrop": ["ALL"],
+            "CapAdd": h.caps,
+            "NetworkMode": net,
+            "ExtraHosts": ["host.docker.internal:host-gateway"],
+            "Memory": memory,
+            "MemorySwap": memory,
+            "NanoCpus": i64::from(job.size.millicpus) * 1_000_000,
+            "PidsLimit": 1024,
+            "Mounts": mounts,
+        });
+        if let Some(r) = self.runtime().await {
+            host["Runtime"] = r.into();
+        }
+        Ok(json!({
+            "Image": job.image,
+            "Entrypoint": ["sh"],
+            "Cmd": ["-c", job.run],
+            "Env": env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
+            "WorkingDir": "/workspace",
+            "Labels": self.labels("check"),
+            "HostConfig": host,
+        }))
+    }
+
+    /// Make, start and wait for a throwaway helper container with `mounts`, running `script`
+    /// (a probe, flattening), and remove it.
+    async fn throwaway(&self, what: &str, mounts: Vec<Value>, script: &str) -> anyhow::Result<()> {
+        let name = format!("{}-{what}-{}", self.prefix, random_suffix());
+        let config = json!({ "Image": HELPER_IMAGE, "Cmd": ["sh", "-c", script], "Labels": self.labels("ci"), "HostConfig": self.helper_host(mounts) });
+        let r = async {
+            self.engine.create(&name, &config).await?;
+            self.engine.start(&name).await?;
+            let code = self.engine.wait(&name).await?;
+            anyhow::ensure!(code == 0, "{what} exited with {code}");
+            Ok(())
+        }
+        .await;
+        let _ = self.engine.remove(&name).await;
+        r
+    }
+}
+
+fn volume(source: &str, target: &str, read_only: bool) -> Value {
+    json!({ "Type": "volume", "Source": source, "Target": target, "ReadOnly": read_only, "VolumeOptions": { "NoCopy": true } })
+}
+
+fn status(e: &anyhow::Error) -> Option<u16> {
+    e.downcast_ref::<DockerError>().map(|d| d.status)
+}
+
+fn is_id(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[async_trait]
+impl Backend for DockerBackend {
+    fn name(&self) -> &'static str {
+        "docker"
+    }
+
+    async fn ready(&self) -> anyhow::Result<()> {
+        self.helper().await?;
+        // A probe of everything a run needs, with the options runs get: an overlay volume over a
+        // layer, a whiteout the helper makes hiding a file of it (under userns-remap containers
+        // can't `mknod`), a container's write landing in the writable layer, and a directory it
+        // renames copied up whole (a redirect would hide its children from the listing).
+        let probe = format!("{}-probe", self.prefix);
+        let id = format!("probe{}", &random_suffix()[..6]);
+        self.dirs(&[(format!("runs/{id}/l/ws"), 0o755), (format!("runs/{id}/ws/up"), 0o755), (format!("runs/{id}/ws/work"), 0o700)]).await?;
+        let r = async {
+            let root = self.root().await?;
+            let dir = format!("/s/runs/{id}");
+            self.sh("touch \"$1/l/ws/gone\" && mkdir \"$1/l/ws/d\" && touch \"$1/l/ws/d/a\"", &[dir.as_str()], 0).await?;
+            self.apply(&format!("/s/runs/{id}/ws/up"), &["gone".to_string()], None).await?;
+            let o = format!("lowerdir={root}/runs/{id}/l/ws,upperdir={root}/runs/{id}/ws/up,workdir={root}/runs/{id}/ws/work,{MOUNT_OPTIONS}");
+            self.engine.volume_create(&probe, Some(json!({ "type": "overlay", "device": "overlay", "o": o })), self.labels("ci")).await?;
+            self.throwaway("probe", vec![volume(&probe, "/m", false)], PROBE).await?;
+            self.sh("test -f \"$1/ws/up/f\" && test -f \"$1/ws/up/e/a\"", &[dir.as_str()], 0)
+                .await
+                .map_err(|_| anyhow::anyhow!("a write or a directory's rename through an overlay volume didn't land whole in its upper layer"))?;
+            anyhow::Ok(())
+        }
+        .await;
+        self.remove_volumes(&[probe]).await;
+        let dir = format!("/s/runs/{id}");
+        let _ = self.sh("rm -rf \"$1\"", &[dir.as_str()], 0).await;
+        r
+    }
+
+    fn max_lowers(&self) -> usize {
+        // Each lower is `<root>/layers/<16 hex>/cache:` in a page of options, with the upper's
+        // and work directory's paths.
+        let root = self.root.get().map_or(64, String::len);
+        (4000 - 2 * (root + 48)) / (root + 32)
+    }
+
+    async fn ensure_image(&self, image: &str) -> Result<(), Couldnt> {
+        let present = self.engine.image_present(image).await.map_err(|e| Couldnt::roll(format!("{e:#}")))?;
+        if present {
+            return Ok(());
+        }
+        match self.engine.pull(image).await {
+            Ok(()) => Ok(()),
+            // The registry says it doesn't exist or isn't ours, or the name isn't one: Docker's
+            // status, or the same refusals the CLI path reads (`docker::image_refused`).
+            Err(e) if matches!(status(&e), Some(400 | 401 | 403 | 404)) || e.downcast_ref::<DockerError>().is_some_and(|d| crate::docker::image_refused(&d.message)) => {
+                Err(Couldnt::spec(About::Image, format!("pulling {image}: {e:#}")))
+            }
+            Err(e) => Err(Couldnt::roll(format!("pulling {image}: {e:#}"))),
+        }
+    }
+
+    async fn run(&self, job: &Job, fs: Fs<'_>, tail: Arc<Mutex<Tail>>) -> Finished {
+        let preparing = Instant::now();
+        let failed = |c: Couldnt| Finished { end: End::Couldnt(c), prepare: preparing.elapsed(), run: Duration::ZERO };
+        let name = format!("roll-check-{}", random_suffix());
+        let (mounts, tar) = match fs {
+            Fs::Layered { run, lowers } => {
+                let [ws, cache] = self.run_volumes(run);
+                let (a, b) = tokio::join!(self.overlay(&ws, &lowers, "ws", Some(run)), self.overlay(&cache, &lowers, "cache", Some(run)));
+                if let Err(e) = a.and(b) {
+                    return failed(Couldnt::roll(format!("making its volumes: {e:#}")));
+                }
+                (vec![volume(&ws, "/workspace", false), volume(&cache, CACHE_DIR, false)], None)
+            }
+            Fs::Copied(tar) => (Vec::new(), Some(tar)),
+        };
+        let config = match self.config(job, mounts).await {
+            Ok(c) => c,
+            Err(e) => return failed(Couldnt::roll(format!("{e:#}"))),
+        };
+        let id = match self.engine.create(&name, &config).await {
+            Ok(id) => id,
+            Err(e) => return failed(Couldnt::roll(format!("creating its container: {e:#}"))),
+        };
+        if let Some(tar) = tar
+            && let Err(e) = self.engine.archive(&id, "/workspace", tar).await
+        {
+            let _ = self.engine.remove(&id).await;
+            return failed(Couldnt::roll(format!("copying the tree in: {e:#}")));
+        }
+        let prepare = preparing.elapsed();
+        let running = Instant::now();
+        if let Err(e) = self.engine.start(&id).await {
+            // Docker says why in the container's state: 126 and 127 are its own codes for a
+            // command it can't run (the image has no usable `sh`); anything else is roll's.
+            let state = self.engine.state(&id).await.ok().flatten();
+            let _ = self.engine.remove(&id).await;
+            let why = format!("Docker couldn't start it: {e:#}");
+            let c = match state {
+                Some(s) => crate::docker::start_refused(s.exit_code, &s.error, why),
+                None => Couldnt::roll(why),
+            };
+            return Finished { end: End::Couldnt(c), prepare, run: Duration::ZERO };
+        }
+        let forward = match self.engine.logs(&id).await {
+            Ok(mut rx) => {
+                let tail = tail.clone();
+                Some(tokio::spawn(async move {
+                    while let Some(b) = rx.recv().await {
+                        tail.lock().push(&b);
+                    }
+                }))
+            }
+            Err(_) => None,
+        };
+        let gone = || End::Couldnt(Couldnt::roll("its container went away while it ran".into()));
+        let ended = |s: crate::engine::State| if s.oom_killed { End::OutOfMemory } else { End::Exited(s.exit_code) };
+        let end = match tokio::time::timeout(job.timeout, self.engine.wait(&id)).await {
+            Ok(Ok(code)) => match self.engine.state(&id).await {
+                Ok(Some(s)) if s.oom_killed => End::OutOfMemory,
+                // Removed under it: its code is Docker's kill, not the job's.
+                Ok(None) => gone(),
+                _ => End::Exited(code),
+            },
+            Ok(Err(e)) => match self.engine.state(&id).await {
+                Ok(None) => gone(),
+                Ok(Some(s)) if !s.running => ended(s),
+                _ => End::Couldnt(Couldnt::roll(format!("waiting for it: {e:#}"))),
+            },
+            // A timeout only when it was still running in its container.
+            Err(_) => match self.engine.state(&id).await {
+                Ok(Some(s)) if s.running => End::TimedOut,
+                Ok(Some(s)) => ended(s),
+                Ok(None) => gone(),
+                Err(e) => End::Couldnt(Couldnt::roll(format!("reading its state: {e:#}"))),
+            },
+        };
+        let run = running.elapsed();
+        if let Err(e) = self.engine.remove(&id).await {
+            tracing::warn!(container = %name, error = %format!("{e:#}"), "roll CI: couldn't remove a check's container");
+        }
+        if let Some(f) = forward {
+            let _ = tokio::time::timeout(Duration::from_secs(2), f).await;
+        }
+        Finished { end, prepare, run }
+    }
+
+    async fn new_upper(&self, run: &str, files: TarIn, whiteouts: &[String]) -> anyhow::Result<()> {
+        let r = format!("runs/{run}");
+        // The cache's top is world-writable, for images that run as another user.
+        self.dirs(&[(r.clone(), 0o755), (format!("{r}/ws/up"), 0o755), (format!("{r}/ws/work"), 0o700), (format!("{r}/cache/up"), 0o1777), (format!("{r}/cache/work"), 0o700)]).await?;
+        let helper = self.helper().await?;
+        let up = format!("{S}/{r}/ws/up");
+        self.engine.archive(&helper, &up, files).await?;
+        if !whiteouts.is_empty() {
+            self.apply(&up, whiteouts, None).await?;
+        }
+        Ok(())
+    }
+
+    async fn list_upper(&self, run: &str) -> anyhow::Result<Vec<Listed>> {
+        let root = format!("{S}/runs/{run}/ws/up");
+        let out = self.sh(LIST, &["", root.as_str()], LISTING_MAX).await.map_err(|e| match e.downcast_ref::<TooMuch>() {
+            Some(_) => TooBig(format!("its layer lists more than {} MiB of paths", LISTING_MAX >> 20)).into(),
+            None => e,
+        })?;
+        layers::parse_listing(&out, &root).ok_or_else(|| anyhow::anyhow!("the run's layer holds names roll can't read"))
+    }
+
+    async fn upper_bytes(&self, run: &str) -> anyhow::Result<u64> {
+        let (ws, cache) = (format!("{S}/runs/{run}/ws/up"), format!("{S}/runs/{run}/cache/up"));
+        let out = self.sh(APPARENT, &[ws.as_str(), cache.as_str()], 64).await?;
+        String::from_utf8_lossy(&out).trim().parse().map_err(|_| anyhow::anyhow!("the apparent size didn't parse"))
+    }
+
+    async fn list_merged(&self, run: &str, dirs: &[String]) -> anyhow::Result<Vec<Listed>> {
+        anyhow::ensure!(dirs.iter().map(|d| d.len() + 4).sum::<usize>() < 1 << 20, "too many directories to list");
+        let [ws, _] = self.run_volumes(run);
+        let name = format!("{}-look-{}", self.prefix, random_suffix());
+        let config = json!({ "Image": HELPER_IMAGE, "Cmd": ["sleep", "600"], "Labels": self.labels("ci"), "HostConfig": self.helper_host(vec![volume(&ws, "/m", true)]) });
+        let r = async {
+            self.engine.create(&name, &config).await?;
+            self.engine.start(&name).await?;
+            let roots: Vec<String> = dirs.iter().map(|d| format!("/m/{d}")).collect();
+            let mut cmd = vec!["sh", "-c", LIST, "sh", "-maxdepth 1"];
+            cmd.extend(roots.iter().map(String::as_str));
+            let (code, out) = self.engine.exec(&name, &cmd, LISTING_MAX).await?;
+            anyhow::ensure!(code == 0, "listing the run's workspace exited with {code}");
+            layers::parse_listing(&out, "/m").ok_or_else(|| anyhow::anyhow!("the run's workspace holds names roll can't read"))
+        }
+        .await;
+        let _ = self.engine.remove(&name).await;
+        r
+    }
+
+    async fn keep_upper(&self, run: &str, layer: &str) -> anyhow::Result<()> {
+        self.remove_volumes(&self.run_volumes(run)).await;
+        let script = r#"set -e; r=/s/runs/$1; l=/s/layers/$2
+mkdir "$l"; mv "$r/ws/up" "$l/ws"; mv "$r/cache/up" "$l/cache"; rm -rf "$r"; touch "$l/ok""#;
+        self.sh(script, &[run, layer], 0).await.map(|_| ())
+    }
+
+    async fn drop_upper(&self, run: &str) {
+        self.remove_volumes(&self.run_volumes(run)).await;
+        if let Err(e) = self.sh("rm -rf \"/s/runs/$1\"", &[run], 0).await {
+            tracing::warn!(run, error = %format!("{e:#}"), "roll CI: couldn't remove a run's layer");
+        }
+    }
+
+    async fn put_layer(&self, layer: &str, files: TarIn, whiteouts: &[String]) -> anyhow::Result<()> {
+        let l = format!("layers/{layer}");
+        self.dirs(&[(l.clone(), 0o755), (format!("{l}/ws"), 0o755), (format!("{l}/cache"), 0o1777)]).await?;
+        let helper = self.helper().await?;
+        let ws = format!("{S}/{l}/ws");
+        self.engine.archive(&helper, &ws, files).await?;
+        let seal = format!("{S}/{l}/ok");
+        self.apply(&ws, whiteouts, Some(seal.as_str())).await
+    }
+
+    async fn flatten(&self, lowers: &[String], layer: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(lowers.len() >= 2, "one layer is flat already");
+        let tag = random_suffix();
+        let vols = [format!("{}-flat-{tag}-ws", self.prefix), format!("{}-flat-{tag}-cache", self.prefix)];
+        let r = async {
+            self.overlay(&vols[0], lowers, "ws", None).await?;
+            self.overlay(&vols[1], lowers, "cache", None).await?;
+            let l = format!("/s/layers/{layer}");
+            let script = format!("set -e; mkdir -p {l}/ws {l}/cache; cp -a /m/ws/. {l}/ws/; cp -a /m/cache/. {l}/cache/; chmod 1777 {l}/cache; touch {l}/ok");
+            self.throwaway("flat", vec![volume(&self.store(), S, false), volume(&vols[0], "/m/ws", true), volume(&vols[1], "/m/cache", true)], &script).await
+        }
+        .await;
+        self.remove_volumes(&vols).await;
+        r
+    }
+
+    async fn drop_layer(&self, layer: &str) {
+        if !is_id(layer) {
+            return;
+        }
+        if let Err(e) = self.sh("rm -rf \"/s/layers/$1\"", &[layer], 0).await {
+            tracing::warn!(layer, error = %format!("{e:#}"), "roll CI: couldn't remove a layer");
+        }
+    }
+
+    async fn layers(&self) -> anyhow::Result<Vec<String>> {
+        let out = self.sh("cd /s/layers && for d in *; do [ -f \"$d/ok\" ] && printf '%s\\n' \"$d\"; done; true", &[], 1 << 20).await?;
+        Ok(String::from_utf8_lossy(&out).lines().filter(|l| is_id(l)).map(str::to_string).collect())
+    }
+
+    async fn remove_leftovers(&self) {
+        let helper = self.helper_name();
+        let label = self.ours();
+        for c in self.engine.containers(&label).await.unwrap_or_default().into_iter().filter(|c| *c != helper) {
+            let _ = self.engine.remove(&c).await;
+        }
+        let store = self.store();
+        let vols: Vec<String> = self.engine.volumes(&label).await.unwrap_or_default().into_iter().filter(|v| *v != store).collect();
+        self.remove_volumes(&vols).await;
+        if self.engine.state(&helper).await.ok().flatten().is_none() {
+            return;
+        }
+        let script = "rm -rf /s/runs/*; for d in /s/layers/*; do [ -f \"$d/ok\" ] || rm -rf \"$d\"; done; true";
+        if let Err(e) = self.sh(script, &[], 0).await {
+            tracing::warn!(error = %format!("{e:#}"), "roll CI: couldn't clear what runs left");
+        }
+    }
+
+    async fn usage_mb(&self) -> Option<u64> {
+        let out = self.sh(APPARENT, &["/s"], 64).await.ok()?;
+        String::from_utf8_lossy(&out).trim().parse::<u64>().ok().map(|b| b >> 20)
+    }
+}
