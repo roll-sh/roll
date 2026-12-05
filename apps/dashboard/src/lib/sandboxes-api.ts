@@ -13,7 +13,7 @@
 import { ApiError } from "./code-call";
 import { getToken, requestSignIn, withSession } from "./code-token";
 import { array, decode, int, literal, nullable, num, obj, str, withDefault, type Decoder } from "./decode";
-import { machineD, sandboxPriceD, type Machine, type Millis, type SandboxPrice, type SandboxStatus, type StopReason } from "./agents-api";
+import { machineD, sandboxPriceD, sandboxTierD, type Machine, type Millis, type SandboxPrice, type SandboxStatus, type SandboxTier, type StopReason } from "./agents-api";
 import { ROLL_API } from "./roll-api";
 
 /** A size on offer. */
@@ -22,6 +22,8 @@ export interface SandboxSize {
   cpu: number;
   memory_gb: number;
   disk_gb: number;
+  /** What it runs as: `vm` only on roll's machines. */
+  tier: SandboxTier;
 }
 
 /** A size on offer and what an hour of it is charged now. */
@@ -110,8 +112,8 @@ export interface SandboxUsage {
   totals: SandboxCharges;
 }
 
-const sizeD = obj<SandboxSize>({ name: str, cpu: int, memory_gb: int, disk_gb: int });
-const offerD = obj<SandboxOffer>({ name: str, cpu: int, memory_gb: int, disk_gb: int, hourly: sandboxPriceD });
+const sizeD = obj<SandboxSize>({ name: str, cpu: int, memory_gb: int, disk_gb: int, tier: sandboxTierD });
+const offerD = obj<SandboxOffer>({ name: str, cpu: int, memory_gb: int, disk_gb: int, tier: sandboxTierD, hourly: sandboxPriceD });
 
 export const sandboxD = obj<Sandbox>({
   id: str,
@@ -180,25 +182,36 @@ export function formatHourly(price: SandboxPrice | null | undefined): string {
 
 /** Who charges roll for a backend's sandboxes, possessive, as a breakdown names them: `agent37's`. */
 export function providerOf(backend: string | null | undefined): string {
+  if (backend === "machines") return "roll's own machines'";
   if (backend === "fargate") return "AWS's";
   if (backend === "docker") return "this server's";
   return backend ? `${backend}'s` : "the provider's";
 }
 
+/** What a size's tier means, in a few words. */
+export function tierNote(tier: SandboxTier): string {
+  return tier === "vm" ? "VM: its own kernel, Docker runs natively" : "container on a shared kernel";
+}
+
 /**
  * What a running hour is made of: the provider's cost and roll's markup, in the cents the price
- * shows, so they add up to it (`0.7¢` + `0.14¢` = `0.84¢`). `null` for a free one.
+ * shows, so they add up to it (`0.7¢` + `0.14¢` = `0.84¢`). `null` for a free one, and for one
+ * with no markup (the price is the list price: nothing to break down).
  */
 export function breakdown(price: SandboxPrice | null | undefined): { cost: string; markup: string } | null {
-  if (!price || price.running.price_usd <= 0) return null;
+  if (!price || price.running.price_usd <= 0 || price.markup_percent === 0) return null;
   const { cost_usd, price_usd } = price.running;
   if (price_usd >= 1) return { cost: formatRate(cost_usd), markup: formatRate(price_usd - cost_usd) };
   const markup = Math.round((cents(price_usd) - cents(cost_usd)) * 100) / 100;
   return { cost: formatRate(cost_usd), markup: markup > 0 ? `${markup}¢` : "0¢" };
 }
 
-/** A running hour's breakdown in one line, for a tooltip: "agent37's 0.7¢ + roll's 20% (0.14¢)". */
+/**
+ * A running hour's breakdown in one line, for a tooltip: "agent37's 0.7¢ + roll's 20% (0.14¢)";
+ * with no markup, whose price it is: "roll's own machines' list price".
+ */
 export function formatBreakdown(price: SandboxPrice | null | undefined, backend: string | null | undefined): string {
+  if (price && price.markup_percent === 0 && price.running.price_usd > 0) return `${providerOf(backend)} list price`;
   const b = breakdown(price);
   return b && price ? `${providerOf(backend)} ${b.cost} + roll's ${price.markup_percent}% (${b.markup})` : "";
 }

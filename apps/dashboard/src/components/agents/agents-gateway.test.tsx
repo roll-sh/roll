@@ -103,7 +103,7 @@ describe("setting up the gateway", () => {
 
   it("won't run on a sandbox or a computer that can't take sealed keys", () => {
     const old = machine({ id: "mch_old", name: "old-box", info: { ...HOST.info!, seal_key: undefined } });
-    const sbx = machine({ id: "mch_sbx", name: "sbx", sandbox: { backend: "docker", size: "s", status: "running" } });
+    const sbx = machine({ id: "mch_sbx", name: "sbx", sandbox: { backend: "docker", size: "s", tier: "shared", status: "running" } });
     const h = agentsHarness({ machines: [old, sbx], ctx: { services: fakeServices({ gateway: memoryGateway().api }) } });
     renderAgents(<GatewaySetup machines={[old, sbx]} onClose={() => {}} onDone={() => {}} />, h);
     expect(screen.getByRole("radio", { name: "old-box" })).toBeDisabled();

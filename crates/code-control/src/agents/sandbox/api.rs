@@ -106,8 +106,8 @@ async fn list(State(code): S, caller: Caller, Path(owner): Path<String>) -> Resu
     let cfg = &code.config.sandboxes;
     Ok(Json(json!({
         "sandboxes": rows.iter().map(sandbox_json).collect::<Vec<_>>(),
-        "sizes": cfg.sizes.iter().map(|s| size_json(&code, s)).collect::<Vec<_>>(),
-        "markup_percent": cfg.markup.0,
+        "sizes": code.sandboxes.sizes().iter().map(|s| size_json(&code, s)).collect::<Vec<_>>(),
+        "markup_percent": code.sandboxes.markup().0,
         "max": cfg.max_per_owner,
         "backend": code.sandboxes.backend_name(),
     })))
@@ -119,12 +119,13 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, Pat
     let o = manageable(&code, &caller, &owner)?;
     let name = machine_name(b.get("name"), "sandbox")?;
     let cfg = &code.config.sandboxes;
+    let sizes = code.sandboxes.sizes();
     let size = match b.get("size") {
-        None | Some(Value::Null) => cfg.sizes.first(),
-        Some(Value::String(s)) => cfg.sizes.iter().find(|x| &x.name == s),
+        None | Some(Value::Null) => sizes.first(),
+        Some(Value::String(s)) => sizes.iter().find(|x| &x.name == s),
         Some(_) => return Err(Error::Invalid("size is a string".into())),
     }
-    .ok_or_else(|| Error::Invalid(format!("size is one of {}", cfg.sizes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "))))?
+    .ok_or_else(|| Error::Invalid(format!("size is one of {}", sizes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "))))?
     .clone();
     let env = parse_env(b.get("env"))?;
     let backend = code.sandboxes.backend.clone().ok_or_else(|| Error::Unavailable("sandboxes aren't set up on this server".into()))?;
@@ -290,7 +291,7 @@ async fn usage(State(code): S, caller: Caller, Path(owner): Path<String>, Q(q): 
     Ok(Json(json!({
         "owner": o.name,
         "month": month,
-        "markup_percent": code.config.sandboxes.markup.0,
+        "markup_percent": code.sandboxes.markup().0,
         "sandboxes": sandboxes,
         "totals": amounts(running, stopped, cost, price),
     })))
