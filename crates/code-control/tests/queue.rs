@@ -440,10 +440,7 @@ async fn a_batch_never_lands_a_change_that_left_the_queue() {
 async fn main_moving_while_a_batch_is_bisected_retests_everything() {
     let (runner, gate) = QueueRunner::gated();
     let a = queue_app("", runner).await;
-    // Main is known green: no baseline run, so the permits below map to batch and bisect runs.
-    let head = a.ok("GET", P, None).await["head"].as_str().unwrap().to_string();
-    let r = a.code.find_repo("acme", "api").unwrap();
-    a.code.db.set_last_green(&r.id, &head).unwrap();
+    // The whole batch's run, then the base's (asked afresh, green or not), then bisecting.
     let mut ids = Vec::new();
     for i in 0..4 {
         let mut files = json!({ format!("f/{i}"): { "content": "x\n" } });
@@ -455,7 +452,7 @@ async fn main_moving_while_a_batch_is_bisected_retests_everything() {
         ids.push(id(&c));
     }
     a.code.start_queues().unwrap();
-    gate.add_permits(1);
+    gate.add_permits(2);
     wait_queue(&a, "bisecting", |q| q["state"] == "bisecting").await;
     a.ok("POST", &format!("{P}/land"), Some(json!({ "message": "hotfix", "files": { "hot": { "content": "1\n" } }, "bypass": true }))).await;
     gate.add_permits(1000);
@@ -1461,9 +1458,6 @@ async fn pausing_lets_the_batch_under_test_finish() {
 async fn dequeueing_during_a_bisect_rebuilds_the_batch() {
     let (runner, gate) = QueueRunner::gated();
     let a = queue_app("", runner).await;
-    let head = a.ok("GET", P, None).await["head"].as_str().unwrap().to_string();
-    let r = a.code.find_repo("acme", "api").unwrap();
-    a.code.db.set_last_green(&r.id, &head).unwrap();
     let mut ids = Vec::new();
     for i in 0..4 {
         let mut files = json!({ format!("f/{i}"): { "content": "x\n" } });
@@ -1478,8 +1472,9 @@ async fn dequeueing_during_a_bisect_rebuilds_the_batch() {
     // The whole batch is the prefix under test while its first run waits at the gate.
     wait_queue(&a, "the whole batch under test", |q| q["state"] == "testing" && q["batch"]["testing_prefix"] == 4).await;
     assert_eq!(a.ok("GET", P, None).await["stats"]["queue_batch"], 4);
-    gate.add_permits(1);
-    // The whole batch failed: the half being bisected is the prefix under test.
+    // The whole batch failed, and so did nothing on the base (asked afresh): the half being
+    // bisected is the prefix under test.
+    gate.add_permits(2);
     wait_queue(&a, "bisecting half", |q| q["state"] == "bisecting" && q["batch"]["testing_prefix"] == 2).await;
     assert_eq!(a.ok("GET", &format!("/v1/code/changes/{}", ids[3]), None).await["queue"]["state"], "bisecting");
     let v = a.ok("DELETE", &format!("/v1/code/changes/{}/enqueue", ids[0]), None).await;
@@ -1506,15 +1501,13 @@ async fn dequeueing_during_a_bisect_rebuilds_the_batch() {
 async fn a_restart_during_a_bisect_retests_the_batch() {
     let (runner, gate) = QueueRunner::gated();
     let a = queue_app("", runner).await;
-    let head = a.ok("GET", P, None).await["head"].as_str().unwrap().to_string();
-    let r = a.code.find_repo("acme", "api").unwrap();
-    a.code.db.set_last_green(&r.id, &head).unwrap();
     let x = change(&a, "x", json!({ "x": { "content": "x\n" } })).await;
     let y = change(&a, "y", json!({ "y": { "content": "y\n" }, "bad/y": { "content": "!\n" } })).await;
     enqueue(&a, &x, "normal").await;
     enqueue(&a, &y, "normal").await;
     a.code.start_queues().unwrap();
-    gate.add_permits(1);
+    // The batch's run and the base's.
+    gate.add_permits(2);
     wait_queue(&a, "bisecting", |q| q["state"] == "bisecting").await;
     let code = open_in(a.dir.path(), |_| {});
     code.set_runner(Arc::new(QueueRunner::default()));
@@ -1528,14 +1521,14 @@ async fn a_restart_during_a_bisect_retests_the_batch() {
     assert_eq!(x["landed_as"], b.ok("GET", P, None).await["head"]);
 }
 
-/// A failed step (here the runner itself errors) puts the batch back in line and tries again.
+/// A failed step (here the runner can't plan at all) is roll's: the batch goes back in line and
+/// is tried again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_step_puts_the_batch_back_and_retries() {
     let runner = Arc::new(QueueRunner { fail_plans: AtomicUsize::new(2), ..QueueRunner::default() });
-    let a = queue_app("", runner.clone()).await;
+    let a = queued_app(quick_retry(), json!({ "roll.toml": { "content": toml("") } }), runner.clone()).await;
     let x = change(&a, "x", json!({ "x": { "content": "x\n" } })).await;
     enqueue(&a, &x, "normal").await;
-    a.code.start_queues().unwrap();
     let c = a.wait_change(&id(&x), "landed").await;
     assert_eq!(c["queue"]["state"], "landed");
     assert_eq!(runner.plans.load(Ordering::SeqCst), 3, "two failed tries, then the test that passed");
