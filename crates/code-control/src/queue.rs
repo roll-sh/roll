@@ -923,7 +923,7 @@ impl Code {
             // Only a run answers for the change: an owed check roll couldn't run, that timed out
             // or whose plan failed is retried like any check roll couldn't run, never ejected.
             if let Some(k) = res.checks.iter().find(|k| k.errored()).or_else(|| res.checks.iter().find(|k| failed.contains(&k.name) && !k.ran())) {
-                return self.couldnt_run(&r, &settings, head, &members, w, k, &res.checks).await;
+                return self.couldnt_run(&r, head, &members, w, k, &res.checks).await;
             }
             if !failed.is_empty() {
                 let names = failed.iter().cloned().collect::<Vec<_>>().join(", ");
@@ -954,14 +954,14 @@ impl Code {
         // roll couldn't run a check (its runner, not the change): no one is blamed. The batch
         // goes back in line and is tried again a little later.
         if let Some(k) = result.checks.iter().find(|k| k.errored()) {
-            return self.couldnt_run(&r, &settings, head, &members, w, k, &result.checks).await;
+            return self.couldnt_run(&r, head, &members, w, k, &result.checks).await;
         }
         // The base's answers, for this batch only: its tip and its bisecting steps ask the base
         // the same thing within moments; a batch tried again later asks again.
         let mut answers: BTreeMap<String, bool> = BTreeMap::new();
         let regressions = match self.regressions(&r, &settings, head.as_ref(), &result, &mut answers).await? {
             Judged::Against(failed) => failed,
-            Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, &settings, head, &members, w, &k, std::slice::from_ref(&*k)).await,
+            Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, head, &members, w, &k, std::slice::from_ref(&*k)).await,
         };
         if regressions.is_empty() {
             // Green only when nothing was excused, the result is whole, and every check is known
@@ -998,14 +998,14 @@ impl Code {
             let removed = self.removed_by(&r, head, &members[..mid], &paid).await?;
             let result = self.test_at(&r, &settings, &members[mid - 1].tip, None, Some(w), Under { trusted: trusted(mid), removed: Some(&removed), ..under }).await?;
             if let Some(k) = result.checks.iter().find(|k| k.errored()) {
-                return self.couldnt_run(&r, &settings, head, &members, w, k, &result.checks).await;
+                return self.couldnt_run(&r, head, &members, w, k, &result.checks).await;
             }
             if self.restart_if_dirty(&r, &members, w)? {
                 return Ok(true);
             }
             let against = match self.regressions(&r, &settings, head.as_ref(), &result, &mut answers).await? {
                 Judged::Against(failed) => failed,
-                Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, &settings, head, &members, w, &k, std::slice::from_ref(&*k)).await,
+                Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, head, &members, w, &k, std::slice::from_ref(&*k)).await,
             };
             if against.is_empty() {
                 lo = mid;
@@ -1028,7 +1028,7 @@ impl Code {
         let culprit = &members[hi - 1];
         let failed = match self.regressions(&r, &settings, head.as_ref(), &failure, &mut answers).await? {
             Judged::Against(failed) => failed,
-            Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, &settings, head, &members, w, &k, std::slice::from_ref(&*k)).await,
+            Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, head, &members, w, &k, std::slice::from_ref(&*k)).await,
         };
         let why = format!("failed the queue's checks: {}", failed.iter().cloned().collect::<Vec<_>>().join(", "));
         let mut output = String::new();
@@ -1062,7 +1062,10 @@ impl Code {
     /// run is the change's (a registry host it misspelled fails like an outage) and it's ejected
     /// saying so; when it can't run on the base either, the queue is `stalled`, probing until a
     /// run works. A wake-up doesn't cut the wait short: only time does.
-    async fn couldnt_run(&self, r: &RepoRow, settings: &Settings, base: Option<ChangesetId>, members: &[Member], w: &Worker, k: &Check, all: &[Check]) -> anyhow::Result<bool> {
+    async fn couldnt_run(&self, r: &RepoRow, base: Option<ChangesetId>, members: &[Member], w: &Worker, k: &Check, all: &[Check]) -> anyhow::Result<bool> {
+        // The default branch's (cached): what the base and the change are run with.
+        let settings = self.settings(r).await;
+        let settings: &Settings = &settings;
         for m in members {
             self.db.set_entry(&m.entry.id, EntryState::Waiting, None, None)?;
         }
