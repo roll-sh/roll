@@ -1475,7 +1475,10 @@ async fn each_service_reads_its_own_folder_and_its_variables_move_there_as_the_c
 /// the move puts a linked Redis's (and, with Docker, a Postgres's) URL in production's
 /// `/services/<id>` as a live link that's never inherited (`no-inherit`), the service reads the
 /// same URL from there, and a preview based on production gets its branch's URL, never
-/// production's: a preview that branched nothing gets none. Unlinking deletes the folder's keys.
+/// production's: a preview that branched nothing gets none. A caller who may not link the
+/// resource moves the variables without the links; another service's `${{ web.REDIS_URL }}` never
+/// reads a link's key; an environment with data of its own gets its branches' URLs. Unlinking
+/// deletes the folder's keys.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_productions() {
     let docker = std::env::var("ROLL_SECRETS_DOCKER").is_ok_and(|v| v == "1");
@@ -1504,11 +1507,33 @@ async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_
         let url = format!("{}/variables/values", env(e));
         async move { r.get(&url).await }
     };
+    r.call(reqwest::Method::PATCH, &format!("{}/variables", env("production")), Some(json!({ "set": { "LOG_LEVEL": "debug" } }))).await;
     let before = values("production").await;
+    let secrets = format!("/v1/secrets/projects/{project}/environments");
+    let folder_has = |name: &'static str| {
+        let url = format!("{secrets}/production/secrets?path=/services/{web}");
+        async move { r.get(&url).await.as_array().unwrap().iter().any(|k| k["key"] == name) }
+    };
 
+    // A token that may write the folder but not link the databases: the variables move without
+    // the links, which stay roll apps' (the answer says why).
+    let rules = json!([
+        { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "allow" } },
+        { "product": "secrets", "resources": [{ "project": project }], "environments": ["production"], "actions": { "read": "allow", "write": "allow" } },
+    ]);
+    let no_link = r.post("/v1/access/tokens", json!({ "name": "no-link", "rules": rules })).await["token"].as_str().unwrap().to_string();
+    let a = r.http.post(format!("{}{}/variables/move", r.api, env("production"))).bearer_auth(&no_link).json(&json!({})).send().await.unwrap();
+    let (s, partial) = (a.status().as_u16(), a.text().await.unwrap());
+    assert_eq!(s, 200, "{partial}");
+    let partial: Value = serde_json::from_str(&partial).unwrap();
+    assert!(partial["state"] == "moved" && partial["moved"] == json!(["LOG_LEVEL"]) && partial["links_refused"].as_str().is_some(), "{partial}");
+    assert!(folder_has("LOG_LEVEL").await && !folder_has("REDIS_URL").await);
+    assert_eq!(values("production").await["REDIS_URL"], before["REDIS_URL"], "roll apps still resolves the link");
+
+    // Asked as someone who may, the links follow.
     let moved = r.post(&format!("{}/variables/move", env("production")), json!({})).await;
     assert_eq!(moved["state"], "moved", "{moved}");
-    let secrets = format!("/v1/secrets/projects/{project}/environments");
+    assert!(moved["links"].as_array().is_some_and(|l| l.iter().any(|n| n == "REDIS_URL")), "{moved}");
     let folder = r.get(&format!("{secrets}/production/secrets?path=/services/{web}")).await;
     for (kind, id, name) in &linked {
         let key = folder.as_array().unwrap().iter().find(|k| k["key"] == *name).unwrap_or_else(|| panic!("{name} is in production's folder: {folder}"));
@@ -1523,6 +1548,13 @@ async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_
     if docker {
         assert_eq!(after["PGHOST"], before["PGHOST"], "the URL's parts come with it");
     }
+    // Another service's reference never reads them: a link's keys aren't web's own variables.
+    let worker = r.post("/v1/apps/services", json!({ "project": project, "name": "worker", "source": { "kind": "upload" } })).await["id"].as_str().unwrap().to_string();
+    let worker_env = format!("/v1/apps/services/{worker}/environments/production");
+    r.call(reqwest::Method::PUT, &worker_env, Some(json!({}))).await;
+    r.call(reqwest::Method::PATCH, &format!("{worker_env}/variables"), Some(json!({ "set": { "CACHE": "${{ web.REDIS_URL }}" } }))).await;
+    let w = r.get(&format!("{worker_env}/variables/values")).await;
+    assert!(!w.to_string().contains(after["REDIS_URL"].as_str().unwrap()), "never web's link key: {w}");
 
     // A preview based on production, as roll previews makes it: its branches' URLs as its own
     // keys, and what it branched named.
@@ -1553,12 +1585,19 @@ async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_
         assert!(v.get(name).is_none(), "{name} isn't inherited: {v}");
     }
 
+    // staging moved, then given data of its own: its links are its branches', through roll apps,
+    // never the folder's keys to the databases, and never missing.
+    r.call(reqwest::Method::PUT, &env("staging"), Some(json!({}))).await;
+    let s = r.post(&format!("{}/variables/move", env("staging")), json!({})).await;
+    assert!(s["links"].as_array().is_some_and(|l| l.iter().any(|n| n == "REDIS_URL")), "{s}");
+    r.call(reqwest::Method::PUT, &env("staging"), Some(json!({ "data": "branch" }))).await;
+    let v = values("staging").await;
+    for (_, _, name) in &linked {
+        assert!(v[name].as_str().is_some_and(|u| !u.is_empty()) && v[name] != after[name], "{name} is staging's branch's: {v}");
+    }
+
     // Unlinking deletes its keys from the folder; linking again after the move puts it straight
     // back, as whoever links it.
-    let folder_has = |name: &'static str| {
-        let url = format!("{secrets}/production/secrets?path=/services/{web}");
-        async move { r.get(&url).await.as_array().unwrap().iter().any(|k| k["key"] == name) }
-    };
     let link = format!("/v1/apps/services/{web}/links/redis/{cache}");
     r.call(reqwest::Method::DELETE, &link, None).await;
     assert!(!folder_has("REDIS_URL").await);

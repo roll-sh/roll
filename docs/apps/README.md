@@ -1839,8 +1839,13 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     never production's, even for a parent it didn't branch. A link made after the move goes in
     each moved environment's folder as whoever links it; unlinking deletes its keys there first,
     as the caller (refused: it stays linked), and deleting the service deletes them at once as
-    whoever deletes it (the folder goes at the purge; refused, they wait for it). Roll apps doesn't resolve a link whose keys are in
-    the folder; a Postgres URL's parts (`PGHOST`…) still come from it. Not moved: a preview's and
+    whoever deletes it (the folder goes at the purge; refused, they wait for it). Only the names
+    roll apps wrote for the link go, never a person's key; an unlink waits (409) while a change
+    request for them is open. A link roll secrets refuses stays roll apps' and the variables move
+    without it (`links_refused`); deploys don't ask again until linking or a move asks. Roll apps
+    doesn't resolve a link whose keys it wrote are all in the folder (it always does in a preview's
+    or a `data: "branch"` environment, for their branches); a Postgres URL's parts (`PGHOST`…) still come from it, and a
+    deleted linked database leaves its variables out with a notice. Not moved: a preview's and
     a `data: "branch"` environment's (their branches come through roll apps), a name roll secrets
     already holds for the service (it wins over the link, as before), links with credentials of
     their own (buckets, streams, search, queues, tasks: next, issued per environment by roll

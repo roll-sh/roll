@@ -29,8 +29,9 @@ resources.
    `link: {kind, ref, field, mode, options}` and the existing providers. These are:
    - Postgres `url` (the owner role, `live`), Redis and NoSQL `live`;
    - bucket, stream, search, queue and tasks `managed` (issued per key, so per environment).
-   Parts such as `PGHOST` become linked keys of their own fields. A link with a prefix writes
-   prefixed names. apps keeps its link row as the declaration: the canvas draws it, previews
+   Parts such as `PGHOST` aren't keys: roll apps derives them from the folder's URL at each
+   deploy, and a roll secrets key of the same name wins over a part. A link with a prefix writes
+   prefixed names; changing the prefix deletes the old names in the same change. apps keeps its link row as the declaration: the canvas draws it, previews
    branches from it, and `data: "branch"` branches from it. apps stops minting and sealing
    credentials for a link that has moved.
    - **Not written there:** an ephemeral environment (previews fills a preview's), and a
@@ -79,9 +80,24 @@ resources.
    every environment that uses it has moved, and the existing pass revokes it when no deployment
    holds it.
 
-5. **Deploys.** A link whose keys are in the environment's folder isn't resolved by apps. The
-   folder's keys already win over a link's. A `data: "branch"` environment keeps dropping roll
-   secrets keys linked to its own resources (`parents`).
+5. **Deploys.** A link whose keys apps wrote are all in the environment's folder isn't resolved
+   by apps; any other link is, and the folder's keys still win over it by name. A
+   `data: "branch"` environment keeps dropping roll secrets keys linked to its own resources
+   (`parents`), and gets its branches through apps. A link key whose resource is deleted or not
+   answering is left out of roll secrets' resolve (not a failed deploy): apps reads the link
+   itself and leaves its variables out with a notice, as before.
+
+6. **What apps wrote is recorded** per service, environment and link (`link_keys`): the names, a
+   change request it waits on (no deploy opens another), or the caller roll secrets refused (their
+   deploys don't ask again; linking or `POST …/variables/move` does). Unlinking, a prefix change
+   and the service's delete remove only those names, and only as the folder's own `no-inherit`
+   links to that resource: never a key a person put there, nor one inherited or imported. An
+   unlink waits (409) while a change request for the link's keys is open, or when deleting them
+   needs approval. A refused link never holds the variables' move: they move without it, and the
+   answer says why (`links_refused`). Moving the service to another owner leaves the keys in the
+   old project's folders, named in the move's `left_out`.
+   Another service never reads a link's keys (`${{ api.DATABASE_URL }}`, a template's link):
+   `own_values` skips them.
 
 ## What changes
 

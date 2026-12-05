@@ -756,8 +756,23 @@ pub struct ServiceKey {
     pub name: String,
     /// In the service's own folder (`/services/<id>`), not the environment's root.
     pub folder: bool,
+    /// The environment's own row there, not one inherited from a base or imported: the only kind
+    /// a write in this environment can delete.
+    pub own: bool,
+    /// Tagged `no-inherit`, as every link key roll apps writes is.
+    pub no_inherit: bool,
     /// The resource it's linked to, when it's a link to one roll apps links too.
     pub link: Option<(LinkKind, String)>,
+}
+
+impl ServiceKey {
+    /// One of the keys roll apps writes for a link to `kind`/`ref` in the service's folder: the
+    /// folder's own, a `no-inherit` link to that resource. Never a root's, inherited or imported
+    /// key, and never one linked to another resource; whether roll apps wrote this name is its
+    /// record's to say (`link_keys`).
+    pub fn link_key_of(&self, kind: LinkKind, r#ref: &str) -> bool {
+        self.folder && self.own && self.no_inherit && self.link.as_ref().is_some_and(|(k, r)| *k == kind && r == r#ref)
+    }
 }
 
 /// Which resource field a link's key in a service's folder reads ([`FolderVar::link`]).

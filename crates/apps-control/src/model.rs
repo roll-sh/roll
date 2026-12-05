@@ -4262,7 +4262,7 @@ pub fn covering_wildcard(host: &str) -> Option<String> {
     rest.contains('.').then(|| format!("*.{rest}"))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LinkKind {
     Postgres,
