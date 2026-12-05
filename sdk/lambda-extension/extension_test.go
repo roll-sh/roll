@@ -1,15 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,8 +39,10 @@ func (c *clock) add(d time.Duration) {
 }
 
 // roll is a fake rolld: a workload identity's login, a folder's values with their digest (a 304
-// when unchanged), and a folder with a dynamic credential whose lease renews to leaseEnd. With
-// delta, production also answers `…/values/delta` as rolld does (otherwise it's an older rolld).
+// when unchanged), and a folder with a dynamic credential (staging, a new lease lse_<n> on its nth
+// read) whose lease renews to leaseEnd and can be revoked. With delta, production also answers
+// `…/values/delta` as rolld does (otherwise it's an older rolld). With hold set, a staging read
+// says so on reading and answers once hold is closed.
 type roll struct {
 	mu       sync.Mutex
 	logins   int
@@ -47,6 +52,10 @@ type roll struct {
 	value    string
 	digest   string
 	leaseEnd time.Time
+	revoked  []string
+
+	reading chan struct{}
+	hold    chan struct{}
 
 	delta    bool
 	basis    string
@@ -63,6 +72,13 @@ func stamp(k, v string) string {
 func fakeRoll(t *testing.T) (*httptest.Server, *roll) {
 	st := &roll{reads: map[string]int{}, value: "postgres://fake-user:fake-pass@db.test/app", digest: "d1"}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		st.mu.Lock()
+		reading, hold := st.reading, st.hold
+		st.mu.Unlock()
+		if hold != nil && strings.HasSuffix(r.URL.Path, "/environments/staging/values") {
+			reading <- struct{}{}
+			<-hold
+		}
 		st.mu.Lock()
 		defer st.mu.Unlock()
 		answer := func(status int, v any) {
@@ -129,11 +145,20 @@ func fakeRoll(t *testing.T) (*httptest.Server, *roll) {
 			answer(200, map[string]any{"values": production, "problems": []any{}, "leases": []string{}, "dynamic": []string{}, "linked": []string{}})
 		case "/v1/secrets/projects/prj_1/environments/staging/values":
 			st.reads["staging"]++
-			answer(200, map[string]any{"values": map[string]string{"DB_PASSWORD": "fake-dynamic-pw"}, "problems": []any{}, "leases": []string{"lse_1"}, "dynamic": []string{"DB_PASSWORD"}, "linked": []string{}})
-		case "/v1/secrets/projects/prj_1/leases/lse_1/renew":
-			st.renews++
-			answer(200, map[string]any{"id": "lse_1", "expires_at": st.leaseEnd.UnixMilli()})
+			lease := "lse_" + strconv.Itoa(st.reads["staging"])
+			answer(200, map[string]any{"values": map[string]string{"DB_PASSWORD": "fake-dynamic-pw"}, "problems": []any{}, "leases": []string{lease}, "dynamic": []string{"DB_PASSWORD"}, "linked": []string{}})
 		default:
+			id, isLease := strings.CutPrefix(r.URL.Path, "/v1/secrets/projects/prj_1/leases/")
+			switch {
+			case isLease && r.Method == http.MethodPost && strings.HasSuffix(id, "/renew"):
+				st.renews++
+				answer(200, map[string]any{"id": strings.TrimSuffix(id, "/renew"), "expires_at": st.leaseEnd.UnixMilli()})
+				return
+			case isLease && r.Method == http.MethodDelete:
+				st.revoked = append(st.revoked, id)
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 			answer(404, map[string]string{"error": "no route " + r.URL.Path})
 		}
 	}))
@@ -220,9 +245,28 @@ func wait(t *testing.T, c <-chan struct{}, what string) {
 	}
 }
 
+// lockedBuffer is a log's output read while the extension may still write to it.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
 // register, prefetch, INVOKE and SHUTDOWN, with a login through STS: the function's own role signs
-// in, the first request is answered from memory, the cache revalidates after its TTL, and only
-// the function's session token reads anything.
+// in, the first request is answered from memory, the cache revalidates after its TTL, only the
+// function's session token reads anything, and SHUTDOWN revokes the dynamic leases it was issued
+// (logged by id, never a value).
 func TestTheExtensionsLife(t *testing.T) {
 	rolld, st := fakeRoll(t)
 	sts := fakeSTS(t, rolld.URL)
@@ -310,6 +354,16 @@ func TestTheExtensionsLife(t *testing.T) {
 		t.Fatalf("a missing key: %d", code)
 	}
 
+	st.mu.Lock()
+	st.leaseEnd = clk.now().Add(time.Hour)
+	st.mu.Unlock()
+	if code, body := get("/secrets/DB_PASSWORD?env=staging", "fake-session-token"); code != 200 || body != "fake-dynamic-pw" {
+		t.Fatalf("a dynamic credential: %d %q", code, body)
+	}
+	logs := &lockedBuffer{}
+	log.SetOutput(logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
 	l.events <- event{EventType: "SHUTDOWN", ShutdownReason: "spindown", DeadlineMs: time.Now().Add(2 * time.Second).UnixMilli()}
 	select {
 	case err := <-done:
@@ -321,6 +375,61 @@ func TestTheExtensionsLife(t *testing.T) {
 	}
 	if _, err := http.Get(base + "/health"); err == nil {
 		t.Fatal("still listening after SHUTDOWN")
+	}
+	st.mu.Lock()
+	revoked := append([]string(nil), st.revoked...)
+	st.mu.Unlock()
+	if len(revoked) != 1 || revoked[0] != "lse_1" || !strings.Contains(logs.String(), "revoked lease lse_1") || strings.Contains(logs.String(), "fake-dynamic-pw") {
+		t.Fatalf("SHUTDOWN revokes the sandbox's leases: %v, logged %q", revoked, logs.String())
+	}
+}
+
+// Requests for a folder that arrive while it's being read share that read: a dynamic folder asked
+// for twice at once issues one credential, not two that don't match.
+func TestConcurrentReadsOfAFolderIssueOneCredential(t *testing.T) {
+	rolld, st := fakeRoll(t)
+	clk := &clock{t: time.Unix(1_800_000_000, 0)}
+	reading, hold := make(chan struct{}, 2), make(chan struct{})
+	st.mu.Lock()
+	st.reading, st.hold, st.leaseEnd = reading, hold, clk.now().Add(time.Hour)
+	st.mu.Unlock()
+	// Let held reads go before the fake rolld closes, also when the test fails.
+	release := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(release)
+	env := map[string]string{"ROLL_TOKEN": "rlt_static", "ROLL_PROJECT": "prj_1"}
+	s := newStore(config{ttl: 5 * time.Minute}, connector(rolld.URL, func(k string) string { return env[k] }, clk.now), clk.now)
+	type answer struct {
+		leases []string
+		err    error
+	}
+	answers := make(chan answer, 2)
+	read := func() {
+		v, err := s.values(context.Background(), folder{"staging", "/"})
+		if err != nil {
+			answers <- answer{err: err}
+			return
+		}
+		answers <- answer{leases: v.Leases}
+	}
+	go read()
+	wait(t, reading, "the first read")
+	go read()
+	select {
+	case <-reading:
+		t.Fatal("a second read of the folder while the first was in flight")
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	for range 2 {
+		a := <-answers
+		if a.err != nil || len(a.leases) != 1 || a.leases[0] != "lse_1" {
+			t.Fatalf("both requests get the one credential: %v %v", a.leases, a.err)
+		}
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.reads["staging"] != 1 {
+		t.Fatalf("one credential issued: %d reads", st.reads["staging"])
 	}
 }
 

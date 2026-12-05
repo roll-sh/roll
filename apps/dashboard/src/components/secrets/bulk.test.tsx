@@ -8,17 +8,21 @@ vi.mock("./secrets-page", () => ({ useSecrets: () => ({ api, standard: [], go: v
 
 const secret = (key: string) => ({ key, type: "shared", version: 3, tags: [], source: { kind: "own" } }) as unknown as Secret;
 
-it("moving onto a folder that has one of the keys asks first, keeping the selection, and replaces only once confirmed", async () => {
+it("moving onto a folder that has one of the keys asks first (Enter or Move), keeping the selection, and replaces only once its button is pressed", async () => {
   const onWrite = vi.fn(async (_run: unknown, _batch: Batch) => true);
   const onDone = vi.fn();
   render(<BulkBar env={{ slug: "staging" } as Environment} path="/" picked={[secret("STRIPE_KEY"), secret("API_URL")]} onWrite={onWrite} onDone={onDone} onClear={vi.fn()} onNote={vi.fn()} />);
   fireEvent.click(screen.getByRole("button", { name: "Move" }));
-  fireEvent.change(screen.getByRole("textbox", { name: "Move to folder" }), { target: { value: "/api" } });
-  fireEvent.click(screen.getByRole("button", { name: "Move 2" }));
+  const folder = screen.getByRole("textbox", { name: "Move to folder" });
+  fireEvent.change(folder, { target: { value: "/api" } });
+  // Enter does what Move does; on the question it waits for the button.
+  fireEvent.keyDown(folder, { key: "Enter" });
 
   expect(await screen.findByText("STRIPE_KEY exists in /api.")).toBeTruthy();
   expect(onWrite).not.toHaveBeenCalled();
   expect(onDone).not.toHaveBeenCalled();
+  fireEvent.keyDown(folder, { key: "Enter" });
+  expect(onWrite).not.toHaveBeenCalled();
 
   fireEvent.click(screen.getByRole("button", { name: "Replace and move" }));
   await waitFor(() => expect(onWrite).toHaveBeenCalledTimes(1));
