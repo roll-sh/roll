@@ -5849,7 +5849,10 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
 ```
 
 - **Keys.** A person adds public keys on their account page (`POST /v1/accounts/me/ssh-keys`,
-  from a fresh session, as a passkey; docs/accounts.md, "SSH keys"): Ed25519, ECDSA and RSA
+  from a fresh session, as a passkey; docs/accounts.md, "SSH keys") with the key's signature
+  over a nonce roll issued for it (`ssh-keygen -Y sign`, or `roll apps ssh-key-sign <nonce>`), so
+  nobody adds someone else's public key as theirs. Keys added before that proof are accepted
+  until 2027-03-01 (marked unverified; proving one keeps it). Ed25519, ECDSA and RSA
   of 2048 bits or more (not the `sk-` hardware forms yet: nothing here checks that one was
   touched), at most 20, each on one account only (a key on two
   couldn't say who signed in). The listener finds the key by its SHA-256 fingerprint on every
