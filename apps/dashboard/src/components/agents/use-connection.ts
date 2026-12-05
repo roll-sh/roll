@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { codeApi } from "@/lib/code-api";
+import { codeShell } from "@/lib/code-shell";
 import { apiHost, loadError, STUCK_MS } from "@/lib/agents-load";
 import { getToken, subscribeToken } from "@/lib/code-token";
 import { clientFor, DEMO_OWNER, type AgentsClient } from "@/lib/agents-client";
@@ -33,12 +33,12 @@ type Resolved = { owner: string; admin: boolean } | { need: "sign-in" | "owner";
 
 /** Which owner's agents to show: the signed-in owner, else the last one used here, else the first the server lists (admin and open servers). */
 async function resolveOwner(): Promise<Resolved> {
-  const { auth } = await codeApi.info();
+  const { auth } = await codeShell.info();
   const admin = auth?.caller.kind === "admin";
   if (auth?.caller.kind === "owner" && auth.caller.owner) return { owner: auth.caller.owner, admin };
   // Signed out on a server that wants tokens: asking for anything would pop the sign-in on every page.
   if (auth?.required && !admin) return { need: "sign-in", admin };
-  const owners = await codeApi.owners();
+  const owners = await codeShell.owners();
   const last = localStorage.getItem(LAST_OWNER);
   const owner = (last && owners.some((o) => o.name === last) ? last : null) ?? owners[0]?.name;
   return owner ? { owner, admin } : { need: "owner", admin };

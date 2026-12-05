@@ -27,12 +27,17 @@ use std::sync::Arc;
 use std::time::Instant;
 
 /// A row for this node's batching writer ([`crate::store::Store::queue_audit`]); when its queue is
-/// full, a write of its own off the runtime. Nothing is dropped, and nothing waits.
+/// full, the request writes its own row and waits for it ([`crate::store::Store::audit`]: for room
+/// in the queue, if the database refuses it too). Nothing is dropped, and what a node holds stays
+/// bounded: past the queue, requests wait.
 pub(crate) fn write(access: &Arc<Access>, e: AuditEvent) {
     if let Some(e) = access.store.queue_audit(e) {
-        let access = access.clone();
         match tokio::runtime::Handle::try_current() {
-            Ok(rt) => drop(rt.spawn_blocking(move || access.store.audit(&e))),
+            Ok(rt) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(|| access.store.audit(&e)),
+            Ok(rt) => {
+                let access = access.clone();
+                drop(rt.spawn_blocking(move || access.store.audit(&e)));
+            }
             Err(_) => access.store.audit(&e),
         }
     }

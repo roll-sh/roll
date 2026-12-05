@@ -1,7 +1,8 @@
 import { File, FileSymlink, Folder, FolderGit2 } from "lucide-react";
 import type { ReactNode } from "react";
 import { Link } from "@/components/link";
-import { firstLine, shortId, type Tree, type TreeEntry } from "@/lib/code-api";
+import type { Tree, TreeEntry } from "@/lib/code-api";
+import { firstLine, shortId } from "@/lib/code-names";
 import { ago } from "@/lib/time";
 import { blobHref, changesetHref, treeHref } from "./paths";
 

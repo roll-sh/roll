@@ -17,6 +17,7 @@ import { Collapse } from "./animated-height";
 import { useHeightGlide } from "./glide";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "./ui";
 import { useAgents } from "./use-agents";
+import { copyPlain } from "@/lib/clipboard";
 
 /** T3 folds a plan over 900 characters or 20 lines down to its first 10 lines. */
 const LONG_CHARS = 900;
@@ -56,7 +57,7 @@ export function PlanCard({ text, running, onSave }: { text: string; running: boo
           <MenuPopup align="end" className="w-52">
             <MenuItem
               onClick={() => {
-                void navigator.clipboard?.writeText(text);
+                void copyPlain(text).catch(() => {});
                 setCopied(true);
                 setTimeout(() => setCopied(false), 1200);
               }}

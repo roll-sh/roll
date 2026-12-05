@@ -14,6 +14,7 @@ import { ago } from "./shared";
 import { cn } from "./ui";
 import { useAgents } from "./use-agents";
 import { useEscapeLayer } from "./escape-layers";
+import { copyPlain } from "@/lib/clipboard";
 
 const S = {
   connect: {
@@ -316,7 +317,7 @@ function Url({ url }: { url: string }) {
         type="button"
         aria-label="Copy the webhook URL"
         title={copied ? "Copied" : "Copy"}
-        onClick={() => void navigator.clipboard?.writeText(url).then(() => setCopied(true))}
+        onClick={() => void copyPlain(url).then(() => setCopied(true), () => {})}
         className="grid size-5 shrink-0 place-items-center rounded text-subtle hover:bg-fg/[0.06] hover:text-fg"
       >
         {copied ? <Check className="size-3" /> : <Copy className="size-3" />}

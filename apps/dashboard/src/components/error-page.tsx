@@ -5,6 +5,7 @@ import { useMarkActions, useMarkStateValue } from "./mark-state";
 import { PublicShell } from "./repo/public-header";
 import { reportFor, sendReport, type ReportKind } from "@/lib/client-errors";
 import { isStaleChunkError } from "@/lib/stale-build";
+import { copyPlain } from "@/lib/clipboard";
 
 /**
  * How the dashboard fails (docs/dashboard-polish.md, "Failing"): a page that broke shows what
@@ -139,7 +140,7 @@ function Details({ error }: { error: unknown }) {
         <div className="flex justify-end border-t border-line px-2 py-1.5">
           <button
             type="button"
-            onClick={() => void navigator.clipboard?.writeText(text).then(() => setCopied(true), () => {})}
+            onClick={() => void copyPlain(text).then(() => setCopied(true), () => {})}
             className="inline-flex h-6 items-center rounded-md px-2 text-[12px] text-muted transition-colors hover:bg-fg/[0.05] hover:text-fg"
           >
             {copied ? "Copied" : "Copy"}

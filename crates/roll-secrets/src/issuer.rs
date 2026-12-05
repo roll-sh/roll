@@ -417,22 +417,43 @@ pub(crate) fn rotate(db: &Db, keys: &Keyring, checked: &Checked, every_ms: i64, 
 /// An emergency rotation (the operator's, for a key that may have leaked): a new key that signs
 /// at once, and `pull`, one of roll's live keys, out of the JWKS now (`retired_at` and
 /// `pulled_at`): tokens it signed stop verifying, and clouds that cached it drop it at their next
-/// fetch. One write with `audit(c, new kid, now)`, so no token is signed by `pull` after it and the
-/// rotation isn't without its audit rows. Answers (kid, signs_from).
-pub(crate) fn rotate_now(db: &Db, keys: &Keyring, checked: &Checked, pull: &str, audit: impl Fn(&code_sql::Conn<'_>, &str, i64) -> Result<()>) -> Result<(String, i64)> {
+/// fetch. One write with `audit(c, Some(new kid), now)`, so no token is signed by `pull` after it
+/// and the rotation isn't without its audit rows. Answers `Some((kid, signs_from))`.
+///
+/// A `pull` the schedule already retired (out of the JWKS, never signing again) needs no new key:
+/// it's only marked pulled, in a write with `audit(c, None, now)`, so the caller can take it off
+/// what still vouches for it (the digest keys' legacy list). Answers `None`. A key pulled before
+/// is a 409.
+pub(crate) fn rotate_now(db: &Db, keys: &Keyring, checked: &Checked, pull: &str, audit: impl Fn(&code_sql::Conn<'_>, Option<&str>, i64) -> Result<()>) -> Result<Option<(String, i64)>> {
     let now = db.now_ms()?;
+    let retired = |c: &code_sql::Conn<'_>| -> Result<Option<bool>> {
+        let mine = only_rolls(read_rows(c)?, keys, checked).into_iter().find(|r| r.kid == pull);
+        Ok(mine.map(|r| r.retired_at.is_some()))
+    };
+    if db.read(|c| retired(c))? == Some(true) {
+        db.write(|c| {
+            if retired(c)? != Some(true) {
+                return Err(Error::Conflict("changed", format!("{pull} changed meanwhile: try again")));
+            }
+            if c.execute("UPDATE oidc_keys SET pulled_at = ? WHERE kid = ? AND retired_at IS NOT NULL AND pulled_at IS NULL", params![now, pull])? == 0 {
+                return Err(Error::Conflict("pulled", format!("{pull} was pulled already")));
+            }
+            audit(c, None, now)
+        })?;
+        tracing::warn!(pulled = pull, "roll's OIDC issuer: a retired key was pulled");
+        return Ok(None);
+    }
     let (row, _) = new_key(keys, now)?;
     db.write(|c| {
-        let live = only_rolls(read_rows(c)?, keys, checked);
-        if !live.iter().any(|r| r.kid == pull && r.retired_at.is_none()) {
-            return Err(Error::NotFound(format!("{pull} isn't one of roll's keys in the JWKS")));
+        if retired(c)? != Some(false) {
+            return Err(Error::NotFound(format!("{pull} isn't one of roll's keys")));
         }
         insert(c, &row, now)?;
         c.execute("UPDATE oidc_keys SET retired_at = ?, pulled_at = ? WHERE kid = ? AND retired_at IS NULL", params![now, now, pull])?;
-        audit(c, &row.kid, now)
+        audit(c, Some(&row.kid), now)
     })?;
     tracing::warn!(kid = %row.kid, pulled = pull, "roll's OIDC issuer: an emergency rotation: a new key signs now, and the pulled key left the JWKS");
-    Ok((row.kid, row.signs_from))
+    Ok(Some((row.kid, row.signs_from)))
 }
 
 /// How long health names a pulled key ([`rotate_now`]).
@@ -581,7 +602,9 @@ impl crate::Secrets {
     /// already waiting is answered instead. With `pull` (an emergency, `{"now": true, "retire":
     /// kid}`), [`rotate_now`]: a new key signs at once and `pull` leaves the JWKS now (health's
     /// `issuer_pulled` says so for 30 days), and in the same write off the digest keys' legacy list
-    /// (audit_key.rs): digests it signed before the digest key vouch for nothing again. Either is an
+    /// (audit_key.rs): digests it signed before the digest key vouch for nothing again. A `pull`
+    /// the schedule retired already is only pulled (no new key: `kid` and `signs_from` are null),
+    /// the same way. Each is an
     /// `issuer.rotate` row in every project's audit log: the key signs cloud and apps' tokens for
     /// all of them.
     pub fn rotate_issuer(&self, pull: Option<&str>, caller: &crate::Caller) -> Result<Json> {
@@ -596,15 +619,21 @@ impl crate::Secrets {
             Ok(())
         };
         let (kid, signs_from) = match pull {
-            Some(pull) => rotate_now(&self.db, keys, &self.issuer_keys, pull, |c, kid, now| {
+            Some(pull) => match rotate_now(&self.db, keys, &self.issuer_keys, pull, |c, kid, now| {
                 crate::audit_key::drop_legacy(c, keys, pull)?;
-                audit(c, &format!("an emergency rotation of roll's issuer key: {kid} signs now, and {pull} left the JWKS (tokens it signed no longer verify)"), now)
-            })?,
+                match kid {
+                    Some(kid) => audit(c, &format!("an emergency rotation of roll's issuer key: {kid} signs now, and {pull} left the JWKS (tokens it signed no longer verify)"), now),
+                    None => audit(c, &format!("roll's retired issuer key {pull} was pulled: the audit log's legacy digests it signed vouch for nothing again"), now),
+                }
+            })? {
+                Some((kid, signs_from)) => (Some(kid), Some(signs_from)),
+                None => (None, None),
+            },
             None => {
                 let (kid, signs_from) = rotate(&self.db, keys, &self.issuer_keys, self.issuer_rotate_ms(), true)?.ok_or_else(|| Error::Internal("no key to rotate".into()))?;
                 let now = self.db.now_ms()?;
                 self.db.write(|c| audit(c, &format!("a rotation of roll's issuer key: {kid}, published, signs from {signs_from}"), now))?;
-                (kid, signs_from)
+                (Some(kid), Some(signs_from))
             }
         };
         Ok(json!({ "kid": kid, "signs_from": signs_from, "pulled": pull }))

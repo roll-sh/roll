@@ -1,23 +1,52 @@
 import type { ResourceKind, WorkspaceProject } from "./workspace-api";
+import type { KnownEnv } from "./known-envs";
 import { KIND_LABEL, type ResourceView } from "./workspace-resources";
 
 /**
- * ⌘K goes places (docs/dashboard-polish.md, "Keys"): type part of a name and Enter opens it. The
- * dashboard's pages (the products this rolld runs), every project and its secrets, and every
- * resource, from the workspace store the sidebar already holds; nothing is fetched to search.
+ * ⌘K goes places and does things (docs/dashboard-polish.md, "Keys"): type part of a name and Enter
+ * opens it. The dashboard's pages (the products this rolld runs), every project and its own pages,
+ * every resource, and the shell's actions, from the workspace store the sidebar already holds;
+ * nothing is fetched to search.
  */
-export interface Jump {
+interface JumpRow {
   id: string;
   label: string;
-  /** What it is, on the right: "Project", "Redis · shop". */
+  /** What it is, on the right: "Project", "Redis · shop", "Action". */
   hint: string;
+}
+/** A place: Enter opens `href`. */
+export interface Place extends JumpRow {
   href: string;
 }
+/** What the shell does on Enter: the palette carries it out (app-shell.tsx). */
+export type JumpAction = "new-project" | "agent-settings" | "sign-out";
+export interface Act extends JumpRow {
+  action: JumpAction;
+}
+export type Jump = Place | Act;
+
+const ACTIONS: { action: JumpAction; label: string }[] = [
+  { action: "new-project", label: "New project" },
+  { action: "agent-settings", label: "Agent settings" },
+  { action: "sign-out", label: "Sign out" },
+];
+
+/** A project's own pages, after its canvas and secrets (project-tabs.tsx; settings is a sheet on the canvas). */
+const PROJECT_PAGES: { label: string; path: string }[] = [
+  { label: "Previews", path: "/previews" },
+  { label: "Logs", path: "/logs" },
+  { label: "Metrics", path: "/metrics" },
+  { label: "Members", path: "/members" },
+  { label: "Settings", path: "?settings=general" },
+];
 
 const PAGES: { label: string; href: string; kind?: ResourceKind }[] = [
   { label: "Home", href: "/dashboard" },
   { label: "Repositories", href: "/dashboard/code", kind: "repo" },
   { label: "MCP and access", href: "/dashboard/access" },
+  { label: "New token", href: "/dashboard/access/new" },
+  { label: "Approvals", href: "/dashboard/access/approvals" },
+  { label: "Audit log", href: "/dashboard/access/audit" },
   { label: "Agents", href: "/dashboard/agents" },
   { label: "Account", href: "/dashboard/account" },
   { label: "Databases", href: "/dashboard/databases", kind: "postgres" },
@@ -30,19 +59,36 @@ const PAGES: { label: string; href: string; kind?: ResourceKind }[] = [
   { label: "Tasks", href: "/dashboard/tasks", kind: "tasks" },
 ];
 
-/** Every place ⌘K can open, in the order a tie shows them: pages, projects, then resources. */
-export function jumpTargets(projects: WorkspaceProject[], inventory: Map<string, ResourceView>, kinds: Set<ResourceKind>): Jump[] {
-  const out: Jump[] = PAGES.filter((p) => !p.kind || kinds.has(p.kind)).map((p) => ({ id: `page:${p.href}`, label: p.label, hint: "Page", href: p.href }));
+/**
+ * Every place ⌘K can open and every action, in the order a tie shows them: actions ("new" is New
+ * project before New token), pages, projects and their secrets, resources, then the projects' other
+ * pages ("shop" shows shop's cards before its logs; "shop logs" names them).
+ */
+export function jumpTargets(
+  projects: WorkspaceProject[],
+  inventory: Map<string, ResourceView>,
+  kinds: Set<ResourceKind>,
+  /** Each project's environments as last seen (lib/known-envs.ts): "shop production". */
+  envs: Readonly<Record<string, readonly KnownEnv[]>> = {},
+): Jump[] {
+  const out: Jump[] = ACTIONS.map((a) => ({ id: `action:${a.action}`, label: a.label, hint: "Action", action: a.action }));
+  out.push(...PAGES.filter((p) => !p.kind || kinds.has(p.kind)).map((p) => ({ id: `page:${p.href}`, label: p.label, hint: "Page", href: p.href })));
   const home = new Map<string, string>();
+  const views: Jump[] = [];
   for (const p of projects) {
     out.push({ id: `project:${p.id}`, label: p.name, hint: "Project", href: `/dashboard/projects/${p.id}` });
     out.push({ id: `secrets:${p.id}`, label: `${p.name} secrets`, hint: "Project · Secrets", href: `/dashboard/projects/${p.id}/secrets` });
+    for (const e of envs[p.id] ?? [])
+      views.push({ id: `env:${p.id}:${e.slug}`, label: `${p.name} ${e.name}`, hint: "Project · Secrets", href: `/dashboard/projects/${p.id}/secrets?env=${encodeURIComponent(e.slug)}` });
+    for (const v of PROJECT_PAGES)
+      views.push({ id: `project${v.path}:${p.id}`, label: `${p.name} ${v.label.toLowerCase()}`, hint: `Project · ${v.label}`, href: `/dashboard/projects/${p.id}${v.path}` });
     for (const r of p.resources) home.set(`${r.kind}:${r.ref}`, p.name);
   }
   for (const [key, v] of inventory) {
     const project = home.get(key);
     out.push({ id: `resource:${key}`, label: v.name, hint: project ? `${KIND_LABEL[v.kind]} · ${project}` : KIND_LABEL[v.kind], href: v.href });
   }
+  out.push(...views);
   return out;
 }
 

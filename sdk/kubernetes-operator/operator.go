@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -209,8 +210,45 @@ type login struct{ namespace, serviceAccount, identity string }
 
 func (l login) key() string { return l.namespace + "/" + l.serviceAccount + "/" + l.identity }
 
-// client is a logged-in client for l, kept until roll refuses it (its token ended).
-func (o *operator) client(ctx context.Context, l login) (*secrets.Client, error) {
+// saOptIn is the annotation a service account opts in with: the RollSecrets of its namespace
+// (names, comma-separated, or `*` for every one) that may log in as it. Without it, creating a
+// RollSecret would be a way to act as any service account of the namespace: the operator can
+// request a token for every one.
+const saOptIn = "roll.sh/rollsecrets"
+
+// notOptedIn is a RollSecret naming a service account whose saOptIn doesn't name it.
+type notOptedIn struct{ namespace, serviceAccount, rollSecret string }
+
+func (e *notOptedIn) Error() string {
+	return fmt.Sprintf("service account %s/%s hasn't opted in: its %s annotation doesn't name RollSecret %s (kubectl annotate serviceaccount -n %s %s %s=%s, or `*` for every RollSecret of the namespace)",
+		e.namespace, e.serviceAccount, saOptIn, e.rollSecret, e.namespace, e.serviceAccount, saOptIn, e.rollSecret)
+}
+
+// optedIn is nil when ns/sa's saOptIn names rollSecret, or is `*`. Asked on every pass, before a
+// kept login is used too: taking the annotation away stops the RollSecret at once.
+func (o *operator) optedIn(ctx context.Context, ns, sa, rollSecret string) error {
+	var a struct {
+		Metadata meta `json:"metadata"`
+	}
+	if err := o.kube.call(ctx, http.MethodGet, "/api/v1/namespaces/"+url.PathEscape(ns)+"/serviceaccounts/"+url.PathEscape(sa), "", nil, &a); err != nil {
+		return fmt.Errorf("service account %s/%s: %w", ns, sa, err)
+	}
+	for _, n := range strings.Split(a.Metadata.Annotations[saOptIn], ",") {
+		if n = strings.TrimSpace(n); n == "*" || n == rollSecret {
+			return nil
+		}
+	}
+	return &notOptedIn{namespace: ns, serviceAccount: sa, rollSecret: rollSecret}
+}
+
+// client is a logged-in client for l, kept until roll refuses it (its token ended), for the
+// RollSecret rollSecret: a service account's only once it opted in to that RollSecret.
+func (o *operator) client(ctx context.Context, l login, rollSecret string) (*secrets.Client, error) {
+	if l.serviceAccount != "" {
+		if err := o.optedIn(ctx, l.namespace, l.serviceAccount, rollSecret); err != nil {
+			return nil, err
+		}
+	}
 	if l.serviceAccount == "" && !o.namespaces[l.namespace] && !o.namespaces["*"] {
 		return nil, fmt.Errorf("RollSecrets in %s log in as a service account of their own namespace: set spec.serviceAccountName (and spec.identity, an identity whose subject is system:serviceaccount:%s:<name>), or add %s to the operator's namespaces", l.namespace, l.namespace, l.namespace)
 	}
@@ -293,13 +331,45 @@ func secretPath(ns, name string) string {
 	return "/api/v1/namespaces/" + url.PathEscape(ns) + "/secrets/" + url.PathEscape(name)
 }
 
-// reconcile brings rs's Secret in step with its environment: the status it should have.
+// reconcile brings rs's Secret in step with its environment: the status it should have, with its
+// Ready condition.
 func (o *operator) reconcile(ctx context.Context, rs *rollSecret) rollStatus {
+	st, err := o.sync(ctx, rs)
+	if err != nil {
+		st.Error = err.Error()
+	}
+	st.Conditions = ready(rs.Status.Conditions, rs.Metadata.Generation, err, o.now())
+	return st
+}
+
+// ready is a status's conditions: Ready, True once the Secret is in step, else False with why
+// (reason ServiceAccountNotOptedIn, or SyncFailed). Its time moves only when its status or
+// reason does.
+func ready(was []condition, generation int64, err error, now time.Time) []condition {
+	c := condition{Type: "Ready", Status: "True", Reason: "Synced", Message: "the Secret is in step", ObservedGeneration: generation}
+	var refused *notOptedIn
+	switch {
+	case errors.As(err, &refused):
+		c.Status, c.Reason, c.Message = "False", "ServiceAccountNotOptedIn", err.Error()
+	case err != nil:
+		c.Status, c.Reason, c.Message = "False", "SyncFailed", err.Error()
+	}
+	c.LastTransitionTime = now.UTC().Format(time.RFC3339)
+	for _, p := range was {
+		if p.Type == c.Type && p.Status == c.Status && p.Reason == c.Reason {
+			c.LastTransitionTime = p.LastTransitionTime
+		}
+	}
+	return []condition{c}
+}
+
+// sync brings rs's Secret in step: the status it leaves, and why it couldn't.
+func (o *operator) sync(ctx context.Context, rs *rollSecret) (rollStatus, error) {
 	st := rs.Status
 	st.ObservedGeneration = rs.Metadata.Generation
-	fail := func(err error) rollStatus {
-		st.Error = err.Error()
-		return st
+	st.Error = ""
+	fail := func(err error) (rollStatus, error) {
+		return st, err
 	}
 	l := login{namespace: rs.Metadata.Namespace, serviceAccount: rs.Spec.ServiceAccountName, identity: rs.Spec.Identity}
 	if l.identity == "" && l.serviceAccount == "" {
@@ -318,7 +388,7 @@ func (o *operator) reconcile(ctx context.Context, rs *rollSecret) rollStatus {
 	var c *secrets.Client
 	var digest string
 	for attempt := 0; ; attempt++ {
-		login, err := o.client(ctx, l)
+		login, err := o.client(ctx, l, rs.Metadata.Name)
 		if err != nil {
 			return fail(fmt.Errorf("logging in to roll: %w", err))
 		}
@@ -354,7 +424,7 @@ func (o *operator) reconcile(ctx context.Context, rs *rollSecret) rollStatus {
 		if rs.Status.PendingRestarts != "" {
 			st.PendingRestarts, st.RestartError = o.restart(ctx, ns, rs, pending(rs.Spec.RolloutRestart, rs.Status.PendingRestarts))
 		}
-		return st
+		return st, nil
 	}
 
 	v, err := o.read(ctx, rs, l, c)
@@ -402,7 +472,7 @@ func (o *operator) reconcile(ctx context.Context, rs *rollSecret) rollStatus {
 	if len(targets) > 0 {
 		done.PendingRestarts, done.RestartError = o.restart(ctx, ns, rs, targets)
 	}
-	return done
+	return done, nil
 }
 
 // pending is the targets of `all` named in a status's PendingRestarts.
@@ -481,6 +551,28 @@ func (o *operator) restartOne(ctx context.Context, ns, rollSecret string, t rest
 	return nil
 }
 
+// warn records a Warning event on rs (`kubectl describe rollsecret` shows it): once for each new
+// failure, not on every pass it lasts. An event that can't be written is only logged.
+func (o *operator) warn(ctx context.Context, rs *rollSecret, reason, message string) {
+	ns, at := rs.Metadata.Namespace, o.now().UTC().Format(time.RFC3339)
+	ev := map[string]any{
+		"apiVersion":     "v1",
+		"kind":           "Event",
+		"metadata":       map[string]any{"generateName": rs.Metadata.Name + ".", "namespace": ns},
+		"involvedObject": map[string]any{"apiVersion": group + "/" + version, "kind": "RollSecret", "name": rs.Metadata.Name, "namespace": ns, "uid": rs.Metadata.UID},
+		"type":           "Warning",
+		"reason":         reason,
+		"message":        message,
+		"source":         map[string]any{"component": "roll-secrets-operator"},
+		"firstTimestamp": at,
+		"lastTimestamp":  at,
+		"count":          1,
+	}
+	if err := o.kube.call(ctx, http.MethodPost, "/api/v1/namespaces/"+url.PathEscape(ns)+"/events", "application/json", ev, nil); err != nil {
+		log.Printf("rollsecret %s/%s: recording an event: %v", ns, rs.Metadata.Name, err)
+	}
+}
+
 // pass reconciles every RollSecret in the cluster once.
 func (o *operator) pass(ctx context.Context) error {
 	var list struct {
@@ -506,7 +598,7 @@ func (o *operator) pass(ctx context.Context) error {
 	for i := range list.Items {
 		rs := &list.Items[i]
 		st := o.reconcile(ctx, rs)
-		if st == rs.Status {
+		if reflect.DeepEqual(st, rs.Status) {
 			continue
 		}
 		if st.RestartError != "" {
@@ -514,6 +606,9 @@ func (o *operator) pass(ctx context.Context) error {
 		}
 		if st.Error != "" {
 			log.Printf("rollsecret %s/%s: %s", rs.Metadata.Namespace, rs.Metadata.Name, st.Error)
+			if st.Error != rs.Status.Error {
+				o.warn(ctx, rs, st.Conditions[0].Reason, st.Error)
+			}
 		}
 		path := "/apis/" + group + "/" + version + "/namespaces/" + url.PathEscape(rs.Metadata.Namespace) + "/rollsecrets/" + url.PathEscape(rs.Metadata.Name) + "/status"
 		if err := o.kube.call(ctx, http.MethodPatch, path, "application/merge-patch+json", map[string]any{"status": st}, nil); err != nil {

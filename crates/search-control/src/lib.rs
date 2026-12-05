@@ -25,6 +25,7 @@ pub mod cluster;
 pub mod control;
 pub mod meter;
 pub mod migrate;
+pub mod openmetrics;
 pub mod pricing;
 pub mod remotes;
 pub mod saas;

@@ -9,7 +9,8 @@ import type { Upstream } from "./mcp-gateway-api";
 import { upstreamsApi } from "./mcp-upstreams";
 import type { Service, TrafficEdge } from "./apps-api";
 import { deployStatus, hostOf, instanceStateLabel, instanceTone, mainEnvironment, PRODUCTION, servicesApi, sourceLabel } from "./apps-services";
-import { codeApi, type Repo } from "./code-api";
+import type { Repo } from "./code-api";
+import { codeShell } from "./code-shell";
 import { hostLabel, hostName } from "./hosts";
 import type { NosqlDb } from "./nosql-api";
 import { DIALECT_LABEL, nosqlDatabasesApi } from "./nosql-databases";
@@ -109,7 +110,8 @@ function pg(p: PgProject): ResourceView {
     ],
     connect: uri ? maskUri(uri) : undefined,
     copy: uri ?? undefined,
-    href: "/dashboard/databases",
+    // The page opens the project in its address, as roll MCP's links do.
+    href: `/dashboard/databases?project=${encodeURIComponent(p.id)}`,
     facts: [
       ["region", p.region],
       ["compute", ep ? `${ep.min_cu} – ${ep.max_cu} CU` : "—"],
@@ -163,7 +165,7 @@ function stream(s: StreamInfo): ResourceView {
       ["in", formatBytes(s.throughput.total_in_bytes)],
     ],
     connect: s.bootstrap,
-    href: "/dashboard/streams",
+    href: `/dashboard/streams?stream=${encodeURIComponent(s.id)}`,
     facts: [
       ["region", s.region],
       ["topics", String(s.topics)],
@@ -435,7 +437,7 @@ export async function loadInventory(): Promise<Inventory> {
     on("search") ? clustersApi.list().then((l) => l.map(search), () => []) : [],
     on("queue") ? qapi.vhosts().then((l) => l.map(vhost), () => []) : [],
     on("tasks") ? call<{ tenants: string[] }>("GET", "/_roll/tenants").then((t) => t.tenants.map(tenant), () => []) : [],
-    on("repo") ? codeApi.repos().then((l) => l.map(repo), () => []) : [],
+    on("repo") ? codeShell.repos().then((l) => l.map(repo), () => []) : [],
     on("service") ? servicesApi.services().then((l) => l.map(service), () => []) : [],
     // Only a project's upstreams are its resources: the deployment's stay the operator's registry.
     upstreamsApi.upstreams().then((l) => l.filter((u) => u.project).map(mcpUpstream), () => []),

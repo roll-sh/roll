@@ -1,0 +1,11 @@
+The roll secrets operator keeps a Secret beside each RollSecret.
+
+A RollSecret with spec.serviceAccountName logs in as that service account only once it opts in:
+its annotation roll.sh/rollsecrets names the RollSecret (comma-separated names), or is "*".
+
+  kubectl annotate serviceaccount -n <namespace> <service account> roll.sh/rollsecrets=<RollSecret>
+
+One that hasn't stops syncing (its Secret keeps what it had): its Ready condition is False with
+reason ServiceAccountNotOptedIn, status.error says which annotation to add, and a Warning event
+says it too. Upgrading from a release without this: annotate the service accounts first, and
+apply the CRD (Helm doesn't upgrade CRDs): kubectl apply -f crds/rollsecrets.yaml from the chart.

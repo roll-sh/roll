@@ -1,13 +1,18 @@
 //! Checks and previews against real Docker: checks on a change, a preview reached through the
-//! host router, post-merge checks opening and closing a `broken-main` work item, and the preview
-//! going away when its change lands. Skipped when `docker info` fails, unless
+//! host router, post-merge checks opening and closing a `broken-main` work item, the preview
+//! going away when its change lands, and the blessed state (docs/code/ci.md): what a job writes,
+//! what's promoted, and what never is. Skipped when `docker info` fails, unless
 //! `ROLL_CODE_DOCKER_REQUIRED` is set.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use code_control::model::{CheckStatus, RepoRow};
+use code_control::model::{CheckStatus, OwnerKind, RepoRow};
 use code_control::{About, Caller, Cause, Code, Config, RunOutcome, Runner, Stage, Tree};
-use code_preview::{CheckRunner, PreviewConfig, Previews, docker, route};
+use code_preview::engine::Engine;
+use code_preview::pool::Size;
+use code_preview::pool::docker::DockerBackend;
+use code_preview::{CheckRunner, Pool, PoolConfig, PreviewConfig, Previews, docker, route};
+use code_store::ChangesetId;
 use pg_storage::{Objects, StorageConfig};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -145,6 +150,39 @@ async fn runner_reports_success_failure_and_timeouts() {
     assert_eq!((plan.len(), plan[0].name.as_str(), plan[0].status), (1, "roll.toml", CheckStatus::Failure));
 }
 
+// ── helpers ──
+
+/// roll code alone (no checks or previews following it), for driving a runner by hand.
+fn bare() -> (Arc<Code>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Objects::new(&StorageConfig::Local(dir.path().join("objects"))).unwrap();
+    (Code::open(Config::local(dir.path().to_path_buf()), objects).unwrap(), dir)
+}
+
+/// A new repo `acme/<name>` with `files` on main: the repo and its head.
+async fn landed(code: &Arc<Code>, name: &str, files: Value) -> (RepoRow, ChangesetId) {
+    let _ = code.create_owner(&Caller::Admin, "acme", OwnerKind::Org, None);
+    let repo = code.create_repo(&Caller::Admin, &json!({ "owner": "acme", "name": name })).await.unwrap();
+    let l = code.land_api(&repo, &Caller::Admin, &serde_json::from_value(json!({ "message": "init", "files": files })).unwrap(), None, false).await.unwrap();
+    let cs = code.store.resolve_or_404(&repo.id, l["changeset"].as_str().unwrap()).unwrap();
+    (repo, cs)
+}
+
+/// `files` landed on `base`: the new head.
+async fn land(code: &Arc<Code>, repo: &RepoRow, base: &ChangesetId, files: Value) -> ChangesetId {
+    let w = json!({ "message": "more", "base": code_control::cs_id(base), "files": files });
+    let l = code.land_api(repo, &Caller::Admin, &serde_json::from_value(w).unwrap(), None, false).await.unwrap();
+    code.store.resolve_or_404(&repo.id, l["changeset"].as_str().unwrap()).unwrap()
+}
+
+async fn run(runner: &CheckRunner, repo: &RepoRow, tree: &Tree<'_>, name: &str) -> code_control::model::Check {
+    runner.run(repo, None, tree, &code_preview::runner::queued(name)).await.unwrap().check
+}
+
+fn summary(k: &code_control::model::Check) -> &str {
+    k.summary.as_deref().unwrap_or_default()
+}
+
 /// acme/web in a store of its own with `files` landed.
 struct Stored {
     code: Arc<Code>,
@@ -278,4 +316,521 @@ async fn changes_previews_and_post_merge() {
     check_containers_after(120).await;
     drop(a.code);
     docker::remove_leftovers("check").await;
+}
+
+// ── the blessed state (docs/code/ci.md) ──
+
+/// A pool on a store and helper of its own (`roll-ci-test-…`), removed with everything it made
+/// when the test ends, passed or not.
+struct Ci {
+    pool: Arc<Pool>,
+    runner: CheckRunner,
+    prefix: String,
+}
+
+impl Drop for Ci {
+    fn drop(&mut self) {
+        use std::process::Command;
+        let filter = format!("label=sh.roll.code.ci={}", self.prefix);
+        if let Ok(o) = Command::new("docker").args(["ps", "-aq", "--filter", &filter]).output() {
+            for id in String::from_utf8_lossy(&o.stdout).split_whitespace() {
+                let _ = Command::new("docker").args(["rm", "-f", id]).output();
+            }
+        }
+        if let Ok(o) = Command::new("docker").args(["volume", "ls", "-q", "--filter", &filter]).output() {
+            for v in String::from_utf8_lossy(&o.stdout).split_whitespace() {
+                let _ = Command::new("docker").args(["volume", "rm", "-f", v]).output();
+            }
+        }
+    }
+}
+
+fn ci() -> Ci {
+    let prefix = format!("roll-ci-test-{}", docker::random_suffix());
+    let config = PoolConfig { node: Size { millicpus: 4000, memory_mb: 8192 }, disk_mb: 20 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10 };
+    let pool = Pool::new(DockerBackend::with_prefix(Engine::local().expect("a local Docker socket"), &prefix), config);
+    Ci { runner: CheckRunner::pooled(Arc::new(docker::Docker), pool.clone()), pool, prefix }
+}
+
+/// What every run of check `t` does: list what it finds (each file's first bytes, and the
+/// cache), then write everywhere a job can: a tracked file edited and one deleted, a tracked
+/// directory removed and made again with a stray in it, an untracked file, an ignored output
+/// and a cache entry.
+const LOOK_AND_WRITE: &str = "find . \\( -type f -o -type l \\) | sort | while read -r f; do echo \"$f=$(head -c 24 \"$f\" | tr '\\n' ' ')\"; done
+for f in /roll-cache/*; do [ -e \"$f\" ] && echo \"cache:$f\"; done
+echo \"modes:$(stat -c %a docs) $(stat -c %a src)\"
+echo edited > README.md
+chmod 000 docs
+echo planted > planted.txt
+mkdir -p out && echo poison > out/x
+rm -f docs/a.md
+rm -rf src && mkdir src && echo stray > src/stray.txt
+mkdir -p /roll-cache; echo c > /roll-cache/c
+";
+
+fn files() -> serde_json::Map<String, Value> {
+    let mut f = serde_json::Map::new();
+    let toml = format!("[checks.t]\nimage = \"{IMAGE}\"\nrun = \"sh ci.sh\"\n[checks.bad]\nimage = \"{IMAGE}\"\nrun = \"sh ci.sh; exit 1\"\n");
+    for (p, c) in [("roll.toml", toml.as_str()), ("ci.sh", LOOK_AND_WRITE), (".gitignore", "out/\n"), ("README.md", "# hi\n"), ("docs/a.md", "a\n"), ("src/m.rs", "m\n"), ("src/n/deep.rs", "deep\n")] {
+        f.insert(p.into(), json!({ "content": c }));
+    }
+    f
+}
+
+/// The lines a run of `t` prints about a tree of `tracked` (path → content), plus `extra`.
+fn clean(tracked: &serde_json::Map<String, Value>, extra: &[&str]) -> Vec<String> {
+    let mut v: Vec<String> = tracked
+        .iter()
+        .filter_map(|(p, c)| c["content"].as_str().map(|c| format!("./{p}={}", String::from_utf8_lossy(&c.as_bytes()[..c.len().min(24)]).replace('\n', " ").trim_end())))
+        .chain(extra.iter().map(|s| s.to_string()))
+        .chain(["modes:755 755".to_string()])
+        .collect();
+    v.sort();
+    v
+}
+
+/// What a run printed, sorted.
+fn seen(k: &code_control::model::Check) -> Vec<String> {
+    let mut v: Vec<String> = summary(k).split_once("\n\n").map_or("", |(_, log)| log).lines().map(|l| l.trim_end().to_string()).collect();
+    v.sort();
+    v
+}
+
+/// Run layers (and their volumes) still on the node: none once runs and promotions are done.
+async fn runs_left(c: &Ci) -> String {
+    let filter = format!("label=sh.roll.code.ci={}", c.prefix);
+    let vols = docker::docker(&["volume", "ls", "-q", "--filter", &filter]).await.unwrap();
+    let helper = format!("{}-helper-2", c.prefix);
+    let dirs = docker::docker(&["exec", &helper, "ls", "/s/runs"]).await.unwrap_or_default();
+    format!("{}{dirs}", vols.lines().filter(|v| v.contains("-run-")).collect::<Vec<_>>().join(" "))
+}
+
+async fn run_at(c: &Ci, code: &Arc<Code>, repo: &RepoRow, cs: ChangesetId, stage: Stage, trusted: bool, name: &str) -> code_control::model::Check {
+    run(&c.runner, repo, &Tree { code, repo: &repo.id, cs, stage, trusted }, name).await
+}
+
+const OUTPUTS: [&str; 2] = ["./out/x=poison", "cache:/roll-cache/c"];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jobs_writes_never_reach_another_run() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let mut tree = files();
+    let (repo, cs0) = landed(&code, "invisible", Value::Object(tree.clone())).await;
+    let c = ci();
+    // Runs of a change, twice, then of another change: each sees only its own tree.
+    for _ in 0..2 {
+        let k = run_at(&c, &code, &repo, cs0, Stage::Change, true, "t").await;
+        assert_eq!(k.status, CheckStatus::Success, "{}", summary(&k));
+        assert!(summary(&k).contains(", warm, "), "{}", summary(&k));
+        assert_eq!(seen(&k), clean(&tree, &[]), "{}", summary(&k));
+    }
+    let cs1 = land(&code, &repo, &cs0, json!({ "docs/b.md": { "content": "b\n" } })).await;
+    tree.insert("docs/b.md".into(), json!({ "content": "b\n" }));
+    let k = run_at(&c, &code, &repo, cs1, Stage::Change, true, "t").await;
+    assert_eq!(seen(&k), clean(&tree, &[]), "{}", summary(&k));
+    assert_eq!(c.pool.counts().promoted, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landed_runs_outputs_reach_the_next_run_of_main() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let mut tree = files();
+    let (repo, cs0) = landed(&code, "promoted", Value::Object(tree.clone())).await;
+    let c = ci();
+    let first = run_at(&c, &code, &repo, cs0, Stage::Landing, true, "t").await;
+    assert_eq!(seen(&first), clean(&tree, &[]), "{}", summary(&first));
+    c.pool.settled().await;
+    assert_eq!(c.pool.counts().promoted, 1);
+    // The outputs and the cache are there; every tracked file is the head's again (edited,
+    // deleted, a directory made again), and nothing untracked the rules don't cover is.
+    let again = run_at(&c, &code, &repo, cs0, Stage::Landing, true, "t").await;
+    assert_eq!(seen(&again), clean(&tree, &OUTPUTS), "{}", summary(&again));
+    c.pool.settled().await;
+    // The next head: a change's run sees its tree exactly, over the outputs.
+    let cs1 = land(&code, &repo, &cs0, json!({ "README.md": { "content": "# two\n" }, "docs/b.md": { "content": "b\n" }, "src/m.rs": { "delete": true } })).await;
+    tree.insert("README.md".into(), json!({ "content": "# two\n" }));
+    tree.insert("docs/b.md".into(), json!({ "content": "b\n" }));
+    tree.remove("src/m.rs");
+    let change = run_at(&c, &code, &repo, cs1, Stage::Change, true, "t").await;
+    assert_eq!(seen(&change), clean(&tree, &OUTPUTS), "{}", summary(&change));
+    let landing = run_at(&c, &code, &repo, cs1, Stage::Landing, true, "t").await;
+    assert_eq!(landing.status, CheckStatus::Success, "{}", summary(&landing));
+    c.pool.settled().await;
+    let after = run_at(&c, &code, &repo, cs1, Stage::Change, true, "t").await;
+    assert_eq!(seen(&after), clean(&tree, &OUTPUTS), "{}", summary(&after));
+    assert!(summary(&after).contains("warm, nothing to write"), "{}", summary(&after));
+    assert_eq!(c.pool.counts().promoted, 3);
+    c.pool.settled().await;
+    assert_eq!(runs_left(&c).await, "", "every run's layer is gone");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_or_superseded_run_promotes_nothing() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let mut tree = files();
+    tree.insert("slow.sh".into(), json!({ "content": "sleep 3; sh ci.sh" }));
+    let toml = format!("[checks.bad]\nimage = \"{IMAGE}\"\nrun = \"sh ci.sh; exit 1\"\n[checks.slow]\nimage = \"{IMAGE}\"\nrun = \"sh slow.sh\"\n");
+    tree.insert("roll.toml".into(), json!({ "content": toml }));
+    let (repo, cs0) = landed(&code, "nothing", Value::Object(tree.clone())).await;
+    let c = ci();
+    // A landed tree's run that failed.
+    let k = run_at(&c, &code, &repo, cs0, Stage::Landing, true, "bad").await;
+    assert_eq!(k.status, CheckStatus::Failure);
+    c.pool.settled().await;
+    let k = run_at(&c, &code, &repo, cs0, Stage::Landing, true, "bad").await;
+    assert_eq!(seen(&k), clean(&tree, &[]), "{}", summary(&k));
+    // A queue batch's run that passed, but something else landed while it ran.
+    let change = code.create_change(&repo, &Caller::Admin, &json!({ "title": "b", "message": "b", "files": { "docs/b.md": { "content": "b\n" } } }), None).await.unwrap();
+    let batch = code.store.resolve_or_404(&repo.id, &change.head).unwrap();
+    let running = format!("label=sh.roll.code.ci={}", c.prefix);
+    let other = async {
+        while docker::docker(&["ps", "-q", "--filter", &running, "--filter", "label=sh.roll.code=check"]).await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        land(&code, &repo, &cs0, json!({ "docs/c.md": { "content": "c\n" } })).await
+    };
+    let (k, cs2) = tokio::join!(run_at(&c, &code, &repo, batch, Stage::Landing, true, "slow"), other);
+    assert_eq!(k.status, CheckStatus::Success, "{}", summary(&k));
+    c.pool.settled().await;
+    assert_eq!(c.pool.counts().promoted, 0);
+    let k = run_at(&c, &code, &repo, cs2, Stage::Change, true, "slow").await;
+    assert!(!seen(&k).iter().any(|l| OUTPUTS.contains(&l.as_str())), "{}", summary(&k));
+    assert_eq!(c.pool.counts().passed_over, 1, "{:?}", c.pool.counts());
+    assert_eq!(runs_left(&c).await, "", "every run's layer is gone");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jobs_background_process_is_gone_with_its_container() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let toml = format!(
+        "[checks.left]\nimage = \"{IMAGE}\"\nrun = \"(sleep 2345678 &); nohup sleep 2345679 >/dev/null 2>&1 & echo started\"\n\
+         [checks.hang]\nimage = \"{IMAGE}\"\nrun = \"sleep 2345680\"\ntimeout = 2\n"
+    );
+    let (repo, cs) = landed(&code, "background", json!({ "roll.toml": { "content": toml } })).await;
+    let c = ci();
+    let (left, hang) = tokio::join!(run_at(&c, &code, &repo, cs, Stage::Change, true, "left"), run_at(&c, &code, &repo, cs, Stage::Change, true, "hang"));
+    assert_eq!(left.status, CheckStatus::Success, "{}", summary(&left));
+    assert!(summary(&hang).starts_with("timed out after 2.0s"), "{}", summary(&hang));
+    // The host sees every container's processes: none of them is left.
+    let ps = std::process::Command::new("ps").args(["-eo", "args"]).output().unwrap();
+    let ps = String::from_utf8_lossy(&ps.stdout);
+    assert!(!ps.lines().any(|l| l.starts_with("sleep 234567")), "{ps}");
+    let running = format!("label=sh.roll.code.ci={}", c.prefix);
+    assert_eq!(docker::docker(&["ps", "-aq", "--filter", &running, "--filter", "label=sh.roll.code=check"]).await.unwrap(), "");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_untrusted_tree_gets_no_blessed_state() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let tree = files();
+    let (repo, cs0) = landed(&code, "untrusted", Value::Object(tree.clone())).await;
+    let c = ci();
+    run_at(&c, &code, &repo, cs0, Stage::Landing, true, "t").await;
+    c.pool.settled().await;
+    assert_eq!(c.pool.counts().promoted, 1);
+    // A fork's head (or a batch holding one), even at the landing stage and passing: cold,
+    // nothing of the blessed state in it, and nothing of it kept.
+    for stage in [Stage::Change, Stage::Landing] {
+        let k = run_at(&c, &code, &repo, cs0, stage, false, "t").await;
+        assert_eq!(k.status, CheckStatus::Success, "{}", summary(&k));
+        assert!(summary(&k).contains("cold: code from outside the repo"), "{}", summary(&k));
+        assert_eq!(seen(&k), clean(&tree, &[]), "{}", summary(&k));
+    }
+    c.pool.settled().await;
+    assert_eq!(c.pool.counts().promoted, 1);
+    let k = run_at(&c, &code, &repo, cs0, Stage::Change, true, "t").await;
+    assert_eq!(seen(&k), clean(&tree, &OUTPUTS), "{}", summary(&k));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_runs_at_once_share_a_generation_and_not_their_writes() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let script = "echo mine > mine-$(cat /proc/sys/kernel/random/uuid); echo c > /roll-cache/$(cat /proc/sys/kernel/random/uuid); sleep 2; echo files=$(ls mine-* | wc -l) cache=$(ls /roll-cache | wc -l)";
+    let toml = format!("[checks.t]\nimage = \"{IMAGE}\"\nrun = \"sh ci.sh\"\n");
+    let (repo, cs) = landed(&code, "together", json!({ "roll.toml": { "content": toml }, "ci.sh": { "content": script } })).await;
+    let c = ci();
+    let (a, b) = tokio::join!(run_at(&c, &code, &repo, cs, Stage::Change, true, "t"), run_at(&c, &code, &repo, cs, Stage::Change, true, "t"));
+    for k in [&a, &b] {
+        assert!(summary(k).contains(", warm, ") && summary(k).ends_with("files=1 cache=1"), "{}", summary(k));
+    }
+    assert_eq!(c.pool.counts().based, 1, "one blessed state for both");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gitignore_change_rebuilds_the_blessed_state() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let mut tree = files();
+    let (repo, cs0) = landed(&code, "ignores", Value::Object(tree.clone())).await;
+    let c = ci();
+    run_at(&c, &code, &repo, cs0, Stage::Landing, true, "t").await;
+    c.pool.settled().await;
+    // A change that edits a .gitignore runs cold: what's an output differs.
+    let change = code.create_change(&repo, &Caller::Admin, &json!({ "title": "i", "message": "i", "files": { ".gitignore": { "content": "build/\n" } } }), None).await.unwrap();
+    let k = run_at(&c, &code, &repo, code.store.resolve_or_404(&repo.id, &change.head).unwrap(), Stage::Change, true, "t").await;
+    assert!(summary(&k).contains("cold: it changes a .gitignore"), "{}", summary(&k));
+    // Once one lands, the state starts again from the head's tree.
+    let cs1 = land(&code, &repo, &cs0, json!({ ".gitignore": { "content": "out/\nbuild/\n" } })).await;
+    tree.insert(".gitignore".into(), json!({ "content": "out/\nbuild/\n" }));
+    let k = run_at(&c, &code, &repo, cs1, Stage::Change, true, "t").await;
+    assert!(summary(&k).contains(", warm, "), "{}", summary(&k));
+    assert_eq!(seen(&k), clean(&tree, &[]), "{}", summary(&k));
+    assert_eq!(c.pool.counts().based, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flattening_keeps_what_the_generation_shows() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let (repo, mut cs) = landed(&code, "flat", Value::Object(files())).await;
+    let c = ci();
+    // Promotions over landings that edit, delete and add: layers with whiteouts and directories
+    // made again.
+    for (i, change) in [json!({ "README.md": { "content": "# 1\n" } }), json!({ "docs/a.md": { "delete": true } }), json!({ "src/n/z.rs": { "content": "z\n" } })].into_iter().enumerate() {
+        run_at(&c, &code, &repo, cs, Stage::Landing, true, "t").await;
+        c.pool.settled().await;
+        assert_eq!(c.pool.counts().promoted, i as u64 + 1);
+        cs = land(&code, &repo, &cs, change).await;
+    }
+    let key = code_preview::pool::Key { repo: repo.id.clone(), check: "t".into(), image: IMAGE.into(), secrets: None };
+    assert_eq!(c.pool.generation(&key).unwrap().layers().len(), 7);
+    let before = run_at(&c, &code, &repo, cs, Stage::Change, true, "t").await;
+    c.pool.flatten(&key).await.unwrap();
+    assert_eq!(c.pool.generation(&key).unwrap().layers().len(), 1);
+    let after = run_at(&c, &code, &repo, cs, Stage::Change, true, "t").await;
+    assert_eq!(seen(&after), seen(&before), "{}\n---\n{}", summary(&before), summary(&after));
+    assert!(seen(&after).contains(&"./src/n/z.rs=z".to_string()) && !seen(&after).iter().any(|l| l.starts_with("./docs/a.md")), "{}", summary(&after));
+    c.pool.settled().await;
+    assert_eq!(c.pool.counts().flattened, 1);
+    assert!(c.pool.counts().collected >= 7, "{:?}", c.pool.counts());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn renamed_directories_promote_exactly_the_heads_tracked_files() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let look = LOOK_AND_WRITE.lines().take(3).collect::<Vec<_>>().join("\n");
+    let mut tree = files();
+    tree.insert("look.sh".into(), json!({ "content": look }));
+    tree.insert("lib/l.rs".into(), json!({ "content": "l\n" }));
+    let toml = format!("[checks.mv]\nimage = \"{IMAGE}\"\nrun = \"sh look.sh; mv src moved\"\n[checks.swap]\nimage = \"{IMAGE}\"\nrun = \"sh look.sh; rm -rf lib && mv src lib\"\n");
+    tree.insert("roll.toml".into(), json!({ "content": toml }));
+    let (repo, cs) = landed(&code, "renames", Value::Object(tree.clone())).await;
+    let c = ci();
+    // A directory moved away, and one moved over a tracked one: either way the next run sees the
+    // head's tracked files and nothing untracked the rules don't cover.
+    for check in ["mv", "swap"] {
+        let k = run_at(&c, &code, &repo, cs, Stage::Landing, true, check).await;
+        assert_eq!(k.status, CheckStatus::Success, "{}", summary(&k));
+        c.pool.settled().await;
+        let k = run_at(&c, &code, &repo, cs, Stage::Change, true, check).await;
+        assert_eq!(seen(&k), clean(&tree, &[]), "{check}: {}", summary(&k));
+    }
+    assert_eq!(c.pool.counts().promoted, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sparse_file_past_the_bound_isnt_promoted() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let toml = format!("[checks.t]\nimage = \"{IMAGE}\"\nrun = \"ls out 2>/dev/null; mkdir -p out && truncate -s 20G out/big && du -k out/big\"\n");
+    let (repo, cs) = landed(&code, "sparse", json!({ "roll.toml": { "content": toml }, ".gitignore": { "content": "out/\n" } })).await;
+    let c = ci();
+    // 20 GiB apparent, a few KiB on disk: copying it (a flatten) would write it whole.
+    let k = run_at(&c, &code, &repo, cs, Stage::Landing, true, "t").await;
+    assert_eq!(k.status, CheckStatus::Success, "{}", summary(&k));
+    assert!(summary(&k).contains("not kept for the next runs: what it wrote (20480 MiB) is past ROLL_CODE_RUNNER_PROMOTE_MAX_MB"), "{}", summary(&k));
+    c.pool.settled().await;
+    assert_eq!((c.pool.counts().promoted, c.pool.counts().too_big), (0, 1));
+    let k = run_at(&c, &code, &repo, cs, Stage::Change, true, "t").await;
+    assert!(!summary(&k).contains("\nbig"), "{}", summary(&k));
+    assert_eq!(runs_left(&c).await, "");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn package_managers_work_in_hardened_containers() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let toml = "[checks.apt]\nimage = \"debian:stable-slim\"\nrun = \"apt-get update -qq && apt-get install -y -qq file >/dev/null && file --version | head -1\"\n\
+                [checks.apk]\nimage = \"alpine:3\"\nrun = \"apk add -q file && file --version | head -1\"\n\
+                [checks.apt-cold]\nimage = \"debian:stable-slim\"\nrun = \"apt-get update -qq && apt-get install -y -qq file >/dev/null && file --version | head -1\"\nfresh = true\n";
+    let (repo, cs) = landed(&code, "packages", json!({ "roll.toml": { "content": toml } })).await;
+    let c = ci();
+    for name in ["apt", "apk", "apt-cold"] {
+        let k = run_at(&c, &code, &repo, cs, Stage::Change, true, name).await;
+        println!("{name}: {}", summary(&k).replace('\n', " | "));
+        assert_eq!(k.status, CheckStatus::Success, "{name}: {}", summary(&k));
+    }
+}
+
+/// docs/code/ci.md, "Measured": cold (`fresh = true`: a container of its own with the tree
+/// copied in) against warm (a container of its own over the blessed state), the arms
+/// interleaved. `MEASURE_ROUNDS` (default 10).
+/// `cargo test -p code-preview --test docker measure_cold_and_warm -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn measure_cold_and_warm() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let rounds: usize = std::env::var("MEASURE_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
+    let (code, _dir) = bare();
+    let toml = format!("[checks.cold]\nimage = \"{IMAGE}\"\nrun = \"echo hi\"\nfresh = true\n[checks.warm]\nimage = \"{IMAGE}\"\nrun = \"echo hi\"\n");
+    let mut files = serde_json::Map::new();
+    files.insert("roll.toml".into(), json!({ "content": toml }));
+    for i in 0..200 {
+        files.insert(format!("src/m{}/f{i}.txt", i % 10), json!({ "content": format!("file {i}\n").repeat(20) }));
+    }
+    let (repo, cs0) = landed(&code, "measure", Value::Object(files)).await;
+    let c = ci();
+    let syncs = std::sync::Mutex::new((Vec::new(), Vec::new()));
+    let one = async |cs: ChangesetId, name: &str, stage: Stage| {
+        let ran = c.runner.run(&repo, None, &Tree { code: &code, repo: &repo.id, cs, stage, trusted: true }, &code_preview::runner::queued(name)).await.unwrap();
+        assert_eq!(ran.check.status, CheckStatus::Success, "{:?}", ran.check.summary);
+        let t = ran.timings.unwrap();
+        let mut s = syncs.lock().unwrap();
+        if name == "warm" { s.1.push(t.sync) } else { s.0.push(t.sync) }
+        t.first_output.unwrap()
+    };
+    // The blessed state is made once, not measured.
+    one(cs0, "warm", Stage::Change).await;
+    let mut n = 0;
+    let mut change = async || {
+        n += 1;
+        let c = code.create_change(&repo, &Caller::Admin, &json!({ "title": "m", "message": "m", "base": code_control::cs_id(&cs0), "files": { format!("src/m{}/f{n}.txt", n % 10): { "content": format!("changed {n}\n") } } }), None).await.unwrap();
+        code.store.resolve_or_404(&repo.id, &c.head).unwrap()
+    };
+    let (mut cold, mut warm) = (Vec::new(), Vec::new());
+    for r in 0..rounds {
+        let cs = change().await;
+        if r % 2 == 0 {
+            cold.push(one(cs, "cold", Stage::Change).await);
+            warm.push(one(cs, "warm", Stage::Change).await);
+        } else {
+            warm.push(one(cs, "warm", Stage::Change).await);
+            cold.push(one(cs, "cold", Stage::Change).await);
+        }
+    }
+    // 20 checks on successive changes against one main, blocks interleaved.
+    let (mut cold20, mut warm20) = (Vec::new(), Vec::new());
+    for block in 0..4 {
+        let arm = if [0, 3].contains(&block) { "cold" } else { "warm" };
+        let mut css = Vec::new();
+        for _ in 0..20 {
+            css.push(change().await);
+        }
+        let t = Instant::now();
+        for cs in css {
+            one(cs, arm, Stage::Change).await;
+        }
+        if arm == "cold" { cold20.push(t.elapsed()) } else { warm20.push(t.elapsed()) }
+    }
+    // 20 successive landings, each checked at the landing stage (warm ones promoted).
+    let (mut coldl, mut warml) = (Vec::new(), Vec::new());
+    let mut head = cs0;
+    for block in 0..4 {
+        let arm = if [0, 3].contains(&block) { "cold" } else { "warm" };
+        let t = Instant::now();
+        for _ in 0..20 {
+            n += 1;
+            head = land(&code, &repo, &head, json!({ format!("src/m{}/f{n}.txt", n % 10): { "content": format!("landed {n}\n") } })).await;
+            one(head, arm, Stage::Landing).await;
+        }
+        if arm == "cold" { coldl.push(t.elapsed()) } else { warml.push(t.elapsed()) }
+    }
+    c.pool.settled().await;
+    let show = |what: &str, v: &mut Vec<Duration>| {
+        v.sort();
+        println!("{what}: median {:.0} ms, min {:.0} ms, max {:.0} ms, n {}", v[v.len() / 2].as_secs_f64() * 1e3, v[0].as_secs_f64() * 1e3, v[v.len() - 1].as_secs_f64() * 1e3, v.len());
+    };
+    println!("load {}", std::fs::read_to_string("/proc/loadavg").unwrap_or_default().trim());
+    show("first output, cold", &mut cold);
+    show("first output, warm", &mut warm);
+    show("20 checks on changes, cold", &mut cold20);
+    show("20 checks on changes, warm", &mut warm20);
+    show("20 landings checked, cold", &mut coldl);
+    show("20 landings checked, warm (promoting)", &mut warml);
+    let mut s = syncs.lock().unwrap();
+    show("sync, cold (container made, tree copied in)", &mut s.0);
+    show("sync, warm (layer written, volumes and container made)", &mut s.1);
+    println!("{:?}", c.pool.counts());
+}
+
+/// A realistic build: `npm install` of a few packages and a script that needs them, cold
+/// against warm on successive landings (warm ones promoted, so `node_modules` and npm's cache
+/// carry over). `cargo test -p code-preview --test docker measure_a_node_build -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn measure_a_node_build() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let image = "node:22-bookworm-slim";
+    let run = "npm install --no-audit --no-fund --loglevel=error && node index.js";
+    let toml = format!("[checks.cold]\nimage = \"{image}\"\nrun = \"{run}\"\nfresh = true\nmemory = 2048\ntimeout = 600\n[checks.warm]\nimage = \"{image}\"\nrun = \"{run}\"\nmemory = 2048\ntimeout = 600\n");
+    let pkg = r#"{ "name": "m", "version": "1.0.0", "private": true, "dependencies": { "express": "4.21.2", "lodash": "4.17.21", "typescript": "5.7.3" } }"#;
+    let (repo, mut head) = landed(&code, "node", json!({ "roll.toml": { "content": toml }, "package.json": { "content": pkg }, ".gitignore": { "content": "node_modules/\n" }, "index.js": { "content": "require('express'); require('lodash'); console.log('built 0')\n" } })).await;
+    let c = ci();
+    let (mut cold, mut warm) = (Vec::new(), Vec::new());
+    for i in 1..=8 {
+        head = land(&code, &repo, &head, json!({ "index.js": { "content": format!("require('express'); require('lodash'); console.log('built {i}')\n") } })).await;
+        let order = if i % 2 == 0 { ["cold", "warm"] } else { ["warm", "cold"] };
+        for arm in order {
+            let t = Instant::now();
+            let ran = c.runner.run(&repo, None, &Tree { code: &code, repo: &repo.id, cs: head, stage: Stage::Landing, trusted: true }, &code_preview::runner::queued(arm)).await.unwrap();
+            assert_eq!(ran.check.status, CheckStatus::Success, "{:?}", ran.check.summary);
+            println!("{i} {arm}: {:.1} s ({})", t.elapsed().as_secs_f64(), summary(&ran.check).lines().next().unwrap_or_default());
+            if arm == "cold" { cold.push(t.elapsed()) } else { warm.push(t.elapsed()) }
+            c.pool.settled().await;
+        }
+    }
+    // The first warm run builds from nothing, as cold ones do.
+    for (what, v) in [("cold", &mut cold), ("warm, after the first", &mut warm.split_off(1))] {
+        v.sort();
+        println!("{what}: median {:.1} s, min {:.1} s, max {:.1} s, n {}", v[v.len() / 2].as_secs_f64(), v[0].as_secs_f64(), v[v.len() - 1].as_secs_f64(), v.len());
+    }
+    println!("{:?}", c.pool.counts());
 }
