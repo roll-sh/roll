@@ -2742,7 +2742,7 @@ async fn people_connect_github_and_import_their_own_repos() {
     for bad in ["//evil.example/x", "https://evil.example", "/\\evil", "dashboard"] {
         assert_eq!(authorize(bad).await.0, StatusCode::BAD_REQUEST, "{bad}");
     }
-    let (s, cookie, body) = authorize("/dashboard/projects/new?step=2").await;
+    let (s, cookie, body) = authorize("/app/projects/new?step=2").await;
     assert_eq!(s, StatusCode::OK, "{body}");
     let cookie = cookie.unwrap();
     assert!(cookie.starts_with("roll_github_oauth=") && cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax") && cookie.contains("Secure"), "{cookie}");
@@ -2765,16 +2765,16 @@ async fn people_connect_github_and_import_their_own_repos() {
         }
     };
     // Another browser (no cookie, or someone else's) can't finish it, and the state is spent.
-    assert_eq!(callback(state.clone(), "good", Some("roll_github_oauth=someone-elses".into())).await, "https://roll.sh/dashboard/projects/new?step=2&github=error&reason=state");
-    assert_eq!(callback(state, "good", Some(browser.clone())).await, "https://roll.sh/dashboard?github=error&reason=state", "single-use");
+    assert_eq!(callback(state.clone(), "good", Some("roll_github_oauth=someone-elses".into())).await, "https://roll.sh/app/projects/new?step=2&github=error&reason=state");
+    assert_eq!(callback(state, "good", Some(browser.clone())).await, "https://roll.sh/app?github=error&reason=state", "single-use");
     // GitHub refusing the code; then the real thing.
-    let (_, cookie, body) = authorize("/dashboard/projects/new").await;
+    let (_, cookie, body) = authorize("/app/projects/new").await;
     let state = |b: &Value| url::Url::parse(b["url"].as_str().unwrap()).unwrap().query_pairs().find(|(k, _)| k == "state").unwrap().1.to_string();
     let browser = cookie.unwrap().split(';').next().unwrap().to_string();
-    assert_eq!(callback(state(&body), "stale", Some(browser)).await, "https://roll.sh/dashboard/projects/new?github=error&reason=github");
-    let (_, cookie, body) = authorize("/dashboard/projects/new").await;
+    assert_eq!(callback(state(&body), "stale", Some(browser)).await, "https://roll.sh/app/projects/new?github=error&reason=github");
+    let (_, cookie, body) = authorize("/app/projects/new").await;
     let browser = cookie.unwrap().split(';').next().unwrap().to_string();
-    assert_eq!(callback(state(&body), "good", Some(browser)).await, "https://roll.sh/dashboard/projects/new?github=connected");
+    assert_eq!(callback(state(&body), "good", Some(browser)).await, "https://roll.sh/app/projects/new?github=connected");
     let me = a.req("GET", "/v1/code/github/me?owner=ada", None, ada).await.1;
     assert_eq!((&me["connected"], &me["login"], &me["id"], &me["avatar_url"]), (&json!(true), &json!("ada-gh"), &json!(42), &json!("https://avatars.example/42")), "{me}");
     assert!(me["expires_at"].as_i64().unwrap() > chrono::Utc::now().timestamp() + 86_400, "the refresh token's expiry: {me}");
@@ -2825,9 +2825,9 @@ async fn people_connect_github_and_import_their_own_repos() {
 
     // Disconnecting forgets the tokens here and revokes them at GitHub.
     g.mock.refuse_refresh.store(false, Ordering::SeqCst);
-    let (_, cookie, body) = authorize("/dashboard").await;
+    let (_, cookie, body) = authorize("/app").await;
     let browser = cookie.unwrap().split(';').next().unwrap().to_string();
-    assert_eq!(callback(state(&body), "good", Some(browser)).await, "https://roll.sh/dashboard?github=connected");
+    assert_eq!(callback(state(&body), "good", Some(browser)).await, "https://roll.sh/app?github=connected");
     let live = g.mock.user_tokens.lock().iter().next().cloned().unwrap();
     assert_eq!(a.req("DELETE", "/v1/code/github/me?owner=ada", None, ada).await.0, StatusCode::NO_CONTENT);
     assert_eq!(a.req("GET", "/v1/code/github/me?owner=ada", None, ada).await.1, json!({ "connected": false, "enabled": true }));

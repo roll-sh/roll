@@ -629,7 +629,7 @@ fn card(web: &str, a: &roll_access::store::Approval) -> code_control::chatops::a
         let cut: String = args.chars().take(1500).collect();
         detail.push_str(&format!("\n{cut}"));
     }
-    detail.push_str(&format!("\n{}/dashboard/access/approvals?id={}", web.trim_end_matches('/'), a.id));
+    detail.push_str(&format!("\n{}/app/access/approvals?id={}", web.trim_end_matches('/'), a.id));
     let mention = |by: &str| by.strip_prefix("slack:").map_or(by.to_string(), |u| format!("<@{u}>"));
     // roll's policy asks several people: who has, and how many more.
     if a.state == "pending" && !a.gates.is_empty() {

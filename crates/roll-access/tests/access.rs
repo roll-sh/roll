@@ -624,7 +624,7 @@ async fn a_scoped_token_does_only_what_its_rules_say() {
         assert_eq!(s, StatusCode::FORBIDDEN);
         let widen = url::Url::parse(e["widen"].as_str().unwrap_or_else(|| panic!("{e}"))).unwrap();
         let q: std::collections::HashMap<String, String> = widen.query_pairs().into_owned().collect();
-        assert!(widen.path().ends_with(&format!("/dashboard/access/tokens/{id}")), "{widen}");
+        assert!(widen.path().ends_with(&format!("/app/access/tokens/{id}")), "{widen}");
         assert_eq!((q.get("add").map(String::as_str), q.get("id").map(String::as_str)), (Some("postgres:delete"), Some("prj_a")), "{widen}");
         // Its token stays as it was: the link only proposes.
         assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/prj_a", None).await.0, StatusCode::FORBIDDEN);
@@ -5282,7 +5282,7 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     assert_eq!(s, StatusCode::CREATED, "{t}");
     let (s, refused) = d.call(t["token"].as_str().unwrap(), Method::POST, &review, Some(json!({ "verdict": "approve" }))).await;
     assert_eq!((s, refused["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{refused}");
-    assert!(refused["url"].as_str().is_some_and(|u| u.ends_with(&format!("/dashboard/projects/{id}/secrets?env=production&tab=requests"))), "{refused}");
+    assert!(refused["url"].as_str().is_some_and(|u| u.ends_with(&format!("/app/projects/{id}/secrets?env=production&tab=requests"))), "{refused}");
     // Nor through roll's MCP server on her own session: an agent would act through her open session.
     let (cookie, csrf) = ("roll_session=rls_usr_cy".to_string(), roll_auth::csrf_token("rls_usr_cy"));
     let mut req = Request::builder().method(Method::POST).uri(&review).header("content-type", "application/json").header("cookie", &cookie).header("x-roll-csrf", &csrf).body(Body::from(json!({ "verdict": "approve" }).to_string())).unwrap();
@@ -5551,7 +5551,7 @@ async fn risky_approvals_take_a_fresh_factor_bound_to_them() {
     let (s, v) = d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{risky}/approve"), None).await;
     assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("fresh_factor_required")), "{v}");
     let chat = d.access.decide_from_chat(risky.clone(), true, "slack:U1".into(), "chi_a".into()).await.unwrap_err();
-    assert!(chat.contains(&format!("/dashboard/access/approvals?id={risky}")), "{chat}");
+    assert!(chat.contains(&format!("/app/access/approvals?id={risky}")), "{chat}");
     assert_eq!(d.as_user("usr_root", Method::POST, &format!("/v1/access/approvals/{risky}/approve"), None).await.1["code"], "fresh_factor_required");
     // Ben has no second factor: refused, and told to add one.
     assert_eq!(d.as_user("usr_ben", Method::POST, &format!("/v1/access/approvals/{risky}/factor"), None).await.1["code"], "no_second_factor");

@@ -387,9 +387,9 @@ pub async fn callback(code: &Code, q: Callback, headers: &HeaderMap) -> Result<R
         // "Request user authorization during installation" comes back here without roll's state:
         // nothing to keep (it isn't bound to an owner), so on to the dashboard as after an install.
         if q.setup_action.is_some() {
-            return Ok(back(code, "/dashboard/code", "installed", None));
+            return Ok(back(code, "/app/code", "installed", None));
         }
-        return Ok(back(code, "/dashboard", "error", Some("state")));
+        return Ok(back(code, "/app", "error", Some("state")));
     };
     let hash = hash_token(&state);
     let now = crate::db::now();
@@ -404,7 +404,7 @@ pub async fn callback(code: &Code, q: Callback, headers: &HeaderMap) -> Result<R
         c.execute("DELETE FROM github_oauth_states WHERE hash = ?", [&hash])?;
         Ok(s)
     })?;
-    let Some(st) = st else { return Ok(back(code, "/dashboard", "error", Some("state"))) };
+    let Some(st) = st else { return Ok(back(code, "/app", "error", Some("state"))) };
     let browser = cookie_value(headers).map(|v| hash_token(&v));
     if !browser.is_some_and(|b| crate::constant_eq(b.as_bytes(), st.browser.as_bytes())) {
         return Ok(back(code, &st.return_to, "error", Some("state")));

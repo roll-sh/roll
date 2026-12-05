@@ -52,7 +52,7 @@ impl Server {
 fn members_are_invited_listed_changed_and_removed() {
     let s = server();
     let out = s.roll(&["projects", "members", "invite", "bob@example.com", "--role", "developer", "--env", "staging,production", "-p", "shop"]);
-    assert!(out.contains("invited bob@example.com as developer") && out.contains("https://roll.example/dashboard/invites?token=rlv_"), "{out}");
+    assert!(out.contains("invited bob@example.com as developer") && out.contains("https://roll.example/app/invites?token=rlv_"), "{out}");
     let token = out.split("token=").nth(1).unwrap().trim().to_string();
     assert!(s.roll(&["projects", "invites", "list", "-p", "shop"]).contains("bob@example.com"));
     s.ws.accept("usr_bob", &token, None).unwrap();
@@ -66,7 +66,7 @@ fn members_are_invited_listed_changed_and_removed() {
     assert!(s.roll(&["projects", "members", "list", "-p", "shop"]).trim().is_empty());
     let roles = s.roll(&["projects", "roles"]);
     assert!(roles.contains("developer") && roles.contains("where not protected"), "{roles}");
-    assert!(s.roll(&["invites", "accept", "pit_x"]).contains("/dashboard/invites?token=pit_x"));
+    assert!(s.roll(&["invites", "accept", "pit_x"]).contains("/app/invites?token=pit_x"));
 }
 
 /// docs/members-v1-1.md, "Dashboard and CLI": a project's elevation policy is shown and changed
@@ -79,6 +79,6 @@ fn an_elevation_policy_is_set_and_a_request_opens_the_dashboard() {
     let set = s.roll(&["projects", "elevation-policy", "-p", "shop", "--enable", "--approvals", "1", "--approver", "role:owner", "--max", "4h"]);
     assert!(set.contains("elevation: on") && set.contains("approvers: role:owner") && set.contains("longest:   4h"), "{set}");
     let asked = s.roll(&["access", "request", "-p", "shop", "--role", "admin", "--env", "production", "--for", "1h", "--reason", "rotate the key"]);
-    assert!(asked.contains("/dashboard/projects/prj_") && asked.contains("elevate=admin") && asked.contains("env=production") && asked.contains("reason=rotate+the+key"), "{asked}");
+    assert!(asked.contains("/app/projects/prj_") && asked.contains("elevate=admin") && asked.contains("env=production") && asked.contains("reason=rotate+the+key"), "{asked}");
     assert!(asked.contains("your other tokens don't"), "{asked}");
 }

@@ -1353,7 +1353,7 @@ impl Accounts {
         let hash = twofactor::hash_code(&code)?;
         let token = link.map(|_| zeroize::Zeroizing::new(new_token("rll")));
         let (browser, return_to) = link.unwrap_or_default();
-        let return_to = return_to.map(|r| oauth::safe_return(Some(r), "/dashboard"));
+        let return_to = return_to.map(|r| oauth::safe_return(Some(r), "/app"));
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             // Codes that expired go with each new one.
@@ -1445,7 +1445,7 @@ impl Accounts {
             return Err(bad());
         }
         let (user, made) = self.proved_address(&email, user, invite)?;
-        Ok(LinkOpened::SignedIn { user, made, return_to: return_to.unwrap_or_else(|| "/dashboard".into()) })
+        Ok(LinkOpened::SignedIn { user, made, return_to: return_to.unwrap_or_else(|| "/app".into()) })
     }
 
     /// `email` just proved itself (its code or link came back): the account it signs in, made now

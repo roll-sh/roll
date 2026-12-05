@@ -651,7 +651,7 @@ impl Workspace {
             Ok(c.query_row("SELECT name FROM projects WHERE id = ?", [project], |r| r.get::<_, String>(0))?)
         })?;
         self.run_events();
-        let url = format!("{}/dashboard/invites?token={token}", self.web_url.get().map_or("", String::as_str));
+        let url = format!("{}/app/invites?token={token}", self.web_url.get().map_or("", String::as_str));
         if let Some(p) = self.people.get() {
             let text = format!("You're invited to the project {name} on roll as a {}. Sign in and accept it within 7 days:\n\n{url}\n", role.as_str());
             p.mail(&email, &format!("You're invited to {name} on roll"), &text);

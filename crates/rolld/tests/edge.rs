@@ -100,7 +100,7 @@ async fn edge_routes_by_host_and_sni_and_drains_on_sigterm() {
     assert_eq!(s, 200, "{body}");
     assert_eq!(https(https_port, &roots, "tasks.r1.roll.localhost", "/v1/redis").await.0, 404, "tasks has no Redis API");
     assert_eq!(https(https_port, &roots, "tasks.r1.roll.localhost", "/v1/tasks/queues").await.0, 200);
-    assert_eq!(https(https_port, &roots, "roll.localhost", "/dashboard").await.1, "dashboard");
+    assert_eq!(https(https_port, &roots, "roll.localhost", "/app").await.1, "dashboard");
     let (s, body) = https(https_port, &roots, "roll.localhost", "/acme/app.git/info/refs?service=git-upload-pack").await;
     assert!(s == 404 && body != "dashboard", "git paths go to code: {s} {body}");
 
