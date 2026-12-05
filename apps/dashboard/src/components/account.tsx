@@ -10,6 +10,7 @@ import { SsoSection } from "./account-sso";
 import { AppShell } from "./app-shell";
 import { LoadFailed } from "./loading";
 import { Connecting, EmptyPanel } from "./ui";
+import { copyPlain } from "@/lib/clipboard";
 
 const card = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
 const btn = "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
@@ -324,7 +325,7 @@ function Codes({ codes }: { codes: string[] }) {
           <span key={c}>{c}</span>
         ))}
       </div>
-      <button onClick={() => navigator.clipboard.writeText(codes.join("\n")).then(() => setCopied(true))} className={`${btn} mt-3`}>
+      <button onClick={() => void copyPlain(codes.join("\n")).then(() => setCopied(true), () => {})} className={`${btn} mt-3`}>
         {copied ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />} Copy all
       </button>
     </div>
@@ -623,7 +624,7 @@ function SshKeys() {
             </p>
             <div className="flex items-start gap-2 rounded-lg border border-line-2 bg-canvas px-2.5 py-2">
               <code className="min-w-0 flex-1 break-all font-mono text-[11.5px]">{challenge.command}</code>
-              <button type="button" onClick={() => navigator.clipboard.writeText(challenge.command).then(() => setCopied(true))} className="p-0.5 text-subtle hover:text-fg" title="Copy" aria-label="Copy the command">
+              <button type="button" onClick={() => void copyPlain(challenge.command).then(() => setCopied(true), () => {})} className="p-0.5 text-subtle hover:text-fg" title="Copy" aria-label="Copy the command">
                 {copied ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
               </button>
             </div>
