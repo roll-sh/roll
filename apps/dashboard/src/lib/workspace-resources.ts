@@ -10,6 +10,7 @@ import { upstreamsApi } from "./mcp-upstreams";
 import type { Service, TrafficEdge } from "./apps-api";
 import { deployStatus, hostOf, instanceStateLabel, instanceTone, mainEnvironment, PRODUCTION, servicesApi, sourceLabel } from "./apps-services";
 import { codeApi, type Repo } from "./code-api";
+import { hostName } from "./hosts";
 import type { NosqlDb } from "./nosql-api";
 import { DIALECT_LABEL, nosqlDatabasesApi } from "./nosql-databases";
 import type { RedisDb } from "./redis-api";
@@ -264,7 +265,7 @@ export function repo(r: Repo): ResourceView {
     sub: r.full_name,
     state: importing ? "starting" : "online",
     stateLabel: importing ? "Importing" : r.default_branch,
-    meta: r.source === "github" ? "GitHub" : r.visibility,
+    meta: r.source === "native" ? r.visibility : hostName(r.source),
     // An import's progress, while it runs (open changes are one of the card's figures).
     attached: importing ? `${formatCount(r.import!.commits)}${r.import!.total ? ` of ${formatCount(r.import!.total)}` : ""} commits` : undefined,
     stats: [
@@ -277,7 +278,7 @@ export function repo(r: Repo): ResourceView {
     href: `/dashboard/code/${r.full_name}`,
     facts: [
       ["default branch", r.default_branch],
-      ["source", r.source === "github" ? "GitHub, mirrored" : "roll"],
+      ["source", r.source === "native" ? "roll" : `${hostName(r.source)}, mirrored`],
       ["visibility", r.visibility],
       ["changes", changes],
       ["work items", `${r.stats.open_work} open`],

@@ -547,6 +547,7 @@ pub fn routes(gateway: Arc<Gateway>) -> Router {
         .route("/v1/mcp/upstreams/{id}/resources/{resource}/read", post(read_resource))
         .route("/v1/mcp/upstreams/{id}/prompts/{prompt}/curation", put(curate_prompt))
         .route("/v1/mcp/upstreams/{id}/resources/{resource}/curation", put(curate_resource))
+        .route("/v1/mcp/projects/{project}/services", get(service::project_services))
         .merge(connect::routes())
         .merge(registry::routes())
         .with_state(gateway)

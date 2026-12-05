@@ -1626,16 +1626,18 @@ impl Brancher for Search {
     /// written meanwhile and stays as it was); `pending` (recorded: the branch's next load, as the
     /// services start, applies it, so it's never sent again). A 400, or a 404 for a copy that's
     /// gone, is final too; anything else recorded nothing and is tried again.
-    async fn restore(&self, _parent: &str, branch: &str, _kept: Option<&str>, point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<PutBack>> {
+    async fn restore(&self, _parent: &str, branch: &str, kept: Option<&str>, point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<PutBack>> {
+        // The same branch with the same credentials: what the preview keeps of them stays.
+        let same = || Branched { r#ref: branch.to_string(), kept: kept.map(String::from) };
         let e = match self.0.post(&format!("/v1/search/clusters/{}/reset", seg(branch)), json!({ "from": point })).await {
-            Ok(v) if v["reset"] == "applied" => return Ok(Some(PutBack::Done(Branched::plain(branch)))),
+            Ok(v) if v["reset"] == "applied" => return Ok(Some(PutBack::Done(same()))),
             Ok(v) => anyhow::bail!("roll search answered the reset with {}", v["reset"]),
             Err(e) => e,
         };
         let Some(r) = e.downcast_ref::<super::Refused>() else { return Err(e) };
         Ok(Some(match (r.status.as_u16(), r.reset.as_deref()) {
             (409, Some("dropped")) => PutBack::Not("the branch was written to meanwhile, and it stays as it was".into()),
-            (503, Some("pending")) => PutBack::Later(Branched::plain(branch)),
+            (503, Some("pending")) => PutBack::Later(same()),
             (400, _) => PutBack::Not(r.error.clone()),
             (404, _) => match self.0.get(&format!("/v1/search/clusters/{}", seg(point))).await {
                 Err(gone) if is_404(&gone) => PutBack::Not("its copy is gone".into()),
@@ -2103,7 +2105,7 @@ mod tests {
         assert_eq!(status(doc(reqwest::Method::PUT, "later").json(&json!({ "n": 2 }))).await, 201);
 
         let back = search.restore("shop", &b.r#ref, b.kept.as_deref(), &point.r#ref, "pv-points", roll_previews::Mode::Branch).await.unwrap();
-        assert!(matches!(back, Some(PutBack::Done(ref d)) if d.r#ref == b.r#ref), "{back:?}");
+        assert!(matches!(back, Some(PutBack::Done(ref d)) if d.r#ref == b.r#ref && d.kept == b.kept), "in place, its credentials kept: {back:?}");
         assert_eq!(status(doc(reqwest::Method::GET, "later")).await, 404, "written after the point: gone");
         assert_eq!(status(doc(reqwest::Method::GET, "seeded")).await, 200, "the point's document, read with the services' key");
 

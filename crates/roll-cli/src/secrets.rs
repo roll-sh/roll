@@ -1255,9 +1255,18 @@ pub enum Envs {
         /// Only this folder (a change policy of its own; the rest of the environment as before).
         #[arg(long)]
         folder: Option<String>,
-        /// Who may approve (repeatable; default anyone who may, other than the author).
+        /// Who may approve (repeatable; default anyone who may, other than the author). `role:admin`
+        /// is admins and owners: a role or higher.
         #[arg(long = "approver")]
         approvers: Vec<String>,
+        /// How long an approval counts, in days (1–30; 7 by default): an older one doesn't when the
+        /// request is applied. Kept as it is when not given.
+        #[arg(long = "approval-ttl-days")]
+        approval_ttl_days: Option<i64>,
+        /// Who alone may apply without approval (repeatable: usr_…, group:<id>, role:owner; the
+        /// whole environment only). Not given: kept as it is (by default, its admins).
+        #[arg(long = "bypasser", conflicts_with = "folder")]
+        bypassers: Vec<String>,
     },
     Unprotect {
         slug: String,
@@ -1295,6 +1304,8 @@ pub enum Requests {
         reason: Option<String>,
     },
     Close { id: String },
+    /// Ask the reviewers again after a reject (its author, or an admin): the rejects are dropped.
+    Reopen { id: String },
 }
 
 #[derive(Subcommand)]
@@ -3700,6 +3711,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 Requests::Reject { id, comment } => (format!("{id}/review"), json!({ "verdict": "reject", "comment": comment })),
                 Requests::Apply { id, bypass, reason } => (format!("{id}/apply"), json!({ "bypass": bypass, "reason": reason })),
                 Requests::Close { id } => (format!("{id}/close"), json!({})),
+                Requests::Reopen { id } => (format!("{id}/reopen"), json!({})),
             };
             let v = c.call(Method::POST, &format!("{env}/requests/{}", path.split('/').map(enc).collect::<Vec<_>>().join("/")), Some(body)).await?;
             if json_out {
@@ -5439,15 +5451,24 @@ async fn envs(c: &Client<'_>, e: Envs, json_out: bool) -> anyhow::Result<()> {
             return Ok(());
         }
         Envs::Order { slugs } => c.call(Method::PUT, &format!("{base}/environments/order"), Some(json!({ "order": slugs }))).await?,
-        Envs::Protect { slug, approvals, folder: Some(folder), approvers } => {
-            let p = c.call(Method::PUT, &format!("{}/folder-policies?path={}", c.env(&slug), enc(&folder)), Some(json!({ "approvals": approvals, "approvers": approvers }))).await?;
+        Envs::Protect { slug, approvals, folder: Some(folder), approvers, approval_ttl_days, .. } => {
+            let p = c.call(Method::PUT, &format!("{}/folder-policies?path={}", c.env(&slug), enc(&folder)), Some(json!({ "approvals": approvals, "approvers": approvers, "approval_ttl_days": approval_ttl_days }))).await?;
             if !json_out {
                 println!("Changes to {} in {slug} need {} approval{}", s(&p["path"]), p["approvals"], if p["approvals"] == 1 { "" } else { "s" });
                 return Ok(());
             }
             p
         }
-        Envs::Protect { slug, approvals, folder: None, approvers } => c.call(Method::PUT, &format!("{}/policy", c.env(&slug)), Some(json!({ "protected": true, "approvals": approvals, "approvers": approvers }))).await?,
+        Envs::Protect { slug, approvals, folder: None, approvers, approval_ttl_days, bypassers } => {
+            let mut body = json!({ "protected": true, "approvals": approvals, "approvers": approvers });
+            if let Some(d) = approval_ttl_days {
+                body["approval_ttl_days"] = json!(d);
+            }
+            if !bypassers.is_empty() {
+                body["bypass"] = json!(bypassers);
+            }
+            c.call(Method::PUT, &format!("{}/policy", c.env(&slug)), Some(body)).await?
+        }
         Envs::Unprotect { slug, folder: Some(folder) } => {
             c.call(Method::DELETE, &format!("{}/folder-policies?path={}", c.env(&slug), enc(&folder)), None).await?;
             if !json_out {

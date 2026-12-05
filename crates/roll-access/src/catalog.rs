@@ -1439,6 +1439,9 @@ static ROWS: &[Row] = &[
     // rule on every upstream, as before; the route homes and places it itself.
     row("GET", "/v1/mcp/upstreams", "mcp", R, list_of(crate::upstreams::KIND, "id")).filters_index(),
     row("POST", "/v1/mcp/upstreams", "mcp", ADMIN, Tgt::Create { project: None, place: None, id_field: "id" }).project_in_body("project"),
+    // The web services an upstream may be registered on in a project: decided as registering one
+    // there is (a create in the project), never a read of apps' own list.
+    row("GET", "/v1/mcp/projects/{project}/services", "mcp", ADMIN, Tgt::Create { project: Some("project"), place: None, id_field: "id" }),
     row("GET", "/v1/mcp/upstreams/{id}", "mcp", R, one(&["id"], crate::upstreams::KIND)),
     // Its limits (how many calls a minute roll lets through to it): the operator's, like a review.
     row("PATCH", "/v1/mcp/upstreams/{id}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
