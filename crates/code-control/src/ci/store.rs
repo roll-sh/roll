@@ -112,6 +112,15 @@ impl Db {
         Ok(())
     }
 
+    /// Drop a repo's passes of checks not in `declared` (the default branch's).
+    pub(crate) fn prune_undeclared_passes(&self, repo: &str, declared: &[String]) -> Result<()> {
+        let names: Vec<String> = self.sql().query("SELECT DISTINCT check_name FROM ci_results WHERE repo_id = ?", [repo], |r| r.get(0))?;
+        for n in names.iter().filter(|n| !declared.contains(n)) {
+            self.sql().execute("DELETE FROM ci_results WHERE repo_id = ? AND check_name = ?", params![repo, n])?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn ci_stats(&self, repo: &str) -> Result<BTreeMap<String, Stats>> {
         let rows: Vec<(String, String)> = self.sql().query("SELECT check_name, stats FROM ci_history WHERE repo_id = ?", [repo], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.into_iter().map(|(n, s)| (n, serde_json::from_str(&s).unwrap_or_default())).collect())

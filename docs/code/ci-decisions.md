@@ -7,7 +7,8 @@ recorded on the check:
 | --- | --- | --- |
 | `run` | the run's own | Something the check reads changed, or nothing settled it. |
 | `skipped` | `skipped` | Nothing under its `paths` changed. The only skip that counts as passed. |
-| `blocked` | `skipped` | On a change's head, a check it `needs` didn't pass, so it didn't run. Never counts as passed. |
+| `blocked` | `skipped` | On a change's head, a check it `needs` didn't pass, so it didn't run. Never counts as passed (on GitHub it's `cancelled`). |
+| `removed` | `skipped` | In a merge queue batch, a trusted change in that batch removed the check from `roll.toml`. |
 | `reused` | `success` | A pass on the same inputs stands for it. |
 | `tested_tree` | `success` | This exact tree already passed it: the merge queue's batch, or a change's head. |
 | `deferred` | `skipped` | History says it won't fail here, and a later stage runs it before (or right after) the tree lands. |
@@ -48,9 +49,12 @@ reuse_hours = 24     # how long a pass may stand for another run (1-168)
   runs only when one of them changed. With no `paths`, the check always runs. A pattern without a
   `/` matches at any depth: `Cargo.lock` means every `Cargo.lock`, and `/Cargo.lock` means only the
   root one. `.` and `..` segments are refused (they name nothing a tree holds). A pattern whose fixed
-  part isn't in the tree under test (a typo like `scr/**`, or the wrong case) can never match, so
-  its check counts as affected and runs, and its reason names the pattern. `GET …/ci` lists such
-  patterns under `problems`.
+  part isn't in the tree under test can never match: a typo like `scr/**`, the wrong case, or a
+  file with the pattern going on below it (`README.md/**`). Its check counts as affected and runs,
+  and its reason names the pattern, or says "its directory was removed by this change" when the
+  base still had it. A typo after a wildcard (`crates/*/srcc/**`) can't be told apart from a
+  pattern for files still to come, so roll doesn't guess when deciding. Instead, `GET …/ci` lists
+  under `problems` every pattern that matches no file on the default branch's head.
 - `needs`: checks that run first. On a change's head, if one of them doesn't pass, this check
   doesn't run (`blocked`), and that never counts as passed. Where a landing is decided (the merge
   queue, the default branch), `needs` only orders the checks: the dependent check still runs. A red
@@ -73,8 +77,9 @@ A check whose `paths` match nothing that changed is skipped. Its reason names th
 the base, for example "skipped: nothing under crates/**, /Cargo.lock changed since its merge base
 cs_4f1a…". What changed depends on the stage:
 
-- **A change**: the paths it changes since its merge base with the default branch, the same paths
-  reviews read (`Code::change_paths`).
+- **A change**: the paths it changes since its merge base with the default branch. With no merge
+  base within reach (5,000 first-parent commits), the changed set can't be known in full, and every
+  check is affected.
 - **The merge queue's batch**: the paths between the head the batch is built on and its tip. These
   are the union of every member's changes.
 - **The default branch**: everything since the last head where this check passed. roll stores that
@@ -128,6 +133,30 @@ that hadn't finished. If it timed out before any check was planned, it fails wit
 check. On the default branch, anything that didn't pass, including a cancelled run, counts against
 it.
 
+The merge queue excuses a check that also fails on the batch's base, so that a red default branch
+doesn't eject everyone. Only a check that actually ran counts here: roll decided to run it, and it
+passed or failed. That excuse has strict limits:
+
+- The tip's failure must have run, and so must the base's.
+- A synthetic result never excuses and is never excused: a timeout, a plan or `roll.toml` failure,
+  or "required but not declared".
+- A base run that didn't finish excuses nothing, and it isn't kept as a baseline.
+
+## What a batch must pass
+
+The checks a batch must pass come from the default branch: `[queue] checks`, or else every check
+that the default branch's `roll.toml` declares. They never come from the batch's tip. A batch whose
+tip lacks a required check fails it, even when the tip deleted `roll.toml` or dropped the table.
+
+There is one legitimate case: a change that really removes a check must still be able to land. The
+batch may lack a check when all three of these hold:
+
+- A trusted change in that batch removed it: the tip's `roll.toml` at that change against the one
+  before it.
+- No change in the batch owes the check because it deferred it from its own head to the queue.
+- The batch shows it, while it tests, as `removed` with "removed by change #N". A fork's change
+  can't remove a check this way.
+
 ## Reusing a result
 
 A pass is stored under the identity of the check's inputs, and any later run with the same
@@ -152,7 +181,8 @@ its `paths`, the network, or a moving image tag (`rust:1`) can pass on inputs th
 Three things limit this:
 
 - Passes expire after `[ci] reuse_hours` (default 24). Each check keeps its newest 256 passes of
-  each class; older ones are pruned in the background, away from the run's path.
+  each class; older ones, and the passes of checks the default branch no longer declares, are
+  pruned in the background, away from the run's path.
 - Only passes are reused. Failures always run again.
 - `reuse = false` opts a check out of reuse entirely. That includes the tested-tree rule, so the
   check runs after landing too.
@@ -163,7 +193,8 @@ Trust has limits as well:
   with no fork's change in it (its bisects and baselines included), or the default branch.
 - A landing (the queue, the default branch) reads only landing passes, as above.
 - An untrusted head (a fork's pull request, approved to run) neither reads nor writes passes or
-  history.
+  history of any kind. It also gets no flaky retry, so its failures can't stop the retries of trusted
+  runs.
 - Passes never leave their repo.
 - A pass that needed a flaky retry isn't stored.
 
@@ -284,7 +315,8 @@ people, and it never decides what runs or lands.
   webhooks. A settled check's `summary` is its reason.
 - **On GitHub**: the check run's title says what was decided ("test: skipped", "test: this tree
   already passed", "test: deferred to the merge queue"). A check that ran has its reason in the
-  output's text.
+  output's text. A `blocked` check is reported as `cancelled`, because GitHub counts `skipped` as
+  passing.
 - **Counters**: `GET /v1/code/repos/{owner}/{repo}/ci` counts runs per repo since counting began:
   `ran`, and the runs avoided by each decision (`skipped`, `reused`, `tested_tree`, `deferred`),
   plus `retried`. `saved_ms` adds up each avoided run's average run time, so the saving is a

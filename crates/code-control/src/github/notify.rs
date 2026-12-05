@@ -192,6 +192,8 @@ pub(super) async fn check_run(code: &Code, hub: &Hub, c: &Change, check: &Check)
         CheckStatus::Success => (GhStatus::Completed, Some(CheckConclusion::Success)),
         CheckStatus::Failure => (GhStatus::Completed, Some(CheckConclusion::Failure)),
         CheckStatus::Cancelled => (GhStatus::Completed, Some(CheckConclusion::Cancelled)),
+        // GitHub counts `skipped` as passing: a check blocked by a failed need didn't pass.
+        CheckStatus::Skipped if check.decision.as_ref().is_some_and(|d| d.kind == DecisionKind::Blocked) => (GhStatus::Completed, Some(CheckConclusion::Cancelled)),
         CheckStatus::Skipped => (GhStatus::Completed, Some(CheckConclusion::Skipped)),
     };
     let ts = |t: Option<i64>| t.and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
@@ -206,6 +208,7 @@ pub(super) async fn check_run(code: &Code, hub: &Hub, c: &Change, check: &Check)
             DecisionKind::Reused => format!("{}: reused a pass on the same inputs", check.name),
             DecisionKind::TestedTree => format!("{}: this tree already passed", check.name),
             DecisionKind::Deferred => format!("{}: deferred to {}", check.name, if d.stage.as_deref() == Some("queue") { "the merge queue" } else { "the post-merge run" }),
+            DecisionKind::Removed => format!("{}: removed from roll.toml", check.name),
         },
         None => check.name.clone(),
     };

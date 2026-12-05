@@ -933,7 +933,12 @@ async fn queue(State(code): S, caller: Caller, Path((owner, repo)): Path<(String
 async fn ci(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
     let settings = code.settings(&r).await;
-    Ok(Json(code.ci_view(&r, &settings)?))
+    let mut view = code.ci_view(&r, &settings)?;
+    let unmatched = code.ci_unmatched(&r, &settings).await?;
+    if let Some(p) = view["problems"].as_array_mut() {
+        p.extend(unmatched.into_iter().map(Value::String));
+    }
+    Ok(Json(view))
 }
 
 /// `paths` rules a model suggests for the default branch's checks, as a `roll.toml` to open as a

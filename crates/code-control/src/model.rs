@@ -280,9 +280,16 @@ impl Check {
     pub fn satisfied(&self) -> bool {
         match self.status {
             CheckStatus::Success => true,
-            CheckStatus::Skipped => self.decision.as_ref().is_none_or(|d| d.kind == DecisionKind::Skipped),
+            CheckStatus::Skipped => self.decision.as_ref().is_none_or(|d| matches!(d.kind, DecisionKind::Skipped | DecisionKind::Removed)),
             _ => false,
         }
+    }
+
+    /// Whether it actually ran to an end (roll CI decided to run it, and it passed or failed):
+    /// not a timeout, a plan's or `roll.toml`'s failure, or "required but not declared", which
+    /// say nothing of the check itself.
+    pub fn ran(&self) -> bool {
+        matches!(self.status, CheckStatus::Success | CheckStatus::Failure) && self.decision.as_ref().is_some_and(|d| d.kind == DecisionKind::Run)
     }
 }
 
@@ -321,6 +328,9 @@ pub enum DecisionKind {
     /// Left to a later stage that runs before (the merge queue) or right after (post-merge,
     /// with auto-revert) the tree lands.
     Deferred,
+    /// The merge queue's batch no longer declares it, because a trusted change in that batch
+    /// removed it from `roll.toml` (and no change in it owes the check as a deferral).
+    Removed,
 }
 
 impl DecisionKind {
@@ -332,6 +342,7 @@ impl DecisionKind {
             DecisionKind::Reused => "reused",
             DecisionKind::TestedTree => "tested_tree",
             DecisionKind::Deferred => "deferred",
+            DecisionKind::Removed => "removed",
         }
     }
 }

@@ -402,7 +402,7 @@ export interface CiSuggestion {
   note: string;
 }
 
-export type DecisionKind = "run" | "skipped" | "blocked" | "reused" | "tested_tree" | "deferred";
+export type DecisionKind = "run" | "skipped" | "blocked" | "reused" | "tested_tree" | "deferred" | "removed";
 
 export interface CheckDecision {
   kind: DecisionKind;
@@ -447,7 +447,7 @@ export interface CiView {
   };
   /** roll.toml on the default branch couldn't be read; defaults apply. */
   error: string | null;
-  /** `paths` patterns whose fixed part isn't on the default branch: their checks always run. */
+  /** `paths` patterns that name nothing on the default branch (their checks always run) or match no file there. */
   problems: string[];
 }
 

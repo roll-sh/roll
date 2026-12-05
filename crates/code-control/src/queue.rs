@@ -27,7 +27,7 @@ use code_store::{ChangesetId, Conflict, Expect, LandError};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -82,21 +82,26 @@ pub struct Queues {
 #[derive(Clone, Debug, Default)]
 pub struct TestResult {
     pub checks: Vec<Check>,
+    /// It didn't finish (the queue's timeout ran out): it fails, and it excuses nothing.
+    pub incomplete: bool,
 }
 
 /// How a tree is tested, for roll CI's decisions ([`crate::ci`]): its stage, the head a batch is
 /// built on (its paths are every member's), and whether all of its code is trusted.
 #[derive(Clone, Copy, Debug)]
-pub struct Under {
+pub struct Under<'a> {
     pub stage: Stage,
     pub base: Option<ChangesetId>,
     pub trusted: bool,
+    /// Checks of the default branch's that this tree may lack because a change in it removed
+    /// them, with why ("removed by change #12"); any other required check it lacks fails.
+    pub removed: Option<&'a BTreeMap<String, String>>,
 }
 
-impl Under {
+impl Under<'static> {
     /// A head of the default branch (a batch's base, bisecting a broken main).
-    pub fn main() -> Under {
-        Under { stage: Stage::Main, base: None, trusted: true }
+    pub fn main() -> Under<'static> {
+        Under { stage: Stage::Main, base: None, trusted: true, removed: None }
     }
 }
 
@@ -793,7 +798,9 @@ impl Code {
         // A tree holding a fork's change (approved to run) is tested alone, sharing nothing, and
         // neither reads nor keeps passes or history; a bisect's prefix without it is the repo's own.
         let trusted = |upto: usize| members[..upto].iter().all(|m| m.change.trusted && !m.change.outside);
-        let under = Under { stage: Stage::Queue, base: head, trusted: trusted(members.len()) };
+        // Checks the default branch requires that this batch removes from roll.toml itself.
+        let removed = self.removed_by(&r, head, &members).await?;
+        let under = Under { stage: Stage::Queue, base: head, trusted: trusted(members.len()), removed: Some(&removed) };
         let result = self.test_at(&r, &settings, &tip, None, Some(w), under).await?;
         if self.restart_if_dirty(&r, &members, w)? {
             return Ok(true);
@@ -826,7 +833,8 @@ impl Code {
                 v.tip = Some(cs_id(&members[mid - 1].tip));
             }
             self.emit_queue(&r);
-            let result = self.test_at(&r, &settings, &members[mid - 1].tip, None, Some(w), Under { trusted: trusted(mid), ..under }).await?;
+            let removed = self.removed_by(&r, head, &members[..mid]).await?;
+            let result = self.test_at(&r, &settings, &members[mid - 1].tip, None, Some(w), Under { trusted: trusted(mid), removed: Some(&removed), ..under }).await?;
             if self.restart_if_dirty(&r, &members, w)? {
                 return Ok(true);
             }
@@ -983,10 +991,14 @@ impl Code {
         under: Under,
     ) -> anyhow::Result<TestResult> {
         let Some(runner) = self.runner.read().clone() else { return Ok(TestResult::default()) };
-        let required: Option<BTreeSet<String>> = match only {
+        // What runs: `only`, `[queue] checks`, or every check the tree declares. What must pass:
+        // the same, but from the default branch: without `[queue] checks`, every check it
+        // declares (a batch can't drop a check it's held to by leaving it out of its roll.toml).
+        let run_only: Option<BTreeSet<String>> = match only {
             Some(only) => Some(only.clone()),
             None => settings.queue.checks.as_ref().map(|c| c.iter().cloned().collect()),
         };
+        let required: BTreeSet<String> = run_only.clone().unwrap_or_else(|| settings.batch_checks().into_iter().collect());
         let set_view = |checks: &[Check]| {
             if let Some(w) = progress
                 && let Some(v) = w.view.lock().as_mut()
@@ -1003,8 +1015,6 @@ impl Code {
             }
             set_view(&all);
         };
-        let job = Job { repo: r, settings, stage: under.stage, cs: *cs, trusted: under.trusted, change: None, base: under.base, only: required.as_ref() };
-        let timeout = Duration::from_secs(settings.queue.timeout_s);
         let ran_out = format!("the merge queue's timeout ({}s) ran out", settings.queue.timeout_s);
         let failure = |name: String, summary: String| Check {
             name,
@@ -1017,12 +1027,38 @@ impl Code {
             decision: None,
             diagnosis: None,
         };
+        // A required check this tree no longer declares: removed by a change in it (said so),
+        // or a failure of the batch. Shown before anything runs.
+        let declared: Option<BTreeSet<String>> = match self.roll_toml_at(&r.id, cs).await? {
+            crate::ci::RollTomlAt::None => Some(BTreeSet::new()),
+            crate::ci::RollTomlAt::Text(t) => t.parse::<toml::Table>().ok().map(|t| t.get("checks").and_then(|c| c.as_table()).map(|c| c.keys().cloned().collect()).unwrap_or_default()),
+            crate::ci::RollTomlAt::Unreadable => None,
+        };
+        let mut absent: Vec<Check> = Vec::new();
+        if let Some(declared) = &declared {
+            for name in required.iter().filter(|n| !declared.contains(*n)) {
+                let k = match under.removed.and_then(|m| m.get(name)) {
+                    Some(why) => {
+                        let d = crate::model::Decision { kind: crate::model::DecisionKind::Removed, reason: why.clone(), from: None, stage: None, retried: false };
+                        Check { name: name.clone(), status: CheckStatus::Skipped, source: "runner".into(), url: None, summary: Some(why.clone()), started_at: None, finished_at: Some(now()), decision: Some(d), diagnosis: None }
+                    }
+                    None => failure(name.clone(), format!("required by the merge queue (the default branch declares it), but this tree's {FILE} doesn't")),
+                };
+                report(&k);
+                absent.push(k);
+            }
+        }
+        let job = Job { repo: r, settings, stage: under.stage, cs: *cs, trusted: under.trusted, change: None, base: under.base, only: run_only.as_ref() };
+        let timeout = Duration::from_secs(settings.queue.timeout_s);
+        let mut incomplete = false;
         let mut checks = match tokio::time::timeout(timeout, self.ci_check(&job, &*runner, &|| true, &report)).await {
             Ok(checks) => checks?,
             // An empty or partial result is never a pass: what didn't finish fails, and so does
             // a timeout that came before any check was even planned.
             Err(_) => {
+                incomplete = true;
                 let mut all = running.lock().clone();
+                all.retain(|k| !absent.iter().any(|a| a.name == k.name));
                 for k in all.iter_mut().filter(|k| !k.status.finished()) {
                     k.status = CheckStatus::Failure;
                     k.summary = Some(ran_out.clone());
@@ -1034,14 +1070,13 @@ impl Code {
                 all
             }
         };
-        if let Some(required) = &required {
-            let missing: Vec<String> = required.iter().filter(|n| !checks.iter().any(|k| &k.name == *n)).cloned().collect();
-            for name in missing {
-                checks.push(failure(name, format!("required by the merge queue, but {FILE} doesn't declare it")));
-            }
+        checks.extend(absent);
+        let missing: Vec<String> = required.iter().filter(|n| !checks.iter().any(|k| &k.name == *n)).cloned().collect();
+        for name in missing {
+            checks.push(failure(name, format!("required by the merge queue, but {FILE} doesn't declare it")));
         }
         set_view(&checks);
-        Ok(TestResult { checks })
+        Ok(TestResult { checks, incomplete })
     }
 
     /// Checks that fail in `result` but pass on `base` (the head a batch is built on): only
@@ -1054,7 +1089,8 @@ impl Code {
         result: &TestResult,
     ) -> anyhow::Result<BTreeSet<String>> {
         let failed = result.failed();
-        if failed.is_empty() {
+        // A tip that didn't finish is excused nothing.
+        if failed.is_empty() || result.incomplete {
             return Ok(failed);
         }
         let Some(base) = base else { return Ok(failed) };
@@ -1062,18 +1098,63 @@ impl Code {
             return Ok(failed);
         }
         let key = (r.id.clone(), *base);
+        // What the base actually ran and failed. A base run that didn't finish excuses nothing
+        // and isn't kept; a synthetic failure there (a timeout, a check it doesn't declare, a
+        // plan that failed) says nothing of the check.
         let base_failed = match self.baselines.get(&key) {
             Some(b) => b,
             None => {
-                let b = Arc::new(self.test_at(r, settings, base, Some(&failed), None, Under::main()).await?.failed());
-                if b.is_empty() {
+                let b = self.test_at(r, settings, base, Some(&failed), None, Under::main()).await?;
+                let excuses: BTreeSet<String> = if b.incomplete { BTreeSet::new() } else { b.checks.iter().filter(|k| k.status == CheckStatus::Failure && k.ran()).map(|k| k.name.clone()).collect() };
+                if !b.incomplete && b.failed().is_empty() {
                     self.db.set_last_green(&r.id, &cs_id(base))?;
                 }
-                self.baselines.put(key, b.clone());
-                b
+                let excuses = Arc::new(excuses);
+                if !b.incomplete {
+                    self.baselines.put(key, excuses.clone());
+                }
+                excuses
             }
         };
-        Ok(failed.difference(&base_failed).cloned().collect())
+        // Only a failure that actually ran is excused, by the same check failing on the base.
+        Ok(failed.into_iter().filter(|n| !(base_failed.contains(n) && result.checks.iter().any(|k| &k.name == n && k.status == CheckStatus::Failure && k.ran()))).collect())
+    }
+
+    /// The checks the default branch requires that `members` (a batch, or a prefix of one, in
+    /// landing order) remove from `roll.toml` themselves, each with the change that did: the tip
+    /// may lack those. A removal counts only by a trusted change, and never for a check one of
+    /// the members owes (deferred from its own head to the queue).
+    async fn removed_by(&self, r: &RepoRow, base: Option<ChangesetId>, members: &[Member]) -> anyhow::Result<BTreeMap<String, String>> {
+        async fn declared(code: &Code, repo: &str, cs: &ChangesetId) -> anyhow::Result<Option<BTreeSet<String>>> {
+            Ok(match code.roll_toml_at(repo, cs).await? {
+                crate::ci::RollTomlAt::None => Some(BTreeSet::new()),
+                crate::ci::RollTomlAt::Text(t) => t.parse::<toml::Table>().ok().map(|t| t.get("checks").and_then(|c| c.as_table()).map(|c| c.keys().cloned().collect()).unwrap_or_default()),
+                // Unreadable: no removal can be read from it.
+                crate::ci::RollTomlAt::Unreadable => None,
+            })
+        }
+        let mut prev = match base {
+            Some(b) => declared(self, &r.id, &b).await?.unwrap_or_default(),
+            None => BTreeSet::new(),
+        };
+        let mut owed = BTreeSet::new();
+        let mut out = BTreeMap::new();
+        for m in members {
+            for k in self.db.checks(&m.change.id)? {
+                if k.decision.as_ref().is_some_and(|d| d.kind == crate::model::DecisionKind::Deferred) {
+                    owed.insert(k.name);
+                }
+            }
+            let Some(now) = declared(self, &r.id, &m.tip).await? else { continue };
+            if m.change.trusted && !m.change.outside {
+                for n in prev.difference(&now) {
+                    out.entry(n.clone()).or_insert_with(|| format!("removed by change #{}: this batch's {FILE} no longer declares it", m.change.number));
+                }
+            }
+            prev = now;
+        }
+        out.retain(|n, _| !owed.contains(n));
+        Ok(out)
     }
 
     // ── landing policy ──

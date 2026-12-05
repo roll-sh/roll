@@ -99,8 +99,11 @@ struct Ctx {
     /// The root tree's git id; `None` when it couldn't be derived (then nothing is reused or kept).
     tree: Option<String>,
     specs: BTreeMap<String, String>,
-    /// Paths changed (change: since its merge base; queue: since the batch's base).
+    /// Paths changed (change: since its merge base; queue: since the batch's base); `None` when
+    /// they can't be known in full, and then every check is affected.
     touched: Option<Vec<String>>,
+    /// What the head is compared with: its merge base, or the batch's base.
+    base: Option<ChangesetId>,
     since: String,
     stats: BTreeMap<String, Stats>,
 }
@@ -354,7 +357,10 @@ impl Code {
         counters.lock().ran += 1;
         self.ci_learn(job, &done, ms, prefixes, d.key.as_deref());
         let landing = job.stage != Stage::Change;
+        // A tree with an untrusted member is never retried: its runs are no evidence of
+        // anything, and nothing of its own may be counted for the repo's trusted runs.
         if done.status == CheckStatus::Failure
+            && job.trusted
             && live()
             && let Some(s) = stats
             && let Some(why) = s.flaky(landing)
@@ -429,7 +435,7 @@ impl Code {
         let Some(d) = &k.decision else { return };
         let avoided = stats.get(&k.name).map_or(0, |s| s.mean_ms);
         match d.kind {
-            DecisionKind::Run => return,
+            DecisionKind::Run | DecisionKind::Removed => return,
             DecisionKind::Skipped | DecisionKind::Blocked => n.skipped += 1,
             DecisionKind::Reused => n.reused += 1,
             DecisionKind::TestedTree => n.tested_tree += 1,
@@ -464,6 +470,9 @@ impl Code {
 
     /// A retry passed where the first run failed: one more failure hidden as flaky.
     fn ci_hid(&self, job: &Job<'_>, name: &str) {
+        if !job.trusted || !job.settings.ci.checks.contains_key(name) {
+            return;
+        }
         let landing = job.stage != Stage::Change;
         if let Err(e) = self.db.update_ci_stats(&job.repo.id, name, |s| s.record_hidden(landing, now())) {
             warn!(repo = %job.repo.id, check = %name, error = %e, "recording a hidden failure");
@@ -483,9 +492,11 @@ impl Code {
             && let Some(code) = self.me.upgrade()
         {
             let (repo, name) = (job.repo.id.clone(), name.to_string());
+            let declared: Vec<String> = job.settings.ci.checks.keys().cloned().collect();
             tokio::task::spawn_blocking(move || {
                 let oldest = now() - i64::from(crate::settings::MAX_REUSE_HOURS) * 3600;
-                if let Err(e) = code.db.prune_ci_passes(&repo, &name, landing, KEEP_PASSES, oldest) {
+                // And the passes of checks the default branch no longer declares.
+                if let Err(e) = code.db.prune_ci_passes(&repo, &name, landing, KEEP_PASSES, oldest).and_then(|()| code.db.prune_undeclared_passes(&repo, &declared)) {
                     warn!(repo = %repo, check = %name, error = %e, "pruning kept passes");
                 }
             });
@@ -515,25 +526,25 @@ impl Code {
                 None
             }
         };
-        let (touched, since) = match job.stage {
+        let (touched, since, base) = match job.stage {
+            // No merge base within reach: the changed set would be a guess (the newest commits'
+            // union), so it's unknown and every check runs.
             Stage::Change => match self.merge_base(job.repo, &job.cs) {
-                Ok(mb) => (
-                    self.change_paths(job.repo, &job.cs).ok(),
-                    mb.map(|m| format!("its merge base {}", short(&cs_id(&m)))).unwrap_or_else(|| format!("it left {}", job.repo.default_branch)),
-                ),
-                Err(_) => (None, String::new()),
+                Ok(Some(mb)) => (self.store.compare(repo, &mb, &job.cs).ok().map(|d| d.into_iter().map(|f| f.path.as_str().to_string()).collect()), format!("its merge base {}", short(&cs_id(&mb))), Some(mb)),
+                _ => (None, String::new(), None),
             },
             Stage::Queue => match job.base {
                 Some(b) => (
                     self.store.compare(repo, &b, &job.cs).ok().map(|d| d.into_iter().map(|f| f.path.as_str().to_string()).collect()),
                     format!("the batch's base {}", short(&cs_id(&b))),
+                    Some(b),
                 ),
-                None => (None, String::new()),
+                None => (None, String::new(), None),
             },
-            Stage::Main => (None, String::new()),
+            Stage::Main => (None, String::new(), None),
         };
         let stats = self.db.ci_stats(repo).unwrap_or_default();
-        Ctx { tree, specs, touched, since, stats }
+        Ctx { tree, specs, touched, since, base, stats }
     }
 
     /// The identity of what a check reads at `cs`: its table in the tree's `roll.toml`, its
@@ -549,6 +560,18 @@ impl Code {
             }
         }
         inputs_key(name, spec, &rule.paths, ctx.tree.as_deref(), &ids).ok_or_else(|| anyhow::anyhow!("the tree's id couldn't be derived"))
+    }
+
+    /// Whether `pattern` can match nothing at `cs` whatever it holds below: its fixed part is
+    /// missing, or is a file while the pattern goes on below it (`README.md/**`). A lookup that
+    /// fails counts as dead too: the check then runs.
+    fn ci_dead(&self, repo: &str, cs: &ChangesetId, pattern: &str) -> bool {
+        let Some(at) = literal_prefix(pattern) else { return false };
+        let below = pattern.trim().trim_start_matches('/').trim_end_matches('/') != at || pattern.trim().ends_with('/');
+        match self.store.entry(repo, cs, &at) {
+            Ok(Some(e)) => below && !e.is_tree(),
+            _ => true,
+        }
     }
 
     fn decide(&self, job: &Job<'_>, ctx: &Ctx, name: &str) -> Decided {
@@ -573,14 +596,13 @@ impl Code {
         let patterns: Vec<Pattern> = rule.paths.iter().filter_map(|p| Pattern::new(p)).collect();
         // A pattern whose fixed part isn't in this tree can never match (a typo, the wrong case):
         // the check counts as affected, and says why, rather than being skipped for ever.
-        let dead: Vec<String> = rule
-            .paths
-            .iter()
-            .filter(|p| literal_prefix(p).is_some_and(|at| !matches!(self.store.entry(&job.repo.id, &job.cs, &at), Ok(Some(_)))))
-            .cloned()
-            .collect();
+        // So can one whose fixed part is a file while the pattern goes on below it.
+        let dead: Vec<String> = rule.paths.iter().filter(|p| self.ci_dead(&job.repo.id, &job.cs, p)).cloned().collect();
         if !dead.is_empty() {
-            return run(format!("runs: paths {} names nothing in this tree (check the spelling), so it counts as affected", listed(&dead)), key);
+            // A directory the change (or batch) removed isn't a typo: say which.
+            let removed = ctx.base.is_some_and(|b| dead.iter().all(|p| !self.ci_dead(&job.repo.id, &b, p)));
+            let why = if removed { "its directory was removed by this change" } else { "names nothing in this tree (check the spelling)" };
+            return run(format!("runs: paths {} {why}, so it counts as affected", listed(&dead)), key);
         }
         // Affected only: what changed since the change left the default branch, or since the
         // batch's base (every member's paths).
@@ -650,6 +672,34 @@ impl Code {
         run(format!("runs: {why}"), key)
     }
 
+    /// `paths` patterns that match no file on the default branch's head (beyond the ones whose
+    /// fixed part is missing, which [`Code::ci_view`] names): a typo after a wildcard
+    /// (`crates/*/srcc/**`) can't be told from a pattern for files to come, so it isn't guessed
+    /// at when deciding, only shown. Reads the head's file list, bounded like `GET …/paths`.
+    pub async fn ci_unmatched(&self, r: &RepoRow, settings: &Settings) -> crate::Result<Vec<String>> {
+        let Some(head) = self.head(r)? else { return Ok(Vec::new()) };
+        let listing = self.paths(r, &cs_id(&head)).await?;
+        let files: Vec<&str> = listing["paths"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let truncated = listing["truncated"].as_bool().unwrap_or(false);
+        let mut out = Vec::new();
+        for (name, rule) in &settings.ci.checks {
+            for p in &rule.paths {
+                if self.ci_dead(&r.id, &head, p) {
+                    continue;
+                }
+                let Some(pat) = Pattern::new(p) else { continue };
+                if !files.iter().any(|f| pat.matches(f)) {
+                    out.push(if truncated {
+                        format!("[checks.{name}] paths {p:?} matches none of the first {} files on {} (more weren't looked at)", files.len(), r.default_branch)
+                    } else {
+                        format!("[checks.{name}] paths {p:?} matches no file on {}: check its spelling", r.default_branch)
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// `GET …/ci`: what the repo's decisions saved, each check's history and the rules in force.
     pub fn ci_view(&self, r: &RepoRow, settings: &Settings) -> crate::Result<Value> {
         let counters = self.db.ci_counters(&r.id)?;
@@ -659,10 +709,10 @@ impl Code {
         let mut problems = Vec::new();
         for (name, rule) in &settings.ci.checks {
             for p in &rule.paths {
-                if let (Some(at), Some(h)) = (literal_prefix(p), &head)
-                    && !matches!(self.store.entry(&r.id, h, &at), Ok(Some(_)))
+                if let Some(h) = &head
+                    && self.ci_dead(&r.id, h, p)
                 {
-                    problems.push(format!("[checks.{name}] paths {p:?}: {at} isn't on {}, so the check counts as affected every time", r.default_branch));
+                    problems.push(format!("[checks.{name}] paths {p:?}: what it names isn't on {}, so the check counts as affected every time", r.default_branch));
                 }
             }
         }
