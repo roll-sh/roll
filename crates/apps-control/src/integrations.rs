@@ -233,7 +233,8 @@ pub trait SecretSource: Send + Sync {
 
     /// The keys `service` reads in `env` (the root's and its own folder's), no value read: what a
     /// link's move leaves alone (a name roll secrets holds already wins over the link) and which
-    /// of the folder's an unlink deletes.
+    /// of the folder's an unlink deletes. Listed as roll apps, not as anyone: its names never go
+    /// to a person (an answer, a log line, an audit row) unless they may read `env` themselves.
     async fn service_keys(&self, _project: &str, _env: &str, _service: &str) -> anyhow::Result<Vec<ServiceKey>> {
         Ok(Vec::new())
     }

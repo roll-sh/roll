@@ -2078,8 +2078,10 @@ impl Apps {
             }
             let log = self.logs.sink(format!("env:{id}/{}", env.name), crate::logs::Stream::System);
             match self.deps.secrets.write_folder(who, &svc.project, &env.name, id, Vec::new(), gone.clone(), &format!("{}'s links, deleted with the service", svc.name)).await {
-                Ok(_) => log.line(format!("links: {} deleted from {} with the service", gone.join(", "), crate::model::service_folder(id))),
-                Err(e) => log.line(format!("links: {} stay in {} until the service is purged: {e:#}", gone.join(", "), crate::model::service_folder(id))),
+                // A count, never names: they were listed as roll apps, and the log's readers may
+                // not read the environment in roll secrets.
+                Ok(_) => log.line(format!("links: {} key(s) deleted from {} with the service", gone.len(), crate::model::service_folder(id))),
+                Err(e) => log.line(format!("links: {} key(s) stay in {} until the service is purged: {e:#}", gone.len(), crate::model::service_folder(id))),
             }
         }
     }
@@ -5185,10 +5187,12 @@ impl Apps {
             let folder = crate::model::service_folder(&svc.id);
             let log = self.logs.sink(format!("env:{}/{}", svc.id, env.name), crate::logs::Stream::System);
             match self.deps.secrets.write_folder(who, &svc.project, &env.name, &svc.id, Vec::new(), gone.clone(), &format!("{}'s {} {ref} link, unlinked through roll apps", svc.name, kind.as_str())).await {
-                Ok(FolderWrite::Applied { .. }) => log.line(format!("links: {} deleted from {folder} (unlinked)", gone.join(", "))),
-                Ok(FolderWrite::Requested { id }) => log.line(format!("links: {} stay in {folder} until roll secrets' change request {id} is applied", gone.join(", "))),
+                // Counts, never names: they were listed as roll apps, and the log's and audit's
+                // readers may not read the environment in roll secrets.
+                Ok(FolderWrite::Applied { .. }) => log.line(format!("links: {} {ref}'s {} key(s) deleted from {folder} (unlinked)", kind.as_str(), gone.len())),
+                Ok(FolderWrite::Requested { id }) => log.line(format!("links: {} {ref}'s {} key(s) stay in {folder} until roll secrets' change request {id} is applied", kind.as_str(), gone.len())),
                 Err(e) => {
-                    self.audit("variables.move_refused", service, &env.name, by.clone(), json!({ "folder": folder, "unlink": gone, "why": format!("{e:#}") })).await;
+                    self.audit("variables.move_refused", service, &env.name, by.clone(), json!({ "folder": folder, "unlink": { "kind": kind.as_str(), "ref": r#ref, "keys": gone.len() }, "why": format!("{e:#}") })).await;
                     return Err(Error::Forbidden(format!("{} {ref} stays linked: its keys in {}'s {folder} can't be deleted as you ({e:#})", kind.as_str(), env.name)));
                 }
             }
