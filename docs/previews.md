@@ -3384,8 +3384,9 @@ service's: "Notes on every preview", below).
     big, not an image, the preview gone or asleep past its wait) plays as before: a public
     preview's host serves the frame itself, a private one's is a box of its size. A recording
     kept before this lists none. A stylesheet's rule that puts a picture on a masked element is
-    the page's design, kept as it is; fonts are in the recording already. Not for roll apps'
-    hosts, whose pages aren't recorded. `visit::tests::a_private_previews_replay_shows_its_own_pictures_to_its_readers`,
+    the page's design, kept as it is; fonts are in the recording already. On roll apps' hosts too:
+    roll reads them through apps' proxy with the preview's link, as `…/fetch` reads a page there
+    (`Apps::fetch`). `visit::tests::a_private_previews_replay_shows_its_own_pictures_to_its_readers`,
     `preview-recording.test.ts`.
   - **Not recorded:** closed shadow roots, another origin's frames, a canvas tainted by another
     origin's pictures, a WebGL canvas's pixels when it doesn't keep its drawing buffer,
@@ -5107,19 +5108,19 @@ sent once and slots walked once (#1865); a search restore point keeping its bran
 (it lost them, and the preview failed until reset) and a project's members whose role opens its
 previews counting as the team for a note's mentions and mail though they can't push (#1878, both
 found by the dashboard thread driving `scripts/preview-cost.sh`); and a private preview's replay
-showing its pictures, served by roll to whoever reads the note (#1887).
+showing its pictures, served by roll to whoever reads the note (#1887). Then replays of
+same-origin frames (a nested document, rebuilt in a frame where nothing runs) and of canvases (a
+small picture when one changes, within a recording's budget) (#1929), and replays on roll apps'
+`pv-…` previews: apps' proxy puts the recorder in a team visitor's toolbar and hands the upload to
+previews through its feedback port, which also closed a way onto that toolbar by a cookie's name
+alone (#1939, written by previews, reviewed and landed by roll apps).
 
-1. **Replays of same-origin frames and canvases**, in progress: a checkout's same-origin frame and
-   a chart's `<canvas>` play as empty boxes; rrweb, LogRocket and PostHog record both.
-2. **Replays on roll apps' `pv-…` previews**: their pages aren't recorded at all
-   (`__ROLL_RECORDER__` is never filled there); needs roll apps' proxy to inject the recorder as
-   roll's runtime does.
-3. **Sessions kept without a note**: a recording is kept only when a note is left on it, and the
+1. **Sessions kept without a note**, in progress: a recording is kept only when a note is left on it, and the
    rest age out. LogRocket and PostHog keep sessions with an error, and let a team browse who
    used the preview.
-4. **Recorded sessions as regression tests**: Meticulous replays real recorded flows against each
+2. **Recorded sessions as regression tests**: Meticulous replays real recorded flows against each
    head and diffs what they show; roll has only the team's hand-written `states`.
-5. **Fonts that weren't inlined and pictures over 256 KiB in replays** still show as the page's
+3. **Fonts that weren't inlined and pictures over 256 KiB in replays** still show as the page's
    fallback and grey boxes.
 
 Blocked on other threads or unowned:
