@@ -33,3 +33,15 @@ it("⌘K finds a project's own pages and the shell's actions, and a project's na
   expect(hrefs("token")).toEqual(["/dashboard/access/new"]);
   expect(hrefs("sign out")).toEqual(["action:sign-out"]);
 });
+
+it("⌘K finds a project's environments by the names last seen, after the project's cards", () => {
+  const envs = { prj_1: [{ slug: "development", name: "Development" }, { slug: "staging", name: "Staging" }, { slug: "production", name: "Production" }] };
+  const targets = jumpTargets([project], new Map([["redis:db_1", cache]]), new Set(["redis"]), envs);
+  const hrefs = (q: string) => findJumps(targets, q).map((j) => ("href" in j ? j.href : `action:${j.action}`));
+
+  expect(hrefs("production")).toEqual(["/dashboard/projects/prj_1/secrets?env=production"]);
+  expect(hrefs("shop stag")).toEqual(["/dashboard/projects/prj_1/secrets?env=staging"]);
+  expect(hrefs("shop").slice(0, 3)).toEqual(["/dashboard/projects/prj_1", "/dashboard/projects/prj_1/secrets", "/dashboard/redis/db_1"]);
+  // None seen yet: nothing listed (⌘K fetches nothing to search).
+  expect(findJumps(jumpTargets([project], new Map(), new Set()), "production")).toEqual([]);
+});
