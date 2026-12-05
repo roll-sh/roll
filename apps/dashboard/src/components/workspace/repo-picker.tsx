@@ -2,7 +2,7 @@ import { ArrowLeft, Check, ChevronRight, ExternalLink, Link2, Lock, Plus, Search
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { walkArrows } from "@/components/ui";
 import { codeApi, validOwnerName, validRepoName, type GithubRepo, type HostConnection, type HostKind, type Owner, type Repo } from "@/lib/code-api";
-import { connectionWhere, HOST_ORDER, HOSTS, hostName } from "@/lib/hosts";
+import { connectionName, connectionWhere, HOST_ORDER, HOSTS, hostName } from "@/lib/hosts";
 import { pickKey, type RepoPick } from "@/lib/project-repos";
 import { resourceKey } from "@/lib/workspace-resources";
 import { useWorkspace } from "@/lib/workspace-store";
@@ -263,7 +263,7 @@ export function RepoPicker({
               <Row
                 key={c.id}
                 mark={<RepoMark host={c.kind} />}
-                title={c.label || `${hostName(c.kind)} · ${connectionWhere(c)}`}
+                title={connectionName(c)}
                 sub={`Pick a repository${c.repos.length ? ` · ${c.repos.length} connected` : ""}`}
                 done={false}
                 onClick={() => setFlow({ at: "repos", connection: c })}

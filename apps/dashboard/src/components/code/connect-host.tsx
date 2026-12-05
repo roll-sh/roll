@@ -11,7 +11,7 @@
 import { ArrowUpRight, Check, CircleSlash, LoaderCircle, Lock, Search } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { codeApi, type HostConnection, type HostInfo, type HostKind, type HostRepo } from "@/lib/code-api";
-import { HOSTS, hostName, remoteUrlProblem } from "@/lib/hosts";
+import { HOSTS, remoteUrlProblem } from "@/lib/hosts";
 import { Connecting, enterSubmits, walkArrows } from "../ui";
 import { HostIcon } from "./host-mark";
 
@@ -468,15 +468,5 @@ export function RemoteTerms({ id }: { id?: string }) {
         <span className="font-medium text-fg">Can&apos;t</span> bring merge requests or issues, and has no webhook: roll looks every minute.
       </p>
     </div>
-  );
-}
-
-/** A host's name with its icon, as text runs say it. */
-export function HostName({ kind, className = "" }: { kind: HostKind | string; className?: string }) {
-  return (
-    <span className={`inline-flex min-w-0 items-center gap-1.5 ${className}`}>
-      <HostIcon kind={kind} className="size-3.5 shrink-0" />
-      <span className="truncate">{hostName(kind)}</span>
-    </span>
   );
 }

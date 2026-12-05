@@ -223,11 +223,8 @@ export function remoteUrlProblem(url: string): string | null {
   return null;
 }
 
-/** A change's or work item's number the way its host writes it (`!12` for a GitLab merge request). */
-export function originText(o: Origin, kind: "change" | "work"): string {
-  const sigil = kind === "change" && o.host in HOSTS ? HOSTS[o.host].sigil : "#";
-  return `${sigil}${o.number}`;
-}
+/** A merge request's number the way its host writes it (`!12` on GitLab and Azure DevOps, `#12` elsewhere). */
+export const originText = (o: Origin) => `${o.host in HOSTS ? HOSTS[o.host].sigil : "#"}${o.number}`;
 
 /** How roll hears about a connected repository: the host's webhook, or a look every minute. */
 export const hears = (r: Remote) => (r.hook_id ? "webhook" : "polling");

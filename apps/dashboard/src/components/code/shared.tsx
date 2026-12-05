@@ -259,7 +259,7 @@ export function OriginBadge({ origin }: { origin: Origin }) {
 /** A change's merge request on its host, as the host writes it (`!12` on GitLab), linked when there's a URL. */
 export function OriginLink({ origin, className = "", iconClassName = "size-3.5" }: { origin: Origin; className?: string; iconClassName?: string }) {
   const host = HOSTS[origin.host];
-  const text = originText(origin, "change");
+  const text = originText(origin);
   const title = host ? `${host.change.replace(/^./, (x) => x.toUpperCase())} ${text} on ${hostName(origin.host)}` : text;
   const body = (
     <>

@@ -16,7 +16,7 @@ import { HostIcon } from "./host-mark";
 import { MirrorDot, Sheet } from "./shared";
 
 /** The mirror's state in words. */
-export function mirrorWords(r: Remote): string {
+function mirrorWords(r: Remote): string {
   if (!r.connected) return "disconnected";
   switch (r.mirror.state) {
     case "ok":
