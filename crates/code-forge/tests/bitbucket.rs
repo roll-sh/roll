@@ -203,9 +203,9 @@ async fn a_repository_is_read_listed_and_found_by_uuid() {
 #[tokio::test]
 async fn git_authenticates_with_each_tokens_own_username() {
     let m = Mock::start().await;
-    let git = m.client(access_token()).git_credentials(&repo()).await.unwrap();
+    let git = m.client(access_token()).git_credentials(&repo()).await.unwrap().unwrap();
     assert_eq!((git.username.as_str(), git.password.expose()), ("x-token-auth", "ATCTT3xFfGN0-access"));
-    let git = m.client(api_token()).git_credentials(&repo()).await.unwrap();
+    let git = m.client(api_token()).git_credentials(&repo()).await.unwrap().unwrap();
     assert_eq!((git.username.as_str(), git.password.expose()), ("x-bitbucket-api-token-auth", "ATATT3xFfGF0-api"));
     for shown in [format!("{git:?}"), format!("{:?}", api_token()), format!("{:?}", m.client(api_token()))] {
         assert!(!shown.contains("ATATT3xFfGF0-api"), "{shown}");
@@ -253,11 +253,15 @@ async fn protection_and_push_rights() {
 async fn pull_requests_come_with_full_hashes_and_forks_recognised() {
     let m = Mock::start().await;
     let c = m.client(access_token());
+    // A deleted fork's pull request names no source repository.
+    let mut gone = pull_request(5, "OPEN", "grace/widgets", "d3022fc0ca3d");
+    gone["source"]["repository"] = Value::Null;
     m.on("GET", "/repositories/acme/widgets/pullrequests", 200, json!({ "values": [
         pull_request(1, "OPEN", "acme/widgets", "d3022fc0ca3d"),
         pull_request(2, "DECLINED", "grace/widgets", "d3022fc0ca3d"),
         pull_request(3, "SUPERSEDED", "acme/widgets", "0123456789ab"),
-        pull_request(4, "MERGED", "acme/widgets", "d3022fc0ca3d")
+        pull_request(4, "MERGED", "acme/widgets", "d3022fc0ca3d"),
+        gone
     ]}));
     m.on("GET", "/repositories/acme/widgets/commit/d3022fc0ca3d", 200, json!({ "hash": FULL }));
 
@@ -271,7 +275,8 @@ async fn pull_requests_come_with_full_hashes_and_forks_recognised() {
     assert_eq!(list.iter().filter(|s| s.path.contains("/commit/")).count(), 2);
     assert_eq!(list.iter().find(|s| s.path.contains("/commit/")).unwrap().q("fields"), ["hash"]);
 
-    let [same, fork, superseded, merged] = &page.items[..] else { panic!("{:?}", page.items) };
+    let [same, fork, superseded, merged, gone] = &page.items[..] else { panic!("{:?}", page.items) };
+    assert_eq!((same.outside, fork.outside, gone.fork.as_deref(), gone.outside), (false, false, None, true), "a deleted fork's code is outside");
     assert_eq!((same.head_sha.as_str(), same.state, same.fork.as_deref(), same.head_clone_url.as_deref()), (FULL, ChangeState::Open, None, None));
     assert_eq!((same.head_ref.as_str(), same.base_ref.as_str()), ("topic-1", "main"));
     assert_eq!(same.author.as_deref(), Some("{d301aafa-d676-4ee0-88be-962be7417567}"));
@@ -460,7 +465,7 @@ fn deliveries_are_verified_by_their_signature() {
     let sha1 = vec![("X-Hub-Signature".to_string(), "sha1=0123".to_string())];
     assert!(bitbucket::verify(&Headers(&sha1), body, "It's a Secret to Everybody").is_err());
     assert!(bitbucket::verify(&Headers(&[]), body, "It's a Secret to Everybody").is_err());
-    assert_eq!(bitbucket::delivery_id(&Headers(&headers("repo:push"))), Some("afe4a6ae-6d8a-4e0b-9b6b-0b6f6b0e4b3c"));
+    assert_eq!(bitbucket::delivery_id(&Headers(&headers("repo:push")), b"").as_deref(), Some("afe4a6ae-6d8a-4e0b-9b6b-0b6f6b0e4b3c"));
 }
 
 #[test]

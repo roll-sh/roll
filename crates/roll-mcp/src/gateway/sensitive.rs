@@ -12,23 +12,27 @@
 //!   flow guard. Text only: pictures and blobs are counted as `unscanned`.
 //! - **Never a value.** Audit rows and answers carry kinds and counts; nothing is logged.
 
-use super::{Gateway, hook};
+use super::{Gateway, hook, recording::Seen};
 use roll_access::upstreams::SensitiveAudit;
 use roll_auth::sensitive::{self, Findings};
 use serde_json::Value;
 
 impl Gateway {
-    /// What a call sends out, counted in the audit log when it holds sensitive data. It never
-    /// stops the call.
-    pub(super) async fn screen_arguments(&self, c: &hook::Call<'_>) {
-        let found = sensitive::scan(c.arguments);
+    /// What a call sends out, counted in the audit log and toward its record (`seen`) when it
+    /// holds sensitive data. It never stops the call.
+    pub(super) async fn screen_arguments(&self, c: &hook::Call<'_>, seen: &mut Option<Seen>) {
+        // Arguments aren't an answer: no shape in them is a content block's bytes.
+        let found = sensitive::scan_at(c.arguments, sensitive::At::Inside);
+        Seen::found(seen, &found);
         self.sensitive_audit(c, "arguments", &found, Vec::new()).await;
     }
 
     /// An upstream's answer as it may be read: its kinds to mask masked in place, what it held
-    /// counted in the audit log, and what it held (for the envelope).
-    pub(super) async fn screen_answer(&self, c: &hook::Call<'_>, answer: &mut Value) -> Findings {
+    /// counted in the audit log and toward its record (`seen`), and what it held (for the
+    /// envelope).
+    pub(super) async fn screen_answer(&self, c: &hook::Call<'_>, answer: &mut Value, seen: &mut Option<Seen>) -> Findings {
         let found = sensitive::mask(answer, &c.up.mask);
+        Seen::found(seen, &found);
         let masked = c.up.mask.iter().filter(|k| found.counts.contains_key(k)).map(|k| k.as_str()).collect();
         self.sensitive_audit(c, "answer", &found, masked).await;
         found

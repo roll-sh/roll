@@ -1601,6 +1601,7 @@ pub async fn start(
     // Swept for relays out once apps is up.
     let relays_of = postgres.clone();
     let products_for_layers = products.clone();
+    let branch_routes = products.routes();
     let deps = Deps {
         runtime,
         builder,
@@ -1616,7 +1617,9 @@ pub async fn start(
                 (format!("http://{}", std::net::SocketAddr::new(ip, args.api.port())), token, reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).no_proxy().build()?)
             },
             products,
-            branches: Some(Arc::new(crate::previews::Api::new(args.api))),
+            // roll previews' branch adapters call the products' routes in process, as roll's own
+            // work (search's and every product's): never a loopback request as the operator.
+            branches: Some(Arc::new(crate::previews::Api::new(args.api).in_process(branch_routes))),
             search_guard,
             access: access_slot.clone(),
         }),

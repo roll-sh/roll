@@ -3408,8 +3408,10 @@ service's: "Notes on every preview", below).
   that names nobody, and one whose person isn't on the project, get the same answer: plain text,
   no mail, nothing in the event and no error, so a mention never says whether an account
   exists. Words from outside the team mention nobody: a share link's guest isn't the project's,
-  and neither is a reader who can't push; a guest's note still mails whom it always did (the
-  change's author, the branch's person). The dashboard's note and reply boxes suggest the
+  and neither is a reader who can't push, unless the project made them one of its own (their
+  role opens its previews: they're the team for notes, and their notes mention and mail as a
+  writer's, though roll code still marks their words `outside` for verdicts and MCP's lockdown);
+  a guest's note still mails whom it always did (the change's author, the branch's person). The dashboard's note and reply boxes suggest the
   project's members who can open previews as `@` is typed (`GET
   /v1/workspace/projects/{id}/members`, filtered by role), and show a member's `@handle` in a note
   in the accent colour, as text: a note is never rendered as HTML.

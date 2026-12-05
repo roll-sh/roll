@@ -53,6 +53,7 @@ class RollSecretsTest {
         assertEquals(0, e.status());
         assertEquals("io", e.code());
         assertFalse(e.getMessage().contains("rlt_fake_token"));
+        assertEquals("config", assertThrows(RollSecretsException.class, () -> RollSecrets.builder(k -> null).api("http://api.roll.example").token("rlt_fake").build()).code(), "plain http:// elsewhere is refused");
     }
 
     @Test
