@@ -294,11 +294,12 @@ impl Check {
         }
     }
 
-    /// Whether it actually ran to an end (roll CI decided to run it, and it passed or failed):
-    /// not a timeout, a plan's or `roll.toml`'s failure, or "required but not declared", which
-    /// say nothing of the check itself.
+    /// Whether its result is the tree's own answer (roll CI decided to run it, and it passed,
+    /// failed, or couldn't run because of what the tree's `roll.toml` asks for): not a timeout,
+    /// a plan's failure, "required but not declared", or a run roll itself couldn't do, which say
+    /// nothing of the tree. Only these excuse, are excused and blame a change.
     pub fn ran(&self) -> bool {
-        matches!(self.status, CheckStatus::Success | CheckStatus::Failure) && self.decision.as_ref().is_some_and(|d| d.kind == DecisionKind::Run && !d.errored && !d.unrunnable)
+        matches!(self.status, CheckStatus::Success | CheckStatus::Failure) && self.decision.as_ref().is_some_and(|d| d.kind == DecisionKind::Run && !d.errored)
     }
 
     /// roll's runner couldn't run it (see [`Decision::errored`]).
@@ -328,7 +329,8 @@ pub struct Decision {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub errored: bool,
     /// It couldn't run because of what its tree's own `roll.toml` asks for (an image that doesn't
-    /// exist, a secrets environment it may not have): the tree's failure, not a run of the check.
+    /// exist, a secrets environment it may not have): the tree's failure, blamed like a failed
+    /// run (bisected, reverted), but never retried, learned from or kept for reuse.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unrunnable: bool,
 }

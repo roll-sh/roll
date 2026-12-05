@@ -204,8 +204,9 @@ The rule lives in two functions in `model.rs`:
 
 - `Check::satisfied` says what passes: a success, or a `skipped` whose decision is `skipped` (by
   `paths`) or `removed`.
-- `Check::ran` says what may excuse or be excused: a success or failure whose decision is `run`,
-  neither `errored` nor `unrunnable`.
+- `Check::ran` says what is the tree's own answer, and so may excuse, be excused and blame a change
+  (bisect, revert): a success or failure whose decision is `run` and not `errored`. An
+  `unrunnable` check is the tree's answer: its `roll.toml` asked for what can't run.
 
 ### Producers
 
@@ -213,7 +214,7 @@ The rule lives in two functions in `model.rs`:
 | --- | --- | --- | --- | --- |
 | A completed run | success or failure, `run` | if success | yes | `Code::ci_run` |
 | A run roll couldn't do (the runner's `RunOutcome::CouldntRun(Cause::Roll)`, an `Err` from `run`) | failure, `run` + `errored` | no | no | `Code::ci_run` |
-| A check its tree's `roll.toml` makes unrunnable (`CouldntRun(Cause::Spec)`: no such image, a secrets environment it may not have) | failure, `run` + `unrunnable` | no | no | `Code::ci_run` |
+| A check its tree's `roll.toml` makes unrunnable (`CouldntRun(Cause::Spec)`: no such image, a secrets environment it may not have) | failure, `run` + `unrunnable` (never retried, learned from or kept) | no | yes | `Code::ci_run` |
 | A flaky retry | the retry's, `run` + `retried` | if it passed | yes | `Code::ci_run` |
 | A `paths` skip (also on main since its last pass) | skipped, `skipped` | yes | no | `Code::decide` |
 | A reused pass, or the tested-tree rule | success, `reused` or `tested_tree` | yes | no | `Code::decide` |
@@ -254,8 +255,9 @@ The rule lives in two functions in `model.rs`:
   - `GET …/ci` lists it under `trouble` (for the queue and for the default branch).
 
   A check that can't run because of what its own `roll.toml` asks for (an image that doesn't
-  exist) is the tree's failure instead: it fails, is never retried, and bisecting ejects the change
-  that introduced it.
+  exist, a registry that refuses it, a secrets environment it may not have) is the tree's failure
+  instead: it fails, is never retried, and bisecting ejects the change that introduced it (in the
+  queue) or names it for a revert (after a merge).
 
 ## Reusing a result
 
