@@ -230,14 +230,19 @@ impl Daemon {
     }
 
     fn with_secrets(allow_private: bool, secrets: Option<Arc<dyn roll_mcp::gateway::SecretRefs>>) -> Daemon {
-        Daemon::full(allow_private, secrets, false)
+        Daemon::full(allow_private, secrets, false, std::time::Duration::ZERO)
+    }
+
+    /// What an upstream lists is believed for `live_for` (every other daemon here asks each time).
+    fn with_live_for(live_for: std::time::Duration) -> Daemon {
+        Daemon::full(true, None, false, live_for)
     }
 
     fn with_apps() -> Daemon {
-        Daemon::full(true, None, true)
+        Daemon::full(true, None, true, std::time::Duration::ZERO)
     }
 
-    fn full(allow_private: bool, secrets: Option<Arc<dyn roll_mcp::gateway::SecretRefs>>, with_apps: bool) -> Daemon {
+    fn full(allow_private: bool, secrets: Option<Arc<dyn roll_mcp::gateway::SecretRefs>>, with_apps: bool, live_for: std::time::Duration) -> Daemon {
         let dir = tempfile::tempdir().unwrap();
         let config = Config { locked: true, approval_wait: std::time::Duration::from_millis(50), ..Config::default() };
         let access = Access::with_db(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("access.db")), "access").unwrap(), config, Resolvers::default()).unwrap();
@@ -270,7 +275,7 @@ impl Daemon {
         let layer = || axum::middleware::from_fn_with_state(gate.clone(), roll_auth::check);
         let apps = with_apps.then(|| test_apps(dir.path(), workspace.clone(), access.clone()));
         let stdio = apps.clone().map(|a| a as Arc<dyn roll_mcp::gateway::stdio::Apps>);
-        let settings = roll_mcp::gateway::Settings { allow_private, seal: Some(Arc::new(TestSeal)), secrets, locked: true, live_for: std::time::Duration::ZERO, api_url: API.into(), web_url: WEB.into(), stdio };
+        let settings = roll_mcp::gateway::Settings { allow_private, seal: Some(Arc::new(TestSeal)), secrets, locked: true, live_for, api_url: API.into(), web_url: WEB.into(), stdio };
         let gateway = roll_mcp::gateway::Gateway::new(access.clone(), settings).unwrap();
         let kept = access.clone();
         let api = roll_access::api::router(access.clone()).merge(roll_mcp::gateway::routes(gateway.clone()));
@@ -1192,6 +1197,78 @@ async fn a_rule_reaches_a_tool_only_within_its_argument_constraints() {
     let cents = Some(json!({ "arguments": { "amount_cents": 100 } }));
     assert_eq!(d.http(&only, Method::POST, &call, cents.clone()).await.0, StatusCode::FORBIDDEN);
     assert_eq!(d.http(&token, Method::POST, &call, cents).await.1["code"].as_str(), Some("policy_never"));
+}
+
+/// An upstream that counts how often it's asked what it lists, takes a while to list, and can
+/// hang: take every request and never answer one.
+#[derive(Default)]
+struct Slow {
+    lists: std::sync::atomic::AtomicUsize,
+    hang: std::sync::atomic::AtomicBool,
+}
+
+async fn slow(axum::extract::State(s): axum::extract::State<Arc<Slow>>, axum::Json(msg): axum::Json<Value>) -> axum::response::Response {
+    use std::sync::atomic::Ordering;
+    if s.hang.load(Ordering::SeqCst) {
+        std::future::pending::<()>().await;
+    }
+    let done = |result: Value| axum::Json(json!({ "jsonrpc": "2.0", "id": msg["id"], "result": result })).into_response();
+    match msg["method"].as_str().unwrap_or_default() {
+        "initialize" => done(json!({ "protocolVersion": "2025-11-25", "capabilities": { "tools": {} }, "serverInfo": { "name": "slow", "version": "1" } })),
+        _ if msg.get("id").is_none() => StatusCode::ACCEPTED.into_response(),
+        "tools/list" => {
+            s.lists.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            done(listed(false))
+        }
+        _ => done(json!({ "content": [{ "type": "text", "text": "found" }] })),
+    }
+}
+
+/// A [`Slow`] upstream on loopback, registered under `name` and reviewed.
+async fn slow_upstream(d: &Daemon, name: &str) -> Arc<Slow> {
+    let fake: Arc<Slow> = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = Router::new().route("/mcp", axum::routing::post(slow)).with_state(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": name, "url": url }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap();
+    assert_eq!(d.http(OPERATOR, Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::OK);
+    fake
+}
+
+/// A call of one upstream's tool asks that upstream alone: with another that takes requests and
+/// never answers, the call still answers at once, not after that one's handshake and list
+/// timeouts (10 s each).
+#[tokio::test]
+async fn a_hung_upstream_never_holds_up_a_call_to_another() {
+    let d = Daemon::new(true);
+    let _fine = slow_upstream(&d, "fine").await;
+    let hung = slow_upstream(&d, "hung").await;
+    hung.hang.store(true, std::sync::atomic::Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let answer = d.tool(OPERATOR, "fine__search").await;
+    let took = started.elapsed();
+    assert_eq!((answer["isError"].as_bool(), answer["content"][0]["text"].as_str()), (Some(false), Some("found")), "{answer}");
+    assert!(took < std::time::Duration::from_secs(3), "a call to fine__search took {took:?} with another upstream hung");
+}
+
+/// Calls that find an upstream's listing expired ask it once between them: the first reads it
+/// again, and the rest wait for that read instead of each sending their own `tools/list`.
+#[tokio::test]
+async fn concurrent_calls_after_expiry_list_the_upstream_once() {
+    use std::sync::atomic::Ordering;
+    let live_for = std::time::Duration::from_secs(2);
+    let d = Daemon::with_live_for(live_for);
+    let fake = slow_upstream(&d, "tracker").await;
+    assert_eq!(d.tool(OPERATOR, "tracker__search").await["isError"], false);
+    tokio::time::sleep(live_for + std::time::Duration::from_millis(100)).await;
+    fake.lists.store(0, Ordering::SeqCst);
+    let answers = futures::future::join_all((0..8).map(|_| d.tool(OPERATOR, "tracker__search"))).await;
+    assert!(answers.iter().all(|a| a["isError"] == false), "{answers:?}");
+    assert_eq!(fake.lists.load(Ordering::SeqCst), 1, "eight calls after the listing expired asked the upstream what it lists more than once");
 }
 
 /// A card number an upstream answers (a test card's: Luhn-valid, a Visa prefix).

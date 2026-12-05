@@ -2827,7 +2827,7 @@ project, is theirs to make).
     `_meta["io.modelcontextprotocol/subscriptionId"]`.
     The grant is looked up again every 5 s, never cached; when it stops working, or after an hour,
     the stream answers the listen request (`result: {}`, the graceful end the spec added after
-    SEP-2575) and closes, and the client listens again. At most 4 are open at once per token; a
+    SEP-2575) and closes, and the client listens again. At most 4 are open at once per token on each node (a fleet of N nodes allows up to 4N); a
     listen asking for nothing roll sends (resource changes only) is refused (`-32602`). A 2026-07-28 client hears list
     changes only there; an older one hears `list_changed` on the call that approved an access
     request.
