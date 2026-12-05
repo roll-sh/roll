@@ -153,10 +153,11 @@ test. The managed kinds and B's use came next (below).
   gets the link's own credential minted again at its deploy (`links.handed_over` says which links
   make none until then); it's handed over again once that environment's keys are in.
 - **Rotation.** `POST …/links/{kind}/{ref}/rotate` checks every moved environment before it
-  rotates any: the keys are there (409), the caller may write them (403), and no other service's
-  folder there holds the same link with the same options (409: roll secrets shares one credential
-  between them, so rotating it would end theirs under their running deployments; until roll
-  secrets keeps a credential per folder, unlink it from all but one service). Then the link's own
+  rotates any: the keys are there (409), and the caller may write them (403). roll secrets shares
+  an issued credential only within one folder (#1976; only a resource with one credential per
+  project, `LinkProvider::exclusive_for`, shares across the environment, and none of the kinds
+  roll apps moves is one), so a service's rotation never reaches another service's keys: #1958's
+  409 for a credential shared with another service's folder is gone. Then the link's own
   credential, where an environment still runs with it, then roll secrets rotates each moved
   environment's keys as the caller (one key: those sharing its credential rotate with it), then
   it redeploys. One roll secrets fails past the checks leaves the rest rotated, redeployed and
@@ -186,6 +187,6 @@ test. The managed kinds and B's use came next (below).
   credential was handed over) is a 409: the keys keep the options they were issued with, and
   nothing reissues them. Unlink it and link it again.
 - **Not done.** Moving a service to another owner leaves the managed keys in the old project's
-  folders, as #1899 leaves the live ones. Two services linking one resource with the same options
-  share one credential in an environment (roll secrets shares by kind, ref, credential and
-  options, not by folder): rotation refuses it (above) until roll secrets keeps one per folder.
+  folders, as #1899 leaves the live ones. Two services that linked one resource with the same
+  options before #1976 still share one credential in an environment until either folder's next
+  rotation, which splits it (the rotated folder gets its own, and the other keeps the old one).
