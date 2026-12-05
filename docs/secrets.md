@@ -1300,7 +1300,10 @@ Deleting a folder deletes what is under it, as one change.
 roll apps owns `/services/<service id>` in every environment: each service's own variables live
 there (docs/apps/README.md, "roll secrets as the env store"), and a service's deploy reads `/` and
 that folder only. Don't make folders under `/services` by hand; a key put in a service's folder
-is that service's variable. Deleting the service leaves its folder in place.
+is that service's variable. Deleting the service keeps its folder while it can be restored (48
+hours); the folder goes at purge, in every environment, as the person who deleted the service
+(the one who deletes it for good, for Delete now), with their rights then, and its syncs pause.
+One they may not delete stays, and roll apps says why.
 
 ### Secrets
 
@@ -1684,6 +1687,9 @@ the folder again, asking or sharing again, adding the gateway again, or making a
 as `operator` too, and one an admin's session took before leases were the person's ends at its
 expiry (revoke it to end it sooner). `key` is its id, an identity's, share's, gateway's or
 binding's environment and folder empty),
+`syncs_faked` (serious: the server sends every sync to a local fake, `ROLL_SECRETS_SYNC_FAKE`,
+so nothing reaches the real platforms; `environment`, `path` and `key` empty, the detail names the
+fake; see "A local fake for every platform"),
 `stored_cloud_key` (a recommendation: a sync that signs in to AWS, Google or Azure with a key
 stored in roll where it could sign in without one; `key` is the sync's id, the detail says what to
 use instead; see "Syncing without a cloud key"),
@@ -5342,7 +5348,7 @@ own repos block a value at landing. GitLab.com has only the Action's equivalent 
 
 #### On GitHub.com: roll code's GitHub App
 
-A repository connected to roll code through its GitHub App ("GitHub-connected repositories" in
+A repository connected to roll code through its GitHub App ("Connected repositories" in
 docs/code/architecture.md), and on the canvas of a project roll secrets trusts for it, gets each
 push checked: **after the push, reported, rotated and a failing check**. It's not a block: GitHub
 has the commit before roll hears of it, so a value found is a leak.
@@ -6981,6 +6987,24 @@ Both POST JSON to a public HTTPS `url` the creator chose: fetched through the `P
 a literal private host refused, no redirects, 15 s timeout, at most 64 KiB of the answer read (and
 ignored). Any 2xx is success. `ROLL_CODE_WEBHOOK_ALLOW_PRIVATE` (local development only) allows
 `http` and private addresses.
+
+#### A local fake for every platform
+
+`ROLL_SECRETS_SYNC_FAKE=http://127.0.0.1:<port>` (local development only, like
+`ROLL_CODE_WEBHOOK_ALLOW_PRIVATE`) sends every sync to one fake on this machine, so the dashboard's
+Syncs tab (create, run, delete) can be driven with nothing leaving it.
+- Every sync target's outside host (GitHub's API, Vercel, Cloudflare, AWS (ACM, SSM, Secrets
+  Manager), Azure's login and Key Vault, Google, the rest, and a `webhook` or `notify` URL) is
+  replaced by the fake's scheme, host and port. The provider's path and query stay as they are, and
+  `x-roll-sync-host` names the host the request was for (not on GitHub's calls, which take the fake
+  as roll's GitHub App's API base), so one fake can answer them all. Nothing else roll calls
+  (audit sinks, OIDC issuers, links' products) changes.
+- Only a loopback URL with a port is taken: `http(s)://127.0.0.1:<port>`, `[::1]:<port>` or
+  `localhost:<port>` (read as `127.0.0.1`), with nothing after the port. Anything else stops rolld
+  at startup with an error saying so, so it can never point a real deployment's syncs at another
+  machine.
+- Never silent: rolld logs a warning at startup, and every project's Health has a serious
+  `syncs_faked` finding while it's set.
 
 Each sync of these kinds has a **signing secret** (`whsec_…`), made when the sync is created, shown
 once in the answer, and stored sealed with the project's data key. Every request carries:
@@ -8661,12 +8685,15 @@ type Op =
 // move: a shared key to the folder `to` of the same environment, on the server (path: where it is, default the batch's;
 // if_version: checked there). The row goes as it is: its value (never leaving the server, a sensitive key's too), comment,
 // tags, link, expiry, host bindings, and its history (its versions are read at the new folder); its version goes on by one.
-// The caller needs write and delete where it is and write where it goes (delete there too with replace: a key already at
-// `to` is deleted in the same change, else 409 exists). Refused: a key with personal overrides where it is (409
-// personal_overrides: they're their owners'), a decoy (409 decoy), a value referencing what the caller may not reveal
-// (403, as a set). A protected environment or a folder policy covering either folder makes it a change request, as any
-// write. One change; Item.what is "moved from <path>" (and "replaced"). Between environments: not offered (a key moving
-// there would cross a protection or a permission the batch can't see whole).
+// The caller needs reveal, write and delete where it is (moving a value copies it, as a reveal then a set would: write
+// and delete never add up to reading it) and write where it goes (delete there too with replace: a key already at `to`
+// is deleted in the same change, else 409 exists). Refused: a key with personal overrides where it is (409
+// personal_overrides: they're their owners'), a value referencing what the caller may not reveal (403, as a set). A decoy
+// moves as any key does and stays a decoy where it goes (its record follows it): nothing a writer sees tells one apart.
+// A protected environment or a folder policy covering either folder makes it a change request, as any write; applied,
+// it's stale (409) if the key changed where it is or where it goes since it was opened, so what moves is what was
+// approved. One change; Item.what is "moved from <path>" (and "replaced"). Between environments: not offered (a key
+// moving there would cross a protection or a permission the batch can't see whole).
 type Batch = { path?: string; message?: string; ops: Op[]; if_seq?: number; confirm?: string /* public certificate ids a 409 confirm_required named, comma separated */ };
 type Written = { change: Change | null; secret: Secret | null; warnings: string[] };
 type Applied = { change: Change | null; items: Item[]; warnings: string[]; request?: Request }; // change: null when nothing changed; request: opened instead (promote into a protected environment)

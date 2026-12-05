@@ -90,6 +90,10 @@ pub fn parse(headers: &Headers, body: &[u8]) -> Result<Event> {
 
 /// Every event a delivery carries: GitLab sends one per delivery (a push of several branches
 /// is several deliveries).
+/// The headers [`parse_all`], [`delivery_id`] and [`repository_id`] read: all a recorded
+/// delivery keeps (never `X-Gitlab-Token`, the secret itself).
+pub const PARSE_HEADERS: &[&str] = &["X-Gitlab-Event", "webhook-id", "Idempotency-Key", "X-Gitlab-Event-UUID"];
+
 pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>> {
     Ok(vec![parse(headers, body)?])
 }
@@ -97,8 +101,14 @@ pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>> {
 /// A delivery's id, the same on every retry of it, for de-duplication: `webhook-id` (GitLab
 /// 19.0 and later), else `Idempotency-Key` (17.4), else `X-Gitlab-Event-UUID`, which older
 /// GitLab sends once per event (roll has one hook per project, so one delivery per event).
-pub fn delivery_id<'a>(headers: &Headers<'a>) -> Option<&'a str> {
-    ["webhook-id", "Idempotency-Key", "X-Gitlab-Event-UUID"].into_iter().find_map(|h| headers.get(h)).filter(|v| !v.is_empty())
+pub fn delivery_id(headers: &Headers, _body: &[u8]) -> Option<String> {
+    ["webhook-id", "Idempotency-Key", "X-Gitlab-Event-UUID"].into_iter().find_map(|h| headers.get(h)).filter(|v| !v.is_empty()).map(str::to_owned)
+}
+
+/// The project a delivery is about: its numeric id, as [`crate::RemoteRepo::id`] has it.
+pub fn repository_id(_headers: &Headers, body: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    [&v["project"]["id"], &v["project_id"]].into_iter().find_map(serde_json::Value::as_u64).map(|id| id.to_string())
 }
 
 /// The signing token roll registers for `secret`: GitLab's `whsec_<base64 of 32 bytes>`.

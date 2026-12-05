@@ -1,0 +1,739 @@
+//! A host → roll, for every host (GitHub's App too): history imported byte-exactly (commit ids
+//! match the host's), branch pushes and merge requests into changes, issues into work items, and
+//! a push to the default branch ingested as landed history. What differs per host is a [`Side`]:
+//! where git fetches from, and what the repo's link records.
+
+use crate::db::{NewWork, now};
+use crate::model::{ChangeState, RepoRow, WorkState};
+use crate::service::LandOutcome;
+use crate::{Caller, Code, Error, Result, cs_id};
+use bytes::Bytes;
+use code_forge::{ChangeDraft, ChangeState as MrState, DraftState, HostKind, PushDraft, WorkItemDraft};
+use code_git::{Credentials, FetchArgs, ObjectId, RefList};
+use code_sql::{OptionalExtension, params};
+use code_store::{ChangesetId, Edit, Expect, Kind, Mode, NewChangeset, Oid, Signature};
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+
+/// Commits per `import_git` call, so progress shows while a big history imports.
+const IMPORT_CHUNK: usize = 2000;
+
+/// Where git reaches a repository on the host, and with what.
+#[derive(Clone)]
+pub(crate) struct Endpoint {
+    pub url: String,
+    pub creds: Option<Credentials>,
+}
+
+/// A connected repo's host, as ingesting needs it.
+#[async_trait::async_trait]
+pub(crate) trait Side: Send + Sync {
+    fn kind(&self) -> HostKind;
+    fn git(&self) -> &code_git::Client;
+    /// The repository's git endpoint, with fresh credentials.
+    async fn endpoint(&self) -> Result<Endpoint>;
+    /// Where a merge request's head is fetched from: the repository itself where the host keeps
+    /// merge requests' heads there ([`HostKind::change_head_ref`]) or the change isn't a fork's,
+    /// else the fork's clone URL (fetched as the tenant's URL it is).
+    async fn change_endpoint(&self, code: &Code, d: &ChangeDraft) -> Result<Endpoint> {
+        let base = self.endpoint().await?;
+        match (&d.fork, &d.head_clone_url) {
+            (Some(_), Some(url)) if self.kind().change_head_ref(d.number).is_none() => {
+                code.check_host_url(url)?;
+                Ok(Endpoint { url: url.clone(), creds: base.creds })
+            }
+            _ => Ok(base),
+        }
+    }
+    /// The host's default branch as the link last saw it.
+    fn remote_head(&self) -> Option<String>;
+    /// The host's default branch was seen at `sha` (the mirror learns of it).
+    fn observed(&self, code: &Code, repo_id: &str, sha: Option<String>);
+    /// The mirror can't go on until someone reconciles: why, for `mirror.error`.
+    fn pause(&self, code: &Code, repo_id: &str, why: String) -> Result<()>;
+    /// The account the host says opened the merge request, kept as the change's
+    /// `github_author` (any host's, despite the name): the one author roll previews'
+    /// `skip_authors` trusts. `None` keeps what was recorded (a delivery that doesn't name
+    /// them); `Some(None)` records that nobody the host vouches for opened it. Every host's API
+    /// names the account that opened a merge request (GitLab's username, Bitbucket's account
+    /// uuid, Gitea's login, Azure's creator), never a commit's author line.
+    fn opener(&self, d: &ChangeDraft) -> Option<Option<String>> {
+        d.author.clone().map(Some)
+    }
+}
+
+pub(crate) fn oid_hex(s: &str) -> Option<Oid> {
+    ObjectId::from_hex(s.as_bytes()).map(|o| Oid(o.0))
+}
+
+fn kind(k: code_git::Kind) -> Kind {
+    match k {
+        code_git::Kind::Commit => Kind::Commit,
+        code_git::Kind::Tree => Kind::Tree,
+        code_git::Kind::Blob => Kind::Blob,
+        code_git::Kind::Tag => Kind::Tag,
+    }
+}
+
+/// The name in sentences: "GitHub", "GitLab", "The git remote" at a sentence's start.
+fn sentence(kind: HostKind) -> String {
+    let d = kind.display();
+    let mut c = d.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+// ── import ──
+
+/// Fetch every branch and tag, import the objects (commits parents first, with progress), and
+/// set roll's refs to the host's. The host's refs (for its `HEAD` and default branch) and how
+/// many commits came.
+pub(crate) async fn import_history(code: &Code, side: &dyn Side, r: &RepoRow, progress: impl Fn(usize, Option<usize>)) -> Result<(RefList, usize)> {
+    let ep = side.endpoint().await?;
+    let fetched = side.git().fetch(&ep.url, ep.creds.as_ref(), &FetchArgs::default()).await?;
+    let mut commits: Vec<(ObjectId, Bytes)> = Vec::new();
+    let mut rest = Vec::new();
+    for o in fetched.objects {
+        match o.kind {
+            code_git::Kind::Commit => commits.push((o.id, o.data)),
+            k => rest.push((kind(k), o.data)),
+        }
+    }
+    let total = commits.len();
+    progress(0, Some(total));
+    code.store.import_git(&r.id, rest).await?;
+    let mut done = 0;
+    for chunk in topo_order(commits).chunks(IMPORT_CHUNK) {
+        code.store.import_git(&r.id, chunk.iter().map(|d| (Kind::Commit, d.clone())).collect()).await?;
+        done += chunk.len();
+        progress(done, Some(total));
+    }
+    for rf in &fetched.refs.refs {
+        if !rf.name.starts_with("refs/heads/") && !rf.name.starts_with("refs/tags/") {
+            continue;
+        }
+        let result = match code.store.changeset_of_git(&r.id, &Oid(rf.oid.0))? {
+            Some(cs) => code.store.update_ref(&r.id, &rf.name, Expect::Any, Some(cs)).await,
+            None if rf.peeled.is_some() => code.store.update_tag(&r.id, &rf.name, Expect::Any, Oid(rf.oid.0)).await,
+            None => continue,
+        };
+        if let Err(e) = result {
+            tracing::warn!(repo = %r.full_name(), r#ref = %rf.name, error = %e, "importing ref");
+        }
+    }
+    Ok((fetched.refs, total))
+}
+
+/// Commits ordered parents first (parents outside the set don't count).
+fn topo_order(commits: Vec<(ObjectId, Bytes)>) -> Vec<Bytes> {
+    let ids: HashSet<ObjectId> = commits.iter().map(|(id, _)| *id).collect();
+    let mut parents: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
+    let mut data: HashMap<ObjectId, Bytes> = HashMap::new();
+    for (id, d) in commits {
+        let ps = code_git::parse_commit(&d).map(|c| c.parents).unwrap_or_default();
+        parents.insert(id, ps.into_iter().filter(|p| ids.contains(p)).collect());
+        data.insert(id, d);
+    }
+    // Iterative DFS, emitting a commit after its parents.
+    let mut out = Vec::with_capacity(data.len());
+    let mut done: HashSet<ObjectId> = HashSet::new();
+    let mut roots: Vec<ObjectId> = data.keys().copied().collect();
+    roots.sort();
+    for root in roots {
+        let mut stack = vec![(root, false)];
+        while let Some((id, expanded)) = stack.pop() {
+            if done.contains(&id) {
+                continue;
+            }
+            if expanded {
+                done.insert(id);
+                out.push(data[&id].clone());
+                continue;
+            }
+            stack.push((id, true));
+            for p in &parents[&id] {
+                if !done.contains(p) {
+                    stack.push((*p, false));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Fetch `shas` (and what they need) from `ep` into the store: the changesets it made (`cs_…`),
+/// none when nothing was missing.
+async fn ensure_commits_from(code: &Code, git: &code_git::Client, r: &RepoRow, ep: &Endpoint, shas: &[String]) -> Result<Vec<String>> {
+    let mut wants = Vec::new();
+    for s in shas {
+        let Some(oid) = oid_hex(s) else { continue };
+        if code.store.changeset_of_git(&r.id, &oid)?.is_none() && !code.store.has_git_object(&r.id, &oid)? {
+            wants.push(ObjectId(oid.0));
+        }
+    }
+    if wants.is_empty() {
+        return Ok(Vec::new());
+    }
+    let haves: Vec<ObjectId> = code.store.refs(&r.id)?.iter().map(|i| ObjectId(i.commit.0)).collect();
+    let fetched = git.fetch(&ep.url, ep.creds.as_ref(), &FetchArgs { wants, haves, ..Default::default() }).await?;
+    let mut commits = Vec::new();
+    let mut rest = Vec::new();
+    for o in fetched.objects {
+        match o.kind {
+            code_git::Kind::Commit => commits.push((o.id, o.data)),
+            k => rest.push((kind(k), o.data)),
+        }
+    }
+    let mut objects = rest;
+    objects.extend(topo_order(commits).into_iter().map(|d| (Kind::Commit, d)));
+    let report = code.store.import_git(&r.id, objects).await?;
+    Ok(report.commits.iter().map(|(_, cs)| cs_id(cs)).collect())
+}
+
+/// Fetch commits roll doesn't have yet (anything the host can reach) from the repository.
+pub(crate) async fn ensure_commits(code: &Code, side: &dyn Side, r: &RepoRow, shas: &[String]) -> Result<Vec<String>> {
+    let have = |o: &Oid| code.store.changeset_of_git(&r.id, o).ok().flatten().is_some() || code.store.has_git_object(&r.id, o).unwrap_or(false);
+    if shas.iter().filter_map(|s| oid_hex(s)).all(|o| have(&o)) {
+        return Ok(Vec::new());
+    }
+    let ep = side.endpoint().await?;
+    ensure_commits_from(code, side.git(), r, &ep, shas).await
+}
+
+async fn changeset_for(code: &Code, side: &dyn Side, r: &RepoRow, sha: &str) -> Result<ChangesetId> {
+    ensure_commits(code, side, r, &[sha.to_string()]).await?;
+    let oid = oid_hex(sha).ok_or_else(|| Error::Invalid(format!("bad commit id {sha}")))?;
+    code.store.changeset_of_git(&r.id, &oid)?.ok_or_else(|| Error::NotFound(format!("commit {sha}")))
+}
+
+/// A merge request's head: what fetching it brought in is outside code when it's a fork's (or
+/// otherwise outside, [`ChangeDraft::outside`]: MCP's lockdown), every commit of it, not just
+/// the head.
+async fn change_changeset(code: &Code, side: &dyn Side, r: &RepoRow, d: &ChangeDraft) -> Result<ChangesetId> {
+    let oid = oid_hex(&d.head_sha).ok_or_else(|| Error::Invalid(format!("bad commit id {}", d.head_sha)))?;
+    if code.store.changeset_of_git(&r.id, &oid)?.is_none() {
+        let ep = side.change_endpoint(code, d).await?;
+        let new = ensure_commits_from(code, side.git(), r, &ep, std::slice::from_ref(&d.head_sha)).await?;
+        if d.fork.is_some() || d.outside {
+            code.db.mark_outside(&r.id, &new)?;
+        }
+    }
+    code.store.changeset_of_git(&r.id, &oid)?.ok_or_else(|| Error::NotFound(format!("commit {}", d.head_sha)))
+}
+
+// ── work items and changes from issues and merge requests ──
+
+/// `P0`…`P3` (or `priority: p1`) labels set the priority; 2 otherwise.
+fn priority(labels: &[String]) -> i64 {
+    for l in labels {
+        let l = l.to_ascii_lowercase();
+        let l = l.strip_prefix("priority:").map(str::trim).unwrap_or(&l);
+        if let Some(n) = l.strip_prefix('p').and_then(|n| n.parse::<i64>().ok())
+            && (0..=3).contains(&n)
+        {
+            return n;
+        }
+    }
+    2
+}
+
+/// An issue as a work item. `closed_by_writer`: the close of an issue roll opened (a preview
+/// note's) by someone the host says can push, which resolves the note
+/// (`Code::work_closed_by_team`).
+pub(crate) fn upsert_issue(code: &Code, host: HostKind, r: &RepoRow, d: &WorkItemDraft, closed_by_writer: bool) -> Result<()> {
+    let state = match d.state {
+        DraftState::Open => WorkState::Open,
+        DraftState::Completed => WorkState::Done,
+        DraftState::NotPlanned => WorkState::Closed,
+    };
+    let title: String = d.title.chars().take(300).collect();
+    let id = match code.db.work_by_source(&r.id, &d.external_id)? {
+        None => {
+            if state != WorkState::Open {
+                return Ok(());
+            }
+            let id = crate::new_id("wi");
+            code.db.insert_work(
+                &id,
+                &r.id,
+                &NewWork {
+                    title: &title,
+                    body: &d.body,
+                    labels: &d.labels,
+                    priority: priority(&d.labels),
+                    source: &d.external_id,
+                    github_url: d.url.as_deref(),
+                    state,
+                    outside: d.outside,
+                },
+            )?;
+            id
+        }
+        Some(mut w) => {
+            w.title = title;
+            w.body = d.body.clone();
+            w.labels = d.labels.clone();
+            w.priority = priority(&d.labels);
+            w.github_url = d.url.clone().or(w.github_url);
+            w.outside = d.outside;
+            let finished = matches!(w.state, WorkState::Done | WorkState::Closed);
+            match state {
+                // Reopened on the host: back in the queue.
+                WorkState::Open if finished => {
+                    w.state = WorkState::Open;
+                    w.claimed_by = None;
+                    w.lease_until = None;
+                    crate::github::clear_mark(code, &format!("issue-closed:{}", w.id))?;
+                }
+                WorkState::Open => {}
+                s => {
+                    w.state = s;
+                    w.lease_until = None;
+                    // Closed on the host: nothing to tell it back. Who closed it is the close's
+                    // word only: a later edit of the closed issue, or roll's own close of an item
+                    // finished in roll, keeps the mark it has.
+                    let key = format!("issue-closed:{}", w.id);
+                    if closed_by_writer {
+                        crate::github::set_mark(code, &key, crate::github::CLOSED_BY_WRITER)?;
+                    } else if !finished {
+                        crate::github::set_mark(code, &key, host.as_str())?;
+                    }
+                }
+            }
+            code.db.update_work(&w)?;
+            w.id
+        }
+    };
+    if let Some(w) = code.db.work(&id)? {
+        let w = code.work_view(w)?;
+        code.emit(&r.id, "work", serde_json::to_value(&w).unwrap_or_default());
+    }
+    Ok(())
+}
+
+/// The change a host's merge request `number` became.
+pub(crate) fn change_by_number(code: &Code, repo_id: &str, number: u64) -> Result<Option<String>> {
+    Ok(code
+        .db
+        .sql()
+        .query_row("SELECT id FROM changes WHERE repo_id = ? AND github_pr = ? ORDER BY number DESC LIMIT 1", params![repo_id, number as i64], |r| r.get(0))
+        .optional()?)
+}
+
+/// A merge request as a change: opened, revised, drafted, closed, reopened or landed on the
+/// host. Merge requests into other branches aren't changes: roll lands on the default branch.
+pub(crate) async fn upsert_change(code: &Code, side: &dyn Side, r: &RepoRow, d: &ChangeDraft) -> Result<()> {
+    if d.base_ref != r.default_branch {
+        return Ok(());
+    }
+    // A fork's, or outside code pushed to the repository itself (AGit flow), is someone's who may
+    // not be able to push: untrusted, and it adopts no branch.
+    let same_repo = d.fork.is_none() && !d.outside;
+    let existing = match change_by_number(code, &r.id, d.number)? {
+        Some(id) => code.db.change(&id)?,
+        None if same_repo => code.db.change_by_branch(&r.id, &d.head_ref)?,
+        None => None,
+    };
+    let title: String = d.title.chars().take(300).collect();
+    let id = match (d.state, existing) {
+        (MrState::Open, None) => {
+            let cs = change_changeset(code, side, r, d).await?;
+            let input = json!({
+                "title": title,
+                "body": d.body,
+                "changeset": cs_id(&cs),
+                "author": d.author.clone().unwrap_or_else(|| side.kind().as_str().into()),
+                "draft": d.draft,
+            });
+            let branch = same_repo.then_some(d.head_ref.as_str());
+            // A fork's merge request is code from outside the repo: no automatic checks or
+            // previews.
+            code.create_change_as(r, &Caller::Admin, &input, branch, same_repo).await?.id
+        }
+        (MrState::Open, Some(c)) => {
+            let cs = change_changeset(code, side, r, d).await?;
+            if c.state == ChangeState::Closed {
+                code.db.set_change_state(&c.id, ChangeState::Open, None, None)?;
+            }
+            if c.head != cs_id(&cs) && c.state != ChangeState::Landed {
+                code.revise_change(r, &Caller::Admin, &code.change_or_404(&c.id)?, &json!({ "changeset": cs_id(&cs) })).await?;
+            }
+            // Draft on the host, draft in roll (marking a queued change draft dequeues it).
+            let now_c = code.change_or_404(&c.id)?;
+            if now_c.draft != d.draft && now_c.state != ChangeState::Landed {
+                code.update_change(r, &now_c, &json!({ "draft": d.draft }))?;
+            }
+            c.id
+        }
+        (MrState::Closed, Some(c)) => {
+            if !matches!(c.state, ChangeState::Landed | ChangeState::Closed) {
+                // Through close_change, so a queued change leaves the queue (and its batch).
+                code.close_change(&c)?;
+            }
+            c.id
+        }
+        // Merged on the host: the push to the default branch brings the commits.
+        (MrState::Merged, Some(c)) => {
+            if c.state != ChangeState::Landed {
+                // It mustn't land a second time from the merge queue.
+                code.queued_change_moved(r, &c, false)?;
+                code.db.set_change_state(&c.id, ChangeState::Landed, None, None)?;
+                crate::github::set_mark(code, &format!("pr-landed:{}", c.id), side.kind().as_str())?;
+            }
+            c.id
+        }
+        (_, None) => return Ok(()),
+    };
+    // Its labels are the merge request's (at most 20, 50 characters each, as roll's own; the
+    // ones roll acts on first, so a long list doesn't lose them).
+    let mut labels: Vec<String> = d.labels.iter().map(|l| l.trim().chars().take(50).collect::<String>()).filter(|l| !l.is_empty()).collect();
+    labels.sort_by_key(|l| !matches!(l.to_ascii_lowercase().as_str(), "no-preview" | "preview"));
+    labels.truncate(20);
+    let opener = side.opener(d);
+    code.db.sql().execute(
+        "UPDATE changes SET github_pr = ?, github_url = ?, host = ?, github_author = CASE WHEN ? = 1 THEN ? ELSE github_author END, \
+         title = ?, body = ?, labels = ?, updated_at = ? WHERE id = ?",
+        params![
+            d.number as i64,
+            d.url,
+            side.kind().as_str(),
+            opener.is_some() as i64,
+            opener.flatten(),
+            title,
+            d.body,
+            serde_json::to_string(&labels).unwrap_or_else(|_| "[]".into()),
+            now(),
+            id
+        ],
+    )?;
+    let c = code.change_or_404(&id)?;
+    code.emit(&r.id, "change", serde_json::to_value(&c).unwrap_or_default());
+    Ok(())
+}
+
+/// The merge request's change already says what the host says.
+pub(crate) fn change_in_sync(code: &Code, r: &RepoRow, d: &ChangeDraft) -> Result<bool> {
+    let Some(id) = change_by_number(code, &r.id, d.number)? else { return Ok(false) };
+    let c = code.change_or_404(&id)?;
+    Ok(match d.state {
+        MrState::Merged => c.state == ChangeState::Landed,
+        MrState::Closed => matches!(c.state, ChangeState::Closed | ChangeState::Landed),
+        MrState::Open => {
+            let head = code.store.resolve(&r.id, &c.head)?.and_then(|cs| code.store.git_of(&r.id, &cs).ok().flatten()).map(|(g, _)| g.hex());
+            !matches!(c.state, ChangeState::Closed)
+                && (c.state == ChangeState::Landed || head.as_deref().is_some_and(|h| same_commit(h, &d.head_sha)))
+                && c.draft == d.draft
+                && c.title == d.title.chars().take(300).collect::<String>()
+                && c.body == d.body
+        }
+    })
+}
+
+/// `full` is the commit a host named as `sha`, which some hosts shorten (Bitbucket's 12
+/// characters).
+fn same_commit(full: &str, sha: &str) -> bool {
+    full == sha || (sha.len() >= 7 && sha.len() < full.len() && full.starts_with(sha))
+}
+
+/// The issue's work item already says what the host says (or there's nothing to make: an issue
+/// roll never had, closed): a look that finds it changes nothing and emits nothing.
+pub(crate) fn issue_in_sync(code: &Code, r: &RepoRow, d: &WorkItemDraft) -> Result<bool> {
+    let Some(w) = code.db.work_by_source(&r.id, &d.external_id)? else { return Ok(d.state != DraftState::Open) };
+    let state = match d.state {
+        DraftState::Open => matches!(w.state, WorkState::Open | WorkState::Claimed | WorkState::Review),
+        DraftState::Completed => w.state == WorkState::Done,
+        DraftState::NotPlanned => w.state == WorkState::Closed,
+    };
+    Ok(state
+        && w.title == d.title.chars().take(300).collect::<String>()
+        && w.body == d.body
+        && w.labels == d.labels
+        && w.outside == d.outside
+        && (d.url.is_none() || w.github_url == d.url))
+}
+
+/// The host's default branch is roll's head, or behind it (the mirror catches it up).
+pub(crate) fn default_in_sync(code: &Code, r: &RepoRow, remote: &str) -> Result<bool> {
+    let Some(oid) = oid_hex(remote) else { return Ok(false) };
+    let (Some(remote), Some(head)) = (code.store.changeset_of_git(&r.id, &oid)?, code.head(r)?) else { return Ok(false) };
+    Ok(code.store.is_ancestor(&r.id, &remote, &head)?)
+}
+
+// ── pushes ──
+
+/// A push someone else than roll made on the host, brought into roll.
+pub(crate) async fn apply_push(code: &Code, side: &dyn Side, r: &RepoRow, p: &PushDraft, is_default: bool) -> Result<()> {
+    if is_default {
+        side.observed(code, &r.id, p.after.clone());
+        let Some(after) = &p.after else { return Ok(()) };
+        return ingest_default(code, side, r, p.before.as_deref(), after).await;
+    }
+    if let Some(tag) = p.ref_name.strip_prefix("refs/tags/") {
+        let name = format!("refs/tags/{tag}");
+        return match &p.after {
+            None => Ok(code.store.update_ref(&r.id, &name, Expect::Any, None).await?),
+            Some(after) => {
+                ensure_commits(code, side, r, std::slice::from_ref(after)).await?;
+                let oid = oid_hex(after).ok_or_else(|| Error::Invalid(format!("bad object id {after}")))?;
+                match code.store.changeset_of_git(&r.id, &oid)? {
+                    Some(cs) => Ok(code.store.update_ref(&r.id, &name, Expect::Any, Some(cs)).await?),
+                    None => Ok(code.store.update_tag(&r.id, &name, Expect::Any, oid).await?),
+                }
+            }
+        };
+    }
+    let Some(branch) = p.branch() else { return Ok(()) };
+    let name = code_store::full_ref(branch);
+    // Deliveries come late, twice and out of order: a push moves roll's branch only from where the
+    // push says it started (a compare-and-swap), or forward. An older push retried after a newer
+    // one, or one that doesn't say where roll's branch is, leaves it for the reconcile, which
+    // compares roll's branch with the host's head.
+    let current = code.store.get_ref(&r.id, &name)?;
+    let before = p.before.as_deref().and_then(oid_hex).and_then(|o| code.store.changeset_of_git(&r.id, &o).ok().flatten());
+    let expect = |c: Option<ChangesetId>| c.map_or(Expect::Absent, Expect::Is);
+    let Some(after) = &p.after else {
+        let Some(c) = current else { return Ok(()) };
+        if before.is_some_and(|b| b != c) || (before.is_none() && p.before.is_some()) {
+            tracing::debug!(repo = %r.full_name(), branch, "a deletion of a branch that has moved since: left to the reconcile");
+            return Ok(());
+        }
+        code.store.update_ref(&r.id, &name, Expect::Is(c), None).await?;
+        if let Some(c) = code.db.change_by_branch(&r.id, branch)?
+            && c.github_pr.is_none()
+        {
+            code.close_change(&c)?;
+        }
+        return Ok(());
+    };
+    let cs = changeset_for(code, side, r, after).await?;
+    match current {
+        Some(c) if c == cs => {}
+        // roll's branch is past it already: an older push.
+        Some(c) if code.store.is_ancestor(&r.id, &cs, &c)? => return Ok(()),
+        Some(c) if before == Some(c) || code.store.is_ancestor(&r.id, &c, &cs)? => code.store.update_ref(&r.id, &name, expect(current), Some(cs)).await?,
+        Some(_) => {
+            tracing::debug!(repo = %r.full_name(), branch, "a push that doesn't start where roll's branch is: left to the reconcile");
+            return Ok(());
+        }
+        None => code.store.update_ref(&r.id, &name, Expect::Absent, Some(cs)).await?,
+    }
+    match code.db.change_by_branch(&r.id, branch)? {
+        Some(c) if c.head == cs_id(&cs) => {}
+        Some(c) => {
+            code.revise_change(r, &Caller::Admin, &c, &json!({ "changeset": cs_id(&cs) })).await?;
+        }
+        None => {
+            let info = code.store.info(&r.id, &cs)?.ok_or_else(|| Error::NotFound("pushed commit".into()))?;
+            let input = json!({
+                "title": info.summary,
+                "body": info.message.split_once('\n').map(|(_, b)| b.trim()).unwrap_or(""),
+                "changeset": cs_id(&cs),
+                "author": p.sender.clone().unwrap_or_else(|| side.kind().as_str().into()),
+            });
+            code.create_change(r, &Caller::Admin, &input, Some(branch)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Someone pushed to the default branch on the host. It's landed history: a fast-forward when
+/// roll has nothing newer; when both moved, roll merges the host's commits in (first parent stays
+/// roll's mainline, so the host fast-forwards to the merge). Overlapping files pause the mirror.
+async fn ingest_default(code: &Code, side: &dyn Side, r: &RepoRow, before: Option<&str>, after: &str) -> Result<()> {
+    let host = side.kind().display();
+    let remote = changeset_for(code, side, r, after).await?;
+    for _ in 0..3 {
+        let head = code.head(r)?;
+        let Some(head) = head else {
+            return land(code, side, r, remote).await;
+        };
+        // roll's own mirror push coming back.
+        if head == remote {
+            return Ok(());
+        }
+        if code.store.is_ancestor(&r.id, &head, &remote)? {
+            return land(code, side, r, remote).await;
+        }
+        if code.store.is_ancestor(&r.id, &remote, &head)? {
+            return Ok(());
+        }
+        let base = [before.map(str::to_string), side.remote_head()]
+            .into_iter()
+            .flatten()
+            .filter_map(|s| oid_hex(&s))
+            .filter_map(|o| code.store.changeset_of_git(&r.id, &o).ok().flatten())
+            .find(|b| code.store.is_ancestor(&r.id, b, &head).unwrap_or(false) && code.store.is_ancestor(&r.id, b, &remote).unwrap_or(false));
+        // No push said where the host started from (a reconcile after an outage): the newest of
+        // the host's first parents that's on roll's mainline, within the commits it got.
+        let base = match base {
+            Some(b) => Some(b),
+            None => first_parent_on(code, &r.id, &remote, &head)?,
+        };
+        let Some(base) = base else {
+            return side.pause(code, &r.id, format!("{host}'s history was rewritten; roll can't merge it automatically"));
+        };
+        let theirs = code.store.compare(&r.id, &base, &remote)?;
+        let ours: HashSet<String> = code.store.compare(&r.id, &base, &head)?.into_iter().map(|f| f.path.as_str().to_string()).collect();
+        let overlap: Vec<String> = theirs.iter().map(|f| f.path.as_str().to_string()).filter(|p| ours.contains(p)).collect();
+        if !overlap.is_empty() {
+            return side.pause(code, &r.id, format!("{} and roll both changed {}; merge on one side", sentence(side.kind()), overlap.join(", ")));
+        }
+        let mut edits = Vec::with_capacity(theirs.len());
+        for f in &theirs {
+            let edit = match (f.new_oid, f.new_mode) {
+                (Some(_), Some(Mode::Gitlink)) => return side.pause(code, &r.id, format!("{} is a submodule; merge on one side", f.path.as_str())),
+                (Some(oid), Some(mode)) => Edit::Blob { oid, mode },
+                _ => Edit::Delete,
+            };
+            edits.push((f.path.clone(), edit));
+        }
+        let short = &after[..after.len().min(12)];
+        let message = format!(
+            "Merge {branch} from {host} ({short})\n\n{host_s}'s {branch} moved while roll was landing; roll merged it so both stay in sync.\n",
+            branch = r.default_branch,
+            host_s = sentence(side.kind()),
+        );
+        let merge = code
+            .store
+            .create_changeset(&r.id, NewChangeset { base: Some(head), other_parents: vec![remote], author: Signature::now("roll", "code@roll.sh"), committer: None, message, edits })
+            .await?;
+        match code.land(r, None, merge, None).await? {
+            LandOutcome::Landed(_) => return Ok(()),
+            // The head moved under us; look again.
+            LandOutcome::Conflict(_) => continue,
+        }
+    }
+    side.pause(code, &r.id, format!("roll's main kept moving while merging {host}'s; will retry on the next push"))
+}
+
+/// How far back [`first_parent_on`] walks the host's history.
+const BASE_WALK: usize = 10_000;
+
+/// The first of `remote`'s first-parent ancestors that's an ancestor of `head` (at most
+/// [`BASE_WALK`] steps).
+fn first_parent_on(code: &Code, repo: &str, remote: &ChangesetId, head: &ChangesetId) -> Result<Option<ChangesetId>> {
+    let mut at = *remote;
+    for _ in 0..BASE_WALK {
+        let Some(meta) = code.store.meta(repo, &at)? else { return Ok(None) };
+        let Some(parent) = meta.cs.parents.first().copied() else { return Ok(None) };
+        if code.store.is_ancestor(repo, &parent, head)? {
+            return Ok(Some(parent));
+        }
+        at = parent;
+    }
+    Ok(None)
+}
+
+async fn land(code: &Code, side: &dyn Side, r: &RepoRow, cs: ChangesetId) -> Result<()> {
+    match code.land(r, None, cs, None).await? {
+        LandOutcome::Landed(_) => Ok(()),
+        LandOutcome::Conflict(c) => side.pause(
+            code,
+            &r.id,
+            format!("conflict ingesting {}'s push: {}", side.kind().display(), c.paths.iter().map(|p| p.path.as_str()).collect::<Vec<_>>().join(", ")),
+        ),
+    }
+}
+
+/// Compare the host's branch heads (`ls-refs`) with roll's: the pushes that bring roll level,
+/// for the caller to apply through its push path ([`apply_push`] and what goes with it). The
+/// default branch whenever the host has what roll doesn't (fast-forward, merge, or nothing when
+/// roll is ahead); another branch whenever roll's isn't the host's head or past it, as a push
+/// from where roll's branch is (so it applies however the host got there). Branches only roll
+/// has stay.
+pub(crate) async fn stale_refs(code: &Code, side: &dyn Side, r: &RepoRow) -> Result<Vec<PushDraft>> {
+    let ep = side.endpoint().await?;
+    let refs = side.git().ls_refs(&ep.url, ep.creds.as_ref()).await?;
+    let default_ref = code_store::full_ref(&r.default_branch);
+    let mut out = Vec::new();
+    for rf in refs.refs.iter().filter(|x| x.name.starts_with("refs/heads/")) {
+        let is_default = rf.name == default_ref;
+        let before = if is_default {
+            if default_in_sync(code, r, &rf.oid.to_hex())? {
+                side.observed(code, &r.id, Some(rf.oid.to_hex()));
+                continue;
+            }
+            side.remote_head()
+        } else {
+            let current = code.store.get_ref(&r.id, &rf.name)?;
+            let host = code.store.changeset_of_git(&r.id, &Oid(rf.oid.0))?;
+            if let (Some(c), Some(h)) = (current, host)
+                && (c == h || code.store.is_ancestor(&r.id, &h, &c)?)
+            {
+                continue;
+            }
+            current.map(|c| code.store.derive_git(&r.id, &c)).transpose()?.map(|(g, _)| g.hex())
+        };
+        out.push(PushDraft {
+            ref_name: rf.name.clone(),
+            before,
+            after: Some(rf.oid.to_hex()),
+            forced: !is_default,
+            default_branch: is_default,
+            commits: Vec::new(),
+            sender: None,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host whose merge requests' heads aren't kept on the repository (Bitbucket's), so a fork's
+    /// comes from the fork's own clone URL.
+    struct Forks(code_git::Client);
+
+    #[async_trait::async_trait]
+    impl Side for Forks {
+        fn kind(&self) -> HostKind {
+            HostKind::Bitbucket
+        }
+        fn git(&self) -> &code_git::Client {
+            &self.0
+        }
+        async fn endpoint(&self) -> Result<Endpoint> {
+            Ok(Endpoint { url: "https://bitbucket.org/acme/app.git".into(), creds: None })
+        }
+        fn remote_head(&self) -> Option<String> {
+            None
+        }
+        fn observed(&self, _: &Code, _: &str, _: Option<String>) {}
+        fn pause(&self, _: &Code, _: &str, _: String) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forks_clone_url_is_a_tenants() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::Config::local(dir.path().to_path_buf());
+        // A locked daemon: only public addresses, over HTTPS.
+        config.admin_token = Some("admin".into());
+        let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+        let code = Code::open(config, objects).unwrap();
+        let side = Forks(code_git::Client::new(code_git::Limits::default()));
+        let mut d = ChangeDraft {
+            number: 4,
+            title: "fix".into(),
+            body: String::new(),
+            head_ref: "fix".into(),
+            head_sha: "a".repeat(40),
+            base_ref: "main".into(),
+            base_sha: String::new(),
+            state: MrState::Open,
+            draft: false,
+            url: None,
+            author: None,
+            fork: Some("eve/app".into()),
+            outside: false,
+            head_clone_url: Some("https://bitbucket.org/eve/app.git".into()),
+            labels: vec![],
+        };
+        assert_eq!(side.change_endpoint(&code, &d).await.unwrap().url, "https://bitbucket.org/eve/app.git");
+        for url in ["https://10.0.0.7/eve/app.git", "http://bitbucket.org/eve/app.git", "https://[::1]/eve/app.git"] {
+            d.head_clone_url = Some(url.into());
+            assert!(side.change_endpoint(&code, &d).await.is_err(), "{url}");
+        }
+    }
+}

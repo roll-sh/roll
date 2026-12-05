@@ -231,6 +231,15 @@ pub trait SecretSource: Send + Sync {
         anyhow::bail!("roll secrets isn't on this node")
     }
 
+    /// Delete `service`'s own folder (`/services/<id>`) in each of the project's environments that
+    /// has one, through roll secrets' folder delete, as `who` (never the operator for them): a
+    /// service deleted for good. Its syncs pause and their targets keep what they were pushed. A
+    /// folder `who` can't delete (their rights, a protected environment, a folder policy) stays,
+    /// with why in words that hold no value; it never stops the purge.
+    async fn delete_folders(&self, _who: Deleter<'_>, _project: &str, _service: &str) -> anyhow::Result<Vec<FolderGone>> {
+        Ok(Vec::new())
+    }
+
     /// Where a change request [`SecretSource::write_folder`] opened stands (read as roll apps).
     async fn folder_request(&self, _project: &str, _env: &str, _id: &str) -> anyhow::Result<RequestState> {
         anyhow::bail!("roll secrets isn't on this node")
@@ -737,6 +746,26 @@ pub enum FolderWrite {
     /// The environment (or a folder policy) asks for approval: a change request (`req_…`) was
     /// opened as the writer, and nothing changes until it's applied.
     Requested { id: String },
+}
+
+/// Who deletes a purged service's folders ([`SecretSource::delete_folders`]).
+#[derive(Clone, Copy)]
+pub enum Deleter<'a> {
+    /// The person or token asking now (Delete now on a deleted service): their grant.
+    Asking(Asker<'a>),
+    /// Whoever deleted the service (as roll secrets records a maker: `operator`, `usr_…`,
+    /// `token:<id>`), at their rights now: the prune sweep's purge.
+    Maker(&'a str),
+    /// Nobody known: a service deleted before roll apps kept who did, or one that never stood.
+    Nobody,
+}
+
+/// One environment's `/services/<id>` folder at its service's purge: deleted, or `kept` and why.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct FolderGone {
+    pub environment: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
 }
 
 /// Where a change request a folder write opened stands ([`SecretSource::folder_request`]).

@@ -101,6 +101,99 @@ export interface GithubLink {
   };
 }
 
+/** The hosts roll code connects to (docs/code/hosts.md). */
+export type HostKind = "github" | "gitlab" | "bitbucket" | "gitea" | "azure" | "git";
+
+export interface HostFeatures {
+  issues: boolean;
+  changes: boolean;
+  hooks: boolean;
+  statuses: boolean;
+  listing: boolean;
+}
+
+export interface HostInfo {
+  kind: HostKind;
+  name: string;
+  /** This server can connect to it. */
+  available: boolean;
+  /** GitHub goes through roll's App; a plain remote's login goes with the repo. */
+  connect: "app" | "token" | "remote";
+  default_base_url: string | null;
+  needs_base_url: boolean;
+  /** Bitbucket: the workspace a connection reaches. */
+  needs_workspace: boolean;
+  features: HostFeatures;
+}
+
+/** A repo's link to its host, the same shape for every host (GitHub's App included). */
+export interface Remote {
+  kind: HostKind;
+  /** The owner's host connection (`hc_…`); null for a plain git remote and for GitHub's App. */
+  connection: string | null;
+  base_url: string;
+  /** The repository's path on the host. */
+  path: string;
+  /** The host's own id for the repository. */
+  id: string | null;
+  web_url: string;
+  clone_url: string;
+  mirror: GithubLink["mirror"];
+  remote_head: string | null;
+  connected: boolean;
+  private: boolean | null;
+  default_branch_protected: boolean | null;
+  /** roll's webhook on the host; null: roll polls. */
+  hook_id: string | null;
+  /** Set while roll is still reading the host's merge requests and issues, a budget a look. */
+  catching_up: string | null;
+  installation_id?: number;
+}
+
+/** An owner's connection to a host: never its token. */
+export interface HostConnection {
+  id: string;
+  kind: HostKind;
+  base_url: string;
+  scheme: string | null;
+  username: string | null;
+  workspace: string | null;
+  label: string | null;
+  created_by: string | null;
+  created_at: number;
+  /** `owner/name` of the repos connected through it. */
+  repos: string[];
+}
+
+export interface HostConnectionInput {
+  kind: HostKind;
+  base_url?: string;
+  token: string;
+  scheme?: string;
+  username?: string;
+  workspace?: string;
+  label?: string;
+}
+
+export interface HostRepo {
+  path: string;
+  id: string;
+  description: string | null;
+  private: boolean;
+  archived: boolean;
+  default_branch: string | null;
+  web_url: string;
+  can_push: boolean | null;
+  connected_repo: string | null;
+}
+
+/** Where a change or work item came from on the repo's host. */
+export interface Origin {
+  host: HostKind;
+  number: number;
+  url: string | null;
+}
+
 export interface RepoImport {
   state: "importing" | "done" | "error";
   commits: number;
@@ -116,7 +209,7 @@ export interface Repo {
   full_name: string;
   description: string | null;
   visibility: Visibility;
-  source: "native" | "github";
+  source: "native" | HostKind;
   default_branch: string;
   /** Changeset id at the tip of the default branch (null for an empty repo). */
   head: string | null;
@@ -131,6 +224,8 @@ export interface Repo {
   clone_url: string;
   /** https://roll.sh/owner/name */
   web_url: string;
+  /** Where else it's kept, for every connected repo: read this rather than `github`. */
+  remote: Remote | null;
   github: GithubLink | null;
   import: RepoImport | null;
   /** Bytes per language. */
@@ -140,7 +235,11 @@ export interface Repo {
   stats: RepoStats;
 }
 
-export type RepoSource = "native" | { github: { installation_id: number; owner: string; repo: string } };
+export type RepoSource =
+  | "native"
+  | { github: { installation_id: number; owner: string; repo: string } }
+  | { host: { connection: string; path: string } }
+  | { git: { url: string; username?: string; token?: string } };
 
 export interface RepoInput {
   owner: string;
@@ -502,6 +601,8 @@ export interface Change {
   work_item: string | null;
   github_pr: number | null;
   github_url: string | null;
+  /** The host's merge request it came from. */
+  origin?: Origin | null;
   /** `false` for a pull request from a fork: roll runs nothing for it on its own. */
   trusted?: boolean;
   /** A writer approved running this untrusted change's current head. */
@@ -1264,6 +1365,8 @@ export interface WorkItem {
   /** `native`, `github#123`, or `linear#<Linear's issue id>` (a preview note's issue roll made there). */
   source: string;
   github_url: string | null;
+  /** The host's issue it came from. */
+  origin?: Origin | null;
   /** A GitHub issue whose author can't push to the repo: anyone could have opened it (MCP's lockdown withholds its text). */
   outside?: boolean;
   claimed_by: string | null;
@@ -1653,6 +1756,17 @@ export function createCodeApi(
     createToken: (owner: string, name: string) => call<OwnerToken>("POST", `/v1/code/owners/${enc(owner)}/tokens`, { name }),
     tokens: (owner: string) => call<OwnerTokenInfo[]>("GET", `/v1/code/owners/${enc(owner)}/tokens`),
     revokeToken: (owner: string, id: string) => call<void>("DELETE", `/v1/code/owners/${enc(owner)}/tokens/${enc(id)}`),
+
+    hosts: () => call<{ hosts: HostInfo[] }>("GET", "/v1/code/hosts"),
+    hostConnections: (owner: string) => call<{ connections: HostConnection[] }>("GET", `/v1/code/owners/${enc(owner)}/hosts`),
+    /** The new connection (no repos yet: `repos` comes with the list). */
+    createHostConnection: (owner: string, input: HostConnectionInput) =>
+      call<Omit<HostConnection, "repos">>("POST", `/v1/code/owners/${enc(owner)}/hosts`, input),
+    /** Connect a repo to its host again: another of the owner's connections, the one it has (`{}`), or a plain remote's new login. */
+    reconnectRepo: (repo: string, input: { connection?: string; username?: string; token?: string } = {}) => call<Repo>("PUT", `${rp(repo)}/remote`, input),
+    deleteHostConnection: (owner: string, id: string) => call<void>("DELETE", `/v1/code/owners/${enc(owner)}/hosts/${enc(id)}`),
+    hostRepos: (owner: string, id: string, q: { search?: string; cursor?: string; limit?: number } = {}) =>
+      call<{ repos: HostRepo[]; next: string | null }>("GET", `/v1/code/owners/${enc(owner)}/hosts/${enc(id)}/repos${qs(q)}`),
 
     github: () => call<GithubApp>("GET", "/v1/code/github"),
     installations: () => call<GithubInstallation[]>("GET", "/v1/code/github/installations"),

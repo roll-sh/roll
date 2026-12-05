@@ -14,7 +14,8 @@ import type { NosqlDb } from "./nosql-api";
 import { DIALECT_LABEL, nosqlDatabasesApi } from "./nosql-databases";
 import type { RedisDb } from "./redis-api";
 import { redisDatabasesApi } from "./redis-databases";
-import { formatCount, searchApi, type SearchCluster } from "./search-api";
+import type { SearchCluster } from "./search-api";
+import { clustersApi, formatCount } from "./search-clusters";
 import { api, call, formatBytes, maskUri, streams, type Product, type Project as PgProject, type StreamInfo } from "./roll-api";
 import { qapi, type VHost } from "./queues-api";
 import type { Bucket } from "./storage-api";
@@ -430,7 +431,7 @@ export async function loadInventory(): Promise<Inventory> {
     on("stream") ? streams.list().then((l) => l.map(stream), () => []) : [],
     on("bucket") ? bucketsApi.buckets().then((l) => l.map(bucket), () => []) : [],
     on("nosql") ? nosqlDatabasesApi.list().then((l) => l.map(nosql), () => []) : [],
-    on("search") ? searchApi.list().then((l) => l.map(search), () => []) : [],
+    on("search") ? clustersApi.list().then((l) => l.map(search), () => []) : [],
     on("queue") ? qapi.vhosts().then((l) => l.map(vhost), () => []) : [],
     on("tasks") ? call<{ tenants: string[] }>("GET", "/_roll/tenants").then((t) => t.tenants.map(tenant), () => []) : [],
     on("repo") ? codeApi.repos().then((l) => l.map(repo), () => []) : [],
@@ -492,7 +493,7 @@ export async function createResource(kind: ResourceKind, name: string, projectId
     case "nosql":
       return (await nosqlDatabasesApi.create({ name })).id;
     case "search":
-      return (await searchApi.create(name, {}, projectId)).id;
+      return (await clustersApi.create(name, {}, projectId)).id;
     case "queue":
       await qapi.createVhost({ name });
       return name;
@@ -554,7 +555,7 @@ export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month):
     case "nosql":
       return (await nosqlDatabasesApi.usage(ref, days)).cost.total_usd;
     case "search":
-      return (await searchApi.usage(ref, days)).cost.total_usd;
+      return (await clustersApi.usage(ref, days)).cost.total_usd;
     case "bucket":
       return (await bucketsApi.usage(ref, days)).cost.total_usd;
     case "stream": {
