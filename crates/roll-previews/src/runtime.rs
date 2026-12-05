@@ -3731,7 +3731,7 @@ impl Runtime {
                     Some(root) => (crate::intercept::with_root(root)?, crate::intercept::any_dial()),
                     None => (crate::intercept::system_upstream(), crate::intercept::public_dial()),
                 };
-                let task = tokio::spawn(crate::intercept::listen(listener, i.interception, upstream, dial, done));
+                let task = tokio::spawn(crate::intercept::listen(listener, crate::intercept::Interceptor::new(i.interception, upstream, dial), done));
                 self.intercepting.lock().insert(preview.to_string(), (made.clone(), task.abort_handle()));
             }
             let m = std::fs::metadata(dir.join("sock"))?;

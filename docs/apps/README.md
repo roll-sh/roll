@@ -6538,7 +6538,10 @@ roll and nothing else, so a fork's preview can't send its branched data anywhere
   terminate TLS for a listed host its keys are bound to (and only those: every other listed host
   stays a tunnel) with the interception CA's leaf, swap each request's placeholders through roll
   secrets' filter, and re-dial with real verification (`crates/roll-intercept`, shared with roll
-  previews, and rolld's `CaInterception`). Its instances trust the CA: a file of the host's roots
+  previews, and rolld's `CaInterception`), through the network's one `roll_intercept::Interceptor`,
+  bounded as a preview's is: 16 intercepted connections at once (more are closed at once and
+  counted as refused), each host's leaf made once for the CA's life, the system's roots read once
+  a process, and 10 s for the host's connection and TLS. Its instances trust the CA: a file of the host's roots
   and the CA at `/etc/roll/intercept-ca.pem`, named by `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`,
   `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` (the app's own win). That covers Node, Python
   (requests, httpx through `SSL_CERT_FILE`), Ruby, PHP, Go, curl and OpenSSL-based clients. It
@@ -6583,6 +6586,7 @@ roll and nothing else, so a fork's preview can't send its branched data anywhere
   placeholders swapped, the latest refusals' reasons) is on the environment as `intercepted`, as
   `egress_refused` is, for roll previews' sheet.
   `api.rs::a_closed_environment_uses_its_keys_without_seeing_them`,
+  `api.rs::a_closed_networks_intercepted_connections_are_bounded`,
   `egress.rs::a_covered_listed_host_is_intercepted`.
 - **Never open by accident.** A runtime that can't close a network refuses `roll` (409), and a
   deploy of a closed environment on one fails instead of running open. Fargate can't yet (a
