@@ -2400,6 +2400,19 @@ pub struct EnvironmentSummary {
     pub ephemeral: bool,
 }
 
+/// A link credential a deployment of the environment still runs with, revoked at `at` whatever
+/// runs ([`Environment::credentials_ending`]).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CredentialEnding {
+    pub kind: LinkKind,
+    pub r#ref: String,
+    /// The deployment still holding it (none: an instance or template read it, its deployment
+    /// unknown).
+    pub deployment: Option<String>,
+    /// When it's revoked (unix ms).
+    pub at: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Environment {
     #[serde(flatten)]
@@ -2518,6 +2531,11 @@ pub struct Environment {
     /// Attack mode is on until then (unix ms): every request without a pass gets the challenge.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub challenge_until: Option<i64>,
+    /// Link credentials its running deployments still hold that end within a day, whatever still
+    /// runs with them (docs/apps/links-in-secrets.md): one roll secrets rotated, whose grace is
+    /// ending. A redeploy picks up the new one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub credentials_ending: Vec<CredentialEnding>,
     /// A person holds its deploys (`PUT … {held: true}`): pushes, hooks and tag moves build to
     /// `ready` (a web service without a volume) for them to put live, or wait.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -4286,6 +4304,13 @@ impl LinkKind {
     /// kinds roll previews branches). Another (search) is left out of such an environment.
     pub fn branches(self) -> bool {
         matches!(self, LinkKind::Postgres | LinkKind::Redis | LinkKind::Nosql | LinkKind::Bucket | LinkKind::Stream | LinkKind::Queue | LinkKind::Search)
+    }
+
+    /// Whether roll secrets issues its credential per environment once its keys are in the
+    /// service's folder (`managed` links, docs/apps/links-in-secrets.md). Tasks has no roll
+    /// secrets provider, so its key stays roll apps' own.
+    pub fn issued_in_secrets(self) -> bool {
+        matches!(self, LinkKind::Bucket | LinkKind::Stream | LinkKind::Queue | LinkKind::Search)
     }
 
     pub const ALL: [LinkKind; 9] = [LinkKind::Postgres, LinkKind::Redis, LinkKind::Bucket, LinkKind::Stream, LinkKind::Queue, LinkKind::Nosql, LinkKind::Search, LinkKind::Service, LinkKind::Tasks];

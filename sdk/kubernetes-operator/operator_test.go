@@ -32,6 +32,9 @@ type fakeKube struct {
 	accounts      map[string]map[string]string
 	tokenRequests []string
 	events        []string
+	// Set: RBAC as namespaced Roles grant it, RollSecrets listed only in these namespaces (403
+	// cluster-wide and elsewhere).
+	roles []string
 }
 
 func (f *fakeKube) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -45,6 +48,22 @@ func (f *fakeKube) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	p := r.URL.Path
 	switch {
+	case strings.HasPrefix(p, "/apis/roll.sh/v1/namespaces/") && strings.HasSuffix(p, "/rollsecrets") && r.Method == http.MethodGet:
+		ns := strings.Split(p, "/")[5]
+		if f.roles != nil && !slices.Contains(f.roles, ns) {
+			write(403, map[string]string{"message": "forbidden"})
+			return
+		}
+		items := []rollSecret{}
+		for _, rs := range f.rs {
+			if rs.Metadata.Namespace == ns {
+				rs.Status = f.status[ns+"/"+rs.Metadata.Name]
+				items = append(items, rs)
+			}
+		}
+		write(200, map[string]any{"items": items})
+	case p == "/apis/roll.sh/v1/rollsecrets" && f.roles != nil:
+		write(403, map[string]string{"message": "forbidden"})
 	case p == "/apis/roll.sh/v1/rollsecrets":
 		for i := range f.rs {
 			f.rs[i].Status = f.status[f.rs[i].Metadata.Namespace+"/"+f.rs[i].Metadata.Name]
@@ -497,4 +516,38 @@ func TestAChangeIsReadThroughADelta(t *testing.T) {
 	rolld.digest, rolld.value, rolld.basis = "d3", "postgres://db/three", "b2"
 	rolld.mu.Unlock()
 	check("a full-set answer", "postgres://db/three", 2, 2)
+}
+
+// Watching a list of namespaces (the chart's watchNamespaces), the operator lists RollSecrets in
+// each, so a Role per namespace is all its RBAC needs; a RollSecret elsewhere isn't touched.
+func TestAWatchedNamespacesOperatorNeedsOnlyTheirRoles(t *testing.T) {
+	kubeAPI := &fakeKube{secrets: map[string]*secretObj{}, status: map[string]rollStatus{}, roles: []string{"team-a", "team-b"}}
+	for _, ns := range []string{"team-a", "team-b", "team-c"} {
+		var rs rollSecret
+		rs.Metadata = meta{Name: "web", Namespace: ns, UID: "uid-" + ns, Generation: 1}
+		rs.Spec.Environment = "production"
+		kubeAPI.rs = append(kubeAPI.rs, rs)
+	}
+	rolld := &fakeRolld{digest: "d1", value: "postgres://db/one"}
+	k8s, roll := httptest.NewServer(kubeAPI), httptest.NewServer(rolld)
+	defer k8s.Close()
+	defer roll.Close()
+	o := &operator{
+		kube: &kube{api: k8s.URL, token: "sa", http: http.DefaultClient}, api: roll.URL, identity: "idn_cluster",
+		oidc: func() (string, error) { return "projected-sa-token", nil }, now: time.Now, clients: map[string]*secrets.Client{},
+		namespaces: map[string]bool{"*": true}, watch: []string{"team-a", "team-b"},
+	}
+	if err := o.pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	kubeAPI.mu.Lock()
+	defer kubeAPI.mu.Unlock()
+	for _, ns := range []string{"team-a", "team-b"} {
+		if st := kubeAPI.status[ns+"/web"]; st.Error != "" || kubeAPI.secrets[ns+"/web"] == nil {
+			t.Fatalf("%s: status %+v, secret %v", ns, st, kubeAPI.secrets[ns+"/web"])
+		}
+	}
+	if _, ok := kubeAPI.status["team-c/web"]; ok || kubeAPI.secrets["team-c/web"] != nil {
+		t.Fatal("a RollSecret outside the watched namespaces was reconciled")
+	}
 }

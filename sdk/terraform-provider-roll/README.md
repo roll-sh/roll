@@ -583,8 +583,8 @@ provider "elasticstack" {
   token sets one). Left out, it's the whole deployment's. roll has no route that moves an
   upstream between projects, so a new `project` registers it again there; while its project is
   deleted (and restorable) roll answers no project, and the state keeps the one it had. `credential_wo` is write-only (Terraform 1.11+): sealed by roll, never read back, never in
-  the plan or the state, and the operator's token alone may set one. `url` is in the state though
-  roll answers only its origin: a hosted server's URL with a key in its path makes the state as
+  the plan or the state, and the operator's token alone may set one. `url` is sensitive (plans
+  show `origin`) and in the state though roll answers only its origin: a hosted server's URL with a key in its path makes the state as
   private as that key. Import it by its id (`mcpu_…`): the URL in the file is taken as roll's
   when it's at the origin roll shows. `stdio` instead of `url` registers a stdio server roll runs
   on roll apps in `project` (docs/mcp.md, "stdio servers"): what runs (an image pinned by digest,
@@ -612,7 +612,8 @@ provider "elasticstack" {
 - `roll_mcp_upstream_hook` and `roll_mcp_upstream_recording` set an upstream's hook and record its
   calls; both take the operator's token (or a project admin's session). roll makes the hook's
   signing secret and answers it once: it's written to `secret_file` (0600), or dropped with a
-  warning, and never in the plan or the state. roll answers the hook's origin alone, so a new
+  warning, and never in the plan or the state. The hook's `url` is sensitive, and in the state as
+  written. roll answers the hook's origin alone, so a new
   path at the same origin is no change, and another origin sets it again with a new secret.
   Import either by the upstream's id.
 - `roll_mcp_upstream_mask` masks kinds of sensitive data (`card`, `iban`, `email`, `ssn`,
@@ -761,6 +762,9 @@ provider "elasticstack" {
   `roll_secrets_ca`, `roll_secrets_ssh_ca`, `roll_secrets_transit_key` and
   `roll_secrets_outside_database` (whose `admin_url_wo` is write-only: bump
   `admin_url_wo_version` to register it again).
+- A sync's `target` is sensitive: plans and diffs show none of it, since a `webhook`'s or
+  `notify`'s `url` is often a deploy hook with its token in the path. roll lists a target by host
+  only and the provider never reads it back, so it's in the state as written.
 
 - Rotators, audit sinks, GitHub Apps, AWS roles and users and cloud accounts import by
   `prj_…/<id>` (or the id alone, in the provider's project); the required keys and the KMS key by
@@ -771,7 +775,8 @@ provider "elasticstack" {
   with its `url_wo_version`), in place.
 - A rotator's name and URL, an AWS role's name, ARN and trust, and an AWS user's name and role
   change in place; their other attributes, and every attribute of a sink, an App or a cloud
-  account, replace them. A rotator's `url` is in the plan and the state (sensitive), so a URL that
+  account, replace them. An audit sink's `url` is sensitive, and in the state as written. A
+  rotator's `url` is in the plan and the state (sensitive), so a URL that
   carries a token goes in `url_wo` instead (write-only, Terraform 1.11+; bump `url_wo_version` to
   send a new one, in place).
 - `roll_secrets_required_keys` owns the project's whole list: a key left out isn't required, and a
@@ -794,5 +799,13 @@ provider "elasticstack" {
   Terraform reports it as an error.
 - Values in `roll_secret`'s `value` and the data source land in Terraform's state: keep the state as
   private as the values, or use `ephemeral "roll_secrets_values"` and `value_wo`, which never do.
+- Sensitive only hides a value from plans, diffs and output: as Terraform's own docs say, the state
+  still holds every sensitive attribute in plain text (a sync's `target`, an upstream's or hook's
+  `url`, a once-shown `secret` or `token`). Keep the state in an encrypted backend that only the
+  people and CI who apply can read. Write-only attributes (`…_wo`) and ephemeral resources are the
+  ones that never reach it.
+- The provider never follows a redirect: Go would send the token again to the same host over
+  plain http, and a 307 or 308 would send a value's body again wherever it points. rolld answering
+  one is an error; set `api_url` to rolld's own URL. Calls time out after 60 s.
 
 Tests: `TF_ACC=1 go test ./...` with `terraform` on `PATH` (CI's `terraform` job).

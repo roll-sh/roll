@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
+	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -1095,6 +1097,72 @@ resource "roll_secrets_outside_database" "rds" {
 			return nil
 		},
 	})
+}
+
+// Attributes that hold a URL or headers that can carry a token are sensitive: plans, diffs and CI
+// logs never show them (the state still holds them, as written).
+func TestCredentialURLsAreSensitive(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, c := range []struct {
+		r    fwresource.Resource
+		attr string
+	}{
+		{newSyncResource(), "target"},
+		{newMcpUpstreamResource(), "url"},
+		{newMcpHookResource(), "url"},
+		{newAuditSinkResource(), "url"},
+	} {
+		var meta fwresource.MetadataResponse
+		c.r.Metadata(ctx, fwresource.MetadataRequest{ProviderTypeName: "roll"}, &meta)
+		var s fwresource.SchemaResponse
+		c.r.Schema(ctx, fwresource.SchemaRequest{}, &s)
+		if a, ok := s.Schema.Attributes[c.attr]; !ok || !a.IsSensitive() {
+			t.Errorf("%s.%s isn't sensitive", meta.TypeName, c.attr)
+		}
+	}
+}
+
+// rolld answering a redirect is an error: the provider follows none, so whatever the redirect
+// points at never gets the token, nor a value a PUT carries.
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var reached []string
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		reached = append(reached, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer elsewhere.Close()
+	moved := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+	}))
+	defer moved.Close()
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){"roll": providerserver.NewProtocol6WithError(New("test")())},
+		Steps: []resource.TestStep{{
+			Config: fmt.Sprintf(`
+provider "roll" {
+  api_url = %q
+  token   = "rlt_terraform"
+  project = "prj_a"
+}
+resource "roll_secret" "db" {
+  environment = "production"
+  key         = "DB_URL"
+  value       = "postgres://db/shop"
+}
+`, moved.URL),
+			ExpectError: regexp.MustCompile(`redirect`),
+		}},
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reached) != 0 {
+		t.Fatalf("the redirect was followed: %v", reached)
+	}
 }
 
 // TestServeFakeRolld serves the fake on ROLL_FAKE_ROLLD_ADDR until the process is stopped, for

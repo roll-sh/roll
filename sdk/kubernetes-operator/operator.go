@@ -45,6 +45,9 @@ type operator struct {
 	// RollSecret logs in as a service account of its own namespace: the operator's login reaches
 	// whatever its identity does, and creating a RollSecret mustn't be a way to it.
 	namespaces map[string]bool
+	// The namespaces whose RollSecrets it reconciles (ROLL_WATCH_NAMESPACES), each listed on its
+	// own, so a Role in each is all it needs; none: every namespace's, listed cluster-wide.
+	watch []string
 
 	mu      sync.Mutex
 	clients map[string]*secrets.Client // by login (namespace/service account, identity)
@@ -573,13 +576,26 @@ func (o *operator) warn(ctx context.Context, rs *rollSecret, reason, message str
 	}
 }
 
-// pass reconciles every RollSecret in the cluster once.
+// pass reconciles every RollSecret it watches once: the cluster's, or its namespaces'.
 func (o *operator) pass(ctx context.Context) error {
+	lists := []string{"/apis/" + group + "/" + version + "/rollsecrets"}
+	if len(o.watch) > 0 {
+		lists = nil
+		for _, ns := range o.watch {
+			lists = append(lists, "/apis/"+group+"/"+version+"/namespaces/"+url.PathEscape(ns)+"/rollsecrets")
+		}
+	}
 	var list struct {
 		Items []rollSecret `json:"items"`
 	}
-	if err := o.kube.call(ctx, http.MethodGet, "/apis/"+group+"/"+version+"/rollsecrets", "", nil, &list); err != nil {
-		return err
+	for _, path := range lists {
+		var one struct {
+			Items []rollSecret `json:"items"`
+		}
+		if err := o.kube.call(ctx, http.MethodGet, path, "", nil, &one); err != nil {
+			return err
+		}
+		list.Items = append(list.Items, one.Items...)
 	}
 	o.mu.Lock()
 	o.seen = map[string]watchTarget{}
@@ -636,8 +652,19 @@ func main() {
 			namespaces[n] = true
 		}
 	}
+	var watch []string
+	for _, n := range strings.Split(env("ROLL_WATCH_NAMESPACES"), ",") {
+		switch n = strings.TrimSpace(n); n {
+		case "":
+		case "*":
+			log.Fatal("ROLL_WATCH_NAMESPACES: leave it empty to watch every namespace")
+		default:
+			watch = append(watch, n)
+		}
+	}
 	o := &operator{
 		kube:       k,
+		watch:      watch,
 		api:        env("ROLL_API_URL"),
 		identity:   env("ROLL_IDENTITY"),
 		token:      env("ROLL_TOKEN"),
