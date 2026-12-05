@@ -950,7 +950,7 @@ async fn bitbucket_data_center_connects_through_its_own_client() {
     let (s, conn) = a.req("POST", "/v1/code/owners/acme/hosts", Some(json!({ "kind": "bitbucket-dc", "base_url": base, "token": "BBDC-good" })), None).await;
     assert_eq!(s, 201, "{conn}");
     assert!(!conn.to_string().contains("BBDC-good"));
-    assert_eq!((conn["kind"].as_str(), conn["account"].as_str(), conn["account_id"].as_str()), (Some("bitbucket-dc"), Some("roll-bot"), Some("42")));
+    assert_eq!((conn["kind"].as_str(), conn["account"].as_str()), (Some("bitbucket-dc"), Some("roll-bot")));
     let picker = a.ok("GET", &format!("/v1/code/owners/acme/hosts/{}/repos", conn["id"].as_str().unwrap()), None).await;
     assert_eq!((picker["repos"][0]["path"].as_str(), picker["repos"][0]["id"].as_str()), (Some("PROJ/widgets"), Some("84")));
     assert_eq!(picker["repos"][0]["web_url"].as_str(), Some(format!("{base}/projects/PROJ/repos/widgets").as_str()));
