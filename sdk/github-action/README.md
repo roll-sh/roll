@@ -19,6 +19,11 @@ Inputs: `api-url`, `environment`, `identity` or `token`, and optionally `project
 folder), `audience`, `export` (`false`: to the step's outputs instead of the environment) and
 `allow`. Output: `keys`, the names it exported.
 
+Each value is masked whole and line by line, escaped as the runner reads a workflow command back
+(`%`, CR and LF, as `@actions/core`'s `setSecret`), so a value holding `%25` is masked as itself.
+A plain `http://` `api-url` to anything but loopback is refused, since the job's tokens would
+cross the network in the clear, unless `insecure-http: true` (or `ROLL_INSECURE_HTTP=1`).
+
 A value whose name steers the runner's own programs (`PATH`, `NODE_OPTIONS`, `LD_PRELOAD`,
 `BASH_ENV`, `GIT_*`, `*_OPTS`…: `roll run`'s list, `steering.json`) isn't exported to later steps,
 since whoever can write the environment would run code with everything the job holds. Nor is one

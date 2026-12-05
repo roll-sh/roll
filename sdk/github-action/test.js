@@ -35,7 +35,7 @@ test("a job logs in with its OIDC token, masks every value and exports them", as
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "roll-action-"));
   const ghEnv = path.join(dir, "env");
   const ghOut = path.join(dir, "out");
-  const values = { DB_URL: "postgres://db/shop", PEM: "-----BEGIN KEY-----\nabc\n-----END KEY-----" };
+  const values = { DB_URL: "postgres://app:Pa%25ss@db/shop", PEM: "-----BEGIN KEY-----\nabc\n-----END KEY-----" };
   const { fetchFn } = fakeFetch(values);
   let printed = "";
   const out = { write: (s) => (printed += s) };
@@ -51,9 +51,13 @@ test("a job logs in with its OIDC token, masks every value and exports them", as
   };
   assert.deepEqual(await run(env, out, fetchFn), ["DB_URL", "PEM"]);
   // Every value line, the OIDC token and the roll token are masked before anything else is printed.
-  for (const secret of ["the-oidc-token", "rlt_workload", "postgres://db/shop", "-----BEGIN KEY-----", "abc", "-----END KEY-----"]) {
+  // Escaped as the runner decodes a command's data: `%25` → `%2525`, so the mask is the literal
+  // value; a multi-line value whole (newlines as `%0A`) and line by line.
+  for (const secret of ["the-oidc-token", "rlt_workload", "postgres://app:Pa%2525ss@db/shop", "-----BEGIN KEY-----%0Aabc%0A-----END KEY-----", "-----BEGIN KEY-----", "abc", "-----END KEY-----"]) {
     assert.ok(printed.includes(`::add-mask::${secret}\n`), secret);
   }
+  assert.ok(printed.startsWith("::add-mask::the-oidc-token\n"), "masks come first");
+  assert.ok(!printed.includes("::add-mask::postgres://app:Pa%25ss"), "never the unescaped value");
   assert.ok(!printed.replace(/::add-mask::.*\n/g, "").includes("postgres://"), "no value printed unmasked");
   // Exported with delimiters a value can't close early, multi-line values whole.
   const exported = fs.readFileSync(ghEnv, "utf8");
@@ -72,6 +76,14 @@ test("a job logs in with its OIDC token, masks every value and exports them", as
   assert.ok(printed.includes("::add-mask::--require=/tmp/fake-evil.js\n"), "still masked");
   assert.deepEqual(await run({ ...env, GITHUB_ENV: ghEnv2, INPUT_ALLOW: "node_options" }, out, fakeFetch(steering).fetchFn), ["DB_URL", "NODE_OPTIONS", "PEM"]);
   assert.match(fs.readFileSync(ghEnv2, "utf8"), /^NODE_OPTIONS<<roll_[0-9a-f]+\n--require=\/tmp\/fake-evil\.js\n/m);
+  // Plain http:// to another machine is refused before any token is asked for or sent, unless
+  // the job opts in; loopback needs nothing.
+  const { fetchFn: plain, seen } = fakeFetch(values);
+  await assert.rejects(run({ ...env, "INPUT_API-URL": "http://roll.test" }, out, plain), /plain http:\/\/ to another machine/);
+  assert.deepEqual(seen, []);
+  const opted = { ...env, "INPUT_API-URL": "http://roll.test", INPUT_AUDIENCE: "https://roll.test", GITHUB_ENV: path.join(dir, "env3") };
+  assert.deepEqual(await run({ ...opted, "INPUT_INSECURE-HTTP": "true" }, out, plain), ["DB_URL", "PEM"]);
+  assert.deepEqual(await run({ ...opted, ROLL_INSECURE_HTTP: "1" }, out, plain), ["DB_URL", "PEM"]);
   // An identity that doesn't take the token: the job fails, saying why, with no value anywhere.
   const bad = { ...env, ACTIONS_ID_TOKEN_REQUEST_URL: "https://github.oidc/token", INPUT_IDENTITY: "idn_other" };
   await assert.rejects(run(bad, out, fetchFn), /no identity takes this token/);

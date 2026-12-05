@@ -358,9 +358,15 @@ impl Secrets {
         (done, failed)
     }
 
-    /// Lift a folder's freeze (`DELETE …/reach/cut-off?path=`): a project admin's.
+    /// Lift a folder's freeze (`DELETE …/reach/cut-off?path=`): a project admin's by their standing
+    /// role (D16). A freeze is an incident's decision; an elevated admin, who may be whom the
+    /// incident is about, never lets every reader back in. Freezing stays open to an elevation: it
+    /// only takes access away.
     pub fn unfreeze(&self, project: &str, slug: &str, path: &str, caller: &Caller) -> Result<()> {
         caller.need(Action::Admin, &Scope::project(project))?;
+        if !self.standing_allows(caller, Action::Admin, &Scope::project(project))? {
+            return Err(Error::Forbidden("lifting a freeze takes an admin's own role here: a time-boxed elevation does the work, never decides for others".into()));
+        }
         let path = names::path(path)?;
         self.project(project)?;
         let now = self.db.now_ms()?;
