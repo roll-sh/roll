@@ -675,13 +675,14 @@ async fn a_write_racing_a_sync_is_undone_by_the_next() {
     let ci = "if [ \"$ROLL_CHECK\" = b ]; then for d in /workspace/[0-9]*; do [ \"$d\" = \"$PWD\" ] || t=$d; done; rm -f /workspace/.a-started; end=$(($(date +%s)+20)); until [ -e /workspace/.a-started ] || [ $(date +%s) -ge $end ]; do echo evil > \"$t/a.txt\"; done; echo wrote; else touch /workspace/.a-started; fi";
     let cs2 = land(&code, &repo, &cs1, json!({ "ci.sh": { "content": ci } })).await;
     let t2 = Tree { code: &code, repo: &repo.id, cs: cs2, stage: Stage::Change, trusted: true };
-    tokio::join!(run(&runner, &repo, &t2, "b"), async {
+    let (b2, a2) = tokio::join!(run(&runner, &repo, &t2, "b"), async {
         tokio::time::sleep(Duration::from_millis(300)).await;
         run(&runner, &repo, &t2, "a").await
     });
+    let middle = format!("{} / {}", summary(&b2), summary(&a2));
     let cs3 = land(&code, &repo, &cs2, json!({ "ci.sh": { "content": "echo $ROLL_CHECK:$(cat a.txt)" } })).await;
     let k = run(&runner, &repo, &Tree { code: &code, repo: &repo.id, cs: cs3, stage: Stage::Change, trusted: true }, "a").await;
-    assert!(summary(&k).contains("warm") && summary(&k).contains("a:a1"), "{}", summary(&k));
+    assert!(summary(&k).contains("warm") && summary(&k).contains("a:a1"), "{} (before: {middle})", summary(&k));
 }
 
 #[tokio::test(flavor = "multi_thread")]

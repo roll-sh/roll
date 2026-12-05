@@ -112,11 +112,24 @@ pub struct Timings {
 pub struct Ran {
     pub check: Check,
     pub timings: Option<Timings>,
+    /// The check is a failure because the runner couldn't run it, not because its command
+    /// failed: its container or image, its secrets, or `roll.toml` itself (or a lost check that
+    /// couldn't run alone either). A check's own non-zero exit and its timeout aren't: a result
+    /// that says nothing about the tree shouldn't excuse or condemn one (the merge queue's
+    /// baselines).
+    pub errored: bool,
 }
 
 impl From<Check> for Ran {
     fn from(check: Check) -> Ran {
-        Ran { check, timings: None }
+        Ran { check, timings: None, errored: false }
+    }
+}
+
+impl Ran {
+    /// A failure that says nothing about the tree ([`Ran::errored`]).
+    pub fn errored(check: Check) -> Ran {
+        Ran { check, timings: None, errored: true }
     }
 }
 

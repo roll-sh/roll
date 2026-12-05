@@ -160,7 +160,7 @@ impl Runner for CheckRunner {
         let spec = match RollToml::load_at(tree).await {
             Ok(Some(t)) => t.checks.get(&check.name).cloned(),
             Ok(None) => None,
-            Err(e) => return Ok(finished(&check.name, CheckStatus::Failure, e, now()).into()),
+            Err(e) => return Ok(Ran::errored(finished(&check.name, CheckStatus::Failure, e, now()))),
         };
         let Some(spec) = spec else {
             return Ok(finished(&check.name, CheckStatus::Skipped, format!("{FILE} no longer declares this check"), now()).into());
@@ -184,7 +184,7 @@ impl Runner for CheckRunner {
                         spec.env.entry(k).or_insert(v);
                     }
                 }
-                Err(e) => return Ok(finished(&check.name, CheckStatus::Failure, format!("couldn't get the secrets of {environment}: {e}"), now()).into()),
+                Err(e) => return Ok(Ran::errored(finished(&check.name, CheckStatus::Failure, format!("couldn't get the secrets of {environment}: {e}"), now()))),
             }
         }
         let mut env = vec![
@@ -239,6 +239,8 @@ impl Runner for CheckRunner {
         };
         timings.first_output = tail.lock().first().map(|t| t.saturating_duration_since(begun));
         let ran = secs(timings.run);
+        // Couldn't run it (a lost check that couldn't run alone either ends here too).
+        let errored = matches!(outcome, Outcome::Error(_));
         let (status, mut line) = match outcome {
             Outcome::Exited(0) => (CheckStatus::Success, format!("passed in {ran}")),
             Outcome::Exited(code) => (CheckStatus::Failure, format!("failed with exit code {code} after {ran}")),
@@ -251,7 +253,7 @@ impl Runner for CheckRunner {
         }
         let log = mask(&tail.lock().text(), &masks);
         let summary = if log.is_empty() { line } else { format!("{line}\n\n{log}") };
-        Ok(Ran { check: finished(&check.name, status, summary, started), timings: Some(timings) })
+        Ok(Ran { check: finished(&check.name, status, summary, started), timings: Some(timings), errored })
     }
 }
 
