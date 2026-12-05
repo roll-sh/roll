@@ -745,15 +745,19 @@ async fn the_spend_cap_suspends_and_resumes_the_machines_account() {
     );
     assert!(w.b.check_spend("org_acme").is_ok());
     // Lowered under what's spent: suspended again; a new month resumes it.
-    let (s, _) = w
+    let (s, v) = w
         .call(
             "PUT",
             "/v1/orgs/acme/billing/cap",
-            Some(json!({ "cap_usd": null })),
+            Some(json!({ "cap_usd": "10" })),
             Some("usr_ada"),
         )
         .await;
-    assert_eq!(s, 200);
+    assert_eq!(
+        (s, v["overage_usd"].as_str()),
+        (200, Some("10.000000000")),
+        "never charged past the cap: {v}"
+    );
     assert!(w.b.check_spend("org_acme").is_err());
     w.b.set_now(Some(at("2027-01", HOUR)));
     w.b.tick().await.unwrap();

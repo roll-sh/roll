@@ -385,7 +385,10 @@ impl Billing {
         let usage = store::usage_total(c, &a.id, period)?;
         let t = self.terms(a);
         let included_applied = usage.min(t.included);
-        let overage = usage - included_applied;
+        // Never more than the cap: what runs between reaching it and the suspension is roll's.
+        let overage = t.cap.map_or(usage - included_applied, |cap| {
+            (usage - included_applied).min(cap)
+        });
         let capped = t.cap.is_some_and(|cap| usage >= t.included + cap);
         Ok(Standing {
             usage,
@@ -670,9 +673,7 @@ impl Billing {
         };
         let usage: Nanos = lines.iter().map(|l| l.amount_nanos).sum();
         let applied = usage.min(included);
-        let overage = settled
-            .as_ref()
-            .map_or(usage - applied, |s| s.overage_nanos);
+        let overage = settled.as_ref().map_or(live.overage, |s| s.overage_nanos);
         let cents = match &settled {
             Some(s) => s.due_cents,
             None => due_cents(
