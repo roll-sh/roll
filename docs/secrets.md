@@ -143,6 +143,7 @@ behave alike in these places:
   | Kubernetes operator | the chart's `roll.insecureHttp=true`, or `ROLL_INSECURE_HTTP=1` in `deploy/operator.yaml` |
   | Secrets Store CSI provider | `-allow-http` (as before), which sets it |
   | AWS Lambda extension | `ROLL_INSECURE_HTTP=1` on the function |
+| GitHub Action (`sdk/github-action`) | `insecure-http: true`, or `ROLL_INSECURE_HTTP=1` in the step's `env` |
   | Terraform provider | `insecure_http = true`, or `ROLL_INSECURE_HTTP=1` |
   | Ansible (`roll.secrets`) | `insecure_http: true` on the lookup or the module, or `ROLL_INSECURE_HTTP=1` |
   | Sandboxes (roll code) | set by roll when the operator's API URL is `http://` |
@@ -154,7 +155,13 @@ behave alike in these places:
   kind only (never the URL's token or a value), so `except SecretsError: use_cached()` holds in an
   outage. A read (a GET) that got no answer or a 5xx is tried again `retries` times (2 by default,
   0 for none; Go's `Retries`: 0 is the default, negative none) after 250 ms and then 500 ms, with
-  jitter; never a write, and never a 4xx.
+  jitter; never a write, and never a 4xx. A 2xx whose body doesn't parse (a proxy's page, a body
+  cut short) is the client's error too, status 0 and the code `invalid`, with no cause: a JSON
+  parser's error can quote the body (Ruby's message, Python's `.doc`, V8's `SyntaxError`, a byte
+  or a number in Go's), so it's dropped, never wrapped.
+- **Leases.** `renew` (`Renew`, `RenewAsync`) pushes a dynamic credential's lease out; `revoke`
+  (`Revoke`, `RevokeAsync`) ends it now (`DELETE …/leases/{id}`), for a consumer that's done with
+  it before its TTL. The Lambda extension revokes its sandbox's leases at SHUTDOWN.
 - **Printed, a `Values` names its keys only.** Go's `String`/`GoString`/`Format`/`LogValue`,
   Python's `__repr__`, Java's `toString`, .NET's and Ruby's `inspect`, and TypeScript's
   `toString`, `toJSON` and `util.inspect` say `Values{keys: […], problems: n, leases: n}`, so a
@@ -407,8 +414,11 @@ ci --github owner/repo --for-env staging`) or `token`, and `environment`, and ne
 id-token: write`. A job using it: [GitHub Actions](secrets/platforms.md#github-actions).
 - The job logs in with its own OIDC token (audience: the API's URL), so no token sits in the
   repository's settings; `token` takes a roll token instead.
-- Every line of every value, the OIDC token and the roll token are masked (`::add-mask::`) before
-  anything else is printed. Values are exported to `GITHUB_ENV` (or, with `export: false`, the
+- Every value whole and each of its lines, the OIDC token and the roll token are masked
+  (`::add-mask::`) before anything else is printed, escaped as the runner decodes a workflow
+  command's data (`%`, CR and LF, as `@actions/core`'s `setSecret`), so a value holding `%25` is
+  masked as itself. A plain `http://` `api-url` to anything but loopback is refused unless
+  `insecure-http: true` ("Plain http:// stays on this machine"). Values are exported to `GITHUB_ENV` (or, with `export: false`, the
   step's outputs) inside a random heredoc delimiter no value contains, so a multi-line value
   (a PEM key) arrives whole and can't add variables of its own. A key that doesn't resolve fails
   the step, naming it.
@@ -543,7 +553,8 @@ lease (["Kubernetes service-account tokens"](#kubernetes-service-account-tokens)
 function's values on `127.0.0.1:2773` (`GET /secrets?env=&path=` as JSON, `GET /secrets/{KEY}` as
 text, each with `X-Roll-Token: $AWS_SESSION_TOKEN`), loads `ROLL_PREFETCH` folders before the first
 invocation, and keeps them `ROLL_CACHE_TTL` (300 s), then revalidates with a 304; a folder with a
-dynamic credential is kept only within its lease. It logs in as a workload identity with a JWT STS
+dynamic credential is kept only within its lease, read once for requests that ask for it at the
+same time (one credential), and its leases are revoked at SHUTDOWN. It logs in as a workload identity with a JWT STS
 signs for the function's own role (`GetWebIdentityToken`, IAM's outbound identity federation: the
 account's own issuer, `sub` the role's ARN), so neither the function nor its configuration holds a
 roll token; `ROLL_TOKEN` otherwise. Not yet run against a real account (its README, "Gaps").

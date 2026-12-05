@@ -1,6 +1,6 @@
 import { Bot, Eye, KeyRound, Plus, Settings } from "lucide-react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { secretsApi } from "@/lib/secrets-api";
 import { toFix } from "@/lib/secrets-health";
 import type { Search } from "@/lib/search";
@@ -15,8 +15,7 @@ import { appsApi, type Service } from "@/lib/apps-api";
 import { FolderDeploy } from "../apps/folder-deploy";
 import { ProjectDrift } from "../apps/project-drift";
 import { NewServiceSheet } from "../apps/new-service";
-import { LINKABLE } from "../apps/variables";
-import { NewMcpServerSheet } from "./new-mcp-server";
+import { LINKABLE } from "@/lib/linkable";
 import { NewRepoSheet } from "./new-repo";
 import { AppShell } from "../app-shell";
 import { SkeletonCrumb, SkeletonList } from "../loading";
@@ -34,8 +33,12 @@ import { ProjectIcon } from "./project-icon";
 import { ProjectTabs } from "./project-tabs";
 import { MissingProject } from "./missing-project";
 import { DeployChanges, stagedChanges } from "./deploy-changes";
-import { ProjectSettings } from "./project-settings";
 import { PreviewsOverlay } from "./previews-overlay";
+
+// Opened from a click, never on the first paint: each brings a product's admin (roll MCP's upstream
+// review and the access client, apps' project panels and domains), loaded when asked for.
+const NewMcpServerSheet = lazy(() => import("./new-mcp-server").then((m) => ({ default: m.NewMcpServerSheet })));
+const ProjectSettings = lazy(() => import("./project-settings").then((m) => ({ default: m.ProjectSettings })));
 
 const btn =
   "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3";
@@ -119,6 +122,11 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
   // `?settings=services` (a service's Settings links here) opens the project's settings there.
   const asked = useLocation({ select: (l) => (l.search as { settings?: string }).settings });
   const [settings, setSettings] = useState(asked === "services");
+  // Mounted from its first opening on (it's lazy), so it animates closed like any dialog.
+  const [settingsSeen, setSettingsSeen] = useState(settings);
+  useEffect(() => {
+    if (settings) setSettingsSeen(true);
+  }, [settings]);
   // `?add=service` (a tab with nothing to show yet links here) opens the Add menu; `?add=repo`
   // (Home, the list of repositories) opens the repository sheet.
   const askedAdd = useLocation({ select: (l) => (l.search as { add?: string }).add });
@@ -635,6 +643,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
               }}
             />
           ) : newMcp && !current ? (
+            <Suspense fallback={null}>
             <NewMcpServerSheet
               key={`mcp:${newMcp.x}:${newMcp.y}`}
               project={project}
@@ -648,6 +657,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
                 void navigate({ href: mcpUpstream(u).href });
               }}
             />
+            </Suspense>
           ) : newService && !current ? (
             <NewServiceSheet
               key={JSON.stringify(newService.preset ?? null)}
@@ -698,7 +708,12 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
         </Inspector>
       </div>
       <DeployChanges ws={ws} project={project} open={reviewing} onClose={() => setReviewing(false)} />
-      <ProjectSettings project={project} open={settings} initialTab={asked === "services" ? "apps" : "general"} onClose={() => setSettings(false)} />
+      {/* Loaded once it's first opened (it brings apps' panels and domains), kept after so it closes as it opens. */}
+      {settingsSeen && (
+        <Suspense fallback={null}>
+          <ProjectSettings project={project} open={settings} initialTab={asked === "services" ? "apps" : "general"} onClose={() => setSettings(false)} />
+        </Suspense>
+      )}
     </AppShell>
   );
 }

@@ -127,8 +127,9 @@ export const HOSTS: Record<HostKind, Host> = {
   gitea: {
     kind: "gitea",
     issues: true,
+    // Gitea, Forgejo and Codeberg share one API, and a connection doesn't say which server answers:
+    // only Codeberg is named, by its address (`hostLabel`).
     name: "Gitea or Forgejo",
-    short: "Gitea",
     blurb: "Codeberg, or your own server",
     change: "pull request",
     sigil: "#",
@@ -182,8 +183,17 @@ export const HOST_ORDER: HostKind[] = ["github", "gitlab", "bitbucket", "gitea",
 /** A host's name inside a sentence, for a kind the server may know and this dashboard doesn't yet. */
 export const hostName = (kind: string) => (kind in HOSTS ? (HOSTS[kind as HostKind].short ?? HOSTS[kind as HostKind].name) : kind);
 
-/** Where a connected repository is kept, by name: a self-hosted server and a plain remote by their address (`codeberg.org`). */
-export const remoteHost = (r: Pick<Remote, "kind" | "base_url">) => (r.kind === "gitea" || r.kind === "git" ? hostOf(r.base_url) : hostName(r.kind));
+const codeberg = (base: string) => hostOf(base).toLowerCase() === "codeberg.org";
+
+/**
+ * What a connection's or a remote's host is, as a person calls it: `Codeberg` by its address, the
+ * host's name otherwise. A Gitea-family server elsewhere stays "Gitea or Forgejo": the API's kind
+ * is `gitea` for both, and nothing it returns says which.
+ */
+export const hostLabel = (h: { kind: HostKind; base_url: string }) => (h.kind === "gitea" && codeberg(h.base_url) ? "Codeberg" : hostName(h.kind));
+
+/** Where a connected repository is kept, by name: a self-hosted server and a plain remote by their address (`git.example.com`). */
+export const remoteHost = (r: Pick<Remote, "kind" | "base_url">) => (r.kind === "git" || (r.kind === "gitea" && !codeberg(r.base_url)) ? hostOf(r.base_url) : hostLabel(r));
 
 /** The host part of a URL (`gitlab.example.com`), or the URL as it is when it doesn't parse. */
 export function hostOf(url: string): string {
@@ -200,7 +210,7 @@ export function connectionWhere(c: Pick<HostConnection, "base_url" | "workspace"
 }
 
 /** A connection as a list names it: its label, else where it reaches. */
-export const connectionName = (c: HostConnection) => c.label || `${hostName(c.kind)} · ${connectionWhere(c)}`;
+export const connectionName = (c: HostConnection) => c.label || `${hostLabel(c)} · ${connectionWhere(c)}`;
 
 /** A plain remote's or host repository's last path segment, as a roll repository's name. */
 export function nameFromPath(pathOrUrl: string): string {

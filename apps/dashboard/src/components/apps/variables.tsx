@@ -9,6 +9,7 @@ import { needsApproval, secretsApi } from "@/lib/secrets-api";
 import type { RefCatalog } from "@/lib/var-refs";
 import { RefInput } from "./ref-input";
 import { message, SureButton, type Runner } from "./shared";
+import { LINKABLE } from "@/lib/linkable";
 
 const SOURCE_LABEL: Record<VariableSource, string> = { service: "service", secret: "secret", link: "link", roll: "roll", reference: "reference" };
 const SOURCE_TONE: Record<VariableSource, string> = {
@@ -24,7 +25,7 @@ const SOURCE_TONE: Record<VariableSource, string> = {
  * a stream and a search cluster credentials of their own (a search key has data access only), a
  * NoSQL database its login, another service its URLs.
  */
-export const LINKABLE: Partial<Record<ResourceView["kind"], LinkKind>> = { postgres: "postgres", redis: "redis", bucket: "bucket", stream: "stream", nosql: "nosql", search: "search", queue: "queue", tasks: "tasks", service: "service" };
+export { LINKABLE };
 
 /** `sealSet`: the seal was chosen by hand (a secret-looking name no longer decides it). */
 type Edit = { name: string; value: string; seal?: boolean; sealSet?: boolean };

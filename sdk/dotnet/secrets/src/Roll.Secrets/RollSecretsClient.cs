@@ -756,6 +756,13 @@ public sealed class RollSecretsClient : IDisposable
         return Lease.Parse(d.RootElement);
     }
 
+    /// <summary>Ends a dynamic lease now (<c>DELETE …/leases/{id}</c>): its credential stops working.</summary>
+    public async Task RevokeAsync(string lease, CancellationToken ct = default)
+    {
+        string url = "/v1/secrets/projects/" + Seg(await ProjectIdAsync(ct).ConfigureAwait(false)) + "/leases/" + Seg(lease);
+        using var d = await CallAsync(HttpMethod.Delete, url, null, ct).ConfigureAwait(false);
+    }
+
     // Encryption keys.
 
     /// <summary>
