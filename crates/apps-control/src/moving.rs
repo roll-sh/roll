@@ -24,7 +24,7 @@
 
 use crate::model::LinkKind;
 use crate::store::{Accept, Offered, ServiceRow, Transfer};
-use crate::{Apps, Code, Error, Result};
+use crate::{Apps, Audit, Code, Error, Result};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -215,13 +215,13 @@ impl Apps {
             )));
         }
         let (sid, old, new, name) = (svc.id.clone(), svc.project.clone(), target.clone(), svc.name.clone());
-        self.db(move |s| s.move_service(&sid, &old, &new, &name)).await?;
+        let entry = Audit::service("service.moved", &svc.id, "", actor, json!({ "from": svc.project, "to": target }));
+        self.audited([entry], move |s| s.move_service(&sid, &old, &new, &name)).await?;
         // Its lines go to its new project's drains from here.
         self.services_moved.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.drains_wanted().await;
         let (redeployed, failed) = self.settle_move(&ws, &svc, &envs, &target).await;
         self.drop_builders_if_empty(&svc.project).await;
-        self.audit("service.moved", &svc.id, "", actor, json!({ "from": svc.project, "to": target })).await;
         Ok(json!({ "id": svc.id, "project": target, "redeployed": redeployed, "failed": failed }))
     }
 
@@ -265,8 +265,8 @@ impl Apps {
             offered: None,
         };
         let row = t.clone();
-        self.db(move |s| s.offer_transfer(&row)).await?;
-        self.audit("service.transfer_offered", &svc.id, "", actor, json!({ "transfer": t.id, "to": t.to_project })).await;
+        let entry = Audit::service("service.transfer_offered", &svc.id, "", actor, json!({ "transfer": t.id, "to": t.to_project }));
+        self.audited([entry], move |s| s.offer_transfer(&row)).await?;
         Ok(t)
     }
 
@@ -292,10 +292,11 @@ impl Apps {
 
     /// `POST /v1/apps/transfers/{tid}/cancel`: either side, while it's pending.
     pub async fn cancel_transfer(self: &Arc<Self>, tid: &str, actor: Option<String>) -> Result<Transfer> {
-        let (t, by) = (tid.to_string(), actor.clone());
-        let t = self.db(move |s| s.cancel_transfer(&t, by.as_deref())).await?;
-        self.audit("service.transfer_cancelled", &t.service, "", actor, json!({ "transfer": t.id, "to": t.to_project })).await;
-        Ok(t)
+        let i = tid.to_string();
+        let now = self.db(move |s| s.transfer(&i)).await?;
+        let entry = Audit::service("service.transfer_cancelled", &now.service, "", actor.clone(), json!({ "transfer": now.id, "to": now.to_project }));
+        let (t, by) = (tid.to_string(), actor);
+        self.audited([entry], move |s| s.cancel_transfer(&t, by.as_deref())).await
     }
 
     /// `POST /v1/apps/transfers/{tid}/accept`, on the service's owner. `grants`: a scoped token's
