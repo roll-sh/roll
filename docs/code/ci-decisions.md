@@ -129,8 +129,8 @@ An error while deciding always means "run it", never "skip" or "reuse". A tree i
 derived gives no identity, so there is no reuse, nothing is stored, and the tested-tree rule
 doesn't apply. The same goes for paths that can't be read, or a pass lookup that fails. Likewise,
 an empty or partial result is never a pass. A merge queue run that times out fails every check
-that hadn't finished. If it timed out before any check was planned, it fails with a `timeout`
-check. On the default branch, anything that didn't pass, including a cancelled run, counts against
+that hadn't finished, and every required check it never got to ("ran out before it ran"). When
+nothing at all failed by then, it adds a failing `timeout` check. On the default branch, anything that didn't pass, including a cancelled run, counts against
 it.
 
 The merge queue excuses a check that also fails on the batch's base, so that a red default branch
