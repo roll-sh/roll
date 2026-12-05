@@ -152,6 +152,57 @@ pub(crate) async fn review(code: &Code, side: &HostSide, r: &RepoRow, d: ReviewD
     Ok(())
 }
 
+/// Every person's verdict on merge request `number`, read from the host (for hosts that send no
+/// webhook when a review is dismissed). A read that couldn't be whole (more reviews than roll
+/// reads, an instance that doesn't say how many) leaves them unknown, never unchanged: the merge
+/// request's verdicts from the host stop deciding (for an approval, "not approved"), a
+/// `host_verdict` notice says why, and the error goes back to be retried with backoff. The next
+/// complete read takes the notice away and puts each verdict back.
+pub(crate) async fn read_verdicts(code: &Code, side: &HostSide, r: &RepoRow, number: u64) -> Result<()> {
+    let Some(c) = change_for(code, r, number)? else { return Ok(()) };
+    let unknown = format!("host-unknown:{}", c.id);
+    match side.forge.reviews(&side.remote.repo_path(), number).await {
+        Ok(all) => {
+            let ours = |d: &ReviewDraft| d.author.as_deref().is_some_and(|a| trust::is_ours(side, a, d.author_id.as_deref()));
+            let approved = all.iter().any(|d| ours(d) && d.verdict == code_forge::Verdict::Approve);
+            let was_unknown = crate::github::mark(code, &unknown)?.is_some();
+            for v in all {
+                review(code, side, r, v).await?;
+            }
+            // An approval roll's account couldn't take back that's gone now (taken back by hand,
+            // or a later try that failed only to answer): nothing is left to say.
+            if !approved && crate::github::mark(code, &format!("host-withdraw:{}", c.id))?.is_some() {
+                let key = format!("host-verdict:{}", c.id);
+                if crate::github::mark(code, &key)?.is_some_and(|h| h.starts_with("approve")) {
+                    crate::github::set_mark(code, &key, "none")?;
+                }
+                note_withdrawal(code, r, &c.id, number, None)?;
+            }
+            if was_unknown {
+                crate::github::clear_mark(code, &unknown)?;
+                code.emit_change(&code.change_or_404(&c.id)?);
+            }
+            Ok(())
+        }
+        Err(ForgeError::Unsupported { .. }) => Ok(()),
+        Err(e @ ForgeError::Incomplete(_)) => {
+            let source = side.remote.kind.as_str();
+            let why = format!("{} reviews couldn't be read whole ({e}): their approvals and change requests count for nothing until they can", side.remote.kind.display());
+            for v in code.db.reviews(&c.id)?.into_iter().filter(|v| v.source == source && !v.dismissed && matches!(v.verdict, Verdict::Approve | Verdict::RequestChanges)) {
+                if code.db.dismiss_review(&v.id, "roll", "the host's reviews couldn't be read whole")?
+                    && let Some(v) = code.db.review(&v.id)?
+                {
+                    code.emit(&r.id, "review", serde_json::to_value(&v).unwrap_or_default());
+                }
+            }
+            crate::github::set_mark(code, &unknown, &why)?;
+            code.emit_change(&code.change_or_404(&c.id)?);
+            Err(super::forge_error(e))
+        }
+        Err(e) => Err(super::forge_error(e)),
+    }
+}
+
 /// A comment on lines, or a reply in a thread roll keeps: into that thread, running its `@roll`
 /// command. `false` when it's neither (a comment in the conversation).
 pub(crate) async fn comment(code: &Code, side: &HostSide, r: &RepoRow, cm: &CommentDraft, author: &str) -> Result<bool> {
@@ -437,16 +488,17 @@ fn note_withdrawal(code: &Code, r: &RepoRow, change: &str, number: u64, why: Opt
     Ok(())
 }
 
-/// What a change on a host should know about roll's account there: an approval it couldn't take
-/// back.
+/// What a change on a host should know about its verdicts there: an approval roll's account
+/// couldn't take back, and verdicts the host's reviews couldn't be read whole for.
 pub(crate) fn notices(code: &Code, c: &Change) -> Vec<crate::model::Blocker> {
     if c.origin.is_none() {
         return Vec::new();
     }
-    match crate::github::mark(code, &format!("host-withdraw:{}", c.id)) {
-        Ok(Some(why)) => vec![crate::model::Blocker::new("host_verdict", why)],
-        _ => Vec::new(),
-    }
+    ["host-withdraw", "host-unknown"]
+        .into_iter()
+        .filter_map(|k| crate::github::mark(code, &format!("{k}:{}", c.id)).ok().flatten())
+        .map(|why| crate::model::Blocker::new("host_verdict", why))
+        .collect()
 }
 
 /// Comments made in roll in a thread on a merge request's change: a new thread starts one on the

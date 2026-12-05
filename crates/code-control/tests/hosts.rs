@@ -45,6 +45,10 @@ struct Host {
     whoami_down: AtomicBool,
     /// The host refuses to take roll's account's approval back (a token without the right).
     refuse_withdrawal: AtomicBool,
+    /// Each person's verdict, where the host keeps reviews (Gitea's); none: it doesn't.
+    reviews: Mutex<Option<Vec<code_forge::ReviewDraft>>>,
+    /// Its reviews can't be read whole (more than roll reads).
+    reviews_incomplete: AtomicBool,
 }
 
 impl Host {
@@ -188,6 +192,17 @@ impl Forge for Conn {
         }
         self.host.calls.lock().push(format!("verdict {number} {v:?}"));
         Ok(false)
+    }
+
+    async fn reviews(&self, _: &RepoPath, number: u64) -> code_forge::Result<Vec<code_forge::ReviewDraft>> {
+        self.allowed()?;
+        if self.host.reviews_incomplete.load(Ordering::SeqCst) {
+            return Err(ForgeError::Incomplete(format!("pull request {number} has more reviews than roll reads")));
+        }
+        match self.host.reviews.lock().as_ref() {
+            Some(all) => Ok(all.iter().filter(|d| d.change == number).cloned().collect()),
+            None => Err(ForgeError::Unsupported { what: "reading reviews", host: HostKind::GitLab }),
+        }
     }
 
     async fn set_issue_state(&self, _: &RepoPath, number: u64, state: DraftState) -> code_forge::Result<()> {
@@ -876,6 +891,25 @@ async fn reviews_go_both_ways_and_only_writers_approvals_decide() {
     until("the request taken back", || async { host.calls().iter().filter(|c| *c == "verdict 5 Comment").count() == 2 }).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(host.calls().iter().filter(|c| *c == "verdict 5 Approve").count(), 1, "roll approved a head no roll review approved: {:?}", host.calls());
+
+    // Where the host keeps reviews (Gitea's), each person's verdict is read with the merge request.
+    // A read that can't be whole leaves them unknown: ada's approval stops deciding and the change
+    // says why; a whole one puts it back and the notice goes.
+    assert_eq!(deliver(&a, &repo_id, &secret, "v7", json!({ "review": { "on": 5, "author": "ada", "verdict": "approve", "head": pushed } })).await, 200);
+    until("ada's approval of the head", || async { ada().await.first().is_some_and(|r| r["verdict"] == "approve" && r["stale"] == false) }).await;
+    host.changes.lock().iter_mut().filter(|d| d.number == 5).for_each(|d| d.head_sha = pushed.clone());
+    let approval = code_forge::ReviewDraft { change: 5, id: "approval:ada".into(), author: Some("ada".into()), author_id: None, verdict: code_forge::Verdict::Approve, body: String::new(), outside: false, head: Some(pushed.clone()), url: None };
+    *host.reviews.lock() = Some(vec![approval]);
+    host.reviews_incomplete.store(true, Ordering::SeqCst);
+    let unknown = || async {
+        let c = a.ok("GET", &format!("/v1/code/changes/{c5}"), None).await;
+        c["notices"].as_array().is_some_and(|n| n.iter().any(|n| n["kind"] == "host_verdict" && n["message"].as_str().unwrap_or("").contains("couldn't be read whole")))
+    };
+    deliver(&a, &repo_id, &secret, "m1", json!({ "change": 5 })).await;
+    until("the verdicts unknown", || async { ada().await.is_empty() && unknown().await }).await;
+    host.reviews_incomplete.store(false, Ordering::SeqCst);
+    assert_eq!(deliver(&a, &repo_id, &secret, "m2", json!({ "change": 5 })).await, 200);
+    until("the verdicts read whole again", || async { ada().await.first().is_some_and(|r| r["verdict"] == "approve") && !unknown().await }).await;
 }
 
 /// While the host can't say which account is roll's, nobody's words are read (roll's own approval

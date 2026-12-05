@@ -211,20 +211,10 @@ async fn change(code: &Code, side: &HostSide, r: &RepoRow, mut d: ChangeDraft) -
     }
     ingest::upsert_change(code, side, r, &d).await?;
     // Gitea sends nothing when a review is dismissed: each person's verdict is read with the pull
-    // request (only once roll knows its own account, so its own approval never counts).
+    // request (only once roll knows its own account, so its own approval never counts). The merge
+    // request itself is in whatever the read says; one that couldn't be whole is retried.
     if d.state == MrState::Open && side.account.is_some() {
-        match side.forge.reviews(&side.remote.repo_path(), d.number).await {
-            Ok(all) => {
-                for v in all {
-                    super::reviews::review(code, side, r, v).await?;
-                }
-            }
-            Err(code_forge::ForgeError::Unsupported { .. }) => {}
-            // More reviews than roll reads: the verdicts are unknown, not unchanged; the merge
-            // request itself is in.
-            Err(e @ code_forge::ForgeError::Invalid(_)) => tracing::warn!(repo = %r.full_name(), number = d.number, error = %e, "reading a merge request's reviews"),
-            Err(e) => return Err(forge_error(e)),
-        }
+        super::reviews::read_verdicts(code, side, r, d.number).await?;
     }
     Ok(())
 }
@@ -477,16 +467,18 @@ fn repository_changed(code: &Arc<Code>, r: &RepoRow, c: RepositoryChange) -> Res
 
 /// Each person's verdict on a merge request, read from the host where it keeps reviews a webhook
 /// doesn't report the end of (Gitea's dismissals), for open changes with a host verdict that still
-/// decides: a dismissed approval stops deciding within a reconcile. Only once roll knows its own
-/// account, so its own approval never counts.
+/// decides or verdicts left unknown by a read that couldn't be whole: a dismissed approval stops
+/// deciding within a reconcile, and unknown verdicts come back once a read is whole. Only once
+/// roll knows its own account, so its own approval never counts.
 async fn verdicts_again(code: &Arc<Code>, side: &HostSide, r: &RepoRow) {
     if side.account.is_none() {
         return;
     }
+    // Open merge requests with a deciding verdict from the host, or verdicts left unknown.
     let found = code.db.sql().query(
-        "SELECT DISTINCT c.github_pr FROM reviews v JOIN changes c ON c.id = v.change_id \
-         WHERE v.repo_id = ? AND v.source = ? AND v.dismissed_at IS NULL AND v.verdict IN ('approve', 'request_changes') \
-         AND c.state NOT IN ('landed', 'closed') AND c.github_pr IS NOT NULL LIMIT 200",
+        "SELECT c.github_pr FROM changes c WHERE c.repo_id = ? AND c.state NOT IN ('landed', 'closed') AND c.github_pr IS NOT NULL \
+         AND (EXISTS (SELECT 1 FROM reviews v WHERE v.change_id = c.id AND v.source = ? AND v.dismissed_at IS NULL AND v.verdict IN ('approve', 'request_changes')) \
+         OR EXISTS (SELECT 1 FROM github_marks m WHERE m.key = 'host-unknown:' || c.id)) LIMIT 200",
         code_sql::params![r.id, side.remote.kind.as_str()],
         |row| row.get::<_, i64>(0),
     );
@@ -495,16 +487,8 @@ async fn verdicts_again(code: &Arc<Code>, side: &HostSide, r: &RepoRow) {
         Err(e) => return tracing::warn!(repo = %r.full_name(), error = %e, "reading the host's deciding verdicts"),
     };
     for number in numbers {
-        match side.forge.reviews(&side.remote.repo_path(), number as u64).await {
-            Ok(all) => {
-                for v in all {
-                    if let Err(e) = super::reviews::review(code, side, r, v).await {
-                        tracing::warn!(repo = %r.full_name(), number, error = %e, "a verdict from the host; the next look tries again");
-                    }
-                }
-            }
-            Err(code_forge::ForgeError::Unsupported { .. }) => return,
-            Err(e) => tracing::warn!(repo = %r.full_name(), number, error = %e, "reading a merge request's reviews; the next look tries again"),
+        if let Err(e) = super::reviews::read_verdicts(code, side, r, number as u64).await {
+            tracing::warn!(repo = %r.full_name(), number, error = %e, "reading a merge request's reviews; the next look tries again");
         }
     }
 }

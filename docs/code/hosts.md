@@ -81,7 +81,10 @@ host can do it. The table below says what each host can't.
   stops deciding in roll (dismissed, or followed by a request for changes), roll's account takes its
   approval back on the host (GitLab unapproves, Gitea dismisses roll's own review, Bitbucket and
   Azure withdraw). A withdrawal the host refuses is tried again from the delivery queue and, until
-  it's done, shown on the change (a `host_verdict` notice) and on the repo's link (`remote.notes`).
+  it's done (or a later read shows the approval gone), shown on the change (a `host_verdict`
+  notice) and on the repo's link (`remote.notes`). Where roll reads every verdict from the host
+  (Gitea), a read that can't be whole leaves them unknown: they stop deciding, a `host_verdict`
+  notice says why, and the next whole read puts them back.
 - **roll's comments.** Landing a merge request's change comments on it and closes it. A finished
   issue is commented on and closed. A change's preview keeps one comment on the merge request
   up to date (edited, not added again), with the same text GitHub gets. The preview's statuses
