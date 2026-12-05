@@ -2006,7 +2006,7 @@ Then:
     merge's measured peak), own threads capped per node, failed merges backing off, and
     `_forcemerge` off the async workers; docs/search/architecture.md, "Write path"; at 1 GiB,
     14–50 segments against 308–461 on one thread);
-  - searches ahead of bulk work on a busy node: in review (#PR: scheduled refreshes on refresh
+  - searches ahead of bulk work on a busy node: in review (#1888: scheduled refreshes on refresh
     threads of their own, `_bulk` off the reactor, writes in node-wide running slots of their
     own; a top-10 match at 20,000 docs/s: p90 173 → 12–13 ms, p99 392 → 31–34 ms, the same as
     with refreshes off; at full speed p99 0.76–1.24 s → 0.31 s, the rest CPU; docs/benchmarks/
