@@ -430,6 +430,7 @@ pub struct Pool {
     /// Why this node's checks run cold, while they do ([`Pool::cold_because`]).
     cold_because: Mutex<Option<String>>,
     graveyard: Arc<Mutex<Vec<String>>>,
+    collecting: tokio::sync::Mutex<()>,
     /// Background work (promotions, flattening, writable layers removed) still under way.
     tasks: AtomicUsize,
     idle: Notify,
@@ -452,6 +453,7 @@ impl Pool {
             layered: tokio::sync::Mutex::new(Probe::default()),
             cold_because: Mutex::new(None),
             graveyard: Arc::new(Mutex::new(Vec::new())),
+            collecting: tokio::sync::Mutex::new(()),
             tasks: AtomicUsize::new(0),
             idle: Notify::new(),
             counts: Counts::default(),
@@ -979,8 +981,10 @@ impl Pool {
         Ok(())
     }
 
-    /// Remove the layers nothing holds any more.
+    /// Remove the layers nothing holds any more. One collection at a time: a second waits for the
+    /// first, so [`Pool::settled`] returns only once what was dead is gone.
     async fn collect(&self) {
+        let _one = self.collecting.lock().await;
         let dead = std::mem::take(&mut *self.graveyard.lock());
         for id in dead.into_iter().filter(|id| !id.is_empty()) {
             self.backend.drop_layer(&id).await;

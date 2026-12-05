@@ -710,6 +710,7 @@ async fn a_sparse_file_past_the_bound_isnt_promoted() {
     assert_eq!((c.pool.counts().promoted, c.pool.counts().too_big), (0, 1));
     let k = run_at(&c, &code, &repo, cs, Stage::Change, true, "t").await;
     assert!(!summary(&k).contains("\nbig"), "{}", summary(&k));
+    c.pool.settled().await;
     assert_eq!(runs_left(&c).await, "");
 }
 

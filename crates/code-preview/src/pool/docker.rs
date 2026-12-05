@@ -483,7 +483,7 @@ impl Backend for DockerBackend {
             Ok(c) => c,
             Err(e) => return failed(Couldnt::roll(format!("{e:#}"))),
         };
-        let id = match self.engine.create(&name, &config).await {
+        let id = match self.engine.create(name, &config).await {
             Ok(id) => id,
             Err(e) => return failed(Couldnt::roll(format!("creating its container: {e:#}"))),
         };

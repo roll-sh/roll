@@ -1377,7 +1377,7 @@ async fn resetting_ci_drops_what_the_runner_keeps_for_the_repo() {
     let r = a.code.find_repo("acme", "api").unwrap();
     let v = a.ok("POST", &format!("{P}/ci/reset"), None).await;
     assert_eq!((v["repo"].as_str(), v["reset"].as_bool()), (Some("acme/api"), Some(true)));
-    assert_eq!(*runner.dropped.lock(), [r.id.clone()]);
+    assert_eq!(*runner.dropped.lock(), [r.id]);
     let audit = a.ok("GET", &format!("{P}/audit"), None).await;
     assert!(audit.as_array().unwrap().iter().any(|e| e["action"] == "ci_reset"), "{audit}");
 }

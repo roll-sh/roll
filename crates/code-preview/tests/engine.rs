@@ -53,7 +53,9 @@ async fn fake(refusing: Refusing) -> Fake {
             let (method, path) = (req.method().clone(), req.uri().path().to_string());
             let query = req.uri().query().unwrap_or_default().to_string();
             let body = axum::body::to_bytes(req.into_body(), 64 << 20).await.unwrap_or_default();
-            log.lock().push(format!("{method} {path}?{query}"));
+            // Decoded, as roll named things (the engine client percent-encodes every name).
+            let decode = |t: &str| percent_encoding::percent_decode_str(t).decode_utf8_lossy().into_owned();
+            log.lock().push(format!("{method} {}?{}", decode(&path), decode(&query)));
             if path.ends_with("/exec") || path == "/volumes/create" {
                 log.lock().push(format!("BODY {}", String::from_utf8_lossy(&body)));
             }
@@ -219,7 +221,7 @@ async fn without_layered_volumes_checks_run_cold() {
     assert_eq!(c.probes_failed, 1);
     assert!(pool.cold_because().is_some_and(|w| w.contains("invalid argument")), "{:?}", pool.cold_because());
     // The tree went into the check's own container.
-    assert!(f.seen.lock().iter().any(|r| r.starts_with("PUT /containers/c0ffee/archive?path=%2Fworkspace")), "{:?}", f.seen.lock());
+    assert!(f.seen.lock().iter().any(|r| r.starts_with("PUT /containers/c0ffee/archive?path=/workspace")), "{:?}", f.seen.lock());
 }
 
 /// A run dropped part-way (a queue's timeout, a stopped queue) leaves nothing: its container, its
