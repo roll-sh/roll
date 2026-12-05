@@ -67,18 +67,15 @@ impl Runner for QueueRunner {
             anyhow::bail!("the runner is down");
         }
         let text = String::from_utf8_lossy(&tree.read("roll.toml").await?.unwrap_or_default()).into_owned();
-        // A tree whose checks ask for what can't run (an image that doesn't exist): failed at
-        // plan time, the tree's own fault.
-        let unrunnable = tree.code.store.entry(tree.repo, &tree.cs, "unrunnable")?.is_some();
         Ok(text
             .lines()
             .filter_map(|l| l.trim().strip_prefix("[checks.").and_then(|r| r.strip_suffix(']')))
             .map(|name| Check {
                 name: name.into(),
-                status: if unrunnable { CheckStatus::Failure } else { CheckStatus::Queued },
+                status: CheckStatus::Queued,
                 source: "runner".into(),
                 url: None,
-                summary: unrunnable.then(|| "this check can't run: image busybox:nope doesn't exist".to_string()),
+                summary: None,
                 started_at: None,
                 finished_at: None,
                 decision: None,
@@ -95,7 +92,18 @@ impl Runner for QueueRunner {
         self.seen.lock().push((tree.stage, tree.trusted));
         self.names.lock().push(check.name.clone());
         let store = &tree.code.store;
-        if self.broken.load(Ordering::SeqCst) || store.entry(tree.repo, &tree.cs, "runner-broken")?.is_some() {
+        // roll's runner can't run anything: its side (`Cause::Roll`).
+        if self.broken.load(Ordering::SeqCst) {
+            self.errors.fetch_add(1, Ordering::SeqCst);
+            let k = Check { status: CheckStatus::Failure, summary: Some("the Docker daemon didn't answer".into()), ..check.clone() };
+            return Ok(Ran::couldnt_run(k, code_control::Cause::Roll));
+        }
+        // A tree whose checks ask for what can't run (an image that doesn't exist): its own fault.
+        if store.entry(tree.repo, &tree.cs, "unrunnable")?.is_some() {
+            let k = Check { status: CheckStatus::Failure, summary: Some("image busybox:nope doesn't exist".into()), ..check.clone() };
+            return Ok(Ran::couldnt_run(k, code_control::Cause::Spec));
+        }
+        if store.entry(tree.repo, &tree.cs, "runner-broken")?.is_some() {
             self.errors.fetch_add(1, Ordering::SeqCst);
             anyhow::bail!("couldn't pull the image");
         }

@@ -189,7 +189,8 @@ Check   = {name, status: "queued" | "running" | "success" | "failure" | "cancell
                        from?: string /* reused, tested_tree: the changeset whose pass stands (cs_…) */,
                        stage?: "change" | "queue" | "main" /* deferred: who runs it instead; reused: where the pass came from */,
                        retried?: true /* failed, flaky by its history, ran once more */,
-                       errored?: true /* roll couldn't run it (its runner, not the check): never a pass, never an excuse */}
+                       errored?: true /* roll couldn't run it (its runner, not the check): never a pass, never an excuse */,
+                       unrunnable?: true /* its tree's roll.toml asks for what can't run (no such image…): the tree's failure */}
              /* roll CI's, on runner checks only (docs/code/ci-decisions.md); a reported check has none */,
            diagnosis?: {what, cause, look_at: [{path, why}] /* 5 at most */, model}
              /* a model's read of a failed runner check on a trusted change, with the owner's reviewer on: advice only */}

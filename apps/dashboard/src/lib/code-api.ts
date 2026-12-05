@@ -516,6 +516,8 @@ export interface CheckDecision {
   retried?: boolean;
   /** roll couldn't run it (its runner, not the check): never a pass. */
   errored?: boolean;
+  /** Its tree's roll.toml asks for what can't run (no such image…): the tree's failure. */
+  unrunnable?: boolean;
 }
 
 /** `GET …/ci`: what roll CI's decisions saved in a repo, each check's history, the rules in force. */

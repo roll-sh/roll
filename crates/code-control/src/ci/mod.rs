@@ -193,10 +193,13 @@ const PRUNE_EVERY: u64 = 32;
 /// Passes a check keeps of each class (landing, change).
 const KEEP_PASSES: usize = 256;
 
-/// Whether the runner said it couldn't run the check at all (not the check's own failure): its
-/// `errored` mark, or an `Err` from `run` (the caller's). Both are roll's side.
-fn runner_errored(ran: &crate::Ran) -> bool {
-    ran.errored
+/// Why the runner couldn't run the check at all, when it couldn't (its `outcome`; an `Err` from
+/// `run` is the caller's, and roll's side).
+fn couldnt_run(ran: &crate::Ran) -> Option<crate::Cause> {
+    match ran.outcome {
+        crate::RunOutcome::Ran => None,
+        crate::RunOutcome::CouldntRun(cause) => Some(cause),
+    }
 }
 
 /// `GET …/ci`'s unmatched-patterns list, per repo and default-branch head.
@@ -266,7 +269,7 @@ type TroubleMap = parking_lot::Mutex<std::collections::HashMap<(String, &'static
 static TROUBLE: std::sync::LazyLock<TroubleMap> = std::sync::LazyLock::new(Default::default);
 
 fn decision(kind: DecisionKind, reason: String) -> Decision {
-    Decision { kind, reason, from: None, stage: None, retried: false, errored: false }
+    Decision { kind, reason, from: None, stage: None, retried: false, errored: false, unrunnable: false }
 }
 
 impl Code {
@@ -429,21 +432,33 @@ impl Code {
             // for room or the sync, which say nothing of the check).
             // roll's own inability to run it (the runner, an image pull, its secrets) is marked
             // `errored` and said so: it isn't the check's result.
-            let (done, ms, errored) = match runner.run(job.repo, job.change, tree, &k).await {
+            let (done, ms, cause) = match runner.run(job.repo, job.change, tree, &k).await {
                 Ok(ran) => {
                     let ms = ran.timings.as_ref().map_or(t0.elapsed(), |t| t.run).as_millis() as u64;
-                    let errored = runner_errored(&ran);
-                    (ran.check, ms, errored)
+                    let cause = couldnt_run(&ran);
+                    (ran.check, ms, cause)
                 }
-                Err(e) => (Check { status: CheckStatus::Failure, summary: Some(format!("{e:#}")), finished_at: Some(now()), ..k.clone() }, t0.elapsed().as_millis() as u64, true),
+                Err(e) => (Check { status: CheckStatus::Failure, summary: Some(format!("{e:#}")), finished_at: Some(now()), ..k.clone() }, t0.elapsed().as_millis() as u64, Some(crate::Cause::Roll)),
             };
             let mut decision = k.decision.clone();
             let mut done = done;
-            if errored {
-                done.status = CheckStatus::Failure;
-                done.summary = Some(format!("roll couldn't run this check (its runner failed, not the check): {}", done.summary.as_deref().unwrap_or("")));
-                if let Some(d) = decision.as_mut() {
-                    d.errored = true;
+            match cause {
+                None => {}
+                // roll's side: retried, shown, never blamed (`errored`).
+                Some(crate::Cause::Roll) => {
+                    done.status = CheckStatus::Failure;
+                    done.summary = Some(format!("roll couldn't run this check (its runner failed, not the check): {}", done.summary.as_deref().unwrap_or("")));
+                    if let Some(d) = decision.as_mut() {
+                        d.errored = true;
+                    }
+                }
+                // The tree's own roll.toml asks for what can't run: its failure, never retried.
+                Some(crate::Cause::Spec) => {
+                    done.status = CheckStatus::Failure;
+                    done.summary = Some(format!("this check can't run: {}", done.summary.as_deref().unwrap_or("")));
+                    if let Some(d) = decision.as_mut() {
+                        d.unrunnable = true;
+                    }
                 }
             }
             (Check { decision, ..done }, ms)
@@ -454,8 +469,9 @@ impl Code {
         }
         let (mut done, ms) = run_once(k.clone()).await;
         counters.lock().ran += 1;
-        if done.errored() {
-            // Nothing to learn, retry or keep: roll's runner, not the check, failed.
+        if done.errored() || done.decision.as_ref().is_some_and(|d| d.unrunnable) {
+            // Nothing to learn, retry or keep: roll's runner failed, or the check couldn't run
+            // for what its roll.toml asks; neither is the check's own result.
             report(&done);
             return done;
         }
@@ -737,7 +753,7 @@ impl Code {
             {
                 let from = stats.main_cs.clone().unwrap_or_default();
                 let reason = format!("skipped: nothing under {} changed since {}, where it passed on {}", listed(&rule.paths), short(&from), job.repo.default_branch);
-                let d = Decision { kind: DecisionKind::Skipped, reason, from: Some(from), stage: Some("main".into()), retried: false, errored: false };
+                let d = Decision { kind: DecisionKind::Skipped, reason, from: Some(from), stage: Some("main".into()), retried: false, errored: false, unrunnable: false };
                 return Decided { check: finished(name, CheckStatus::Skipped, d), key, rank: 0.0 };
             }
             // The same inputs passed already: the same tree, or the same files under its paths.
@@ -752,7 +768,7 @@ impl Code {
                 } else {
                     (DecisionKind::Reused, format!("reused: passed on the same inputs ({} and its spec) at {} ({}), {}", listed(&rule.paths), short(&p.changeset), stage_said(&p.stage), ago(p.at)))
                 };
-                let d = Decision { kind, reason, from: Some(p.changeset), stage: Some(p.stage), retried: false, errored: false };
+                let d = Decision { kind, reason, from: Some(p.changeset), stage: Some(p.stage), retried: false, errored: false, unrunnable: false };
                 return Decided { check: finished(name, CheckStatus::Success, d), key, rank: 0.0 };
             }
         }
@@ -773,7 +789,7 @@ impl Code {
                     let touched = history::prefixes_of(ctx.touched.as_deref().unwrap_or_default());
                     match stats.defer(&touched) {
                         Ok(because) => {
-                            let d = Decision { kind: DecisionKind::Deferred, reason: format!("deferred to {said}: {because}"), from: None, stage: Some(stage.into()), retried: false, errored: false };
+                            let d = Decision { kind: DecisionKind::Deferred, reason: format!("deferred to {said}: {because}"), from: None, stage: Some(stage.into()), retried: false, errored: false, unrunnable: false };
                             return Decided { check: finished(name, CheckStatus::Skipped, d), key, rank: 0.0 };
                         }
                         Err(not) => why.push_str(&format!("; not deferred: {not}")),

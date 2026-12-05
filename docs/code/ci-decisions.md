@@ -204,22 +204,23 @@ The rule lives in two functions in `model.rs`:
 
 - `Check::satisfied` says what passes: a success, or a `skipped` whose decision is `skipped` (by
   `paths`) or `removed`.
-- `Check::ran` says what may excuse or be excused: a success or failure whose decision is `run`
-  and not `errored`.
+- `Check::ran` says what may excuse or be excused: a success or failure whose decision is `run`,
+  neither `errored` nor `unrunnable`.
 
 ### Producers
 
 | Result | Status, decision | `satisfied` | `ran` | Made by |
 | --- | --- | --- | --- | --- |
 | A completed run | success or failure, `run` | if success | yes | `Code::ci_run` |
-| A run roll couldn't do (the runner's `Ran::errored`, an `Err` from `run`) | failure, `run` + `errored` | no | no | `Code::ci_run` |
+| A run roll couldn't do (the runner's `RunOutcome::CouldntRun(Cause::Roll)`, an `Err` from `run`) | failure, `run` + `errored` | no | no | `Code::ci_run` |
+| A check its tree's `roll.toml` makes unrunnable (`CouldntRun(Cause::Spec)`: no such image, a secrets environment it may not have) | failure, `run` + `unrunnable` | no | no | `Code::ci_run` |
 | A flaky retry | the retry's, `run` + `retried` | if it passed | yes | `Code::ci_run` |
 | A `paths` skip (also on main since its last pass) | skipped, `skipped` | yes | no | `Code::decide` |
 | A reused pass, or the tested-tree rule | success, `reused` or `tested_tree` | yes | no | `Code::decide` |
 | A deferred check | skipped, `deferred` | no | no | `Code::decide` |
 | A check blocked by a failed need | skipped, `blocked` | no | no | `Code::ci_check` |
 | Removed by a trusted batch member | skipped, `removed` | yes | no | `Code::test_at` with `Code::removed_by` |
-| A plan or `roll.toml` failure, or a check that can't run because of the tree's own `roll.toml` | failure, no decision | no | no | the runner's plan |
+| A plan or `roll.toml` failure | failure, no decision | no | no | the runner's plan |
 | Required but not declared; the tip's settings unusable | failure, no decision | no | no | `Code::test_at` |
 | Cut short by the queue's timeout | failure, its decision cleared | no | no | `Code::test_at` |
 | A revision moved past it | cancelled | no | no | `Code::ci_run` |
