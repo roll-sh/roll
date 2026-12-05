@@ -25700,6 +25700,105 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A grouping or DISTINCT over a scan runs as its plan reads it; an aggregate that sorts is never hashed (agent 361)
+
+The coordinator's next round after "A grouping's scan in the order of some of its keys": first the new plan's
+executor and EXPLAIN ANALYZE (under a LIMIT roll read every row where PostgreSQL stops early; the Incremental
+Sort's "Full-sort Groups" line was missing), then the two grouping shapes that still differed. Both done; the
+planning-time and the WindowAgg / Sort disk / varchar(n) items are under "Left" with what was found.
+cand/a361-10, on cand/a361-9.
+
+**The executor.** cand/a361-9 made the planner take an index in the order of some of the group keys, with an
+Incremental Sort for the rest. The executor still sorted the whole input before grouping.
+
+- A GroupAggregate or Group whose plan reads an Incremental Sort streams over it (`agg.rs`
+  `AggNode::incr_stream`, `start_stream`; `nodes::sort_presorted`, the `IncrSortNode` an ORDER BY's Incremental
+  Sort uses): a run of the presorted keys at a time, a group finished when the next starts. A LIMIT above stops
+  the index scan where PostgreSQL's stops: `GROUP BY d, a LIMIT 5` reads 41 of 20,000 rows, as PostgreSQL.
+  Only right under a LIMIT, or under EXPLAIN ANALYZE for the sort's figures (`pghash::AggEstimate::under_limit`):
+  read to its end, the Incremental Sort's runs cost more a row than the sort of the whole input the grouping
+  made before (188 against 152 M instructions for 20,000 rows in 10,000 groups; the first dist build of this
+  change had that regression), and both give the same groups in the same order. The Unique likewise.
+- A Group (a grouping without aggregates) returns a group at its first row, as ExecGroup does, so the rows read
+  under a LIMIT are PostgreSQL's (`stream_step`; it returned a group when the next began: 15 rows read for 13).
+- A Unique reads an input that comes in its keys' order as it comes, and one in the order of the first of them
+  through the Incremental Sort (`nodes::UniqueNode`; it sorted every row whatever the input's order). A
+  projection passes its input's order on (`ProjectNode::key_order`): the DISTINCT's input is one.
+- Right under a LIMIT, the grouping or DISTINCT runs in the form the LIMIT's plan has of it
+  (`explain::grouping_under_limit`, `pghash::note_limit_grouping` / `note_limit_distinct`, asked as the Limit
+  opens). EXPLAIN's Limit takes a grouping's cheapest-to-start form where the fraction it reads makes that
+  cheaper; the executor asked for the grouping's estimate alone, got its cheapest form (hashed, at the default
+  work_mem) and ran that: every row read and the groups in the hash table's order, under a plan shown as Group
+  over Incremental Sort. `SELECT d, a FROM t GROUP BY d, a LIMIT 7` returned other groups than PostgreSQL.
+
+**EXPLAIN ANALYZE.** The Incremental Sort under a grouping or a Unique shows `Full-sort Groups: 500  Sort
+Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB` and its own row count (the node has its input's plan
+key; the sort's rows are counted at that key + 1, `ExNode::counted_at`, `nodes::CountedRows`). A grouping's other
+forms (`ExNode::alt`) carry its plan key and its HAVING: a LIMIT that took the sorted form showed
+`GroupAggregate (never executed)`, and with a HAVING no Filter line and the unfiltered rows and cost.
+
+**The planner** (`paths.rs` `hinted_scan`; the two shapes of the last section's "Left").
+
+- An aggregate with DISTINCT or ORDER BY is never hashed (numOrderedAggs). The comparison had the hashed cost
+  win for a plan that then could not hash: `SELECT a, count(DISTINCT d) FROM t GROUP BY a` was a Sort of the Seq
+  Scan (2290.77..2460.77 at work_mem 64 kB) where PostgreSQL has the index on `a` under an Incremental Sort
+  (0.87..1575.23).
+- The aggregates' own sort keys are useful orders to the grouping (make_pathkeys_for_groupagg extends
+  group_pathkeys by them; pathkeys_useful_for_grouping): a path in one is kept beside a path in a group key's,
+  where the two cost the same within add_path's 1%. `array_agg(c2 ORDER BY c1) ... GROUP BY c2` with hashagg and
+  seqscan off is a Sort over the primary key's index (19.14), as PostgreSQL; it was the Incremental Sort over the
+  other index (20.08), the only path left.
+- Keys a unique key determines are dropped with such aggregates too (the last round excluded them); one that is
+  an aggregate's sort key is still sorted for. `GROUP BY id, a` with `array_agg(d ORDER BY d)` reads the primary
+  key's index.
+- A LIMIT's fraction reaches the grouping through its HAVING (`walk`).
+
+**exec/nodes.rs** is agent 360's. The edits are additions, listed by line in the commit message: the note as a
+Limit opens (12 lines), `ProjectNode::key_order` (13), `sort_presorted` with `CountedRows` and `shown_key` (75),
+`UniqueNode`'s two fields and their use (45). More than the last rounds': the Incremental Sort and the Unique are
+that file's nodes.
+
+**Measured.** User instructions a statement, plain dist, origin's code (b9) against this (n11), 40 runs each
+(`pinstr.sh`; BENCH "A grouping over a scan runs as its plan reads it"):
+
+| statement (20,000 rows, 10,000 groups, index on `a`) | b9 | n11 | PostgreSQL 18.6 |
+|---|---|---|---|
+| `SELECT d, a, count(*) ... GROUP BY d, a LIMIT 5`, work_mem 64 kB | 154.73 M | 0.99 M | 0.56 M |
+| the same at the default work_mem | 148.64 M | 1.16 M | 0.56 M |
+| `SELECT DISTINCT d, a ... LIMIT 5`, work_mem 64 kB | 173.98 M | 0.81 M | 0.52 M |
+| the grouping read to its end, work_mem 64 kB | 152.39 M | 151.12 M | 89.36 M |
+
+14 probe files against PostgreSQL 18.6 (`~/.cache/a361/g1`-`g11`, `r2`-`r5`, `j1`: about 130 statements, plans
+with costs, EXPLAIN ANALYZE and results): none differs. The 104 EXPLAINs of the join search are PostgreSQL's as
+before; planning time as cand/a361-9's.
+
+**Tests.** `tests/sql/a361_group_order.sql` + 23 statements (50 plans: EXPLAIN ANALYZE of the groupings and
+DISTINCTs with and without LIMIT at two work_mem settings, the ordered-aggregate plans with costs, results),
+recorded from PostgreSQL 18.6.
+
+**Gates.** quick-check with `QC_CHECKED=1` on this commit, on cand/a361-9 (`59b935a58f`): all ok (463 tests
+in 13 binaries, the same 463 on the checked build, regress 51148/51150 with 0 newly differing, isolation
+1647/1648, pg_dump 14609; clippy with nothing new in the changed files); every golden passes, the additions
+recorded from PostgreSQL 18.6. Plain dist pair, b9 = cand/a361-9 (`909e92e8d0`, origin's code as it landed)
+against n11 = this (BENCH): TPC-H's 22 with costs shown plan the same (582 lines), two passes each 67.685 ->
+67.699 G user instructions (+0.02%; the largest q13 +0.41%), hashes equal in every pass; point select level by
+instructions (40,531 / 39,991 against 40,143 / 38,047 a read, in cells under 1.9 to 2.5 foreign cores: none counts
+for throughput). `crash-binary` on n11: ok (7 rounds, 86 s).
+
+**Left.**
+
+- Planning time (chains 1.41 and 1.29 times PostgreSQL, the outer-join query 1.34): not changed. The
+  coordinator's pointer, EXPLAIN's builder planning every scan again to describe it (`paths::describe` ->
+  `Planner::rel`), is 1.5% of a nine-relation EXPLAIN in the dist profile, and all of EXPLAIN's builder 12%
+  (PostgreSQL's own EXPLAIN is in its figure too); only an EXPLAIN pays it, a query's planning does not run the
+  builder. The scan's cost as the planner left it (`ScanPlan::est`) could stand in for the re-planning, but
+  EXPLAIN's costs must be those of the settings and statistics now, and a kept plan's `est` is from when it was
+  planned: not done. 1.2 times needs 15% of the EXPLAIN, which is in the search's candidates.
+- An aggregate whose sort keys continue an index's order after the group keys (`GROUP BY a` with
+  `array_agg(x ORDER BY d)` over an index on `(a, d)`) is costed with an Incremental Sort it would not need.
+- The unread WindowAgg, the Sort disk figures and the varchar(n) cast cost: not started (what PostgreSQL does
+  for the first is in the last section's "Left").
+
 ## A grouping's scan in the order of some of its keys, a right anti hash join's removed rows, a merge join with a join filter (agent 361)
 
 The first three of the "Left" list of "EXPLAIN ANALYZE's lines counted as PostgreSQL 18.6 counts them, second
