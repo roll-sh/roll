@@ -30080,6 +30080,10 @@ format 4's alone), format 5 not.
 check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALYZE +8.2%, the rest as
 `cand/a356-9` below. The default stays off.
 
+**`cand/a356-13`** (plain dist, **r35** on `07ca513eca`; the encoder, -2.3% / -4.4% a block): the
+TPC-H SF1 load with format 5 -0.55%, format 5's DELETE -0.35% with the rewrite writing columns;
+nothing else in the table moves. The default stays off.
+
 **`cand/a356-12`** (plain dist, **r34** on `643b19381a`; the encoder, -3.4% a block): format 5's
 DELETE -0.8% with the rewrite writing columns; nothing else in the table moves. The default stays off.
 
@@ -30202,6 +30206,63 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Storage format 5: the column encoder reads a string's one-byte length and a numeric's bytes without a copy call (`cand/a356-13`, agent 356)
+
+Measured on origin's `07ca513eca` (`cand/a356-12` in; the bulk DELETE's rewrite there still writes
+columns); handed in rebased onto `037ad00386`, which doesn't touch `storage/colblock.rs` (the patch
+applied as it was). Builds, plain dist: **h16** that head, **r35** this candidate on it (`d8b89cc48a`). BENCH
+"Storage format 5, cand/a356-13" has every cell. This is the second of the coordinator's (A)
+candidates; format 5 only, and the same blocks.
+
+**Where it was.** A profile of the encoder on a block of TPC-H lineitem's rows (the example's
+`LINE=1`: ints, four numerics, three dates, short strings and a comment; about 4.4k instructions a
+row):
+- the string dictionary's key (`str_key`) copied up to 8 bytes into a word twice per string, with a
+  call to `memcpy` each time: about 14% of `encode_in`;
+- `num_parts` copied a numeric's 1-8 bytes into a word, a `memcpy` call per numeric: about 8%;
+- `str_body` parsed every string's length as a varint and checked its encoding.
+
+**What changed.**
+- `str_body` takes a length under 128 from its one byte, and the body is the rest. That is the same
+  answer the varint parse gives for those.
+- `str_key` loads its two words where the string has 8 bytes, and a shorter one a byte at a time.
+  The keys are the same as before.
+- `num_parts` reads the numeric's value with one load of the value's last 8 bytes, shifted and
+  sign-extended, or a byte at a time when the value is shorter than 8 bytes. The parts are the same.
+- Tried and dropped: one pass over a column's tags instead of three. It was +5.6% on the bulk block:
+  the three passes vectorize, and the one branchy pass doesn't.
+
+**Measured.**
+- Blocks under `perf stat` (user instructions, 20,000 blocks, per block):
+  - the bulk table's 200 rows: 201.3k -> 196.6k (-2.3%);
+  - lineitem's 80 rows: 359.2k -> 343.3k (-4.4%).
+- The TPC-H SF1 load with format 5 (`load2.sh`, two alternating pairs, the clean close counted):
+  h16 691.74 / 692.36 G, r35 688.17 / 688.29 G, -0.55%.
+- Gate (r35 against h16, two alternating pairs):
+  - Format 5: DELETE -0.34 / -0.35%, the 22 -0.04 / +0.01%, the other bulk steps within their
+    spread.
+  - Switch off: within the spread (point selects +0.69 / +0.69% with 2-3 cores of foreign load;
+    nothing of format 4's changed).
+
+**Checks** on `d8b89cc48a` (this code):
+- Quick-check (`QC_CHECKED=1`) with the switch off: 430 tests in 20 binaries, verify-checked,
+  regress, isolation, pg_dump, crash seeds 1-3 x 2.
+- Quick-check with the switch on (the diagnostic commit: 2,671 of 7,175 blocks written as column
+  blocks in regress): the same. The disk guard stopped the first switch-on run at 52 GB free; it
+  was run again whole.
+- With the switch on, `disk_full`, the full-disk power cut with column blocks and the L0 merge's:
+  pass.
+- `tools/crash-binary.py` on r35 with `ROLL_COLBLOCKS=1`: seeds 1-5, `--power drop` seeds 1-5 and
+  `--kinds rewrite` seeds 1-5: pass.
+- The storage unit tests and `parallel_scan`, switch off and on: pass.
+
+On the commit rebased onto `ed3e47c5b7` (before `037ad00386`'s four commits, which touch other files), the all-targets check (`--features powerloss`) and the
+storage unit tests, switch off and on: pass.
+
+**Next in (A)**: the split's span and tag stores, a column at a time with a cursor a row (about a
+quarter of the encoder). The round-trip check is a third of the encoder, and how far it may be
+trimmed is the user's call.
 
 ## Storage format 5: the column encoder's split steps by each column's first tag; its string dictionary compares a word before the bytes (`cand/a356-12`, agent 356)
 
