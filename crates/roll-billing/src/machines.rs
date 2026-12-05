@@ -107,6 +107,13 @@ impl Prices {
         let m = self.monthly(size, compute);
         div_round(m.num as i128, m.den as i128)
     }
+
+    /// An hour of a 730-hour month's list price, rounded once (what roll code's sandboxes show an
+    /// hour of a size as; billing itself charges per millisecond).
+    pub fn hour(&self, size: Size, compute: bool) -> Nanos {
+        let m = self.monthly(size, compute);
+        div_round(m.num as i128, m.den as i128 * 730)
+    }
 }
 
 /// One closed interval of machines' usage feed (`GET /v1/usage`).
