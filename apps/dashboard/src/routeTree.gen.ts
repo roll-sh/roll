@@ -50,6 +50,7 @@ import { Route as AppAppsVisitRouteImport } from './routes/app/apps/visit'
 import { Route as AppCodeIndexRouteImport } from './routes/app/code/index'
 import { Route as AppNosqlIndexRouteImport } from './routes/app/nosql/index'
 import { Route as AppNosqlIdRouteImport } from './routes/app/nosql/$id'
+import { Route as AppOrgsNewRouteImport } from './routes/app/orgs/new'
 import { Route as AppPreviewsNoteRouteImport } from './routes/app/previews/note'
 import { Route as AppPreviewsVisitRouteImport } from './routes/app/previews/visit'
 import { Route as AppProjectsIdRouteImport } from './routes/app/projects/$id'
@@ -294,6 +295,11 @@ const AppNosqlIdRoute = AppNosqlIdRouteImport.update({
   path: '/app/nosql/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
+const AppOrgsNewRoute = AppOrgsNewRouteImport.update({
+  id: '/app/orgs/new',
+  path: '/app/orgs/new',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const AppPreviewsNoteRoute = AppPreviewsNoteRouteImport.update({
   id: '/app/previews/note',
   path: '/app/previews/note',
@@ -527,6 +533,7 @@ export interface FileRoutesByFullPath {
   '/app/apps/alerts': typeof AppAppsAlertsRoute
   '/app/apps/visit': typeof AppAppsVisitRoute
   '/app/nosql/$id': typeof AppNosqlIdRoute
+  '/app/orgs/new': typeof AppOrgsNewRoute
   '/app/previews/note': typeof AppPreviewsNoteRoute
   '/app/previews/visit': typeof AppPreviewsVisitRoute
   '/app/projects/$id': typeof AppProjectsIdRouteWithChildren
@@ -607,6 +614,7 @@ export interface FileRoutesByTo {
   '/app/apps/alerts': typeof AppAppsAlertsRoute
   '/app/apps/visit': typeof AppAppsVisitRoute
   '/app/nosql/$id': typeof AppNosqlIdRoute
+  '/app/orgs/new': typeof AppOrgsNewRoute
   '/app/previews/note': typeof AppPreviewsNoteRoute
   '/app/previews/visit': typeof AppPreviewsVisitRoute
   '/app/projects/$id': typeof AppProjectsIdRouteWithChildren
@@ -689,6 +697,7 @@ export interface FileRoutesById {
   '/app/apps/alerts': typeof AppAppsAlertsRoute
   '/app/apps/visit': typeof AppAppsVisitRoute
   '/app/nosql/$id': typeof AppNosqlIdRoute
+  '/app/orgs/new': typeof AppOrgsNewRoute
   '/app/previews/note': typeof AppPreviewsNoteRoute
   '/app/previews/visit': typeof AppPreviewsVisitRoute
   '/app/projects/$id': typeof AppProjectsIdRouteWithChildren
@@ -772,6 +781,7 @@ export interface FileRouteTypes {
     | '/app/apps/alerts'
     | '/app/apps/visit'
     | '/app/nosql/$id'
+    | '/app/orgs/new'
     | '/app/previews/note'
     | '/app/previews/visit'
     | '/app/projects/$id'
@@ -852,6 +862,7 @@ export interface FileRouteTypes {
     | '/app/apps/alerts'
     | '/app/apps/visit'
     | '/app/nosql/$id'
+    | '/app/orgs/new'
     | '/app/previews/note'
     | '/app/previews/visit'
     | '/app/projects/$id'
@@ -933,6 +944,7 @@ export interface FileRouteTypes {
     | '/app/apps/alerts'
     | '/app/apps/visit'
     | '/app/nosql/$id'
+    | '/app/orgs/new'
     | '/app/previews/note'
     | '/app/previews/visit'
     | '/app/projects/$id'
@@ -1009,6 +1021,7 @@ export interface RootRouteChildren {
   AppAppsAlertsRoute: typeof AppAppsAlertsRoute
   AppAppsVisitRoute: typeof AppAppsVisitRoute
   AppNosqlIdRoute: typeof AppNosqlIdRoute
+  AppOrgsNewRoute: typeof AppOrgsNewRoute
   AppPreviewsNoteRoute: typeof AppPreviewsNoteRoute
   AppPreviewsVisitRoute: typeof AppPreviewsVisitRoute
   AppProjectsIdRoute: typeof AppProjectsIdRouteWithChildren
@@ -1329,6 +1342,13 @@ declare module '@tanstack/react-router' {
       path: '/app/nosql/$id'
       fullPath: '/app/nosql/$id'
       preLoaderRoute: typeof AppNosqlIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/app/orgs/new': {
+      id: '/app/orgs/new'
+      path: '/app/orgs/new'
+      fullPath: '/app/orgs/new'
+      preLoaderRoute: typeof AppOrgsNewRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/app/previews/note': {
@@ -1687,6 +1707,7 @@ const rootRouteChildren: RootRouteChildren = {
   AppAppsAlertsRoute: AppAppsAlertsRoute,
   AppAppsVisitRoute: AppAppsVisitRoute,
   AppNosqlIdRoute: AppNosqlIdRoute,
+  AppOrgsNewRoute: AppOrgsNewRoute,
   AppPreviewsNoteRoute: AppPreviewsNoteRoute,
   AppPreviewsVisitRoute: AppPreviewsVisitRoute,
   AppProjectsIdRoute: AppProjectsIdRouteWithChildren,
