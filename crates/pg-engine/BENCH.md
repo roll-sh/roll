@@ -4576,6 +4576,48 @@ reordered heap through a sequential scan.
 
 `tools/crash-binary.py` on n3 (seed 1, 7 rounds): ok.
 
+## Point selects: ScanNode back at its size (2026-12-05, agent 352)
+
+HANDOFF "Point selects: ScanNode back at its size" explains these numbers. They come from plain dist builds
+(`tools/dist.sh`):
+
+- **b48** = cand/a352-13's code (`d32935164`).
+- **n51** = the change on cand/a352-14's code (`c69167a4b`).
+
+User instructions; sums and hashes equal in every run.
+
+### `tools/bench/l0probe.sh` (lane B, B / N / N / B; each phase's manifest checked)
+
+| phase | read | b48 | n51 | cand/a352-14 (n50) against b48 |
+|---|---|---:|---:|---:|
+| none | point_cold | 39,738 / 44,634 | 40,014 / 44,048 (-0.37%) | -0.21% |
+| none | point | 33,390 / 33,437 | 33,386 / 33,371 (-0.10%) | +0.34% |
+| none | range100 | 264,462 / 264,428 | 264,529 / 264,648 (+0.05%) | +0.09% |
+| none | range1k | 1,667,305 / 1,667,829 | 1,668,631 / 1,668,708 (+0.07%) | +0.05% |
+| l0_30 | point | 34,011 / 34,086 | 34,007 / 34,060 (-0.04%) | +0.45% |
+| l0_30 | range100 | 271,172 / 271,443 | 271,405 / 271,613 (+0.07%) | +0.03% |
+| l0_30 | range1k | 1,707,755 / 1,707,906 | 1,709,197 / 1,709,237 (+0.08%) | +0.06% |
+| l0mem | point | 34,206 / 34,141 | 34,273 / 34,160 (+0.13%) | +0.16% |
+| l0mem | range100 | 277,112 / 277,309 | 277,374 / 277,249 (+0.04%) | +0.09% |
+| l0mem | range1k | 1,752,147 / 1,752,629 | 1,753,415 / 1,753,270 (+0.05%) | +0.06% |
+
+### `tools/bench/lsm-states.sh oltp` (lane A, scale 10)
+
+| read | b48 a | b48 b | n51 a | n51 b |
+|---|---:|---:|---:|---:|
+| point_simple | 38,765 | 39,454 | 38,845 (+0.21%) | 38,900 (-1.40%) |
+| point | 33,845 | 33,924 | 33,828 (-0.05%) | 33,955 (+0.09%) |
+| range100 | 265,536 | 267,727 | 265,454 (-0.03%) | 268,248 (+0.19%) |
+| range1k | 1,661,773 | 1,665,261 | 1,662,822 (+0.06%) | 1,666,389 (+0.07%) |
+
+### The rest (B / N / N / B)
+
+- **TPC-H SF1, the 22** (lane C): 67.682 -> 67.695 G (+0.02%). Hashes equal; every query within 0.2%.
+- **The bulk script:** 64.559 -> 64.559 G (+0.00%). Checks, sums and ctid hashes equal.
+- **`SELECT count(*) FROM part`:** 237.54 -> 237.46 M a run (-0.03%).
+- **The probe table** (`probe2`): idx_scan, idx_tup_read, idx_tup_fetch and Heap Fetches equal to 18.6's at every
+  step.
+
 ## Index-only scans' pg_stat counters and Heap Fetches (2026-12-05, agent 352)
 
 HANDOFF "Index-only scans' pg_stat counters and Heap Fetches as PostgreSQL 18.6 counts them" explains these numbers.

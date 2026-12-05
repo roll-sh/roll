@@ -27838,6 +27838,63 @@ into further: on cand/a360 the nested loop under q11's aggregate is read through
 the outer row and the batch's values, which may be where the saving went. Dropped, not handed in (`wip/a360-work`, commit "a projection's input
 rows of the columns it reads").
 
+## Point selects: ScanNode back at its size (agent 352)
+
+BENCH "Point selects: ScanNode back at its size" has the tables. cand/a352-14 left l0probe's point cells at +0.34 /
++0.45 / +0.16% (about +110 instructions a select). The point path ran no new work: the tables are past the model's
+size and their scans have no `Kills`. Intel PT found the select's session-thread code equal; only mimalloc's slow
+paths had moved (+24 a select).
+
+**Why.** Sizes measured with const asserts under `cargo check`, one line a type:
+
+| type | before (cand/a352-13) | cand/a352-14 | here |
+|---|---:|---:|---:|
+| `ScanNode` | 2,256 | 2,288 | 2,256 |
+| `sizing::Kills` | 240 | 264 | 240 |
+| `IosEntries` | 80 | 88 | 80 |
+
+`ScanNode` holds both inline. It grew 32 bytes: Kills' three new u64 counters and IosEntries' `rows`. The node is
+allocated each time a statement runs, so a point select met a different allocation, while every function on its
+path did the same work.
+
+**What changed** (`exec/sizing.rs`, `exec/scan.rs`; cand/a352-15):
+
+- **Kills:** `walked`, `rows` and `counted` are one i64, `pending`: the entries its marks walked, less the rows
+  reported and the entries counted. `take_read` returns max(pending, 0) and takes it. That is the value
+  max(walked − rows − counted, 0) gave, saturating the same way. `since` and `every` are u32 (`every` stops at 1024).
+- **IosEntries:** `next` and `rows` are u32. A modelled index's entries are far below 4G; `new` has a
+  debug_assert.
+
+**Measured** (plain dist; **b48** = cand/a352-13's code (`d32935164`), **n51** = this change on cand/a352-14's code
+(`c69167a4b`); B / N / N / B; sums and hashes equal in every run):
+
+- **l0probe point:** -0.10 / -0.04 / +0.13% (none / `l0_30` / `l0mem`). cand/a352-14 against the same b48: +0.34 /
+  +0.45 / +0.16%.
+- **l0probe ranges:** range100 +0.04 to +0.07%, range1k +0.05 to +0.08%.
+- **lsm-states** (a / b): point -0.05 / +0.09%, range1k +0.06 / +0.07%, range100 -0.03 / +0.19%. point_simple +0.21
+  / -1.40%; that cell moves about 1% between runs.
+- **The rest:**
+  - the 22 +0.02% (hashes equal; every query within 0.2%);
+  - the bulk script +0.00% (checks equal);
+  - `SELECT count(*) FROM part` -0.03%;
+  - the probe table's counters and Heap Fetches still 18.6's at every step.
+
+**Checks.**
+
+- `size_of` const asserts on both commits (above).
+- On n51's code (`c69167a4b`): the golden `a352_ios_counts`, `explain` and `stat` files, `parallel_scan` (15
+  passed) and `exec::` lib (37 passed), verify profile.
+- On the candidate's code (`2c5eca74e`, on `037ad0038`): the pg-engine lib tests (288 passed, 5 ignored), the golden
+  `a352_ios_counts`, `explain` and `stat` files, and `tools/quick-check.sh` with `QC_CHECKED=1` and
+  `QC_TESTS="parallel_scan crash_bulk storage_linked_gc crash_ctids big_tables heap_order_scan pk_clustered
+  stored_filters disk_full index_key_format storage_format storage_read_once"`. Results: clippy 16 warnings, none
+  new in a changed file; tests 200 passed in 18 binaries (QC's selection against this base leaves out `lib`, run
+  above); checked 200 passed (verify-checked); regress 51,148 / 51,150 (0 newly differing); isolation 1,647 /
+  1,648; pg_dump 14,609 passed.
+
+**Left.** Anything held inline in `ScanNode` (Kills, IosEntries, Bound) is on every point select's allocation: a
+field added there should keep the node's size (padding, narrower counters, or a box for rare state).
+
 ## Index-only scans' pg_stat counters and Heap Fetches as PostgreSQL 18.6 counts them, on both paths (agent 352)
 
 BENCH "Index-only scans' pg_stat counters and Heap Fetches" has the tables. After cand/a352-13, three counts of an
@@ -27902,7 +27959,7 @@ worker's Heap Fetches.
 - **lsm-states** (states a / b): range1k +0.07 / +0.10%, range100 +0.10 / +0.15%, point -0.15 / +0.09%, point_simple
   +0.47 / -0.18%.
 
-**The point cells, not explained.** l0probe's point cells read +55 to +150 instructions a select in each pair (n48,
+**The point cells** (explained and fixed by cand/a352-15, "Point selects: ScanNode back at its size", above: `ScanNode` grew 32 bytes). l0probe's point cells read +55 to +150 instructions a select in each pair (n48,
 n49 and n50), while b48's two runs agree within 0.1%. lsm-states' point cells are mixed (above).
 
 - These tables are past the model's size: their scans have no `Kills`. Their path through this change is
