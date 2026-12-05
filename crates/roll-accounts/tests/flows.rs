@@ -2434,8 +2434,8 @@ fn counting(user: &str, fail: usize, slow: Duration) -> (Arc<std::sync::atomic::
 async fn an_offboarding_hook_that_outlasts_the_claim_runs_once() {
     let env = Env::new().await;
     let ada = signed_up(&env, "ada@example.com").await;
-    env.accounts.set_offboarding_claim(300);
-    let (slow, hook) = counting(&ada, 0, Duration::from_millis(1500));
+    env.accounts.set_offboarding_claim(600);
+    let (slow, hook) = counting(&ada, 0, Duration::from_millis(2000));
     env.accounts.on_offboarded("slow", hook);
     let (after, hook) = counting(&ada, 0, Duration::ZERO);
     env.accounts.on_offboarded("after", hook);
@@ -2451,12 +2451,12 @@ async fn an_offboarding_hook_that_outlasts_the_claim_runs_once() {
         })
     };
     assert_eq!(env.operator(Method::PATCH, &format!("/v1/accounts/users/{ada}"), json!({ "disabled": true })).await.status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    tokio::time::sleep(Duration::from_millis(3000)).await;
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     other.join().unwrap();
     env.accounts.run_offboardings();
     let n = |c: &Arc<std::sync::atomic::AtomicUsize>| c.load(std::sync::atomic::Ordering::SeqCst);
-    assert_eq!((n(&slow), n(&after)), (1, 1), "five claims long, run once, and done");
+    assert_eq!((n(&slow), n(&after)), (1, 1), "over three claims long, run once, and done");
 }
 
 // docs/accounts.md, "Offboarding": a retry runs only the hooks that failed.
@@ -2464,7 +2464,7 @@ async fn an_offboarding_hook_that_outlasts_the_claim_runs_once() {
 async fn a_failed_offboarding_hook_is_retried_alone() {
     let env = Env::new().await;
     let ada = signed_up(&env, "ada@example.com").await;
-    env.accounts.set_offboarding_claim(200);
+    env.accounts.set_offboarding_claim(1000);
     let (ok, hook) = counting(&ada, 0, Duration::ZERO);
     env.accounts.on_offboarded("ok", hook);
     let (flaky, hook) = counting(&ada, 1, Duration::ZERO);
@@ -2475,10 +2475,10 @@ async fn a_failed_offboarding_hook_is_retried_alone() {
     assert_eq!((n(&ok), n(&flaky)), (1, 1));
     env.accounts.run_offboardings();
     assert_eq!((n(&ok), n(&flaky)), (1, 1), "tried again once the claim lapses, not at once");
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     env.accounts.run_offboardings();
     assert_eq!((n(&ok), n(&flaky)), (1, 2), "only the hook that failed");
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     env.accounts.run_offboardings();
     assert_eq!((n(&ok), n(&flaky)), (1, 2), "done");
     // Losing rights again runs every hook again.

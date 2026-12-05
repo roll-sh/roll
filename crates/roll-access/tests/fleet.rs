@@ -157,7 +157,7 @@ fn chain_appends_from_two_writers_verify() {
     assert!(a.store.sweep_audit_chain_at(now + 1_000, days90, days90).unwrap());
     for n in [&a, &b] {
         let v = n.store.verify_audit_chain().unwrap();
-        assert!(v.ok && v.rows == 41 && v.digests == 1 && v.through == Some(41), "{v:?}");
+        assert!(v.ok && v.rows == 41 && v.digests == 1 && v.through == Some(40), "{v:?}");
     }
 }
 

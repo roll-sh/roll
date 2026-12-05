@@ -81,10 +81,11 @@ impl Accounts {
                 // Renewed while the hooks run; a claim lost meanwhile (recorded again, or a stall
                 // past it) isn't renewed, and nothing more is kept under it.
                 let (stop, stopped) = channel::<()>();
-                s.spawn(|| {
+                let (held, by) = (&user, &claim);
+                s.spawn(move || {
                     while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(Duration::from_millis((claim_ms / 3) as u64)) {
                         if let Ok(now) = self.db.now_ms() {
-                            let _ = self.db.write(|c| c.execute("UPDATE account_offboardings SET claimed_at = ? WHERE user_id = ? AND claim = ?", params![now, user, claim]));
+                            let _ = self.db.write(|c| c.execute("UPDATE account_offboardings SET claimed_at = ? WHERE user_id = ? AND claim = ?", params![now, held, by]));
                         }
                     }
                 });
