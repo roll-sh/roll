@@ -478,7 +478,18 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
                 }}
               />
             )}
-            {list.data && secrets.length === 0 && !adding ? (
+            {list.data && secrets.length === 0 && !adding && childFolders.length > 0 ? (
+              // Its keys are all in folders below: say where, not "no secrets yet".
+              <p className="flex flex-wrap items-center justify-center gap-1.5 px-4 py-12 text-center text-[12.5px] text-muted">
+                No keys in {path} itself: {path === "/" ? `${env.name}'s` : "its"} are in
+                {childFolders.map((f) => (
+                  <button key={f.path} onClick={() => go({ env: env.slug, path: f.path })} className="inline-flex h-6 items-center gap-1 rounded-md border border-line-2 px-1.5 text-[11.5px] text-fg transition-colors hover:border-line-3">
+                    <Folder className="size-3.5" /> {f.name || folderName(f.path)}
+                    <span className="font-mono text-[10px] text-subtle">{f.secrets}</span>
+                  </button>
+                ))}
+              </p>
+            ) : list.data && secrets.length === 0 && !adding ? (
               <Teach
                 login
                 title={path === "/" ? `${env.name} has no secrets yet` : `${path} is empty in ${env.name}`}
@@ -914,7 +925,7 @@ function SecretRow({
           {!s.comment && !s.tags.length && <span className="truncate text-subtle" title={`by ${s.updated_by}`}>v{s.version} · {ago(s.updated_at)}</span>}
           {insight && (
             <span
-              className={`ml-auto shrink-0 pl-2 text-[11px] ${insight.last_read_at ? "text-faint" : "text-subtle"}`}
+              className={`ml-auto shrink-0 pl-2 text-[11px] text-subtle`}
               title={insight.last_read_at ? `Last read by ${insight.last_read_by ?? "?"} · ${insight.reads_30d} ${insight.reads_30d === 1 ? "read" : "reads"} in 30 days` : addedLately(insight) ? `Added ${ago(insight.updated_at)}; nobody has read it yet` : "Nobody revealed, exported, resolved or synced it in 90 days"}
             >
               {insight.last_read_at ? `read ${ago(insight.last_read_at)}` : addedLately(insight) ? "not read since added" : "never in 90 days"}

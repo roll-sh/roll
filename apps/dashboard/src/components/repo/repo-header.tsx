@@ -1,7 +1,9 @@
 import { Link } from "@/components/link";
 import { formatCount } from "@/lib/redis-api";
 import type { Repo } from "@/lib/code-api";
-import { GitHubMark, VisibilityBadge } from "../code/shared";
+import { HostIcon } from "../code/host-mark";
+import { VisibilityBadge } from "../code/shared";
+import { remoteHost } from "@/lib/hosts";
 import { Monogram } from "./avatar";
 import { CopyLine } from "./clone-box";
 import { FinderButton } from "./finder";
@@ -25,15 +27,15 @@ export function RepoHeader({ repo }: { repo: Repo }) {
                 {repo.name}
               </Link>
               <VisibilityBadge visibility={repo.visibility} />
-              {repo.github && (
+              {repo.remote && (
                 <a
-                  href={repo.github.url}
+                  href={repo.remote.web_url}
                   target="_blank"
                   rel="noreferrer"
                   className="inline-flex items-center gap-1 rounded-full border border-line px-2 py-0.5 text-[11px] font-normal tracking-normal text-muted transition hover:border-line-2 hover:text-fg"
-                  title="Mirrored to GitHub"
+                  title={`Mirrored to ${remoteHost(repo.remote)}`}
                 >
-                  <GitHubMark className="size-3" /> {repo.github.owner}/{repo.github.repo}
+                  <HostIcon kind={repo.remote.kind} className="size-3" /> {repo.remote.path}
                 </a>
               )}
             </h1>
@@ -49,7 +51,7 @@ export function RepoHeader({ repo }: { repo: Repo }) {
         </div>
         {repo.import?.state === "importing" && (
           <p className="mt-4 text-[12px] text-subtle">
-            <span className="shimmer">Importing history from GitHub</span>{" "}
+            <span className="shimmer">Importing history{repo.remote ? ` from ${remoteHost(repo.remote)}` : ""}</span>{" "}
             <span className="font-mono">
               {formatCount(repo.import.commits)}
               {repo.import.total ? ` / ${formatCount(repo.import.total)}` : ""}

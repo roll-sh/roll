@@ -3,7 +3,8 @@
 //!
 //! [`check`] walks a crate's sources for structs and enums that derive `Debug` (also through
 //! `cfg_attr`) with a field named like a credential (`token`, `secret`, `password`, `value`,
-//! `*_key`…) held as text or bytes (`String`, `str` however borrowed or boxed, `u8`, `Bytes`,
+//! `*_key`, a request's `headers` or `query`…), or any field of a type named like a key
+//! (`ArchivedKey`, `PublicKey`), held as text or bytes (`String`, `str` however borrowed or boxed, `u8`, `Bytes`,
 //! `HeaderValue`, `serde_json::Value`, or a `type` alias of one in the crate). A tuple struct or
 //! tuple variant named like a credential (`ApiKey(String)`, `Auth::Bearer(String)`) counts as one
 //! too. Each one must be printed by the crate's canary test (which asserts the credential doesn't
@@ -15,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Parts of a field's name that mark it as a credential.
-pub const NAMES: &[&str] = &["token", "secret", "password", "passwd", "passphrase", "private", "hmac", "credential", "seed", "api_key", "cookie", "authorization", "bearer", "dsn"];
+pub const NAMES: &[&str] = &["token", "secret", "password", "passwd", "passphrase", "private", "hmac", "credential", "seed", "api_key", "cookie", "authorization", "bearer", "dsn", "header", "query"];
 
 /// Words of a field's type that hold text or bytes.
 const TEXT: &[&str] = &["String", "str", "u8", "Bytes", "BytesMut", "HeaderValue", "OsString"];
@@ -250,10 +251,12 @@ fn credential_fields(text: &str, aliases: &BTreeSet<String>) -> Vec<String> {
             }
         }
     };
-    let named = |out: &mut Vec<String>, ty: &str, body: &str| {
+    // `owner`: the struct's or variant's own name; a key's (`ArchivedKey`) may hold its bytes in
+    // any text field, whatever it's called (`versions`).
+    let named = |out: &mut Vec<String>, ty: &str, owner: &str, body: &str| {
         for f in split_top(body) {
             if let Some((name, kind)) = bare(f).split_once(':')
-                && credential_name(name.trim())
+                && (snake(owner).ends_with("_key") || credential_name(name.trim()))
                 && text_or_bytes(kind, aliases)
             {
                 out.push(format!("{ty}.{}", name.trim()));
@@ -297,7 +300,7 @@ fn credential_fields(text: &str, aliases: &BTreeSet<String>) -> Vec<String> {
         let (body, _) = group(item);
         match (kind, item.starts_with('(')) {
             ("struct", true) => tuple(&mut out, ty, ty, body),
-            ("struct", false) => named(&mut out, ty, body),
+            ("struct", false) => named(&mut out, ty, ty, body),
             _ => {
                 for v in split_top(body) {
                     let v = bare(v);
@@ -306,7 +309,7 @@ fn credential_fields(text: &str, aliases: &BTreeSet<String>) -> Vec<String> {
                     if after.starts_with('(') {
                         tuple(&mut out, &format!("{ty}.{name}"), name, group(after).0);
                     } else if after.starts_with('{') {
-                        named(&mut out, ty, group(after).0);
+                        named(&mut out, ty, name, group(after).0);
                     }
                 }
             }
@@ -367,10 +370,14 @@ mod tests {
             enum Auth<T: Fn() -> u8> { Bearer(String), Basic { user: String, password: String }, None, Other(T) }
             #[derive(Clone)]
             struct NotDebug { token: String }
+            #[derive(Debug)]
+            pub struct ArchivedKey { pub versions: Vec<(u32, String, i64)>, pub imported: Vec<u32> }
+            #[derive(Debug)]
+            pub struct Outgoing<'a> { pub host: &'a str, pub headers: &'a mut Vec<(String, String)>, pub query: Option<&'a mut String>, header_bytes: usize }
         "##;
         let mut found = super::credential_fields(&super::code(src), &super::text_aliases(&super::code(src)).into_iter().collect());
         found.sort();
-        let want = ["ApiKey.0", "Auth.Bearer.0", "Auth.password", "Borrowed.auth_value", "Borrowed.boxed_secret", "Borrowed.challenge_key", "Borrowed.dsn", "Borrowed.hmac", "Borrowed.password", "Borrowed.value", "OwnLine.token"];
+        let want = ["ApiKey.0", "ArchivedKey.versions", "Auth.Bearer.0", "Auth.password", "Borrowed.auth_value", "Borrowed.boxed_secret", "Borrowed.challenge_key", "Borrowed.dsn", "Borrowed.hmac", "Borrowed.password", "Borrowed.value", "Outgoing.headers", "Outgoing.query", "OwnLine.token"];
         assert_eq!(found, want);
     }
 }

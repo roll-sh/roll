@@ -95,6 +95,10 @@ pub enum Issue {
     /// made developer), so it stopped: its target keeps what it had. `key` is the sync's id,
     /// `detail` why. Making it again from someone who may resumes it.
     SyncStopped,
+    /// Every sync goes to a local fake (rolld's `ROLL_SECRETS_SYNC_FAKE`, local development only):
+    /// nothing reaches the real platforms. `detail` names the fake; `environment`, `path` and `key`
+    /// are empty. Gone once the server runs without it.
+    SyncsFaked,
     /// A sync that signs in to AWS, Google or Azure with a cloud key stored in roll where it could
     /// sign in without one (the project's AWS role, workload identity federation, a federated
     /// credential: docs/secrets.md, "Syncing without a cloud key"). A recommendation: the key
@@ -138,7 +142,7 @@ impl Issue {
     pub fn level(self) -> Level {
         match self {
             Issue::Leaked | Issue::DecoyUsed => Level::Critical,
-            Issue::Expired | Issue::Missing | Issue::Exposed | Issue::Public | Issue::SyncStopped | Issue::BackupFailing => Level::Serious,
+            Issue::Expired | Issue::Missing | Issue::Exposed | Issue::Public | Issue::SyncStopped | Issue::BackupFailing | Issue::SyncsFaked => Level::Serious,
             _ => Level::Warning,
         }
     }
@@ -614,6 +618,11 @@ impl Secrets {
             if caller.allows(Action::Read, &Scope::at(project, &env, &path)) {
                 out.push(Finding { issue: Issue::SyncStopped, environment: env, path, key: id, detail: format!("{kind} sync stopped: {why}"), owner: None, decoy: None, leak: None, dismissed: None, version: None });
             }
+        }
+        // Every sync goes to a local fake: never silent.
+        if let Some(fake) = self.syncs.fake() {
+            let detail = format!("syncs go to a local fake ({fake}, ROLL_SECRETS_SYNC_FAKE): nothing reaches the real platforms; local development only");
+            out.push(Finding { issue: Issue::SyncsFaked, environment: String::new(), path: String::new(), key: String::new(), detail, owner: None, decoy: None, leak: None, dismissed: None, version: None });
         }
         // Syncs that keep a cloud key where they could sign in without one.
         let all: Vec<(String, String, String, String, String)> = self.db.read(|c| {

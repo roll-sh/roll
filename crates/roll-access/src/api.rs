@@ -56,6 +56,7 @@ pub fn router(access: Arc<Access>) -> Router {
         .route("/v1/access/audit/sinks", get(sinks).post(create_sink))
         .route("/v1/access/audit/sinks/{id}", axum::routing::delete(delete_sink))
         .route("/v1/access/audit/sinks/{id}/retry", post(retry_sink))
+        .route("/v1/access/audit/sinks/{id}/skip", post(skip_sink))
         .route("/v1/access/notify", get(notify).put(set_notify))
         .route("/v1/access/policy", get(policy).put(set_policy))
         .route("/v1/access/enterprise", get(crate::enterprise::get_config))
@@ -103,6 +104,7 @@ fn change_name(method: &axum::http::Method, route: &str) -> String {
         (&Method::PUT, "/v1/access/notify") => "notify".into(),
         (&Method::POST, "/v1/access/audit/sinks") => "add_sink".into(),
         (&Method::DELETE, "/v1/access/audit/sinks/{id}") => "remove_sink".into(),
+        (&Method::POST, "/v1/access/audit/sinks/{id}/skip") => "skip_sink_batch".into(),
         (&Method::POST, "/v1/access/clients") => "create_client".into(),
         (&Method::DELETE, "/v1/access/clients/{id}") => "revoke_client".into(),
         (&Method::POST, "/v1/access/clients/{id}/rotate") => "rotate_client".into(),
@@ -549,7 +551,16 @@ pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<Vec<Value>> {
     let since = now - crate::checkup::UNUSED_DAYS * 86_400_000;
     let mut checked = 0;
     let mut out = Vec::new();
+    // A disabled or deleted person's tokens are dead already (the gate refuses them), so nothing
+    // on them needs fixing. Only a sure "gone" skips one: a lookup that failed keeps it.
+    let mut gone: std::collections::HashMap<String, bool> = Default::default();
+    let people = a.people.get().cloned();
     for g in a.store.list()?.into_iter().filter(|g| g.live(now) && sees(who, g)) {
+        if let (Some(user), Some(people)) = (&g.user, &people)
+            && *gone.entry(user.clone()).or_insert_with(|| matches!(people.person_now(user), Ok(None)))
+        {
+            continue;
+        }
         // Whether its proposal is narrower: for tokens used lately, a bounded number of them.
         let used_lately = g.last_used_at.is_some_and(|t| t >= since);
         let narrower = if used_lately && checked < CHECKUP_TIGHTEN {
@@ -1565,6 +1576,7 @@ async fn request_access(State(a): S, ext: Extensions, Json(r): Json<AccessReques
             method: ACCESS_REQUEST_METHOD,
             route: "/v1/access/requests",
             path: "/v1/access/requests",
+            query: None,
             summary,
             args,
             tool: None,
@@ -1665,6 +1677,14 @@ async fn retry_sink(State(a): S, ext: Extensions, Path(id): Path<String>) -> cra
     operator_only(&a, &ext, "retry an audit sink")?;
     blocking(a, move |a| a.retry_sink(&id)).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// An admin skips the batch a failed sink holds (a receiver that refuses it for good): it never
+/// gets those rows. The operator's alone, and audited as a change (`skip_sink_batch`).
+async fn skip_sink(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::Result<Json<Value>> {
+    operator_only(&a, &ext, "skip an audit sink's batch")?;
+    let skipped = blocking(a, move |a| a.skip_sink(&id)).await?;
+    Ok(Json(json!({ "skipped": skipped })))
 }
 
 async fn delete_sink(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::Result<StatusCode> {

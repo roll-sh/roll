@@ -1530,7 +1530,9 @@ impl roll_secrets::aws::Sts for FakeSts {
         if *self.throttled.lock().unwrap() {
             return Err("Throttling".into());
         }
-        if role_arn != "arn:aws:iam::123456789012:role/roll" || self.pinned.lock().unwrap().as_deref().is_some_and(|p| p != external_id) || !self.named_ok(session) {
+        // The role, the same role under another name, and one like it in another (fake) account.
+        let known = ["arn:aws:iam::123456789012:role/roll", "arn:aws:iam::123456789012:role/roll-2", "arn:aws:iam::210987654321:role/roll"];
+        if !known.contains(&role_arn) || self.pinned.lock().unwrap().as_deref().is_some_and(|p| p != external_id) || !self.named_ok(session) {
             return Err("AccessDenied".into());
         }
         let mut n = self.sessions.lock().unwrap();
@@ -2664,7 +2666,7 @@ async fn protected_environments_take_change_requests_that_another_principal_appr
     assert!(s == StatusCode::CONFLICT && e["code"] == "approval_required" && e["error"].as_str().unwrap().contains("/payments"), "{e}");
     api.ok(Method::PUT, "/environments/staging/secrets/OTHER", Some(json!({ "value": "free" }))).await;
     let r = api.ok(Method::POST, "/environments/staging/requests", Some(json!({ "path": "/payments/eu", "ops": [{ "op": "set", "key": "STRIPE", "value": "sk_1" }] }))).await;
-    assert_eq!(r["gates"], json!([{ "path": "/payments", "approvals": 1, "approved": 0 }]));
+    assert_eq!(r["gates"], json!([{ "path": "/payments", "approvals": 1, "approval_ttl_days": 7, "approved": 0 }]));
     let id = r["id"].as_str().unwrap();
     let (s, r) = api.req(Method::POST, &format!("/environments/staging/requests/{id}/review"), Some(json!({ "verdict": "approve" })), Some(&reviewer)).await;
     assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("approved")));
@@ -7160,6 +7162,52 @@ async fn an_iam_users_access_keys_take_turns() {
     assert_eq!(api.call(Method::DELETE, &format!("/aws-users/{}", user["id"].as_str().unwrap()), None).await.0, StatusCode::CONFLICT);
 }
 
+/// docs/secrets.md, "AWS": a role given a new ARN is the role registered again, so it acts at the
+/// rights of whoever re-pointed it (an IAM user's rotation asks the role's maker too, not only the
+/// user's), and the audit row names both makers. While keys roll made through a role or IAM user
+/// are linked or wait to be deleted, neither moves to another AWS account: their deletes would go
+/// to an account that doesn't have them and count as done.
+#[tokio::test]
+async fn re_pointing_an_aws_role_makes_its_maker_and_keeps_its_account_while_keys_live() {
+    let api = Api::new().await;
+    let (_, p) = api.as_ada(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "team" }))).await;
+    let team = p["id"].as_str().unwrap().to_string();
+    let at = |rest: &str| format!("/v1/secrets/projects/{team}{rest}");
+    api.join(&team, "cat", "admin", None).await;
+    api.join(&team, "bob", "admin", None).await;
+    *api.sts.pinned.lock().unwrap() = Some(format!("roll-secrets:{team}"));
+    let ok = |s: StatusCode, v: &Value| assert!(s.is_success(), "{s} {v}");
+    let (s, role) = api.signed_in("cat", false, Method::POST, &at("/aws-roles"), Some(json!({ "name": "keys", "role_arn": "arn:aws:iam::123456789012:role/roll" }))).await;
+    ok(s, &role);
+    let (s, there) = api.signed_in("cat", false, Method::POST, &at("/aws-roles"), Some(json!({ "name": "keys-b", "role_arn": "arn:aws:iam::210987654321:role/roll" }))).await;
+    ok(s, &there);
+    let (s, user) = api.signed_in("cat", false, Method::POST, &at("/aws-users"), Some(json!({ "name": "ci", "role": role["id"], "user": "legacy-ci" }))).await;
+    ok(s, &user);
+    let link = |field: &str| json!({ "kind": "aws_iam_user", "ref": user["id"], "field": field, "mode": "managed" });
+    let (s, e) = api.as_ada(Method::POST, &at("/environments/development/changes"), Some(json!({ "ops": [{ "op": "set", "key": "AWS_ACCESS_KEY_ID", "link": link("access_key_id") }, { "op": "set", "key": "AWS_SECRET_ACCESS_KEY", "link": link("secret_access_key") }] }))).await;
+    ok(s, &e);
+    let role_at = at(&format!("/aws-roles/{}", role["id"].as_str().unwrap()));
+
+    // A key is linked: neither the role nor the user moves to another account.
+    let (s, e) = api.signed_in("bob", false, Method::PATCH, &role_at, Some(json!({ "role_arn": "arn:aws:iam::210987654321:role/roll" }))).await;
+    assert!(s == StatusCode::CONFLICT && e["error"].as_str().unwrap().contains("IAM user ci's keys"), "{s} {e}");
+    let (s, e) = api.signed_in("bob", false, Method::PATCH, &at(&format!("/aws-users/{}", user["id"].as_str().unwrap())), Some(json!({ "role": there["id"] }))).await;
+    assert!(s == StatusCode::CONFLICT && e["error"].as_str().unwrap().contains("210987654321"), "{s} {e}");
+
+    // Within the account it moves, and Bob, who re-pointed it, is its maker now.
+    let (s, moved) = api.signed_in("bob", false, Method::PATCH, &role_at, Some(json!({ "role_arn": "arn:aws:iam::123456789012:role/roll-2" }))).await;
+    assert!(s.is_success() && moved["created_by"] == "usr_bob", "{s} {moved}");
+    let (_, audit) = api.as_ada(Method::GET, &at("/audit?action=aws_role.update"), None).await;
+    assert!(audit.to_string().contains("its maker moved from usr_cat to usr_bob"), "{audit}");
+    let (s, e) = api.as_ada(Method::POST, &at("/environments/development/secrets/AWS_ACCESS_KEY_ID/rotate"), None).await;
+    ok(s, &e);
+
+    // Bob leaves: the user's keys stop rotating (its own maker, Cat, still may), as Bob's role.
+    assert_eq!(api.as_ada(Method::DELETE, &format!("/v1/workspace/projects/{team}/members/usr_bob"), None).await.0, StatusCode::NO_CONTENT);
+    let (s, e) = api.as_ada(Method::POST, &at("/environments/development/secrets/AWS_ACCESS_KEY_ID/rotate"), None).await;
+    assert!(!s.is_success() && e.to_string().contains("usr_bob") && e.to_string().contains("may no longer manage"), "{s} {e}");
+}
+
 /// A Cognito app client's secrets take turns as an IAM user's keys do, through the project's AWS
 /// role (no credential stored), each session narrowed to the three client secret actions on the
 /// one pool: a scheduled rotation adds the second secret and deletes the old one after the grace
@@ -9273,13 +9321,44 @@ async fn members_reach_secrets_by_their_role() {
     let (s, r) = api.signed_in("bob", false, Method::POST, &at("/environments/production/requests"), Some(json!({ "ops": [{ "op": "set", "key": "KEY", "value": "new" }] }))).await;
     assert!(s.is_success(), "{r}");
     let id = r["id"].as_str().unwrap().to_string();
+    // Its approvers are mailed, once each: the project's owner and admin, never its author. It
+    // waits on cat, not on bob.
+    let mails = Arc::new(FakeNotifier::default());
+    api.secrets.set_notifier(mails.clone());
+    for _ in 0..2 {
+        api.secrets.sweep_notifications().unwrap();
+    }
+    let mut to: Vec<String> = mails.mails.lock().unwrap().iter().map(|m| m.0.clone()).collect();
+    to.sort();
+    assert_eq!(to, ["usr_ada", "usr_cat"], "{:?}", mails.mails.lock().unwrap());
+    let request = at(&format!("/environments/production/requests/{id}"));
+    assert_eq!(api.signed_in("cat", false, Method::GET, &request, None).await.1["waiting_on_you"], true);
+    assert_eq!(api.signed_in("bob", false, Method::GET, &request, None).await.1["waiting_on_you"], false);
     assert_eq!(api.signed_in("vic", false, Method::POST, &at(&format!("/environments/production/requests/{id}/review")), Some(json!({ "verdict": "approve" }))).await.0, StatusCode::FORBIDDEN);
-    let (s, r) = api.signed_in("cat", false, Method::POST, &at(&format!("/environments/production/requests/{id}/review")), Some(json!({ "verdict": "approve" }))).await;
+    // A reject is a review like any other: she may change her mind.
+    let review = |verdict: &'static str| {
+        let (api, path) = (&api, at(&format!("/environments/production/requests/{id}/review")));
+        async move { api.signed_in("cat", false, Method::POST, &path, Some(json!({ "verdict": verdict }))).await }
+    };
+    assert_eq!(review("reject").await.1["state"], "rejected");
+    let (s, r) = review("approve").await;
     assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("approved")), "{r}");
+    // An approval older than the environment's approval_ttl_days (7) doesn't count when it's applied.
+    let mut old = r["reviews"].clone();
+    old[0]["at"] = json!(old[0]["at"].as_i64().unwrap() - 8 * 86_400_000);
+    api.db.write(|c| c.execute("UPDATE requests SET reviews = ? WHERE id = ?", code_sql::params![old.to_string(), id.as_str()])).unwrap();
+    let (s, e) = api.as_ada(Method::POST, &at(&format!("/environments/production/requests/{id}/apply")), None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("approval_required")), "{e}");
+    assert_eq!(review("approve").await.1["state"], "approved");
     // Cat leaves the project before it's applied: her approval no longer counts.
     assert_eq!(api.signed_in("cat", false, Method::DELETE, &format!("/v1/workspace/projects/{team}/members/me"), None).await.0, StatusCode::NO_CONTENT);
     let (s, e) = api.as_ada(Method::POST, &at(&format!("/environments/production/requests/{id}/apply")), None).await;
     assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("approval_required")), "{e}");
+    // With a bypass list, only those on it apply without approval: not the owner, who isn't.
+    let (s, e) = api.as_ada(Method::PUT, &at("/environments/production/policy"), Some(json!({ "protected": true, "approvals": 1, "bypass": ["usr_cat"] }))).await;
+    assert!(s.is_success() && e["bypass"] == json!(["usr_cat"]), "{e}");
+    let (s, e) = api.as_ada(Method::POST, &at(&format!("/environments/production/requests/{id}/apply")), Some(json!({ "bypass": true, "reason": "a fake outage" }))).await;
+    assert!(s == StatusCode::FORBIDDEN && e["error"].as_str().unwrap().contains("bypass list"), "{s} {e}");
     // A project bob isn't in is a 404 for him, as the workspace answers.
     assert_eq!(get("bob", format!("/v1/secrets/projects/{}/environments/development/secrets", api.project)).await.0, StatusCode::NOT_FOUND);
 }

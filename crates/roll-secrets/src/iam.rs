@@ -108,6 +108,12 @@ impl LinkProvider for Provider {
         self.db.read(|c| c.query_row("SELECT project_id, created_by FROM aws_users WHERE id = ?", [r#ref], |r| Ok((r.get(0)?, r.get(1)?))).optional()).ok().flatten()
     }
 
+    /// The user's keys are made and deleted as the project's AWS role: that role's maker counts too.
+    fn through(&self, r#ref: &str) -> Option<(String, String)> {
+        let role = self.db.read(|c| c.query_row("SELECT role_id FROM aws_users WHERE id = ?", [r#ref], |r| r.get::<_, String>(0)).optional()).ok().flatten()?;
+        Some((crate::aws::KIND.to_string(), role))
+    }
+
     fn name(&self, r#ref: &str) -> Option<String> {
         self.user(r#ref).ok().map(|(name, ..)| name)
     }
@@ -202,6 +208,25 @@ impl Secrets {
             .db
             .read(|c| c.query_row("SELECT role_arn FROM aws_roles WHERE id = ? AND project_id = ? AND COALESCE(trust, 'external_id') = 'external_id'", [role.as_str(), project], |r| r.get(0)).optional())?
             .ok_or_else(|| Error::BadRequest(format!("no AWS role {role} in this project that trusts roll by ExternalId")))?;
+        // The user's keys are deleted through its role: one in another account wouldn't find them,
+        // and they'd count as deleted while they stay live.
+        let old_arn: String = self.db.read(|c| c.query_row("SELECT role_arn FROM aws_roles WHERE id = ?", [old.role.as_str()], |r| r.get(0)))?;
+        let moves_account = crate::aws::role_account(&arn) != crate::aws::role_account(&old_arn);
+        let keys_left = |c: &code_sql::Conn<'_>| -> Result<()> {
+            match crate::aws::issued_through(c, project, KIND, id)? {
+                Some(why) if moves_account => Err(Error::Conflict(
+                    "in_use",
+                    format!(
+                        "{}'s keys ({why}) were made in AWS account {} and roll deletes them there: it can't move to a role in account {} until they're unlinked and deleted (or register the user again)",
+                        old.name,
+                        crate::aws::role_account(&old_arn).unwrap_or("?"),
+                        crate::aws::role_account(&arn).unwrap_or("?")
+                    ),
+                )),
+                _ => Ok(()),
+            }
+        };
+        self.db.read(|c| keys_left(c))?;
         if role != old.role {
             let sts = self.sts.clone().ok_or_else(|| Error::BadRequest("AWS isn't on this server".into()))?;
             sts.iam_keys(&arn, &external_id(project), &old.user).map_err(|why| Error::BadRequest(format!("roll couldn't list {}'s access keys as {arn}: {why}", old.user)))?;
@@ -211,6 +236,8 @@ impl Secrets {
             if c.query_row("SELECT 1 FROM aws_users WHERE project_id = ? AND name = ? AND id <> ?", [project, &name, id], |_| Ok(())).optional()?.is_some() {
                 return Err(Error::Conflict("exists", format!("an AWS user named {name} exists")));
             }
+            // Again in the write: a key issued meanwhile.
+            keys_left(c)?;
             // Two registrations would fight over its two key slots.
             if let Some(other) = c
                 .query_row("SELECT u.name FROM aws_users u JOIN aws_roles r ON r.id = u.role_id WHERE u.project_id = ? AND u.user_name = ? AND r.role_arn = ? AND u.id <> ?", [project, &old.user, &arn, id], |r| r.get::<_, String>(0))

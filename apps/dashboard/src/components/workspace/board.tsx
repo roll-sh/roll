@@ -345,6 +345,7 @@ export function Board({
             </Node>
           ))}
           {/* The previews overlay is drawn at canvas positions, which a list doesn't have. */}
+          {traffic.length > 0 && <TrafficList lines={traffic} cards={cards} />}
         </div>
       </div>
     );
@@ -388,7 +389,9 @@ export function Board({
             const b = cards.find((c) => c.key === t.to);
             if (!a || !b) return null;
             const mid = curveAt(edgeCurve({ x: a.x, y: a.y, w: CARD_W, h: CARD_H }, { x: b.x, y: b.y, w: CARD_W, h: CARD_H }), 0.5);
-            return <TrafficLabel key={`${t.from} ${t.to}`} line={t} x={mid.x} y={mid.y} />;
+            const at = labelAt(a, b, mid, `${formatBytes(t.rate)}/s`);
+            const name = (c: Card) => (c.type === "placed" ? c.view.name : c.key);
+            return <TrafficLabel key={`${t.from} ${t.to}`} line={t} pair={`${name(a)} → ${name(b)}`} x={at.x} y={at.y} />;
           })}
           {children}
         </div>
@@ -511,8 +514,49 @@ function Node({
 
 const pairKey = (a: string, b: string) => (a < b ? `${a} ${b}` : `${b} ${a}`);
 
+/** A phone's list has no lines between cards: the calls between services as rows under them instead. */
+function TrafficList({ lines, cards }: { lines: TrafficLine[]; cards: Card[] }) {
+  const name = (key: string) => {
+    const c = cards.find((x) => x.key === key);
+    return c?.type === "placed" ? c.view.name : key.split(":")[1] ?? key;
+  };
+  return (
+    <section aria-labelledby="board-calls" className="rounded-xl border border-line-2 bg-sheet px-3 py-2.5 shadow-card inset-shadow-highlight">
+      <h2 id="board-calls" className="text-[12px] font-medium text-muted">
+        Calls between services <span className="font-normal text-subtle">· last 5 minutes</span>
+      </h2>
+      <ul className="mt-1.5 space-y-1">
+        {lines.map((t) => (
+          <li key={`${t.from} ${t.to}`} className="flex items-center gap-2 text-[12.5px]">
+            <span className="min-w-0 truncate">
+              {name(t.from)} <span className="text-subtle">→</span> {name(t.to)}
+            </span>
+            <span className={`ml-auto shrink-0 font-mono text-[11.5px] tabular-nums ${t.resets ? "text-danger" : "text-muted"}`}>
+              {formatBytes(t.rate)}/s · {t.conns.toLocaleString("en-US")} conn{t.conns === 1 ? "" : "s"}
+              {t.resets > 0 && ` · ${t.resets.toLocaleString("en-US")} reset${t.resets === 1 ? "" : "s"}`}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+/**
+ * Where a traffic line's rate sits: its middle, unless that's on one of the two cards (cards side by
+ * side leave no room between them, and the rate would cover a card's numbers). Then just outside
+ * the pair: above it when they're side by side, beside it when they're stacked.
+ */
+function labelAt(a: { x: number; y: number }, b: { x: number; y: number }, mid: { x: number; y: number }, text: string): { x: number; y: number } {
+  const w = text.length * 6.5 + 14;
+  const h = 18;
+  const on = (c: { x: number; y: number }) => mid.x + w / 2 > c.x && mid.x - w / 2 < c.x + CARD_W && mid.y + h / 2 > c.y && mid.y - h / 2 < c.y + CARD_H;
+  if (!on(a) && !on(b)) return mid;
+  return Math.abs(a.x - b.x) >= Math.abs(a.y - b.y) ? { x: mid.x, y: Math.min(a.y, b.y) - h / 2 - 6 } : { x: Math.max(a.x, b.x) + CARD_W + w / 2 + 6, y: mid.y };
+}
+
 /** A traffic line's rate at its middle; hovered or focused, its numbers. */
-function TrafficLabel({ line, x, y }: { line: TrafficLine; x: number; y: number }) {
+function TrafficLabel({ line, pair, x, y }: { line: TrafficLine; pair: string; x: number; y: number }) {
   const rate = `${formatBytes(line.rate)}/s`;
   const rows: [string, string, boolean?][] = [
     ["connections", line.conns.toLocaleString("en-US")],
@@ -524,12 +568,13 @@ function TrafficLabel({ line, x, y }: { line: TrafficLine; x: number; y: number 
     <div
       data-card
       tabIndex={0}
-      aria-label={`Traffic: ${rate}, ${rows.map(([k, v]) => `${v} ${k}`).join(", ")} in the last minutes`}
+      aria-label={`Traffic ${pair}: ${rate}, ${rows.map(([k, v]) => `${v} ${k}`).join(", ")} in the last minutes`}
       className="group absolute z-[1] -translate-x-1/2 -translate-y-1/2 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
       style={{ left: x, top: y }}
     >
       <span className={`block rounded-full border border-line-2 bg-sheet px-1.5 font-mono whitespace-nowrap text-[10px] leading-4 tabular-nums shadow-card ${line.resets ? "text-danger" : "text-muted"}`}>{rate}</span>
       <div role="tooltip" className="pointer-events-none absolute top-full left-1/2 mt-1.5 w-max -translate-x-1/2 scale-95 rounded-lg border border-line-2 bg-sheet px-2.5 py-2 opacity-0 shadow-pop inset-shadow-highlight transition-[opacity,scale] duration-150 ease-out group-hover:scale-100 group-hover:opacity-100 group-focus-visible:scale-100 group-focus-visible:opacity-100 motion-reduce:transition-none">
+        <p className="text-[12px] font-medium text-fg">{pair}</p>
         <p className="mb-1 text-[11px] text-muted">{line.declared ? "Last 5 minutes" : "Last 5 minutes, no link between them"}</p>
         <dl className="grid grid-cols-[auto_auto] gap-x-4 gap-y-0.5 text-[12px]">
           {rows.map(([k, v, bad]) => (

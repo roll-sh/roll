@@ -155,9 +155,10 @@ fn shown_at(v: &Value, arguments: bool, at: At) -> Value {
 
 /// What a hook is shown, with every sensitive value found masked whatever the upstream's own
 /// mask (docs/mcp.md, "Sensitive data in the gateway"): a hook never sees a card, an IBAN, an
-/// SSN, a national id or a bulk list of addresses.
-fn unseen(mut v: Value) -> Value {
-    roll_auth::sensitive::mask(&mut v, &roll_auth::sensitive::Kind::ALL);
+/// SSN, a national id or a bulk list of addresses. Walked from where `v` sits: a call's arguments
+/// from [`At::Inside`], as [`shown`] walked them.
+fn unseen(mut v: Value, at: At) -> Value {
+    roll_auth::sensitive::mask_at(&mut v, &roll_auth::sensitive::Kind::ALL, at);
     v
 }
 
@@ -277,9 +278,9 @@ impl Gateway {
             "kind": c.kind,
             "name": c.name,
             "method": c.method,
-            "arguments": if c.person { sized(c.arguments) } else { unseen(shown(c.arguments, true)) },
+            "arguments": if c.person { sized(c.arguments) } else { unseen(shown(c.arguments, true), At::Inside) },
             "caller": caller(c.ext),
-            "answer": answer.as_deref().map(|a| if c.person { sized(a) } else { unseen(shown(a, false)) }),
+            "answer": answer.as_deref().map(|a| if c.person { sized(a) } else { unseen(shown(a, false), At::Top) }),
             "own_sign_in": c.person,
         });
         let decided = match self.ask_hook(&url, &secret, &body).await.and_then(|v| verdict(&v, phase)) {

@@ -85,7 +85,7 @@ function Form({ source, onClose, onShared }: { source: ShareSource; onClose: () 
           Copy the link now: it isn&apos;t shown again, and roll can&apos;t rebuild it (it doesn&apos;t have the key). It opens {made.share.views_left === 1 ? "once" : `${made.share.views_left} times`} and expires {until(made.share.expires_at)}.
         </p>
         <div className="mt-2 flex items-center gap-2">
-          <code aria-label="Share link" className="min-w-0 flex-1 truncate rounded-md border border-line-2 bg-panel-2 px-2 py-1.5 font-mono text-[12px] select-all">
+          <code aria-label="Share link" className="min-w-0 flex-1 break-all rounded-md border border-line-2 bg-panel-2 px-2 py-1.5 font-mono text-[12px] select-all">
             {made.link}
           </code>
           <button
