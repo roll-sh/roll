@@ -3535,6 +3535,42 @@ async fn a_sync_pushes_each_change_once_removes_deleted_keys_and_is_audited() {
     assert!(paused["paused_why"].as_str().is_some_and(|w| w.contains("its folder /services/web was deleted")), "{paused}");
 }
 
+/// roll apps' purge of a service's folder (`Secrets::delete_folder_as_maker`): deleted where
+/// whoever deleted the service may delete it now, as the folder-delete route does it (a sync on it
+/// pauses, the audit entry names the purge); kept where they may not, or where it needs a change
+/// request, and the answer names which, with no value.
+#[tokio::test]
+async fn a_folder_deleted_as_its_maker_goes_only_where_they_may_now() {
+    use roll_secrets::Action;
+    let api = Api::new().await;
+    for env in ["staging", "production"] {
+        api.ok(Method::PUT, &format!("/environments/{env}/secrets/WEB_KEY?path=/services/web"), Some(json!({ "value": "fake-web-value" }))).await;
+    }
+    let sync = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "staging", "path": "/services/web", "kind": "fake", "target": { "name": "web" } }))).await;
+    let (_, id) = api.gate.grant("purger", roll_secrets::access::rule(&api.project, Some(vec!["staging".into()]), None, &[Action::Read, Action::Delete]), None);
+    let done = api.secrets.delete_folder_as_maker(&api.project, "/services/web", &format!("token:{id}"), "apps:purge:svc_web").unwrap();
+    assert_eq!(done.deleted, ["staging"], "{done:?}");
+    assert!(matches!(&done.kept[..], [k] if k.environment == "production" && k.kept.name() == "forbidden"), "{done:?}");
+    assert!(!format!("{done:?}").contains("fake-web-value"), "never a value: {done:?}");
+    let listed = api.ok(Method::GET, "/syncs", None).await;
+    let paused = listed["syncs"].as_array().unwrap().iter().find(|s| s["id"] == sync["id"]).unwrap().clone();
+    assert!(paused["paused_why"].as_str().is_some_and(|w| w.contains("its folder /services/web was deleted")), "{paused}");
+    let audit = api.ok(Method::GET, "/audit?env=staging", None).await;
+    assert!(audit.as_array().unwrap().iter().any(|r| r["action"] == "folder.delete" && r["actor"] == "apps:purge:svc_web"), "{audit}");
+    // A maker that's gone keeps it; a protected environment keeps it for a change request.
+    let gone = api.secrets.delete_folder_as_maker(&api.project, "/services/web", "usr_gone", "apps:purge:svc_web").unwrap();
+    assert!(gone.deleted.is_empty() && gone.kept.iter().map(|k| (k.environment.as_str(), k.kept.name())).eq([("production", "forbidden")]), "{gone:?}");
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
+    let held = api.secrets.delete_folder_as_maker(&api.project, "/services/web", "operator", "apps:purge:svc_web").unwrap();
+    assert!(held.deleted.is_empty() && held.kept.iter().map(|k| (k.environment.as_str(), k.kept.name())).eq([("production", "approval_required")]), "{held:?}");
+    assert_eq!(api.values("production", "/services/web").await["values"]["WEB_KEY"], "fake-web-value");
+    // Nowhere left to delete it: nothing to say.
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": false }))).await;
+    let rest = api.secrets.delete_folder_as_maker(&api.project, "/services/web", "operator", "apps:purge:svc_web").unwrap();
+    assert_eq!(rest.deleted, ["production"]);
+    assert_eq!(api.secrets.delete_folder_as_maker(&api.project, "/services/web", "operator", "apps:purge:svc_web").unwrap(), roll_secrets::FolderDeleted::default());
+}
+
 #[tokio::test]
 async fn a_certificate_sync_pushes_a_pki_keys_certificate_on_issue_and_each_rotation_to_the_same_target() {
     let api = Api::new().await;

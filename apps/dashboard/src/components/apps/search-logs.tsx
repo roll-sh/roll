@@ -3,54 +3,41 @@ import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { appsApi, type LogDrain } from "@/lib/apps-api";
 import { appLogsHref } from "@/lib/search-discover";
-import { resourceKey } from "@/lib/workspace-resources";
 import { useWorkspace } from "@/lib/workspace-store";
 import { btn } from "../ui";
-
-/** What a search drain's `metrics_stream` says of its logs' stream (the same namespace). */
-const logsStream = (d: LogDrain) => (d.metrics_stream?.startsWith("metrics-roll.apps.otel-") ? `logs-roll.apps-${d.metrics_stream.slice("metrics-roll.apps.otel-".length)}` : null);
 
 /** A project's search drains that take this service's output in this environment. */
 export function drainsFor(drains: LogDrain[], service: string, env: string): LogDrain[] {
   return drains.filter((d) => d.format === "search" && d.sources.includes("runtime") && (d.services.length === 0 || d.services.includes(service)) && (d.environments.length === 0 || d.environments.includes(env)));
 }
 
-const hostOf = (url: string | undefined) => {
-  try {
-    return url ? new URL(url).hostname : null;
-  } catch {
-    return null;
-  }
+/** The one value every drain has, if they agree. */
+const theOne = (xs: (string | undefined)[]) => {
+  const set = new Set(xs);
+  return set.size === 1 ? [...set][0] : undefined;
 };
 
 /**
- * Where a service's drained logs are: the drains' one data stream (else every roll apps logs
- * stream), on the project's search cluster whose address has the drains' host. A drain's answer
- * doesn't name its cluster, and nothing is asked of a cluster to find out (a search would wake a
- * sleeping one): with no cluster of that host, or several (clusters sharing the node's address),
- * `cluster` is `null` and the link goes to the search page instead.
+ * Where a service's drained logs are: the roll search cluster and data stream its search drains
+ * name (`cluster` and `stream`, docs/apps/http-api.md's `LogDrain`). Drains into more than one
+ * cluster, or into one that's no longer on the project's canvas, give `cluster: null` (the link
+ * goes to the search page); drains into more than one stream read every roll apps logs stream.
  */
-export function logsTarget(drains: LogDrain[], clusters: { id: string; url?: string }[]): { cluster: string | null; stream: string } | null {
+export function logsTarget(drains: LogDrain[], clusters: string[]): { cluster: string | null; stream: string } | null {
   if (drains.length === 0) return null;
-  const streams = [...new Set(drains.map(logsStream))];
-  const stream = streams.length === 1 && streams[0] ? streams[0] : "logs-roll.apps-*";
-  const hosts = new Set(drains.map((d) => d.host));
-  const matched = clusters.filter((c) => {
-    const h = hostOf(c.url);
-    return h !== null && hosts.has(h);
-  });
-  return { cluster: matched.length === 1 ? matched[0].id : null, stream };
+  const cluster = theOne(drains.map((d) => d.cluster));
+  return { cluster: cluster !== undefined && clusters.includes(cluster) ? cluster : null, stream: theOne(drains.map((d) => d.stream)) ?? "logs-roll.apps-*" };
 }
 
 /**
  * The Logs tab's way to roll search: when the project drains this service's output into a search
  * cluster (docs/apps/README.md, "Log drains"), a link that opens Discover there, on the drain's
  * data stream, filtered to the service, the environment and (when one is picked) the deployment,
- * in Live mode. When the cluster can't be told ([`logsTarget`]), the search page.
+ * in Live mode. When the drains don't name one cluster on the canvas ([`logsTarget`]), the search page.
  */
 export function SearchLogsLink({ project, service, env, deployment }: { project: string; service: string; env: string; deployment?: string }) {
   const ws = useWorkspace();
-  const clusters = (ws.projects.find((p) => p.id === project)?.resources ?? []).filter((r) => r.kind === "search").map((r) => ({ id: r.ref, url: ws.inventory.get(resourceKey(r))?.connect }));
+  const clusters = (ws.projects.find((p) => p.id === project)?.resources ?? []).filter((r) => r.kind === "search").map((r) => r.ref);
   const [drains, setDrains] = useState<LogDrain[] | null>(null);
   useEffect(() => {
     let live = true;
