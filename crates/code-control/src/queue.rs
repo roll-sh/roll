@@ -988,7 +988,7 @@ impl Code {
         cs: &ChangesetId,
         only: Option<&BTreeSet<String>>,
         progress: Option<&Worker>,
-        under: Under,
+        under: Under<'_>,
     ) -> anyhow::Result<TestResult> {
         let Some(runner) = self.runner.read().clone() else { return Ok(TestResult::default()) };
         // What runs: `only`, `[queue] checks`, or every check the tree declares. What must pass:
