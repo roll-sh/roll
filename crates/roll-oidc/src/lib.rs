@@ -793,7 +793,7 @@ fn index(segment: &str) -> Option<usize> {
 /// clients both call this, so their rules are one. The error is the caller's message to show.
 pub fn check_identity(issuer: &str, subject: &str, claims: &BTreeMap<String, String>) -> std::result::Result<(), String> {
     if let Some(shape) = open_to_others(issuer, subject) {
-        return Err(format!("{issuer} signs for everyone: the subject names one of its tenants, {shape}"));
+        return Err(format!("{issuer} signs for everyone: the subject must name one of its tenants, {shape}"));
     }
     let usage = || format!("claims are at most {MAX_CLAIMS} other claims (not iss, aud, sub or the times), each a name or a JSON pointer (/realm_access/roles, at most {MAX_POINTER_DEPTH} segments) to a value or a pattern");
     if claims.len() > MAX_CLAIMS {

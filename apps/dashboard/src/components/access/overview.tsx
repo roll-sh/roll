@@ -126,7 +126,8 @@ export function ConnectPanel({ token }: { token?: string }) {
   const [products, setProducts] = useState<string[]>([]);
   const [picked, setPicked] = useState<string[]>([]);
   const [readonly, setReadonly] = useState(false);
-  const [search, setSearch] = useState(false);
+  // Search mode from the first render, and whether or not the counts below arrive.
+  const [search, setSearch] = useState(true);
   const [lockdown, setLockdown] = useState(false);
   const [costs, setCosts] = useState<ToolsetCosts>({ products: [] });
   useEffect(() => {
@@ -142,13 +143,9 @@ export function ConnectPanel({ token }: { token?: string }) {
   const cost = toolsetCost(costs.products, picked, readonly, search ? costs.search : undefined, costs.areas);
   const limit = CLIENT_TOOL_LIMIT[client];
   // Every client starts in search mode (a tool that finds the others and tools that run them),
-  // whenever the client is picked or the counts arrive: the whole list costs an agent tens of
-  // thousands of tokens of its context before it does anything. The checkbox still turns it off.
-  useEffect(() => {
-    if (costs.search) setSearch(true);
-    // Only on a new client or new counts: a person's own choice of products stays theirs.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, costs]);
+  // whenever the client is picked: the whole list costs an agent tens of thousands of tokens of
+  // its context before it does anything. The checkbox still turns it off.
+  useEffect(() => setSearch(true), [client]);
   const over = limit && cost.tools > limit.tools;
   const url = withToolsets(mcpUrl(), picked, { readonly, search, lockdown });
   const cfg = mcpConfig(client, url, token);
@@ -237,12 +234,10 @@ export function ConnectPanel({ token }: { token?: string }) {
             {over && limit ? `. ${limit.note}: pick the products it needs${costs.search && !search ? ", or turn on search" : ""}.` : ""}
           </p>
         )}
-        {costs.search && (
-          <label className="flex items-center gap-2 text-[12px] text-muted">
-            <input type="checkbox" checked={search} onChange={(e) => setSearch(e.target.checked)} className="accent-accent" />
-            Search: the client gets a tool that finds the others and tools that run them, instead of every tool
-          </label>
-        )}
+        <label className="flex items-center gap-2 text-[12px] text-muted">
+          <input type="checkbox" checked={search} onChange={(e) => setSearch(e.target.checked)} className="accent-accent" />
+          Search: the client gets a tool that finds the others and tools that run them, instead of every tool
+        </label>
         <label className="flex items-center gap-2 text-[12px] text-muted">
           <input type="checkbox" checked={readonly} onChange={(e) => setReadonly(e.target.checked)} className="accent-accent" />
           Read-only: the client sees and runs only tools that read, whatever its token allows

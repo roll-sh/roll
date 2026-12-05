@@ -3541,6 +3541,16 @@ async fn the_checkup_names_what_needs_attention() {
     d.access.checkup_alerts_every(0).unwrap();
     let (_, again) = d.call(OPERATOR, Method::GET, &format!("/v1/access/alerts?after={before}"), None).await;
     assert!(!again["events"].as_array().unwrap().iter().any(|e| e["grant"] == broad.as_str()), "not again: {again}");
+
+    // A disabled person's tokens are dead already: the checkup leaves them out.
+    d.people.add("usr_gone", "gone");
+    let (s, made) = d.as_user("usr_gone", Method::POST, "/v1/access/tokens", Some(json!({ "name": "theirs", "rules": [{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }] }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let theirs = made["grant"]["id"].as_str().unwrap().to_string();
+    let listed = |l: &Value| l.as_array().unwrap().iter().any(|e| e["grant"]["id"] == theirs.as_str());
+    assert!(listed(&d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await.1), "a live person's token is checked");
+    d.people.remove("usr_gone");
+    assert!(!listed(&d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await.1), "a disabled person's token isn't");
 }
 
 /// A machine client trusting a CI identity that the shared-issuer rule refuses now (CircleCI became
@@ -3558,7 +3568,8 @@ async fn the_checkup_names_a_machine_client_a_shared_issuer_now_refuses() {
     let (s, rows) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
     assert_eq!(s, StatusCode::OK, "{rows}");
     let kinds = |id: &str| rows.as_array().unwrap().iter().find(|r| r["grant"]["id"] == id).map(|r| r["findings"].as_array().unwrap().iter().map(|f| (f["kind"].as_str().unwrap().to_string(), f["fix"].as_str().unwrap().to_string())).collect::<Vec<_>>()).unwrap_or_default();
-    assert!(kinds(&broad).contains(&("refused_identity".to_string(), "rotate_client".to_string())), "{rows}");
+    // First of its findings: its next sign-in fails, before it never expiring matters.
+    assert_eq!(kinds(&broad).first(), Some(&("refused_identity".to_string(), "rotate_identity".to_string())), "{rows}");
     assert!(!kinds(&one).iter().any(|(k, _)| k == "refused_identity"), "{rows}");
 }
 

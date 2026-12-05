@@ -12,13 +12,14 @@ pub const UNUSED_DAYS: i64 = 30;
 /// One thing to look at, most serious first by kind.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Finding {
-    /// `suspended`, `pending`, `unapproved`, `review_due`, `everything`, `never_expires`,
-    /// `refused_identity`, `secret_client`, `unused`, `narrower`, `roams` or `no_sponsor`.
+    /// `suspended`, `pending`, `unapproved`, `review_due`, `everything`, `refused_identity`,
+    /// `never_expires`, `secret_client`, `unused`, `narrower`, `roams` or `no_sponsor`.
     pub kind: &'static str,
     /// In words, for the person.
     pub why: String,
     /// What fixes it: `tighten`, `expire`, `revoke`, `limit_addresses`, `rotate_client` (to a key
-    /// or CI's own identity), `approve` (an admin's decision on a person's pending token), `resume`,
+    /// or CI's own identity), `rotate_identity` (to a CI identity that names one project or
+    /// repository), `approve` (an admin's decision on a person's pending token), `resume`,
     /// `confirm` (its sponsor's review) or `sponsor` (an admin names who answers for it).
     pub fix: &'static str,
 }
@@ -79,15 +80,16 @@ pub fn findings(g: &Grant, seen: &Seen, now: i64) -> Vec<Finding> {
     if everything(&g.rules) {
         out.push(Finding { kind: "everything", why: "it may delete, reveal or administer every product's resources without asking".into(), fix: "tighten" });
     }
+    // A CI identity the shared-issuer rule refuses now: its next sign-in fails, so say so before
+    // what only might go wrong.
+    if let Some(why) = seen.machine.as_ref().and_then(|m| m.refused.as_ref()) {
+        out.push(Finding { kind: "refused_identity", why: format!("the CI identity it trusts is refused at sign-in: {why}; rotate it to one that names a single project or repository"), fix: "rotate_identity" });
+    }
     if g.expires_at.is_none() {
         out.push(Finding { kind: "never_expires", why: "it never expires".into(), fix: "expire" });
     }
     // A machine client that keeps nothing secret in CI is the goal (GitHub nudges secrets toward
     // OIDC the same way).
-    // A CI identity the shared-issuer rule refuses now: its next sign-in fails, so say so first.
-    if let Some(why) = seen.machine.as_ref().and_then(|m| m.refused.as_ref()) {
-        out.push(Finding { kind: "refused_identity", why: format!("the CI identity it trusts is refused at sign-in: {why}; rotate it to one that names a single project or repository"), fix: "rotate_client" });
-    }
     if seen.machine.as_ref().is_some_and(|m| m.secret) {
         out.push(Finding { kind: "secret_client", why: "it's a machine client that signs in with a secret: a key it signs with, or CI's own identity, keeps nothing secret in CI".into(), fix: "rotate_client" });
     }

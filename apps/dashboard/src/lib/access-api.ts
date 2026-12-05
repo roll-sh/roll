@@ -354,14 +354,14 @@ export interface Checkup {
   grant: { id: string; name: string; kind: Grant["kind"]; last_used_at: number | null; expires_at: number | null; created_at: number; sponsor?: string | null; suspended?: Suspension | null };
   /** Most serious first. */
   findings: {
-    kind: "suspended" | "pending" | "unapproved" | "review_due" | "everything" | "never_expires" | "refused_identity" | "secret_client" | "unused" | "narrower" | "roams" | "no_sponsor";
+    kind: "suspended" | "pending" | "unapproved" | "review_due" | "everything" | "refused_identity" | "never_expires" | "secret_client" | "unused" | "narrower" | "roams" | "no_sponsor";
     why: string;
-    fix: "approve" | "tighten" | "expire" | "revoke" | "limit_addresses" | "rotate_client" | "resume" | "confirm" | "sponsor";
+    fix: "approve" | "tighten" | "expire" | "revoke" | "limit_addresses" | "rotate_client" | "rotate_identity" | "resume" | "confirm" | "sponsor";
   }[];
 }
 
 /** Checkup findings, most serious first. */
-const FINDING_ORDER: Checkup["findings"][number]["kind"][] = ["suspended", "pending", "unapproved", "review_due", "everything", "never_expires", "refused_identity", "secret_client", "unused", "roams", "narrower", "no_sponsor"];
+const FINDING_ORDER: Checkup["findings"][number]["kind"][] = ["suspended", "pending", "unapproved", "review_due", "everything", "refused_identity", "never_expires", "secret_client", "unused", "roams", "narrower", "no_sponsor"];
 
 /** The checkup's tokens, the most serious first (by each one's worst finding, then how many). */
 export function byConcern(list: Checkup[]): Checkup[] {
@@ -377,6 +377,7 @@ export const FIX_LABEL: Record<Checkup["findings"][number]["fix"], string> = {
   revoke: "Revoke",
   limit_addresses: "Limit addresses",
   rotate_client: "Rotate to a key",
+  rotate_identity: "Rotate to one project's identity",
   resume: "Resume",
   confirm: "Confirm",
   sponsor: "Name a sponsor",

@@ -151,8 +151,8 @@ that isn't on the connection is an error result. Like toolsets, this is context 
 permission: the token's rules decide every call.
 
 Every client gets search mode to start with: the connect panel starts with it on for each client,
-and `roll mcp config`, `install` and `adopt` write `?tools=search` (`--all-tools` for the whole
-list, with a warning for a client whose limit it passes: VS Code, Cursor; `--toolsets`, `--readonly` and
+and `roll mcp config`, `install`, `plugin` and `adopt` write `?tools=search`, as does `policy
+export`'s `managedMcpServers` (`--all-tools` for the whole list, with a warning for a client whose limit it passes: VS Code, Cursor; `--toolsets`, `--readonly` and
 `--lockdown` set the rest of the mode; `--toolsets apps.observe,postgres` takes products and areas, and a product roll doesn't have is refused before a config is written). The server itself doesn't switch on `clientInfo`: the
 2026-07-28 revision makes it optional and asks servers not to change behaviour on it. A
 `claude mcp add` line quotes a URL with a mode, so its `&` doesn't end the command.
@@ -160,8 +160,8 @@ list, with a warning for a client whose limit it passes: VS Code, Cursor; `--too
 Decided 2026-12-04: search mode is where every connect path starts, and the server's own default
 stays the whole list. Why: the whole list is about 680 tools and 93,000 tokens of an agent's context
 before it does anything, whatever the client's limit (the user, 2026-11-30: "we need search
-tools"), so what roll hands out (the connect panel, `roll mcp config`/`install`/`adopt`, Home's
-setup prompt) asks for `?tools=search`. A bare `/v1/mcp` keeps answering the whole list because
+tools"), so what roll hands out (the connect panel, `roll mcp config`/`install`/`plugin`/`adopt`,
+`policy export`'s managed server, Home's setup prompt, the snippets below) asks for `?tools=search`. A bare `/v1/mcp` keeps answering the whole list because
 connections made before this, the sweep and the conformance suite read it; switching the default
 under them would hide every tool they call by name.
 
@@ -671,7 +671,7 @@ token.
 
 ```sh
 # Claude Code
-claude mcp add --transport http roll https://api.roll.sh/v1/mcp
+claude mcp add --transport http roll 'https://api.roll.sh/v1/mcp?tools=search'
 ```
 
 ```json
@@ -679,10 +679,12 @@ claude mcp add --transport http roll https://api.roll.sh/v1/mcp
 // workspace's root, never with a token in it) with "type": "http", its old .vscode/mcp.json going in
 // February 2027; Devin's desktop app, where Windsurf's docs now point (~/.config/devin/mcp_config.json),
 // takes the same with "transport": "http"
-{ "mcpServers": { "roll": { "url": "https://api.roll.sh/v1/mcp" } } }
+{ "mcpServers": { "roll": { "url": "https://api.roll.sh/v1/mcp?tools=search" } } }
 ```
 
-Claude.ai: Settings → Connectors → Add custom connector → `https://api.roll.sh/v1/mcp`.
+Claude.ai: Settings → Connectors → Add custom connector → `https://api.roll.sh/v1/mcp?tools=search`.
+
+Each is in [search mode](#search-mode); drop `?tools=search` for the whole list.
 
 `roll mcp install` adds the server to every client it finds here (Claude Code through its own
 `claude mcp add --scope user`, Cursor's `~/.cursor/mcp.json`, VS Code's `~/.copilot/mcp-config.json`,
@@ -699,7 +701,8 @@ written), and `skills/<name>/SKILL.md` for each skill the connection is offered,
 server over MCP (`skills/list`, `resources/read`), so the bundle's skills are the token's.
 Hosts that load plugins but not skills over MCP (Codex, Cursor, Copilot, Claude Code) get roll's
 workflows that way. A skill name that isn't an Agent Skills name is refused before it becomes a
-folder; `--toolsets`, `--readonly` and `--lockdown` shape both the server's URL and the skills.
+folder. The server's URL is in search mode unless `--all-tools`; `--toolsets`, `--readonly` and
+`--lockdown` shape both it and the skills.
 
 One click for the clients that take a link: the connect panel's "Add to Cursor"
 (`cursor://anysphere.cursor-deeplink/mcp/install?name=roll&config=…`) and "Install in VS Code"
@@ -714,11 +717,11 @@ bearer token. This works for any client that can set a header (and for CI, scrip
 call the API directly).
 
 ```sh
-claude mcp add --transport http roll https://api.roll.sh/v1/mcp --header "Authorization: Bearer rlt_…"
+claude mcp add --transport http roll 'https://api.roll.sh/v1/mcp?tools=search' --header "Authorization: Bearer rlt_…"
 ```
 
 ```json
-{ "mcpServers": { "roll": { "type": "http", "url": "https://api.roll.sh/v1/mcp", "headers": { "Authorization": "Bearer rlt_…" } } } }
+{ "mcpServers": { "roll": { "type": "http", "url": "https://api.roll.sh/v1/mcp?tools=search", "headers": { "Authorization": "Bearer rlt_…" } } } }
 ```
 
 `X-Roll-Agent: <name>` (optional) is the name roll code reviews and comments as.
@@ -2348,7 +2351,7 @@ format. It writes stdout, or a new file with `--out` (never over one, and never 
 
 | `--for` | what it writes | where an admin deploys it |
 | --- | --- | --- |
-| `claude-code` | `{"allowManagedMcpServersOnly": true, "allowedMcpServers": [{"serverUrl": "<api>/v1/mcp*"}], "managedMcpServers": {"roll": {"type": "http", "url": "<api>/v1/mcp"}}}` ([Claude Code's managed MCP](https://code.claude.com/docs/en/managed-mcp)); `managedMcpServers` only for an https roll, since it takes no other | `managed-settings.json` in `/Library/Application Support/ClaudeCode/` (macOS), `/etc/claude-code/` (Linux, WSL), `C:\Program Files\ClaudeCode\` (Windows), or its keys in server-managed settings ([Deploy managed settings](https://code.claude.com/docs/en/managed-settings)) |
+| `claude-code` | `{"allowManagedMcpServersOnly": true, "allowedMcpServers": [{"serverUrl": "<api>/v1/mcp*"}], "managedMcpServers": {"roll": {"type": "http", "url": "<api>/v1/mcp?tools=search"}}}` ([Claude Code's managed MCP](https://code.claude.com/docs/en/managed-mcp)); `managedMcpServers` only for an https roll, since it takes no other | `managed-settings.json` in `/Library/Application Support/ClaudeCode/` (macOS), `/etc/claude-code/` (Linux, WSL), `C:\Program Files\ClaudeCode\` (Windows), or its keys in server-managed settings ([Deploy managed settings](https://code.claude.com/docs/en/managed-settings)) |
 | `copilot` | `{"allowedMcpServers": [{"serverUrl": "<api>/v1/mcp*"}]}` ([Configuring an MCP server allowlist for your enterprise](https://docs.github.com/en/enterprise-cloud@latest/copilot/how-tos/administer-copilot/manage-mcp-usage/configure-enterprise-allowlist)) | `copilot/managed-settings.json` in the enterprise's `.github-private` repository ([Getting started with enterprise-managed settings](https://docs.github.com/en/enterprise-cloud@latest/copilot/how-tos/administer-copilot/manage-for-enterprise/use-managed-settings/get-started)), or by device management |
 | `vscode` | `{"ChatAllowedMcpServers": "[{\"serverUrl\":\"<api>/v1/mcp*\"}]", "ChatAllowManagedMcpServersOnly": true}`: the policies behind `chat.mcp.allowedServers` and `chat.mcp.allowManagedServersOnly` (VS Code 1.130 and 1.132), the array as a JSON string, as VS Code reads an array policy ([Centrally manage VS Code settings with policies](https://code.visualstudio.com/docs/enterprise/policies)) | `/etc/vscode/policy.json` on Linux; the same keys in a configuration profile on macOS, or under `Software\Policies\Microsoft\VSCode` on Windows |
 
