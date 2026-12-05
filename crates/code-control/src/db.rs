@@ -115,9 +115,11 @@ CREATE TABLE IF NOT EXISTS checks (
     PRIMARY KEY (change_id, name)
 );
 -- Reports from outside roll's runner (`POST …/checks`, a host's statuses): one row per source, so
--- one never overwrites or stands for the runner's check of the same name in `checks`.
+-- one never overwrites or stands for the runner's check of the same name in `checks`. Each holds
+-- the change's revision it was reported for, and only rows of the current one are read.
 CREATE TABLE IF NOT EXISTS check_reports (
     change_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
     name TEXT NOT NULL,
     status TEXT NOT NULL,
     source TEXT NOT NULL,
@@ -630,8 +632,9 @@ impl Db {
         // `check_reports`; a later release moves what old nodes left there, once none is left).
         sql.migrate("check_reports_from_checks", |c| {
             c.execute(
-                "INSERT INTO check_reports (change_id, name, status, source, url, summary, started_at, finished_at, decision, diagnosis) \
-                 SELECT change_id, name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM checks WHERE source <> 'runner' \
+                "INSERT INTO check_reports (change_id, revision, name, status, source, url, summary, started_at, finished_at, decision, diagnosis) \
+                 SELECT k.change_id, c.revision, k.name, k.status, k.source, k.url, k.summary, k.started_at, k.finished_at, NULL, NULL \
+                 FROM checks k JOIN changes c ON c.id = k.change_id WHERE k.source <> 'runner' \
                  ON CONFLICT (change_id, source, name) DO NOTHING",
                 (),
             )?;
@@ -1196,12 +1199,15 @@ impl Db {
 
     // ── checks ──
 
-    /// The change's checks: roll's runner's (`checks`) and outside reports (`check_reports`), by
-    /// name. An outside report a node of the previous release left in `checks` counts only when
-    /// `check_reports` has none from that source.
+    /// The change's checks: roll's runner's (`checks`) and outside reports (`check_reports`, of
+    /// the change's current revision only: a node of the previous release revising the change
+    /// deletes only `checks`), by name. An outside report a node of the previous release left in
+    /// `checks` counts only when `check_reports` has none from that source, and never with a
+    /// decision or diagnosis (it may have overwritten a runner row's status and kept roll's).
     pub fn checks(&self, change_id: &str) -> Result<Vec<Check>> {
         let reports: Vec<Check> = self.sql.query(
-            "SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM check_reports WHERE change_id = ?",
+            "SELECT r.name, r.status, r.source, r.url, r.summary, r.started_at, r.finished_at, r.decision, r.diagnosis FROM check_reports r \
+             JOIN changes c ON c.id = r.change_id AND c.revision = r.revision WHERE r.change_id = ?",
             [change_id],
             check_row,
         )?;
@@ -1210,6 +1216,7 @@ impl Db {
             .query("SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM checks WHERE change_id = ?", [change_id], check_row)?
             .into_iter()
             .filter(|k| k.source == "runner" || !reports.iter().any(|r| r.source == k.source && r.name == k.name))
+            .map(|k| if k.source == "runner" { k } else { Check { decision: None, diagnosis: None, ..k } })
             .collect();
         all.extend(reports);
         all.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| (a.source != "runner").cmp(&(b.source != "runner"))));
@@ -1222,7 +1229,7 @@ impl Db {
     /// webhooks in the same transaction.
     pub fn upsert_check(&self, change_id: &str, head: Option<&str>, ch: &Check) -> Result<Option<crate::webhooks::Promises>> {
         self.write(|c| {
-            let current: Option<(String, String)> = c.query_row("SELECT head, repo_id FROM changes WHERE id = ?", [change_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let current: Option<(String, String, i64)> = c.query_row("SELECT head, repo_id, revision FROM changes WHERE id = ?", [change_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
             if let Some(head) = head
                 && current.as_ref().map(|c| c.0.as_str()) != Some(head)
             {
@@ -1232,19 +1239,32 @@ impl Db {
             // `check_reports` row of its own source, which never touches the runner's. A new result
             // replaces its row's decision and drops its diagnosis.
             let decision = ch.decision.as_ref().map(|d| serde_json::to_string(d).unwrap_or_default());
-            let (table, key) = if ch.source == "runner" { ("checks", "change_id, name") } else { ("check_reports", "change_id, source, name") };
-            c.execute(
-                &format!(
-                    "INSERT INTO {table} (change_id, name, status, source, url, summary, started_at, finished_at, decision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
-                     ON CONFLICT ({key}) DO UPDATE SET status = excluded.status, source = excluded.source, \
-                     url = COALESCE(excluded.url, {table}.url), summary = COALESCE(excluded.summary, {table}.summary), \
-                     started_at = COALESCE({table}.started_at, excluded.started_at), finished_at = excluded.finished_at, decision = excluded.decision, \
-                     diagnosis = NULL"
-                ),
-                params![change_id, ch.name, ch.status.as_str(), ch.source, ch.url, ch.summary, ch.started_at, ch.finished_at, decision],
-            )?;
+            let table = if ch.source == "runner" { "checks" } else { "check_reports" };
+            if ch.source == "runner" {
+                c.execute(
+                    "INSERT INTO checks (change_id, name, status, source, url, summary, started_at, finished_at, decision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                     ON CONFLICT (change_id, name) DO UPDATE SET status = excluded.status, source = excluded.source, \
+                     url = COALESCE(excluded.url, checks.url), summary = COALESCE(excluded.summary, checks.summary), \
+                     started_at = COALESCE(checks.started_at, excluded.started_at), finished_at = excluded.finished_at, decision = excluded.decision, \
+                     diagnosis = NULL",
+                    params![change_id, ch.name, ch.status.as_str(), ch.source, ch.url, ch.summary, ch.started_at, ch.finished_at, decision],
+                )?;
+            } else {
+                // A row of an earlier revision (one a node of the previous release didn't delete)
+                // is replaced whole: nothing of it carries over.
+                let revision = current.as_ref().map_or(0, |c| c.2);
+                c.execute(
+                    "INSERT INTO check_reports (change_id, revision, name, status, source, url, summary, started_at, finished_at, decision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                     ON CONFLICT (change_id, source, name) DO UPDATE SET status = excluded.status, \
+                     url = CASE WHEN check_reports.revision = excluded.revision THEN COALESCE(excluded.url, check_reports.url) ELSE excluded.url END, \
+                     summary = CASE WHEN check_reports.revision = excluded.revision THEN COALESCE(excluded.summary, check_reports.summary) ELSE excluded.summary END, \
+                     started_at = CASE WHEN check_reports.revision = excluded.revision THEN COALESCE(check_reports.started_at, excluded.started_at) ELSE excluded.started_at END, \
+                     finished_at = excluded.finished_at, decision = excluded.decision, diagnosis = NULL, revision = excluded.revision",
+                    params![change_id, revision, ch.name, ch.status.as_str(), ch.source, ch.url, ch.summary, ch.started_at, ch.finished_at, decision],
+                )?;
+            }
             let mut p = crate::webhooks::Promises::default();
-            if let Some((_, repo)) = &current {
+            if let Some((_, repo, _)) = &current {
                 let row = c.query_row(
                     &format!("SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM {table} WHERE change_id = ? AND source = ? AND name = ?"),
                     params![change_id, ch.source, ch.name],

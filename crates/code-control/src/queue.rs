@@ -145,6 +145,15 @@ enum Judged {
     BaseCouldntRun(Box<Check>),
 }
 
+/// Whether a check runs on a tree now ([`Code::runs_on`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunsNow {
+    Runs,
+    Not,
+    /// roll couldn't ask (its runner failed to plan, the timeout): no answer either way.
+    Unknown,
+}
+
 /// One change in the batch: its entry, the change, and the changeset its rebased copy ends at.
 #[derive(Clone)]
 struct Member {
@@ -914,7 +923,7 @@ impl Code {
             // Only a run answers for the change: an owed check roll couldn't run, that timed out
             // or whose plan failed is retried like any check roll couldn't run, never ejected.
             if let Some(k) = res.checks.iter().find(|k| k.errored()).or_else(|| res.checks.iter().find(|k| failed.contains(&k.name) && !k.ran())) {
-                return self.couldnt_run(&r, &settings, head, &members, w, k).await;
+                return self.couldnt_run(&r, &settings, head, &members, w, k, &res.checks).await;
             }
             if !failed.is_empty() {
                 let names = failed.iter().cloned().collect::<Vec<_>>().join(", ");
@@ -945,11 +954,14 @@ impl Code {
         // roll couldn't run a check (its runner, not the change): no one is blamed. The batch
         // goes back in line and is tried again a little later.
         if let Some(k) = result.checks.iter().find(|k| k.errored()) {
-            return self.couldnt_run(&r, &settings, head, &members, w, k).await;
+            return self.couldnt_run(&r, &settings, head, &members, w, k, &result.checks).await;
         }
-        let regressions = match self.regressions(&r, &settings, head.as_ref(), &result).await? {
+        // The base's answers, for this batch only: its tip and its bisecting steps ask the base
+        // the same thing within moments; a batch tried again later asks again.
+        let mut answers: BTreeMap<String, bool> = BTreeMap::new();
+        let regressions = match self.regressions(&r, &settings, head.as_ref(), &result, &mut answers).await? {
             Judged::Against(failed) => failed,
-            Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, &settings, head, &members, w, &k).await,
+            Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, &settings, head, &members, w, &k, std::slice::from_ref(&*k)).await,
         };
         if regressions.is_empty() {
             // Green only when nothing was excused, the result is whole, and every check is known
@@ -986,14 +998,14 @@ impl Code {
             let removed = self.removed_by(&r, head, &members[..mid], &paid).await?;
             let result = self.test_at(&r, &settings, &members[mid - 1].tip, None, Some(w), Under { trusted: trusted(mid), removed: Some(&removed), ..under }).await?;
             if let Some(k) = result.checks.iter().find(|k| k.errored()) {
-                return self.couldnt_run(&r, &settings, head, &members, w, k).await;
+                return self.couldnt_run(&r, &settings, head, &members, w, k, &result.checks).await;
             }
             if self.restart_if_dirty(&r, &members, w)? {
                 return Ok(true);
             }
-            let against = match self.regressions(&r, &settings, head.as_ref(), &result).await? {
+            let against = match self.regressions(&r, &settings, head.as_ref(), &result, &mut answers).await? {
                 Judged::Against(failed) => failed,
-                Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, &settings, head, &members, w, &k).await,
+                Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, &settings, head, &members, w, &k, std::slice::from_ref(&*k)).await,
             };
             if against.is_empty() {
                 lo = mid;
@@ -1014,9 +1026,9 @@ impl Code {
             return Ok(true);
         }
         let culprit = &members[hi - 1];
-        let failed = match self.regressions(&r, &settings, head.as_ref(), &failure).await? {
+        let failed = match self.regressions(&r, &settings, head.as_ref(), &failure, &mut answers).await? {
             Judged::Against(failed) => failed,
-            Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, &settings, head, &members, w, &k).await,
+            Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, &settings, head, &members, w, &k, std::slice::from_ref(&*k)).await,
         };
         let why = format!("failed the queue's checks: {}", failed.iter().cloned().collect::<Vec<_>>().join(", "));
         let mut output = String::new();
@@ -1050,16 +1062,18 @@ impl Code {
     /// run is the change's (a registry host it misspelled fails like an outage) and it's ejected
     /// saying so; when it can't run on the base either, the queue is `stalled`, probing until a
     /// run works. A wake-up doesn't cut the wait short: only time does.
-    async fn couldnt_run(&self, r: &RepoRow, settings: &Settings, base: Option<ChangesetId>, members: &[Member], w: &Worker, k: &Check) -> anyhow::Result<bool> {
+    async fn couldnt_run(&self, r: &RepoRow, settings: &Settings, base: Option<ChangesetId>, members: &[Member], w: &Worker, k: &Check, all: &[Check]) -> anyhow::Result<bool> {
         for m in members {
             self.db.set_entry(&m.entry.id, EntryState::Waiting, None, None)?;
         }
         *w.view.lock() = None;
         let retry = self.config.ci_retry;
         let changes: Vec<u64> = members.iter().map(|m| m.change.number).collect();
-        // The count is this batch's, for this check: trouble with another batch (a change was
-        // dequeued, the batch was halved) or another check starts it again.
-        let before = self.ci_trouble(&r.id).into_iter().find(|t| t.scope == "queue" && t.check == k.name && t.changes == changes);
+        // The count belongs to the change at the front of the line and the check: changes
+        // queued or dequeued behind it don't start it again (a halved batch keeps its front, and
+        // starts at 1 below), a new front or another check does. It only says when to compare: a
+        // change is ejected only by fresh runs, of the base and then of that change alone.
+        let before = self.ci_trouble(&r.id).into_iter().find(|t| t.scope == "queue" && t.check == k.name && t.changes.first() == changes.first());
         let since = before.as_ref().map_or(now(), |t| t.since);
         let mut attempt = before.as_ref().map_or(1, |t| t.attempt + 1);
         if let ([m], Some(base)) = (members, base)
@@ -1072,20 +1086,31 @@ impl Code {
                 self.trouble_over(r);
                 Ok(true)
             };
-            // A check the default branch doesn't declare can't be compared with it: making a
-            // check this change adds runnable is the change's to do (as `blame` holds for `Spec`).
-            if self.declared_checks(&r.id, &base).await?.is_some_and(|d| !d.contains(&k.name)) {
-                return eject(format!("roll couldn't run {}, a check this change adds; it can't be compared with {}, which doesn't declare it", k.name, r.default_branch));
-            }
-            // Both fresh, in this order: the check runs on the base, and then still can't run on
-            // the change. A partial outage that ended meanwhile ejects nobody.
-            if self.runs_on(r, settings, &base, &k.name, Stage::Main, true).await? {
-                let trusted = m.change.trusted && !m.change.outside;
-                if self.runs_on(r, settings, &m.tip, &k.name, Stage::Queue, trusted).await? {
-                    info!(repo = %r.full_name(), change = m.change.number, check = %k.name, "merge queue: the check runs again; the change goes back in line");
-                    return Ok(true);
+            let declared = self.declared_checks(&r.id, &base).await?.unwrap_or_default();
+            let errored: BTreeSet<&str> = all.iter().filter(|c| c.errored()).map(|c| c.name.as_str()).chain([k.name.as_str()]).collect();
+            if errored.iter().all(|n| !declared.contains(*n)) {
+                // Only checks the default branch doesn't declare couldn't run: they can't be
+                // compared with it, so making them runnable is the change's to do (as `blame`
+                // holds for `Spec`), but only while roll demonstrably runs checks: one of the
+                // base's own, afresh, now. Otherwise it's an outage, and the queue stalls.
+                if let Some(own) = declared.iter().next()
+                    && self.runs_on(r, settings, &base, own, Stage::Main, true).await? == RunsNow::Runs
+                {
+                    let names = errored.iter().copied().collect::<Vec<_>>().join(", ");
+                    return eject(format!("roll couldn't run {names}, which this change adds; it can't be compared with {}, which doesn't declare it, while {own} runs there", r.default_branch));
                 }
-                return eject(format!("roll couldn't run {} on this change, while it runs on {}", k.name, r.default_branch));
+            } else if self.runs_on(r, settings, &base, &k.name, Stage::Main, true).await? == RunsNow::Runs {
+                // Both fresh, in this order: the check runs on the base, and then still can't
+                // run on the change. A partial outage that ended meanwhile, or roll failing to
+                // ask, ejects nobody: the change goes back in line.
+                let trusted = m.change.trusted && !m.change.outside;
+                match self.runs_on(r, settings, &m.tip, &k.name, Stage::Queue, trusted).await? {
+                    RunsNow::Not => return eject(format!("roll couldn't run {} on this change, while it runs on {}", k.name, r.default_branch)),
+                    RunsNow::Runs | RunsNow::Unknown => {
+                        info!(repo = %r.full_name(), change = m.change.number, check = %k.name, "merge queue: the check runs again, or roll couldn't ask; the change goes back in line");
+                        return Ok(true);
+                    }
+                }
             }
         }
         let mut why: String = k.summary.as_deref().unwrap_or("").chars().take(300).collect();
@@ -1104,16 +1129,17 @@ impl Code {
         Ok(true)
     }
 
-    /// Whether `check` runs on `cs` now: run there afresh (an earlier pass, a skip or a reuse
-    /// proves nothing about now), it ran to an end, passing or failing (not roll's failure, not
-    /// one its table makes impossible, not the queue's timeout).
-    async fn runs_on(&self, r: &RepoRow, settings: &Settings, cs: &ChangesetId, check: &str, stage: Stage, trusted: bool) -> anyhow::Result<bool> {
-        let Some(runner) = self.runner.read().clone() else { return Ok(false) };
+    /// Whether `check` runs on `cs` now, run there afresh (an earlier pass, a skip or a reuse
+    /// proves nothing about now): it ran to an end, passing or failing; it didn't (roll's runner
+    /// couldn't run it, or its table makes it impossible); or roll couldn't even ask (no runner,
+    /// the runner failed to plan, the queue's timeout).
+    async fn runs_on(&self, r: &RepoRow, settings: &Settings, cs: &ChangesetId, check: &str, stage: Stage, trusted: bool) -> anyhow::Result<RunsNow> {
+        let Some(runner) = self.runner.read().clone() else { return Ok(RunsNow::Unknown) };
         let only: BTreeSet<String> = [check.to_string()].into();
         let job = Job { repo: r, settings, stage, cs: *cs, trusted, change: None, base: None, only: Some(&only), probe: true };
         let timeout = Duration::from_secs(settings.queue.timeout_s);
-        let Ok(checks) = tokio::time::timeout(timeout, self.ci_check(&job, &*runner, &|| true, &|_| {})).await else { return Ok(false) };
-        Ok(checks.unwrap_or_default().iter().any(|k| k.name == check && k.ran() && !k.decision.as_ref().is_some_and(|d| d.unrunnable)))
+        let Ok(Ok(checks)) = tokio::time::timeout(timeout, self.ci_check(&job, &*runner, &|| true, &|_| {})).await else { return Ok(RunsNow::Unknown) };
+        Ok(if checks.iter().any(|k| k.name == check && k.ran() && !k.decision.as_ref().is_some_and(|d| d.unrunnable)) { RunsNow::Runs } else { RunsNow::Not })
     }
 
     /// A batch ended (it landed, a change was ejected, or nothing waits any more): whatever roll
@@ -1386,10 +1412,11 @@ impl Code {
 
     /// Checks that fail in `result` but pass on `base` (the head a batch is built on): only
     /// those count against the batch. Only checks the tip failed are asked of the base, each
-    /// once per head. A failure on the tip is excused only by the same check having run and
+    /// once per batch (`known`: the batch's own answers, its tip's and its bisecting steps';
+    /// never kept past it). A failure on the tip is excused only by the same check having run and
     /// failed on the base; a base that couldn't answer (roll couldn't run the check there, or
     /// the run didn't finish) decides nothing, and the batch is retried as roll's.
-    async fn regressions(&self, r: &RepoRow, settings: &Settings, base: Option<&ChangesetId>, result: &TestResult) -> anyhow::Result<Judged> {
+    async fn regressions(&self, r: &RepoRow, settings: &Settings, base: Option<&ChangesetId>, result: &TestResult, known: &mut BTreeMap<String, bool>) -> anyhow::Result<Judged> {
         let failed = result.failed();
         // A tip that didn't finish is excused nothing.
         if failed.is_empty() || result.incomplete {
@@ -1398,8 +1425,6 @@ impl Code {
         // Even a recorded green base is asked: a check can start failing everywhere since (a
         // mutable image tag moved), and only a run now says so.
         let Some(base) = base else { return Ok(Judged::Against(failed)) };
-        let key = (r.id.clone(), *base);
-        let mut known: BTreeMap<String, bool> = self.baselines.get(&key).map(|b| (*b).clone()).unwrap_or_default();
         let ask: BTreeSet<String> = failed.iter().filter(|n| !known.contains_key(*n)).cloned().collect();
         if !ask.is_empty() {
             // Never green from here: a run of only the tip's failed checks isn't the base's
@@ -1418,7 +1443,6 @@ impl Code {
                 let ran_failed = b.checks.iter().any(|k| k.name == n && k.status == CheckStatus::Failure && k.ran());
                 known.insert(n, ran_failed);
             }
-            self.baselines.put(key, Arc::new(known.clone()));
         }
         let excused = |n: &String| known.get(n) == Some(&true) && result.checks.iter().any(|k| &k.name == n && k.status == CheckStatus::Failure && k.ran());
         Ok(Judged::Against(failed.into_iter().filter(|n| !excused(n)).collect()))

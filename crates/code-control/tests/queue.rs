@@ -2428,8 +2428,57 @@ async fn a_new_check_roll_cant_run_ejects_its_change() {
     let x = change(&a, "adds lint", json!({ "roll.toml": { "content": toml("[checks.lint]\nimage = \"busybox\"\nrun = \"true\"\n") }, "runner-broken-lint": { "content": "x\n" } })).await;
     enqueue(&a, &x, "normal").await;
     let x = a.wait_change(&id(&x), "open").await;
-    assert!(x["queue"]["error"].as_str().unwrap().contains("a check this change adds"), "{x}");
+    assert!(x["queue"]["error"].as_str().unwrap().contains("which this change adds"), "{x}");
     let y = change(&a, "after it", json!({ "y": { "content": "y\n" } })).await;
     enqueue(&a, &y, "normal").await;
     a.wait_change(&id(&y), "landed").await;
+}
+
+/// roll CI: the base's answer lasts only for its batch. A culprit's batch finds the base passing
+/// a check; then the check starts failing on every tree (an image tag moved) and the next batch,
+/// on the same base, asks it again and has its failure excused: nobody innocent is ejected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_base_answer_doesnt_outlive_its_batch() {
+    let runner = Arc::new(QueueRunner::default());
+    let a = queued_app(app(None), json!({ "roll.toml": { "content": toml("") } }), runner.clone()).await;
+    let culprit = change(&a, "breaks ci", json!({ "bad-ci": { "content": "x\n" } })).await;
+    enqueue(&a, &culprit, "normal").await;
+    let culprit = a.wait_change(&id(&culprit), "open").await;
+    assert_eq!(culprit["queue"]["error"], "failed the queue's checks: ci", "{culprit}");
+    runner.all_bad.store(true, Ordering::SeqCst);
+    let x = change(&a, "innocent", json!({ "x": { "content": "x\n" } })).await;
+    enqueue(&a, &x, "normal").await;
+    a.wait_change(&id(&x), "landed").await;
+}
+
+/// roll CI: in an outage, a lone change whose only checks that can't run are ones it adds (here
+/// it renames `ci` to `lint`) isn't ejected for them: the base's own check can't run either, so
+/// it's roll's, and the queue stalls; once runs work, the change lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outage_ejects_nobody_for_a_check_it_adds() {
+    let runner = Arc::new(QueueRunner::default());
+    let a = queued_app(quick_retry(), json!({ "roll.toml": { "content": toml("") } }), runner.clone()).await;
+    runner.broken.store(true, Ordering::SeqCst);
+    let x = change(&a, "renames ci to lint", json!({ "roll.toml": { "content": "[checks.lint]\nimage = \"busybox\"\nrun = \"true\"\n" } })).await;
+    enqueue(&a, &x, "normal").await;
+    wait_queue(&a, "the queue to stall", |q| q["state"] == "stalled").await;
+    let c = a.ok("GET", &format!("/v1/code/changes/{}", id(&x)), None).await;
+    assert_eq!(c["state"], "queued", "nobody ejected for roll's outage: {c}");
+    runner.broken.store(false, Ordering::SeqCst);
+    a.wait_change(&id(&x), "landed").await;
+}
+
+/// roll CI: an outside report belongs to the change's revision it was made for. A node of the
+/// previous release revising the change clears only roll's own rows; a report it left behind is
+/// not read for the new revision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outside_report_of_an_older_revision_isnt_read() {
+    let a = queue_app("", Arc::new(QueueRunner::default())).await;
+    let x = change(&a, "x", json!({ "x": { "content": "x\n" } })).await;
+    let c = a.code.change_or_404(&id(&x)).unwrap();
+    a.code.report_check(&c, &json!({ "name": "lint", "status": "success" })).unwrap();
+    assert!(a.code.db.checks(&c.id).unwrap().iter().any(|k| k.name == "lint" && k.source == "external"));
+    // What an old node's revise does: the revision moves, `check_reports` isn't touched.
+    a.code.db.sql().execute("UPDATE changes SET revision = revision + 1 WHERE id = ?", [c.id.as_str()]).unwrap();
+    assert!(a.code.db.checks(&c.id).unwrap().iter().all(|k| k.name != "lint"), "a report of an older revision counts for nothing");
 }

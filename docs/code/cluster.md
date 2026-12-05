@@ -219,7 +219,11 @@ the node item, above).
   previous release still writes its runner results and outside reports to `checks`; nodes of the
   new release read both tables, preferring `check_reports`. An old node doesn't see outside reports
   that new nodes wrote to `check_reports`, so a change gated on one can wait until the next node
-  serving it is upgraded.
+  serving it is upgraded. New nodes read only reports of a change's current revision (an old
+  node revising a change clears only `checks`), and read a report an old node left in `checks`
+  without any decision of roll's. One thing new code can't close: until every node is upgraded,
+  the previous release's `POST …/checks` still accepts `source: "runner"`, so a caller reaching an
+  old node can write a result in roll's runner's place.
 
 ## A repo's work, on its owner
 

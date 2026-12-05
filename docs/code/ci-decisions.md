@@ -246,7 +246,7 @@ The rule lives in two functions in `model.rs`:
 | Decision | Reads | Enforced in |
 | --- | --- | --- |
 | A batch fails | every required check not `satisfied` | `TestResult::failed` |
-| A failure is excused by the batch's base | `ran` on the tip and on the base, asked only for checks the tip failed, and run there afresh (`Under::base_now`: no skip, reuse or tested tree, since a check can start failing everywhere when a mutable image tag moves; a recorded green base is asked too); a base where roll couldn't run the check, or whose run didn't finish, decides nothing and the batch is retried as roll's (never cached) | `Code::regressions` (`Judged::BaseCouldntRun`) |
+| A failure is excused by the batch's base | `ran` on the tip and on the base, asked only for checks the tip failed, and run there afresh (`Under::base_now`: no skip, reuse or tested tree, since a check can start failing everywhere when a mutable image tag moves; a recorded green base is asked too). An answer lasts only for its batch (its tip and its bisecting steps); a batch tried again later asks again. A base where roll couldn't run the check, or whose run didn't finish, decides nothing and the batch is retried as roll's | `Code::regressions` (`Judged::BaseCouldntRun`) |
 | The default branch is recorded green | a whole result, nothing failed and nothing excused, and every check passed on evidence about that tree: it ran, a pass on the same inputs, the tested-tree rule, or (post-merge) a skip since that check's own last pass on the default branch. A queue tip skipped by `paths` is green only when its base is the recorded green (a skip says only "like the base"); otherwise the batch lands and `last_green` stays | `Code::green` and `Code::land_members` (queue), `Service::after_main` (post-merge) |
 | A culprit is bisected from | the recorded green head, each step run afresh (`Under::base_now`) | `Code::find_culprit` |
 | A change may be queued | `satisfied` for what's required (a runner check first, an external one only without it) | `Code::base_blockers`, `Change::check` |
@@ -267,8 +267,9 @@ The rule lives in two functions in `model.rs`:
   in a batch, a change's owed check, a bisecting step or the post-merge run, ejects nobody, lands
   nothing and opens no broken-main item. The batch goes back in line, or the post-merge run waits,
   and roll tries again (`ci_retry`: 5 tries, 5 s apart and doubling; a wake-up doesn't cut a wait
-  short). The count belongs to the batch and the check: another set of changes (one was dequeued,
-  the batch was halved) or another check starts it at 1. Past the bound, a batch of more than one change is halved and the count starts again, so
+  short). The count belongs to the change at the front of the line and the check: changes queued
+  or dequeued behind it don't restart it, a new front or another check does (a halved batch
+  starts again at 1). The count only says when to compare; only fresh runs eject. Past the bound, a batch of more than one change is halved and the count starts again, so
   a failure the runner took for roll's but that really belongs to one change's tree ends up alone,
   and the changes before it land. A change alone past the bound is compared with the batch's base,
   the default branch's own tree and table: the same check runs there once, afresh (no skip,
@@ -277,11 +278,14 @@ The rule lives in two functions in `model.rs`:
     more, afresh too. Still unable to run there, the inability is the change's: the runner can't
     tell some of a change's own mistakes from roll's (a misspelled registry host fails DNS like an
     outage). Its check fails as "roll couldn't run <check> on this change, while it runs on
-    <branch>", the change is ejected with the runner's words, and the queue goes on. Running now,
-    the outage ended meanwhile: the change goes back in line and nobody is ejected.
-  - If the default branch doesn't declare the check (the change adds it), it can't be compared:
-    making it runnable is the change's to do (as `ci::blame` holds for `Spec`), and the change is
-    ejected saying "roll couldn't run <check>, a check this change adds".
+    <branch>", the change is ejected with the runner's words, and the queue goes on. Running now
+    (the outage ended meanwhile), or roll unable even to ask: the change goes back in line and
+    nobody is ejected.
+  - If every check that couldn't run is one the default branch doesn't declare (the change adds
+    or renames it), it can't be compared. While roll demonstrably runs checks (one of the base's
+    own runs there afresh, now), making them runnable is the change's to do (as `ci::blame` holds
+    for `Spec`), and the change is ejected saying "roll couldn't run <check>, which this change
+    adds". Otherwise it's an outage, and the queue stalls like any other.
   - If it can't run on the base either, it's roll's (or the default branch's own table): the queue
     is `stalled`, ejects nothing, and probes every 2 minutes until a run works.
 
