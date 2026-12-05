@@ -265,6 +265,7 @@ roll's, never a tenant's.
 | --- | --- |
 | `ROLL_STRIPE_SECRET_KEY`, `ROLL_STRIPE_WEBHOOK_SECRET` | both or neither; without them every billing route answers **503 `billing_off`** |
 | `ROLL_STRIPE_PRICE_PRO`, `_TEAM`, `_SCALE` | Stripe price ids; a plan without one can't be bought (409) |
+| `ROLL_STRIPE_API_URL` (default `https://api.stripe.com`) | Stripe's API; a local stand-in in development ([Local development](#local-development)) |
 | `ROLL_MACHINES_URL` (default `https://machines.roll.sh`), `ROLL_MACHINES_API_KEY` | machines' account API and usage feed |
 | `ROLL_BILLING_PLANS` | a JSON file of plans replacing the defaults |
 
@@ -323,6 +324,28 @@ The CLI is `roll billing` (`show`, `statement [PERIOD]`, `cap USD|default`, `pla
 `apps/dashboard/src/lib/billing-api.ts`. MCP has `workspace_get_org_billing` and
 `workspace_get_org_statement`; the cap, Checkout and the portal are a person's calls.
 
+### The dashboard
+
+`/app/orgs/<org>/billing` (an org's) and `/app/settings/billing` (the signed-in person's own),
+`components/billing/`; the org's settings and the owner page link there.
+
+- **Plan**: the plan, its price, included usage and main limits; a compare-plans table from
+  `GET /v1/billing/plans` (free, pro, team, scale, enterprise "talk to us"). An account without a
+  subscription buys a plan through Checkout; one with a subscription switches or cancels in the
+  portal.
+- **This month**: included usage used and left as a meter (the cap's room hatched, a tick where the
+  month is heading), the overage so far and the month's end at this rate, spend by product and by
+  resource (machines first), and the spend cap, with what happens at it: machines sleep, nothing is
+  deleted.
+- **Statements**: past months, each opening to its lines and totals as the API gives them (shown to
+  the cent, exact in the title), and a CSV of the same.
+- **States**: past due with what's left of its 7 days, held at the cap, and billing not set up (503
+  `billing_off`: "billing isn't set up on this server").
+- Members read the plan and this month; owners and admins (and a person for their own) also see
+  spend by resource and the statements, and change the plan and the cap. The API decides either way.
+- Home's month and the sidebar's month meter read the selected context's summary
+  (`lib/billing-summary.ts`), and fall back to the workspace's estimate where billing is off.
+
 ## Flows
 
 - **Upgrade**: an owner picks pro on `/app/orgs/acme/billing` → Checkout → Stripe sends
@@ -356,7 +379,43 @@ list prices to the nano-dollar, included usage then overage, a big VM's 10 minut
 by run, the spend cap suspending and resuming, quotas pushed on change and at boot, Checkout and the
 portal, the webhook refused unsigned and applied once, past due falling to free's limits after 7
 days, overage invoiced once and equal to the statement. The gate's auth matrix is
-`crates/rolld/tests/auth.rs` (`an_orgs_billing_is_read_by_its_members_and_run_by_its_admins`).
+`crates/rolld/tests/auth.rs` (`an_orgs_billing_is_read_by_its_members_and_run_by_its_admins`). The
+pages are `apps/dashboard/src/components/billing/billing-page.test.tsx`: a plan bought through
+Checkout, the cap editor for owners and admins only, and a statement's totals as the API gives them.
+
+## Local development
+
+Billing runs end to end on one computer with stand-ins for Stripe and machines and no keys:
+`scripts/billing-fakes.mjs` (Node, no dependencies) serves both. Its Checkout and portal are pages
+that send rolld the signed webhooks Stripe would (pay, switch plan, cancel, fail a payment, pay the
+invoice), and its machines feed is filled by `POST /fake/usage`. `GET /fake/state` on either port
+shows what it holds. Never put a real Stripe key here: the stand-in only takes `sk_test_…`.
+
+```sh
+node scripts/billing-fakes.mjs   # Stripe on :12111, machines on :12112
+
+ROLL_STRIPE_SECRET_KEY=sk_test_local ROLL_STRIPE_WEBHOOK_SECRET=whsec_local \
+ROLL_STRIPE_PRICE_PRO=price_pro ROLL_STRIPE_PRICE_TEAM=price_team ROLL_STRIPE_PRICE_SCALE=price_scale \
+ROLL_STRIPE_API_URL=http://127.0.0.1:12111 \
+ROLL_MACHINES_URL=http://127.0.0.1:12112 ROLL_MACHINES_API_KEY=mk_local \
+ROLL_MACHINES_IMAGE=ghcr.io/roll-sh/agent@sha256:0000000000000000000000000000000000000000000000000000000000000000 \
+ROLL_WEB_URL=http://localhost:3000 rolld …
+```
+
+(`ROLL_MACHINES_API_KEY` also makes machines the sandboxes' backend, which needs a digest-pinned
+`ROLL_MACHINES_IMAGE`; the stand-in doesn't run sandboxes.) The fakes' own settings are the same
+variables (`ROLL_STRIPE_WEBHOOK_SECRET`, `ROLL_MACHINES_API_KEY`, the price ids), plus `ROLL_URL`
+(rolld, default `http://127.0.0.1:7070`).
+
+Usage for an account goes in as machines' intervals; billing's next pass (every 30 seconds) prices
+it, and a past month with usage is settled an hour after it ends, its overage sent to the stand-in
+as an invoice item:
+
+```sh
+curl -s -X POST http://127.0.0.1:12112/fake/usage -H 'content-type: application/json' -d '{"intervals": [
+  {"account": "org_…", "machine": "mch_web", "tier": "shared", "vcpus": 2, "memory_mb": 4096,
+   "disk_gb": 8, "state": "running", "started_at": "2026-11-01T00:00:00Z", "ended_at": "2026-11-30T00:00:00Z"}]}'
+```
 
 ## Deferred
 
