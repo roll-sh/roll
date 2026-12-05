@@ -2,7 +2,9 @@ import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { secretsApi, type Deletion } from "@/lib/secrets-api";
 import { DESCRIPTION_MAX, PROJECT_NAME, type WorkspaceIcon, type WorkspaceProject } from "@/lib/workspace-api";
-import { workspace } from "@/lib/workspace-store";
+import { loadWorkspace, workspace } from "@/lib/workspace-store";
+import { managesOrg, orgsApi } from "@/lib/orgs-api";
+import { setScope, useOrgs, type Scope } from "@/lib/org-scope";
 import { Dialog } from "../agents/ui/dialog";
 import { ProjectApps } from "../apps/project-apps";
 import { IconEditor } from "./project-icon";
@@ -133,6 +135,8 @@ function Form({ project, onDone }: { project: WorkspaceProject; onDone: () => vo
         </div>
       </form>
 
+      <MoveToOrg project={project} />
+
       <div className="rounded-xl border border-danger/30 p-3">
         <div className="text-[12.5px] font-medium">Delete this project</div>
         <p className="mt-0.5 text-[11.5px] text-subtle">Its databases, buckets, streams and repositories stay. {secretsGoing(deletion)}</p>
@@ -147,6 +151,58 @@ function Form({ project, onDone }: { project: WorkspaceProject; onDone: () => vo
           </button>
         </div>
       </div>
+    </div>
+  );
+}
+
+/**
+ * Moving a project into an org the person owns or administers (docs/orgs.md): its members and
+ * homes stay, the namespace changes, and the org's members get its base role. Only out of a
+ * person's namespace (moving one out of an org isn't built), and only when there's an org to take it.
+ */
+function MoveToOrg({ project }: { project: WorkspaceProject }) {
+  const orgs = useOrgs();
+  const into = orgs.orgs.filter((o) => managesOrg(o.role) && o.id !== project.owner);
+  const [to, setTo] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (project.owner?.startsWith("org_") || !into.length) return null;
+  const target = into.find((o) => o.id === to) ?? into[0];
+  return (
+    <div className="rounded-xl border border-line-2 p-3">
+      <div className="text-[12.5px] font-medium">Move to an organisation</div>
+      <p className="mt-0.5 text-[11.5px] text-subtle">
+        Its members and canvas stay; {target.name}&apos;s members get its base role ({target.base_project_role}) here.
+      </p>
+      <div className="mt-2.5 flex gap-2">
+        <select value={target.id} onChange={(e) => setTo(e.target.value)} aria-label="Organisation" className={`${field} h-8 flex-1 text-[12.5px]`}>
+          {into.map((o) => (
+            <option key={o.id} value={o.id}>
+              {o.display_name || o.name}
+            </option>
+          ))}
+        </select>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true);
+            setError(null);
+            try {
+              await orgsApi.transferProject(project.id, target.id);
+              await loadWorkspace();
+              setScope(target.id as Scope);
+            } catch (e) {
+              setError(e instanceof Error ? e.message : String(e));
+            }
+            setBusy(false);
+          }}
+          className="h-8 rounded-lg border border-line-2 px-3 text-[12px] transition-colors hover:border-line-3 disabled:opacity-40"
+        >
+          {busy ? "Moving…" : "Move"}
+        </button>
+      </div>
+      {error && <p className="mt-2 text-[11.5px] text-danger">{error}</p>}
     </div>
   );
 }

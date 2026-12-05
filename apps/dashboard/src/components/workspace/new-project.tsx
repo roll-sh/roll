@@ -6,6 +6,9 @@ import { addRepo, needsOwner, pickKey, pickName, type RepoPick } from "@/lib/pro
 import { DESCRIPTION_MAX, PROJECT_NAME, type ResourceKind, type WorkspaceIcon, type WorkspaceProject } from "@/lib/workspace-api";
 import { CREATABLE, freeSpot, KIND_BLURB, KIND_LABEL, suggestName } from "@/lib/workspace-resources";
 import { useWorkspace, workspace } from "@/lib/workspace-store";
+import { useSession } from "@/lib/accounts-session";
+import { managesOrg } from "@/lib/orgs-api";
+import { projectInScope, useOrgs, type Scope } from "@/lib/org-scope";
 import { Dialog } from "../agents/ui/dialog";
 import { KindTile } from "./kind";
 import { RESUME, resumed, resuming, setNewProjectOpen, useNewProjectOpen } from "./new-project-open";
@@ -63,6 +66,19 @@ function Form({ onDone }: { onDone: () => void }) {
   const [picks, setPicks] = useState<RepoPick[]>([]);
   const [picking, setPicking] = useState(resumed);
   const at = useRepoOwner();
+  // Whose it is: the person's own namespace or an org they own or administer (docs/orgs.md),
+  // starting from the app's context.
+  const orgs = useOrgs();
+  const session = useSession();
+  const mine = orgs.orgs.filter((o) => managesOrg(o.role));
+  const [space, setSpace] = useState<Scope>(() => (mine.some((o) => o.id === orgs.scope) ? orgs.scope : "personal"));
+  const spaceOrg = mine.find((o) => o.id === space) ?? null;
+  const pickSpace = (s: Scope) => {
+    setSpace(s);
+    // New repositories go under the same owner, when the person may make them there.
+    const name = mine.find((o) => o.id === s)?.name ?? (session.status === "signed_in" ? session.user.handle : "");
+    if (name && at.owners?.some((o) => o.name === name)) at.setOwner(name);
+  };
   // The project, once it's made: a repository that failed after it is tried again, not the project.
   const [made, setMade] = useState<WorkspaceProject | null>(null);
   const [busy, setBusy] = useState(false);
@@ -71,7 +87,7 @@ function Form({ onDone }: { onDone: () => void }) {
   const offered = CREATABLE.filter((k) => ws.kinds.has(k));
   const clean = name.replace(/-+$/, "");
   const valid = PROJECT_NAME.test(clean);
-  const taken = !made && ws.projects.some((p) => p.name === clean);
+  const taken = !made && ws.projects.some((p) => p.name === clean && projectInScope(p, space));
   const making = picks.some(needsOwner);
   const ready = valid && !taken && !busy && (!making || at.ready);
 
@@ -80,7 +96,7 @@ function Form({ onDone }: { onDone: () => void }) {
     setBusy(true);
     setError(null);
     try {
-      const p = made ?? (await workspace.createProject(clean, { description: description.trim() || undefined, icon }));
+      const p = made ?? (await workspace.createProject(clean, { description: description.trim() || undefined, icon, org: spaceOrg?.id }));
       setMade(p);
       const owner = making ? await at.ensure() : "";
       const spots: { x: number; y: number }[] = [];
@@ -122,9 +138,32 @@ function Form({ onDone }: { onDone: () => void }) {
           className="h-9 w-full rounded-lg border border-line-2 bg-canvas px-3 font-mono text-[13px] outline-none transition-colors focus:border-accent/60"
         />
         <span className={`mt-1 block text-[11px] ${taken ? "text-danger" : "text-subtle"}`}>
-          {taken ? `You have a project named ${clean}.` : "Lowercase letters, digits and dashes."}
+          {taken ? `${spaceOrg ? spaceOrg.name : "You"} ${spaceOrg ? "has" : "have"} a project named ${clean}.` : "Lowercase letters, digits and dashes."}
         </span>
       </label>
+
+      {mine.length > 0 && (
+        <label className="block">
+          <span className="mb-1.5 block text-[11.5px] font-medium text-subtle">Owner</span>
+          <select
+            value={space}
+            disabled={!!made}
+            onChange={(e) => pickSpace(e.target.value as Scope)}
+            aria-label="Project owner"
+            className="h-9 w-full rounded-lg border border-line-2 bg-canvas px-2.5 text-[13px] outline-none transition-colors focus:border-accent/60"
+          >
+            <option value="personal">{session.status === "signed_in" ? `${session.user.handle} (you)` : "You"}</option>
+            {mine.map((o) => (
+              <option key={o.id} value={o.id}>
+                {o.display_name || o.name} · organisation
+              </option>
+            ))}
+          </select>
+          <span className="mt-1 block text-[11px] text-subtle">
+            {spaceOrg ? `${spaceOrg.name}'s members get its base role (${spaceOrg.base_project_role}) here.` : "Only you and the people you invite."}
+          </span>
+        </label>
+      )}
 
       <label className="block">
         <span className="mb-1.5 block text-[11.5px] font-medium text-subtle">Description</span>

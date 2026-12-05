@@ -5,6 +5,9 @@ import { codeApi, validOwnerName, validRepoName, type GithubRepo, type HostConne
 import { connectionName, HOST_ORDER, HOSTS, hostName, remoteHost } from "@/lib/hosts";
 import { pickKey, type RepoPick } from "@/lib/project-repos";
 import { resourceKey } from "@/lib/workspace-resources";
+import { managesOrg, orgsApi, type Org } from "@/lib/orgs-api";
+import { addOrg, orgsState, scopedOrg } from "@/lib/org-scope";
+import { isAdmin } from "@/lib/queue";
 import { useWorkspace } from "@/lib/workspace-store";
 import { shownOwner } from "../agents/use-connection";
 import { GitHubMark } from "../code/shared";
@@ -472,10 +475,16 @@ export function useRepoOwner() {
   const [typed, setTyped] = useState("");
   useEffect(() => {
     let live = true;
-    Promise.all([codeApi.owners().catch(() => [] as Owner[]), shownOwner()]).then(([list, shown]) => {
+    Promise.all([codeApi.owners().catch(() => [] as Owner[]), shownOwner(), codeApi.info().catch(() => null), orgsApi.list().catch(() => [] as Org[])]).then(([all, shown, info, orgs]) => {
       if (!live) return;
+      // Someone makes repositories under their own name and the orgs they own or administer
+      // (docs/orgs.md); an admin under anyone.
+      const managed = new Set(orgs.filter((o) => managesOrg(o.role)).map((o) => o.name));
+      const list = isAdmin(info) ? all : all.filter((o) => o.name === shown || managed.has(o.name));
       setOwners(list);
-      setOwner((list.find((o) => o.name === shown) ?? list.find((o) => o.kind === "user") ?? list[0])?.name ?? "");
+      const scoped = scopedOrg(orgsState());
+      const want = scoped && managed.has(scoped.name) ? scoped.name : shown;
+      setOwner((list.find((o) => o.name === want) ?? list.find((o) => o.kind === "user") ?? list[0])?.name ?? "");
     });
     return () => {
       live = false;
@@ -503,7 +512,14 @@ export function useRepoOwner() {
     /** The owner to make repositories under, making the typed one first. */
     async ensure(): Promise<string> {
       if (!fresh) return owner;
-      const made = await codeApi.createOwner(typed, first ? "user" : "org");
+      let made: Owner;
+      if (first) made = await codeApi.createOwner(typed, "user");
+      else {
+        // A new org is a real one (docs/orgs.md): its members, its owner (them), its code owner.
+        const org = await orgsApi.create(typed);
+        addOrg(org);
+        made = { ...(await codeApi.owner(org.name)), kind: "org" };
+      }
       setOwners((l) => [...(l ?? []), made]);
       setOwner(made.name);
       setOrg(false);
