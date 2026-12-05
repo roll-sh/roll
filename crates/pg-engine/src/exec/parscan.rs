@@ -2120,6 +2120,9 @@ pub struct IndexChunk {
     /// The columns the reader reads (`FillRows::read_cols`): rows fetched by key are made of
     /// those alone.
     mask: Option<Arc<[bool]>>,
+    /// An index-only scan of a modelled heap's index: each entry taken as PostgreSQL's
+    /// index-only scan takes it (`sizing::IosVis`: a page not all-visible is a heap fetch).
+    pub vis: Option<super::sizing::IosVis>,
 }
 
 /// Where a chunk's entries come from.
@@ -2133,6 +2136,45 @@ enum Entries {
 /// Index entries a chunk's rows are fetched for at a time.
 const FETCH: usize = 256;
 
+/// A test's pause of a modelled heap's index-only scan read in parallel (`IndexChunk::vis`):
+/// its chunks wait before their first entries until released, to have another session write
+/// after the scan's snapshot and before it reaches any page (`pause_index_only`).
+static IOS_PAUSE_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static IOS_PAUSE: std::sync::Mutex<(Option<std::sync::mpsc::Sender<()>>, bool)> = std::sync::Mutex::new((None, false));
+static IOS_RESUME: std::sync::Condvar = std::sync::Condvar::new();
+
+/// For tests: the next modelled heap's index-only scan read in parallel stops before its
+/// chunks read anything; a message on the channel says it has, `resume_index_only` lets it
+/// go on.
+#[doc(hidden)]
+pub fn pause_index_only() -> std::sync::mpsc::Receiver<()> {
+    let (reached, rx) = std::sync::mpsc::channel();
+    *IOS_PAUSE.lock().unwrap_or_else(|e| e.into_inner()) = (Some(reached), false);
+    IOS_PAUSE_ARMED.store(true, std::sync::atomic::Ordering::Release);
+    rx
+}
+
+#[doc(hidden)]
+pub fn resume_index_only() {
+    let mut g = IOS_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
+    g.1 = true;
+    IOS_PAUSE_ARMED.store(false, std::sync::atomic::Ordering::Release);
+    IOS_RESUME.notify_all();
+}
+
+/// `pause_index_only`'s point, before a chunk's first entries.
+#[cold]
+#[inline(never)]
+fn ios_pause() {
+    let mut g = IOS_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(reached) = g.0.take() {
+        let _ = reached.send(());
+    }
+    while !g.1 {
+        g = IOS_RESUME.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 impl IndexChunk {
     pub fn new(entries: TxnScan, fetch: Option<(Arc<crate::storage::Store>, u64)>) -> IndexChunk {
         IndexChunk::with(Entries::Scan(Box::new(entries)), fetch)
@@ -2144,7 +2186,7 @@ impl IndexChunk {
     }
 
     fn with(entries: Entries, fetch: Option<(Arc<crate::storage::Store>, u64)>) -> IndexChunk {
-        IndexChunk { entries, fetch, err: None, done: false, ents: RowBatch::default(), rows: RowBatch::default(), lz: LazyRows::default(), mask: None }
+        IndexChunk { entries, fetch, err: None, done: false, ents: RowBatch::default(), rows: RowBatch::default(), lz: LazyRows::default(), mask: None, vis: None }
     }
 
     /// The rows of the next `FETCH` entries into `b`, in the entries' order.
@@ -2156,11 +2198,14 @@ impl IndexChunk {
     /// into `b` unmade, noted in `lazy`.
     #[inline(always)]
     fn fetch_in<const L: bool>(&mut self, b: &mut RowBatch, mut lazy: Option<&mut LazyRows>) -> Result<()> {
-        let IndexChunk { entries, fetch, err, done, ents, rows, lz, mask } = self;
+        let IndexChunk { entries, fetch, err, done, ents, rows, lz, mask, vis } = self;
         ents.clear();
         // (Each entry's data key, in the entries' order.)
         let ds: Vec<&[u8]> = match entries {
             Entries::Scan(scan) => {
+                if vis.is_some() && IOS_PAUSE_ARMED.load(std::sync::atomic::Ordering::Relaxed) {
+                    ios_pause();
+                }
                 while ents.len() < FETCH {
                     let n = ents.len();
                     if let Err(e) = scan.fill_batch(ents, FETCH - n) {
@@ -2185,6 +2230,9 @@ impl IndexChunk {
         };
         match &*fetch {
             None => {
+                if let Some(vis) = vis {
+                    vis.entries(&ds);
+                }
                 // (Rows an index-only scan makes from its entries, as `index_row` counts.)
                 super::scan::ROWS_FROM_INDEX_ENTRIES.fetch_add(ents.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 for i in 0..ents.len() {

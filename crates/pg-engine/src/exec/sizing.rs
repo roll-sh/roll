@@ -3960,6 +3960,51 @@ impl Fetcher {
         }
     }
 
+    /// An index-only scan's entries whose rows are `keys` (data keys, in the entries' order),
+    /// taken as PostgreSQL's index-only scan takes each: an entry on a page the visibility map
+    /// marks all-visible is read from the index alone; one on a page that isn't is a heap
+    /// fetch, its page reached as `fetched` reaches it (pruned as heap_page_prune_opt prunes
+    /// it). The page is that of the version the scan's snapshot sees (`seen`: what an entry it
+    /// returns points into), its bit read as the entries are taken (nothing between them
+    /// writes: the model's lock is held for them). Returns the fetches. (A heap no longer
+    /// modelled: every entry a fetch, as the row-at-a-time scan counts them.)
+    pub fn index_only(&mut self, keys: &[&[u8]], seen: &dyn Fn(u64) -> bool) -> u64 {
+        if self.visible.as_ref().is_some_and(heapsim::VisWatch::holds) {
+            return 0;
+        }
+        self.visible = None;
+        let (mut last, mut reclaimed, mut n) = (self.last, 0, 0);
+        {
+            let v = self.vis();
+            // (Waited for: a worker's prunes aren't left to another's reads of the model, as
+            // `fetch` leaves them, which would leave pages unpruned the serial scan prunes.)
+            let mut rf = self.db.relfiles.of(self.table).write();
+            let Some(heap) = rf.heaps.get_mut(&self.table) else {
+                return keys.len() as u64;
+            };
+            if heap.all_visible_pages() >= heap.nblocks() {
+                return 0;
+            }
+            for k in keys {
+                // (Where the snapshot's version is on another page than the newest, the link
+                // back to it is kept only while the newest's transaction may still abort
+                // (`far_prev`); past that, the newest's page, which its update made not
+                // all-visible too.)
+                let Some((blk, _)) = heap.locate_seen(k, &v, seen).or_else(|| heap.locate(k, &v)) else { continue };
+                if heap.page_all_visible(blk) {
+                    continue;
+                }
+                n += 1;
+                if last != Some(blk) && heap.prune_wanted(blk, &v) {
+                    reclaimed += heap.prune_opt(blk, &v);
+                }
+                last = Some(blk);
+            }
+        }
+        (self.last, self.reclaimed) = (last, self.reclaimed + reclaimed);
+        n
+    }
+
     /// `fetched` for rows handed out together, in row order (nothing between them writes).
     pub fn fetched_run<'k>(&mut self, keys: impl Iterator<Item = &'k [u8]>) {
         for k in keys {
@@ -3994,6 +4039,53 @@ impl Fetcher {
             self.reclaimed += heap.prune_opt(blk, &v);
         }
         Some(blk)
+    }
+}
+
+/// A modelled heap's index-only scan read in parallel (`scan::start_parallel_index`): each
+/// chunk's entries taken as PostgreSQL's index-only scan takes them (`Fetcher::index_only`),
+/// the chunk's fetches and the dead tuples their prunes reclaimed added up in `counts` for the
+/// scan's statistics, which counts them at its end.
+pub struct IosVis {
+    fetcher: Fetcher,
+    counts: Arc<IosCounts>,
+    /// The model's snapshot as the scan began, and its transaction's id: what its entries'
+    /// versions are.
+    snap: Arc<(crate::types::snapshot::Snapshot, Option<u64>)>,
+}
+
+/// What a scan's `IosVis`es fetched and reclaimed.
+#[derive(Debug, Default)]
+pub struct IosCounts {
+    pub fetched: std::sync::atomic::AtomicU64,
+    pub reclaimed: std::sync::atomic::AtomicU64,
+}
+
+impl IosVis {
+    /// None when the table's heap isn't modelled. `snap`: `IosVis::snapshot`.
+    pub fn new(table: u32, counts: Arc<IosCounts>, snap: Arc<(crate::types::snapshot::Snapshot, Option<u64>)>, ctx: &ExecCtx) -> Option<IosVis> {
+        Some(IosVis { fetcher: Fetcher::new(table, ctx)?, counts, snap })
+    }
+
+    /// The model's snapshot of the scan's transaction, taken as it begins (the transactions
+    /// that committed before it are those whose rows its entries are).
+    pub fn snapshot(ctx: &ExecCtx) -> Arc<(crate::types::snapshot::Snapshot, Option<u64>)> {
+        let own = ctx.txn.borrow().xid_if_assigned();
+        Arc::new((ctx.sess.db.xids().snapshot(own), own))
+    }
+
+    /// The entries whose rows are `keys` taken (`Fetcher::index_only`).
+    pub fn entries(&mut self, keys: &[&[u8]]) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (snap, own) = &*self.snap;
+        let n = self.fetcher.index_only(keys, &|x| snap.visible(x) || Some(x) == *own);
+        if n > 0 {
+            self.counts.fetched.fetch_add(n, Relaxed);
+        }
+        let r = self.fetcher.take_reclaimed();
+        if r > 0 {
+            self.counts.reclaimed.fetch_add(r, Relaxed);
+        }
     }
 }
 
