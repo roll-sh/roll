@@ -2171,11 +2171,14 @@ async fn a_project_admin_adds_a_service_upstream_in_their_session_or_by_their_ow
     let listed = json!([{ "id": service, "name": "tracker" }]);
     let (s, out, _) = d.person("usr_ada", Method::GET, &path, None).await;
     assert_eq!((s, &out), (StatusCode::OK, &listed));
-    let own_token = |user: &'static str| async move {
-        let rules = json!([{ "product": "mcp", "resources": "*", "actions": { "read": "allow", "admin": "allow" } }]);
-        let (s, made, _) = d.person(user, Method::POST, "/v1/access/tokens", Some(json!({ "name": format!("{user}'s cli"), "rules": rules }))).await;
-        assert_eq!(s, StatusCode::CREATED, "{made}");
-        made["token"].as_str().unwrap().to_string()
+    let own_token = |user: &'static str| {
+        let d = &d;
+        async move {
+            let rules = json!([{ "product": "mcp", "resources": "*", "actions": { "read": "allow", "admin": "allow" } }]);
+            let (s, made, _) = d.person(user, Method::POST, "/v1/access/tokens", Some(json!({ "name": format!("{user}'s cli"), "rules": rules }))).await;
+            assert_eq!(s, StatusCode::CREATED, "{made}");
+            made["token"].as_str().unwrap().to_string()
+        }
     };
     let ada = own_token("usr_ada").await;
     assert_eq!(d.http(&ada, Method::GET, &path, None).await, (StatusCode::OK, listed));
