@@ -572,6 +572,13 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   asks "Replace and move" now, tested. A folder whose keys are all in folders below said
   "Staging has no secrets yet" beside a tab saying 4; it names the folders. On a phone a change
   request hid a set value's dots, so "after" read nearly empty beside "now not set".
+- With roll's API down (vite with no rolld behind it, every main page after 15 s): four wordings
+  ("Can't reach roll's API… check the network", "Can't reach rolld… Is it running?", "rolld isn't
+  running… cargo run -p rolld", "roll queues isn't reachable…"), and the developer's `cargo run`
+  shown to everyone, roll.sh included. One `Offline` now: "Can't reach roll", the API's address,
+  Try again; how to start rolld (and queues', streams' and tasks' notes) only in a development
+  build. The errors thrown say the same. `conventions.test.ts`'s cut-`<code>` check timed out at
+  load 80 parsing every file; it parses only files with a cut `<code>` now.
 - The sweep and axe at 09:00 (after secrets' #1915 and apps' review-16 batch), the sweep now also
   catching text an `overflow: hidden` box cuts with no ellipsis (#1930): search's usage table cut
   its last two columns on a phone (it scrolls now), `Stats` broke an address inside its port (an
