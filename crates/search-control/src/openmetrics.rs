@@ -137,7 +137,7 @@ pub fn render(s: &Scrape) -> String {
 fn histogram(o: &mut String, labels: &str, k: &KindStats, since: i64) {
     let name = "roll_search_request_duration_seconds";
     for b in BOUNDS_S {
-        let _ = writeln!(o, "{name}_bucket{{{labels},le=\"{b:?}\"}} {}", k.latency.count_le((b * 1e6) as u64));
+        let _ = writeln!(o, "{name}_bucket{{{labels},le=\"{b:?}\"}} {}", k.latency.count_le((b * 1e6).round() as u64));
     }
     let _ = writeln!(o, "{name}_bucket{{{labels},le=\"+Inf\"}} {}", k.latency.count());
     let _ = writeln!(o, "{name}_created{{{labels}}} {since}");
