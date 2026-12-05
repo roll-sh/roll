@@ -369,6 +369,8 @@ fn keyring(args: &crate::Args, home: &Path, shared: bool) -> (Result<Keyring, St
 }
 
 /// Refuse to start with two wrappers' settings: the deployment key comes from one at a time.
+pub use syncs::check_fake;
+
 pub fn check_wrappers() -> anyhow::Result<()> {
     roll_secrets_wrap::Chosen::from_env(|k| std::env::var(k).ok()).map(drop).map_err(anyhow::Error::msg)
 }

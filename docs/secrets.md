@@ -1687,6 +1687,9 @@ the folder again, asking or sharing again, adding the gateway again, or making a
 as `operator` too, and one an admin's session took before leases were the person's ends at its
 expiry (revoke it to end it sooner). `key` is its id, an identity's, share's, gateway's or
 binding's environment and folder empty),
+`syncs_faked` (serious: the server sends every sync to a local fake, `ROLL_SECRETS_SYNC_FAKE`,
+so nothing reaches the real platforms; `environment`, `path` and `key` empty, the detail names the
+fake; see "A local fake for every platform"),
 `stored_cloud_key` (a recommendation: a sync that signs in to AWS, Google or Azure with a key
 stored in roll where it could sign in without one; `key` is the sync's id, the detail says what to
 use instead; see "Syncing without a cloud key"),
@@ -6985,6 +6988,24 @@ a literal private host refused, no redirects, 15 s timeout, at most 64 KiB of th
 ignored). Any 2xx is success. `ROLL_CODE_WEBHOOK_ALLOW_PRIVATE` (local development only) allows
 `http` and private addresses.
 
+#### A local fake for every platform
+
+`ROLL_SECRETS_SYNC_FAKE=http://127.0.0.1:<port>` (local development only, like
+`ROLL_CODE_WEBHOOK_ALLOW_PRIVATE`) sends every sync to one fake on this machine, so the dashboard's
+Syncs tab (create, run, delete) can be driven with nothing leaving it.
+- Every sync target's outside host (GitHub's API, Vercel, Cloudflare, AWS (ACM, SSM, Secrets
+  Manager), Azure's login and Key Vault, Google, the rest, and a `webhook` or `notify` URL) is
+  replaced by the fake's scheme, host and port. The provider's path and query stay as they are, and
+  `x-roll-sync-host` names the host the request was for (not on GitHub's calls, which take the fake
+  as roll's GitHub App's API base), so one fake can answer them all. Nothing else roll calls
+  (audit sinks, OIDC issuers, links' products) changes.
+- Only a loopback URL with a port is taken: `http(s)://127.0.0.1:<port>`, `[::1]:<port>` or
+  `localhost:<port>` (read as `127.0.0.1`), with nothing after the port. Anything else stops rolld
+  at startup with an error saying so, so it can never point a real deployment's syncs at another
+  machine.
+- Never silent: rolld logs a warning at startup, and every project's Health has a serious
+  `syncs_faked` finding while it's set.
+
 Each sync of these kinds has a **signing secret** (`whsec_…`), made when the sync is created, shown
 once in the answer, and stored sealed with the project's data key. Every request carries:
 
@@ -7826,13 +7847,40 @@ operations (`POST …/requests`; one can be opened where `approvals` is 0 too, a
 approval). A request:
 
 - holds its operations with values encrypted, and shows a diff without values; an approver who may
-  reveal them sees each value now beside the one proposed (`…/requests/{id}/values`, audited);
+  reveal them sees each value now beside the one proposed (`…/requests/{id}/values`, audited). A
+  move's item names its source (`moved_from`) and the key's version there (`from_version`), and
+  shows the value that moves as `proposed` to a reviewer who may reveal the key where it is now
+  (audited with the rest); without that, the key and its versions only;
 - needs `approvals` approvals from approvers other than its author (an empty approver list means any
-  principal with `admin`);
+  principal with `admin`). An approver named by role, `role:admin`, is anyone with that role **or a
+  higher one** (an owner is above an admin, so `role:admin` counts owners; `role:owner` is owners
+  alone);
+- **mails each person who may approve it** when it opens, and again when it's reopened after a
+  reject: the people named, those with a named role or higher, or (no approvers named) the
+  project's admins and owners; never its author, at most 20, once per request and person each time,
+  queued in the request's own transaction and sent by the notifications worker through the
+  person's own account address (as an elevation mails its approvers). The mail names the keys, the
+  environment, the folder and the request's message, with a link to it, never a value. No
+  preference turns it off (none exists); tokens and identities aren't mailed. A request shows
+  `waiting_on_you` to a caller who may approve a gate that still needs approvals and hasn't
+  approved it yet (the dashboard's list marks it "waiting on you");
+- **an approval counts for `approval_ttl_days`** (the environment's protection's, or a folder
+  policy's: 1–30, 7 by default): an older one stops counting, in the request's view and when it's
+  applied (409 `approval_required` then: ask again). Each gate shows its `approval_ttl_days`, and
+  the request page marks an approval past it as expired;
+- **a reject is a review like any other**: the request is `rejected` while any current review
+  rejects it, but a reviewer may still change theirs (an approve replaces their reject, and the
+  request follows), and its author (or an admin) may ask again with `POST …/requests/{id}/reopen`
+  (`roll secrets requests reopen ID`): the rejects are dropped, the approvals stand, the request is
+  `open` (or `approved` when those still meet its gates) and its approvers are mailed again.
+  Withdrawing it is still `…/close`;
 - applies as one change when approved (`…/apply`), and only if no key it touches changed since it
   was opened (otherwise it is `stale` and must be refreshed);
 - can be applied without approvals by a caller with `admin` passing `{"bypass": true, "reason":
-  "…"}` (`roll secrets requests apply ID --bypass --reason …`). The reason is required (a 400
+  "…"}` (`roll secrets requests apply ID --bypass --reason …`). With a **`bypass` list** on the
+  environment's protection (`{"bypass": ["usr_…", "group:<id>", "role:owner"]}`, at most 50; a role
+  is that role or higher), only those on it may, as they are now; without one, the environment's
+  standing admins, as before. An empty list lets nobody bypass. The reason is required (a 400
   without one; at most 500 characters) and the audit log's `approval.bypass` row carries it
   ("applied req_… without approval: <reason>"); a rollback's `bypass` takes one the same way. The
   dashboard asks for it in a confirm step, never on a plain click;
@@ -8382,9 +8430,9 @@ isn't in the workspace is 404.
 | `DELETE /environments/{env}?confirm=` | | 204 for an ephemeral one; 200 `{environment, deleted_at, purge_at}` for a standard one, kept for the window; 202 `{request}` when its policy asks for approvals (409 `confirm_required`, naming what breaks, until `confirm` repeats the slug of a protected or referenced one) |
 | `GET /environments/{env}/deletion` | | `{environment, secrets, window_days, confirm, needs_request, approvals, breaks: {project?, environment, path, key?, via: "reference" \| "import" \| "service" \| "sandbox" \| "sync" \| "identity" \| "token", name?, id?}[]}` (`delete`; `name`: the service, sandbox, identity or token's, or a sync's `kind target`; an identity's or token's `name` and `id` only for a project admin) |
 | `POST /environments/{env}/recover` | | `{project, environment, recovered_at, rotated, rotation_failed: string[]}`: a deleted environment back within its window (`admin`; audited as `environment.recover`) |
-| `PUT /environments/{env}/policy` | `{protected, approvals?, approvers?, notify_url?}` | `Environment` |
+| `PUT /environments/{env}/policy` | `{protected, approvals?, approvers?, notify_url?, approval_ttl_days?, bypass?}` | `Environment` (`approval_ttl_days` 1–30; `bypass` people, `group:<id>` or `role:X`, at most 50. Both kept when absent, as `notify_url` is; `null` resets them: 7 days, the standing admins) |
 | `GET /environments/{env}/folder-policies` | | `FolderPolicy[]` |
-| `PUT /environments/{env}/folder-policies?path=` | `{approvals?, approvers?}` | `FolderPolicy` (`admin`) |
+| `PUT /environments/{env}/folder-policies?path=` | `{approvals?, approvers?, approval_ttl_days?}` | `FolderPolicy` (`admin`; `approval_ttl_days` 1–30, kept when absent, 7 for a new policy) |
 | `DELETE /environments/{env}/folder-policies?path=` | | 204; 404 when the folder has none (`admin`) |
 | `GET /environments/{env}/folders?path=` | | `{path, folders: Folder[]}` |
 | `POST /environments/{env}/folders` | `{path}` | 201 `Folder` |
@@ -8438,6 +8486,7 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/requests/{id}/review` | `{verdict: "approve"\|"reject", comment?}` | `Request` |
 | `POST /environments/{env}/requests/{id}/apply` | `{bypass?, reason?}` (`reason` required with `bypass`, audited) | `Request` |
 | `POST /environments/{env}/requests/{id}/close` | | `Request` |
+| `POST /environments/{env}/requests/{id}/reopen` | | `Request` (its author or an admin; 409 unless it's `rejected`: the rejects dropped, `open` or `approved`, its approvers mailed again) |
 | `GET /links` | | `LinkTarget[]` |
 | `GET /leases` | | `Lease[]` |
 | `DELETE /leases/{id}` | | 204 (whoever may delete there, or the caller it was issued to while it may still reveal there; 403 for another's) |
@@ -8629,6 +8678,7 @@ type Environment = {
   id: string; slug: string; name: string; position: number; kind: "standard" | "ephemeral";
   base: string | null; labels: Record<string, string>; expires_at: number | null;
   protected: boolean; approvals: number; approvers: string[]; created_at: number; secrets: number;
+  approval_ttl_days: number; bypass?: string[]; // how long an approval counts (days); who alone may apply without approval (absent: its standing admins)
   max_age_days: number | null; notify: string | null; trusted: boolean; // trusted: an ephemeral one that may read a protected base
   branches?: Branch[]; // an ephemeral one's branched resources (absent: none)
 };
@@ -8711,9 +8761,9 @@ type Cell = { fp: string; version: number; updated_at: number; link: Link | null
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to" | "hidden"; from: number | null; to: number | null }[] };
 type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number }[]; approvals: number; approvals_needed: number; applied_seq: number | null };
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to"; from: number | null; to: number | null }[] };
-type Request = { id: string; environment: string; path: string; message: string; by: string /* usr_… for an admin's session, token:… */; author: string /* the person it counts as on approvals */; yours: boolean /* the caller opened it: no Approve */; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[]; person?: string /* the person behind by: a session and their own tokens are one approver */ }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
+type Request = { id: string; environment: string; path: string; message: string; by: string /* usr_… for an admin's session, token:… */; author: string /* the person it counts as on approvals */; yours: boolean /* the caller opened it: no Approve */; waiting_on_you: boolean /* a gate the caller may approve still needs approvals, and they haven't */; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[]; person?: string /* the person behind by: a session and their own tokens are one approver */ }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approval_ttl_days: number; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
 type PromotePlan = { from: string; to: string; path: string; request: boolean /* it would open a change request */; rows: (Item & { per_environment?: string /* why it probably differs by design: left unticked */ })[] }; // POST …/promote with dry_run
-type FolderPolicy = { path: string; approvals: number; approvers: string[]; created_at: number; created_by: string };
+type FolderPolicy = { path: string; approvals: number; approvers: string[]; approval_ttl_days: number; created_at: number; created_by: string };
 type LinkTarget = { kind: string; ref: string; name: string; fields: { field: string; label: string; modes: Link["mode"][]; secret: boolean; suggest: string; credential?: string }[] };
 type Lease = { id: string; environment: string; path: string; key: string; kind: "dynamic" | "retired"; link: Link | null; consumer: string; issued_at: number; expires_at: number; revoked_at: number | null };
 type Hosts = { hosts: string[]; header?: string; query?: string; untrusted?: boolean }; // untrusted: a sensitive key's placeholder also for readers that couldn't read it; header: "Authorization: Bearer {}"; query: a parameter name; not both. Secret has hosts? when bound

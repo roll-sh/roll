@@ -85,6 +85,9 @@ pub struct Request {
     pub author: String,
     /// The caller opened it, so their approval wouldn't count: a client offers them no Approve.
     pub yours: bool,
+    /// It waits on the caller: it's open (or rejected, so a review may still change it), a gate
+    /// they may approve for still needs approvals, and they haven't approved it.
+    pub waiting_on_you: bool,
     pub at: i64,
     pub state: String,
     pub items: Vec<ItemDiff>,
@@ -135,6 +138,62 @@ pub(crate) const DELETE_ENVIRONMENT: &str = "delete_environment";
 /// approvals, "When a value leaks"), applied through the rotate path with no grace.
 pub(crate) const ROTATE: &str = "rotate";
 
+/// Who is mailed that a request waits on them: one row per request, round (its `round`, moved by a
+/// reopen) and person, queued in the transaction that opens or reopens it and sent by the
+/// notifications worker ([`Secrets::send_request_mails`]), claimed before it's sent: once each.
+pub(crate) const MAILS: &str = "
+CREATE TABLE IF NOT EXISTS request_mails (
+    request_id TEXT NOT NULL,
+    round INTEGER NOT NULL,
+    user_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    env_id TEXT NOT NULL,
+    queued_at INTEGER NOT NULL,
+    sent_at INTEGER,
+    PRIMARY KEY (request_id, round, user_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS request_mails_due ON request_mails (sent_at, queued_at);
+";
+
+/// The most people one request mails, as an elevation's.
+const MAILED_MAX: usize = 20;
+
+/// The people who may approve a request with `gates`, as they are now: those named, those with a
+/// named role or higher, or (a gate naming nobody) the project's admins and owners. Never the
+/// author, at most [`MAILED_MAX`]. Tokens and identities aren't mailed.
+fn mailed(gates: &[crate::folder_policy::Gate], author: &str, st: &Standing) -> Vec<String> {
+    use roll_auth::roles::Role;
+    let mut who = BTreeSet::new();
+    let at_least = |role: Role| st.roles.iter().filter(move |(_, r)| **r >= role).map(|(u, _)| u.clone());
+    for g in gates {
+        if g.approvers.is_empty() {
+            who.extend(at_least(Role::Admin));
+        }
+        for a in &g.approvers {
+            match a.strip_prefix("role:").and_then(Role::parse) {
+                Some(role) => who.extend(at_least(role)),
+                None if crate::access::is_person(a) => {
+                    who.insert(a.clone());
+                }
+                None => {}
+            }
+        }
+    }
+    who.remove(author);
+    who.into_iter().take(MAILED_MAX).collect()
+}
+
+/// Queue the mails of request `id`'s `round`, in the caller's transaction.
+fn queue_mails(c: &Conn<'_>, env: &EnvRow, id: &str, round: i64, to: &[String], now: i64) -> Result<()> {
+    for u in to {
+        c.execute(
+            "INSERT INTO request_mails (request_id, round, user_id, project_id, env_id, queued_at, sent_at) VALUES (?, ?, ?, ?, ?, ?, NULL) ON CONFLICT (request_id, round, user_id) DO NOTHING",
+            params![id, round, u, env.project_id, env.id, now],
+        )?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Serialize)]
 pub struct GateView {
     #[serde(flatten)]
@@ -160,6 +219,12 @@ pub struct RequestValue {
     /// it before approving.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proposed_weak: Option<&'static str>,
+    /// A move's source folder and the version of its key there now: what moves (`proposed` is that
+    /// value, for a reviewer who may reveal it there).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_version: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -285,6 +350,18 @@ fn view_with(c: &Conn<'_>, env: &EnvRow, r: RequestRow, st: &Standing, caller: &
     let needed = gates.iter().map(|g| g.approvals).max().unwrap_or(1);
     let views: Vec<GateView> = gates.into_iter().map(|g| GateView { approved: crate::folder_policy::counted(&g, &reviews, r.author(st), st), gate: g }).collect();
     let (by, author, yours) = (r.shown_by(), r.author(st).to_string(), r.opened_by(st, caller));
+    let me = caller.made_by();
+    let approved_by_me = reviews.iter().any(|x| x.verdict == "approve" && (st.who(x) == me || x.by == caller.did()));
+    let waiting_on_you = !yours
+        && !approved_by_me
+        && ["open", "rejected"].contains(&r.state.as_str())
+        && views.iter().any(|v| {
+            let scope = match &v.gate.path {
+                Some(p) => Scope::at(&env.project_id, &env.slug, p),
+                None => Scope::env(&env.project_id, &env.slug),
+            };
+            v.approved < v.gate.approvals && caller.allows(Action::Admin, &scope) && crate::folder_policy::may_review(std::slice::from_ref(&v.gate), caller.did(), st)
+        });
     Ok(Request {
         approvals: approvals(&reviews, r.author(st), st),
         approvals_needed: needed,
@@ -296,6 +373,7 @@ fn view_with(c: &Conn<'_>, env: &EnvRow, r: RequestRow, st: &Standing, caller: &
         by,
         author,
         yours,
+        waiting_on_you,
         at: r.at,
         state: r.state,
         items,
@@ -481,10 +559,25 @@ impl Secrets {
                 Some(cur) if cur.link.as_ref().is_none_or(|l| l.mode == crate::Mode::Managed) => cur.value.as_ref().map(|ct| dek.open(&crate::crypto::value_aad(project, &cur.id, cur.version), ct)).transpose()?,
                 _ => None,
             };
-            let proposed = match &o.value {
-                _ if hidden => None,
-                Some(b) => Some(dek.open(&request_aad(id, n), &STANDARD.decode(b).map_err(|_| Error::Internal("a pending value isn't base64".into()))?)?),
+            // A move carries its source's value as it is (any change since makes the request
+            // stale): shown to a reviewer who may reveal it where it is, audited with the rest.
+            // Without that, its key and version only.
+            let source = match &o.moved_from {
+                Some(from) => self.db.read(|c| crate::write::current(c, &env.id, from, &o.key, ""))?,
                 None => None,
+            };
+            let from_version = source.as_ref().map(|s| s.version);
+            let proposed = match (&o.value, &o.moved_from, &source) {
+                _ if hidden => None,
+                (Some(b), _, _) => Some(dek.open(&request_aad(id, n), &STANDARD.decode(b).map_err(|_| Error::Internal("a pending value isn't base64".into()))?)?),
+                (None, Some(from), Some(s))
+                    if caller.allows(Action::Reveal, &Scope::at(project, slug, from).key(&o.key))
+                        && (caller.runtime || !crate::names::sensitive(&s.tags))
+                        && s.link.as_ref().is_none_or(|l| l.mode == crate::Mode::Managed) =>
+                {
+                    s.value.as_ref().map(|ct| dek.open(&crate::crypto::value_aad(project, &s.id, s.version), ct)).transpose()?
+                }
+                _ => None,
             };
             let proposed_weak = proposed.as_ref().and_then(|v| crate::strength::weakness(&o.key, v.expose()));
             out.push(RequestValue {
@@ -497,6 +590,8 @@ impl Secrets {
                 now_link: cur.and_then(|c| c.link),
                 proposed,
                 proposed_link: o.link.clone().flatten(),
+                moved_from: o.moved_from.clone(),
+                from_version,
             });
         }
         let keys: Vec<String> = out.iter().map(|v| v.key.clone()).collect();
@@ -626,7 +721,10 @@ impl Secrets {
                 crate::notices::queue(c, project, &env.id, slug, &id, caller.did(), &message, &keys, link, now)?;
             }
             hook(c, &id)?;
-            view(c, &env, load(c, &env, &id)?, &st, caller)
+            // Each person who may approve it is mailed (by the notifications worker), once.
+            let row = load(c, &env, &id)?;
+            queue_mails(c, &env, &id, 0, &mailed(&request_gates(c, &env, &row)?, &author, &st), now)?;
+            view(c, &env, row, &st, caller)
         })
     }
 
@@ -660,7 +758,9 @@ impl Secrets {
             for i in &changed {
                 standing.need(Action::Admin, &Scope::at(project, slug, &i.path))?;
             }
-            if !["open", "approved"].contains(&r.state.as_str()) {
+            // A reject is a review like any other: while the request isn't applied or closed, a
+            // reviewer may change theirs, and the request follows.
+            if !["open", "approved", "rejected"].contains(&r.state.as_str()) {
                 return Err(Error::Conflict("conflict", format!("{id} is {}", r.state)));
             }
             // Who the review is recorded as: an admin's session as its person (`usr_…`), so their
@@ -726,6 +826,7 @@ impl Secrets {
                 if !self.standing_allows(caller, Action::Admin, &Scope::env(project, slug))? {
                     return Err(Error::Forbidden("applying without approval takes an admin's own role here: a time-boxed elevation does the work, never decides for others".into()));
                 }
+                self.on_bypass_list(project, slug, caller)?;
                 Some(names::bypass_reason(Some(why))?)
             }
             None => None,
@@ -828,6 +929,113 @@ impl Secrets {
         }
         self.settle(&prepared);
         self.request(project, slug, id, caller)
+    }
+
+    /// With a `bypass` list on the environment's protection, only those on it apply without
+    /// approval: the person behind the caller, named, in a named group, or with a named role or
+    /// higher (as they are now). Without one, any standing admin there, as before.
+    fn on_bypass_list(&self, project: &str, slug: &str, caller: &Caller) -> Result<()> {
+        let env = self.db.read(|c| envs::by_slug(c, project, slug))?;
+        let Some(list) = &env.bypass else { return Ok(()) };
+        let me = self.approver_of(caller);
+        let st = self.standing(project, slug, None);
+        let on = list.iter().any(|a| match a.strip_prefix("group:") {
+            Some(group) => crate::access::is_person(&me) && self.workspace.in_group(group, &me).unwrap_or(false),
+            None => crate::folder_policy::named(a, &me, &st),
+        });
+        if !on {
+            return Err(Error::Forbidden(format!("only those on {slug}'s bypass list apply a change there without its approvals")));
+        }
+        Ok(())
+    }
+
+    /// Ask the reviewers again after a reject (the author, or an admin): the rejects are dropped,
+    /// the request is open (or approved, when what's left meets its gates) and its approvers are
+    /// mailed again. Approvals stand; a reviewer may still change theirs.
+    pub fn reopen_request(&self, project: &str, slug: &str, id: &str, caller: &Caller) -> Result<Request> {
+        let mut st = self.standing(project, slug, None);
+        caller.need(Action::Write, &Scope::env(project, slug))?;
+        self.project(project)?;
+        if let Ok(r) = self.db.read(|c| load(c, &envs::by_slug(c, project, slug)?, id)) {
+            st.people = self.people(&r);
+        }
+        let now = self.db.now_ms()?;
+        let me = self.approver_of(caller);
+        self.db.write(|c| {
+            let env = envs::by_slug(c, project, slug)?;
+            let r = load(c, &env, id)?;
+            if r.by != caller.principal && r.author(&st) != me && !caller.allows(Action::Admin, &Scope::env(project, slug)) {
+                return Err(Error::Forbidden("only the author or an admin reopens a request".into()));
+            }
+            if r.state != "rejected" {
+                return Err(Error::Conflict("conflict", format!("{id} is {}: only a rejected request is reopened", r.state)));
+            }
+            let mut reviews: Vec<Review> = from_json(&r.reviews);
+            reviews.retain(|x| x.verdict != "reject");
+            let gates = request_gates(c, &env, &r)?;
+            let state = if crate::folder_policy::satisfied(&gates, &reviews, r.author(&st), &st) { "approved" } else { "open" };
+            let round: i64 = c.query_row("SELECT round FROM requests WHERE id = ?", [id], |x| x.get(0))?;
+            c.execute("UPDATE requests SET reviews = ?, state = ?, round = ? WHERE id = ? AND state = 'rejected'", params![json(&reviews), state, round + 1, id])?;
+            let event = crate::events::Event::new(crate::events::Kind::RequestPending, serde_json::json!({ "request": id, "type": "change" }));
+            audit::record_event(c, self.keys()?, project, caller, "request.reopen", Some(slug), Some(&r.path), &[], &format!("reopened {id}"), now, event)?;
+            queue_mails(c, &env, id, round + 1, &mailed(&gates, r.author(&st), &st), now)?;
+            view(c, &env, load(c, &env, id)?, &st, caller)
+        })
+    }
+
+    /// Send the queued mails of requests that wait on someone (`MAILS`), each claimed before it
+    /// goes: one per request, round and person. A request decided since isn't mailed. Names,
+    /// the message and a link, never a value. Best effort, as an elevation's: a failed send isn't
+    /// retried.
+    pub(crate) fn send_request_mails(&self, notifier: &dyn crate::notifications::Notifier) -> Result<usize> {
+        if !notifier.mail_on() {
+            return Ok(0);
+        }
+        let due: Vec<(String, i64, String, String, String)> = self.db.read(|c| {
+            c.query("SELECT request_id, round, user_id, project_id, env_id FROM request_mails WHERE sent_at IS NULL ORDER BY queued_at LIMIT 100", params![], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        })?;
+        let mut sent = 0;
+        for (id, round, user, project, env_id) in due {
+            let now = self.db.now_ms()?;
+            let claimed = self.db.write(|c| c.execute("UPDATE request_mails SET sent_at = ? WHERE request_id = ? AND round = ? AND user_id = ? AND sent_at IS NULL", params![now, id, round, user]))?;
+            if claimed != 1 {
+                continue;
+            }
+            let Some((env, r)) = self.db.read(|c| {
+                let Ok(env) = envs::by_id(c, &env_id) else { return Ok::<_, Error>(None) };
+                Ok(load(c, &env, &id).ok().map(|r| (env, r)))
+            })?
+            else {
+                continue;
+            };
+            if !["open", "approved"].contains(&r.state.as_str()) {
+                continue;
+            }
+            let project_name = self.workspace.get(roll_workspace::Scope::All, &project).map(|p| p.name).unwrap_or_else(|_| project.clone());
+            let items: Vec<ItemDiff> = from_json(&r.items);
+            let mut keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
+            keys.dedup();
+            let named = if keys.len() > 10 { format!("{} and {} more", keys[..10].join(", "), keys.len() - 10) } else { keys.join(", ") };
+            let message: String = r.message.chars().filter(|c| !c.is_control()).take(200).collect();
+            let link = match &self.web_url {
+                Some(w) => format!("Review it at {}/dashboard/projects/{project}/secrets?env={}&tab=requests&request={id}.", w.trim_end_matches('/'), env.slug),
+                None => "Review it in the dashboard's Requests.".into(),
+            };
+            let subject = format!("A change to {} in {project_name} waits on your approval", env.slug);
+            let said = if message.is_empty() { String::new() } else { format!(" (\"{message}\")") };
+            let text = format!(
+                "{} asks to change {named} in {project_name}, {}{}{said}. {link} An approval counts for {} days.\n",
+                r.shown_by(),
+                env.slug,
+                if r.path == "/" { String::new() } else { format!(":{}", r.path) },
+                env.approval_ttl_days,
+            );
+            match notifier.mail(&user, &subject, &text) {
+                Ok(()) => sent += 1,
+                Err(e) => tracing::warn!(%project, request = %id, "mailing a request's approver failed: {e}"),
+            }
+        }
+        Ok(sent)
     }
 
     pub fn close_request(&self, project: &str, slug: &str, id: &str, caller: &Caller) -> Result<Request> {
@@ -1005,7 +1213,7 @@ impl Secrets {
             }
             out
         });
-        Standing { roles, counts, people: Default::default() }
+        Standing { roles, counts, people: Default::default(), now: self.db.now_ms().unwrap_or(0) }
     }
 
     /// Whether a reviewer's approval still stands as an admin's of `at`, as they are now (looked
