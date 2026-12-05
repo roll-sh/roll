@@ -8376,7 +8376,6 @@ dependencies = [
  "reqwest",
  "roll-net",
  "serde_json",
- "tokio",
  "url",
 ]
 
