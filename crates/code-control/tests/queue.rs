@@ -2015,7 +2015,7 @@ async fn a_vanished_image_ejects_nobody_and_its_fix_lands() {
     enqueue(&a, &fix, "urgent").await;
     a.wait_change(&id(&fix), "landed").await;
     a.wait_change(&id(&other), "landed").await;
-    assert_eq!(queue(&a).await["trouble"], Value::Null);
+    wait_queue(&a, "the trouble to be over once the batch landed", |q| q["trouble"].is_null()).await;
 }
 
 /// roll CI: the retry bound reaches `stalled` even when the batch's tip runs fine and only a
@@ -2219,7 +2219,7 @@ async fn the_tree_answers_for_what_cant_run_and_roll_for_its_own_failures() {
     assert!(c["blockers"].as_array().unwrap().iter().any(|b| b["kind"] == "ci"), "{c}");
     runner.broken.store(false, Ordering::SeqCst);
     a.wait_change(&id(&y), "landed").await;
-    assert_eq!(queue(&a).await["trouble"], Value::Null);
+    wait_queue(&a, "the trouble to be over once the batch landed", |q| q["trouble"].is_null()).await;
 }
 
 /// roll CI: a check the queue's timeout cut short never counts as having run.
