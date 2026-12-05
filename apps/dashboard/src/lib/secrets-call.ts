@@ -1,0 +1,80 @@
+/**
+ * roll secrets' call layer: `req` (shared in-flight GETs, early answers keyed by who's asking) and
+ * `send`, with `SecretsError` keeping the API's `code`. `secrets-api.ts` (the whole client, with
+ * the secrets pages) and `secrets-home.ts` (Home's few calls) are both built on it, so Home reaches
+ * the secrets API without loading the client.
+ */
+
+import { withSession } from "./code-token";
+import { noteRefusal } from "./elevation-offer";
+import { viaEarly } from "./prefetch";
+import { reaching } from "./reach";
+import { apiHeaders, onApiStatus, ROLL_API } from "./roll-api";
+
+/** An answer that isn't 2xx: the API's `error`, its `code` (`approval_required`, `stale`, `conflict`…) and the status. */
+export class SecretsError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code: string | null,
+  ) {
+    super(message);
+    this.name = "SecretsError";
+  }
+}
+
+/** A write to a protected environment: it needs a change request with the same operations. */
+export const needsApproval = (e: unknown): e is SecretsError => e instanceof SecretsError && e.code === "approval_required";
+
+/**
+ * Like `call` in roll-api.ts, but keeps the error's `code`, which the approval flow needs. Through
+ * `viaEarly` (lib/prefetch.ts), keyed by who's asking too: another token never takes an answer
+ * started for someone else. Identical GETs in flight share one request (two panels reading the
+ * same list, React's double effects in development); a write lets the next GET start afresh.
+ */
+export function req<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const key = earlyKey(path);
+  if (method !== "GET") {
+    inflight.clear();
+    return viaEarly(method, key, () => send<T>(method, path, body));
+  }
+  const on = inflight.get(key);
+  if (on) return on as Promise<T>;
+  const answer = viaEarly(method, key, () => send<T>(method, path, body));
+  inflight.set(key, answer);
+  const done = () => inflight.get(key) === answer && inflight.delete(key);
+  answer.then(done, done);
+  return answer;
+}
+
+const inflight = new Map<string, Promise<unknown>>();
+
+export const earlyKey = (path: string) => `${ROLL_API}${path}|${JSON.stringify(apiHeaders())}`;
+
+// `quiet`: started early, so it never asks for sign-in itself.
+export async function send<T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> {
+  const res = await reaching(fetch(
+    `${ROLL_API}${path}`,
+    withSession({
+      method,
+      headers: apiHeaders(body),
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: "no-store",
+    }),
+  ));
+  if (!quiet) onApiStatus(res.status);
+  const text = await res.text();
+  let data: unknown = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    if (res.ok) throw new Error(`${method} ${path}: the response isn't JSON`);
+  }
+  if (!res.ok) {
+    const err = (data ?? {}) as { error?: string; code?: string };
+    noteRefusal(res.status, data);
+    throw new SecretsError(err.error ?? (`${res.status} ${res.statusText}`.trim() || "request failed"), res.status, err.code ?? null);
+  }
+  return data as T;
+}
+

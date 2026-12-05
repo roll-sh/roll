@@ -341,10 +341,10 @@ async fn reviews_are_the_hosts_reviews() {
     m.on("GET /api/v1/user", 200, json!({"id": 3, "login": "roll-bot"}));
     m.on("GET /api/v1/settings/api", 200, json!({"max_response_items": 50}));
     m.on_with("GET /api/v1/repos/acme/app/pulls/4/reviews", 200, vec![("x-total-count", "4".into())], serde_json::to_vec(&json!([
-        {"id": 30, "user": {"id": 9, "login": "ada"}, "state": "APPROVED", "dismissed": false, "commit_id": "abc123", "body": "", "updated_at": OLD},
-        {"id": 31, "user": {"id": 3, "login": "roll-bot"}, "state": "APPROVED", "dismissed": false, "updated_at": OLD},
-        {"id": 32, "user": {"id": 9, "login": "ada"}, "state": "COMMENT", "dismissed": false, "updated_at": OLD},
-        {"id": 33, "user": {"id": 7, "login": "eve"}, "state": "REQUEST_CHANGES", "dismissed": true, "updated_at": OLD},
+        {"id": 30, "user": {"id": 9, "login": "ada"}, "state": "APPROVED", "dismissed": false, "commit_id": "abc123", "body": ""},
+        {"id": 31, "user": {"id": 3, "login": "roll-bot"}, "state": "APPROVED", "dismissed": false},
+        {"id": 32, "user": {"id": 9, "login": "ada"}, "state": "COMMENT", "dismissed": false},
+        {"id": 33, "user": {"id": 7, "login": "eve"}, "state": "REQUEST_CHANGES", "dismissed": true},
     ])).unwrap());
     m.on("POST /api/v1/repos/acme/app/pulls/4/reviews/31/dismissals", 200, json!({"id": 31}));
     let c = client(&m);
@@ -398,11 +398,8 @@ async fn a_review_read_past_the_cap_is_an_error() {
     assert!(matches!(client(&m).reviews(&repo(), 4).await, Err(ForgeError::Incomplete(_))), "a page that isn't JSON");
 }
 
-/// A review row last changed long before any read.
-const OLD: &str = "2026-01-01T00:00:00Z";
-
 fn review(id: u64, user: u64, state: &str) -> Value {
-    json!({"id": id, "user": {"id": user, "login": if user == 3 { "roll-bot".to_string() } else { format!("u{user}") }}, "state": state, "dismissed": false, "updated_at": OLD})
+    json!({"id": id, "user": {"id": user, "login": if user == 3 { "roll-bot".to_string() } else { format!("u{user}") }}, "state": state, "dismissed": false})
 }
 
 /// The page size is the instance's (`[api] MAX_RESPONSE_ITEMS`, read from its settings), so roll's
@@ -454,24 +451,9 @@ async fn read_while(script: [Vec<Value>; 3]) -> (code_forge::Result<Vec<code_for
     (during, after)
 }
 
-/// Forgejo lists other people's pending reviews nowhere, and a pending review submitted keeps its
-/// place by creation: it appears mid-list during a read, and would push a row onto a page
-/// already read. It changed during the read: the read is incomplete, and the next quiet one whole.
-#[tokio::test]
-async fn a_review_submitted_mid_read_makes_the_read_incomplete() {
-    let r = |i| review(i, 10 + i, "APPROVED");
-    let mut submitted = review(99, 7, "REQUEST_CHANGES");
-    submitted["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
-    // Page 3 read first ([5]); then 99 appears first, and pages 2 and 1 are [2, 3] and [99, 1]:
-    // 4 is never on a page roll reads.
-    let (during, after) = read_while([vec![r(5)], vec![r(2), r(3)], vec![submitted, r(1)]]).await;
-    assert!(matches!(&during, Err(ForgeError::Incomplete(m)) if m.contains("one changed")), "{during:?}");
-    assert_eq!(after.len(), 5, "{after:?}");
-}
-
-/// A review that appears below the read and is deleted before its page is read leaves no row that
-/// changed, and the count is as it was; but the page above was read shifted and the page below
-/// isn't, so one review is read twice.
+/// A review that appears below the read and is deleted before its page is read leaves the count
+/// as it was; but the page above was read shifted and the page below isn't, so one review is read
+/// twice, and the read is refused.
 #[tokio::test]
 async fn a_review_added_then_deleted_mid_read_makes_the_read_incomplete() {
     let r = |i| review(i, 10 + i, "APPROVED");

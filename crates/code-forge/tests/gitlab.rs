@@ -333,6 +333,11 @@ async fn reviews_go_to_diff_discussions_and_approvals() {
     assert!(m.seen().iter().any(|s| s.path.ends_with("/unapprove")));
     let me = gl.whoami().await.unwrap();
     assert_eq!((me.name.as_str(), me.id.as_deref()), ("project_42_bot_1", Some("9")));
+    // Who approves now, in one read: each approval named after its approver, of no head (only
+    // its event says which).
+    m.on("GET", &format!("{PROJECT}/merge_requests/4/approvals"), vec![answer(200, json!({ "approved_by": [{ "user": { "id": 7, "username": "ada" } }] }))]);
+    let now = gl.reviews(&repo(), 4).await.unwrap();
+    assert_eq!(now.iter().map(|d| (d.id.as_str(), d.verdict, d.head.is_none())).collect::<Vec<_>>(), [("approval:ada", Verdict::Approve, true)]);
 
     let seen = m.seen();
     let discussion = seen.iter().find(|s| s.method == "POST" && s.path.ends_with("/discussions")).unwrap();

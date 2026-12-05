@@ -27,11 +27,11 @@ spec:
   is left alone, and the RollSecret's status says so. An update sets only what's the operator's
   (the data, its label, its owner reference): labels, annotations, other owners and finalizers
   other tools put on the Secret (Reloader, Argo CD) stay.
-- Its ClusterRole has `update` on `rollsecrets/finalizers`: a Secret names its RollSecret as owner
+- Its ClusterRole (or each namespace's Role) has `update` on `rollsecrets/finalizers`: a Secret names its RollSecret as owner
   with `blockOwnerDeletion`, which OpenShift (and any cluster with the
   `OwnerReferencesPermissionEnforcement` admission plugin) allows only to whoever may set the
-  owner's finalizers. Without it no Secret is made there, and every status says 403. A ClusterRole
-  of your own needs the same rule.
+  owner's finalizers. Without it no Secret is made there, and every status says 403. A role of
+  your own needs the same rule.
 - Values that don't resolve leave the Secret as it was, and the status names the key.
 - **What reads it restarts when it changes**, as Infisical's reload annotation and Vault Secrets
   Operator's `rolloutRestartTargets` do: `spec.rolloutRestart: [{kind: Deployment, name: web}]`
@@ -68,12 +68,25 @@ spec:
   reason `ServiceAccountNotOptedIn`, `status.error` names the annotation to add, and a Warning event
   says the same (`kubectl describe rollsecret`).
 
-Install with Helm:
+Install with Helm, least privilege first: list the namespaces whose RollSecrets it keeps.
 
 ```
 helm install roll-secrets sdk/kubernetes-operator/chart -n roll-system --create-namespace \
-  --set roll.apiUrl=https://api.roll.example --set roll.identity=idn_…
+  --set roll.apiUrl=https://api.roll.example --set roll.identity=idn_… \
+  --set 'watchNamespaces={apps,team-a}' --set 'roll.namespaces={apps}'
 ```
+
+With `watchNamespaces` the chart grants a Role and a RoleBinding in each of those namespaces and
+nothing cluster-wide, and the operator lists RollSecrets there alone (`ROLL_WATCH_NAMESPACES`): a
+RollSecret anywhere else isn't touched. `roll.namespaces` then names which of them may use the
+operator's own login (it defaults to the release's namespace, which isn't watched here); the rest
+log in as their own service accounts (above).
+
+Left out (the default, and every install before it), the operator keeps every namespace's
+RollSecrets through a ClusterRole, which lets it read and write any Secret by name and request a
+token for any service account in the cluster, `kube-system`'s too: the opt-in annotation is the
+operator's check, not RBAC's. Keep it only for RollSecrets in namespaces you can't list ahead
+(one team's cluster, namespaces made on demand).
 
 (`roll.tokenSecret.name` instead of `roll.identity` takes a roll token from an existing Secret.)
 Or plainly: `kubectl apply -f deploy/crd.yaml -f deploy/operator.yaml` after setting the API URL,

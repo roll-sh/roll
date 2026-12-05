@@ -48,8 +48,9 @@ export interface ResourceView {
   connect?: string;
   /** What Copy puts on the clipboard: `connect` with its secret. */
   copy?: string;
-  /** The product's own page for everything else. */
-  href: string;
+  /** The product's own page for everything else; none where the dashboard can't show it (a tasks
+   * tenant other than `default`: its API takes the tenant's own key, never a person's session). */
+  href?: string;
   facts: [string, string][];
   /** A service's environments (not previews) with changes their live deployment doesn't run with: a redeploy applies them. */
   toDeploy?: string[];
@@ -381,6 +382,8 @@ export function mcpUpstream(u: Upstream): ResourceView {
 }
 
 function tenant(id: string): ResourceView {
+  // The tasks page is the `default` tenant's (`/v1/tasks`); another tenant's API takes its own key.
+  const own = id === "default";
   return {
     kind: "tasks",
     ref: id,
@@ -390,7 +393,7 @@ function tenant(id: string): ResourceView {
     stateLabel: "Tenant",
     meta: "",
     stats: [],
-    href: "/dashboard/tasks",
+    href: own ? "/dashboard/tasks" : undefined,
     facts: [["api", `/t/${id}/v1/tasks`]],
   };
 }
@@ -483,6 +486,11 @@ export function suggestName(kind: ResourceKind, project: string, taken: Set<stri
 
 /** Creates the resource in its product and returns its ref. `projectId`: the project it's made
  * from, for a product whose creates a member's role there decides (search). */
+/** A new API key for a tasks tenant other than `default` (with the node's admin token): its
+ * `token` is shown once. Such a tenant's API takes only its own keys. */
+export const tenantKey = (tenant: string) =>
+  call<{ id: string; name: string; token: string }>("POST", `/_roll/tenants/${encodeURIComponent(tenant)}/keys`, { name: `dashboard ${new Date().toISOString().slice(0, 10)}` });
+
 export async function createResource(kind: ResourceKind, name: string, projectId?: string): Promise<string> {
   switch (kind) {
     case "postgres":

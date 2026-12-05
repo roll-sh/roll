@@ -205,18 +205,15 @@ pub(crate) async fn hook(code: &Code, r: &RepoRow, side: &HostSide) {
 
 /// A merge request into a change: re-read from the host when the delivery's draft is partial (a
 /// short or missing head sha).
-async fn change(code: &Code, side: &HostSide, r: &RepoRow, mut d: ChangeDraft) -> Result<()> {
+/// Its verdicts are read with it, by the caller (`Some(number)`): each person's verdict comes with
+/// the merge request (Gitea sends nothing when a review is dismissed), only once roll knows its
+/// own account, so its own approval never counts.
+async fn change(code: &Code, side: &HostSide, r: &RepoRow, mut d: ChangeDraft) -> Result<Option<u64>> {
     if d.head_sha.len() != 40 && d.head_sha.len() != 64 {
         d = side.forge.change(&side.remote.repo_path(), d.number).await.map_err(forge_error)?;
     }
     ingest::upsert_change(code, side, r, &d).await?;
-    // Gitea sends nothing when a review is dismissed: each person's verdict is read with the pull
-    // request (only once roll knows its own account, so its own approval never counts). The merge
-    // request itself is in whatever the read says; one that couldn't be whole is retried.
-    if d.state == MrState::Open && side.account.is_some() {
-        super::reviews::read_verdicts(code, side, r, d.number).await?;
-    }
-    Ok(())
+    Ok((d.state == MrState::Open && side.account.is_some()).then_some(d.number))
 }
 
 /// A listed merge request, when roll has something to do with it: one roll never had and the
@@ -229,7 +226,9 @@ async fn listed_change(code: &Code, side: &HostSide, r: &RepoRow, d: ChangeDraft
     if (!known && d.state != MrState::Open) || (known && ingest::change_in_sync(code, r, &d)?) {
         return Ok(false);
     }
-    change(code, side, r, d).await?;
+    if let Some(number) = change(code, side, r, d).await? {
+        super::reviews::read_verdicts(code, side, r, number, &[]).await?;
+    }
     Ok(true)
 }
 
@@ -394,6 +393,9 @@ pub(crate) async fn handle(code: &Arc<Code>, r: &RepoRow, events: Vec<Event>) ->
             }
         }
     }
+    // A review event is only a reason to read the merge request's verdicts (once a delivery, after
+    // its other events): what it says of the verdict is never applied, only the head it names.
+    let mut reads: Vec<(u64, Vec<super::reviews::Hint>)> = Vec::new();
     for event in events {
         if !read_words && words(&event) {
             continue;
@@ -402,13 +404,21 @@ pub(crate) async fn handle(code: &Arc<Code>, r: &RepoRow, events: Vec<Event>) ->
             Event::Ping | Event::Ignored(_) => {}
             Event::Comment(cm) => comment(code, &side, r, cm).await?,
             Event::Review(d) => {
-                let number = d.change;
-                super::reviews::review(code, &side, r, d).await?;
-                super::reviews::reread_if_unknown(code, &side, r, number).await;
+                let hint = super::reviews::Hint { author: d.author.clone().unwrap_or_default(), author_id: d.author_id.clone(), head: d.head.clone() };
+                match reads.iter_mut().find(|(n, _)| *n == d.change) {
+                    Some((_, hints)) => hints.push(hint),
+                    None => reads.push((d.change, vec![hint])),
+                }
             }
             Event::Resolved { thread, resolved, by, .. } => super::reviews::resolved(code, &side, r, &thread, resolved, by.as_deref()).await?,
             Event::Push(p) => push(code, &side, r, &p).await?,
-            Event::Change(d) => change(code, &side, r, d).await?,
+            Event::Change(d) => {
+                if let Some(number) = change(code, &side, r, d).await?
+                    && !reads.iter().any(|(n, _)| *n == number)
+                {
+                    reads.push((number, Vec::new()));
+                }
+            }
             Event::Issue(d) => {
                 listed_issue(code, side.kind(), r, &d)?;
             }
@@ -417,6 +427,9 @@ pub(crate) async fn handle(code: &Arc<Code>, r: &RepoRow, events: Vec<Event>) ->
                 repository_changed(code, r, c)?
             }
         }
+    }
+    for (number, hints) in reads {
+        super::reviews::read_verdicts(code, &side, r, number, &hints).await?;
     }
     Ok(())
 }
@@ -469,29 +482,35 @@ fn repository_changed(code: &Arc<Code>, r: &RepoRow, c: RepositoryChange) -> Res
     Ok(())
 }
 
-/// Each person's verdict on a merge request, read from the host where it keeps reviews a webhook
-/// doesn't report the end of (Gitea's dismissals), for open changes with a host verdict that still
-/// decides or verdicts left unknown by a read that couldn't be whole: a dismissed approval stops
-/// deciding within a reconcile, and unknown verdicts come back once a read is whole. Only once
-/// roll knows its own account, so its own approval never counts.
+/// How many open merge requests' verdicts one reconcile reads again.
+const VERDICTS_A_LOOK: usize = 50;
+
+/// Each person's verdict on open merge requests, read again from the host in rotation: what no
+/// webhook announces (a dismissal on Gitea, a review deleted on any host) or a delivery that never
+/// arrived. Every open merge request in turn, by change id, [`VERDICTS_A_LOOK`] a look, going on
+/// where the last look stopped (a cursor in memory: a restart starts over), so each is read again
+/// at least every ceil(N / 50) looks with N open merge requests. Only once roll knows its own
+/// account, so its own approval never counts.
 async fn verdicts_again(code: &Arc<Code>, side: &HostSide, r: &RepoRow) {
     if side.account.is_none() {
         return;
     }
-    // Open merge requests with a deciding verdict from the host, or verdicts left unknown.
+    let after = code.hosts.verdict_cursor.lock().get(&r.id).cloned().unwrap_or_default();
     let found = code.db.sql().query(
-        "SELECT c.github_pr FROM changes c WHERE c.repo_id = ? AND c.state NOT IN ('landed', 'closed') AND c.github_pr IS NOT NULL \
-         AND (EXISTS (SELECT 1 FROM reviews v WHERE v.change_id = c.id AND v.source = ? AND v.dismissed_at IS NULL AND v.verdict IN ('approve', 'request_changes')) \
-         OR EXISTS (SELECT 1 FROM github_marks m WHERE m.key = 'host-unknown:' || c.id)) LIMIT 200",
-        code_sql::params![r.id, side.remote.kind.as_str()],
-        |row| row.get::<_, i64>(0),
+        "SELECT id, github_pr FROM changes WHERE repo_id = ? AND state NOT IN ('landed', 'closed') AND github_pr IS NOT NULL AND id > ? \
+         ORDER BY id LIMIT ?",
+        code_sql::params![r.id, after, VERDICTS_A_LOOK as i64],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
     );
-    let numbers = match found {
-        Ok(n) => n,
-        Err(e) => return tracing::warn!(repo = %r.full_name(), error = %e, "reading the host's deciding verdicts"),
+    let page = match found {
+        Ok(p) => p,
+        Err(e) => return tracing::warn!(repo = %r.full_name(), error = %e, "listing open merge requests to read their verdicts"),
     };
-    for number in numbers {
-        if let Err(e) = super::reviews::read_verdicts(code, side, r, number as u64).await {
+    // A short page is the end of the rotation: the next look starts over.
+    let next = if page.len() < VERDICTS_A_LOOK { String::new() } else { page.last().map(|(id, _)| id.clone()).unwrap_or_default() };
+    code.hosts.verdict_cursor.lock().insert(r.id.clone(), next);
+    for (_, number) in page {
+        if let Err(e) = super::reviews::read_verdicts(code, side, r, number as u64, &[]).await {
             tracing::warn!(repo = %r.full_name(), number, error = %e, "reading a merge request's reviews; the next look tries again");
         }
     }

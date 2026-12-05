@@ -38,7 +38,10 @@ The rules are the same for every host. They are described in
   repository (a host's "test" button) is ignored, and one that comes during the import waits for
   it. Every ten minutes the repo's owner node reconciles anyway. It compares branch heads
   (`ls-refs`) with roll's, then reads the merge requests and issues updated since its last look,
-  and the repository itself (a rename some hosts never deliver). Without a webhook (a plain
+  and the repository itself (a rename some hosts never deliver). Each look also reads the verdicts
+  of 50 open merge requests again, in turn by change id from where the last look stopped (a
+  restart starts the rotation over), so with N open merge requests each is read again at least
+  every ceil(N / 50) looks: every ten minutes up to 50, every 100 minutes with 500. Without a webhook (a plain
   remote, or a hook roll couldn't make), that look runs every minute and is the only way roll
   hears.
 - **Big histories.** A look reads merge requests and issues page by page, up to 5,000 of them
@@ -54,7 +57,8 @@ The rules are the same for every host. They are described in
 - **Either side down.** What roll tells the host goes through the durable delivery queue and is
   retried for as long as the host is down. Only the host's refusals (4xx) count towards giving
   up. Webhook deliveries are kept until they're handled. A missed one is picked up by the next
-  reconcile (merge requests, issues and branches; a missed comment or verdict isn't read again).
+  reconcile (merge requests, issues, branches and, in rotation, verdicts; a missed comment isn't
+  read again).
 
 ## Working on the host
 
@@ -74,21 +78,30 @@ host can do it. The table below says what each host can't.
   changes the host's own, where the host has them for the account. A line the host's diff doesn't
   have goes in the conversation, naming its file and line. Replies and resolving in roll follow.
   In the other direction, the host's verdicts become reviews in roll (`source` the host's kind),
-  each person's latest replacing the last, and comments on lines become threads. A verdict decides
-  only when its author can push. Anyone else's approval is kept as a comment. A verdict is of the
-  head the host says it reviewed: one of an older head is stale after a push, and one whose head
-  the host doesn't name, or roll can't place, decides nothing. roll's account approves only a head
+  and comments on lines become threads. A verdict in roll is what one whole read of the host's
+  current state says (GitLab's approvals, Bitbucket's participants, Azure's reviewers, Gitea's
+  reviews), never what a delivery says: a review event is only a reason to read. Each read is
+  made roll's as a whole (one per merge request at a time): every person's verdict in it applied,
+  and any verdict from the host it doesn't list dismissed (a review deleted on the host stops
+  deciding at the next read). A person's dismissal in roll stands until their verdict on the host
+  changes. A verdict decides only when its author can push. Anyone else's approval is kept as a
+  comment. A verdict is of the head the host says it reviewed (Gitea names one per review);
+  elsewhere, of the head its event named, else of the head roll last recorded for that person's
+  verdict (which errs towards stale), else, for a request for changes, the change's head. One of an
+  older head is stale after a push, and an approval roll can't place (first seen by a read, its
+  event lost) decides nothing until an event names its head. On Gitea and Forgejo the host's
+  reviews are shown but don't decide (see the table). roll's account approves only a head
   a roll review approved, and only while it's the change's head: after a push, or when that review
   stops deciding in roll (dismissed, or followed by a request for changes), roll's account takes its
   approval back on the host (GitLab unapproves, Gitea dismisses roll's own review, Bitbucket and
   Azure withdraw). A withdrawal the host refuses is tried again from the delivery queue and, until
   it's done (or a later read shows the approval gone), shown on the change (a `host_verdict`
-  notice) and on the repo's link (`remote.notes`). Where roll reads every verdict from the host
-  (Gitea), a read that isn't whole, for any reason (the list moved under it, a page couldn't be
-  read, the host is down, more reviews than roll reads), leaves the merge request's approvals
-  from the host unknown at once: they stop counting, the change requests roll last read keep
-  counting (unknown never lifts a block), a `host_verdict` notice says why, and the next whole
-  read puts the approvals back and clears it. Approving in roll counts either way.
+  notice) and on the repo's link (`remote.notes`). A read that isn't whole, for any reason (the
+  list moved under it, a page couldn't be read, the host is down, more reviews than roll reads),
+  leaves the merge request's approvals from the host unknown at once: they stop counting, the
+  change requests roll last read keep counting (unknown never lifts a block: someone who can push
+  dismisses one in roll to land without it), a `host_verdict` notice says why, and the next whole
+  read puts the approvals back and clears it.
 - **roll's comments.** Landing a merge request's change comments on it and closes it. A finished
   issue is commented on and closed. A change's preview keeps one comment on the merge request
   up to date (edited, not added again), with the same text GitHub gets. The preview's statuses
@@ -211,7 +224,7 @@ commands and approvals stop counting within a minute.
 | roll's line comments | diff discussions | inline comments | line comments (one line each) | a review per comment | threads on the file |
 | roll's verdict | approval (requesting changes is said in the text) | approval, request for changes | approval, needs work (a personal token's account) | the review's own | vote (approve, wait for author) |
 | resolving from roll | yes | yes | yes | no (no API for it) | yes (`fixed`) |
-| the host's verdicts in roll | approvals | approvals, requests for changes | approvals, needs work (a reset status read on the next look) | approving and requesting changes (a dismissal is read with the pull request's next event: Gitea sends none for it) | votes (never decide) |
+| the host's verdicts in roll | approvals | approvals, requests for changes | shown, but don't decide: approve or request changes in roll ([bitbucket-dc.md](hosts/bitbucket-dc.md)) | shown, but don't decide: approve or request changes in roll ([gitea.md](hosts/gitea.md)) | votes (never decide) |
 | the host's line comments in roll | diff notes and their replies | inline comments and replies | line comments and replies | no (deliveries don't carry the lines) | replies in roll's threads only |
 | resolving on the host, in roll | no (no event for it) | yes | no (no event for it) | no | no |
 

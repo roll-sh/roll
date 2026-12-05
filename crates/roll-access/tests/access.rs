@@ -2091,12 +2091,20 @@ async fn audit_rows_reach_an_otlp_collector_with_its_sealed_header() {
     let n = batch["resourceLogs"][0]["scopeLogs"][0]["logRecords"].as_array().unwrap().len();
     let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/audit/sinks", None).await;
     assert_eq!((list[0]["status"].as_str(), list[0]["error"].as_str()), (Some("partial"), Some(format!("127.0.0.1 rejected 2 of {n} log records: over quota").as_str())), "{list}");
-    let again = d.access.sweep_sinks().await.unwrap();
-    assert_eq!(again, (0, 0), "nothing twice; sent after the first: {:?}", got.lock().unwrap().iter().skip(1).map(|(_, b)| String::from_utf8_lossy(b).into_owned()).collect::<Vec<_>>());
+    // Never again: no row of the partly taken batch is sent twice. A row written since (this test's
+    // own audited calls, such as the GET above) is new, and may rightly go in a later batch.
+    d.access.sweep_sinks().await.unwrap();
+    let seqs_of = |body: &[u8]| -> Vec<i64> {
+        let v: Value = serde_json::from_slice(body).unwrap();
+        v["resourceLogs"][0]["scopeLogs"][0]["logRecords"].as_array().map(|rs| rs.iter().filter_map(|r| r["attributes"].as_array()?.iter().find(|a| a["key"] == "seq")?["value"]["intValue"].as_str()?.parse().ok()).collect()).unwrap_or_default()
+    };
+    let bodies: Vec<Vec<u8>> = got.lock().unwrap().iter().map(|(_, b)| b.clone()).collect();
+    let first = seqs_of(&bodies[0]);
+    let later: Vec<i64> = bodies[1..].iter().flat_map(|b| seqs_of(b)).collect();
+    assert!(first.iter().all(|s| !later.contains(s)), "nothing twice: {first:?} sent again in {later:?}");
     let (_, feed) = d.call(OPERATOR, Method::GET, "/v1/access/alerts?after=0", None).await;
     assert!(feed["events"].as_array().unwrap().iter().any(|e| e["kind"] == "sink_partial" && e["sink"] == id.as_str()), "{feed}");
     let sent = got.lock().unwrap().clone();
-    assert_eq!(sent.len(), 1, "the batch went once");
 
     let (headers, body) = &sent[0];
     let h = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());

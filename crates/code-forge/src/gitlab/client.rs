@@ -457,6 +457,39 @@ impl Forge for Client {
         Ok(())
     }
 
+    /// Who approves merge request `number` now: GitLab keeps one approval per person, listed whole
+    /// in one answer (`GET …/merge_requests/:iid/approvals`, `approved_by`). It names no head: an
+    /// approval is of the head it was given on, which only its event says (the caller's to know).
+    async fn reviews(&self, repo: &RepoPath, number: u64) -> Result<Vec<crate::event::ReviewDraft>> {
+        #[derive(serde::Deserialize)]
+        struct Approvals {
+            #[serde(default)]
+            approved_by: Vec<Approver>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Approver {
+            user: User,
+        }
+        let a: Approvals = self.get(self.thread(repo, Thread::Change(number), &["approvals"])?).await?;
+        Ok(a.approved_by
+            .into_iter()
+            .filter_map(|x| {
+                let who = x.user.username.filter(|u| !u.is_empty())?;
+                Some(crate::event::ReviewDraft {
+                    change: number,
+                    id: format!("approval:{who}"),
+                    author: Some(who),
+                    author_id: x.user.id.map(|id| id.to_string()),
+                    verdict: Verdict::Approve,
+                    body: String::new(),
+                    outside: true,
+                    head: None,
+                    url: None,
+                })
+            })
+            .collect())
+    }
+
     /// GitLab's verdict is an approval, of `head` only. It has no request for changes over REST, so
     /// that takes the approval back. Taking back one that isn't there is fine.
     async fn set_verdict(&self, repo: &RepoPath, number: u64, head: &str, verdict: Verdict, _body: &crate::body::Body) -> Result<bool> {

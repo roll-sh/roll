@@ -626,6 +626,12 @@ impl Forge for Client {
 
     /// The credentials' own vote: 10 approved, -5 waiting for the author (changes requested), 0
     /// none. Votes go by the identity's id, from the organization's connection data.
+    /// Every reviewer's vote now, from the pull request itself.
+    async fn reviews(&self, repo: &RepoPath, number: u64) -> Result<Vec<crate::event::ReviewDraft>> {
+        let at = self.at(repo)?;
+        Ok(hooks::votes(&self.pull_request(&at, number).await?))
+    }
+
     async fn set_verdict(&self, repo: &RepoPath, number: u64, _head: &str, verdict: Verdict, _body: &crate::body::Body) -> Result<bool> {
         let a = self.at(repo)?;
         let me = self.connection_data().await?;

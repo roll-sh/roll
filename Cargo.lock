@@ -378,6 +378,7 @@ dependencies = [
  "parking_lot",
  "percent-encoding",
  "pg-storage",
+ "rcgen",
  "reqwest",
  "roll-auth",
  "roll-cluster",
@@ -8082,6 +8083,7 @@ dependencies = [
  "sha2 0.10.9",
  "tower-http 0.7.1",
  "tracing",
+ "url",
 ]
 
 [[package]]

@@ -123,43 +123,25 @@ impl Client {
     }
 
     /// Every review of pull request `number`, oldest first, each once, or an error: never a part
-    /// of them, nor a read of a list that moved under it, taken for all of them.
-    ///
-    /// The list is other people's to change while roll reads it, so a read is accepted only
-    /// when it carries no sign that the list moved:
+    /// of them taken for all of them.
     ///
     /// - What `X-Total-Count` counts (`ListPullReviews`: `CountReviews` over the issue's reviews)
     ///   is every row the host lists: on Gitea every review of the pull request, other people's
     ///   pending ones too (`ToPullReviewList` drops those after the query, so a page can be
     ///   short); on Forgejo the query itself leaves out other people's pending reviews
-    ///   (`review_list.go`, `PendingVisibleByUser`). Pages are at the instance's page size: the
-    ///   count must be there, no page longer than that size, at most 40 pages (past that:
-    ///   [`ForgeError::TooMany`]), and the count asked again after the last page the same.
-    /// - The order is oldest first (`created_unix`, then `id`), and a row can appear mid-list:
-    ///   on Forgejo submitting a pending review keeps its `created_unix` (`SubmitReview` updates
-    ///   `content, type, official, commit_id, stale` only), so it becomes visible among older
-    ///   rows. Pages are read last first. A row is missed only if the unread rows (the pages
-    ///   below the one just read) shift right on balance as the read crosses them, and a right
-    ///   shift needs a row newly visible below that frontier. That row is either still there
-    ///   when its page is read, and then it changed during the read, or removed before, and
-    ///   then the removal shifted the rows left again: the page above was read shifted, the
-    ///   page below is read unshifted, and one row is on both, a duplicate id.
-    /// - So: a duplicate id is movement, and so is any row whose `updated_at` is at or after the
-    ///   first answer's `Date` less 2 s (the host's own clock on both sides). `updated_at` is
-    ///   the row's `UpdatedUnix` (`services/convert/pull_review.go`, `ToPullReview`: `Updated:
-    ///   r.UpdatedUnix.AsTime()`, on Gitea and Forgejo; `submitted_at` is `CreatedUnix`, which a
-    ///   submit doesn't move), and `UpdatedUnix` is xorm's `updated` column, which xorm sets on
-    ///   every `Update` that names columns unless the call says `NoAutoTime`
-    ///   (`session_update.go`: `if session.statement.UseAutoTime && table != nil &&
-    ///   table.Updated != "" { if !session.statement.ColumnMap.Contain(table.Updated) ...
-    ///   colNames = append(colNames, ... table.Updated ...+" = ?")`, xorm 1.4.3 in Gitea,
-    ///   Forgejo's fork 1.5.0), as `SubmitReview`'s `Update` doesn't; a new row gets it on insert.
-    /// - A pull request whose reviews keep changing reads as incomplete until it's quiet for the
-    ///   few seconds a read takes; the caller tries again with backoff.
+    ///   (`review_list.go`, `PendingVisibleByUser`). Pages are at the instance's page size, read
+    ///   last first; the read is refused when the count is missing, a page is longer than the page
+    ///   size, a review is read twice (rows moved left under the read: one was deleted), the count
+    ///   differs after the last page, or there are more than 40 pages ([`ForgeError::TooMany`]).
+    /// - What that doesn't prove: that no row appeared mid-list and left the count as it was (on
+    ///   Forgejo a pending review that's submitted keeps its place by creation, and a deletion
+    ///   elsewhere can balance it), so a read that passes can still have missed a review. That's
+    ///   why reviews from Gitea and Forgejo are shown in roll but don't decide (docs/code/hosts/gitea.md);
+    ///   a read that two consecutive whole reads confirm is a follow-up.
     ///
     /// Any failure of the read but a lost connection (`Unauthorized`, `NotFound`) or a host to
-    /// try again later (`Transient`, `RateLimited`) is [`ForgeError::Incomplete`] too: a page
-    /// that couldn't be read is a read that isn't whole.
+    /// try again later (`Transient`, `RateLimited`) is [`ForgeError::Incomplete`]: a page that
+    /// couldn't be read is a read that isn't whole.
     async fn all_reviews(&self, repo: &RepoPath, number: u64) -> Result<Vec<api::Review>> {
         self.read_reviews(repo, number).await.map_err(|e| match e {
             ForgeError::Unauthorized | ForgeError::NotFound | ForgeError::Transient(_) | ForgeError::RateLimited { .. } | ForgeError::Incomplete(_) | ForgeError::TooMany(_) => e,
@@ -179,15 +161,7 @@ impl Client {
                 .ok_or_else(|| ForgeError::Incomplete(format!("the host didn't say how many reviews pull request {number} has")))
         };
         let count = || async { self.send(Method::GET, self.repo_url(repo, &["pulls", &n, "reviews"], &page_query(1, 1))?, None).await };
-        let first = count().await?;
-        let before = total(&first)?;
-        let since = first
-            .headers
-            .get("date")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|d| chrono::DateTime::parse_from_rfc2822(d).ok())
-            .ok_or_else(|| ForgeError::Incomplete("the host's answer has no date".into()))?
-            - chrono::Duration::seconds(2);
+        let before = total(&count().await?)?;
         let pages = before.div_ceil(per as u64).max(1);
         if pages > MAX_REVIEW_PAGES as u64 {
             return Err(ForgeError::TooMany(format!("pull request {number} has more reviews than roll reads ({before})")));
@@ -200,14 +174,8 @@ impl Client {
             if items.len() > per as usize {
                 return Err(ForgeError::Incomplete(format!("the host served more than {per} reviews a page")));
             }
-            for r in &items {
-                if !seen.insert(r.id) {
-                    return Err(moved("one was read twice"));
-                }
-                let at = r.updated_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).ok_or_else(|| ForgeError::Incomplete("the host doesn't say when a review changed".into()))?;
-                if at >= since {
-                    return Err(moved("one changed"));
-                }
+            if items.iter().any(|r| !seen.insert(r.id)) {
+                return Err(moved("one was read twice"));
             }
             read.push(items);
         }
