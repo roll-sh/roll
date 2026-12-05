@@ -10,7 +10,7 @@
 //! go as idle while the owner has sandboxes (`Code::repo_busy`).
 
 use super::store::{self, Observed, SandboxRow};
-use super::{BackendError, BackendState, Desired, EnvChange, Reconciler, SandboxBackend, SandboxSpec};
+use super::{BackendError, BackendState, Desired, EnvChange, PlanLimit, Reconciler, SandboxBackend, SandboxSpec};
 use crate::Code;
 use agent_proto::{MachineId, SandboxStatus, StreamEvent};
 use std::collections::BTreeMap;
@@ -61,16 +61,53 @@ fn fresh(keys: &[String], read: crate::Reread) -> (EnvChange, Option<String>) {
     (EnvChange { set, unset }, unresolved)
 }
 
+/// A sandbox's error at a look, and the plan limit behind it when it was one.
+struct Fault {
+    message: String,
+    limit: Option<PlanLimit>,
+}
+
+impl From<String> for Fault {
+    fn from(message: String) -> Fault {
+        Fault { message, limit: None }
+    }
+}
+
+impl From<BackendError> for Fault {
+    fn from(e: BackendError) -> Fault {
+        match e {
+            BackendError::Limited(limit, message) => Fault { message, limit: Some(limit) },
+            e => e.to_string().into(),
+        }
+    }
+}
+
+impl From<PlanLimit> for Fault {
+    fn from(limit: PlanLimit) -> Fault {
+        Fault { message: limit.describe(), limit: Some(limit) }
+    }
+}
+
+impl Fault {
+    /// Its limit is `account`'s plan (when the limit doesn't say).
+    fn on(mut self, account: Option<&str>) -> Fault {
+        if let (Some(l), Some(a)) = (&mut self.limit, account) {
+            l.account.get_or_insert_with(|| a.to_string());
+        }
+        self
+    }
+}
+
 /// What a backend state means for the sandbox: its status and error. A state in transition
 /// keeps what it was.
-fn observed(s: &SandboxRow, state: BackendState) -> (SandboxStatus, Option<String>) {
+fn observed(s: &SandboxRow, state: BackendState) -> (SandboxStatus, Option<Fault>) {
     match state {
         BackendState::Creating => (SandboxStatus::Creating, None),
         BackendState::Running => (SandboxStatus::Running, None),
         BackendState::Stopped => (SandboxStatus::Stopped, None),
-        BackendState::Busy => (s.status, s.error.clone()),
-        BackendState::Failed(why) => (SandboxStatus::Failed, Some(why)),
-        BackendState::Gone => (SandboxStatus::Failed, Some(format!("{} no longer has this sandbox", s.backend))),
+        BackendState::Busy => (s.status, s.error.clone().map(|message| Fault { message, limit: s.plan_limit.clone() })),
+        BackendState::Failed(why) => (SandboxStatus::Failed, Some(why.into())),
+        BackendState::Gone => (SandboxStatus::Failed, Some(format!("{} no longer has this sandbox", s.backend).into())),
     }
 }
 
@@ -287,16 +324,34 @@ impl Code {
         if s.desired == Desired::Deleted {
             return self.delete_sandbox(b, &s).await;
         }
+        // The account it bills now (roll's machines): its project's namespace, else its owner's.
+        let account = if b.bills_accounts() {
+            match self.sandbox_account(&s.owner_id, s.project.as_deref()) {
+                Ok(a) => Some(a),
+                Err(e) => return self.note(&s, s.status, Some(format!("reading whose account it bills: {e}").into()), None, false).await,
+            }
+        } else {
+            None
+        };
         let backend_id = match &s.backend_id {
             Some(id) => id.clone(),
-            None => match self.create_sandbox(b, &s).await {
-                Some(id) => id,
+            None => match self.create_sandbox(b, &s, account.as_deref()).await {
+                Some((id, made_in)) => {
+                    s.account = made_in.or(s.account);
+                    id
+                }
                 None => return,
             },
         };
         let (mut status, mut error) = match b.status(&backend_id).await {
             Ok(state) => observed(&s, state),
-            Err(e) => return self.note(&s, s.status, Some(e.to_string()), None, false).await,
+            Err(e) => return self.note(&s, s.status, Some(Fault::from(e).on(account.as_deref())), None, false).await,
+        };
+        // Its project moved into another namespace (or it's from before accounts): its machine
+        // moves to the account that pays now, before it's started there.
+        let moved = match &account {
+            Some(a) => self.keep_account(b, &s, &backend_id, a).await,
+            None => None,
         };
         // A running sandbox whose machine has been idle for a window goes to sleep (not in the
         // look that finds it just come up: its window starts then).
@@ -307,6 +362,11 @@ impl Code {
         // move) starts again; a stopped one stops, and an idle one goes to sleep (a stop, or what
         // the backend has that wakes faster).
         let acted = match (s.desired, status) {
+            // A 429 held its start back: it keeps what it said until its Retry-After passes.
+            (Desired::Running, SandboxStatus::Stopped) if self.held_back(&s.id) => {
+                error = s.error.clone().map(|message| Fault { message, limit: s.plan_limit.clone() });
+                None
+            }
             (Desired::Running, SandboxStatus::Stopped) => Some(self.start_sandbox(b, &s, &backend_id).await),
             (desired, SandboxStatus::Running | SandboxStatus::Creating | SandboxStatus::Starting) if desired.is_stopped() => {
                 // The daemon on that link is on its way down: a wake waits for the next one.
@@ -318,16 +378,44 @@ impl Code {
         match acted {
             Some(Ok(())) => match b.status(&backend_id).await {
                 Ok(state) => (status, error) = observed(&s, state),
-                Err(e) => error = Some(e.to_string()),
+                Err(e) => error = Some(Fault::from(e).on(account.as_deref())),
             },
-            Some(Err(e)) => error = Some(e.to_string()),
+            Some(Err(e)) => {
+                let fault = Fault::from(e).on(account.as_deref());
+                if let Some(l) = &fault.limit {
+                    self.hold_back(&s.id, l);
+                }
+                error = Some(fault);
+            }
             None => {}
         }
-        self.note(&s, status, error, None, false).await;
+        self.note(&s, status, error.or(moved), None, false).await;
     }
 
-    /// Have the backend create it (or adopt the one a create whose answer was lost left): its id.
-    async fn create_sandbox(&self, b: &dyn SandboxBackend, s: &SandboxRow) -> Option<String> {
+    /// Its machine is in `account` (where it's made on roll's machines): moved there (once roll
+    /// billing has the account) when it's in another, or in one roll didn't record. What went
+    /// wrong, if anything; tried again at the next look.
+    async fn keep_account(&self, b: &dyn SandboxBackend, s: &SandboxRow, backend_id: &str, account: &str) -> Option<Fault> {
+        if s.account.as_deref() == Some(account) {
+            return None;
+        }
+        if let Err(e) = self.ensure_account(account).await {
+            return Some(e.into());
+        }
+        if let Err(e) = b.move_account(backend_id, account).await {
+            tracing::warn!(sandbox = %s.id, account, error = %e, "moving a sandbox's machine to the account that pays for it");
+            return Some(Fault::from(e).on(Some(account)));
+        }
+        tracing::info!(sandbox = %s.id, from = s.account.as_deref().unwrap_or("-"), to = account, "moved a sandbox's machine to the account that pays for it");
+        if let Err(e) = store::set_account(self.db.sql(), &s.id, account) {
+            tracing::warn!(sandbox = %s.id, error = %e, "recording a sandbox's account");
+        }
+        None
+    }
+
+    /// Have the backend create it (or adopt the one a create whose answer was lost left): its id,
+    /// and the account it was made in (roll's machines; `None` when it was adopted).
+    async fn create_sandbox(&self, b: &dyn SandboxBackend, s: &SandboxRow, account: Option<&str>) -> Option<(String, Option<String>)> {
         // A failed create isn't tried again: the owner deletes it and makes another.
         if s.status == SandboxStatus::Failed {
             return None;
@@ -335,24 +423,32 @@ impl Code {
         match b.find(&s.id).await {
             Ok(Some(id)) => {
                 self.note(s, SandboxStatus::Creating, None, Some(&id), true).await;
-                return Some(id);
+                return Some((id, None));
             }
             Ok(None) => {}
             Err(e) => {
-                self.note(s, s.status, Some(e.to_string()), None, false).await;
+                self.note(s, s.status, Some(e.into()), None, false).await;
                 return None;
             }
         }
         let timeout = self.config.sandboxes.create_timeout;
         if code_sql::now_ms() - s.created_at > timeout.as_millis() as i64 {
-            let why = format!("{} didn't create it within {} minutes", s.backend, timeout.as_secs() / 60);
-            self.note(s, SandboxStatus::Failed, Some(why), None, true).await;
+            let mut why = format!("{} didn't create it within {} minutes", s.backend, timeout.as_secs() / 60);
+            // Held back by a plan limit all along: it says which.
+            if let Some(l) = &s.plan_limit {
+                why = format!("{why}: {} ({}); change the plan, then make it again", l.what(), l.limit.as_deref().unwrap_or(&l.code));
+            }
+            self.note(s, SandboxStatus::Failed, Some(Fault { message: why, limit: s.plan_limit.clone() }), None, true).await;
+            return None;
+        }
+        // A 429 held it back: it keeps what it said until its Retry-After passes.
+        if self.held_back(&s.id) {
             return None;
         }
         let mut spec = match self.sandbox_spec(s) {
             Ok(spec) => spec,
             Err(why) => {
-                self.note(s, SandboxStatus::Failed, Some(why), None, true).await;
+                self.note(s, SandboxStatus::Failed, Some(why.into()), None, true).await;
                 return None;
             }
         };
@@ -369,31 +465,61 @@ impl Code {
                 unresolved = Some(why);
             }
             Copied::Unsure(why) => {
-                self.note(s, SandboxStatus::Creating, Some(why), None, false).await;
+                self.note(s, SandboxStatus::Creating, Some(why.into()), None, false).await;
                 return None;
             }
             Copied::TakeOut(why, Some(_)) => self.secrets_taken_out(s, &why),
             Copied::TakeOut(why, None) => {
-                self.note(s, SandboxStatus::Failed, Some(why), None, true).await;
+                self.note(s, SandboxStatus::Failed, Some(why.into()), None, true).await;
                 return None;
             }
         }
+        // Roll's machines: the account's spend cap isn't reached, and roll billing has the account
+        // (its quotas at machines) before its first machine is made there.
+        if let Some(account) = account {
+            match self.spend_capped(account) {
+                Ok(None) => {}
+                Ok(Some(limit)) => {
+                    self.note(s, SandboxStatus::Failed, Some(limit.into()), None, true).await;
+                    return None;
+                }
+                Err(why) => {
+                    self.note(s, SandboxStatus::Creating, Some(why.into()), None, false).await;
+                    return None;
+                }
+            }
+            if let Err(why) = self.ensure_account(account).await {
+                self.note(s, SandboxStatus::Creating, Some(why.into()), None, false).await;
+                return None;
+            }
+            spec.account = account.to_string();
+        }
         match b.create(&spec).await {
             Ok(id) => {
-                tracing::info!(sandbox = %s.id, backend = %s.backend, id = %id, "created a sandbox");
+                tracing::info!(sandbox = %s.id, backend = %s.backend, id = %id, account = account.unwrap_or("-"), "created a sandbox");
                 if let Some(why) = unresolved {
                     self.secrets_unset(s, why.as_deref());
                 }
+                if let Some(account) = account
+                    && let Err(e) = store::set_account(self.db.sql(), &s.id, account)
+                {
+                    tracing::warn!(sandbox = %s.id, error = %e, "recording a sandbox's account");
+                }
                 self.note(s, SandboxStatus::Creating, None, Some(&id), true).await;
-                Some(id)
+                Some((id, account.map(str::to_string)))
             }
-            Err(BackendError::Permanent(why)) => {
-                tracing::warn!(sandbox = %s.id, error = %why, "creating a sandbox");
-                self.note(s, SandboxStatus::Failed, Some(why), None, true).await;
-                None
-            }
-            Err(BackendError::Transient(why)) => {
-                self.note(s, SandboxStatus::Creating, Some(why), None, false).await;
+            Err(e) => {
+                let transient = e.transient();
+                let fault = Fault::from(e).on(account);
+                if let Some(l) = &fault.limit {
+                    self.hold_back(&s.id, l);
+                }
+                if transient {
+                    self.note(s, SandboxStatus::Creating, Some(fault), None, false).await;
+                } else {
+                    tracing::warn!(sandbox = %s.id, error = %fault.message, "creating a sandbox");
+                    self.note(s, SandboxStatus::Failed, Some(fault), None, true).await;
+                }
                 None
             }
         }
@@ -438,7 +564,7 @@ impl Code {
                 return Err(BackendError::Permanent(format!("{why}; it was made before roll kept which variables they are, so it isn't started: delete it and make another")));
             }
         };
-        let spec = SandboxSpec { id: s.id.clone(), name: s.name.clone(), size: s.size.clone(), env: BTreeMap::new() };
+        let spec = SandboxSpec { id: s.id.clone(), name: s.name.clone(), size: s.size.clone(), env: BTreeMap::new(), account: s.account.clone().unwrap_or_default() };
         if b.start_with(backend_id, &spec, &change).await? {
             match why {
                 Some(why) => self.secrets_taken_out(s, &why),
@@ -481,7 +607,7 @@ impl Code {
         let sealed = s.sealed.as_deref().ok_or("its secrets are gone")?;
         let text = sealer.open(&seal_scope(&s.id), sealed).map_err(|e| e.to_string())?;
         let env: BTreeMap<String, String> = serde_json::from_str(&text).map_err(|_| "its secrets can't be read".to_string())?;
-        Ok(SandboxSpec { id: s.id.clone(), name: s.name.clone(), size: s.size.clone(), env })
+        Ok(SandboxSpec { id: s.id.clone(), name: s.name.clone(), size: s.size.clone(), env, account: String::new() })
     }
 
     async fn delete_sandbox(&self, b: &dyn SandboxBackend, s: &SandboxRow) {
@@ -489,13 +615,13 @@ impl Code {
             Some(id) => Some(id.clone()),
             None => match b.find(&s.id).await {
                 Ok(found) => found,
-                Err(e) => return self.note(s, SandboxStatus::Deleting, Some(e.to_string()), None, false).await,
+                Err(e) => return self.note(s, SandboxStatus::Deleting, Some(e.into()), None, false).await,
             },
         };
         if let Some(id) = id
             && let Err(e) = b.delete(&id).await
         {
-            return self.note(s, SandboxStatus::Deleting, Some(e.to_string()), None, false).await;
+            return self.note(s, SandboxStatus::Deleting, Some(e.into()), None, false).await;
         }
         let hub = self.agents.hub(&s.owner_id);
         let _order = hub.order.lock().await;
@@ -511,11 +637,18 @@ impl Code {
     }
 
     /// Record a look (and meter, at the rates of the look before), publishing the machine if what
-    /// it shows changed.
-    async fn note(&self, s: &SandboxRow, status: SandboxStatus, error: Option<String>, backend_id: Option<&str>, unseal: bool) {
+    /// it shows changed. A plan limit is the account's it's in, unless it says another.
+    async fn note(&self, s: &SandboxRow, status: SandboxStatus, error: Option<Fault>, backend_id: Option<&str>, unseal: bool) {
         let hub = self.agents.hub(&s.owner_id);
         let _order = hub.order.lock().await;
-        let o = Observed { status, error: error.as_deref(), backend_id, unseal };
+        let error = error.map(|f| f.on(s.account.as_deref()));
+        let o = Observed {
+            status,
+            error: error.as_ref().map(|f| f.message.as_str()),
+            plan_limit: error.as_ref().and_then(|f| f.limit.as_ref()),
+            backend_id,
+            unseal,
+        };
         match store::observe(self.db.sql(), &s.id, &o, self.sandboxes.rates(&s.size), code_sql::now_ms()) {
             Ok(Some((_, Some(m)))) => self.publish_machine(&m),
             Ok(_) => {}

@@ -12,15 +12,19 @@
 //!   again, or taken out) sends only that change (`env_change`, merged into what the machine was
 //!   made with; roll never keeps a sandbox's full env), and stops a sleeping machine first, so the
 //!   change reaches a fresh boot and never a memory checkpoint that still holds the old values.
-//! - What a sandbox costs is the service's list prices ([`MonthlyRates::MACHINES_SHARED`],
-//!   [`MonthlyRates::MACHINES_VM`], or `ROLL_SANDBOX_RATES`/`ROLL_SANDBOX_VM_RATES`): compute and
-//!   disk while it runs, the disk alone while it sleeps or is stopped. They include roll's margin,
-//!   so the markup on them is 0% unless the operator sets one.
+//! - Every machine is in a billing account (`account`: the sandbox's namespace's, [`super::billing`]),
+//!   held to that account's plan at machines and billed to it by roll billing. A move is
+//!   `PUT …/account`. The service's plan refusals (429 `limit_reached`/`rate_limited`, 403
+//!   `size_not_allowed`/`account_suspended`, 402) come back as [`BackendError::Limited`], naming
+//!   the limit.
+//! - No money here: what an hour of a size shows as is roll billing's list price
+//!   (`roll_billing::machines::Prices`): compute and disk while it runs, the disk alone while it
+//!   sleeps or is stopped, with no markup. There are no regions to pick: the service places them.
 //!
 //! Every call has timeouts, follows no redirects and reads at most a bounded body. The API key is
 //! sent as a bearer token and never logged, returned or put in an error (`Debug` leaves it out).
 
-use super::{BackendError, BackendState, EnvChange, HourlyCost, MonthlyRates, ResourceRates, SandboxBackend, SandboxSpec, Size, Tagged, Tier};
+use super::{BackendError, BackendState, EnvChange, HourlyCost, PlanLimit, ROLL_ACCOUNT, SandboxBackend, SandboxSpec, Size, Tagged, Tier};
 use async_trait::async_trait;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -41,8 +45,6 @@ pub struct MachinesConfig {
     pub url: String,
     /// `ROLL_MACHINES_IMAGE`: the agent sandbox image, `registry/repo@sha256:<64 hex>`.
     pub image: String,
-    /// `ROLL_MACHINES_REGION`; the service picks when unset.
-    pub region: Option<String>,
     pub timeout: Duration,
 }
 
@@ -51,13 +53,13 @@ impl MachinesConfig {
     /// same bytes, whatever a tag points at later.
     pub fn new(api_key: String, image: String) -> anyhow::Result<MachinesConfig> {
         check_image(&image)?;
-        Ok(MachinesConfig { api_key, url: "https://machines.roll.sh".into(), image, region: None, timeout: Duration::from_secs(30) })
+        Ok(MachinesConfig { api_key, url: "https://machines.roll.sh".into(), image, timeout: Duration::from_secs(30) })
     }
 }
 
 impl std::fmt::Debug for MachinesConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MachinesConfig").field("url", &self.url).field("image", &self.image).field("region", &self.region).finish_non_exhaustive()
+        f.debug_struct("MachinesConfig").field("url", &self.url).field("image", &self.image).finish_non_exhaustive()
     }
 }
 
@@ -72,33 +74,25 @@ pub fn check_image(image: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A tier's rates: the service's list prices by the month, or the operator's by the hour.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Rates {
-    List(MonthlyRates),
-    Hourly(ResourceRates),
-}
-
-impl Rates {
-    fn of(&self, size: &Size) -> HourlyCost {
-        match self {
-            Rates::List(r) => r.of(size),
-            Rates::Hourly(r) => r.of(size),
-        }
-    }
+/// An hour of `size` at roll billing's list prices: running (compute and disk) and asleep or
+/// stopped (the disk alone), each rounded once from the month.
+pub fn list_price(size: &Size) -> HourlyCost {
+    let prices = roll_billing::machines::Prices::default();
+    let s = roll_billing::machines::Size { vm: size.tier == Tier::Vm, vcpus: size.cpu, memory_mb: size.memory_gb as u64 * 1024, disk_gb: size.disk_gb };
+    HourlyCost { running: prices.hour(s, true), stopped: prices.hour(s, false) }
 }
 
 pub struct Machines {
     config: MachinesConfig,
-    shared: Rates,
-    vm: Rates,
     http: reqwest::Client,
 }
 
-/// What a call answered: the status and the JSON body (`Null` when empty or not JSON).
+/// What a call answered: the status, the JSON body (`Null` when empty or not JSON) and
+/// `Retry-After` (whole seconds).
 struct Answer {
     status: StatusCode,
     body: Value,
+    retry_after: Option<u64>,
 }
 
 impl Answer {
@@ -116,9 +110,32 @@ impl Answer {
         }
     }
 
-    /// Worth retrying: its side failing or out of capacity (5xx, 503 `no_capacity`), a state in
+    /// The account's plan refusing it, naming the limit (`error.limit`): 429 `limit_reached`, 429
+    /// `rate_limited` of the account's create quotas (the tenant's own request rate names no
+    /// limit: it's roll's, not the plan's), 403 `size_not_allowed` and `account_suspended`, and
+    /// any 402.
+    fn plan_limit(&self) -> Option<PlanLimit> {
+        let limit = self.body["error"]["limit"].as_str().filter(|l| !l.is_empty() && l.len() <= 64).map(str::to_string);
+        let plan = match (self.status.as_u16(), self.code()) {
+            (429, "limit_reached") | (403, "size_not_allowed" | "account_suspended") | (402, _) => true,
+            (429, "rate_limited") => limit.is_some(),
+            _ => false,
+        };
+        let code = match self.code() {
+            "" => "payment_required",
+            c => c,
+        };
+        plan.then(|| PlanLimit { code: code.chars().take(64).collect(), limit, account: None, retry_after: (self.status == StatusCode::TOO_MANY_REQUESTS).then_some(self.retry_after).flatten() })
+    }
+
+    /// A plan's refusal is [`BackendError::Limited`] (a 429 tried again; a 403 or 402 not). Else
+    /// worth retrying: its side failing or out of capacity (5xx, 503 `no_capacity`), a state in
     /// transition (409 `invalid_state`), rate limits. A refusal (400 `invalid_spec`, 401, 403) isn't.
     fn error(&self) -> BackendError {
+        if let Some(l) = self.plan_limit() {
+            let message = format!("{} ({})", l.describe(), self.describe());
+            return BackendError::Limited(l, message);
+        }
         match self.status {
             StatusCode::UNAUTHORIZED => BackendError::Permanent("machines refused roll's API key (ROLL_MACHINES_API_KEY)".into()),
             s if s.is_server_error() || s == StatusCode::CONFLICT || s == StatusCode::TOO_MANY_REQUESTS => BackendError::Transient(self.describe()),
@@ -162,9 +179,9 @@ fn going(machine: &Value) -> bool {
 }
 
 impl Machines {
-    pub fn new(config: MachinesConfig, shared: Rates, vm: Rates) -> anyhow::Result<Machines> {
+    pub fn new(config: MachinesConfig) -> anyhow::Result<Machines> {
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build()?;
-        Ok(Machines { config, shared, vm, http })
+        Ok(Machines { config, http })
     }
 
     async fn call(&self, method: Method, path: &str, query: &[(&str, &str)], body: Option<&Value>, cap: usize) -> Result<Answer, BackendError> {
@@ -180,6 +197,7 @@ impl Machines {
         // reqwest's errors name the URL, never headers: the key stays out of them.
         let mut resp = req.send().await.map_err(|e| BackendError::Transient(format!("machines is unreachable: {}", e.without_url())))?;
         let status = resp.status();
+        let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
         let mut bytes = Vec::new();
         loop {
             match resp.chunk().await {
@@ -193,7 +211,7 @@ impl Machines {
                 Err(e) => return Err(BackendError::Transient(format!("reading machines' answer: {}", e.without_url()))),
             }
         }
-        Ok(Answer { status, body: serde_json::from_slice(&bytes).unwrap_or(Value::Null) })
+        Ok(Answer { status, body: serde_json::from_slice(&bytes).unwrap_or(Value::Null), retry_after })
     }
 
     /// The tenant's machines (those tagged with `sandbox`, or every one), leaving out what's going.
@@ -239,18 +257,23 @@ impl SandboxBackend for Machines {
         "machines"
     }
 
+    /// Roll billing's list price.
     fn hourly_cost(&self, size: &Size) -> HourlyCost {
-        match size.tier {
-            Tier::Shared => self.shared.of(size),
-            Tier::Vm => self.vm.of(size),
-        }
+        list_price(size)
+    }
+
+    fn bills_accounts(&self) -> bool {
+        true
     }
 
     async fn create(&self, spec: &SandboxSpec) -> Result<String, BackendError> {
         if let Some(id) = self.find(&spec.id).await? {
             return Ok(id);
         }
-        let mut body = json!({
+        let account = if spec.account.is_empty() { ROLL_ACCOUNT } else { spec.account.as_str() };
+        roll_billing::machines::check_account(account).map_err(|e| BackendError::Permanent(e.message))?;
+        let body = json!({
+            "account": account,
             "image": self.config.image,
             "size": { "vcpus": spec.size.cpu, "memory_mb": spec.size.memory_gb as u64 * 1024, "disk_gb": spec.size.disk_gb },
             "tier": spec.size.tier.as_str(),
@@ -261,9 +284,6 @@ impl SandboxBackend for Machines {
             // machines' addresses stay blocked whatever this says).
             "network": { "egress": "public" },
         });
-        if let Some(r) = &self.config.region {
-            body["region"] = json!(r);
-        }
         let a = self.call(Method::POST, "/v1/machines", &[], Some(&body), MAX_BODY).await?;
         if !a.status.is_success() {
             return Err(a.error());
@@ -323,6 +343,18 @@ impl SandboxBackend for Machines {
             _ => Err(a.error()),
         }
     }
+
+    /// `PUT /v1/machines/{id}/account`: its usage goes to `account` from now, and it stays on its
+    /// host. The new account's quotas must allow it (a plan refusal otherwise).
+    async fn move_account(&self, backend_id: &str, account: &str) -> Result<(), BackendError> {
+        roll_billing::machines::check_account(account).map_err(|e| BackendError::Permanent(e.message))?;
+        let a = self.call(Method::PUT, &format!("/v1/machines/{}/account", check_id(backend_id)?), &[], Some(&json!({ "account": account })), MAX_BODY).await?;
+        match a.status {
+            s if s.is_success() => Ok(()),
+            StatusCode::NOT_FOUND => Err(BackendError::Permanent(format!("machines has no machine {backend_id}"))),
+            _ => Err(a.error()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -360,13 +392,27 @@ mod tests {
 
     #[test]
     fn errors_say_whether_to_retry() {
-        let a = |status: u16, code: &str| Answer { status: StatusCode::from_u16(status).unwrap(), body: json!({ "error": { "code": code, "message": "m" } }) };
-        for (status, code) in [(503, "no_capacity"), (409, "invalid_state"), (500, "internal"), (502, "")] {
+        let a = |status: u16, code: &str| Answer { status: StatusCode::from_u16(status).unwrap(), body: json!({ "error": { "code": code, "message": "m" } }), retry_after: None };
+        for (status, code) in [(503, "no_capacity"), (409, "invalid_state"), (500, "internal"), (502, ""), (429, "rate_limited")] {
             assert!(matches!(a(status, code).error(), BackendError::Transient(_)), "{status}");
         }
         for (status, code) in [(400, "invalid_spec"), (403, "forbidden")] {
             assert!(matches!(a(status, code).error(), BackendError::Permanent(_)), "{status}");
         }
+        // The plan's refusals name their limit: a 429 is tried again after its Retry-After, a 403
+        // or 402 holds until the plan changes.
+        let limited = |status: u16, code: &str, limit: Option<&str>| {
+            let e = Answer { status: StatusCode::from_u16(status).unwrap(), body: json!({ "error": { "code": code, "message": "m", "limit": limit } }), retry_after: Some(12) }.error();
+            match &e {
+                BackendError::Limited(l, _) => (l.code.clone(), l.limit.clone(), l.retry_after, e.transient()),
+                other => panic!("{status} {code}: {other:?}"),
+            }
+        };
+        assert_eq!(limited(429, "limit_reached", Some("awake")), ("limit_reached".into(), Some("awake".into()), Some(12), true));
+        assert_eq!(limited(429, "rate_limited", Some("creates_per_minute")), ("rate_limited".into(), Some("creates_per_minute".into()), Some(12), true));
+        assert_eq!(limited(403, "size_not_allowed", Some("max_vm")), ("size_not_allowed".into(), Some("max_vm".into()), None, false));
+        assert_eq!(limited(403, "account_suspended", None), ("account_suspended".into(), None, None, false));
+        assert_eq!(limited(402, "spend_cap_reached", Some("spend_cap")), ("spend_cap_reached".into(), Some("spend_cap".into()), None, false));
         assert!(matches!(a(400, "invalid_spec").error(), BackendError::Permanent(m) if m == "machines: invalid_spec: m"));
         assert!(matches!(a(401, "unauthorized").error(), BackendError::Permanent(m) if m.contains("ROLL_MACHINES_API_KEY") && !m.contains("mk_")));
     }

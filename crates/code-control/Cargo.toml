@@ -37,7 +37,11 @@ parking_lot.workspace = true
 percent-encoding.workspace = true
 pg-storage.workspace = true
 roll-auth.workspace = true
+# Sandboxes on roll's machines: their account, spend cap and list prices (docs/billing.md).
+roll-billing.workspace = true
 roll-net.workspace = true
+# `roll_workspace::Namespace`: whose account a sandbox bills (docs/orgs.md, "The billing seam").
+roll-workspace.workspace = true
 # `roll_secrets::Reference::parse`: whether an owner's provider key is a reference.
 roll-secrets.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
@@ -58,7 +62,6 @@ agent-host.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["service", "tokio"] }
 rand = "0.8"
-roll-workspace.workspace = true
 rsa = { version = "0.9", features = ["pem"] }
 tempfile.workspace = true
 tokio-tungstenite.workspace = true

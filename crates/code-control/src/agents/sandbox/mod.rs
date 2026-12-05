@@ -12,7 +12,9 @@
 //! - A sandbox costs what its provider charges roll for it plus roll's markup
 //!   ([`crate::pricing`]; docs/code/agents.md, "Metering"): each backend says what an hour of a
 //!   size costs ([`SandboxBackend::hourly_cost`]), from the provider's rates ([`ResourceRates`]),
-//!   and the reconciler charges each look's time at the rate then.
+//!   and the reconciler charges each look's time at the rate then. On roll's machines the price
+//!   is roll billing's list price and the bill is roll billing's: the sandbox's machine is in its
+//!   namespace's account, held to that account's plan ([`billing`]).
 //! - Sandboxes run only while their agents work ([`wake`]): the reconciler puts one to sleep
 //!   ([`SandboxBackend::sleep`]: a stop, or a memory checkpoint on roll's machines) when its
 //!   machine has been idle for `idle_stop`, and a command to it wakes it.
@@ -31,6 +33,7 @@
 
 pub mod agent37;
 pub mod api;
+pub mod billing;
 pub mod docker;
 pub mod machines;
 mod reconcile;
@@ -49,6 +52,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 pub use agent_proto::SandboxTier as Tier;
+pub use billing::{Namespaces, PlanLimit, ROLL_ACCOUNT};
 
 /// A size owners pick.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -60,7 +64,8 @@ pub struct Size {
     /// What it runs as: `shared` everywhere, `vm` (its own kernel) on roll's machines only.
     pub tier: Tier,
     /// What a running hour of it costs the operator (nano-dollars), when they said
-    /// (`ROLL_SANDBOX_SIZES`): it wins over the backend's rates.
+    /// (`ROLL_SANDBOX_SIZES`): it wins over the backend's rates. Never on roll's machines, whose
+    /// prices are roll billing's.
     #[serde(skip)]
     pub cost: Option<i64>,
 }
@@ -131,33 +136,6 @@ impl ResourceRates {
     pub fn of(&self, size: &Size) -> HourlyCost {
         let disk = size.disk_gb as i64;
         HourlyCost { running: self.vcpu * size.cpu as i64 + self.memory_gb * size.memory_gb as i64 + self.disk_gb * disk, stopped: self.disk_gb_stopped * disk }
-    }
-}
-
-/// A provider's list prices per 730-hour month, in micro-dollars, for a provider that publishes
-/// them by the month: a size's month is added up first and turned into an hour once, so a
-/// `standard` on roll's machines is $5.00 a month to within half a nano-dollar an hour.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MonthlyRates {
-    pub vcpu: i64,
-    pub memory_gb: i64,
-    /// A GB of disk, charged in every state (sleeping or stopped machines pay for their disk only).
-    pub disk_gb: i64,
-}
-
-impl MonthlyRates {
-    /// roll's machines (machines.roll.sh), `shared` (gVisor) machines: $0.64 a vCPU, $0.85 a GB of
-    /// memory and $0.04 a GB of disk per 730-hour month. Their list prices (`GET /v1/prices`,
-    /// `per_month_usd`), which include roll's margin: the machines backend's markup is 0%.
-    pub const MACHINES_SHARED: MonthlyRates = MonthlyRates { vcpu: 640_000, memory_gb: 850_000, disk_gb: 40_000 };
-    /// roll's machines, `vm` (microVM) machines: $1.44 a vCPU, $2.20 a GB of memory, $0.04 a GB of
-    /// disk per month (the same source).
-    pub const MACHINES_VM: MonthlyRates = MonthlyRates { vcpu: 1_440_000, memory_gb: 2_200_000, disk_gb: 40_000 };
-
-    /// An hour of `size`: its month, running or (disk alone) stopped, over 730 hours.
-    pub fn of(&self, size: &Size) -> HourlyCost {
-        let disk = self.disk_gb * size.disk_gb as i64;
-        HourlyCost { running: per_month(self.vcpu * size.cpu as i64 + self.memory_gb * size.memory_gb as i64 + disk), stopped: per_month(disk) }
     }
 }
 
@@ -237,13 +215,10 @@ pub struct SandboxConfig {
     /// ([`default_sizes`], or [`machines_sizes`] on roll's machines).
     pub sizes: Option<Vec<Size>>,
     /// The provider's rates, in place of the backend's built-in ones (`ROLL_SANDBOX_RATES`; needed
-    /// on Fargate in a region roll has none for). On roll's machines, the `shared` tier's.
+    /// on Fargate in a region roll has none for). Never on roll's machines.
     pub rates: Option<ResourceRates>,
-    /// The `vm` tier's rates on roll's machines, in place of their list prices
-    /// (`ROLL_SANDBOX_VM_RATES`, the same form).
-    pub vm_rates: Option<ResourceRates>,
-    /// roll's markup on what the provider charges (`ROLL_SANDBOX_MARKUP_PERCENT`). `None`: 20%,
-    /// or 0% on roll's machines, whose list prices already include roll's margin.
+    /// roll's markup on what the provider charges (`ROLL_SANDBOX_MARKUP_PERCENT`). `None`: 20%.
+    /// Never on roll's machines: they're charged at roll billing's list prices, nothing on top.
     pub markup: Option<Markup>,
     /// Sandboxes one owner may have.
     pub max_per_owner: u32,
@@ -292,7 +267,6 @@ impl Default for SandboxConfig {
             backend: None,
             sizes: None,
             rates: None,
-            vm_rates: None,
             markup: None,
             max_per_owner: 5,
             reconcile_every: Duration::from_secs(30),
@@ -378,8 +352,8 @@ impl SandboxConfig {
     /// - `ROLL_SANDBOX_BACKEND`: `machines` (the default when `ROLL_MACHINES_API_KEY` is set),
     ///   `agent37` (the default when only `ROLL_AGENT37_API_KEY` is), `docker` or `fargate` (rolld,
     ///   with `ROLL_CODE_RUNNER=fargate`; docs/cloud/README.md, "Isolated work")
-    /// - machines: `ROLL_MACHINES_API_KEY`, `ROLL_MACHINES_IMAGE` (digest-pinned), `ROLL_MACHINES_URL`,
-    ///   `ROLL_MACHINES_REGION`
+    /// - machines: `ROLL_MACHINES_API_KEY`, `ROLL_MACHINES_IMAGE` (digest-pinned), `ROLL_MACHINES_URL`
+    ///   (no region: machines places them; no prices: roll billing's)
     /// - agent37: `ROLL_AGENT37_API_KEY`, `ROLL_AGENT37_URL`, `ROLL_AGENT37_TEMPLATE`, `ROLL_AGENT37_REGION`
     /// - docker: `ROLL_SANDBOX_IMAGE`, `ROLL_SANDBOX_RUNTIME` (`auto`: `runsc` when Docker has it),
     ///   `ROLL_SANDBOX_DOCKER_NETWORK` (default: `roll-sandboxes`, made on first use),
@@ -387,8 +361,8 @@ impl SandboxConfig {
     ///   (`1`: `--storage-opt size=`)
     /// - `ROLL_SANDBOX_SIZES` (`name=cpu:memory_gb:disk_gb[:cost][@tier],…`, cost in cents a running
     ///   hour, tier `shared` or `vm`), `ROLL_SANDBOX_MAX_PER_OWNER`, `ROLL_SANDBOX_API_URL`
-    /// - `ROLL_SANDBOX_RATES` (the provider's, [`ResourceRates::parse`]), `ROLL_SANDBOX_VM_RATES`
-    ///   (machines' `vm` tier), `ROLL_SANDBOX_MARKUP_PERCENT` (`20`; `0` on machines)
+    /// - `ROLL_SANDBOX_RATES` (the provider's, [`ResourceRates::parse`]), `ROLL_SANDBOX_MARKUP_PERCENT`
+    ///   (`20`); neither (nor a size's cost) on machines, whose prices are roll billing's
     /// - `ROLL_SANDBOX_IDLE_STOP` (`5m`; `0` keeps sandboxes up), `ROLL_SANDBOX_WAKE_TIMEOUT` (`180s`):
     ///   seconds, or with `s`, `m` or `h`
     pub fn from_env() -> anyhow::Result<SandboxConfig> {
@@ -410,7 +384,9 @@ impl SandboxConfig {
                 if let Some(u) = get("ROLL_MACHINES_URL") {
                     m.url = u;
                 }
-                m.region = get("ROLL_MACHINES_REGION");
+                if get("ROLL_MACHINES_REGION").is_some() {
+                    tracing::warn!("ROLL_MACHINES_REGION is ignored: roll's machines have no regions to pick (unset it)");
+                }
                 Some(BackendConfig::Machines(m))
             }
             Some("agent37") => {
@@ -452,13 +428,11 @@ impl SandboxConfig {
         if let Some(r) = get("ROLL_SANDBOX_RATES") {
             c.rates = Some(ResourceRates::parse(&r).map_err(|e| anyhow::anyhow!("ROLL_SANDBOX_RATES: {e}"))?);
         }
-        if let Some(r) = get("ROLL_SANDBOX_VM_RATES") {
-            c.vm_rates = Some(ResourceRates::parse(&r).map_err(|e| anyhow::anyhow!("ROLL_SANDBOX_VM_RATES: {e}"))?);
-        }
         if let Some(m) = get("ROLL_SANDBOX_MARKUP_PERCENT") {
             c.markup = Some(Markup::parse(&m).ok_or_else(|| anyhow::anyhow!("ROLL_SANDBOX_MARKUP_PERCENT is a whole number of percent up to 1000, not {m:?}"))?);
         }
         c.check_tiers(backend.as_deref()).map_err(|e| anyhow::anyhow!("ROLL_SANDBOX_SIZES: {e}"))?;
+        c.check_no_money()?;
         if let Some(n) = get("ROLL_SANDBOX_MAX_PER_OWNER") {
             c.max_per_owner = n.parse().map_err(|_| anyhow::anyhow!("ROLL_SANDBOX_MAX_PER_OWNER is a number"))?;
         }
@@ -487,10 +461,32 @@ impl SandboxConfig {
         }
     }
 
-    /// roll's markup: the operator's, else 0% on roll's machines (their list prices include roll's
-    /// margin) and 20% on a provider's.
+    /// roll's markup: 0% on roll's machines (roll billing's list prices are what's charged), else
+    /// the operator's, or 20% on a provider's.
     pub fn markup(&self) -> Markup {
-        self.markup.unwrap_or(if self.on_machines() { Markup(0) } else { Markup::default() })
+        if self.on_machines() {
+            return Markup(0);
+        }
+        self.markup.unwrap_or_default()
+    }
+
+    /// Roll's machines hold no money: their prices are roll billing's (docs/billing.md), so a
+    /// rate, a markup or a size's cost set for them is a config error rather than ignored.
+    fn check_no_money(&self) -> anyhow::Result<()> {
+        if !self.on_machines() {
+            return Ok(());
+        }
+        let what = if self.rates.is_some() {
+            Some("ROLL_SANDBOX_RATES")
+        } else if self.markup.is_some() {
+            Some("ROLL_SANDBOX_MARKUP_PERCENT")
+        } else {
+            self.sizes.iter().flatten().any(|s| s.cost.is_some()).then_some("a size's cost in ROLL_SANDBOX_SIZES")
+        };
+        match what {
+            Some(w) => anyhow::bail!("{w} doesn't apply to roll's machines: their prices are roll billing's list prices (docs/billing.md)"),
+            None => Ok(()),
+        }
     }
 
     /// Only roll's machines run `vm` sizes.
@@ -514,11 +510,14 @@ pub struct SandboxSpec {
     pub name: String,
     pub size: Size,
     pub env: BTreeMap<String, String>,
+    /// The billing account its machine goes in (`org_…`, `usr_…`, or [`ROLL_ACCOUNT`]): set for a
+    /// backend that [bills accounts](SandboxBackend::bills_accounts), empty for the others.
+    pub account: String,
 }
 
 impl std::fmt::Debug for SandboxSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SandboxSpec").field("id", &self.id).field("name", &self.name).field("size", &self.size).field("env", &self.env.keys().collect::<Vec<_>>()).finish()
+        f.debug_struct("SandboxSpec").field("id", &self.id).field("name", &self.name).field("size", &self.size).field("env", &self.env.keys().collect::<Vec<_>>()).field("account", &self.account).finish()
     }
 }
 
@@ -566,6 +565,22 @@ pub enum BackendError {
     /// Won't work as asked (refused, misconfigured).
     #[error("{0}")]
     Permanent(String),
+    /// The account's plan refused it (roll's machines' quotas, or roll billing's spend cap): the
+    /// limit, and what the person reads. Tried again while it's a 429
+    /// ([`PlanLimit::transient`]); otherwise it holds until the plan changes.
+    #[error("{1}")]
+    Limited(PlanLimit, String),
+}
+
+impl BackendError {
+    /// Worth trying again at the next look.
+    pub fn transient(&self) -> bool {
+        match self {
+            BackendError::Transient(_) => true,
+            BackendError::Permanent(_) => false,
+            BackendError::Limited(l, _) => l.transient(),
+        }
+    }
 }
 
 /// A sandbox a backend holds that roll made: its id there, and roll's id it's tagged with.
@@ -609,6 +624,17 @@ pub trait SandboxBackend: Send + Sync {
     }
     /// Delete it and its data. One that's already gone counts as deleted.
     async fn delete(&self, backend_id: &str) -> Result<(), BackendError>;
+    /// Whether what it makes is in a billing account (roll's machines): then the reconciler picks
+    /// the account ([`SandboxSpec::account`]), asks roll billing before each create, and moves a
+    /// machine whose account changed ([`SandboxBackend::move_account`]).
+    fn bills_accounts(&self) -> bool {
+        false
+    }
+    /// Put it in `account` from now on (its usage too), where it stays running.
+    async fn move_account(&self, backend_id: &str, account: &str) -> Result<(), BackendError> {
+        let _ = (backend_id, account);
+        Ok(())
+    }
 }
 
 /// Sandboxes' live state on this node: the backend and the owners' reconcilers.
@@ -625,6 +651,12 @@ pub struct Sandboxes {
     /// The link each machine had when the reconciler stopped its sandbox, by machine: a wake
     /// waits for a newer one (that link belongs to a daemon on its way down).
     stopped_links: Mutex<HashMap<String, Option<u64>>>,
+    /// Whose namespace owners and projects are (rolld, through `Code::set_sandbox_billing`).
+    namespaces: std::sync::OnceLock<Arc<dyn Namespaces>>,
+    /// Roll billing, when it's on: spend caps and accounts' quotas.
+    billing: std::sync::OnceLock<Arc<roll_billing::Billing>>,
+    /// Sandboxes a 429 held back, by id: not tried again before then (ms; its `Retry-After`).
+    held: Mutex<HashMap<String, i64>>,
 }
 
 struct Reconciler {
@@ -641,9 +673,8 @@ impl Sandboxes {
         let backend: Option<Arc<dyn SandboxBackend>> = match &config.backend {
             None => None,
             Some(BackendConfig::Machines(c)) => {
-                let shared = config.rates.map_or(machines::Rates::List(MonthlyRates::MACHINES_SHARED), machines::Rates::Hourly);
-                let vm = config.vm_rates.map_or(machines::Rates::List(MonthlyRates::MACHINES_VM), machines::Rates::Hourly);
-                Some(Arc::new(machines::Machines::new(c.clone(), shared, vm)?))
+                config.check_no_money()?;
+                Some(Arc::new(machines::Machines::new(c.clone())?))
             }
             Some(BackendConfig::Agent37(c)) => Some(Arc::new(agent37::Agent37::new(c.clone(), config.rates.unwrap_or(ResourceRates::AGENT37))?)),
             Some(BackendConfig::Docker(c)) => Some(Arc::new(docker::Docker::new(c.clone(), config.rates))),
@@ -656,7 +687,18 @@ impl Sandboxes {
         if let Some(b) = &backend {
             config.check_tiers(Some(b.name()))?;
         }
-        Ok(Sandboxes { backend, sizes, markup: config.markup(), reconcilers: Mutex::default(), locks: Mutex::default(), sweeping: AtomicBool::new(false), stopped_links: Mutex::default() })
+        Ok(Sandboxes {
+            backend,
+            sizes,
+            markup: config.markup(),
+            reconcilers: Mutex::default(),
+            locks: Mutex::default(),
+            sweeping: AtomicBool::new(false),
+            stopped_links: Mutex::default(),
+            namespaces: std::sync::OnceLock::new(),
+            billing: std::sync::OnceLock::new(),
+            held: Mutex::default(),
+        })
     }
 
     /// `machines`, `agent37`, `docker` or `fargate`; `None` when sandboxes are off.
@@ -768,7 +810,7 @@ mod tests {
             assert!(SandboxConfig::from_lookup(move |k: &str| (k == bad.0).then(|| bad.1.to_string())).is_err(), "{bad:?}");
         }
         // A spec's env values never show in Debug output either.
-        let spec = SandboxSpec { id: "sbx_1".into(), name: "n".into(), size: default_sizes()[0].clone(), env: [("ROLL_AGENT_TOKEN".to_string(), "rlm_secret".to_string())].into() };
+        let spec = SandboxSpec { id: "sbx_1".into(), name: "n".into(), size: default_sizes()[0].clone(), env: [("ROLL_AGENT_TOKEN".to_string(), "rlm_secret".to_string())].into(), account: String::new() };
         let d = format!("{spec:?}");
         assert!(d.contains("ROLL_AGENT_TOKEN") && !d.contains("rlm_secret"), "{d}");
     }
