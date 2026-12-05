@@ -26,6 +26,9 @@ const sb = (over: Partial<Sandbox> = {}): Sandbox => ({
   created_at: T0,
   updated_at: T0,
   last_active_at: T0,
+  project: null,
+  account: null,
+  plan_limit: null,
   ...over,
 });
 
@@ -173,5 +176,15 @@ describe("the new-sandbox dialog's endpoint", () => {
     });
     expect(JSON.stringify(h.command.mock.calls)).not.toContain(KEY);
     await waitFor(() => expect(onCreated).toHaveBeenCalledWith(up));
+  });
+
+  it("says which plan limit holds a sandbox back, when it's tried again, and where the plan is", () => {
+    const limit = { code: "limit_reached", limit: "awake", account: "usr_ada", retry_after: 30 };
+    const s = sb({ status: "creating", error: "the plan's limit on machines awake at once is reached (awake)", plan_limit: limit });
+    renderAgents(<MachineNode machine={sandboxMachine("creating")} />, agentsHarness({ ctx: { services: fakeServices(), sandboxes: state(s) } }));
+    const panel = screen.getByRole("group", { name: "Sandbox" });
+    expect(panel).toHaveTextContent("The plan's limit on sandboxes awake at once is reached. roll tries again in 30 s.");
+    expect(within(panel).getByRole("link", { name: "See the plan" })).toHaveAttribute("href", "/app/settings/billing");
+    expect(panel).not.toHaveTextContent("Booting");
   });
 });

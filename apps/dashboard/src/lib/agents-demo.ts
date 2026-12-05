@@ -1157,7 +1157,7 @@ export class DemoOwner implements AgentsTransport {
           const sid = id("sbx_");
           const mid = id("mch_");
           const name = req.name?.trim() || `sandbox-${owner.sandboxes.size + 1}`;
-          const s: Sandbox = { id: sid, name, machine: mid, backend: "machines", size, hourly, status: "creating", desired: "running", stopped_reason: null, error: null, created_at: now(), updated_at: now(), last_active_at: now() };
+          const s: Sandbox = { id: sid, name, machine: mid, backend: "machines", size, hourly, status: "creating", desired: "running", stopped_reason: null, error: null, created_at: now(), updated_at: now(), last_active_at: now(), project: null, account: "usr_demo", plan_limit: null };
           owner.sandboxes.set(sid, s);
           owner.machines.set(mid, { id: mid, name, online: false, info: null, sandbox: null, appearance: {}, created_at: now(), last_seen: null });
           owner.sandboxMachine(s, {});
@@ -1343,6 +1343,9 @@ export class DemoOwner implements AgentsTransport {
       created_at: t0 - 6 * 86_400_000,
       updated_at: t0,
       last_active_at: t0,
+      project: null,
+      account: null,
+      plan_limit: null,
     });
     // An always-on server that runs the model gateway; the laptop's Claude Code and Codex and the
     // sandbox's Codex send their requests through it (docs/code/gateway.md).
@@ -1380,6 +1383,9 @@ export class DemoOwner implements AgentsTransport {
       created_at: t0 - 86_400_000,
       updated_at: t0,
       last_active_at: t0,
+      project: null,
+      account: null,
+      plan_limit: null,
     });
     this.gateway.seed(SRV, [{ machine: SRV }, { machine: MBP, providers: ["claude", "codex"] }, { machine: DOCK }]);
     for (const mid of [SRV, MBP, DOCK]) {

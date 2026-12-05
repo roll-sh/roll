@@ -5,7 +5,21 @@ import { ApiError } from "@/lib/code-api";
 import type { AgentsData } from "@/lib/agents-store";
 import type { AgentsServices } from "@/lib/agents-services";
 import { formatUsd } from "@/lib/roll-api";
-import { canStart, canStop, formatBreakdown, formatHourly, formatRate, tierNote, type Sandbox, type SandboxList, type SandboxUsageRow } from "@/lib/sandboxes-api";
+import {
+  canStart,
+  canStop,
+  formatBreakdown,
+  formatHourly,
+  formatRate,
+  planLimitBilling,
+  planLimitText,
+  planLimitTransient,
+  tierNote,
+  type PlanLimit,
+  type Sandbox,
+  type SandboxList,
+  type SandboxUsageRow,
+} from "@/lib/sandboxes-api";
 import { useAgents } from "./use-agents";
 import { useEscapeLayer } from "./escape-layers";
 
@@ -41,6 +55,30 @@ export function SandboxesProblem({ error, onRetry }: { error: SandboxesError; on
         <button type="button" onClick={onRetry} className="font-medium text-accent hover:underline">
           Try again
         </button>
+      )}
+    </p>
+  );
+}
+
+/**
+ * A plan limit that refused a sandbox (roll's machines): which limit, what happens next, and a link
+ * to the billing of the account whose plan it is. A 429 is tried again on its own (muted); a 403
+ * or 402 holds until the plan changes.
+ */
+export function PlanLimitNote({ limit, className = "text-[11.5px]" }: { limit: PlanLimit; className?: string }) {
+  const href = planLimitBilling(limit);
+  const transient = planLimitTransient(limit);
+  const spend = limit.code === "spend_cap_reached" || limit.limit === "spend_cap";
+  return (
+    <p data-line role={transient ? undefined : "alert"} className={`${className} ${transient ? "text-muted" : "text-danger"}`}>
+      {planLimitText(limit)}
+      {href && (
+        <>
+          {" "}
+          <a href={href} className="font-medium text-accent hover:underline">
+            {spend ? "Raise the cap" : transient ? "See the plan" : "Change the plan"}
+          </a>
+        </>
       )}
     </p>
   );
@@ -208,13 +246,13 @@ export function SandboxPanel({ machine }: { machine: Machine }) {
           )}
         </p>
       )}
-      {status === "creating" && <p data-line className="text-[11.5px] text-subtle">Booting. It connects on its own in a minute or so, and isn't billed until it does.</p>}
+      {status === "creating" && !sb?.plan_limit && <p data-line className="text-[11.5px] text-subtle">Booting. It connects on its own in a minute or so, and isn't billed until it does.</p>}
       {/* Up, but its daemon never said hello: the server bills nothing until it does. */}
       {status === "running" && !machine.online && !machine.last_seen && (
         <p data-line className="text-[11.5px] text-subtle">Running, but it hasn't connected to roll yet, so it isn't billed. If that takes more than a few minutes, it can't reach this roll server (a network or firewall between them).</p>
       )}
       {asleep && <p data-line className="text-[11.5px] text-subtle">Wakes when an agent needs it. Asleep, {asleepCost ? `it's billed ${asleepCost} for its disk` : "it isn't billed"}.</p>}
-      {sb?.error && <p data-line className="text-[11.5px] text-danger">{sb.error}</p>}
+      {sb?.plan_limit ? <PlanLimitNote limit={sb.plan_limit} /> : sb?.error && <p data-line className="text-[11.5px] text-danger">{sb.error}</p>}
       {confirm && sb && services && (
         <div className="flex items-center gap-1 text-[11.5px]">
           <button disabled={busy !== null} onClick={() => act("delete", () => services.sandboxes.remove(owner, sb.id))} className="rounded-md px-1.5 py-0.5 text-danger hover:bg-danger/10">

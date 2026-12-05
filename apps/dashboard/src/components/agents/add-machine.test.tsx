@@ -1,7 +1,8 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { Machine } from "@/lib/agents-api";
+import { ApiError } from "@/lib/code-call";
 import type { Sandbox } from "@/lib/sandboxes-api";
 import { AddMachinePaths } from "./add-machine";
 import { type SandboxesState } from "./sandbox";
@@ -22,7 +23,7 @@ function state(over: Partial<SandboxesState> = {}): SandboxesState {
 }
 
 const booting: Machine = machine({ id: "mch_new", name: "scratch", online: false, info: null, sandbox: { backend: "docker", size: "large", tier: "shared", status: "creating" } });
-const sandbox = { id: "sbx_1", name: "scratch", machine: "mch_new", backend: "docker", size: LARGE, hourly: LARGE.hourly, status: "creating", desired: "running", stopped_reason: null, error: null, created_at: 0, updated_at: 0, last_active_at: 0 } satisfies Sandbox;
+const sandbox = { id: "sbx_1", name: "scratch", machine: "mch_new", backend: "docker", size: LARGE, hourly: LARGE.hourly, status: "creating", desired: "running", stopped_reason: null, error: null, created_at: 0, updated_at: 0, last_active_at: 0, project: null, account: null, plan_limit: null } satisfies Sandbox;
 
 describe("AddMachinePaths", () => {
   it("rents the chosen size with only the keys given, and the machine is on the canvas at once", async () => {
@@ -83,5 +84,19 @@ describe("AddMachinePaths", () => {
     expect(option.closest("label")).toHaveTextContent("Docker runs natively");
     await userEvent.click(option);
     expect(screen.getByLabelText("Price breakdown")).toHaveTextContent("1.64¢ an hour, roll's own machines' list price.");
+  });
+
+  it("says a reached spend cap with its limit and a link to the org's billing, and makes nothing", async () => {
+    const plan_limit = { code: "spend_cap_reached", limit: "spend_cap", account: "org_acme" };
+    const create = vi.fn(async () => {
+      throw new ApiError("this month's spend cap is reached", 402, { error: "this month's spend cap is reached", code: "spend_cap_reached", plan_limit });
+    });
+    const h = agentsHarness({ machines: [], ctx: { services: fakeServices({ sandboxes: { create } }), sandboxes: state() } });
+    renderAgents(<AddMachinePaths />, h);
+    await userEvent.click(screen.getByRole("button", { name: /^Rent for/ }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("This month's spend cap is reached. Raise the cap, or wait for next month.");
+    expect(within(alert).getByRole("link", { name: "Raise the cap" })).toHaveAttribute("href", "/app/orgs/org_acme/billing");
+    expect(h.client.data.machines.size).toBe(0);
   });
 });

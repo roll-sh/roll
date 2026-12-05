@@ -20,6 +20,9 @@ const sandbox = (over: Partial<Sandbox> = {}): Sandbox => ({
   created_at: 1,
   updated_at: 2,
   last_active_at: 2,
+  project: null,
+  account: null,
+  plan_limit: null,
   ...over,
 });
 

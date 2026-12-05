@@ -5,9 +5,9 @@ import { flushSync } from "react-dom";
 import type { EndpointProfile, Machine } from "@/lib/agents-api";
 import { NewSandboxGatewayNotice } from "./gateway/machine";
 import { KIND_LABEL } from "@/lib/agents-endpoints";
-import { breakdown, formatHourly, formatRate, providerOf, tierNote, type SandboxOffer } from "@/lib/sandboxes-api";
+import { breakdown, formatHourly, formatRate, planLimitOf, providerOf, tierNote, type PlanLimit, type SandboxOffer } from "@/lib/sandboxes-api";
 import type { SandboxPrice } from "@/lib/agents-api";
-import { SandboxesProblem } from "./sandbox";
+import { PlanLimitNote, SandboxesProblem } from "./sandbox";
 import { Connecting, CopyButton, primary, useCopy } from "../ui";
 import { useAutomationsStore } from "./automations/shared";
 import { useInstallLine } from "@/lib/install-line";
@@ -112,6 +112,8 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
   const notices = useAutomationsStore();
   const list = sandboxes?.list ?? null;
   const [size, setSize] = useState<string | null>(null);
+  // A refusal by the plan of the account that would pay (a spend cap reached): named, with billing.
+  const [limit, setLimit] = useState<PlanLimit | null>(null);
   const [name, setName] = useState("");
   const [showKeys, setShowKeys] = useState(false);
   const [keys, setKeys] = useState<Record<string, string>>({});
@@ -196,6 +198,7 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
           if (!chosen) return;
           setBusy(true);
           setError(null);
+          setLimit(null);
           try {
             const r = await services.sandboxes.create(owner, { name: name.trim() || undefined, size: chosen.name, env: sandboxEnv(keys) });
             // The key waits in the wait's closure only, until the sandbox's seal key comes.
@@ -212,7 +215,9 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
             if (profile) applyLater(r.machine, profile, key);
             else onCreated?.(r.machine);
           } catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
+            const l = planLimitOf(err);
+            if (l) setLimit(l);
+            else setError(err instanceof Error ? err.message : String(err));
           } finally {
             setBusy(false);
           }
@@ -286,6 +291,7 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
         </div>
         {full && <p className="text-[12px] text-muted">You have as many sandboxes as you can. Delete one to rent another.</p>}
         {error && <p className="text-[12px] text-danger">{error}</p>}
+        {limit && <PlanLimitNote limit={limit} className="text-[12px]" />}
       </form>
     </Path>
   );
