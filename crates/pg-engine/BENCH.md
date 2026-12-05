@@ -4404,6 +4404,58 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Analytic CPU, round 29: a scan's workers send a hash join's inner rows as one buffer a batch, unique integer keys mapped in one pass (2026-12-05, agent 362)
+
+HANDOFF "Analytic CPU, round 29" has what changed and why. Lane C, `~/.cache/a362/bench/pair22.sh`.
+G user instructions of the server's cgroup, plain dist: **b9** `cand/a362-11` (`cda872676f`, sha256
+`32cfb588dc16...`), **n14** the candidate on it (sha256 `f36be18af816...`). TPC-H SF1 loaded by b9
+(`l0=0`, 59 files in the last level). Two pairs, the second with n14 first (2026-12-05 05:57 and
+05:59 UTC):
+
+| query | b9 | n14 | % | b9 (n14 first) | n14 | % |
+|---|---:|---:|---:|---:|---:|---:|
+| q08 | 1.035 | 1.033 | -0.17 | 1.035 | 1.033 | -0.15 |
+| q11 | 0.582 | 0.583 | +0.32 | 0.584 | 0.582 | -0.32 |
+| q13 | 3.608 | 3.564 | -1.21 | 3.599 | 3.590 | -0.24 |
+| q14 | 1.020 | 0.969 | -5.03 | 1.021 | 0.969 | -5.09 |
+| q20 | 0.579 | 0.579 | -0.03 | 0.579 | 0.580 | +0.17 |
+| the other 17, each | | | -0.10 to +0.06 | | | -0.10 to +0.08 |
+| the 22 | 66.996 | 66.897 | -0.15 | 66.991 | 66.913 | -0.12 |
+
+Result hashes and row counts equal. Foreign load 1.5-2.0 and 3.0-3.1 cores on the server CPUs:
+instruction counts only. q14's user cycles: 1.213 -> 1.246 (b9 the quieter run) and 1.396 -> 1.233.
+
+**n13**, the same with a direct path in `workmem::minimal_tuple_len_order` (dropped; HANDOFF),
+two pairs against b9 the same morning (05:20, 05:23): q14 1.029 -> 0.963 and 1.023 -> 0.965
+(-6.42 / -5.73%), the 22 -0.20 / -0.16%. Between the candidates: 0.963 / 0.965 against 0.969 /
+0.969, with b9 itself at 1.020 to 1.029 over the four runs.
+
+Reads (user instructions a read; each a run, in the order run). Select-only, 8 clients, lane A:
+b9 38,272 (52.9k tps, 1.6 foreign cores), n14 37,448 (59.5k, 1.1), n14 37,588 (51.0k, 1.6), b9
+39,762 (21.7k, 2.9). The 100-row range, lane B: n14 283,014 (6.9k tps, 2.9), b9 296,796 (3.4k,
+3.3), b9 305,812 (6.6k, 2.9), n14 278,987 (10.5k, 2.4). `tools/crash-binary.py` on n14 (seed
+3632): ok. The merged-profile PGO pair follows (the change adds `run_rows_proj` and `rows_of`).
+
+q14 by part, before and after (b9 twelve runs, 3,086 samples; n14 twelve runs, 2,900; self shares
+by sampled address, G a run; a sample is 0.0003 G):
+
+| part's 200,000 rows | b9 | n14 |
+|---|---:|---:|
+| workers: the row made and the loop (`row_proj`, `decode_cols_with`, `Strings::get`, `run_rows` / `run_rows_proj`) | 0.122 | 0.095 |
+| workers: `K::run` over the row, the key's clone | 0.018 | 0.003 |
+| workers: mimalloc, all of the scan threads' | 0.030 | 0.016 |
+| workers: libc, all of the scan threads' | 0.042 | 0.044 |
+| connection: `next_run`, `next_piece`, `rows_of` | 0.007 | 0.023 |
+| connection: `Built::keyed` | 0.035 | 0.020 |
+| connection: `build_hashed`'s loop of its own | 0.033 | 0.034 |
+| connection: `minimal_tuple_len_order`, `OrderLen::of` | 0.028 | 0.032 |
+| connection: `insert_entry`, `build_insert`, `take_batch`, `hash32` | 0.042 | 0.039 |
+| connection: mimalloc, all of the thread's | 0.045 | 0.024 |
+| connection: the values' and the table's drop | 0.014 | 0.018 |
+| scan threads, all | 0.629 | 0.589 |
+| connection thread, all | 0.391 | 0.380 |
+| q14 | 1.021 | 0.969 |
+
 ## Analytic CPU, round 28: a hash join's build reads a scan's batches whole, unique keys need no chain order, the workers share repeated strings (2026-12-04, agent 362)
 
 HANDOFF "Analytic CPU, round 28" has what changed and why. Lane C, `~/.cache/a362/bench/pair22.sh`.
