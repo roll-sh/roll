@@ -35,7 +35,7 @@ pub mod streams;
 pub mod trackers;
 pub mod webhooks;
 
-pub use ext::{Asker, CredentialValue, FoundLeak, GrantReach, PreviewBackend, Cause, PushScan, Ran, Refused, RunOutcome, Reread, Revealed, Runner, SecretEnv, Stage, Timings, Tree, SecretsAsker, StoreCredential, StoreTarget, StoredCredential};
+pub use ext::{About, Asker, CredentialValue, FoundLeak, GrantReach, PreviewBackend, Cause, PushScan, Ran, Refused, RunOutcome, Reread, Revealed, Runner, SecretEnv, Stage, Timings, Tree, SecretsAsker, StoreCredential, StoreTarget, StoredCredential};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
 
 use axum::Json;
@@ -511,8 +511,11 @@ pub struct Code {
     pub(crate) grant_reach: std::sync::OnceLock<Arc<dyn GrantReach>>,
     pub(crate) queues: queue::Queues,
     pub(crate) settings_cache: Mutex<HashMap<String, SettingsAt>>,
-    /// Checks failing on a head the queue built a batch on.
-    pub(crate) baselines: Cache<(String, ChangesetId), Arc<std::collections::BTreeSet<String>>>,
+    /// Per head the queue built a batch on: each check the base was asked about, and whether it
+    /// ran and failed there (which excuses the same failure on the batch).
+    pub(crate) baselines: Cache<(String, ChangesetId), Arc<std::collections::BTreeMap<String, bool>>>,
+    /// What roll couldn't run, per (repo, `queue` or `main`), on this node ([`ci::Trouble`]).
+    pub(crate) ci_troubles: Mutex<HashMap<(String, &'static str), ci::Trouble>>,
     /// `.roll/review.yaml` and CODEOWNERS per repo, at the default head they were read at.
     pub(crate) review_configs: Mutex<HashMap<String, Arc<review::ReviewConfig>>>,
     /// What review rules need to know about a change's diff, per (repo, merge base, head).
@@ -669,6 +672,7 @@ impl Code {
             queues: queue::Queues::default(),
             settings_cache: Mutex::new(HashMap::new()),
             baselines: Cache::new(1024),
+            ci_troubles: Mutex::new(HashMap::new()),
             review_configs: Mutex::new(HashMap::new()),
             review_facts: Cache::new(16_384),
             leak_facts: Cache::new(16_384),

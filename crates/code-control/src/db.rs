@@ -1200,8 +1200,8 @@ impl Db {
             {
                 return Ok(None);
             }
-            // A report without a decision (an external status) clears the runner's: it's another
-            // source's result now.
+            // One row per (change, source, name): an outside report never touches the runner's
+            // row. A new result of the same source replaces its decision and drops its diagnosis.
             let decision = ch.decision.as_ref().map(|d| serde_json::to_string(d).unwrap_or_default());
             c.execute(
                 "INSERT INTO checks (change_id, name, status, source, url, summary, started_at, finished_at, decision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \

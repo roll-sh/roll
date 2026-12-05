@@ -118,7 +118,7 @@ impl Code {
             model: clip(&answer.model, 100),
         };
         if let Some(mut promised) = self.db.set_check_diagnosis(&c.id, &cs_id(&cs), &check.name, &d)? {
-            let check = self.db.checks(&c.id)?.into_iter().find(|k| k.name == check.name);
+            let check = self.db.checks(&c.id)?.into_iter().find(|k| k.name == check.name && k.source == "runner");
             self.emit_kept(&mut promised, &c.repo_id, "check", json!({ "change": c.id, "check": check }));
         }
         Ok(())

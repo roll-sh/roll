@@ -148,18 +148,30 @@ passed or failed. That excuse has strict limits:
 
 The checks a batch must pass come from the default branch: `[queue] checks`, or else every check
 that the default branch's `roll.toml` declares. They never come from the batch's tip. A batch whose
-tip lacks a required check fails it, even when the tip deleted `roll.toml` or dropped the table.
+tip lacks a required check fails it, unless one of the batch's changes removed it as below.
 
-There is one legitimate case: a change that really removes a check must still be able to land. The
-batch may lack a check when all three of these hold:
+### Removing checks
 
-- A trusted change in that batch removed it: the tip's `roll.toml` at that change against the one
-  before it. Nothing is credited after a member whose `roll.toml` can't be read, or one from outside
-  the repo.
-- No change in the batch still owes the check because it deferred it from its own head to the
-  queue.
-- The batch shows it, while it tests, as `removed` with "removed by change #N". A fork's change
-  can't remove a check this way.
+There are two kinds of required check, and only one of them can be removed by the change that
+removes it:
+
+- **Declared only.** A check that is required only because the default branch's `roll.toml`
+  declares it may be removed by a trusted change. Deleting `roll.toml` altogether is this same
+  case: every check it declared is removed. After that change lands nothing is declared, and the
+  queue tests nothing, as on a default branch that never had the file. The batch may lack such a
+  check when all three of these hold:
+  - A trusted change in that batch removed it: the tip's `roll.toml` at that change against the
+    one before it. Nothing is credited after a member whose `roll.toml` can't be read, or one from
+    outside the repo. A fork's change can't remove a check.
+  - No change in the batch still owes the check because it deferred it from its own head to the
+    queue.
+  - The batch shows it, while it tests, as `removed` with "removed by change #N".
+- **Listed.** A check the owner named explicitly, in the repo's `required_checks` setting or in the
+  default branch's `[queue] checks`, is not removable in the same change: a tip that lacks it fails
+  the batch, and bisecting ejects the change that removed it, saying it's listed. It's delisted
+  first, in a change of its own (`[queue] checks`) or in the repo's settings (`required_checks`);
+  after that it's a declared-only check. That gives owners who want one a requirement no single
+  change can drop.
 
 A deferred check is owed by the change that deferred it. When the batch's tip no longer declares
 it, because a batch-mate removed it, the queue first runs it for that change on the change's own
@@ -213,13 +225,15 @@ The rule lives in two functions in `model.rs`:
 | Result | Status, decision | `satisfied` | `ran` | Made by |
 | --- | --- | --- | --- | --- |
 | A completed run | success or failure, `run` | if success | yes | `Code::ci_run` |
-| A run roll couldn't do (the runner's `RunOutcome::CouldntRun(Cause::Roll)`, an `Err` from `run`) | failure, `run` + `errored` | no | no | `Code::ci_run` |
+| A run roll couldn't do: the runner's `CouldntRun { cause: Roll }`, an `Err` from `run` or `plan`, a `Spec` outcome `ci::blame` downgrades (the default branch asks for the same), or a store that didn't answer inside `Code::ci_blame` or while reading the tip's settings | failure, `run` + `errored` | no | no | `Code::ci_run`, `Code::test_at` |
 | A check its tree's `roll.toml` makes unrunnable (`CouldntRun(Cause::Spec)`: no such image, a secrets environment it may not have) | failure, `run` + `unrunnable` (never retried, learned from or kept) | no | yes | `Code::ci_run` |
-| A flaky retry | the retry's, `run` + `retried` | if it passed | yes | `Code::ci_run` |
+| A flaky retry | the retry's, `run` + `retried` | if it passed | if the retry didn't error | `Code::ci_run` |
 | A `paths` skip (also on main since its last pass) | skipped, `skipped` | yes | no | `Code::decide` |
 | A reused pass, or the tested-tree rule | success, `reused` or `tested_tree` | yes | no | `Code::decide` |
 | A deferred check | skipped, `deferred` | no | no | `Code::decide` |
 | A check blocked by a failed need | skipped, `blocked` | no | no | `Code::ci_check` |
+| The runner's own skip of a check its tree no longer declares | skipped, `run` | no | no | the runner's `run` |
+| An owed check (deferred by a batch member, run on its own head) | as a completed run, class `change` | if success | if it ran; one that didn't is retried as roll's | `Code::step` with `Code::test_at` |
 | Removed by a trusted batch member | skipped, `removed` | yes | no | `Code::test_at` with `Code::removed_by` |
 | A plan or `roll.toml` failure | failure, no decision | no | no | the runner's plan |
 | Required but not declared; the tip's settings unusable | failure, no decision | no | no | `Code::test_at` |
@@ -232,13 +246,17 @@ The rule lives in two functions in `model.rs`:
 | Decision | Reads | Enforced in |
 | --- | --- | --- |
 | A batch fails | every required check not `satisfied` | `TestResult::failed` |
-| A failure is excused by the batch's base | `ran` on the tip and on a complete base; never cached from an incomplete one | `Code::regressions` |
+| A failure is excused by the batch's base | `ran` on the tip and on the base, asked only for checks the tip failed; a base where roll couldn't run the check, or whose run didn't finish, decides nothing and the batch is retried as roll's (never cached) | `Code::regressions` (`Judged::BaseCouldntRun`) |
 | The default branch is recorded green | a whole result, nothing failed and nothing excused | `Code::land_members` (queue), `Service::after_main` (post-merge) |
 | A change may be queued | `satisfied` for what's required (a runner check first, an external one only without it) | `Code::base_blockers`, `Change::check` |
 | A culprit is named, a revert opened | every failing check `ran`; every bisecting step complete | `Service::after_main`, `Code::find_culprit` |
+| A post-merge run with a check roll couldn't do | the checks that `ran` and failed are reported and bisected; the head is never green; the one that couldn't run is retried | `Service::check_main` |
 | A removal counts | a trusted member, a readable table, nothing owed, nothing untrusted or unreadable before it | `Code::removed_by` |
 | A pass is stored | a completed run of a trusted head, not retried | `Code::ci_run`, `Code::ci_keep_pass` |
+| The default branch's last pass of a check | a completed, unretried pass on it, or a settled reused or tested-tree success there | `Code::ci_main_pass` (from `ci_run` and `ci_settled`) |
 | History is written | a completed run of a trusted head | `Code::ci_learn` |
+| A GitHub check run's conclusion | `success` only when `satisfied`; deferred is `action_required`; blocked or any other unsatisfied skip is `cancelled` | `github::notify` |
+| Another host's commit status (GitLab, Gitea/Forgejo, Bitbucket, Azure DevOps) | `success` only when `satisfied`; deferred is `pending`, naming the stage that runs it; roll couldn't run it is `error`; anything else unsatisfied is `failure` | `ci::host_state` |
 
 ### Liveness
 
@@ -247,12 +265,25 @@ The rule lives in two functions in `model.rs`:
 - **roll's own failures are retried, shown and never blamed on a change.** A run roll couldn't do,
   in a batch, a change's owed check, a bisecting step or the post-merge run, ejects nobody, lands
   nothing and opens no broken-main item. The batch goes back in line, or the post-merge run waits,
-  and roll tries again (`ci_retry`: 5 tries, 5 s apart and doubling), then probes every 2 minutes
-  until a run works. Meanwhile:
-  - the queue's state says `retrying` or `stalled`, with `trouble` (the check, the attempt, why) in
-    the API and the `queue` event;
+  and roll tries again (`ci_retry`: 5 tries, 5 s apart and doubling; a wake-up doesn't cut a wait
+  short). Past the bound, a batch of more than one change is halved and the count starts again, so
+  a failure the runner took for roll's but that really belongs to one change's tree ends up alone,
+  and the changes before it land. A batch of one past the bound is `stalled`, probing every 2
+  minutes until a run works. The trouble ends only when a batch ends: it lands, a change is
+  ejected, or nothing waits any more (the worker going idle, or the repo moving to another node,
+  clears it too). Meanwhile:
+  - the queue's state says `retrying` or `stalled`, with `trouble` (the check, the attempt, why, and
+    the changes in the batch) in the API and the `queue` event;
   - each waiting change carries a `ci` blocker, which keeps nothing out of line;
   - `GET …/ci` lists it under `trouble` (for the queue and for the default branch).
+
+  After a restart the default branch's head is checked again unless it was green (or already has
+  an open broken-main item), as a node that takes a repo over does.
+
+  When the stall is the default branch's own table (its check's image is gone, its secrets
+  environment was removed), every batch stalls on it. The way out is a change that repairs the
+  table: a check that passes on the tip needs no base, so the repair lands through the queue once
+  it's at the front (put it in the `urgent` lane), or an admin bypass lands it (audited).
 
   A check that can't run because of what its own `roll.toml` asks for (an image that doesn't
   exist, a registry that refuses it, a secrets environment it may not have) is the tree's failure
@@ -268,6 +299,13 @@ The rule lives in two functions in `model.rs`:
   doesn't have, is the tree's failure. The default branch's table is its head's for a change, the
   batch's base's in the queue, and its last green head's for its own run (`paths`, `needs` and
   `reuse` aren't compared: they change nothing the runner is asked for).
+
+### Outside CI
+
+A report from outside roll (`POST …/checks`, a host's commit status, a GitHub check run) is its own
+row, keyed by its source. It never overwrites or satisfies roll's runner's check of the same name,
+and its `skipped` passes nothing. Outside CI that filters by path reports a check it didn't need to
+run as `success`, with a summary saying so.
 
 ## Reusing a result
 

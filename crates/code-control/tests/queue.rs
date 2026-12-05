@@ -96,12 +96,19 @@ impl Runner for QueueRunner {
         if self.broken.load(Ordering::SeqCst) {
             self.errors.fetch_add(1, Ordering::SeqCst);
             let k = Check { status: CheckStatus::Failure, summary: Some("the Docker daemon didn't answer".into()), ..check.clone() };
-            return Ok(Ran::couldnt_run(k, code_control::Cause::Roll));
+            return Ok(Ran::couldnt_run(k, code_control::Cause::Roll, None));
         }
-        // A tree whose checks ask for what can't run (an image that doesn't exist): its own fault.
+        // What the check's table asks for can't run (the file says which part: `image`,
+        // `size`, anything else the whole table): the runner says `Spec`, and roll CI decides
+        // whose it is.
         if store.entry(tree.repo, &tree.cs, "unrunnable")?.is_some() {
-            let k = Check { status: CheckStatus::Failure, summary: Some("image busybox:nope doesn't exist".into()), ..check.clone() };
-            return Ok(Ran::couldnt_run(k, code_control::Cause::Spec));
+            let about = match String::from_utf8_lossy(&tree.read("unrunnable").await?.unwrap_or_default()).trim() {
+                "image" => Some(code_control::About::Image),
+                "size" => Some(code_control::About::Size),
+                _ => None,
+            };
+            let k = Check { status: CheckStatus::Failure, summary: Some("the registry says the image doesn't exist".into()), ..check.clone() };
+            return Ok(Ran::couldnt_run(k, code_control::Cause::Spec, about));
         }
         if store.entry(tree.repo, &tree.cs, "runner-broken")?.is_some() {
             self.errors.fetch_add(1, Ordering::SeqCst);

@@ -115,17 +115,19 @@ pub struct Ran {
     pub outcome: RunOutcome,
 }
 
-/// Whether a run's result says anything about its tree (the merge queue: a base that "failed"
-/// because nothing ran must never excuse a real failure, and a batch whose check couldn't run on
-/// roll's side is retried rather than ejected).
+/// Whether a run says anything about its tree.
+///
+/// The runner reports facts. `about` names the part of the check's own `roll.toml` table the
+/// failure concerns, when it concerns one, and then `cause` is [`Cause::Spec`]. The caller, which
+/// has the default branch's table, may downgrade a `Spec` to [`Cause::Roll`] when that part of
+/// the table is identical to the default branch's (the tree didn't introduce it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunOutcome {
-    /// The check ran: whatever it ended as (passed, its command's non-zero exit, its timeout,
-    /// its out-of-memory kill) is the tree's.
+    /// The job's process started: whatever it ended as (its exit code, its timeout, its
+    /// out-of-memory kill) is the tree's.
     Ran,
-    /// The runner couldn't run it; the check is a failure that says nothing about the tree's
-    /// code.
-    CouldntRun(Cause),
+    /// It never started; the check is a failure that says nothing about the tree's code.
+    CouldntRun { cause: Cause, about: Option<About> },
 }
 
 /// Why a check couldn't run ([`RunOutcome::CouldntRun`]). Where the two can't be told apart,
@@ -145,6 +147,20 @@ pub enum Cause {
     Spec,
 }
 
+/// The part of a check's `roll.toml` table a [`Cause::Spec`] failure is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum About {
+    /// `image`: the registry says it doesn't exist or denies it, or it has no `sh` to run.
+    Image,
+    /// `secrets`: an environment roll secrets says doesn't exist, is protected, or the repo may
+    /// not read.
+    Secrets,
+    /// `cpus` or `memory`: more than the node (or Fargate) can ever give one run.
+    Size,
+    /// The `roll.toml` itself doesn't load.
+    Table,
+}
+
 impl From<Check> for Ran {
     fn from(check: Check) -> Ran {
         Ran { check, timings: None, outcome: RunOutcome::Ran }
@@ -153,8 +169,8 @@ impl From<Check> for Ran {
 
 impl Ran {
     /// A failure because the check couldn't run.
-    pub fn couldnt_run(check: Check, cause: Cause) -> Ran {
-        Ran { check, timings: None, outcome: RunOutcome::CouldntRun(cause) }
+    pub fn couldnt_run(check: Check, cause: Cause, about: Option<About>) -> Ran {
+        Ran { check, timings: None, outcome: RunOutcome::CouldntRun { cause, about } }
     }
 }
 

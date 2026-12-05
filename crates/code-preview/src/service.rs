@@ -118,6 +118,12 @@ impl Service {
                 self.on_change(&data);
             }
         }
+        self.resume_main(repo_id);
+    }
+
+    /// The default branch's head runs its checks again unless it was checked green: its run (or
+    /// roll's retries of it) didn't outlive the process or the move.
+    fn resume_main(self: &Arc<Self>, repo_id: &str) {
         let Ok(r) = self.code.repo_by_id(repo_id) else { return };
         let Ok(Some(head)) = self.code.head(&r) else { return };
         let last_green = self.code.db.repo_queue(repo_id).ok().and_then(|q| q.last_green);
@@ -140,6 +146,19 @@ impl Service {
                 info!(change = %c.id, "resuming checks interrupted by a restart");
                 self.on_change(&data);
             }
+        }
+        // A default branch whose head wasn't checked green (roll was retrying it, or it was
+        // still running) is checked again, as on a takeover; a red one already has its item.
+        match self.code.db.repos(None) {
+            Ok(repos) => {
+                for r in repos {
+                    let open = self.code.open_broken_main(&r, Source::Runner).map(|o| !o.is_empty()).unwrap_or(false);
+                    if !open {
+                        self.resume_main(&r.id);
+                    }
+                }
+            }
+            Err(e) => warn!(error = %e, "listing repos to resume their default branch's checks"),
         }
     }
 
@@ -284,6 +303,7 @@ impl Service {
                         let retry = this.code.config.ci_retry;
                         let since = this.code.ci_trouble(&r.id).into_iter().find(|t| t.scope == "main").map_or_else(code_control::db::now, |t| t.since);
                         let t = code_control::ci::Trouble {
+                            changes: Vec::new(),
                             scope: "main",
                             state: if attempt <= retry.attempts { "retrying" } else { "stalled" },
                             check,
@@ -335,6 +355,12 @@ impl Service {
             Err(e) => return Ok(Some((FILE.into(), format!("{e:#}")))),
         };
         if let Some(k) = results.iter().find(|k| k.errored()) {
+            // What did run and fail here still counts (reported, and bisected); the head is
+            // never green, and the check roll couldn't run is retried.
+            let ran: Vec<Check> = results.iter().filter(|k| !k.satisfied() && k.ran()).cloned().collect();
+            if !ran.is_empty() {
+                self.after_main(&r, &cs, &ran).await?;
+            }
             return Ok(Some((k.name.clone(), k.summary.clone().unwrap_or_default())));
         }
         self.after_main(&r, &cs, &results).await?;

@@ -552,7 +552,7 @@ export interface CiView {
   };
   /** roll.toml on the default branch couldn't be read; defaults apply. */
   error: string | null;
-  trouble: (CiTrouble & { scope: "queue" | "main"; state: "retrying" | "stalled" })[];
+  trouble: CiTrouble[];
   /** `paths` patterns that name nothing on the default branch (their checks always run) or match no file there. */
   problems: string[];
 }
@@ -716,11 +716,15 @@ export type QueueState = "idle" | "paused" | "held" | "retrying" | "stalled" | "
 
 /** roll couldn't run a check itself (its runner): retried, shown, never blamed on a change. */
 export interface CiTrouble {
+  scope: "queue" | "main";
+  state: "retrying" | "stalled";
   check: string;
   attempt: number;
   of: number;
   why: string;
   since: number;
+  /** The queue's: the batch's change numbers, in landing order (empty for the default branch). */
+  changes: number[];
   said: string;
 }
 

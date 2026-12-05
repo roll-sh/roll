@@ -193,32 +193,44 @@ const PRUNE_EVERY: u64 = 32;
 /// Passes a check keeps of each class (landing, change).
 const KEEP_PASSES: usize = 256;
 
-/// The part of a check's table a run that couldn't happen was about, as the runner reports it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum About {
-    Image,
-    Secrets,
-    Size,
-    Table,
-}
-
-impl About {
-    /// The keys of the check's table it covers; `None`: the whole table.
-    fn keys(self) -> Option<&'static [&'static str]> {
-        match self {
-            About::Image => Some(&["image"]),
-            About::Secrets => Some(&["secrets"]),
-            About::Size => Some(&["memory", "cpus"]),
-            About::Table => None,
+/// How another git host (GitLab, Gitea/Forgejo, Bitbucket, Azure DevOps) shows one of roll's
+/// checks on a commit, and what it says instead of the check's summary. Their statuses have no
+/// "skipped": a check is a success only when it's satisfied (it passed, or its paths didn't
+/// change, or a change removed it); a deferred one is pending, saying which stage runs it;
+/// anything else that didn't pass (blocked by a need, no longer declared, unrunnable) fails, and
+/// one roll couldn't run is the host's "error".
+pub fn host_state(check: &Check) -> (code_forge::CommitState, Option<String>) {
+    use code_forge::CommitState::*;
+    let deferred = check.decision.as_ref().filter(|d| d.kind == DecisionKind::Deferred);
+    match check.status {
+        CheckStatus::Queued | CheckStatus::Running => (Pending, None),
+        _ if check.satisfied() => (Success, None),
+        CheckStatus::Skipped if deferred.is_some() => {
+            let to = if deferred.and_then(|d| d.stage.as_deref()) == Some("queue") { "the merge queue" } else { "the post-merge run" };
+            (Pending, Some(format!("{}: deferred to {to}, which runs it", check.name)))
         }
+        _ if check.errored() => (Error, None),
+        CheckStatus::Cancelled => (Error, None),
+        _ => (Failure, None),
     }
 }
 
-/// A run the runner couldn't do: whose side it said (a fact it saw) and what it was about.
+/// The keys of a check's table `about` covers; `None`: the whole table.
+fn about_keys(about: crate::About) -> Option<&'static [&'static str]> {
+    match about {
+        crate::About::Image => Some(&["image"]),
+        crate::About::Secrets => Some(&["secrets"]),
+        crate::About::Size => Some(&["memory", "cpus"]),
+        crate::About::Table => None,
+    }
+}
+
+/// A run the runner couldn't do, as it reported it ([`crate::RunOutcome::CouldntRun`]): whose
+/// side it saw, and what part of the check's table it was about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CouldntRun {
     pub cause: crate::Cause,
-    pub about: Option<About>,
+    pub about: Option<crate::About>,
 }
 
 /// A check table's keys that only roll CI's decisions read (`paths`, `needs`, `reuse`): changing
@@ -237,7 +249,7 @@ pub fn blame(c: CouldntRun, tree: Option<&toml::Table>, main: Option<&toml::Tabl
         return Roll;
     }
     let (Some(t), Some(m)) = (tree, main) else { return Spec };
-    let same = match c.about.and_then(About::keys) {
+    let same = match c.about.and_then(about_keys) {
         Some(keys) => keys.iter().all(|k| t.get(*k) == m.get(*k)),
         None => {
             let run = |x: &toml::Table| x.iter().filter(|(k, _)| !DECISION_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect::<BTreeMap<_, _>>();
@@ -252,7 +264,7 @@ pub fn blame(c: CouldntRun, tree: Option<&toml::Table>, main: Option<&toml::Tabl
 fn couldnt_run(ran: &crate::Ran) -> Option<CouldntRun> {
     match ran.outcome {
         crate::RunOutcome::Ran => None,
-        crate::RunOutcome::CouldntRun(cause) => Some(CouldntRun { cause, about: None }),
+        crate::RunOutcome::CouldntRun { cause, about } => Some(CouldntRun { cause, about }),
     }
 }
 
@@ -308,19 +320,28 @@ pub struct Trouble {
     pub of: u32,
     pub why: String,
     pub since: i64,
+    /// The queue's: the numbers of the changes in the batch it couldn't test, in landing order.
+    pub changes: Vec<u64>,
 }
 
 impl Trouble {
     pub fn said(&self) -> String {
+        let batch = match self.changes.as_slice() {
+            [] => String::new(),
+            [n] => format!(" for change #{n}"),
+            ns => format!(" for changes {}", ns.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(", ")),
+        };
         match self.state {
-            "retrying" => format!("retrying: roll couldn't run {}, attempt {} of {} ({})", self.check, self.attempt, self.of, self.why),
-            _ => format!("stalled: roll couldn't run {} after {} attempts ({}); it tries again on its own", self.check, self.of, self.why),
+            "retrying" => format!("retrying: roll couldn't run {}{batch}, attempt {} of {} ({})", self.check, self.attempt, self.of, self.why),
+            _ => format!("stalled: roll couldn't run {}{batch} after {} attempts ({}); it tries again on its own", self.check, self.of, self.why),
         }
     }
-}
 
-type TroubleMap = parking_lot::Mutex<std::collections::HashMap<(String, &'static str), Trouble>>;
-static TROUBLE: std::sync::LazyLock<TroubleMap> = std::sync::LazyLock::new(Default::default);
+    /// As the API shows it.
+    pub fn view(&self) -> Value {
+        json!({ "scope": self.scope, "state": self.state, "check": self.check, "attempt": self.attempt, "of": self.of, "why": self.why, "since": self.since, "changes": self.changes, "said": self.said() })
+    }
+}
 
 fn decision(kind: DecisionKind, reason: String) -> Decision {
     Decision { kind, reason, from: None, stage: None, retried: false, errored: false, unrunnable: false }
@@ -349,12 +370,13 @@ impl Code {
 
     /// What roll couldn't run lately in a repo (`queue` or `main`).
     pub fn ci_trouble(&self, repo: &str) -> Vec<Trouble> {
-        TROUBLE.lock().iter().filter(|((r, _), _)| r == repo).map(|(_, t)| t.clone()).collect()
+        self.ci_troubles.lock().iter().filter(|((r, _), _)| r == repo).map(|(_, t)| t.clone()).collect()
     }
 
-    /// Set (or, with `None`, clear) what roll couldn't run for a repo's `scope`.
+    /// Set (or, with `None`, clear) what roll couldn't run for a repo's `scope`. It lives with
+    /// this node's worker for the repo: cleared when the worker goes idle or the repo moves.
     pub fn set_ci_trouble(&self, repo: &str, scope: &'static str, t: Option<Trouble>) {
-        let mut map = TROUBLE.lock();
+        let mut map = self.ci_troubles.lock();
         match t {
             Some(t) => {
                 map.insert((repo.to_string(), scope), t);
@@ -709,8 +731,9 @@ impl Code {
 
     /// [`blame`] for a run of `name` the runner says the tree's `roll.toml` made impossible,
     /// against the default branch's table: its head (a change), the batch's base (the queue), or
-    /// its last green head (the default branch's own run). A table that couldn't be read is no
-    /// evidence against the tree: roll's, retried.
+    /// its last green head (the default branch's own run). A default `roll.toml` that's missing,
+    /// unreadable or doesn't parse, or has no such check, compares as no table: the tree's
+    /// (`Spec`). Only a store that didn't answer, which says nothing either way, gives `Roll`.
     async fn ci_blame(&self, job: &Job<'_>, name: &str, c: CouldntRun) -> crate::Cause {
         let repo = &job.repo.id;
         let main = match job.stage {
@@ -1011,7 +1034,7 @@ impl Code {
             "problems": problems,
             // What roll couldn't run lately (the merge queue's or the default branch's): never
             // blamed on a change.
-            "trouble": self.ci_trouble(&r.id).into_iter().map(|t| json!({ "scope": t.scope, "state": t.state, "check": t.check, "attempt": t.attempt, "of": t.of, "why": t.why, "since": t.since, "said": t.said() })).collect::<Vec<_>>(),
+            "trouble": self.ci_trouble(&r.id).iter().map(Trouble::view).collect::<Vec<_>>(),
         }))
     }
 }
@@ -1032,12 +1055,37 @@ mod tests {
         assert_eq!(canonical(&json!({ "b": [1, { "d": 1, "c": 2 }], "a": "x" })), r#"{"a":"x","b":[1,{"c":2,"d":1}]}"#);
     }
 
+    #[test]
+    fn other_hosts_show_green_only_for_what_passed() {
+        use code_forge::CommitState;
+        let k = |status, kind: Option<DecisionKind>| Check {
+            name: "test".into(),
+            status,
+            source: "runner".into(),
+            url: None,
+            summary: None,
+            started_at: None,
+            finished_at: None,
+            decision: kind.map(|kind| Decision { stage: Some("queue".into()), ..decision(kind, String::new()) }),
+            diagnosis: None,
+        };
+        let (deferred, said) = host_state(&k(CheckStatus::Skipped, Some(DecisionKind::Deferred)));
+        assert_eq!((deferred, said.as_deref()), (CommitState::Pending, Some("test: deferred to the merge queue, which runs it")));
+        assert_eq!(host_state(&k(CheckStatus::Skipped, Some(DecisionKind::Blocked))).0, CommitState::Failure, "blocked by a need");
+        assert_eq!(host_state(&k(CheckStatus::Skipped, Some(DecisionKind::Run))).0, CommitState::Failure, "the runner's \"no longer declares\"");
+        assert_eq!(host_state(&k(CheckStatus::Skipped, Some(DecisionKind::Skipped))).0, CommitState::Success, "its paths didn't change");
+        let mut errored = k(CheckStatus::Failure, Some(DecisionKind::Run));
+        errored.decision.as_mut().unwrap().errored = true;
+        assert_eq!(host_state(&errored).0, CommitState::Error);
+    }
+
     fn table(s: &str) -> toml::Table {
         s.parse().unwrap()
     }
 
     #[test]
     fn what_the_default_branch_asks_for_too_is_rolls_to_retry() {
+        use crate::About;
         use crate::Cause::Roll;
         let main = table("image = \"gone\"\nrun = \"t\"\nsecrets = \"ci\"");
         let tree = table("image = \"gone\"\nrun = \"other\"\nsecrets = \"ci\"\npaths = [\"src/**\"]");
@@ -1050,6 +1098,7 @@ mod tests {
 
     #[test]
     fn what_the_tree_changed_or_added_is_its_own_failure() {
+        use crate::About;
         use crate::Cause::Spec;
         let main = table("image = \"busybox\"\nrun = \"t\"");
         let tree = table("image = \"no-such-image\"\nrun = \"t\"\nmemory = 99999");

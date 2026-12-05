@@ -13,7 +13,7 @@ use crate::pool::{Ended, Key, Pool, PoolJob, Size, SyncKind, Synced, Warmth};
 use async_trait::async_trait;
 use code_control::db::now;
 use code_control::model::{Change, Check, CheckStatus, RepoRow};
-use code_control::{Cause, Ran, RunOutcome, Runner, SecretEnv, Timings, Tree};
+use code_control::{About, Cause, Ran, RunOutcome, Runner, SecretEnv, Timings, Tree};
 use parking_lot::Mutex;
 use std::future::Future;
 use std::path::Path;
@@ -163,7 +163,7 @@ impl Runner for CheckRunner {
             Ok(Some(t)) => t.checks.get(&check.name).cloned(),
             Ok(None) => None,
             // The tree's own roll.toml.
-            Err(e) => return Ok(Ran::couldnt_run(finished(&check.name, CheckStatus::Failure, e, now()), Cause::Spec)),
+            Err(e) => return Ok(Ran::couldnt_run(finished(&check.name, CheckStatus::Failure, e, now()), Cause::Spec, Some(About::Table))),
         };
         let Some(spec) = spec else {
             return Ok(finished(&check.name, CheckStatus::Skipped, format!("{FILE} no longer declares this check"), now()).into());
@@ -191,7 +191,8 @@ impl Runner for CheckRunner {
                     // roll secrets not there yet is roll's; anything else about the environment
                     // the tree named (missing, protected, not the repo's to read) is the tree's.
                     let cause = cause.unwrap_or(if format!("{e:#}").contains("is starting") { Cause::Roll } else { Cause::Spec });
-                    return Ok(Ran::couldnt_run(finished(&check.name, CheckStatus::Failure, format!("couldn't get the secrets of {environment}: {e}"), now()), cause));
+                    let about = (cause == Cause::Spec).then_some(About::Secrets);
+                    return Ok(Ran::couldnt_run(finished(&check.name, CheckStatus::Failure, format!("couldn't get the secrets of {environment}: {e}"), now()), cause, about));
                 }
             }
         }
@@ -249,7 +250,10 @@ impl Runner for CheckRunner {
         let ran = secs(timings.run);
         // Couldn't run it (a lost check that couldn't run alone either ends here too).
         let ran_at_all = match &outcome {
-            Outcome::Error(e) => RunOutcome::CouldntRun(cause(e)),
+            Outcome::Error(e) => {
+                let (cause, about) = cause(e);
+                RunOutcome::CouldntRun { cause, about }
+            }
             _ => RunOutcome::Ran,
         };
         let (status, mut line) = match outcome {
@@ -271,9 +275,15 @@ impl Runner for CheckRunner {
 /// Whose a "couldn't run" is, from what Docker (or the pool) said: an image the registry says
 /// doesn't exist or denies, or a size nothing here can hold, is the tree's `roll.toml`'s; anything
 /// else (the daemon, the network, a registry erroring, I/O, roll's own timeouts) is roll's.
-pub fn cause(error: &str) -> Cause {
-    const SPEC: [&str; 7] = ["pull access denied", "manifest unknown", "repository does not exist", "not found: manifest", "unauthorized", "denied: requested access", "asks for more than this node runs at once"];
-    if SPEC.iter().any(|s| error.contains(s)) { Cause::Spec } else { Cause::Roll }
+pub fn cause(error: &str) -> (Cause, Option<About>) {
+    const IMAGE: [&str; 6] = ["pull access denied", "manifest unknown", "repository does not exist", "not found: manifest", "unauthorized", "denied: requested access"];
+    if IMAGE.iter().any(|s| error.contains(s)) {
+        (Cause::Spec, Some(About::Image))
+    } else if error.contains("asks for more than this node runs at once") {
+        (Cause::Spec, Some(About::Size))
+    } else {
+        (Cause::Roll, None)
+    }
 }
 
 /// `log` with every secret value replaced by `***`: a check's output is stored as its summary.

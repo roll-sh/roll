@@ -601,13 +601,13 @@ async fn couldnt_run(docker_says: &str) -> code_control::Ran {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_image_the_registry_doesnt_have_is_the_trees_failure() {
     let r = couldnt_run("docker create: Unable to find image 'nope:1' locally\ndocker: Error response from daemon: pull access denied for nope, repository does not exist or may require 'docker login'").await;
-    assert_eq!((r.check.status, r.outcome), (CheckStatus::Failure, code_control::RunOutcome::CouldntRun(code_control::Cause::Spec)));
+    assert_eq!((r.check.status, r.outcome), (CheckStatus::Failure, code_control::RunOutcome::CouldntRun { cause: code_control::Cause::Spec, about: Some(code_control::About::Image) }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_docker_daemon_that_doesnt_answer_is_rolls() {
     let r = couldnt_run("docker create: Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?").await;
-    assert_eq!((r.check.status, r.outcome), (CheckStatus::Failure, code_control::RunOutcome::CouldntRun(code_control::Cause::Roll)));
+    assert_eq!((r.check.status, r.outcome), (CheckStatus::Failure, code_control::RunOutcome::CouldntRun { cause: code_control::Cause::Roll, about: None }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

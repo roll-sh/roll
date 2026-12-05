@@ -383,6 +383,7 @@ impl Code {
         self.readmes.retain(|k| k.0 != repo_id);
         self.blames.retain(|k| k.0 != repo_id);
         self.baselines.retain(|k| k.0 != repo_id);
+        self.ci_troubles.lock().retain(|k, _| k.0 != repo_id);
         self.review_facts.retain(|k| k.0 != repo_id);
         self.leak_facts.retain(|k| k.0 != repo_id);
         self.env_facts.retain(|k| k.0 != repo_id);

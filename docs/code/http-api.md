@@ -72,7 +72,7 @@ Repo = {
   source: "native" | "github" | "gitlab" | "bitbucket" | "gitea" | "azure" | "git" /* the host it's connected to */, default_branch,
   head: cs id | null, head_git: sha | null, generation, created_at, updated_at,
   land_policy: "post_merge" | "queue" /* "required_checks" is accepted as an old name for "queue" */,
-  required_checks: string[] /* checks every change must have passed before it's queued (any source) */,
+  required_checks: string[] /* checks every change must have passed before it's queued: roll's own check when roll runs one, an outside report only for a check roll doesn't run */,
   clone_url /* https://roll.sh/owner/name.git */, web_url /* https://roll.sh/owner/name */,
   remote: null | Remote /* where else it's kept, for every connected repo (GitHub's App too): read this */,
   github: null | {installation_id, owner, repo, url,  /* the GitHub App's link, as before `remote`; kept until clients read `remote` */
@@ -286,7 +286,9 @@ DELETE /v1/code/changes/{id}/enqueue → Change (back to "open"; 409 if it isn't
 POST /v1/code/changes/{id}/close → Change
 POST /v1/code/changes/{id}/checks {name, status, url?, summary?, head?, source?: "external" | "github"} → Change
      /* a reported check is its own row (keyed by source): it never overwrites or stands for roll's runner's
-        check of the same name, and its `skipped` passes nothing; source "runner" is refused (400) */
+        check of the same name, and its `skipped` passes nothing; source "runner" is refused (400).
+        Outside CI that filters by path reports a check it didn't need to run as `success`, with a
+        summary saying so ("no changes under src/"): `skipped` keeps a required check unmet */
      head: the changeset the check ran on (any unique prefix); 409 if the change has moved past it
 POST /v1/code/changes/{id}/preview → Change · DELETE → Change
 GET  /v1/code/changes/{id}/unstored/{fingerprint} → UnstoredTarget            writers
@@ -337,14 +339,17 @@ Queue = {repo /* full name */, policy: "post_merge" | "queue",
                     batch_size, timeout_s, require_change_checks: bool, auto_revert: bool,
                     error: string | null /* roll.toml on the default branch couldn't be read; defaults apply */},
          last_green: string | null /* newest default-branch head whose checks all passed */,
-         trouble: null | {check, attempt, of, why, since, said} /* roll couldn't run a check (its runner): retried, never blamed on a change */}
+         trouble: null | {scope: "queue", state: "retrying" | "stalled", check, attempt, of, why, since,
+                          changes: number[] /* the batch's change numbers, in landing order */, said}
+                  /* roll couldn't run a check (its runner, or a base that couldn't answer): retried, a batch
+                     past the bound halved, never blamed on a change; over when a batch lands or ejects one */}
 Ci    = {repo, counters: {ran, skipped, reused, tested_tree, deferred, retried,
                          saved_ms /* the avoided runs at each check's average */, since: number | null},
          checks: [{name, runs, failures, flakes, mean_ms, flaky: bool, last_main_pass: string | null,
                    prefixes: [{prefix, runs, failures}] /* most failures first, 20 at most */}],
          rules: {select: "all" | "auto", reuse_hours, checks: {[name]: {paths: string[], needs: string[], reuse: bool}}},
          error: string | null,
-         trouble: [{scope: "queue" | "main", state: "retrying" | "stalled", check, attempt, of, why, since, said}],
+         trouble: [{scope: "queue" | "main", state: "retrying" | "stalled", check, attempt, of, why, since, changes: number[] /* queue only */, said}],
          problems: string[] /* paths patterns that name nothing on the default branch (their checks always run) or match no file there */}    /* docs/code/ci-decisions.md */
 Entry = {id, change, number, title, author, position: number | null, lane, state: EntryState, error: string | null,
          output: string | null, batch: string | null, enqueued_at, enqueued_by: string | null, finished_at: number | null}
