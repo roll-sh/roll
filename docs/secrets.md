@@ -1208,7 +1208,8 @@ environments and approvals"). Teams add, rename, reorder and delete their own en
   rename onto `staging` would hand everything that names `staging` the renamed environment, and
   one away from it leaves those rules for whatever takes the name next. So a rename is a standing
   admin's own call, of both slugs, from their signed-in session or the operator's token (D16: an
-  elevated admin's session gets 403, any other token 403 `needs_session`), and it's refused (409
+  elevated admin's session gets 403; any other token, or a call through roll's MCP server even on
+  the admin's own session, 403 `needs_session`), and it's refused (409
   `confirm_required`, naming up to five of them) while anything names the old or the new slug,
   until it's changed or the rename is confirmed with `?confirm=<new slug>`. A name, an expiry or a
   max age is any admin's, as before.
@@ -5999,7 +6000,8 @@ opened archive; admin, audited `project.restore`), on this server or another. Ar
 1 still restore. An archive that sets who must approve (a protected environment, its approvers and
 `bypass`, a folder's policy) or who may push past the leak hook (`breakglass`) decides for others,
 as setting each does: it takes a standing admin's signed-in session or the operator's token (an
-elevated admin's session 403, any other token 403 `needs_session`), asked before anything is
+elevated admin's session 403; any other token, or a call through roll's MCP server even on the
+admin's own session, 403 `needs_session`), asked before anything is
 written. One without them is any admin's.
 
 **A restore that stops part-way resumes.** Its first write checks the project is empty and marks it
@@ -7257,7 +7259,8 @@ write, and put them back) from their signed-in session or the operator's token: 
 gets 403 `needs_session` (from the gate for the policies, with `url`; from roll secrets for a
 bypass and the rest, which roll secrets asks in the functions that make each change, so every
 path to one asks it, its message naming the page), as does a call through roll's MCP server even
-on the person's own session for the policies (`bypass` isn't a tool's argument at all), and an
+on the person's own session (an agent would be acting through their open session: the gate refuses
+it for the policies, roll secrets for the rest, from roll-access's mark on the request), and an
 elevated admin's session gets 403. The same
 goes for agents' requests: a request a person's MCP connection or
 token proposes is theirs, so **another person approves it**; the one who connected the agent can't
@@ -7959,7 +7962,8 @@ approval). A request:
   without one; at most 500 characters) and the audit log's `approval.bypass` row carries it
   ("applied req_… without approval: <reason>"); a rollback's `bypass` takes one the same way, and
   the same list. Either is a standing admin's from their signed-in session or the operator's token
-  (403 for an elevation; 403 `needs_session` for any other token, `roll login`'s too). The
+  (403 for an elevation; 403 `needs_session` for any other token, `roll login`'s too, and for a
+  call through roll's MCP server even on the admin's own session). The
   dashboard asks for it in a confirm step, never on a plain click;
 - names its author as the audit log does: `by` is an admin's session as its person (`usr_…`), a
   token as itself (a request an admin opened before this was recorded as `operator` and answers
@@ -8498,7 +8502,7 @@ isn't in the workspace is 404.
 | `GET /v1/secrets/health` | | `{ok, fips, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"pkcs11"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days) |
 | `GET`, `POST /v1/secrets/unseal` | `{share}` (`POST`) | `{sealed, have?, need?, error?}`: a sealed node's progress (public; see "Starting sealed"); 429 with `Retry-After` past the limits |
 | `GET` | | `{project, environments: Environment[], previews: number, history_days: number \| null, validity_checks: "on" \| "off", leaks: {rotate: "managed" \| "off"}, breakglass: string[], deletion: {window_days, holds: string \| null}}` (`deletion`: what deleting the workspace project takes with it, as its refusal says it, and how many days it stays recoverable; `leaks.rotate`: "When a value leaks") |
-| `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of a pusher's login through one hook's token, `alice@token:<id>` (taken once that token's hook has named a pusher), a bare `alice` (bound to the one scan-only token whose hook has named alice; 400 when none has, or several have), `token:<id>` and `*`; `[]` no one; a list that lets anyone past is a standing admin's signed-in session or the operator's (an elevation 403, any other token 403 `needs_session`), `[]` any admin's; the answer is the list as stored, and `breakglass_hooks: {"token:<id>": name}`, each bound scan-only token's name as roll-access has it now) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |
+| `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of a pusher's login through one hook's token, `alice@token:<id>` (taken once that token's hook has named a pusher), a bare `alice` (bound to the one scan-only token whose hook has named alice; 400 when none has, or several have), `token:<id>` and `*`; `[]` no one; a list that lets anyone past is a standing admin's signed-in session or the operator's (an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`), `[]` any admin's; the answer is the list as stored, and `breakglass_hooks: {"token:<id>": name}`, each bound scan-only token's name as roll-access has it now) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |
 | `GET /grid?path=` | | `Grid` |
 | `GET /environments` | | `Environment[]` in order |
 | `POST /environments` | `NewEnvironment` | 201 `Environment` |
@@ -8506,7 +8510,7 @@ isn't in the workspace is 404.
 | `PUT /environments/order` | `{order: slug[]}` | `Environment[]` |
 | `GET /environments/{env}` | | `Environment` |
 | `PUT /environments/{env}` | `Ensure` | 201 or 200 `{environment, created, change}` (409 `mismatch`; `branches` on a standard environment is a 400, an addition by anyone but roll previews or the operator a 403) |
-| `PATCH /environments/{env}?confirm=` | `{slug?, name?, expires_at?, max_age_days?}` | `Environment` (`slug`: a standing admin's of both slugs, from their signed-in session or the operator: an elevation 403, any other token 403 `needs_session`; 409 `confirm_required` while a role, token or identity names either slug, unless `confirm` is the new slug) |
+| `PATCH /environments/{env}?confirm=` | `{slug?, name?, expires_at?, max_age_days?}` | `Environment` (`slug`: a standing admin's of both slugs, from their signed-in session or the operator: an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`; 409 `confirm_required` while a role, token or identity names either slug, unless `confirm` is the new slug) |
 | `DELETE /environments/{env}?confirm=` | | 204 for an ephemeral one; 200 `{environment, deleted_at, purge_at}` for a standard one, kept for the window; 202 `{request}` when its policy asks for approvals (409 `confirm_required`, naming what breaks, until `confirm` repeats the slug of a protected or referenced one) |
 | `GET /environments/{env}/deletion` | | `{environment, secrets, window_days, confirm, needs_request, approvals, breaks: {project?, environment, path, key?, via: "reference" \| "import" \| "service" \| "sandbox" \| "sync" \| "identity" \| "token", name?, id?}[]}` (`delete`; `name`: the service, sandbox, identity or token's, or a sync's `kind target`; an identity's or token's `name` and `id` only for a project admin) |
 | `POST /environments/{env}/recover` | | `{project, environment, recovered_at, rotated, rotation_failed: string[]}`: a deleted environment back within its window (`admin`; audited as `environment.recover`) |
@@ -8526,7 +8530,7 @@ isn't in the workspace is 404.
 | `GET /backup/schedule` | | `BackupSchedule` or null (admin): bucket, recipient, `every_hours`, `keep`, `next_at`, `last_at`, `last_key`, `last_error`, `created_by`, `registrations`, `paused_at`, `paused_why` |
 | `PUT /backup/schedule` | `{bucket, recipient, every_hours?, keep?}` | `BackupSchedule` (admin and reveal over the whole project; one of the project's roll buckets; the first backup at once; lifts a cut-off's pause) |
 | `DELETE /backup/schedule` | | 204 (admin; the backups made stay) |
-| `POST /restore` | `Archive` (an opened backup, version 1 or 2; a body up to 65 MiB) | `{environments, secrets, registrations, identities, syncs, resumed, warnings}` (admin; an archive with protection, folder policies or `breakglass` a standing admin's signed-in session or the operator: an elevation 403, any other token 403 `needs_session`; an empty project, or one a restore of the same backup stopped part-way in, which it finishes: `resumed`; identities disabled and syncs paused until an admin resumes them) |
+| `POST /restore` | `Archive` (an opened backup, version 1 or 2; a body up to 65 MiB) | `{environments, secrets, registrations, identities, syncs, resumed, warnings}` (admin; an archive with protection, folder policies or `breakglass` a standing admin's signed-in session or the operator: an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`; an empty project, or one a restore of the same backup stopped part-way in, which it finishes: `resumed`; identities disabled and syncs paused until an admin resumes them) |
 | `GET /suggestions` | | `Suggestion[]`: canvas resources linked nowhere yet, with their usual keys and where they'd go |
 | `GET /shared` | | `Import[]`: the folders other projects share with this one |
 | `PUT /environments/{env}/exports?path=` | `{project}[]` | `Export[]` (admin) |
@@ -8556,7 +8560,7 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/diff` | `{dotenv} \| {json}, path?` | `{added, changed, same, missing, references, linked}`: a local copy against the folder by fingerprint, names only (`reveal`, audited) |
 | `POST /environments/{env}/import` | `{dotenv \| json, path?, overwrite?, replace?, message?, request?, if_seq?}` (`json`'s array items may say `sensitive: true`: the key gets the tag) | 201 `Applied & {skipped}` or `{request, skipped}` |
 | `GET /environments/{env}/changes/{seq}?state=` | | `ChangeDetail` (a personal value's item only for its owner; 404 for a change that only wrote another person's; fingerprints only where the caller may reveal the key: `null` in an item, `""` in `state`) |
-| `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` is a standing admin's from their signed-in session or the operator: an elevation 403, any other token 403 `needs_session`) | 201 `Applied` (shared keys and the caller's own personal values) |
+| `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` is a standing admin's from their signed-in session or the operator: an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`) | 201 `Applied` (shared keys and the caller's own personal values) |
 | `GET /compare?from=&to=&path=` | | `Compare` |
 | `POST /environments/{env}/promote?from=` | `{path?, keys?, message?, dry_run?}` | 201 `Applied`; with `dry_run`, 200 `PromotePlan` and nothing written |
 | `GET /environments/{env}/requests?state=&limit=&before=` | | `Request[]`, newest first (200 at most); with `limit` (1-200) or `before`: `{requests: Request[], next?}`, `next` the next page's `before` while more may follow (`state` filters in SQL, one of `Request.state`'s or a 400, folder reach after it: a page is read again, 10 times at most, until it's full) |
