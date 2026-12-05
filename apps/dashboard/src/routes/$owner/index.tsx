@@ -8,8 +8,8 @@ import { Connecting } from "@/components/ui";
 import { canonicalOn } from "@/lib/code-meta";
 import { pageHead } from "@/lib/head";
 import { ownerTabs, pickTab, readFilter } from "@/lib/owner-page";
-import { canManageOwner, isOwnerMember } from "@/lib/orgs-seam";
-import { or404, ownerOr404 } from "@/lib/public-pages";
+import { canManageOwner, isOwnerMember, useOwnerOrg } from "@/lib/orgs-seam";
+import { or404, ownerMoved, ownerOr404 } from "@/lib/public-pages";
 import { useReadAgainAsViewer, useViewer } from "@/lib/viewer";
 
 /**
@@ -19,10 +19,12 @@ import { useReadAgainAsViewer, useViewer } from "@/lib/viewer";
  * Settings. The tab and the Repositories filter are in the query (`?tab=repositories&q=…`).
  */
 export const Route = createFileRoute("/$owner/")({
-  loader: async ({ params }) => {
+  loader: async ({ params, location }) => {
     ownerOr404(params.owner);
     const { findOwner } = await import("@/lib/repo-data");
     const { owner, now } = await findOwner(params.owner);
+    // A renamed org: the API answers its old name with the org under its new one (a 308 here).
+    ownerMoved(or404(owner).name, params.owner, location.searchStr);
     return { owner: or404(owner), now };
   },
   head: ({ loaderData, match }) => {
@@ -48,10 +50,12 @@ function OwnerPage() {
   // Read on the server as nobody: a member's private repositories come with a second read, as them.
   useReadAgainAsViewer();
   const info = viewer.status === "signed_in" ? viewer.info : null;
-  const tabs = ownerTabs(o, { member: isOwnerMember(info, o), manager: canManageOwner(info, o) });
+  const org = useOwnerOrg(o, viewer.status === "signed_in" ? viewer : null);
+  const tabs = ownerTabs(o, { member: isOwnerMember(info, o, org), manager: canManageOwner(info, o, org) });
   // A tab the viewer may get once the browser knows them: keep it asked for rather than flashing Overview.
   const asked = search.tab;
-  const waiting = !!asked && !tabs.includes(asked as never) && (viewer.status === "checking" || (viewer.status === "signed_in" && !info));
+  const waiting =
+    !!asked && !tabs.includes(asked as never) && (viewer.status === "checking" || (viewer.status === "signed_in" && (!info || org === undefined)));
   const tab = pickTab(asked, tabs);
   const merges = o.repos.reduce((s, r) => s + r.stats.merges_today, 0);
   const loading = <Connecting shape="lines" rows={3} label="Loading…" />;
@@ -72,15 +76,15 @@ function OwnerPage() {
           <OwnerRepositories owner={o.name} repos={o.repos} filter={readFilter(search)} now={now} />
         ) : tab === "projects" ? (
           <Suspense fallback={loading}>
-            <OwnerProjects owner={o.name} />
+            <OwnerProjects owner={o.name} org={org ?? null} />
           </Suspense>
-        ) : tab === "people" ? (
+        ) : tab === "people" && org ? (
           <Suspense fallback={loading}>
-            <OwnerPeople owner={o.name} />
+            <OwnerPeople org={org} />
           </Suspense>
         ) : tab === "settings" && info ? (
           <Suspense fallback={loading}>
-            <OwnerSettings owner={o} repos={o.repos} info={info} />
+            <OwnerSettings owner={o} repos={o.repos} info={info} org={org ?? null} />
           </Suspense>
         ) : (
           <OwnerOverview owner={o.name} repos={o.repos} now={now} />

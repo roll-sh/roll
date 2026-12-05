@@ -18,7 +18,8 @@ describe("an owner's page", () => {
   it("gives each viewer their tabs, and Overview for a tab they don't have", () => {
     const reader = { member: false, manager: false };
     expect(ownerTabs({ kind: "user" }, reader)).toEqual(["overview", "repositories"]);
-    expect(ownerTabs({ kind: "org" }, reader)).toEqual(["overview", "repositories", "people"]);
+    expect(ownerTabs({ kind: "org" }, reader)).toEqual(["overview", "repositories"]);
+    expect(ownerTabs({ kind: "org" }, { member: true, manager: false })).toEqual(["overview", "repositories", "projects", "people"]);
     const tabs = ownerTabs({ kind: "org" }, { member: true, manager: true });
     expect(tabs).toEqual(["overview", "repositories", "projects", "people", "settings"]);
     expect(pickTab("settings", ownerTabs({ kind: "org" }, reader))).toBe("overview");

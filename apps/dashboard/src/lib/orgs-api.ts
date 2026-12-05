@@ -107,6 +107,14 @@ export function managesOrg(me: OrgRole | null | undefined): boolean {
   return me == null || me === "admin" || me === "owner";
 }
 
+/**
+ * Whether a caller with `me` may change or remove a member who has `role`: the API takes both the
+ * old and the new role to be covered by the caller's, so an admin never touches an owner.
+ */
+export function coversOrgRole(me: OrgRole | null | undefined, role: OrgRole): boolean {
+  return managesOrg(me) && (me == null || ORG_ROLES.indexOf(role) <= ORG_ROLES.indexOf(me));
+}
+
 /** The org roles a caller with `me` may give: up to their own (all for the operator). */
 export function grantableOrgRoles(me: OrgRole | null | undefined): OrgRole[] {
   if (!managesOrg(me)) return [];

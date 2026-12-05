@@ -1,11 +1,11 @@
 import { useRouter } from "@tanstack/react-router";
-import { Building2, LayoutGrid, LogOut, Settings, UserRound } from "lucide-react";
+import { Building2, LayoutGrid, LogOut, Plus, Settings, UserRound } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "@/components/link";
 import { signOut } from "@/lib/accounts-session";
 import { appHref } from "@/lib/app-path";
-import type { Owner } from "@/lib/code-api";
 import { getToken, setToken } from "@/lib/code-token";
+import type { Org } from "@/lib/orgs-api";
 import { yourOrgs } from "@/lib/orgs-seam";
 import { useViewer, type Viewer } from "@/lib/viewer";
 import { useDismiss, walkArrows } from "../ui";
@@ -49,14 +49,14 @@ export function HeaderAccount() {
 function AvatarMenu({ viewer }: { viewer: Extract<Viewer, { status: "signed_in" }> }) {
   const router = useRouter();
   const [open, setOpen] = useState(false);
-  const [orgs, setOrgs] = useState<Owner[] | null>(null);
+  const [orgs, setOrgs] = useState<Org[] | null>(null);
   const ref = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   useDismiss(open, useCallback(() => setOpen(false), []), ref, trigger);
-  const { info, user, handle } = viewer;
+  const { user, handle } = viewer;
   useEffect(() => {
-    if (open && orgs === null && info) yourOrgs(info).then(setOrgs, () => setOrgs([]));
-  }, [open, orgs, info]);
+    if (open && orgs === null) yourOrgs(viewer).then(setOrgs, () => setOrgs([]));
+  }, [open, orgs, viewer]);
 
   const name = user?.name || handle || "Operator";
   const close = () => setOpen(false);
@@ -102,10 +102,16 @@ function AvatarMenu({ viewer }: { viewer: Extract<Viewer, { status: "signed_in" 
             {orgs.map((o) => (
               <Link key={o.name} href={`/${o.name}`} onClick={close} className={item}>
                 <Monogram name={o.name} size={18} org />
-                <span className="min-w-0 truncate">{o.display_name || o.name}</span>
+                <span className="min-w-0 flex-1 truncate">{o.display_name || o.name}</span>
+                {o.role && <span className="text-[11px] text-subtle">{o.role}</span>}
               </Link>
             ))}
           </div>
+        )}
+        {(user || viewer.admin) && (
+          <Link href={appHref("/orgs/new")} onClick={close} className={item}>
+            <Plus className="size-3.5" /> New organisation
+          </Link>
         )}
         <div className="my-1 h-px bg-line" />
         <Link href={appHref()} onClick={close} className={item}>

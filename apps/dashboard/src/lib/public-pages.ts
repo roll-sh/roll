@@ -70,6 +70,15 @@ export function homeOrApp(signedIn: boolean) {
   if (signedIn) throw redirect({ href: appHref(), statusCode: 307 });
 }
 
+/**
+ * A renamed owner (an org, docs/orgs.md): the API answers its old name with the owner under its
+ * new one, so the page moves there with a 308, keeping the query (`search`, with its `?`).
+ */
+export function ownerMoved(found: string, asked: string, search = "") {
+  if (found.toLowerCase() === asked.toLowerCase()) return;
+  throw redirect({ href: `/${encodeURIComponent(found)}${search}`, statusCode: 308 });
+}
+
 /** The value, or a 404 when there's none. */
 export function or404<T>(value: T | null | undefined): T {
   if (value == null) throw notFound();

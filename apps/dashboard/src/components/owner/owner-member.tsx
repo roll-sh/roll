@@ -1,31 +1,34 @@
 import { useRouter } from "@tanstack/react-router";
-import { ArrowUpRight, Users } from "lucide-react";
+import { ArrowUpRight } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Field, useAction } from "@/components/code/shared";
 import { OwnerPanels } from "@/components/code/owner";
 import { Link } from "@/components/link";
 import { Monogram } from "@/components/repo/avatar";
 import { ProjectIcon } from "@/components/workspace/project-icon";
+import { useSession } from "@/lib/accounts-session";
 import { appHref } from "@/lib/app-path";
 import { codeApi, type CodeInfo, type Owner, type Repo } from "@/lib/code-api";
-import { ORG_SETTINGS, ORGS_WIRED, orgPeople, type OrgPerson } from "@/lib/orgs-seam";
+import { managesOrg, orgsApi, type Org, type OrgMember } from "@/lib/orgs-api";
+import { orgPeople } from "@/lib/orgs-seam";
 import { useWorkspace } from "@/lib/workspace-store";
 import { Connecting, ErrorNote, input, primary } from "../ui";
+import { LeaveButton, ORG_SECTIONS, OrgSettings } from "./org-settings";
 import { Empty } from "./owner-repos";
 
 /**
- * The owner page's tabs for its own people: the projects its repos are on, an org's people, and
- * the settings. Loaded only when one of them is opened, never in a reader's first load.
+ * The owner page's tabs for its own people: its projects, an org's people, and the settings.
+ * Loaded only when one of them is opened, never in a reader's first load.
  */
 
-/** Projects: the canvases this owner's repositories sit on (members only; links into the app). */
-export function OwnerProjects({ owner }: { owner: string }) {
+/** Projects: an org's own projects and the canvases this owner's repositories sit on (members only; links into the app). */
+export function OwnerProjects({ owner, org }: { owner: string; org: Org | null }) {
   const ws = useWorkspace();
   if (ws.status !== "ready") return <Connecting shape="lines" rows={3} label="Loading projects…" />;
   const mine = ws.projects
     .map((p) => ({ p, repos: p.resources.filter((r) => r.kind === "repo" && r.ref.split("/")[0] === owner).map((r) => r.ref) }))
-    .filter((x) => x.repos.length > 0);
-  if (mine.length === 0) return <Empty>None of {owner}&apos;s repositories are on a project yet.</Empty>;
+    .filter((x) => (org && x.p.owner === org.id) || x.repos.length > 0);
+  if (mine.length === 0) return <Empty>{org ? `${owner} has no projects yet.` : `None of ${owner}'s repositories are on a project yet.`}</Empty>;
   return (
     <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
       {mine.map(({ p, repos }) => (
@@ -54,50 +57,58 @@ export function OwnerProjects({ owner }: { owner: string }) {
   );
 }
 
-/** People (orgs): the members and their roles, through the organisations seam (`lib/orgs-seam.ts`). */
-export function OwnerPeople({ owner }: { owner: string }) {
-  const [people, setPeople] = useState<OrgPerson[] | null | undefined>(undefined);
+/** People (orgs, members only): the members and their roles; the viewer's own row can leave. */
+export function OwnerPeople({ org }: { org: Org }) {
+  const session = useSession();
+  const me = session.status === "signed_in" ? session.user.id : null;
+  const [people, setPeople] = useState<OrgMember[] | null | undefined>(undefined);
   useEffect(() => {
     let alive = true;
-    orgPeople(owner).then((p) => alive && setPeople(p), () => alive && setPeople(null));
+    orgPeople(org.id).then(
+      (p) => alive && setPeople(p),
+      () => alive && setPeople(null),
+    );
     return () => {
       alive = false;
     };
-  }, [owner]);
+  }, [org.id]);
   if (people === undefined) return <Connecting shape="lines" rows={3} label="Loading people…" />;
-  if (people === null) {
-    return (
-      <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-line px-6 py-14 text-center">
-        <Users className="size-5 text-subtle" />
-        <h2 className="text-[15px] font-medium">People arrive with organisations</h2>
-        <p className="max-w-md text-[13px] text-muted">
-          An organisation&apos;s members and their roles show here once roll has organisation membership. Until then, anyone with the
-          organisation&apos;s token works on its repositories.
-        </p>
-      </div>
-    );
-  }
-  if (people.length === 0) return <Empty>No one is in {owner} yet.</Empty>;
+  if (people === null) return <Empty>Couldn&apos;t load {org.name}&apos;s people. Reload to try again.</Empty>;
   return (
-    <ul className="divide-y divide-line rounded-xl border border-line bg-panel">
-      {people.map((p) => (
-        <li key={p.name} className="flex items-center gap-3 px-4 py-3">
-          <Monogram name={p.name} size={32} />
-          <span className="min-w-0 flex-1">
-            <Link href={`/${p.name}`} className="block truncate text-[14px] font-medium hover:text-accent">
-              {p.display_name || p.name}
+    <div className="space-y-3">
+      <p className="text-[13px] text-muted">
+        {people.length} {people.length === 1 ? "person" : "people"} in {org.display_name || org.name}.
+        {managesOrg(org.role) && (
+          <>
+            {" "}
+            <Link href="?tab=settings#members" className="text-accent hover:underline">
+              Manage members
             </Link>
-            <span className="font-mono text-[12px] text-subtle">@{p.name}</span>
-          </span>
-          <span className="rounded-full border border-line px-2 py-0.5 text-[11px] text-muted">{p.role}</span>
-        </li>
-      ))}
-    </ul>
+          </>
+        )}
+      </p>
+      <ul className="divide-y divide-line rounded-xl border border-line bg-panel">
+        {people.map((p) => (
+          <li key={p.user} className="flex items-center gap-3 px-4 py-3">
+            <Monogram name={p.handle} size={32} />
+            <span className="min-w-0 flex-1">
+              <Link href={`/${p.handle}`} className="block truncate text-[14px] font-medium hover:text-accent">
+                {p.handle}
+                {p.user === me && <span className="ml-1.5 text-[12px] font-normal text-subtle">you</span>}
+              </Link>
+              <span className="font-mono text-[12px] text-subtle">@{p.handle}</span>
+            </span>
+            <span className="rounded-full border border-line px-2 py-0.5 text-[11px] text-muted">{p.role}</span>
+            {p.user === me && <LeaveButton org={org} />}
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 
-/** Settings: the profile, the owner's panels (hosts, agents, tokens, review apps, billing), and an org's seam. */
-export function OwnerSettings({ owner, repos, info }: { owner: Owner; repos: Repo[]; info: CodeInfo }) {
+/** Settings: the profile, an org's own sections, and the owner's panels (hosts, agents, tokens, review apps, billing). */
+export function OwnerSettings({ owner, repos, info, org }: { owner: Owner; repos: Repo[]; info: CodeInfo; org: Org | null }) {
   const router = useRouter();
   return (
     <div className="grid gap-10 lg:grid-cols-[13rem_minmax(0,1fr)]">
@@ -105,7 +116,7 @@ export function OwnerSettings({ owner, repos, info }: { owner: Owner; repos: Rep
         <ul className="sticky top-24 space-y-0.5">
           {[
             ["profile", "Profile"],
-            ...(owner.kind === "org" ? ORG_SETTINGS.map((s) => [s.id, s.label]) : []),
+            ...(org ? ORG_SECTIONS.filter(([id]) => id !== "danger" || org.role == null || org.role === "owner") : []),
             ["review-apps", "Review apps"],
             ["billing", "Billing"],
           ].map(([id, label]) => (
@@ -118,15 +129,15 @@ export function OwnerSettings({ owner, repos, info }: { owner: Owner; repos: Rep
         </ul>
       </nav>
       <div className="min-w-0 space-y-10">
-        <Profile owner={owner} />
-        {owner.kind === "org" && !ORGS_WIRED && <OrgSeam />}
-        <OwnerPanels owner={owner.name} repos={repos} info={info} onChanged={() => router.invalidate()} />
+        <Profile owner={owner} org={org} />
+        {org && <OrgSettings org={org} onChanged={() => void router.invalidate()} />}
+        <OwnerPanels owner={owner.name} repos={repos} info={info} manages={!!org && managesOrg(org.role)} onChanged={() => router.invalidate()} />
       </div>
     </div>
   );
 }
 
-function Profile({ owner }: { owner: Owner }) {
+function Profile({ owner, org }: { owner: Owner; org: Org | null }) {
   const router = useRouter();
   const [form, setForm] = useState({ display_name: owner.display_name, bio: owner.bio ?? "", url: owner.url ?? "" });
   const { busy, error, run } = useAction(() => router.invalidate());
@@ -139,7 +150,11 @@ function Profile({ owner }: { owner: Owner }) {
         className="mt-4 space-y-4 rounded-xl border border-line bg-panel p-5"
         onSubmit={(e) => {
           e.preventDefault();
-          void run("profile", () => codeApi.updateOwner(owner.name, form));
+          void run("profile", async () => {
+            await codeApi.updateOwner(owner.name, form);
+            // The org's own name for itself (menus, the switcher) follows the page's.
+            if (org && form.display_name.trim() && form.display_name !== org.display_name) await orgsApi.update(org.id, { display_name: form.display_name.trim() });
+          });
         }}
       >
         <Field label="Name">
@@ -158,24 +173,6 @@ function Profile({ owner }: { owner: Owner }) {
         </div>
         <ErrorNote error={error} />
       </form>
-    </section>
-  );
-}
-
-/** ─── SEAM: organisations ─── The org-only sections `feat/orgs` fills in (`lib/orgs-seam.ts`). */
-function OrgSeam() {
-  return (
-    <section className="space-y-3">
-      {ORG_SETTINGS.map((s) => (
-        <div key={s.id} id={s.id} className="scroll-mt-24 rounded-xl border border-dashed border-line px-5 py-4">
-          <h2 className="flex items-center gap-2 text-[14px] font-medium">
-            <Users className="size-4 text-subtle" />
-            {s.label}
-            <span className="ml-auto rounded-full border border-line px-2 py-0.5 text-[11px] font-normal text-subtle">arrives with organisations</span>
-          </h2>
-          <p className="mt-1.5 text-[13px] text-muted">{s.about}</p>
-        </div>
-      ))}
     </section>
   );
 }
