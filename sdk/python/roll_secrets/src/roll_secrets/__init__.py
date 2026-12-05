@@ -67,6 +67,18 @@ class SecretsError(Exception):
         self.retry_after = retry_after
 
 
+def _parse_answer(text: bytes) -> Any:
+    """A success's body, parsed. One that doesn't parse (a proxy's page, a body cut short) is a
+    ``SecretsError`` that holds none of it: ``JSONDecodeError`` keeps the whole body in ``.doc``
+    (and ``UnicodeDecodeError`` in ``.object``), so it's raised outside the ``except``, with
+    neither ``__cause__`` nor ``__context__``."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    raise SecretsError("the answer isn't JSON", 0, "invalid")
+
+
 def _unanswered(e: BaseException) -> SecretsError:
     """A request that got no answer as a ``SecretsError`` (status 0): named by its kind only, never
     with the URL or a token."""
@@ -381,7 +393,7 @@ class Client:
             raise _unanswered(e) from e
         if raw:
             return text.decode()
-        return json.loads(text) if text else None
+        return _parse_answer(text) if text else None
 
     def _open(self, req: urllib.request.Request) -> Any:
         """``req`` sent, a read tried again ``retries`` times when roll didn't answer or answered
@@ -611,7 +623,10 @@ class Client:
             raise _failure(e) from None
         except (OSError, http.client.HTTPException) as e:
             raise _unanswered(e) from e
-        v = Values._of(json.loads(text))
+        parsed = _parse_answer(text)
+        if not isinstance(parsed, dict):
+            raise SecretsError("the answer isn't a JSON object", 0, "invalid")
+        v = Values._of(parsed)
         etag = etag.removeprefix("W/").strip('"')
         v.digest = v.digest or etag
         self._keep(url, _Held(values=v, digest=etag, off=off), keep_dynamic)
@@ -669,6 +684,10 @@ class Client:
         """Pushes a dynamic lease's expiry out by ``ttl_minutes`` (its link's TTL by default)."""
         body = {"ttl_minutes": ttl_minutes} if ttl_minutes else {}
         return self._call("POST", f"/v1/secrets/projects/{urllib.parse.quote(self.project_id(), safe='')}/leases/{urllib.parse.quote(lease, safe='')}/renew", body)
+
+    def revoke(self, lease: str) -> None:
+        """Ends a dynamic lease now (``DELETE …/leases/{id}``): its credential stops working."""
+        self._call("DELETE", f"/v1/secrets/projects/{urllib.parse.quote(self.project_id(), safe='')}/leases/{urllib.parse.quote(lease, safe='')}")
 
     def watch(
         self,
