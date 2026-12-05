@@ -1412,6 +1412,9 @@ export interface VariablesStore {
   request: string | null;
 }
 
+/** A deploy's or redeploy's answer: with `variables_move` when moving the environment's variables into roll secrets did something on the way. */
+export type DeployAnswer = Deployment & { variables_move?: VariablesMove };
+
 /** What moving the variables into roll secrets did (`…/variables/move`, a deploy's `variables_move`). */
 export interface VariablesMove {
   state: VariablesStore["state"] | "declined";
@@ -2293,7 +2296,7 @@ export const appsApi = {
   visit: (id: string, e: string, to: string, state: string) => call<{ url: string }>("POST", `${env(id, e)}/visit`, { to, state }),
   removeEnvironment: (id: string, e: string) => call<null>("DELETE", env(id, e)),
 
-  deploy: (id: string, e: string, body: NewDeploy = {}) => call<Deployment>("POST", `${env(id, e)}/deploys`, body),
+  deploy: (id: string, e: string, body: NewDeploy = {}) => call<DeployAnswer>("POST", `${env(id, e)}/deploys`, body),
   /** Newest first, 100 at most; `before` (the last one's `created_at`): the page after it. */
   /** An environment's deploys, newest first, narrowed by state, who made them, or their message or commit (`q`). */
   deploys: (id: string, e: string, before?: number, f: DeployFilter = {}) => call<Deployment[]>("GET", `${env(id, e)}/deploys${qs({ before, ...f })}`),
@@ -2332,7 +2335,7 @@ export const appsApi = {
   /** A person's approval of a deployment waiting at ready; the last one needed puts it live. */
   approve: (id: string, e: string, d: string) => call<{ deployment: string; approved_by: string[]; needed: number; live: string | null; waiting?: string }>("POST", `${dep(id, e, d)}/approve`),
   /** The live image again with the current variables and settings: no build, same revision. */
-  redeploy: (id: string, e: string, body: { message?: string } = {}) => call<Deployment>("POST", `${env(id, e)}/redeploy`, body),
+  redeploy: (id: string, e: string, body: { message?: string } = {}) => call<DeployAnswer>("POST", `${env(id, e)}/redeploy`, body),
   pushStates: (id: string, e: string) => call<PushState[]>("GET", `${env(id, e)}/push`),
   /** A new `ROLL_CONFIG_URL` token (a leaked address): the old one reads until a deploy made after it is live. */
   rotateConfig: (id: string, e: string) => call<Environment>("POST", `${env(id, e)}/config/rotate`),

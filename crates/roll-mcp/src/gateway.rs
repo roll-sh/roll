@@ -494,9 +494,20 @@ fn grant_allows(ext: &Extensions, up: &Upstream, action: Action) -> bool {
 /// with a resource argument (`valued`) is one the grant reaches for any value of it at all
 /// (`"index": "create_issue:acme/site"`): the gate decides each call by the value it names.
 pub fn reaches_tool(grant: &roll_auth::Grant, upstream: &str, project: Option<&str>, tool: &str, action: Action, valued: bool) -> bool {
-    // Any arguments: a rule within one of its constraint sets reaches it, since some calls meet it.
-    let tool = roll_auth::scope::Resource { index: Some(tool.to_string()), filters_index: valued, args: roll_auth::scope::Args::Any, ..resource(upstream, project) };
-    grant.ask_otherwise || grant.allows(&tool, action) != roll_auth::scope::Outcome::Deny
+    grant.ask_otherwise || grant.allows(&tool_resource(upstream, project, tool, valued), action) != roll_auth::scope::Outcome::Deny
+}
+
+/// Whether a grant may call one pinned tool without anyone being asked: a rule of its allows it
+/// outright (for some value of its resource argument, `valued`). What the private registry lists,
+/// as the gate keeps a list's items: a client polling it never meets an ask.
+pub fn allows_tool(grant: &roll_auth::Grant, upstream: &str, project: Option<&str>, tool: &str, action: Action, valued: bool) -> bool {
+    grant.allows(&tool_resource(upstream, project, tool, valued), action) == roll_auth::scope::Outcome::Allow
+}
+
+/// One tool of an upstream, for any arguments: a rule within one of its constraint sets reaches
+/// it, since some calls meet it.
+fn tool_resource(upstream: &str, project: Option<&str>, tool: &str, valued: bool) -> roll_auth::scope::Resource {
+    roll_auth::scope::Resource { index: Some(tool.to_string()), filters_index: valued, args: roll_auth::scope::Args::Any, ..resource(upstream, project) }
 }
 
 /// What a grant is told of a tool it may call for some values only of its resource argument,
@@ -601,11 +612,24 @@ struct Reach {
     operator: bool,
     grant: Option<roll_auth::Grant>,
     session: Option<roll_auth::Grant>,
+    /// Only what the grant is allowed outright ([`allows_tool`]): the private registry's, which
+    /// never asks.
+    outright: bool,
 }
 
 impl Reach {
     fn of(g: &Gateway, ext: &Extensions) -> Reach {
-        Reach { operator: g.operator(ext), grant: roll_auth::Grant::on(ext).cloned(), session: roll_auth::SessionGrant::on(ext).cloned() }
+        Reach { operator: g.operator(ext), grant: roll_auth::Grant::on(ext).cloned(), session: roll_auth::SessionGrant::on(ext).cloned(), outright: false }
+    }
+
+    /// What a grant may use without anyone being asked.
+    fn outright(g: &Gateway, ext: &Extensions) -> Reach {
+        Reach { outright: true, ..Reach::of(g, ext) }
+    }
+
+    fn reaches(&self, g: &roll_auth::Grant, up: &Upstream, name: &str, action: Action, valued: bool) -> bool {
+        let decide = if self.outright { allows_tool } else { reaches_tool };
+        decide(g, &up.id, up.project.as_deref(), name, action, valued)
     }
 
     /// Whether the upstream is listed at all. Anyone else than the operator: the deployment's
@@ -617,16 +641,16 @@ impl Reach {
         shown && self.session.as_ref().is_none_or(|s| s.allows(&r, Action::Read) != roll_auth::scope::Outcome::Deny)
     }
 
-    /// Whether a pinned tool is offered to it: not hidden, and [`reaches_tool`] for its grant and
-    /// its session.
+    /// Whether a pinned tool is offered to it: not hidden, and [`reaches_tool`] (or
+    /// [`allows_tool`]) for its grant and its session.
     fn tool(&self, up: &Upstream, p: &Pinned) -> bool {
-        let reaches = |g: &roll_auth::Grant| reaches_tool(g, &up.id, up.project.as_deref(), &p.name, p.action(), p.curation.resource_arg.is_some());
+        let reaches = |g: &roll_auth::Grant| self.reaches(g, up, &p.name, p.action(), p.curation.resource_arg.is_some());
         !p.curation.hidden && self.grant.as_ref().is_none_or(reaches) && self.session.as_ref().is_none_or(reaches)
     }
 
     /// Whether a pinned prompt or resource is: a read of its upstream by its own name.
     fn item(&self, up: &Upstream, i: &PinnedItem) -> bool {
-        let reaches = |g: &roll_auth::Grant| reaches_tool(g, &up.id, up.project.as_deref(), &i.name, Action::Read, false);
+        let reaches = |g: &roll_auth::Grant| self.reaches(g, up, &i.name, Action::Read, false);
         !i.curation.hidden && self.grant.as_ref().is_none_or(reaches) && self.session.as_ref().is_none_or(reaches)
     }
 }

@@ -153,6 +153,11 @@ pub struct Row {
     /// write itself with the caller's grant where it happens, never the gate: `/check` and the
     /// what-if name it (`also`, [`crate::decide::Also`]) and decide nothing by it.
     pub writes_too: Option<WritesToo>,
+    /// A list read that never holds or asks (the MCP registry, which clients poll): where the
+    /// grant's rules would ask about it, it answers only the items they allow outright, and
+    /// anything else that would ask (an agent's policy, a quota, unusual use) refuses or lets it
+    /// through instead. Clients don't make a person approve a poll.
+    pub never_asks: bool,
 }
 
 /// What a route writes as the caller in another product ([`Row::writes_too`]).
@@ -426,7 +431,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -515,6 +520,11 @@ impl Row {
     /// a rule limited to some indices matches it too.
     const fn filters_index(mut self) -> Row {
         self.filters_index = true;
+        self
+    }
+
+    const fn never_asks(mut self) -> Row {
+        self.never_asks = true;
         self
     }
     /// See [`Row::secret_key`].
@@ -1471,11 +1481,12 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/mcp/upstreams/{id}/resources/{resource}/curation", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     // The upstreams as a private MCP Registry (docs/mcp.md, "Private registry"): a read of the
     // upstreams' list, each entry kept by its upstream's id (`_meta`), and the gateway answers
-    // only the upstreams whose tools, prompts or resources the caller is offered. One entry by
-    // its name is the same list's: the gateway's 404 for one it doesn't reach.
-    row("GET", "/v1/mcp/registry/{api}/servers", "mcp", R, REGISTRY).filters_index(),
-    row("GET", "/v1/mcp/registry/{api}/servers/{name}/versions", "mcp", R, REGISTRY).filters_index(),
-    row("GET", "/v1/mcp/registry/{api}/servers/{name}/versions/{version}", "mcp", R, REGISTRY).filters_index(),
+    // only the upstreams with tools, prompts or resources the caller is allowed outright. One entry
+    // by its name is the same list's: the gateway's 404 for one it doesn't reach. Clients poll it,
+    // so it never asks: a rule that asks leaves its entries out.
+    row("GET", "/v1/mcp/registry/{api}/servers", "mcp", R, REGISTRY).filters_index().never_asks(),
+    row("GET", "/v1/mcp/registry/{api}/servers/{name}/versions", "mcp", R, REGISTRY).filters_index().never_asks(),
+    row("GET", "/v1/mcp/registry/{api}/servers/{name}/versions/{version}", "mcp", R, REGISTRY).filters_index().never_asks(),
     // rolld's own.
     row("GET", "/v1/info", "access", R, Tgt::AnyGrant),
     // ── workspace projects ──
@@ -1937,11 +1948,15 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/recover", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
     row("GET", "/v1/secrets/projects/{project}/", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
     row("GET", "/v1/secrets/projects/{project}", "secrets", R, one(&["project"], "project")),
-    // How long a project keeps old values (history_days): purging is the project admin's.
+    // How long a project keeps old values (history_days): purging is the project admin's. Its
+    // break-glass list (who may push past the leak hook) decides for others: roll secrets asks a
+    // standing admin's session for it, by the body (D16).
     row("PATCH", "/v1/secrets/projects/{project}", "secrets", ADMIN, one(&["project"], "project")),
     row("POST", "/v1/secrets/projects/{project}/", "secrets", W, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
     row("PUT", "/v1/secrets/projects/{project}/", "secrets", W, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
     row("DELETE", "/v1/secrets/projects/{project}/", "secrets", D, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
+    // A rename (`slug`) changes what rules naming the old or new slug reach: roll secrets asks a
+    // standing admin's session for it, by the body (D16); a name, expiry or max age is any admin's.
     row("PATCH", "/v1/secrets/projects/{project}/environments/{env}", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
     row("PUT", "/v1/secrets/projects/{project}/environments/order", "secrets", ADMIN, one(&["project"], "project")),
     // A decoy key (docs/secrets.md, "Decoys"): an admin's, and it answers the key, never its value.
@@ -2094,11 +2109,18 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/secrets/projects/{project}/backup/schedule", "secrets", ADMIN, one(&["project"], "project")),
     row("PUT", "/v1/secrets/projects/{project}/backup/schedule", "secrets", ADMIN, one(&["project"], "project")),
     row("DELETE", "/v1/secrets/projects/{project}/backup/schedule", "secrets", ADMIN, one(&["project"], "project")),
+    // An archive that sets protection, folder policies or break-glass decides for others: roll
+    // secrets asks a standing admin's session for it, by the body (D16), as setting each does.
     row("POST", "/v1/secrets/projects/{project}/restore", "secrets", ADMIN, one(&["project"], "project")),
-    row("PUT", "/v1/secrets/projects/{project}/environments/{env}/policy", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
+    // Who must approve a change, and whether one is needed (protection, its approvals and
+    // approvers, a folder's policy): deciding for others, so a person's standing rules alone (D16:
+    // an elevated admin could drop the approvals, write, and put them back) and their own signed-in
+    // session, never a token (theirs, `roll login`'s, an agent's). Applying or rolling back
+    // without approval (`bypass`) is decided in roll secrets, by its body.
+    row("PUT", "/v1/secrets/projects/{project}/environments/{env}/policy", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("changing who must approve an environment's changes", "/dashboard/projects/{project}/secrets?env={env}"),
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")),
-    row("PUT", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
-    row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
+    row("PUT", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("changing a folder's approvals", "/dashboard/projects/{project}/secrets?env={env}"),
+    row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("removing a folder's approvals", "/dashboard/projects/{project}/secrets?env={env}"),
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/review", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("reviewing a change request", "/dashboard/projects/{project}/secrets?env={env}&tab=requests"),
     // Values and a folder's list answer only the keys the grant reaches (a rule limited to some
     // keys reads those alone).
@@ -2150,9 +2172,12 @@ static ROWS: &[Row] = &[
     // Who and what can read a folder: the project's credentials, as the tokens list (a project admin's).
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/reach", "secrets", ADMIN, one(&["project"], "project")),
     // An incident's cut-off revokes the project's credentials that reach a folder, and its freeze
-    // locks readers out until an admin lifts it: both the project admin's, as reach is.
+    // locks readers out until an admin lifts it: both the project admin's, as reach is. Lifting it
+    // is an incident's decision, so a person's standing rules alone (D16): an elevated admin, who
+    // may be whom the incident is about, never lets every reader back in. Cutting off only takes
+    // access away, so an elevation may.
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/reach/cut-off", "secrets", ADMIN, one(&["project"], "project")),
-    row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/reach/cut-off", "secrets", ADMIN, one(&["project"], "project")),
+    row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/reach/cut-off", "secrets", ADMIN, one(&["project"], "project")).standing(),
     // A share of a stored key (`from`) is a reveal there; one of a value from elsewhere, of the project.
     row("POST", "/v1/secrets/projects/{project}/shares", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Body("from.environment")).path_body("from.path"),
     // A secret request asks someone outside roll for a folder's values: its answer is written as

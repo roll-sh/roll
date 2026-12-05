@@ -109,7 +109,7 @@ export function ShareButton({ thread }: { thread: Thread }) {
           {made ? (
             <div className="space-y-2">
               <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-1.5">
-                <code className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-fg">{url}</code>
+                <code className="min-w-0 flex-1 break-all font-mono text-[11.5px] text-fg">{url}</code>
                 <CopyButton id="share" text={url} copied={copied} onCopy={copy} />
                 <a href={shareHref(made.id)} target="_blank" rel="noreferrer" className="p-1 text-subtle hover:text-fg" title="Open" aria-label="Open the share">
                   <ExternalLink className="size-3.5" />

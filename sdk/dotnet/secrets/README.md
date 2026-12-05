@@ -89,7 +89,7 @@ doesn't print the token.
 `DigestAsync(env, path)` reads the digest; `DigestSinceAsync(env, path, since, wait)` long-polls
 it (`…/digest?since=&wait=`, at most 25 s) and answers as soon as it moves. A server without long
 polls answers at once, and the watch then asks again every `WatchOptions.Every` (5 s).
-`RenewAsync(lease)` keeps a dynamic credential.
+`RenewAsync(lease)` keeps a dynamic credential; `RevokeAsync(lease)` ends it now.
 
 ## `IConfiguration`
 

@@ -10,10 +10,12 @@
 //!   the docker CLI's environment, never argv, a build argument or a log.
 //! - A closed environment's builds (a fork's) get none: its code would fill a cache trusted builds
 //!   read, and could read layers that trusted builds made with secrets.
-//! - A project's cache is bounded ([`LayerCache::evict`]): what no build wrote or touched in
-//!   [`KEEP_DAYS`] goes, then past [`DEFAULT_MAX_BYTES`] the layers no recent build used, else all
-//!   of it. It goes with the project's last service ([`LayerCache::purge`]), through storage's
-//!   own delete path.
+//! - A project's cache is bounded ([`LayerCache::evict`], [`evictions`]): what no build wrote or
+//!   touched in [`KEEP_DAYS`] goes, then past [`DEFAULT_MAX_BYTES`] previews' manifests, then
+//!   lasting environments', each with the layers no manifest left names. A manifest a build may
+//!   be reading (written or touched within a build's longest run, or one a build in progress
+//!   imports) stays, with every layer it names. It goes with the project's last service
+//!   ([`LayerCache::purge`]), through storage's own delete path.
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -32,9 +34,9 @@ pub const ROLE_MAX_SESSION_S: i64 = 12 * 3600;
 pub const KEEP_DAYS: i64 = 7;
 /// What a project's cache holds at most, as each builder's local one (`maxUsedSpace` 5GB).
 pub const DEFAULT_MAX_BYTES: u64 = 5 << 30;
-/// Past the bound, layers last used this long before the newest manifest go first: a build
-/// touches every layer it exports while it runs, so a recent build's layers are all newer.
-const RECENT_BUILD_MS: i64 = 2 * 3_600_000;
+/// The largest manifest read to learn the layers it names; a larger one is taken to name every
+/// layer touched within a build's run of its writing.
+const MAX_MANIFEST_BYTES: u64 = 32 << 20;
 /// The most objects one project's listing reads (a bound, not a size: a 5 GB cache of small
 /// layers is far below it).
 const MAX_LISTED: usize = 200_000;
@@ -83,13 +85,26 @@ pub struct Object {
     pub modified: i64,
 }
 
-/// What [`evictions`] decided.
+/// What [`evictions`] decided: these keys go (manifests first), the rest stays.
 #[derive(Debug, PartialEq)]
-pub enum Eviction {
-    /// These keys go (manifests first), the rest stays: its bytes.
-    Keys(Vec<String>, u64),
-    /// Everything under the prefix goes.
-    All,
+pub struct Eviction {
+    pub keys: Vec<String>,
+    /// The bytes left.
+    pub left: u64,
+}
+
+/// What a project's builds use of its cache now, by manifest name (`<service>.<env>`,
+/// `<service>`: [`crate::deploy::layer_manifests`]).
+#[derive(Clone, Debug, Default)]
+pub struct Use {
+    /// Manifests a build in progress (or queued) imports: it may be reading their layers.
+    pub reading: std::collections::BTreeSet<String>,
+    /// Manifests of lasting environments; every other one (a preview's, a gone environment's)
+    /// goes first under pressure.
+    pub lasting: std::collections::BTreeSet<String>,
+    /// A build's longest run (ms): what was written or touched within it may be a running
+    /// build's, and a build touches every layer it names within its run.
+    pub hold: i64,
 }
 
 pub struct LayerCache {
@@ -242,21 +257,37 @@ impl LayerCache {
         }
     }
 
-    /// `project`'s cache brought within its bounds ([`evictions`]): the bytes it holds after.
-    pub async fn evict(&self, project: &str, now: i64) -> anyhow::Result<u64> {
+    /// `project`'s cache brought within its bounds ([`evictions`]), reading the manifests that
+    /// may stay to learn the layers they name: the bytes it holds after.
+    pub async fn evict(&self, project: &str, now: i64, uses: &Use) -> anyhow::Result<u64> {
         let objects = self.objects(project).await?;
-        match evictions(&objects, now, KEEP_DAYS * 86_400_000, self.max_bytes) {
-            Eviction::All => {
-                self.purge(project).await?;
-                Ok(0)
-            }
-            Eviction::Keys(keys, left) => {
-                for chunk in keys.chunks(1000) {
-                    self.ok("POST", &format!("/v1/storage/buckets/{BUCKET}/delete"), Some(json!({ "keys": chunk }))).await?;
-                }
-                Ok(left)
-            }
+        let keep = KEEP_DAYS * 86_400_000;
+        let mut named = std::collections::HashMap::new();
+        for m in objects.iter().filter(|o| manifest(&o.key) && (o.modified >= now - keep.max(uses.hold) || uses.reading.contains(manifest_name(&o.key)))) {
+            named.insert(m.key.clone(), self.manifest_layers(project, m).await?);
         }
+        let Eviction { keys, left } = evictions(&objects, &named, now, keep, self.max_bytes, uses);
+        for chunk in keys.chunks(1000) {
+            self.ok("POST", &format!("/v1/storage/buckets/{BUCKET}/delete"), Some(json!({ "keys": chunk }))).await?;
+        }
+        Ok(left)
+    }
+
+    /// The layers manifest `m` names (`<prefix>blobs/<digest>`), or None when it can't be read
+    /// as BuildKit's cache config (too large, or another format).
+    async fn manifest_layers(&self, project: &str, m: &Object) -> anyhow::Result<Option<Vec<String>>> {
+        if m.size > MAX_MANIFEST_BYTES {
+            return Ok(None);
+        }
+        let prefix = Self::prefix(project)?;
+        let v = match self.call("GET", &format!("/v1/storage/buckets/{BUCKET}/download?key={}", enc(&m.key)), None).await? {
+            // Gone meanwhile: it names nothing.
+            (404, _) => return Ok(Some(Vec::new())),
+            (s, v) if !(200..300).contains(&s) => anyhow::bail!("reading a layer cache manifest: {s} {}", v.get("error").and_then(Value::as_str).unwrap_or("")),
+            (_, v) => v,
+        };
+        let Some(layers) = v.get("layers").and_then(Value::as_array) else { return Ok(None) };
+        Ok(layers.iter().map(|l| l.get("blob").and_then(Value::as_str).map(|d| format!("{prefix}blobs/{d}"))).collect())
     }
 
     /// Everything under `project`'s prefix deleted (its last service gone).
@@ -279,28 +310,85 @@ fn manifest(key: &str) -> bool {
     key.split_once('/').is_some_and(|(_, rest)| rest.starts_with("manifests/"))
 }
 
-/// What a project's cache loses at `now`: what's older than `keep` (no build wrote or touched it:
-/// BuildKit touches each layer it exports), then, past `max` bytes, everything older than the
-/// newest manifest's build ([`RECENT_BUILD_MS`]), else all of it. Manifests go before layers, so
-/// a build that reads one while the rest goes finds its layers or no manifest at all.
-pub fn evictions(objects: &[Object], now: i64, keep: i64, max: u64) -> Eviction {
-    let mut gone: Vec<&Object> = objects.iter().filter(|o| o.modified < now - keep).collect();
-    let mut left: Vec<&Object> = objects.iter().filter(|o| o.modified >= now - keep).collect();
-    let bytes = |v: &[&Object]| v.iter().map(|o| o.size).sum::<u64>();
-    if bytes(&left) > max {
-        let Some(newest) = left.iter().filter(|o| manifest(&o.key)).map(|o| o.modified).max() else { return Eviction::All };
-        let (old, recent): (Vec<&Object>, Vec<&Object>) = left.into_iter().partition(|o| o.modified < newest - RECENT_BUILD_MS);
-        if bytes(&recent) > max {
-            return Eviction::All;
+/// The manifest's name (after `manifests/`).
+fn manifest_name(key: &str) -> &str {
+    key.split_once("/manifests/").map_or("", |(_, n)| n)
+}
+
+/// What a project's cache loses at `now`, given the layers each manifest still within reach
+/// names (`named`; None: it couldn't be read, so it's taken to name every layer touched within
+/// [`Use::hold`] before it was written, as its build touched each one it names).
+///
+/// 1. What no build wrote or touched within `keep` goes.
+/// 2. Past `max` bytes: layers no manifest names (left by older versions of them), then
+///    previews' manifests, then lasting environments', oldest first, each with the layers no
+///    other manifest left names.
+///
+/// What a build may be reading never goes: a manifest written or touched within [`Use::hold`]
+/// or one a build in progress imports ([`Use::reading`]), every layer it names, and every layer
+/// touched within [`Use::hold`] (a running build's, its manifest not written yet). So the cache
+/// can stay over `max` until those builds end. Manifests go before layers, so a build that reads
+/// one while the rest goes finds its layers or no manifest at all.
+pub fn evictions(objects: &[Object], named: &std::collections::HashMap<String, Option<Vec<String>>>, now: i64, keep: i64, max: u64, uses: &Use) -> Eviction {
+    use std::collections::HashSet;
+    let recent = |o: &Object| o.modified >= now - uses.hold;
+    let held = |m: &Object| recent(m) || uses.reading.contains(manifest_name(&m.key));
+    let (manifests, layers): (Vec<&Object>, Vec<&Object>) = objects.iter().partition(|o| manifest(&o.key));
+    // The layers each manifest names.
+    let names = |m: &Object| -> HashSet<&str> {
+        match named.get(&m.key) {
+            Some(Some(keys)) => keys.iter().map(String::as_str).collect(),
+            _ => layers.iter().filter(|l| l.modified >= m.modified - uses.hold).map(|l| l.key.as_str()).collect(),
         }
-        gone.extend(old);
-        left = recent;
+    };
+    let mut kept: Vec<&Object> = manifests.iter().copied().filter(|m| held(m) || m.modified >= now - keep).collect();
+    let mut gone: Vec<&Object> = manifests.iter().copied().filter(|m| !kept.iter().any(|k| k.key == m.key)).collect();
+    // A layer stays while a kept manifest names it or it was touched recently enough.
+    let layers_left = |kept: &[&Object], recent_enough: &dyn Fn(&Object) -> bool| -> Vec<&Object> {
+        let wanted: HashSet<&str> = kept.iter().flat_map(|m| names(m)).collect();
+        layers.iter().copied().filter(|l| wanted.contains(l.key.as_str()) || recent_enough(l)).collect()
+    };
+    let bytes = |kept: &[&Object], ls: &[&Object]| kept.iter().chain(ls).map(|o| o.size).sum::<u64>();
+    let mut left = layers_left(&kept, &|l: &Object| l.modified >= now - keep);
+    if bytes(&kept, &left) > max {
+        // Layers no manifest names go first; then manifests, previews' before lasting ones'.
+        left = layers_left(&kept, &recent);
+        let mut order: Vec<&Object> = kept.iter().copied().filter(|m| !held(m)).collect();
+        order.sort_by_key(|m| (uses.lasting.contains(manifest_name(&m.key)), m.modified));
+        for m in order {
+            if bytes(&kept, &left) <= max {
+                break;
+            }
+            kept.retain(|k| k.key != m.key);
+            gone.push(m);
+            left = layers_left(&kept, &recent);
+        }
     }
-    gone.sort_by_key(|o| !manifest(&o.key));
-    Eviction::Keys(gone.into_iter().map(|o| o.key.clone()).collect(), bytes(&left))
+    let staying: HashSet<&str> = left.iter().map(|l| l.key.as_str()).collect();
+    let mut keys: Vec<String> = gone.iter().map(|m| m.key.clone()).collect();
+    keys.extend(layers.iter().filter(|l| !staying.contains(l.key.as_str())).map(|l| l.key.clone()));
+    Eviction { keys, left: bytes(&kept, &left) }
 }
 
 impl crate::Apps {
+    /// What the project's builds use of its cache ([`Use`]): the manifests its builds in progress
+    /// import, and its lasting environments'.
+    async fn layer_uses(self: &std::sync::Arc<Self>, services: &[&crate::store::ServiceRow], envs: &[crate::store::EnvRow]) -> crate::Result<Use> {
+        // A build's session lasts its timeout plus 15 minutes (`deploy.rs`): no build reads longer.
+        let mut uses = Use { hold: (self.cfg.build_timeout + Duration::from_secs(15 * 60)).as_millis() as i64, ..Use::default() };
+        for svc in services {
+            let ephemeral = |env: &str| envs.iter().find(|e| e.service == svc.id && e.name == env).is_none_or(|e| e.ephemeral);
+            for e in envs.iter().filter(|e| e.service == svc.id && !e.ephemeral) {
+                uses.lasting.extend(crate::deploy::layer_manifests(&svc.id, &e.name, false).0);
+            }
+            let id = svc.id.clone();
+            for d in self.db(move |s| s.pending_deployments(&id)).await? {
+                uses.reading.extend(crate::deploy::layer_manifests(&svc.id, &d.environment, ephemeral(&d.environment)).0);
+            }
+        }
+        Ok(uses)
+    }
+
     /// Each project's layer cache within its bounds, and metered (`stored_gb_hours`, as `layers`,
     /// shared by its services, each hour once): on the node that owns the project's first service,
     /// so a fleet lists each project once an hour. A project with no service left (its purge
@@ -326,7 +414,8 @@ impl crate::Apps {
             if !self.owns(&first.id) {
                 continue;
             }
-            let bytes = match cache.evict(&project, now).await {
+            let Ok(uses) = self.layer_uses(&ours, &envs).await else { continue };
+            let bytes = match cache.evict(&project, now, &uses).await {
                 Ok(b) => b,
                 Err(e) => {
                     tracing::warn!(project, error = %e, "apps: the project's layer cache couldn't be bounded");
@@ -368,19 +457,41 @@ mod tests {
     }
 
     #[test]
-    fn eviction_goes_by_age_then_by_size_manifests_first() {
-        let day = 86_400_000;
+    fn eviction_goes_by_age_then_previews_first_and_never_what_a_build_reads() {
+        let (hour, day) = (3_600_000, 86_400_000);
         let now = 100 * day;
         let keep = 7 * day;
+        let named = |v: &[(&str, &[&str])]| v.iter().map(|(m, ls)| (m.to_string(), Some(ls.iter().map(|l| l.to_string()).collect()))).collect::<std::collections::HashMap<_, _>>();
+        let keys = |v: &[&str]| v.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let uses = Use { lasting: ["svc".to_string(), "svc.production".to_string()].into(), hold: hour, ..Use::default() };
         // Within bounds: only what's past a week goes, its manifest first.
         let objects = [o("p/blobs/sha256:a", 10, now - 8 * day), o("p/manifests/svc", 1, now - 8 * day), o("p/blobs/sha256:b", 10, now - day), o("p/manifests/svc.pv-1", 1, now - day)];
-        assert_eq!(evictions(&objects, now, keep, 100), Eviction::Keys(vec!["p/manifests/svc".into(), "p/blobs/sha256:a".into()], 11));
-        // Over the bound: layers older than the newest build go too.
-        let objects = [o("p/blobs/sha256:old", 60, now - 3 * day), o("p/manifests/old", 1, now - 3 * day), o("p/blobs/sha256:new", 30, now - 60_000), o("p/manifests/new", 1, now)];
-        assert_eq!(evictions(&objects, now, keep, 50), Eviction::Keys(vec!["p/manifests/old".into(), "p/blobs/sha256:old".into()], 31));
-        // The newest build alone past it, or no manifest at all: everything.
-        assert_eq!(evictions(&objects, now, keep, 20), Eviction::All);
-        assert_eq!(evictions(&[o("p/blobs/sha256:x", 60, now)], now, keep, 50), Eviction::All);
-        assert_eq!(evictions(&[], now, keep, 50), Eviction::Keys(Vec::new(), 0));
+        let m = named(&[("p/manifests/svc.pv-1", &["p/blobs/sha256:b"])]);
+        assert_eq!(evictions(&objects, &m, now, keep, 100, &uses), Eviction { keys: keys(&["p/manifests/svc", "p/blobs/sha256:a"]), left: 11 });
+        // Over the bound: a preview's manifest and the layers only it names go before production's,
+        // although production's is older; a layer both name stays.
+        let objects = [
+            o("p/manifests/svc.production", 1, now - 3 * day),
+            o("p/blobs/sha256:prod", 40, now - 3 * day),
+            o("p/blobs/sha256:base", 10, now - 3 * day),
+            o("p/manifests/svc.pv-2", 1, now - 2 * hour),
+            o("p/blobs/sha256:pv", 40, now - 2 * hour),
+            o("p/blobs/sha256:loose", 5, now - 2 * hour),
+        ];
+        let m = named(&[("p/manifests/svc.production", &["p/blobs/sha256:prod", "p/blobs/sha256:base"]), ("p/manifests/svc.pv-2", &["p/blobs/sha256:pv", "p/blobs/sha256:base"])]);
+        assert_eq!(evictions(&objects, &m, now, keep, 60, &uses), Eviction { keys: keys(&["p/manifests/svc.pv-2", "p/blobs/sha256:pv", "p/blobs/sha256:loose"]), left: 51 });
+        // Tighter still: production's goes next.
+        assert_eq!(evictions(&objects, &m, now, keep, 50, &uses), Eviction { keys: keys(&["p/manifests/svc.pv-2", "p/manifests/svc.production", "p/blobs/sha256:prod", "p/blobs/sha256:base", "p/blobs/sha256:pv", "p/blobs/sha256:loose"]), left: 0 });
+        // A build in progress imported production's manifest: it stays with every layer it
+        // names, even over the bound; so does a manifest written within a build's run, and a
+        // layer touched within it (a running build's, its manifest not written yet).
+        let reading = Use { reading: ["svc.production".to_string()].into(), ..uses.clone() };
+        assert_eq!(evictions(&objects, &m, now, keep, 1, &reading), Eviction { keys: keys(&["p/manifests/svc.pv-2", "p/blobs/sha256:pv", "p/blobs/sha256:loose"]), left: 51 });
+        let fresh = Use { hold: 3 * hour, ..uses.clone() };
+        assert_eq!(evictions(&objects, &m, now, keep, 1, &fresh), Eviction { keys: keys(&["p/manifests/svc.production", "p/blobs/sha256:prod"]), left: 56 });
+        // A manifest that can't be read is taken to name every layer touched since its build began.
+        let unread: std::collections::HashMap<String, Option<Vec<String>>> = [("p/manifests/svc.production".to_string(), None)].into();
+        assert_eq!(evictions(&objects, &unread, now, keep, 1, &reading).keys, keys(&["p/manifests/svc.pv-2"]));
+        assert_eq!(evictions(&[], &m, now, keep, 50, &uses), Eviction { keys: Vec::new(), left: 0 });
     }
 }

@@ -131,7 +131,7 @@ export function CodeOwner({ name }: { name: string }) {
           )}
         </Panel>
 
-        {manage && <HostConnections owner={owner.name} />}
+        {manage && <HostConnections owner={owner.name} repos={owner.repos} onMade={() => void refresh()} />}
         <ConnectAgent owner={owner.name} info={info} manage={manage} onTokensChanged={() => setTokensTick((n) => n + 1)} />
         {manage && <AccessTokens owner={owner.name} reload={tokensTick} />}
         <ReviewApps owner={owner.name} repos={owner.repos} manage={manage} busy={busy} run={run} />
@@ -165,7 +165,7 @@ function SecretsOnce({ title, secrets, onDone }: { title: string; secrets: Revie
       ).map(([k, v]) => (
         <div key={k} className="flex items-center gap-2">
           <span className="w-12 shrink-0 text-[11px] text-subtle">{k}</span>
-          <code className="min-w-0 flex-1 truncate rounded-lg border border-line bg-bg px-2.5 py-1.5 font-mono text-[11px]">{v}</code>
+          <code className="min-w-0 flex-1 break-all rounded-lg border border-line bg-bg px-2.5 py-1.5 font-mono text-[11px]">{v}</code>
           <CopyButton id={k} text={v} copied={copied} onCopy={copy} />
         </div>
       ))}
