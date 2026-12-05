@@ -339,6 +339,9 @@ project's name shows its cards). Escape closes it whether or not places are list
 A project's environments are listed too ("shop production" opens its secrets there), by the names
 this browser last saw on the project's canvas or secrets page (`lib/known-envs.ts`, localStorage):
 the workspace store doesn't hold them, and ⌘K fetches nothing to search.
+Opened with nothing typed it lists Recent first, as Linear's and Vercel's do: the last pages this
+browser opened that are still places (`lib/recent-places.ts`, localStorage; the page open now left
+out), the first picked so Enter opens it, roll's suggestions under them.
 
 **Enter submits** (2026-11-30). In New token and New service, Enter in a field did nothing: their
 inputs had no form. New token's fields are a form now (its rules builder stays outside, so its

@@ -14,6 +14,7 @@ import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-session";
 import { findJumps, jumpTargets, type JumpAction } from "@/lib/jump";
 import { useKnownEnvs } from "@/lib/known-envs";
+import { recentJumps, rememberPlace, useRecentPlaces } from "@/lib/recent-places";
 import { showAgents } from "@/lib/agents-surface";
 import { useUnreachableSince } from "@/lib/reach";
 import { useWorkspace } from "@/lib/workspace-store";
@@ -50,6 +51,9 @@ export function AppShell({
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [drawer, setDrawer] = useState(false);
   const pathname = useLocation({ select: (l) => l.pathname });
+  // ⌘K's Recent (lib/recent-places.ts): every page opened, with its query.
+  const place = useLocation({ select: (l) => l.pathname + (l.searchStr ?? "") });
+  useEffect(() => rememberPlace(place), [place]);
   // The page's column: its top bar and its content share it.
   const column = full ? "" : wide ? "max-w-[1480px]" : "max-w-6xl";
 
@@ -201,6 +205,8 @@ function PaletteAsk({ onClose }: { onClose: () => void }) {
   const navigate = useNavigate();
   const envs = useKnownEnvs();
   const targets = useMemo(() => jumpTargets(ws.projects, ws.inventory, ws.kinds, envs), [ws.projects, ws.inventory, ws.kinds, envs]);
+  const places = useRecentPlaces();
+  const here = useLocation({ select: (l) => l.pathname + (l.searchStr ?? "") });
   const act: Record<JumpAction, () => void> = {
     "new-project": openNewProject,
     "agent-settings": () => showAgents({ kind: "settings", target: "owner" }),
@@ -209,7 +215,7 @@ function PaletteAsk({ onClose }: { onClose: () => void }) {
   return (
     <AskPanel
       autoFocus
-      jumps={(q) => findJumps(targets, q)}
+      jumps={(q) => (q.trim() ? findJumps(targets, q) : recentJumps(targets, places, here))}
       onEscape={onClose}
       onJump={(j) => {
         onClose();
