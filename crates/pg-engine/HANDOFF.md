@@ -29269,6 +29269,9 @@ format 4's alone), format 5 not.
 check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALYZE +8.2%, the rest as
 `cand/a356-9` below. The default stays off.
 
+**`cand/a356-12`** (plain dist, **r34** on `643b19381a`; the encoder, -3.4% a block): format 5's
+DELETE -0.8% with the rewrite writing columns; nothing else in the table moves. The default stays off.
+
 **`cand/a356-9`** (plain dist, **r31** on `802e070bce`): the bulk rows are valid again. A bulk
 DELETE's rewrite writes LZ4 column blocks, so format 5's reads after it read column blocks.
 Format 4 against format 5: the 22 -11.1%, `count_after` -19.5%, the sums -15.0%. **Still worse with
@@ -29388,6 +29391,65 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Storage format 5: the column encoder's split steps by each column's first tag; its string dictionary compares a word before the bytes (`cand/a356-12`, agent 356)
+
+Measured on origin's `643b19381a` (`cand/a356-10` in; the bulk DELETE's rewrite there still writes
+columns, so the DELETE shows the encoder); handed in rebased onto `5bad7b8226`, which doesn't touch
+`storage/colblock.rs` (the patch applied as it was). Builds, plain dist: **h15** that head, **r34** this
+candidate on it (`aa561c2b37`). BENCH "Storage format 5, cand/a356-12" has every cell. This is the
+first of the coordinator's (A) candidates, the encoder's own work. Format 5 only; the output is the
+same block, byte for byte.
+
+**Where the encoder's instructions are** (a block of the bulk table's 200 rows, about 205k
+instructions encoded and checked):
+- the round-trip check, about a third (`rows_into`);
+- `split`, about a quarter: parsing every row into column-major spans and tags;
+- the layouts, the key column and the directory: the rest.
+The unresolved addresses in a profile of it (about 15%) are mostly libc's compares and copies.
+
+**What changed.**
+- `split` takes each column's step from its first row's tag. A later value of that tag is stepped
+  over with one compare: a fixed width, or a string under 128 bytes (its one length byte). Any
+  other value goes through `cols::skip` as before.
+- The string dictionary's search compared each row's bytes with every distinct string so far. In a
+  column of strings all different (most text columns), that was about 500 byte compares before it
+  gave up at the 33rd. Now each distinct string's `str_key` (its length, first 8 bytes and last 8
+  bytes, mixed) is compared first, and the bytes only where the keys are equal. The codes are the
+  same.
+
+**Measured.**
+- A block of the bulk table's 200 rows (an example under `perf stat`, user instructions, 20,000
+  blocks): 208.3k -> 205.2k with the split (-1.5%), -> 201.3k with the dictionary (-1.9%), -3.4% in
+  all.
+- Gate (r34 against h15, two alternating pairs):
+  - Format 5: DELETE -0.77 / -0.77% (the rewrite's encode), VACUUM +0.13 / +0.11%, the 22 +0.13 /
+    0.00%. q13 +0.99 / +0.65% (its known spread) and q16 +0.97 / +0.03% in the pairs.
+  - Switch off: within the spread. `create_index` was +1.14 / +1.63%, as in the last three gates;
+    four alternating runs of `copy_in` and `create_index` alone put r34 at -0.45% (2.917 against
+    2.930 G; h15 2.925-2.935, r34 2.902-2.942).
+
+**Test**: the encoder's unit tests (`colblock::tests`: every layout and the round trip) and the
+storage unit tests both ways cover it. Both changes keep the block the same, which the round-trip
+check also confirms on every block written.
+
+**Checks** on `aa561c2b37` (this code):
+- Quick-check (`QC_CHECKED=1`) with the switch off: 427 tests in 20 binaries, verify-checked,
+  regress, isolation, pg_dump, crash seeds 1-3 x 2.
+- Quick-check with the switch on (the diagnostic commit: 2,671 of 7,888 blocks written as column
+  blocks in regress): the same.
+- With the switch on, `disk_full`, the full-disk power cut with column blocks and the L0 merge's:
+  pass.
+- `tools/crash-binary.py` on r34 with `ROLL_COLBLOCKS=1`: seeds 1-5, `--power drop` seeds 1-5 and
+  `--kinds rewrite` seeds 1-5: pass.
+- The storage unit tests and `parallel_scan`, switch off and on: pass.
+
+On the commit rebased onto `7f919cb097` (one step before `5bad7b8226`, whose two commits touch other files), the all-targets check (`--features powerloss`) and the
+storage unit tests, switch off and on: pass.
+
+**Next in (A)**: the split's span and tag stores (a column at a time with a cursor a row), the
+fixed-width fill's per-value length check, and the string column's lengths read again after the
+split. A few percent each.
 
 ## Storage format 5: a bulk DELETE's rewrite writes column blocks again, LZ4 without a dictionary (`cand/a356-9`, agent 356)
 
