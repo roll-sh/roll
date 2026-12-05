@@ -483,6 +483,32 @@ fn walk_plan<'a>(cols: &'a mut [Option<Col>], types: &[DataType]) -> Option<(Vec
     Some((out, strs))
 }
 
+/// Where a row the typed walk takes (`ROW_HEADER` or `ROW_HEADER_TID`, not stored out of line)
+/// has its values: past the header's one or three varints (`row_values`). A heap model's
+/// TID header's three end at the third byte below 0x80 of the 8 after it, found in one word
+/// (three loops a byte at a time: TPC-H part's, customer's and supplier's scans); `row_values`
+/// when they aren't all there, and for `ROW_HEADER`'s one varint (lineitem's rows, as before).
+#[inline(always)]
+pub(crate) fn values_at(bytes: &[u8]) -> Option<usize> {
+    match *bytes.first()? {
+        ROW_HEADER => Some(bytes.len() - row_values(bytes)?.len()),
+        ROW_HEADER_TID => {
+            // (A bit set at each byte below 0x80 of the 8 after the header; the third: the
+            // lowest two cleared.)
+            if let Some(w) = bytes.get(1..).and_then(|x| x.first_chunk::<8>()) {
+                let mut m = !u64::from_le_bytes(*w) & 0x8080_8080_8080_8080;
+                m &= m.wrapping_sub(1);
+                m &= m.wrapping_sub(1);
+                if m != 0 {
+                    return Some(2 + (m.trailing_zeros() / 8) as usize);
+                }
+            }
+            Some(bytes.len() - row_values(bytes)?.len())
+        }
+        _ => None,
+    }
+}
+
 /// Row `r` (its stored bytes `bytes`; in block buffer `buf` at `at`, or None) walked by
 /// `steps` (`walk_plan`'s for columns `0..upto`); false: the row isn't one the walk takes
 /// (stored out of line, without some of the columns, a value it doesn't expect): the slots
@@ -490,11 +516,8 @@ fn walk_plan<'a>(cols: &'a mut [Option<Col>], types: &[DataType]) -> Option<(Vec
 /// decode's loop: a call a row kept its position and slots in memory.)
 #[inline(always)]
 fn walk_row(steps: &mut [Step<'_>], r: usize, bytes: &[u8], buf: Option<(u32, usize)>, upto: usize) -> bool {
-    if !matches!(bytes.first(), Some(&(ROW_HEADER | ROW_HEADER_TID))) {
-        return false;
-    }
-    let Some(data) = row_values(bytes) else { return false };
-    let base = bytes.len() - data.len();
+    let Some(base) = values_at(bytes) else { return false };
+    let data = &bytes[base..];
     let mut pos = match data.first() {
         Some(&n) if n < 0x80 && n as usize >= upto => 1,
         _ => return false,
@@ -1339,5 +1362,133 @@ mod tests {
             decode_cols(&batch, 0..batch.len(), &q01, &types, &missing, &mut out).unwrap();
         }
         eprintln!("decode_cost: {:.1} ns a row (q06 + q01 masks)", t.elapsed().as_nanos() as f64 / (reps * 2 * 2048).max(1) as f64);
+    }
+
+    /// `values_at` finds where `row_values` does, for both headers the walk takes with varints of
+    /// one to three bytes, in rows of every length up to past the 8 bytes it reads at once, and
+    /// takes no other header.
+    #[test]
+    fn values_at_matches_row_values() {
+        let varint = |v: u64, out: &mut Vec<u8>| {
+            let mut v = v;
+            while v >= 0x80 {
+                out.push(v as u8 | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        };
+        let sizes = [0u64, 1, 127, 128, 300, 16_383, 16_384, 2_000_000];
+        for h in [row::ROW_HEADER, row::ROW_HEADER_TID, row::ROW_HEADER_EXT, row::ROW_HEADER_TID_EXT, 7] {
+            let n = if matches!(h, row::ROW_HEADER_TID | row::ROW_HEADER_TID_EXT) { 3 } else { 1 };
+            for (k, &a) in sizes.iter().enumerate() {
+                let mut b = vec![h];
+                for i in 0..n {
+                    varint([a, sizes[(k + 3) % 8], sizes[(k + 5) % 8]][i], &mut b);
+                }
+                b.extend([4, 0xff, 0x81, 9, 9, 9, 9, 9, 9, 9]);
+                for len in 0..=b.len() {
+                    let x = &b[..len];
+                    let want = match h {
+                        row::ROW_HEADER | row::ROW_HEADER_TID => row_values(x).map(|v| x.len() - v.len()),
+                        _ => None,
+                    };
+                    assert_eq!(values_at(x), want, "header {h} sizes {k} len {len}");
+                }
+            }
+        }
+    }
+
+    /// Rows shaped as TPC-H part's (`tid`: with a heap model's TID header) and lineitem's, the
+    /// columns of a scan of each (`decode_cost_layouts`).
+    fn layout(name: &str) -> (Vec<DataType>, Vec<Vec<Value>>, bool, Vec<bool>) {
+        let num = |x: i64| Value::numeric(Numeric::from_parts(crate::types::decint::DecInt::from(x as i128), 2));
+        let text = |s: String| Value::Text(s.into());
+        let words = ["forest", "almond", "antique", "blush", "chocolate", "linen", "navajo", "misty", "lace", "spring"];
+        match name {
+            "part" | "part5" => {
+                let types = vec![
+                    DataType::Int4, DataType::Varchar(-1), DataType::Bpchar(-1), DataType::Bpchar(-1), DataType::Varchar(-1),
+                    DataType::Int4, DataType::Bpchar(-1), DataType::Numeric(983046), DataType::Varchar(-1),
+                ];
+                let rows = (0..2048i64)
+                    .map(|i| {
+                        let w = |k: i64| words[((i * 7 + k * 3) % 10) as usize];
+                        vec![
+                            Value::Int4(i as i32 + 1),
+                            text(format!("{} {} {} {} {}", w(0), w(1), w(2), w(3), w(4))),
+                            text(format!("Manufacturer#{:<12}", i % 5 + 1)),
+                            text(format!("Brand#{:<4}", i % 25 + 11)),
+                            text("PROMO BURNISHED COPPER".into()),
+                            Value::Int4((i % 50) as i32 + 1),
+                            text("JUMBO PKG ".into()),
+                            num(90000 + i % 20000),
+                            text(format!("ly final dep{}", i % 7)),
+                        ]
+                    })
+                    .collect();
+                // (q20's `p_partkey, p_name`; `part5`: a filter's column past them, q16's `p_size`.)
+                let need = (0..9).map(|c| if name == "part" { c < 2 } else { c == 0 || c == 5 }).collect();
+                (types, rows, true, need)
+            }
+            _ => {
+                let types = vec![
+                    DataType::Int4, DataType::Int4, DataType::Int4, DataType::Int4,
+                    DataType::Numeric(983046), DataType::Numeric(983046), DataType::Numeric(983046), DataType::Numeric(983046),
+                    DataType::Bpchar(-1), DataType::Bpchar(-1), DataType::Date, DataType::Date, DataType::Date,
+                    DataType::Bpchar(-1), DataType::Bpchar(-1), DataType::Varchar(-1),
+                ];
+                let rows = (0..2048i64)
+                    .map(|i| {
+                        vec![
+                            Value::Int4(i as i32 * 7), Value::Int4(i as i32 * 13 % 200000), Value::Int4(i as i32 % 10000), Value::Int4((i % 7) as i32),
+                            num((i % 50 + 1) * 100), num(90000 + i * 37 % 10_000_000), num(i % 11), num(i % 9),
+                            text(["A", "N", "R"][(i % 3) as usize].into()), text(["F", "O"][(i % 2) as usize].into()),
+                            Value::Date(8000 + (i % 2500) as i32), Value::Date(8030 + (i % 2500) as i32), Value::Date(8010 + (i % 2500) as i32),
+                            text("DELIVER IN PERSON        ".into()), text("TRUCK     ".into()), text("final requests sleep furiously".into()),
+                        ]
+                    })
+                    .collect();
+                let need = (0..16).map(|c| if name == "q06" { matches!(c, 4 | 5 | 6 | 10) } else { (4..=10).contains(&c) }).collect();
+                (types, rows, false, need)
+            }
+        }
+    }
+
+    /// Decode cost of one scan's layout (`layout`: A360_LAYOUT = part, part5, q06 or q01),
+    /// A360_REPS times over 2,048 rows, for perf stat of two rep counts (their difference a
+    /// row's instructions).
+    #[test]
+    #[ignore]
+    fn decode_cost_layouts() {
+        let reps: usize = std::env::var("A360_REPS").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+        let name = std::env::var("A360_LAYOUT").unwrap_or_else(|_| "part".into());
+        let (types, rows, tid, mut need) = layout(&name);
+        // (A360_NEED=<hex mask>: these columns instead.)
+        if let Some(m) = std::env::var("A360_NEED").ok().and_then(|v| u64::from_str_radix(&v, 16).ok()) {
+            need = (0..types.len()).map(|c| m >> c & 1 == 1).collect();
+        }
+        let mut block = Vec::new();
+        let mut spans = Vec::new();
+        for r in &rows {
+            let mut b = match tid {
+                true => vec![row::ROW_HEADER_TID, 5, 3, 0x81, 1],
+                false => vec![row::ROW_HEADER, 5],
+            };
+            b.extend(row::encode_row(r));
+            spans.push((block.len(), b.len()));
+            block.extend(b);
+        }
+        let block = Bytes::from(block);
+        let mut batch = RowBatch::default();
+        for (o, l) in &spans {
+            batch.push_in(b"k", &block, *o, *l);
+        }
+        let missing = vec![Value::Null; types.len()];
+        let mut out = ColBatch::default();
+        let t = std::time::Instant::now();
+        for _ in 0..reps {
+            decode_cols(&batch, 0..batch.len(), &need, &types, &missing, &mut out).unwrap();
+        }
+        eprintln!("decode_cost_layouts {name}: {:.1} ns a row", t.elapsed().as_nanos() as f64 / (reps * rows.len()).max(1) as f64);
     }
 }
