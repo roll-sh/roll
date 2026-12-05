@@ -542,11 +542,9 @@ Ranked by what a person notices first. The top item is in progress.
 1. **The next sweep and axe pass** once more threads land (`review-1203/sweep.mjs` and `a11y.mjs`,
    both now over a search cluster's tabs; `axe-console.mjs` for the console's suggestions open),
    then by hand what they changed.
-2. **A tasks tenant other than `default` opens the default's page**: its canvas card and ⌘K row
-   link to `/dashboard/tasks`, which reads `/v1/tasks` (the `default` tenant). It can't have a page
-   of its own: `/t/{tenant}/v1/tasks` takes the tenant's own API key (rolld's auth rules), never a
-   person's session. Its inspector could say so, with its API and how to reach it, instead of
-   linking to another tenant's data. Rare: tenants are a platform's, few deployments have them.
+2. **Adding a tasks tenant from the canvas throws its first key away**: `POST /_roll/tenants`
+   answers the new tenant's first API key (`token`) and `createResource` keeps only the name. Its
+   inspector now makes another, but the first one could be shown once there right after Add.
 3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
@@ -705,6 +703,11 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   it for one constant previews-api took from it; that constant lives in previews-api now:
   1,015 KiB (355 gzipped) became 1,004 (351). A tasks tenant's own page, Next's first item, turned
   out not to be possible (above).
+- A tasks tenant other than `default` linked to the tasks page, which is the default's: its card's
+  Open, its Home row and its ⌘K row showed another tenant's data. A resource may have no page now
+  (`href` optional): such a tenant has none, and its inspector says the tasks page is the
+  default's and makes the tenant an API key (`POST /_roll/tenants/{id}/keys`), shown once, wrapped
+  whole. Driven on a second tenant: the key copies, and the tenant's own API answers 200 with it.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
