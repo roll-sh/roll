@@ -1,5 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
-import { Dialog, useKept } from "./agents/ui/dialog";
+import { useKept } from "./agents/ui/kept";
+import { ShellDialog as Dialog } from "./lazy-dialogs";
 
 /**
  * "Are you sure?" in roll's own dialog, never the browser's `confirm()` box (Linear's and Vercel's
