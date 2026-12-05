@@ -33,7 +33,9 @@ import { Route as ShareIdRouteImport } from './routes/share/$id'
 import { Route as OwnerRepoIndexRouteImport } from './routes/$owner/$repo/index'
 import { Route as OwnerRepoGitReceivePackRouteImport } from './routes/$owner/$repo/git-receive-pack'
 import { Route as OwnerRepoGitUploadPackRouteImport } from './routes/$owner/$repo/git-upload-pack'
+import { Route as OwnerRepoQueueRouteImport } from './routes/$owner/$repo/queue'
 import { Route as OwnerRepoSearchRouteImport } from './routes/$owner/$repo/search'
+import { Route as OwnerRepoSettingsRouteImport } from './routes/$owner/$repo/settings'
 import { Route as OwnerRepoWorkRouteImport } from './routes/$owner/$repo/work'
 import { Route as DashboardAccessIndexRouteImport } from './routes/dashboard/access/index'
 import { Route as DashboardAccessApprovalsRouteImport } from './routes/dashboard/access/approvals'
@@ -73,7 +75,6 @@ import { Route as OwnerRepoInfoRefsRouteImport } from './routes/$owner/$repo/inf
 import { Route as AgentsSIdIndexRouteImport } from './routes/agents/s/$id/index'
 import { Route as AgentsSIdOpengraphImageRouteImport } from './routes/agents/s/$id/opengraph-image'
 import { Route as DashboardAccessTokensIdRouteImport } from './routes/dashboard/access/tokens.$id'
-import { Route as DashboardCodeOwnerIndexRouteImport } from './routes/dashboard/code/$owner/index'
 import { Route as DashboardProjectsIdLogsRouteImport } from './routes/dashboard/projects/$id/logs'
 import { Route as DashboardProjectsIdMembersRouteImport } from './routes/dashboard/projects/$id/members'
 import { Route as DashboardProjectsIdMetricsRouteImport } from './routes/dashboard/projects/$id/metrics'
@@ -86,10 +87,7 @@ import { Route as DashboardStorageChar91Char93IamRouteImport } from './routes/da
 import { Route as DashboardStorageChar91Char93SigninRouteImport } from './routes/dashboard/storage/[-]/signin'
 import { Route as OwnerRepoBlobRevSplatRouteImport } from './routes/$owner/$repo/blob/$rev/$'
 import { Route as OwnerRepoTreeRevSplatRouteImport } from './routes/$owner/$repo/tree/$rev/$'
-import { Route as DashboardCodeOwnerRepoIndexRouteImport } from './routes/dashboard/code/$owner/$repo/index'
-import { Route as DashboardCodeOwnerRepoTabRouteImport } from './routes/dashboard/code/$owner/$repo/$tab'
 import { Route as DashboardQueuesQueuesVhostNameRouteImport } from './routes/dashboard/queues/queues/$vhost/$name'
-import { Route as DashboardCodeOwnerRepoChangesNumberRouteImport } from './routes/dashboard/code/$owner/$repo/changes/$number'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -211,9 +209,19 @@ const OwnerRepoGitUploadPackRoute = OwnerRepoGitUploadPackRouteImport.update({
   path: '/git-upload-pack',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
+const OwnerRepoQueueRoute = OwnerRepoQueueRouteImport.update({
+  id: '/queue',
+  path: '/queue',
+  getParentRoute: () => OwnerRepoRouteRoute,
+} as any)
 const OwnerRepoSearchRoute = OwnerRepoSearchRouteImport.update({
   id: '/search',
   path: '/search',
+  getParentRoute: () => OwnerRepoRouteRoute,
+} as any)
+const OwnerRepoSettingsRoute = OwnerRepoSettingsRouteImport.update({
+  id: '/settings',
+  path: '/settings',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
 const OwnerRepoWorkRoute = OwnerRepoWorkRouteImport.update({
@@ -414,11 +422,6 @@ const DashboardAccessTokensIdRoute = DashboardAccessTokensIdRouteImport.update({
   path: '/dashboard/access/tokens/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
-const DashboardCodeOwnerIndexRoute = DashboardCodeOwnerIndexRouteImport.update({
-  id: '/dashboard/code/$owner/',
-  path: '/dashboard/code/$owner/',
-  getParentRoute: () => rootRouteImport,
-} as any)
 const DashboardProjectsIdLogsRoute = DashboardProjectsIdLogsRouteImport.update({
   id: '/logs',
   path: '/logs',
@@ -488,28 +491,10 @@ const OwnerRepoTreeRevSplatRoute = OwnerRepoTreeRevSplatRouteImport.update({
   path: '/tree/$rev/$',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
-const DashboardCodeOwnerRepoIndexRoute =
-  DashboardCodeOwnerRepoIndexRouteImport.update({
-    id: '/dashboard/code/$owner/$repo/',
-    path: '/dashboard/code/$owner/$repo/',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const DashboardCodeOwnerRepoTabRoute =
-  DashboardCodeOwnerRepoTabRouteImport.update({
-    id: '/dashboard/code/$owner/$repo/$tab',
-    path: '/dashboard/code/$owner/$repo/$tab',
-    getParentRoute: () => rootRouteImport,
-  } as any)
 const DashboardQueuesQueuesVhostNameRoute =
   DashboardQueuesQueuesVhostNameRouteImport.update({
     id: '/dashboard/queues/queues/$vhost/$name',
     path: '/dashboard/queues/queues/$vhost/$name',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const DashboardCodeOwnerRepoChangesNumberRoute =
-  DashboardCodeOwnerRepoChangesNumberRouteImport.update({
-    id: '/dashboard/code/$owner/$repo/changes/$number',
-    path: '/dashboard/code/$owner/$repo/changes/$number',
     getParentRoute: () => rootRouteImport,
   } as any)
 
@@ -537,7 +522,9 @@ export interface FileRoutesByFullPath {
   '/products/': typeof ProductsIndexRoute
   '/$owner/$repo/git-receive-pack': typeof OwnerRepoGitReceivePackRoute
   '/$owner/$repo/git-upload-pack': typeof OwnerRepoGitUploadPackRoute
+  '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
   '/$owner/$repo/search': typeof OwnerRepoSearchRoute
+  '/$owner/$repo/settings': typeof OwnerRepoSettingsRoute
   '/$owner/$repo/work': typeof OwnerRepoWorkRoute
   '/dashboard/access/approvals': typeof DashboardAccessApprovalsRoute
   '/dashboard/access/audit': typeof DashboardAccessAuditRoute
@@ -587,14 +574,10 @@ export interface FileRoutesByFullPath {
   '/dashboard/storage/-/signin': typeof DashboardStorageChar91Char93SigninRoute
   '/$owner/$repo/changes/': typeof OwnerRepoChangesIndexRoute
   '/agents/s/$id/': typeof AgentsSIdIndexRoute
-  '/dashboard/code/$owner/': typeof DashboardCodeOwnerIndexRoute
   '/dashboard/queues/queues/': typeof DashboardQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
-  '/dashboard/code/$owner/$repo/$tab': typeof DashboardCodeOwnerRepoTabRoute
   '/dashboard/queues/queues/$vhost/$name': typeof DashboardQueuesQueuesVhostNameRoute
-  '/dashboard/code/$owner/$repo/': typeof DashboardCodeOwnerRepoIndexRoute
-  '/dashboard/code/$owner/$repo/changes/$number': typeof DashboardCodeOwnerRepoChangesNumberRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -619,7 +602,9 @@ export interface FileRoutesByTo {
   '/products': typeof ProductsIndexRoute
   '/$owner/$repo/git-receive-pack': typeof OwnerRepoGitReceivePackRoute
   '/$owner/$repo/git-upload-pack': typeof OwnerRepoGitUploadPackRoute
+  '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
   '/$owner/$repo/search': typeof OwnerRepoSearchRoute
+  '/$owner/$repo/settings': typeof OwnerRepoSettingsRoute
   '/$owner/$repo/work': typeof OwnerRepoWorkRoute
   '/dashboard/access/approvals': typeof DashboardAccessApprovalsRoute
   '/dashboard/access/audit': typeof DashboardAccessAuditRoute
@@ -669,14 +654,10 @@ export interface FileRoutesByTo {
   '/dashboard/storage/-/signin': typeof DashboardStorageChar91Char93SigninRoute
   '/$owner/$repo/changes': typeof OwnerRepoChangesIndexRoute
   '/agents/s/$id': typeof AgentsSIdIndexRoute
-  '/dashboard/code/$owner': typeof DashboardCodeOwnerIndexRoute
   '/dashboard/queues/queues': typeof DashboardQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
-  '/dashboard/code/$owner/$repo/$tab': typeof DashboardCodeOwnerRepoTabRoute
   '/dashboard/queues/queues/$vhost/$name': typeof DashboardQueuesQueuesVhostNameRoute
-  '/dashboard/code/$owner/$repo': typeof DashboardCodeOwnerRepoIndexRoute
-  '/dashboard/code/$owner/$repo/changes/$number': typeof DashboardCodeOwnerRepoChangesNumberRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -703,7 +684,9 @@ export interface FileRoutesById {
   '/products/': typeof ProductsIndexRoute
   '/$owner/$repo/git-receive-pack': typeof OwnerRepoGitReceivePackRoute
   '/$owner/$repo/git-upload-pack': typeof OwnerRepoGitUploadPackRoute
+  '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
   '/$owner/$repo/search': typeof OwnerRepoSearchRoute
+  '/$owner/$repo/settings': typeof OwnerRepoSettingsRoute
   '/$owner/$repo/work': typeof OwnerRepoWorkRoute
   '/dashboard/access/approvals': typeof DashboardAccessApprovalsRoute
   '/dashboard/access/audit': typeof DashboardAccessAuditRoute
@@ -753,14 +736,10 @@ export interface FileRoutesById {
   '/dashboard/storage/-/signin': typeof DashboardStorageChar91Char93SigninRoute
   '/$owner/$repo/changes/': typeof OwnerRepoChangesIndexRoute
   '/agents/s/$id/': typeof AgentsSIdIndexRoute
-  '/dashboard/code/$owner/': typeof DashboardCodeOwnerIndexRoute
   '/dashboard/queues/queues/': typeof DashboardQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
-  '/dashboard/code/$owner/$repo/$tab': typeof DashboardCodeOwnerRepoTabRoute
   '/dashboard/queues/queues/$vhost/$name': typeof DashboardQueuesQueuesVhostNameRoute
-  '/dashboard/code/$owner/$repo/': typeof DashboardCodeOwnerRepoIndexRoute
-  '/dashboard/code/$owner/$repo/changes/$number': typeof DashboardCodeOwnerRepoChangesNumberRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -788,7 +767,9 @@ export interface FileRouteTypes {
     | '/products/'
     | '/$owner/$repo/git-receive-pack'
     | '/$owner/$repo/git-upload-pack'
+    | '/$owner/$repo/queue'
     | '/$owner/$repo/search'
+    | '/$owner/$repo/settings'
     | '/$owner/$repo/work'
     | '/dashboard/access/approvals'
     | '/dashboard/access/audit'
@@ -838,14 +819,10 @@ export interface FileRouteTypes {
     | '/dashboard/storage/-/signin'
     | '/$owner/$repo/changes/'
     | '/agents/s/$id/'
-    | '/dashboard/code/$owner/'
     | '/dashboard/queues/queues/'
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/tree/$rev/$'
-    | '/dashboard/code/$owner/$repo/$tab'
     | '/dashboard/queues/queues/$vhost/$name'
-    | '/dashboard/code/$owner/$repo/'
-    | '/dashboard/code/$owner/$repo/changes/$number'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -870,7 +847,9 @@ export interface FileRouteTypes {
     | '/products'
     | '/$owner/$repo/git-receive-pack'
     | '/$owner/$repo/git-upload-pack'
+    | '/$owner/$repo/queue'
     | '/$owner/$repo/search'
+    | '/$owner/$repo/settings'
     | '/$owner/$repo/work'
     | '/dashboard/access/approvals'
     | '/dashboard/access/audit'
@@ -920,14 +899,10 @@ export interface FileRouteTypes {
     | '/dashboard/storage/-/signin'
     | '/$owner/$repo/changes'
     | '/agents/s/$id'
-    | '/dashboard/code/$owner'
     | '/dashboard/queues/queues'
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/tree/$rev/$'
-    | '/dashboard/code/$owner/$repo/$tab'
     | '/dashboard/queues/queues/$vhost/$name'
-    | '/dashboard/code/$owner/$repo'
-    | '/dashboard/code/$owner/$repo/changes/$number'
   id:
     | '__root__'
     | '/'
@@ -953,7 +928,9 @@ export interface FileRouteTypes {
     | '/products/'
     | '/$owner/$repo/git-receive-pack'
     | '/$owner/$repo/git-upload-pack'
+    | '/$owner/$repo/queue'
     | '/$owner/$repo/search'
+    | '/$owner/$repo/settings'
     | '/$owner/$repo/work'
     | '/dashboard/access/approvals'
     | '/dashboard/access/audit'
@@ -1003,14 +980,10 @@ export interface FileRouteTypes {
     | '/dashboard/storage/-/signin'
     | '/$owner/$repo/changes/'
     | '/agents/s/$id/'
-    | '/dashboard/code/$owner/'
     | '/dashboard/queues/queues/'
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/tree/$rev/$'
-    | '/dashboard/code/$owner/$repo/$tab'
     | '/dashboard/queues/queues/$vhost/$name'
-    | '/dashboard/code/$owner/$repo/'
-    | '/dashboard/code/$owner/$repo/changes/$number'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -1073,12 +1046,8 @@ export interface RootRouteChildren {
   DashboardStorageChar91Char93IamRoute: typeof DashboardStorageChar91Char93IamRoute
   DashboardStorageChar91Char93SigninRoute: typeof DashboardStorageChar91Char93SigninRoute
   AgentsSIdIndexRoute: typeof AgentsSIdIndexRoute
-  DashboardCodeOwnerIndexRoute: typeof DashboardCodeOwnerIndexRoute
   DashboardQueuesQueuesIndexRoute: typeof DashboardQueuesQueuesIndexRoute
-  DashboardCodeOwnerRepoTabRoute: typeof DashboardCodeOwnerRepoTabRoute
   DashboardQueuesQueuesVhostNameRoute: typeof DashboardQueuesQueuesVhostNameRoute
-  DashboardCodeOwnerRepoIndexRoute: typeof DashboardCodeOwnerRepoIndexRoute
-  DashboardCodeOwnerRepoChangesNumberRoute: typeof DashboardCodeOwnerRepoChangesNumberRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -1251,11 +1220,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoGitUploadPackRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
+    '/$owner/$repo/queue': {
+      id: '/$owner/$repo/queue'
+      path: '/queue'
+      fullPath: '/$owner/$repo/queue'
+      preLoaderRoute: typeof OwnerRepoQueueRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
     '/$owner/$repo/search': {
       id: '/$owner/$repo/search'
       path: '/search'
       fullPath: '/$owner/$repo/search'
       preLoaderRoute: typeof OwnerRepoSearchRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
+    '/$owner/$repo/settings': {
+      id: '/$owner/$repo/settings'
+      path: '/settings'
+      fullPath: '/$owner/$repo/settings'
+      preLoaderRoute: typeof OwnerRepoSettingsRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
     '/$owner/$repo/work': {
@@ -1531,13 +1514,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardAccessTokensIdRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/dashboard/code/$owner/': {
-      id: '/dashboard/code/$owner/'
-      path: '/dashboard/code/$owner'
-      fullPath: '/dashboard/code/$owner/'
-      preLoaderRoute: typeof DashboardCodeOwnerIndexRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/dashboard/projects/$id/logs': {
       id: '/dashboard/projects/$id/logs'
       path: '/logs'
@@ -1622,32 +1598,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoTreeRevSplatRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
-    '/dashboard/code/$owner/$repo/': {
-      id: '/dashboard/code/$owner/$repo/'
-      path: '/dashboard/code/$owner/$repo'
-      fullPath: '/dashboard/code/$owner/$repo/'
-      preLoaderRoute: typeof DashboardCodeOwnerRepoIndexRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/dashboard/code/$owner/$repo/$tab': {
-      id: '/dashboard/code/$owner/$repo/$tab'
-      path: '/dashboard/code/$owner/$repo/$tab'
-      fullPath: '/dashboard/code/$owner/$repo/$tab'
-      preLoaderRoute: typeof DashboardCodeOwnerRepoTabRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/dashboard/queues/queues/$vhost/$name': {
       id: '/dashboard/queues/queues/$vhost/$name'
       path: '/dashboard/queues/queues/$vhost/$name'
       fullPath: '/dashboard/queues/queues/$vhost/$name'
       preLoaderRoute: typeof DashboardQueuesQueuesVhostNameRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/dashboard/code/$owner/$repo/changes/$number': {
-      id: '/dashboard/code/$owner/$repo/changes/$number'
-      path: '/dashboard/code/$owner/$repo/changes/$number'
-      fullPath: '/dashboard/code/$owner/$repo/changes/$number'
-      preLoaderRoute: typeof DashboardCodeOwnerRepoChangesNumberRouteImport
       parentRoute: typeof rootRouteImport
     }
   }
@@ -1656,7 +1611,9 @@ declare module '@tanstack/react-router' {
 interface OwnerRepoRouteRouteChildren {
   OwnerRepoGitReceivePackRoute: typeof OwnerRepoGitReceivePackRoute
   OwnerRepoGitUploadPackRoute: typeof OwnerRepoGitUploadPackRoute
+  OwnerRepoQueueRoute: typeof OwnerRepoQueueRoute
   OwnerRepoSearchRoute: typeof OwnerRepoSearchRoute
+  OwnerRepoSettingsRoute: typeof OwnerRepoSettingsRoute
   OwnerRepoWorkRoute: typeof OwnerRepoWorkRoute
   OwnerRepoIndexRoute: typeof OwnerRepoIndexRoute
   OwnerRepoChangesNumberRoute: typeof OwnerRepoChangesNumberRoute
@@ -1671,7 +1628,9 @@ interface OwnerRepoRouteRouteChildren {
 const OwnerRepoRouteRouteChildren: OwnerRepoRouteRouteChildren = {
   OwnerRepoGitReceivePackRoute: OwnerRepoGitReceivePackRoute,
   OwnerRepoGitUploadPackRoute: OwnerRepoGitUploadPackRoute,
+  OwnerRepoQueueRoute: OwnerRepoQueueRoute,
   OwnerRepoSearchRoute: OwnerRepoSearchRoute,
+  OwnerRepoSettingsRoute: OwnerRepoSettingsRoute,
   OwnerRepoWorkRoute: OwnerRepoWorkRoute,
   OwnerRepoIndexRoute: OwnerRepoIndexRoute,
   OwnerRepoChangesNumberRoute: OwnerRepoChangesNumberRoute,
@@ -1766,13 +1725,8 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardStorageChar91Char93SigninRoute:
     DashboardStorageChar91Char93SigninRoute,
   AgentsSIdIndexRoute: AgentsSIdIndexRoute,
-  DashboardCodeOwnerIndexRoute: DashboardCodeOwnerIndexRoute,
   DashboardQueuesQueuesIndexRoute: DashboardQueuesQueuesIndexRoute,
-  DashboardCodeOwnerRepoTabRoute: DashboardCodeOwnerRepoTabRoute,
   DashboardQueuesQueuesVhostNameRoute: DashboardQueuesQueuesVhostNameRoute,
-  DashboardCodeOwnerRepoIndexRoute: DashboardCodeOwnerRepoIndexRoute,
-  DashboardCodeOwnerRepoChangesNumberRoute:
-    DashboardCodeOwnerRepoChangesNumberRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

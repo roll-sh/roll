@@ -14,9 +14,9 @@ describe("the route tree", () => {
     expect(router.getMatchedRoutes("/acme/web/blob/main/src/a.ts")[1]).toMatchObject({ rev: "main", _splat: "src/a.ts" });
     expect(route("/acme/web/changes/12")).toBe("/$owner/$repo/changes/$number");
     expect(route("/dashboard")).toBe("/dashboard/");
-    expect(route("/dashboard/code/acme/web")).toBe("/dashboard/code/$owner/$repo/");
-    expect(route("/dashboard/code/acme/web/changes")).toBe("/dashboard/code/$owner/$repo/$tab");
-    expect(route("/dashboard/code/acme/web/changes/12")).toBe("/dashboard/code/$owner/$repo/changes/$number");
+    expect(route("/acme/web/queue")).toBe("/$owner/$repo/queue");
+    expect(route("/acme/web/settings")).toBe("/$owner/$repo/settings");
+    expect(route("/dashboard/code")).toBe("/dashboard/code/");
     expect(route("/dashboard/storage/-/iam")).toBe("/dashboard/storage/-/iam");
     expect(route("/dashboard/storage/photos")).toBe("/dashboard/storage/$bucket");
     expect(route("/agents/s/shr_1")).toBe("/agents/s/$id/");

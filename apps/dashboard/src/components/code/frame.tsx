@@ -1,11 +1,11 @@
 import { HorizonMark } from "@roll/brand";
 import { ArrowLeft } from "lucide-react";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { codeApi, type CodeInfo, type Repo } from "@/lib/code-api";
 import { useWorkspace } from "@/lib/workspace-store";
 import { ProjectIcon } from "../workspace/project-icon";
-import { CodeShell } from "./shell";
+import { CodeShell, InPublicFrame } from "./shell";
 import { useShownOwner } from "../agents/use-connection";
 import { btn, Connecting, EmptyPanel, Offline } from "../ui";
 import { POLL_MS } from "./shared";
@@ -75,6 +75,7 @@ export function RepoGate({
   ready: boolean;
   children: () => ReactNode;
 }) {
+  const frame = useContext(InPublicFrame);
   // Once it has loaded, the page keeps its data while rolld is away (the shell says so).
   if (offline && !ready) {
     return (
@@ -98,6 +99,7 @@ export function RepoGate({
     );
   }
   if (!ready) {
+    if (frame?.loading) return <>{frame.loading}</>;
     return (
       <CodeShell crumb={crumb}>
         <Connecting />
@@ -140,7 +142,7 @@ function RepoCrumb({ fullName, rest }: { fullName: string; rest?: ReactNode }) {
       )}
       {rest ? (
         <>
-          <Link href={`/dashboard/code/${fullName}`} className="text-muted hover:text-fg">
+          <Link href={`/${fullName}`} className="text-muted hover:text-fg">
             {name}
           </Link>{" "}
           <span className="text-subtle">/</span> {rest}
@@ -158,7 +160,7 @@ function OwnerCrumb({ owner }: { owner: string }) {
   if (shown?.owner === owner) return null;
   return (
     <>
-      <Link href={`/dashboard/code/${owner}`} className="text-muted hover:text-fg">
+      <Link href={`/${owner}`} className="text-muted hover:text-fg">
         {owner}
       </Link>{" "}
       <span className="text-subtle">/</span>{" "}

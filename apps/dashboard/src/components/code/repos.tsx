@@ -196,7 +196,7 @@ function RepoCard({ repo: r, project, projects, onAdd }: { repo: Repo; project: 
         <RepoMark host={r.source} size={32} />
         <div className="min-w-0 flex-1 leading-tight">
           {/* The link covers the card; what else can be pressed sits above it. */}
-          <Link href={`/dashboard/code/${r.full_name}`} title={r.full_name} className="block truncate text-[13px] font-semibold tracking-[-0.015em] outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-accent/60">
+          <Link href={`/${r.full_name}`} title={r.full_name} className="block truncate text-[13px] font-semibold tracking-[-0.015em] outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-accent/60">
             {r.name}
           </Link>
           <div className="truncate text-[11px] text-subtle">{r.remote ? `${r.remote.path} on ${remoteHost(r.remote)}` : r.owner}</div>

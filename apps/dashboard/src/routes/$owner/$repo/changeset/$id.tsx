@@ -13,13 +13,13 @@ import { ago, formatDateTime } from "@/lib/time";
 /** One changeset: message, who and when, ids, parents and the diff against its first parent. */
 export const Route = createFileRoute("/$owner/$repo/changeset/$id")({
   loader: async ({ context: { repo }, params: { id } }) => {
-    const { loadChangeset } = await import("@/lib/repo-server");
-    const { cs, now } = await loadChangeset({ data: { repo: repo.full_name, id } });
+    const data = await import("@/lib/repo-data");
+    const { cs, now } = await data.changeset(repo, id);
     return { cs: or404(cs), now };
   },
   head: ({ match, loaderData, params: { id } }) => {
     const cs = loaderData?.cs;
-    return repoHead(match.context.repo, cs ? `${firstLine(cs.message) || shortId(cs.id)} · ${shortId(cs.id)}` : shortId(id));
+    return repoHead(match, cs ? `${firstLine(cs.message) || shortId(cs.id)} · ${shortId(cs.id)}` : shortId(id));
   },
   component: ChangesetView,
   pendingComponent: () => <TableSkeleton />,

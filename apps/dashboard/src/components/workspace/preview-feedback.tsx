@@ -219,7 +219,7 @@ export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: P
   // Posted, but its picture didn't stay with it (gone past its half hour): said, the note stands.
   const [screenLost, setScreenLost] = useState<string | null>(null);
   const summary = contextSummary(f);
-  const change = p.number && p.repo ? `/dashboard/code/${p.repo}/changes/${p.number}` : null;
+  const change = p.number && p.repo ? `/${p.repo}/changes/${p.number}` : null;
   if (posted)
     return (
       <p className="rounded-lg border border-line bg-panel px-3 py-2 text-[12px] text-soft">
