@@ -34907,6 +34907,14 @@ moved since the last table (q05 2.141 -> 1.894 G, q04 1.109 -> 0.958 G, q06 3.30
 plain dist, with 352's `Block::run_wanted` and 358's files passed by their relations; both are
 format 4's alone), format 5 not.
 
+**`cand/a356-11`** (plain dist, **r33** on `8a3f298f87`; option (B), with the rewrite writing columns,
+`cand/a356-9`'s behaviour, as the other column): with the rewrite writing rows, format 5's DELETE is
++0.1% against format 4 (+16.9% before), VACUUM +0.1% (+4.8%), ANALYZE 0.0% (+5.9%), and the reads
+after the DELETE level with format 4 (were `count_after` -23.2%, the sums -19%, the `count(*)` steps
+-4.2%) until a compaction re-encodes the table; the 22 -11.8%. **Still worse with format 5:
+INSERT ... SELECT +0.3%, q05 +0.6%, q16 +0.1%, q18 +0.1%;** the load, OLTP and TPC-B-like still to
+be measured again on the shipped build. The default stays off.
+
 **`cand/a356-10`** (plain dist, **r32**): format 5's DELETE -0.4% and VACUUM -1.0% (the encoder's
 check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALYZE +8.2%, the rest as
 `cand/a356-9` below. The default stays off.
@@ -35026,6 +35034,84 @@ not measured again). The default stays off: nothing measured may be worse with f
 DELETE -8.9%, VACUUM -2.5%, ANALYZE -2.0%, the `count(*)` steps -5.2%, `count_after` -3.1%, the
 other reads after the DELETE -3.4%; the load -0.8%. What is left, by cause, is in its section
 ("Left").
+
+## Storage format 5: a bulk DELETE's rewrite writes rows, and the table's first column encode waits for its next compaction (`cand/a356-11`, agent 356)
+
+Measured on origin's `8a3f298f87` (`cand/a356-9` in); handed in rebased onto `643b19381a`
+(`cand/a356-10` landed, then agent 351's "Bulk writes, round 38" and agent 352's block index). Only
+`storage/sst.rs` changed under it, which this patch doesn't touch; the patch applied as it was. Builds, plain dist: **h14** that head (the
+rewrite writes column blocks, `cand/a356-9`'s behaviour), **r33** this candidate on it
+(`f4d4dc07b6`). BENCH "Storage format 5, cand/a356-11" has every cell. This is the coordinator's
+option (B); (A), the encoder's own work, goes on as separate candidates, and (C) is below.
+
+**Why.** A table loaded by `COPY` sits in linked runs of plain blocks; nothing re-encodes it
+before a bulk DELETE. The DELETE's rewrite is then the first time its rows are encoded as columns.
+For the bulk script's 750,000 rows that is about 0.6 G instructions in the statement's window (the
+rewrite's thread: `encode_in`, its round-trip check, `put_ints`), and it made format 5's DELETE
++16.9% against format 4. The statement's own thread is level between the formats.
+
+**What changed.** Under format 5 too, `Store::rewrite_writer` writes LZ4 blocks of rows, on
+purpose, documented at that line. The table becomes column blocks when a compaction next takes
+its file. `SstWriter::colblocks` still accepts an LZ4 or uncompressed L1 writer (`cand/a356-9`);
+the rewrite just doesn't ask. Format 4 is unchanged.
+
+**Measured** (r33 against h14, two alternating pairs; format 4 from the same binaries):
+
+| step (G) | format 4 | format 5, rewrite writes columns (h14) | vs format 4 | format 5, rewrite writes rows (r33) | vs format 4 |
+|---|---|---|---|---|---|
+| DELETE | 3.898 | 4.556 | +16.9% | 3.904 | +0.1% |
+| VACUUM | 1.329 | 1.393 | +4.8% | 1.330 | +0.1% |
+| ANALYZE | 0.417 | 0.441 | +5.9% | 0.417 | 0.0% |
+| `count_after` | 0.287 | 0.220 | -23.2% | 0.287 | 0.0% |
+| `seq_count` | 0.134 | 0.129 | -4.2% | 0.134 | 0.0% |
+| `seq_sum` | 0.264 | 0.214 | -18.9% | 0.264 | 0.0% |
+| `count_star` | 0.134 | 0.129 | -4.2% | 0.134 | 0.0% |
+| `sum_a` | 0.263 | 0.213 | -19.0% | 0.263 | 0.0% |
+| INSERT ... SELECT | 4.298 | 4.309 | +0.3% | 4.309 | +0.3% |
+| TPC-H, the 22 | 67.86 | 59.86 | -11.8% | 59.86 | -11.8% |
+| reads after a compaction re-encoded the table | | | | as h14's reads (the table is column blocks either way) | |
+
+- Format 5, r33 against h14: DELETE -14.3 / -14.3%, VACUUM -4.6 / -4.6%, ANALYZE -5.5 / -5.5%;
+  the reads right after the DELETE give up their column gains (`count_after` +30.2%, the sums
+  +23.4%, the `count(*)` steps +4.4%); TPC-H unchanged.
+- Switch off: the 22, the bulk steps and the reads within their spread.
+- The last row is the state h14's rewrite leaves (column blocks; a compaction writes them with zstd
+  and a dictionary rather than LZ4). In the bulk script nothing re-encodes the table after the
+  DELETE, so I couldn't measure a real compaction there. I tried, each with the table's manifest
+  after it:
+  - an UPDATE of 750 rows, of 2%, and four of 5%, each + CHECKPOINT: small commits stay in the
+    32 MB memtable, which CHECKPOINT doesn't flush; big ones go to L1 as linked runs;
+  - VACUUM FULL: wrote 145 MB to L0, and `seq_sum` went 0.23 -> 1.19 G.
+  An L1 file is compacted only once 4 L0 files pile up (`l0_compaction_trigger`) or by
+  `compact_within` under 1 MB. `ROLL_MEMTABLE_BYTES`, which quick-check sets, isn't read anywhere
+  anymore.
+
+**Test**: `storage::rewrite::tests::rewrite_takes_the_place_of_its_base`, with column blocks:
+- the rewrite's file is LZ4 blocks of rows, every block, with no dictionary;
+- then one compaction over it, table 11's zstd column blocks with a dictionary (clean blocks
+  copied) and plain files writes the table as column blocks;
+- every row and point reads as before it, and no LZ4 block is left in any output.
+
+**(C), not built**: re-encode a rewritten table's files at idle priority, so its column reads come
+back without the next writes. Whatever step's window it overlaps would pay for it (about 0.6 G per
+750,000 rows), and it needs an idle signal the store doesn't have yet.
+
+**Checks** on `f4d4dc07b6` (this code):
+- Quick-check (`QC_CHECKED=1`) with the switch off: 426 tests in 20 binaries, verify-checked,
+  regress, isolation, pg_dump, crash seeds 1-3 x 2.
+- Quick-check with the switch on (the diagnostic commit: 2,671 of 7,885 blocks written as column
+  blocks in regress): the same.
+- With the switch on, `disk_full`, the full-disk power cut with column blocks and the L0 merge's:
+  pass.
+- `tools/crash-binary.py --kinds rewrite` on r33 with `ROLL_COLBLOCKS=1`, seeds 1-5, each as a
+  crash, `--power drop` and `--power keep`: pass.
+- The rewrite tests and the storage unit tests, switch off and on: pass.
+
+On the commit rebased onto `643b19381a`, the all-targets check (`--features powerloss`) and the
+storage unit tests, switch off and on: pass.
+
+**Left** (format 4 against format 5 on r33): INSERT ... SELECT +0.3%, TPC-H q05 +0.6%, q16 +0.1%, q18 +0.1%; the load, OLTP
+and TPC-B-like to be measured again on the shipped build. The default stays off.
 
 ## Storage format 5: the encoder's round-trip check without its overhead; `rows_into` sizes its rows' headers in plain loops (`cand/a356-10`, agent 356)
 
