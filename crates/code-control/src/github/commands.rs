@@ -41,7 +41,7 @@ pub(crate) async fn pr_comment(code: &Code, hub: &Hub, r: &RepoRow, link: &Link,
     }
     let asked = commands::conversation(code, r, crate::chatops::github::SOURCE, e.issue.number, &by, body, can_write(hub, link, &user.login)).await?;
     if let Some(reply) = asked {
-        let reply = code_forge::body::prepare(code_forge::HostKind::GitHub, &code_forge::body::quiet(&reply));
+        let reply = code_forge::body::Body::new().prose(reply).render(code_forge::HostKind::GitHub);
         hub.client.create_comment(link.installation_id, &link.owner, &link.repo, e.issue.number, &reply).await.map_err(|e| crate::Error::Internal(e.into()))?;
     }
     Ok(())

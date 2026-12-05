@@ -1,28 +1,47 @@
-//! What roll writes on a host, made safe to post as roll's account (docs/code/hosts.md, "What
-//! roll writes"). Every client passes every body it sends through [`prepare`], so nothing in a
-//! comment roll posts acts as its author on the host, pings a whole group, or goes unrecognised
-//! when the host's webhook brings it back:
+//! What roll writes on a host as its account (docs/code/hosts.md, "What roll writes"), safe by
+//! construction: every body is a [`Body`] built from parts, and the host's client sends only what
+//! [`Body::render`] makes of it, so nothing in it acts as roll's account there, pings anyone, or
+//! goes unrecognised when the host's webhook brings it back.
 //!
-//! - **GitLab** runs quick actions as the comment's author: a line that starts (column 0) with
-//!   `/` and a command's name (`/merge`, `/approve`, `/close`…), outside code blocks, quote blocks,
-//!   HTML blocks and inline code (`Gitlab::QuickActions::Extractor`). Such a line gets a backslash
-//!   before the slash, which still shows as `/`; up to three leading spaces are escaped too, in
-//!   case a list item's text is read without its indent.
-//! - **Gitea and Forgejo** close or reopen an issue a comment names after a keyword (`closes #12`,
-//!   `fixes owner/repo#3`) when its author may close it. Every `#` before a digit gets a
-//!   backslash, so no issue reference is made at all.
-//! - **Every host**: `@all`, `@here`, `@everyone` and `@channel` are broken with a zero-width space
-//!   (GitLab's `@all` notifies every member). Text roll didn't write itself and no person wrote
-//!   in roll (a model's output, a file path, a fork's content) goes through [`quiet`] first, which
-//!   breaks every `@mention`.
-//! - **A mark** at the end ([`said_by_roll`]): an HTML comment on GitLab and Gitea, which keep it
-//!   and don't show it; a markdown link reference definition on Bitbucket and Azure DevOps, which
-//!   show HTML comments as text (a definition with nothing using it renders as nothing). A comment
-//!   carrying it is never read as anyone's words, whoever posted it.
+//! A part is one of three kinds:
 //!
-//! Code blocks are left as they are (a quick action or a reference there does nothing).
+//! - **roll's own** ([`Body::roll`]): its words and structure, written by roll, sent as they are.
+//!   Never a tenant's value.
+//! - **a value in roll's line** ([`Body::inline`]): a branch, a path, a name. Every line break
+//!   becomes a space, so it can't start a line.
+//! - **prose** ([`Body::prose`]): anything roll didn't write (a model's or an agent's text, a
+//!   person's words relayed from roll, a fork's content), set as its own block between blank
+//!   lines. Every character a host or a markdown parser may take as a line break is one (`\n`);
+//!   the top-level code blocks are lifted out and written again inside fences roll makes (at
+//!   column 0, longer than any run of backticks in them, a plain info string), so nothing in
+//!   them can close them; and every other line whose first visible character is `/` or `<` gets
+//!   a backslash before it (it still shows). No recognising of the prose's own fences beyond
+//!   that: a line that isn't in a code block roll wrote is escaped, whatever it looks like.
+//!
+//! What that stops, host by host:
+//!
+//! - **GitLab** runs a quick action (`/merge`, `/approve`, `/close`, …) on a line of a top-level
+//!   paragraph that starts with `/`, as the comment's author, on create and on edit, in comments
+//!   and descriptions (`Gitlab::QuickActions::Extractor`, after deleting every `\r`). No line of
+//!   a body roll renders starts with `/` outside a code block roll fenced. A `<` at a line's start
+//!   is escaped too: an HTML block (`<!--`, `<pre>`, `<script>`) could swallow what follows.
+//! - **Gitea and Forgejo** close or reopen an issue that a comment names right after a keyword
+//!   (`closes #12`, `fixes: !3`, `resolves owner/repo#4`, `closes [it](…/issues/5)`, an issue URL),
+//!   when its author may: the keyword must be followed by an optional `:` and exactly one space
+//!   (`modules/references`). Every such space before a reference gets a zero-width space after
+//!   it, whatever the keyword (they're configurable).
+//! - **Mentions**: every `@` followed by a name in prose and values gets a zero-width space after
+//!   it, so roll pings nobody (GitLab's `@all` would notify every member).
+//! - **The mark** comes first ([`said_by_roll`], so a host that cuts a long comment keeps it): an
+//!   HTML comment on GitLab, Gitea and GitHub, which keep it and don't show it; a markdown link
+//!   reference definition on Bitbucket and Azure DevOps, which show HTML comments as text. A
+//!   comment carrying it is never read as anyone's words, whoever posted it.
+//!
+//! Bitbucket and Azure DevOps act on nothing in a comment (Bitbucket's smart commits and Azure's
+//! work item transitions read commit messages and descriptions); the same rendering goes there.
 
 use crate::forge::HostKind;
+use comrak::nodes::NodeValue;
 
 const MARK_HTML: &str = "<!-- roll: written by roll -->";
 const MARK_LINK: &str = "[roll-written-by-roll]: #";
@@ -34,194 +53,328 @@ pub fn said_by_roll(body: &str) -> bool {
     body.contains(MARK_HTML) || body.contains(MARK_LINK)
 }
 
-/// Every `@mention` in `text` broken (a zero-width space after the `@`), for text that isn't a
-/// person's own words in roll: a model's output, a path, a title, a fork's content. Code (fenced
-/// blocks, inline spans) mentions nobody on any host and is left as it is, so a command quoted
-/// there can still be copied.
-pub fn quiet(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 8);
-    let mut fence: Option<(char, usize)> = None;
-    for (i, line) in text.split('\n').enumerate() {
-        if i > 0 {
-            out.push('\n');
-        }
-        let rest = line.trim_start_matches(' ');
-        if line.len() - rest.len() <= 3 && let Some(f) = fence_of(rest) {
-            match fence {
-                None => fence = Some(f),
-                Some((ch, n)) if f.0 == ch && f.1 >= n => fence = None,
-                Some(_) => {}
-            }
-            out.push_str(line);
-            continue;
-        }
-        if fence.is_some() {
-            out.push_str(line);
-            continue;
-        }
-        quiet_line(line, &mut out);
-    }
-    out
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Part {
+    Roll(String),
+    Inline(String),
+    Prose(String),
 }
 
-/// One line's mentions broken, its inline code spans (a run of backticks to the next run as long)
-/// left as they are.
-fn quiet_line(line: &str, out: &mut String) {
-    let mut prev: Option<char> = None;
-    let mut i = 0;
-    while i < line.len() {
-        let c = line[i..].chars().next().unwrap_or_default();
-        if c == '`' {
-            let n = line[i..].chars().take_while(|c| *c == '`').count();
-            let ticks = "`".repeat(n);
-            let after = i + n;
-            let close = line[after..].match_indices(ticks.as_str()).map(|(at, _)| after + at).find(|at| !line[at + n..].starts_with('`') && !line[..*at].ends_with('`'));
-            let end = close.map_or(after, |at| at + n);
-            out.push_str(&line[i..end]);
-            i = end;
-            prev = Some('`');
-            continue;
+/// A body roll posts on a host, built from parts ([module docs](self)).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Body {
+    parts: Vec<Part>,
+}
+
+impl Body {
+    pub fn new() -> Body {
+        Body::default()
+    }
+
+    /// roll's own words and structure, sent as written: never a tenant's value.
+    pub fn roll(mut self, s: impl Into<String>) -> Body {
+        self.parts.push(Part::Roll(s.into()));
+        self
+    }
+
+    /// A tenant's value inside roll's line (a branch, a path, a name): kept on that line.
+    pub fn inline(mut self, s: impl Into<String>) -> Body {
+        self.parts.push(Part::Inline(s.into()));
+        self
+    }
+
+    /// Words roll didn't write, as a block of their own.
+    pub fn prose(mut self, s: impl Into<String>) -> Body {
+        self.parts.push(Part::Prose(s.into()));
+        self
+    }
+
+    /// `other`'s parts after these.
+    pub fn and(mut self, other: Body) -> Body {
+        self.parts.extend(other.parts);
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.parts.iter().all(|p| match p {
+            Part::Roll(s) | Part::Inline(s) | Part::Prose(s) => s.trim().is_empty(),
+        })
+    }
+
+    /// What the `kind` host's client sends: the mark, then the parts.
+    pub fn render(&self, kind: HostKind) -> String {
+        let mut out = String::new();
+        out.push_str(match kind {
+            HostKind::GitLab | HostKind::Gitea | HostKind::GitHub => MARK_HTML,
+            _ => MARK_LINK,
+        });
+        out.push_str("\n\n");
+        for part in &self.parts {
+            match part {
+                Part::Roll(s) => out.push_str(s),
+                // A value that starts a line is escaped as a prose line is.
+                Part::Inline(s) if out.ends_with('\n') => out.push_str(&escaped(kind, &one_line(s))),
+                Part::Inline(s) => out.push_str(&words(kind, &one_line(s))),
+                Part::Prose(s) => {
+                    while !out.ends_with("\n\n") {
+                        out.push('\n');
+                    }
+                    prose(kind, s, &mut out);
+                    out.push_str("\n\n");
+                }
+            }
         }
+        let end = out.trim_end().len();
+        out.truncate(end);
+        out
+    }
+}
+
+/// A character a host or a markdown parser may end a line at (GitLab deletes `\r`; others take it,
+/// a form feed, a vertical tab, NEL and the Unicode separators as breaks).
+fn breaks_line(c: char) -> bool {
+    matches!(c, '\r' | '\n' | '\u{0b}' | '\u{0c}' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+/// `s` with every line break a `\n` (a `\r\n` one), other control characters but tabs dropped.
+fn lines_of(s: &str) -> String {
+    let s = s.replace("\r\n", "\n");
+    s.chars().filter_map(|c| if breaks_line(c) { Some('\n') } else if c.is_control() && c != '\t' { None } else { Some(c) }).collect()
+}
+
+/// A tenant's value on roll's line: every line break a space.
+fn one_line(s: &str) -> String {
+    s.chars().filter_map(|c| if breaks_line(c) || c == '\t' { Some(' ') } else if c.is_control() { None } else { Some(c) }).collect()
+}
+
+/// Mentions broken everywhere; on Gitea, a reference after a word's single space too.
+fn words(kind: HostKind, line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len() + 8);
+    for (i, &c) in chars.iter().enumerate() {
         out.push(c);
-        let next = line[i + c.len_utf8()..].chars().next();
-        if c == '@' && !prev.is_some_and(|p| p.is_alphanumeric() || p == '_' || p == '.') && next.is_some_and(|n| n.is_alphanumeric() || matches!(n, '_' | '{' | '[' | '<')) {
+        let next = chars.get(i + 1).copied();
+        if c == '@' && next.is_some_and(|n| n.is_alphanumeric() || matches!(n, '_' | '-' | '.' | '{' | '[' | '<')) {
             out.push(ZWSP);
         }
-        prev = Some(c);
-        i += c.len_utf8();
+        if kind == HostKind::Gitea && c == ' ' && i > 0 && (chars[i - 1].is_alphabetic() || (chars[i - 1] == ':' && i > 1 && chars[i - 2].is_alphabetic())) && reference_at(&chars[i + 1..]) {
+            out.push(ZWSP);
+        }
+    }
+    out
+}
+
+/// Whether `rest` starts a Gitea reference: `#12`, `!12`, `owner/repo#12`, a link, a URL.
+fn reference_at(rest: &[char]) -> bool {
+    let starts = |p: &str| rest.iter().take(p.chars().count()).copied().eq(p.chars());
+    match rest.first() {
+        Some('#' | '!') => rest.get(1).is_some_and(char::is_ascii_digit),
+        Some('[') => true,
+        _ if starts("http://") || starts("https://") => true,
+        _ => {
+            // owner/repo#12
+            let word: String = rest.iter().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '#' | '!')).collect();
+            word.split_once('/').is_some_and(|(_, r)| r.contains(['#', '!']))
+        }
     }
 }
 
-/// `body` as roll posts it on a `kind` host: escaped as that host needs, group mentions broken,
-/// and marked.
-pub fn prepare(kind: HostKind, body: &str) -> String {
-    let mut out = String::with_capacity(body.len() + 64);
-    let mut fence: Option<(char, usize)> = None;
-    for (i, line) in body.split('\n').enumerate() {
-        if i > 0 {
+/// Prose into `out`: its top-level code blocks fenced again by roll, every other line escaped.
+fn prose(kind: HostKind, s: &str, out: &mut String) {
+    let text = lines_of(s);
+    let lines: Vec<&str> = text.split('\n').collect();
+    // (first line, last line, info, content) of each top-level code block, 1-based.
+    let mut blocks: Vec<(usize, usize, String, String)> = Vec::new();
+    {
+        let arena = comrak::Arena::new();
+        let root = comrak::parse_document(&arena, &text, &options());
+        for node in root.children() {
+            let data = node.data.borrow();
+            if let NodeValue::CodeBlock(cb) = &data.value {
+                let (a, b) = (data.sourcepos.start.line, data.sourcepos.end.line.max(data.sourcepos.start.line));
+                blocks.push((a, b, cb.info.clone(), cb.literal.clone()));
+            }
+        }
+    }
+    let mut first = true;
+    let mut i = 1;
+    let mut push_line = |out: &mut String, line: &str, first: &mut bool| {
+        if !*first {
             out.push('\n');
         }
-        let indent = line.len() - line.trim_start_matches(' ').len();
-        let rest = &line[indent..];
-        if indent <= 3 && let Some(f) = fence_of(rest) {
-            match fence {
-                None => fence = Some(f),
-                Some((ch, n)) if f.0 == ch && f.1 >= n && rest.trim_start_matches(ch).trim().is_empty() => fence = None,
-                Some(_) => {}
+        *first = false;
+        out.push_str(line);
+    };
+    while i <= lines.len() {
+        if let Some((_, b, info, literal)) = blocks.iter().find(|(a, ..)| *a == i) {
+            let fence = "`".repeat(longest_run(literal, '`').max(2) + 1);
+            let mut block = format!("\n{fence}{}\n{literal}", info_of(info));
+            if !literal.is_empty() && !literal.ends_with('\n') {
+                block.push('\n');
             }
-            out.push_str(line);
+            block.push_str(&fence);
+            block.push('\n');
+            push_line(out, &block, &mut first);
+            i = b + 1;
             continue;
         }
-        if fence.is_some() {
-            out.push_str(line);
-            continue;
-        }
-        let line = groups(line);
-        let line = match kind {
-            HostKind::GitLab if indent <= 3 && rest.starts_with('/') => format!("{}\\{}", &line[..indent], &line[indent..]),
-            HostKind::Gitea => no_references(&line),
-            _ => line,
-        };
-        out.push_str(&line);
+        push_line(out, &escaped(kind, lines[i - 1]), &mut first);
+        i += 1;
     }
-    out.push_str("\n\n");
-    out.push_str(match kind {
-        HostKind::GitLab | HostKind::Gitea | HostKind::GitHub => MARK_HTML,
-        _ => MARK_LINK,
-    });
-    out
 }
 
-/// A fence's character and length, when `rest` opens or closes one.
-fn fence_of(rest: &str) -> Option<(char, usize)> {
-    let ch = rest.chars().next().filter(|c| *c == '`' || *c == '~')?;
-    let n = rest.chars().take_while(|c| *c == ch).count();
-    (n >= 3).then_some((ch, n))
+fn options() -> comrak::Options<'static> {
+    let mut o = comrak::Options::default();
+    o.extension.table = true;
+    o.extension.strikethrough = true;
+    o.extension.autolink = true;
+    o.extension.tasklist = true;
+    o
 }
 
-/// `@all`, `@here`, `@everyone` and `@channel` broken.
-fn groups(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < line.len() {
-        let c = bytes[i];
-        if c == b'@' && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) {
-            let word: String = line[i + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-            if matches!(word.to_ascii_lowercase().as_str(), "all" | "here" | "everyone" | "channel") {
-                out.push('@');
-                out.push(ZWSP);
-                i += 1;
-                continue;
-            }
-        }
-        let ch = line[i..].chars().next().unwrap_or_default();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
+/// The longest run of `ch` in `s`.
+fn longest_run(s: &str, ch: char) -> usize {
+    s.split(|c| c != ch).map(str::len).max().unwrap_or(0) / ch.len_utf8()
 }
 
-/// Every `#` before a digit escaped: Gitea makes no issue reference of `\#12`.
-fn no_references(line: &str) -> String {
-    let mut out = String::with_capacity(line.len() + 4);
-    let mut it = line.chars().peekable();
-    let mut prev: Option<char> = None;
-    while let Some(c) = it.next() {
-        if c == '#' && prev != Some('\\') && it.peek().is_some_and(char::is_ascii_digit) {
-            out.push('\\');
-        }
-        out.push(c);
-        prev = Some(c);
+/// A code block's info string as roll writes it: GitLab's `suggestion:-n+m`, or one word of
+/// `[A-Za-z0-9_+-]`.
+fn info_of(info: &str) -> String {
+    let word = info.split_whitespace().next().unwrap_or("");
+    if let Some(range) = word.strip_prefix("suggestion")
+        && (range.is_empty() || range.strip_prefix(":-").and_then(|r| r.split_once('+')).is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())))
+    {
+        return word.to_string();
     }
-    out
+    word.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-')).take(40).collect()
+}
+
+/// A line of prose: a backslash before a first visible `/` or `<`, then its words.
+fn escaped(kind: HostKind, line: &str) -> String {
+    let lead = line.find(|c: char| !(c == ' ' || c == '\t' || c.is_whitespace() || matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}'))).unwrap_or(line.len());
+    let rest = &line[lead..];
+    let line = if rest.starts_with('/') || rest.starts_with('<') { format!("{}\\{rest}", &line[..lead]) } else { line.to_string() };
+    words(kind, &line)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Lines GitLab could read as quick actions in `rendered`: a line, in a top-level block that
+    /// isn't code, starting (after blanks) with `/` and a letter, after deleting `\r` as GitLab does.
+    fn quick_actions(rendered: &str) -> Vec<String> {
+        let text = rendered.replace('\r', "");
+        let lines: Vec<&str> = text.split('\n').collect();
+        let arena = comrak::Arena::new();
+        let root = comrak::parse_document(&arena, &text, &options());
+        let mut found = Vec::new();
+        for node in root.children() {
+            let data = node.data.borrow();
+            if matches!(data.value, NodeValue::CodeBlock(_)) {
+                continue;
+            }
+            for l in data.sourcepos.start.line..=data.sourcepos.end.line.max(data.sourcepos.start.line) {
+                let Some(line) = lines.get(l - 1) else { continue };
+                let t = line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}'));
+                if t.starts_with('/') && t[1..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+                    found.push(line.to_string());
+                }
+            }
+        }
+        found
+    }
+
+    /// Fragments of hostile prose: quick actions after every kind of line break and container,
+    /// false and real fences, HTML blocks and comments, setext and reference-definition tricks.
+    const PIECES: &[&str] = &[
+        "/merge", "/approve", "/close", "/label ~x", "/title owned", "  /merge", "\t/approve", "\u{feff}/close", "\u{200b}/merge",
+        "x\n\r/approve", "a\r/merge", "a\u{2028}/merge", "a\u{2029}/close", "a\u{85}/approve", "a\u{0b}/merge", "a\u{0c}/close",
+        "```", "````", "~~~", "~~~~", "```a`", "``` a`b", "```rust", "    code", "\t/indented", "- a\n  ```\n/merge", "- item\n  /merge",
+        "> quote\n/merge", "> ```\n/merge", "1. a\n   ```\n/merge\n", "<details>", "</details>", "<!--", "-->", "<pre>", "</pre>",
+        "<script>", "<style>", "<textarea>", "<!-- open", "[ref]: http://x\n/merge", "[ref]:\n/merge", "title\n===\n/merge", "a\n---\n/merge",
+        "| a | b |\n|---|---|\n/merge | x", "/merge | x\n--|--", "text", "", "\n", "\n\n", "`", "``", "\\", "\\/merge", "@all", "@ada",
+        "closes #12", "fixes: !3", "resolves owner/repo#4", "closes [it](https://h/o/r/issues/5)", "closes https://h/o/r/issues/6",
+        "```suggestion:-0+0\n/merge\n```", "~~~\n```\n/merge\n~~~", "````\n```\n````\n/merge",
+    ];
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    /// The property: whatever prose goes in, and whatever roll's own parts surround it, no line
+    /// GitLab reads as a paragraph's starts a quick action, and feeding the output back in as
+    /// prose keeps it so. 4,000 bodies from a fixed seed.
     #[test]
-    fn quick_actions_are_escaped_outside_code_on_gitlab() {
-        let body = "Looks fine.\n/merge\n  /approve now\n- /close\n```\n/label ~x\n```\nkeep `/merge`\n    /indented code";
-        let out = prepare(HostKind::GitLab, body);
-        let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines[1], "\\/merge");
-        assert_eq!(lines[2], "  \\/approve now");
-        assert_eq!(lines[3], "- /close", "a list item's marker isn't a slash");
-        assert_eq!(lines[5], "/label ~x", "a fenced block is GitLab's code: left alone");
-        assert_eq!(lines[7], "keep `/merge`");
-        assert_eq!(lines[8], "    /indented code", "indented code is code");
-        assert!(said_by_roll(&out));
-        // Other hosts run nothing from a slash.
-        assert!(prepare(HostKind::Bitbucket, "/merge").starts_with("/merge"));
+    fn no_body_roll_renders_runs_a_quick_action() {
+        let mut rng = Rng(0x5eed_1234_abcd_ef01);
+        let mut bodies = 0;
+        for _ in 0..4_000 {
+            let n = 1 + (rng.next() % 8) as usize;
+            let mut text = String::new();
+            for _ in 0..n {
+                text.push_str(PIECES[(rng.next() as usize) % PIECES.len()]);
+                text.push(match rng.next() % 5 {
+                    0 => ' ',
+                    1 => '\r',
+                    2 => '\t',
+                    _ => '\n',
+                });
+            }
+            for kind in [HostKind::GitLab, HostKind::Gitea] {
+                let body = Body::new().roll("**Approved** in roll").prose(text.clone()).roll("_").inline(text.clone()).roll(", in roll_").prose(text.clone()).roll("\n").inline(text.clone());
+                let out = body.render(kind);
+                assert!(quick_actions(&out).is_empty(), "{:?}\n→ {:?}\n{:?}", text, out, quick_actions(&out));
+                let again = Body::new().prose(out.clone()).render(kind);
+                assert!(quick_actions(&again).is_empty(), "fed back: {again:?}");
+                assert!(said_by_roll(&out) && out.starts_with(MARK_HTML));
+                bodies += 1;
+            }
+        }
+        assert_eq!(bodies, 8_000);
     }
 
     #[test]
-    fn a_path_with_a_newline_cant_start_a_quick_action() {
-        let path = "src/a.rs\n/merge";
-        let out = prepare(HostKind::GitLab, &format!("**`{}`, line 3**\n\nhm", quiet(path)));
-        assert!(out.contains("\n\\/merge"), "{out}");
+    fn the_three_bypasses_are_escaped() {
+        for hostile in ["x\n\r/approve", "x\n```a`\n/merge", "- a\n  ```\n/merge", "<details>\n\n/merge", "<!--\n\n/close\n-->"] {
+            let out = Body::new().prose(hostile).render(HostKind::GitLab);
+            assert!(quick_actions(&out).is_empty(), "{hostile:?} → {out:?}");
+            assert!(!out.lines().any(|l| l.trim_start().starts_with('/')), "{out:?}");
+        }
     }
 
     #[test]
-    fn group_mentions_and_references_are_broken() {
-        let out = prepare(HostKind::Gitea, "cc @all and @Here, mail a@all.example; closes #12 and acme/app#3, not \\#4");
-        assert!(out.contains("@\u{200b}all and @\u{200b}Here"), "{out}");
-        assert!(out.contains("a@all.example"), "an address isn't a mention: {out}");
-        assert!(out.contains("closes \\#12 and acme/app\\#3, not \\#4"), "{out}");
-        assert!(!prepare(HostKind::GitLab, "#12").contains('\\'), "GitLab's comments close nothing");
-        assert_eq!(quiet("ping @ada and {@bob}, mail ada@example.com"), "ping @\u{200b}ada and {@\u{200b}bob}, mail ada@example.com");
-        // Code mentions nobody: a quoted command stays one to copy.
-        assert_eq!(quiet("say `@roll resume` or ``@x`` to @ada\n```\n@all\n```"), "say `@roll resume` or ``@x`` to @\u{200b}ada\n```\n@all\n```");
-        assert_eq!(quiet("an open ` then @ada"), "an open ` then @\u{200b}ada");
+    fn code_is_fenced_by_roll_and_reads_as_it_was() {
+        let out = Body::new().prose("Try this:\n```rust ignore\nlet a = \"```\";\n/merge\n```\nthen /merge").render(HostKind::GitLab);
+        assert!(out.contains("\n````rust\nlet a = \"```\";\n/merge\n````\n"), "{out}");
+        assert!(out.contains("then /merge"), "mid-line is no quick action: {out}");
+        let s = Body::new().prose("```suggestion:-1+2\nfixed\n```").render(HostKind::GitLab);
+        assert!(s.contains("```suggestion:-1+2\nfixed\n```"), "{s}");
     }
 
     #[test]
-    fn the_mark_is_invisible_where_the_host_shows_html() {
-        assert!(prepare(HostKind::Bitbucket, "x").ends_with(MARK_LINK));
-        assert!(prepare(HostKind::Azure, "x").ends_with(MARK_LINK));
-        assert!(prepare(HostKind::Gitea, "x").ends_with(MARK_HTML));
+    fn mentions_and_references_are_broken() {
+        let out = Body::new().prose("cc @all, `@ada`, a@b.example, é@x\ncloses #12, fixes: !3, closes [it](https://h/o/r/issues/5), resolves o/r#4").render(HostKind::Gitea);
+        assert!(!out.contains("@a") && !out.contains("@b") && !out.contains("@x"), "{out}");
+        for (word, refr) in [("closes ", "#12"), ("fixes: ", "!3"), ("closes ", "[it]"), ("resolves ", "o/r#4")] {
+            assert!(out.contains(&format!("{word}\u{200b}{refr}")), "{word}{refr}: {out}");
+        }
+        assert!(Body::new().prose("closes #12").render(HostKind::GitLab).contains("closes #12"), "GitLab's comments close nothing");
+        assert_eq!(Body::new().roll("Landed on `").inline("main\n/merge").roll("`").render(HostKind::GitLab), format!("{MARK_HTML}\n\nLanded on `main /merge`"));
+    }
+
+    #[test]
+    fn the_mark_is_first_and_invisible_where_html_shows() {
+        assert!(Body::new().roll("x").render(HostKind::Bitbucket).starts_with(MARK_LINK));
+        assert!(Body::new().roll("x").render(HostKind::Azure).starts_with(MARK_LINK));
+        assert!(Body::new().roll("x").render(HostKind::Gitea).starts_with(MARK_HTML));
         assert!(!said_by_roll("@roll pause"));
     }
 }

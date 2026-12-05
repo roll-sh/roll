@@ -713,6 +713,7 @@ impl Code {
         c.blockers = self.blockers(&r, &c, &settings);
         c.notices = self.env_notices(&r, &c);
         c.notices.extend(self.unstored_findings(&r, &c, &settings, false));
+        c.notices.extend(crate::hosts::reviews::notices(self, &c));
         c.review = self.review_summary(&r, &c);
         Ok(c)
     }

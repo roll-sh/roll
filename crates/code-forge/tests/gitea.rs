@@ -16,6 +16,7 @@ use code_forge::gitea::{self, Client};
 use code_forge::{ChangeState, DraftState, Event, ForgeError, Headers, MAX_BODY, MAX_PAGE};
 use code_forge::event::RepositoryChange;
 use hmac::{Hmac, Mac};
+use code_forge::body::Body as B;
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::collections::HashMap;
@@ -347,20 +348,24 @@ async fn reviews_are_the_hosts_reviews() {
     m.on("POST /api/v1/repos/acme/app/pulls/4/reviews/31/dismissals", 200, json!({"id": 31}));
     let c = client(&m);
     let at = Position { path: "src/a b.rs".into(), side: Side::New, line: 9, start_line: 9 };
-    let thread = c.start_thread(&repo(), 4, "abc123", &at, "why?").await.unwrap();
-    assert_eq!(c.reply(&repo(), 4, &thread, "because").await.unwrap(), "31");
-    assert!(c.set_verdict(&repo(), 4, "abc123", Verdict::RequestChanges, "fix it").await.unwrap(), "the review keeps the text");
+    let thread = c.start_thread(&repo(), 4, "abc123", &at, &B::new().roll("why?")).await.unwrap();
+    assert_eq!(c.reply(&repo(), 4, &thread, &B::new().roll("because")).await.unwrap(), "31");
+    assert!(c.set_verdict(&repo(), 4, "abc123", Verdict::RequestChanges, &B::new().roll("fix it")).await.unwrap(), "the review keeps the text");
     // Taken back: the account's own deciding reviews are dismissed (the host has nothing else).
-    assert!(!c.set_verdict(&repo(), 4, "abc123", Verdict::Comment, "").await.unwrap());
+    assert!(!c.set_verdict(&repo(), 4, "abc123", Verdict::Comment, &B::new().roll("")).await.unwrap());
     // Each person's verdict now: a dismissal is read here (the host sends no webhook for it).
     let now: Vec<(String, Verdict)> = c.reviews(&repo(), 4).await.unwrap().into_iter().map(|d| (d.author.unwrap(), d.verdict)).collect();
     assert_eq!(now, [("ada".to_string(), Verdict::Approve), ("roll-bot".into(), Verdict::Approve), ("eve".into(), Verdict::Comment)]);
     assert!(matches!(c.resolve_thread(&repo(), 4, &thread, true).await, Err(ForgeError::Unsupported { .. })));
-    assert_eq!(c.whoami().await.unwrap(), "roll-bot");
+    // Which product: Forgejo answers its own version route, Gitea's 404s.
+    let me = c.whoami().await.unwrap();
+    assert_eq!((me.name.as_str(), me.id.as_deref(), me.product.as_deref()), ("roll-bot", Some("3"), Some("gitea")));
+    m.on("GET /api/forgejo/v1/version", 200, json!({"version": "11.0.16+gitea-1.22.0"}));
+    assert_eq!(client(&m).whoami().await.unwrap().product.as_deref(), Some("forgejo"));
     let reviews: Vec<Value> = m.seen().into_iter().filter(|s| s.method == Method::POST).map(|s| s.body).collect();
-    assert_eq!(reviews[0], json!({"event": "COMMENT", "body": "", "commit_id": "abc123", "comments": [{"path": "src/a b.rs", "body": code_forge::body::prepare(code_forge::HostKind::Gitea, "why?"), "new_position": 9}]}));
-    assert_eq!(reviews[1]["comments"], json!([{"path": "src/a b.rs", "body": code_forge::body::prepare(code_forge::HostKind::Gitea, "because"), "new_position": 9}]));
-    assert_eq!(reviews[2], json!({"event": "REQUEST_CHANGES", "body": code_forge::body::prepare(code_forge::HostKind::Gitea, "fix it"), "commit_id": "abc123"}));
+    assert_eq!(reviews[0], json!({"event": "COMMENT", "body": "", "commit_id": "abc123", "comments": [{"path": "src/a b.rs", "body": B::new().roll("why?").render(code_forge::HostKind::Gitea), "new_position": 9}]}));
+    assert_eq!(reviews[1]["comments"], json!([{"path": "src/a b.rs", "body": B::new().roll("because").render(code_forge::HostKind::Gitea), "new_position": 9}]));
+    assert_eq!(reviews[2], json!({"event": "REQUEST_CHANGES", "body": B::new().roll("fix it").render(code_forge::HostKind::Gitea), "commit_id": "abc123"}));
     assert_eq!(reviews[3], json!({"message": "taken back in roll"}), "roll's own approval dismissed");
     assert_eq!(reviews.len(), 4);
 }
@@ -383,13 +388,13 @@ async fn comments_issue_states_and_pull_requests_are_written_through_the_api() {
     m.on("POST /api/v1/repos/acme/app/statuses/abc123", 201, json!({}));
     let c = client(&m);
 
-    assert_eq!(c.comment(&repo(), Thread::Change(7), "hi").await.unwrap(), "55");
-    c.edit_comment(&repo(), Thread::Change(7), "55", "hi again").await.unwrap();
+    assert_eq!(c.comment(&repo(), Thread::Change(7), &B::new().roll("hi")).await.unwrap(), "55");
+    c.edit_comment(&repo(), Thread::Change(7), "55", &B::new().roll("hi again")).await.unwrap();
     c.set_issue_state(&repo(), 3, DraftState::NotPlanned).await.unwrap();
     c.set_issue_state(&repo(), 3, DraftState::Open).await.unwrap();
     c.close_change(&repo(), 4).await.unwrap();
     c.close_change(&repo(), 6).await.unwrap();
-    let new = NewChange { title: "Add x".into(), body: "why".into(), head: "feature/x".into(), base: "main".into(), draft: true };
+    let new = NewChange { title: "Add x".into(), body: B::new().roll("why"), head: "feature/x".into(), base: "main".into(), draft: true };
     assert_eq!(c.open_change(&repo(), &new).await.unwrap().number, 10);
     // Asked again: the one already open.
     assert_eq!(c.open_change(&repo(), &new).await.unwrap().number, 10);
@@ -402,11 +407,11 @@ async fn comments_issue_states_and_pull_requests_are_written_through_the_api() {
     let body = |method: &str, path: &str| -> Vec<Value> {
         seen.iter().filter(|s| s.method == method && s.path == format!("/api/v1/repos/acme/app/{path}")).map(|s| s.body.clone()).collect()
     };
-    assert_eq!(body("POST", "issues/7/comments"), [json!({"body": code_forge::body::prepare(code_forge::HostKind::Gitea, "hi")})]);
-    assert_eq!(body("PATCH", "issues/comments/55"), [json!({"body": code_forge::body::prepare(code_forge::HostKind::Gitea, "hi again")})]);
+    assert_eq!(body("POST", "issues/7/comments"), [json!({"body": B::new().roll("hi").render(code_forge::HostKind::Gitea)})]);
+    assert_eq!(body("PATCH", "issues/comments/55"), [json!({"body": B::new().roll("hi again").render(code_forge::HostKind::Gitea)})]);
     assert_eq!(body("PATCH", "issues/3"), [json!({"state": "closed"}), json!({"state": "open"})]);
     assert_eq!(body("PATCH", "pulls/4"), [json!({"state": "closed"})]);
-    assert_eq!(body("POST", "pulls")[0], json!({"title": "WIP: Add x", "body": code_forge::body::prepare(code_forge::HostKind::Gitea, "why"), "head": "feature/x", "base": "main"}));
+    assert_eq!(body("POST", "pulls")[0], json!({"title": "WIP: Add x", "body": B::new().roll("why").render(code_forge::HostKind::Gitea), "head": "feature/x", "base": "main"}));
     let states: Vec<Value> = body("POST", "statuses/abc123").iter().map(|b| b["state"].clone()).collect();
     assert_eq!(states, [json!("pending"), json!("success"), json!("failure"), json!("error")]);
     assert_eq!(body("POST", "statuses/abc123")[0], json!({"context": "roll/test", "state": "pending", "description": "d", "target_url": "https://roll.example/r/1"}));

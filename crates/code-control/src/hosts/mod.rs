@@ -131,6 +131,10 @@ pub struct Remote {
     /// budget and the next goes on (a huge history, or a host that keeps paging).
     #[serde(default)]
     pub catching_up: Option<String>,
+    /// What roll couldn't do on the host that a person should know, by merge request
+    /// (`#12: roll's approval on Gitea could not be withdrawn: …`); gone once it's done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// GitHub only: the App installation the repo goes through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installation_id: Option<u64>,
@@ -184,6 +188,7 @@ pub(crate) fn remote_view(code: &Code, r: &RepoRow) -> Option<Remote> {
         default_branch_protected: link.default_branch_protected,
         hook_id: None,
         catching_up: None,
+        notes: Vec::new(),
         installation_id: Some(link.installation_id),
     })
 }
@@ -516,6 +521,7 @@ pub(crate) async fn prepare(code: &Code, owner_id: &str, source: &serde_json::Va
         default_branch_protected: protected,
         hook_id: None,
         catching_up: None,
+        notes: Vec::new(),
         installation_id: None,
     };
     Ok(Prepared { kind, default_branch, private: repo.private, remote, login: if kind == HostKind::Git { login } else { None } })

@@ -13,6 +13,7 @@ use code_forge::{
     Thread, Verdict, MAX_BODY,
 };
 use code_forge::event::RepositoryChange;
+use code_forge::body::Body as B;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -299,14 +300,14 @@ async fn pull_requests_are_opened_once_declined_and_commented_on() {
     let c = m.client(access_token());
     m.on("GET", "/repositories/acme/widgets/pullrequests", 200, json!({ "values": [] }));
     m.on("POST", "/repositories/acme/widgets/pullrequests", 201, pull_request(9, "OPEN", "acme/widgets", FULL));
-    let new = NewChange { title: "Fix".into(), body: "Why".into(), head: "fix".into(), base: "main".into(), draft: true };
+    let new = NewChange { title: "Fix".into(), body: B::new().roll("Why"), head: "fix".into(), base: "main".into(), draft: true };
     let made = c.open_change(&repo(), &new).await.unwrap();
     assert_eq!((made.number, made.head_sha.as_str()), (9, FULL));
     let seen = m.take();
     assert_eq!(seen[0].q("q"), [r#"source.branch.name="fix" AND destination.branch.name="main""#]);
     assert_eq!(seen[1].method, "POST");
     assert_eq!(seen[1].body, json!({
-        "title": "Fix", "description": code_forge::body::prepare(code_forge::HostKind::Bitbucket, "Why"), "draft": true,
+        "title": "Fix", "description": B::new().roll("Why").render(code_forge::HostKind::Bitbucket), "draft": true,
         "source": { "branch": { "name": "fix" } }, "destination": { "branch": { "name": "main" } }
     }));
     // Again, after it's there: the same one, nothing opened.
@@ -326,33 +327,33 @@ async fn pull_requests_are_opened_once_declined_and_commented_on() {
 
     m.on("POST", "/repositories/acme/widgets/pullrequests/9/comments", 201, json!({ "id": 17, "content": { "raw": "hi" } }));
     m.on("PUT", "/repositories/acme/widgets/pullrequests/9/comments/17", 200, json!({ "id": 17 }));
-    assert_eq!(c.comment(&repo(), Thread::Change(9), "hi").await.unwrap(), "17");
-    c.edit_comment(&repo(), Thread::Change(9), "17", "bye").await.unwrap();
+    assert_eq!(c.comment(&repo(), Thread::Change(9), &B::new().roll("hi")).await.unwrap(), "17");
+    c.edit_comment(&repo(), Thread::Change(9), "17", &B::new().roll("bye")).await.unwrap();
     let seen = m.take();
-    assert_eq!((seen[0].body.clone(), seen[1].method.as_str(), seen[1].body.clone()), (json!({ "content": { "raw": code_forge::body::prepare(code_forge::HostKind::Bitbucket, "hi") } }), "PUT", json!({ "content": { "raw": code_forge::body::prepare(code_forge::HostKind::Bitbucket, "bye") } })));
+    assert_eq!((seen[0].body.clone(), seen[1].method.as_str(), seen[1].body.clone()), (json!({ "content": { "raw": B::new().roll("hi").render(code_forge::HostKind::Bitbucket) } }), "PUT", json!({ "content": { "raw": B::new().roll("bye").render(code_forge::HostKind::Bitbucket) } })));
 
     // roll's review: an inline comment on the new or old side, a reply to it, resolving it, and
     // the verdict (an approval takes back a request for changes first).
     m.on("POST", "/repositories/acme/widgets/pullrequests/9/comments", 201, json!({ "id": 21, "content": { "raw": "x" } }));
     let at = Position { path: "src/app.rs".into(), side: Side::Old, line: 4, start_line: 4 };
-    assert_eq!(c.start_thread(&repo(), 9, FULL, &at, "gone?").await.unwrap(), "21");
-    c.reply(&repo(), 9, "21", "yes").await.unwrap();
+    assert_eq!(c.start_thread(&repo(), 9, FULL, &at, &B::new().roll("gone?")).await.unwrap(), "21");
+    c.reply(&repo(), 9, "21", &B::new().roll("yes")).await.unwrap();
     m.on("POST", "/repositories/acme/widgets/pullrequests/9/comments/21/resolve", 200, json!({}));
     c.resolve_thread(&repo(), 9, "21", true).await.unwrap();
     m.on("POST", "/repositories/acme/widgets/pullrequests/9/approve", 200, json!({}));
-    assert!(!c.set_verdict(&repo(), 9, FULL, Verdict::Approve, "ok").await.unwrap());
+    assert!(!c.set_verdict(&repo(), 9, FULL, Verdict::Approve, &B::new().roll("ok")).await.unwrap());
     let seen = m.take();
-    assert_eq!(seen[0].body, json!({ "content": { "raw": code_forge::body::prepare(code_forge::HostKind::Bitbucket, "gone?") }, "inline": { "path": "src/app.rs", "from": 4 } }));
-    assert_eq!(seen[1].body, json!({ "content": { "raw": code_forge::body::prepare(code_forge::HostKind::Bitbucket, "yes") }, "parent": { "id": 21 } }));
+    assert_eq!(seen[0].body, json!({ "content": { "raw": B::new().roll("gone?").render(code_forge::HostKind::Bitbucket) }, "inline": { "path": "src/app.rs", "from": 4 } }));
+    assert_eq!(seen[1].body, json!({ "content": { "raw": B::new().roll("yes").render(code_forge::HostKind::Bitbucket) }, "parent": { "id": 21 } }));
     assert_eq!((seen[2].method.as_str(), seen[2].path.as_str()), ("POST", "/2.0/repositories/acme/widgets/pullrequests/9/comments/21/resolve"));
     let verdict: Vec<(String, String)> = seen[3..].iter().map(|s| (s.method.clone(), s.path.rsplit('/').next().unwrap().to_string())).collect();
     assert_eq!(verdict, [("DELETE".to_string(), "request-changes".to_string()), ("POST".into(), "approve".into())]);
     m.on("GET", "/user", 200, json!({ "uuid": "{11111111-2222-3333-4444-555555555555}", "account_id": "557058:abc" }));
-    assert_eq!(c.whoami().await.unwrap(), "{11111111-2222-3333-4444-555555555555}");
+    assert_eq!(c.whoami().await.unwrap().name, "{11111111-2222-3333-4444-555555555555}");
     m.take();
 
     // No issue tracker: answered before any request.
-    assert!(matches!(c.comment(&repo(), Thread::Issue(1), "x").await, Err(ForgeError::Unsupported { .. })));
+    assert!(matches!(c.comment(&repo(), Thread::Issue(1), &B::new().roll("x")).await, Err(ForgeError::Unsupported { .. })));
     assert!(matches!(c.issues(&repo(), None, PageRequest::default()).await, Err(ForgeError::Unsupported { .. })));
     assert!(!c.features().issues && c.features().changes && c.features().hooks && c.features().statuses && c.features().listing);
     assert!(m.seen().is_empty());

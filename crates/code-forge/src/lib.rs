@@ -43,7 +43,7 @@ pub use error::ForgeError;
 pub use event::{CommentDraft, Event, Headers, ReviewDraft};
 pub use mirror::{Ancestry, Blocked, BlockedKind, Mirror, MirrorAction, MirrorConfig, MirrorStatus, PushFailure};
 pub use forge::{
-    CommitState, CommitStatus, Features, Forge, GitCredentials, HookSpec, HostKind, Login, NewChange, Page, PageRequest, Position, RemoteRepo, RepoPath, Secret,
+    CommitState, CommitStatus, Features, Forge, GitCredentials, HookSpec, HostKind, Login, Me, NewChange, Page, PageRequest, Position, RemoteRepo, RepoPath, Secret,
     Side, Thread, Verdict,
 };
 

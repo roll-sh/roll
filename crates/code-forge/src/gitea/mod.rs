@@ -45,6 +45,8 @@ const HOOK_EVENTS: [&str; 13] = [
 
 /// The most pages of hooks read looking for roll's.
 const MAX_HOOK_PAGES: u32 = 20;
+/// The most pages of a pull request's reviews read (50 a page: roll adds one per line comment).
+const MAX_REVIEW_PAGES: u32 = 40;
 
 pub struct Client {
     /// The caller's: public addresses only, no redirects.
@@ -105,10 +107,29 @@ impl Client {
         Ok(self.url(&segments, query))
     }
 
+    /// Every review of pull request `number`, oldest first, page by page (the host serves 50 a
+    /// page whatever is asked), up to [`MAX_REVIEW_PAGES`].
+    async fn all_reviews(&self, repo: &RepoPath, number: u64) -> Result<Vec<api::Review>> {
+        let n = number.to_string();
+        let mut all = Vec::new();
+        let mut page = 1;
+        loop {
+            let answer = self.send(Method::GET, self.repo_url(repo, &["pulls", &n, "reviews"], &page_query(page, 50))?, None).await?;
+            let got: Vec<api::Review> = answer.json()?;
+            let count = got.len();
+            all.extend(got.into_iter().take(50));
+            if count == 0 || page >= MAX_REVIEW_PAGES || !self.has_next(&answer.headers, count, 50) {
+                break;
+            }
+            page += 1;
+        }
+        Ok(all)
+    }
+
     /// A review that only comments, holding one comment on `line` of `path`: its id.
     #[allow(clippy::too_many_arguments)]
-    async fn line_review(&self, repo: &RepoPath, number: u64, head: &str, side: Side, line: u64, path: &str, body: &str) -> Result<u64> {
-        let mut comment = json!({ "path": path, "body": crate::body::prepare(HostKind::Gitea, body) });
+    async fn line_review(&self, repo: &RepoPath, number: u64, head: &str, side: Side, line: u64, path: &str, body: &crate::body::Body) -> Result<u64> {
+        let mut comment = json!({ "path": path, "body": body.render(HostKind::Gitea) });
         comment[if side == Side::Old { "old_position" } else { "new_position" }] = line.into();
         let url = self.repo_url(repo, &["pulls", &number.to_string(), "reviews"], &[])?;
         let made: api::Review = self.send(Method::POST, url, Some(&json!({ "event": "COMMENT", "body": "", "commit_id": head, "comments": [comment] }))).await?.json()?;
@@ -212,12 +233,27 @@ impl Forge for Client {
         }
     }
 
-    async fn whoami(&self) -> Result<String> {
+    /// The token's account, and which product the instance is: Forgejo answers its own
+    /// `/api/forgejo/v1/version`, Gitea doesn't (any failure leaves it unsaid).
+    async fn whoami(&self) -> Result<crate::forge::Me> {
         let me = self.me().await?;
         if me.login.is_empty() {
             return Err(ForgeError::Invalid("the host's /user has no login".into()));
         }
-        Ok(me.login.clone())
+        let mut forgejo = self.api.clone();
+        let product = match forgejo.path_segments_mut() {
+            Ok(mut p) => {
+                p.pop_if_empty().pop().pop().extend(["api", "forgejo", "v1", "version"]);
+                drop(p);
+                match self.send(Method::GET, forgejo, None).await {
+                    Ok(_) => Some("forgejo"),
+                    Err(ForgeError::NotFound) => Some("gitea"),
+                    Err(_) => None,
+                }
+            }
+            Err(()) => None,
+        };
+        Ok(crate::forge::Me { name: me.login.clone(), id: (me.id > 0).then(|| me.id.to_string()), product: product.map(str::to_string) })
     }
 
     async fn ensure_hook(&self, repo: &RepoPath, hook: &HookSpec) -> Result<String> {
@@ -306,27 +342,27 @@ impl Forge for Client {
     }
 
     /// Pull requests are issues here too: one comments API for both.
-    async fn comment(&self, repo: &RepoPath, on: Thread, body: &str) -> Result<String> {
+    async fn comment(&self, repo: &RepoPath, on: Thread, body: &crate::body::Body) -> Result<String> {
         let (Thread::Issue(n) | Thread::Change(n)) = on;
-        let c: Comment = self.send(Method::POST, self.repo_url(repo, &["issues", &n.to_string(), "comments"], &[])?, Some(&json!({"body": crate::body::prepare(HostKind::Gitea, body)}))).await?.json()?;
+        let c: Comment = self.send(Method::POST, self.repo_url(repo, &["issues", &n.to_string(), "comments"], &[])?, Some(&json!({"body": body.render(HostKind::Gitea)}))).await?.json()?;
         Ok(c.id.to_string())
     }
 
-    async fn edit_comment(&self, repo: &RepoPath, _on: Thread, id: &str, body: &str) -> Result<()> {
+    async fn edit_comment(&self, repo: &RepoPath, _on: Thread, id: &str, body: &crate::body::Body) -> Result<()> {
         let id = number(id)?;
-        self.send(Method::PATCH, self.repo_url(repo, &["issues", "comments", &id.to_string()], &[])?, Some(&json!({"body": crate::body::prepare(HostKind::Gitea, body)}))).await?;
+        self.send(Method::PATCH, self.repo_url(repo, &["issues", "comments", &id.to_string()], &[])?, Some(&json!({"body": body.render(HostKind::Gitea)}))).await?;
         Ok(())
     }
 
     /// A review holding one line comment. The host has no thread id or reply call: a later
     /// comment on the same lines joins the conversation there, so the thread is named by its lines
     /// (`<side>:<line>:<path>`).
-    async fn start_thread(&self, repo: &RepoPath, number: u64, head: &str, at: &Position, body: &str) -> Result<String> {
+    async fn start_thread(&self, repo: &RepoPath, number: u64, head: &str, at: &Position, body: &crate::body::Body) -> Result<String> {
         self.line_review(repo, number, head, at.side, at.line, &at.path, body).await?;
         Ok(format!("{}:{}:{}", if at.side == Side::Old { "old" } else { "new" }, at.line, at.path))
     }
 
-    async fn reply(&self, repo: &RepoPath, number: u64, thread: &str, body: &str) -> Result<String> {
+    async fn reply(&self, repo: &RepoPath, number: u64, thread: &str, body: &crate::body::Body) -> Result<String> {
         let bad = || ForgeError::Invalid(format!("{thread:?} isn't a thread roll started here"));
         let mut parts = thread.splitn(3, ':');
         let (Some(side), Some(line), Some(path)) = (parts.next(), parts.next(), parts.next()) else { return Err(bad()) };
@@ -340,14 +376,14 @@ impl Forge for Client {
     /// The host's review: approved or changes requested (the newest counts). Neither any more:
     /// the account's own deciding reviews are dismissed (the host has no other taking back; it
     /// needs the token to administer the repository, as the hook does).
-    async fn set_verdict(&self, repo: &RepoPath, number: u64, head: &str, verdict: Verdict, body: &str) -> Result<bool> {
+    async fn set_verdict(&self, repo: &RepoPath, number: u64, head: &str, verdict: Verdict, body: &crate::body::Body) -> Result<bool> {
         let event = match verdict {
             Verdict::Approve => "APPROVED",
             Verdict::RequestChanges => "REQUEST_CHANGES",
             Verdict::Comment => {
                 let me = self.me().await?.id;
                 let n = number.to_string();
-                let reviews: Vec<api::Review> = self.get(self.repo_url(repo, &["pulls", &n, "reviews"], &[])?).await?;
+                let reviews = self.all_reviews(repo, number).await?;
                 for rv in reviews.iter().filter(|rv| rv.user.as_ref().is_some_and(|u| u.id == me) && !rv.dismissed && matches!(rv.state.as_str(), "APPROVED" | "REQUEST_CHANGES")) {
                     let url = self.repo_url(repo, &["pulls", &n, "reviews", &rv.id.to_string(), "dismissals"], &[])?;
                     self.send(Method::POST, url, Some(&json!({ "message": "taken back in roll" }))).await?;
@@ -356,17 +392,16 @@ impl Forge for Client {
             }
         };
         let url = self.repo_url(repo, &["pulls", &number.to_string(), "reviews"], &[])?;
-        self.send(Method::POST, url, Some(&json!({ "event": event, "body": crate::body::prepare(HostKind::Gitea, body), "commit_id": head }))).await?;
+        self.send(Method::POST, url, Some(&json!({ "event": event, "body": body.render(HostKind::Gitea), "commit_id": head }))).await?;
         Ok(true)
     }
 
     /// The newest deciding review of each person, from the pull request's reviews (dismissed ones
     /// decide nothing); the host sends no webhook for a dismissal.
     async fn reviews(&self, repo: &RepoPath, number: u64) -> Result<Vec<crate::event::ReviewDraft>> {
-        let n = number.to_string();
-        let all: Vec<api::Review> = self.get(self.repo_url(repo, &["pulls", &n, "reviews"], &page_query(1, crate::MAX_PAGE))?).await?;
+        let all = self.all_reviews(repo, number).await?;
         let mut out: Vec<crate::event::ReviewDraft> = Vec::new();
-        for rv in all.into_iter().take(crate::MAX_PAGE) {
+        for rv in all {
             let verdict = match rv.state.as_str() {
                 "APPROVED" if !rv.dismissed => Verdict::Approve,
                 "REQUEST_CHANGES" if !rv.dismissed => Verdict::RequestChanges,
@@ -414,7 +449,7 @@ impl Forge for Client {
     /// Drafts are a title prefix on these hosts. Asking twice returns the one already open.
     async fn open_change(&self, repo: &RepoPath, new: &NewChange) -> Result<ChangeDraft> {
         let title = if new.draft && !api::wip_title(&new.title) { format!("WIP: {}", new.title) } else { new.title.clone() };
-        let body = json!({"title": title, "body": crate::body::prepare(HostKind::Gitea, &new.body), "head": new.head, "base": new.base});
+        let body = json!({"title": title, "body": new.body.render(HostKind::Gitea), "head": new.head, "base": new.base});
         match self.send(Method::POST, self.repo_url(repo, &["pulls"], &[])?, Some(&body)).await {
             Ok(answer) => Ok(answer.json::<PullRequest>()?.draft()),
             // "pull request already exists for these targets"

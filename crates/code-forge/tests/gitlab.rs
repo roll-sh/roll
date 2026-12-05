@@ -12,6 +12,7 @@ use code_forge::event::{Event, Headers};
 use code_forge::gitlab::{self, Client, Token};
 use code_forge::{CommitState, CommitStatus, Forge, ForgeError, HookSpec, NewChange, PageRequest, Position, RepoPath, Secret, Side, Thread, Verdict};
 use hmac::{Hmac, Mac};
+use code_forge::body::Body as B;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -282,9 +283,9 @@ async fn comments_and_states_go_to_their_thread() {
     m.on("PUT", &format!("{PROJECT}/merge_requests/4"), vec![answer(200, json!({"iid": 4}))]);
     let gl = client(&m);
 
-    assert_eq!(gl.comment(&repo(), Thread::Issue(3), "hi").await.unwrap(), "77");
-    assert_eq!(gl.comment(&repo(), Thread::Change(4), "on it").await.unwrap(), "78");
-    gl.edit_comment(&repo(), Thread::Change(4), "78", "done").await.unwrap();
+    assert_eq!(gl.comment(&repo(), Thread::Issue(3), &B::new().roll("hi")).await.unwrap(), "77");
+    assert_eq!(gl.comment(&repo(), Thread::Change(4), &B::new().roll("on it")).await.unwrap(), "78");
+    gl.edit_comment(&repo(), Thread::Change(4), "78", &B::new().roll("done")).await.unwrap();
     gl.set_issue_state(&repo(), 3, DraftState::NotPlanned).await.unwrap();
     gl.set_issue_state(&repo(), 3, DraftState::Open).await.unwrap();
     gl.close_change(&repo(), 4).await.unwrap();
@@ -293,9 +294,9 @@ async fn comments_and_states_go_to_their_thread() {
     assert_eq!(
         calls,
         [
-            ("POST".into(), format!("{PROJECT}/issues/3/notes"), json!({"body": code_forge::body::prepare(code_forge::HostKind::GitLab, "hi")})),
-            ("POST".into(), format!("{PROJECT}/merge_requests/4/notes"), json!({"body": code_forge::body::prepare(code_forge::HostKind::GitLab, "on it")})),
-            ("PUT".into(), format!("{PROJECT}/merge_requests/4/notes/78"), json!({"body": code_forge::body::prepare(code_forge::HostKind::GitLab, "done")})),
+            ("POST".into(), format!("{PROJECT}/issues/3/notes"), json!({"body": B::new().roll("hi").render(code_forge::HostKind::GitLab)})),
+            ("POST".into(), format!("{PROJECT}/merge_requests/4/notes"), json!({"body": B::new().roll("on it").render(code_forge::HostKind::GitLab)})),
+            ("PUT".into(), format!("{PROJECT}/merge_requests/4/notes/78"), json!({"body": B::new().roll("done").render(code_forge::HostKind::GitLab)})),
             ("PUT".into(), format!("{PROJECT}/issues/3"), json!({"state_event": "close"})),
             ("PUT".into(), format!("{PROJECT}/issues/3"), json!({"state_event": "reopen"})),
             ("PUT".into(), format!("{PROJECT}/merge_requests/4"), json!({"state_event": "close"})),
@@ -318,25 +319,26 @@ async fn reviews_go_to_diff_discussions_and_approvals() {
     let gl = client(&m);
 
     let at = Position { path: "src/app.rs".into(), side: Side::New, line: 12, start_line: 10 };
-    let id = gl.start_thread(&repo(), 4, &"h".repeat(40), &at, "this panics").await.unwrap();
+    let id = gl.start_thread(&repo(), 4, &"h".repeat(40), &at, &B::new().roll("this panics")).await.unwrap();
     assert_eq!(id, "6a9c1750b37d513a43987b574953fceb50b03ce7");
-    let moved = gl.start_thread(&repo(), 4, &"x".repeat(40), &at, "this panics").await;
+    let moved = gl.start_thread(&repo(), 4, &"x".repeat(40), &at, &B::new().roll("this panics")).await;
     assert!(matches!(moved, Err(ForgeError::Refused { status: 409, .. })), "{moved:?}");
-    assert_eq!(gl.reply(&repo(), 4, &id, "fixed").await.unwrap(), "91");
+    assert_eq!(gl.reply(&repo(), 4, &id, &B::new().roll("fixed")).await.unwrap(), "91");
     gl.resolve_thread(&repo(), 4, &id, true).await.unwrap();
-    assert!(matches!(gl.reply(&repo(), 4, "../../x", "no").await, Err(ForgeError::Invalid(_))), "a thread id is GitLab's hex");
-    assert!(!gl.set_verdict(&repo(), 4, &"h".repeat(40), Verdict::Approve, "ok").await.unwrap());
+    assert!(matches!(gl.reply(&repo(), 4, "../../x", &B::new().roll("no")).await, Err(ForgeError::Invalid(_))), "a thread id is GitLab's hex");
+    assert!(!gl.set_verdict(&repo(), 4, &"h".repeat(40), Verdict::Approve, &B::new().roll("ok")).await.unwrap());
     // No request for changes over REST: the approval is taken back (the caller's text says it).
     m.on("POST", &format!("{PROJECT}/merge_requests/4/unapprove"), vec![answer(201, json!({}))]);
-    assert!(!gl.set_verdict(&repo(), 4, "h", Verdict::RequestChanges, "no").await.unwrap());
+    assert!(!gl.set_verdict(&repo(), 4, "h", Verdict::RequestChanges, &B::new().roll("no")).await.unwrap());
     assert!(m.seen().iter().any(|s| s.path.ends_with("/unapprove")));
-    assert_eq!(gl.whoami().await.unwrap(), "project_42_bot_1");
+    let me = gl.whoami().await.unwrap();
+    assert_eq!((me.name.as_str(), me.id.as_deref()), ("project_42_bot_1", Some("9")));
 
     let seen = m.seen();
     let discussion = seen.iter().find(|s| s.method == "POST" && s.path.ends_with("/discussions")).unwrap();
     assert_eq!(
         discussion.body,
-        json!({ "body": code_forge::body::prepare(code_forge::HostKind::GitLab, "this panics"), "position": { "position_type": "text", "base_sha": "b".repeat(40), "start_sha": "s".repeat(40), "head_sha": "h".repeat(40), "old_path": "src/app.rs", "new_path": "src/app.rs", "new_line": 12 } })
+        json!({ "body": B::new().roll("this panics").render(code_forge::HostKind::GitLab), "position": { "position_type": "text", "base_sha": "b".repeat(40), "start_sha": "s".repeat(40), "head_sha": "h".repeat(40), "old_path": "src/app.rs", "new_path": "src/app.rs", "new_line": 12 } })
     );
     assert_eq!(seen.iter().filter(|s| s.path.ends_with("/discussions")).count(), 1, "a moved head posts nothing");
     let resolve = seen.iter().find(|s| s.method == "PUT").unwrap();
@@ -356,14 +358,14 @@ async fn bodies_never_run_quick_actions_as_rolls_account() {
     m.on("POST", &format!("{PROJECT}/merge_requests/4/discussions/6a9c1750b37d513a43987b574953fceb50b03ce7/notes"), vec![answer(201, json!({ "id": 91 }))]);
     let gl = client(&m);
     let steered = "Looks right to me.\n/merge\n/approve\ncc @all\n```\n/merge\n```";
-    gl.comment(&repo(), Thread::Change(4), steered).await.unwrap();
-    gl.edit_comment(&repo(), Thread::Change(4), "78", steered).await.unwrap();
-    gl.reply(&repo(), 4, "6a9c1750b37d513a43987b574953fceb50b03ce7", steered).await.unwrap();
+    gl.comment(&repo(), Thread::Change(4), &B::new().prose(steered)).await.unwrap();
+    gl.edit_comment(&repo(), Thread::Change(4), "78", &B::new().prose(steered)).await.unwrap();
+    gl.reply(&repo(), 4, "6a9c1750b37d513a43987b574953fceb50b03ce7", &B::new().prose(steered)).await.unwrap();
     for s in m.seen() {
         let body = s.body["body"].as_str().unwrap();
-        assert!(body.starts_with("Looks right to me.\n\\/merge\n\\/approve\ncc @\u{200b}all\n```\n/merge\n```"), "{} {}: {body}", s.method, s.path);
+        assert!(body.contains("Looks right to me.\n\\/merge\n\\/approve\ncc @\u{200b}all\n\n```\n/merge\n```"), "{} {}: {body}", s.method, s.path);
         assert!(!body.lines().any(|l| l.starts_with("/approve")), "{body}");
-        assert!(code_forge::body::said_by_roll(body));
+        assert!(code_forge::body::said_by_roll(body) && body.starts_with("<!--"));
     }
 }
 
@@ -377,11 +379,11 @@ async fn opening_a_merge_request_again_returns_the_open_one() {
     m.on("POST", &path, vec![answer(201, created.clone()), answer(409, json!({"message": ["Another open merge request already exists for this source branch: !9"]}))]);
     m.on("GET", &path, vec![answer(200, json!([created]))]);
     let gl = client(&m);
-    let new = NewChange { title: "Fix it".into(), body: "why".into(), head: "fix".into(), base: "main".into(), draft: true };
+    let new = NewChange { title: "Fix it".into(), body: B::new().roll("why"), head: "fix".into(), base: "main".into(), draft: true };
 
     let first = gl.open_change(&repo(), &new).await.unwrap();
     assert_eq!((first.number, first.draft, first.base_sha.as_str()), (9, true, "s"));
-    assert_eq!(m.seen()[0].body, json!({"source_branch": "fix", "target_branch": "main", "title": "Draft: Fix it", "description": code_forge::body::prepare(code_forge::HostKind::GitLab, "why")}));
+    assert_eq!(m.seen()[0].body, json!({"source_branch": "fix", "target_branch": "main", "title": "Draft: Fix it", "description": B::new().roll("why").render(code_forge::HostKind::GitLab)}));
 
     let again = gl.open_change(&repo(), &new).await.unwrap();
     assert_eq!(again.number, 9);

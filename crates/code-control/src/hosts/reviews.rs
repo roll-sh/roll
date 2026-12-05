@@ -23,6 +23,7 @@ use crate::model::{Change, RepoRow};
 use crate::review::{Origin, Reviewer, Thread, Verdict};
 use crate::{Code, Error, Result, cs_id, new_id};
 use code_forge::event::{CommentDraft, ReviewDraft};
+use code_forge::body::Body;
 use code_forge::{ForgeError, Position, Side};
 use code_sql::{OptionalExtension, params};
 
@@ -278,11 +279,11 @@ fn position(th: &Thread) -> Position {
 
 /// A host that can't take a thread on these lines (its diff doesn't have them, or it has no line
 /// comments): the comment goes in the conversation, naming its file and line.
-fn flat(th: &Thread, body: &str) -> String {
+fn flat(th: &Thread, body: &Body) -> Body {
     let side = if th.side == "old" { " (before)" } else { "" };
-    // A pushed path can hold anything: one line, no backticks, no mentions.
-    let path: String = code_forge::body::quiet(&th.path).chars().map(|c| if c.is_control() || c == '`' { '?' } else { c }).collect();
-    format!("**`{path}`, line {}{side}**\n\n{body}", th.line)
+    // A pushed path can hold anything: a value on roll's line, no backticks.
+    let path: String = th.path.chars().map(|c| if c == '`' { '?' } else { c }).collect();
+    Body::new().roll("**`").inline(path).roll(format!("`, line {}{side}**\n\n", th.line)).and(body.clone())
 }
 
 /// A refusal that means "not on these lines here", not "try again".
@@ -340,27 +341,31 @@ pub(crate) async fn post_review(code: &Code, side: &HostSide, r: &RepoRow, id: &
             Verdict::RequestChanges => "**Changes requested** in roll\n\n",
             Verdict::Comment => "",
         };
-        let made = say(side, code_forge::Thread::Change(number), &format!("{lead}{body}")).await?;
+        let made = say(side, code_forge::Thread::Change(number), &Body::new().roll(lead).and(body)).await?;
         code.db.set_review_external(&v.id, &made, None).map_err(|e| wrap(e.into()))?;
         set_done(code, &said_key, "done")?;
     }
     set_done(code, &key, "done")
 }
 
-/// roll's own verdict on a merge request, kept in line with roll's reviews of its change: the
-/// newest one from inside the repo that approved or requested changes and isn't dismissed. None:
-/// whatever roll's account approved is taken back (GitLab unapproves, Gitea dismisses roll's own
-/// review, Bitbucket and Azure withdraw). `host-verdict:<change>` holds what the host has, so each
-/// change goes once. The review whose text the host kept with the verdict (Gitea's), if any.
+/// roll's own verdict on a merge request, kept in line with roll's reviews of its change. roll's
+/// account approves only the head a roll review approved, and only while that head is the
+/// change's: the newest deciding review from inside the repo, not dismissed, approving the current
+/// head (or requesting changes, whichever head). Anything else takes back what roll's account
+/// approved (GitLab unapproves, Gitea dismisses roll's own review, Bitbucket and Azure withdraw).
+/// `host-verdict:<change>` holds what the host has, by head (`approve@<sha>`), so an approval the
+/// host cleared on a push goes back up only once roll approved the new head. A withdrawal that
+/// fails is never recorded as done: it's retried from the queue, and until it's done the change
+/// and the repo's remote say so. The review whose text the host kept with the verdict (Gitea's).
 pub(crate) async fn sync_verdict(code: &Code, side: &HostSide, r: &RepoRow, change: &str) -> Result<Option<String>, Failure> {
     let c = code.change_or_404(change).map_err(wrap)?;
     let Some((number, head)) = number_and_head(code, r, &c) else { return Ok(None) };
     let reviews = code.db.reviews(&c.id).map_err(|e| wrap(e.into()))?;
     let deciding = reviews.iter().filter(|v| v.source == "roll" && !v.dismissed && !v.outside && matches!(v.verdict, Verdict::Approve | Verdict::RequestChanges)).max_by_key(|v| v.seq);
     let (want, by) = match deciding {
-        Some(v) if v.verdict == Verdict::Approve => ("approve", Some(v)),
-        Some(v) => ("request_changes", Some(v)),
-        None => ("none", None),
+        Some(v) if v.verdict == Verdict::Approve && v.head == c.head => (format!("approve@{head}"), Some(v)),
+        Some(v) if v.verdict == Verdict::RequestChanges => ("request_changes".to_string(), Some(v)),
+        _ => ("none".to_string(), None),
     };
     let key = format!("host-verdict:{}", c.id);
     let have = crate::github::mark(code, &key).map_err(wrap)?;
@@ -368,29 +373,78 @@ pub(crate) async fn sync_verdict(code: &Code, side: &HostSide, r: &RepoRow, chan
     if have.as_deref().unwrap_or("none") == want {
         return crate::github::mark(code, &kept_key).map_err(wrap);
     }
-    let to = match want {
-        "approve" => code_forge::Verdict::Approve,
-        "request_changes" => code_forge::Verdict::RequestChanges,
+    // Nothing roll's account approved to take back, and nothing to give: done.
+    if want == "none" && have.is_none() {
+        return Ok(None);
+    }
+    let to = match by.map(|v| v.verdict) {
+        Some(Verdict::Approve) => code_forge::Verdict::Approve,
+        Some(Verdict::RequestChanges) => code_forge::Verdict::RequestChanges,
         _ => code_forge::Verdict::Comment,
     };
+    // Taking back an approval roll's account gave (to nothing, or to a request for changes).
+    let withdrawing = have.as_deref().is_some_and(|h| h.starts_with("approve")) && to != code_forge::Verdict::Approve;
     let body = by.map(|v| crate::github::reviews::signed(&v.reviewer, &v.body)).unwrap_or_default();
     let mut kept = None;
     match side.forge.set_verdict(&side.remote.repo_path(), number, &head, to, &body).await {
         Ok(true) => kept = by.map(|v| v.id.clone()),
         Ok(false) => {}
-        // The host won't take it from roll's account (its own merge request, a host without
-        // requests for changes): the review's text says it.
+        Err(e) if withdrawing => {
+            let why = format!("roll's approval on {} could not be withdrawn: {e}", side.remote.kind.display());
+            note_withdrawal(code, r, &c.id, number, Some(&why)).map_err(wrap)?;
+            return Err(e.into());
+        }
+        // The host won't take an approval or a request for changes from roll's account (its own
+        // merge request): the review's text says it.
         Err(e) if not_here(&e) || matches!(e, ForgeError::Unauthorized | ForgeError::Refused { .. }) => {
             tracing::info!(change = %c.id, error = %e, "the host took no verdict from roll's account; said in a comment");
         }
         Err(e) => return Err(e.into()),
     }
+    if withdrawing || have.is_some() {
+        note_withdrawal(code, r, &c.id, number, None).map_err(wrap)?;
+    }
     match &kept {
         Some(id) => set_done(code, &kept_key, id)?,
         None => crate::github::clear_mark(code, &kept_key).map_err(wrap)?,
     }
-    set_done(code, &key, want)?;
+    set_done(code, &key, &want)?;
     Ok(kept)
+}
+
+/// `why` roll's approval on the host couldn't be taken back from change `change` (merge request
+/// `number`), on the change (a `host_verdict` notice) and on the repo's remote; `None` once it was.
+fn note_withdrawal(code: &Code, r: &RepoRow, change: &str, number: u64, why: Option<&str>) -> Result<()> {
+    let key = format!("host-withdraw:{change}");
+    match why {
+        Some(w) => crate::github::set_mark(code, &key, w)?,
+        None => crate::github::clear_mark(code, &key)?,
+    }
+    let prefix = format!("#{number}: ");
+    super::update_remote(code, &r.id, |rm| {
+        rm.notes.retain(|n| !n.starts_with(&prefix));
+        if let Some(w) = why {
+            rm.notes.push(format!("{prefix}{w}"));
+            let over = rm.notes.len().saturating_sub(20);
+            rm.notes.drain(..over);
+        }
+    })?;
+    if let Ok(c) = code.change_or_404(change) {
+        code.emit_change(&c);
+    }
+    Ok(())
+}
+
+/// What a change on a host should know about roll's account there: an approval it couldn't take
+/// back.
+pub(crate) fn notices(code: &Code, c: &Change) -> Vec<crate::model::Blocker> {
+    if c.origin.is_none() {
+        return Vec::new();
+    }
+    match crate::github::mark(code, &format!("host-withdraw:{}", c.id)) {
+        Ok(Some(why)) => vec![crate::model::Blocker::new("host_verdict", why)],
+        _ => Vec::new(),
+    }
 }
 
 /// Comments made in roll in a thread on a merge request's change: a new thread starts one on the

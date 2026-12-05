@@ -300,9 +300,11 @@ impl Forge for Client {
 
     /// The account's `{uuid}`. An access token acts as a bot account of its own, which `/user`
     /// answers too.
-    async fn whoami(&self) -> Result<String> {
+    async fn whoami(&self) -> Result<crate::forge::Me> {
         let me: model::Account = self.get(self.url(&["user"])).await?;
-        me.id().filter(|id| !id.is_empty()).ok_or_else(|| ForgeError::Invalid("Bitbucket's /user has no uuid".into()))
+        let name = me.id().filter(|id| !id.is_empty()).ok_or_else(|| ForgeError::Invalid("Bitbucket's /user has no uuid".into()))?;
+        // The uuid is both: drafts name authors by it.
+        Ok(crate::forge::Me { id: Some(name.clone()), name, product: None })
     }
 
     /// `user` is a Bitbucket account's `{uuid}` (what drafts carry as `author`) or its Atlassian
@@ -379,37 +381,37 @@ impl Forge for Client {
         Ok(Page { items, next: self.follow(next) })
     }
 
-    async fn comment(&self, repo: &RepoPath, on: Thread, body: &str) -> Result<String> {
+    async fn comment(&self, repo: &RepoPath, on: Thread, body: &crate::body::Body) -> Result<String> {
         let Thread::Change(n) = on else {
             return Err(ForgeError::Unsupported { what: "issues", host: HostKind::Bitbucket });
         };
-        let made: Comment = self.send(Method::POST, self.repo_url(repo, &["pullrequests", &n.to_string(), "comments"])?, &json!({ "content": { "raw": crate::body::prepare(HostKind::Bitbucket, body) } })).await?;
+        let made: Comment = self.send(Method::POST, self.repo_url(repo, &["pullrequests", &n.to_string(), "comments"])?, &json!({ "content": { "raw": body.render(HostKind::Bitbucket) } })).await?;
         Ok(made.id.to_string())
     }
 
-    async fn edit_comment(&self, repo: &RepoPath, on: Thread, id: &str, body: &str) -> Result<()> {
+    async fn edit_comment(&self, repo: &RepoPath, on: Thread, id: &str, body: &crate::body::Body) -> Result<()> {
         let Thread::Change(n) = on else {
             return Err(ForgeError::Unsupported { what: "issues", host: HostKind::Bitbucket });
         };
         let url = self.repo_url(repo, &["pullrequests", &n.to_string(), "comments", id])?;
-        self.call(Method::PUT, url, Some(&json!({ "content": { "raw": crate::body::prepare(HostKind::Bitbucket, body) } }))).await?;
+        self.call(Method::PUT, url, Some(&json!({ "content": { "raw": body.render(HostKind::Bitbucket) } }))).await?;
         Ok(())
     }
 
     /// An inline comment: `to` a line of the new file, or `from` one of the old. Its thread is the
     /// comment itself (replies name it as their parent).
-    async fn start_thread(&self, repo: &RepoPath, number: u64, _head: &str, at: &Position, body: &str) -> Result<String> {
+    async fn start_thread(&self, repo: &RepoPath, number: u64, _head: &str, at: &Position, body: &crate::body::Body) -> Result<String> {
         let line = match at.side {
             Side::New => json!({ "path": at.path, "to": at.line }),
             Side::Old => json!({ "path": at.path, "from": at.line }),
         };
-        let made: Comment = self.send(Method::POST, self.repo_url(repo, &["pullrequests", &number.to_string(), "comments"])?, &json!({ "content": { "raw": crate::body::prepare(HostKind::Bitbucket, body) }, "inline": line })).await?;
+        let made: Comment = self.send(Method::POST, self.repo_url(repo, &["pullrequests", &number.to_string(), "comments"])?, &json!({ "content": { "raw": body.render(HostKind::Bitbucket) }, "inline": line })).await?;
         Ok(made.id.to_string())
     }
 
-    async fn reply(&self, repo: &RepoPath, number: u64, thread: &str, body: &str) -> Result<String> {
+    async fn reply(&self, repo: &RepoPath, number: u64, thread: &str, body: &crate::body::Body) -> Result<String> {
         let parent: u64 = thread.parse().map_err(|_| ForgeError::Invalid(format!("{thread:?} isn't a Bitbucket comment id")))?;
-        let made: Comment = self.send(Method::POST, self.repo_url(repo, &["pullrequests", &number.to_string(), "comments"])?, &json!({ "content": { "raw": crate::body::prepare(HostKind::Bitbucket, body) }, "parent": { "id": parent } })).await?;
+        let made: Comment = self.send(Method::POST, self.repo_url(repo, &["pullrequests", &number.to_string(), "comments"])?, &json!({ "content": { "raw": body.render(HostKind::Bitbucket) }, "parent": { "id": parent } })).await?;
         Ok(made.id.to_string())
     }
 
@@ -428,7 +430,7 @@ impl Forge for Client {
     }
 
     /// An approval or a request for changes, each one per person; `Comment` takes back both.
-    async fn set_verdict(&self, repo: &RepoPath, number: u64, _head: &str, verdict: Verdict, _body: &str) -> Result<bool> {
+    async fn set_verdict(&self, repo: &RepoPath, number: u64, _head: &str, verdict: Verdict, _body: &crate::body::Body) -> Result<bool> {
         let n = number.to_string();
         let url = |what: &str| self.repo_url(repo, &["pullrequests", &n, what]);
         let gone = |r: Result<bytes::Bytes>| match r {
@@ -474,7 +476,7 @@ impl Forge for Client {
         }
         let body = json!({
             "title": new.title,
-            "description": crate::body::prepare(HostKind::Bitbucket, &new.body),
+            "description": new.body.render(HostKind::Bitbucket),
             "source": { "branch": { "name": new.head } },
             "destination": { "branch": { "name": new.base } },
             "draft": new.draft,

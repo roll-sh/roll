@@ -306,9 +306,10 @@ impl Forge for Client {
     }
 
     /// A project or group access token's bot user, or the person's.
-    async fn whoami(&self) -> Result<String> {
+    async fn whoami(&self) -> Result<crate::forge::Me> {
         let me: User = self.get(self.endpoint(&["user"])?).await?;
-        me.username.filter(|u| !u.is_empty()).ok_or_else(|| ForgeError::Invalid("GitLab's /user has no username".into()))
+        let name = me.username.filter(|u| !u.is_empty()).ok_or_else(|| ForgeError::Invalid("GitLab's /user has no username".into()))?;
+        Ok(crate::forge::Me { name, id: me.id.map(|id| id.to_string()), product: None })
     }
 
     /// Finds roll's hook by its URL; GitLab never returns a hook's tokens, so both are sent on
@@ -371,14 +372,14 @@ impl Forge for Client {
         Ok(Page { items, next: p.next })
     }
 
-    async fn comment(&self, repo: &RepoPath, on: Thread, body: &str) -> Result<String> {
-        let note: Note = self.send(Method::POST, self.thread(repo, on, &["notes"])?, &json!({ "body": crate::body::prepare(HostKind::GitLab, body) })).await?;
+    async fn comment(&self, repo: &RepoPath, on: Thread, body: &crate::body::Body) -> Result<String> {
+        let note: Note = self.send(Method::POST, self.thread(repo, on, &["notes"])?, &json!({ "body": body.render(HostKind::GitLab) })).await?;
         Ok(note.id.to_string())
     }
 
-    async fn edit_comment(&self, repo: &RepoPath, on: Thread, id: &str, body: &str) -> Result<()> {
+    async fn edit_comment(&self, repo: &RepoPath, on: Thread, id: &str, body: &crate::body::Body) -> Result<()> {
         let id = number(id, "comment id")?.to_string();
-        self.call(Method::PUT, self.thread(repo, on, &["notes", &id])?, Some(&json!({ "body": crate::body::prepare(HostKind::GitLab, body) }))).await?;
+        self.call(Method::PUT, self.thread(repo, on, &["notes", &id])?, Some(&json!({ "body": body.render(HostKind::GitLab) }))).await?;
         Ok(())
     }
 
@@ -403,7 +404,7 @@ impl Forge for Client {
             "source_branch": new.head,
             "target_branch": new.base,
             "title": title,
-            "description": crate::body::prepare(HostKind::GitLab, &new.body),
+            "description": new.body.render(HostKind::GitLab),
         });
         match self.send::<MergeRequest>(Method::POST, url.clone(), &body).await {
             Ok(mr) => Ok(mr.draft(None)),
@@ -419,7 +420,7 @@ impl Forge for Client {
 
     /// A diff discussion, positioned against the merge request's diff as GitLab has it now (its
     /// `diff_refs`); refused when `head` isn't that diff's head any more, or the line isn't in it.
-    async fn start_thread(&self, repo: &RepoPath, number: u64, head: &str, at: &Position, body: &str) -> Result<String> {
+    async fn start_thread(&self, repo: &RepoPath, number: u64, head: &str, at: &Position, body: &crate::body::Body) -> Result<String> {
         let mr: MergeRequest = self.get(self.thread(repo, Thread::Change(number), &[])?).await?;
         let refs = mr.diff_refs.ok_or_else(|| ForgeError::Transient("GitLab hasn't prepared the merge request's diff yet".into()))?;
         let (Some(base), Some(start), Some(tip)) = (refs.base_sha, refs.start_sha, refs.head_sha) else {
@@ -440,12 +441,12 @@ impl Forge for Client {
             Side::New => position["new_line"] = at.line.into(),
             Side::Old => position["old_line"] = at.line.into(),
         }
-        let d: Discussion = self.send(Method::POST, self.thread(repo, Thread::Change(number), &["discussions"])?, &json!({ "body": crate::body::prepare(HostKind::GitLab, body), "position": position })).await?;
+        let d: Discussion = self.send(Method::POST, self.thread(repo, Thread::Change(number), &["discussions"])?, &json!({ "body": body.render(HostKind::GitLab), "position": position })).await?;
         Ok(d.id)
     }
 
-    async fn reply(&self, repo: &RepoPath, number: u64, thread: &str, body: &str) -> Result<String> {
-        let note: Note = self.send(Method::POST, self.thread(repo, Thread::Change(number), &["discussions", discussion(thread)?, "notes"])?, &json!({ "body": crate::body::prepare(HostKind::GitLab, body) })).await?;
+    async fn reply(&self, repo: &RepoPath, number: u64, thread: &str, body: &crate::body::Body) -> Result<String> {
+        let note: Note = self.send(Method::POST, self.thread(repo, Thread::Change(number), &["discussions", discussion(thread)?, "notes"])?, &json!({ "body": body.render(HostKind::GitLab) })).await?;
         Ok(note.id.to_string())
     }
 
@@ -458,7 +459,7 @@ impl Forge for Client {
 
     /// GitLab's verdict is an approval, of `head` only. It has no request for changes over REST, so
     /// that takes the approval back. Taking back one that isn't there is fine.
-    async fn set_verdict(&self, repo: &RepoPath, number: u64, head: &str, verdict: Verdict, _body: &str) -> Result<bool> {
+    async fn set_verdict(&self, repo: &RepoPath, number: u64, head: &str, verdict: Verdict, _body: &crate::body::Body) -> Result<bool> {
         match verdict {
             Verdict::Approve => {
                 self.call(Method::POST, self.thread(repo, Thread::Change(number), &["approve"])?, Some(&json!({ "sha": head }))).await?;

@@ -412,15 +412,17 @@ impl Forge for Client {
     }
 
     /// The unique name (`someone@contoso.com`) comments carry as their author.
-    async fn whoami(&self) -> Result<String> {
+    async fn whoami(&self) -> Result<crate::forge::Me> {
         let data = self.connection_data().await?;
         let user = &data["authenticatedUser"];
-        user["properties"]["Account"]["$value"]
+        let name = user["properties"]["Account"]["$value"]
             .as_str()
             .or_else(|| user["providerDisplayName"].as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .ok_or_else(|| ForgeError::Invalid("Azure DevOps' connection data has no user".into()))
+            .ok_or_else(|| ForgeError::Invalid("Azure DevOps' connection data has no user".into()))?;
+        // Comment events name authors by unique name only: no id to compare.
+        Ok(crate::forge::Me { name, id: None, product: None })
     }
 
     /// Protected when a required (blocking) branch policy applies to it: Azure then takes changes
@@ -558,7 +560,7 @@ impl Forge for Client {
     }
 
     /// A new thread holding one comment. Issues aren't connected (see the module doc).
-    async fn comment(&self, repo: &RepoPath, on: Thread, body: &str) -> Result<String> {
+    async fn comment(&self, repo: &RepoPath, on: Thread, body: &crate::body::Body) -> Result<String> {
         let Thread::Change(number) = on else {
             return Err(ForgeError::Unsupported { what: "issues", host: HostKind::Azure });
         };
@@ -568,7 +570,7 @@ impl Forge for Client {
             .send_json(
                 Method::POST,
                 self.repo_url(&at, &["pullRequests", &number.to_string(), "threads"], &[]),
-                &json!({ "comments": [{ "parentCommentId": 0, "content": crate::body::prepare(HostKind::Azure, body), "commentType": "text" }] }),
+                &json!({ "comments": [{ "parentCommentId": 0, "content": body.render(HostKind::Azure), "commentType": "text" }] }),
             )
             .await?;
         let thread = made["id"].as_u64().ok_or_else(|| ForgeError::Invalid("a new thread without an id".into()))?;
@@ -576,20 +578,20 @@ impl Forge for Client {
         Ok(comment_id(thread, comment))
     }
 
-    async fn edit_comment(&self, repo: &RepoPath, on: Thread, id: &str, body: &str) -> Result<()> {
+    async fn edit_comment(&self, repo: &RepoPath, on: Thread, id: &str, body: &crate::body::Body) -> Result<()> {
         let Thread::Change(number) = on else {
             return Err(ForgeError::Unsupported { what: "issues", host: HostKind::Azure });
         };
         let at = self.at(repo)?;
         let (thread, comment) = parse_comment_id(id)?;
         let url = self.repo_url(&at, &["pullRequests", &number.to_string(), "threads", &thread.to_string(), "comments", &comment.to_string()], &[]);
-        self.send(Method::PATCH, url, Some(&json!({ "content": crate::body::prepare(HostKind::Azure, body) }))).await?;
+        self.send(Method::PATCH, url, Some(&json!({ "content": body.render(HostKind::Azure) }))).await?;
         Ok(())
     }
 
     /// An active thread on lines of a file (`rightFile…` in the new version, `leftFile…` in the
     /// old): its id.
-    async fn start_thread(&self, repo: &RepoPath, number: u64, _head: &str, at: &Position, body: &str) -> Result<String> {
+    async fn start_thread(&self, repo: &RepoPath, number: u64, _head: &str, at: &Position, body: &crate::body::Body) -> Result<String> {
         let a = self.at(repo)?;
         let (start, end) = if at.side == Side::Old { ("leftFileStart", "leftFileEnd") } else { ("rightFileStart", "rightFileEnd") };
         let mut context = json!({ "filePath": format!("/{}", at.path.trim_start_matches('/')) });
@@ -599,17 +601,17 @@ impl Forge for Client {
             .send_json(
                 Method::POST,
                 self.repo_url(&a, &["pullRequests", &number.to_string(), "threads"], &[]),
-                &json!({ "comments": [{ "parentCommentId": 0, "content": crate::body::prepare(HostKind::Azure, body), "commentType": "text" }], "status": "active", "threadContext": context }),
+                &json!({ "comments": [{ "parentCommentId": 0, "content": body.render(HostKind::Azure), "commentType": "text" }], "status": "active", "threadContext": context }),
             )
             .await?;
         made["id"].as_u64().map(|id| id.to_string()).ok_or_else(|| ForgeError::Invalid("a new thread without an id".into()))
     }
 
-    async fn reply(&self, repo: &RepoPath, number: u64, thread: &str, body: &str) -> Result<String> {
+    async fn reply(&self, repo: &RepoPath, number: u64, thread: &str, body: &crate::body::Body) -> Result<String> {
         let a = self.at(repo)?;
         let t: u64 = thread.parse().map_err(|_| ForgeError::Invalid(format!("{thread:?} isn't an Azure DevOps thread id")))?;
         let url = self.repo_url(&a, &["pullRequests", &number.to_string(), "threads", &t.to_string(), "comments"], &[]);
-        let made: Value = self.send_json(Method::POST, url, &json!({ "parentCommentId": 1, "content": crate::body::prepare(HostKind::Azure, body), "commentType": "text" })).await?;
+        let made: Value = self.send_json(Method::POST, url, &json!({ "parentCommentId": 1, "content": body.render(HostKind::Azure), "commentType": "text" })).await?;
         Ok(comment_id(t, made["id"].as_u64().unwrap_or(0)))
     }
 
@@ -624,7 +626,7 @@ impl Forge for Client {
 
     /// The credentials' own vote: 10 approved, -5 waiting for the author (changes requested), 0
     /// none. Votes go by the identity's id, from the organization's connection data.
-    async fn set_verdict(&self, repo: &RepoPath, number: u64, _head: &str, verdict: Verdict, _body: &str) -> Result<bool> {
+    async fn set_verdict(&self, repo: &RepoPath, number: u64, _head: &str, verdict: Verdict, _body: &crate::body::Body) -> Result<bool> {
         let a = self.at(repo)?;
         let me = self.connection_data().await?;
         let id = me["authenticatedUser"]["id"].as_str().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')).map(str::to_owned);
@@ -658,7 +660,8 @@ impl Forge for Client {
             "sourceRefName": format!("refs/heads/{}", new.head),
             "targetRefName": format!("refs/heads/{}", new.base),
             "title": truncate(&new.title, MAX_TITLE),
-            "description": truncate(&new.body, MAX_DESCRIPTION),
+            // roll's mark comes first, so a cut keeps it.
+            "description": truncate(&new.body.render(HostKind::Azure), MAX_DESCRIPTION),
             "isDraft": new.draft,
         });
         let pr: PullRequest = self.send_json(Method::POST, self.repo_url(&at, &["pullrequests"], &[]), &body).await?;

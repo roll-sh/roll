@@ -189,7 +189,9 @@ pub struct HookSpec {
 #[derive(Clone, Debug)]
 pub struct NewChange {
     pub title: String,
-    pub body: String,
+    /// Through [`crate::body`], as every body roll writes (GitLab runs quick actions in
+    /// descriptions too).
+    pub body: crate::body::Body,
     /// Branch names on the host's repository.
     pub head: String,
     pub base: String,
@@ -229,6 +231,20 @@ pub struct Position {
     pub side: Side,
     pub line: u64,
     pub start_line: u64,
+}
+
+/// The account a connection's credentials act as ([`Forge::whoami`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Me {
+    /// As drafts name an author (GitLab's and Gitea's username, Bitbucket's `{uuid}`, Azure's
+    /// unique name).
+    pub name: String,
+    /// The host's stable id for the account where drafts carry one too ([`crate::CommentDraft::author_id`]):
+    /// a username can change hands, this can't.
+    pub id: Option<String>,
+    /// Which product answers, where one kind of host is several (`gitea` or `forgejo`); `None`
+    /// where it's one product, or the host didn't say.
+    pub product: Option<String>,
 }
 
 /// What a review decides.
@@ -277,7 +293,7 @@ pub trait Forge: Send + Sync {
     /// The account the credentials act as, in the form drafts carry as `author` (GitLab's and
     /// Gitea's username, Bitbucket's `{uuid}`, Azure's unique name): what roll writes on the host
     /// comes back under it.
-    async fn whoami(&self) -> Result<String> {
+    async fn whoami(&self) -> Result<Me> {
         unsupported("who am I", self.kind())
     }
 
@@ -310,12 +326,12 @@ pub trait Forge: Send + Sync {
     }
 
     /// Comment on an issue or a merge request: the host's id for the comment.
-    async fn comment(&self, _repo: &RepoPath, _on: Thread, _body: &str) -> Result<String> {
+    async fn comment(&self, _repo: &RepoPath, _on: Thread, _body: &crate::body::Body) -> Result<String> {
         unsupported("comments", self.kind())
     }
 
     /// Replace a comment roll made.
-    async fn edit_comment(&self, _repo: &RepoPath, _on: Thread, _id: &str, _body: &str) -> Result<()> {
+    async fn edit_comment(&self, _repo: &RepoPath, _on: Thread, _id: &str, _body: &crate::body::Body) -> Result<()> {
         unsupported("comments", self.kind())
     }
 
@@ -338,12 +354,12 @@ pub trait Forge: Send + Sync {
     /// Start a thread on lines of merge request `number`'s diff, whose head roll knows as `head`:
     /// the host's id for the thread (what [`Forge::reply`] and [`Forge::resolve_thread`] take).
     /// Lines the host's diff doesn't have are refused ([`ForgeError::Refused`]).
-    async fn start_thread(&self, _repo: &RepoPath, _number: u64, _head: &str, _at: &Position, _body: &str) -> Result<String> {
+    async fn start_thread(&self, _repo: &RepoPath, _number: u64, _head: &str, _at: &Position, _body: &crate::body::Body) -> Result<String> {
         unsupported("line comments", self.kind())
     }
 
     /// Reply in a thread [`Forge::start_thread`] made or a webhook named: the reply's id.
-    async fn reply(&self, _repo: &RepoPath, _number: u64, _thread: &str, _body: &str) -> Result<String> {
+    async fn reply(&self, _repo: &RepoPath, _number: u64, _thread: &str, _body: &crate::body::Body) -> Result<String> {
         unsupported("line comments", self.kind())
     }
 
@@ -356,7 +372,7 @@ pub trait Forge: Send + Sync {
     /// an approval, a request for changes, or ([`Verdict::Comment`]) neither any more. `body`
     /// goes with it where the host keeps a review's text: whether it did (else the caller says it
     /// in a comment).
-    async fn set_verdict(&self, _repo: &RepoPath, _number: u64, _head: &str, _verdict: Verdict, _body: &str) -> Result<bool> {
+    async fn set_verdict(&self, _repo: &RepoPath, _number: u64, _head: &str, _verdict: Verdict, _body: &crate::body::Body) -> Result<bool> {
         unsupported("reviews", self.kind())
     }
 

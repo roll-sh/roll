@@ -452,6 +452,40 @@ fn repository_changed(code: &Arc<Code>, r: &RepoRow, c: RepositoryChange) -> Res
     Ok(())
 }
 
+/// Each person's verdict on a merge request, read from the host where it keeps reviews a webhook
+/// doesn't report the end of (Gitea's dismissals), for open changes with a host verdict that still
+/// decides: a dismissed approval stops deciding within a reconcile. Only once roll knows its own
+/// account, so its own approval never counts.
+async fn verdicts_again(code: &Arc<Code>, side: &HostSide, r: &RepoRow) {
+    if side.account.is_none() {
+        return;
+    }
+    let found = code.db.sql().query(
+        "SELECT DISTINCT c.github_pr FROM reviews v JOIN changes c ON c.id = v.change_id \
+         WHERE v.repo_id = ? AND v.source = ? AND v.dismissed_at IS NULL AND v.verdict IN ('approve', 'request_changes') \
+         AND c.state NOT IN ('landed', 'closed') AND c.github_pr IS NOT NULL LIMIT 200",
+        code_sql::params![r.id, side.remote.kind.as_str()],
+        |row| row.get::<_, i64>(0),
+    );
+    let numbers = match found {
+        Ok(n) => n,
+        Err(e) => return tracing::warn!(repo = %r.full_name(), error = %e, "reading the host's deciding verdicts"),
+    };
+    for number in numbers {
+        match side.forge.reviews(&side.remote.repo_path(), number as u64).await {
+            Ok(all) => {
+                for v in all {
+                    if let Err(e) = super::reviews::review(code, side, r, v).await {
+                        tracing::warn!(repo = %r.full_name(), number, error = %e, "a verdict from the host; the next look tries again");
+                    }
+                }
+            }
+            Err(code_forge::ForgeError::Unsupported { .. }) => return,
+            Err(e) => tracing::warn!(repo = %r.full_name(), number, error = %e, "reading a merge request's reviews; the next look tries again"),
+        }
+    }
+}
+
 // ── reconciling ──
 
 fn mark_key(repo_id: &str) -> String {
@@ -581,6 +615,7 @@ pub(crate) async fn reconcile(code: &Arc<Code>, repo_id: &str) -> Result<Reconci
     let r = code.repo_by_id(repo_id)?;
     let mut look = Look::default();
     listings(code, &side, &r, Some(since), started, &mut look).await?;
+    verdicts_again(code, &side, &r).await;
     (done.changes, done.issues, done.cut) = (look.changes, look.issues, look.cut);
     if failed == 0 && look.failed == 0 && !look.cut {
         crate::github::set_mark(code, &mark_key(repo_id), &look.began.unwrap_or(started).to_string())?;
