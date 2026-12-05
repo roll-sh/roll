@@ -4,6 +4,57 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-05 09:05.** The sixty-fourth review's fixes have landed, except one in flight. The sixty-fifth review is done, and every finding from it is fixed on main, including its two live security bugs. Landed since 01:30, each with main's CI green:
+- #1885, security (the 64th's items 1–3), a batch move:
+  - a decoy's name no longer shows in a 409;
+  - an approved move checks its source again when it's applied;
+  - every move needs `reveal` at its source.
+- #1893: `ROLL_SECRETS_SYNC_FAKE` (loopback only, with a startup warning and a Health finding), for the dashboard thread's harness.
+- #1902 (the 64th's approvals UX):
+  - approvers get mail;
+  - an approval expires after `approval_ttl_days`;
+  - a move's value shows to those who can reveal it;
+  - a rejected request can be reopened;
+  - `role:admin` counts the project's owners;
+  - a named `bypass` list.
+- #1911 (the 64th's follow-ups):
+  - backups carry the protection fields;
+  - environment-delete and leak-rotation requests mail their approvers too;
+  - `secrets_reopen_request` is an MCP tool;
+  - change requests stay in `secrets.values`, and imports from and exports to other managers move to `secrets.integrations`.
+- #1908, security (the 65th's items 1–4):
+  - re-pointing an AWS role's ARN or trust makes the caller its maker;
+  - a role or IAM user can't move to another AWS account while keys made through it are live or in their grace, so a revocation can't report success against the wrong account;
+  - IAM user rotations check the role's maker;
+  - transit's archived keys, the proxy's outgoing requests and the STS call redact themselves in `Debug`, and the scanner catches fields like theirs.
+- #1915 (the 65th's gaps):
+  - transit batches answer per item and open only the key versions a call needs;
+  - a CA certificate's revocation takes an RFC 5280 reason, carried by the CRL and OCSP;
+  - the CLI gained `roll secrets rotators`, `placeholders`, transit `rewrap`, `datakey`, `hmac-verify` and `retire`, and `cas revoke --reason`;
+  - the dashboard can delete a transit key, retire its older versions, and give a revocation reason.
+- From the other threads: roll apps' #1899 writes Postgres and Redis link keys as the caller, tagged `no-inherit`.
+
+In flight: the 64th's item 4, an elevated admin toggling protection or folder policies. Protection, folder-policy, bypass and rollback routes become `.standing()` and `session_only`. FIPS past step 1 waits on the user's four decisions:
+- MD5 and SHA-1 for non-security uses;
+- argon2 or PBKDF2;
+- Ed25519 or P-256;
+- the P-256 sealed box in all six clients at once.
+
+Ranked next:
+1. Land the 64th's item 4.
+2. The sixty-sixth review (cold, read only). Candidates with no cold read lately:
+   - the elevation flow end to end after #1753 and item 4 (`elevations.rs`, roll-access's asks);
+   - the runtime clients' sealed resolves and caches (all six);
+   - the GitHub Action and the Lambda extension.
+3. The 65th's product gaps, best first:
+   - a rotator `test` step before a new value is served (AWS Secrets Manager's testSecret);
+   - placeholders in Basic auth and percent-encoded query values;
+   - `…/totp/verify`, and generating a seed with its QR code;
+   - transit RSA and ECDSA P-256 signing keys (RS256 and ES256), and `auto_rotate_period`;
+   - renewing or cross-signing a root CA;
+   - one maker lookup per placeholder swap on the proxy's hot path.
+4. FIPS past step 1, once the user decides.
+
 **State, 2026-12-05 01:30.** The sixty-third review is done, and every finding from it is fixed on main, including its one live security bug. Landed since 17:00, each with main's CI green:
 - #1859, security (the 63rd's item 1): a restored sync starts with no `made` names, an empty `state` and no `remote_id`, so nothing a backup archive carries grants authority. A restore takes only `admin`.
 - #1866: `roll run --watch` and `render --watch`.
