@@ -7229,7 +7229,9 @@ and applying or rolling back without approval (`bypass`). Each is a standing adm
 (D16: a time-boxed elevation does the work, so an elevated admin can't drop production's approvals,
 write, and put them back) from their signed-in session or the operator's token: any other token
 gets 403 `needs_session` (from the gate for the policies, with `url`; from roll secrets for a
-bypass, its message naming the page), and an elevated admin's session gets 403. The same
+bypass, its message naming the page), as does a call through roll's MCP server even on the
+person's own session (`bypass` isn't a tool's argument at all), and an elevated admin's session
+gets 403. The same
 goes for agents' requests: a request a person's MCP connection or
 token proposes is theirs, so **another person approves it**; the one who connected the agent can't
 (an admin can apply it with bypass, audited). There's no self-approval setting. Requests and
@@ -8478,9 +8480,9 @@ isn't in the workspace is 404.
 | `DELETE /environments/{env}?confirm=` | | 204 for an ephemeral one; 200 `{environment, deleted_at, purge_at}` for a standard one, kept for the window; 202 `{request}` when its policy asks for approvals (409 `confirm_required`, naming what breaks, until `confirm` repeats the slug of a protected or referenced one) |
 | `GET /environments/{env}/deletion` | | `{environment, secrets, window_days, confirm, needs_request, approvals, breaks: {project?, environment, path, key?, via: "reference" \| "import" \| "service" \| "sandbox" \| "sync" \| "identity" \| "token", name?, id?}[]}` (`delete`; `name`: the service, sandbox, identity or token's, or a sync's `kind target`; an identity's or token's `name` and `id` only for a project admin) |
 | `POST /environments/{env}/recover` | | `{project, environment, recovered_at, rotated, rotation_failed: string[]}`: a deleted environment back within its window (`admin`; audited as `environment.recover`) |
-| `PUT /environments/{env}/policy` | `{protected, approvals?, approvers?, notify_url?, approval_ttl_days?, bypass?}` | `Environment` (`approval_ttl_days` 1–30; `bypass` people, `group:<id>` or `role:X`, at most 50. Both kept when absent, as `notify_url` is; `null` resets them: 7 days, the standing admins. A standing admin's signed-in session or the operator; any other token 403 `needs_session`) |
+| `PUT /environments/{env}/policy` | `{protected, approvals?, approvers?, notify_url?, approval_ttl_days?, bypass?}` | `Environment` (`approval_ttl_days` 1–30; `bypass` people, `group:<id>` or `role:X`, at most 50. Both kept when absent, as `notify_url` is; `null` resets them: 7 days, the standing admins. A standing admin's signed-in session or the operator; any other token, or a call through roll's MCP server, 403 `needs_session`) |
 | `GET /environments/{env}/folder-policies` | | `FolderPolicy[]` |
-| `PUT /environments/{env}/folder-policies?path=` | `{approvals?, approvers?, approval_ttl_days?}` | `FolderPolicy` (`admin`: a standing admin's signed-in session or the operator, any other token 403 `needs_session`; `approval_ttl_days` 1–30, kept when absent, 7 for a new policy) |
+| `PUT /environments/{env}/folder-policies?path=` | `{approvals?, approvers?, approval_ttl_days?}` | `FolderPolicy` (`admin`: a standing admin's signed-in session or the operator, any other token or a call through roll's MCP server 403 `needs_session`; `approval_ttl_days` 1–30, kept when absent, 7 for a new policy) |
 | `DELETE /environments/{env}/folder-policies?path=` | | 204; 404 when the folder has none (`admin`, as `PUT`) |
 | `GET /environments/{env}/folders?path=` | | `{path, folders: Folder[]}` |
 | `POST /environments/{env}/folders` | `{path}` | 201 `Folder` |
