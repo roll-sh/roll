@@ -5771,20 +5771,13 @@ impl Planner<'_, '_> {
                 ),
                 _ => (0, 0.0),
             };
-            // (Keys a unique key determines are dropped only where the keys are all the
-            // grouping's order: an aggregate's own ORDER BY or DISTINCT extends it,
-            // make_pathkeys_for_groupagg, by a column that may be one of them.)
-            let plain_group = matches!(p, Plan::Agg { sets: None, aggs, .. }
-                if aggs.iter().all(|a| !a.distinct && a.order_by.is_empty()));
-            // (The aggregates' own order, beyond the group keys: a path in the keys' order is
-            // sorted further for it.)
+            let plain_group = matches!(p, Plan::Agg { sets: None, .. });
+            // (The aggregates' own order, make_pathkeys_for_groupagg's: after the group keys
+            // that group something, `hinted_scan`.)
             let agg_keys: Vec<Expr> = match &*p {
-                Plan::Agg { groups, sets: None, aggs, .. } => presort_agg_keys(aggs)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|k| !groups.iter().any(|g| g.same_as(&k.expr)))
-                    .map(|k| k.expr)
-                    .collect(),
+                Plan::Agg { sets: None, aggs, .. } => {
+                    presort_agg_keys(aggs).unwrap_or_default().into_iter().map(|k| k.expr).collect()
+                }
                 _ => Vec::new(),
             };
             // (An aggregate with DISTINCT or ORDER BY is never hashed: numOrderedAggs.)
@@ -6580,7 +6573,6 @@ impl Planner<'_, '_> {
         // group_pathkeys as make_pathkeys_for_groupagg extends them, so a path in it is kept
         // beside one in a group key's; a path in the keys' order is sorted further for them.)
         let agg_mapped: Vec<Expr> = mapped.split_off(mapped.len().saturating_sub(n_agg));
-        let agg_sorts = n_agg > 0;
         // The GROUP BY keys' directions, an ORDER BY's above it (transformGroupClause takes
         // its sort operators), as the scan's columns; and the ORDER BY as such keys, when it
         // is all GROUP BY keys and the grouping can give its order.
@@ -6620,7 +6612,7 @@ impl Planner<'_, '_> {
         }
         // (remove_useless_groupby_columns: the keys a unique key of the table among them
         // determines group nothing more, and are no pathkeys of the grouping; not with
-        // grouping sets, nor where an aggregate sorts its input: `plain_group`.)
+        // grouping sets. One that is an aggregate's sort key is that still, below.)
         let merge: Vec<Expr> = if plain_group {
             let redundant = crate::sql::explain::unique_key_redundant(&self.cat, merge.len(), &|k| match &merge[k] {
                 Expr::Col(i, _) => Some((s.table.clone(), *i)),
@@ -6630,6 +6622,8 @@ impl Planner<'_, '_> {
         } else {
             merge
         };
+        // (The aggregates' sort keys that aren't group keys left: sorted for within a group.)
+        let agg_sorts = agg_mapped.iter().any(|e| !merge.iter().any(|m| same_key(m, e)));
         // (Keys in a direction of their own: the grouping's pathkeys, which index paths read
         // backward may have, the ORDER BY's first.)
         let keys = if merge.iter().any(|m| dir_of(m) != (false, false)) {
@@ -6664,6 +6658,7 @@ impl Planner<'_, '_> {
                 Expr::Col(i, _) if *i < s.table.columns.len() => Some(Expr::Col(*i, s.table.columns[*i].ty.clone())),
                 _ => None,
             })
+            .filter(|e| !want.merge.iter().any(|m| same_key(m, e)))
             .collect();
         let list = if agg_cols.is_empty() {
             self.paths(&rel, &want)
