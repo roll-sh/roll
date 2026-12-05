@@ -195,6 +195,9 @@ impl Analyzed {
             crate::sql::paths::check_planned_total(&plan, ctx, &settled);
             crate::sql::paths::check_rechoose(&plan, choice, ctx, &settled);
         }
+        // (A grouping that reads its join's sorted tree, as EXPLAIN shows: that tree is the
+        // plan run, `explain::ordered_plan`.)
+        let plan = crate::sql::explain::ordered_plan(&plan, hidden_rtes, ctx).unwrap_or(plan);
         Ok(BoundQuery {
             plan,
             cols: self.cols.clone(),
@@ -230,6 +233,9 @@ impl Analyzed {
             crate::sql::paths::check_planned_total(&plan, ctx, &settled);
             crate::sql::paths::check_rechoose(&plan, choice, ctx, &settled);
         }
+        // (A grouping that reads its join's sorted tree, as EXPLAIN shows: that tree is the
+        // plan run, `explain::ordered_plan`.)
+        let plan = crate::sql::explain::ordered_plan(&plan, hidden_rtes, ctx).unwrap_or(plan);
         Ok(BoundQuery {
             plan,
             cols: self.cols,

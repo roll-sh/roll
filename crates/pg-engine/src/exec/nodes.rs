@@ -3271,6 +3271,34 @@ impl Node for ProjectNode {
         self.input.restartable(ctx)
     }
 
+    /// Its outputs that are one input column passed through twice, or two that are equal in
+    /// every row of the input (a join's output that reads either side's equated column).
+    fn equal_cols(&self) -> Vec<(usize, usize)> {
+        let cols: Vec<(usize, usize)> = self
+            .exprs
+            .iter()
+            .enumerate()
+            .filter_map(|(p, e)| match e {
+                Expr::Col(c, _) => Some((p, *c)),
+                _ => None,
+            })
+            .collect();
+        if cols.len() > 64 {
+            return Vec::new();
+        }
+        let below = self.input.equal_cols();
+        let same = |a: usize, b: usize| a == b || below.contains(&(a, b)) || below.contains(&(b, a));
+        let mut out = Vec::new();
+        for (i, &(p, c)) in cols.iter().enumerate() {
+            for &(q, d) in &cols[i + 1..] {
+                if same(c, d) {
+                    out.push((p, q));
+                }
+            }
+        }
+        out
+    }
+
     /// Its input's order, as far as its leading columns (or columns equal to them in every
     /// row, `equal_cols`) are passed through as they are.
     fn key_order(&self) -> Option<Vec<(usize, bool, bool)>> {
@@ -8709,6 +8737,36 @@ impl HashJoinNode {
 }
 
 impl Node for HashJoinNode {
+    /// A merge join's rows come in its outer side's order (the engine reads the outer side
+    /// a row at a time and looks its matches up among the inner rows): an inner, left, semi
+    /// or anti join run in one batch, before its first row.
+    fn key_order(&self) -> Option<Vec<(usize, bool, bool)>> {
+        if !self.merge
+            || self.batching.is_some()
+            || self.level != super::pipe::ALL
+            || self.cur.is_some()
+            || !matches!(self.kind, JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti)
+        {
+            return None;
+        }
+        self.left.key_order()
+    }
+
+    /// An inner merge join's key columns are equal on its two sides in every row.
+    fn equal_cols(&self) -> Vec<(usize, usize)> {
+        if !self.merge || self.kind != JoinKind::Inner {
+            return Vec::new();
+        }
+        self.lkeys
+            .iter()
+            .zip(&self.rkeys)
+            .filter_map(|(l, r)| match (l, r) {
+                (Expr::Col(i, _), Expr::Col(j, _)) => Some((*i, self.nleft + *j)),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         match self.step(ctx)? {
             None => Ok(None),

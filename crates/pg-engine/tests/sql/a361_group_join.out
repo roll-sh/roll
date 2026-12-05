@@ -178,6 +178,116 @@ g:int4 | sum:float8 | md5:text
 6 | 102.92700000000002 | 67960671e3a9f2e49503f252aa705494
 -- SELECT 5
 
+> SELECT m.g, sum(n.f), avg(n.f), stddev(n.f) FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3 GROUP BY m.g LIMIT 3
+g:int4 | sum:float8 | avg:float8 | stddev:float8
+0 | 101.781 | 0.4940825242718447 | 0.28813866578003616
+1 | 104.47199999999998 | 0.504695652173913 | 0.2894825969087667
+2 | 103.16300000000001 | 0.49837198067632854 | 0.2897195359349599
+-- SELECT 3
+
+> SELECT n.g, sum(n.f) FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g LIMIT 3
+g:int4 | sum:float8
+0 | 101.781
+1 | 104.47199999999998
+2 | 103.16300000000001
+-- SELECT 3
+
+> SELECT count(*), sum(s) FROM (SELECT n.g, sum(n.f) s FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g) q
+count:int8 | sum:float8
+59 | 6075.616999999999
+-- SELECT 1
+
+> EXPLAIN SELECT m.g, sum(n.f) FROM a361j_n n JOIN a361j_m m ON m.g = n.g GROUP BY m.g LIMIT 3
+QUERY PLAN:text
+Limit  (cost=0.43..41.64 rows=3 width=12)
+  ->  GroupAggregate  (cost=0.43..1333.03 rows=97 width=12)
+        Group Key: m.g
+        ->  Merge Join  (cost=0.43..1232.06 rows=20000 width=12)
+              Merge Cond: (n.g = m.g)
+              ->  Index Scan using a361j_n_g on a361j_n n  (cost=0.29..972.22 rows=20000 width=12)
+              ->  Index Only Scan using a361j_m_pkey on a361j_m m  (cost=0.14..9.60 rows=97 width=4)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT m.g, sum(n.f) FROM a361j_n n JOIN a361j_m m ON m.g = n.g GROUP BY m.g LIMIT 3
+QUERY PLAN:text
+Limit (actual rows=3.00 loops=1)
+  ->  GroupAggregate (actual rows=3.00 loops=1)
+        Group Key: m.g
+        ->  Merge Join (actual rows=621.00 loops=1)
+              Merge Cond: (n.g = m.g)
+              ->  Index Scan using a361j_n_g on a361j_n n (actual rows=621.00 loops=1)
+                    Index Searches: 1
+              ->  Index Only Scan using a361j_m_pkey on a361j_m m (actual rows=4.00 loops=1)
+                    Heap Fetches: 0
+                    Index Searches: 1
+-- EXPLAIN
+
+> SELECT m.g, sum(n.f), stddev(n.f) FROM a361j_n n JOIN a361j_m m ON m.g = n.g GROUP BY m.g LIMIT 3
+g:int4 | sum:float8 | stddev:float8
+0 | 101.781 | 0.28813866578003616
+1 | 104.47199999999998 | 0.2894825969087667
+2 | 103.16300000000001 | 0.2897195359349599
+-- SELECT 3
+
+> EXPLAIN SELECT DISTINCT n.g FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3
+QUERY PLAN:text
+Unique  (cost=0.43..475.45 rows=97 width=4)
+  ->  Nested Loop  (cost=0.43..445.04 rows=12165 width=4)
+        ->  Index Scan using a361j_m_pkey on a361j_m m  (cost=0.14..13.84 rows=59 width=4)
+              Filter: (region < 3)
+        ->  Index Only Scan using a361j_n_g on a361j_n n  (cost=0.29..5.25 rows=206 width=4)
+              Index Cond: (g = m.g)
+-- EXPLAIN
+
+> EXPLAIN SELECT DISTINCT m.g FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3
+QUERY PLAN:text
+Unique  (cost=0.43..475.45 rows=59 width=4)
+  ->  Nested Loop  (cost=0.43..445.04 rows=12165 width=4)
+        ->  Index Scan using a361j_m_pkey on a361j_m m  (cost=0.14..13.84 rows=59 width=4)
+              Filter: (region < 3)
+        ->  Index Only Scan using a361j_n_g on a361j_n n  (cost=0.29..5.25 rows=206 width=4)
+              Index Cond: (g = m.g)
+-- EXPLAIN
+
+> EXPLAIN SELECT DISTINCT n.g FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3 LIMIT 3
+QUERY PLAN:text
+Limit  (cost=0.43..15.12 rows=3 width=4)
+  ->  Unique  (cost=0.43..475.45 rows=97 width=4)
+        ->  Nested Loop  (cost=0.43..445.04 rows=12165 width=4)
+              ->  Index Scan using a361j_m_pkey on a361j_m m  (cost=0.14..13.84 rows=59 width=4)
+                    Filter: (region < 3)
+              ->  Index Only Scan using a361j_n_g on a361j_n n  (cost=0.29..5.25 rows=206 width=4)
+                    Index Cond: (g = m.g)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT DISTINCT n.g FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3
+QUERY PLAN:text
+Unique (actual rows=59.00 loops=1)
+  ->  Nested Loop (actual rows=12165.00 loops=1)
+        ->  Index Scan using a361j_m_pkey on a361j_m m (actual rows=59.00 loops=1)
+              Filter: (region < 3)
+              Rows Removed by Filter: 38
+              Index Searches: 1
+        ->  Index Only Scan using a361j_n_g on a361j_n n (actual rows=206.19 loops=59)
+              Index Cond: (g = m.g)
+              Heap Fetches: 0
+              Index Searches: 59
+-- EXPLAIN
+
+> SELECT DISTINCT n.g FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3 LIMIT 5
+g:int4
+0
+1
+2
+5
+6
+-- SELECT 5
+
+> SELECT count(*), sum(g) FROM (SELECT DISTINCT n.g FROM a361j_n n JOIN a361j_m m ON m.g = n.g WHERE m.region < 3) s
+count:int8 | sum:int8
+59 | 2813
+-- SELECT 1
+
 > SET enable_nestloop = off
 -- SET
 
