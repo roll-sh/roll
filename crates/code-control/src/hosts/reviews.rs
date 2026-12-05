@@ -92,7 +92,8 @@ pub(crate) async fn review(code: &Code, side: &HostSide, r: &RepoRow, d: ReviewD
             code.db.dismiss_review(&v.id, &format!("@{author}"), &format!("replaced on {}", side.remote.kind.display()))?;
         }
     }
-    if verdict == Verdict::Comment && d.body.trim().is_empty() {
+    // Taken back with nothing said (an outsider's approval is still kept, as a comment).
+    if d.verdict == code_forge::Verdict::Comment && d.body.trim().is_empty() {
         if let Some(v) = existing.and_then(|v| code.db.review(&v.id).ok().flatten()) {
             code.emit(&r.id, "review", serde_json::to_value(&v).unwrap_or_default());
             code.emit_change(&code.change_or_404(&c.id)?);
