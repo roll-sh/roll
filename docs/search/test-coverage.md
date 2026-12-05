@@ -1,0 +1,380 @@
+# roll search — test coverage
+
+What guards each of roll search's flows a person relies on: every `/v1/search` route, every MCP
+tool for search, every `roll search` command and the dashboard's search flows, each with the tests
+that cover it. A flow with no test is listed as a **gap**. [docs/code/test-coverage.md](../code/test-coverage.md)
+is the model; unlike roll code's map, no test enforces this one yet. When you add, rename or remove a
+route, a tool, a command, a dashboard flow or a test that covers one, update its row here.
+
+What runs them (README, [Tests](README.md#tests)):
+
+- `pnpm test:search` (`scripts/test-search.sh`) runs every search crate's tests, `rolld`'s and
+  `roll-cli`'s, the dashboard's search tests, and the YAML REST suites against `search-dev`.
+- `pnpm --filter dashboard test` runs the dashboard's vitest suite, the search component tests
+  (`apps/dashboard/src/components/search/*.test.tsx`) and logic tests (`src/lib/search-*.test.ts`)
+  among it. CI runs it on every pull request.
+- `pnpm test:mcp-sweep` calls every MCP tool through `/v1/mcp` against a fresh rolld
+  (`scripts/mcp-sweep.py`; its `search_flow` is one person's whole search flow through their own
+  scoped token).
+
+Paths are relative to `crates/`, except the dashboard rows, which are relative to
+`apps/dashboard/src/components/search/`. `file.rs::name` names a test function; `control.rs` and
+`cluster.rs` are `search-control/tests/` (`cloud_repositories.rs` is under `tests/control/`), and
+`search.rs` in the CLI table is `roll-cli/tests/search.rs`.
+
+The layers under the control plane have their own tests, not mapped here: the engine crates' unit
+tests, the REST API's fixtures against Elasticsearch (`search-es/tests/`), the node
+(`search-server/tests/`), the YAML REST suites and their minimums ([compatibility.md](compatibility.md)),
+the differential suite against Elasticsearch, the client matrix (`tests/search/clients/run.sh`) and
+the fleet of real `rolld` processes (`rolld/tests/fleet_e2e.rs`).
+
+## `/v1/search` routes
+
+Every method and path `search-control/src/api.rs` declares, plus the inference secrets routes rolld
+adds (`rolld/src/secrets/syncs/search.rs`). Each route's tests are the ones that call it, those that
+call it most first. Two tests cover every route as a whole and aren't repeated in the rows:
+`rolld/tests/auth.rs::every_control_plane_route_needs_the_operator_token` (no route is open without a
+token) and `pnpm test:mcp-sweep` (every route with a tool answers its tool's arguments). A
+`dashboard` cell names the component test of the flow that calls the route, with the API faked.
+
+| Route | Tests |
+| --- | --- |
+| `GET /v1/search` | `control.rs::people_reach_only_their_own_clusters_within_their_caps`, `control.rs::lifecycle` |
+| `GET /v1/search/clusters` | `control.rs::people_reach_only_their_own_clusters_within_their_caps`, `control.rs::deleted_clusters_are_kept_for_their_window`, `control.rs::lifecycle`, `control.rs::opensearch_flavor_and_cluster_hook_shape`, +4 more |
+| `POST /v1/search/clusters` | `control.rs::people_reach_only_their_own_clusters_within_their_caps`, `control.rs::results_across_clusters_equal_one_clusters`, `control.rs::keys_reach_only_what_they_were_given`, `control.rs::reads_beyond_the_request_take_the_callers_privileges`, +88 more, dashboard `clusters.test.tsx` |
+| `GET /v1/search/usage` | `control.rs::cost_follows_use` |
+| `GET /v1/search/clusters/{id}` | `control.rs::lifecycle`, `control.rs::people_reach_only_their_own_clusters_within_their_caps`, `control.rs::browsers_search_with_browser_keys`, `control.rs::documents`, +22 more |
+| `PATCH /v1/search/clusters/{id}` | `control.rs::browsers_search_with_browser_keys`, `control.rs::people_reach_only_their_own_clusters_within_their_caps`, `control.rs::lifecycle`, `control.rs::cost_follows_use`, +15 more, `rolld/tests/auth.rs::a_developer_writes_a_search_cluster_only_while_it_isnt_protected`, dashboard `cluster.test.tsx` |
+| `DELETE /v1/search/clusters/{id}` | `control.rs::browsers_search_with_browser_keys`, `control.rs::people_reach_only_their_own_clusters_within_their_caps`, `control.rs::deleted_clusters_are_kept_for_their_window`, `control.rs::lifecycle`, +16 more, dashboard `cluster.test.tsx` |
+| `GET /v1/search/clusters/{id}/branches` | `control.rs::the_audit_log_names_who_did_what_through_roll`, `control.rs::people_reach_only_their_own_clusters_within_their_caps`, `control.rs::branches` |
+| `POST /v1/search/clusters/{id}/branches` | `control.rs::branches`, `control.rs::browsers_search_with_browser_keys`, `control.rs::people_reach_only_their_own_clusters_within_their_caps`, `control.rs::a_branch_acts_as_none_of_its_parents`, +11 more |
+| `POST /v1/search/clusters/{id}/password` | `control.rs::lifecycle`, `control.rs::people_reach_only_their_own_clusters_within_their_caps`, `control.rs::a_filtered_key_reads_only_its_documents_through_every_lookup`, `control.rs::changes_during_a_wake_apply` |
+| `POST /v1/search/clusters/{id}/unload` | `control.rs::documents`, `control.rs::always_on_clusters_load_without_a_request`, `control.rs::lifecycle`, `control.rs::branches`, +8 more |
+| `POST /v1/search/clusters/{id}/restore` | `control.rs::deleted_clusters_are_kept_for_their_window`, `control.rs::people_reach_only_their_own_clusters_within_their_caps`, `control.rs::a_cluster_restores_to_a_moment_in_place`, `control.rs::the_audit_log_records_what_matters_for_security`, dashboard `clusters.test.tsx` |
+| `POST /v1/search/clusters/{id}/reset` | `control.rs::a_cluster_restores_to_a_moment_in_place`, `control.rs::a_branch_resets_to_its_copy`, `control.rs::a_reset_from_a_copy_is_decided_by_the_copys_allowlist`, `cluster.rs::a_branch_resets_on_its_owner`, +1 more, dashboard `cluster.test.tsx` |
+| `GET /v1/search/clusters/{id}/indices` | `control.rs::lifecycle`, `control.rs::documents`, `search.rs::clusters_and_requests`, `control.rs::people_reach_only_their_own_clusters_within_their_caps`, +8 more, dashboard `snapshots.test.tsx` |
+| `POST /v1/search/clusters/{id}/request` | `control.rs::browsers_search_with_browser_keys`, `control.rs::lifecycle`, `control.rs::keys_reach_only_what_they_were_given`, `control.rs::migrating_from_another_cluster`, +22 more |
+| `GET /v1/search/clusters/{id}/usage` | `control.rs::cost_follows_use`, `control.rs::browsers_search_with_browser_keys`, `control.rs::idle_clusters_unload_and_meter_exactly`, `control.rs::the_embedding_pool_takes_turns_caps_queues_and_meters_cpu`, +6 more |
+| `GET /v1/search/clusters/{id}/metrics` | `control.rs::metrics_and_slow_logs`, `control.rs::people_reach_only_their_own_clusters_within_their_caps`, `cluster.rs::a_cluster_runs_on_its_owner_and_moves_on_a_drain` |
+| `GET /v1/search/clusters/{id}/metrics/prometheus` | `control.rs::a_prometheus_scrape_shows_the_performance_numbers` (format, numbers, a stranger's 404, asleep stays asleep), `rolld/tests/auth.rs::every_control_plane_route_needs_the_operator_token` (a token for one cluster scrapes it and gets 403 on another) |
+| `GET /v1/search/clusters/{id}/slowlog` | `control.rs::metrics_and_slow_logs`, `control.rs::people_reach_only_their_own_clusters_within_their_caps` |
+| `GET /v1/search/clusters/{id}/audit` | `control.rs::people_reach_only_their_own_clusters_within_their_caps`, `control.rs::the_audit_log_records_what_matters_for_security`, `control.rs::the_audit_log_names_who_did_what_through_roll`, `cluster.rs::a_forward_carries_the_clients_address_to_the_owner` |
+| `GET /v1/search/clusters/{id}/analytics` | `control.rs::search_analytics`, `control.rs::search_application_experiments`, `control.rs::metrics_and_slow_logs` |
+| `POST /v1/search/clusters/{id}/keys` | `control.rs::keys_reach_only_what_they_were_given`, `control.rs::names_are_authorized_as_the_request_resolves_them`, `control.rs::otlp_logs_land_in_otel_data_streams_with_an_otel_key`, `control.rs::the_audit_log_names_who_did_what_through_roll`, +7 more, dashboard `api-keys.test.tsx` |
+| `PUT /v1/search/clusters/{id}/repositories/{name}` | `control.rs::an_s3_repository_takes_its_keys_from_roll_secrets` |
+| `DELETE /v1/search/clusters/{id}/keys/{key}` | `control.rs::keys_reach_only_what_they_were_given`, `control.rs::deleted_clusters_are_kept_for_their_window`, `control.rs::the_audit_log_names_who_did_what_through_roll`, `control.rs::browsers_search_with_browser_keys`, +1 more, dashboard `api-keys.test.tsx` |
+| `POST /v1/search/clusters/{id}/migrate/inspect` | `control.rs::a_migration_is_bounded`, `control.rs::migrating_from_another_cluster`, `control.rs::saas_keys_are_never_shown`, `control.rs::importing_from_algolia`, +3 more, dashboard `migrate.test.tsx` |
+| `POST /v1/search/clusters/{id}/migrate` | `control.rs::catching_up_and_cutting_over`, `control.rs::a_migration_is_bounded`, `control.rs::importing_from_algolia`, `control.rs::migrating_from_another_cluster`, +6 more, dashboard `migrate.test.tsx` |
+| `GET /v1/search/clusters/{id}/browser-keys` | `control.rs::browsers_search_with_browser_keys`, `control.rs::an_app_preset_index_searches_pushed_json_from_the_browser`, `control.rs::a_filtered_key_reads_only_its_documents_through_every_lookup`, `control.rs::keys_reach_only_what_they_were_given`, dashboard `browser.test.tsx` |
+| `POST /v1/search/clusters/{id}/browser-keys` | `control.rs::a_filtered_key_reads_only_its_documents_through_every_lookup`, `control.rs::browsers_search_with_browser_keys`, `control.rs::an_app_preset_index_searches_pushed_json_from_the_browser`, `control.rs::search_application_experiments`, +3 more, dashboard `browser.test.tsx` |
+| `DELETE /v1/search/clusters/{id}/browser-keys/{key}` | `control.rs::browsers_search_with_browser_keys`, dashboard `browser.test.tsx` |
+| `POST /v1/search/clusters/{id}/browser-keys/{key}/rotate` | `control.rs::browsers_search_with_browser_keys` |
+| `POST /v1/search/clusters/{id}/browser-keys/from-parent` | `control.rs::browsers_search_with_browser_keys` |
+| `POST /v1/search/clusters/{id}/browser-keys/from-parent/prune` | `control.rs::browsers_search_with_browser_keys` |
+| `GET /v1/search/clusters/{id}/browser-keys/{key}/usage` | `control.rs::browsers_search_with_browser_keys` |
+| `GET /v1/search/clusters/{id}/remotes` | `control.rs::cross_cluster_search_between_linked_clusters` |
+| `GET /v1/search/clusters/{id}/alerts` | `control.rs::health_alerts_fire_and_recover_once_each`, dashboard `performance.test.tsx` |
+| `POST /v1/search/clusters/{id}/alerts` | `control.rs::health_alerts_fire_and_recover_once_each` |
+| `GET /v1/search/clusters/{id}/alerts/{rule}` | **gap**: only the MCP sweep calls it |
+| `DELETE /v1/search/clusters/{id}/alerts/{rule}` | **gap**: only the MCP sweep calls it |
+| `POST /v1/search/clusters/{id}/alerts/{rule}/test` | `control.rs::health_alerts_fire_and_recover_once_each`, dashboard `performance.test.tsx` |
+| `GET /v1/search/clusters/{id}/alerts/{rule}/deliveries` | `control.rs::health_alerts_fire_and_recover_once_each` |
+| `PUT /v1/search/clusters/{id}/remotes/{alias}` | `control.rs::results_across_clusters_equal_one_clusters`, `control.rs::cross_cluster_search_between_linked_clusters`, `control.rs::opensearch_flavor_clusters_link_with_the_remotes_own_mappings`, `control.rs::following_is_decided_on_the_leader_and_ends_with_its_grant`, +6 more |
+| `DELETE /v1/search/clusters/{id}/remotes/{alias}` | `control.rs::cross_cluster_search_between_linked_clusters`, `control.rs::opensearch_flavor_clusters_link_with_the_remotes_own_mappings`, `control.rs::following_is_decided_on_the_leader_and_ends_with_its_grant` |
+| `GET /v1/search/clusters/{id}/indices/{index}` | `control.rs::names_are_authorized_as_the_request_resolves_them`, `control.rs::opensearch_flavor_clusters_link_with_the_remotes_own_mappings` |
+| `PUT /v1/search/clusters/{id}/indices/{index}` | `control.rs::relevance_tuning_routes`, `control.rs::deleted_clusters_are_kept_for_their_window`, `control.rs::opensearch_flavor_clusters_link_with_the_remotes_own_mappings` |
+| `DELETE /v1/search/clusters/{id}/indices/{index}` | `control.rs::opensearch_flavor_clusters_link_with_the_remotes_own_mappings` |
+| `PUT /v1/search/clusters/{id}/indices/{index}/mapping` | `control.rs::documents` |
+| `GET /v1/search/clusters/{id}/indices/{index}/mapping` | `control.rs::documents` |
+| `GET /v1/search/clusters/{id}/indices/{index}/settings` | `control.rs::relevance_tuning_routes` |
+| `PUT /v1/search/clusters/{id}/indices/{index}/settings` | `control.rs::relevance_tuning_routes` |
+| `POST /v1/search/clusters/{id}/indices/{index}/explain/{doc}` | `control.rs::relevance_tuning_routes` |
+| `GET /v1/search/clusters/{id}/synonyms` | `control.rs::relevance_tuning_routes` |
+| `GET /v1/search/clusters/{id}/synonyms/{set}` | `control.rs::relevance_tuning_routes` |
+| `PUT /v1/search/clusters/{id}/synonyms/{set}` | `control.rs::relevance_tuning_routes` |
+| `DELETE /v1/search/clusters/{id}/synonyms/{set}` | `control.rs::relevance_tuning_routes` |
+| `GET /v1/search/clusters/{id}/synonyms/{set}/{rule}` | **gap**: only the MCP sweep calls it |
+| `PUT /v1/search/clusters/{id}/synonyms/{set}/{rule}` | `control.rs::relevance_tuning_routes` |
+| `DELETE /v1/search/clusters/{id}/synonyms/{set}/{rule}` | **gap**: only the MCP sweep calls it |
+| `GET /v1/search/clusters/{id}/judgments` | `control.rs::evaluate_scores_configurations_on_judged_queries` |
+| `GET /v1/search/clusters/{id}/judgments/{name}` | `control.rs::evaluate_scores_configurations_on_judged_queries`, `control.rs::judgments_are_built_from_clicks` |
+| `PUT /v1/search/clusters/{id}/judgments/{name}` | `control.rs::evaluate_scores_configurations_on_judged_queries` |
+| `DELETE /v1/search/clusters/{id}/judgments/{name}` | `control.rs::evaluate_scores_configurations_on_judged_queries` |
+| `POST /v1/search/clusters/{id}/judgments/{name}/_from_clicks` | `control.rs::judgments_are_built_from_clicks` |
+| `GET /v1/search/clusters/{id}/query_rules` | `control.rs::relevance_tuning_routes` |
+| `GET /v1/search/clusters/{id}/query_rules/{ruleset}` | `control.rs::relevance_tuning_routes` |
+| `PUT /v1/search/clusters/{id}/query_rules/{ruleset}` | `control.rs::relevance_tuning_routes` |
+| `DELETE /v1/search/clusters/{id}/query_rules/{ruleset}` | `control.rs::relevance_tuning_routes` |
+| `POST /v1/search/clusters/{id}/query_rules/{ruleset}/test` | `control.rs::relevance_tuning_routes` |
+| `POST /v1/search/clusters/{id}/indices/{index}/refresh` | `rolld/tests/auth.rs::mcp_search_with_a_project_token` (through `search_refresh`: the bulk's documents are found right after) |
+| `POST /v1/search/clusters/{id}/indices/{index}/analyze` | `control.rs::documents` |
+| `POST /v1/search/clusters/{id}/indices/{index}/search` | `control.rs::relevance_tuning_routes` |
+| `POST /v1/search/clusters/{id}/esql` | `control.rs::esql_reads_only_the_indices_the_grant_reaches` |
+| `POST /v1/search/clusters/{id}/indices/{index}/esql` | `control.rs::esql_reads_only_the_indices_the_grant_reaches` |
+| `POST /v1/search/clusters/{id}/indices/{index}/docs` | `control.rs::documents` |
+| `GET /v1/search/clusters/{id}/indices/{index}/docs/{doc}` | `control.rs::documents` |
+| `PUT /v1/search/clusters/{id}/indices/{index}/docs/{doc}` | `control.rs::relevance_tuning_routes` |
+| `DELETE /v1/search/clusters/{id}/indices/{index}/docs/{doc}` | `control.rs::documents` |
+| `POST /v1/search/clusters/{id}/indices/{index}/bulk` | `control.rs::an_app_preset_index_searches_pushed_json_from_the_browser` |
+| `POST /v1/search/clusters/{id}/indices/{index}/delete_by_query` | `control.rs::documents` |
+| `POST /v1/search/clusters/{id}/indices/{index}/update_by_query` | `control.rs::update_by_query_re_embeds_an_indexs_documents` |
+| `POST /v1/search/clusters/{id}/indices/{index}/evaluate` | `control.rs::evaluate_reads_a_workbench_judgment_list`, `control.rs::evaluate_scores_configurations_on_judged_queries` |
+| `GET /v1/search/clusters/{id}/tasks/{task}` | `control.rs::opensearch_semantic_search_follows_the_guide`, `control.rs::update_by_query_re_embeds_an_indexs_documents` |
+| `GET /v1/search/clusters/{id}/indices/{index}/suggestions` | `control.rs::query_suggestions_from_search_analytics`, `control.rs::search_analytics` |
+| `POST /v1/search/clusters/{id}/indices/{index}/suggestions/rebuild` | `control.rs::query_suggestions_from_search_analytics`, `control.rs::search_analytics` |
+| `POST /v1/search/clusters/{id}/indices/{index}/preset` | `control.rs::an_app_preset_index_searches_pushed_json_from_the_browser` |
+| `GET /v1/search/clusters/{id}/saved-searches` | `control.rs::saved_searches_are_kept_per_cluster`, dashboard `discover.test.tsx` |
+| `POST /v1/search/clusters/{id}/saved-searches` | `control.rs::saved_searches_are_kept_per_cluster`, dashboard `discover.test.tsx` |
+| `GET /v1/search/clusters/{id}/saved-searches/{search}` | `control.rs::saved_searches_are_kept_per_cluster`, dashboard `discover.test.tsx` |
+| `PUT /v1/search/clusters/{id}/saved-searches/{search}` | `control.rs::saved_searches_are_kept_per_cluster`, dashboard `discover.test.tsx` |
+| `DELETE /v1/search/clusters/{id}/saved-searches/{search}` | `control.rs::saved_searches_are_kept_per_cluster` |
+| `GET /v1/search/clusters/{id}/site-verifications` | `control.rs::crawler_verifications_are_each_clusters` |
+| `POST /v1/search/clusters/{id}/site-verifications` | `control.rs::crawler_site_tokens_follow_the_clusters_project`, `control.rs::crawler_sites_verified_for_higher_limits`, `control.rs::crawler_verifications_are_each_clusters` |
+| `DELETE /v1/search/clusters/{id}/site-verifications/{site}` | `control.rs::crawler_verifications_are_each_clusters` |
+| `POST /v1/search/clusters/{id}/site-verifications/{site}/check` | `control.rs::crawler_site_tokens_follow_the_clusters_project`, `control.rs::crawler_sites_verified_for_higher_limits`, `control.rs::crawler_verifications_are_each_clusters` |
+| `POST /v1/search/clusters/{id}/crawl-test` | `control.rs::crawler_sites_verified_for_higher_limits`, dashboard `connectors.test.tsx` |
+| `POST /v1/search/clusters/{id}/chat/{profile}` | `control.rs::completion_tokens_are_metered` |
+| `GET /v1/search/clusters/{id}/inference/secrets` | `rolld/tests/node.rs::an_inference_endpoint_keyed_by_a_secret_follows_its_rotation` |
+| `POST /v1/search/clusters/{id}/inference/secrets` | `rolld/tests/node.rs::an_inference_endpoint_keyed_by_a_secret_follows_its_rotation` |
+
+## MCP tools
+
+The search tools of `/v1/mcp` (`roll-mcp/src/tools.rs`; [docs/mcp.md](../mcp.md)). Each tool is
+one route called through the gated router, so its route's tests (above) cover what it does, and
+`pnpm test:mcp-sweep` calls every one of them with arguments made from its schema. "Calls the tool"
+names the tests that call it as an agent would; "Route tested" says **gap** where its route has no test of its own.
+The routes search keeps without a tool (credentials, the operator's) are in
+`roll-mcp/src/no-tool.txt`, which roll-mcp's tests hold to the routes.
+
+| Tool | Route | Calls the tool | Route tested |
+| --- | --- | --- | --- |
+| `search_list_clusters` | `GET /v1/search/clusters` | `rolld/tests/auth.rs::a_dpop_bound_connection_works_at_mcp_with_its_key_only` | yes |
+| `search_get_cluster` | `GET /v1/search/clusters/{cluster}` | — | yes |
+| `search_create_cluster` | `POST /v1/search/clusters` | `rolld/tests/auth.rs::mcp_search_with_a_project_token`, sweep `search_flow` | yes |
+| `search_list_branches` | `GET /v1/search/clusters/{cluster}/branches` | — | yes |
+| `search_list_remotes` | `GET /v1/search/clusters/{cluster}/remotes` | — | yes |
+| `search_overview` | `GET /v1/search` | — | yes |
+| `search_list_alerts` | `GET /v1/search/clusters/{cluster}/alerts` | — | yes |
+| `search_get_alert` | `GET /v1/search/clusters/{cluster}/alerts/{rule}` | — | **gap** |
+| `search_delete_alert` | `DELETE /v1/search/clusters/{cluster}/alerts/{rule}` | — | **gap** |
+| `search_test_alert` | `POST /v1/search/clusters/{cluster}/alerts/{rule}/test` | — | yes |
+| `search_alert_deliveries` | `GET /v1/search/clusters/{cluster}/alerts/{rule}/deliveries` | — | yes |
+| `search_unlink_remote` | `DELETE /v1/search/clusters/{cluster}/remotes/{alias}` | — | yes |
+| `search_revoke_key` | `DELETE /v1/search/clusters/{cluster}/keys/{key}` | — | yes |
+| `search_list_browser_keys` | `GET /v1/search/clusters/{cluster}/browser-keys` | — | yes |
+| `search_browser_key_usage` | `GET /v1/search/clusters/{cluster}/browser-keys/{key}/usage` | — | yes |
+| `search_revoke_browser_key` | `DELETE /v1/search/clusters/{cluster}/browser-keys/{key}` | — | yes |
+| `search_create_inference_endpoint` | `POST /v1/search/clusters/{cluster}/inference/secrets` | — | yes |
+| `search_list_inference_secrets` | `GET /v1/search/clusters/{cluster}/inference/secrets` | — | yes |
+| `search_branch_cluster` | `POST /v1/search/clusters/{cluster}/branches` | — | yes |
+| `search_reset_branch` | `POST /v1/search/clusters/{cluster}/reset` | — | yes |
+| `search_update_cluster` | `PATCH /v1/search/clusters/{cluster}` | — | yes |
+| `search_delete_cluster` | `DELETE /v1/search/clusters/{cluster}` | — | yes |
+| `search_restore_cluster` | `POST /v1/search/clusters/{cluster}/restore` | — | yes |
+| `search_cluster_metrics` | `GET /v1/search/clusters/{cluster}/metrics` | — | yes |
+| `search_slowlog` | `GET /v1/search/clusters/{cluster}/slowlog` | — | yes |
+| `search_audit` | `GET /v1/search/clusters/{cluster}/audit` | — | yes |
+| `search_analytics` | `GET /v1/search/clusters/{cluster}/analytics` | — | yes |
+| `search_list_saved_searches` | `GET /v1/search/clusters/{cluster}/saved-searches` | — | yes |
+| `search_get_saved_search` | `GET /v1/search/clusters/{cluster}/saved-searches/{saved}` | — | yes |
+| `search_save_search` | `POST /v1/search/clusters/{cluster}/saved-searches` | — | yes |
+| `search_update_saved_search` | `PUT /v1/search/clusters/{cluster}/saved-searches/{saved}` | — | yes |
+| `search_delete_saved_search` | `DELETE /v1/search/clusters/{cluster}/saved-searches/{saved}` | — | yes |
+| `search_suggestions` | `GET /v1/search/clusters/{cluster}/indices/{index}/suggestions` | — | yes |
+| `search_rebuild_suggestions` | `POST /v1/search/clusters/{cluster}/indices/{index}/suggestions/rebuild` | — | yes |
+| `search_usage` | `GET /v1/search/clusters/{cluster}/usage` | — | yes |
+| `search_usage_all` | `GET /v1/search/usage` | — | yes |
+| `search_list_indices` | `GET /v1/search/clusters/{cluster}/indices` | — | yes |
+| `search_get_index` | `GET /v1/search/clusters/{cluster}/indices/{index}` | — | yes |
+| `search_create_index` | `PUT /v1/search/clusters/{cluster}/indices/{index}` | sweep `search_flow` | yes |
+| `search_create_app_index` | `POST /v1/search/clusters/{cluster}/indices/{index}/preset` | — | yes |
+| `search_delete_index` | `DELETE /v1/search/clusters/{cluster}/indices/{index}` | — | yes |
+| `search_put_mapping` | `PUT /v1/search/clusters/{cluster}/indices/{index}/mapping` | — | yes |
+| `search_get_mapping` | `GET /v1/search/clusters/{cluster}/indices/{index}/mapping` | — | yes |
+| `search_index_settings` | `GET /v1/search/clusters/{cluster}/indices/{index}/settings` | — | yes |
+| `search_put_index_settings` | `PUT /v1/search/clusters/{cluster}/indices/{index}/settings` | — | yes |
+| `search_explain` | `POST /v1/search/clusters/{cluster}/indices/{index}/explain/{doc}` | — | yes |
+| `search_list_synonyms` | `GET /v1/search/clusters/{cluster}/synonyms` | — | yes |
+| `search_get_synonyms` | `GET /v1/search/clusters/{cluster}/synonyms/{set}` | — | yes |
+| `search_put_synonyms` | `PUT /v1/search/clusters/{cluster}/synonyms/{set}` | — | yes |
+| `search_delete_synonyms` | `DELETE /v1/search/clusters/{cluster}/synonyms/{set}` | — | yes |
+| `search_get_synonym_rule` | `GET /v1/search/clusters/{cluster}/synonyms/{set}/{rule}` | — | **gap** |
+| `search_put_synonym_rule` | `PUT /v1/search/clusters/{cluster}/synonyms/{set}/{rule}` | — | yes |
+| `search_delete_synonym_rule` | `DELETE /v1/search/clusters/{cluster}/synonyms/{set}/{rule}` | — | **gap** |
+| `search_list_query_rulesets` | `GET /v1/search/clusters/{cluster}/query_rules` | — | yes |
+| `search_get_query_ruleset` | `GET /v1/search/clusters/{cluster}/query_rules/{ruleset}` | — | yes |
+| `search_put_query_ruleset` | `PUT /v1/search/clusters/{cluster}/query_rules/{ruleset}` | — | yes |
+| `search_delete_query_ruleset` | `DELETE /v1/search/clusters/{cluster}/query_rules/{ruleset}` | — | yes |
+| `search_test_query_ruleset` | `POST /v1/search/clusters/{cluster}/query_rules/{ruleset}/test` | — | yes |
+| `search_crawl_test` | `POST /v1/search/clusters/{cluster}/crawl-test` | — | yes |
+| `search_list_site_verifications` | `GET /v1/search/clusters/{cluster}/site-verifications` | — | yes |
+| `search_verify_site` | `POST /v1/search/clusters/{cluster}/site-verifications` | `rolld/tests/auth.rs::mcp_search_with_a_project_token` | yes |
+| `search_check_site_verification` | `POST /v1/search/clusters/{cluster}/site-verifications/{site}/check` | `rolld/tests/auth.rs::mcp_search_with_a_project_token` | yes |
+| `search_delete_site_verification` | `DELETE /v1/search/clusters/{cluster}/site-verifications/{site}` | `rolld/tests/auth.rs::mcp_search_with_a_project_token` | yes |
+| `search_refresh` | `POST /v1/search/clusters/{cluster}/indices/{index}/refresh` | `rolld/tests/auth.rs::mcp_search_with_a_project_token`, sweep `search_flow` | yes |
+| `search_analyze` | `POST /v1/search/clusters/{cluster}/indices/{index}/analyze` | — | yes |
+| `search_evaluate` | `POST /v1/search/clusters/{cluster}/indices/{index}/evaluate` | sweep `search_flow` | yes |
+| `search_list_judgments` | `GET /v1/search/clusters/{cluster}/judgments` | — | yes |
+| `search_get_judgments` | `GET /v1/search/clusters/{cluster}/judgments/{name}` | — | yes |
+| `search_put_judgments` | `PUT /v1/search/clusters/{cluster}/judgments/{name}` | — | yes |
+| `search_judgments_from_clicks` | `POST /v1/search/clusters/{cluster}/judgments/{name}/_from_clicks` | — | yes |
+| `search_delete_judgments` | `DELETE /v1/search/clusters/{cluster}/judgments/{name}` | — | yes |
+| `search_add_document` | `POST /v1/search/clusters/{cluster}/indices/{index}/docs` | — | yes |
+| `search_bulk` | `POST /v1/search/clusters/{cluster}/indices/{index}/bulk` | `rolld/tests/auth.rs::mcp_search_with_a_project_token`, sweep `search_flow` | yes |
+| `search_delete_by_query` | `POST /v1/search/clusters/{cluster}/indices/{index}/delete_by_query` | — | yes |
+| `search_update_by_query` | `POST /v1/search/clusters/{cluster}/indices/{index}/update_by_query` | — | yes |
+| `search_wait_task` | `GET /v1/search/clusters/{cluster}/tasks/{task}` | — | yes |
+| `search_query` | `POST /v1/search/clusters/{cluster}/indices/{index}/search` | `rolld/tests/auth.rs::mcp_search_with_a_project_token`, sweep `search_flow` | yes |
+| `search_esql` | `POST /v1/search/clusters/{cluster}/esql` | — | yes |
+| `search_esql_index` | `POST /v1/search/clusters/{cluster}/indices/{index}/esql` | — | yes |
+| `search_chat` | `POST /v1/search/clusters/{cluster}/chat/{profile}` | — | yes |
+| `search_get_document` | `GET /v1/search/clusters/{cluster}/indices/{index}/docs/{doc}` | — | yes |
+| `search_index_document` | `PUT /v1/search/clusters/{cluster}/indices/{index}/docs/{doc}` | — | yes |
+| `search_delete_document` | `DELETE /v1/search/clusters/{cluster}/indices/{index}/docs/{doc}` | — | yes |
+
+## `roll search` commands
+
+Every command of `roll search` (`roll-cli/src/search.rs`, `search_chat.rs`, `search_crawler.rs`),
+run by `roll-cli/tests/search.rs` as the real `roll` binary against an in-process control plane.
+`roll search migrate`'s other sources (Elasticsearch, OpenSearch, Algolia, Typesense) are the
+control plane's tests (`control.rs::migrating_from_another_cluster`, `importing_from_algolia`,
+`importing_from_typesense`); the CLI runs Meilisearch's.
+
+| Command | Tests (`roll-cli/tests/search.rs`) |
+| --- | --- |
+| `roll search clusters list` | `clusters_and_requests` |
+| `roll search clusters create` | `clusters_and_requests`, `api_keys`, `relevance_tuning`, `inference_endpoints`, `chat_answers_with_sources`, `crawler_import_reads_an_open_crawler_config`, `an_app_preset_index_is_searchable_from_a_browser_key`, `migrate_from_meilisearch`, `evaluate_gates_a_relevance_change` |
+| `roll search clusters show` | `clusters_and_requests` |
+| `roll search clusters set` | `clusters_and_requests` |
+| `roll search clusters delete` | `clusters_and_requests` |
+| `roll search clusters restore` | `clusters_and_requests` |
+| `roll search clusters branch` | `clusters_and_requests` |
+| `roll search clusters password` | `clusters_and_requests` |
+| `roll search clusters unload` | `clusters_and_requests` |
+| `roll search clusters url` | `clusters_and_requests` |
+| `roll search clusters indices` | `clusters_and_requests` |
+| `roll search clusters usage` | `clusters_and_requests` |
+| `roll search reset` | `clusters_and_requests` |
+| `roll search request` | `clusters_and_requests`, `inference_endpoints`, `chat_answers_with_sources`, `crawler_import_reads_an_open_crawler_config`, `migrate_from_meilisearch` |
+| `roll search esql` | **gap** |
+| `roll search index show` | **gap** |
+| `roll search index create` | `clusters_and_requests`, `relevance_tuning`, `an_app_preset_index_is_searchable_from_a_browser_key` |
+| `roll search index delete` | `clusters_and_requests`, `relevance_tuning` |
+| `roll search index mapping` | **gap** |
+| `roll search index search` | `clusters_and_requests`, `relevance_tuning` |
+| `roll search index bulk` | `clusters_and_requests`, `an_app_preset_index_is_searchable_from_a_browser_key` |
+| `roll search index delete-by-query` | **gap** |
+| `roll search index evaluate` | `evaluate_gates_a_relevance_change` |
+| `roll search index settings get` | **gap** |
+| `roll search index settings set` | **gap** |
+| `roll search synonyms list` | `relevance_tuning` |
+| `roll search synonyms get` | `relevance_tuning` |
+| `roll search synonyms put` | `relevance_tuning` |
+| `roll search synonyms delete` | `relevance_tuning` |
+| `roll search rules list` | `relevance_tuning` |
+| `roll search rules get` | **gap** |
+| `roll search rules put` | `relevance_tuning` |
+| `roll search rules delete` | `relevance_tuning` |
+| `roll search rules test` | `relevance_tuning` |
+| `roll search judgments list` | `evaluate_gates_a_relevance_change` |
+| `roll search judgments get` | **gap** |
+| `roll search judgments put` | `evaluate_gates_a_relevance_change` |
+| `roll search judgments from-clicks` | **gap** |
+| `roll search judgments delete` | **gap** |
+| `roll search explain` | `relevance_tuning` |
+| `roll search docs get` | `clusters_and_requests` |
+| `roll search docs put` | `clusters_and_requests`, `relevance_tuning`, `evaluate_gates_a_relevance_change` |
+| `roll search docs add` | `relevance_tuning` |
+| `roll search docs delete` | `relevance_tuning` |
+| `roll search usage` | **gap** |
+| `roll search keys list` | `api_keys` |
+| `roll search keys create` | `api_keys`, `relevance_tuning` |
+| `roll search keys revoke` | `api_keys` |
+| `roll search inference list` | `inference_endpoints` |
+| `roll search inference create` | `inference_endpoints` |
+| `roll search inference test` | `inference_endpoints` |
+| `roll search inference delete` | `inference_endpoints` |
+| `roll search chat` | `chat_answers_with_sources` |
+| `roll search chat profiles list` | `chat_answers_with_sources` |
+| `roll search chat profiles create` | `chat_answers_with_sources` |
+| `roll search chat profiles delete` | `chat_answers_with_sources` |
+| `roll search crawler import` | `crawler_import_reads_an_open_crawler_config` |
+| `roll search crawler create` | **gap** |
+| `roll search crawler test` | **gap** |
+| `roll search crawler verify` | **gap** |
+| `roll search crawler sites` | **gap** |
+| `roll search migrate` | `migrate_from_meilisearch` |
+| `roll search browser-keys create` | `an_app_preset_index_is_searchable_from_a_browser_key` |
+| `roll search browser-keys usage` | **gap** |
+| `roll search browser-keys derive` | **gap** |
+| `roll search alerts list` | `clusters_and_requests` |
+| `roll search alerts create` | `clusters_and_requests` |
+| `roll search alerts delete` | **gap** |
+| `roll search alerts test` | **gap** |
+| `roll search alerts deliveries` | **gap** |
+
+## Dashboard flows
+
+`/dashboard/search` and a cluster's page, as a person uses them. The component tests render the
+real components with Testing Library in jsdom and fake the API at `lib/search-api.ts` (or
+`lib/search-migrate.ts`), as `discover.test.tsx` does; they assert what a person sees and does.
+Logic the components share is tested in `src/lib/search-*.test.ts` (console completion, Discover's
+queries, documents, imports, migrations, pipelines, the playground, chat, alerts, audit entries,
+browser origins and usage, derived keys, snapshots' history window).
+
+| Flow | Test |
+| --- | --- |
+| Create a cluster: the password is shown once (masked until revealed), gone once saved and after a reload, never stored in the browser | `clusters.test.tsx` › creates a cluster and shows its password once: gone once saved, and not there after a reload |
+| Restore a deleted cluster from Recently deleted, under a new name when its own is taken | `clusters.test.tsx` › restores a deleted cluster, asking for a new name when another cluster took its own |
+| Restore to a moment (the header's button): a moment outside the history window refused, the name typed, the undo copy named with its expiry, undone behind the name again | `cluster.test.tsx` › restores the cluster to a moment inside its history once its name is typed, keeping an undo copy it can go back to |
+| Delete a cluster: only once its name is typed, then back to the Search page | `cluster.test.tsx` › deletes a cluster only once its name is typed, then goes to the Search page, where it can be restored |
+| Rotate the password: a second click, the new one shown once | `cluster.test.tsx` › rotates the password after a second click and shows the new one once, never the old |
+| The IP allowlist: networks saved as typed with descriptions, the API's refusal shown, the saved list shown back | `cluster.test.tsx` › lets only the networks listed reach the cluster, saved as typed with their descriptions, and shows a refusal |
+| API keys: create (shown once), list, revoke after a second click | `api-keys.test.tsx` › creates a key shown once, lists the cluster's keys, and revokes one after a second click |
+| Browser keys: a read-only key for one search application with a filter (a filter that isn't JSON refused first), shown once, revoked | `browser.test.tsx` › makes a read-only browser key for one search application, shown once, and revokes it |
+| A data key for the first queries, made in place from Sample data | `sample-data.test.tsx` › makes a data key in place, shows it once and fills it into the copied code, never storing it |
+| Restore a snapshot: refused over an open index, renamed, followed until every index is back | `snapshots.test.tsx` › restores a snapshot: refused over an open index, then under new names, followed until every index is back |
+| Import a file: previewed before anything is sent, indexed in bulk under the ids picked, the refused documents named | `import.test.tsx` › previews a CSV file before sending anything, then indexes it in bulk under the ids picked, naming the documents refused |
+| Alerts tab (Watcher): a watch from a template (a plain-http webhook refused), deleted once its name is typed | `watcher.test.tsx` › creates a watch from a template, refusing a plain-http webhook, and deletes it once its name is typed |
+| Health alert rules (Performance tab): each rule's state, a stopped rule says so, a test send | `performance.test.tsx` › shows each health alert rule's state, and sends a test to its targets |
+| Discover: a view's fields, histogram and rows in the viewer's zone, filter pills | `discover.test.tsx` › shows a view's fields, its documents over time and its rows in the viewer's zone, and a field's top values as filters |
+| Discover: saved searches opened from the URL, saved new or over | `discover.test.tsx` › opens a saved search from the URL, and saves the view as a new one or over the one opened |
+| Discover: surrounding documents | `discover.test.tsx` › shows a document among the ones just before and after it in time, with the filters and not the query |
+| Discover: a field drawn over the whole range | `discover.test.tsx` › draws a field over the whole query and range, with its statistics, from the sidebar |
+| Discover: live tail, and its gap rows | `discover.test.tsx` › follows a view live from the URL: new documents arrive at the top, read with an overlap and no histogram; › marks a burst Live couldn't read in full with a gap row that opens the range as ordinary Discover |
+| Connectors: a Postgres connector (its password never shown), Sync now | `connectors.test.tsx` › opens a Postgres connector in the console, never shows its password, and follows Sync now to its end |
+| Connectors: a crawler from a tested URL | `connectors.test.tsx` › tests a URL from the empty state, then makes it a crawler under a free id and starts its first crawl |
+| Migrate from another cluster: inspect, copy under a new name, alias | `migrate.test.tsx` › inspects a remote, copies the picked index under a new name with progress, then points the old name at it |
+| Migrate from Algolia: mapped for review, then copied | `migrate.test.tsx` › maps an Algolia index for review before anything is made, then starts the copy |
+| Playground chat: sources, then the streamed answer with citations | `playground-chat.test.tsx` › shows the sources first, then streams the answer as text with its citations |
+| Inference endpoints: credentials go where each service reads them | `inference.test.ts` › puts each service's credentials and settings where its API reads them; › names the branches copied since the key was bound, by their copy point |
+
+Gaps, the flows a person relies on with no component test, those that hold credentials or destroy
+data first:
+
+- An undo copy's Keep (on the copy's own page; the restore and its undo are tested above).
+- Browser keys' derivable signing secret (shown once) and its rotation; CORS origins and the browser
+  ceiling.
+- Remotes: linking a cluster (it lends the remote's credentials) and unlinking it.
+- Index browser and New index: deleting an index, deleting documents, editing mappings.
+- Snapshots: registering a repository (with its credentials), taking and deleting snapshots,
+  SLM/SM policies.
+- Branches tab, Usage tab (the spend cap), the history window.
+- Console, Playground's search side, Analyze, Relevance (synonyms, query rules, evaluate),
+  Pipelines, Analytics, Audit log, Data streams, Templates, Crawl site.
+
+## Gaps
+
+The routes, tools and commands above with no test of their own:
+
+- Routes: `GET` and `DELETE …/alerts/{rule}`; `GET` and `DELETE …/synonyms/{set}/{rule}`.
+  Their tools (`search_get_alert`, `search_delete_alert`, `search_get_synonym_rule`,
+  `search_delete_synonym_rule`) are called only by the sweep, which checks the call maps onto the
+  route, not what it does.
+- `roll search` commands: `esql`, `index show`, `index mapping`, `index delete-by-query`,
+  `index settings get|set`, `rules get`, `judgments get|from-clicks|delete`, `usage`,
+  `crawler create|test|verify|sites`, `browser-keys usage|derive` (the derive vector is checked by
+  the verifier, the CLI's unit test and the TypeScript helper, README "Browser search"),
+  `alerts delete|test|deliveries`.
+- Dashboard: the flows listed under [Dashboard flows](#dashboard-flows), and a browser-level run of
+  the search pages against a real rolld (as `scripts/agents-e2e.mjs` does for the agents).

@@ -636,6 +636,148 @@ async fn metrics_and_slow_logs() {
     }
 }
 
+/// A cluster's Prometheus scrape (`…/metrics/prometheus`): OpenMetrics 1.0 text a scraper
+/// parses, with the Performance tab's numbers once a metering pass has them, only its owner's to
+/// read, and never waking a sleeping cluster.
+#[tokio::test]
+async fn a_prometheus_scrape_shows_the_performance_numbers() {
+    use reqwest::Method;
+    let e = env().await;
+    let c = e.post("/v1/search/clusters", json!({ "name": "scraped" })).await;
+    let (user, pw) = creds(&c);
+    assert_eq!(e.es(&user, &pw, Method::PUT, "/logs", None).await.0, 200);
+    assert_eq!(e.es(&user, &pw, Method::PUT, "/logs/_doc/1?refresh=true", Some(json!({ "msg": "hi" }))).await.0, 201);
+    assert_eq!(e.es(&user, &pw, Method::POST, "/logs/_search", Some(json!({ "query": { "match_all": {} } }))).await.0, 200);
+    assert_eq!(e.es(&user, &pw, Method::GET, "/missing/_search", None).await.0, 404);
+
+    let scrape = |who: Option<&'static str>| {
+        let mut req = e.http.get(format!("{}/v1/search/clusters/scraped/metrics/prometheus", e.api));
+        if let Some(w) = who {
+            req = req.header("x-test-as", w);
+        }
+        async move {
+            let r = req.send().await.unwrap();
+            let (status, ct) = (r.status().as_u16(), r.headers().get("content-type").map(|v| v.to_str().unwrap().to_string()));
+            (status, ct, r.text().await.unwrap())
+        }
+    };
+    // Counters are the catalog's: nothing until the metering pass hands the node's minutes on.
+    let (s, ct, text) = scrape(None).await;
+    assert_eq!((s, ct.as_deref()), (200, Some("application/openmetrics-text; version=1.0.0; charset=utf-8")), "{text}");
+    let before = openmetrics_samples(&text);
+    assert_eq!(before[r#"roll_search_requests_total{cluster="scraped",kind="search",outcome="ok"}"#], 0.0, "{text}");
+    e.control.sample().await.unwrap();
+    let (_, _, text) = scrape(None).await;
+    let m = openmetrics_samples(&text);
+    let id = c["id"].as_str().unwrap();
+    let req = |kind: &str, outcome: &str| m[&format!(r#"roll_search_requests_total{{cluster="scraped",kind="{kind}",outcome="{outcome}"}}"#)];
+    assert_eq!((req("search", "ok"), req("search", "client_error"), req("index", "ok"), req("other", "ok")), (1.0, 1.0, 1.0, 1.0), "{text}");
+    assert!(text.contains(&format!(r#"cluster_id="{id}""#)), "{text}");
+    let ran = m[r#"roll_search_request_duration_seconds_bucket{cluster="scraped",kind="search",le="+Inf"}"#];
+    assert_eq!(ran, 2.0, "both searches ran: {text}");
+    assert!(m[r#"roll_search_request_duration_seconds_bucket{cluster="scraped",kind="search",le="10.0"}"#] == ran, "{text}");
+    assert_eq!((m[r#"roll_search_awake{cluster="scraped"}"#], m[r#"roll_search_documents{cluster="scraped"}"#]), (1.0, 1.0), "{text}");
+    assert!(m[r#"roll_search_stored_bytes{cluster="scraped"}"#] >= 0.0 && m.contains_key(r#"roll_search_request_cpu_seconds_total{cluster="scraped"}"#), "{text}");
+    let midnight = { let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as f64; now - now % 86_400.0 };
+    assert_eq!(m[r#"roll_search_requests_created{cluster="scraped",kind="search",outcome="ok"}"#], midnight, "counters start at 00:00 UTC");
+    assert!(!text.contains(&pw), "no credential in a scrape");
+
+    // Somebody else's: no such cluster, as on every route of it.
+    assert_eq!(scrape(Some("mallory")).await.0, 404);
+    // Asleep: a scrape reads the catalog and leaves it asleep.
+    assert_eq!(e.call(Method::POST, "/v1/search/clusters/scraped/unload", None).await.0, 200);
+    let (_, _, text) = scrape(None).await;
+    let asleep = openmetrics_samples(&text);
+    assert_eq!(asleep[r#"roll_search_awake{cluster="scraped"}"#], 0.0, "{text}");
+    assert_eq!(asleep[r#"roll_search_requests_total{cluster="scraped",kind="search",outcome="ok"}"#], 1.0, "{text}");
+    assert_eq!(e.get("/v1/search/clusters/scraped").await["status"]["state"], "asleep");
+}
+
+/// The samples of an OpenMetrics 1.0 text exposition, by name and labels (less `cluster_id`),
+/// after checking what a strict scraper checks: `# EOF` last, each family's `TYPE` before its
+/// samples and its samples together, sample names its type allows, units its name ends with,
+/// escaped label values, no sample twice, and histogram buckets cumulative up to `+Inf`.
+fn openmetrics_samples(text: &str) -> std::collections::HashMap<String, f64> {
+    let body = text.strip_suffix("# EOF\n").unwrap_or_else(|| panic!("no # EOF last:\n{text}"));
+    let mut out = std::collections::HashMap::new();
+    let mut types: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut family: Option<(String, String)> = None;
+    let mut buckets: Option<(String, f64, f64)> = None;
+    for line in body.lines() {
+        if let Some(rest) = line.strip_prefix("# ") {
+            let mut w = rest.splitn(3, ' ');
+            let (what, name, arg) = (w.next().unwrap(), w.next().unwrap().to_string(), w.next().unwrap_or(""));
+            match what {
+                "TYPE" => {
+                    assert!(["counter", "gauge", "histogram"].contains(&arg), "{line}");
+                    assert!(types.insert(name.clone(), arg.to_string()).is_none(), "family declared twice: {line}");
+                    family = Some((name, arg.to_string()));
+                }
+                "UNIT" => assert!(family.as_ref().is_some_and(|(f, _)| *f == name) && name.ends_with(&format!("_{arg}")), "{line}"),
+                "HELP" => assert!(family.as_ref().is_some_and(|(f, _)| *f == name) && !arg.is_empty(), "{line}"),
+                _ => panic!("unknown line {line}"),
+            }
+            continue;
+        }
+        let (name, rest) = line.split_once('{').unwrap_or_else(|| panic!("no labels: {line}"));
+        let (labels, value) = rest.rsplit_once("} ").unwrap_or_else(|| panic!("{line}"));
+        let value: f64 = value.parse().unwrap_or_else(|_| panic!("value: {line}"));
+        let (f, kind) = family.as_ref().unwrap_or_else(|| panic!("a sample before any TYPE: {line}"));
+        let suffix = name.strip_prefix(f.as_str()).unwrap_or_else(|| panic!("{name} outside family {f}"));
+        let allowed: &[&str] = match kind.as_str() {
+            "counter" => &["_total", "_created"],
+            "histogram" => &["_bucket", "_created"],
+            _ => &[""],
+        };
+        assert!(allowed.contains(&suffix), "{name} in a {kind}");
+        let mut pairs = Vec::new();
+        let mut le = None;
+        let mut rest = labels;
+        while !rest.is_empty() {
+            let (k, v) = rest.split_once("=\"").unwrap_or_else(|| panic!("label: {line}"));
+            assert!(!k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'), "label name {k}: {line}");
+            let mut val = String::new();
+            let mut chars = v.char_indices();
+            let end = loop {
+                match chars.next() {
+                    Some((_, '\\')) => match chars.next() {
+                        Some((_, 'n')) => val.push('\n'),
+                        Some((_, c @ ('\\' | '"'))) => val.push(c),
+                        _ => panic!("escape: {line}"),
+                    },
+                    Some((i, '"')) => break i,
+                    Some((_, c)) => val.push(c),
+                    None => panic!("unterminated: {line}"),
+                }
+            };
+            rest = v[end + 1..].strip_prefix(',').unwrap_or(&v[end + 1..]);
+            if k == "le" {
+                le = Some(if val == "+Inf" { f64::INFINITY } else { val.parse::<f64>().unwrap_or_else(|_| panic!("le: {line}")) });
+            }
+            if k != "cluster_id" {
+                pairs.push(format!("{k}=\"{val}\""));
+            }
+        }
+        if suffix == "_bucket" {
+            let le = le.unwrap_or_else(|| panic!("a bucket without le: {line}"));
+            let series: String = pairs.iter().filter(|p| !p.starts_with("le=")).cloned().collect::<Vec<_>>().join(",");
+            if let Some((s, last_le, last_v)) = &buckets
+                && *s == series
+                && *last_le != f64::INFINITY
+            {
+                assert!(le > *last_le && value >= *last_v, "buckets not cumulative: {line}");
+            } else {
+                assert!(buckets.as_ref().is_none_or(|(_, l, _)| *l == f64::INFINITY), "a series ended before +Inf: {line}");
+            }
+            buckets = Some((series, le, value));
+        }
+        let key = format!("{name}{{{}}}", pairs.join(","));
+        assert!(out.insert(key, value).is_none(), "sample twice: {line}");
+    }
+    assert!(buckets.is_none_or(|(_, l, _)| l == f64::INFINITY), "the last histogram series has no +Inf");
+    out
+}
+
 /// Credentials pasted into a snapshot repository or a remote link are never kept in the clear: a
 /// node without a sealing key refuses a repository's (pointing at a `roll://` reference or the
 /// key) and keeps nothing, and seals a remote's with its own key; a node with one keeps them only

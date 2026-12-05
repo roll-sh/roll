@@ -79,7 +79,9 @@ pub async fn exchange(a: Arc<Access>, headers: &HeaderMap, f: &HashMap<String, S
         Standing::Honoured => {}
         Standing::Decoy => {
             let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).map(|s| s.chars().filter(|c| !c.is_control()).take(120).collect::<String>());
-            a.decoy_tripped(&parent, ip.map(|i| i.to_string()), "/v1/access/oauth/token", ua);
+            // Off the request, as the gate's: the refusal's timing doesn't tell a decoy apart.
+            let a = a.clone();
+            tokio::task::spawn_blocking(move || a.decoy_tripped(&parent, ip.map(|i| i.to_string()), "/v1/access/oauth/token", ua));
             return Err(refused("the subject token isn't a live roll token"));
         }
         _ => return Err(refused("the subject token isn't a live roll token")),

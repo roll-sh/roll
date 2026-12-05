@@ -1219,6 +1219,36 @@ impl Access {
                 });
                 continue;
             }
+            // A decoy (docs/permissions.md, "Decoy tokens") is made to be found: it allows nothing,
+            // so revoking it would only disarm it. Its use still answers as an unknown token's and
+            // tells its owner and the admins; that it was seen here is on the audit log.
+            if let Some(g) = self.store.by_secret(s)?.filter(|g| g.decoy && g.revoked_at.is_none()) {
+                tracing::info!(grant = %g.id, at = %found_at, "a decoy token was found where it leaked: left armed");
+                self.store.audit(&store::AuditEvent {
+                    id: new_id("aud"),
+                    at: code_sql::now_ms(),
+                    grant_id: Some(g.id.clone()),
+                    grant_name: Some(g.name.clone()),
+                    source: "leak".into(),
+                    tool: None,
+                    method: "-".into(),
+                    route: "leaked".into(),
+                    product: Some("access".into()),
+                    action: Some("admin".into()),
+                    resource: Some(format!("found in {found_at}; a decoy, left armed").chars().take(300).collect()),
+                    decision: "decoy".into(),
+                    approval: None,
+                    status: 200,
+                    args: None,
+                    ip: None,
+                    duration_ms: 0,
+                    client: None,
+                    user: None,
+                    connection: None,
+                    rule: None,
+                });
+                continue;
+            }
             if let Some(g) = self.store.revoke_leaked(s, &format!("found in {found_at}"))? {
                 tracing::warn!(grant = %g.id, name = %g.name, at = %found_at, "a leaked token was revoked");
                 self.alert_for("token_revoked", serde_json::json!({ "grant": g.id, "name": g.name, "found_at": found_at }), g.user.as_deref());

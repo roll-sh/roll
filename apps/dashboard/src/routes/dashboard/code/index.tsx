@@ -1,10 +1,10 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { CodeRepos } from "@/components/code/repos";
-import { codeApi } from "@/lib/code-api";
+import { codeShell } from "@/lib/code-shell";
 import { pageHead } from "@/lib/head";
 
 export const Route = createFileRoute("/dashboard/code/")({
   head: () => pageHead({ title: "Code" }),
-  loader: () => codeApi.prefetch("/v1/code", "/v1/code/repos"),
+  loader: () => codeShell.prefetch("/v1/code", "/v1/code/repos"),
   component: CodeRepos,
 });

@@ -626,12 +626,14 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
             // A decoy (docs/permissions.md, "Decoy tokens"): nobody should ever use it, so whoever
             // did found it where it was planted. It answers as an unknown token does (they learn
             // nothing), and its owner and the admins are told. Before the idle rule: a decoy is
-            // never used.
+            // never used. Recorded off the request (its writes block): the 401 goes out as soon as
+            // an unknown token's would, so its timing doesn't tell a decoy apart.
             crate::Standing::Decoy => {
                 let ip = client_ip(&req, &access.config);
                 let route = req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_string(), |m| m.as_str().to_string());
                 let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).map(|s| s.chars().filter(|c| !c.is_control()).take(120).collect::<String>());
-                access.decoy_tripped(&g, ip.map(|i| i.to_string()), &route, ua);
+                let a = access.clone();
+                tokio::task::spawn_blocking(move || a.decoy_tripped(&g, ip.map(|i| i.to_string()), &route, ua));
                 return invalid_token(&access);
             }
             crate::Standing::ClientNotAllowed => return invalid_token_because(&access, CLIENT_NOT_ALLOWED),

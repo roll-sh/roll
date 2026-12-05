@@ -3,19 +3,8 @@ import { ArrowLeft, Database, ExternalLink, GitMergeConflict, ListOrdered, Memor
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "@/components/link";
 import { useWorkspace } from "@/lib/workspace-store";
-import {
-  codeApi,
-  shortId,
-  type Blocker,
-  type Change,
-  type ChangeState,
-  type Compare,
-  type Lane,
-  type LandResult,
-  type Repo,
-  type Status,
-  type Verdict,
-} from "@/lib/code-api";
+import { codeApi, type Blocker, type Change, type ChangeState, type Compare, type Lane, type LandResult, type Repo, type Status, type Verdict } from "@/lib/code-api";
+import { shortId } from "@/lib/code-names";
 import { checkRows } from "@/lib/ci";
 import { canWrite, isAdmin, landSummary, landVerb } from "@/lib/queue";
 import { addDraft, draftFor, emptyPending, removeDraft, reviewHeadline, reviewPayload, updateDraft, type LineSelection } from "@/lib/review";

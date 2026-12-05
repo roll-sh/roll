@@ -116,7 +116,11 @@ def _insecure_from_env() -> bool:
 
 
 def _failure(e: urllib.error.HTTPError) -> SecretsError:
-    """An answer that wasn't a success as a ``SecretsError``: roll's message and code, or the status."""
+    """An answer that wasn't a success as a ``SecretsError``: roll's message and code, or the status.
+    A redirect is named by its status, nothing of its body."""
+    if e.code in _REDIRECTS:
+        e.close()
+        return SecretsError(f"roll secrets answered {e.code} {e.reason}: a redirect is never followed (the token would go with it), so set the API's URL to where it points", e.code, "redirect")
     try:
         err = json.loads(e.read(1 << 16) or b"{}")
     except ValueError:
@@ -167,8 +171,9 @@ def _origin(url: str) -> tuple:
 
 
 class _Redirects(urllib.request.HTTPRedirectHandler):
-    """Follows a redirect with ``Authorization`` only to the same origin, as fetch and Go's client
-    do: a token never goes to a host the server sent the client to."""
+    """Follows a redirect with ``Authorization`` only to the same origin, for calls to other
+    services (GitHub Actions' OIDC token, AWS's credentials and region): a token never goes to a
+    host the server sent the client to."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -177,7 +182,20 @@ class _Redirects(urllib.request.HTTPRedirectHandler):
         return new
 
 
-_opener = urllib.request.build_opener(_Redirects)
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Never follows a redirect, as the Go client's ``noRedirects``: a followed 307 or 308 sends the
+    body again wherever it points (a login's OIDC token, any host). The 3xx is raised as its
+    ``HTTPError``, which ``_failure`` names."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
+        return None
+
+
+# Every call to roll goes through ``_opener``; ``_outside`` is for other services only.
+_opener = urllib.request.build_opener(_NoRedirects)
+_outside = urllib.request.build_opener(_Redirects)
+
+_REDIRECTS = (301, 302, 303, 307, 308)
 
 
 @dataclass
@@ -994,7 +1012,7 @@ def oidc_token_from_env(api: str, getenv: Optional[Callable[[str], str]] = None)
     req = urllib.request.Request(url + ("&" if "?" in url else "?") + "audience=" + urllib.parse.quote(audience, safe=""))
     req.add_header("Authorization", "Bearer " + bearer)
     try:
-        with _opener.open(req, timeout=30) as res:
+        with _outside.open(req, timeout=30) as res:
             value = json.loads(res.read(64 << 10)).get("value")
     except (urllib.error.URLError, ValueError):
         value = None
@@ -1109,7 +1127,7 @@ def _container_url_ok(url: str) -> bool:
 
 def _fetch(req: urllib.request.Request, what: str, timeout: float) -> bytes:
     try:
-        with _opener.open(req, timeout=timeout) as res:
+        with _outside.open(req, timeout=timeout) as res:
             return res.read(64 << 10)
     except urllib.error.HTTPError as e:
         raise SecretsError(f"{what} answered {e.code}", 502, "aws") from None

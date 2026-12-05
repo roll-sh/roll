@@ -75,6 +75,10 @@ Java's `HttpClient` has no reason phrase); neither
 they nor `Values.toString()` hold a value, and a transit call's errors hold none of its
 plaintext, ciphertext or input. Strings given to transit are sent as UTF-8; `byte[]` as is.
 
+No request to roll follows a redirect: a 3xx is a `RollSecretsException` with the code `redirect`
+(set the API's URL to where it points). An `httpClient` that follows redirects is copied with
+`Redirect.NEVER`; yours is left as it is.
+
 `digest(env, path)` reads the digest; `digestSince(env, path, since, wait)` long-polls it
 (`…/digest?since=&wait=`, at most 25 s) and answers as soon as it moves. A server without long
 polls answers at once, and the watch then asks again every `WatchOptions.every` (5 s).

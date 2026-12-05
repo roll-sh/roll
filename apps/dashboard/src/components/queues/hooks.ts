@@ -2,6 +2,7 @@ import type { MarkState } from "@roll/brand";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage, OfflineError } from "@/lib/queues-api";
 import { useMarkActions, useMarkBusy } from "../mark-state";
+import { copyPlain } from "@/lib/clipboard";
 
 export const POLL_MS = 5000;
 
@@ -137,7 +138,7 @@ export function useLoadingMark(loading: boolean) {
 export function useCopy() {
   const [copied, setCopied] = useState<string | null>(null);
   const copy = useCallback((key: string, text: string) => {
-    navigator.clipboard?.writeText(text);
+    copyPlain(text).catch(() => {});
     setCopied(key);
     setTimeout(() => setCopied((c) => (c === key ? null : c)), 1200);
   }, []);

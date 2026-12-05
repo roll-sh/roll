@@ -1066,6 +1066,7 @@ origins (browser search), once they're on main.
 | GET | `/v1/search/clusters/{id}/usage?days=30` | loaded seconds, GiB-hours, requests, `request_cpu_seconds`, `inference_cpu_seconds`, stored GiB-months, provider tokens (`input_tokens`, `output_tokens`; not priced), cost (roll's AWS cost estimate), `month_usd` (this UTC month so far), and the same workload on Elastic Cloud Hosted, Elastic Cloud Serverless (`null` past its published examples), an Amazon OpenSearch Service domain and OpenSearch Serverless NextGen ("Metering and pricing") |
 | GET | `/v1/search/usage?days=30` | usage summed over the clusters the caller reaches (`total`: requests, request and inference CPU seconds, GiB-hours, GiB-months, stored bytes, `cost_usd`, `month_usd`) and each one's (`clusters`: the per-cluster usage above with `name`, `spend_cap_usd` and `spend_capped_at`) |
 | GET | `/v1/search/clusters/{id}/metrics?range=1h\|24h\|14d` | request metrics (architecture.md, "Observability"): `{range, step_s, from, to, points, totals}`; each point (`at`, the start of its step: a minute for `1h`, 15 minutes for `24h`, 2 hours for `14d`; only steps with requests) and `totals` hold `all`, `search`, `index` and `other`, each `{requests, rate, 2xx, 4xx, 5xx, rejected, p50_ms, p95_ms, p99_ms}` (`rate` per second; `rejected`: 429s; percentiles `null` when nothing ran). Includes what the cluster's node recorded since the last metering pass |
+| GET | `/v1/search/clusters/{id}/metrics/prometheus` | the same numbers as a Prometheus scrape target, in the OpenMetrics 1.0 text format (`application/openmetrics-text; version=1.0.0`; `search_control::openmetrics`, [guides/metrics-prometheus-datadog.md](guides/metrics-prometheus-datadog.md)): `roll_search_requests_total{kind,outcome}`, the `roll_search_request_duration_seconds{kind}` histogram (1 ms to 10 s, no `_sum` or `_count`), request and inference CPU seconds, awake seconds, and gauges for awake, in flight, documents, indices and stored bytes, each labelled `cluster` and `cluster_id`. Counters count since 00:00 UTC (`_created`) from the catalog only, so they never go down within a day on any node and lag by up to a metering pass; a scrape never wakes the cluster. A `read`, with no MCP tool (a scrape target; `search_cluster_metrics` answers the JSON) |
 | GET | `/v1/search/clusters/{id}/slowlog` | the search and indexing slow logs, newest first, at most 500: `{entries, max_entries}`, each entry Elasticsearch's JSON slow log line (`@timestamp`, `log.level`, `log.logger`, `elasticsearch.index.name`, `elasticsearch.shard.id`, `elasticsearch.slowlog.{message,took,took_millis,source,total_hits,stats,search_type,total_shards,id,routing}`) |
 | GET | `/v1/search/clusters/{id}/audit?from=&to=&event=&actor=&size=` | the cluster's security audit log (below), newest first: `{flavor, retention_days, entries: [{at_ms, event, actor?, entry}], more}`. `from` (inclusive) and `to` (exclusive) are Unix milliseconds; `event` takes names or categories, comma-separated (an Elasticsearch `event.action` such as `put_user` or `cluster.delete` too); `actor` takes who did it through roll, comma-separated (`usr_…`, `tok_…`, `operator`, `roll`), and leaves out entries roll can't attribute; `size` up to 1,000 (100). Never wakes the cluster. A read in roll's permissions, not a reveal: entries hold no secret |
 | POST | `/v1/search/clusters/{id}/keys` | a new API key of the cluster `{name, expires_in_s?, access?, indices?}`: `reveal` at the gate for a `read` key, `write` for an `append` key (it adds documents), `delete` for a `data` key (its role deletes indices), `admin` for an `admin` one; each refused (403) to a grant that can't also reveal (`access`: `admin`, the default, everything the cluster's own user may do; `data`: a link's role, every index's data plus the cluster's templates, pipelines and lifecycle policies, without security, or with `indices` given those indices' data only (and `monitor`): templates, pipelines and lifecycle policies are the whole cluster's, so a narrowed key gets none; either way `post_behavioral_analytics_event`, so an app records its clicks (`_application/analytics/{collection}/event/search_click`) with the key it searches with (a cluster privilege in Elasticsearch too: a narrowed key may post to any collection); `read`: `read` and `view_index_metadata` on the indices, no cluster privilege; `append`: `create_doc` and `auto_configure` on exactly the named indices, no cluster privilege, so a log drain adds to its data streams and reads nothing; `otel`: `create_doc` and `auto_configure` on OpenTelemetry's own data streams (`logs-*.otel-*`, `traces-*.otel-*`, `metrics-*.otel-*`) and nothing else, an OpenTelemetry Collector's key for the OTLP intake (`write` at the gate, as `append`; it takes no `indices`). `indices`: the index names or patterns it reaches, default every index (`["*"]`); not with `admin`; no remote (`alias:…`), hidden or system (`.…`) names; `append` takes names only. An OpenSearch-flavor cluster has no `append` or `otel`, its index action also overwrites, and its `read` role holds `cluster_composite_ops_ro`, which OpenSearch needs for `_msearch`, `_mget` and scrolls. roll secrets' and apps' search links ask for these through their `permission` (`read`, `append`; left out, `data`) and `names` options) → `{id, name, access, indices?, api_key, url, expires_at?}` (`access` and `indices`: what the key was made with): `api_key` is `base64(<key id>@<cluster>:<key>)` for `Authorization: ApiKey …`, in this answer only (roll secrets' managed links use it instead of sharing the password); on an OpenSearch-flavor cluster (whose clients sign in with a user) the key is an internal user of its own: `{id, name, access, username, password, url, expires_at?}` without `api_key`, `username` being `<user>@<cluster>`, refused once `expires_in_s` passes |
@@ -1942,6 +1943,9 @@ differential suite against a real Elasticsearch (`crates/search-server/tests/dif
 and the client matrix (`tests/search/clients/run.sh`) run when present. CI:
 `.github/workflows/search.yml`, triggered from `ci.yml` when search code changes.
 
+[test-coverage.md](test-coverage.md) maps search's flows to the tests that guard them: every
+`/v1/search` route, MCP tool, `roll search` command and dashboard flow, with the gaps.
+
 ## Status
 
 Measured on the tree merged with `main` (2026-11-12), on ai-server (a shared 18-core host):
@@ -1991,9 +1995,27 @@ on the watchdog's machine, are folded in):
 - single sign-on's next slices: OIDC (the browser flow, for Kibana and Dashboards) and SAML;
 - item 16 (cold start at size): the lazy-sections build rerun under one load before deciding;
 - the review's other gaps, in its order: dashboard component tests and a search coverage map
-  (10); a path from roll streams into search (11); region, uptime and a status page (12); a
+  (10; in review: component tests of the flows that hold credentials or destroy data, and
+  [test-coverage.md](test-coverage.md) with its gaps; left: a browser-level run of the search
+  pages against a real rolld, as `scripts/agents-e2e.mjs` does for the agents, and the map's
+  dashboard gaps, Restore to a moment first); a path from roll streams into search (11); region, uptime and a status page (12); a
   version policy, with Elasticsearch 9.6 out (13); a cluster's metrics, slow logs and audit to
-  the outside (14); the cluster page's sixteen tabs (15);
+  the outside (14; in review: a Prometheus scrape target per cluster, `GET …/metrics/prometheus`
+  in OpenMetrics text, read-only tokens per cluster, and
+  [guides/metrics-prometheus-datadog.md](guides/metrics-prometheus-datadog.md) for Prometheus,
+  Grafana and Datadog. Left, push over OTLP/HTTP to a collector the tenant names per cluster:
+  one sender with roll-access's audit sinks rather than a third copy (apps' `otlp` drains are the
+  second): move `sinks.rs`'s header rules and sealing (`collector_headers`, `headers_binding`),
+  `otlp_rejected`'s `partialSuccess` reading and `Retry-After` handling into one place both
+  call, and hand search-control rolld's `SinkTransport` (`PublicOnly`, no redirects, bounded
+  reads) as alerts get their sender; `…/exports` routes (admin: a URL a tenant chooses, headers
+  sealed and never answered, an MCP `no-tool.txt` line for the credential); a cursor per signal
+  in the catalog, claimed in a write on the cluster's owner and retried with alerts' threefold
+  backoff: metrics as OTLP sums per finished minute from the minute ring, slow log rows by
+  `at` and rowid, and the cluster's own audit objects by their keys' time range; tests against a
+  fake collector, a private address refused, headers never echoed); the cluster page's sixteen tabs (15: in review, #1949, grouped as
+  Overview, Data, Search, Logs and Operate, the cluster's use ordering them: a `logs-*` data
+  stream, a search application or a crawler connector);
 - the review LOWs left open: #1299's L-3 and L-8, #1354's H2, a pattern in
   `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, #1551's
   LOW-5 (a drop recorded in the index's metadata), #1632's mapping cache rebuilt on every state

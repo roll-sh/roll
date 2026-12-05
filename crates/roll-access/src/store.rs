@@ -2026,13 +2026,20 @@ impl Store {
     }
 
     /// A leaked secret: the grant it opens, revoked (every secret of it), with why. `None` when
-    /// it opens nothing live (already revoked, expired, never ours).
+    /// it opens nothing live (already revoked, expired, never ours), or it's a decoy's: a decoy
+    /// allows nothing, and being found is what it's for, so it stays armed.
     pub fn revoke_leaked(&self, secret: &str, why: &str) -> Result<Option<Grant>> {
         let h = hash(secret);
         let now = code_sql::now_ms();
         let why: String = why.chars().take(300).collect();
         let id = self.db.write(|c| {
-            let id: Option<String> = c.query_row("SELECT grant_id FROM grant_secrets WHERE hash = ? AND (expires_at IS NULL OR expires_at > ?)", params![h, now], |r| r.get(0)).optional()?;
+            let id: Option<String> = c
+                .query_row(
+                    "SELECT s.grant_id FROM grant_secrets s JOIN grants g ON g.id = s.grant_id WHERE s.hash = ? AND (s.expires_at IS NULL OR s.expires_at > ?) AND COALESCE(g.decoy, 0) = 0",
+                    params![h, now],
+                    |r| r.get(0),
+                )
+                .optional()?;
             // A machine client's secret: its grant, and so every token it got.
             let id = match id {
                 Some(id) => Some(id),

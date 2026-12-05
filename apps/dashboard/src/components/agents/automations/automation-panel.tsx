@@ -23,6 +23,7 @@ import { ConfigForm } from "./config-form";
 import { SheetHeader } from "./sheet";
 import { NumberField, PrimaryButton, QuietButton, Tile, triggerIcon, useAutomations, SizedSelect } from "./shared";
 import { Connecting } from "@/components/ui";
+import { copyPlain } from "@/lib/clipboard";
 
 /** Drafts by automation id (`new:<template>` for new ones), kept while the page is open. */
 const drafts = new Map<string, AutomationSpec>();
@@ -221,7 +222,7 @@ export function AutomationPanel({ view }: { view: AutomationsView & { open: stri
                     setAgentsView({ kind: "automations", list: view.list, open: saved.automation.id });
                   },
                 },
-                { label: "Copy link", icon: <Link2 />, onSelect: () => void navigator.clipboard?.writeText(`${window.location.origin}${window.location.pathname}${window.location.search}#agents/automations/${automation.id}`) },
+                { label: "Copy link", icon: <Link2 />, onSelect: () => void copyPlain(`${window.location.origin}${window.location.pathname}${window.location.search}#agents/automations/${automation.id}`).catch(() => {}) },
                 {
                   label: "Delete",
                   icon: <Trash2 />,
