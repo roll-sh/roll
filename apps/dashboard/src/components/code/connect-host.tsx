@@ -54,13 +54,21 @@ export function useConnections(owner: string) {
   return { connections: list, error, reload: useCallback(() => setN((x) => x + 1), []) };
 }
 
-function Labelled({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
+/** A field's label and hint, tied to its control by id (the hint as its description). */
+export function Labelled({ label, hint, children }: { label: string; hint?: ReactNode; children: (id: string, describedBy: string | undefined) => ReactNode }) {
+  const id = useId();
   return (
-    <label className="block">
-      <span className="mb-1 block text-[11px] font-medium text-subtle">{label}</span>
-      {children}
-      {hint && <span className="mt-1 block text-[11px] leading-snug text-pretty text-subtle">{hint}</span>}
-    </label>
+    <div>
+      <label htmlFor={id} className="mb-1 block text-[11px] font-medium text-subtle">
+        {label}
+      </label>
+      {children(id, hint ? `${id}-hint` : undefined)}
+      {hint && (
+        <p id={`${id}-hint`} className="mt-1 text-[11px] leading-snug text-pretty text-subtle">
+          {hint}
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -68,17 +76,21 @@ function Labelled({ label, hint, children }: { label: string; hint?: ReactNode; 
 function TokenField({ label, value, onChange, placeholder, hint }: { label: string; value: string; onChange: (v: string) => void; placeholder: string; hint?: ReactNode }) {
   return (
     <Labelled label={label} hint={hint}>
-      <input
-        type="password"
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={placeholder}
-        autoComplete="new-password"
-        spellCheck={false}
-        data-1p-ignore
-        data-lpignore="true"
-        className={field}
-      />
+      {(id, described) => (
+        <input
+          id={id}
+          aria-describedby={described}
+          type="password"
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={placeholder}
+          autoComplete="new-password"
+          spellCheck={false}
+          data-1p-ignore
+          data-lpignore="true"
+          className={field}
+        />
+      )}
     </Labelled>
   );
 }
@@ -164,12 +176,16 @@ export function HostCredentials({
     >
       {host.base && (
         <Labelled label={host.base.label} hint={host.base.hint}>
-          <input value={base} onChange={(e) => setBase(e.target.value)} placeholder={host.base.placeholder} inputMode="url" spellCheck={false} autoComplete="off" className={field} />
+          {(id, described) => (
+            <input id={id} aria-describedby={described} value={base} onChange={(e) => setBase(e.target.value)} placeholder={host.base?.placeholder} inputMode="url" spellCheck={false} autoComplete="off" className={field} />
+          )}
         </Labelled>
       )}
       {host.workspace && (
         <Labelled label="Workspace" hint="The workspace whose repositories roll lists: its id in bitbucket.org/<workspace>.">
-          <input value={workspace} onChange={(e) => setWorkspace(e.target.value)} placeholder="acme" spellCheck={false} autoComplete="off" className={field} />
+          {(id, described) => (
+            <input id={id} aria-describedby={described} value={workspace} onChange={(e) => setWorkspace(e.target.value)} placeholder="acme" spellCheck={false} autoComplete="off" className={field} />
+          )}
         </Labelled>
       )}
       {host.credentials.length > 1 && (
@@ -191,7 +207,7 @@ export function HostCredentials({
       <Guide kind={kind} scheme={scheme} base={base} workspace={workspace} />
       {cred.email && (
         <Labelled label="Atlassian account email">
-          <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" spellCheck={false} autoComplete="email" className={field} />
+          {(id) => <input id={id} type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" spellCheck={false} autoComplete="email" className={field} />}
         </Labelled>
       )}
       <TokenField label={cred.label} value={token} onChange={setToken} placeholder={cred.placeholder} hint="roll checks it with the host, then keeps it sealed. It's never shown again." />
@@ -404,14 +420,27 @@ export function GitRemoteForm({
       {fixedUrl === undefined && (
         <>
           <Labelled label="Remote URL" hint={problem ? <span className="text-danger">{problem}</span> : undefined}>
-            <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://git.example.com/acme/app.git" inputMode="url" spellCheck={false} autoComplete="off" aria-describedby={`${id}-what`} className={field} />
+            {(fieldId, described) => (
+              <input
+                id={fieldId}
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                placeholder="https://git.example.com/acme/app.git"
+                inputMode="url"
+                spellCheck={false}
+                autoComplete="off"
+                aria-describedby={[described, `${id}-what`].filter(Boolean).join(" ")}
+                aria-invalid={!!problem}
+                className={field}
+              />
+            )}
           </Labelled>
           <RemoteTerms id={`${id}-what`} />
         </>
       )}
       <div className="grid gap-3 sm:grid-cols-2">
         <Labelled label="Username (optional)">
-          <input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="git" spellCheck={false} autoComplete="off" className={field} />
+          {(id) => <input id={id} value={username} onChange={(e) => setUsername(e.target.value)} placeholder="git" spellCheck={false} autoComplete="off" className={field} />}
         </Labelled>
         <TokenField label="Token or password (optional)" value={token} onChange={setToken} placeholder="Only if it isn't public" />
       </div>

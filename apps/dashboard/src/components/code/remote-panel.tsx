@@ -11,7 +11,7 @@ import { codeApi, type HostConnection, type HostKind, type Remote, type Repo } f
 import { formatCount } from "@/lib/redis-api";
 import { connectionName, hears, HOSTS, hostOf, remoteHost } from "@/lib/hosts";
 import { ago } from "../ui";
-import { field, GitRemoteForm, HostCredentials, Problem, Submit, useConnections } from "./connect-host";
+import { field, GitRemoteForm, HostCredentials, Labelled, Problem, Submit, useConnections } from "./connect-host";
 import { HostIcon } from "./host-mark";
 import { MirrorDot, Sheet } from "./shared";
 
@@ -331,20 +331,20 @@ function ThroughConnection({
         onSend(made?.id ?? pick);
       }}
     >
-      <label className="block">
-        <span className="mb-1 block text-[11px] font-medium text-subtle">Through</span>
-        <select value={made?.id ?? pick} onChange={(e) => (setMade(null), setChosen(e.target.value))} className={field} disabled={!!made}>
-          {made && <option value={made.id}>{connectionName({ ...made, repos: [] })}</option>}
-          {same.map((c) => (
-            <option key={c.id} value={c.id}>
-              {connectionName(c)}
-              {c.id === r.connection ? " (the one it has)" : ""}
-            </option>
-          ))}
-          <option value={NEW}>A new connection…</option>
-        </select>
-        <span className="mt-1 block text-[11px] text-subtle">roll checks that the host shows the repository through it before anything changes.</span>
-      </label>
+      <Labelled label="Through" hint="roll checks that the host shows the repository through it before anything changes.">
+        {(id, described) => (
+          <select id={id} aria-describedby={described} value={made?.id ?? pick} onChange={(e) => (setMade(null), setChosen(e.target.value))} className={field} disabled={!!made}>
+            {made && <option value={made.id}>{connectionName({ ...made, repos: [] })}</option>}
+            {same.map((c) => (
+              <option key={c.id} value={c.id}>
+                {connectionName(c)}
+                {c.id === r.connection ? " (the one it has)" : ""}
+              </option>
+            ))}
+            <option value={NEW}>A new connection…</option>
+          </select>
+        )}
+      </Labelled>
       {error && <Problem>{error}</Problem>}
       <div className="flex items-center gap-2">
         {cancel}
