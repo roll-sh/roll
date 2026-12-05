@@ -372,13 +372,13 @@ impl Forge for Client {
     }
 
     async fn comment(&self, repo: &RepoPath, on: Thread, body: &str) -> Result<String> {
-        let note: Note = self.send(Method::POST, self.thread(repo, on, &["notes"])?, &json!({ "body": body })).await?;
+        let note: Note = self.send(Method::POST, self.thread(repo, on, &["notes"])?, &json!({ "body": crate::body::prepare(HostKind::GitLab, body) })).await?;
         Ok(note.id.to_string())
     }
 
     async fn edit_comment(&self, repo: &RepoPath, on: Thread, id: &str, body: &str) -> Result<()> {
         let id = number(id, "comment id")?.to_string();
-        self.call(Method::PUT, self.thread(repo, on, &["notes", &id])?, Some(&json!({ "body": body }))).await?;
+        self.call(Method::PUT, self.thread(repo, on, &["notes", &id])?, Some(&json!({ "body": crate::body::prepare(HostKind::GitLab, body) }))).await?;
         Ok(())
     }
 
@@ -403,7 +403,7 @@ impl Forge for Client {
             "source_branch": new.head,
             "target_branch": new.base,
             "title": title,
-            "description": new.body,
+            "description": crate::body::prepare(HostKind::GitLab, &new.body),
         });
         match self.send::<MergeRequest>(Method::POST, url.clone(), &body).await {
             Ok(mr) => Ok(mr.draft(None)),
@@ -440,12 +440,12 @@ impl Forge for Client {
             Side::New => position["new_line"] = at.line.into(),
             Side::Old => position["old_line"] = at.line.into(),
         }
-        let d: Discussion = self.send(Method::POST, self.thread(repo, Thread::Change(number), &["discussions"])?, &json!({ "body": body, "position": position })).await?;
+        let d: Discussion = self.send(Method::POST, self.thread(repo, Thread::Change(number), &["discussions"])?, &json!({ "body": crate::body::prepare(HostKind::GitLab, body), "position": position })).await?;
         Ok(d.id)
     }
 
     async fn reply(&self, repo: &RepoPath, number: u64, thread: &str, body: &str) -> Result<String> {
-        let note: Note = self.send(Method::POST, self.thread(repo, Thread::Change(number), &["discussions", discussion(thread)?, "notes"])?, &json!({ "body": body })).await?;
+        let note: Note = self.send(Method::POST, self.thread(repo, Thread::Change(number), &["discussions", discussion(thread)?, "notes"])?, &json!({ "body": crate::body::prepare(HostKind::GitLab, body) })).await?;
         Ok(note.id.to_string())
     }
 
@@ -456,8 +456,8 @@ impl Forge for Client {
         Ok(())
     }
 
-    /// GitLab's verdict is an approval, of `head` only; it has no request for changes over REST.
-    /// Taking back one that isn't there is fine.
+    /// GitLab's verdict is an approval, of `head` only. It has no request for changes over REST, so
+    /// that takes the approval back. Taking back one that isn't there is fine.
     async fn set_verdict(&self, repo: &RepoPath, number: u64, head: &str, verdict: Verdict, _body: &str) -> Result<bool> {
         match verdict {
             Verdict::Approve => {
@@ -468,7 +468,12 @@ impl Forge for Client {
                 Ok(_) | Err(ForgeError::NotFound) => Ok(false),
                 Err(e) => Err(e),
             },
-            Verdict::RequestChanges => Err(ForgeError::Unsupported { what: "requesting changes", host: HostKind::GitLab }),
+            // No request for changes over REST: the approval is taken back, and the caller's text
+            // says it.
+            Verdict::RequestChanges => match self.call(Method::POST, self.thread(repo, Thread::Change(number), &["unapprove"])?, None).await {
+                Ok(_) | Err(ForgeError::NotFound) => Ok(false),
+                Err(e) => Err(e),
+            },
         }
     }
 

@@ -122,6 +122,10 @@ pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>> {
                 at: c.inline.as_ref().and_then(|i| i.at()),
                 // A reply names the comment it answers; the caller finds that one's thread.
                 thread: c.parent.as_ref().map(|p| p.id.to_string()),
+                // roll subscribes to new comments only.
+                edited: false,
+                // The author is the account's uuid already.
+                author_id: None,
             }))
         }
         "pullrequest:comment_resolved" | "pullrequest:comment_reopened" => {
@@ -143,10 +147,12 @@ pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>> {
                 change: pr.id,
                 id: format!("verdict:{who}"),
                 author: Some(who),
+                author_id: None,
                 verdict,
                 body: String::new(),
                 outside: true,
-                head: None,
+                // A 12-character hash: the caller compares it with the change's head.
+                head: Some(pr.source.hash().to_string()).filter(|h| !h.is_empty()),
                 url: pr.links.html(),
             }))
         }

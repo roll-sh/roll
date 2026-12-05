@@ -418,11 +418,13 @@ impl MergeRequestHook {
             "unapproval" | "unapproved" => crate::forge::Verdict::Comment,
             _ => return None,
         };
-        let who = self.user.as_ref()?.username.clone().filter(|u| !u.is_empty())?;
+        let user = self.user.as_ref()?;
+        let who = user.username.clone().filter(|u| !u.is_empty())?;
         Some(crate::event::ReviewDraft {
             change: a.iid,
             id: format!("approval:{who}"),
             author: Some(who),
+            author_id: user.id.map(|id| id.to_string()),
             verdict,
             body: String::new(),
             // An approval says nothing of the approver's role: the caller asks.
@@ -538,6 +540,13 @@ pub(crate) struct NoteAttributes {
     pub author_id: Option<u64>,
     #[serde(default)]
     pub system: bool,
+    /// `create` or `update` (GitLab 16 and later).
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
 }
 
 /// Where a diff note is: a line of the new file, of the old one, or (an unchanged line) both.
@@ -592,6 +601,9 @@ impl NoteHook {
         };
         // Every note is in a discussion; only a diff note's or a reply's is a thread roll keeps.
         let thread = a.discussion_id.clone().filter(|d| !d.is_empty());
+        // Older GitLab sends no `action`: an update is a note changed after it was made.
+        let edited = a.action.as_deref() == Some("update") || (a.action.is_none() && a.updated_at.is_some() && a.updated_at != a.created_at);
+        let author_id = a.author_id.map(|id| id.to_string());
         Ok(CommentDraft {
             id: a.id.to_string(),
             on,
@@ -602,6 +614,8 @@ impl NoteHook {
             url: self.object_attributes.url,
             at,
             thread,
+            edited,
+            author_id,
         })
     }
 }

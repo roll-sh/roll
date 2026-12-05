@@ -383,7 +383,7 @@ impl Forge for Client {
         let Thread::Change(n) = on else {
             return Err(ForgeError::Unsupported { what: "issues", host: HostKind::Bitbucket });
         };
-        let made: Comment = self.send(Method::POST, self.repo_url(repo, &["pullrequests", &n.to_string(), "comments"])?, &json!({ "content": { "raw": body } })).await?;
+        let made: Comment = self.send(Method::POST, self.repo_url(repo, &["pullrequests", &n.to_string(), "comments"])?, &json!({ "content": { "raw": crate::body::prepare(HostKind::Bitbucket, body) } })).await?;
         Ok(made.id.to_string())
     }
 
@@ -392,7 +392,7 @@ impl Forge for Client {
             return Err(ForgeError::Unsupported { what: "issues", host: HostKind::Bitbucket });
         };
         let url = self.repo_url(repo, &["pullrequests", &n.to_string(), "comments", id])?;
-        self.call(Method::PUT, url, Some(&json!({ "content": { "raw": body } }))).await?;
+        self.call(Method::PUT, url, Some(&json!({ "content": { "raw": crate::body::prepare(HostKind::Bitbucket, body) } }))).await?;
         Ok(())
     }
 
@@ -403,13 +403,13 @@ impl Forge for Client {
             Side::New => json!({ "path": at.path, "to": at.line }),
             Side::Old => json!({ "path": at.path, "from": at.line }),
         };
-        let made: Comment = self.send(Method::POST, self.repo_url(repo, &["pullrequests", &number.to_string(), "comments"])?, &json!({ "content": { "raw": body }, "inline": line })).await?;
+        let made: Comment = self.send(Method::POST, self.repo_url(repo, &["pullrequests", &number.to_string(), "comments"])?, &json!({ "content": { "raw": crate::body::prepare(HostKind::Bitbucket, body) }, "inline": line })).await?;
         Ok(made.id.to_string())
     }
 
     async fn reply(&self, repo: &RepoPath, number: u64, thread: &str, body: &str) -> Result<String> {
         let parent: u64 = thread.parse().map_err(|_| ForgeError::Invalid(format!("{thread:?} isn't a Bitbucket comment id")))?;
-        let made: Comment = self.send(Method::POST, self.repo_url(repo, &["pullrequests", &number.to_string(), "comments"])?, &json!({ "content": { "raw": body }, "parent": { "id": parent } })).await?;
+        let made: Comment = self.send(Method::POST, self.repo_url(repo, &["pullrequests", &number.to_string(), "comments"])?, &json!({ "content": { "raw": crate::body::prepare(HostKind::Bitbucket, body) }, "parent": { "id": parent } })).await?;
         Ok(made.id.to_string())
     }
 
@@ -474,7 +474,7 @@ impl Forge for Client {
         }
         let body = json!({
             "title": new.title,
-            "description": new.body,
+            "description": crate::body::prepare(HostKind::Bitbucket, &new.body),
             "source": { "branch": { "name": new.head } },
             "destination": { "branch": { "name": new.base } },
             "draft": new.draft,

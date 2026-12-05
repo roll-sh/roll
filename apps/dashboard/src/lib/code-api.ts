@@ -163,6 +163,8 @@ export interface HostConnection {
   created_at: number;
   /** Who the token acts as on the host, as its records name them; null until the host says. */
   account: string | null;
+  /** Why the host can't say who the token is, when it can't: its comments and approvals aren't read. */
+  account_note: string | null;
   /** `owner/name` of the repos connected through it. */
   repos: string[];
 }

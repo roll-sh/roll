@@ -43,6 +43,8 @@ const connection = (over: Partial<HostConnection> = {}): HostConnection => ({
   label: null,
   created_by: "acme",
   created_at: T0,
+  account: null,
+  account_note: null,
   repos: [],
   ...over,
 });

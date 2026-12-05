@@ -84,6 +84,12 @@ pub struct CommentDraft {
     /// discussion, Azure's thread, the first comment's on Bitbucket): `None` when it starts one,
     /// or isn't in one.
     pub thread: Option<String>,
+    /// The delivery is an edit of the comment, not its making: never a command (the host may name
+    /// the comment's first author, not whoever edited it).
+    pub edited: bool,
+    /// The host's stable id for the author (GitLab's and Gitea's numeric user id), where it says:
+    /// what roll keys its answers about them by, since a username can change hands.
+    pub author_id: Option<String>,
 }
 
 /// A verdict on a merge request, as the host records it.
@@ -95,6 +101,8 @@ pub struct ReviewDraft {
     /// replaces it.
     pub id: String,
     pub author: Option<String>,
+    /// As [`CommentDraft::author_id`].
+    pub author_id: Option<String>,
     pub verdict: crate::forge::Verdict,
     pub body: String,
     /// The author can't push to the repo, or the host didn't say (it never decides then).

@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS host_connections (
     workspace TEXT,
     token TEXT NOT NULL,
     account TEXT,
+    account_note TEXT,
     label TEXT,
     created_by TEXT,
     created_at INTEGER NOT NULL
@@ -580,6 +581,8 @@ impl Code {
                 connections::set_repo_login(self, &r.id, l)?;
             }
         }
+        // Another connection may be another account, with other rights: ask the host again.
+        trust::forget(self, &r.id);
         update_remote(self, &r.id, |m| {
             m.connection = connection.clone();
             m.connected = true;

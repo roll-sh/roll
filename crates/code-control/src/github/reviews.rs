@@ -267,11 +267,20 @@ fn pr_and_commit(code: &Code, c: &Change) -> Result<Option<(RepoRow, Link, u64, 
     Ok(Some((r, l, pr, commit.hex())))
 }
 
-/// What roll posts for someone's review or comment on a host: theirs, signed.
+/// What roll posts for someone's review or comment on a host: theirs, signed. Only a person's
+/// own words keep their mentions: a model's or an app's (roll's reviewer, an agent) ping nobody,
+/// and nor does the signature (a roll name may be someone else's on the host).
 pub(crate) fn signed(author: &Reviewer, body: &str) -> String {
     let who = match author.kind {
         ReviewerKind::Roll => "roll's reviewer".to_string(),
-        _ => author.display(),
+        _ => code_forge::body::quiet(&author.display()),
+    };
+    let quieted;
+    let body = if author.kind == ReviewerKind::User {
+        body
+    } else {
+        quieted = code_forge::body::quiet(body);
+        &quieted
     };
     if body.trim().is_empty() { format!("_{who}, in roll_") } else { format!("{body}\n\n_{who}, in roll_") }
 }

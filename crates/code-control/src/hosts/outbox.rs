@@ -39,6 +39,9 @@ pub(crate) enum Job {
     Status { change: String, name: String },
     /// A review made in roll on a merge request's change ([`super::reviews::post_review`]).
     Review { review: String },
+    /// roll's own verdict on a merge request's change, after a review of it changed in roll
+    /// ([`super::reviews::sync_verdict`]: an approval dismissed is taken back on the host).
+    Verdict { change: String },
     /// Comments and the resolution of a thread on a merge request's change.
     Thread { thread: String },
     /// A merge request's preview: its comment, kept edited, and its commit statuses.
@@ -64,6 +67,7 @@ impl Job {
             Job::Answer { .. } => "answer",
             Job::Preview { .. } => "preview",
             Job::Review { .. } => "review",
+            Job::Verdict { .. } => "verdict",
             Job::Thread { .. } => "thread",
             Job::PushScan { .. } => "push_scan",
         }
@@ -114,6 +118,8 @@ pub(crate) fn queue(c: &Conn<'_>, r: &RepoRow, kind: &str, data: &Value) -> code
             (Some(id), Some(change)) if data["source"] == "roll" && data["dismissed"] != true && from_host(c, &change)? && !done(c, &format!("host-review:{id}"))? => {
                 Some(Job::Review { review: id })
             }
+            // A roll review that changed after it was posted (dismissed): roll's verdict follows.
+            (Some(_), Some(change)) if data["source"] == "roll" && from_host(c, &change)? => Some(Job::Verdict { change }),
             _ => None,
         },
         "thread" => match (s(&data["id"]), s(&data["change"])) {
@@ -152,33 +158,16 @@ pub(crate) async fn queue_push_scan(code: &Code, r: &RepoRow, p: &code_forge::Pu
 /// roll's answer to a command, sent to the host's merge request from the queue (so a host that's
 /// down delays it, and the command never runs twice for it).
 pub(crate) fn queue_answer(code: &Code, repo_id: &str, number: u64, body: &str) -> crate::Result<()> {
-    let job = Job::Answer { number, body: body.to_string() };
+    // An answer can quote a model's words or a preview's: it pings nobody.
+    let job = Job::Answer { number, body: code_forge::body::quiet(body) };
     code.db.write(|c| queue_job(c, repo_id, &job))?;
     code.kick_deliveries();
     Ok(())
 }
 
-/// The mark that says roll wrote `body` on repo `repo_id`'s host: set before it's sent, so the
-/// comment is known as roll's when the host's webhook brings it back, however fast.
-fn said_key(repo_id: &str, body: &str) -> String {
-    let text = body.replace("\r\n", "\n");
-    let digest = text.trim().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ x as u64).wrapping_mul(0x0100_0000_01b3));
-    format!("host-said:{repo_id}:{digest:016x}")
-}
-
-/// Whether a comment on repo `repo_id`'s host is one roll wrote there.
-pub(crate) fn said_by_roll(code: &Code, repo_id: &str, body: &str) -> crate::Result<bool> {
-    Ok(crate::github::mark(code, &said_key(repo_id, body))?.is_some())
-}
-
-/// roll is about to write `body` on the repo's host ([`said_by_roll`]).
-pub(crate) fn will_say(code: &Code, repo_id: &str, body: &str) -> Result<(), Failure> {
-    crate::github::set_mark(code, &said_key(repo_id, body), "1").map_err(|e| Failure::transient(e.to_string()))
-}
-
-/// Comment on the host as roll: marked first ([`said_by_roll`]).
-pub(crate) async fn say(code: &Code, side: &HostSide, repo_id: &str, on: Thread, body: &str) -> Result<String, Failure> {
-    will_say(code, repo_id, body)?;
+/// Comment on the host as roll. The host's client escapes what would act there and marks it as
+/// roll's (`code_forge::body`), so it's never read back as a person's.
+pub(crate) async fn say(side: &HostSide, on: Thread, body: &str) -> Result<String, Failure> {
     Ok(side.forge.comment(&side.remote.repo_path(), on, body).await?)
 }
 
@@ -244,7 +233,7 @@ pub(crate) async fn send(code: &Code, d: &DeliveryRow) -> Result<(), Failure> {
             let finished = w.state == WorkState::Done;
             let body = if finished { "Done in roll." } else { "Closed in roll." };
             let path = side.remote.repo_path();
-            say(code, &side, &r.id, Thread::Issue(number), body).await?;
+            say(&side, Thread::Issue(number), body).await?;
             side.forge.set_issue_state(&path, number, if finished { DraftState::Completed } else { DraftState::NotPlanned }).await?;
             crate::github::set_mark(code, &key, "done").map_err(wrap)
         }
@@ -274,8 +263,12 @@ pub(crate) async fn send(code: &Code, d: &DeliveryRow) -> Result<(), Failure> {
         }
         Job::Review { review } => super::reviews::post_review(code, &side, &r, &review).await,
         Job::Thread { thread } => super::reviews::post_thread(code, &side, &r, &thread).await,
+        Job::Verdict { change } => match code.db.change(&change).map_err(|e| wrap(e.into()))? {
+            Some(_) => super::reviews::sync_verdict(code, &side, &r, &change).await.map(|_| ()),
+            None => Ok(()),
+        },
         Job::Answer { number, body } => {
-            say(code, &side, &r.id, Thread::Change(number), &body).await?;
+            say(&side, Thread::Change(number), &body).await?;
             Ok(())
         }
         Job::PushScan { r#ref, before, after, pusher } => {
@@ -329,7 +322,7 @@ async fn change_landed(code: &Code, side: &HostSide, r: &RepoRow, c: &Change) ->
             n = c.number,
             web = code.web_url(r),
         );
-        say(code, side, &r.id, Thread::Change(number), &body).await?;
+        say(side, Thread::Change(number), &body).await?;
         side.forge.close_change(&path, number).await?;
     }
     crate::github::set_mark(code, &key, "done").map_err(wrap)
@@ -346,7 +339,8 @@ async fn preview(code: &Code, side: &HostSide, r: &RepoRow, c: &Change) -> Resul
     // Bitbucket shows HTML as text: no hidden marker, and folded parts unfolded.
     let bitbucket = side.remote.kind == code_forge::HostKind::Bitbucket;
     let marker = if bitbucket { String::new() } else { format!("<!-- roll-preview:{} -->", c.id) };
-    let mut body = notify::preview_comment_on_host(code, c, &marker).map_err(wrap)?;
+    // Its pages' text and errors are the change's code's: they ping nobody.
+    let mut body = code_forge::body::quiet(&notify::preview_comment_on_host(code, c, &marker).map_err(wrap)?);
     if bitbucket {
         body = body.replace("<details><summary>", "**").replace("</summary>", "**").replace("</details>", "");
     }
@@ -365,14 +359,14 @@ async fn preview(code: &Code, side: &HostSide, r: &RepoRow, c: &Change) -> Resul
             Ok(()) => set_mark(code, &comment_key, &format!("{id}:{digest}")).map_err(wrap)?,
             // Someone deleted it on the host: a new one while there's still a preview.
             Err(ForgeError::NotFound) if c.preview.is_some() && rules.comment => {
-                let made = say(code, side, &r.id, on, &body).await?;
+                let made = say(side, on, &body).await?;
                 set_mark(code, &comment_key, &format!("{made}:{digest}")).map_err(wrap)?;
             }
             Err(ForgeError::NotFound) => {}
             Err(e) => return Err(e.into()),
         },
         (None, Some(_)) if rules.comment => {
-            let made = say(code, side, &r.id, on, &body).await?;
+            let made = say(side, on, &body).await?;
             set_mark(code, &comment_key, &format!("{made}:{digest}")).map_err(wrap)?;
         }
         _ => {}

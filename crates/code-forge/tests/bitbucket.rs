@@ -306,7 +306,7 @@ async fn pull_requests_are_opened_once_declined_and_commented_on() {
     assert_eq!(seen[0].q("q"), [r#"source.branch.name="fix" AND destination.branch.name="main""#]);
     assert_eq!(seen[1].method, "POST");
     assert_eq!(seen[1].body, json!({
-        "title": "Fix", "description": "Why", "draft": true,
+        "title": "Fix", "description": code_forge::body::prepare(code_forge::HostKind::Bitbucket, "Why"), "draft": true,
         "source": { "branch": { "name": "fix" } }, "destination": { "branch": { "name": "main" } }
     }));
     // Again, after it's there: the same one, nothing opened.
@@ -329,7 +329,7 @@ async fn pull_requests_are_opened_once_declined_and_commented_on() {
     assert_eq!(c.comment(&repo(), Thread::Change(9), "hi").await.unwrap(), "17");
     c.edit_comment(&repo(), Thread::Change(9), "17", "bye").await.unwrap();
     let seen = m.take();
-    assert_eq!((seen[0].body.clone(), seen[1].method.as_str(), seen[1].body.clone()), (json!({ "content": { "raw": "hi" } }), "PUT", json!({ "content": { "raw": "bye" } })));
+    assert_eq!((seen[0].body.clone(), seen[1].method.as_str(), seen[1].body.clone()), (json!({ "content": { "raw": code_forge::body::prepare(code_forge::HostKind::Bitbucket, "hi") } }), "PUT", json!({ "content": { "raw": code_forge::body::prepare(code_forge::HostKind::Bitbucket, "bye") } })));
 
     // roll's review: an inline comment on the new or old side, a reply to it, resolving it, and
     // the verdict (an approval takes back a request for changes first).
@@ -342,8 +342,8 @@ async fn pull_requests_are_opened_once_declined_and_commented_on() {
     m.on("POST", "/repositories/acme/widgets/pullrequests/9/approve", 200, json!({}));
     assert!(!c.set_verdict(&repo(), 9, FULL, Verdict::Approve, "ok").await.unwrap());
     let seen = m.take();
-    assert_eq!(seen[0].body, json!({ "content": { "raw": "gone?" }, "inline": { "path": "src/app.rs", "from": 4 } }));
-    assert_eq!(seen[1].body, json!({ "content": { "raw": "yes" }, "parent": { "id": 21 } }));
+    assert_eq!(seen[0].body, json!({ "content": { "raw": code_forge::body::prepare(code_forge::HostKind::Bitbucket, "gone?") }, "inline": { "path": "src/app.rs", "from": 4 } }));
+    assert_eq!(seen[1].body, json!({ "content": { "raw": code_forge::body::prepare(code_forge::HostKind::Bitbucket, "yes") }, "parent": { "id": 21 } }));
     assert_eq!((seen[2].method.as_str(), seen[2].path.as_str()), ("POST", "/2.0/repositories/acme/widgets/pullrequests/9/comments/21/resolve"));
     let verdict: Vec<(String, String)> = seen[3..].iter().map(|s| (s.method.clone(), s.path.rsplit('/').next().unwrap().to_string())).collect();
     assert_eq!(verdict, [("DELETE".to_string(), "request-changes".to_string()), ("POST".into(), "approve".into())]);

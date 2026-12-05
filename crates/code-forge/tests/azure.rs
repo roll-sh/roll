@@ -300,11 +300,11 @@ async fn pull_requests_open_close_and_take_comments() {
     let id = c.comment(&path(), Thread::Change(31), "roll: checks passed").await.unwrap();
     assert_eq!(id, "12.1");
     let b = &m.seen("POST", threads)[0].body;
-    assert_eq!(b["comments"][0]["content"], "roll: checks passed");
+    assert_eq!(b["comments"][0]["content"], code_forge::body::prepare(code_forge::HostKind::Azure, "roll: checks passed").as_str());
     assert_eq!(b["comments"][0]["parentCommentId"], 0);
     m.json(&format!("PATCH {threads}/12/comments/1"), 200, json!({ "id": 1 }));
     c.edit_comment(&path(), Thread::Change(31), &id, "roll: checks failed").await.unwrap();
-    assert_eq!(m.seen("PATCH", &format!("{threads}/12/comments/1"))[0].body, json!({ "content": "roll: checks failed" }));
+    assert_eq!(m.seen("PATCH", &format!("{threads}/12/comments/1"))[0].body, json!({ "content": code_forge::body::prepare(code_forge::HostKind::Azure, "roll: checks failed") }));
     assert!(matches!(c.comment(&path(), Thread::Issue(4), "x").await, Err(ForgeError::Unsupported { .. })));
 
     // roll's review: an active thread on the file's lines, a reply in it, resolved as fixed, and

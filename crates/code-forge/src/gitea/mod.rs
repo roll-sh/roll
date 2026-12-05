@@ -108,7 +108,7 @@ impl Client {
     /// A review that only comments, holding one comment on `line` of `path`: its id.
     #[allow(clippy::too_many_arguments)]
     async fn line_review(&self, repo: &RepoPath, number: u64, head: &str, side: Side, line: u64, path: &str, body: &str) -> Result<u64> {
-        let mut comment = json!({ "path": path, "body": body });
+        let mut comment = json!({ "path": path, "body": crate::body::prepare(HostKind::Gitea, body) });
         comment[if side == Side::Old { "old_position" } else { "new_position" }] = line.into();
         let url = self.repo_url(repo, &["pulls", &number.to_string(), "reviews"], &[])?;
         let made: api::Review = self.send(Method::POST, url, Some(&json!({ "event": "COMMENT", "body": "", "commit_id": head, "comments": [comment] }))).await?.json()?;
@@ -308,13 +308,13 @@ impl Forge for Client {
     /// Pull requests are issues here too: one comments API for both.
     async fn comment(&self, repo: &RepoPath, on: Thread, body: &str) -> Result<String> {
         let (Thread::Issue(n) | Thread::Change(n)) = on;
-        let c: Comment = self.send(Method::POST, self.repo_url(repo, &["issues", &n.to_string(), "comments"], &[])?, Some(&json!({"body": body}))).await?.json()?;
+        let c: Comment = self.send(Method::POST, self.repo_url(repo, &["issues", &n.to_string(), "comments"], &[])?, Some(&json!({"body": crate::body::prepare(HostKind::Gitea, body)}))).await?.json()?;
         Ok(c.id.to_string())
     }
 
     async fn edit_comment(&self, repo: &RepoPath, _on: Thread, id: &str, body: &str) -> Result<()> {
         let id = number(id)?;
-        self.send(Method::PATCH, self.repo_url(repo, &["issues", "comments", &id.to_string()], &[])?, Some(&json!({"body": body}))).await?;
+        self.send(Method::PATCH, self.repo_url(repo, &["issues", "comments", &id.to_string()], &[])?, Some(&json!({"body": crate::body::prepare(HostKind::Gitea, body)}))).await?;
         Ok(())
     }
 
@@ -337,17 +337,59 @@ impl Forge for Client {
         Ok(review.to_string())
     }
 
-    /// The host's review: approved, changes requested, or nothing (a review that only comments
-    /// leaves the verdict as it was; the host has no taking one back but a writer's dismissal).
+    /// The host's review: approved or changes requested (the newest counts). Neither any more:
+    /// the account's own deciding reviews are dismissed (the host has no other taking back; it
+    /// needs the token to administer the repository, as the hook does).
     async fn set_verdict(&self, repo: &RepoPath, number: u64, head: &str, verdict: Verdict, body: &str) -> Result<bool> {
         let event = match verdict {
             Verdict::Approve => "APPROVED",
             Verdict::RequestChanges => "REQUEST_CHANGES",
-            Verdict::Comment => return Ok(false),
+            Verdict::Comment => {
+                let me = self.me().await?.id;
+                let n = number.to_string();
+                let reviews: Vec<api::Review> = self.get(self.repo_url(repo, &["pulls", &n, "reviews"], &[])?).await?;
+                for rv in reviews.iter().filter(|rv| rv.user.as_ref().is_some_and(|u| u.id == me) && !rv.dismissed && matches!(rv.state.as_str(), "APPROVED" | "REQUEST_CHANGES")) {
+                    let url = self.repo_url(repo, &["pulls", &n, "reviews", &rv.id.to_string(), "dismissals"], &[])?;
+                    self.send(Method::POST, url, Some(&json!({ "message": "taken back in roll" }))).await?;
+                }
+                return Ok(false);
+            }
         };
         let url = self.repo_url(repo, &["pulls", &number.to_string(), "reviews"], &[])?;
-        self.send(Method::POST, url, Some(&json!({ "event": event, "body": body, "commit_id": head }))).await?;
+        self.send(Method::POST, url, Some(&json!({ "event": event, "body": crate::body::prepare(HostKind::Gitea, body), "commit_id": head }))).await?;
         Ok(true)
+    }
+
+    /// The newest deciding review of each person, from the pull request's reviews (dismissed ones
+    /// decide nothing); the host sends no webhook for a dismissal.
+    async fn reviews(&self, repo: &RepoPath, number: u64) -> Result<Vec<crate::event::ReviewDraft>> {
+        let n = number.to_string();
+        let all: Vec<api::Review> = self.get(self.repo_url(repo, &["pulls", &n, "reviews"], &page_query(1, crate::MAX_PAGE))?).await?;
+        let mut out: Vec<crate::event::ReviewDraft> = Vec::new();
+        for rv in all.into_iter().take(crate::MAX_PAGE) {
+            let verdict = match rv.state.as_str() {
+                "APPROVED" if !rv.dismissed => Verdict::Approve,
+                "REQUEST_CHANGES" if !rv.dismissed => Verdict::RequestChanges,
+                "APPROVED" | "REQUEST_CHANGES" => Verdict::Comment,
+                _ => continue,
+            };
+            let Some(user) = rv.user.filter(|u| !u.login.is_empty()) else { continue };
+            let draft = crate::event::ReviewDraft {
+                change: number,
+                id: format!("verdict:{}", user.login),
+                author: Some(user.login.clone()),
+                author_id: (user.id > 0).then(|| user.id.to_string()),
+                verdict,
+                body: rv.body,
+                outside: true,
+                head: rv.commit_id.filter(|s| !s.is_empty()),
+                url: None,
+            };
+            // Oldest first: a person's later review replaces their earlier one.
+            out.retain(|d| d.author != draft.author);
+            out.push(draft);
+        }
+        Ok(out)
     }
 
     async fn set_issue_state(&self, repo: &RepoPath, number: u64, state: DraftState) -> Result<()> {
@@ -372,7 +414,7 @@ impl Forge for Client {
     /// Drafts are a title prefix on these hosts. Asking twice returns the one already open.
     async fn open_change(&self, repo: &RepoPath, new: &NewChange) -> Result<ChangeDraft> {
         let title = if new.draft && !api::wip_title(&new.title) { format!("WIP: {}", new.title) } else { new.title.clone() };
-        let body = json!({"title": title, "body": new.body, "head": new.head, "base": new.base});
+        let body = json!({"title": title, "body": crate::body::prepare(HostKind::Gitea, &new.body), "head": new.head, "base": new.base});
         match self.send(Method::POST, self.repo_url(repo, &["pulls"], &[])?, Some(&body)).await {
             Ok(answer) => Ok(answer.json::<PullRequest>()?.draft()),
             // "pull request already exists for these targets"

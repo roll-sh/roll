@@ -35,8 +35,13 @@ pub(crate) async fn pr_comment(code: &Code, hub: &Hub, r: &RepoRow, link: &Link,
     }
     let by = super::reviews::reviewer_of(Some(user));
     let body = e.comment.body.as_deref().unwrap_or("");
+    // roll's (another deployment's too) answers carry its mark: never commands.
+    if code_forge::body::said_by_roll(body) {
+        return Ok(());
+    }
     let asked = commands::conversation(code, r, crate::chatops::github::SOURCE, e.issue.number, &by, body, can_write(hub, link, &user.login)).await?;
     if let Some(reply) = asked {
+        let reply = code_forge::body::prepare(code_forge::HostKind::GitHub, &code_forge::body::quiet(&reply));
         hub.client.create_comment(link.installation_id, &link.owner, &link.repo, e.issue.number, &reply).await.map_err(|e| crate::Error::Internal(e.into()))?;
     }
     Ok(())

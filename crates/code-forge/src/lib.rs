@@ -26,6 +26,7 @@
 
 pub mod azure;
 pub mod bitbucket;
+pub mod body;
 pub mod connect;
 pub mod draft;
 pub mod error;

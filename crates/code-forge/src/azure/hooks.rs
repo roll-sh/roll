@@ -144,6 +144,7 @@ pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>> {
                 change: pr.pull_request_id,
                 id: format!("vote:{}", who.to_lowercase()),
                 author: Some(who),
+                author_id: None,
                 verdict,
                 body: String::new(),
                 // Azure can't say who may push: a vote never decides in roll.
@@ -326,12 +327,16 @@ struct HookComment {
     comment_type: Option<String>,
     #[serde(default)]
     is_deleted: bool,
+    #[serde(default)]
+    published_date: Option<String>,
+    #[serde(default)]
+    last_content_updated_date: Option<String>,
     #[serde(rename = "_links", default)]
     links: Value,
 }
 
 fn comment(c: CommentResource) -> Result<Event> {
-    let HookComment { id, content, author, comment_type, is_deleted, links } = c.comment;
+    let HookComment { id, content, author, comment_type, is_deleted, links, published_date: published, last_content_updated_date: content_updated } = c.comment;
     if is_deleted || comment_type.as_deref() == Some("system") {
         return Ok(Event::Ignored("a deleted or system pull request comment".into()));
     }
@@ -359,6 +364,9 @@ fn comment(c: CommentResource) -> Result<Event> {
         // finds it by its id.
         at: None,
         thread: Some(thread.to_string()),
+        // Azure sends this event for an edit too: its content changed after it was published.
+        edited: matches!((&published, &content_updated), (Some(p), Some(u)) if p != u),
+        author_id: None,
     }))
 }
 

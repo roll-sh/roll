@@ -143,7 +143,9 @@ async fn import(code: &Arc<Code>, repo_id: &str) -> Result<bool> {
     // import is done ([`super::inbox`] leaves it pending till then).
     let mut side = HostSide::of(code, &r)?;
     hook(code, &r, &side).await;
-    side.account = super::trust::account(code, &side).await?;
+    if let super::trust::Account::Known(a) = super::trust::account(code, &side).await? {
+        side.account = Some(a);
+    }
     // Merge requests and issues under the repo's lock, so a delivery about one waits for them.
     let lock = code.hosts.lock(repo_id);
     let _one = lock.lock().await;
@@ -187,7 +189,21 @@ async fn change(code: &Code, side: &HostSide, r: &RepoRow, mut d: ChangeDraft) -
     if d.head_sha.len() != 40 && d.head_sha.len() != 64 {
         d = side.forge.change(&side.remote.repo_path(), d.number).await.map_err(forge_error)?;
     }
-    ingest::upsert_change(code, side, r, &d).await
+    ingest::upsert_change(code, side, r, &d).await?;
+    // Gitea sends nothing when a review is dismissed: each person's verdict is read with the pull
+    // request (only once roll knows its own account, so its own approval never counts).
+    if d.state == MrState::Open && side.account.is_some() {
+        match side.forge.reviews(&side.remote.repo_path(), d.number).await {
+            Ok(all) => {
+                for v in all {
+                    super::reviews::review(code, side, r, v).await?;
+                }
+            }
+            Err(code_forge::ForgeError::Unsupported { .. }) => {}
+            Err(e) => return Err(forge_error(e)),
+        }
+    }
+    Ok(())
 }
 
 /// A listed merge request, when roll has something to do with it: one roll never had and the
@@ -345,10 +361,30 @@ async fn listings(code: &Code, side: &HostSide, r: &RepoRow, since: Option<Strin
 /// is done ([`super::inbox`] keeps deliveries until then).
 pub(crate) async fn handle(code: &Arc<Code>, r: &RepoRow, events: Vec<Event>) -> Result<()> {
     let mut side = HostSide::of(code, r)?;
-    if side.account.is_none() && events.iter().any(|e| matches!(e, Event::Comment(_) | Event::Change(_) | Event::Review(_) | Event::Resolved { .. })) {
-        side.account = super::trust::account(code, &side).await?;
+    // Someone's words (a comment, a verdict, a resolve) are read only once roll knows which
+    // account on the host is its own: else its own approval would count as a person's. Not known
+    // yet: the delivery is tried again later. A host that can't say: they aren't read at all.
+    let words = |e: &Event| matches!(e, Event::Comment(_) | Event::Review(_) | Event::Resolved { .. });
+    let mut read_words = true;
+    if side.account.is_none() && events.iter().any(|e| words(e) || matches!(e, Event::Change(_))) {
+        match super::trust::account(code, &side).await? {
+            super::trust::Account::Known(a) => side.account = Some(a),
+            super::trust::Account::Later(why) if events.iter().any(words) => {
+                return Err(Error::Internal(anyhow::anyhow!("the host didn't say which account is roll's yet ({why}); the delivery is tried again")));
+            }
+            super::trust::Account::Later(_) => {}
+            super::trust::Account::Never(why) => {
+                if events.iter().any(words) {
+                    tracing::info!(repo = %r.full_name(), "not reading comments and verdicts from the host: {why}");
+                }
+                read_words = false;
+            }
+        }
     }
     for event in events {
+        if !read_words && words(&event) {
+            continue;
+        }
         match event {
             Event::Ping | Event::Ignored(_) => {}
             Event::Comment(cm) => comment(code, &side, r, cm).await?,
@@ -375,14 +411,21 @@ pub(crate) async fn handle(code: &Arc<Code>, r: &RepoRow, events: Vec<Event>) ->
 async fn comment(code: &Arc<Code>, side: &HostSide, r: &RepoRow, cm: CommentDraft) -> Result<()> {
     let Thread::Change(number) = cm.on else { return Ok(()) };
     let Some(author) = cm.author.as_deref().map(str::trim).filter(|a| !a.is_empty()) else { return Ok(()) };
-    if super::trust::is_ours(side, author) || super::outbox::said_by_roll(code, &r.id, &cm.body)? {
+    if super::trust::is_ours(side, author) || code_forge::body::said_by_roll(&cm.body) {
         return Ok(());
+    }
+    // An edit changes the words roll keeps, and never runs anything (as on GitHub).
+    if cm.edited {
+        return super::reviews::edited(code, side, r, &cm);
     }
     if super::reviews::comment(code, side, r, &cm, author).await? {
         return Ok(());
     }
+    if code_review::commands::parse(&cm.body).is_none() || !super::trust::first_command(code, &r.id, &cm.id)? {
+        return Ok(());
+    }
     let by = crate::review::Reviewer::user(author);
-    let vouched = super::trust::inside(code, side, &r.id, Some(author), cm.outside);
+    let vouched = super::trust::inside(code, side, &r.id, Some(author), cm.author_id.as_deref(), cm.outside);
     if let Some(reply) = super::commands::conversation(code, r, side.kind().as_str(), number, &by, &cm.body, vouched).await? {
         super::outbox::queue_answer(code, &r.id, number, &reply)?;
     }
@@ -519,7 +562,9 @@ pub(crate) async fn reconcile(code: &Arc<Code>, repo_id: &str) -> Result<Reconci
     }
     let r = code.repo_by_id(repo_id)?;
     let mut side = HostSide::of(code, &r)?;
-    side.account = super::trust::account(code, &side).await?;
+    if let super::trust::Account::Known(a) = super::trust::account(code, &side).await? {
+        side.account = Some(a);
+    }
     if side.remote.hook_id.is_some() && crate::github::mark(code, &format!("host-hook:{repo_id}"))?.as_deref() != Some(HOOK_VERSION) {
         hook(code, &r, &side).await;
     }

@@ -1279,12 +1279,29 @@ async fn land_falls_back_to_a_github_pull_request_while_roll_is_down() {
     assert_eq!(e.json(&["code", "change", "show", c["id"].as_str().unwrap()]).await["state"], "landed");
 }
 
-/// GitLab's REST API, as far as the fallback uses it: merge requests opened (token, body).
-async fn gitlab_merge_requests() -> (String, Arc<std::sync::Mutex<Vec<(String, Value)>>>) {
+/// GitLab, as far as the fallback uses it: merge requests opened (token, body) on its REST API,
+/// and git passed through to `git` (another roll code), so both are one origin as on a real host.
+async fn gitlab_merge_requests(git: String) -> (String, Arc<std::sync::Mutex<Vec<(String, Value)>>>) {
     use axum::routing::post;
     let opened: Arc<std::sync::Mutex<Vec<(String, Value)>>> = Arc::default();
     let o = opened.clone();
-    let router = axum::Router::new().route(
+    let http = reqwest::Client::new();
+    let pass = move |method: axum::http::Method, uri: axum::http::Uri, headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+        let (http, git) = (http.clone(), git.clone());
+        async move {
+            let mut req = http.request(method, format!("{git}{}", uri.path_and_query().map_or("", |p| p.as_str()))).body(body);
+            for (k, v) in headers.iter().filter(|(k, _)| *k != axum::http::header::HOST) {
+                req = req.header(k, v);
+            }
+            let res = req.send().await.unwrap();
+            let mut out = axum::http::Response::builder().status(res.status());
+            for (k, v) in res.headers() {
+                out = out.header(k, v);
+            }
+            out.body(axum::body::Body::from(res.bytes().await.unwrap())).unwrap()
+        }
+    };
+    let router = axum::Router::new().fallback(pass).route(
         "/api/v4/projects/{project}/merge_requests",
         post(move |headers: axum::http::HeaderMap, axum::Json(b): axum::Json<Value>| {
             let o = o.clone();
@@ -1321,14 +1338,14 @@ async fn land_falls_back_to_a_merge_request_on_another_host() {
     git_in(&seed, &["add", "-A"]);
     git_in(&seed, &["commit", "-qm", "initial"]);
     git_in(&seed, &["push", "-q", &format!("{}/git/acme/app.git", gl.api), "main"]);
-    let (rest, opened) = gitlab_merge_requests().await;
+    let (rest, opened) = gitlab_merge_requests(gl.api.clone()).await;
 
     let e = env(None).await;
     e.ok(&["code", "owners", "create", "acme", "--org"]).await;
     e.ok(&["code", "create", "acme/app"]).await;
     let remote = json!({
         "kind": "gitlab", "connection": "hc_1", "base_url": rest, "path": "acme/app", "id": "1",
-        "web_url": format!("{rest}/acme/app"), "clone_url": format!("{}/git/acme/app.git", gl.api),
+        "web_url": format!("{rest}/acme/app"), "clone_url": format!("{rest}/git/acme/app.git"),
         "mirror": { "state": "ok", "last_push_at": null, "behind": 0, "error": null }, "connected": true,
     });
     e._code.db.sql().execute("UPDATE repos SET source = 'gitlab', remote = ? WHERE name = 'app'", [remote.to_string()]).unwrap();
@@ -1339,7 +1356,9 @@ async fn land_falls_back_to_a_merge_request_on_another_host() {
     let helper = format!("!f() {{ test \"$1\" = get && echo username=oauth2 && echo password={token}; }}; f");
     let out = e
         .cmd(&["code", "land", "acme/app", "new.txt", "-m", "while roll was down", "--base", "main"])
-        .env_remove("GITLAB_TOKEN")
+        // A GITLAB_TOKEN is gitlab.com's (no GITLAB_HOST): never sent to this host.
+        .env("GITLAB_TOKEN", "glpat-for-gitlab-com")
+        .env_remove("GITLAB_HOST")
         .env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", "credential.helper")
         .env("GIT_CONFIG_VALUE_0", &helper)
@@ -1354,5 +1373,6 @@ async fn land_falls_back_to_a_merge_request_on_another_host() {
     assert!(branch.starts_with("roll/queued-"), "{branch}");
     assert_eq!(gl.ok(&["code", "cat", &format!("acme/app@{branch}"), "new.txt"]).await, "written while roll was down\n");
     assert!(!e.auth_seen.lock().unwrap().iter().any(|a| a.contains(&token)), "the host's token went to roll");
+    assert!(opened.lock().unwrap().iter().all(|(a, _)| !a.contains("glpat-for-gitlab-com")), "gitlab.com's token went to another host");
     assert!(e.ok(&["code", "queued"]).await.contains("MR #7"));
 }

@@ -64,7 +64,9 @@ host can do it. The table below says what each host can't.
   the command, as in a roll thread or on GitHub ([reviews.md](reviews.md), "Commands"), and roll
   answers in the conversation. It runs only for someone the host says can push (see "Who counts
   as inside" below). On a merge request from a fork, roll answers that a writer must approve its
-  head first (`approve-run`), and runs nothing until then. Comments on issues aren't commands.
+  head first (`approve-run`), and runs nothing until then. Comments on issues aren't commands. A
+  command runs only when its comment is made, never when it's edited (Gitea names the comment's
+  author, not its editor), and at most once per comment.
 - **Reviews, both ways.** A review made in roll (a person's, an agent's or roll's reviewer's) on
   a change from a merge request is posted as roll's account. Its comments on lines become threads
   on the merge request's diff, its text one conversation comment, and its approval or request for
@@ -72,7 +74,12 @@ host can do it. The table below says what each host can't.
   have goes in the conversation, naming its file and line. Replies and resolving in roll follow.
   In the other direction, the host's verdicts become reviews in roll (`source` the host's kind),
   each person's latest replacing the last, and comments on lines become threads. A verdict decides
-  only when its author can push. Anyone else's approval is kept as a comment.
+  only when its author can push. Anyone else's approval is kept as a comment. A verdict is of the
+  head the host says it reviewed: one of an older head is stale after a push, and one whose head
+  the host doesn't name, or roll can't place, decides nothing. When a review roll posted stops
+  deciding in roll (dismissed, or followed by a request for changes), roll's account takes its
+  approval back on the host (GitLab unapproves, Gitea dismisses roll's own review, Bitbucket and
+  Azure withdraw).
 - **roll's comments.** Landing a merge request's change comments on it and closes it. A finished
   issue is commented on and closed. A change's preview keeps one comment on the merge request
   up to date (edited, not added again), with the same text GitHub gets. The preview's statuses
@@ -86,18 +93,51 @@ Azure service principal, or a person. When a connection is made, roll asks the h
 that is and keeps it (`account` on the connection; a connection made earlier learns it on first
 use). Everything roll writes on the host is written as that account, so roll recognises it when
 it comes back. Its comments are never commands, its approvals are never reviews, and a merge
-request it opened (an agent's, or the CLI's while roll was down) has no host-checked author (roll
-previews' `skip_authors` doesn't trust it). Every comment roll writes is also marked in roll before
-it's sent, so it's recognised even when a webhook brings it back before the host answered, or
-when the host can't say who the token is.
+request it opened has no host-checked author (roll previews' `skip_authors` doesn't trust it).
+
+Until roll knows its account, it reads nobody's comments, verdicts or resolves from the host: its
+own approval would count as a person's. A delivery that brings them waits and is tried again
+until the host answers. A host that can't say at all (it refuses the call for this token) is
+noted on the connection (`account_note`), and its comments and verdicts aren't read until a
+connection whose host can say replaces it.
+
+### What roll writes
+
+Everything roll posts on a host as its account goes through one place (`code_forge::body`), so
+nothing in it acts there as roll's account, whoever's words it carries:
+
+- **GitLab** runs a quick action (`/merge`, `/approve`, `/close`, …) on a line that starts with
+  `/`, outside code blocks, quote blocks, HTML blocks and inline code, as the comment's author,
+  when the comment is made or edited. roll puts a backslash before such a slash (it still reads
+  `/`); code blocks are left alone, since GitLab ignores them.
+- **Gitea and Forgejo** close or reopen an issue that a pull request comment names after a keyword
+  (`closes #12`), when the comment's author may. roll escapes every `#` before a number, so its
+  comments make no issue references at all.
+- **Bitbucket Cloud** acts on nothing in a comment: smart commits (Jira) are read from commit
+  messages only.
+- **Azure DevOps** acts on nothing in a comment: `#123` and `!123` only link work items and pull
+  requests, and work items change state only from commit messages and a completed pull request's
+  settings.
+- **Mentions.** `@all`, `@here`, `@everyone` and `@channel` never notify anyone (GitLab's `@all`
+  would notify every member). Text that isn't a person's own words in roll (a model's output, an
+  agent's, a file path, a preview's pages, a signature naming a roll user) mentions nobody: roll
+  puts a zero-width space after its `@`.
+- **A mark** at its end: an HTML comment on GitLab, Gitea and GitHub, which keep it and don't show
+  it, and a markdown link reference definition on Bitbucket and Azure DevOps, which show HTML
+  comments as text (a definition nothing uses shows nothing). A comment carrying the mark is never
+  read as anyone's command or note, whoever posted it, so two roll deployments on one repository
+  can't answer each other. `@roll` inside code (a block or an inline span) isn't a command either:
+  roll's answers quote commands that way.
 
 ### Who counts as inside
 
 A comment's or a verdict's author counts as inside only when the host says they can push to the
 repository. Most hosts' webhooks don't say that, so roll asks the host (`Forge::can_push`). An
 error, or a host that can't answer, counts as outside. The answer is kept for a minute per
-repository and account, and is dropped when the repository is renamed, moved or deleted. So when
-someone loses push access, their commands and approvals stop counting within a minute.
+repository and account (by the host's id for the account where its webhooks name one, GitLab's
+and Gitea's: a username can change hands), and is dropped when the repository is renamed, moved,
+deleted or connected through another connection. So when someone loses push access, their
+commands and approvals stop counting within a minute.
 
 - **GitLab**: a member with the Developer role or above, directly or through a group.
 - **Bitbucket**: write or admin permission on the repository. Reading others' permissions needs
@@ -115,7 +155,7 @@ someone loses push access, their commands and approvals stop counting within a m
 | roll's line comments | diff discussions | inline comments | a review per comment | threads on the file |
 | roll's verdict | approval (requesting changes is said in the text) | approval, request for changes | the review's own | vote (approve, wait for author) |
 | resolving from roll | yes | yes | no (no API for it) | yes (`fixed`) |
-| the host's verdicts in roll | approvals | approvals, requests for changes | approving and requesting changes | votes (never decide) |
+| the host's verdicts in roll | approvals | approvals, requests for changes | approving and requesting changes (a dismissal is read with the pull request's next event: Gitea sends none for it) | votes (never decide) |
 | the host's line comments in roll | diff notes and their replies | inline comments and replies | no (deliveries don't carry the lines) | replies in roll's threads only |
 | resolving on the host, in roll | no (no event for it) | yes | no | no |
 
@@ -127,10 +167,14 @@ Bitbucket shows HTML as text, so roll's preview comment there has its folded par
 reached, as for GitHub ([architecture.md](architecture.md), "When roll is down"): the CLI pushes a
 branch of its own to the host and opens a merge request from it with the user's own login on that
 machine, then lands it through roll once roll is back. The login comes from where the user's
-tools keep it: `GITLAB_TOKEN` or `glab` for GitLab, `tea` for Gitea and Forgejo, and git's
-credential helper for the host otherwise (what `git push` there would use). roll never asks for a
-token and never stores one; the login goes to the host only. A plain git remote has no merge
-requests, so it has no fallback.
+tools keep it: `GITLAB_TOKEN` (only for `GITLAB_HOST`, or gitlab.com when that's unset, as
+`glab` reads it) or `glab` for GitLab, `tea` for Gitea and Forgejo, and git's credential helper for
+the host otherwise (what `git push` there would use). Each is asked for the repo's origin
+(scheme, host and port) and its answer used only for that origin. The repo's host address and git
+URL must be one `https://` origin (plain HTTP only on loopback) before any login is looked up:
+they come from the repo's description, which its owner wrote. roll never asks for a token and
+never stores one; the login goes to the host only. A plain git remote has no merge requests, so it
+has no fallback.
 
 ## Connections
 

@@ -360,6 +360,13 @@ pub trait Forge: Send + Sync {
         unsupported("reviews", self.kind())
     }
 
+    /// Each person's verdict on merge request `number` now, where the host keeps reviews that a
+    /// webhook doesn't report the end of (Gitea's dismissals): one per person who ever decided,
+    /// [`Verdict::Comment`] once nothing of theirs decides any more.
+    async fn reviews(&self, _repo: &RepoPath, _number: u64) -> Result<Vec<crate::event::ReviewDraft>> {
+        unsupported("reading reviews", self.kind())
+    }
+
     /// Report one of roll's checks on a commit.
     async fn set_status(&self, _repo: &RepoPath, _sha: &str, _status: &CommitStatus) -> Result<()> {
         unsupported("commit statuses", self.kind())

@@ -1339,6 +1339,8 @@ Connection = {id /* hc_… */, kind, base_url, scheme: string | null, username: 
               label: string | null, created_by: string | null, created_at,
               account: string | null /* who the token acts as on the host, as its records name them (GitLab's and Gitea's
                                         username, Bitbucket's {uuid}, Azure's unique name); null until the host says */,
+              account_note: string | null /* why the host can't say who the token is, when it can't: until it can,
+                                             comments and verdicts on its repos aren't read (no @roll, no host approvals) */,
               repos: string[] /* owner/name connected through it (in lists) */}
 GET    /v1/code/owners/{owner}/hosts → {connections: Connection[]}
 POST   /v1/code/owners/{owner}/hosts {kind, base_url? /* default the host's public one; required for gitea, and for azure

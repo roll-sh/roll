@@ -18,12 +18,15 @@ use std::time::{Duration, Instant};
 /// How long the host's answer about one account is kept.
 pub(crate) const FOR: Duration = Duration::from_secs(60);
 
-/// Answers the host gave: `(repo id, account in lower case)` → (can push, when asked).
+/// Answers the host gave: `(repo id, account)` → (can push, when asked). The account is the
+/// host's stable id for it where the delivery names one (`id:…`, GitLab's and Gitea's user ids: a
+/// username can change hands), else its name in lower case (`name:…`).
 pub(crate) type Vouched = parking_lot::Mutex<std::collections::HashMap<(String, String), (bool, Instant)>>;
 
-/// Whether `author` speaks for the repo, as its host vouches: `outside` is the draft's word.
-/// roll's own account is never inside (it's roll, not a person).
-pub(crate) async fn inside(code: &Code, side: &HostSide, repo_id: &str, author: Option<&str>, outside: bool) -> bool {
+/// Whether `author` (with the host's id for them, `author_id`, where it says) speaks for the repo,
+/// as its host vouches: `outside` is the draft's word. roll's own account is never inside (it's
+/// roll, not a person).
+pub(crate) async fn inside(code: &Code, side: &HostSide, repo_id: &str, author: Option<&str>, author_id: Option<&str>, outside: bool) -> bool {
     let Some(author) = author.map(str::trim).filter(|a| !a.is_empty()) else { return false };
     if is_ours(side, author) {
         return false;
@@ -31,7 +34,11 @@ pub(crate) async fn inside(code: &Code, side: &HostSide, repo_id: &str, author: 
     if !outside {
         return true;
     }
-    let key = (repo_id.to_string(), author.to_lowercase());
+    let who = match author_id.map(str::trim).filter(|i| !i.is_empty()) {
+        Some(id) => format!("id:{id}"),
+        None => format!("name:{}", author.to_lowercase()),
+    };
+    let key = (repo_id.to_string(), who);
     if let Some((yes, at)) = code.hosts.vouched.lock().get(&key).copied()
         && at.elapsed() < FOR
     {
@@ -68,22 +75,46 @@ pub(crate) fn is_ours(side: &HostSide, who: &str) -> bool {
     side.account.as_deref().is_some_and(|me| me.eq_ignore_ascii_case(who.trim()))
 }
 
-/// The account a connection's credentials act as, learned from the host the first time it's
-/// needed (connections made before roll asked) and kept on the connection. `None` for a plain
-/// git remote, and while the host can't say.
-pub(crate) async fn account(code: &Code, side: &HostSide) -> Result<Option<String>> {
-    if side.account.is_some() {
-        return Ok(side.account.clone());
+/// Whether this is the first time a command in comment `comment` of the repo is taken up: marked
+/// before it runs, so a redelivery, an edit or a second webhook never runs it again.
+pub(crate) fn first_command(code: &Code, repo_id: &str, comment: &str) -> Result<bool> {
+    let n = code.db.write(|c| {
+        c.execute(
+            "INSERT INTO github_marks (key, value, at) VALUES (?, '1', ?) ON CONFLICT (key) DO NOTHING",
+            code_sql::params![format!("host-command:{repo_id}:{comment}"), crate::db::now()],
+        )
+    })?;
+    Ok(n > 0)
+}
+
+/// What a connection's host said about the account its token acts as.
+pub(crate) enum Account {
+    Known(String),
+    /// The host didn't answer now (down, rate limited): ask again.
+    Later(String),
+    /// The host can't say (it has no such call, or refuses it for this token): roll can't tell its
+    /// own words there from a person's, so nothing there is read as anyone's command or verdict.
+    Never(String),
+}
+
+/// The account the repo's connection acts as on the host, learned from the host the first time
+/// it's needed (connections made before roll asked) and kept on the connection; a host that can't
+/// say is noted there too. A plain git remote has no connection and nothing to read: `Never`.
+pub(crate) async fn account(code: &Code, side: &HostSide) -> Result<Account> {
+    if let Some(a) = &side.account {
+        return Ok(Account::Known(a.clone()));
     }
-    let Some(conn) = side.remote.connection.as_deref() else { return Ok(None) };
+    let Some(conn) = side.remote.connection.as_deref() else { return Ok(Account::Never("a plain git remote has no account".into())) };
     match side.forge.whoami().await {
         Ok(me) => {
-            super::connections::set_account(code, conn, &me)?;
-            Ok(Some(me))
+            super::connections::set_account(code, conn, Ok(&me))?;
+            Ok(Account::Known(me))
         }
+        Err(e @ (code_forge::ForgeError::Transient(_) | code_forge::ForgeError::RateLimited { .. })) => Ok(Account::Later(e.to_string())),
         Err(e) => {
-            tracing::debug!(connection = %conn, error = %e, "the host didn't say who roll's credentials are");
-            Ok(None)
+            let why = super::connections::never_note(&e);
+            super::connections::set_account(code, conn, Err(&why))?;
+            Ok(Account::Never(why))
         }
     }
 }

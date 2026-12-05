@@ -76,17 +76,19 @@ pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>> {
         _ => return Ok(out),
     };
     let p: ReviewPayload = read(body)?;
+    let author_id = p.sender.as_ref().map(|u| u.id).filter(|id| *id > 0).map(|id| id.to_string());
     if let Some(who) = p.sender.map(|u| u.login).filter(|l| !l.is_empty()) {
         out.push(Event::Review(ReviewDraft {
             change: p.pull_request.number,
             // The delivery names no review: each person's latest verdict counts.
             id: format!("verdict:{who}"),
             author: Some(who),
+            author_id,
             verdict,
             body: p.review.map(|r| r.content).unwrap_or_default(),
             // Deliveries don't say whether the reviewer can push; `Forge::can_push` does.
             outside: true,
-            head: None,
+            head: Some(p.pull_request.head.sha.clone()).filter(|s| !s.is_empty()),
             url: p.pull_request.html_url.clone(),
         }));
     }
@@ -120,11 +122,15 @@ pub fn parse(headers: &Headers, body: &[u8]) -> Result<Event> {
                 return Ok(Event::Ignored(format!("issue_comment {}", p.action)));
             }
             let on = if p.is_pull || p.issue.is_pull() { Thread::Change(p.issue.number) } else { Thread::Issue(p.issue.number) };
+            let user = p.comment.user;
             Ok(Event::Comment(CommentDraft {
                 id: p.comment.id.to_string(),
                 on,
                 body: p.comment.body,
-                author: p.comment.user.map(|u| u.login).filter(|l| !l.is_empty()),
+                author_id: user.as_ref().map(|u| u.id).filter(|id| *id > 0).map(|id| id.to_string()),
+                author: user.map(|u| u.login).filter(|l| !l.is_empty()),
+                // An edit names the comment's author, not its editor.
+                edited: p.action == "edited",
                 // Deliveries don't say whether the author can push; `Forge::can_push` does.
                 outside: true,
                 url: p.comment.html_url,

@@ -568,7 +568,7 @@ impl Forge for Client {
             .send_json(
                 Method::POST,
                 self.repo_url(&at, &["pullRequests", &number.to_string(), "threads"], &[]),
-                &json!({ "comments": [{ "parentCommentId": 0, "content": body, "commentType": "text" }] }),
+                &json!({ "comments": [{ "parentCommentId": 0, "content": crate::body::prepare(HostKind::Azure, body), "commentType": "text" }] }),
             )
             .await?;
         let thread = made["id"].as_u64().ok_or_else(|| ForgeError::Invalid("a new thread without an id".into()))?;
@@ -583,7 +583,7 @@ impl Forge for Client {
         let at = self.at(repo)?;
         let (thread, comment) = parse_comment_id(id)?;
         let url = self.repo_url(&at, &["pullRequests", &number.to_string(), "threads", &thread.to_string(), "comments", &comment.to_string()], &[]);
-        self.send(Method::PATCH, url, Some(&json!({ "content": body }))).await?;
+        self.send(Method::PATCH, url, Some(&json!({ "content": crate::body::prepare(HostKind::Azure, body) }))).await?;
         Ok(())
     }
 
@@ -599,7 +599,7 @@ impl Forge for Client {
             .send_json(
                 Method::POST,
                 self.repo_url(&a, &["pullRequests", &number.to_string(), "threads"], &[]),
-                &json!({ "comments": [{ "parentCommentId": 0, "content": body, "commentType": "text" }], "status": "active", "threadContext": context }),
+                &json!({ "comments": [{ "parentCommentId": 0, "content": crate::body::prepare(HostKind::Azure, body), "commentType": "text" }], "status": "active", "threadContext": context }),
             )
             .await?;
         made["id"].as_u64().map(|id| id.to_string()).ok_or_else(|| ForgeError::Invalid("a new thread without an id".into()))
@@ -609,7 +609,7 @@ impl Forge for Client {
         let a = self.at(repo)?;
         let t: u64 = thread.parse().map_err(|_| ForgeError::Invalid(format!("{thread:?} isn't an Azure DevOps thread id")))?;
         let url = self.repo_url(&a, &["pullRequests", &number.to_string(), "threads", &t.to_string(), "comments"], &[]);
-        let made: Value = self.send_json(Method::POST, url, &json!({ "parentCommentId": 1, "content": body, "commentType": "text" })).await?;
+        let made: Value = self.send_json(Method::POST, url, &json!({ "parentCommentId": 1, "content": crate::body::prepare(HostKind::Azure, body), "commentType": "text" })).await?;
         Ok(comment_id(t, made["id"].as_u64().unwrap_or(0)))
     }
 

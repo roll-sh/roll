@@ -49,18 +49,20 @@ impl PreviewAction {
     pub const HELP: &'static str = "`@roll preview redeploy` (build and deploy it again), `@roll preview reset` (its data branched again from the parents), `@roll preview wake`, `@roll preview sleep`, `@roll preview keep [hours]` (past its TTL, 24 hours unless said)";
 }
 
-/// The command in a comment, if it mentions `@roll` (not `@rollbar`, not inside code).
+/// The command in a comment, if it mentions `@roll` (not `@rollbar`, not inside code: a fenced
+/// block or an inline code span, as roll's own answers quote commands).
 pub fn parse(body: &str) -> Option<Command> {
     let mut in_code = false;
     for line in body.lines() {
         let t = line.trim();
-        if t.starts_with("```") {
+        if t.starts_with("```") || t.starts_with("~~~") {
             in_code = !in_code;
             continue;
         }
         if in_code {
             continue;
         }
+        let t = &without_code_spans(t);
         let lower = t.to_ascii_lowercase();
         let mut from = 0;
         while let Some(i) = lower[from..].find("@roll") {
@@ -75,6 +77,48 @@ pub fn parse(body: &str) -> Option<Command> {
         }
     }
     None
+}
+
+/// `line` with its inline code spans (a run of backticks to the next run as long) blanked out;
+/// a run with no partner is kept as text, as markdown does.
+fn without_code_spans(line: &str) -> String {
+    let b = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'`' {
+            let ch = line[i..].chars().next().unwrap_or_default();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let n = b[i..].iter().take_while(|c| **c == b'`').count();
+        let mut j = i + n;
+        let close = loop {
+            match b[j..].iter().position(|c| *c == b'`') {
+                None => break None,
+                Some(k) => {
+                    let at = j + k;
+                    let m = b[at..].iter().take_while(|c| **c == b'`').count();
+                    if m == n {
+                        break Some(at + m);
+                    }
+                    j = at + m;
+                }
+            }
+        };
+        match close {
+            Some(end) => {
+                out.push(' ');
+                i = end;
+            }
+            None => {
+                out.push_str(&line[i..i + n]);
+                i += n;
+            }
+        }
+    }
+    out
 }
 
 fn command(rest: &str) -> Command {
@@ -145,6 +189,12 @@ mod tests {
         assert_eq!(parse("cc @rollbar"), None);
         assert_eq!(parse("me@roll.sh"), None);
         assert_eq!(parse("```\n@roll review\n```"), None);
+        // roll's own answers quote commands in code: never commands themselves.
+        assert_eq!(parse("Paused: I won't review new revisions until someone says `@roll resume`."), None);
+        assert_eq!(parse("I know these: `@roll preview redeploy` (build it again)."), None);
+        assert_eq!(parse("~~~\n@roll review\n~~~"), None);
+        assert_eq!(parse("`code` then @roll resume"), Some(Command::Resume));
+        assert_eq!(parse("an unclosed ` then @roll resume"), Some(Command::Resume));
         assert_eq!(parse("no mention"), None);
     }
 }

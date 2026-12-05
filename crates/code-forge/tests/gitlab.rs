@@ -293,9 +293,9 @@ async fn comments_and_states_go_to_their_thread() {
     assert_eq!(
         calls,
         [
-            ("POST".into(), format!("{PROJECT}/issues/3/notes"), json!({"body": "hi"})),
-            ("POST".into(), format!("{PROJECT}/merge_requests/4/notes"), json!({"body": "on it"})),
-            ("PUT".into(), format!("{PROJECT}/merge_requests/4/notes/78"), json!({"body": "done"})),
+            ("POST".into(), format!("{PROJECT}/issues/3/notes"), json!({"body": code_forge::body::prepare(code_forge::HostKind::GitLab, "hi")})),
+            ("POST".into(), format!("{PROJECT}/merge_requests/4/notes"), json!({"body": code_forge::body::prepare(code_forge::HostKind::GitLab, "on it")})),
+            ("PUT".into(), format!("{PROJECT}/merge_requests/4/notes/78"), json!({"body": code_forge::body::prepare(code_forge::HostKind::GitLab, "done")})),
             ("PUT".into(), format!("{PROJECT}/issues/3"), json!({"state_event": "close"})),
             ("PUT".into(), format!("{PROJECT}/issues/3"), json!({"state_event": "reopen"})),
             ("PUT".into(), format!("{PROJECT}/merge_requests/4"), json!({"state_event": "close"})),
@@ -326,20 +326,45 @@ async fn reviews_go_to_diff_discussions_and_approvals() {
     gl.resolve_thread(&repo(), 4, &id, true).await.unwrap();
     assert!(matches!(gl.reply(&repo(), 4, "../../x", "no").await, Err(ForgeError::Invalid(_))), "a thread id is GitLab's hex");
     assert!(!gl.set_verdict(&repo(), 4, &"h".repeat(40), Verdict::Approve, "ok").await.unwrap());
-    assert!(matches!(gl.set_verdict(&repo(), 4, "h", Verdict::RequestChanges, "no").await, Err(ForgeError::Unsupported { .. })));
+    // No request for changes over REST: the approval is taken back (the caller's text says it).
+    m.on("POST", &format!("{PROJECT}/merge_requests/4/unapprove"), vec![answer(201, json!({}))]);
+    assert!(!gl.set_verdict(&repo(), 4, "h", Verdict::RequestChanges, "no").await.unwrap());
+    assert!(m.seen().iter().any(|s| s.path.ends_with("/unapprove")));
     assert_eq!(gl.whoami().await.unwrap(), "project_42_bot_1");
 
     let seen = m.seen();
     let discussion = seen.iter().find(|s| s.method == "POST" && s.path.ends_with("/discussions")).unwrap();
     assert_eq!(
         discussion.body,
-        json!({ "body": "this panics", "position": { "position_type": "text", "base_sha": "b".repeat(40), "start_sha": "s".repeat(40), "head_sha": "h".repeat(40), "old_path": "src/app.rs", "new_path": "src/app.rs", "new_line": 12 } })
+        json!({ "body": code_forge::body::prepare(code_forge::HostKind::GitLab, "this panics"), "position": { "position_type": "text", "base_sha": "b".repeat(40), "start_sha": "s".repeat(40), "head_sha": "h".repeat(40), "old_path": "src/app.rs", "new_path": "src/app.rs", "new_line": 12 } })
     );
     assert_eq!(seen.iter().filter(|s| s.path.ends_with("/discussions")).count(), 1, "a moved head posts nothing");
     let resolve = seen.iter().find(|s| s.method == "PUT").unwrap();
     assert_eq!(resolve.query, "resolved=true");
     let approve = seen.iter().find(|s| s.path.ends_with("/approve")).unwrap();
     assert_eq!(approve.body, json!({ "sha": "h".repeat(40) }));
+}
+
+/// Nothing roll writes runs as its account: a line that would be a quick action is escaped (it
+/// still reads `/merge`), `@all` pings nobody, and the body carries roll's mark, in every call that
+/// sends one.
+#[tokio::test]
+async fn bodies_never_run_quick_actions_as_rolls_account() {
+    let m = mock().await;
+    m.on("POST", &format!("{PROJECT}/merge_requests/4/notes"), vec![answer(201, json!({"id": 78}))]);
+    m.on("PUT", &format!("{PROJECT}/merge_requests/4/notes/78"), vec![answer(200, json!({"id": 78}))]);
+    m.on("POST", &format!("{PROJECT}/merge_requests/4/discussions/6a9c1750b37d513a43987b574953fceb50b03ce7/notes"), vec![answer(201, json!({ "id": 91 }))]);
+    let gl = client(&m);
+    let steered = "Looks right to me.\n/merge\n/approve\ncc @all\n```\n/merge\n```";
+    gl.comment(&repo(), Thread::Change(4), steered).await.unwrap();
+    gl.edit_comment(&repo(), Thread::Change(4), "78", steered).await.unwrap();
+    gl.reply(&repo(), 4, "6a9c1750b37d513a43987b574953fceb50b03ce7", steered).await.unwrap();
+    for s in m.seen() {
+        let body = s.body["body"].as_str().unwrap();
+        assert!(body.starts_with("Looks right to me.\n\\/merge\n\\/approve\ncc @\u{200b}all\n```\n/merge\n```"), "{} {}: {body}", s.method, s.path);
+        assert!(!body.lines().any(|l| l.starts_with("/approve")), "{body}");
+        assert!(code_forge::body::said_by_roll(body));
+    }
 }
 
 #[tokio::test]
@@ -356,7 +381,7 @@ async fn opening_a_merge_request_again_returns_the_open_one() {
 
     let first = gl.open_change(&repo(), &new).await.unwrap();
     assert_eq!((first.number, first.draft, first.base_sha.as_str()), (9, true, "s"));
-    assert_eq!(m.seen()[0].body, json!({"source_branch": "fix", "target_branch": "main", "title": "Draft: Fix it", "description": "why"}));
+    assert_eq!(m.seen()[0].body, json!({"source_branch": "fix", "target_branch": "main", "title": "Draft: Fix it", "description": code_forge::body::prepare(code_forge::HostKind::GitLab, "why")}));
 
     let again = gl.open_change(&repo(), &new).await.unwrap();
     assert_eq!(again.number, 9);
