@@ -1376,7 +1376,8 @@ async fn roll_commands_from_github_comments() {
     assert_eq!(backend.0.lock().clone(), vec![(id.clone(), "@octo".to_string(), "Keep(48)".to_string())]);
     hook(&a, "issue_comment", "ic-p2", &convo("created", 921, "viewer", "@roll preview reset", &issue), SECRET).await;
     hook(&a, "issue_comment", "ic-p3", &convo("created", 922, "octo", "@roll preview dance", &issue), SECRET).await;
-    until("the list of preview commands", || async { pr_comments(&g.mock).iter().any(|b| b.contains("@roll preview redeploy")) }).await;
+    // (Its mentions are broken, as in every answer roll posts: `@roll` can be someone's login.)
+    until("the list of preview commands", || async { pr_comments(&g.mock).iter().any(|b| b.contains("roll preview redeploy")) }).await;
     assert_eq!(backend.0.lock().len(), 1, "a reader can't act on it");
     // Learnings from the conversation.
     hook(&a, "issue_comment", "ic-9", &convo("created", 908, "octo", "@roll don't flag TODO comments", &issue), SECRET).await;
