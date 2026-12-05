@@ -165,6 +165,10 @@ impl Node for WorkerPart {
         self.inner.key_order()
     }
 
+    fn equal_cols(&self) -> Vec<(usize, usize)> {
+        self.inner.equal_cols()
+    }
+
     fn output_order(&self, ctx: &ExecCtx) -> Option<Vec<(usize, bool, bool)>> {
         self.inner.output_order(ctx)
     }

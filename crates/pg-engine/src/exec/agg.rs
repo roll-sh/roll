@@ -4135,8 +4135,12 @@ impl AggNode {
         if sorted.is_empty() || sorted.len() > order.len() {
             return false;
         }
+        // (Or a column equal to the group key in every row: a nested loop's outer column the
+        // inner side's index condition equates with it.)
+        let equal = input.equal_cols();
         let in_order = sorted.iter().zip(&order).all(|(&(g, desc, nf), &(col, idesc, inf))| {
-            matches!(self.groups.get(g), Some(crate::sql::expr::Expr::Col(c, _)) if *c == col)
+            matches!(self.groups.get(g), Some(crate::sql::expr::Expr::Col(c, _))
+                if *c == col || equal.contains(&(*c, col)) || equal.contains(&(col, *c)))
                 && desc == idesc
                 && nf == inf
         });

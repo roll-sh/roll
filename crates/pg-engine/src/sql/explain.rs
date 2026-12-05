@@ -8251,7 +8251,7 @@ impl Builder<'_, '_> {
                         rest.push(*a);
                     }
                     for x in extra {
-                        if parallel::fuzzy_better(&x, &n) {
+                        if parallel::fuzzy_better_ordered(&x, &n) {
                             rest.push(std::mem::replace(&mut n, x));
                         } else {
                             rest.push(x);
@@ -8470,6 +8470,20 @@ impl Builder<'_, '_> {
                             f.key = Some(k);
                         }
                     }
+                }
+                // (add_path at the ordered relation: its Sort is costed for the rows the LIMIT
+                // reads (limit_tuples), and a path already in that order that is more than 1%
+                // dearer in total than it and no more than 1% sooner to start is dominated:
+                // the LIMIT doesn't get to take it for its low start.)
+                if count > 0.0
+                    && off >= 0.0
+                    && forms[0].node_type == "Sort"
+                    && let Some(below) = forms[0].children.first()
+                {
+                    let (st, tot) = costs::sort_cost(below.total_cost, below.rows, below.width, Some(count + off));
+                    let first = forms.remove(0);
+                    forms.retain(|f| f.order.is_empty() || !(f.total_cost > tot * 1.01 && st <= f.startup_cost * 1.01));
+                    forms.insert(0, first);
                 }
                 forms.extend(serial);
                 // (A Gather Merge of sorted partial plans: also as create_ordered_paths
@@ -15647,8 +15661,14 @@ impl Builder<'_, '_> {
                 forms.push(*a);
             }
             if f.order.is_empty() {
-                let sorted: Vec<&ExNode> =
-                    std::iter::once(&serial).chain(forms.iter()).filter(|x| !x.order.is_empty()).collect();
+                // (Its own form in order, a Finalize GroupAggregate over a Gather Merge, among
+                // them.)
+                let own = f.alt.take();
+                let sorted: Vec<&ExNode> = std::iter::once(&serial)
+                    .chain(forms.iter())
+                    .chain(own.as_deref())
+                    .filter(|x| !x.order.is_empty())
+                    .collect();
                 let total = sorted.iter().copied().reduce(|b, x| if parallel::cheaper(x, b) { x } else { b });
                 let start = sorted.iter().copied().reduce(|b, x| {
                     if (parallel::disabled_nodes(x), x.startup_cost) < (parallel::disabled_nodes(b), b.startup_cost) {
@@ -17667,6 +17687,29 @@ impl Builder<'_, '_> {
                     for (a, b) in &merge_names {
                         if let Some(rest) = o.strip_prefix(a.as_str())
                             && (rest.is_empty() || rest.starts_with(' '))
+                        {
+                            n.order_eq[i].push(format!("{b}{rest}"));
+                        }
+                    }
+                }
+            }
+            // (An inner nested loop whose inner scan is parameterized by an equality with a
+            // column of the outer side, `inner.x = outer.y` as its index condition: the two
+            // are one equivalence class's, so the outer side's order on y is the join's order
+            // on x too, as a merge join's keys are. A grouping or DISTINCT on x reads it
+            // presorted.)
+            if method == JoinMethod::NestLoop && kind == JoinKind::Inner && !swapped && !params.is_empty() {
+                for (j, k) in param_equalities(right) {
+                    let Some(pe @ Expr::Col(..)) = params.get(k) else { continue };
+                    if j >= r.exported.len() {
+                        continue;
+                    }
+                    let a = self.show(pe, &l.exported, Cx::Upper);
+                    let b = self.show(&Expr::Col(j, pe.ty()), &r.exported, Cx::Upper);
+                    for (i, o) in n.order.iter().enumerate() {
+                        if let Some(rest) = o.strip_prefix(a.as_str())
+                            && (rest.is_empty() || rest.starts_with(' '))
+                            && !n.order_eq[i].iter().any(|x| x.strip_suffix(rest) == Some(b.as_str()))
                         {
                             n.order_eq[i].push(format!("{b}{rest}"));
                         }
@@ -21694,6 +21737,32 @@ fn plan_estimate(n: ExNode, width_of: usize) -> PlanEstimate {
     }
 }
 
+/// A parameterized scan's equalities of one of its columns with a value of the outer side,
+/// `col = $k` either way round, of one type: (the column, the parameter).
+pub(crate) fn param_equalities(p: &Plan) -> Vec<(usize, usize)> {
+    let Plan::Scan(s) = p else { return Vec::new() };
+    let Some(f) = &s.filter else { return Vec::new() };
+    let mut parts = Vec::new();
+    conjuncts(f, &mut parts);
+    parts
+        .iter()
+        .filter_map(|q| {
+            let Expr::Call(d, args, _) = q else { return None };
+            if d.name != "=" || args.len() != 2 {
+                return None;
+            }
+            match (&args[0], &args[1]) {
+                (Expr::Col(j, t), Expr::Outer(1, k, u)) | (Expr::Outer(1, k, u), Expr::Col(j, t))
+                    if t.without_typmod() == u.without_typmod() =>
+                {
+                    Some((*j, *k))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// A LATERAL join's right side with the join clauses its parameterized path checks
 /// moved into it (a Filter whose every clause reads the join's values, `Outer(1, k)`):
 /// the item's own rows (rel->rows) and those clauses' selectivity where the join relation
@@ -22040,7 +22109,23 @@ thread_local! {
 fn final_cheaper(p: &Plan, a: (f64, f64), b: (f64, f64)) -> bool {
     match FINAL_NODE.get() {
         Some((at, f)) if at == addr(p) => a.0 + f * (a.1 - a.0) <= b.0 + f * (b.1 - b.0),
-        _ => a.1 <= b.1,
+        // (add_path over two paths in the same order, compare_path_costs_fuzzily: one more
+        // than 1% dearer in total loses; within that, one more than 1% dearer to start
+        // loses; within that too, the cheaper in total stays.)
+        _ => {
+            const FUZZ: f64 = 1.01;
+            if a.1 > b.1 * FUZZ {
+                false
+            } else if b.1 > a.1 * FUZZ {
+                true
+            } else if a.0 > b.0 * FUZZ {
+                false
+            } else if b.0 > a.0 * FUZZ {
+                true
+            } else {
+                a.1 <= b.1
+            }
+        }
     }
 }
 
