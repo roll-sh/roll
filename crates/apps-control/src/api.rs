@@ -747,6 +747,11 @@ async fn project_activity(State(apps): S, Path(project): Path<String>, Query(q):
 
 async fn put_link(State(apps): S, Path((id, kind, r)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
     let l = apps.put_link(&id, &kind, &r, body(&b)?).await?;
+    // Where the service's variables live in roll secrets, its link's keys go there too, as the
+    // caller; refused, roll apps resolves the link there as before (the environment's log says so).
+    if let Err(e) = apps.link_into_folders(&id, &kind, &r, asker(&ext), actor(&ext)).await {
+        tracing::warn!(service = %id, kind = %kind, error = %e, "apps: a new link's keys couldn't go into roll secrets");
+    }
     apps.settings_changed();
     apps.audit("link.added", &id, "", actor(&ext), json!({ "kind": kind, "ref": r })).await;
     ok(l)
@@ -761,6 +766,8 @@ async fn rotate_link(State(apps): S, Path((id, kind, r)): Path<(String, String, 
 }
 
 async fn delete_link(State(apps): S, Path((id, kind, r)): Path<(String, String, String)>, ext: Extensions) -> R {
+    // Its keys in the service's roll secrets folders first, as the caller: refused, it stays linked.
+    apps.unlink_from_folders(&id, &kind, &r, asker(&ext), actor(&ext)).await?;
     apps.delete_link(&id, &kind, &r).await?;
     apps.settings_changed();
     apps.audit("link.removed", &id, "", actor(&ext), json!({ "kind": kind, "ref": r })).await;
