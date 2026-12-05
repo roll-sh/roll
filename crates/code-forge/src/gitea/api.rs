@@ -184,7 +184,6 @@ impl PullRequest {
             (false, "closed") => ChangeState::Closed,
             _ => ChangeState::Open,
         };
-        let base_path = self.base.repo.as_ref().map(|r| r.full_name.clone()).unwrap_or_default();
         // AGit flow lets anyone who can read the repository propose a change without a branch:
         // its head sits in the base repository under `refs/pull/<n>/head` and its author may not
         // be able to push. Outside code, like a fork's.
@@ -192,8 +191,6 @@ impl PullRequest {
         let (fork, head_clone_url) = if self.head.repo_id != self.base.repo_id {
             let path = self.head.repo.as_ref().map(|r| r.full_name.clone()).unwrap_or_else(|| "(deleted fork)".into());
             (Some(path), self.head.repo.map(|r| r.clone_url).filter(|u| !u.is_empty()))
-        } else if agit {
-            (Some(base_path), None)
         } else {
             (None, None)
         };
@@ -211,6 +208,7 @@ impl PullRequest {
             url: self.html_url,
             author: self.user.map(|u| u.login).filter(|l| !l.is_empty()),
             fork,
+            outside: agit,
             head_clone_url,
             labels: label_names(self.labels),
         }

@@ -490,7 +490,8 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
                 {standard.length > 1 && " Compare promotes keys from another environment."} From the CLI:
               </Teach>
             ) : (
-              <div role="table" aria-label={`Secrets in ${env.name}`} aria-multiselectable className="@container text-[12.5px]">
+              // The table holds its rows only; the bulk bar and select-all sit above it.
+              <div className="@container text-[12.5px]">
                 {picked.length > 0 && (
                   <BulkBar
                     env={env}
@@ -518,34 +519,36 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
                       className="accent-[var(--accent)]"
                     />
                     {picked.length ? `${picked.length} of ${selectable.length}` : "Select"}
-                    <span className="text-faint max-sm:hidden">· shift-click a range</span>
+                    <span className="text-subtle max-sm:hidden">· shift-click a range</span>
                   </label>
                 )}
-                {shown.map((s) => (
-                  <SecretRow
-                    quiet={compact}
-                    key={`${s.key}:${s.type}`}
-                    env={env}
-                    secret={s}
-                    path={path}
-                    keys={keys}
-                    refs={refSource}
-                    insight={insightOf.get(s.key)}
-                    maxAge={insights.data?.max_age_days ?? env.max_age_days}
-                    selected={selected.has(rowId(s))}
-                    onSelect={s.source.kind === "own" ? (on, range) => select(s, on, range) : undefined}
-                    focus={search.key === s.key}
-                    onWrite={write}
-                    onHistory={() => setDrawer({ kind: "versions", key: s.key, type: s.type })}
-                    onShare={() => setSharing({ kind: "secret", env: env.slug, key: s.key, path })}
-                    onReach={() => setReaching(s.key)}
-                    onBind={() => setBinding(s.key)}
-                    onCopied={(text) => setNote({ text, warnings: [] })}
-                    sub={s.type === "personal" && overridden.has(s.key)}
-                    credential={s.link ? secrets.filter((x) => x.type === "shared" && x.link?.kind === s.link!.kind && x.link.ref === s.link!.ref && x.link.mode === s.link!.mode).map((x) => x.key) : []}
-                    onSource={(src) => (src.kind === "import" ? setImportsOpen({ highlight: { ...(src.project && { project: src.project }), environment: src.environment, path: src.path } }) : go({ env: src.environment, path: p, key: s.key }))}
-                  />
-                ))}
+                <div role="table" aria-label={`Secrets in ${env.name}`}>
+                  {shown.map((s) => (
+                    <SecretRow
+                      quiet={compact}
+                      key={`${s.key}:${s.type}`}
+                      env={env}
+                      secret={s}
+                      path={path}
+                      keys={keys}
+                      refs={refSource}
+                      insight={insightOf.get(s.key)}
+                      maxAge={insights.data?.max_age_days ?? env.max_age_days}
+                      selected={selected.has(rowId(s))}
+                      onSelect={s.source.kind === "own" ? (on, range) => select(s, on, range) : undefined}
+                      focus={search.key === s.key}
+                      onWrite={write}
+                      onHistory={() => setDrawer({ kind: "versions", key: s.key, type: s.type })}
+                      onShare={() => setSharing({ kind: "secret", env: env.slug, key: s.key, path })}
+                      onReach={() => setReaching(s.key)}
+                      onBind={() => setBinding(s.key)}
+                      onCopied={(text) => setNote({ text, warnings: [] })}
+                      sub={s.type === "personal" && overridden.has(s.key)}
+                      credential={s.link ? secrets.filter((x) => x.type === "shared" && x.link?.kind === s.link!.kind && x.link.ref === s.link!.ref && x.link.mode === s.link!.mode).map((x) => x.key) : []}
+                      onSource={(src) => (src.kind === "import" ? setImportsOpen({ highlight: { ...(src.project && { project: src.project }), environment: src.environment, path: src.path } }) : go({ env: src.environment, path: p, key: s.key }))}
+                    />
+                  ))}
+                </div>
                 {list.data && shown.length === 0 && secrets.length > 0 && <p className="px-2 py-6 text-center text-[12px] text-subtle">{unread && !query ? "Every key here was read in the last 90 days." : `Nothing matches "${query}".`}</p>}
               </div>
             )}
@@ -908,7 +911,7 @@ function SecretRow({
               also in {insight.exposed_in.join(", ")}
             </span>
           )}
-          {!s.comment && !s.tags.length && <span className="truncate text-faint" title={`by ${s.updated_by}`}>v{s.version} · {ago(s.updated_at)}</span>}
+          {!s.comment && !s.tags.length && <span className="truncate text-subtle" title={`by ${s.updated_by}`}>v{s.version} · {ago(s.updated_at)}</span>}
           {insight && (
             <span
               className={`ml-auto shrink-0 pl-2 text-[11px] ${insight.last_read_at ? "text-faint" : "text-subtle"}`}
