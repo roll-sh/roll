@@ -108,12 +108,13 @@ type rotatorModel struct {
 	URLWO        types.String `tfsdk:"url_wo"`
 	URLWOVersion types.Int64  `tfsdk:"url_wo_version"`
 	Host         types.String `tfsdk:"host"`
+	Test         types.Bool   `tfsdk:"test"`
 	Secret       types.String `tfsdk:"secret"`
 	RotateSecret types.Map    `tfsdk:"rotate_secret"`
 }
 
 func fillRotator(m *rotatorModel, v map[string]any) {
-	m.ID, m.Name, m.Host, m.URLWO = jStr(v, "id"), jStr(v, "name"), jStr(v, "host"), types.StringNull()
+	m.ID, m.Name, m.Host, m.Test, m.URLWO = jStr(v, "id"), jStr(v, "name"), jStr(v, "host"), jBool(v, "test"), types.StringNull()
 	// Shown only by the answers that make one.
 	if s := jStr(v, "secret"); !s.IsNull() {
 		m.Secret = s
@@ -132,8 +133,10 @@ func newRotatorResource() resource.Resource {
 				Description: "The endpoint, when it carries a token (in its query or path): write-only, so it's sent to roll (sealed there, only its host shown) and never in the plan or the state. Change url_wo_version to send a new one; the rotator changes in place.",
 				Validators:  []validator.String{stringvalidator.AlsoRequires(path.MatchRoot("url_wo_version")), stringvalidator.ConflictsWith(path.MatchRoot("url"))}},
 			"url_wo_version": schema.Int64Attribute{Optional: true, Description: "Bump it to send url_wo again (in place)."},
-			"host":           followsString("The URL's host, as roll shows it.", false, "url", "url_wo_version"),
-			"secret":         followsString("The signing secret (whsec_…) roll signs every call with: shown once, so it's kept from the answer that made it (creating the rotator, or a rotate_secret change). Not imported.", true, "rotate_secret"),
+			"test": schema.BoolAttribute{Optional: true, Computed: true, Default: booldefault.StaticBool(false),
+				Description: "Ask the endpoint to test each value it issues before roll serves it (`{\"action\": \"test\"}`): a refusal revokes the new value, fails the rotation and keeps the old one. Changes in place."},
+			"host":   followsString("The URL's host, as roll shows it.", false, "url", "url_wo_version"),
+			"secret": followsString("The signing secret (whsec_…) roll signs every call with: shown once, so it's kept from the answer that made it (creating the rotator, or a rotate_secret change). Not imported.", true, "rotate_secret"),
 			"rotate_secret": schema.MapAttribute{Optional: true, ElementType: types.StringType,
 				Description: "Any values (a keepers map): changing them rotates the signing secret in place (the new one is in secret, and signs every call from then on)."},
 		},
@@ -151,12 +154,15 @@ func newRotatorResource() resource.Resource {
 			if u.IsNull() {
 				u = cfg("url_wo")
 			}
-			return map[string]any{"name": m.Name.ValueString(), "url": u.ValueString()}
+			return map[string]any{"name": m.Name.ValueString(), "url": u.ValueString(), "test": m.Test.ValueBool()}
 		},
 		fill: fillRotator,
 		update: func(ctx context.Context, c *client, at string, plan, prior *rotatorModel, cfg func(string) types.String, d *diag.Diagnostics) {
 			body := map[string]any{}
 			changed(body, "name", plan.Name, prior.Name)
+			if !plan.Test.Equal(prior.Test) {
+				body["test"] = plan.Test.ValueBool()
+			}
 			if plan.URL.IsNull() {
 				// A write-only URL is sent when its version changes (or it replaces a plain one).
 				if !plan.URLWOVersion.Equal(prior.URLWOVersion) || !prior.URL.IsNull() {

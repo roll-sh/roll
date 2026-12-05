@@ -35,6 +35,7 @@ use code_sql::{OptionalExtension, params};
 use roll_auth::scope::Action;
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashMap;
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS mcp_upstreams (
@@ -107,6 +108,16 @@ CREATE TABLE IF NOT EXISTS mcp_upstream_items (
     alias TEXT,
     hidden INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (upstream_id, kind, name)
+) WITHOUT ROWID;
+-- An upstream whose listing failed for its shared lane: every node leaves it alone until
+-- `until_ms` instead of each asking it again (`Access::upstream_down`). It holds for the upstream
+-- as it was then: a new URL or a new review reads it again.
+CREATE TABLE IF NOT EXISTS mcp_upstream_down (
+    upstream_id TEXT PRIMARY KEY,
+    url TEXT NOT NULL,
+    reviewed_at INTEGER,
+    until_ms INTEGER NOT NULL,
+    why TEXT NOT NULL
 ) WITHOUT ROWID;
 ";
 
@@ -725,6 +736,8 @@ pub struct Curate {
 }
 
 const PIN: &str = "name, definition, hash, action, alias, description, hidden, curated_action, resource_arg, constraints";
+/// How many columns [`PIN`] reads: a grouped read's upstream id comes after them.
+const PIN_COLUMNS: usize = 10;
 
 /// The constraints column: NULL when there are none.
 fn constraints_text(c: &crate::constraints::Constraints) -> Option<String> {
@@ -891,6 +904,17 @@ pub struct CurateItem {
 }
 
 const ITEM: &str = "kind, name, definition, hash, alias, hidden";
+/// How many columns [`ITEM`] reads.
+const ITEM_COLUMNS: usize = 6;
+
+/// Rows of every upstream, read in upstream order, by upstream id (each upstream's in their order).
+fn grouped<T>(rows: Vec<(String, T)>) -> HashMap<String, Vec<T>> {
+    let mut out: HashMap<String, Vec<T>> = HashMap::new();
+    for (id, row) in rows {
+        out.entry(id).or_default().push(row);
+    }
+    out
+}
 
 fn item_row(r: &code_sql::Row<'_>) -> code_sql::Result<PinnedItem> {
     let (kind, definition): (String, String) = (r.get(0)?, r.get(2)?);
@@ -1362,6 +1386,7 @@ impl Access {
             c.execute("DELETE FROM mcp_upstream_connects WHERE upstream_id = ?", [id])?;
             c.execute("DELETE FROM mcp_upstream_tools WHERE upstream_id = ?", [id])?;
             c.execute("DELETE FROM mcp_upstream_items WHERE upstream_id = ?", [id])?;
+            c.execute("DELETE FROM mcp_upstream_down WHERE upstream_id = ?", [id])?;
             // What it recorded goes with it: nobody reads an upstream's records once it's gone.
             c.execute("DELETE FROM mcp_upstream_recordings WHERE upstream_id = ?", [id])?;
             Ok::<_, Error>((c.execute("DELETE FROM mcp_upstreams WHERE id = ?", [id])?, dropped))
@@ -1730,6 +1755,49 @@ impl Access {
     /// The prompts and resources pinned for an upstream, by id.
     pub fn pinned_items(&self, id: &str) -> Result<Vec<PinnedItem>> {
         Ok(self.store.db.read(|c| c.query(&format!("SELECT {ITEM} FROM mcp_upstream_items WHERE upstream_id = ? ORDER BY kind, name"), [id], item_row))?)
+    }
+
+    /// Every upstream's pinned tools, by upstream id, in one read (each in [`Access::pinned`]'s
+    /// order): for lists over every upstream, never a read per upstream.
+    pub fn pinned_all(&self) -> Result<HashMap<String, Vec<Pinned>>> {
+        let rows = self.store.db.read(|c| c.query(&format!("SELECT {PIN}, upstream_id FROM mcp_upstream_tools ORDER BY upstream_id, name"), (), |r| Ok((r.get::<_, String>(PIN_COLUMNS)?, pinned_row(r)?))))?;
+        Ok(grouped(rows))
+    }
+
+    /// Every upstream's pinned prompts and resources, by upstream id, in one read (each in
+    /// [`Access::pinned_items`]'s order).
+    pub fn pinned_items_all(&self) -> Result<HashMap<String, Vec<PinnedItem>>> {
+        let rows = self.store.db.read(|c| c.query(&format!("SELECT {ITEM}, upstream_id FROM mcp_upstream_items ORDER BY upstream_id, kind, name"), (), |r| Ok((r.get::<_, String>(ITEM_COLUMNS)?, item_row(r)?))))?;
+        Ok(grouped(rows))
+    }
+
+    /// Whether upstream `id`, as it is now (`url`, `reviewed_at`), was found down for its shared
+    /// lane by any node and is still to be left alone: why, and for how many ms more.
+    pub fn upstream_down(&self, id: &str, url: &str, reviewed_at: Option<i64>) -> Result<Option<(String, i64)>> {
+        let now = code_sql::now_ms();
+        let row: Option<(String, Option<i64>, i64, String)> = self.store.db.read(|c| c.query_row("SELECT url, reviewed_at, until_ms, why FROM mcp_upstream_down WHERE upstream_id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional())?;
+        Ok(row.filter(|(u, at, until, _)| u == url && *at == reviewed_at && *until > now).map(|(_, _, until, why)| (why, until - now)))
+    }
+
+    /// Record that upstream `id` (as it is now) couldn't be listed for its shared lane: every node
+    /// leaves it alone for `for_ms`, and answers `why` (the gateway's words for the failure).
+    pub fn mark_upstream_down(&self, id: &str, url: &str, reviewed_at: Option<i64>, for_ms: i64, why: &str) -> Result<()> {
+        let until = code_sql::now_ms() + for_ms;
+        self.store.db.write(|c| {
+            c.execute(
+                "INSERT INTO mcp_upstream_down (upstream_id, url, reviewed_at, until_ms, why) VALUES (?, ?, ?, ?, ?) ON CONFLICT (upstream_id) DO UPDATE SET url = excluded.url, reviewed_at = excluded.reviewed_at, until_ms = excluded.until_ms, why = excluded.why",
+                params![id, url, reviewed_at, until, why],
+            )?;
+            Ok::<_, Error>(())
+        })
+    }
+
+    /// Upstream `id` listed again: no node leaves it alone any more.
+    pub fn mark_upstream_up(&self, id: &str) -> Result<()> {
+        self.store.db.write(|c| {
+            c.execute("DELETE FROM mcp_upstream_down WHERE upstream_id = ?", [id])?;
+            Ok::<_, Error>(())
+        })
     }
 
     /// Curate one pinned prompt or resource of an upstream (by id): its alias (a name like a

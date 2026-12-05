@@ -99,6 +99,7 @@ resource "roll_secrets_rotator" "vendor" {
   name          = "vendor"
   url           = "https://rotate.example/roll"   # .secret: its signing secret, shown once
   rotate_secret = { round = "1" }                 # change it to rotate the signing secret
+  test          = true                            # it tests each value it issues before roll serves it
   # A URL with a token in it goes in write-only instead of url:
   #   url_wo         = "https://rotate.example/roll?token=${var.hook_token}"
   #   url_wo_version = 1                            # bump it to send a new one (in place)

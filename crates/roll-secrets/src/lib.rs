@@ -783,6 +783,8 @@ impl Secrets {
         db.add_column("intercept_cas", "stale_at", "INTEGER")?;
         db.ensure_schema(placeholders::SCHEMA)?;
         db.ensure_schema(rotators::SCHEMA)?;
+        db.ensure_schema(totp::SCHEMA)?;
+        db.add_column("rotators", "test", "INTEGER NOT NULL DEFAULT 0")?;
         db.ensure_schema(saas::SCHEMA)?;
         db.add_column("saas_rotators", "credential_expires_at", "INTEGER")?;
         // A self-rotating vendor's rotation in progress (saas.rs, `Provider::self_rotate`).
