@@ -196,6 +196,9 @@ export function secretsApi(project: string) {
       req<{ value: string; problems: Problem[] }>("GET", `${K(env, key)}/value${qs({ path, resolve: resolve ? undefined : "false" })}`),
     /** A TOTP key's current code (audited as `secrets.totp`, without the code). */
     totp: (env: string, key: string, path = "/") => req<Totp>("GET", `${K(env, key)}/totp${qs({ path })}`),
+    /** Check a one-time code against a TOTP key's seed (`write` on the key; each code accepted once,
+     *  five wrong ones in 15 minutes a 429; audited as `secrets.totp_verify`, without the code). */
+    verifyTotp: (env: string, key: string, code: string, path = "/") => req<{ valid: boolean }>("POST", `${K(env, key)}/totp/verify${qs({ path })}`, { code }),
     versions: (env: string, key: string, path = "/", type?: SecretType) => req<Version[]>("GET", `${K(env, key)}/versions${qs({ path, type })}`),
     versionValue: (env: string, key: string, version: number, path = "/", type?: SecretType) =>
       req<{ value: string }>("GET", `${K(env, key)}/versions/${version}/value${qs({ path, type })}`),
@@ -408,9 +411,9 @@ export function secretsApi(project: string) {
     deleteAwsUser: (id: string) => req<null>("DELETE", `${P}/aws-users/${enc(id)}`),
     rotators: () => req<Rotator[]>("GET", `${P}/rotators`),
     /** The answer holds its signing secret, once. */
-    addRotator: (r: { name: string; url: string }) => req<Rotator & { secret: string }>("POST", `${P}/rotators`, r),
+    addRotator: (r: { name: string; url: string; test?: boolean }) => req<Rotator & { secret: string }>("POST", `${P}/rotators`, r),
     deleteRotator: (id: string) => req<null>("DELETE", `${P}/rotators/${enc(id)}`),
-    updateRotator: (id: string, ch: { name?: string; url?: string }) => req<Rotator>("PATCH", `${P}/rotators/${enc(id)}`, ch),
+    updateRotator: (id: string, ch: { name?: string; url?: string; test?: boolean }) => req<Rotator>("PATCH", `${P}/rotators/${enc(id)}`, ch),
     rotateRotatorSecret: (id: string) => req<Rotator & { secret: string }>("POST", `${P}/rotators/${enc(id)}/rotate-secret`),
     saasRotators: () => req<SaasRotator[]>("GET", `${P}/saas`),
     /** The answer never holds the credential. */

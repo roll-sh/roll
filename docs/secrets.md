@@ -1553,6 +1553,22 @@ URI.
   right away, not a long-running one (`--watch` doesn't restart for a new code). Such a read is
   never a 304. `roll secrets totp KEY [-e ENV] [--path P] [--wait]` prints the code and the seconds
   left; `--wait` waits for the next code when fewer than 5 s are left.
+- **`POST …/secrets/{key}/totp/verify {code}`** checks a code a person typed against the seed, as
+  Vault's `POST /totp/code/:name` does, so a service checks second factors without holding the seed:
+  it answers `{valid}`, never the seed or the code it expected. The code is 6–8 digits (anything
+  else is a 400); the step before and after the current one count too, for a clock a period off.
+  - It needs `write` on the key, not `reveal`: it hands out nothing, but every call is a guess at a
+    million codes, so only whoever could set the seed may ask, and a service that checks codes
+    never gets to read one. `read` alone is a 403.
+  - Each code is accepted once: a code (or an older one) after one was accepted answers `false`.
+  - Five wrong codes in 15 minutes lock the seed until that window ends (429 `rate_limited`, a right
+    code too), counted per seed in the database every node shares (`totp_checks`), so asking another
+    node gives no more guesses. A lock is checked before the seed is opened.
+  - Audited as `secrets.totp_verify`: the key and `valid`, `wrong` or `already used`, never the
+    code (a 429 isn't). An untrusted caller (`Secrets::untrusted`, an untrusted ephemeral
+    environment) never checks against a protected environment's seed; a sensitive key's seed is
+    checked too, since nothing leaves.
+  - `roll secrets totp verify KEY` reads the code from stdin and exits 1 unless it's valid.
 - The dashboard shows a TOTP key's code on its row (**Code**) with a ring counting down its step,
   hidden again as a revealed value is (typed keys only: the row doesn't know an untyped key's
   value). The clients ask for a code (`totp(env, key)` in TypeScript, `TOTP` in Go, `totp` in
@@ -2231,14 +2247,24 @@ every roll webhook is (`X-Roll-Signature-256`, `X-Roll-Timestamp`, `X-Roll-Deliv
   (at most 96 KiB). `handle` is anything the endpoint needs to revoke that value later; it's kept
   as given (not sealed, like a product's credential handle), so it names the value, never holds it.
 - `{"action": "revoke", "rotator", "handle"}`: retire it; any 2xx.
+- `{"action": "test", "rotator", "handle", "value"}`, only to a rotator registered with `test: true`
+  (`roll secrets rotators add NAME --test`, the dashboard's "Test each new value"): check the value
+  it just issued works (a login with it, a harmless read) before roll serves it, as AWS Secrets
+  Manager's `testSecret` step does. Any 2xx passes. Anything else, or no answer in time, fails it:
+  roll revokes the new value at once (`revoke` with its handle, outside any transaction), the
+  rotation fails with 409 `test_failed` and the old value stays current, untouched. A scheduled or
+  asked rotation that fails so is on health (`rotation_failing`, with the endpoint's status) until
+  one works, and audited as `secrets.rotator_test_failed` (the key and the reason, never the
+  value). A first link to a rotator that tests fails the same way, and nothing's stored. Off by
+  default, so a rotator registered before keeps its two calls.
 
 The URL (which may carry a token) and the signing secret are sealed with the project's data key;
 only the host is shown. An answer is read once, never logged, and never part of an error. A rotator
 a key still links to can't be deleted, nor one with a retired credential still waiting out its
 grace period (its revocation goes through the rotator).
 
-A rotator is edited in place (`PATCH …/rotators/{id} {name?, url?}`, the pencil, `roll secrets
-rotators update ID [--name N] [--url]`; a new URL is
+A rotator is edited in place (`PATCH …/rotators/{id} {name?, url?, test?}`, the pencil, `roll
+secrets rotators update ID [--name N] [--url] [--test true|false]`; a new URL is
 checked as adding one is, and makes the caller the rotator's maker, as a new credential does for
 every registration: see below) and its signing secret rotated (`POST …/rotators/{id}/rotate-secret`,
 the key button, `roll secrets rotators rotate ID`): the new `whsec_…` is shown once and signs every call from then on. Put it in the
@@ -4377,6 +4403,7 @@ numbers, tokens, notes) in its own database without holding a key.
 roll secrets ls      [-p project] [-e env] [--path /]          # subfolders, then keys (masked), comments, tags, your overrides
 roll secrets get     KEY [--raw]
 roll secrets totp    KEY [--wait]                               # a TOTP key's current code and the seconds left
+roll secrets totp verify KEY                                    # check a code from stdin (write on the key); exits 1 unless it's valid
 roll secrets set     KEY=VALUE… | KEY (value from stdin) [--comment] [--tag]
 roll secrets rm      KEY…
 roll secrets allow-use apps.dns KEY… [--off]                   # a sensitive key for one of roll's uses (the folder's admin only): apps.dns (Cloudflare), apps.dnsdigitalocean
@@ -5499,7 +5526,9 @@ the binding, issues placeholders, decides each swap and audits it, and ships the
   - Placement: where the placeholder goes, so the code holding it can't pick a header the host
     echoes. `header: "Authorization: Bearer {}"` (or `"X-Api-Key: {}"`, `{}` exactly once) swaps it
     only in that header, written exactly as the template says; `query: "api_key"` only as that query
-    parameter's whole value. Not both. `Host`, `Content-Length`, `Transfer-Encoding` and
+    parameter's whole value (its `%XX` escapes decoded). A key sent as a Basic credential's password
+    (Twilio, Stripe's Basic mode) binds the decoded credential, user included:
+    `header: "Authorization: Basic AC123:{}"`. Not both. `Host`, `Content-Length`, `Transfer-Encoding` and
     `Connection` can't be templates. A placeholder anywhere else blocks the request. The dashboard's
     binding form (a key's menu, "Bind to hosts…") and `roll secrets bind KEY --host api.stripe.com`
     default to `Authorization: Bearer {}` (`--header` or `--query` for another).
@@ -5629,6 +5658,12 @@ the binding, issues placeholders, decides each swap and audits it, and ships the
     or a second host is checked again;
   - anything starting `rlph_` that doesn't swap (unknown, malformed, refused, or in the path) is
     left as it is, and the request is refused (`Blocked`), so the proxy doesn't send it;
+  - it finds a placeholder inside a `Basic` credential the client encoded (`Authorization: Basic
+    base64(user:rlph_…)`): decoded (no more bytes than the header's), swapped, and encoded again;
+    the binding's template is matched against the decoded `Basic user:rlph_…`, a value with a `:`
+    is refused in the user, and the scrub also looks for the credential as sent. And through a
+    query value's `%XX` escapes (`key=%72lph_…`): only the placeholder's bytes are rewritten, as
+    the value percent-encoded, the rest of the parameter as it was (a `+` stays a `+`);
   - a value with CR, LF or NUL is refused in a header; a query value is percent-encoded;
   - it's bounded: 64 KiB of headers, 16 KiB of query, 8 KiB of path, 16 placeholders and 16 KiB
     per value (`Limits`), or the request is refused before anything is asked;
@@ -8537,6 +8572,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/secrets/{key}/value?path=&resolve=` | | `{value, problems}` |
 | `POST /environments/{env}/decoys` | `NewDecoy` | 201 `Secret` (admin, signed in or the operator; 403 for any token; a new key, never its value; 409 `exists` when the key is there; "Decoys") |
 | `GET /environments/{env}/secrets/{key}/totp?path=` | | `{code, expires_at, period}` (`reveal`; a key that isn't a TOTP key is a 400; audited as `secrets.totp`, without the code) |
+| `POST /environments/{env}/secrets/{key}/totp/verify?path=` | `{code}` | `{valid}` (`write` on the key; 6–8 digits or a 400; each code accepted once; five wrong ones in 15 minutes are a 429 `rate_limited` until the window ends; audited as `secrets.totp_verify`, without the code) |
 | `GET /environments/{env}/secrets/{key}/versions?path=&type=` | | `Version[]` newest first |
 | `GET /environments/{env}/secrets/{key}/versions/{v}/value?path=&type=` | | `{value}` |
 | `POST /environments/{env}/secrets/{key}/rotate?path=` | | `Applied` |
@@ -8634,9 +8670,9 @@ isn't in the workspace is 404.
 | `PATCH /aws-users/{id}` | `{name?, role?}` | `AwsUser` (admin; another ExternalId role of the project, proved by listing the user's keys through it; keys already issued keep working; 409 `in_use` for a role in another account while a key is linked or a retired one waits to be deleted) |
 | `GET /rotations` | | `Rotation[]`: every managed credential the caller may read (environment, keys, resource, `rotate_days`, `rotate_window`, `issued_at`, `next_due`: with a window, its next opening once due, `last_error`) |
 | `GET /rotators` | | `Rotator[]` (`read` on the project) |
-| `POST /rotators` | `{name, url}` | 201 `Rotator & {secret}` (`admin`; the signing secret shown once) |
+| `POST /rotators` | `{name, url, test?}` | 201 `Rotator & {secret}` (`admin`; the signing secret shown once; `test`: each value it issues is tested first, default `false`) |
 | `DELETE /rotators/{id}` | | 204; 409 while a key links to it (`admin`) |
-| `PATCH /rotators/{id}` | `{name?, url?}` | `Rotator` (`admin`; a new URL is checked first, and makes the caller the rotator's `created_by` (the audit row names both; a workload identity's login is a 400); a name change keeps the maker) |
+| `PATCH /rotators/{id}` | `{name?, url?, test?}` | `Rotator` (`admin`; a new URL is checked first, and makes the caller the rotator's `created_by` (the audit row names both; a workload identity's login is a 400); a name change keeps the maker) |
 | `POST /rotators/{id}/rotate-secret` | | `Rotator & {secret}` (`admin`; the new signing secret, shown once) |
 | `GET /saas` | | `SaasRotator[]` (`read` on the project; never the credential) |
 | `POST /saas` | `{name, vendor, target, credential?, credential_expires_at?, retire_original?}` (`credential` for every vendor but `cognito`, which takes none) (`credential_expires_at`: when the credential ends at the vendor, ms, in the future; `retire_original`: `cognito` only, "SaaS rotators") | 201 `SaasRotator` (`admin`; never the credential; `credential_expires_at` when given) |
@@ -8822,7 +8858,7 @@ type Sink = { id: string; url: string; status: "new" | "ok" | "error"; error: st
 type ProjectFindings = { project: string; project_name: string; findings: Finding[] };
 type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy }; // decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
 type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
-type Rotator = { id: string; name: string; host: string; created_at: number; created_by: string };
+type Rotator = { id: string; name: string; host: string; test: boolean; created_at: number; created_by: string }; // test: each value it issues is tested (`{"action": "test"}`) before it's served
 type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle" | "cognito"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };
 // PATCH …/saas/{id}: the vendor and target stay. `credential_expires_at`: absent keeps it (a new
 // credential drops the old one's), null clears it, ms in the future sets it.
