@@ -67,7 +67,7 @@ export function NewRepoSheet({
     <>
       <Head tile={<KindTile kind="repo" size={30} />} title="Add a repository" sub={<>The code {project.name} is built from</>} onClose={onClose} />
       <div className="relative flex min-h-0 flex-1 flex-col border-t border-line">
-        <RepoPicker owner={at.owner} suggest={project.name} returnTo={`/dashboard/projects/${project.id}?add=repo`} onPick={choose} autoFocus className="min-h-0 flex-1" />
+        <RepoPicker owner={at.owner} suggest={project.name} returnTo={`/app/projects/${project.id}?add=repo`} onPick={choose} autoFocus className="min-h-0 flex-1" />
         {adding && (
           <div className="fade-in absolute inset-0 grid place-items-center bg-sheet/80 text-[12px] text-muted" role="status">
             <span className="flex items-center gap-2">

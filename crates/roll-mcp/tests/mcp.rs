@@ -1140,10 +1140,10 @@ async fn a_resource_is_found_by_name_or_link() {
     // A fronted set's list counts too (roll code's repos).
     let repo = d.tool(OPERATOR, "roll_find", json!({ "query": "acme/api" })).await;
     assert_eq!(repo["structuredContent"]["matches"][0]["read"], json!({ "tool": "code_list_changes", "arguments": { "repo": "acme/api" } }), "{repo}");
-    let link = d.tool(OPERATOR, "roll_find", json!({ "query": format!("https://roll.example/dashboard/projects/{project}?tab=canvas") })).await;
+    let link = d.tool(OPERATOR, "roll_find", json!({ "query": format!("https://roll.example/app/projects/{project}?tab=canvas") })).await;
     assert_eq!((link["isError"].as_bool(), link["structuredContent"]["name"].as_str()), (Some(false), Some("billing")), "{link}");
-    let unknown = d.tool(OPERATOR, "roll_find", json!({ "query": "https://roll.example/dashboard/access" })).await;
-    assert!(unknown["isError"] == true && unknown["content"][0]["text"].as_str().unwrap().contains("/dashboard/apps/<id>"), "{unknown}");
+    let unknown = d.tool(OPERATOR, "roll_find", json!({ "query": "https://roll.example/app/access" })).await;
+    assert!(unknown["isError"] == true && unknown["content"][0]["text"].as_str().unwrap().contains("/app/apps/<id>"), "{unknown}");
     // A token's lookups go through the gate as its own calls: what the policy has agents ask
     // about is skipped, never put to a person, and the rest is found.
     let token = d.token(json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }, { "product": "postgres", "resources": "*", "actions": { "read": "allow" } }])).await;

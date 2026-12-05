@@ -98,7 +98,7 @@ export function SearchClusterPage({ id }: { id: string }) {
   const use = useClusterUse(cluster);
   const crumb = (
     <>
-      <Link href="/dashboard/search" className="text-muted hover:text-fg">
+      <Link href="/app/search" className="text-muted hover:text-fg">
         Search
       </Link>{" "}
       <span className="text-subtle">/</span> {cluster?.name ?? id}
@@ -127,7 +127,7 @@ export function SearchClusterPage({ id }: { id: string }) {
           <HorizonMark state="sleep" size={40} />
           <h2 className="text-[15px] font-medium">No search cluster {id}</h2>
           <p className="max-w-md text-[13px] text-muted">It may have been deleted, or the link is wrong.</p>
-          <Link href="/dashboard/search" className={btn}>
+          <Link href="/app/search" className={btn}>
             <ArrowLeft className="size-3.5" /> All clusters
           </Link>
         </EmptyPanel>
@@ -205,7 +205,7 @@ export function SearchClusterPage({ id }: { id: string }) {
                 <span className="flex items-center gap-1 text-[12px] text-subtle">
                   <GitBranch className="size-3.5" /> branch of{" "}
                   {cluster.parent_name ? (
-                    <Link href={`/dashboard/search/${cluster.parent_id}`} className="text-accent hover:underline">
+                    <Link href={`/app/search/${cluster.parent_id}`} className="text-accent hover:underline">
                       {cluster.parent_name}
                     </Link>
                   ) : (
@@ -351,7 +351,7 @@ export function SearchClusterPage({ id }: { id: string }) {
               run={run}
               onRotated={setRevealed}
               retentionS={info.deleted_retention_s}
-              onDeleted={() => navigate({ href: "/dashboard/search" })}
+              onDeleted={() => navigate({ href: "/app/search" })}
             />
           )}
         </Suspense>
@@ -831,7 +831,7 @@ function BranchesTab({
               const expires = clusters.find((c) => c.id === b.id)?.expires_at ?? null;
               return (
               <li key={b.id} className="rise border-b border-line last:border-0">
-                <Link href={`/dashboard/search/${b.id}`} className="flex items-center gap-3 px-5 py-3 transition hover:bg-panel-2/60">
+                <Link href={`/app/search/${b.id}`} className="flex items-center gap-3 px-5 py-3 transition hover:bg-panel-2/60">
                   <GitBranch className="size-3.5 text-subtle" />
                   <div className="min-w-0 flex-1">
                     <p title={b.name} className="truncate text-[13px]">{b.name}</p>
@@ -1033,7 +1033,7 @@ function RestoredNote({
   const [undoing, setUndoing] = useState(false);
   const undo = restored.kind === "pending" ? null : restored.undo;
   const copy = undo && (
-    <Link href={`/dashboard/search/${undo.id}`} className="font-mono text-[12px] text-accent hover:underline">
+    <Link href={`/app/search/${undo.id}`} className="font-mono text-[12px] text-accent hover:underline">
       {undo.name}
     </Link>
   );

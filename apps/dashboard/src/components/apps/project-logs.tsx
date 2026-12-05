@@ -163,7 +163,7 @@ export function NoServices({ project, title, children }: { project: WorkspacePro
       <div className={`${panel} arrive flex max-w-xl flex-col items-start gap-2 p-5`}>
         <p className="text-[13.5px] font-medium text-fg">No services yet</p>
         <p className="text-[13px] text-muted">{children}</p>
-        <Link href={`/dashboard/projects/${encodeURIComponent(project.id)}?add=service`} className={`${btn} mt-1`}>
+        <Link href={`/app/projects/${encodeURIComponent(project.id)}?add=service`} className={`${btn} mt-1`}>
           Add a service
         </Link>
       </div>

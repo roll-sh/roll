@@ -239,6 +239,6 @@ mod tests {
         assert_eq!(h.tenant("kafka", "k1"), "k1.kafka.us-east-1.roll.sh");
 
         assert!(is_git_path("/o/r.git/info/refs") && is_git_path("/o/r.git") && is_git_path("/o/R.GIT/git-upload-pack"));
-        assert!(!is_git_path("/o/r") && !is_git_path("/dashboard") && !is_git_path("/o/.git") && !is_git_path("//r.git"));
+        assert!(!is_git_path("/o/r") && !is_git_path("/app") && !is_git_path("/o/.git") && !is_git_path("//r.git"));
     }
 }

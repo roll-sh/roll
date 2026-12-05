@@ -100,7 +100,7 @@ function ConnectComputer() {
       <p className="text-[12px] text-subtle">
         <code className="font-mono">roll agent login</code> prints a code and opens a page to approve it. The machine shows up here when it&apos;s up.
       </p>
-      <Link href="/dashboard/agents/connect" className="mt-auto inline-flex items-center gap-0.5 text-[12.5px] text-accent hover:underline">
+      <Link href="/app/agents/connect" className="mt-auto inline-flex items-center gap-0.5 text-[12.5px] text-accent hover:underline">
         A code, or a machine token <ChevronRight className="size-3.5" />
       </Link>
     </Path>

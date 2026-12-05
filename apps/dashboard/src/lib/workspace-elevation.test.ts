@@ -42,7 +42,7 @@ describe("a refusal offers the elevation it names", () => {
     const { offerHref, offerOf } = await import("./elevation-offer");
     const o = offerOf({ error: "your role can't reveal", request: { project: "prj_abc", role: "developer", action: "reveal", environments: ["production"], url: "https://x" } });
     expect(o).toEqual({ project: "prj_abc", role: "developer", action: "reveal", environments: ["production"] });
-    expect(offerHref(o!)).toBe("/dashboard/projects/prj_abc/members?elevate=developer&env=production");
+    expect(offerHref(o!)).toBe("/app/projects/prj_abc/members?elevate=developer&env=production");
     expect(offerOf({ request: { project: "../x", role: "owner", action: "reveal" } })).toBeNull();
     expect(offerOf({ error: "no" })).toBeNull();
   });

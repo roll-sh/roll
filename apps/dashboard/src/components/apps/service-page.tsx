@@ -338,7 +338,7 @@ function Conditions({ service, env, runner, go }: { service: Service; env: Envir
   );
 }
 
-/** `/dashboard/apps/$id`: a service, one environment at a time. */
+/** `/app/apps/$id`: a service, one environment at a time. */
 // The tabs past Deployments, Metrics, Variables and Domains: most of the page's code.
 const JobsTab = onDemand(() => import("./jobs").then((m) => m.JobsTab));
 const ShellTab = onDemand(() => import("./shell").then((m) => m.ShellTab));
@@ -385,7 +385,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
     if (t !== "deployments") q.set("tab", t);
     const s = q.toString();
     runner.setError(null);
-    void navigate({ href: `/dashboard/apps/${encodeURIComponent(id)}${s ? `?${s}` : ""}`, replace: true });
+    void navigate({ href: `/app/apps/${encodeURIComponent(id)}${s ? `?${s}` : ""}`, replace: true });
   };
   // A Logs search in the URL (`?tab=logs&q=…&back=30`), so a teammate opens the same one.
   const logUrl = (q: string, days: number) => {
@@ -394,7 +394,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
     p.set("tab", "logs");
     if (q.trim()) p.set("q", q.trim());
     if (days !== 7) p.set("back", String(days));
-    void navigate({ href: `/dashboard/apps/${encodeURIComponent(id)}?${p.toString()}`, replace: true });
+    void navigate({ href: `/app/apps/${encodeURIComponent(id)}?${p.toString()}`, replace: true });
   };
 
   const service = data?.service;
@@ -402,7 +402,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
   const crumb = (
     <>
       {project ? (
-        <Link href={`/dashboard/projects/${encodeURIComponent(project.id)}`} className="text-muted hover:text-fg">
+        <Link href={`/app/projects/${encodeURIComponent(project.id)}`} className="text-muted hover:text-fg">
           {project.name}
         </Link>
       ) : (
@@ -419,7 +419,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
           <HorizonMark state="sleep" size={40} />
           <h2 className="text-[15px] font-medium">Only roll's admins manage services for now</h2>
           <p className="max-w-md text-[13px] text-muted">Its deploys, settings and logs open for them: ask one for what needs changing here.</p>
-          <Link href="/dashboard" className={btn}>
+          <Link href="/app" className={btn}>
             <ArrowLeft className="size-3.5" /> Projects
           </Link>
         </EmptyPanel>
@@ -438,7 +438,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
           <HorizonMark state="sleep" size={40} />
           <h2 className="text-[15px] font-medium">No service {id}</h2>
           <p className="max-w-md text-[13px] text-muted">It may have been deleted, or the link is wrong.</p>
-          <Link href="/dashboard" className={btn}>
+          <Link href="/app" className={btn}>
             <ArrowLeft className="size-3.5" /> Projects
           </Link>
         </EmptyPanel>
@@ -779,7 +779,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
               runner={runner}
               onDeleted={() => {
                 workspace.forget("service", service.id);
-                void navigate({ href: project ? `/dashboard/projects/${encodeURIComponent(project.id)}` : "/dashboard" });
+                void navigate({ href: project ? `/app/projects/${encodeURIComponent(project.id)}` : "/app" });
               }}
             />
           )}

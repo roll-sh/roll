@@ -39,7 +39,7 @@ function thrown(f: () => unknown): unknown {
 describe("canBeOwner", () => {
   it("is false for the app's own names, `_x` and `x.y`", () => {
     expect(canBeOwner("acme")).toBe(true);
-    for (const n of ["dashboard", "Dashboard", "_next", "_roll", "icon.svg", "favicon.ico", "install.sh", "settings"]) expect(canBeOwner(n), n).toBe(false);
+    for (const n of ["app", "App", "dashboard", "Dashboard", "_next", "_roll", "icon.svg", "favicon.ico", "install.sh", "settings"]) expect(canBeOwner(n), n).toBe(false);
     for (const r of RESERVED_NAMES) expect(canBeOwner(r), r).toBe(false);
   });
 });
@@ -114,7 +114,7 @@ describe("home", () => {
     expect(isRedirect(r)).toBe(true);
     const { statusCode, href } = (r as { options: { statusCode: number; href: string } }).options;
     expect(statusCode).toBe(307);
-    expect(href).toBe("/dashboard");
+    expect(href).toBe("/app");
   });
 });
 

@@ -190,7 +190,7 @@ function SecondFactorNotice() {
   return (
     <div className="border-b border-line bg-accent/[0.06] px-4 py-2 text-[12.5px]">
       {session.passkey_required ? "Your company requires a passkey." : "Your company requires a second factor."}{" "}
-      <Link href="/dashboard/account" className="text-accent hover:underline">
+      <Link href="/app/account" className="text-accent hover:underline">
         {session.passkey_required ? "Add one and confirm it's you with it" : "Set up an authenticator app or a passkey"}
       </Link>{" "}
       to use the rest of roll.

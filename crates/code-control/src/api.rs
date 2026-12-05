@@ -1123,6 +1123,6 @@ async fn github_webhook(State(code): S, headers: axum::http::HeaderMap, body: ax
 
 /// The App's setup URL: back to the dashboard after installing it on GitHub.
 async fn github_setup(State(code): S) -> Response {
-    let to = format!("{}/dashboard/code?github=installed", code.config.web_url.trim_end_matches('/'));
+    let to = format!("{}/app/code?github=installed", code.config.web_url.trim_end_matches('/'));
     (StatusCode::FOUND, [(header::LOCATION, to)]).into_response()
 }

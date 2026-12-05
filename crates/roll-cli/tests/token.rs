@@ -94,7 +94,7 @@ async fn a_token_from_the_cli_is_held_to_its_rules() {
     assert!(roll(&api, "", &["mcp", "approve", &approval]).status.success());
     let deleted = delete.join().unwrap();
     let said = String::from_utf8_lossy(&deleted.stderr);
-    assert!(deleted.status.success() && said.contains(&format!("approve it ({approval})")) && said.contains("/dashboard/access/approvals?id="), "{deleted:?}");
+    assert!(deleted.status.success() && said.contains(&format!("approve it ({approval})")) && said.contains("/app/access/approvals?id="), "{deleted:?}");
 
     // Tightened to what it used: read as before (a list names no project), delete only on prj_a,
     // still asking.

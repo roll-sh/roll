@@ -5,7 +5,7 @@ type Props = Omit<LinkComponentProps<"a">, "to" | "href" | "search" | "hash" | "
 
 /**
  * A router link to a URL the page has built, which is how roll's links are written
- * (`changesetHref(…)`, `/dashboard?demo#agents`): a path with its query and hash, handed to the
+ * (`changesetHref(…)`, `/app?demo#agents`): a path with its query and hash, handed to the
  * router's `href` option, or a query on the current page (`?state=landed`; `?` for none).
  * Navigation, preloading and the active state are TanStack's.
  */

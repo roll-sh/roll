@@ -27,7 +27,7 @@ if (cmd === "agent up") {
   if (exit !== undefined) setTimeout(() => process.exit(Number(exit)), Number(process.env.FAKE_ROLL_RUN_MS ?? 0));
   else setInterval(() => {}, 1 << 30);
 } else if (cmd === "agent login") {
-  const uri = `${process.env.FAKE_ROLL_WEB ?? "https://roll.sh"}/dashboard/agents/connect?code=ABCD-EFGH`;
+  const uri = `${process.env.FAKE_ROLL_WEB ?? "https://roll.sh"}/app/agents/connect?code=ABCD-EFGH`;
   const json = args.includes("--json");
   if (json) console.log(JSON.stringify({ device_code: "dev_123", user_code: "ABCD-EFGH", verification_uri: uri, interval: 5, expires_in: 900 }));
   else console.log(`To connect fake to roll, open\n\n  ${uri}\n\nand confirm the code ABCD-EFGH`);

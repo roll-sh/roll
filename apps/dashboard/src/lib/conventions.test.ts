@@ -298,7 +298,7 @@ it("nothing every page or Home loads imports the motion library or a whole produ
     return null;
   };
   const from = new Map<string, string>(); // file -> the file that imported it
-  const queue = [join(src, "components/app-shell.tsx"), join(src, "routes/dashboard/index.tsx")];
+  const queue = [join(src, "components/app-shell.tsx"), join(src, "routes/app/index.tsx")];
   for (const root of queue) from.set(root, "");
   const found: string[] = [];
   while (queue.length) {

@@ -723,7 +723,7 @@ impl Secrets {
             // The approvers hear about it (delivered by the sweeper, never from here).
             let notify: Option<i64> = c.query_row("SELECT 1 FROM environments WHERE id = ? AND notify_url IS NOT NULL", [&env.id], |r| r.get(0)).optional()?;
             if notify.is_some() {
-                let link = self.web_url.as_ref().map(|w| format!("{}/dashboard/projects/{project}/secrets?env={slug}", w.trim_end_matches('/')));
+                let link = self.web_url.as_ref().map(|w| format!("{}/app/projects/{project}/secrets?env={slug}", w.trim_end_matches('/')));
                 crate::notices::queue(c, project, &env.id, slug, &id, caller.did(), &message, &keys, link, now)?;
             }
             hook(c, &id)?;
@@ -826,10 +826,10 @@ impl Secrets {
     /// of any kind (their own, `roll login`'s, an agent's, a workload's), nor a call through roll's
     /// MCP server, even on their session. 403 `needs_session`, saying where to do it signed in.
     pub(crate) fn needs_session(&self, caller: &Caller, project: &str, slug: &str, what: &str) -> Result<()> {
-        self.needs_session_at(caller, &format!("/dashboard/projects/{project}/secrets?env={slug}&tab=requests"), what)
+        self.needs_session_at(caller, &format!("/app/projects/{project}/secrets?env={slug}&tab=requests"), what)
     }
 
-    /// [`Secrets::needs_session`], pointing at dashboard page `page` (`/dashboard/…`).
+    /// [`Secrets::needs_session`], pointing at dashboard page `page` (`/app/…`).
     fn needs_session_at(&self, caller: &Caller, page: &str, what: &str) -> Result<()> {
         if caller.in_session() {
             return Ok(());
@@ -1056,7 +1056,7 @@ impl Secrets {
             let named = if keys.len() > 10 { format!("{} and {} more", keys[..10].join(", "), keys.len() - 10) } else { keys.join(", ") };
             let message: String = r.message.chars().filter(|c| !c.is_control()).take(200).collect();
             let link = match &self.web_url {
-                Some(w) => format!("Review it at {}/dashboard/projects/{project}/secrets?env={}&tab=requests&request={id}.", w.trim_end_matches('/'), env.slug),
+                Some(w) => format!("Review it at {}/app/projects/{project}/secrets?env={}&tab=requests&request={id}.", w.trim_end_matches('/'), env.slug),
                 None => "Review it in the dashboard's Requests.".into(),
             };
             let at = if r.path == "/" { String::new() } else { format!(":{}", r.path) };
@@ -1134,7 +1134,7 @@ impl Secrets {
             audit::record(c, self.keys()?, project, caller, "request.open", Some(&env.slug), Some("/"), &[], &format!("opened {id}: delete the environment {}", env.slug), now)?;
             let notify: Option<i64> = c.query_row("SELECT 1 FROM environments WHERE id = ? AND notify_url IS NOT NULL", [&env.id], |r| r.get(0)).optional()?;
             if notify.is_some() {
-                let link = self.web_url.as_ref().map(|w| format!("{}/dashboard/projects/{project}/secrets?env={}", w.trim_end_matches('/'), env.slug));
+                let link = self.web_url.as_ref().map(|w| format!("{}/app/projects/{project}/secrets?env={}", w.trim_end_matches('/'), env.slug));
                 crate::notices::queue(c, project, &env.id, &env.slug, &id, caller.did(), &message, &[], link, now)?;
             }
             let row = load(c, &env, &id)?;
@@ -1163,7 +1163,7 @@ impl Secrets {
         audit::record_event(c, self.keys()?, project, by, "request.open", Some(&env.slug), Some(path), &keys, &format!("opened {id}: {message}"), now, event)?;
         let notify: Option<i64> = c.query_row("SELECT 1 FROM environments WHERE id = ? AND notify_url IS NOT NULL", [&env.id], |r| r.get(0)).optional()?;
         if notify.is_some() {
-            let link = self.web_url.as_ref().map(|w| format!("{}/dashboard/projects/{project}/secrets?env={}", w.trim_end_matches('/'), env.slug));
+            let link = self.web_url.as_ref().map(|w| format!("{}/app/projects/{project}/secrets?env={}", w.trim_end_matches('/'), env.slug));
             crate::notices::queue(c, project, &env.id, &env.slug, &id, by.did(), &message, &keys, link, now)?;
         }
         mail_approvers(c, env, &load(c, env, &id)?, by.made_by(), st, now)?;

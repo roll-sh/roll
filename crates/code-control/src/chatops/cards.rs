@@ -104,7 +104,7 @@ impl ThreadView {
 
 /// Where the thread opens in the dashboard.
 pub(crate) fn thread_url(web: &str, owner: &str, thread: &str) -> String {
-    format!("{}/dashboard/agents?owner={owner}&focus={thread}", web.trim_end_matches('/'))
+    format!("{}/app/agents?owner={owner}&focus={thread}", web.trim_end_matches('/'))
 }
 
 /// The thread's live status card.
@@ -307,7 +307,7 @@ mod tests {
         assert_eq!(card.status, "Running · 9 steps · running npm test");
         assert_eq!(card.lines.len(), STEPS, "the newest steps");
         assert_eq!(card.lines.last().unwrap(), "✓ step 8");
-        assert_eq!(card.links[0].url, "https://roll.sh/dashboard/agents?owner=acme&focus=thr_1");
+        assert_eq!(card.links[0].url, "https://roll.sh/app/agents?owner=acme&focus=thr_1");
         assert_eq!(running.ended(), None);
 
         let change = json!({ "change": { "repo": "acme/app", "number": 7, "status": "ready", "url": "https://roll.sh/acme/app/changes/7", "detail": "2 checks passed" } });

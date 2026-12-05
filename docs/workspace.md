@@ -70,7 +70,7 @@ on its own. The New project dialog and the canvas's **Add → Repository** share
 (`components/workspace/repo-picker.tsx`) and one way of making the pick real
 (`lib/project-repos.ts`): a repository roll code already has is placed as it is; one roll's GitHub
 App can see is connected first (roll code imports and mirrors it); a new one is made empty. A
-project takes as many as it has. `/dashboard/code` only shows every repository as a card with its
+project takes as many as it has. `/app/code` only shows every repository as a card with its
 project (and puts a loose one in a project); a repository's own pages lead back to the project in
 their crumb. A repository's first page (`components/code/repo-overview.tsx`) is what's in it: the
 files at the default branch's head and the README, with what it is and its latest landings beside
@@ -219,7 +219,7 @@ docs/members.md is the design; these are its v1 routes.
   every environment that isn't protected, D3); `inactive` is a person who can't sign in now.
 - `Invite`: `{id, project, project_name, email, role, environments, state, created_by,
   created_at, expires_at}`. `POST …/invites` answers it with `url` once
-  (`<web>/dashboard/invites?token=rlv_…`, checksummed so leak scanning knows it), mails it to the address when it has an account, and
+  (`<web>/app/invites?token=rlv_…`, checksummed so leak scanning knows it), mails it to the address when it has an account, and
   stores only the token's hash. The link works for 7 days, once, for that address only; a new
   invite to the same address replaces the old one. The answer is the same whether or not the
   address has an account (D5: one without waits until roll's operator or an admin makes it).

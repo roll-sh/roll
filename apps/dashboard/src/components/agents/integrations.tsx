@@ -5,7 +5,7 @@
  * from each (the installer, people picked from the workspace or server through the owner's
  * lookups, `lib/lookup-api.ts`, or typed ids, or anyone there); GitHub lists the owner's repos mirrored
  * to GitHub. Coming back from a platform's install page
- * (`/dashboard/agents?settings=integrations&integration=slack&connected=Acme`) opens the settings
+ * (`/app/agents?settings=integrations&integration=slack&connected=Acme`) opens the settings
  * here, scrolled to this section, with the result in a notice.
  */
 

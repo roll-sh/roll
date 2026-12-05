@@ -690,7 +690,7 @@ textarea{min-height:72px;resize:vertical}
   // own list read again when this one has the focus back; the whole dashboard where a popup can't
   // open (a phone's width). `noopener` either way: the page gets no handle on roll's window.
   function openRoll(q) {
-    const NOTE = TARGET.replace(/\/dashboard\/projects\/[^/?]+\/previews\?/, "/dashboard/previews/note?");
+    const NOTE = TARGET.replace(/\/app\/projects\/[^/?]+\/previews\?/, "/app/previews/note?");
     const popup = matchMedia("(min-width: 640px)").matches && NOTE !== TARGET;
     window.open(`${popup ? NOTE : TARGET}&${q}`, "_blank", popup ? "noopener,popup,width=480,height=640" : "noopener");
     if (popup) addEventListener("focus", load, { once: true });

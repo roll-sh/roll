@@ -117,7 +117,7 @@ export function NosqlDatabase({ id }: { id: string }) {
 
   const crumb = (
     <>
-      <Link href="/dashboard/nosql" className="text-muted hover:text-fg">
+      <Link href="/app/nosql" className="text-muted hover:text-fg">
         NoSQL
       </Link>{" "}
       <span className="text-subtle">/</span> {db?.name ?? id}
@@ -146,7 +146,7 @@ export function NosqlDatabase({ id }: { id: string }) {
           <HorizonMark state="sleep" size={40} />
           <h2 className="text-[15px] font-medium">No NoSQL database {id}</h2>
           <p className="max-w-md text-[13px] text-muted">It may have been deleted or expired, or the link is wrong.</p>
-          <Link href="/dashboard/nosql" className={btn}>
+          <Link href="/app/nosql" className={btn}>
             <ArrowLeft className="size-3.5" /> All NoSQL databases
           </Link>
         </EmptyPanel>
@@ -192,7 +192,7 @@ export function NosqlDatabase({ id }: { id: string }) {
                 <span className="flex items-center gap-1 text-[12px] text-subtle">
                   <GitBranch className="size-3.5" /> branch of{" "}
                   {parent ? (
-                    <Link href={`/dashboard/nosql/${parent.id}`} className="text-accent hover:underline">
+                    <Link href={`/app/nosql/${parent.id}`} className="text-accent hover:underline">
                       {parent.name}
                     </Link>
                   ) : (
@@ -251,7 +251,7 @@ export function NosqlDatabase({ id }: { id: string }) {
             info={info}
             busy={busy}
             run={run}
-            onDeleted={() => navigate({ href: "/dashboard/nosql" })}
+            onDeleted={() => navigate({ href: "/app/nosql" })}
           />
         )}
         {tab === "branches" && <BranchesTab key={db.id} db={db} all={all} busy={busy} run={run} />}

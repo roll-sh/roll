@@ -1,5 +1,5 @@
 /**
- * A simulated owner for `/dashboard/agents?demo`: two machines, projects, threads in every state,
+ * A simulated owner for `/app/agents?demo`: two machines, projects, threads in every state,
  * subagents, approvals that arrive and wait, and text that streams, all behind the same
  * `AgentsTransport` the relay uses, so the canvas can't tell the difference. For development,
  * screenshots and the marketing page; never talks to the network.

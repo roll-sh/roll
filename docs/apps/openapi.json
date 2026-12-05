@@ -6496,7 +6496,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/visit": {
       "post": {
-        "description": "Answers `{ url }`: a one-use ticket (a minute) into a sign-in-gated environment for the person signed in, as the URL that opens `to` (a URL at one of its names: its generated hostname or an active custom domain; 400 otherwise, and for an environment without `access.signed_in`); the dashboard's `/dashboard/apps/visit` asks for it and goes on.",
+        "description": "Answers `{ url }`: a one-use ticket (a minute) into a sign-in-gated environment for the person signed in, as the URL that opens `to` (a URL at one of its names: its generated hostname or an active custom domain; 400 otherwise, and for an environment without `access.signed_in`); the dashboard's `/app/apps/visit` asks for it and goes on.",
         "operationId": "postServicesIdEnvironmentsEnvVisit",
         "parameters": [
           {
@@ -6528,7 +6528,7 @@
         },
         "responses": {
           "200": {
-            "description": "`{ url }`: a one-use ticket (a minute) into a sign-in-gated environment for the person signed in, as the URL that opens `to` (a URL at one of its names: its generated hostname or an active custom domain; 400 otherwise, and for an environment without `access.signed_in`); the dashboard's `/dashboard/apps/visit` asks for it and goes on"
+            "description": "`{ url }`: a one-use ticket (a minute) into a sign-in-gated environment for the person signed in, as the URL that opens `to` (a URL at one of its names: its generated hostname or an active custom domain; 400 otherwise, and for an environment without `access.signed_in`); the dashboard's `/app/apps/visit` asks for it and goes on"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
