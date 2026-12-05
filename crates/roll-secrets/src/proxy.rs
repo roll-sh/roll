@@ -5,7 +5,10 @@
 //! place may get it.
 //!
 //! No I/O here. A placeholder is swapped only in headers and the query string, never in the path
-//! (or the body, which isn't passed in), and only for the request's own host. Anything starting
+//! (or the body, which isn't passed in), and only for the request's own host. It's found as
+//! written, inside a `Basic` credential (`Authorization: Basic base64(user:rlph_…)`: decoded,
+//! swapped and encoded again) and through a query value's `%XX` escapes (only the placeholder's
+//! bytes are rewritten, as the value percent-encoded). Anything starting
 //! `rlph_` that doesn't swap is left as it is and the request is [`Blocked`]: the proxy must not
 //! send it. Swaps are all or nothing, sizes are bounded ([`Limits`]), and nothing here logs or
 //! returns a value or a placeholder.
@@ -30,8 +33,9 @@ pub enum Place {
 }
 
 /// A placeholder's position, as [`Substitute`] is asked about it: a header's name and its whole
-/// value, or a query parameter's name and its whole (raw) value. Both hold the placeholder, never
-/// the value it stands for.
+/// value (a `Basic` credential's decoded: `Basic user:rlph_…`, so a binding's template names the
+/// user, `Authorization: Basic AC123:{}`), or a query parameter's name and its whole value with
+/// its `%XX` escapes decoded. Both hold the placeholder, never the value it stands for.
 #[derive(Clone, Copy, Debug)]
 pub struct Position<'a> {
     pub place: Place,
@@ -172,13 +176,19 @@ pub fn filter(req: &mut Outgoing<'_>, consumer: &str, with: &dyn Substitute, lim
     // First every placeholder's shape, so nothing is asked about a request that can't go anyway.
     let mut found = 0;
     for (n, v) in req.headers.iter() {
-        found += tokens(v).map_err(|w| refused(format!("header {n}"), w))?.len();
+        let at = || format!("header {n}");
+        found += match basic(v).map_err(|w| refused(at(), w))? {
+            Some(decoded) => tokens(&decoded).map_err(|w| refused(at(), w))?.len(),
+            None => tokens(v).map_err(|w| refused(at(), w))?.len(),
+        };
     }
     for (n, v) in req.query.as_deref().map(String::as_str).map(split_query).unwrap_or_default() {
-        if n.contains(PREFIX) {
+        if unescape(n).map_err(|w| refused("a query parameter's name".into(), w))?.is_some() {
             return Err(refused("a query parameter's name".into(), Refusal::WrongPlace("a placeholder is never swapped in a query parameter's name".into())));
         }
-        found += tokens(v).map_err(|w| refused(format!("query parameter {n}"), w))?.len();
+        if let Some((decoded, _)) = unescape(v).map_err(|w| refused(format!("query parameter {n}"), w))? {
+            found += tokens(&decoded).map_err(|w| refused(format!("query parameter {n}"), w))?.len();
+        }
     }
     if found == 0 {
         return Ok(Scrub::new(req.host, vec![]));
@@ -188,9 +198,34 @@ pub fn filter(req: &mut Outgoing<'_>, consumer: &str, with: &dyn Substitute, lim
     }
     // Then each swap, into copies: the request changes only if every one went through.
     let mut swaps = vec![];
+    // A Basic credential as sent, for the scrub: a host echoing it back echoes the value.
+    let mut sent = vec![];
     let mut headers = req.headers.clone();
     for (n, v) in headers.iter_mut() {
         let at = || format!("header {n}");
+        if let Some(decoded) = basic(v).map_err(|w| refused(at(), w))? {
+            let (scheme, credential) = decoded.split_once(' ').unwrap_or_default();
+            let user = credential.split_once(':').map_or(credential, |(u, _)| u);
+            let mut out = Zeroizing::new(credential.to_string());
+            let mut theirs = vec![];
+            for t in tokens(&decoded).map_err(|w| refused(at(), w))? {
+                let swap = with.substitute(t, consumer, req.host, Position { place: Place::Header, name: n.as_str(), value: &decoded }).map_err(|w| refused(at(), w))?;
+                let value = swap.value.expose();
+                if value.len() > limits.value_bytes {
+                    return Err(refused(at(), Refusal::Unusable("the value is too large to send".into())));
+                }
+                if user.contains(t) && value.contains(':') {
+                    return Err(refused(at(), Refusal::Unusable("the value has a colon, which a Basic credential's user can't carry".into())));
+                }
+                out = Zeroizing::new(out.replace(t, value));
+                theirs.push(swap.placeholder.clone());
+                swaps.push(swap);
+            }
+            let encoded = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(out.as_bytes()));
+            *v = format!("{scheme} {}", encoded.as_str());
+            sent.extend(theirs.into_iter().map(|p| (p, Zeroizing::new(encoded.as_bytes().to_vec()))));
+            continue;
+        }
         let mut out = v.clone();
         for t in tokens(v).map_err(|w| refused(at(), w))? {
             let swap = with.substitute(t, consumer, req.host, Position { place: Place::Header, name: n.as_str(), value: v.as_str() }).map_err(|w| refused(at(), w))?;
@@ -212,14 +247,32 @@ pub fn filter(req: &mut Outgoing<'_>, consumer: &str, with: &dyn Substitute, lim
         for raw in q.split('&') {
             let (n, v) = raw.split_once('=').unwrap_or((raw, ""));
             let at = || format!("query parameter {n}");
-            match tokens(v).map_err(|w| refused(at(), w))?.as_slice() {
+            let Some((decoded, starts)) = unescape(v).map_err(|w| refused(at(), w))? else {
+                parts.push(raw.to_string());
+                continue;
+            };
+            match tokens(&decoded).map_err(|w| refused(at(), w))?.as_slice() {
                 [] => parts.push(raw.to_string()),
                 [t] => {
-                    let swap = with.substitute(t, consumer, req.host, Position { place: Place::Query, name: n, value: v }).map_err(|w| refused(at(), w))?;
+                    let swap = with.substitute(t, consumer, req.host, Position { place: Place::Query, name: n, value: &decoded }).map_err(|w| refused(at(), w))?;
                     if swap.value.expose().len() > limits.value_bytes {
                         return Err(refused(at(), Refusal::Unusable("the value is too large to send".into())));
                     }
-                    parts.push(format!("{n}={}", v.replace(*t, &encode(swap.value.expose().as_bytes(), true))));
+                    let value = encode(swap.value.expose().as_bytes(), true);
+                    // Each place it's written, as it's written (`%72lph_…` or `rlph_…`): the rest
+                    // of the value keeps its bytes (a `+` stays a `+`).
+                    let spans: Vec<(usize, usize)> = decoded.match_indices(*t).map(|(i, _)| (starts[i], starts[i + t.len()])).collect();
+                    let mut out = String::with_capacity(n.len() + 1 + v.len() + spans.len() * value.len());
+                    out.push_str(n);
+                    out.push('=');
+                    let mut from = 0;
+                    for (start, end) in spans {
+                        out.push_str(&v[from..start]);
+                        out.push_str(&value);
+                        from = end;
+                    }
+                    out.push_str(&v[from..]);
+                    parts.push(out);
                     swaps.push(swap);
                 }
                 _ => return Err(refused(at(), Refusal::WrongPlace("one placeholder a query parameter at most".into()))),
@@ -234,7 +287,66 @@ pub fn filter(req: &mut Outgoing<'_>, consumer: &str, with: &dyn Substitute, lim
     if let (Some(q), Some(new)) = (req.query.as_deref_mut(), query) {
         *q = new;
     }
-    Ok(Scrub::new(req.host, swaps))
+    let mut scrub = Scrub::new(req.host, swaps);
+    for (placeholder, form) in sent {
+        scrub.also(&placeholder, form);
+    }
+    Ok(scrub)
+}
+
+/// A `Basic` credential holding a placeholder once decoded (`Basic user:rlph_…`, as a client
+/// building Basic auth encodes it), or `None` (not Basic, or a placeholder written as is). The
+/// decoded bytes are no more than the header's, already bounded by [`Limits`]; ones that aren't
+/// UTF-8 but hold `rlph_` refuse it.
+fn basic(v: &str) -> Result<Option<Zeroizing<String>>, Refusal> {
+    let Some((scheme, rest)) = v.split_once(' ').filter(|(s, _)| s.eq_ignore_ascii_case("basic")) else { return Ok(None) };
+    if v.contains(PREFIX) {
+        return Ok(None);
+    }
+    let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(rest.trim()) else { return Ok(None) };
+    let raw = Zeroizing::new(raw);
+    if memchr::memmem::find(&raw, PREFIX.as_bytes()).is_none() {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| Refusal::Unknown)?;
+    Ok(Some(Zeroizing::new(format!("{scheme} {text}"))))
+}
+
+/// A query value decoded, and where each of its bytes starts in what was written.
+type Unescaped = (Zeroizing<String>, Vec<usize>);
+
+/// A query value (or name) with its `%XX` escapes decoded, nothing else (`+` stays), and where
+/// each decoded byte starts in `v` (then `v`'s end), so a placeholder maps back to the bytes it was
+/// written as; `None` when it holds no `rlph_`. Never longer than `v`. Decoded bytes that aren't
+/// UTF-8 but hold `rlph_` refuse it.
+fn unescape(v: &str) -> Result<Option<Unescaped>, Refusal> {
+    let b = v.as_bytes();
+    if !b.contains(&b'%') {
+        return Ok(v.contains(PREFIX).then(|| (Zeroizing::new(v.to_string()), (0..=b.len()).collect())));
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(b.len()));
+    let mut starts = Vec::with_capacity(b.len() + 1);
+    let mut i = 0;
+    while i < b.len() {
+        starts.push(i);
+        let hex = |x: u8| (x as char).to_digit(16);
+        match (b[i], b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+            (b'%', Some(hi), Some(lo)) => {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+            }
+            (x, _, _) => {
+                out.push(x);
+                i += 1;
+            }
+        }
+    }
+    starts.push(b.len());
+    if memchr::memmem::find(&out, PREFIX.as_bytes()).is_none() {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(&out).map_err(|_| Refusal::Unknown)?;
+    Ok(Some((Zeroizing::new(text.to_string()), starts)))
 }
 
 /// The placeholders in `s`, each a well-formed one; anything else starting `rlph_` refuses it.
@@ -415,6 +527,17 @@ impl Scrub {
         }
         let window = values.iter().flat_map(|v| v.forms.iter()).map(|f| f.len()).max().unwrap_or(1) - 1;
         Scrub { host: host.to_string(), swapped, values, window, carry: Zeroizing::new(Vec::new()), echoed: None }
+    }
+
+    /// One more form of the value placeholder `placeholder` (its record) stood for: the encoded
+    /// credential it went out in (a Basic one). A value too short to look for has none.
+    fn also(&mut self, placeholder: &str, form: Zeroizing<Vec<u8>>) {
+        if let Some(v) = self.values.iter_mut().find(|v| v.placeholder == placeholder)
+            && !v.forms.iter().any(|f| f.as_slice() == form.as_slice())
+        {
+            self.window = self.window.max(form.len() - 1);
+            v.forms.push(form);
+        }
     }
 
     /// How many placeholders were swapped in the request: 0 left it as it was.

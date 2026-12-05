@@ -28,6 +28,7 @@ pub mod policy;
 pub mod recovery;
 mod sudo;
 pub mod ssh_keys;
+pub mod sshsig;
 pub mod scim;
 pub mod scim_groups;
 pub mod sso;
@@ -159,6 +160,13 @@ CREATE TABLE IF NOT EXISTS ssh_keys (
     last_used_at INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS ssh_keys_user ON ssh_keys (user_id);
+CREATE TABLE IF NOT EXISTS ssh_key_challenges (
+    nonce_sha256 TEXT PRIMARY KEY,
+    nonce_sha512 TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS reset_requests (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
@@ -625,6 +633,11 @@ impl Accounts {
         // Which run holds an offboarding (renewed while its hooks run).
         if !db.has_column("account_offboardings", "claim")? {
             db.add_column("account_offboardings", "claim", "TEXT")?;
+        }
+        // Whether an SSH key was added with a signature by its private half (null: before the
+        // proof existed).
+        if !db.has_column("ssh_keys", "verified")? {
+            db.add_column("ssh_keys", "verified", "INTEGER")?;
         }
         let doh = std::env::var("ROLL_ACCOUNTS_DOH").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "https://cloudflare-dns.com/dns-query".into());
         let txt: Arc<dyn sso::TxtLookup> = Arc::new(sso::Doh { client: sso_http.clone(), url: doh });

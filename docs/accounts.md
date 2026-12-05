@@ -82,7 +82,11 @@ passkeys(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, credential_id TEXT NOT NULL
 ssh_keys(id TEXT PRIMARY KEY, user_id TEXT NOT NULL,              -- SSH keys: roll apps' SSH
          fingerprint TEXT NOT NULL UNIQUE,                        -- SHA256:…, one account each
          public_key TEXT NOT NULL, name TEXT NOT NULL,            -- "<type> <base64>", no comment
-         created_at INTEGER NOT NULL, last_used_at INTEGER)
+         created_at INTEGER NOT NULL, last_used_at INTEGER,
+         verified INTEGER)                                        -- added with its signature
+ssh_key_challenges(nonce_sha256 TEXT PRIMARY KEY,                -- the nonce's digests, never it:
+         nonce_sha512 TEXT NOT NULL, user_id TEXT NOT NULL,       -- used once, 10 minutes, one key
+         fingerprint TEXT NOT NULL, expires_at INTEGER NOT NULL)
 sign_in_places(user_id TEXT, place TEXT, first_at INTEGER, last_at INTEGER,  -- new-sign-in mail
          PRIMARY KEY (user_id, place))                            -- place: sha256(browser, network)
 passkey_challenges(id TEXT PRIMARY KEY, user_id TEXT, purpose TEXT NOT NULL,  -- register | signin
@@ -645,10 +649,37 @@ A person's SSH public keys (`src/ssh_keys.rs`) sign them in to roll apps' SSH li
 instance). Only public keys come to roll.
 
 - `GET /v1/accounts/me/ssh-keys` lists them (`{ssh_keys: [{id, name, fingerprint, kind,
-  public_key, created_at, last_used_at}]}`); `POST /v1/accounts/me/ssh-keys {public_key, name?}`
-  adds the line of an `id_….pub` file (201; `name` defaults to its comment, at most 64
-  characters), in sudo mode as a passkey is; `DELETE /v1/accounts/me/ssh-keys/{id}` removes one
-  (204). The account page's "SSH keys" lists, adds and removes them when roll has the listener.
+  public_key, created_at, last_used_at, verified}]}`); `DELETE /v1/accounts/me/ssh-keys/{id}`
+  removes one (204). The account page's "SSH keys" lists, adds and removes them when roll has
+  the listener.
+- Adding one proves the person holds its private half, as GitHub's verified keys do (a public
+  key is public: GitHub shows everyone's, and without the proof anyone could add someone else's
+  and have its connections counted as theirs). Both steps are sudo mode, as a passkey's are:
+  - `POST /v1/accounts/me/ssh-keys/challenge {public_key}` (the line of an `id_….pub` file)
+    answers `{nonce, namespace: "roll-ssh-key", expires_at, command}`: a fresh random nonce for
+    that person and that key's fingerprint, good for 10 minutes and once, and the line that signs
+    it, `printf '%s' '<nonce>' | ssh-keygen -Y sign -n roll-ssh-key -f ~/.ssh/id_ed25519` (the key
+    type's usual file). roll keeps only the nonce's SHA-256 and SHA-512; a newer challenge for the
+    same key replaces it, and a person has at most 20 waiting. `roll apps ssh-key-sign <nonce>
+    [-i <key>]` runs that `ssh-keygen` itself (default: the first of `~/.ssh/id_ed25519`,
+    `id_ecdsa`, `id_rsa`), or prints the line when there's no key file.
+  - `POST /v1/accounts/me/ssh-keys {public_key, signature, name?}` adds it (201; `name` defaults
+    to the line's comment, at most 64 characters) when `signature`, the armored `-----BEGIN SSH
+    SIGNATURE-----` that `ssh-keygen` printed, verifies (`src/sshsig.rs`, OpenSSH's
+    PROTOCOL.sshsig): version 1, signed by exactly the key being added, in the `roll-ssh-key`
+    namespace (so a git commit's or another tool's signature never counts), hashed with `sha512`
+    or `sha256`, over the nonce of the person's open challenge for that key, with Ed25519, ECDSA
+    P-256/384/521 or RSA (`rsa-sha2-256`/`-512`; never SHA-1's `ssh-rsa`). Every length in it is
+    checked against the bytes present. The challenge is used up in the same write that adds the
+    key, so a replay finds nothing (400 `no_challenge`, as for a key with no challenge or an
+    expired one); a signature that doesn't verify is 400 `bad_signature`. Neither error echoes the
+    nonce, the signature or the key.
+  - Proving a key already on the person's account marks it verified (201 with it). Proving one
+    another account holds unverified moves it to the prover: the other account couldn't prove it.
+- Keys added before the proof existed stay, with `verified: false`, and the listener still
+  accepts them, deprecated: from **2027-03-01** it will sign in with verified keys only. The
+  account page marks them and proves one with "Prove" (a challenge for that key, then its
+  signature).
 - Ed25519, ECDSA (P-256/384/521) and RSA of 2048 bits or more; not DSA, not certificates, and
   not the `sk-` hardware forms yet (their signatures say whether the key was touched, and
   neither ssh-key nor russh checks that, so "touch required" wouldn't hold), never a private key (400 says to paste the `.pub` line). At most 20 a
@@ -785,7 +816,8 @@ session cookie alone can't add its own passkey or authenticator app, unlink the 
 or make someone an admin.
 
 - What needs it, from a person's own session: adding a passkey (`POST /me/passkeys/options` and
-  `POST /me/passkeys`), removing one, adding an SSH key (`POST /me/ssh-keys`), setting up an authenticator app (`POST /me/totp`), unlinking
+  `POST /me/passkeys`), removing one, adding an SSH key (`POST /me/ssh-keys/challenge` and
+  `POST /me/ssh-keys`), setting up an authenticator app (`POST /me/totp`), unlinking
   a sign-in method, moving to another address, deleting the account. From an admin's session: changing a person's `admin` or `disabled`, an invite
   that makes an admin, and adding, changing or removing an SSO connection or its SCIM token. The
   operator's token has no session: it's exempt. Turning TOTP off and new recovery codes already

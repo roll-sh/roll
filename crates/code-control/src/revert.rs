@@ -46,7 +46,8 @@ impl Code {
         let (mut lo, mut hi) = (0usize, chain.len());
         while hi - lo > 1 {
             let mid = (lo + hi) / 2;
-            let result: TestResult = self.test_at(r, &settings, &chain[mid - 1], Some(failing), None).await?;
+            // The default branch's own history: landed, so the repo's own.
+            let result: TestResult = self.test_at(r, &settings, &chain[mid - 1], true, Some(failing), None).await?;
             if result.failed().is_disjoint(failing) {
                 lo = mid;
             } else {

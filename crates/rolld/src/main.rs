@@ -862,7 +862,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         let secrets = secrets.clone();
         access.on_leaked("rlq_", move |token, why| secrets.cancel_leaked_value_request(token, why));
     }
-    router = router.merge(roll_secrets::router(secrets.clone()).layer(axum::middleware::map_request(secrets::guard_header))).merge(gateways.router());
+    router = router.merge(roll_secrets::router(secrets.clone()).layer(axum::middleware::map_request(secrets::from_roll_mcp))).merge(gateways.router());
     // A node that isn't (or no longer is) sealed answers the unseal with nothing to give.
     router = router.merge(roll_secrets::unseal::unsealed_router());
     // roll search's inference endpoints keyed by a project's secret (a sync rotations follow).
