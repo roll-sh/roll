@@ -1168,11 +1168,20 @@ impl Secrets {
     /// already narrowed ([`Secrets::caller_for`]) and `path` normalized. A sensitive key is a
     /// runtime's only. Also answers the leases the read issued.
     pub(crate) fn reveal_entry(&self, project: &str, slug: &str, path: &str, key: &str, resolve: bool, caller: &Caller) -> Result<(Value, Vec<Problem>, Vec<String>)> {
+        self.entry_value(project, slug, path, key, resolve, caller, Action::Reveal).map(|(_, v, problems, leases)| (v, problems, leases))
+    }
+
+    /// [`Secrets::reveal_entry`] over the keys `action` reaches, with the row's id (where the
+    /// value is stored, which may be a base or another project's folder). Anything but `Reveal` is
+    /// for a check that never hands the value out (a TOTP verify answers only whether a code
+    /// matches), so a sensitive key's value is used there too.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn entry_value(&self, project: &str, slug: &str, path: &str, key: &str, resolve: bool, caller: &Caller, action: Action) -> Result<(String, Value, Vec<Problem>, Vec<String>)> {
         let dek = self.project(project)?;
         crate::metrics::Counters::add(&self.counters.reads, 1);
-        let entries = self.view(project, slug, path, caller, false, Action::Reveal)?;
+        let entries = self.view(project, slug, path, caller, false, action)?;
         let e = entries.iter().find(|e| e.row.key == key).ok_or_else(|| Error::NotFound(format!("no secret {key} in {slug}:{path}")))?;
-        if names::sensitive(&e.row.tags) && !caller.runtime {
+        if action == Action::Reveal && names::sensitive(&e.row.tags) && !caller.runtime {
             return Err(Error::Forbidden(format!("{key} is sensitive: its value reaches only roll's runtimes and syncs, never a person or a token")));
         }
         let mut r = Resolver::new(self, project, slug, &dek, caller, resolve, &caller.principal)?;
@@ -1181,7 +1190,7 @@ impl Secrets {
         }
         let (v, problem) = r.entry(e);
         let leases = r.finish(slug)?;
-        Ok((v, problem.into_iter().map(|p| Problem { key: key.into(), problem: p }).collect(), leases))
+        Ok((e.row.id.clone(), v, problem.into_iter().map(|p| Problem { key: key.into(), problem: p }).collect(), leases))
     }
 
     /// Where `key` comes from for another roll product (`consumers.rs`), and the caller it reads

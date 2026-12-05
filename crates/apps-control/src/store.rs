@@ -122,6 +122,23 @@ CREATE TABLE IF NOT EXISTS move_refusals (
     at INTEGER NOT NULL,
     PRIMARY KEY (service, env, caller)
 ) WITHOUT ROWID;
+-- A link's keys roll apps put in a service's roll secrets folder, per environment
+-- (docs/apps/links-in-secrets.md): `names` (JSON), every name it wrote or asked to write there and
+-- hasn't seen deleted, the only keys an unlink, a prefix change or the service's delete removes
+-- (never one someone put there themselves); `request`, the change request it's waiting on (a
+-- deploy doesn't open another); `refused`, the caller roll secrets refused writing them (their
+-- deploys don't ask again until a move or the link is asked for).
+CREATE TABLE IF NOT EXISTS link_keys (
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    names TEXT NOT NULL,
+    request TEXT,
+    refused TEXT,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (service, env, kind, ref)
+) WITHOUT ROWID;
 -- Who chose a variable's roll:// reference into another environment (roll secrets' maker): each
 -- deploy reads it as them.
 CREATE TABLE IF NOT EXISTS variable_makers (
@@ -2463,7 +2480,14 @@ impl Store {
             c.execute("DELETE FROM variables WHERE service = ? AND moved = 1", [service])?;
             c.execute("DELETE FROM env_stores WHERE service = ?", [service])?;
             c.execute("DELETE FROM move_refusals WHERE service = ?", [service])?;
+            // Its links' keys in those folders are live links to its old links' resources: they
+            // stay there for whoever may delete them (its new owner can't write the old project).
+            let link_keys: i64 = c.query_row("SELECT COUNT(DISTINCT kind || ':' || ref) FROM link_keys WHERE service = ?", [service], |r| r.get(0))?;
+            c.execute("DELETE FROM link_keys WHERE service = ?", [service])?;
             let mut left_out: Vec<String> = references.iter().map(|(e, n)| format!("{e} variable {n} (a roll:// reference)")).collect();
+            if link_keys > 0 {
+                left_out.push(format!("its links' keys in its old project's roll secrets folders ({}: live links to its old links' resources, to delete there)", counted(link_keys as usize, "link")));
+            }
             let mut named_left = left_out.clone();
             if !secrets.is_empty() {
                 named_left.push(format!("its old project's secrets {}", secrets.join(", ")));
@@ -2668,7 +2692,7 @@ impl Store {
             c.execute("DELETE FROM deploy_git WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM state WHERE key LIKE ?", [format!("%:{id}/%")])?;
             c.execute("DELETE FROM status_days WHERE key LIKE ?", [format!("%:{id}/%")])?;
-            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "env_stores", "move_refusals", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks"] {
+            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "env_stores", "move_refusals", "link_keys", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ?"), [id])?;
             }
             match c.execute("DELETE FROM services WHERE id = ?", [id])? {
@@ -2808,7 +2832,7 @@ impl Store {
             if n == 0 {
                 return Err(Error::NotFound(format!("service {service} has no environment {env}")));
             }
-            for t in ["variables", "env_stores", "move_refusals", "variable_files", "error_groups", "domains", "preview_hosts", "runs", "jobs", "metrics", "deploy_keys", "env_access", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "form_submissions", "env_data", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives"] {
+            for t in ["variables", "env_stores", "move_refusals", "link_keys", "variable_files", "error_groups", "domains", "preview_hosts", "runs", "jobs", "metrics", "deploy_keys", "env_access", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "form_submissions", "env_data", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ? AND env = ?"), [service, env])?;
             }
             // Its schedules', challenge's and base images' state goes with it.
@@ -4561,10 +4585,39 @@ impl Store {
     }
 
     pub fn delete_link(&self, service: &str, kind: LinkKind, r#ref: &str) -> Result<()> {
-        match self.execute("DELETE FROM links WHERE service = ? AND kind = ? AND ref = ?", [service, kind.as_str(), r#ref])? {
-            0 => Err(Error::NotFound(format!("service {service} has no {} link {ref:?}", kind.as_str()))),
-            _ => Ok(()),
+        self.write(|c| {
+            // Its keys left every folder before the unlink (`Apps::unlink_from_folders`).
+            c.execute("DELETE FROM link_keys WHERE service = ? AND kind = ? AND ref = ?", [service, kind.as_str(), r#ref])?;
+            match c.execute("DELETE FROM links WHERE service = ? AND kind = ? AND ref = ?", [service, kind.as_str(), r#ref])? {
+                0 => Err(Error::NotFound(format!("service {service} has no {} link {ref:?}", kind.as_str()))),
+                _ => Ok(()),
+            }
+        })
+    }
+
+    /// The keys each of `env`'s links put in the service's roll secrets folder ([`LinkKeys`]).
+    pub fn link_keys(&self, service: &str, env: &str) -> Result<BTreeMap<(LinkKind, String), LinkKeys>> {
+        let rows: Vec<(String, String, LinkKeys)> = self.db.query("SELECT kind, ref, names, request, refused FROM link_keys WHERE service = ? AND env = ?", [service, env], |r| {
+            let names: String = r.get(2)?;
+            Ok((r.get(0)?, r.get(1)?, LinkKeys { names: serde_json::from_str(&names).unwrap_or_default(), request: r.get(3)?, refused: r.get(4)? }))
+        })?;
+        Ok(rows.into_iter().filter_map(|(k, r, keys)| Some(((LinkKind::parse(&k).ok()?, r), keys))).collect())
+    }
+
+    /// A link's [`LinkKeys`] in `env` kept; nothing to keep (no name, no request, no refusal)
+    /// deletes them.
+    pub fn put_link_keys(&self, service: &str, env: &str, kind: LinkKind, r#ref: &str, keys: &LinkKeys) -> Result<()> {
+        if keys.names.is_empty() && keys.request.is_none() && keys.refused.is_none() {
+            self.execute("DELETE FROM link_keys WHERE service = ? AND env = ? AND kind = ? AND ref = ?", [service, env, kind.as_str(), r#ref])?;
+            return Ok(());
         }
+        let now = self.now()?;
+        let names = serde_json::to_string(&keys.names).unwrap_or_else(|_| "[]".into());
+        self.execute(
+            "INSERT INTO link_keys (service, env, kind, ref, names, request, refused, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (service, env, kind, ref) DO UPDATE SET names = excluded.names, request = excluded.request, refused = excluded.refused, at = excluded.at",
+            params![service, env, kind.as_str(), r#ref, names, keys.request, keys.refused, now],
+        )?;
+        Ok(())
     }
 
     /// The link's credential now, opened, inside a write: its `kept`, if it has one.
@@ -8071,6 +8124,17 @@ mod tests {
         assert!(!s.switch_active(&sw(Some("dep_new"), "dep_old", 1)).unwrap());
         assert!(s.switch_active(&sw(Some("dep_new"), "dep_next", 2)).unwrap());
     }
+}
+
+/// What one link put in a service's roll secrets folder in one environment ([`Store::link_keys`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkKeys {
+    /// Every name roll apps wrote or asked to write there for the link, not seen deleted since.
+    pub names: Vec<String>,
+    /// The change request writing or deleting them, while it may be open.
+    pub request: Option<String>,
+    /// Who roll secrets refused writing them (a token's grant id, a person's `usr_…`, `operator`).
+    pub refused: Option<String>,
 }
 
 /// Where an environment's variables live ([`Store::env_store`]).

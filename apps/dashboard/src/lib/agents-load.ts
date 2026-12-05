@@ -21,6 +21,6 @@ export function loadError(e: unknown): { error: string; need?: "sign-in" } {
   if (status === 401 || status === 403)
     return { error: `roll didn't accept the saved token (${status}): it may have been revoked, or be for another owner.`, need: "sign-in" };
   // fetch's network failure: "Failed to fetch" (Chromium), "Load failed" (Safari), "NetworkError…" (Firefox).
-  if (e instanceof TypeError) return { error: `Can't reach roll's API at ${apiHost()}. Check the network, or whether the server is up.` };
+  if (e instanceof TypeError) return { error: `Can't reach roll's API at ${apiHost()}. Check your connection, then try again.` };
   return { error: `roll's API answered: ${e instanceof Error ? e.message : String(e)}` };
 }

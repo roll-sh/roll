@@ -320,9 +320,13 @@ pub enum Secrets {
         #[arg(long)]
         raw: bool,
     },
-    /// Print a TOTP key's current one-time code and the seconds it has left.
+    /// Print a TOTP key's current one-time code and the seconds it has left; `totp verify KEY`
+    /// checks a code from stdin against it instead.
+    #[command(args_conflicts_with_subcommands = true)]
     Totp {
-        key: String,
+        #[command(subcommand)]
+        cmd: Option<TotpCmd>,
+        key: Option<String>,
         /// When fewer than 5 seconds are left, wait for the next code.
         #[arg(long)]
         wait: bool,
@@ -1344,14 +1348,28 @@ pub enum KmsCmd {
 }
 
 #[derive(Subcommand)]
+pub enum TotpCmd {
+    /// Check a one-time code (read from stdin, never an argument) against a TOTP key's seed,
+    /// without seeing the seed: exits 1 unless it's valid. Needs write on the key; a code is
+    /// accepted once, and wrong ones lock the key for 15 minutes after five.
+    Verify { key: String },
+}
+
+#[derive(Subcommand)]
 pub enum RotatorsCmd {
     #[command(alias = "list")]
     Ls,
     /// Register a rotator. Its URL is read from stdin, never an argument (it may carry a token).
     /// Prints its signing secret (`whsec_…`) once: put it in the endpoint.
-    Add { name: String },
-    /// Rename a rotator (its id or name), or point it at a new URL (`--url`: read from stdin,
-    /// checked as adding one is; you become its maker).
+    Add {
+        name: String,
+        /// Ask it to test each value it issues before roll serves it (`{"action": "test"}`); a
+        /// refusal revokes the value and keeps the old one.
+        #[arg(long)]
+        test: bool,
+    },
+    /// Rename a rotator (its id or name), point it at a new URL (`--url`: read from stdin,
+    /// checked as adding one is; you become its maker), or turn its test step on or off.
     Update {
         id: String,
         #[arg(long)]
@@ -1359,6 +1377,9 @@ pub enum RotatorsCmd {
         /// Read a new URL from stdin.
         #[arg(long)]
         url: bool,
+        /// `--test true` or `--test false`: whether each value it issues is tested first.
+        #[arg(long)]
+        test: Option<bool>,
     },
     /// A new signing secret, printed once: it signs every call from now on.
     Rotate { id: String },
@@ -3002,7 +3023,23 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             }
             println!("{}", s(&v["value"]));
         }
-        Secrets::Totp { key, wait } => {
+        Secrets::Totp { cmd: Some(TotpCmd::Verify { key }), .. } => {
+            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                eprint!("The one-time code, then Enter: ");
+            }
+            let mut code = String::new();
+            std::io::stdin().read_line(&mut code).context("reading the code from stdin")?;
+            let v = c.call(Method::POST, &format!("{env}/secrets/{}/totp/verify?{}", enc(&key), c.q()), Some(json!({ "code": code.trim() }))).await?;
+            if json_out {
+                print(&v)?;
+            }
+            if v["valid"] != true {
+                bail!("the code isn't valid (wrong, or already used)");
+            }
+            eprintln!("the code is valid");
+        }
+        Secrets::Totp { key, wait, .. } => {
+            let key = key.context("a TOTP key's name")?;
             let url = format!("{env}/secrets/{}/totp?{}", enc(&key), c.q());
             let mut v = c.call(Method::GET, &url, None).await?;
             let left = |v: &Value| (v["expires_at"].as_i64().unwrap_or(0) - now_ms()).max(0);
@@ -8826,25 +8863,29 @@ async fn rotators(c: &Client<'_>, cmd: RotatorsCmd, json_out: bool) -> anyhow::R
                 return print(&v);
             }
             for r in v.as_array().into_iter().flatten() {
-                println!("{}  {:<20} {}  by {}", s(&r["id"]), s(&r["name"]), s(&r["host"]), s(&r["created_by"]));
+                let tested = if r["test"] == true { "  (tests each value)" } else { "" };
+                println!("{}  {:<20} {}  by {}{tested}", s(&r["id"]), s(&r["name"]), s(&r["host"]), s(&r["created_by"]));
             }
         }
-        RotatorsCmd::Add { name } => {
+        RotatorsCmd::Add { name, test } => {
             let url = url_from_stdin()?;
-            let v = c.call(Method::POST, &format!("{}/rotators", c.base()), Some(json!({ "name": name, "url": url }))).await?;
+            let v = c.call(Method::POST, &format!("{}/rotators", c.base()), Some(json!({ "name": name, "url": url, "test": test }))).await?;
             if json_out {
                 return print(&v);
             }
             shown_once(&v, "Added");
             eprintln!("Link a key to it (kind rotator, mode managed) and roll asks it for each new value.");
         }
-        RotatorsCmd::Update { id, name, url } => {
-            if name.is_none() && !url {
-                bail!("nothing to change: --name NAME, or --url with the new URL on stdin");
+        RotatorsCmd::Update { id, name, url, test } => {
+            if name.is_none() && !url && test.is_none() {
+                bail!("nothing to change: --name NAME, --test true|false, or --url with the new URL on stdin");
             }
             let mut body = json!({});
             if let Some(n) = name {
                 body["name"] = json!(n);
+            }
+            if let Some(t) = test {
+                body["test"] = json!(t);
             }
             if url {
                 body["url"] = json!(url_from_stdin()?);
@@ -8853,7 +8894,8 @@ async fn rotators(c: &Client<'_>, cmd: RotatorsCmd, json_out: bool) -> anyhow::R
             if json_out {
                 return print(&v);
             }
-            println!("{} ({}) calls {}, made by {}", s(&v["name"]), s(&v["id"]), s(&v["host"]), s(&v["created_by"]));
+            let tested = if v["test"] == true { ", testing each value it issues" } else { "" };
+            println!("{} ({}) calls {}, made by {}{tested}", s(&v["name"]), s(&v["id"]), s(&v["host"]), s(&v["created_by"]));
         }
         RotatorsCmd::Rotate { id } => {
             let v = c.call(Method::POST, &format!("{}/rotators/{}/rotate-secret", c.base(), enc(&id_of(&id).await?)), None).await?;
