@@ -12,7 +12,8 @@ const row = "flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-[
 /**
  * The app's context, atop the sidebar (Vercel's team switcher, Linear's workspace menu): you or
  * one of your orgs. Picking one scopes `/app`'s lists to it (lib/org-scope.ts); the menu also
- * makes an org and opens the current one's settings.
+ * makes an org and opens the current one's settings. The menu spans the row it sits in (the
+ * sidebar's top row is `relative`), so it never runs past the sidebar.
  */
 export function OrgSwitcher() {
   const s = useOrgs();
@@ -40,7 +41,7 @@ export function OrgSwitcher() {
   };
 
   return (
-    <div ref={ref} className="relative min-w-0 flex-1" onKeyDown={keys}>
+    <div ref={ref} className="min-w-0 flex-1" onKeyDown={keys}>
       <button
         ref={trigger}
         type="button"
@@ -61,7 +62,7 @@ export function OrgSwitcher() {
         role="menu"
         aria-label="Switch context"
         inert={!open}
-        className={`absolute top-[calc(100%+6px)] left-0 z-30 w-60 origin-top-left rounded-xl border border-line-2 bg-popover p-1 shadow-pop inset-shadow-highlight transition-[opacity,transform] duration-150 ease-out-soft motion-reduce:transition-none ${
+        className={`absolute top-[calc(100%-4px)] inset-x-0 z-30 origin-top rounded-xl border border-line-2 bg-popover p-1 shadow-pop inset-shadow-highlight transition-[opacity,transform] duration-150 ease-out-soft motion-reduce:transition-none ${
           open ? "scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"
         }`}
       >

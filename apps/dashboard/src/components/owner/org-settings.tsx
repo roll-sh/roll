@@ -226,12 +226,17 @@ function Invitations({ org, invites, reload }: { org: Org; invites: OrgInvite[] 
           {invites.map((i) => {
             const w = i.handle ?? i.email ?? "";
             return (
-              <li key={i.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3 text-[13px]">
-                <span className="min-w-0 flex-1 truncate font-medium">{w}</span>
-                <span className="text-muted">as {i.role}</span>
-                <span className="font-mono text-[12px] text-subtle">until {day(i.expires_at)}</span>
+              <li key={i.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 text-[13px]">
+                <span className="min-w-0 flex-1">
+                  <span title={w} className="block truncate font-medium">
+                    {w}
+                  </span>
+                  <span className="block text-[12px] text-muted">
+                    as {i.role} · <span className="font-mono text-subtle">until {day(i.expires_at)}</span>
+                  </span>
+                </span>
                 {coversOrgRole(org.role, i.role) && (
-                  <>
+                  <span className="flex gap-2">
                     <button
                       type="button"
                       className={btn}
@@ -249,7 +254,7 @@ function Invitations({ org, invites, reload }: { org: Org; invites: OrgInvite[] 
                     <button type="button" aria-label={`Revoke ${w}'s invite`} className={btn} disabled={busy !== null} onClick={() => void run(`revoke:${i.id}`, () => orgsApi.revokeInvite(org.id, i.id))}>
                       <X className="size-3.5" strokeWidth={1.5} /> Revoke
                     </button>
-                  </>
+                  </span>
                 )}
               </li>
             );
