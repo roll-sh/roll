@@ -531,13 +531,15 @@ Ranked by what a person notices first. The top item is in progress.
 1. **A certificate sync's push, driven**: rolld calls Cloudflare, ACM and Key Vault at their real
    hosts (a mock base only in tests), so the dashboard can only reach Preview without sending a
    key out. Once secrets can point a live rolld at a fake target, drive Create, the first push's
-   error, Run and the delete dialog's "also remove it". Asked secrets (2026-12-05) whether a live
-   rolld can point one at a fake for local development.
-2. **The next review against Linear and Vercel, by hand** (in progress): what the scans can't see,
-   driven as a person uses it at 390 and 1440 px. Secrets' bulk Move and request page are done
-   (#1892); next apps' review-16 work, previews' notes and replays, and search's app preset
-   (#1683).
-3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+   error, Run and the delete dialog's "also remove it". Secrets took it on (2026-12-05: a
+   local-development switch pointing certificate syncs at a fake, behind an `*_ALLOW_PRIVATE`
+   guard); until it lands, nothing is created against the real hosts.
+2. **Apps' traffic between services (#1824), driven**: it's drawn on the canvas only from running
+   services, so it needs two deployed services calling each other (apps' Docker harness,
+   `pnpm test:apps --docker`'s fixtures) rather than the seeded rolld, at 390 and 1440 px.
+3. **The next review against Linear and Vercel**: the scans first (`review-1203/sweep.mjs` and
+   `a11y.mjs` in both schemes), then by hand whatever other threads land after 2026-12-05 04:00.
+4. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
    the three marks shown are 5 of it, and the file is generated). Measure with `tools/srctop.cjs`
@@ -573,6 +575,12 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   asks "Replace and move" now, tested. A folder whose keys are all in folders below said
   "Staging has no secrets yet" beside a tab saying 4; it names the folders. On a phone a change
   request hid a set value's dots, so "after" read nearly empty beside "now not set".
+- Apps, by hand (#1896): on a phone a variable's value was cut to "pr…" beside its name while a
+  roll secrets one wrapped; it takes its own line now. Its mask drew a value's length (4 to 12
+  dots); apps changed it to one mask for every set value.
+- Search's app preset, by hand (#1897): after "Create index" the list said "No indices yet" beside
+  "catalog is ready" until the panel closed; it's listed at once. Its request ran off a phone's
+  edge; it wraps.
 - A certificate sync's form: its preview said "It would push 1 name"; it says the key's
   certificate, private key and chain go. Two keys say "One key only" instead of only greying the
   buttons.
