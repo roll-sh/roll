@@ -2464,6 +2464,13 @@ async fn mentions_and_replies_mail_the_thread() {
     let guest = "**Feedback on the preview** · `/`\n\n@fay this is broken";
     e.engine.heard_review("chg_m", "rv_g", "guest:Eve", false, guest, None, "carol", None, true).await.unwrap();
     assert_eq!(to(&sent().await), ["carol"]);
+    // A member whose role opens the previews is the team for notes though roll code says they
+    // can't push (`outside`); a reader who isn't one (a viewer, a public repo's) mails nobody.
+    let member = "**Feedback on the preview** · `/`\n\n@erin can you look";
+    e.engine.heard_review("chg_m", "rv_f", "fay", false, member, None, "carol", None, true).await.unwrap();
+    assert_eq!(to(&sent().await), ["carol", "erin"]);
+    e.engine.heard_review("chg_m", "rv_v", "vic", false, member, None, "carol", None, true).await.unwrap();
+    assert!(sent().await.is_empty(), "a reader outside the project's people mails nobody");
 }
 
 /// A person's own previews mail setting (`PUT /v1/previews/mail/me`) narrows what reaches them,

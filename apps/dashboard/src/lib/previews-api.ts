@@ -281,7 +281,7 @@ export function subsetEstimateLine(e: SubsetEstimate): string {
   const share = e.of_cap * 100;
   const pct = share > 0 && share < 0.1 ? "under 0.1" : share.toFixed(share < 10 ? 1 : 0);
   const time = e.seconds < 120 ? `${e.seconds} s` : `${Math.round(e.seconds / 60)} min`;
-  return `About ${n(e.total)} rows, ${pct}% of the ${n(e.max_rows)}-row cap; about ${time} of its ${Math.round(e.deadline_s / 60)} min.`;
+  return `About ${n(e.total)} ${e.total === 1 ? "row" : "rows"}, ${pct}% of the ${n(e.max_rows)}-row cap; about ${time} of its ${Math.round(e.deadline_s / 60)} min.`;
 }
 
 /** A subset's rules as the settings' lines: `* = 10%` (the default share), `schema.table = rule`

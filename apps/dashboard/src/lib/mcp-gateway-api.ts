@@ -453,6 +453,12 @@ export interface NewUpstream {
   project?: string;
 }
 
+/** A web service of a project that an upstream may be registered on (`GET /v1/mcp/projects/{project}/services`). */
+export interface ProjectService {
+  id: string;
+  name: string;
+}
+
 const at = (id: string) => `/v1/mcp/upstreams/${encodeURIComponent(id)}`;
 
 export const gatewayApi = {
@@ -462,6 +468,8 @@ export const gatewayApi = {
     const made = await call<Upstream>("POST", "/v1/mcp/upstreams", u);
     return { ...made, tools: made.tools ?? [] };
   },
+  /** The project's web services an upstream may be on: its admin's, decided as registering one there is (apps' own list is the operator's). */
+  services: (project: string) => call<ProjectService[]>("GET", `/v1/mcp/projects/${encodeURIComponent(project)}/services`),
   /** Asks the upstream what it lists now: on opening a review, never on a timer. */
   upstream: (id: string) => call<UpstreamDetail>("GET", at(id)),
   /** Pins exactly what's in the body (each name with the hash it was read with; a kind left out pins none of it); 409 `moved` if one changed since, `unacknowledged` for a tool whose findings weren't acknowledged by their digest, `hidden_characters` for one that can't be pinned. */

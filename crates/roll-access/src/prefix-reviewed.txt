@@ -122,6 +122,10 @@ GET /v1/code/changes/{id}/threads
 POST /v1/code/changes/{id}/threads
 GET /v1/code/owners/{owner}/billing
 PUT /v1/code/owners/{owner}/billing
+GET /v1/code/owners/{owner}/hosts
+POST /v1/code/owners/{owner}/hosts
+DELETE /v1/code/owners/{owner}/hosts/{id}
+GET /v1/code/owners/{owner}/hosts/{id}/repos
 GET /v1/code/owners/{owner}/review-apps
 POST /v1/code/owners/{owner}/review-apps
 DELETE /v1/code/owners/{owner}/review-provider
@@ -256,6 +260,7 @@ POST /v1/secrets/projects/{project}/environments/{env}/requests
 GET /v1/secrets/projects/{project}/environments/{env}/requests/{id}
 POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/apply
 POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/close
+POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/reopen
 POST /v1/secrets/projects/{project}/environments/{env}/rollback
 DELETE /v1/secrets/projects/{project}/environments/{env}/secrets/{key}
 GET /v1/secrets/projects/{project}/environments/{env}/secrets/{key}

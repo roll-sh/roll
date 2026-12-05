@@ -29,6 +29,7 @@ const ISSUES: { issue: Finding["issue"]; title: string; what: string; serious: b
   { issue: "kubernetes_unscoped", title: "Clusters open to every namespace", what: "Kubernetes clusters registered before namespace allowlists: anyone who may link a key in any folder can mint tokens in any namespace there, or make cluster-wide roles. Set the namespaces each allows in Credentials' Kubernetes clusters (roll secrets kubernetes-clusters set).", serious: false },
   { issue: "operator_made", title: "Made as the operator", what: "Syncs, workload identities, folders shared with other projects, open secret requests and share links, and gateways an admin's session made before roll recorded the person: they'd keep acting after that admin is demoted or can't sign in. Make each again from your session to bind it to you.", serious: false },
   { issue: "sync_stopped", title: "Syncs stopped", what: "Syncs whose maker may no longer push them: they left, or may no longer make the sync (an admin made developer). Their targets keep what they had. Someone who may makes each sync again.", serious: true },
+  { issue: "syncs_faked", title: "Syncs go to a local fake", what: "This server sends every sync to a local fake (ROLL_SECRETS_SYNC_FAKE), for local development: nothing reaches GitHub, Vercel, Cloudflare or the other platforms. Unset it to sync for real.", serious: true },
   { issue: "stored_cloud_key", title: "Cloud keys kept in roll", what: "Syncs that sign in to AWS, Google or Azure with a key stored here, when they could sign in without one: the project's AWS role, or roll's issuer through workload identity federation or a federated credential. The key works, but it can leak, expire and needs rotating. Make each sync again without it, then delete the key.", serious: false },
   { issue: "identity_by_name", title: "Identities that trust a name", what: "GitHub Actions identities that trust a repository by its name only: if its owner is renamed or deleted, whoever registers the name next can log in. Add the claim repository_owner_id (the owner's numeric id) or repository_id to each identity's claims.", serious: false },
   { issue: "expiring", title: "Expiring", what: "Values that stop working outside roll within two weeks, and SaaS rotators whose own credential does.", serious: false },
@@ -186,7 +187,9 @@ export function HealthView() {
             <div className={`${card} divide-y divide-line`}>
               {rows.map((f) => (
                 <div key={rowKey(f)} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-3 py-1.5 text-[12.5px]">
-                  {f.issue === "production_unprotected" || (f.issue === "off_policy" && !f.key) ? (
+                  {f.issue === "syncs_faked" ? (
+                    <span className="text-fg">Every sync</span>
+                  ) : f.issue === "production_unprotected" || (f.issue === "off_policy" && !f.key) ? (
                     <span className="text-fg">{f.environment ? name(f.environment) : "Leaked keys"}</span>
                   ) : f.issue === "certificate_expiring" || f.issue === "kubernetes_unscoped" || f.issue === "operator_made" || f.issue === "sync_stopped" || f.issue === "identity_refused" || f.issue === "identity_by_name" || f.issue === "backup_failing" || f.issue === "public_repo_no_leak_rotation" || f.issue === "stored_cloud_key" || f.issue === "off_policy" || f.issue === "backup_left" || registration(f) ? (
                     <span className="flex min-w-0 items-center gap-3">

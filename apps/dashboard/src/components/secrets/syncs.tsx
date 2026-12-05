@@ -374,17 +374,27 @@ function NewSyncForm({ kinds, onCreate, onCancel }: { kinds: SyncKind[]; onCreat
         </div>
       )}
       {badKeys.length > 0 && <p className="text-[11.5px] text-danger">Not a key: {badKeys.join(", ")}</p>}
+      {cert && badKeys.length === 0 && keyList.length > 1 && <p className="text-[11.5px] text-danger">One key only: a certificate sync pushes one certificate.</p>}
       {preview && (
         <div className="rounded-lg border border-line-2 bg-panel-2 px-3 py-2 text-[12px]" role="status">
           {typeof preview === "string" ? (
             <p className="text-danger">{preview}</p>
           ) : (
             <>
-              <p className="text-muted">
-                It would push {preview.names.length} {preview.names.length === 1 ? "name" : "names"}
-                {preview.credentials.length > 0 && <> (never its credential {preview.credentials.join(", ")})</>}:
-              </p>
-              <p className="mt-1 font-mono text-[11.5px] text-fg">{preview.names.join(", ") || "nothing"}</p>
+              {cert ? (
+                <p className="text-muted">
+                  It would push <span className="font-mono text-[11.5px] text-fg">{preview.names.join(", ") || "nothing"}</span>'s certificate, private key and chain
+                  {preview.credentials.length > 0 && <> (never its credential {preview.credentials.join(", ")})</>}.
+                </p>
+              ) : (
+                <>
+                  <p className="text-muted">
+                    It would push {preview.names.length} {preview.names.length === 1 ? "name" : "names"}
+                    {preview.credentials.length > 0 && <> (never its credential {preview.credentials.join(", ")})</>}:
+                  </p>
+                  <p className="mt-1 font-mono text-[11.5px] text-fg">{preview.names.join(", ") || "nothing"}</p>
+                </>
+              )}
               {preview.missing_credentials.length > 0 && <p className="mt-1 text-danger">Not set here: {preview.missing_credentials.join(", ")}, so the first push would fail.</p>}
               {preview.unknown_keys.length > 0 && <p className="mt-1 text-danger">No such key here: {preview.unknown_keys.join(", ")}.</p>}
             </>

@@ -1339,13 +1339,18 @@ impl Engine {
     pub async fn heard_review(&self, change: &str, review: &str, by: &str, mirrored: bool, body: &str, note_path: Option<&str>, change_author: &str, note_author: Option<&str>, outside: bool) -> Result<()> {
         let Some(r) = self.store.row_by_change(change)? else { return Ok(()) };
         let Some(mut event) = crate::notes::NoteEvent::of(&r, body, by, outside, note_path) else { return Ok(()) };
-        event.mentions = self.mentions(&r, body, by, outside || mirrored).await;
+        // The team, for a note's mentions and mail: someone who can push, or a person the project
+        // made one of its own, whose role opens its previews (the people a note may mention),
+        // though they can't push. roll code's `outside` stays as it said everywhere else (the
+        // event, MCP's lockdown, verdicts).
+        let team = !outside || (!mirrored && !by.starts_with("guest:") && self.opens_previews(by, &r.project_id).await);
+        event.mentions = self.mentions(&r, body, by, !team || mirrored).await;
         if let Err(e) = self.store.emit_note(&r.id, review, &event) {
             tracing::warn!(change = %change, error = %e, "previews: a note's event");
         }
-        // A reader who can't push mails nobody (else any public repo's reader could fill an
-        // author's inbox); a share link's guest's note is previews' own, made within its limit.
-        if outside && !by.starts_with("guest:") {
+        // Any other reader who can't push mails nobody (else any public repo's reader could fill
+        // an author's inbox); a share link's guest's note is previews' own, made within its limit.
+        if !team && !by.starts_with("guest:") {
             return Ok(());
         }
         // A reply's thread, as roll code has it now (unread, the note's author is still told).
@@ -1353,7 +1358,15 @@ impl Engine {
             Some((to, reply)) if reply != crate::notes::RESOLVED => self.notes_on(&r).await.ok().and_then(|ns| ns.into_iter().find(|n| n.id == to)),
             _ => None,
         };
-        self.tell(&r, review, by, body, &Told { author: Some(change_author), note_author, thread: thread.as_ref(), mentions: &event.mentions, outside })
+        self.tell(&r, review, by, body, &Told { author: Some(change_author), note_author, thread: thread.as_ref(), mentions: &event.mentions, outside: !team })
+    }
+
+    /// Whether `handle`'s own role in `project` opens its previews now
+    /// ([`crate::ports::Visitors::mentionable`]).
+    async fn opens_previews(&self, handle: &str, project: &str) -> bool {
+        let Some(visitors) = self.visitors.get().cloned() else { return false };
+        let (handle, project) = (handle.to_string(), project.to_string());
+        tokio::task::spawn_blocking(move || visitors.mentionable(&handle, &project)).await.unwrap_or(false)
     }
 
     /// Mail about note or reply `review` (`body`) by `by` on preview `r` (Vercel's comment
