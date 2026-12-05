@@ -2111,9 +2111,27 @@ impl Store {
         self.write(|_| Ok::<_, Error>(()))
     }
 
+    /// Inside the write that makes a `what` (`deployment`) with this `id`: the view's entries that
+    /// wait for one ([`crate::audit::Pending::on_made`]), naming it, in this transaction.
+    fn made(&self, c: &code_sql::Conn<'_>, now: i64, what: &str, id: &str) -> code_sql::Result<()> {
+        match self.audit.as_ref().filter(|p| !p.written() && p.waits() == Some(what)) {
+            Some(p) => p.insert_made(c, now, id),
+            None => Ok(()),
+        }
+    }
+
     /// Every write the store makes: one transaction, which also commits this view's audit
     /// entries when they're still to be written ([`Store::audited`]).
     fn write<T, E: From<code_sql::Error>>(&self, mut f: impl FnMut(&code_sql::Conn<'_>) -> std::result::Result<T, E>) -> std::result::Result<T, E> {
+        // Entries that wait for what a write makes go only with that write ([`Store::made`]).
+        if let Some(p) = self.audit.as_ref().filter(|p| !p.written() && p.waits().is_some()) {
+            p.set_made(None);
+            let t = self.db.write(f)?;
+            if p.made_id().is_some() {
+                p.set_written();
+            }
+            return Ok(t);
+        }
         let Some(p) = self.audit.as_ref().filter(|p| !p.written()) else { return self.db.write(f) };
         let now = self.db.now_ms()?;
         let t = self.db.write(|c| -> std::result::Result<T, E> {
@@ -2128,7 +2146,7 @@ impl Store {
     /// One statement in its own write ([`Store::write`]): the audit entries go with it only
     /// when it changed a row.
     fn execute(&self, sql: &str, params: impl code_sql::Params) -> code_sql::Result<usize> {
-        let Some(p) = self.audit.as_ref().filter(|p| !p.written()) else { return self.db.execute(sql, params) };
+        let Some(p) = self.audit.as_ref().filter(|p| !p.written() && p.waits().is_none()) else { return self.db.execute(sql, params) };
         let values: Vec<code_sql::Value> = params.values()?.iter().map(|v| v.to_owned()).collect();
         let now = self.db.now_ms()?;
         let n = self.db.write(|c| {
@@ -3479,18 +3497,23 @@ impl Store {
     }
 
     /// Deferred audit entries kept since before `before_ms` (their change never finished: a crash,
-    /// a node gone) go to `events` as they are, a page at a time, each once whichever node sweeps.
-    pub fn publish_stale_audits(&self, before_ms: i64) -> Result<usize> {
-        let at = self.now()?;
+    /// a node gone) go to `events` as they were kept, at the time they were kept and marked
+    /// `unfinished`, a page at a time, each once whichever node sweeps. What it published, for the
+    /// drains' copy.
+    pub fn publish_stale_audits(&self, before_ms: i64) -> Result<Vec<crate::audit::Audit>> {
         Ok(self.db.write(|c| {
-            type Row = (String, String, Option<String>, String, String, String);
-            let rows: Vec<Row> = c.query("SELECT id, kind, project, service, env, data FROM audit_pending WHERE at < ? ORDER BY at LIMIT 100", [before_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
-            for (id, kind, project, service, env, data) in &rows {
-                c.execute("DELETE FROM audit_pending WHERE id = ?", [id])?;
-                let data: serde_json::Value = serde_json::from_str(data).unwrap_or(serde_json::Value::Null);
-                insert_event_of(c, at, kind, project.as_deref(), service, env, None, &data)?;
+            type Row = (String, i64, String, Option<String>, String, String, String);
+            let rows: Vec<Row> = c.query("SELECT id, at, kind, project, service, env, data FROM audit_pending WHERE at < ? ORDER BY at LIMIT 100", [before_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (id, at, kind, project, service, env, data) in rows {
+                c.execute("DELETE FROM audit_pending WHERE id = ?", [&id])?;
+                let mut data: serde_json::Value = serde_json::from_str(&data).unwrap_or_else(|_| serde_json::json!({}));
+                data["unfinished"] = serde_json::Value::Bool(true);
+                let e = crate::audit::Audit::kept(kind, project, service, env, data);
+                e.insert(c, at)?;
+                out.push(e);
             }
-            Ok::<_, code_sql::Error>(rows.len())
+            Ok::<_, code_sql::Error>(out)
         })?)
     }
 
@@ -3564,95 +3587,101 @@ impl Store {
         let id = new_id("dep");
         let now = self.now()?;
         self.write(|c| {
-            // A rollback to one pruned meanwhile (its image may be gone): refused here, in the
-            // transaction that would make it.
-            if let Some(of) = &d.rollback_of
-                && c.query_row("SELECT 1 FROM deployments WHERE id = ? AND pruned_at IS NOT NULL", [of], |_| Ok(())).optional()?.is_some()
-            {
-                return Err(Error::Refused(Code::ImageGone, format!("{of} is older than what's kept to roll back to and its image was cleaned up; deploy its revision again")));
-            }
-            if let Some(k) = key {
-                let had: Option<String> = c.query_row("SELECT deployment FROM deploy_keys WHERE service = ? AND env = ? AND key = ?", params![service, env, k], |r| r.get(0)).optional()?;
-                if let Some(had) = had {
-                    return Ok((c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&had], deploy_row)?, false));
+            // The deployment it answers (made, or one a key or a landing already made) takes the
+            // entries of a change that waits for one (a hook's call, a view), naming it.
+            let out = (|| -> Result<(Deployment, bool)> {
+                // A rollback to one pruned meanwhile (its image may be gone): refused here, in the
+                // transaction that would make it.
+                if let Some(of) = &d.rollback_of
+                    && c.query_row("SELECT 1 FROM deployments WHERE id = ? AND pruned_at IS NOT NULL", [of], |_| Ok(())).optional()?.is_some()
+                {
+                    return Err(Error::Refused(Code::ImageGone, format!("{of} is older than what's kept to roll back to and its image was cleaned up; deploy its revision again")));
                 }
-            }
-            // The key is kept for the one answered too: it says only that this landing was
-            // handled, so a landing read again after a crash (the follower's cursor is saved per
-            // page) answers it, never queueing this revision again over a newer one.
-            if follows && d.revision.is_some() {
-                let newest = c
-                    .query_row(
-                        &format!("SELECT {DEPLOY_COLS} FROM deployments WHERE service = ? AND env = ? AND status IN ('queued', 'building', 'deploying', 'active') AND id NOT IN (SELECT deployment FROM deploy_no_traffic) ORDER BY created_at DESC, id DESC LIMIT 1"),
-                        params![service, env],
-                        deploy_row,
-                    )
-                    .optional()?;
-                if let Some(have) = newest.filter(|have| have.revision == d.revision) {
-                    if let Some(k) = key {
-                        c.execute("INSERT INTO deploy_keys (service, env, key, deployment, created_at) VALUES (?, ?, ?, ?, ?)", params![service, env, k, have.id, now])?;
+                if let Some(k) = key {
+                    let had: Option<String> = c.query_row("SELECT deployment FROM deploy_keys WHERE service = ? AND env = ? AND key = ?", params![service, env, k], |r| r.get(0)).optional()?;
+                    if let Some(had) = had {
+                        return Ok((c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&had], deploy_row)?, false));
                     }
-                    return Ok((have, false));
                 }
-            }
-            // A rollback with its data going in the environment: nothing else deploys there until
-            // it's done or failed (a pre-deploy would migrate a half-rewound database, and a new
-            // deployment would replace the image it rolls back), whichever way it comes (a push, a
-            // landing, a person, the API). Only its own image's rollback is made then.
-            if let Some((going, body)) = c.query_row("SELECT id, body FROM data_rollbacks WHERE service = ? AND env = ? AND finished = 0 LIMIT 1", params![service, env], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? {
-                let own = serde_json::from_str::<crate::model::DataRollback>(&body)
-                    .is_ok_and(|r| r.state == crate::model::DataRollbackState::Deploying && r.deployment.is_none() && d.trigger == Trigger::Rollback && d.rollback_of.as_deref() == Some(r.to.as_str()));
-                if !own {
-                    return Err(Error::Conflict(format!("a rollback with its data ({going}) is going in {env}: nothing else deploys there until it's done or has failed (GET …/environments/{env}/data-rollback)")));
+                // The key is kept for the one answered too: it says only that this landing was
+                // handled, so a landing read again after a crash (the follower's cursor is saved per
+                // page) answers it, never queueing this revision again over a newer one.
+                if follows && d.revision.is_some() {
+                    let newest = c
+                        .query_row(
+                            &format!("SELECT {DEPLOY_COLS} FROM deployments WHERE service = ? AND env = ? AND status IN ('queued', 'building', 'deploying', 'active') AND id NOT IN (SELECT deployment FROM deploy_no_traffic) ORDER BY created_at DESC, id DESC LIMIT 1"),
+                            params![service, env],
+                            deploy_row,
+                        )
+                        .optional()?;
+                    if let Some(have) = newest.filter(|have| have.revision == d.revision) {
+                        if let Some(k) = key {
+                            c.execute("INSERT INTO deploy_keys (service, env, key, deployment, created_at) VALUES (?, ?, ?, ?, ?)", params![service, env, k, have.id, now])?;
+                        }
+                        return Ok((have, false));
+                    }
                 }
-            }
-            if let Some(k) = key {
-                c.execute("INSERT INTO deploy_keys (service, env, key, deployment, created_at) VALUES (?, ?, ?, ?, ?)", params![service, env, k, id, now])?;
-            }
-            // A newer deploy replaces a queued one; a no-traffic one (a try-out) neither replaces
-            // nor is replaced.
-            if !d.no_traffic {
+                // A rollback with its data going in the environment: nothing else deploys there until
+                // it's done or failed (a pre-deploy would migrate a half-rewound database, and a new
+                // deployment would replace the image it rolls back), whichever way it comes (a push, a
+                // landing, a person, the API). Only its own image's rollback is made then.
+                if let Some((going, body)) = c.query_row("SELECT id, body FROM data_rollbacks WHERE service = ? AND env = ? AND finished = 0 LIMIT 1", params![service, env], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? {
+                    let own = serde_json::from_str::<crate::model::DataRollback>(&body)
+                        .is_ok_and(|r| r.state == crate::model::DataRollbackState::Deploying && r.deployment.is_none() && d.trigger == Trigger::Rollback && d.rollback_of.as_deref() == Some(r.to.as_str()));
+                    if !own {
+                        return Err(Error::Conflict(format!("a rollback with its data ({going}) is going in {env}: nothing else deploys there until it's done or has failed (GET …/environments/{env}/data-rollback)")));
+                    }
+                }
+                if let Some(k) = key {
+                    c.execute("INSERT INTO deploy_keys (service, env, key, deployment, created_at) VALUES (?, ?, ?, ?, ?)", params![service, env, k, id, now])?;
+                }
+                // A newer deploy replaces a queued one; a no-traffic one (a try-out) neither replaces
+                // nor is replaced.
+                if !d.no_traffic {
+                    c.execute(
+                        "UPDATE deployments SET status = 'superseded', finished_at = ? WHERE service = ? AND env = ? AND status = 'queued' AND id NOT IN (SELECT deployment FROM deploy_no_traffic)",
+                        params![now, service, env],
+                    )?;
+                }
                 c.execute(
-                    "UPDATE deployments SET status = 'superseded', finished_at = ? WHERE service = ? AND env = ? AND status = 'queued' AND id NOT IN (SELECT deployment FROM deploy_no_traffic)",
-                    params![now, service, env],
+                    &format!("INSERT INTO deployments ({DEPLOY_COLS}, upload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, ?)"),
+                    params![
+                        id,
+                        service,
+                        env,
+                        d.status.as_str(),
+                        d.trigger.as_str(),
+                        d.revision,
+                        d.message,
+                        d.image,
+                        d.plan.as_ref().map(to_json),
+                        d.rollback_of,
+                        now,
+                        to_json(&d.run),
+                        vars_hash,
+                        d.actor,
+                        d.upload
+                    ],
                 )?;
-            }
-            c.execute(
-                &format!("INSERT INTO deployments ({DEPLOY_COLS}, upload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, ?)"),
-                params![
-                    id,
-                    service,
-                    env,
-                    d.status.as_str(),
-                    d.trigger.as_str(),
-                    d.revision,
-                    d.message,
-                    d.image,
-                    d.plan.as_ref().map(to_json),
-                    d.rollback_of,
-                    now,
-                    to_json(&d.run),
-                    vars_hash,
-                    d.actor,
-                    d.upload
-                ],
-            )?;
-            if d.no_traffic {
-                c.execute("INSERT INTO deploy_no_traffic (deployment) VALUES (?)", [&id])?;
-            }
-            // A promotion or a rollback runs its source's image: and its tree's edge settings.
-            if let Some(of) = &d.rollback_of {
-                c.execute("INSERT INTO deploy_edge (deployment, file) SELECT ?, file FROM deploy_edge WHERE deployment = ? ON CONFLICT (deployment) DO NOTHING", params![id, of])?;
-            }
-            if d.no_cache {
-                c.execute("INSERT INTO deploy_no_cache (deployment) VALUES (?)", [&id])?;
-            }
-            match &d.git {
-                Some(GitOf::Upload(g)) => c.execute("INSERT INTO deploy_git (deployment, branch, dirty) VALUES (?, ?, ?)", params![id, g.branch, g.dirty as i64])?,
-                Some(GitOf::From(of)) => c.execute("INSERT INTO deploy_git (deployment, branch, dirty) SELECT ?, branch, dirty FROM deploy_git WHERE deployment = ?", params![id, of])?,
-                None => 0,
-            };
-            Ok((c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&id], deploy_row)?, true))
+                if d.no_traffic {
+                    c.execute("INSERT INTO deploy_no_traffic (deployment) VALUES (?)", [&id])?;
+                }
+                // A promotion or a rollback runs its source's image: and its tree's edge settings.
+                if let Some(of) = &d.rollback_of {
+                    c.execute("INSERT INTO deploy_edge (deployment, file) SELECT ?, file FROM deploy_edge WHERE deployment = ? ON CONFLICT (deployment) DO NOTHING", params![id, of])?;
+                }
+                if d.no_cache {
+                    c.execute("INSERT INTO deploy_no_cache (deployment) VALUES (?)", [&id])?;
+                }
+                match &d.git {
+                    Some(GitOf::Upload(g)) => c.execute("INSERT INTO deploy_git (deployment, branch, dirty) VALUES (?, ?, ?)", params![id, g.branch, g.dirty as i64])?,
+                    Some(GitOf::From(of)) => c.execute("INSERT INTO deploy_git (deployment, branch, dirty) SELECT ?, branch, dirty FROM deploy_git WHERE deployment = ?", params![id, of])?,
+                    None => 0,
+                };
+                Ok((c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&id], deploy_row)?, true))
+            })()?;
+            self.made(c, now, "deployment", &out.0.id)?;
+            Ok(out)
         })
     }
 
@@ -4901,11 +4930,6 @@ impl Store {
         })
     }
 
-    pub fn set_domain_port(&self, host: &str, port: Option<u16>) -> Result<()> {
-        self.execute("UPDATE domains SET port = ? WHERE hostname = ?", params![port.map(i64::from), host])?;
-        Ok(())
-    }
-
     /// The other ports `service`'s environment `env` serves on (its domains' own), sorted.
     pub fn domain_ports(&self, service: &str, env: &str) -> Result<Vec<u16>> {
         let mut v: Vec<u16> = self.db.query("SELECT DISTINCT port FROM domains WHERE service = ? AND env = ? AND port IS NOT NULL", [service, env], |r| r.get::<_, i64>(0))?.into_iter().filter_map(|p| u16::try_from(p).ok()).collect();
@@ -4913,9 +4937,17 @@ impl Store {
         Ok(v)
     }
 
-    pub fn set_redirect(&self, host: &str, to: Option<&str>) -> Result<()> {
-        self.execute("UPDATE domains SET redirect_to = ? WHERE hostname = ?", params![to, host])?;
-        Ok(())
+    /// A custom domain's redirect and port (each `None`: as it is), in one write.
+    pub fn patch_domain(&self, host: &str, redirect_to: Option<Option<&str>>, port: Option<Option<u16>>) -> Result<()> {
+        self.write(|c| {
+            if let Some(to) = redirect_to {
+                c.execute("UPDATE domains SET redirect_to = ? WHERE hostname = ?", params![to, host])?;
+            }
+            if let Some(p) = port {
+                c.execute("UPDATE domains SET port = ? WHERE hostname = ?", params![p.map(i64::from), host])?;
+            }
+            Ok::<_, Error>(())
+        })
     }
 
     /// The service's custom domains that only their token's TXT record proves (they went pending
@@ -7707,6 +7739,23 @@ impl Store {
         })
     }
 
+    /// [`Store::update_state`], and the audit entry `said` makes of the new value, in the same
+    /// write; nothing set, no entry.
+    pub fn update_state_said(&self, key: &str, mut f: impl FnMut(Option<&str>) -> Option<String>, said: impl Fn(&str) -> Option<crate::audit::Audit>) -> Result<Option<(String, Option<crate::audit::Audit>)>> {
+        let now = self.now()?;
+        self.write(|c| {
+            let old = c.query_row("SELECT value FROM state WHERE key = ?", [key], |r| r.get::<_, String>(0)).optional()?;
+            let Some(new) = f(old.as_deref()) else { return Ok(None) };
+            c.execute("DELETE FROM state WHERE key = ?", [key])?;
+            c.execute("INSERT INTO state (key, value) VALUES (?, ?)", [key, new.as_str()])?;
+            let entry = said(&new);
+            if let Some(e) = &entry {
+                e.insert(c, now)?;
+            }
+            Ok(Some((new, entry)))
+        })
+    }
+
     /// `key`'s value, if it has one.
     pub fn state(&self, key: &str) -> Result<Option<String>> {
         self.db.read(|c| Ok(c.query_row("SELECT value FROM state WHERE key = ?", [key], |r| r.get::<_, String>(0)).optional()?))
@@ -8048,9 +8097,9 @@ mod tests {
         let d = std::sync::Arc::new(Pending::deferred(Audit::service("environment", "svc_a", "production", None, serde_json::json!({ "changed": ["paused"] }))));
         s.audited(&d).set_state("paused", "1").unwrap();
         assert_eq!(entries(&s).len(), 1, "kept until its change is done");
-        assert_eq!(s.publish_stale_audits(i64::MAX).unwrap(), 1);
+        assert_eq!(s.publish_stale_audits(i64::MAX).unwrap().len(), 1);
         assert_eq!(entries(&s), ["audit.signing.set", "audit.environment"], "a change that never finished still has its entry");
-        assert_eq!(s.publish_stale_audits(i64::MAX).unwrap(), 0, "once");
+        assert!(s.publish_stale_audits(i64::MAX).unwrap().is_empty(), "once");
     }
 
     /// Two notifiers (a handover) never queue an event twice for a target, the one whose

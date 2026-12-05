@@ -3284,7 +3284,9 @@ impl Apps {
                         this.revoke_pass(now).await;
                         this.retired_drain_keys_pass(now).await;
                         // Audit entries whose change never finished (a crash part way): as they are.
-                        let _ = this.db(move |s| s.publish_stale_audits(now - crate::audit::STALE_PENDING_MS)).await;
+                        if let Ok(published) = this.db(move |s| s.publish_stale_audits(now - crate::audit::STALE_PENDING_MS)).await {
+                            this.audit_written(&published);
+                        }
                     }
                 });
             }

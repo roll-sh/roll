@@ -1146,7 +1146,7 @@ async fn put_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
 }
 
 async fn delete_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
-    apps.audit_change(Audit::service("environment.removed", &id, &env, actor(&ext), json!({})), apps.delete_environment(&id, &env)).await?;
+    apps.delete_environment(&id, &env, Some(Audit::service("environment.removed", &id, &env, actor(&ext), json!({})))).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -1791,16 +1791,12 @@ async fn run_hook(State(apps): S, Path((id, env, token)): Path<(String, String, 
         (None, Some(event)) => Some(crate::hooks::Webhook { body: json!({ "event": event }), event: Some(event), sender: None }),
         (None, None) => None,
     };
-    // The gate never saw it: who called is in the service's activity, kept with the deploy's
-    // first write and naming the deployment once it's made (none when the call was ignored).
+    // The gate never saw it: who called is in the service's activity, written with the write
+    // that makes (or answers) its deployment and naming it; an ignored call has none.
     let address = ext.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_string());
     let entry = Audit::service("hook.deployed", &id, &env, Some("deploy hook".into()), json!({ "address": address }));
-    let made = |o: &Result<crate::hooks::HookOutcome, Error>| match o {
-        Ok(crate::hooks::HookOutcome::Deployed(d)) => Some(vec![("deployment", json!(d.id))]),
-        Ok(_) => None,
-        Err(_) => Some(Vec::new()),
-    };
-    let d = match apps.audit_deferred(entry, apps.run_hook(&id, &env, &token, q.image, payload), made).await? {
+    let made = Arc::new(Pending::on_made(entry, "deployment"));
+    let d = match apps.audit_scope(made, apps.run_hook(&id, &env, &token, q.image, payload)).await? {
         crate::hooks::HookOutcome::Deployed(d) => *d,
         crate::hooks::HookOutcome::Ignored(why) => return ok(json!({ "ignored": why })),
         crate::hooks::HookOutcome::Plain => unreachable!("run_hook deploys a plain call"),
@@ -1828,7 +1824,7 @@ async fn rollback(State(apps): S, Path((id, env, dep)): Path<(String, String, St
         let vars: std::collections::BTreeMap<String, String> = serde_json::from_value(vars.clone()).map_err(|_| Error::BadRequest("variables is {NAME: value}".into()))?;
         let names: Vec<String> = vars.keys().cloned().collect();
         let entry = Audit::service("deploy.view", &id, &env, actor(&ext), json!({ "of": dep, "variables": names }));
-        let d = apps.audit_deferred(entry, apps.rollback_view(&id, &env, &dep, actor(&ext), vars), |d| Some(d.as_ref().map_or_else(|_| Vec::new(), |d| vec![("deployment", json!(d.id))]))).await?;
+        let d = apps.audit_scope(Arc::new(Pending::on_made(entry, "deployment")), apps.rollback_view(&id, &env, &dep, actor(&ext), vars)).await?;
         return Ok((StatusCode::ACCEPTED, Json(d)).into_response());
     }
     if o.get("no_traffic").is_some() {
@@ -2554,8 +2550,8 @@ async fn get_sandbox(State(apps): S, Path((id, env, sbx)): Path<(String, String,
 }
 
 async fn delete_sandbox(State(apps): S, Path((id, env, sbx)): Path<(String, String, String)>, ext: Extensions) -> R {
-    apps.delete_sandbox(&id, &env, &sbx).await?;
-    apps.audit("sandbox.deleted", &id, &env, actor(&ext), json!({ "sandbox": sbx })).await;
+    // Its entry goes with its row's delete, after its container is gone.
+    apps.audit_change(Audit::service("sandbox.deleted", &id, &env, actor(&ext), json!({ "sandbox": sbx })), apps.delete_sandbox(&id, &env, &sbx)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

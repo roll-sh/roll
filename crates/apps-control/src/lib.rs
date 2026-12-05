@@ -1155,7 +1155,7 @@ impl Apps {
         let q = p.clone();
         let out = tokio::task::spawn_blocking(move || f(&this.store.audited(&q))).await.map_err(|e| Error::Internal(e.to_string()));
         if p.written() && p.deferred_id().is_none() {
-            self.audit_written(p.entries());
+            self.audit_written(&p.written_entries());
         }
         out?
     }
@@ -1363,16 +1363,18 @@ impl Apps {
                 return Err(e);
             }
         }
-        if let Some((g, _)) = git_login
-            && let Err(e) = self.put_git_login(&row.id, g, None, Some(Audit::service("git_login.set", &row.id, "", actor.clone(), json!({})))).await
-        {
-            let _ = self.purge_service(&row.id, integrations::Deleter::Nobody, None).await;
-            return Err(e);
-        }
         if let Some(r) = registry
             && let Err(e) = self.put_registry(&row.id, r, None).await
         {
             // A login that doesn't check out makes no service: nothing to clean up by hand.
+            let _ = self.purge_service(&row.id, integrations::Deleter::Nobody, None).await;
+            return Err(e);
+        }
+        // The last step that can refuse the service: its login's entry commits with it, so it's
+        // only ever a kept service's.
+        if let Some((g, _)) = git_login
+            && let Err(e) = self.put_git_login(&row.id, g, None, Some(Audit::service("git_login.set", &row.id, "", actor.clone(), json!({})))).await
+        {
             let _ = self.purge_service(&row.id, integrations::Deleter::Nobody, None).await;
             return Err(e);
         }
@@ -3732,7 +3734,9 @@ impl Apps {
 
     /// Tear an environment down: instances, volume, domains, variables; deployments stay in
     /// history as `removed`.
-    pub async fn delete_environment(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
+    /// `audit`: its entry, written with the environment row's delete (never with the cleanup
+    /// before it: a delete that loses a race, or fails before the row goes, has none).
+    pub async fn delete_environment(self: &Arc<Self>, service: &str, env: &str, audit: Option<Audit>) -> Result<()> {
         let (sid, e) = (service.to_string(), env.to_string());
         let row = self.db(move |s| s.environment(&sid, &e)).await?;
         self.refuse_followed(service, Some(env)).await?;
@@ -3760,7 +3764,7 @@ impl Apps {
         }
         self.drop_check_failures(service, Some(env)).await;
         let (sid, e) = (service.to_string(), env.to_string());
-        self.db(move |s| s.delete_environment(&sid, &e)).await?;
+        self.audited(audit, move |s| s.delete_environment(&sid, &e)).await?;
         // Its peer after the row (a check in flight finishes first; none starts again).
         self.drop_peer(service, env).await;
         self.hosts_changed();
@@ -5786,16 +5790,8 @@ impl Apps {
             entries.push(Audit::service("domain.port", service, env, actor, json!({ "hostname": h, "port": p })));
         }
         let hh = h.clone();
-        self.audited(entries, move |s| {
-            if let Some(t) = &to {
-                s.set_redirect(&hh, t.as_deref())?;
-            }
-            if let Some(p) = port {
-                s.set_domain_port(&hh, p)?;
-            }
-            Ok(())
-        })
-        .await?;
+        // Both in one write, with their entries.
+        self.audited(entries, move |s| s.patch_domain(&hh, to.as_ref().map(Option::as_deref), port)).await?;
         // What a hostname names changed: no host answer kept from before.
         self.hosts_changed();
         self.domains(service, env).await?.into_iter().find(|d| d.hostname == h).ok_or_else(|| Error::NotFound(h.clone()))

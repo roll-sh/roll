@@ -30,7 +30,7 @@
 use crate::model::{DRAIN_FORMATS, DRAIN_SOURCES, LogDrain};
 use crate::store::{DrainSettings, OpenedDrain};
 use crate::traces::Signal;
-use crate::audit::{Audit, Pending};
+use crate::audit::Audit;
 use crate::{Apps, Code, Error, Result};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -373,13 +373,9 @@ impl Apps {
         let d = &current.drain;
         let mut data = drain_audited(&d.id, &d.host, &d.format, &settings.sources);
         data["changes"] = json!(crate::audit::changes(body, &before, &after, plain_drain_key));
-        let entry = Pending::new(vec![Audit::project("drain.changed", project, actor, data)]);
-        self.audit_scope(Arc::new(entry), self.drain_change(project, id, current, settings, metrics, o.contains_key("headers"))).await
-    }
-
-    /// The writes of a drain's change, once it's checked: its metrics first (a stream or a key
-    /// that can't be made changes nothing), then its settings.
-    async fn drain_change(self: &Arc<Self>, project: &str, id: &str, current: OpenedDrain, settings: DrainSettings, metrics: Option<bool>, headers: bool) -> Result<LogDrain> {
+        let entry = Audit::project("drain.changed", project, actor, data);
+        // Its metrics first (a stream or a key that can't be made changes nothing), then its
+        // settings, the change's last write, with its entry.
         match metrics {
             Some(true) if current.drain.metrics_stream.is_none() => self.give_metrics_stream(project, &current).await?,
             Some(on) if current.drain.metrics_stream.is_some() => {
@@ -388,8 +384,8 @@ impl Apps {
             }
             _ => {}
         }
-        let (p, i) = (project.to_string(), id.to_string());
-        self.db(move |s| s.update_drain(&p, &i, &settings, headers)).await
+        let (p, i, headers) = (project.to_string(), id.to_string(), o.contains_key("headers"));
+        self.audited([entry], move |s| s.update_drain(&p, &i, &settings, headers)).await
     }
 
     /// A search drain made without a metrics data stream (before metrics, or with `metrics:

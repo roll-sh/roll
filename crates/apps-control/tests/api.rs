@@ -12117,7 +12117,12 @@ async fn logs_past_their_retention_are_deleted() {
     // A deleted environment's logs go with it.
     call(&w.api, "PUT", &format!("/v1/apps/services/{id}/environments/staging"), Some(json!({}))).await;
     put("env", "staging", recent).await;
-    assert!(call(&w.api, "DELETE", &format!("/v1/apps/services/{id}/environments/staging"), None).await.0.is_success());
+    // Two deletes at once: one removes it, and one entry says so (the loser's cleanup writes none).
+    let staging = format!("/v1/apps/services/{id}/environments/staging");
+    let (a, b) = tokio::join!(call(&w.api, "DELETE", &staging, None), call(&w.api, "DELETE", &staging, None));
+    assert!(a.0.is_success() || b.0.is_success(), "{a:?} {b:?}");
+    let (_, trail) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
+    assert_eq!(trail.as_array().unwrap().iter().filter(|e| e["kind"] == "audit.environment.removed").count(), 1, "{trail}");
     assert!(left("staging").await.is_empty());
 }
 

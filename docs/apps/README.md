@@ -2587,10 +2587,12 @@ are kept 90 days (the rest of the log 7).
 
 An entry commits in the same transaction as the change it records (`Apps::audited`,
 `Apps::audit_change`: the change's first store write takes its entries), so a change that commits
-always has its entry and one that fails has none. A change of many writes whose entry says what it
-did only once it's done (an environment's settings before → after, the deployment a hook made)
-keeps the entry in `audit_pending` with its first write and moves it to the log whole when it's
-done (`Apps::audit_deferred`); one a crash left there is published as it was kept, within an hour.
+always has its entry and one that fails has none. An entry that names what the change made (a
+hook's or a view's deployment) commits with the write that makes it, so an ignored hook has none.
+A change of many writes whose entry says what it did only once it's done (an environment's
+settings before → after) keeps the entry in `audit_pending` with its first write and moves it to
+the log whole when it's done (`Apps::audit_deferred`); one a crash left there is published within
+an hour as it was kept, at the time it was kept and marked `unfinished`.
 Only what happens outside the database (a container's action, a read of values or files, another
 product's call) is recorded after it's done.
 
