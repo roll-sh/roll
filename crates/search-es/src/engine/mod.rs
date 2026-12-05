@@ -543,9 +543,15 @@ impl ShardEngine {
 
     /// Refreshes the shard (external refresh).
     pub fn refresh(&self) -> EsResult<bool> {
+        self.counters.refresh_external.fetch_add(1, Ordering::Relaxed);
+        self.publish()
+    }
+
+    /// Publishes every write so far, as a refresh does, without counting as one the client asked
+    /// for: what a clone, a snapshot or a force-merge does to the shards it reads.
+    pub fn publish(&self) -> EsResult<bool> {
         let _refreshing = self.refreshing.lock();
         let dirty = self.dirty_since.swap(0, Ordering::SeqCst);
-        self.counters.refresh_external.fetch_add(1, Ordering::Relaxed);
         self.publish_taken(dirty)
     }
 
@@ -667,6 +673,13 @@ impl ShardEngine {
         }
         let dirty = self.dirty_since.swap(0, Ordering::SeqCst);
         self.publish_taken(dirty).is_ok()
+    }
+
+    /// `index.refresh_interval` applied: a shard holding writes is queued at its new due time.
+    fn apply_refresh_interval(self: &Arc<Self>, ms: i64) {
+        if self.bg.set_interval(ms) && self.dirty_since.load(Ordering::SeqCst) != 0 {
+            refresh::rekey(self);
+        }
     }
 
     pub fn searcher(&self) -> search_index::Searcher {
@@ -1279,7 +1292,7 @@ pub(crate) fn apply_shard_settings(idx: &IndexMeta, shards: &[Arc<ShardEngine>])
         s.shard.set_gc_deletes(gc);
         s.shard.set_best_compression(best);
         s.slow.apply(idx);
-        s.bg.set_interval(IndexEngine::refresh_interval(idx));
+        s.apply_refresh_interval(IndexEngine::refresh_interval(idx));
     }
 }
 
@@ -1448,6 +1461,20 @@ mod refresh_tests {
         assert!(refresh::threads() >= 1, "the refresh thread survives");
     }
 
+    /// Writes made while periodic refreshes were off are published on schedule once an
+    /// interval is set again, with no search asking.
+    #[test]
+    fn an_interval_set_back_after_minus_one_schedules_held_writes() {
+        let se = shard_engine(rand::random());
+        se.apply_refresh_interval(-1);
+        se.shard.index(search_index::IndexOp::new(search_index::IndexableDoc::new(b"1".to_vec()))).unwrap();
+        se.wrote();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(se.searcher().num_docs(), 0, "published with refreshes off");
+        se.apply_refresh_interval(20);
+        wait_for("the held write was never published", || se.searcher().num_docs() == 1);
+    }
+
     async fn call(c: &crate::Cluster, method: &str, uri: &str, body: &str) -> crate::json::Value {
         let r = if body.is_empty() { crate::EsRequest::new(method, uri) } else { crate::EsRequest::json(method, uri, body.to_string()) };
         let resp = crate::handle(c, r).await;
@@ -1474,6 +1501,24 @@ mod refresh_tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(total(&call(&c, "POST", "/i/_search", r#"{"size":0}"#).await), 2, "the request cache answered from before the refresh");
+    }
+
+    /// `_clone` publishes the source's unrefreshed writes: a cached size-0 search on the source
+    /// agrees with an uncached one after it. #1888 review probe.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_clone_that_publishes_the_source_busts_its_request_cache() {
+        let c = crate::Cluster::in_memory("refresh-clone").await;
+        call(&c, "PUT", "/i", r#"{"settings":{"number_of_shards":1,"refresh_interval":"-1"}}"#).await;
+        call(&c, "PUT", "/i/_doc/1?refresh=true", r#"{"a":1}"#).await;
+        call(&c, "PUT", "/i/_doc/2", r#"{"a":2}"#).await;
+        // Blocked before the cached search: a settings update changes the cache key.
+        call(&c, "PUT", "/i/_settings", r#"{"index":{"blocks.write":true}}"#).await;
+        assert_eq!(total(&call(&c, "POST", "/i/_search", r#"{"size":0}"#).await), 1);
+        let v = call(&c, "POST", "/i/_clone/j", "{}").await;
+        assert_eq!(v.get("acknowledged").and_then(crate::json::Value::as_bool), Some(true), "{v:?}");
+        let uncached = total(&call(&c, "POST", "/i/_search?request_cache=false", r#"{"size":0}"#).await);
+        let cached = total(&call(&c, "POST", "/i/_search", r#"{"size":0}"#).await);
+        assert_eq!(cached, uncached, "the request cache disagrees with the searcher after a clone published the source");
     }
 
     /// `refresh_interval: -1` set on a searched index: a write after it is never published by

@@ -18,15 +18,15 @@
 //! survives it. A refresh's CPU is charged to the last charged request that scheduled the shard
 //! or searched it (`search_index::cpu`).
 //!
-//! An interval lowered while a shard is queued takes effect at its due time under the old one
-//! (at most the old interval late); searches that find writes due meanwhile publish them
-//! themselves.
+//! A changed `refresh_interval` re-keys the shard at once ([`rekey`]): an earlier due time
+//! queues a fresh entry (the old one is dropped when it comes up), and an interval set back
+//! after `-1` schedules writes made meanwhile.
 
 use super::{SEARCH_IDLE_MS, ShardEngine};
 use parking_lot::{Condvar, Mutex};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -41,15 +41,22 @@ pub(crate) struct Slot {
     /// `index.refresh_interval` in ms as last applied (0 until then: the default, 1 s);
     /// negative: periodic refreshes are off.
     interval_ms: AtomicI64,
-    /// Not before (ms since the engine epoch): set after a failed refresh.
+    /// Not before (ms since the engine epoch): set after a failed refresh, cleared after one
+    /// that worked.
     retry_at: AtomicI64,
+    /// The live heap entry (its `seq`, 0: none queued) and its due time; older entries of the
+    /// shard are stale. Changed only under the schedule's lock.
+    queued_seq: AtomicU64,
+    queued_at: AtomicI64,
     /// The CPU account a scheduled refresh is charged to.
     sink: Mutex<Option<search_index::cpu::Sink>>,
 }
 
 impl Slot {
-    pub(crate) fn set_interval(&self, ms: i64) {
-        self.interval_ms.store(if ms == 0 { 1 } else { ms }, Ordering::Relaxed);
+    /// Whether the interval changed.
+    pub(crate) fn set_interval(&self, ms: i64) -> bool {
+        let ms = if ms == 0 { 1 } else { ms };
+        self.interval_ms.swap(ms, Ordering::Relaxed) != ms
     }
 
     pub(crate) fn interval(&self) -> i64 {
@@ -100,10 +107,12 @@ struct State {
 }
 
 impl State {
-    fn push(&mut self, at: i64, shard: Weak<ShardEngine>) {
+    fn push(&mut self, at: i64, shard: &Arc<ShardEngine>) {
         self.seq += 1;
         let seq = self.seq;
-        self.queue.push(Reverse(Entry { at, seq, shard }));
+        shard.bg.queued_seq.store(seq, Ordering::Relaxed);
+        shard.bg.queued_at.store(at, Ordering::Relaxed);
+        self.queue.push(Reverse(Entry { at, seq, shard: Arc::downgrade(shard) }));
     }
 }
 
@@ -134,11 +143,31 @@ pub(crate) fn keep(shard: &Arc<ShardEngine>) {
     }
     shard.bg.listed.store(true, Ordering::SeqCst);
     let at = due(shard, super::epoch_ms()).unwrap_or(0);
-    st.push(at, Arc::downgrade(shard));
+    st.push(at, shard);
+    wake(s, &mut st);
+}
+
+/// `shard`'s interval changed: queue it at its new due time when that is earlier than its
+/// entry's, or schedule writes it holds that no entry covers (an interval set back after `-1`).
+pub(crate) fn rekey(shard: &Arc<ShardEngine>) {
+    let Some(at) = due(shard, super::epoch_ms()) else { return };
+    if !shard.bg.listed.load(Ordering::SeqCst) {
+        return keep(shard);
+    }
+    let s = schedule();
+    let mut st = s.st.lock();
+    // Queued (not being refreshed: `settle` queues it again after) for later than now due.
+    if shard.bg.listed.load(Ordering::SeqCst) && shard.bg.queued_seq.load(Ordering::Relaxed) != 0 && at < shard.bg.queued_at.load(Ordering::Relaxed) {
+        st.push(at, shard);
+        wake(s, &mut st);
+    }
+}
+
+fn wake(s: &'static Schedule, st: &mut State) {
     if st.waiting > 0 {
         s.cv.notify_one();
     } else if st.threads < s.max_threads {
-        spawn(s, &mut st);
+        spawn(s, st);
     }
 }
 
@@ -165,13 +194,13 @@ impl Schedule {
     /// it dirty while it was being taken off (its `keep` saw `listed` still set) keeps it on.
     fn settle(&self, st: &mut State, shard: &Arc<ShardEngine>, now: i64) {
         if let Some(at) = due(shard, now) {
-            st.push(at, Arc::downgrade(shard));
+            st.push(at, shard);
             return;
         }
         shard.bg.listed.store(false, Ordering::SeqCst);
         if let Some(at) = due(shard, now) {
             shard.bg.listed.store(true, Ordering::SeqCst);
-            st.push(at, Arc::downgrade(shard));
+            st.push(at, shard);
         }
     }
 
@@ -197,6 +226,11 @@ impl Schedule {
             }
             let Some(Reverse(entry)) = st.queue.pop() else { continue };
             let Some(shard) = entry.shard.upgrade() else { continue };
+            // Superseded by a later push (`rekey`).
+            if shard.bg.queued_seq.load(Ordering::Relaxed) != entry.seq {
+                continue;
+            }
+            shard.bg.queued_seq.store(0, Ordering::Relaxed);
             match due(&shard, now) {
                 Some(at) if at <= now => {}
                 // Its due time moved (a search published its writes, or a failure pushed it
@@ -216,9 +250,8 @@ impl Schedule {
             let now = super::epoch_ms();
             // A failed or panicked refresh (the panic hook reports the panic) keeps its writes
             // and waits an interval before the next try.
-            if !matches!(ok, Ok(true)) {
-                shard.bg.retry_at.store(now + shard.bg.interval().max(1000), Ordering::Relaxed);
-            }
+            let retry_at = if matches!(ok, Ok(true)) { 0 } else { now + shard.bg.interval().max(1000) };
+            shard.bg.retry_at.store(retry_at, Ordering::Relaxed);
             st = self.st.lock();
             self.settle(&mut st, &shard, now);
         }

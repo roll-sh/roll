@@ -129,7 +129,8 @@ pub struct NodeConfig {
     /// disks, so clusters report synthetic figures.
     pub host_metrics: bool,
     /// Requests running at once on the node, granted fairly across clusters (0: twice the
-    /// cores; `usize::MAX`: no node-wide cap). Writes hold at most half of them, and searches
+    /// cores; `usize::MAX`: no node-wide cap). Writes hold at most half of them (rounded down;
+    /// with one slot, nothing is set apart), and searches
     /// and every other request may use any free slot: searches never wait behind writes, and
     /// writes can't take the whole node (Elasticsearch's separate `write` and `search` pools).
     pub max_running: usize,
@@ -1329,7 +1330,8 @@ impl Node {
             catalog,
             stores,
             fair: (running != usize::MAX).then(|| FairScheduler::new(running)),
-            fair_write: (running != usize::MAX).then(|| FairScheduler::new(running / 2)),
+            // One slot can't be split: then writes and searches share it.
+            fair_write: (running != usize::MAX && running >= 2).then(|| FairScheduler::new(running / 2)),
             cfg,
             hooks,
             clusters: parking_lot::RwLock::new(HashMap::new()),

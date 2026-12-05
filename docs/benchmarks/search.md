@@ -513,13 +513,20 @@ After review round 1 (2026-12-05), one interleaved pair of D on one load window,
   the probe, 31,713–65,023 preloading; 35,293 and 52,436 in the first runs). A cost or gain
   smaller than that spread isn't ruled out. Every bulk returned 200, and `_count` matched the
   acknowledged documents in every arm.
-- **Guards** (each fails on `main`, `abe71fd5d9`):
-  - `search-es`'s `engine::refresh_tests`: `a_searched_shard_refreshes_off_the_search_path` (a
-    write is published with no search asking; a search during a running refresh doesn't wait
-    for it), `a_refresh_that_panics_is_tried_again`, and `a_periodic_refresh_busts_the_request_cache`
-    (on `main` a cached size-0 search kept its count from before a periodic refresh).
+- **Guards.** These fail on `main` (`abe71fd5d9`):
+  - `search-es`'s `a_searched_shard_refreshes_off_the_search_path` (a write is published with no
+    search asking; a search during a running refresh doesn't wait for it);
+  - `a_periodic_refresh_busts_the_request_cache` (on `main` a cached size-0 search kept its count
+    from before a periodic refresh) and `a_clone_that_publishes_the_source_busts_its_request_cache`
+    (clone, shrink, split, snapshots and `_forcemerge` publish through the same path now);
   - `search-server/tests/fairness.rs`'s `searches_never_wait_behind_the_nodes_writes`: 5 tenants
-    indexing on 2 slots; on `main` a search waited 1.15 s, where one bulk alone took 245 ms.
+    indexing on 2 slots; on `main` a search waited 1.07–1.25 s, where one bulk alone took
+    245–375 ms.
+
+  New with the refresh threads (no counterpart on `main`): `a_refresh_that_panics_is_tried_again`,
+  `search-index`'s `a_refresh_that_panics_mid_conversion_keeps_its_writes` (a panic while a
+  buffer is written leaves it to the next refresh), and
+  `an_interval_set_back_after_minus_one_schedules_held_writes`.
 
 Not measured: several shards and tenants on one node, and a sliced search (`function_score`,
 several shards) whose slices queue on the search pool behind bulk preparation

@@ -969,8 +969,12 @@ pub async fn put_settings(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let opts = ctx.indices_options(IndicesOptions::STRICT_EXPAND)?;
     crate::xpack::security::check_index_change(ctx, &exprs, &opts)?;
     let now = ctx.now_ms;
+    // The indices whose settings changed, to apply to their loaded shards once committed.
+    let changed_names: Arc<parking_lot::Mutex<Vec<String>>> = Default::default();
+    let changed_out = changed_names.clone();
     ctx.cluster
         .update(move |st| {
+            changed_out.lock().clear();
             // Validation that doesn't depend on the indices.
             let d = st.dialect;
             let os = d == crate::cluster::Dialect::OpenSearch;
@@ -1100,16 +1104,20 @@ pub async fn put_settings(ctx: &Ctx<'_>) -> EsResult<Reply> {
                     ni.mapping.validate(&mctx)?;
                     ni.settings_version += 1;
                     ni.version += 1;
+                    changed_out.lock().push(ni.name.clone());
                     st.metadata.indices.insert(ni.name.clone(), Arc::new(ni));
                 }
             }
             Ok(())
         })
         .await?;
-    // Loaded shards follow dynamic settings now (`refresh_interval` for the refresh threads),
-    // not only once a request next syncs their index.
-    for idx in ctx.state().metadata.indices.values() {
-        ctx.cluster.engine.apply_settings(idx);
+    // Their loaded shards follow the new settings now (`refresh_interval` for the refresh
+    // threads), not only once a request next syncs their index.
+    let st = ctx.state();
+    for name in changed_names.lock().iter() {
+        if let Some(idx) = st.metadata.indices.get(name) {
+            ctx.cluster.engine.apply_settings(idx);
+        }
     }
     Reply::acknowledged()
 }
@@ -2143,7 +2151,7 @@ fn force_merge(ctx: &Ctx, max_segments: i64, expunge: bool, flush: bool) -> EsRe
                 let merge = || s.shard.force_merge(max, expunge);
                 let r = if crate::rest::can_block_in_place() { tokio::task::block_in_place(merge) } else { merge() };
                 r.map_err(crate::engine::convert::index_error)?;
-                s.shard.refresh().map_err(crate::engine::convert::index_error)?;
+                s.publish()?;
                 if flush {
                     s.shard.flush().map_err(crate::engine::convert::index_error)?;
                     if let Some(log) = &s.log {
