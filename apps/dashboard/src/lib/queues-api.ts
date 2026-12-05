@@ -349,7 +349,7 @@ async function send<T>(method: string, path: string, body?: unknown, quiet = fal
       }),
     ));
   } catch {
-    throw new OfflineError(`Can't reach rolld at ${ROLL_API}`);
+    throw new OfflineError(`Can't reach roll's API at ${ROLL_API.replace(/^https?:\/\//, "")}`);
   }
   if (!quiet) onApiStatus(res.status);
   const text = await res.text();
