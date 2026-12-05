@@ -396,17 +396,53 @@ class AnswersAndRefusals(unittest.TestCase):
         self.assertEqual(c.export("production", "dotenv", resolve=False), "# dotenv resolve=false\nA='fake'\n")
         with self.assertRaises(roll_secrets.SecretsError):
             c.export("production", "json")  # past 16 MiB: an error, never a file cut short
-        # The token follows a redirect to the same origin only.
+        # A redirect isn't followed, to the same origin or another.
         Answers.auth.clear()
-        c.values("here")
-        c.values("away")
-        self.assertEqual(Answers.auth, ["Bearer rlt_x", None])
+        for env in ("here", "away"):
+            with self.assertRaises(roll_secrets.SecretsError) as e:
+                c.values(env)
+            self.assertEqual((e.exception.status, e.exception.code), (307, "redirect"), env)
+        self.assertEqual(Answers.auth, [])
         cached = roll_secrets.Client(c.api, "rlt_x", project="prj_1", cache_ttl=3600)
         self.assertEqual(cached.values("production", resolve=False).values, {"A": "${development.FAKE}"}, "a kept resolve=false read")
         for env, want in {"previews": (403, "maker_unreachable", "whoever chose the reference can no longer reveal there"), "gone": (410, "gone", "the project was deleted"), "down": (502, None, "502 Bad Gateway")}.items():
             with self.assertRaises(roll_secrets.SecretsError) as e:
                 c.values(env)
             self.assertEqual((e.exception.status, e.exception.code, str(e.exception)), want, env)
+
+
+class Redirected(unittest.TestCase):
+    def test_a_login_answered_307_is_an_error_and_where_it_points_gets_nothing(self):
+        reached = []
+
+        class Elsewhere(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                reached.append(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+                self.send_response(200)
+                self.end_headers()
+
+        class Api(Elsewhere):
+            def do_POST(self):
+                self.send_response(307)
+                self.send_header("Location", f"http://127.0.0.1:{elsewhere.server_address[1]}/v1/secrets/login")
+                self.end_headers()
+                self.wfile.write(b"fake-s3cr3t body")
+
+        elsewhere = ThreadingHTTPServer(("127.0.0.1", 0), Elsewhere)
+        api = ThreadingHTTPServer(("127.0.0.1", 0), Api)
+        for server in (elsewhere, api):
+            threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        with self.assertRaises(roll_secrets.SecretsError) as e:
+            roll_secrets.login(f"http://127.0.0.1:{api.server_address[1]}", "idn_fake", "fake-oidc")
+        self.assertEqual((e.exception.status, e.exception.code), (307, "redirect"))
+        self.assertIn("never followed", str(e.exception))
+        self.assertNotIn("s3cr3t", str(e.exception))
+        self.assertEqual(reached, [], "the OIDC token goes nowhere else")
 
 
 class Writes(BaseHTTPRequestHandler):

@@ -41,7 +41,9 @@ type provider struct {
 	// token otherwise goes only over TLS.
 	allowHTTP bool
 	// logins are pods' recent logins, by their service account token (hashed): a pod's rotation
-	// polls and its siblings' mounts don't each log in (an identity takes 120 logins a minute).
+	// polls and its other volumes reuse its login. The driver's tokens are bound to their pod, so
+	// every pod logs in once, and a rollout of more pods than an identity's logins a minute (120)
+	// waits on 429s (docs/secrets.md, "Kubernetes").
 	logins loginCache
 	// answers are those logins' recent answers, so a rotation poll reads only what changed.
 	answers answerCache
