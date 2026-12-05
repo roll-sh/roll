@@ -8,7 +8,9 @@ module RollSecrets
   # +approval_required+ (409: a protected environment's write), +unresolved+ (409: a key that
   # doesn't read).
   #
-  # +retry_after+ is a 429's +Retry-After+ in seconds, when it gave one.
+  # +retry_after+ is a 429's +Retry-After+ in seconds, when it gave one. No answer at all (the
+  # network, a timeout) is status 0 with the code +io+ or +timeout+, the transport's error as its
+  # +cause+, as in the other clients.
   class SecretsError < StandardError
     attr_reader :status, :code, :retry_after
 

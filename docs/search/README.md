@@ -1969,72 +1969,47 @@ filtered listing; and the auth matrix's probe of storage's nested route (also br
 
 Ranked; the top item is in progress. Updated as work lands (the watchdog reads this list).
 
-Working order (2026-12-02; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
-on the watchdog's machine, are folded in). Work in review or fixing first:
-- **the reset's follow-ups** (#1642, in round-1 review: the fleet's history window kept by every
-  node, read before the config moves);
-- **cost that follows use** (gap 1; #1604, round-1 fixes in, for round 2: background work
-  metered and stopped at the cap, the cap decided by the node for roll's own requests too, strangers
-  told nothing, owner-only judging on a monthly rollup, scoped tokens' totals left out, cap changes
-  audited, a deleted cluster's usage kept). Left after it: the price and any free tier (the user's
-  call), a cap per person across their clusters, background jobs metered as CPU;
-- **email, Slack and PagerDuty actions** (gap 7; #1619, round-1 fixes: the recipient allowlist read
-  from its own key, an action's own password refused, every send under a total deadline and
-  scheduled watches off the job loop, SMTP credentials bound to their server, `roll://` refused,
-  the 9.5.5 capture committed with its script; compatibility.md "Watcher's `slack`, `pagerduty`
-  and `email` actions"). Left after it: health alerts' PagerDuty and email targets, `roll://`
+Working order (2026-12-05; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
+on the watchdog's machine, are folded in):
+- **searches ahead of bulk work on a busy node** (gap 5, the size ceiling's follow-up; in
+  progress on `feature/search-ahead-of-bulk`: a top-10 match takes 91 ms at 20,000 docs/s and
+  2.4 ms idle; find what the search waits on first, then keep it off bulk's path);
+- then the size ceiling's runs on S3 and with several shards and tenants, and #1677's
+  before/after rerun on its final version when the disk allows;
+- the fleet front's HTTP/2 limits (#1514's LOW-1) and the audit follow-ups in item 36 (refused
+  reads coalesced, rolld's in-process calls attributed, a failed forward recorded): #1656, on
+  `fix/search-h2-limits-audit`, waits for the user's OK to finish it with a new agent;
+- rolld's loopback rules out of `search-control/src/audit.rs`: the loopback-operator rule in
+  `Via::of` once apps' #1834 calls in process (#1642's L5, and #1642's test flips), and the
+  `loopback_own` exemption once previews' #1863 is on main; one PR;
+- what cost that follows use (#1604) leaves: the price and any free tier (the user's call),
+  whether merge CPU is billed (the user's call), a cap per person across their clusters;
+- what the actions (#1619) leave: health alerts' PagerDuty and email targets, `roll://`
   references for the accounts' secrets through roll's API, `http` and `reporting` email
   attachments, Jira actions, SNS channels and SES accounts;
-- item 34's slice 1b (#1607, round-1 fixes: a resume re-checks the leader's grant, settings
-  checked at parse time);
-- **single sign-on on the data plane** (gap 6; #1632, slice 1 the JWT realm, round-1 fixes: the
-  realm matches `iss` exactly (roll-oidc's shared-issuer spellings closed in #1650), a JWT user's
-  jobs stop with the realm);
-- the fleet front's HTTP/2 limits (#1514's LOW-1) and the audit follow-ups in item 36 (refused
-  reads coalesced, rolld's in-process calls attributed, a failed forward recorded), on
-  `fix/search-h2-limits-audit`;
-- ES|QL's `JSON_EXTRACT` (Kibana's alerting v2 preview needs it, #1576) and OpenSearch Dashboards'
-  multitenancy.
-
-Then:
-- the size ceiling's follow-ups (gap 5; measured in docs/benchmarks/search.md, "Size ceiling":
-  one shard to 65.9M documents / 9.7 GiB on 4 cores, nothing broke; segments pile up past ~20,000
-  docs/s a shard):
-  - persistent shards merging on more than one thread, with a fleet fairness rule: in review
-    (#1677: a node pool of `cores / 2` threads beside each merging shard's own, split by payer,
-    tenant, cluster and shard, with merge memory reserved (within 1.0× of a 2^18-document
-    merge's measured peak), own threads capped per node, failed merges backing off, and
-    `_forcemerge` off the async workers; docs/search/architecture.md, "Write path"; at 1 GiB,
-    14–50 segments against 308–461 on one thread);
-  - searches ahead of bulk work on a busy node (a top-10 match: 91 ms at 20,000 docs/s, 2.4 ms
-    idle);
-  - then the same runs on S3 and with several shards and tenants;
 - single sign-on's next slices: OIDC (the browser flow, for Kibana and Dashboards) and SAML;
 - item 16 (cold start at size): the lazy-sections build rerun under one load before deciding;
-- **app search without a designed mapping** (gap 8; #1683, round-3 fixes gated, `q` on one catch-all field with `index_prefixes`: the `app` preset
-  in the CLI, the new-index editor, `/v1/search` and MCP, a search application a browser key calls
-  once, guides/app-search.md; a browser key's highlight work charged as the highlighter works and
-  its queries capped at 1,024 clauses, search applications' dictionaries checked on save and on
-  search with every keyword Elasticsearch checks, a wildcard highlight skipping non-text fields as
-  Elasticsearch's does);
-- the review's other gaps, in its order: a live tail
-  and export in Discover, and an app's logs one click from the app (9; in review, #1821, item
-  33's slice 3); dashboard component tests
-  and a search coverage map (10); a path from roll streams into search (11); region, uptime and a
-  status page (12); a version policy, with Elasticsearch 9.6 out (13); a cluster's metrics, slow
-  logs and audit to the outside (14); the cluster page's sixteen tabs (15);
+- the review's other gaps, in its order: dashboard component tests and a search coverage map
+  (10); a path from roll streams into search (11); region, uptime and a status page (12); a
+  version policy, with Elasticsearch 9.6 out (13); a cluster's metrics, slow logs and audit to
+  the outside (14); the cluster page's sixteen tabs (15);
 - the review LOWs left open: #1299's L-3 and L-8, #1354's H2, a pattern in
   `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, #1551's
-  LOW-5 (a drop recorded in the index's metadata), and #1642's L5: the operator's token from a
-  loopback peer counts as rolld's own call (no IP allowlist filters it) because roll previews call
-  over loopback HTTP; the rule goes once previews call in process with
-  `search_control::audit::InProcess` (until then a same-host proxy makes every caller look
-  local, though the operator's token can rewrite the list anyway).
+  LOW-5 (a drop recorded in the index's metadata), #1632's mapping cache rebuilt on every state
+  change, and clusters an older roll gave hidden `.kibana*` indices (compatibility.md's OSD
+  section has the one-line fix; roll can't tell which it hid itself).
 
-In review (#1664): the node's memory is its cgroup's `memory.max`
-when that is lower than the host's (search-dev and rolld: the breakers' budget and heap follow);
-judgment-list routes authorized by the list's index (item 15); `roll search chat` on a TTY shows
-word joiners as `·` (item 11).
+Landed 2026-12-03 to 05: the reset's follow-ups (#1642, #1724: the fleet's history window kept
+by every node, read before the config moves); cost that follows use (#1604, gap 1: CPU metered
+per request, usage across clusters, an opt-in spend cap); email, Slack and PagerDuty actions
+(#1619, gap 7); cross-cluster replication slice 1b (#1607, #1706: resume, stats, metadata sync);
+single sign-on slice 1, the JWT realm (#1632, gap 6); node memory from the cgroup, judgment
+lists by index, visible joiners in chat (#1664); app search with no designed mapping (#1683, gap
+8); persistent shards merging on more than one thread under a fair node budget (#1677, gap 5);
+Discover's live tail and export, and an app's logs one click away (#1821, #1860, gap 9); a
+search during another search's refresh waits for it (#1846); ES|QL's `JSON_EXTRACT` and
+OpenSearch Dashboards' multitenancy (#1659, after four reviews: tenants enforced on resolved
+names, no template on the dashboards family, private tenant indices behind no alias).
 
 Landed 2026-12-01 and 02: an undo in place and backups by default (#1559, gap 3: `reset --at`
 inside the history actually kept, the pre-reset state kept as an undo copy, history per cluster,
@@ -3050,15 +3025,14 @@ deterministic (#396).
      its output into a search cluster ([../apps/README.md](../apps/README.md), "Log drains"). It
      opens Discover on the drain's `logs-roll.apps-<namespace>`, filtered to the service
      (`roll.service_id`), the environment and the deployment picked there, the last 15 minutes,
-     live (`components/apps/search-logs.tsx`, `appLogsHref`). A drain's answer doesn't name its
-     cluster yet, so it's the project's search cluster whose address has the drain's host; nothing
-     is asked of a cluster (a search would wake a sleeping one). With no such cluster, or several
-     sharing the node's address, the link goes to the search page instead. roll apps is adding the
-     drain's `cluster` and `stream` to its answer; the link will read those.
+     live (`components/apps/search-logs.tsx`, `appLogsHref`), on the cluster and data stream the
+     drains name (`cluster` and `stream` in roll apps' answer, #1826); nothing is asked of a
+     cluster (a search would wake a sleeping one). Drains into more than one cluster, or into one
+     no longer on the project's canvas, link to the search page instead; drains into more than one
+     stream read `logs-roll.apps-*`.
 
    Left for later: `roll search` commands for saved searches, Kibana's disabled and pinned pills,
-   Discover on several clusters at once, the drains' answer naming their cluster and stream (roll
-   apps'), and a histogram that follows Live. Smaller items from review round 2:
+   Discover on several clusters at once, and a histogram that follows Live. Smaller items from review round 2:
    - Saved search names still accept a few invisible characters (soft hyphen, Hangul fillers,
      U+180E, U+2800, variation selectors, the tag block): widen `saved.rs`'s `invisible`.
    - The number chart is one tab stop per bar, marked only by its fill. Make it one focusable

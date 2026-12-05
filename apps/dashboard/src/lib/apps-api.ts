@@ -541,6 +541,28 @@ export interface BoardPanel {
   metric: (typeof BOARD_METRICS)[number] | `app:${string}`;
 }
 
+/** One caller, service called and environment of `GET …/projects/{project}/traffic` (`flows.rs`): calls over the private network. */
+export interface TrafficEdge {
+  from: string;
+  to: string;
+  environment: string;
+  /** Connections `from` opened. */
+  conns: number;
+  /** Bytes `from` sent, and got back (IP packets' bytes). */
+  bytes_in: number;
+  bytes_out: number;
+  /** Refused or broken-off connections, either way. */
+  resets: number;
+}
+
+/** `counted` false: the runtime doesn't count these (the fleet), so none are shown. */
+export interface ProjectTraffic {
+  counted: boolean;
+  since: number;
+  until: number;
+  edges: TrafficEdge[];
+}
+
 export interface ServicePatch {
   name?: string;
   source?: Source;
@@ -1975,6 +1997,10 @@ export interface LogDrain {
   metrics?: boolean;
   /** A search drain's metrics data stream (`metrics-roll.apps.otel-<namespace>`), once it has one. */
   metrics_stream?: string;
+  /** A search drain's only: the roll search cluster it writes to (the `search` it was made with). */
+  cluster?: string;
+  /** A search drain's only: its logs data stream (`logs-roll.apps-<namespace>`). */
+  stream?: string;
   /** Only in the answer that made it. */
   secret?: string;
 }
@@ -2160,6 +2186,7 @@ export const appsApi = {
   addSilence: (id: string, e: string, body: { until?: number; reason: string; alerts?: string[]; every?: Silence["every"] }) => call<Silence>("POST", `${env(id, e)}/silences`, body),
   endSilence: (id: string, e: string, sid: string) => call<null>("DELETE", `${env(id, e)}/silences/${enc(sid)}`),
   board: (project: string) => call<{ panels: BoardPanel[] }>("GET", `/v1/apps/projects/${enc(project)}/board`),
+  traffic: (project: string, since: number) => call<ProjectTraffic>("GET", `/v1/apps/projects/${enc(project)}/traffic?since=${since}`),
   putBoard: (project: string, panels: BoardPanel[]) => call<{ panels: BoardPanel[] }>("PUT", `/v1/apps/projects/${enc(project)}/board`, { panels }),
   statusDomain: (project: string) => call<Domain>("GET", `/v1/apps/projects/${enc(project)}/status-page/domain`),
   setStatusDomain: (project: string, hostname: string) => call<Domain>("POST", `/v1/apps/projects/${enc(project)}/status-page/domain`, { hostname }),
@@ -2178,7 +2205,9 @@ export const appsApi = {
   service: (id: string) => call<Service>("GET", svc(id)),
   update: (id: string, patch: ServicePatch) => call<Service>("PATCH", svc(id), patch),
   /** Deletes it until it's restored (48 hours); a deleted service's delete deletes it for good. */
-  remove: (id: string) => call<null>("DELETE", svc(id)),
+  /** 204 (null) for a delete; a deleted service's is for good, and says what became of its roll secrets folders when it had any. */
+  remove: (id: string) =>
+    call<{ secrets: { deleted: string[]; kept: { environment: string; kept: string }[] } } | null>("DELETE", svc(id)),
   /** Move it to another project of the same owner (refused, naming them, while it's tied to its own). */
   move: (id: string, project: string) => call<{ id: string; project: string; redeployed: { environment: string; deployment: string }[] }>("POST", `${svc(id)}/move`, { project }),
   /** Offer it to a project of another owner, whose admin accepts it within 7 days. */

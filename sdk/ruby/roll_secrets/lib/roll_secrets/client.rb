@@ -2,6 +2,8 @@
 
 require "json"
 require "net/http"
+require "ipaddr"
+require "openssl"
 require "uri"
 
 module RollSecrets
@@ -18,7 +20,7 @@ module RollSecrets
     # The longest a digest's long poll is held (the server's limit).
     LONG_POLL = 25
 
-    attr_reader :api, :timeout, :cache_ttl, :cache_size
+    attr_reader :api, :timeout, :cache_ttl, :cache_size, :insecure_http
     attr_accessor :token, :project
     # Renews the token of a client a workload identity's login made.
     attr_accessor :relogin # :nodoc:
@@ -28,12 +30,21 @@ module RollSecrets
     # unchanged folder costs what a 304 does, and a changed one only its changed keys. A folder
     # holding dynamic credentials is never kept (they end with their lease), unless it was read
     # with +dynamic: false+. +cache_size+ caps how many folders are kept: past it, the one read
-    # longest ago goes (0: no cap). +clock+ is for tests.
-    def initialize(api, token, project: nil, timeout: 30.0, cache_ttl: 0.0, cache_size: 0, clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) })
+    # longest ago goes (0: no cap). +clock+ is for tests. +retries+: how many times a read (a GET) is
+    # tried again when roll didn't answer or answered 5xx, after 0.25 s and then 0.5 s (with
+    # jitter), as every roll client does; never a write, and never a 4xx. +insecure_http+ lets +api+
+    # be plain +http://+ on another machine, the token in the clear (a network you trust; default:
+    # ROLL_INSECURE_HTTP=1); without it only +https://+ or loopback, else SecretsError (400, +config+).
+    def initialize(api, token, project: nil, timeout: 30.0, cache_ttl: 0.0, cache_size: 0, clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }, retries: 2, insecure_http: nil)
+      @insecure_http = insecure_http.nil? ? %w[1 true yes].include?(ENV["ROLL_INSECURE_HTTP"].to_s.strip.downcase) : insecure_http
+      if !@insecure_http && Client.plain_http_elsewhere?(api.to_s)
+        raise SecretsError.new("#{api} is plain http:// to another machine: the token would cross the network in the clear. Use https://, or insecure_http: true (ROLL_INSECURE_HTTP=1) on a network you trust", 400, "config")
+      end
       @api = api.to_s.sub(%r{/+\z}, "")
       @token = token
       @project = project
       @timeout = timeout
+      @retries = [retries.to_i, 0].max
       @cache_ttl = cache_ttl
       @cache_size = cache_size
       @clock = clock
@@ -455,9 +466,49 @@ module RollSecrets
       v
     end
 
+    # Whether +api+ is plain +http://+ to anything but this machine: a token sent there crosses the
+    # network in the clear.
+    def self.plain_http_elsewhere?(api)
+      u = URI(api)
+      return false unless u.scheme&.downcase == "http"
+      host = u.hostname.to_s.downcase
+      return false if host == "localhost"
+      begin
+        !IPAddr.new(host).loopback?
+      rescue IPAddr::InvalidAddressError
+        true
+      end
+    rescue URI::InvalidURIError
+      false
+    end
+
+    # The transport's errors: no answer from roll (the network, TLS, a connection cut off).
+    TRANSPORT = [SocketError, SystemCallError, IOError, Net::ProtocolError, Net::HTTPBadResponse, OpenSSL::SSL::SSLError].freeze
+    RETRY = 0.25
+
+    # +request_once+, a read tried again +retries+ times when roll didn't answer or answered 5xx. No
+    # answer is a SecretsError (status 0, +io+ or +timeout+, the transport's error as its +cause+),
+    # named by its kind only: never the URL or a token.
+    def request(method, url, headers, data, wait: 0)
+      read = method == "GET"
+      attempt = 0
+      loop do
+        begin
+          answer = request_once(method, url, headers, data, wait: wait)
+          return answer unless read && answer[0] >= 500 && attempt < @retries
+        rescue Timeout::Error
+          raise SecretsError.new("roll secrets didn't answer in time", 0, "timeout") if !read || attempt >= @retries
+        rescue *TRANSPORT => e
+          raise SecretsError.new("roll secrets didn't answer: #{e.class.name}", 0, "io") if !read || attempt >= @retries
+        end
+        sleep(RETRY * (2**attempt) * (0.5 + rand))
+        attempt += 1
+      end
+    end
+
     # [status, body, ETag, reason, a 429's Retry-After in seconds]: a success's body read up to ANSWER_LIMIT (more is an error), an
     # error's up to ERROR_LIMIT (the rest isn't read).
-    def request(method, url, headers, data, wait: 0)
+    def request_once(method, url, headers, data, wait: 0)
       uri = URI(url)
       req = Net::HTTPGenericRequest.new(method, !data.nil?, true, uri.request_uri, headers)
       req.body = data if data

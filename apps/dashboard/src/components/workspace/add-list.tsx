@@ -54,13 +54,18 @@ export function AddList({
   const kinds = CREATABLE.filter((k) => ws.kinds.has(k) && match(KIND_LABEL[k] + KIND_BLURB[k]));
   const deploy = kinds.filter((k) => k === "service");
   const data = kinds.filter((k) => k !== "service");
-  const templates = inline && ws.kinds.has("service") ? TEMPLATES.filter((t) => match(`${t.name} ${t.blurb} template`)) : [];
+  // Templates deploy through the deploy page; a database one (MySQL) is offered with the databases,
+  // the apps as a line under Service. Both whatever the canvas holds: they were on the empty one only.
+  const fromTemplates = ws.kinds.has("service") ? TEMPLATES.filter((t) => match(`${t.name} ${t.blurb} template${t.database ? " database" : ""}`)) : [];
+  const templates = fromTemplates.filter((t) => !t.database);
+  const dbTemplates = fromTemplates.filter((t) => t.database);
+  const templateHref = (id: string) => `/dashboard/deploy?template=${encodeURIComponent(id)}&project=${encodeURIComponent(project.id)}`;
   const repo = ws.kinds.has("repo") && match(`${KIND_LABEL.repo} ${KIND_BLURB.repo} git github code source connect import`);
   const secrets = match("secrets environment variables env config keys");
   const mcp = !!onMcp && match(`${KIND_LABEL.mcp_upstream} agents tools gateway`);
   // Something already made in no project: the menu's (an empty canvas starts from what's new).
   const loose = inline ? [] : [...ws.inventory.values()].filter((v) => !placed.has(resourceKey(v)) && match(v.name + KIND_LABEL[v.kind]));
-  const nothing = !kinds.length && !templates.length && !repo && !secrets && !mcp && !loose.length;
+  const nothing = !kinds.length && !fromTemplates.length && !repo && !secrets && !mcp && !loose.length;
 
   // Arrows walk the search and the options (Linear's command menu): down from the search into the
   // list, up from the first option back to the search. Enter or Space on an option picks it.
@@ -96,7 +101,7 @@ export function AddList({
             {templates.map((t) => (
               <Link
                 key={t.id}
-                href={`/dashboard/deploy?template=${encodeURIComponent(t.id)}&project=${encodeURIComponent(project.id)}`}
+                href={templateHref(t.id)}
                 title={`${t.blurb} · ${t.with}`}
                 className="rounded-md border border-line-2 px-1.5 py-0.5 text-[11.5px] text-muted transition-colors hover:border-line-3 hover:text-fg"
               >
@@ -111,10 +116,13 @@ export function AddList({
             <Option icon={<KindTile kind="repo" />} title={KIND_LABEL.repo} sub={KIND_BLURB.repo} onClick={onRepo} />
           </>
         )}
-        {data.length > 0 && <Group>Databases and storage</Group>}
+        {data.length + dbTemplates.length > 0 && <Group>Databases and storage</Group>}
         <div className={inline ? "grid sm:grid-cols-2" : ""}>
           {data.map((k) => (
             <Option key={k} icon={<KindTile kind={k} />} title={KIND_LABEL[k]} sub={KIND_BLURB[k]} right={inline ? undefined : "$0 idle"} onClick={() => onNew(k)} />
+          ))}
+          {dbTemplates.map((t) => (
+            <Option key={t.id} icon={<KindTile kind="service" />} title={t.name} sub={`${t.blurb} · runs as a service, with ${t.with}`} href={templateHref(t.id)} />
           ))}
         </div>
         {secrets && (

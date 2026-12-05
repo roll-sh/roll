@@ -27,6 +27,13 @@ struct StoredOp {
     link: Option<Option<Link>>,
     #[serde(default)]
     expires_at: Option<Option<i64>>,
+    /// A move's source folder (`path` is where the key goes): nothing else to carry, its value
+    /// stays where it is until the move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    moved_from: Option<String>,
+    /// A move's `replace`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    replace: bool,
 }
 
 /// Never the value an op carries.
@@ -307,7 +314,9 @@ fn request_gates(c: &Conn<'_>, env: &EnvRow, r: &RequestRow) -> Result<Vec<crate
         return crate::folder_policy::gates(c, env, &policies.iter().map(String::as_str).collect::<Vec<_>>());
     }
     let items: Vec<ItemDiff> = from_json(&r.items);
-    let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+    // A move's source folder too: the key leaves it.
+    let from = items.iter().flat_map(|i| i.what.iter().filter_map(|w| w.strip_prefix("moved from ")));
+    let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).chain(from).collect();
     crate::folder_policy::gates(c, env, &paths)
 }
 
@@ -329,6 +338,14 @@ pub(crate) fn plan(c: &Conn<'_>, dek: &Dek, env: &EnvRow, items: &[Item]) -> Res
         let (what, to_fp) = match (&i.action, &cur) {
             (ItemAction::Delete, None) => return Err(Error::NotFound(format!("no secret {} in {}:{}", i.key, env.slug, i.path))),
             (ItemAction::Delete, Some(_)) => (vec!["deleted".to_string()], None),
+            (ItemAction::Move { replace: false, .. }, Some(_)) => return Err(Error::Conflict("exists", format!("{} is in {}:{} already: replace it, or move it elsewhere", i.key, env.slug, i.path))),
+            (ItemAction::Move { from, .. }, _) => {
+                // Where it is now: its fingerprint goes along (not a sensitive one's).
+                let src: Option<(String, String)> = c.query_row("SELECT fp, tags FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ?", [&env.id, from, &i.key, &i.owner], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+                let (fp, tags) = src.ok_or_else(|| Error::NotFound(format!("no secret {} in {}:{from}", i.key, env.slug)))?;
+                let fp = (!crate::names::sensitive(&from_json::<Vec<String>>(&tags))).then_some(fp);
+                (vec![format!("moved from {from}")], fp)
+            }
             (ItemAction::Set { value: None, link: None | Some(None), .. }, None) => return Err(Error::BadRequest(format!("{}: a new secret needs a value", i.key))),
             (ItemAction::Set { value, comment, tags, link, expires_at, .. }, cur) => {
                 let fp = match (link, value) {
@@ -565,7 +582,8 @@ impl Secrets {
             .iter()
             .enumerate()
             .map(|(n, i)| match &i.action {
-                ItemAction::Delete => StoredOp { path: i.path.clone(), key: i.key.clone(), owner: i.owner.clone(), delete: true, value: None, comment: None, tags: None, link: None, expires_at: None },
+                ItemAction::Delete => StoredOp { path: i.path.clone(), key: i.key.clone(), owner: i.owner.clone(), delete: true, value: None, comment: None, tags: None, link: None, expires_at: None, moved_from: None, replace: false },
+                ItemAction::Move { from, replace } => StoredOp { path: i.path.clone(), key: i.key.clone(), owner: i.owner.clone(), delete: false, value: None, comment: None, tags: None, link: None, expires_at: None, moved_from: Some(from.clone()), replace: *replace },
                 ItemAction::Set { value, comment, tags, link, expires_at, .. } => StoredOp {
                     path: i.path.clone(),
                     key: i.key.clone(),
@@ -576,6 +594,8 @@ impl Secrets {
                     tags: tags.clone(),
                     link: link.clone(),
                     expires_at: *expires_at,
+                    moved_from: None,
+                    replace: false,
                 },
             })
             .collect();
@@ -742,6 +762,8 @@ impl Secrets {
         for (n, o) in ops.iter().enumerate() {
             let action = if o.delete {
                 ItemAction::Delete
+            } else if let Some(from) = &o.moved_from {
+                ItemAction::Move { from: from.clone(), replace: o.replace }
             } else {
                 let value = match &o.value {
                     Some(b) => Some(dek.open(&request_aad(id, n), &STANDARD.decode(b).map_err(|_| Error::Internal("a pending value isn't base64".into()))?)?),

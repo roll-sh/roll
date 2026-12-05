@@ -27,7 +27,7 @@ pub struct Gateway {
 }
 
 /// One upstream. A section left out (`limits`, `tools`, `prompts`, `resources`, `hook`,
-/// `recording`, `mask`, `stdio`, `credential`) is left as roll has it; one that's there is made so.
+/// `recording`, `mask`, `stdio`, `service`, `credential`) is left as roll has it; one that's there is made so.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpstreamSpec {
@@ -58,6 +58,9 @@ pub struct UpstreamSpec {
     pub client_secret_from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdio: Option<StdioSpec>,
+    /// An MCP server deployed as a roll apps service of its project, in place of a `url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<LimitsSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,6 +126,16 @@ pub struct StdioSpec {
     pub env: Option<String>,
     #[serde(default)]
     pub hosts: Vec<String>,
+}
+
+/// A roll apps service of the upstream's project (`svc_…`) and the path its MCP endpoint is on
+/// (`/mcp` when left out).
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceSpec {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -248,6 +261,9 @@ pub fn read(path: &std::path::Path) -> anyhow::Result<Gateway> {
         {
             bail!("{}: stdio runs an image (pinned by digest) or a package, one of them", line(&u.name));
         }
+        if [u.stdio.is_some(), u.service.is_some(), u.url.is_some()].into_iter().filter(|x| *x).count() > 1 {
+            bail!("{}: an upstream is one of url, service or stdio", line(&u.name));
+        }
     }
     if stdin > 1 {
         bail!("only one value can come from stdin in one apply");
@@ -318,10 +334,16 @@ fn register(spec: &UpstreamSpec, p: &mut Planned) -> Option<Step> {
     if let Some(a) = &spec.auth {
         body["auth"] = json!(a);
     }
-    match (&spec.stdio, &spec.url) {
-        (Some(s), _) => body["stdio"] = serde_json::to_value(s).unwrap_or_default(),
-        (None, Some(u)) => body["url"] = json!(u),
-        (None, None) => {
+    match (&spec.stdio, &spec.service, &spec.url) {
+        (Some(s), _, _) => body["stdio"] = serde_json::to_value(s).unwrap_or_default(),
+        (None, Some(svc), _) => {
+            body["service"] = json!(svc.id);
+            if let Some(path) = &svc.path {
+                body["path"] = json!(path);
+            }
+        }
+        (None, None, Some(u)) => body["url"] = json!(u),
+        (None, None, None) => {
             p.refused.push(format!("{} isn't registered, and the file has no url to register it at (an export has only the origin: roll never answers a URL)", line(&spec.name)));
             return None;
         }
@@ -354,6 +376,7 @@ fn register(spec: &UpstreamSpec, p: &mut Planned) -> Option<Step> {
     let mut said = format!("register {}", line(&spec.name));
     match (&spec.stdio, &spec.url) {
         (Some(s), _) => said.push_str(&format!(" (stdio: {})", line(s.image.as_deref().or(s.package.as_deref()).unwrap_or_default()))),
+        (None, _) if spec.service.is_some() => said.push_str(&format!(" on roll apps service {}", line(spec.service.as_ref().map_or("", |s| s.id.as_str())))),
         (None, Some(u)) => said.push_str(&format!(" at {}", origin_of(u).map_or_else(|| "?".into(), |o| line(&o)))),
         _ => {}
     }
@@ -553,9 +576,16 @@ fn plan_existing(spec: &UpstreamSpec, view: &Value, p: &mut Planned) {
     let fixed = |what: &str, why: &str| format!("{}: its {what} isn't what the file says, and roll {why}: mark it \"removed\": true (and apply --yes), then add it again as a new entry under another name", line(name));
     if let Some(u) = spec.url.as_deref().or(spec.origin.as_deref())
         && spec.stdio.is_none()
+        && spec.service.is_none()
         && !same_origin(u, origin)
     {
         p.refused.push(fixed("URL", "changes no upstream's URL in place"));
+    }
+    if let Some(svc) = &spec.service {
+        let now = &view["service"];
+        if now["id"].as_str() != Some(svc.id.as_str()) || now["path"].as_str() != Some(svc.path.as_deref().unwrap_or("/mcp")) {
+            p.refused.push(fixed("service", "changes no upstream's service in place"));
+        }
     }
     if spec.auth.as_deref().unwrap_or("shared") != view["auth"].as_str().unwrap_or("shared") {
         p.refused.push(fixed("auth", "changes no upstream's auth in place"));
@@ -847,6 +877,7 @@ fn exported(view: &Value) -> UpstreamSpec {
         env: s.get("env").and_then(text),
         hosts: s.get("hosts").and_then(|a| serde_json::from_value(a.clone()).ok()).unwrap_or_default(),
     });
+    let service = view["service"].as_object().and_then(|s| Some(ServiceSpec { id: s.get("id").and_then(text)?, path: s.get("path").and_then(text).filter(|p| p != "/mcp") }));
     let curation = |t: &Value| t["curation"].clone();
     let tools = view["tools"]
         .as_array()
@@ -864,7 +895,7 @@ fn exported(view: &Value) -> UpstreamSpec {
     UpstreamSpec {
         name,
         url: None,
-        origin: if stdio.is_some() { None } else { text(&view["origin"]) },
+        origin: if stdio.is_some() || service.is_some() { None } else { text(&view["origin"]) },
         auth: text(&view["auth"]),
         project: text(&view["project"]),
         credential,
@@ -872,6 +903,7 @@ fn exported(view: &Value) -> UpstreamSpec {
         oauth: None,
         client_secret_from: None,
         stdio,
+        service,
         limits: serde_json::from_value(view["limits"].clone()).ok(),
         tools: Some(tools),
         prompts: Some(items("prompts")),

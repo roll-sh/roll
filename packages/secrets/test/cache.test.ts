@@ -16,7 +16,7 @@ test("values are kept for cacheTtlMs, revalidated with their digest, and never k
     return new Response(JSON.stringify(served), { status: 200, headers: { "content-type": "application/json", etag: `"${digest}"` } });
   }) as typeof globalThis.fetch;
   let clock = 0;
-  const client = createClient({ api: "http://rolld.test", token: "rlt_test", project: "prj_1", fetch, cacheTtlMs: 20, now: () => clock });
+  const client = createClient({ api: "http://127.0.0.1", token: "rlt_test", project: "prj_1", fetch, cacheTtlMs: 20, now: () => clock });
 
   assert.deepEqual((await client.values("production")).values, { A: "1" });
   await client.values("production");
@@ -42,7 +42,7 @@ test("a watch on a caching client reads the new values when the digest moves", a
     return new Response(JSON.stringify(served), { status: 200, headers: { etag: `"${digest}"` } });
   }) as typeof globalThis.fetch;
   // A TTL far longer than the test: only a fresh read can see the change.
-  const client = createClient({ api: "http://rolld.test", token: "rlt_test", project: "prj_1", fetch, cacheTtlMs: 3_600_000 });
+  const client = createClient({ api: "http://127.0.0.1", token: "rlt_test", project: "prj_1", fetch, cacheTtlMs: 3_600_000 });
   await client.values("production");
   const seen: Values[] = [];
   const stop = client.watch("production", { intervalMs: 5, onChange: (v) => void seen.push(v) });

@@ -416,9 +416,12 @@ pub(crate) async fn upsert_pr(code: &Code, hub: &Hub, r: &RepoRow, link: &Link, 
     let mut labels: Vec<String> = d.labels.iter().map(|l| l.trim().chars().take(50).collect::<String>()).filter(|l| !l.is_empty()).collect();
     labels.sort_by_key(|l| !matches!(l.to_ascii_lowercase().as_str(), "no-preview" | "preview"));
     labels.truncate(20);
+    // Who GitHub says opened it, never roll's own App (a pull request roll opened for a change
+    // someone made in roll): the one author roll previews' `skip_authors` trusts.
+    let opener = d.author.as_deref().filter(|a| *a != hub.config.bot_login());
     code.db.sql().execute(
-        "UPDATE changes SET github_pr = ?, github_url = ?, title = ?, body = ?, labels = ?, updated_at = ? WHERE id = ?",
-        params![d.github_pr as i64, d.url, title, d.body, serde_json::to_string(&labels).unwrap_or_else(|_| "[]".into()), now(), id],
+        "UPDATE changes SET github_pr = ?, github_url = ?, github_author = ?, title = ?, body = ?, labels = ?, updated_at = ? WHERE id = ?",
+        params![d.github_pr as i64, d.url, opener, title, d.body, serde_json::to_string(&labels).unwrap_or_else(|_| "[]".into()), now(), id],
     )?;
     let c = code.change_or_404(&id)?;
     code.emit(&r.id, "change", serde_json::to_value(&c).unwrap_or_default());

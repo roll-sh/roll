@@ -38,6 +38,16 @@ BOX = {
 }.freeze
 
 class SealedBoxesTest < Minitest::Test
+  def test_no_answer_is_a_secrets_error_never_naming_the_token
+    # Nothing listens on port 1: the connection is refused at once.
+    c = RollSecrets::Client.new("http://127.0.0.1:1", "rlt_fake_token", project: "prj_a", retries: 0)
+    e = assert_raises(RollSecrets::SecretsError) { c.values("staging") }
+    assert_equal [0, "io"], [e.status, e.code]
+    refute_nil e.cause
+    refute_includes e.message, "rlt_fake_token"
+    assert_equal "config", assert_raises(RollSecrets::SecretsError) { RollSecrets::Client.new("http://api.roll.example", "rlt_fake", insecure_http: false) }.code, "plain http:// elsewhere is refused"
+  end
+
   def test_a_box_sealed_by_roll_opens_only_for_its_context
     assert_equal "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw", RollSecrets.public_key(VECTOR_KEY)
     assert_equal '{"DATABASE_URL":"postgres://app:hunter2@db/main"}', RollSecrets.open_sealed(FROM_RUST, VECTOR_KEY, FROM_RUST_CONTEXT)

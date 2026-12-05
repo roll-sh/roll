@@ -536,8 +536,8 @@ impl Apps {
         let url = format!("{}/{stream}/_bulk", endpoint.trim_end_matches('/'));
         let secret = format!("whsec_{}", crate::model::random(32));
         let host = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
-        let (pr, s2, u2, c2, k2, ms) = (project.to_string(), secret.clone(), url.clone(), cluster.to_string(), kept.clone(), metrics_stream.clone());
-        let d = match self.db(move |s| s.add_drain_linked(&pr, &host, &u2, &s2, "search", &settings, Some(("search", &c2, &k2)), ms.as_deref())).await {
+        let (pr, s2, u2, c2, k2, ms, l2) = (project.to_string(), secret.clone(), url.clone(), cluster.to_string(), kept.clone(), metrics_stream.clone(), stream.clone());
+        let d = match self.db(move |s| s.add_drain_linked(&pr, &host, &u2, &s2, "search", &settings, Some(("search", &c2, &k2)), Some((&l2, ms.as_deref())))).await {
             Ok(d) => d,
             Err(e) => {
                 let _ = self.deps.resources.unlink(kind, cluster, &kept).await;
@@ -547,7 +547,6 @@ impl Apps {
         self.drains_changed(project).await;
         let mut v = serde_json::to_value(&d).expect("JSON");
         v["secret"] = json!(secret);
-        v["stream"] = json!(stream);
         Ok(v)
     }
 

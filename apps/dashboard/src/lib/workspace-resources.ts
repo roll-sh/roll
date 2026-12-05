@@ -7,14 +7,15 @@
 
 import type { Upstream } from "./mcp-gateway-api";
 import { upstreamsApi } from "./mcp-upstreams";
-import type { Service } from "./apps-api";
+import type { Service, TrafficEdge } from "./apps-api";
 import { deployStatus, hostOf, instanceStateLabel, instanceTone, mainEnvironment, PRODUCTION, servicesApi, sourceLabel } from "./apps-services";
 import { codeApi, type Repo } from "./code-api";
 import type { NosqlDb } from "./nosql-api";
 import { DIALECT_LABEL, nosqlDatabasesApi } from "./nosql-databases";
 import type { RedisDb } from "./redis-api";
 import { redisDatabasesApi } from "./redis-databases";
-import { formatCount, searchApi, type SearchCluster } from "./search-api";
+import type { SearchCluster } from "./search-api";
+import { clustersApi, formatCount } from "./search-clusters";
 import { api, call, formatBytes, maskUri, streams, type Product, type Project as PgProject, type StreamInfo } from "./roll-api";
 import { qapi, type VHost } from "./queues-api";
 import type { Bucket } from "./storage-api";
@@ -430,7 +431,7 @@ export async function loadInventory(): Promise<Inventory> {
     on("stream") ? streams.list().then((l) => l.map(stream), () => []) : [],
     on("bucket") ? bucketsApi.buckets().then((l) => l.map(bucket), () => []) : [],
     on("nosql") ? nosqlDatabasesApi.list().then((l) => l.map(nosql), () => []) : [],
-    on("search") ? searchApi.list().then((l) => l.map(search), () => []) : [],
+    on("search") ? clustersApi.list().then((l) => l.map(search), () => []) : [],
     on("queue") ? qapi.vhosts().then((l) => l.map(vhost), () => []) : [],
     on("tasks") ? call<{ tenants: string[] }>("GET", "/_roll/tenants").then((t) => t.tenants.map(tenant), () => []) : [],
     on("repo") ? codeApi.repos().then((l) => l.map(repo), () => []) : [],
@@ -492,7 +493,7 @@ export async function createResource(kind: ResourceKind, name: string, projectId
     case "nosql":
       return (await nosqlDatabasesApi.create({ name })).id;
     case "search":
-      return (await searchApi.create(name, {}, projectId)).id;
+      return (await clustersApi.create(name, {}, projectId)).id;
     case "queue":
       await qapi.createVhost({ name });
       return name;
@@ -554,7 +555,7 @@ export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month):
     case "nosql":
       return (await nosqlDatabasesApi.usage(ref, days)).cost.total_usd;
     case "search":
-      return (await searchApi.usage(ref, days)).cost.total_usd;
+      return (await clustersApi.usage(ref, days)).cost.total_usd;
     case "bucket":
       return (await bucketsApi.usage(ref, days)).cost.total_usd;
     case "stream": {
@@ -632,3 +633,53 @@ export function spotNear(taken: Spot[], at: Spot): Spot {
 
 /** Where a placed resource's card is, as the canvas and the sidebar's map draw it. */
 export const cardBox = (r: Pick<PlacedResource, "x" | "y">) => ({ x: r.x, y: r.y, w: CARD_W, h: CARD_H });
+
+/** A line the canvas draws for the calls between two services (`…/projects/{project}/traffic`). */
+export interface TrafficLine {
+  /** Cards' keys (`service:<id>`): the one called most, and its callers' side. */
+  from: string;
+  to: string;
+  /** A link joins them too: the link's line carries it. Without one it's drawn dashed. */
+  declared: boolean;
+  conns: number;
+  /** Bytes the caller sent, and got back. */
+  bytesIn: number;
+  bytesOut: number;
+  resets: number;
+  /** Bytes both ways a second over the window. */
+  rate: number;
+}
+
+/**
+ * The traffic between the services on a canvas, one line a pair of cards: calls each way between
+ * two services add up, a service calling itself has no line, and a pair either of whose cards
+ * isn't placed is left out. Each service's calls are its main environment's (`envOf`, the one its
+ * card shows): only edges in the environment of the service called count. `declared`: the
+ * canvas's linked pairs (either way round).
+ */
+export function trafficLines(edges: TrafficEdge[], declared: [string, string][], placed: ReadonlySet<string>, envOf: (service: string) => string | undefined, seconds: number): TrafficLine[] {
+  const pair = (a: string, b: string) => (a < b ? `${a}\n${b}` : `${b}\n${a}`);
+  const linked = new Set(declared.map(([a, b]) => pair(a, b)));
+  const lines = new Map<string, TrafficLine & { most: number }>();
+  for (const e of edges) {
+    if (e.from === e.to || envOf(e.to) !== e.environment) continue;
+    const from = key("service", e.from);
+    const to = key("service", e.to);
+    if (!placed.has(from) || !placed.has(to)) continue;
+    const k = pair(from, to);
+    const bytes = e.bytes_in + e.bytes_out;
+    const l = lines.get(k) ?? { from, to, declared: linked.has(k), conns: 0, bytesIn: 0, bytesOut: 0, resets: 0, rate: 0, most: -1 };
+    // Drawn from the caller of the busier direction.
+    if (bytes > l.most) Object.assign(l, { from, to, most: bytes });
+    l.conns += e.conns;
+    l.bytesIn += e.bytes_in;
+    l.bytesOut += e.bytes_out;
+    l.resets += e.resets;
+    l.rate = (l.bytesIn + l.bytesOut) / Math.max(1, seconds);
+    lines.set(k, l);
+  }
+  return [...lines.values()].map(({ most: _, ...l }) => l);
+}
+
+/** A traffic line's stroke: 1.25 px idle, up to 3.5 px past a megabyte a second. */
+export const trafficWidth = (rate: number) => 1.25 + Math.min(2.25, Math.log10(1 + rate) * 0.375);
