@@ -107,6 +107,53 @@ impl LinkProvider for FakePg {
     }
 }
 
+/// A fake platform that holds variables by target and name, ignoring case as GitHub does:
+/// `THEIRS` at every target is the team's own. It follows roll's rule for a platform that keeps
+/// no mark: it writes only what the sync made or what isn't there, deletes only what the sync made.
+#[derive(Default)]
+struct FakeStore {
+    /// (target name, NAME upper-cased) → value.
+    held: Mutex<BTreeMap<(String, String), String>>,
+}
+
+impl FakeStore {
+    fn at(&self, target: &str, name: &str) -> Option<String> {
+        let held = self.held.lock().unwrap();
+        held.get(&(target.to_string(), name.to_ascii_uppercase())).cloned().or_else(|| (name == "THEIRS").then(|| "their-value".to_string()))
+    }
+}
+
+impl SyncTarget for FakeStore {
+    fn kind(&self) -> &str {
+        "fake-store"
+    }
+    fn label(&self) -> &str {
+        "Fake store"
+    }
+    fn fields(&self) -> &[SyncField] {
+        &[]
+    }
+    fn check(&self, _: &str, _: &Resources, target: &Value) -> roll_secrets::Result<()> {
+        target.get("name").map(|_| ()).ok_or_else(|| roll_secrets::Error::BadRequest("target needs a name".into()))
+    }
+    fn fold(&self, name: &str) -> String {
+        name.to_ascii_uppercase()
+    }
+    fn push(&self, target: &Value, p: &Push<'_>) -> roll_secrets::Result<()> {
+        let t = target["name"].as_str().unwrap_or_default().to_string();
+        let there = p.unowned().into_iter().filter(|n| self.at(&t, n).is_some()).cloned().collect();
+        for n in p.writable(&there, "the fake store") {
+            self.held.lock().unwrap().insert((t.clone(), n.to_ascii_uppercase()), p.values[n].expose().to_string());
+            p.owned.made(n);
+        }
+        for n in p.deletable() {
+            self.held.lock().unwrap().remove(&(t.clone(), n.to_ascii_uppercase()));
+            p.owned.deleted(n);
+        }
+        Ok(())
+    }
+}
+
 /// A push a fake platform got: its values and credentials (`credential:<key>`), exposed;
 /// changed and removed names.
 type Pushed = (BTreeMap<String, String>, Vec<String>, Vec<String>);
@@ -1891,6 +1938,7 @@ struct Api {
     fake: Arc<Fake>,
     pg: Arc<FakePg>,
     sync: Arc<FakeSync>,
+    store: Arc<FakeStore>,
     certs: Arc<FakeCertSync>,
     clouds: Arc<FakeClouds>,
     outside: Arc<Outside>,
@@ -1915,6 +1963,8 @@ impl Api {
         let sync = Arc::new(FakeSync::default());
         let mut syncs = Syncs::default();
         syncs.register(sync.clone());
+        let store = Arc::new(FakeStore::default());
+        syncs.register(store.clone());
         let certs = Arc::new(FakeCertSync::default());
         syncs.register(certs.clone());
         let sent = Arc::new(Sent::default());
@@ -1942,7 +1992,7 @@ impl Api {
             _ => Ok(()),
         }));
         let router = roll_workspace::router(ws.clone()).merge(roll_secrets::router(secrets.clone())).layer(axum::middleware::from_fn_with_state(gate.clone(), fake_gate));
-        let mut api = Api { sent, gate, kms, sts, ws: ws.clone(), ws_db, people, router, secrets, db, fake, pg, sync, certs, outside, directory, github, clouds, project: String::new(), _dir: dir };
+        let mut api = Api { sent, gate, kms, sts, ws: ws.clone(), ws_db, people, router, secrets, db, fake, pg, sync, store, certs, outside, directory, github, clouds, project: String::new(), _dir: dir };
         let (_, p) = api.call(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "shop" }))).await;
         api.project = p["id"].as_str().unwrap().to_string();
         api
@@ -3456,6 +3506,55 @@ async fn a_disabled_persons_share_refuses_to_open_and_their_leases_are_revoked()
     api.secrets.person_offboarded("usr_ada").unwrap();
     assert_eq!(api.call(Method::POST, &open, None).await.0, StatusCode::NOT_FOUND, "nothing comes back");
     assert!(!api.fake.live_keys.lock().unwrap().contains(&key));
+}
+
+/// A sync made again (the remedy for a stopped one, a Terraform replace, a restore) keeps updating
+/// what its deleted predecessor made at the same place, so a rotated value still reaches it. The
+/// team's own variable stays refused, another place adopts nothing, and two keys that are one name
+/// at a platform that ignores case are refused (409) before anything is pushed.
+#[tokio::test]
+async fn a_sync_made_again_keeps_updating_what_its_predecessor_made() {
+    let api = Api::new().await;
+    api.set("staging", "DB_URL", "fake-db-1").await;
+    api.set("staging", "STRIPE_KEY", "fake-stripe-1").await;
+    api.set("staging", "THEIRS", "fake-roll-theirs").await;
+    let make = |name: &str| json!({ "environment": "staging", "kind": "fake-store", "target": { "name": name } });
+    let error_of = |listed: &Value, id: &Value| listed["syncs"].as_array().unwrap().iter().find(|s| s["id"] == *id).unwrap()["error"].as_str().unwrap_or_default().to_string();
+    let first = api.ok(Method::POST, "/syncs", Some(make("ci"))).await;
+    api.secrets.sweep().unwrap();
+    assert_eq!((api.store.at("ci", "STRIPE_KEY").as_deref(), api.store.at("ci", "THEIRS").as_deref()), (Some("fake-stripe-1"), Some("their-value")));
+    let first_id = first["id"].as_str().unwrap().to_string();
+    api.ok(Method::DELETE, &format!("/syncs/{first_id}"), None).await;
+
+    // Made again: it adopts what the first made there, so a rotation reaches the target.
+    let again = api.ok(Method::POST, "/syncs", Some(make("ci"))).await;
+    api.secrets.sweep().unwrap();
+    api.set("staging", "STRIPE_KEY", "fake-stripe-2").await;
+    api.secrets.sweep_due_syncs().unwrap();
+    assert_eq!(api.store.at("ci", "STRIPE_KEY").as_deref(), Some("fake-stripe-2"), "the rotated value reached the target");
+    assert_eq!(api.store.at("ci", "THEIRS").as_deref(), Some("their-value"), "never the team's own");
+    let error = error_of(&api.ok(Method::GET, "/syncs", None).await, &again["id"]);
+    assert!(error.contains("THEIRS: a variable of that name exists in the fake store and roll didn't make it") && !error.contains("STRIPE_KEY"), "{error}");
+    let adopted = api.ok(Method::GET, "/audit?action=sync.adopt", None).await;
+    assert!(adopted[0]["summary"].as_str().unwrap().contains(&format!("adopted 2 names that deleted sync {first_id} made")), "{adopted}");
+
+    // Another place adopts nothing: where the team already has DB_URL, it stays theirs.
+    api.ok(Method::DELETE, &format!("/syncs/{}", again["id"].as_str().unwrap()), None).await;
+    api.store.held.lock().unwrap().insert(("ci-2".into(), "DB_URL".into()), "their-db".into());
+    let elsewhere = api.ok(Method::POST, "/syncs", Some(make("ci-2"))).await;
+    api.secrets.sweep().unwrap();
+    assert_eq!(api.store.at("ci-2", "DB_URL").as_deref(), Some("their-db"));
+    assert!(error_of(&api.ok(Method::GET, "/syncs", None).await, &elsewhere["id"]).contains("DB_URL: a variable of that name exists"));
+
+    // `db_url` and `DB_URL` are one variable there: removing one would delete the other's value.
+    api.set("staging", "db_url", "fake-db-lower").await;
+    for at in ["/syncs/preview", "/syncs"] {
+        let (s, e) = api.call(Method::POST, at, Some(make("ci-3"))).await;
+        assert_eq!((s, e["error"].as_str().map(|e| e.starts_with("DB_URL and db_url are one name at fake-store"))), (StatusCode::CONFLICT, Some(true)), "{at}: {e}");
+    }
+    api.secrets.sweep_due_syncs().unwrap();
+    assert!(error_of(&api.ok(Method::GET, "/syncs", None).await, &elsewhere["id"]).starts_with("DB_URL and db_url are one name"), "a sync made before stops too");
+    assert_eq!(api.store.at("ci-2", "DB_URL").as_deref(), Some("their-db"));
 }
 
 #[tokio::test]
