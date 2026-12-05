@@ -252,3 +252,89 @@ fn spilled_transactions_read_like_buffered_ones() {
         assert_eq!(left, 0, "{}", spill.display());
     }
 }
+
+/// The write buffer holds its keys in reverse order (`txn::wkey`): every way a transaction
+/// reads its own writes back, with keys written out of order and in order, buffered and
+/// spilled every few writes, gives the keys' own order and the rows written.
+const ORDER_SCRIPT: &[&str] = &[
+    "CREATE TABLE o (id int PRIMARY KEY, v text)",
+    "BEGIN",
+    // (Out of order, then in order.)
+    "INSERT INTO o SELECT g, 'a' FROM generate_series(1000, 1, -1) g",
+    "INSERT INTO o SELECT g, 'b' FROM generate_series(1001, 2000) g",
+    "SELECT id FROM o ORDER BY id LIMIT 3",
+    "SELECT id FROM o ORDER BY id DESC LIMIT 3",
+    "SELECT string_agg(id::text, ',' ORDER BY id) FROM o WHERE id BETWEEN 998 AND 1003",
+    "SELECT id FROM o WHERE id BETWEEN 998 AND 1003 ORDER BY id DESC",
+    "DECLARE c SCROLL CURSOR FOR SELECT id, v FROM o ORDER BY id",
+    "FETCH 3 FROM c",
+    "FETCH PRIOR FROM c",
+    "FETCH LAST FROM c",
+    "FETCH PRIOR FROM c",
+    "CLOSE c",
+    "SAVEPOINT s",
+    "UPDATE o SET v = 'u' WHERE id BETWEEN 500 AND 1500",
+    "DELETE FROM o WHERE id % 10 = 0",
+    "INSERT INTO o SELECT g, 'n' FROM generate_series(3000, 2001, -1) g",
+    "SELECT count(*), min(id), max(id), count(*) FILTER (WHERE v = 'u') FROM o",
+    "SELECT id, v FROM o WHERE id BETWEEN 1495 AND 1505 ORDER BY id DESC",
+    "ROLLBACK TO s",
+    "SELECT count(*), min(id), max(id), count(*) FILTER (WHERE v = 'u') FROM o",
+    "SELECT id, v FROM o WHERE id BETWEEN 1495 AND 1505 ORDER BY id DESC",
+    "SAVEPOINT d",
+    "INSERT INTO o VALUES (1500, 'dup')",
+    "ROLLBACK TO d",
+    "UPDATE o SET v = 'x' WHERE id = 1",
+    "DELETE FROM o WHERE id = 1",
+    "INSERT INTO o VALUES (1, 'again')",
+    "UPDATE o SET v = v || '!' WHERE id = 1",
+    "DELETE FROM o WHERE id = 2",
+    "SELECT id, v FROM o WHERE id <= 3 ORDER BY id",
+    "SELECT id, v FROM o WHERE id <= 3 ORDER BY id DESC",
+    "COMMIT",
+    "SELECT count(*), sum(id), min(v), max(v) FROM o",
+    "SELECT id, v FROM o ORDER BY id LIMIT 3",
+];
+
+fn order_script_on(dir: &std::path::Path, spill: usize) -> Vec<String> {
+    let eng = with_txn_spill_bytes(spill, || open(dir));
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    let out = run(&mut s, ORDER_SCRIPT);
+    drop(s);
+    eng.shutdown();
+    out
+}
+
+#[test]
+fn own_writes_read_in_key_order() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let before = TXN_SPILLS.load(Ordering::Relaxed);
+    let spilled = order_script_on(a.path(), 2048);
+    assert!(TXN_SPILLS.load(Ordering::Relaxed) - before > 20, "the buffer spilled");
+    let buffered = order_script_on(b.path(), 0);
+    assert_eq!(spilled, buffered);
+    let line = |q: &str| spilled.iter().find(|l| l.starts_with(&format!("{q} =>"))).unwrap_or_else(|| panic!("{q}")).clone();
+    let ints = |l: &str| l.matches("Int4(").count();
+    assert!(line("SELECT id FROM o ORDER BY id LIMIT 3").contains("[[Int4(1)], [Int4(2)], [Int4(3)]]"));
+    assert!(line("SELECT id FROM o ORDER BY id DESC LIMIT 3").contains("[[Int4(2000)], [Int4(1999)], [Int4(1998)]]"));
+    assert!(line("SELECT string_agg(id::text, ',' ORDER BY id) FROM o WHERE id BETWEEN 998 AND 1003").contains("998,999,1000,1001,1002,1003"));
+    assert!(line("SELECT id FROM o WHERE id BETWEEN 998 AND 1003 ORDER BY id DESC").contains("[[Int4(1003)], [Int4(1002)], [Int4(1001)], [Int4(1000)], [Int4(999)], [Int4(998)]]"));
+    let fetches: Vec<_> = spilled.iter().filter(|l| l.starts_with("FETCH")).collect();
+    assert!(fetches[0].contains("Int4(1)") && fetches[0].contains("Int4(3)") && ints(fetches[0]) == 3, "{fetches:?}");
+    assert!(fetches[1].contains("[[Int4(2), Text(\"a\")]]"), "{fetches:?}");
+    assert!(fetches[2].contains("[[Int4(2000), Text(\"b\")]]"), "{fetches:?}");
+    assert!(fetches[3].contains("[[Int4(1999), Text(\"b\")]]"), "{fetches:?}");
+    let counts: Vec<_> = spilled.iter().filter(|l| l.starts_with("SELECT count(*), min(id), max(id)")).collect();
+    assert!(counts[0].contains("[Int8(2800), Int4(1), Int4(3000), Int8(900)]"), "{counts:?}");
+    assert!(counts[1].contains("[Int8(2000), Int4(1), Int4(2000), Int8(0)]"), "{counts:?}");
+    let around: Vec<_> = spilled.iter().filter(|l| l.starts_with("SELECT id, v FROM o WHERE id BETWEEN 1495")).collect();
+    assert!(around[0].contains("[[Int4(1505), Text(\"b\")], [Int4(1504), Text(\"b\")]") && around[0].contains("[Int4(1501), Text(\"b\")], [Int4(1499), Text(\"u\")]"), "{around:?}");
+    assert!(!around[0].contains("Int4(1500)"), "{around:?}");
+    assert!(around[1].contains("[[Int4(1505), Text(\"b\")]") && around[1].contains("[Int4(1500), Text(\"b\")]") && ints(around[1]) == 11, "{around:?}");
+    assert!(line("INSERT INTO o VALUES (1500, 'dup')").contains("ERROR 23505"));
+    assert!(line("SELECT id, v FROM o WHERE id <= 3 ORDER BY id").contains("[[Int4(1), Text(\"again!\")], [Int4(3), Text(\"a\")]]"));
+    assert!(line("SELECT id, v FROM o WHERE id <= 3 ORDER BY id DESC").contains("[[Int4(3), Text(\"a\")], [Int4(1), Text(\"again!\")]]"));
+    assert!(line("SELECT count(*), sum(id), min(v), max(v) FROM o").contains("[Int8(1999), Int8(2000998),"), "{:?}", line("SELECT count(*), sum(id), min(v), max(v) FROM o"));
+    assert!(line("SELECT id, v FROM o ORDER BY id LIMIT 3").contains("[[Int4(1), Text(\"again!\")], [Int4(3), Text(\"a\")], [Int4(4), Text(\"a\")]]"));
+}
