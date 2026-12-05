@@ -107,6 +107,9 @@ pub struct CheckSpec {
     /// A roll secrets environment (`development`, `staging:/api`) of the repo's workspace project
     /// whose values the check gets (docs/secrets.md); never a protected one.
     pub secrets: Option<String>,
+    /// Every run cold (`fresh = true`): the tree copied in, nothing of the repo's blessed state
+    /// seen or kept (docs/code/ci.md).
+    pub fresh: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -238,6 +241,7 @@ struct RawCheck {
     #[serde(default)]
     env: BTreeMap<String, String>,
     secrets: Option<String>,
+    fresh: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -326,6 +330,7 @@ impl RollToml {
                     cpus: cpus(&at, c.cpus)?,
                     env: env(&at, c.env)?,
                     secrets: secrets(&at, c.secrets)?,
+                    fresh: c.fresh.unwrap_or(false),
                 },
             );
         }
