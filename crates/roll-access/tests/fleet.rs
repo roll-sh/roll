@@ -1,6 +1,7 @@
 //! roll-access on a fleet: two nodes (`Access`) on one database, as rolld runs them (SQLite here,
 //! Postgres with `ROLL_CODE_TEST_DATABASE`). One test per flow that crosses nodes: an approval
-//! decided on another node, the MCP Events signing key, the audit log's chain.
+//! decided on another node, the MCP Events signing key, an audit sink's batches, the audit log's
+//! chain.
 
 use axum::Router;
 use axum::body::Body;
@@ -128,6 +129,55 @@ fn the_events_key_swept_from_two_nodes_publishes_one_key() {
     assert_eq!(published.len(), 1, "{published:?}");
     assert_eq!(keys(&b), published);
     assert_eq!((a.events_signer().unwrap().unwrap().kid, b.events_signer().unwrap().unwrap().kid), (published[0].clone(), published[0].clone()));
+}
+
+/// A SIEM that records each batch's rows, and takes a moment to answer (so two nodes overlap).
+#[derive(Default)]
+struct Siem(std::sync::Mutex<Vec<Vec<String>>>);
+
+impl roll_access::sinks::SinkTransport for Siem {
+    fn check(&self, _url: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn seal(&self, id: &str, secret: &str) -> Result<String, String> {
+        Ok(format!("{id}|{secret}"))
+    }
+    fn open(&self, id: &str, sealed: &str) -> Result<String, String> {
+        sealed.strip_prefix(&format!("{id}|")).map(str::to_string).ok_or_else(|| "sealed for another sink".into())
+    }
+    fn post(&self, _url: String, _headers: Vec<(String, String)>, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<Vec<u8>, String>> {
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        self.0.lock().unwrap().push(body["events"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap().to_string()).collect());
+        Box::pin(async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            Ok(Vec::new())
+        })
+    }
+}
+
+/// Both nodes sweep an audit sink at once: its batch goes once, from one of them, and nothing goes
+/// again.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_nodes_sweeping_a_sink_send_its_batch_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (node(dir.path()).access, node(dir.path()).access);
+    let siem = Arc::new(Siem::default());
+    for n in [&a, &b] {
+        let _ = n.sinks.set(siem.clone());
+    }
+    let new = roll_access::sinks::NewSink { url: "https://siem.example/roll".into(), from_start: true, kind: Default::default(), headers: Default::default() };
+    a.create_sink(new, "operator").unwrap();
+    let now = code_sql::now_ms();
+    for i in 0..5 {
+        a.store.audit(&row(i, now - 60_000 + i));
+    }
+    let (x, y) = tokio::join!(a.sweep_sinks(), b.sweep_sinks());
+    let (x, y) = (x.unwrap(), y.unwrap());
+    assert_eq!((x.0 + y.0, x.1 + y.1), (1, 0), "{x:?} {y:?}");
+    let (x, y) = tokio::join!(a.sweep_sinks(), b.sweep_sinks());
+    assert_eq!((x.unwrap(), y.unwrap()), ((0, 0), (0, 0)), "nothing twice");
+    let sent = siem.0.lock().unwrap().clone();
+    assert_eq!(sent, [(0..5).map(|i| format!("aud_{i:03}")).collect::<Vec<_>>()]);
 }
 
 /// Both nodes write audit rows at once (each its own writer), and one signs a digest: the chain
