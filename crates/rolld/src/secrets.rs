@@ -2305,27 +2305,40 @@ fn over_root(mut root: roll_secrets::Values, own: roll_secrets::Values) -> (roll
     (root, mine)
 }
 
-/// Of a service's resolve's `problems`, those that aren't roll apps' link keys in its folder (its
-/// own `no-inherit` links, docs/apps/links-in-secrets.md). Those are left out: a linked resource
-/// deleted or not answering leaves the link's variables out of the deploy, and roll apps, reading
-/// the link itself when the folder's keys are missing, says so in its notices, as before the keys
-/// moved. Names only, never a value.
-fn not_app_links(secrets: &Secrets, project: &str, env: &str, service: &str, problems: Vec<roll_secrets::Problem>) -> Vec<roll_secrets::Problem> {
-    if problems.is_empty() {
-        return problems;
+/// A service's resolve with roll apps' live link keys in its folder that failed taken out (its
+/// own `no-inherit` links, docs/apps/links-in-secrets.md): a linked resource deleted, not
+/// answering, or no longer reached by the link's maker leaves the link's variables out of the
+/// deploy, and roll apps, reading the link itself when the folder's keys are missing, says so in
+/// its notices, as before the keys moved. Taken out of the values too, so roll apps sees them
+/// missing rather than empty.
+///
+/// Only that: a `live` key reads nothing stored, so its problem is its read of the resource, and a
+/// failed read leaves its value empty (a type rule's misfit has the value, and stays a problem).
+/// A `managed` key's problem is its stored value's (a decrypt or integrity failure) and always
+/// stays, as does any other key's; a refusal of the whole resolve (a protected environment, a
+/// freeze, an untrusted caller) is an `Err` before this. Logged by name and class, never the
+/// problem's words (a link's error can name a host).
+fn not_app_links(secrets: &Secrets, project: &str, env: &str, service: &str, v: &mut roll_secrets::Values) {
+    if v.problems.is_empty() {
+        return;
     }
     let folder = apps_control::model::service_folder(service);
     let listed = secrets.secrets(project, env, &folder, &roll_secrets::Caller::consumer("roll:apps")).unwrap_or_default();
-    let app_links: std::collections::HashSet<String> = listed
+    let live_links: std::collections::HashSet<String> = listed
         .into_iter()
-        .filter(|s| s.link.is_some() && s.source == roll_secrets::Source::Own && s.tags.iter().any(|t| t == roll_secrets::names::NO_INHERIT))
+        .filter(|s| s.link.as_ref().is_some_and(|l| l.mode == roll_secrets::links::Mode::Live) && s.source == roll_secrets::Source::Own && s.tags.iter().any(|t| t == roll_secrets::names::NO_INHERIT))
         .map(|s| s.key)
         .collect();
-    let (left_out, rest): (Vec<_>, Vec<_>) = problems.into_iter().partition(|p| app_links.contains(&p.key));
+    let failed_read = |p: &roll_secrets::Problem| live_links.contains(&p.key) && v.values.get(&p.key).is_none_or(|x| x.expose().is_empty());
+    let (left_out, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut v.problems).into_iter().partition(failed_read);
+    v.problems = rest;
     for p in &left_out {
-        tracing::info!(%project, %env, key = %p.key, "apps: a link key in the service's folder didn't resolve, so it's left out: {}", p.problem);
+        tracing::info!(%project, %env, key = %p.key, class = "link_unresolved", "apps: a live link key in the service's folder didn't resolve (its resource gone, not answering, or out of its maker's reach), so it's left out");
+        v.values.remove(&p.key);
+        v.links.retain(|l| l.name != p.key);
+        v.linked.retain(|n| *n != p.key);
+        v.plain.retain(|n| *n != p.key);
     }
-    rest
 }
 
 /// A CA kept no closer than this to its end: a newer one is asked for, and apps redeploys to it.
@@ -2369,7 +2382,7 @@ impl apps_control::integrations::SecretSource for ForApps {
             // roll secrets narrows an untrusted environment's reader itself (no protected
             // environment, no sensitive key); dynamic keys are left out here.
             let (mut v, own) = read_service(&service, |path| secrets.values_for(&project, &env, path, true, Some(&consumer), !untrusted, &caller))?;
-            v.problems = not_app_links(&secrets, &project, &env, &service, std::mem::take(&mut v.problems));
+            not_app_links(&secrets, &project, &env, &service, &mut v);
             if untrusted {
                 for p in &v.problems {
                     tracing::info!(%project, %env, key = %p.key, "apps: an untrusted preview's secret didn't resolve, so it's left out: {}", p.problem);
@@ -2481,7 +2494,7 @@ impl apps_control::integrations::SecretSource for ForApps {
                 Err(e) => return Err(e.into()),
             };
             let (mut v, own) = v;
-            v.problems = not_app_links(&secrets, &project, &env, &service, std::mem::take(&mut v.problems));
+            not_app_links(&secrets, &project, &env, &service, &mut v);
             if untrusted {
                 for p in &v.problems {
                     tracing::info!(%project, %env, key = %p.key, "apps: a closed preview's secret didn't resolve, so it's left out: {}", p.problem);

@@ -4119,6 +4119,9 @@ impl Apps {
         // The resources it links itself: in an environment with data of its own, each is its
         // branch or left out, so roll secrets' links to them are left out too.
         let own_links: BTreeSet<(&'static str, String)> = links.iter().filter(|l| l.0 != LinkKind::Service).map(|l| (l.0.as_str(), l.1.clone())).collect();
+        // Managed links whose keys in the folder didn't all resolve: the rest of their keys are
+        // left out too, never half a link.
+        let mut left_out_links: BTreeSet<(&'static str, String)> = BTreeSet::new();
         for (kind, r, prefix, minted) in links {
             if in_secrets.contains(&(kind, r.clone())) {
                 // A deploy reading its keys from the folder: the link's shared credential may go.
@@ -4155,6 +4158,7 @@ impl Apps {
                     None if handed.contains(&(kind, r.clone())) => {
                         if wrote.get(&(kind, r.clone())).is_some_and(|w| w.request.is_none() && !w.names.is_empty()) {
                             branch_notices.push(format!("{} {r}'s keys in roll secrets didn't resolve, so its variables are left out", kind.as_str()));
+                            left_out_links.insert((kind.as_str(), r.clone()));
                             continue;
                         }
                         match self.remint(svc, kind, &r, mint).await {
@@ -4206,6 +4210,9 @@ impl Apps {
                     // to anything else (a SaaS key, an outside database) stay.
                     if own_data && s.link.as_ref().is_some_and(|(k, r)| own_links.iter().any(|(ok, or)| ok == k && or == r)) {
                         parents.push(s.name);
+                        continue;
+                    }
+                    if s.folder && s.link.as_ref().is_some_and(|(k, r)| left_out_links.iter().any(|(ok, or)| ok == k && or == r)) {
                         continue;
                     }
                     if s.sensitive {

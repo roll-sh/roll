@@ -158,6 +158,18 @@ test. The managed kinds and B's use came next (below).
   maker. Whatever roll secrets answers, the row goes: a refusal means the grace ends it.
   A rotation roll secrets makes on its own (scheduled, a person's in roll secrets) keeps its
   grace: roll apps doesn't know it happened.
+- **What a deploy may leave out** (roll secrets' limits, 2026-12-05). rolld's `ForApps` leaves
+  out only roll apps' own `live` link keys in the folder whose read failed (the resource gone, not
+  answering, or out of its maker's reach): their value comes back empty, and they're taken out of
+  the values as well as the problems, so roll apps reads the link itself and says so. A `managed`
+  key's problem is its stored value's (a decrypt or integrity failure), and any other problem
+  (a type rule's misfit, a reference's) stays: the deploy fails as for any key. A refusal of the
+  whole resolve is an error before that. The log line names the key and the class
+  (`link_unresolved`), never the problem's words, which can name a host. A managed link with some
+  keys left out has all its keys left out, with a notice. The rule stays in rolld until a second
+  product needs it (then roll secrets makes it an option, `partial_links`). A managed key whose
+  resource is deleted still resolves its stored value: roll secrets revokes what it issued when
+  the key is deleted (unlink, the service's delete).
 - **Saying it.** An environment's view lists `credentials_ending`: each deployment (or an instance
   or template, no deployment named) still holding a credential whose deadline is within a day,
   with the time. The dashboard shows it among the environment's conditions, with Redeploy.
