@@ -1,15 +1,16 @@
 import { Check, Copy } from "lucide-react";
 import { useState } from "react";
 import { INSTALL } from "@/lib/marketing";
+import { copyPlain } from "@/lib/clipboard";
 
 /** The one-line install, with a copy button. */
 export function InstallCommand({ className }: { className?: string }) {
   const [copied, setCopied] = useState(false);
   const copy = () => {
-    void navigator.clipboard?.writeText(INSTALL).then(() => {
+    void copyPlain(INSTALL).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
-    });
+    }, () => {});
   };
   return (
     <button

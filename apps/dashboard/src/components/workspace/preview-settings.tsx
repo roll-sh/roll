@@ -9,6 +9,7 @@ import { KIND_LABEL, resourceKey } from "@/lib/workspace-resources";
 import { Dialog } from "../agents/ui/dialog";
 import { errorText } from "./previews-common";
 import { Connecting, enterSubmits, Switch } from "../ui";
+import { copyPlain } from "@/lib/clipboard";
 
 const field = "rounded-lg border border-line-2 bg-canvas px-2.5 outline-none transition-colors focus:border-accent/60";
 const GIB = 1024 ** 3;
@@ -865,7 +866,7 @@ function Bypass({ projectId }: { projectId: string }) {
           <button
             type="button"
             className={btn}
-            onClick={() => navigator.clipboard?.writeText(state.secret ?? "").then(() => setCopied(true), () => setCopied(false))}
+            onClick={() => copyPlain(state.secret ?? "").then(() => setCopied(true), () => setCopied(false))}
           >
             {copied ? "Copied" : "Copy"}
           </button>
@@ -948,7 +949,7 @@ function TrustedCi({ own, onOwn, rows, onRows, error }: { own: boolean; onOwn: (
           <div className="rounded-lg border border-line-2">
             <div className="flex items-center gap-2 border-b border-line px-2.5 py-1">
               <span className="min-w-0 flex-1 text-[11px] text-muted">The workflow</span>
-              <button type="button" className="h-6 rounded-md px-1.5 text-[11px] text-muted hover:text-fg" onClick={() => navigator.clipboard?.writeText(GITHUB_WORKFLOW).then(() => setCopied(true), () => setCopied(false))}>
+              <button type="button" className="h-6 rounded-md px-1.5 text-[11px] text-muted hover:text-fg" onClick={() => copyPlain(GITHUB_WORKFLOW).then(() => setCopied(true), () => setCopied(false))}>
                 {copied ? "Copied" : "Copy"}
               </button>
             </div>
@@ -1030,7 +1031,7 @@ function Hooks({ projectId }: { projectId: string }) {
       {made && (
         <span className="mb-2 flex items-center gap-2">
           <code title={made.url} className={`${field} flex h-8 min-w-0 flex-1 items-center truncate font-mono text-[12px]`}>{made.url}</code>
-          <button type="button" className={btn} onClick={() => navigator.clipboard?.writeText(made.url).then(() => setCopied(true), () => setCopied(false))}>
+          <button type="button" className={btn} onClick={() => copyPlain(made.url).then(() => setCopied(true), () => setCopied(false))}>
             {copied ? "Copied" : "Copy"}
           </button>
         </span>
