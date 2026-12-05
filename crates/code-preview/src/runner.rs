@@ -13,7 +13,7 @@ use crate::pool::{Ended, Key, Pool, PoolJob, Size, SyncKind, Synced, Warmth};
 use async_trait::async_trait;
 use code_control::db::now;
 use code_control::model::{Change, Check, CheckStatus, RepoRow};
-use code_control::{Ran, Runner, SecretEnv, Timings, Tree};
+use code_control::{Cause, Ran, RunOutcome, Runner, SecretEnv, Timings, Tree};
 use parking_lot::Mutex;
 use std::future::Future;
 use std::path::Path;
@@ -160,7 +160,8 @@ impl Runner for CheckRunner {
         let spec = match RollToml::load_at(tree).await {
             Ok(Some(t)) => t.checks.get(&check.name).cloned(),
             Ok(None) => None,
-            Err(e) => return Ok(Ran::errored(finished(&check.name, CheckStatus::Failure, e, now()))),
+            // The tree's own roll.toml.
+            Err(e) => return Ok(Ran::couldnt_run(finished(&check.name, CheckStatus::Failure, e, now()), Cause::Spec)),
         };
         let Some(spec) = spec else {
             return Ok(finished(&check.name, CheckStatus::Skipped, format!("{FILE} no longer declares this check"), now()).into());
@@ -171,8 +172,8 @@ impl Runner for CheckRunner {
         if let Some(environment) = &spec.secrets {
             let consumer = format!("check:{}#{}", repo.full_name(), check.name);
             let got = match &self.secrets {
-                Some(s) => s.for_repo(&repo.full_name(), environment, &consumer).await,
-                None => Err(anyhow::anyhow!("roll secrets isn't on this server")),
+                Some(s) => s.for_repo(&repo.full_name(), environment, &consumer).await.map_err(|e| (e, None)),
+                None => Err((anyhow::anyhow!("roll secrets isn't on this server"), Some(Cause::Roll))),
             };
             match got {
                 Ok(values) => {
@@ -184,7 +185,12 @@ impl Runner for CheckRunner {
                         spec.env.entry(k).or_insert(v);
                     }
                 }
-                Err(e) => return Ok(Ran::errored(finished(&check.name, CheckStatus::Failure, format!("couldn't get the secrets of {environment}: {e}"), now()))),
+                Err((e, cause)) => {
+                    // roll secrets not there yet is roll's; anything else about the environment
+                    // the tree named (missing, protected, not the repo's to read) is the tree's.
+                    let cause = cause.unwrap_or(if format!("{e:#}").contains("is starting") { Cause::Roll } else { Cause::Spec });
+                    return Ok(Ran::couldnt_run(finished(&check.name, CheckStatus::Failure, format!("couldn't get the secrets of {environment}: {e}"), now()), cause));
+                }
             }
         }
         let mut env = vec![
@@ -240,7 +246,10 @@ impl Runner for CheckRunner {
         timings.first_output = tail.lock().first().map(|t| t.saturating_duration_since(begun));
         let ran = secs(timings.run);
         // Couldn't run it (a lost check that couldn't run alone either ends here too).
-        let errored = matches!(outcome, Outcome::Error(_));
+        let ran_at_all = match &outcome {
+            Outcome::Error(e) => RunOutcome::CouldntRun(cause(e)),
+            _ => RunOutcome::Ran,
+        };
         let (status, mut line) = match outcome {
             Outcome::Exited(0) => (CheckStatus::Success, format!("passed in {ran}")),
             Outcome::Exited(code) => (CheckStatus::Failure, format!("failed with exit code {code} after {ran}")),
@@ -253,8 +262,16 @@ impl Runner for CheckRunner {
         }
         let log = mask(&tail.lock().text(), &masks);
         let summary = if log.is_empty() { line } else { format!("{line}\n\n{log}") };
-        Ok(Ran { check: finished(&check.name, status, summary, started), timings: Some(timings), errored })
+        Ok(Ran { check: finished(&check.name, status, summary, started), timings: Some(timings), outcome: ran_at_all })
     }
+}
+
+/// Whose a "couldn't run" is, from what Docker (or the pool) said: an image the registry says
+/// doesn't exist or denies, or a size nothing here can hold, is the tree's `roll.toml`'s; anything
+/// else (the daemon, the network, a registry erroring, I/O, roll's own timeouts) is roll's.
+pub fn cause(error: &str) -> Cause {
+    const SPEC: [&str; 7] = ["pull access denied", "manifest unknown", "repository does not exist", "not found: manifest", "unauthorized", "denied: requested access", "asks for more than this node runs at once"];
+    if SPEC.iter().any(|s| error.contains(s)) { Cause::Spec } else { Cause::Roll }
 }
 
 /// `log` with every secret value replaced by `***`: a check's output is stored as its summary.

@@ -107,29 +107,54 @@ pub struct Timings {
     pub memory_mb: u32,
 }
 
-/// A finished run: the check as it ended, and its [`Timings`] when it ran at all.
+/// A finished run: the check as it ended, its [`Timings`] when it ran at all, and whether it ran.
 #[derive(Clone, Debug)]
 pub struct Ran {
     pub check: Check,
     pub timings: Option<Timings>,
-    /// The check is a failure because the runner couldn't run it, not because its command
-    /// failed: its container or image, its secrets, or `roll.toml` itself (or a lost check that
-    /// couldn't run alone either). A check's own non-zero exit and its timeout aren't: a result
-    /// that says nothing about the tree shouldn't excuse or condemn one (the merge queue's
-    /// baselines).
-    pub errored: bool,
+    pub outcome: RunOutcome,
+}
+
+/// Whether a run's result says anything about its tree (the merge queue: a base that "failed"
+/// because nothing ran must never excuse a real failure, and a batch whose check couldn't run on
+/// roll's side is retried rather than ejected).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunOutcome {
+    /// The check ran: whatever it ended as (passed, its command's non-zero exit, its timeout,
+    /// its out-of-memory kill) is the tree's.
+    Ran,
+    /// The runner couldn't run it; the check is a failure that says nothing about the tree's
+    /// code.
+    CouldntRun(Cause),
+}
+
+/// Why a check couldn't run ([`RunOutcome::CouldntRun`]). Where the two can't be told apart,
+/// what the tree's own `roll.toml` asked for is [`Cause::Spec`] and anything else is
+/// [`Cause::Roll`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// roll's side, nobody's change: the Docker daemon or a registry unreachable or erroring, a
+    /// checkout or I/O error, the node unable to make room, a timeout of roll's own, roll secrets
+    /// not on this server or starting, a lost check that couldn't run alone either. A caller may
+    /// retry.
+    Roll,
+    /// The tree's own `roll.toml` asks for what can't run: an image the registry says doesn't
+    /// exist or denies, a secrets environment it may not have (missing, protected, unreadable), a
+    /// size no runner or node can hold, a `roll.toml` that doesn't load. The change's failure:
+    /// retrying won't help.
+    Spec,
 }
 
 impl From<Check> for Ran {
     fn from(check: Check) -> Ran {
-        Ran { check, timings: None, errored: false }
+        Ran { check, timings: None, outcome: RunOutcome::Ran }
     }
 }
 
 impl Ran {
-    /// A failure that says nothing about the tree ([`Ran::errored`]).
-    pub fn errored(check: Check) -> Ran {
-        Ran { check, timings: None, errored: true }
+    /// A failure because the check couldn't run.
+    pub fn couldnt_run(check: Check, cause: Cause) -> Ran {
+        Ran { check, timings: None, outcome: RunOutcome::CouldntRun(cause) }
     }
 }
 

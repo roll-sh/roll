@@ -390,6 +390,8 @@ impl code_preview::pool::Backend for FakeRunners {
 #[derive(Default)]
 struct FakeIsolation {
     runs: Mutex<usize>,
+    /// What preparing a container fails with, as Docker would say it.
+    fail: Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -399,7 +401,10 @@ impl code_preview::Isolation for FakeIsolation {
     }
     async fn prepare(&self, _job: &code_preview::Job, _tree: &Path) -> anyhow::Result<()> {
         *self.runs.lock() += 1;
-        Ok(())
+        match self.fail.lock().clone() {
+            Some(e) => anyhow::bail!("{e}"),
+            None => Ok(()),
+        }
     }
     async fn attach(&self, _name: &str, tail: Arc<Mutex<code_preview::docker::Tail>>) -> anyhow::Result<i32> {
         tail.lock().push(b"alone\n");
@@ -460,10 +465,14 @@ impl Pooled {
     }
 
     async fn run(&self, check: &str, change: Option<&Change>) -> Check {
+        self.ran(check, change).await.check
+    }
+
+    async fn ran(&self, check: &str, change: Option<&Change>) -> code_control::Ran {
         let trusted = change.is_none_or(|c| c.trusted);
         let tree = Tree { code: &self.a.code, repo: &self.a.repo.id, cs: self.head(), stage: code_control::Stage::Change, trusted };
         let k = code_preview::runner::queued(check);
-        self.runner.run(&self.a.repo, change, &tree, &k).await.unwrap().check
+        self.runner.run(&self.a.repo, change, &tree, &k).await.unwrap()
     }
 }
 
@@ -520,6 +529,28 @@ async fn a_dropped_run_whose_stop_isnt_confirmed_loses_its_runner() {
     assert!(tokio::time::timeout(Duration::from_millis(300), p.run("t", None)).await.is_err());
     until("the runner to be removed", 10, || p.backend.calls.lock().iter().any(|c| c.starts_with("remove ")).then_some(())).await;
     assert_eq!(p.pool.runners(), (0, 0));
+}
+
+/// A check alone (a fork's head) whose container can't be made, as Docker says it: the run's
+/// outcome says whose that is.
+async fn couldnt_run(docker_says: &str) -> code_control::Ran {
+    let p = pooled(&[("t", "10")], config(4, 8)).await;
+    *p.alone.fail.lock() = Some(docker_says.to_string());
+    let mut fork = p.a.change(json!({ "x": { "content": "1" } })).await;
+    fork.trusted = false;
+    p.ran("t", Some(&fork)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_image_the_registry_doesnt_have_is_the_trees_failure() {
+    let r = couldnt_run("docker create: Unable to find image 'nope:1' locally\ndocker: Error response from daemon: pull access denied for nope, repository does not exist or may require 'docker login'").await;
+    assert_eq!((r.check.status, r.outcome), (CheckStatus::Failure, code_control::RunOutcome::CouldntRun(code_control::Cause::Spec)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_docker_daemon_that_doesnt_answer_is_rolls() {
+    let r = couldnt_run("docker create: Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?").await;
+    assert_eq!((r.check.status, r.outcome), (CheckStatus::Failure, code_control::RunOutcome::CouldntRun(code_control::Cause::Roll)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
