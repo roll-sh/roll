@@ -8004,6 +8004,7 @@ dependencies = [
  "roll-cluster",
  "roll-net",
  "roll-oidc",
+ "roll-otlp",
  "roll-secrets-chain",
  "roll-secrets-ref",
  "roll-workspace",
@@ -8366,6 +8367,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "roll-otlp"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "reqwest",
+ "roll-net",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "roll-previews"
 version = "0.1.0"
 dependencies = [
@@ -8622,6 +8635,7 @@ dependencies = [
  "roll-mcp",
  "roll-net",
  "roll-oidc",
+ "roll-otlp",
  "roll-previews",
  "roll-secrets",
  "roll-secrets-wrap",
@@ -9497,6 +9511,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-net",
+ "roll-otlp",
  "roll-secrets",
  "rsa 0.9.10",
  "rusqlite",
