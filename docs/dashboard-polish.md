@@ -528,18 +528,14 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Search's clients off every page** (#1683 landed on 2026-12-04, so `search-api.ts` is free):
-   `workspace-resources` lists clusters through `searchApi` (7 KiB) and brings its relevance
-   tooling (`search-analytics` → `search-relevance`, 5). Same split as `storage-buckets.ts`; add the
-   file to `SHELL_PARTS_ONLY`.
-2. **MCP's recordings and Settings tab (#1875), driven**: a recordings row's sensitive kinds and
+1. **MCP's recordings and Settings tab (#1875), driven**: a recordings row's sensitive kinds and
    counts, and a pinned server's Settings tab, at 390 and 1440 px with the fake upstream in
    `~/.cache/roll-mcp-dash` (it needs a rolld from 5d03f19d1a or later).
-3. **A certificate sync's push, driven**: rolld calls Cloudflare, ACM and Key Vault at their real
+2. **A certificate sync's push, driven**: rolld calls Cloudflare, ACM and Key Vault at their real
    hosts (a mock base only in tests), so the dashboard can only reach Preview without sending a
    key out. Once secrets can point a live rolld at a fake target, drive Create, the first push's
    error, Run and the delete dialog's "also remove it".
-4. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
    the three marks shown are 5 of it, and the file is generated). Measure with `tools/srctop.cjs`
@@ -557,6 +553,11 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   so a click on "Estimate its size" right after typing landed nowhere. They keep the typed
   height. "About 1 rows" says row; the estimate's 409 names the row ("shop-db is asleep"), not
   roll's ref.
+- Search's client was on Home (not on every page, as Next said: the entry's chunks never had it).
+  `workspace-resources` listed clusters through `searchApi`, which brought the whole client and its
+  relevance tooling. The three calls the canvas makes and `formatCount` are `search-clusters.ts`,
+  and `search-api` is in `SHELL_PARTS_ONLY` (#1882). Home's closure went from 879 to 864 KiB (305
+  to 300 gzipped), measured on `vite build --manifest` of each.
 - A certificate sync's form: its preview said "It would push 1 name"; it says the key's
   certificate, private key and chain go. Two keys say "One key only" instead of only greying the
   buttons.
