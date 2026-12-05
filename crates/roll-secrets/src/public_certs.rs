@@ -1526,7 +1526,7 @@ impl Secrets {
                 let Some(state) = state.and_then(|s| serde_json::from_str::<Json>(&s).ok()) else { continue };
                 let has = state.get("handle").and_then(|h| h.get("serial")).and_then(Json::as_str);
                 let cred = state.get("credential").and_then(Json::as_str).unwrap_or_default().to_string();
-                if has == Some(serial.as_str()) || !seen.insert(cred) {
+                if has == Some(serial.as_str()) || !self.first_of(&mut seen, &project, &slug, &path, &key, &cred)? {
                     continue;
                 }
                 match self.rotate_stored(&project, &slug, &path, &key) {
