@@ -460,7 +460,8 @@ impl Code {
         let gh_deadline = started + send_window(GITHUB_TIMEOUT, GITHUB_CLAIM);
         let Some(me) = self.me.upgrade() else { return Ok(Duration::from_secs(60)) };
         let mut sends = Vec::new();
-        let ours = github.into_iter().filter(|d| self.owns_repo(d.app_id.strip_prefix(crate::github::outbox::PREFIX).unwrap_or_default()));
+        let repo_of = |d: &DeliveryRow| d.app_id.get(3..).unwrap_or_default().to_string();
+        let ours = github.into_iter().filter(|d| self.owns_repo(&repo_of(d)));
         for (d, until, deadline) in due.into_iter().map(|d| (d, until, deadline)).chain(ours.map(|d| (d, gh_until, gh_deadline))) {
             // Claim it first (a compare-and-swap on `next_at`): with several nodes sending, each
             // delivery is attempted by one of them (see `Deliveries`).
@@ -498,9 +499,14 @@ impl Code {
             }
             return;
         }
-        let result = match tokio::time::timeout(GITHUB_TIMEOUT, outbox::send(self, &d)).await {
+        // Other hosts' (`hs_…`, `hosts::outbox`) go the same way.
+        let host = d.app_id.starts_with(crate::hosts::outbox::PREFIX);
+        let send = async {
+            if host { crate::hosts::outbox::send(self, &d).await } else { outbox::send(self, &d).await }
+        };
+        let result = match tokio::time::timeout(GITHUB_TIMEOUT, send).await {
             Ok(r) => r,
-            Err(_) => Err(Failure::transient(format!("GitHub didn't answer within {} s", GITHUB_TIMEOUT.as_secs()))),
+            Err(_) => Err(Failure::transient(format!("{} didn't answer within {} s", if host { "the host" } else { "GitHub" }, GITHUB_TIMEOUT.as_secs()))),
         };
         let r = match result {
             Ok(()) => self.db.finish_delivery(&d.id, claimed_until, "delivered", attempts, d.next_at, Some(200), None, None),
@@ -522,7 +528,7 @@ impl Code {
     }
 
     async fn send_delivery(&self, client: &reqwest::Client, d: DeliveryRow, claimed_until: i64, deadline: std::time::Instant) {
-        if d.app_id.starts_with(crate::github::outbox::PREFIX) {
+        if d.app_id.starts_with(crate::github::outbox::PREFIX) || d.app_id.starts_with(crate::hosts::outbox::PREFIX) {
             return self.send_github(d, claimed_until, deadline).await;
         }
         let attempts = d.attempts + 1;

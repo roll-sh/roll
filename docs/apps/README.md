@@ -1805,11 +1805,25 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     deployment from before the move brings its variables back as roll apps' own (they win over
     the folder until unset); the folder has roll secrets' own history and rollback. A service
     moved to another project leaves its folders in the old one (named with the old project's
-    secrets it was using). Deleting a service leaves its folder in every environment as it is:
-    nothing in roll apps deletes a `/services/<id>` folder, because deleting a folder a sync
-    pushes makes that sync delete what it pushed at its target (a Vercel project, AWS Secrets
-    Manager). Deletion comes once roll secrets stops a deleted folder's syncs and keeps the
-    target's values. `rolld/tests/secrets.rs::each_service_reads_its_own_folder_and_its_variables_move_there_as_the_caller`.
+    secrets it was using).
+  - **Deleting the service**: its folder stays through the 48 hours a restore can bring the
+    service back ("Deleting and restoring a service"), so a restored service has its variables.
+    Deleted for good, the service's `/services/<id>` folder goes from each of its project's
+    environments that has one, through roll secrets' folder delete (`SecretSource::delete_folders`)
+    before anything else of the service: as whoever deletes it for good (Delete now: their grant),
+    or, when the prune sweep does, as whoever deleted it (taken from the request that deleted it
+    and kept with the service as roll secrets' `Caller::made_by` records a maker: `operator`, the
+    person behind a session or their own token, or `token:<grant id>`), at their rights then
+    (`Secrets::delete_folder_as_maker`, audited as `apps:purge:<id>` acting for them; a folder it
+    keeps is named `forbidden` or `approval_required` with why). A sync on the folder pauses in
+    the same write and its target keeps what it was pushed (docs/secrets.md, "Syncs"). Where they
+    may not delete it (their rights, a protected environment, a folder policy, a project that no
+    longer stands for the service; or nobody is known to have deleted it, a service deleted before
+    roll apps kept who did), the folder stays and the service still goes: Delete now's answer
+    (`{"secrets": {"deleted": [env…], "kept": [{"environment", "kept": why}]}}`, `*` when roll
+    secrets couldn't be asked) and the service's `audit.purged` entry (its activity and the
+    project's audit log) say which and why, in roll secrets' words (names, never a value).
+    `rolld/tests/secrets.rs::each_service_reads_its_own_folder_and_its_variables_move_there_as_the_caller`.
   - **Links** (`DATABASE_URL` and the rest) are still roll apps' own links: they're next to become
     per-environment keys in the service's folder, as roll secrets' links are.
 - Reference variables (Railway's): a variable's value may hold `${{ VAR }}` (another of the
@@ -3661,8 +3675,10 @@ Settings → Apps lists it under Recently deleted (`GET /v1/apps/services?delete
 deployments as a new owner would (a token needs `deploy` for it: production runs again). Its activity says who deleted and restored it. A deleted
 service's delete (Delete now) deletes it for good at once; otherwise the prune sweep does 48
 hours after the delete, on its owner (a node takes the lease of one nobody holds): everything
-the old delete removed goes then, its volume after a last backup kept a week. The flow is
-`a_deleted_service_is_restored_or_goes_for_good`.
+the old delete removed goes then, its volume after a last backup kept a week. Its roll secrets
+folders (`/services/<id>`) stay until then and go with it, as whoever deletes it for good or, for
+the sweep, whoever deleted it ("roll secrets as the env store", "Deleting the service"). The flow
+is `a_deleted_service_is_restored_or_goes_for_good`.
 
 ## Moving a service
 

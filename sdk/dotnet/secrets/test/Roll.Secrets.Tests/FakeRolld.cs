@@ -7,7 +7,7 @@ namespace Roll.Secrets.Tests;
 /// <summary>rolld as the client sees it, in memory: one handler answers every request.</summary>
 internal sealed class FakeRolld : HttpMessageHandler
 {
-    public const string Url = "http://rolld.test";
+    public const string Url = "http://127.0.0.1";
 
     /// <summary>One request.</summary>
     public sealed class Request

@@ -102,7 +102,7 @@ pub use audit::{AuditEntry, AuditFilter, VerifyQuery};
 pub use chain::Verification;
 pub use consumers::{Maker, Reference, Refusal, Resolved, ResourceRef};
 pub use events::{EventPage, EventsQuery, FeedEvent};
-pub use envs::{Branch, EnvChange, Ensure, Ensured, Environment, Folder, Import, Kind as EnvironmentKind, NewEnvironment, Policy};
+pub use envs::{Branch, EnvChange, Ensure, Ensured, Environment, Folder, FolderDeleted, FolderKept, Import, Kept, Kind as EnvironmentKind, NewEnvironment, Policy};
 pub use leaks::Leak;
 pub use found::{FoundStored, FoundTarget};
 pub use links::{Link, LinkProvider, Links, Mode, Planted};
