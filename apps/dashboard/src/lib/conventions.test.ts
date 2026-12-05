@@ -68,8 +68,10 @@ it("a component or hook calls its hooks before anything returns (React's order o
   const all = [...sources(srcRoot)].filter((p) => !p.includes(`${join("src", "test")}`));
   for (const path of all) {
     const src = readFileSync(path, "utf8");
-    // Only files that could: a hook call somewhere after a return somewhere.
-    if (!/\breturn\b[\s\S]*\buse[A-Z0-9]\w*\(/.test(src)) continue;
+    // Only files that could (parsing all 400 timed out at load 50): a top-level function's return
+    // (two spaces in) followed, before that function's closing brace, by a hook call two spaces in.
+    // A component nested in another function isn't looked at.
+    if (!/^  (?:if \(.*\) )?return\b.*(?:\n(?!\}).*)*?\n  (?:const |let |\[|use)[^\n]*\buse[A-Z0-9]\w*\(/m.test(src)) continue;
     const rel = relative(srcRoot, path);
     const s = ts.createSourceFile(rel, src, ts.ScriptTarget.Latest, true, path.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
     walk(s, (n) => {

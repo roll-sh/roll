@@ -115,7 +115,7 @@ export function AskPanel({
         <button
           key={s}
           onClick={() => submit(s)}
-          className="rounded-full border border-line px-3 py-1 text-[13px] text-muted transition hover:border-line-2 hover:text-fg"
+          className="rounded-full border border-line bg-panel/80 px-3 py-1 text-[13px] text-muted backdrop-blur transition hover:border-line-2 hover:text-fg"
         >
           {s}
         </button>
@@ -176,7 +176,7 @@ export function AskPanel({
       {rows > 0 ? (
         <>
           <ul id={list} role="listbox" aria-label={empty ? "Recent" : "Places"} className="rise mt-3 rounded-2xl border border-line bg-panel/80 p-1.5 text-left backdrop-blur">
-            {empty && <li role="presentation" className="px-3 pt-1.5 pb-1 text-[11px] font-medium text-subtle">Recent</li>}
+            {empty && <li role="presentation" className="px-3 pt-1.5 pb-1 text-[11px] font-medium text-muted">Recent</li>}
             {[...found.map((j) => ({ key: j.id, label: j.label, hint: j.hint, go: () => onJump?.(j) })), ...(empty ? [] : [{ key: "ask", label: `Ask roll “${value.trim()}”`, hint: "", go: () => submit(value) }])].map((r, i) => (
               <li
                 key={r.key}
@@ -189,7 +189,7 @@ export function AskPanel({
                 className={`flex cursor-pointer items-center justify-between gap-3 rounded-lg px-3 py-2 text-[13.5px] ${i === pick ? "bg-fg/[0.06] text-fg" : "text-muted"}`}
               >
                 <span className="min-w-0 truncate">{r.label}</span>
-                <span className="flex shrink-0 items-center gap-2 text-[12px] text-subtle">
+                <span className="flex shrink-0 items-center gap-2 text-[12px] text-muted">
                   {r.hint}
                   {i === pick && <CornerDownLeft className="size-3.5" aria-hidden />}
                 </span>
