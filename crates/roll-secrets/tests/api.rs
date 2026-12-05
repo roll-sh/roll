@@ -2832,6 +2832,52 @@ async fn a_token_reaches_only_its_environments_folders_and_actions() {
 }
 
 #[tokio::test]
+async fn two_folders_linking_one_resource_get_credentials_of_their_own() {
+    let api = Api::new().await;
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/bucket/assets", api.project), Some(json!({ "x": 0, "y": 0 }))).await;
+    let link = |field: &str| json!({ "kind": "bucket", "ref": "assets", "field": field, "mode": "managed" });
+    // Two services' folders link one bucket in one change, and a later write adds worker's secret:
+    // each folder's pair is one access key, and the two folders' keys differ.
+    api.ok(
+        Method::POST,
+        "/environments/production/changes",
+        Some(json!({ "ops": [
+            { "op": "set", "path": "/services/web", "key": "AWS_ACCESS_KEY_ID", "link": link("access_key_id") },
+            { "op": "set", "path": "/services/web", "key": "AWS_SECRET_ACCESS_KEY", "link": link("secret_access_key") },
+            { "op": "set", "path": "/services/worker", "key": "AWS_ACCESS_KEY_ID", "link": link("access_key_id") },
+        ] })),
+    )
+    .await;
+    api.ok(Method::PUT, "/environments/production/secrets/AWS_SECRET_ACCESS_KEY?path=/services/worker", Some(json!({ "link": link("secret_access_key") }))).await;
+    let pair = |v: &Value| (v["values"]["AWS_ACCESS_KEY_ID"].as_str().unwrap_or_default().to_string(), v["values"]["AWS_SECRET_ACCESS_KEY"].as_str().unwrap_or_default().to_string());
+    let of = |id: &str, secret: &str| (id.to_string(), secret.to_string());
+    assert_eq!(pair(&api.values("production", "/services/web").await), of("AK1", "sk-1"));
+    assert_eq!(pair(&api.values("production", "/services/worker").await), of("AK2", "sk-2"));
+    // Rotating web's rewrites web's pair only, and retiring its previous key now ends that one.
+    let r = api.ok(Method::POST, "/environments/production/secrets/AWS_SECRET_ACCESS_KEY/rotate?path=/services/web", None).await;
+    assert_eq!(r["items"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(pair(&api.values("production", "/services/web").await), of("AK3", "sk-3"));
+    assert_eq!(pair(&api.values("production", "/services/worker").await), of("AK2", "sk-2"));
+    let retired = api.secrets.retire_previous_now(&api.project, "production", "/services/web", "AWS_SECRET_ACCESS_KEY", 1, "operator").unwrap();
+    assert!(retired.revoked && *api.fake.live_keys.lock().unwrap() == ["AK2", "AK3"], "{retired:?}");
+
+    // A credential two folders shared from before sharing was per folder (worker's rows on web's
+    // AK3): worker's rotation moves worker alone, and AK3 stays live for web until web's own.
+    api.db
+        .write(|c| c.execute("UPDATE secrets SET link_state = (SELECT link_state FROM secrets WHERE path = '/services/web' AND key = 'AWS_ACCESS_KEY_ID') WHERE path = '/services/worker'", ()))
+        .unwrap();
+    api.ok(Method::POST, "/environments/production/secrets/AWS_ACCESS_KEY_ID/rotate?path=/services/worker", None).await;
+    assert_eq!(pair(&api.values("production", "/services/worker").await), of("AK4", "sk-4"));
+    assert_eq!(pair(&api.values("production", "/services/web").await), of("AK3", "sk-3"));
+    let held = api.secrets.retire_previous_now(&api.project, "production", "/services/worker", "AWS_ACCESS_KEY_ID", 1, "operator");
+    assert!(matches!(held, Err(roll_secrets::Error::NotFound(_))), "web still holds it");
+    assert!(api.fake.live_keys.lock().unwrap().contains(&"AK3".to_string()));
+    api.ok(Method::POST, "/environments/production/secrets/AWS_ACCESS_KEY_ID/rotate?path=/services/web", None).await;
+    let retired = api.secrets.retire_previous_now(&api.project, "production", "/services/web", "AWS_ACCESS_KEY_ID", 2, "operator").unwrap();
+    assert!(retired.revoked && !api.fake.live_keys.lock().unwrap().contains(&"AK3".to_string()), "{retired:?}");
+}
+
+#[tokio::test]
 async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynamic_ones() {
     let api = Api::new().await;
     let (s, e) = api.call(Method::PUT, "/environments/production/secrets/BUCKET_URL", Some(json!({ "link": { "kind": "bucket", "ref": "assets", "field": "url", "mode": "live" } }))).await;

@@ -2148,9 +2148,28 @@ and in the table below.
 | `nosql` | `cql`, `username`, `password`, `http_token`, `alternator` | no | yes: a new password (`admin` and `reveal` on the database, as Redis) |
 | `queue` (a roll queues vhost, by name) | `host`, `port`, `vhost` | a user of its own on that vhost only, credential `user`: `url` (the AMQP URL with it), `username`, `password` (`PUT /v1/queues/users/{name}` with no tags, so no management sign-in, then `PUT /v1/queues/permissions/{vhost}/{name}`; option `permission` `read` (consume), `write` (publish and consume) or `configure`, the default: also declare and delete queues, exchanges and bindings). Rotating makes a new user and deletes the old one after the grace; revoking deletes it, which closes its connections. roll queues enforces no expiry of its own: a dynamic user lives until its lease is revoked | no (the vhost's own user is never readable: `…/credentials` shows a password once) |
 
-Secrets of one environment linked to the same resource and credential share one issue: linking
-`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` gives one access key, and rotating either rotates
-both, in one change.
+Secrets of one folder linked to the same resource and credential, with the same options, share
+one issue: linking `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` gives one access key, and
+rotating either rotates both, in one change. **A folder is one consumer.** Keys in another folder
+that link the same resource get a credential of their own, so two roll apps services
+(`/services/a` and `/services/b`) linking bucket `assets` hold different access keys. Rotating one
+service's keys, or retiring its previous credential early (roll apps' `retire_previous_now`),
+never touches the other's. The exception is a resource that has one credential per project
+(a database outside roll with its two roles, a directory, Snowflake, MongoDB Atlas, and SaaS
+vendors that end or block another key: 409 in a second environment). Its keys share the
+credential across every folder of the environment, as before.
+
+**Credentials shared across folders before this change** keep working as they are. Nothing is
+reissued when roll starts. The next rotation of a key on one (scheduled, `…/rotate`, or roll apps')
+splits it: it rewrites only that folder's keys, onto a new credential of their own. The old
+credential stays live for the other folders. Each of them gets its own credential at its own
+next rotation. The old credential is retired, with its grace, only once no key in the environment
+holds it. So `retire_previous_now` for the first folder answers 404 (another key still holds
+it), and the last folder's call ends it. Passes that rotate each credential once (scheduled
+rotations, a renewed public certificate, a recovered project or environment) rotate every folder
+that still holds the credential. **A leak** rotates every key on the leaked credential, in every
+folder, because the leaked one has to end everywhere. Those keys share the new credential until
+their next ordinary rotation splits them.
 
 **A Postgres link never hands out the project's superuser.** A linked value goes to code, and a
 superuser's `COPY … TO PROGRAM` is a shell in the compute, which reaches the other containers on
@@ -2281,7 +2300,7 @@ carry a token), and a link kind like a product's: a key linked to it in `managed
 mode (`{kind: "rotator", ref: "rot_…", field: "value", mode: "managed"}`, from the dashboard's Link
 a resource too) gets its value from the rotator and then behaves as every managed link does. It
 rotates every `rotate_days` or on demand, the old value is revoked after `grace_minutes`, keys of one
-environment linked to the same rotator share one value, and a protected environment gets a change
+folder linked to the same rotator share one value, and a protected environment gets a change
 request.
 
 Each call is a POST from rolld's guarded client (HTTPS, a public address, no redirects), signed as
@@ -2324,8 +2343,8 @@ stdin; Cognito takes none and acts as one of the project's AWS roles, below), an
 "id", mode: "managed"}`, from the dashboard's Link a resource too) gets a fresh vendor secret on
 every rotation. It works as a rotator does: it rotates every `rotate_days` or on demand, and the
 old key is revoked after `grace_minutes`. `secret` is the vendor's secret (masked) and `id` is
-the key's or secret's id at the vendor (plain). Keys of one environment linked to the same
-registration share one issue: linking `TWILIO_API_KEY` to `id` and `TWILIO_API_SECRET` to `secret`
+the key's or secret's id at the vendor (plain). Keys of one folder linked to the same
+registration share one issue (of the environment, for a vendor that has one key per project): linking `TWILIO_API_KEY` to `id` and `TWILIO_API_SECRET` to `secret`
 gives one Twilio key. Each rotation is `rotation.succeeded` on the events feed, and a scheduled one
 the vendor refuses is `rotation.failed` (and `rotation_failing` in health), as for every managed key.
 
