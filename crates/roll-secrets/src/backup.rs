@@ -501,7 +501,7 @@ impl Secrets {
                     Err(err) if ops.iter().any(linked) => {
                         let (links, plain): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(linked);
                         let keys: Vec<String> = links.iter().map(|o| match o {
-                            Op::Set { key, .. } | Op::Delete { key, .. } => key.clone(),
+                            Op::Set { key, .. } | Op::Delete { key, .. } | Op::Move { key, .. } => key.clone(),
                         }).collect();
                         warnings.push(format!("{}:{path}: links not restored ({}): {err}", e.slug, keys.join(", ")));
                         if !plain.is_empty() {
@@ -536,7 +536,7 @@ impl Secrets {
         // Protection last: it would turn the writes above into change requests.
         for e in &order {
             for (path, approvals, approvers) in &e.folder_policies {
-                let p = crate::folder_policy::SetFolderPolicy { approvals: Some(*approvals), approvers: Some(approvers.clone()) };
+                let p = crate::folder_policy::SetFolderPolicy { approvals: Some(*approvals), approvers: Some(approvers.clone()), approval_ttl_days: None };
                 if let Err(err) = self.set_folder_policy(project, &e.slug, path, p, caller) {
                     warnings.push(format!("{} {path} policy: {err}", e.slug));
                 }
@@ -546,7 +546,7 @@ impl Secrets {
         let floor = self.floors()?.production_approvals.unwrap_or(0);
         for e in order.iter().filter(|e| e.protected) {
             let approvals = if e.slug == crate::PRODUCTION { e.approvals.max(floor) } else { e.approvals };
-            let p = envs::Policy { protected: true, approvals: Some(approvals), approvers: Some(e.approvers.clone()), notify_url: None };
+            let p = envs::Policy { protected: true, approvals: Some(approvals), approvers: Some(e.approvers.clone()), notify_url: None, approval_ttl_days: None, bypass: None };
             if let Err(err) = self.set_policy(project, &e.slug, p, caller) {
                 warnings.push(format!("{} policy: {err}", e.slug));
             }

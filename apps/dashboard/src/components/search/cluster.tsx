@@ -779,6 +779,7 @@ function IndicesTab({ cluster, samples, onSamples, onOpenConsole, onManageKeys, 
           cluster={cluster}
           existing={rows?.map((r) => r.index) ?? []}
           onClose={() => setCreating(false)}
+          onMade={() => void load()}
           onOpenConsole={onOpenConsole}
           onBrowserKeys={onBrowserKeys}
           onCreated={async (index) => {

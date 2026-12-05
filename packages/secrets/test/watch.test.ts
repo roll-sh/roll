@@ -24,7 +24,7 @@ test("watch follows the digest, keeps values that don't resolve, renews leases a
     return new Response(JSON.stringify({ error: "no" }), { status: 404 });
   }) as typeof globalThis.fetch;
 
-  const client = createClient({ api: "http://rolld.test/", token: "rlt_test", fetch });
+  const client = createClient({ api: "http://127.0.0.1/", token: "rlt_test", fetch });
   const seen: Values[] = [];
   const errors: unknown[] = [];
   const stop = client.watch("staging", { intervalMs: 5, renewMs: 15, onChange: (v) => void seen.push(v), onError: (e) => errors.push(e) });
@@ -70,7 +70,7 @@ test("a watch whose values read fails waits before asking again: a 429's Retry-A
     return new Response(JSON.stringify({ error: "no" }), { status: 404 });
   }) as typeof globalThis.fetch;
 
-  const client = createClient({ api: "http://rolld.test", token: "t", project: "prj_1", fetch });
+  const client = createClient({ api: "http://127.0.0.1", token: "t", project: "prj_1", fetch });
   const seen: Values[] = [];
   const errors: unknown[] = [];
   const stop = client.watch("staging", { intervalMs: 5, onChange: (v) => void seen.push(v), onError: (e) => errors.push(e) });

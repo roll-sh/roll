@@ -174,15 +174,23 @@ async fn refuse_protected(api: &Api, project: &str, at: &At) -> anyhow::Result<(
         return Ok(());
     }
     let e = api.get(&format!("/v1/secrets/projects/{}/environments/{}", enc(project), enc(&at.env))).await.with_context(|| format!("checking whether {} (from roll.toml) is protected", at.env))?;
-    if e["protected"] == true || e["trusted"] == true {
-        let by = at.repo.as_ref().and_then(|r| r.pattern.as_deref()).map(|p| format!(" for branch {p}")).unwrap_or_default();
-        bail!(
-            "roll.toml's [secrets] chooses {env}{by}, which is protected: a repo never chooses a protected environment, even approved. Choose it yourself: -e {env}, ROLL_ENV={env}, or roll secrets setup -p {} -e {env}",
-            at.label.as_deref().unwrap_or(project),
-            env = at.env
-        );
+    match repo_refusal(project, at, &e) {
+        Some(why) => bail!("{why}"),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// Why a repo can't choose `at`'s environment, as `e` (its record) is now: it's protected.
+fn repo_refusal(project: &str, at: &At, e: &Value) -> Option<String> {
+    if at.from.1 != Source::Repo || !(e["protected"] == true || e["trusted"] == true) {
+        return None;
+    }
+    let by = at.repo.as_ref().and_then(|r| r.pattern.as_deref()).map(|p| format!(" for branch {p}")).unwrap_or_default();
+    Some(format!(
+        "roll.toml's [secrets] chooses {env}{by}, which is protected: a repo never chooses a protected environment, even approved. Choose it yourself: -e {env}, ROLL_ENV={env}, or roll secrets setup -p {} -e {env}",
+        at.label.as_deref().unwrap_or(project),
+        env = at.env
+    ))
 }
 
 /// Resolve, say what the repo suggests when it isn't used, find the project, and refuse a
@@ -1247,9 +1255,18 @@ pub enum Envs {
         /// Only this folder (a change policy of its own; the rest of the environment as before).
         #[arg(long)]
         folder: Option<String>,
-        /// Who may approve (repeatable; default anyone who may, other than the author).
+        /// Who may approve (repeatable; default anyone who may, other than the author). `role:admin`
+        /// is admins and owners: a role or higher.
         #[arg(long = "approver")]
         approvers: Vec<String>,
+        /// How long an approval counts, in days (1–30; 7 by default): an older one doesn't when the
+        /// request is applied. Kept as it is when not given.
+        #[arg(long = "approval-ttl-days")]
+        approval_ttl_days: Option<i64>,
+        /// Who alone may apply without approval (repeatable: usr_…, group:<id>, role:owner; the
+        /// whole environment only). Not given: kept as it is (by default, its admins).
+        #[arg(long = "bypasser", conflicts_with = "folder")]
+        bypassers: Vec<String>,
     },
     Unprotect {
         slug: String,
@@ -1287,6 +1304,8 @@ pub enum Requests {
         reason: Option<String>,
     },
     Close { id: String },
+    /// Ask the reviewers again after a reject (its author, or an admin): the rejects are dropped.
+    Reopen { id: String },
 }
 
 #[derive(Subcommand)]
@@ -3692,6 +3711,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 Requests::Reject { id, comment } => (format!("{id}/review"), json!({ "verdict": "reject", "comment": comment })),
                 Requests::Apply { id, bypass, reason } => (format!("{id}/apply"), json!({ "bypass": bypass, "reason": reason })),
                 Requests::Close { id } => (format!("{id}/close"), json!({})),
+                Requests::Reopen { id } => (format!("{id}/reopen"), json!({})),
             };
             let v = c.call(Method::POST, &format!("{env}/requests/{}", path.split('/').map(enc).collect::<Vec<_>>().join("/")), Some(body)).await?;
             if json_out {
@@ -5431,15 +5451,24 @@ async fn envs(c: &Client<'_>, e: Envs, json_out: bool) -> anyhow::Result<()> {
             return Ok(());
         }
         Envs::Order { slugs } => c.call(Method::PUT, &format!("{base}/environments/order"), Some(json!({ "order": slugs }))).await?,
-        Envs::Protect { slug, approvals, folder: Some(folder), approvers } => {
-            let p = c.call(Method::PUT, &format!("{}/folder-policies?path={}", c.env(&slug), enc(&folder)), Some(json!({ "approvals": approvals, "approvers": approvers }))).await?;
+        Envs::Protect { slug, approvals, folder: Some(folder), approvers, approval_ttl_days, .. } => {
+            let p = c.call(Method::PUT, &format!("{}/folder-policies?path={}", c.env(&slug), enc(&folder)), Some(json!({ "approvals": approvals, "approvers": approvers, "approval_ttl_days": approval_ttl_days }))).await?;
             if !json_out {
                 println!("Changes to {} in {slug} need {} approval{}", s(&p["path"]), p["approvals"], if p["approvals"] == 1 { "" } else { "s" });
                 return Ok(());
             }
             p
         }
-        Envs::Protect { slug, approvals, folder: None, approvers } => c.call(Method::PUT, &format!("{}/policy", c.env(&slug)), Some(json!({ "protected": true, "approvals": approvals, "approvers": approvers }))).await?,
+        Envs::Protect { slug, approvals, folder: None, approvers, approval_ttl_days, bypassers } => {
+            let mut body = json!({ "protected": true, "approvals": approvals, "approvers": approvers });
+            if let Some(d) = approval_ttl_days {
+                body["approval_ttl_days"] = json!(d);
+            }
+            if !bypassers.is_empty() {
+                body["bypass"] = json!(bypassers);
+            }
+            c.call(Method::PUT, &format!("{}/policy", c.env(&slug)), Some(body)).await?
+        }
         Envs::Unprotect { slug, folder: Some(folder) } => {
             c.call(Method::DELETE, &format!("{}/folder-policies?path={}", c.env(&slug), enc(&folder)), None).await?;
             if !json_out {
@@ -8147,6 +8176,27 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                 },
             };
             let which = moved(c, &last, &now);
+            // A repo-chosen environment that became protected while this ran: its values stop
+            // reaching the command, as a new `roll run` would refuse them, and the command's group
+            // is stopped. A check that fails is tried again as a failed read is.
+            if at.from.1 == Source::Repo {
+                match c.api.get(&format!("/v1/secrets/projects/{}/environments/{}", enc(&c.project), enc(&at.env))).await {
+                    Ok(e) => {
+                        if let Some(why) = repo_refusal(&c.project, at, &e) {
+                            run.stop().await;
+                            run.drain().await;
+                            bail!("{why} (it became protected while this ran: stopped {})", r.command[0]);
+                        }
+                    }
+                    Err(e) => {
+                        refused!(&e);
+                        let wait = backoff.next();
+                        eprintln!("roll run: {which} changed, but couldn't check whether {} is protected ({e}); keeping the running command, trying again in {}", at.env, secs(wait));
+                        retry = Some((now, tokio::time::Instant::now() + wait));
+                        continue;
+                    }
+                }
+            }
             // `last` moves only once the read worked: a failed one is tried again.
             match run_env(c, at, r, &mut held).await {
                 Ok((next, next_leases, next_follow)) => {

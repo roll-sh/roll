@@ -11,6 +11,8 @@ export function DeletedPanel({ project, projectName, runner }: { project: string
   const [deleted, setDeleted] = useState<DeletedService[] | null>(null);
   const [purging, setPurging] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Roll secrets folders a delete for good couldn't delete (the person's rights), and why.
+  const [kept, setKept] = useState<{ id: string; name: string; environment: string; why: string }[]>([]);
   const load = () =>
     appsApi.deletedServices(project).then(
       (d) => {
@@ -28,7 +30,7 @@ export function DeletedPanel({ project, projectName, runner }: { project: string
         <LoadError what="deleted services" error={error} onRetry={() => void load()} />
       </Panel>
     );
-  if (!deleted?.length) return null;
+  if (!deleted?.length && !kept.length) return null;
   const restore = (s: DeletedService) =>
     runner.run(`restore:${s.id}`, async () => {
       await appsApi.restoreService(s.id);
@@ -37,7 +39,8 @@ export function DeletedPanel({ project, projectName, runner }: { project: string
     });
   const purge = (s: DeletedService) =>
     runner.run(`purge:${s.id}`, async () => {
-      await appsApi.remove(s.id);
+      const gone = await appsApi.remove(s.id);
+      setKept((gone?.secrets.kept ?? []).map((k) => ({ id: s.id, name: s.name, environment: k.environment, why: k.kept })));
       setPurging(null);
       await load();
     });
@@ -46,12 +49,21 @@ export function DeletedPanel({ project, projectName, runner }: { project: string
       <p className="px-5 pt-4 text-[13px] text-muted">
         {projectName}'s deleted services, stopped. Each is deleted for good 48 hours after it was deleted, with its deployments, images and volume.
       </p>
+      {kept.length > 0 && (
+        <ul className="px-5 pt-3 text-[13px] text-muted">
+          {kept.map((k) => (
+            <li key={`${k.id}:${k.environment}`}>
+              <span className="font-mono text-fg">{k.name}</span>'s folder <span className="font-mono text-fg">/services/{k.id}</span> stays in roll secrets' {k.environment}: {k.why}
+            </li>
+          ))}
+        </ul>
+      )}
       <ul className="divide-y divide-line px-5 py-2">
-        {deleted.map((s) => (
+        {(deleted ?? []).map((s) => (
           <li key={s.id} className="py-3">
             {purging === s.id ? (
               <Confirm word={s.name} action="Delete for good" busy={runner.busy === `purge:${s.id}`} onCancel={() => setPurging(null)} onConfirm={() => void purge(s)}>
-                Deletes <span className="font-mono text-fg">{s.name}</span>'s environments, deployments, images and volume now (a last backup is kept for a week), and frees its name.
+                Deletes <span className="font-mono text-fg">{s.name}</span>'s environments, deployments, images and volume now (a last backup is kept for a week), and its variables' folder in roll secrets, and frees its name.
               </Confirm>
             ) : (
               <div className="flex flex-wrap items-center justify-between gap-3">

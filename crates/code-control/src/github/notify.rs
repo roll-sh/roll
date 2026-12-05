@@ -62,7 +62,7 @@ impl Code {
         let gh = |e: code_github::Error| crate::Error::Internal(e.into());
         let issue = hub.client.create_issue(l.installation_id, &l.owner, &l.repo, title, body, labels).await.map_err(gh)?;
         let draft = super::sync::issue_draft(&hub, &issue);
-        super::sync::upsert_issue(self, r, &draft, false)?;
+        crate::hosts::ingest::upsert_issue(self, code_forge::HostKind::GitHub, r, &draft, false)?;
         let number = self.db.work_by_source(&r.id, &draft.external_id)?.map_or(issue.number, |w| w.number);
         let url = issue.html_url.unwrap_or_else(|| format!("{}/{}/issues/{}", hub.config.web_base, l.full_name(), issue.number));
         Ok(Some((number, url)))

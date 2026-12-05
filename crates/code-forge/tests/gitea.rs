@@ -171,7 +171,7 @@ async fn repositories_are_read_with_the_token_and_followed_through_a_rename() {
     ]);
     // The connection never prints its token.
     assert!(!format!("{c:?}").contains(TOKEN));
-    let creds = c.git_credentials(&repo()).await.unwrap();
+    let creds = c.git_credentials(&repo()).await.unwrap().unwrap();
     assert_eq!(creds.password.expose(), TOKEN);
     assert!(!format!("{creds:?}").contains(TOKEN));
     assert!(matches!(c.repository(&RepoPath("just-a-name".into())).await, Err(ForgeError::Invalid(_))));
@@ -296,7 +296,7 @@ async fn changes_are_listed_with_forks_and_agit_marked_and_since_reads_each_one(
     assert_eq!(by[&2].head_clone_url, Some(format!("{base}/mallory/app.git")));
     assert!(by[&3].draft, "a WIP title is a draft where the field is missing");
     assert_eq!(by[&4].state, ChangeState::Merged);
-    assert_eq!(by[&5].fork.as_deref(), Some("acme/app"), "AGit is outside code");
+    assert_eq!((by[&5].fork.as_deref(), by[&5].outside), (None, true), "AGit is outside code, not a fork");
 
     let since = c.changes(&repo(), Some("2026-12-01T00:00:00Z"), page(None, 50, None)).await.unwrap();
     assert_eq!(since.items.iter().map(|d| d.number).collect::<Vec<_>>(), [2]);

@@ -7,7 +7,12 @@
 //! - [`Forge`]: what roll asks of a host, one implementation per host.
 //! - [`draft`]: a host's issues, merge requests and pushes as plain drafts.
 //! - [`event`]: a webhook delivery, verified and read into an [`Event`].
-//! - [`gitlab`], [`bitbucket`], [`gitea`] (Forgejo and Codeberg too), [`azure`]: the hosts.
+//! - [`Mirror`]: when to push roll's landed head to a host, so thousands of landings become one
+//!   fast-forward push.
+//! - [`gitlab`], [`bitbucket`], [`gitea`] (Forgejo and Codeberg too), [`azure`]: the hosts;
+//!   [`git`]: any git remote over HTTPS, with no API.
+//! - [`connect()`]: one way from a connection to an `Arc<dyn Forge>`, and a delivery to its
+//!   host's `verify` and `parse`.
 //!
 //! Rules every host follows:
 //!
@@ -21,18 +26,23 @@
 
 pub mod azure;
 pub mod bitbucket;
+pub mod connect;
 pub mod draft;
 pub mod error;
 pub mod event;
 pub mod forge;
+pub mod git;
 pub mod gitea;
 pub mod gitlab;
+pub mod mirror;
 
 pub use draft::{ChangeDraft, ChangeState, DraftState, PushCommit, PushDraft, WorkItemDraft};
+pub use connect::{available, connect, delivery_id, delivery_repository, features, kept_headers, parse, verify};
 pub use error::ForgeError;
 pub use event::{Event, Headers};
+pub use mirror::{Ancestry, Blocked, BlockedKind, Mirror, MirrorAction, MirrorConfig, MirrorStatus, PushFailure};
 pub use forge::{
-    CommitState, CommitStatus, Features, Forge, GitCredentials, HookSpec, HostKind, NewChange, Page, PageRequest, RemoteRepo, RepoPath, Secret,
+    CommitState, CommitStatus, Features, Forge, GitCredentials, HookSpec, HostKind, Login, NewChange, Page, PageRequest, RemoteRepo, RepoPath, Secret,
     Thread,
 };
 
@@ -42,3 +52,16 @@ pub const MAX_BODY: usize = 8 << 20;
 pub const MAX_PAGE: usize = 100;
 
 pub type Result<T> = std::result::Result<T, ForgeError>;
+
+/// A connection's base URL, checked: HTTP(S), a host, no credentials, query or fragment. Whether
+/// plain HTTP or a private address may be used is the caller's guarded client's call.
+pub fn base_url(s: &str) -> Result<url::Url> {
+    let u = url::Url::parse(s.trim()).map_err(|_| ForgeError::Invalid("the base URL isn't a URL".into()))?;
+    if !matches!(u.scheme(), "https" | "http") || u.host_str().is_none_or(str::is_empty) {
+        return Err(ForgeError::Invalid("the base URL must be an https:// address".into()));
+    }
+    if !u.username().is_empty() || u.password().is_some() || u.query().is_some() || u.fragment().is_some() {
+        return Err(ForgeError::Invalid("the base URL can't carry credentials, a query or a fragment: give the token on its own".into()));
+    }
+    Ok(u)
+}

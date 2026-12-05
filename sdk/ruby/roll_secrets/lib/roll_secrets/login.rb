@@ -28,7 +28,7 @@ module RollSecrets
         refused = stale == c.token
         if refused || ending
           begin
-            r = Client.new(c.api, "", timeout: c.timeout).send_request("", "POST", "/v1/secrets/login", { "identity" => @identity, "token" => @source.call.to_s.strip })
+            r = Client.new(c.api, "", timeout: c.timeout, insecure_http: c.insecure_http).send_request("", "POST", "/v1/secrets/login", { "identity" => @identity, "token" => @source.call.to_s.strip })
           rescue StandardError
             # Renewing early that fails keeps the token it has until it really ends.
             raise if refused || Time.now.to_f >= @expires

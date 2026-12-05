@@ -28,6 +28,7 @@ public class ClientTests
         var e = await Assert.ThrowsAsync<RollSecretsException>(() => c.ValuesAsync("staging"));
         Assert.Equal((0, "io"), (e.Status, e.Code));
         Assert.DoesNotContain("rlt_fake_token", e.Message);
+        Assert.Equal("config", Assert.Throws<RollSecretsException>(() => new RollSecretsClient(new RollSecretsOptions { Api = "http://api.roll.example", Token = "rlt_fake", InsecureHttp = false }, _ => null)).Code);
     }
 
     /// <summary>

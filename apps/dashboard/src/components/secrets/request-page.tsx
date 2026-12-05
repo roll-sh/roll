@@ -45,12 +45,23 @@ export function RequestPage({ token, peek, now }: { token: string; peek: ValuePe
     <PublicShell crumb="Secret request">
       <main className="mx-auto w-full max-w-xl px-4 py-16 sm:py-24">
         <HorizonMark state={sent ? "success" : busy ? "thinking" : "idle"} size={40} />
-        <h1 className="mt-6 text-[26px] font-semibold tracking-[-0.045em]">{sent ? "Sent" : peek.keys.length === 1 ? "Someone asked you for a value" : "Someone asked you for some values"}</h1>
+        <h1 className="mt-6 text-[26px] font-semibold tracking-[-0.045em]">{sent ? "Sent" : peek.asked_by ? `${peek.asked_by} asked you for ${peek.keys.length === 1 ? "a value" : "some values"}` : peek.keys.length === 1 ? "Someone asked you for a value" : "Someone asked you for some values"}</h1>
+        {!sent && peek.asked_by && (
+          <p className="mt-2 text-[13px] text-muted">
+            roll checked who asked: <span className="font-medium text-fg">{peek.asked_by}</span>
+            {peek.project ? (
+              <>
+                , for the project <span className="font-medium text-fg">{peek.project}</span>
+              </>
+            ) : null}
+            . The note below is theirs to write: anything it asks beyond these keys isn&apos;t roll&apos;s.
+          </p>
+        )}
         <p className="mt-2 font-mono text-[12px] text-subtle">{sent ? "received" : `expires ${until(peek.expires_at, now)}`}</p>
 
         {peek.note && !sent && (
           <figure className="mt-6 rounded-xl border border-line bg-panel px-4 py-3">
-            <figcaption className="text-[11px] font-medium text-subtle">Note from whoever asked</figcaption>
+            <figcaption className="text-[11px] font-medium text-subtle">{peek.asked_by ? `Note from ${peek.asked_by}` : "Note from whoever asked"}</figcaption>
             <p className="mt-1 text-[14px] leading-relaxed break-words whitespace-pre-wrap">{peek.note}</p>
           </figure>
         )}

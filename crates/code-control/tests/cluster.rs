@@ -1113,7 +1113,7 @@ async fn github_net(name: &str) -> (Net, String) {
         config.api_base = format!("http://{}:9/api", [127, 0, 0, 1].map(|b: u8| b.to_string()).join("."));
         config.web_base = "https://github.com".into();
         let client = code_github::ClientOptions { max_retries: 0, timeout: Duration::from_secs(2), ..Default::default() };
-        let mirror = code_github::MirrorConfig { debounce: Duration::from_secs(600), max_delay: Duration::from_secs(600), ..Default::default() };
+        let mirror = code_forge::MirrorConfig { debounce: Duration::from_secs(600), max_delay: Duration::from_secs(600), ..Default::default() };
         code_control::github::enable(&n.code, config, code_control::github::Options { mirror, client, ..Default::default() }).unwrap();
         n.code.set_github_delivery_claim(Duration::from_secs(2));
     }

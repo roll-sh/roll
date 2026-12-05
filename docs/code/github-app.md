@@ -2,7 +2,7 @@
 
 roll code connects to GitHub through a GitHub App. roll lands changes itself and mirrors the
 default branch back to GitHub, so the App needs to read the repository and push to it. What a
-connected repo does is in [architecture.md](architecture.md#github-connected-repositories).
+connected repo does is in [architecture.md](architecture.md#connected-repositories).
 
 ## 1. Create the App
 
@@ -111,4 +111,4 @@ seconds, however many changes land in between.
   back. Meanwhile `roll code land`, `roll code change create` and agent threads open pull requests
   on GitHub with the user's own GitHub login (`gh auth login`, `GH_TOKEN`, or git's credential
   helper); they land through roll once it's back. See
-  [architecture.md](architecture.md#github-connected-repositories).
+  [architecture.md](architecture.md#connected-repositories).

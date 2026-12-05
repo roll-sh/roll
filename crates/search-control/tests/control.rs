@@ -1056,13 +1056,17 @@ async fn a_reset_from_a_copy_is_decided_by_the_copys_allowlist() {
     // The operator, from inside: done.
     let (s, v) = reset(OFFICE, None).await;
     assert_eq!(s, 200, "{v}");
-    // rolld's own call in process is roll's, which no list filters; so, for now, is the operator's
-    // token over loopback (roll previews' restore points), but nobody else's from there.
+    // rolld's own call in process is roll's, which no list filters. The operator's token over
+    // HTTP is a caller like any other, from loopback too (a same-host proxy makes everyone look
+    // local): the list asks it, and its refusal is recorded with that address.
     let r = e.http.post(format!("{}/v1/search/clusters/{id}/reset", e.api)).header("x-test-roll", "1").json(&json!({"from": copy_id})).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
     let r = e.http.post(format!("{}/v1/search/clusters/{id}/reset", e.api)).header("x-test-from", "127.0.0.1").header("x-test-operator", "1").json(&json!({"from": copy_id})).send().await.unwrap();
-    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
-    assert_eq!(reset("127.0.0.1", None).await.0, 403);
+    let (s, v) = (r.status().as_u16(), r.text().await.unwrap());
+    assert!(s == 403 && v.contains("Forbidden due to traffic filtering: 127.0.0.1"), "{s} {v}");
+    let all = audit_entries(&e, "rsa", "?actor=operator&size=1000").await;
+    let refused = all.iter().map(|x| &x["entry"]).find(|en| en["event.action"] == "cluster.reset" && en["origin.address"] == "127.0.0.1").unwrap_or_else(|| panic!("no reset from 127.0.0.1 in {all:?}"));
+    assert_eq!((&refused["event.outcome"], &refused["http.response.status_code"]), (&json!("failure"), &json!(403)), "{refused}");
 }
 
 /// Every new cluster gets a daily snapshot policy on the default repository (an ordinary one:

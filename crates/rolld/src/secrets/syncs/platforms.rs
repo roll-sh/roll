@@ -101,7 +101,10 @@ impl Http {
 
     /// Send, and read at most [`ANSWER_MAX`] of the answer as JSON (`Null` if it isn't).
     pub(super) async fn send(&self, req: reqwest::RequestBuilder, what: &str) -> Result<(reqwest::StatusCode, Json)> {
-        let mut resp = req.send().await.map_err(|e| Error::Link(format!("{what}: {}", e.without_url())))?;
+        let (client, req) = req.build_split();
+        let mut req = req.map_err(|e| Error::Link(format!("{what}: {}", e.without_url())))?;
+        super::faked(&mut req);
+        let mut resp = client.execute(req).await.map_err(|e| Error::Link(format!("{what}: {}", e.without_url())))?;
         let status = resp.status();
         let mut body = Vec::new();
         while let Some(c) = resp.chunk().await.map_err(|e| Error::Link(format!("{what}: {}", e.without_url())))? {

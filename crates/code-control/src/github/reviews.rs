@@ -37,7 +37,7 @@ fn is_ours(hub: &Hub, u: Option<&User>) -> bool {
 
 /// The change for a PR, and the revision a GitHub commit is (0 when it isn't one of its heads).
 fn change_for(code: &Code, r: &RepoRow, pr: u64) -> Result<Option<Change>> {
-    match super::sync::change_by_pr(code, &r.id, pr)? {
+    match crate::hosts::ingest::change_by_number(code, &r.id, pr)? {
         Some(id) => Ok(Some(code.change_or_404(&id)?)),
         None => Ok(None),
     }

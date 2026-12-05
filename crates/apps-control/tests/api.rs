@@ -549,7 +549,8 @@ async fn visit_deployment(w: &World, host: &str, dep: &str) -> (StatusCode, Valu
 
 /// GET `path` until `pred` holds of its answer (about 4 s at most).
 async fn get_until(api: &axum::Router, path: &str, pred: impl Fn(&Value) -> bool) -> Value {
-    for _ in 0..800 {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
         let (_, v) = call(api, "GET", path, None).await;
         if pred(&v) {
             return v;
@@ -561,7 +562,8 @@ async fn get_until(api: &axum::Router, path: &str, pred: impl Fn(&Value) -> bool
 
 /// Wait for a deployment to finish; its final state.
 async fn settled(w: &World, svc: &str, env: &str, dep: &str) -> Value {
-    for _ in 0..1000 {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
         let (_, d) = call(&w.api, "GET", &format!("/v1/apps/services/{svc}/environments/{env}/deploys/{dep}"), None).await;
         if !["queued", "building", "deploying"].contains(&d["status"].as_str().unwrap_or("")) {
             return d;
@@ -1676,9 +1678,17 @@ async fn a_landing_just_before_a_service_is_made_deploys_it_once() {
             svc
         }
     };
-    // The landing follower is past its first look (it starts from the head then).
+    // The landing follower is past its first look (it starts from the head then, so a push
+    // before it would never be read).
     let a = made("a").await;
     let a = a["id"].as_str().unwrap().to_string();
+    for _ in 0..1000 {
+        if w.apps.store.get_state("landings").unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(w.apps.store.get_state("landings").unwrap().is_some(), "the landing follower never took its first look");
     w.code.push("f0f0f0f0f0f0", "warm", &[]);
     get_until(&w.api, &deploys(&a), |d| d.as_array().is_some_and(|d| d.iter().any(|x| x["revision"] == "f0f0f0f0f0f0"))).await;
     // Landed, the service made, and only then the landing read.
@@ -7066,7 +7076,10 @@ async fn a_gradual_rollout_shares_requests_and_rolls_back_a_deployment_that_erro
     assert!(w.fake.instances(&id).iter().all(|(_, dep, _)| *dep == d2["id"]), "the canary's instances are gone");
     // A manual rollout (Vercel's manual rolling releases): its step passes, then it waits for a
     // person; advanced past its last step it's live, rolled back by one it fails.
+    // Its step needs requests to pass, as every step does.
     call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"unset": ["FAKE_UNHEALTHY"]}))).await;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t = traffic(&w, stop.clone());
     let (st, s) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"rollout": {"steps": [50], "step_s": 1, "error_pct": 20, "manual": true}}}))).await;
     assert_eq!(st, StatusCode::OK, "{s}");
     let (_, d4) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({}))).await;
@@ -7091,6 +7104,8 @@ async fn a_gradual_rollout_shares_requests_and_rolls_back_a_deployment_that_erro
     assert_eq!(act(d5.clone(), "abort").await, StatusCode::ACCEPTED);
     let d5 = settled(&w, &id, "production", &d5).await;
     assert!(d5["status"] == "failed" && d5["error"].as_str().unwrap().contains("by a person"), "{d5}");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    t.await.unwrap();
     assert_eq!(call(&w.api, "GET", &base, None).await.1["active"]["id"].as_str(), Some(d4.as_str()));
     // A rollout that checks first (`rollout.checks`, Checkly's deployment checks): the browser
     // checks run against the new deployment's own URL before it takes a request; one that fails
@@ -7543,9 +7558,11 @@ async fn a_worker_follows_its_queues_depth() {
     assert_eq!(env["scaling"], json!({"backlog": 25, "wanted": 3}), "{env}");
     // Drained: one at a time, down to none (a floor of 0).
     settle(0, 0).await;
-    // Each run of steps one way is one event, the reason its backlog.
+    // Each run of steps one way is one event, the reason its backlog; the last run's is recorded
+    // once it has stopped for `SCALE_RUN`.
     let mut ev = Value::Null;
-    for _ in 0..500 {
+    let deadline = Instant::now() + apps_control::live::SCALE_RUN + Duration::from_secs(25);
+    while Instant::now() < deadline {
         ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
         let ours: Vec<&Value> = ev["events"].as_array().unwrap().iter().filter(|e| e["service"] == id.as_str() && e["kind"].as_str().is_some_and(|k| k.starts_with("scale."))).collect();
         if ours.len() == 2 {
@@ -9120,6 +9137,75 @@ async fn variables_move_into_the_services_folder_and_a_deploy_from_it_drops_roll
     assert_eq!(source(&l, "REGION"), Some(("secret".into(), Some(folder))), "{l}");
 }
 
+/// A MySQL template's credentials moved into its folder are still what links and references to
+/// it read (its own variables as its deploy reads them, resolved as it). A caller roll secrets
+/// refused isn't asked again by each deploy, until a move is asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_to_a_template_database_reads_its_credentials_after_they_move() {
+    use apps_control::integrations::{FolderVar, FolderWrite, SecretVar};
+    struct Folders;
+    // Each service's folder: (service, name, value, sensitive).
+    static KEYS: Mutex<Vec<(String, String, String, bool)>> = Mutex::new(Vec::new());
+    static REFUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    #[async_trait]
+    impl apps_control::integrations::SecretSource for Folders {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        async fn resolve(&self, _: &str, _: &str, service: &str) -> anyhow::Result<Vec<SecretVar>> {
+            Ok(KEYS.lock().iter().filter(|k| k.0 == service).map(|(_, name, value, sensitive)| SecretVar { name: name.clone(), value: value.clone(), link: None, sensitive: *sensitive, plain: false, binding: None, folder: true }).collect())
+        }
+        async fn folder_available(&self, _: &str, _: &str, _: &str) -> bool {
+            true
+        }
+        async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, service: &str, set: Vec<FolderVar>, _: Vec<String>, _: &str) -> anyhow::Result<FolderWrite> {
+            WRITES.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(!REFUSE.load(Ordering::SeqCst), "no write on the folder");
+            KEYS.lock().extend(set.into_iter().map(|v| (service.to_string(), v.name, v.value, v.sensitive)));
+            Ok(FolderWrite::Applied { seq: 1 })
+        }
+    }
+    let w = world_full(|_| {}, false, |d| d.secrets = Arc::new(Folders)).await;
+    let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{db}");
+    let id = db["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    let redeploy = |base: String, sid: String| {
+        let w = &w;
+        async move {
+            let (st, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+            assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+            assert_eq!(settled(w, &sid, "production", d["id"].as_str().unwrap()).await["status"], "active");
+            d
+        }
+    };
+
+    // Refused: said once, and the next deploy doesn't ask again.
+    assert_eq!(redeploy(base.clone(), id.clone()).await["variables_move"]["state"], "apps");
+    assert!(redeploy(base.clone(), id.clone()).await.get("variables_move").is_none());
+    assert_eq!(WRITES.load(Ordering::SeqCst), 1, "asked once");
+    // Asked for: asked again; moved, and a deploy from the folder drops roll apps' copies.
+    REFUSE.store(false, Ordering::SeqCst);
+    let (st, m) = call(&w.api, "POST", &format!("{base}/variables/move"), None).await;
+    assert_eq!((st, &m["state"]), (StatusCode::OK, &json!("moved")), "{m}");
+    redeploy(base.clone(), id.clone()).await;
+    assert_eq!(call(&w.api, "GET", &format!("{base}/variables"), None).await.1["store"]["state"], "folder");
+    let password = KEYS.lock().iter().find(|k| k.0 == id && k.1 == "MYSQL_PASSWORD").map(|k| k.2.clone()).expect("moved");
+
+    // A service linked to it, and one referring to it set after the move, read the folder.
+    let (app, _) = image_service(&w, "blog", json!({"port": 80})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{app_id}/links/service/{id}"), Some(json!({}))).await.0, StatusCode::OK);
+    let app_base = format!("/v1/apps/services/{app_id}/environments/production");
+    call(&w.api, "PATCH", &format!("{app_base}/variables"), Some(json!({"set": {"WHO": "${{ db.MYSQL_USER }}", "FAKE_ECHO": "DATABASE_URL,WHO"}}))).await;
+    let d = redeploy(app_base, app_id).await;
+    let (_, body) = visit_deployment(&w, &host(&app["environments"][0]["url"]), d["id"].as_str().unwrap()).await;
+    assert_eq!(body["vars"]["DATABASE_URL"], format!("mysql://app:{password}@db.production.internal:3306/app"), "{body}");
+    assert_eq!(body["vars"]["WHO"], "app", "{body}");
+}
+
 /// Project secrets in an environment's values are shown only to whom roll secrets would show
 /// them: otherwise the reveal is a 403 naming them, never a partial answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -10134,9 +10220,32 @@ async fn requests_and_cpu_through_the_proxy_are_billed() {
 /// volume and hostname wait, and a restore brings it back as it was. Deleted again, or once the
 /// prune sweep finds it past 48 hours, it goes for good and leaves nothing running or kept: its
 /// volume goes (after a last backup), and the project's network once no other service uses it.
+/// Its roll secrets folders stay through a restore's window and go with it for good: as whoever
+/// deletes it for good, or, for the sweep, whoever deleted it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deleted_service_is_restored_or_goes_for_good() {
-    let w = world_full(|_| {}, true, |_| {}).await;
+    use apps_control::integrations::{Deleter, FolderGone, SecretVar};
+    struct Folders;
+    static ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    #[async_trait]
+    impl apps_control::integrations::SecretSource for Folders {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        async fn resolve(&self, _: &str, _: &str, _: &str) -> anyhow::Result<Vec<SecretVar>> {
+            Ok(Vec::new())
+        }
+        async fn delete_folders(&self, who: Deleter<'_>, _: &str, service: &str) -> anyhow::Result<Vec<FolderGone>> {
+            let who = match who {
+                Deleter::Asking(_) => "asking".to_string(),
+                Deleter::Maker(m) => m.to_string(),
+                Deleter::Nobody => "nobody".to_string(),
+            };
+            ASKED.lock().push(format!("{service} {who}"));
+            Ok(vec![FolderGone { environment: "production".into(), kept: None }])
+        }
+    }
+    let w = world_full(|_| {}, true, |d| d.secrets = Arc::new(Folders)).await;
     let (db, _) = image_service(&w, "db", json!({"type": "worker", "volume": {"mount": "/data", "size_gb": 1}})).await;
     let (web, _) = image_service(&w, "web", json!({"port": 80, "min_instances": 1})).await;
     let url = host(&web["environments"][0]["url"]);
@@ -10177,18 +10286,22 @@ async fn a_deleted_service_is_restored_or_goes_for_good() {
     let (_, trail) = call(&w.api, "GET", &format!("/v1/apps/services/{web}/activity"), None).await;
     let kinds: Vec<&str> = trail.as_array().unwrap().iter().filter_map(|e| e["kind"].as_str()).collect();
     assert_eq!(kinds[..2], ["audit.restored", "audit.deleted"], "{trail}");
-    // Deleted twice: gone for good, its volume (after a last backup) and instances with it.
-    for _ in 0..2 {
-        assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{db}"), None).await.0, StatusCode::NO_CONTENT);
-    }
+    assert!(ASKED.lock().is_empty(), "a restore can follow a delete: its folders stay");
+    // Deleted twice: gone for good, its volume (after a last backup) and instances with it, and
+    // its folders as whoever asks.
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{db}"), None).await.0, StatusCode::NO_CONTENT);
+    let (st, gone) = call(&w.api, "DELETE", &format!("/v1/apps/services/{db}"), None).await;
+    assert_eq!((st, &gone["secrets"]), (StatusCode::OK, &json!({ "deleted": ["production"], "kept": [] })), "{gone}");
+    assert_eq!(*ASKED.lock(), [format!("{db} asking")]);
     assert_eq!((w.fake.volume(&volume), w.fake.instances(&db).len()), (None, 0), "its volume and instances");
     assert!(w.fake.networks().contains(&net), "web still uses the network");
     assert_eq!(call(&w.api, "POST", &format!("/v1/apps/services/{db}/restore"), None).await.0, StatusCode::NOT_FOUND);
     // Past 48 hours, the prune sweep deletes it for good.
     assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{web}"), None).await.0, StatusCode::NO_CONTENT);
-    w.apps.store.set_deleted(&web, None).unwrap();
-    w.apps.store.set_deleted(&web, Some(code_sql::now_ms() - 49 * 3600 * 1000)).unwrap();
+    w.apps.store.set_deleted(&web, None, None).unwrap();
+    w.apps.store.set_deleted(&web, Some(code_sql::now_ms() - 49 * 3600 * 1000), Some("usr_deleter")).unwrap();
     w.apps.prune().await;
+    assert_eq!(ASKED.lock()[1], format!("{web} usr_deleter"), "the sweep's purge acts as whoever deleted it");
     assert_eq!(call(&w.api, "GET", &format!("/v1/apps/services?project={}&deleted=true", w.project), None).await.1, json!([]));
     assert!(!w.fake.networks().contains(&net) && w.fake.instances(&web).is_empty(), "{:?}", w.fake.networks());
 }

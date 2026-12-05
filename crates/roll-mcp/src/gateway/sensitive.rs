@@ -21,7 +21,8 @@ impl Gateway {
     /// What a call sends out, counted in the audit log and toward its record (`seen`) when it
     /// holds sensitive data. It never stops the call.
     pub(super) async fn screen_arguments(&self, c: &hook::Call<'_>, seen: &mut Option<Seen>) {
-        let found = sensitive::scan(c.arguments);
+        // Arguments aren't an answer: no shape in them is a content block's bytes.
+        let found = sensitive::scan_at(c.arguments, sensitive::At::Inside);
         Seen::found(seen, &found);
         self.sensitive_audit(c, "arguments", &found, Vec::new()).await;
     }

@@ -19,7 +19,12 @@ export type Environment = {
   expires_at: number | null;
   protected: boolean;
   approvals: number;
+  /** Who may approve: people, or `role:X` (that role or higher); empty: its admins. */
   approvers: string[];
+  /** How long an approval of a change here counts, in days (1–30, 7 by default). */
+  approval_ttl_days: number;
+  /** Who alone may apply a change here without its approvals (people, `group:<id>`, `role:X`); absent: its standing admins. */
+  bypass?: string[];
   created_at: number;
   secrets: number;
   /** Keys unchanged for longer are flagged stale (insights); null: never. */
@@ -130,7 +135,9 @@ export type SetSecret = { value?: string; comment?: string; tags?: string[]; typ
 /** `path`: another folder for this one operation (default: the batch's). */
 export type Op =
   | { op: "set"; key: string; value?: string; comment?: string; tags?: string[]; type?: SecretType; link?: Link | null; path?: string; expires_at?: number | null; if_version?: number }
-  | { op: "delete"; key: string; type?: SecretType; path?: string; if_version?: number };
+  | { op: "delete"; key: string; type?: SecretType; path?: string; if_version?: number }
+  /** A shared key moved to the folder `to` on the server (value, history, version and all; a sensitive one too). `path`: where it is; `replace`: a key already at `to` goes. */
+  | { op: "move"; key: string; to: string; path?: string; if_version?: number; replace?: boolean };
 /** `confirm`: the public certificate ids a 409 `confirm_required` named, to share one's private key between a protected environment and one that isn't anyway. */
 export type Batch = { path?: string; message?: string; ops: Op[]; if_seq?: number; confirm?: string };
 export type ChangeKind = "write" | "rollback" | "promote" | "rotate" | "request" | "rename";
@@ -192,7 +199,7 @@ export type RequestState = "open" | "approved" | "rejected" | "applied" | "close
 export type Review = { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[]; /** The person behind `by` (their session or own token count as one approver). */ person?: string };
 /** One item of a change request with its values: `now` is null for a new key or a live/dynamic link. */
 /** `proposed_weak`: why the proposed credential is easy to guess. */
-export type RequestValue = { key: string; path: string; type: "shared" | "personal"; delete: boolean; now: string | null; now_link: Link | null; proposed: string | null; proposed_link: Link | null; proposed_weak?: string };
+export type RequestValue = { key: string; path: string; type: "shared" | "personal"; delete: boolean; now: string | null; now_link: Link | null; proposed: string | null; proposed_link: Link | null; proposed_weak?: string; moved_from?: string; from_version?: number };
 
 export type KeyInsight = { key: string; version: number; updated_at: number; updated_by: string; last_read_at: number | null; last_read_by: string | null; reads_30d: number; stale: boolean; expires_at: number | null; expiring: boolean;
   /** In a protected environment: unprotected environments holding the very same value. */
@@ -287,6 +294,8 @@ export type ChangeRequest = {
   author: string;
   /** The caller opened it: their approval wouldn't count. */
   yours: boolean;
+  /** It waits on the caller: open (or rejected), a gate they may approve still needs approvals, and they haven't approved it. */
+  waiting_on_you: boolean;
   at: number;
   state: RequestState;
   items: Item[];
@@ -294,7 +303,7 @@ export type ChangeRequest = {
   approvals: number;
   approvals_needed: number;
   /** What it must pass: the environment's policy (no `path`) and each folder policy covering a key it changes. */
-  gates: { path?: string; approvals: number; approvers?: string[]; approved: number }[];
+  gates: { path?: string; approvals: number; approvers?: string[]; approval_ttl_days: number; approved: number }[];
   applied_seq: number | null;
   /** What it does instead of changing keys: a protected environment's delete, kept for the recovery window once applied, or a leaked key's rotation (its one item), with no grace for the leaked credential. */
   action?: "delete_environment" | "rotate";
@@ -312,7 +321,7 @@ export type EnvironmentDeleted = null | { environment: string; deleted_at: numbe
 /** `POST …/environments/{env}/recover`: the environment is back; managed links got new credentials (`rotated`), or say which didn't. */
 export type RecoveredEnvironment = { project: string; environment: string; recovered_at: number; rotated: number; rotation_failed: string[] };
 /** A folder's own change policy: its keys change only through approved requests. */
-export type FolderPolicy = { path: string; approvals: number; approvers: string[]; created_at: number; created_by: string };
+export type FolderPolicy = { path: string; approvals: number; approvers: string[]; approval_ttl_days: number; created_at: number; created_by: string };
 export type LinkField = { field: string; label: string; modes: LinkMode[]; secret: boolean; suggest: string; credential?: string };
 export type LinkTarget = { kind: string; ref: string; name: string; fields: LinkField[] };
 export type Lease = {
@@ -550,7 +559,7 @@ export type DismissReason = "revoked" | "false_positive" | "used_in_tests" | "wo
 export type Dismissal = { reason: DismissReason; comment?: string; by: string; at: number };
 /** A finding as Health lists it: what `…/health/dismiss` and `…/health/reopen` name. */
 export type FindingRef = { issue: Finding["issue"]; environment: string; path: string; key: string };
-export type Finding = { issue: "leaked" | "decoy_used" | "production_unprotected" | "backup_left" | "off_policy" | "identity_refused" | "backup_failing" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "public_repo_no_leak_rotation" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "sync_stopped" | "stored_cloud_key" | "identity_by_name" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; level: FindingLevel; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; leak?: LeakAlert; dismissed?: Dismissal; /** The key's version when the finding was made: a fix sends it as `if_version`. */ version?: number };
+export type Finding = { issue: "leaked" | "decoy_used" | "production_unprotected" | "backup_left" | "off_policy" | "identity_refused" | "backup_failing" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "public_repo_no_leak_rotation" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "sync_stopped" | "syncs_faked" | "stored_cloud_key" | "identity_by_name" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; level: FindingLevel; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; leak?: LeakAlert; dismissed?: Dismissal; /** The key's version when the finding was made: a fix sends it as `if_version`. */ version?: number };
 /** roll secrets' policy (`GET`/`PUT /v1/secrets/policy`, the operator's or an admin account's): floors every project may only tighten; `null` is no floor. */
 export type Guardrails = { production_approvals: number | null; leaks_rotate: "managed" | null; sync_kinds: string[] | null; no_stored_cloud_keys: boolean; max_token_days: number | null; no_breakglass: boolean; updated_at: number | null; updated_by: string | null };
 /** One project's findings (`GET /v1/secrets/findings`). */

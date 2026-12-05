@@ -250,7 +250,7 @@ pub async fn federated(a: Arc<Access>, f: &HashMap<String, String>, ip: Option<s
                 // knew a spelling of a shared issuer (#1650), or a new shared issuer, never lets
                 // another tenant's runs in.
                 if let Err(e) = roll_oidc::check_identity(&i.issuer, &i.subject, &i.claims) {
-                    why = format!("this client's trusted identity no longer passes roll's rules ({e}); an admin saves it again");
+                    why = format!("this client's trusted identity no longer passes roll's rules ({e}); an admin rotates the client to an identity that names one project or repository");
                     continue;
                 }
                 let key = (i.issuer.clone(), i.audience.clone(), i.jwks.clone());

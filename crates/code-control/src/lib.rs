@@ -18,6 +18,7 @@ pub mod git;
 pub mod kept;
 pub mod leaks;
 pub mod github;
+pub mod hosts;
 mod secret_leaks;
 mod unstored;
 pub mod mcp;
@@ -75,6 +76,10 @@ pub struct Config {
     /// Owners' own reviewer providers (`base_url`) may be loopback and private addresses.
     /// `None`: only on an open local daemon (no admin token).
     pub allow_private_providers: Option<bool>,
+    /// Hosts' base URLs and plain git remotes (`hosts`) may be loopback and private addresses,
+    /// over plain HTTP too (`ROLL_CODE_HOSTS_ALLOW_PRIVATE`). `None`: only on an open local
+    /// daemon (no admin token).
+    pub allow_private_hosts: Option<bool>,
     /// First retry delay of a failed review-app delivery (then ×3 per attempt, at most 6 h).
     pub review_app_retry_ms: u64,
     /// roll's own reviewer: providers, keys, prices (`ai::AiConfig::from_env`).
@@ -135,6 +140,7 @@ impl std::fmt::Debug for Config {
             max_paths,
             allow_private_webhooks,
             allow_private_providers,
+            allow_private_hosts,
             review_app_retry_ms,
             review,
             max_streams_per_caller,
@@ -163,6 +169,7 @@ impl std::fmt::Debug for Config {
             .field("max_paths", max_paths)
             .field("allow_private_webhooks", allow_private_webhooks)
             .field("allow_private_providers", allow_private_providers)
+            .field("allow_private_hosts", allow_private_hosts)
             .field("review_app_retry_ms", review_app_retry_ms)
             .field("review", review)
             .field("max_streams_per_caller", max_streams_per_caller)
@@ -260,6 +267,7 @@ impl Config {
             max_paths: 50_000,
             allow_private_webhooks: None,
             allow_private_providers: None,
+            allow_private_hosts: None,
             review_app_retry_ms: 10_000,
             review: ai::AiConfig::default(),
             max_streams_per_caller: 32,
@@ -490,6 +498,8 @@ pub struct Code {
     /// Another product's ear on the App's verified push and pull request events
     /// ([`Code::on_github_event`]).
     pub(crate) github_listener: std::sync::OnceLock<GitHubListener>,
+    /// Repos connected to other hosts: their mirrors, imports and reconcilers here.
+    pub(crate) hosts: hosts::Hosts,
     /// roll secrets, once rolld plugged it in ([`Code::set_secret_env`]).
     pub(crate) secret_env: std::sync::OnceLock<Arc<dyn SecretEnv>>,
     /// roll-access's answer to "may this grant read that repo" ([`Code::set_grant_reach`]).
@@ -648,6 +658,7 @@ impl Code {
             runner: RwLock::new(None),
             github: std::sync::OnceLock::new(),
             github_listener: std::sync::OnceLock::new(),
+            hosts: hosts::Hosts::default(),
             secret_env: std::sync::OnceLock::new(),
             grant_reach: std::sync::OnceLock::new(),
             queues: queue::Queues::default(),
@@ -681,6 +692,7 @@ impl Code {
         if let Some(cfg) = code.config.cluster.clone() {
             cluster::join(&code, cluster_db, cfg)?;
         }
+        hosts::start(&code);
         Ok(code)
     }
 

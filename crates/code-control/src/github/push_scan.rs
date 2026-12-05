@@ -1,8 +1,10 @@
-//! Pushes to a connected GitHub repo checked for roll secrets' values (docs/secrets.md, "On
-//! GitHub.com: roll code's GitHub App"). GitHub.com runs no pre-receive hook, so nothing blocks
-//! the push: after it, its added lines are matched as roll secrets' scanner matches them, a value
+//! Pushes to a connected repo checked for roll secrets' values (docs/secrets.md, "On GitHub.com:
+//! roll code's GitHub App"). A host runs no pre-receive hook of roll's, so nothing blocks the
+//! push: after it, its added lines are matched as roll secrets' scanner matches them, a value
 //! found is a leak (`secret.leaked`, rotated under the project's `leaks.rotate`), and the commit
-//! gets a `roll secrets` check run that fails, which branch protection can require.
+//! gets a `roll secrets` check run that fails (GitHub's, here), or a commit status where another
+//! host has them ([`crate::hosts::outbox`]), which branch protection can require. [`scan`] is the
+//! host-neutral part.
 //!
 //! - **Queued, not run, by the push.** [`queue`] adds a `push_scan` delivery to the one queue
 //!   (`review_deliveries`, target `gh_<repo>`) once the push's commits are in roll, so the scan
@@ -24,7 +26,7 @@ use super::outbox::{self, Job};
 use super::{Hub, link_of, mark, set_mark};
 use crate::model::RepoRow;
 use crate::{Code, Error, Result};
-use code_github::PushDraft;
+use code_forge::PushDraft;
 use code_github::model::{CheckConclusion, CheckOutput, CheckRunRequest, CheckStatus as GhStatus};
 use code_store::{ChangesetId, Mode, Oid};
 use serde::{Deserialize, Serialize};
@@ -61,40 +63,45 @@ pub(super) async fn queue(code: &Code, r: &RepoRow, p: &PushDraft) -> Result<()>
     Ok(())
 }
 
-/// A finished scan, kept per commit (`secret-scan-out:`) so a retry of its check run doesn't
-/// read and ask again.
+/// A finished scan, kept per commit (`secret-scan-out:`) so a retry of its report doesn't read
+/// and ask again.
 #[derive(Serialize, Deserialize)]
-struct Outcome {
-    failed: bool,
-    title: String,
-    summary: String,
+pub(crate) struct Outcome {
+    pub failed: bool,
+    pub title: String,
+    pub summary: String,
+}
+
+/// Scan a push to repo `r` (once per pushed commit): `None` when roll secrets doesn't scan the
+/// repo's pushes, or the commit isn't in roll any more. `principal` is who asks roll secrets (one
+/// per installation or connection and repo, so one repo's pushes never spend another's limits).
+pub(crate) async fn scan(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, after: &str, principal: String, pusher: Option<&str>) -> Result<Option<Outcome>> {
+    let Some(secrets) = code.secret_env.get().cloned() else { return Ok(None) };
+    let out_key = format!("secret-scan-out:{}:{after}", r.id);
+    if let Some(o) = mark(code, &out_key)?.and_then(|v| serde_json::from_str::<Outcome>(&v).ok()) {
+        return Ok(Some(o));
+    }
+    if !secrets.scans_pushes(&r.full_name()).await.map_err(Error::Internal)? {
+        return Ok(None);
+    }
+    let Some(head) = oid(after).and_then(|o| code.store.changeset_of_git(&r.id, &o).ok().flatten()) else {
+        // The push's handler brought it in before queueing this: it's gone since (the repo was
+        // imported again), and a newer push has its own scan.
+        tracing::warn!(repo = %r.full_name(), commit = %after, "a pushed commit to scan isn't in roll");
+        return Ok(None);
+    };
+    let read = read(code, r, r#ref, before, head).await?;
+    let push = crate::PushScan { principal, pusher: pusher.map(str::to_string), r#ref: r#ref.chars().take(256).collect() };
+    let o = ask(&*secrets, &r.full_name(), &push, read).await?;
+    set_mark(code, &out_key, &serde_json::to_string(&o).unwrap_or_default())?;
+    Ok(Some(o))
 }
 
 /// The `push_scan` delivery, on the repo's owner: scan the push (once), then its check run.
 pub(super) async fn run(code: &Code, hub: &Hub, repo_id: &str, r#ref: &str, before: Option<&str>, after: &str, pusher: Option<&str>) -> Result<()> {
-    let Some(secrets) = code.secret_env.get().cloned() else { return Ok(()) };
     let Some(r) = code.db.repo_by_id(repo_id)? else { return Ok(()) };
     let Some(link) = link_of(&r).filter(|l| l.connected) else { return Ok(()) };
-    let out_key = format!("secret-scan-out:{repo_id}:{after}");
-    let outcome = match mark(code, &out_key)?.and_then(|v| serde_json::from_str::<Outcome>(&v).ok()) {
-        Some(o) => o,
-        None => {
-            if !secrets.scans_pushes(&r.full_name()).await.map_err(Error::Internal)? {
-                return Ok(());
-            }
-            let Some(head) = oid(after).and_then(|o| code.store.changeset_of_git(repo_id, &o).ok().flatten()) else {
-                // The push's handler brought it in before queueing this: it's gone since (the repo
-                // was imported again), and a newer push has its own scan.
-                tracing::warn!(repo = %r.full_name(), commit = %after, "a pushed commit to scan isn't in roll");
-                return Ok(());
-            };
-            let read = read(code, &r, r#ref, before, head).await?;
-            let push = crate::PushScan { installation: link.installation_id, pusher: pusher.map(str::to_string), r#ref: r#ref.chars().take(256).collect() };
-            let o = ask(&*secrets, &r.full_name(), &push, read).await?;
-            set_mark(code, &out_key, &serde_json::to_string(&o).unwrap_or_default())?;
-            o
-        }
-    };
+    let Some(outcome) = scan(code, &r, r#ref, before, after, format!("github:{}", link.installation_id), pusher).await? else { return Ok(()) };
     let conclusion = if outcome.failed { CheckConclusion::Failure } else { CheckConclusion::Success };
     let output = Some(CheckOutput { title: outcome.title, summary: outcome.summary, text: None });
     let gh = |e: code_github::Error| Error::Internal(e.into());
