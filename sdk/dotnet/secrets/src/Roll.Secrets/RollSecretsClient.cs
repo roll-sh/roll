@@ -74,6 +74,11 @@ public sealed class RollSecretsClient : IDisposable
         {
             throw new RollSecretsException(400, "config", "set Api, or ROLL_API_URL");
         }
+        var insecure = o.InsecureHttp ?? (Env("ROLL_INSECURE_HTTP")?.Trim().ToLowerInvariant() is "1" or "true" or "yes");
+        if (!insecure && PlainHttpElsewhere(api))
+        {
+            throw new RollSecretsException(400, "config", api + " is plain http:// to another machine: the token would cross the network in the clear. Use https://, or InsecureHttp (ROLL_INSECURE_HTTP=1) on a network you trust");
+        }
         _api = api.TrimEnd('/');
         _token = o.Token ?? Env("ROLL_TOKEN");
         _project = o.Project ?? Env("ROLL_PROJECT");
@@ -108,6 +113,20 @@ public sealed class RollSecretsClient : IDisposable
             var source = o.OidcToken ?? (ct => Oidc.TokenAsync(_http, _api, Env, ct));
             _login = new Relogin(this, identity!, source);
         }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="api"/> is plain <c>http://</c> to anything but this machine: a token
+    /// sent there crosses the network in the clear. Read from the URL alone (no name is looked up).
+    /// </summary>
+    public static bool PlainHttpElsewhere(string api)
+    {
+        if (!Uri.TryCreate(api.Trim(), UriKind.Absolute, out var u) || !string.Equals(u.Scheme, "http", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        var host = u.IdnHost.Trim('[', ']').ToLowerInvariant();
+        return !(host == "localhost" || (System.Net.IPAddress.TryParse(host, out var ip) && System.Net.IPAddress.IsLoopback(ip)));
     }
 
     // Requests.

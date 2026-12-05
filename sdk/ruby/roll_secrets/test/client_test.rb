@@ -45,6 +45,7 @@ class SealedBoxesTest < Minitest::Test
     assert_equal [0, "io"], [e.status, e.code]
     refute_nil e.cause
     refute_includes e.message, "rlt_fake_token"
+    assert_equal "config", assert_raises(RollSecrets::SecretsError) { RollSecrets::Client.new("http://api.roll.example", "rlt_fake", insecure_http: false) }.code, "plain http:// elsewhere is refused"
   end
 
   def test_a_box_sealed_by_roll_opens_only_for_its_context

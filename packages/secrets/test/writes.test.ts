@@ -31,7 +31,7 @@ test("set and delete write one key and drop the cache; approval_required is an e
     delete stored[key];
     return json(200, { change, secret: null, warnings: [] });
   }) as typeof globalThis.fetch;
-  const client = createClient({ api: "http://rolld.test", token: "rlt_test", project: "prj_1", fetch, cacheTtlMs: 3_600_000 });
+  const client = createClient({ api: "http://127.0.0.1", token: "rlt_test", project: "prj_1", fetch, cacheTtlMs: 3_600_000 });
 
   const before = await client.values("production", { dynamic: false });
   assert.deepEqual([before.values, before.dynamic, before.leases], [{ A: "1" }, ["PW"], []], "dynamic=false leaves the dynamic key out");

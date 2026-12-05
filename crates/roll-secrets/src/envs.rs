@@ -269,6 +269,49 @@ pub struct Import {
     pub path: String,
 }
 
+/// What [`Secrets::delete_folder_as_maker`] did with a folder: the environments where it was
+/// deleted, and those where it stays and why.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct FolderDeleted {
+    pub deleted: Vec<String>,
+    pub kept: Vec<FolderKept>,
+}
+
+/// One environment where [`Secrets::delete_folder_as_maker`] kept the folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FolderKept {
+    pub environment: String,
+    #[serde(flatten)]
+    pub kept: Kept,
+}
+
+/// Why a folder stays: named, with roll secrets' own words (a place and a rule, never a value).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "reason", content = "why", rename_all = "snake_case")]
+pub enum Kept {
+    /// The maker may not delete there now (their rights, or they're gone).
+    Forbidden(String),
+    /// A protected environment, or a folder policy: deleting it needs a change request.
+    NeedsApproval(String),
+}
+
+impl Kept {
+    /// The reason's name: `forbidden` or `approval_required`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Kept::Forbidden(_) => "forbidden",
+            Kept::NeedsApproval(_) => "approval_required",
+        }
+    }
+
+    /// roll secrets' words for it.
+    pub fn why(&self) -> &str {
+        match self {
+            Kept::Forbidden(w) | Kept::NeedsApproval(w) => w,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Folder {
     pub path: String,
@@ -465,7 +508,7 @@ impl Secrets {
         let mut ops = e.secrets;
         if e.replace {
             let named: std::collections::HashSet<String> = ops.iter().map(|o| match o {
-                crate::Op::Set { key, .. } | crate::Op::Delete { key, .. } => key.clone(),
+                crate::Op::Set { key, .. } | crate::Op::Delete { key, .. } | crate::Op::Move { key, .. } => key.clone(),
             }).collect();
             let own = self.secrets(project, slug, &path, caller)?;
             ops.extend(own.into_iter().filter(|s| s.source == crate::read::Source::Own && s.kind == crate::SecretType::Shared && s.link.is_none() && !named.contains(&s.key)).map(|s| crate::Op::Delete { key: s.key, kind: None, path: None, if_version: None }));
@@ -865,6 +908,51 @@ impl Secrets {
             audit::record(c, self.keys()?, project, caller, "folder.delete", Some(slug), Some(&path), &[], &format!("deleted {path}"), now)?;
             Ok(change)
         })
+    }
+
+    /// Deletes `path` in every environment of `project` as `by` would now (the maker's rights,
+    /// checked on this call, never cached): roll apps' purge of a service's `/services/<id>`.
+    /// Each environment holding it goes through [`Secrets::delete_folder`], so its checks
+    /// (folder policies, protected environments), its change, its audit entry (as `by`, roll
+    /// acting for them as `why`) and its pausing of the syncs on or under it are the route's. An
+    /// environment where `by` may not delete it, or where it needs a change request, keeps it,
+    /// and the answer says which and why (never a value).
+    pub fn delete_folder_as_maker(&self, project: &str, path: &str, by: &str, why: &str) -> Result<FolderDeleted> {
+        let path = names::path(path)?;
+        let slugs: Vec<String> = self.db.read(|c| {
+            c.query(
+                "SELECT e.slug FROM folders f JOIN environments e ON e.id = f.env_id WHERE e.project_id = ? AND f.path = ? AND e.forgotten_at IS NULL ORDER BY e.position, e.slug",
+                [project, path.as_str()],
+                |r| r.get::<_, String>(0),
+            )
+        })?;
+        let mut out = FolderDeleted::default();
+        if slugs.is_empty() {
+            return Ok(out);
+        }
+        let caller = match self.maker_caller(by, why) {
+            Ok(c) => Ok(c),
+            Err(Error::Forbidden(w)) => Err(Kept::Forbidden(w)),
+            Err(e) => return Err(e),
+        };
+        for environment in slugs {
+            let kept = match &caller {
+                Err(k) => k.clone(),
+                Ok(c) => match self.delete_folder(project, &environment, &path, c) {
+                    Ok(_) => {
+                        out.deleted.push(environment);
+                        continue;
+                    }
+                    // Gone meanwhile (the folder, its environment or its project).
+                    Err(Error::NotFound(_)) => continue,
+                    Err(Error::Forbidden(w)) => Kept::Forbidden(w),
+                    Err(Error::Conflict("approval_required", w)) => Kept::NeedsApproval(w),
+                    Err(e) => return Err(e),
+                },
+            };
+            out.kept.push(FolderKept { environment, kept });
+        }
+        Ok(out)
     }
 
     pub fn imports(&self, project: &str, slug: &str, path: &str, caller: &Caller) -> Result<Vec<Import>> {

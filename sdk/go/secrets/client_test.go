@@ -54,6 +54,9 @@ func TestNoAnswerIsAnErrorAndAReadIsTriedAgain(t *testing.T) {
 	if !errors.As(err, &e) || e.Status != 0 || e.Code != "io" || e.Err == nil || strings.Contains(e.Error(), "rlt_fake_token") {
 		t.Fatalf("no answer: %#v", err)
 	}
+	if _, err := (&Client{API: "http://api.roll.example", Token: "rlt_fake", Project: "prj_a"}).Values(context.Background(), "staging", ""); !errors.As(err, &e) || e.Code != "config" {
+		t.Fatalf("plain http:// elsewhere is refused: %v", err)
+	}
 	var mu sync.Mutex
 	seen := map[string]int{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
