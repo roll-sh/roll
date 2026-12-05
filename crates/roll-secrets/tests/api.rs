@@ -5165,9 +5165,9 @@ async fn datadog_keys_rotate_and_a_refused_rotation_is_rotation_failed() {
 async fn a_key_read_only_through_an_import_isnt_unread() {
     let api = Api::new().await;
     api.ok(Method::PUT, "/environments/staging/secrets/SENTRY_DSN?path=/shared", Some(json!({ "value": "https://fake-dsn@sentry.example/1" }))).await;
-    api.ok(Method::PUT, "/environments/staging/secrets/OLD_TOKEN?path=/shared", Some(json!({ "value": "fake-old-token" }))).await;
+    api.ok(Method::PUT, "/environments/staging/secrets/OLD_TOKEN?path=/old", Some(json!({ "value": "fake-old-token" }))).await;
     api.ok(Method::PUT, "/environments/staging/imports?path=/api", Some(json!([{ "environment": "staging", "path": "/shared" }]))).await;
-    // The api folder's service reads it; nobody reads /shared itself, nor OLD_TOKEN anywhere.
+    // The api folder's service reads it; nobody reads /shared itself, nor /old.
     let token = api.token(json!({ "name": "api", "environments": ["staging"], "actions": ["read", "reveal"] }));
     let (s, v) = api.req(Method::GET, "/environments/staging/values?path=/api", None, Some(token.as_str())).await;
     assert!(s == StatusCode::OK && v["values"]["SENTRY_DSN"].is_string(), "{s} {v}");
@@ -5175,7 +5175,7 @@ async fn a_key_read_only_through_an_import_isnt_unread() {
     let p = api.project.clone();
     api.db.write(move |c| c.execute("UPDATE secrets SET updated_at = updated_at - 100 * 86400000 WHERE project_id = ?", [p.as_str()])).unwrap();
     let unread: Vec<String> = api.ok(Method::GET, "/health", None).await.as_array().unwrap().iter().filter(|f| f["issue"] == "unread").map(|f| format!("{}:{}", f["path"].as_str().unwrap(), f["key"].as_str().unwrap())).collect();
-    assert_eq!(unread, ["/shared:OLD_TOKEN"], "a key read through an import is read");
+    assert_eq!(unread, ["/old:OLD_TOKEN"], "a key read through an import is read");
     // Insights in its own folder say when, too.
     let i = api.ok(Method::GET, "/environments/staging/insights?path=/shared", None).await;
     assert!(i["keys"].as_array().unwrap().iter().any(|k| k["key"] == "SENTRY_DSN" && k["last_read_at"].is_i64()), "{i}");
