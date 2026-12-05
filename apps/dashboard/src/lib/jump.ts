@@ -1,4 +1,5 @@
 import type { ResourceKind, WorkspaceProject } from "./workspace-api";
+import type { KnownEnv } from "./known-envs";
 import { KIND_LABEL, type ResourceView } from "./workspace-resources";
 
 /**
@@ -63,7 +64,13 @@ const PAGES: { label: string; href: string; kind?: ResourceKind }[] = [
  * project before New token), pages, projects and their secrets, resources, then the projects' other
  * pages ("shop" shows shop's cards before its logs; "shop logs" names them).
  */
-export function jumpTargets(projects: WorkspaceProject[], inventory: Map<string, ResourceView>, kinds: Set<ResourceKind>): Jump[] {
+export function jumpTargets(
+  projects: WorkspaceProject[],
+  inventory: Map<string, ResourceView>,
+  kinds: Set<ResourceKind>,
+  /** Each project's environments as last seen (lib/known-envs.ts): "shop production". */
+  envs: Readonly<Record<string, readonly KnownEnv[]>> = {},
+): Jump[] {
   const out: Jump[] = ACTIONS.map((a) => ({ id: `action:${a.action}`, label: a.label, hint: "Action", action: a.action }));
   out.push(...PAGES.filter((p) => !p.kind || kinds.has(p.kind)).map((p) => ({ id: `page:${p.href}`, label: p.label, hint: "Page", href: p.href })));
   const home = new Map<string, string>();
@@ -71,6 +78,8 @@ export function jumpTargets(projects: WorkspaceProject[], inventory: Map<string,
   for (const p of projects) {
     out.push({ id: `project:${p.id}`, label: p.name, hint: "Project", href: `/dashboard/projects/${p.id}` });
     out.push({ id: `secrets:${p.id}`, label: `${p.name} secrets`, hint: "Project · Secrets", href: `/dashboard/projects/${p.id}/secrets` });
+    for (const e of envs[p.id] ?? [])
+      views.push({ id: `env:${p.id}:${e.slug}`, label: `${p.name} ${e.name}`, hint: "Project · Secrets", href: `/dashboard/projects/${p.id}/secrets?env=${encodeURIComponent(e.slug)}` });
     for (const v of PROJECT_PAGES)
       views.push({ id: `project${v.path}:${p.id}`, label: `${p.name} ${v.label.toLowerCase()}`, hint: `Project · ${v.label}`, href: `/dashboard/projects/${p.id}${v.path}` });
     for (const r of p.resources) home.set(`${r.kind}:${r.ref}`, p.name);

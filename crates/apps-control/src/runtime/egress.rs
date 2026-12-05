@@ -26,6 +26,10 @@ pub const NAME_PREFIX: &str = "roll-apps-egress-";
 const MAX_HEAD: usize = 16 << 10;
 /// Refused hosts kept for each list.
 const KEEP_REFUSED: usize = 20;
+/// The most connections one network's proxy holds at once (head being read, tunnel or plain
+/// request): past it a caller is closed at once, so an app can't make a node hold unbounded
+/// sockets and tasks for it. Well above what an app's pooled clients open.
+const MAX_CONNECTIONS: usize = 256;
 
 /// A closed network's proxy for a list of hosts, named (SHA-256 of both): one proxy, its
 /// refusals and its relay belong to one network, never shared with another environment's.
@@ -179,14 +183,18 @@ impl Proxies {
         let proxy = Arc::new(Proxy { network: network.to_string(), hosts: sorted, ports: WEB_PORTS.to_vec(), refused: Mutex::new(VecDeque::new()), intercept: Mutex::new(intercept), counts: self.counts.clone() });
         self.serving.lock().insert(d.clone(), proxy.clone());
         let allow_private = self.allow_private;
+        let open = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
         tokio::spawn(async move {
             loop {
                 let Ok((caller, _)) = listener.accept().await else { continue };
+                // Past the cap: closed, never queued.
+                let Ok(permit) = open.clone().try_acquire_owned() else { continue };
                 let proxy = proxy.clone();
                 tokio::spawn(async move {
-                    // A caller has 30 s to say where it's going; once joined, no limit.
+                    // A caller has 30 s to say where it's going; once joined, no time limit, but
+                    // it holds its place under the cap until it closes.
                     if let Ok(Some(joined)) = tokio::time::timeout(Duration::from_secs(30), handle(caller, &proxy, allow_private)).await {
-                        joined.copy();
+                        joined.copy(permit);
                     }
                 });
             }
@@ -213,9 +221,10 @@ struct Joined<C> {
 impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> Joined<C> {
     /// Copied both ways until either end closes (off the head's timeout): a tunnel whole, a
     /// plain request's body then its answer.
-    fn copy(self) {
+    fn copy(self, permit: tokio::sync::OwnedSemaphorePermit) {
         let Joined { mut caller, mut up, body } = self;
         tokio::spawn(async move {
+            let _permit = permit;
             match body {
                 None => {
                     let _ = tokio::io::copy_bidirectional(&mut caller, &mut up).await;
@@ -426,7 +435,7 @@ mod tests {
         let (mut a, b) = tokio::io::duplex(1 << 16);
         a.write_all(req.as_bytes()).await.unwrap();
         if let Some(j) = handle(b, &proxy, allow_private).await {
-            j.copy();
+            j.copy(Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned().unwrap());
         }
         let mut out = Vec::new();
         let _ = tokio::time::timeout(Duration::from_secs(5), a.read_to_end(&mut out)).await;
