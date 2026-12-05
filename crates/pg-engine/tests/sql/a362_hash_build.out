@@ -181,7 +181,7 @@ pg_stat_force_next_flush:void
 
 -- SELECT 1
 
-> CREATE TEMP TABLE a362_before AS SELECT seq_tup_read FROM pg_stat_user_tables WHERE relname = 'a362_dim'
+> CREATE TEMP TABLE a362_before AS SELECT seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname = 'a362_dim'
 -- SELECT 1
 
 > SELECT count(*), sum(d.d) FROM a362_fact f JOIN a362_dim d ON f.k = d.id
@@ -194,9 +194,9 @@ pg_stat_force_next_flush:void
 
 -- SELECT 1
 
-> SELECT s.seq_tup_read - b.seq_tup_read AS read FROM pg_stat_user_tables s, a362_before b WHERE s.relname = 'a362_dim'
-read:int8
-24202
+> SELECT s.seq_scan - b.seq_scan AS scans, s.seq_tup_read - b.seq_tup_read AS read FROM pg_stat_user_tables s, a362_before b WHERE s.relname = 'a362_dim'
+scans:int8 | read:int8
+3 | 24202
 -- SELECT 1
 
 > DROP TABLE a362_before

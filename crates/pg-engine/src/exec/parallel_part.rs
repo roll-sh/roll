@@ -196,6 +196,11 @@ pub struct Gather {
     /// The part's Merge Joins EXPLAIN plans as Parallel Hash Joins, which nothing above
     /// reads in their order (`merge_hashes`).
     pub merge_hashes: Arc<[usize]>,
+    /// The part's sequential scans each process running it starts (`explain::SeqScanAt`),
+    /// by their tables: (the table, `whole`, whether the table's rows read may be counted
+    /// for each process: every sequential scan of it in the statement is such a `whole`
+    /// one, so the rows the statement reads of it are theirs).
+    pub seq_scans: Arc<[(u32, bool, bool)]>,
 }
 
 /// The statement's Gathers (none for a plan no Gather can be part of: `may_gather`'s
@@ -211,7 +216,16 @@ pub fn gathers(plan: &Arc<Plan>, rels: &[(u32, crate::txn::locks::LockMode)], ct
 pub fn of_explain(plan: &Arc<Plan>, found: Vec<crate::sql::explain::GatherAt>, ctx: &ExecCtx) -> Vec<Gather> {
     found
         .into_iter()
-        .map(|crate::sql::explain::GatherAt { part, workers, parallel_hashes }| {
+        .map(|crate::sql::explain::GatherAt { part, workers, parallel_hashes, seq_scans }| {
+            // (A table's rows may be counted for each process when every scan of it in the
+            // statement's plan is one of the part's `whole` scans.)
+            let seq_scans: Vec<(u32, bool, bool)> = seq_scans
+                .iter()
+                .map(|s| {
+                    let whole = seq_scans.iter().filter(|o| o.whole && o.rel == s.rel).count();
+                    (s.rel, s.whole, s.whole && whole == scans_of(plan, s.rel))
+                })
+                .collect();
             let mut rels = Vec::new();
             if let Some(p) = part.and_then(|k| find(plan, k)) {
                 part_rels(p, &mut rels);
@@ -233,9 +247,15 @@ pub fn of_explain(plan: &Arc<Plan>, found: Vec<crate::sql::explain::GatherAt>, c
                 initplans: initplans.into(),
                 parallel_hashes: parallel_hashes.into(),
                 merge_hashes: merge.into(),
+                seq_scans: seq_scans.into(),
             }
         })
         .collect()
+}
+
+/// How many scans of table `oid` the plan `p` has (of any kind).
+fn scans_of(p: &Arc<Plan>, oid: u32) -> usize {
+    usize::from(matches!(&**p, Plan::Scan(s) if s.table.oid == oid)) + inputs(p).into_iter().map(|c| scans_of(c, oid)).sum::<usize>()
 }
 
 /// A merge join's input without the Sort the merge put on it.
@@ -356,15 +376,15 @@ fn part_rels(p: &Plan, out: &mut Vec<u32>) {
 /// (when `count`), the parts only the workers run noted (`alone`: the leader doesn't
 /// take part). `rels`: the relations the statement reads (`Perms::locks`).
 #[inline(never)]
-pub fn start(
+pub fn start<'a>(
     plan: &Arc<Plan>,
     rels: &[(u32, crate::txn::locks::LockMode)],
-    ctx: &ExecCtx,
+    ctx: &ExecCtx<'a>,
     count: bool,
     alone: bool,
     counted: &mut i64,
     found: &std::sync::OnceLock<(Arc<Plan>, Arc<[Gather]>)>,
-) -> Option<Launched> {
+) -> Option<Launched<'a>> {
     // (Found once per plan: `BoundQuery::gathers`.)
     let own;
     let gathers: &[Gather] = match found.get_or_init(|| (plan.clone(), gathers(plan, rels, ctx).into())) {
@@ -398,13 +418,67 @@ pub fn prepare(gathers: &[Gather], exclusive: &[usize], ctx: &ExecCtx) {
 /// The workers a statement's Gathers launch as other backends see them (pg_stat_activity's
 /// parallel worker rows, their locks in pg_locks), until they exit at the statement's end;
 /// counted in pg_stat_database's parallel_workers_to_launch / _launched.
-pub struct Launched {
+pub struct Launched<'a> {
     cluster: Arc<dyn crate::session::state::Cluster>,
     leader: i32,
     pids: Vec<i32>,
+    /// The workers' counts of the parts' sequential scans, until they exit (`count_scans`).
+    _scans: WorkerScans<'a>,
 }
 
-pub fn launch(gathers: &[Gather], ctx: &ExecCtx) -> Option<Launched> {
+/// What the processes of a statement's Gathers count for the sequential scans of their
+/// parts beside the leader's own counts, as pg_stat_*_tables shows them (`launched`: the
+/// workers each Gather of `gathers` that plans any got, in order):
+/// - a Parallel Seq Scan: a scan for each worker (ExecSeqScanInitializeWorker begins it),
+///   in the shared statistics from now (PostgreSQL's workers report at their exit, before
+///   the leader's statement ends). The leader's own scan is the one the executor counts
+///   (ExecSeqScanInitializeDSM begins it, also when the leader takes no part);
+/// - a plain Seq Scan below a Hash that isn't parallel: every process running the part
+///   reads it whole, so a scan for each worker, and (`pgstat::Whole`) the rows the
+///   executor's one scan reads counted for each of them too, or for them alone when the
+///   leader takes no part.
+///
+/// The value ends the workers' counting when dropped (their exit): the rows counted for them
+/// go to the shared statistics then.
+pub fn count_scans<'a>(gathers: &[Gather], launched: &[usize], ctx: &ExecCtx<'a>) -> WorkerScans<'a> {
+    let participating = ctx.sess.settings.borrow().get_str("parallel_leader_participation").is_none_or(|v| v != "off");
+    let mut whole = Vec::new();
+    for (g, &n) in gathers.iter().filter(|g| g.workers > 0).zip(launched) {
+        // (No worker: the leader runs the part alone, as a serial plan's.)
+        if n == 0 {
+            continue;
+        }
+        for &(rel, is_whole, rows) in g.seq_scans.iter() {
+            super::pgstat::count_worker_scans(ctx, rel, n as i64);
+            if is_whole && rows {
+                whole.push(super::pgstat::Whole { rel, leader: participating, workers: n as i64 });
+            }
+        }
+    }
+    let keep = super::pgstat::begin_whole(ctx.sess, whole);
+    WorkerScans { sess: ctx.sess, keep }
+}
+
+/// `count_scans` for EXPLAIN ANALYZE, which shows every planned worker launched.
+pub fn count_scans_planned<'a>(gathers: &[Gather], ctx: &ExecCtx<'a>) -> WorkerScans<'a> {
+    let planned: Vec<usize> = gathers.iter().filter(|g| g.workers > 0).map(|g| g.workers).collect();
+    count_scans(gathers, &planned, ctx)
+}
+
+/// `count_scans`'s scope.
+pub struct WorkerScans<'a> {
+    sess: &'a crate::session::state::SessionState,
+    /// The tables read whole a statement around this one had (`pgstat::begin_whole`).
+    keep: usize,
+}
+
+impl Drop for WorkerScans<'_> {
+    fn drop(&mut self) {
+        super::pgstat::end_whole(self.sess, self.keep);
+    }
+}
+
+pub fn launch<'a>(gathers: &[Gather], ctx: &ExecCtx<'a>) -> Option<Launched<'a>> {
     let planned: usize = gathers.iter().map(|g| g.workers).sum();
     if planned == 0 {
         return None;
@@ -416,14 +490,25 @@ pub fn launch(gathers: &[Gather], ctx: &ExecCtx) -> Option<Launched> {
     };
     let cluster = ctx.sess.cluster.clone();
     let mut pids = Vec::new();
+    // (The workers each Gather got. A session without a backend of its own has no worker
+    // processes to show, but its plan's parts run as planned and EXPLAIN ANALYZE says so:
+    // its Gathers count the workers planned that max_parallel_workers allows.)
+    let shown = cluster.has_backend(ctx.sess.pid);
+    let mut each = Vec::new();
     for g in gathers.iter().filter(|g| g.workers > 0) {
+        let n = pids.len();
         pids.extend(cluster.start_parallel_workers(ctx.sess.pid, g.workers, max_workers, participating, g.rels.clone()));
+        each.push(match shown {
+            true => pids.len() - n,
+            false => g.workers.min(max_workers.saturating_sub(each.iter().sum())),
+        });
     }
     super::pgstat::count_parallel_workers(ctx, planned as i64, pids.len() as i64);
-    Some(Launched { cluster, leader: ctx.sess.pid, pids })
+    let scans = count_scans(gathers, &each, ctx);
+    Some(Launched { cluster, leader: ctx.sess.pid, pids, _scans: scans })
 }
 
-impl Drop for Launched {
+impl Drop for Launched<'_> {
     fn drop(&mut self) {
         self.cluster.end_parallel_workers(self.leader, &self.pids);
     }

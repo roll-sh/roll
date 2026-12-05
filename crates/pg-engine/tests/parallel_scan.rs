@@ -156,6 +156,27 @@ fn seq_read(s: &mut Session) -> String {
     out(s, "SELECT seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname = 'big'").join(",")
 }
 
+/// The sequential scans of `table` that the workers of `queries`' plans start beside the
+/// leader's, as pg_stat_user_tables counts them (PostgreSQL's too): the workers planned, for
+/// each Parallel Seq Scan of the table EXPLAIN shows under a Gather. (The sessions here have
+/// no backend of their own: their Gathers count the workers planned.)
+fn worker_scans(s: &mut Session, queries: &[&str], table: &str) -> i64 {
+    let scan = format!("Parallel Seq Scan on {table}");
+    let mut n = 0;
+    for q in queries {
+        let mut workers = 0;
+        for line in out(s, &format!("EXPLAIN (COSTS OFF) {q}")) {
+            if let Some(w) = line.split("Workers Planned: ").nth(1) {
+                workers = w.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0);
+            }
+            if line.contains(&scan) {
+                n += workers;
+            }
+        }
+    }
+    n
+}
+
 /// One test at a time: they check process-wide counters of parallel scans.
 static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -236,9 +257,11 @@ fn parallel_scans_match_serial_inner() {
     let (a, i, b) = (since_setup(&stat_serial), since_setup(&stat_inline), since_setup(&stat_parallel));
     assert_eq!(a.len(), 2, "{stat_serial}");
     // (seq_scan and seq_tup_read: twice and three times the serial run's, less the stats
-    // query itself.)
+    // query itself; and in the parallel run a scan for each worker of each parallel scan.)
     assert_eq!(i, [2 * a[0], 2 * a[1]], "{stat_serial} {stat_inline}");
-    assert_eq!(b[0], 3 * a[0], "{stat_serial} {stat_parallel}");
+    let workers = worker_scans(&mut s, QUERIES, "big");
+    assert!(workers > 0, "parallel plans");
+    assert_eq!(b[0], 3 * a[0] + workers, "{stat_serial} {stat_parallel}");
     // (An error stops a scan at the first row it meets that fails: the serial scan meets it in
     // the updated table's heap order, the workers in storage order, a few hundred rows apart.)
     assert!((b[1] - 3 * a[1]).abs() <= 1000, "{stat_serial} {stat_parallel}");
@@ -371,7 +394,10 @@ fn parallel_joins_match_serial_inner() {
     };
     let (a, b) = (n(&stat_serial), n(&stat_parallel));
     assert_eq!(a.len(), 2, "{stat_serial}");
-    assert_eq!(b[0], 2 * a[0], "{stat_serial} {stat_parallel}");
+    // (And in the parallel run a scan for each worker of each parallel scan of it.)
+    let workers = worker_scans(&mut s, JOIN_QUERIES, "big");
+    assert!(workers > 0, "parallel plans");
+    assert_eq!(b[0], 2 * a[0] + workers, "{stat_serial} {stat_parallel}");
     assert_eq!(b[1], 2 * a[1], "{stat_serial} {stat_parallel}");
     assert!(serial[13][0].starts_with("ERROR: integer out of range"), "{:?}", serial[13]);
     assert!(serial[14][0].starts_with("ERROR: division by zero"), "{:?}", serial[14]);
@@ -480,7 +506,10 @@ fn probe_keys_read_from_an_index_inner() {
     let n = |st: &str| -> Vec<i64> { st.split('(').skip(1).map(|x| x.split(')').next().unwrap().parse().unwrap()).collect() };
     let (z, a, b) = (n(&stat_before), n(&stat_serial), n(&stat_parallel));
     assert_eq!(a.len(), 4, "{stat_serial}");
-    assert_eq!((b[0] - a[0], b[1] - a[1]), (a[0] - z[0], a[1] - z[1]), "{stat_before} {stat_serial} {stat_parallel}");
+    // (And in the parallel run a scan for each worker of each parallel scan of it.)
+    let workers = worker_scans(&mut s, KEYED_QUERIES, "bigk");
+    assert!(workers > 0, "parallel plans");
+    assert_eq!((b[0] - a[0], b[1] - a[1]), (a[0] - z[0] + workers, a[1] - z[1]), "{stat_before} {stat_serial} {stat_parallel}");
     assert!(a[1] - z[1] > 6 * 420_000, "{stat_before} {stat_serial}");
     assert_eq!((a[2], a[3], b[2], b[3]), (0, 0, 0, 0), "{stat_serial} {stat_parallel}");
     // The table's files written again (VACUUM: in a store writing column blocks, storage
@@ -501,7 +530,8 @@ fn probe_keys_read_from_an_index_inner() {
         assert_eq!(a.0, b.0, "{q}: after VACUUM");
     }
     let (z, a, b) = (n(&st0), n(&st1), n(&st2));
-    assert_eq!((b[0] - a[0], b[1] - a[1]), (a[0] - z[0], a[1] - z[1]), "after VACUUM: {st0} {st1} {st2}");
+    let workers = worker_scans(&mut s, KEYED_QUERIES, "bigk");
+    assert_eq!((b[0] - a[0], b[1] - a[1]), (a[0] - z[0] + workers, a[1] - z[1]), "after VACUUM: {st0} {st1} {st2}");
     // A scan no batch kernel reads, its rows sent on as they are (a hash join's build side, as
     // TPC-H q14's part): in a store writing column blocks, each decoded from the blocks'
     // columns (`run_rows_cols`), never made.
@@ -1564,11 +1594,18 @@ fn parallel_workers_use_execution_context_after_parse_inner() {
     let mut s = engine.connect(pid, "postgres", "postgres", "parse_context").unwrap();
     s.query("CREATE TABLE p171_parallel AS SELECT g AS a FROM generate_series(1,3000000) g; ANALYZE p171_parallel").unwrap();
     let sql = "SELECT a FROM p171_parallel WHERE a % 3000000 = 0";
-    fn counts(s: &mut Session) -> (i64, i64) {
+    // (The workers planned and launched, and the table's sequential scans: the leader's and
+    // one for each worker launched, as pg_stat_user_tables counts a Parallel Seq Scan.)
+    fn counts(s: &mut Session) -> (i64, i64, i64) {
         s.query("SELECT pg_stat_force_next_flush(); SELECT pg_stat_clear_snapshot()").unwrap();
-        let r = s.query("SELECT parallel_workers_to_launch, parallel_workers_launched FROM pg_stat_database WHERE datname = 'postgres'").unwrap();
+        let r = s
+            .query(
+                "SELECT d.parallel_workers_to_launch, d.parallel_workers_launched, t.seq_scan \
+                 FROM pg_stat_database d, pg_stat_user_tables t WHERE d.datname = 'postgres' AND t.relname = 'p171_parallel'",
+            )
+            .unwrap();
         match r.last().unwrap().rows[0].as_slice() {
-            [Value::Int8(a), Value::Int8(b)] => (*a, *b),
+            [Value::Int8(a), Value::Int8(b), Value::Int8(c)] => (*a, *b, *c),
             row => panic!("worker counts: {row:?}"),
         }
     }
@@ -1592,14 +1629,14 @@ fn parallel_workers_use_execution_context_after_parse_inner() {
         }
         s.sync().unwrap();
         let after = counts(&mut s);
-        let delta = (after.0 - before.0, after.1 - before.1);
-        println!("{name}: worker to_launch/launched delta={delta:?}");
+        let delta = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
+        println!("{name}: worker to_launch/launched and seq_scan delta={delta:?}");
         deltas.push(delta);
     }
     drop(s);
     engine.unregister_backend(pid);
     engine.shutdown();
-    assert_eq!(deltas, [(2, 2), (2, 2)], "actual worker launches follow settings at first execution");
+    assert_eq!(deltas, [(2, 2, 3), (2, 2, 3)], "actual worker launches follow settings at first execution, and each launched worker counts its scan");
 }
 
 const REORDERED_QUERIES: &[&str] = &[

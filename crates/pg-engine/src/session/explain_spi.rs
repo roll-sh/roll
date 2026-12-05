@@ -118,14 +118,18 @@ pub(crate) fn explain(
         {
             plan.0 = p;
         }
+        // (The workers' scans in pg_stat_*_tables, until the statement ends.)
+        let mut worker_scans = None;
         if ctas.is_none() {
             let gathers = crate::exec::parallel_part::gathers(&plan.0, &bq.perms.locks, ctx);
             crate::exec::parallel_part::prepare(&gathers, &[], ctx);
+            worker_scans = Some(crate::exec::parallel_part::count_scans_planned(&gathers, ctx));
         }
         let r = match &ctas {
             Some(node) => crate::session::ddl::execute(ctx, node, "").map(|_| ()),
             None => crate::exec::run_discard(&plan.0, ctx),
         };
+        drop(worker_scans);
         *ctx.instr.borrow_mut() = saved;
         r?;
         if let Some(ran) = ctx.explained.borrow_mut().take() {
