@@ -528,15 +528,18 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The next sweep and axe pass** once more threads land: `review-1203/sweep.mjs`, `a11y.mjs` in
+1. **⌘K finds every place and action, as Linear's does**: today it lists the pages, projects,
+   "<project> secrets" and resources (`lib/jump.ts` `jumpTargets`). "new", "shop previews",
+   "production", "token", "logs", "settings", "theme" and "sign out" find nothing. Add a project's
+   own pages (previews, logs, metrics, members, settings), secrets' environments, and the shell's
+   actions (new project, theme, sign out), each a test row in `jump.test.ts`.
+2. **The project canvas's sheets off its first load**: `/dashboard/projects/$id` alone loads 120
+   chunks, 1,174 KiB (412 gzipped), with `identity` (18 KiB gzipped), `new-service` (15) and
+   `deploy-repo` (8.5) before any click. Find what each brings (`tools/srctop.cjs` over a
+   `--sourcemap` build) and load sheets on first open, as settings and the MCP server sheet do.
+3. **The next sweep and axe pass** once more threads land: `review-1203/sweep.mjs`, `a11y.mjs` in
    both schemes, then by hand what they changed.
-2. **The code client off every page**: the shell reaches `code-api.ts` (10 KiB minified) for four
-   calls (`info`, `owners`, `repos`, `createOwner`: `code/sign-in.tsx`, `agents/use-connection.ts`,
-   `workspace-resources.ts`, the sidebar's account). Its call layer lives inside `createCodeApi`, so
-   the split (as `storage-buckets.ts`) moves that layer into a module of its own first: code
-   hosting's file, mid-change in their hosts wave, so with them once it settles. `hosts.ts` (4.5 KiB,
-   reached for `hostName`) the same.
-3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+4. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
    the three marks shown are 5 of it, and the file is generated). Measure with `tools/srctop.cjs`
@@ -632,6 +635,14 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
 - A certificate sync's form: its preview said "It would push 1 name"; it says the key's
   certificate, private key and chain go. Two keys say "One key only" instead of only greying the
   buttons.
+- roll code's client was on every page, not only through the shell's four calls: the code routes'
+  loaders (`codeApi.prefetch`) and the changeset and commit pages' titles (`firstLine`,
+  `shortId`) sit in the entry, which only splits a route's component. Its call layer is
+  `code-call.ts`; the shell's calls and the loaders' early GETs are `code-shell.ts`; short ids
+  and first lines are `code-names.ts`; GitHub's calls in the agents' new project load the client
+  when first asked. `code-api` is in `SHELL_PARTS_ONLY` and out of the route definitions' allowed
+  imports. Home's closure went from 20 chunks, 448 KiB (145 gzipped) to 18, 438 KiB (141), and
+  every page but the code pages and the project canvas lost the same. `hosts.ts` went with it.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who

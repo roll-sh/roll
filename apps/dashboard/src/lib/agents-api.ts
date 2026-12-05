@@ -9,7 +9,7 @@
  * either side fails a test.
  */
 
-import { ApiError } from "./code-api";
+import { ApiError } from "./code-call";
 import { getToken, requestSignIn, withSession } from "./code-token";
 import {
   array,

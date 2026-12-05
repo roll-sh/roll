@@ -1,8 +1,8 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
-vi.mock("@/lib/code-api", () => ({
-  codeApi: {
+vi.mock("@/lib/code-shell", () => ({
+  codeShell: {
     info: async () => ({ auth: { required: true, caller: { kind: "admin", owner: null } } }),
     owners: async () => [{ name: "ada" }, { name: "bea" }],
   },

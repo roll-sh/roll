@@ -1,6 +1,7 @@
 import { BookOpen, GitCommitHorizontal, History } from "lucide-react";
 import { Link } from "@/components/link";
-import { firstLine, shortId, type ChangesetSummary, type Repo } from "@/lib/code-api";
+import type { ChangesetSummary, Repo } from "@/lib/code-api";
+import { firstLine, shortId } from "@/lib/code-names";
 import type { DirectoryData, Doc } from "@/lib/code-server";
 import { formatCount } from "@/lib/redis-api";
 import { ago } from "@/lib/time";
