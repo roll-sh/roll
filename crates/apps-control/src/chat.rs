@@ -25,7 +25,7 @@
 use crate::integrations::{ChatBinder, ChatButton, ChatCard, ChatError, ChatPress};
 use crate::model::{Event, NotifyTarget};
 use crate::store::ChatCardRow;
-use crate::{Apps, Code, Error, Result};
+use crate::{Apps, Audit, Code, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -62,7 +62,7 @@ fn id_ok(s: &str, max: usize) -> bool {
 impl Apps {
     /// `POST …/projects/{project}/chat {install, channel, …}`: a `chat` target, by a person who
     /// administers the install (`by`: none for a token, which may not).
-    pub async fn bind_chat(self: &Arc<Self>, project: &str, by: Option<ChatBinder>, body: Value) -> Result<NotifyTarget> {
+    pub async fn bind_chat(self: &Arc<Self>, project: &str, by: Option<ChatBinder>, body: Value, actor: Option<String>) -> Result<NotifyTarget> {
         let by = by.ok_or_else(|| Error::Forbidden("connecting a chat install to a project is a person's call: signed in, or the operator, never a token".into()))?;
         let o = body.as_object().cloned().unwrap_or_default();
         crate::only_fields(&o, &["install", "channel", "events", "environments", "services", "previews", "escalate"])?;
@@ -90,7 +90,9 @@ impl Apps {
         }
         let host = format!("{}: {}", found.platform, found.team);
         let place = serde_json::to_string(&Place { install, channel }).expect("JSON");
-        self.db(move |s| s.add_target(&p, "chat", &host, &place, None, &events, &filters, None)).await
+        let id = crate::model::new_id("ntf");
+        let entry = Audit::project("chat.bound", project, actor, json!({ "target": id, "to": host }));
+        self.audited([entry], move |s| s.add_target(&id, &p, "chat", &host, &place, None, &events, &filters, None)).await
     }
 
     /// The buttons an event's card gets: what a person can do about it from chat.

@@ -41,13 +41,13 @@ pub async fn docker_with_env(args: &[&str], env: &[(String, String)]) -> anyhow:
 }
 
 /// Variables the docker CLI reads itself: a job's must not reach its environment.
-fn docker_reads(k: &str) -> bool {
+pub(crate) fn docker_reads(k: &str) -> bool {
     let u = k.to_ascii_uppercase();
     ["DOCKER_", "XDG_", "LD_", "SSL_"].iter().any(|p| u.starts_with(p)) || ["PATH", "HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "TMPDIR"].contains(&u.as_str())
 }
 
 /// An env file only this user reads, removed when dropped. Env files hold one line per value.
-fn private_env_file(env: &[(String, String)]) -> anyhow::Result<tempfile::NamedTempFile> {
+pub(crate) fn private_env_file(env: &[(String, String)]) -> anyhow::Result<tempfile::NamedTempFile> {
     use std::io::Write;
     let mut f = tempfile::Builder::new().prefix("roll-env-").tempfile()?;
     for (k, v) in env {
@@ -77,6 +77,11 @@ pub fn set_home(home: &Path) {
     let _ = HOME.set(home.display().to_string());
 }
 
+/// The home [`set_home`] named, if any.
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    HOME.get().map(std::path::PathBuf::from)
+}
+
 /// `sh.roll.code.home=<home>` for containers this daemon makes, when [`set_home`] was called.
 pub fn home_label() -> Option<String> {
     HOME.get().map(|h| format!("{LABEL}.home={h}"))
@@ -98,8 +103,120 @@ pub async fn remove_leftovers(kind: &str) {
     }
 }
 
+/// How check containers (single-use ones and runners) are hardened: an init, no new privileges, a
+/// process limit, gVisor's `runsc` when Docker has it, a bridge network of their own with traffic
+/// between its containers off, and only the capabilities a check needs (package managers
+/// running as root: `apt-get` switches user, `chown`s and writes as root), not what CI never
+/// does (raw sockets, device nodes, `chroot`, file capabilities, low ports, audit).
+#[derive(Clone, Debug)]
+pub struct Hardening {
+    /// `None`: `runsc` when Docker has it, else Docker's default. `Some("")`: Docker's default.
+    pub runtime: Option<String>,
+    /// The capabilities kept; every other is dropped.
+    pub caps: Vec<String>,
+    pub network: String,
+}
+
+/// What check containers keep by default ([`Hardening::caps`]).
+pub const CHECK_CAPS: [&str; 7] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETUID", "SETGID", "KILL"];
+
+impl Default for Hardening {
+    fn default() -> Hardening {
+        Hardening { runtime: None, caps: CHECK_CAPS.map(String::from).to_vec(), network: CHECKS_NETWORK.into() }
+    }
+}
+
+/// The network checks join (unless a preview's own network is theirs).
+pub const CHECKS_NETWORK: &str = "roll-code-checks";
+
+static HARDENING: std::sync::OnceLock<Hardening> = std::sync::OnceLock::new();
+static RUNTIME: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
+static NETWORK: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
+impl Hardening {
+    /// `ROLL_CODE_RUNNER_RUNTIME` (`auto`, `default` or a runtime's name) and
+    /// `ROLL_CODE_RUNNER_CAPS` (the capabilities kept, comma-separated, or `none`).
+    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Hardening> {
+        let runtime = match get("ROLL_CODE_RUNNER_RUNTIME").map(|v| v.trim().to_string()).as_deref() {
+            None | Some("") | Some("auto") => None,
+            Some("default") | Some("runc") => Some(String::new()),
+            Some(r) if r.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) => Some(r.to_string()),
+            Some(r) => bail!("ROLL_CODE_RUNNER_RUNTIME is auto, default or a runtime's name, not {r:?}"),
+        };
+        let caps = match get("ROLL_CODE_RUNNER_CAPS").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+            None => CHECK_CAPS.map(String::from).to_vec(),
+            Some(v) if v.eq_ignore_ascii_case("none") => Vec::new(),
+            Some(v) => {
+                let mut caps = Vec::new();
+                for c in v.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+                    let c = c.to_ascii_uppercase();
+                    let c = c.strip_prefix("CAP_").unwrap_or(&c).to_string();
+                    if c == "ALL" || !c.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') {
+                        bail!("ROLL_CODE_RUNNER_CAPS names capabilities (CHOWN,SETUID…) or is none, not {c:?}");
+                    }
+                    caps.push(c);
+                }
+                caps
+            }
+        };
+        Ok(Hardening { runtime, caps, ..Hardening::default() })
+    }
+
+    /// Use this for every check container this process makes (once, at startup).
+    pub fn install(self) {
+        let _ = HARDENING.set(self);
+    }
+
+    pub fn current() -> &'static Hardening {
+        HARDENING.get_or_init(Hardening::default)
+    }
+
+    /// The `docker create`/`run` arguments, the checks' network made if it isn't there.
+    /// `network`: false when the container joins a network of its own.
+    pub async fn args(&self, network: bool) -> anyhow::Result<Vec<String>> {
+        let mut a: Vec<String> = ["--init", "--security-opt", "no-new-privileges", "--cap-drop", "ALL"].map(String::from).to_vec();
+        for c in &self.caps {
+            a.extend(["--cap-add".into(), c.clone()]);
+        }
+        let runtime = match &self.runtime {
+            Some(r) if r.is_empty() => None,
+            Some(r) => Some(r.clone()),
+            None => RUNTIME
+                .get_or_init(|| async {
+                    let runtimes = docker(&["info", "--format", "{{json .Runtimes}}"]).await.unwrap_or_default();
+                    runtimes.contains("\"runsc\"").then(|| "runsc".to_string())
+                })
+                .await
+                .clone(),
+        };
+        if let Some(r) = runtime {
+            a.extend(["--runtime".into(), r]);
+        }
+        if network {
+            let n = self.network.clone();
+            NETWORK
+                .get_or_try_init(|| async move {
+                    if docker(&["network", "inspect", "-f", "{{.Name}}", &n]).await.is_ok() {
+                        return Ok(());
+                    }
+                    let mut args = vec!["network".to_string(), "create".into(), "--driver".into(), "bridge".into(), "--opt".into(), "com.docker.network.bridge.enable_icc=false".into(), "--label".into(), format!("{LABEL}=network")];
+                    args.push(n.clone());
+                    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+                    match docker(&argv).await {
+                        Ok(_) => Ok(()),
+                        Err(e) if e.to_string().contains("already exists") => Ok(()),
+                        Err(e) => Err(e),
+                    }
+                })
+                .await?;
+            a.extend(["--network".into(), self.network.clone()]);
+        }
+        Ok(a)
+    }
+}
+
 /// Make a cache volume (once): world-writable, so an image that runs as another user can use it.
-async fn ensure_cache(name: &str) -> anyhow::Result<()> {
+pub(crate) async fn ensure_cache(name: &str) -> anyhow::Result<()> {
     if docker(&["volume", "inspect", name]).await.is_ok() {
         return Ok(());
     }
@@ -111,7 +228,9 @@ async fn ensure_cache(name: &str) -> anyhow::Result<()> {
     let argv: Vec<&str> = labels.iter().map(String::as_str).collect();
     docker(&argv).await?;
     let mount = format!("{name}:/c");
-    let helper = format!("{name}-init");
+    // Its own name: two runners of a repo may make the volume at once (making it twice is
+    // harmless).
+    let helper = format!("{name}-init-{}", random_suffix());
     let r = docker(&["run", "--rm", "--name", &helper, "-v", &mount, "alpine:3", "chmod", "1777", "/c"]).await;
     if r.is_err() {
         remove(&helper).await;
@@ -361,11 +480,23 @@ async fn never_started(name: &str) -> anyhow::Result<Option<Couldnt>> {
         return Ok(None);
     }
     let why = format!("Docker couldn't start it: {}", if error.is_empty() { "it never started" } else { &error });
-    // 126 and 127 are Docker's for a command it can't execute: the image has no usable `sh`.
-    Ok(Some(match code {
-        "126" | "127" => Couldnt::spec(About::Image, why),
+    Ok(Some(start_refused(code.parse().unwrap_or(-1), &error, why)))
+}
+
+/// Whose a start Docker refused is, from the container's state after it (both paths: the CLI's
+/// and the pool's Engine API). 126 and 127 are Docker's codes for a command it can't execute:
+/// the image has no usable `sh`. An image whose `USER` (or group) isn't in its `/etc/passwd` gets
+/// Docker's default code (128), so its fixed words tell it apart; only the fixed parts are
+/// compared, the name between them is the image's. Both are the table's `image`; anything else
+/// is roll's.
+pub fn start_refused(exit_code: i64, error: &str, why: String) -> Couldnt {
+    let no_such_user = (error.starts_with("unable to find user ") && error.ends_with(": no matching entries in passwd file"))
+        || (error.starts_with("unable to find group ") && error.ends_with(": no matching entries in group file"));
+    match exit_code {
+        126 | 127 => Couldnt::spec(About::Image, why),
+        _ if no_such_user => Couldnt::spec(About::Image, why),
         _ => Couldnt::roll(why),
-    }))
+    }
 }
 
 /// Containers on this host through the `docker` CLI. A tree is copied in (`docker cp`, never
@@ -422,6 +553,9 @@ impl Isolation for Docker {
                 }
                 args.extend(["--workdir".into(), workdir.into(), "--add-host".into(), "host.docker.internal:host-gateway".into()]);
             }
+        }
+        if job.hardened {
+            args.extend(Hardening::current().args(job.network.is_none()).await?);
         }
         args.extend(limits(job.memory_mb, job.cpus));
         let mut env: Vec<(String, String)> = Vec::new();
@@ -537,6 +671,10 @@ impl Isolation for Docker {
 
     async fn drop_cache(&self, name: &str) {
         let _ = docker(&["volume", "rm", "-f", name]).await;
+    }
+
+    async fn oom_killed(&self, name: &str) -> bool {
+        docker(&["inspect", "-f", "{{.State.OOMKilled}}", name]).await.is_ok_and(|s| s == "true")
     }
 }
 
