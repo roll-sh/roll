@@ -573,9 +573,14 @@ async fn git(home: &Path, dir: &Path, args: &[&str]) -> GitOut {
     }
 }
 
-/// Did a failed git command provably not reach a node?
+/// Did a failed git command provably not reach a node? Only when its first request couldn't
+/// connect ("fatal: unable to access …"). After that one, libcurl sends a POST again by itself
+/// when the kept-alive connection dies before a byte of the answer ("RPC failed; curl 7 Failed to
+/// connect": the first send may have landed), and a node's own error can hold these words
+/// ("remote rejected … Connection refused").
 fn git_not_sent(out: &str) -> bool {
-    out.contains("Failed to connect") || out.contains("Couldn't connect") || out.contains("Connection refused")
+    let connect = out.contains("Failed to connect") || out.contains("Couldn't connect") || out.contains("Connection refused");
+    connect && out.contains("unable to access") && !out.contains("RPC failed") && !out.contains("remote rejected")
 }
 
 fn git_cause(out: &str) -> String {
@@ -636,6 +641,8 @@ async fn push_op(w: &World, home: &Path, dir: &Path, repo: &str, op: &str, sprea
     let started = Instant::now();
     let mut maybe_landed = false;
     let mut last = String::new();
+    // How every attempt ended, for the message when one conflicts with nothing it should.
+    let mut history: Vec<String> = Vec::new();
     for attempt in 0..MAX_ATTEMPTS {
         if attempt > 0 && started.elapsed() > OP_DEADLINE {
             break;
@@ -667,11 +674,15 @@ async fn push_op(w: &World, home: &Path, dir: &Path, repo: &str, op: &str, sprea
             } else {
                 // Every operation writes its own file: only an earlier attempt can conflict.
                 w.stat(Kind::Push, |s| s.failed += 1);
-                w.problem(format!("{repo} {op}: unexpected push conflict (an earlier attempt may have landed: {maybe_landed}): {}", o.out));
+                w.problem(format!(
+                    "{repo} {op}: unexpected push conflict on attempt {attempt} (an earlier attempt may have landed: {maybe_landed}): {}\nearlier attempts: {history:#?}",
+                    o.out
+                ));
             }
             return;
         }
         maybe_landed |= !git_not_sent(&o.out);
+        history.push(format!("attempt {attempt} to node {node}: {}: {}", git_cause(&o.out), o.out.lines().take(3).collect::<Vec<_>>().join(" | ")));
         w.cause(Kind::Push, node, git_cause(&o.out));
         last = o.out;
         tokio::time::sleep(backoff(attempt, None)).await;

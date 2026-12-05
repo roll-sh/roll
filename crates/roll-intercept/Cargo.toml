@@ -26,3 +26,5 @@ zeroize.workspace = true
 [dev-dependencies]
 rcgen.workspace = true
 tempfile.workspace = true
+# Paused time, for the upstream timeout's test.
+tokio = { workspace = true, features = ["test-util"] }
