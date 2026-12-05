@@ -733,8 +733,14 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // SCIM's groups are the workspace's (docs/members-v1-1.md): a person's grant reads their
     // group roles in the same query as their memberships.
     accounts.set_directory(std::sync::Arc::new(workspace::Directory(workspace.clone())));
-    let people = secrets::People { accounts, code: code.as_ref().map(|c| c.code.clone()), search: search.as_ref().map(|s| s.control.clone()) };
+    let people = secrets::People { accounts, code: code.as_ref().map(|c| c.code.clone()), search: search.as_ref().map(|s| s.control.clone()), workspace: std::sync::Arc::downgrade(&workspace) };
     workspace.set_owners(std::sync::Arc::new(people.clone()));
+    // Orgs (docs/orgs.md): each has a roll code owner of its name, and roll code reads what a
+    // person reaches of their orgs on every request.
+    workspace.set_org_owners(std::sync::Arc::new(workspace::OrgOwners { code: code.as_ref().map(|c| c.code.clone()), accounts: people.accounts.clone() }));
+    if let Some(c) = &code {
+        c.code.set_org_reach(std::sync::Arc::new(workspace::OrgReach(workspace.clone())));
+    }
     // The homes and links passes run on one node of a fleet at a time (a singleton lease).
     let search_leads: search::Leads = {
         let (cl, clustered) = (cluster.clone(), cluster.backend_name() != "memory");

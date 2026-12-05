@@ -29,6 +29,9 @@ id), or empty for one made with the operator token. Its maker is also its first 
 - Names are unique per namespace, and a resource's place is per namespace: two people can each put
   the same resource on their own project's canvas. A shared project's canvas is one canvas.
 - A project lists the caller's `role` in it when they're a member.
+- A project can also be an **org's** (`owner` is its `org_…`, docs/orgs.md): made there with
+  `org` or moved in with `transfer`. It has no owner of its own: the org's owners and admins are
+  its admins, its members get the org's base project role, and roles anyone is given on it add up.
 
 ### What a canvas stands for
 
@@ -149,7 +152,8 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
 | Route | Body | Answer |
 | --- | --- | --- |
 | `GET /v1/workspace/projects` | | `Project[]`, oldest first |
-| `POST /v1/workspace/projects` | `{name, description?, icon?}` | 201 `Project` |
+| `POST /v1/workspace/projects` | `{name, description?, icon?, org?}` | 201 `Project`; with `org` (a name or `org_…`) it's the org's, made by one of its admins (docs/orgs.md) |
+| `POST /v1/workspace/projects/{id}/transfer` | `{org}` | `Project`: moved into the org, by an admin of both (docs/orgs.md, "Transfer") |
 | `GET /v1/workspace/projects/{id}` | | `Project` |
 | `PATCH /v1/workspace/projects/{id}` | `{name?, description?, icon?}` | `Project` |
 | `DELETE /v1/workspace/projects/{id}?confirm=` | | 204 |
@@ -168,6 +172,7 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
 | `GET /v1/workspace/invites` | | the signed-in person's pending `Invite[]` |
 | `POST /v1/workspace/invites/{token}/accept` | | `Member` |
 | `POST /v1/workspace/invites/{token}/decline` | | 204 |
+| `/v1/orgs…`, `/v1/org-invites…` | | orgs, their members, invites and base permissions: docs/orgs.md |
 | `GET /v1/workspace/projects/{id}/groups` | | `GroupRole[]` |
 | `PUT /v1/workspace/projects/{id}/groups/{group}` | `{role, environments?}` | `GroupRole` |
 | `DELETE /v1/workspace/projects/{id}/groups/{group}` | | 204 |

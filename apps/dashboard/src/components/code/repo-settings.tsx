@@ -2,7 +2,8 @@ import { GitMerge, MessagesSquare, ScrollText, SlidersHorizontal, Sparkles, Webh
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { codeApi, validRepoName, type AuditEntry, type CodeInfo, type LandPolicy, type Queue, type Repo, type Visibility } from "@/lib/code-api";
 import { remoteHost } from "@/lib/hosts";
-import { auditLabel, canWrite } from "@/lib/queue";
+import { managesOrg, orgsApi, type Org } from "@/lib/orgs-api";
+import { auditLabel, canManageRepo } from "@/lib/queue";
 import { Picker } from "../agents/ui/picker";
 import { ago, btn, Confirm, Connecting, input, SaveBar } from "../ui";
 import { ReviewSettingsPanel } from "./review-settings";
@@ -49,7 +50,8 @@ export function SettingsTab({
   onRenamed: (fullName: string) => void;
   onDeleted: () => void;
 }) {
-  const writer = canWrite(info, repo);
+  // Settings are its managers': its owner, or an org's members with admin on its repos.
+  const writer = canManageRepo(info, repo);
   const sections = SECTIONS.filter((s) => s.id !== "audit" || writer);
   const [section, setSectionRaw] = useState<Section>("general");
   useEffect(() => {
@@ -98,6 +100,7 @@ export function SettingsTab({
             <GeneralSettings repo={repo} busy={busy} run={run} onRenamed={onRenamed} />
             <div className="min-w-0 space-y-4">
               <RemoteSheet repo={repo} manage={writer} onChanged={() => void run("reconnect", async () => {})} />
+              {writer && <TransferSheet repo={repo} busy={busy} run={run} onMoved={onRenamed} />}
               <DeleteSheet repo={repo} busy={busy} run={run} onDeleted={onDeleted} />
             </div>
           </div>
@@ -381,6 +384,63 @@ function QueueSettings({ repo, tick }: { repo: Repo; tick: number }) {
           <Connecting shape="lines" rows={2} label="Reading roll.toml…" />
         </div>
       )}
+    </Sheet>
+  );
+}
+
+/**
+ * Moving the repository into an org the viewer owns or administers (docs/orgs.md): its old address
+ * redirects to the new one, as a rename does. Shown only when there's somewhere to move it.
+ */
+function TransferSheet({ repo, busy, run, onMoved }: { repo: Repo; busy: string | null; run: Run; onMoved: (fullName: string) => void }) {
+  const [orgs, setOrgs] = useState<Org[] | null>(null);
+  const [to, setTo] = useState("");
+  const [confirming, setConfirming] = useState(false);
+  useEffect(() => {
+    let live = true;
+    orgsApi.list().then(
+      (l) => live && setOrgs(l.filter((o) => managesOrg(o.role) && o.name !== repo.owner)),
+      () => live && setOrgs([]),
+    );
+    return () => {
+      live = false;
+    };
+  }, [repo.owner]);
+  if (!orgs?.length) return null;
+  const target = to || orgs[0].name;
+  return (
+    <Sheet title="Transfer">
+      <div className="px-5 py-4">
+        {confirming ? (
+          <Confirm
+            word={repo.name}
+            action={`Move to ${target}`}
+            busy={busy === "transfer"}
+            onCancel={() => setConfirming(false)}
+            onConfirm={async () => {
+              const moved = await run("transfer", () => codeApi.transferRepo(repo.full_name, target));
+              if (moved) onMoved(moved.full_name);
+            }}
+          >
+            Moves <span className="font-mono text-fg">{repo.full_name}</span> to <span className="font-mono text-fg">{target}/{repo.name}</span>. Its members get{" "}
+            {target}&apos;s base permission; <span className="font-mono">{repo.full_name}</span> keeps redirecting.
+          </Confirm>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="w-full text-[12.5px] leading-relaxed text-muted">Move it into an organisation you own or administer. Links to its old address keep working.</p>
+            <select aria-label="Move to" value={target} onChange={(e) => setTo(e.target.value)} className={`${input} h-8 min-w-0 flex-1 py-0`}>
+              {orgs.map((o) => (
+                <option key={o.id} value={o.name}>
+                  {o.display_name && o.display_name !== o.name ? `${o.name} · ${o.display_name}` : o.name}
+                </option>
+              ))}
+            </select>
+            <button type="button" onClick={() => setConfirming(true)} className={`${btn} shrink-0`}>
+              Transfer
+            </button>
+          </div>
+        )}
+      </div>
     </Sheet>
   );
 }

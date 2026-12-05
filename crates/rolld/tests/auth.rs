@@ -577,6 +577,7 @@ async fn every_control_plane_route_needs_the_operator_token() {
         ("/v1/code/names", "public name lookups"),
         ("/v1/accounts", "people's accounts: sign-in, sessions and invites are a person's, never a token's"),
         ("/v1/workspace/invites", "a person's own project invites: their session, never a token"),
+        ("/v1/org-invites", "a person's own org invites: their session, never a token"),
         ("/v1/workspace/groups", "groups are the operator's and roll's admins' (a person's session lists its own); never a token's"),
         ("/v1/secrets/shares/{id}", "a one-time share: the link's key is the credential"),
         ("/v1/secrets/value-requests/{token}", "a secret request's link: its answer token is the credential"),
@@ -1408,6 +1409,100 @@ async fn a_developer_writes_a_search_cluster_only_while_it_isnt_protected() {
     assert_eq!(does(ada, reqwest::Method::GET, "/v1/search/clusters/stray".into(), None, None).await.0, 404, "nothing was made");
     let (s, v) = does(ada, reqwest::Method::POST, "/v1/search/clusters".into(), Some(serde_json::json!({ "name": "kept", "parent": parent })), Some(&project)).await;
     assert_eq!(s, 200, "a branch named into its parent's project: {v}");
+}
+
+/// An org through rolld (docs/orgs.md), its roles reaching roll code on each request: Ada's org
+/// `acme` gets a roll code owner of the same name; its private repo is a 404 to Bob until he
+/// accepts her invite, then he reads it (and doesn't administer it); a base permission of `none`
+/// takes his reach away on his next request; a renamed org's old repo URL answers 301 to the new
+/// one; and an org that still holds a repo isn't deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_orgs_private_repo_is_its_members_and_follows_its_base_and_name() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "code".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut people = Vec::new();
+    for email in ["ada@example.com", "bob@example.com"] {
+        let cookie = sign_in(&http, &api, &home.path().join("outbox"), email).await;
+        let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        people.push((cookie, session["csrf"].as_str().unwrap().to_string()));
+    }
+    let does = |who: usize, method: reqwest::Method, path: String, body: Option<serde_json::Value>| {
+        let (cookie, csrf) = &people[who];
+        let mut req = http.request(method, format!("{api}{path}")).header("cookie", cookie).header("origin", DASHBOARD).header("x-roll-csrf", csrf);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        async move {
+            let r = req.send().await.unwrap();
+            let status = r.status().as_u16();
+            let location = r.headers().get("location").and_then(|l| l.to_str().ok()).map(String::from);
+            (status, r.json::<serde_json::Value>().await.unwrap_or_default(), location)
+        }
+    };
+    let (ada, bob) = (0, 1);
+    let get = reqwest::Method::GET;
+    let (s, org, _) = does(ada, reqwest::Method::POST, "/v1/orgs".into(), Some(serde_json::json!({ "name": "acme" }))).await;
+    assert_eq!((s, org["role"].as_str()), (201, Some("owner")), "{org}");
+    let (s, repo, _) = does(ada, reqwest::Method::POST, "/v1/code/repos".into(), Some(serde_json::json!({ "owner": "acme", "name": "site", "visibility": "private" }))).await;
+    assert_eq!(s, 201, "an org's owner makes its repos: {repo}");
+    let site = "/v1/code/repos/acme/site".to_string();
+    let listed = |v: &serde_json::Value| v["repos"].as_array().map(|a| a.iter().filter_map(|r| r["name"].as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default();
+    assert_eq!(does(bob, get.clone(), site.clone(), None).await.0, 404, "not a member: a private repo isn't there");
+    let (s, owner, _) = does(bob, get.clone(), "/v1/code/owners/acme".into(), None).await;
+    assert_eq!((s, listed(&owner)), (200, vec![]), "{owner}");
+    assert_eq!(does(bob, get.clone(), format!("/v1/orgs/{}", org["id"].as_str().unwrap()), None).await.0, 404, "nor is the org's settings");
+    let (s, inv, _) = does(ada, reqwest::Method::POST, "/v1/orgs/acme/invites".into(), Some(serde_json::json!({ "email": "bob@example.com", "role": "member" }))).await;
+    assert_eq!(s, 201, "{inv}");
+    let (s, mine, _) = does(bob, get.clone(), "/v1/org-invites".into(), None).await;
+    assert_eq!((s, mine.as_array().map(Vec::len)), (200, Some(1)), "{mine}");
+    let (s, v, _) = does(bob, reqwest::Method::POST, format!("/v1/org-invites/{}/accept", inv["id"].as_str().unwrap()), None).await;
+    assert_eq!(s, 200, "{v}");
+    // A member: the org's base permission (read) reaches its private repo, never its settings.
+    let (s, v, _) = does(bob, get.clone(), site.clone(), None).await;
+    assert_eq!(s, 200, "a member reads a private repo: {v}");
+    let (_, owner, _) = does(bob, get.clone(), "/v1/code/owners/acme".into(), None).await;
+    assert_eq!(listed(&owner), ["site"], "{owner}");
+    assert_eq!(does(bob, reqwest::Method::PATCH, site.clone(), Some(serde_json::json!({ "visibility": "public" }))).await.0, 403, "read isn't admin");
+    assert_eq!(does(bob, reqwest::Method::PATCH, "/v1/orgs/acme".into(), Some(serde_json::json!({ "base_repo_permission": "write" }))).await.0, 403, "a member doesn't change the org");
+    // The canvas rule: an org's owners and admins put its repos on its projects; a member doesn't.
+    let (s, p, _) = does(ada, reqwest::Method::POST, "/v1/workspace/projects".into(), Some(serde_json::json!({ "name": "web", "org": "acme" }))).await;
+    assert_eq!(s, 201, "{p}");
+    let place = format!("/v1/workspace/projects/{}/resources/repo/acme%2Fsite", p["id"].as_str().unwrap());
+    let (s, v, _) = does(ada, reqwest::Method::PUT, place.clone(), Some(serde_json::json!({ "x": 0, "y": 0 }))).await;
+    assert_eq!(s, 200, "the org's owner places its repo on its project: {v}");
+    let (s, v, _) = does(bob, reqwest::Method::PUT, place, Some(serde_json::json!({ "x": 40, "y": 0 }))).await;
+    assert_eq!(s, 403, "a member doesn't: {v}");
+    // Base `none`: on his very next request the repo is gone for him.
+    let (s, v, _) = does(ada, reqwest::Method::PATCH, "/v1/orgs/acme".into(), Some(serde_json::json!({ "base_repo_permission": "none" }))).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(does(bob, get.clone(), site.clone(), None).await.0, 404, "base none: no reach");
+    // Renamed: the old URL answers where the repo is now, to whoever can read it.
+    let (s, v, _) = does(ada, reqwest::Method::PATCH, "/v1/orgs/acme".into(), Some(serde_json::json!({ "name": "acme-inc" }))).await;
+    assert_eq!((s, v["name"].as_str()), (200, Some("acme-inc")), "{v}");
+    let (s, _, to) = does(ada, get.clone(), site.clone(), None).await;
+    assert_eq!((s, to.as_deref()), (301, Some("/v1/code/repos/acme-inc/site")));
+    assert_eq!(does(ada, get.clone(), "/v1/code/repos/acme-inc/site".into(), None).await.0, 200);
+    let (s, _, to) = does(ada, get.clone(), "/v1/orgs/acme".into(), None).await;
+    assert_eq!((s, to.as_deref()), (301, Some("/v1/orgs/acme-inc")));
+    // An org holding a repo stays.
+    let (s, v, _) = does(ada, reqwest::Method::DELETE, "/v1/orgs/acme-inc".into(), None).await;
+    assert_eq!((s, v["code"].as_str()), (409, Some("not_empty")), "{v}");
 }
 
 /// A person's first `roll login` then `roll run`, as the CLI makes them: Bob, a developer in

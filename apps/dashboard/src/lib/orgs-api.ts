@@ -1,0 +1,122 @@
+/**
+ * Client for rolld's orgs (`crates/roll-workspace/src/orgs.rs`, docs/orgs.md): an org owns repos
+ * and projects, has members with roles, and gives every member a base permission on what it
+ * holds. Its name is a roll code owner's, in one namespace with people's handles. Change both
+ * together.
+ */
+
+import { call } from "./roll-api";
+import type { WorkspaceProject } from "./workspace-api";
+
+/** An org role, weakest first: owners and admins are admins of everything the org holds. */
+export const ORG_ROLES = ["member", "admin", "owner"] as const;
+export type OrgRole = (typeof ORG_ROLES)[number];
+
+/** What every member may do to the org's repos. */
+export const BASE_REPO_PERMISSIONS = ["none", "read", "write", "admin"] as const;
+export type BaseRepoPermission = (typeof BASE_REPO_PERMISSIONS)[number];
+
+/** Every member's role on the org's projects. */
+export const BASE_PROJECT_ROLES = ["none", "viewer", "developer", "admin"] as const;
+export type BaseProjectRole = (typeof BASE_PROJECT_ROLES)[number];
+
+export interface Org {
+  /** `org_…`. */
+  id: string;
+  name: string;
+  display_name: string;
+  kind: "org";
+  /** Its roll code owner (`own_…`); none when roll code doesn't run on this roll. */
+  code_owner?: string | null;
+  base_repo_permission: BaseRepoPermission;
+  base_project_role: BaseProjectRole;
+  created_by: string;
+  created_at: number;
+  /** The caller's role (none: the operator, or one of roll's admins). */
+  role?: OrgRole | null;
+  members: number;
+}
+
+export interface OrgMember {
+  org: string;
+  user: string;
+  handle: string;
+  /** Only for the org's admins. */
+  email?: string;
+  role: OrgRole;
+  added_by: string;
+  added_at: number;
+  /** Their account can't sign in now. */
+  inactive?: boolean;
+}
+
+export interface OrgInvite {
+  /** `oin_…`. */
+  id: string;
+  org: string;
+  org_name: string;
+  /** Invited by handle, or by email (one of the two). */
+  handle?: string | null;
+  email?: string | null;
+  role: OrgRole;
+  state: string;
+  created_by: string;
+  created_at: number;
+  expires_at: number;
+}
+
+/** What `PATCH /v1/orgs/{org}` changes: the fields given. Renaming is an owner's; the old name redirects. */
+export type OrgPatch = Partial<Pick<Org, "name" | "display_name" | "base_repo_permission" | "base_project_role">>;
+
+/** An org's name: a roll code owner's (crates/code-control/src/names.rs), 1–39 of a-z, 0-9 and single hyphens. */
+export const ORG_NAME = /^(?!.*--)[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;
+
+const org = (o: string) => `/v1/orgs/${encodeURIComponent(o)}`;
+
+export const orgsApi = {
+  /** The orgs the caller is in (every one for the operator). */
+  list: () => call<Org[]>("GET", "/v1/orgs"),
+  /** Anyone signed in makes one, and is its owner. 409 `taken`, 400 `invalid` (or reserved). */
+  create: (name: string, display_name?: string) => call<Org>("POST", "/v1/orgs", { name, display_name }),
+  /** By name or id; an old name answers 301 to `/v1/orgs/{name}`, a stranger a 404. */
+  get: (o: string) => call<Org>("GET", org(o)),
+  update: (o: string, patch: OrgPatch) => call<Org>("PATCH", org(o), patch),
+  /** An owner's, and only once it holds no repos and no projects (409 `not_empty`). */
+  remove: (o: string) => call<null>("DELETE", org(o)),
+  members: (o: string) => call<OrgMember[]>("GET", `${org(o)}/members`),
+  /** Never more than the caller's own role; an org always keeps an owner (409 `last_owner`). */
+  setRole: (o: string, user: string, role: OrgRole) => call<OrgMember>("PATCH", `${org(o)}/members/${encodeURIComponent(user)}`, { role }),
+  removeMember: (o: string, user: string) => call<null>("DELETE", `${org(o)}/members/${encodeURIComponent(user)}`),
+  leave: (o: string) => call<null>("DELETE", `${org(o)}/members/me`),
+  /** By handle or email; the link (with its token) is in the answer once. */
+  invite: (o: string, who: { handle: string } | { email: string }, role: OrgRole) =>
+    call<OrgInvite & { url: string }>("POST", `${org(o)}/invites`, { ...who, role }),
+  invites: (o: string) => call<OrgInvite[]>("GET", `${org(o)}/invites`),
+  revokeInvite: (o: string, invite: string) => call<null>("DELETE", `${org(o)}/invites/${encodeURIComponent(invite)}`),
+  /** The signed-in person's own pending org invites (a session's, never a token's). */
+  myInvites: () => call<OrgInvite[]>("GET", "/v1/org-invites"),
+  /** `invite`: its id (`oin_…`) or the link's token (`?org_invite=`). */
+  accept: (invite: string) => call<OrgMember>("POST", `/v1/org-invites/${encodeURIComponent(invite)}/accept`),
+  decline: (invite: string) => call<null>("POST", `/v1/org-invites/${encodeURIComponent(invite)}/decline`),
+  /** Moves a workspace project into the org (an admin of both). */
+  transferProject: (project: string, o: string) => call<WorkspaceProject>("POST", `/v1/workspace/projects/${encodeURIComponent(project)}/transfer`, { org: o }),
+};
+
+/** Whether a caller with `me` (none: the operator) manages the org's members and settings. */
+export function managesOrg(me: OrgRole | null | undefined): boolean {
+  return me == null || me === "admin" || me === "owner";
+}
+
+/**
+ * Whether a caller with `me` may change or remove a member who has `role`: the API takes both the
+ * old and the new role to be covered by the caller's, so an admin never touches an owner.
+ */
+export function coversOrgRole(me: OrgRole | null | undefined, role: OrgRole): boolean {
+  return managesOrg(me) && (me == null || ORG_ROLES.indexOf(role) <= ORG_ROLES.indexOf(me));
+}
+
+/** The org roles a caller with `me` may give: up to their own (all for the operator). */
+export function grantableOrgRoles(me: OrgRole | null | undefined): OrgRole[] {
+  if (!managesOrg(me)) return [];
+  return ORG_ROLES.filter((r) => me == null || ORG_ROLES.indexOf(r) <= ORG_ROLES.indexOf(me));
+}

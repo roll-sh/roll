@@ -24,13 +24,19 @@ impl Access {
         // One person a group change may have cut off, on the projects it names (its own event is
         // the audit row): only where they reach a project in no other way now are their tokens
         // confined to it revoked.
-        if e.action == "group.lost" {
+        // An org's `org.lost` (docs/orgs.md) is the same, its `org.remove`/`org.leave`/`org.role`
+        // the audit row.
+        if e.action == "group.lost" || e.action == "org.lost" {
             let (Some(user), Some(ws)) = (e.subject.as_deref(), self.workspace.get()) else { return Ok(()) };
             for project in e.lost_projects() {
                 if ws.reaches(&project, user).map_err(|err| Error::Internal(format!("reading memberships: {err}")))? {
                     continue;
                 }
-                self.revoke_confined(user, &project, &format!("lost project {project} with group {} ({})", e.detail["group"].as_str().unwrap_or("?"), e.detail["event"].as_str().unwrap_or(&e.id)))?;
+                let why = match e.action.as_str() {
+                    "org.lost" => format!("lost project {project} with org {} ({})", e.project, e.id),
+                    _ => format!("lost project {project} with group {} ({})", e.detail["group"].as_str().unwrap_or("?"), e.detail["event"].as_str().unwrap_or(&e.id)),
+                };
+                self.revoke_confined(user, &project, &why)?;
             }
             return Ok(());
         }

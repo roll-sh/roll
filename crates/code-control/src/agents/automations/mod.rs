@@ -106,7 +106,7 @@ impl Code {
         let hash = crate::hash_token(token);
         let Some((owner_id, name)) = store::token(self.db.sql(), &hash)? else { return Err(Error::Unauthorized) };
         let Some(o) = self.db.owner_by_id(&owner_id)? else { return Err(Error::Unauthorized) };
-        Ok(Caller::Owner { id: o.id, name: o.name, token: name })
+        Ok(Caller::Owner { id: o.id, name: o.name, token: name, orgs: Default::default() })
     }
 
     fn automation_client(&self) -> std::result::Result<reqwest::Client, HttpError> {

@@ -9,13 +9,13 @@ import { languageShares, type Owner, type Repo } from "./code-api";
 export type OwnerTab = "overview" | "repositories" | "projects" | "people" | "settings";
 
 /**
- * The tabs this viewer sees: everyone reads Overview and Repositories; an org shows its People;
- * the owner's members see the projects its repos are in, and its managers the settings.
+ * The tabs this viewer sees: everyone reads Overview and Repositories; the owner's members see its
+ * projects and an org's People (the API shows members to members only), its managers the settings.
  */
 export function ownerTabs(owner: Pick<Owner, "kind">, viewer: { member: boolean; manager: boolean }): OwnerTab[] {
   const tabs: OwnerTab[] = ["overview", "repositories"];
   if (viewer.member) tabs.push("projects");
-  if (owner.kind === "org") tabs.push("people");
+  if (owner.kind === "org" && viewer.member) tabs.push("people");
   if (viewer.manager) tabs.push("settings");
   return tabs;
 }

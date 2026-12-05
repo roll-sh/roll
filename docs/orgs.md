@@ -1,0 +1,320 @@
+# Organisations (design)
+
+Status: **v1 built**: orgs, members, invites, base permissions, transfers, renames, the billing
+seam. What v1 leaves out is at the end ([Deferred](#deferred)).
+
+An org is how roll works like GitHub: it owns repositories and projects, its members have roles,
+and it's what a billing plan will hang on. Before orgs, roll code had owners of kind `org` that
+only the operator could make, with no members: whoever held one of its tokens was it.
+
+The rule behind the design is the one members.md set: **a membership becomes a roll-access
+grant**. An org membership adds rules to the person's session grant, built on every request and
+decided by the one evaluator (docs/permissions.md). roll-workspace stores who is in an org;
+roll-access turns it into rules; roll code reads the person's org reach on every request, the way
+it reads their own owner. There is no second permission system, and nothing is cached.
+
+## What others do, and what roll takes
+
+| product | model | what roll takes |
+| --- | --- | --- |
+| GitHub | an org owns repos; roles owner and member (plus moderators, billing managers); a base permission for members on every repo (none, read, write, admin); teams; outside collaborators; invites by username or email; an org can't lose its last owner; renames redirect | the three roles, the base permission, invites by handle or email, the last-owner rule, redirects |
+| Vercel | a team owns projects; owner, member, developer, viewer…; a personal account is a "Hobby team" for billing | a person's own namespace is their "personal org" for billing, keyed the same way as an org |
+| Linear | workspace admins and members; guests per team | admins manage members and settings, never more than they hold |
+
+## The model
+
+### An org
+
+```ts
+type Org = {
+  id: string;                  // org_…, never reused
+  name: string;                // in the namespace of handles and roll code owners
+  display_name: string;
+  kind: "org";                 // the billing seam: "person" for a person's own namespace
+  code_owner: string | null;   // its roll code owner (own_…, kind org); null where roll code doesn't run
+  base_repo_permission: "none" | "read" | "write" | "admin";  // default read
+  base_project_role: "none" | "viewer" | "developer" | "admin"; // default viewer
+  created_by: string;          // usr_… or "operator"
+  created_at: number;          // unix ms
+  role?: "owner" | "admin" | "member"; // the caller's, when they're a member
+  members: number;
+};
+```
+
+- **Anyone signed in makes an org** (`POST /v1/orgs`) and becomes its `owner`. The operator can
+  too; an org the operator makes has no members until someone is invited.
+- Its name is checked as a roll code owner's (`code_control::names::owner`: 1–39 of `[a-z0-9-]`,
+  the reserved names) and must not be a person's handle or another owner. The org's roll code
+  owner of kind `org` is made with it, under the same name.
+- A **project** has an owner (its namespace): a person (`usr_…`), an org (`org_…`), or the operator
+  (empty). Names are unique per namespace, as before.
+- A **repository** is owned by a roll code owner; an org's repos are under its code owner.
+
+### Roles
+
+| role | the org | its repos | its projects |
+| --- | --- | --- | --- |
+| `member` | sees the org and its members | the base permission | the base role |
+| `admin` | also changes its settings and base permissions, renames it, invites, changes roles up to `admin`, removes members who aren't owners; makes and transfers repos and projects into it | admin | admin |
+| `owner` | everything: also makes, demotes and removes owners, deletes the org | admin | owner |
+
+- **Granting never reaches past the granter.** A role is given only when the granter's own rules
+  cover the role's (`roll_auth::roles::may_grant`), as in members.md, so an admin can't make an
+  owner, demote one, or remove one.
+- **An org always keeps an owner.** Removing, demoting or leaving as the last owner who can sign in
+  is 409 `last_owner`.
+- One role per person per org. A second role is a change of role.
+- Org owners are owners of the org's projects (not only admins): someone has to be able to delete
+  a project and make its owners, and the org's owners are who that is. A project in an org's
+  namespace never runs out of owners while the org has one.
+- Per-project roles from members.md still apply and **add up** with what the org gives (a union of
+  rules): a member with base `viewer` who is a project's `developer` is a developer there.
+
+### Base permissions
+
+Set by the org's admins (`PATCH /v1/orgs/{org}`), read on every request:
+
+| base | private repos | public repos |
+| --- | --- | --- |
+| `none` | nothing (404) | read, as everyone |
+| `read` (default) | read and clone | read |
+| `write` | also push, write files, open and land changes, work items | also write |
+| `admin` | also the repo's settings, webhooks, rename, delete | also its settings |
+
+Org owners and admins are repo `admin` and also **manage the owner** (`Code::manages`): its tokens,
+review apps, providers, host connections, billing, agents. A base `admin` member manages repos, not
+the org. An agent token (`agent:<name>`) never manages, as before.
+
+`base_project_role` is the role every member has on each of the org's projects (`none` gives
+nothing); owners and admins are owners and admins there.
+
+### Public and private repos
+
+- A **public** repo of an org reads for everyone, signed in or not.
+- A **private** repo reads for the org's members whose permission reaches it (the base, or admin
+  for owners and admins), and answers 404 to everyone else, as if it didn't exist.
+- `GET /v1/code/owners/{org}` lists the public repos to everyone and the private ones to members
+  who can read them.
+
+## How it's decided
+
+### Sessions and a person's tokens
+
+`Workspace::memberships_of(user)` (the one read behind a session grant) adds, for each org the
+person is in:
+
+- the org itself, as a membership `{project: org_…, role}` whose rules are the workspace product's
+  only (`roll_auth::roles::rules`: an `org_` id gets no other product's): member `read`, admin
+  `read write admin`, owner `read write delete admin`. The org routes' catalogue rows resolve
+  `{org}` (an id or a name) to the org's id, which is "in itself" (`{project: org_…}`), so the
+  evaluator decides them from these rules;
+- each project in the org's namespace, with the base role (or `owner`/`admin`).
+
+So a person's session, and every token of theirs held `Within` it, reaches exactly what their org
+roles allow, decided by the one evaluator. A token's own rules can only narrow it.
+
+### roll code
+
+roll code keeps its own checks (members.md: membership gives no repo access; "code: None in v1"),
+and now asks roll-access, on every request, what a signed-in person reaches of each org:
+`Access::org_reach(user)` → `code_control::OrgReach`, set by rolld. The answer is per org's code
+owner: the repo permission (`read`/`write`/`admin`, or none) and whether they manage it. It's on
+the person's caller (`Caller::Owner.orgs`), never cached past the request, so a base permission
+changed, a role changed or a member removed takes effect on the next request.
+
+| check | own owner | an org's |
+| --- | --- | --- |
+| `Code::can_read` | yes | public, or base ≥ read |
+| `Code::check_write` | yes | base ≥ write |
+| `Code::check_manage` (repo settings) | yes, not an agent | base = admin (owners and admins too), not an agent |
+| `Code::owns` (make repos, agents) | yes | org owners and admins |
+| `Code::manages` (the owner's settings) | yes, not an agent | org owners and admins, not an agent |
+
+roll code's own owner tokens (`rlc_…`) stay their owner's: a person's own `rlc_` token reaches
+their personal repos only. Sessions and roll tokens (`rlt_`, `rlo_`) carry the person's orgs.
+
+### The canvas rule
+
+A project in an org's namespace stands for (`Workspace::trusts`) its homes, what its owners own
+(members.md), and the org's own repos (`<org name>/…`). Moving a project into an org doesn't hand
+it anything of the person's: their repos count only while they're one of its owners.
+
+Putting a repo on a canvas needs it to be the person's (`Owners::owns`). An org's repo isn't any
+person's, so on the org's own projects its owners and admins (admins of its repos) put it there too
+(`Workspace::places_for_org`, asked by roll-access's placement check on every request); a member
+doesn't, and no one puts it on a personal project.
+
+## Lifecycle
+
+### Create
+
+`POST /v1/orgs {name, display_name?}`: the name is claimed in roll code (its owner of kind `org`)
+before the org is written; if the workspace write fails, the code owner is removed again.
+
+### Invite and accept
+
+1. An admin invites a **handle** or an **email** with a role: `POST /v1/orgs/{org}/invites
+   {handle | email, role}`. The role must be covered by the inviter's. The answer has a link
+   `<web>/app/invites?org_invite=rlv_…` once (checksummed: leak scanning knows it); it's
+   stored hashed, mailed to the person's address when they have an account, and expires in 7 days.
+2. The invitee lists theirs (`GET /v1/org-invites`) and accepts or declines one by its id or its
+   token, with their **session** only (never a token): `POST /v1/org-invites/{invite}/accept`.
+   Accepting checks the signed-in person is the invite's (their user for a handle, their address
+   for an email) and that the inviter may still give the role.
+3. A failed accept answers the same 404 whatever the reason, so an invite can't be used to learn
+   who has an account.
+
+### Change a role, remove, leave
+
+- `PATCH /v1/orgs/{org}/members/{user} {role}`: admin; both the old and the new role must be
+  covered by the caller's.
+- `DELETE /v1/orgs/{org}/members/{user}`: admin (an owner needs an owner).
+- `DELETE /v1/orgs/{org}/members/me`: any member leaving.
+- 409 `last_owner` when it would leave no owner who can sign in.
+
+Each is one workspace write with its audit row (`member_events`: `org.create`, `org.update`,
+`org.rename`, `org.delete`, `org.invite`, `org.invite_revoke`, `org.accept`, `org.decline`,
+`org.role`, `org.remove`, `org.leave`, `project.transfer`), written to roll's audit log by
+roll-access. A removal or leave also records `org.lost` naming the org's projects, which ends the
+person's secrets leases and shares there and revokes their tokens confined to one they no longer
+reach, exactly as a group change does (`group.lost`).
+
+### Transfer
+
+- **A project into an org**: `POST /v1/workspace/projects/{id}/transfer {org}`, by someone who is
+  the project's admin **and** the org's admin. Its name must be free in the org's namespace, and
+  the org mustn't have any of its resources on another of its canvases (409 naming it). Members and
+  homes stay; the namespace changes in one write.
+- **A repo into an org** (or any owner): `POST /v1/code/repos/{owner}/{repo}/transfer {owner}`, by
+  someone who manages the repo and manages the target owner. Its name must be free there. The old
+  `owner/name` redirects (301 at the API, 308 on the web) to the new one, as a rename does.
+
+### Rename
+
+`PATCH /v1/orgs/{org} {name}` (admin) renames the org and its roll code owner together. The old
+name keeps redirecting until someone takes it: `GET /v1/orgs/{old}` and
+`GET /v1/code/owners/{old}` answer 301 `{redirect: new}`, and every repo `old/…` 301s to
+`new/…` (the dashboard's public pages turn these into 308s, as for renamed repos).
+
+### Delete
+
+`DELETE /v1/orgs/{org}` (owner) only when the org is empty: no projects in its namespace and no
+repos under its code owner (409 `not_empty` naming what's left). Its members, invites and code
+owner (with its tokens) go with it, and its name is free again.
+
+## The billing seam
+
+Billing isn't built. What it will key on:
+
+- **An account** is `(kind, id)`: `("org", "org_…")` for an org, `("person", "usr_…")` for a
+  person's own namespace, their "personal org". The operator's namespace is roll's own.
+- `roll_workspace::Namespace::of(owner)` turns a project's `owner` into that account
+  (`Namespace::Person`, `Namespace::Org`, `Namespace::Operator`), and `Org::kind` says `org`.
+- A repo's account is its roll code owner's: kind `org` maps to the org that has that
+  `code_owner`, kind `user` to the person whose `code_owner` it is.
+- roll code's per-owner billing (`/v1/code/owners/{owner}/billing`) stays as it is; a billing crate
+  will move it onto the account.
+
+## API
+
+Served by roll-workspace under `/v1/orgs` (and `/v1/org-invites` for the invitee), always on like
+projects. `{org}` is an org's id or its name. Errors are `{error, code?}`. The dashboard's client
+is `apps/dashboard/src/lib/orgs-api.ts`: change it and this section together.
+
+```
+OrgRole = "owner" | "admin" | "member"
+OrgMember = {org, user, handle, email? /* admins only */, role: OrgRole, added_by, added_at, inactive?: true}
+OrgInvite = {id /* oin_… */, org, org_name, handle: string | null, email: string | null, role: OrgRole,
+             state: "pending", created_by, created_at, expires_at}
+```
+
+| route | catalogue | answer |
+| --- | --- | --- |
+| `GET /v1/orgs` | workspace `read`, list | `Org[]`: the caller's (the operator: every org) |
+| `POST /v1/orgs {name, display_name?}` | a person's own | 201 `Org`; 409 taken, 400 invalid or reserved |
+| `GET /v1/orgs/{org}` | `read` `{org}` | `Org`; 404 to non-members; an old name 301 `{redirect}` |
+| `PATCH /v1/orgs/{org} {name?, display_name?, base_repo_permission?, base_project_role?}` | `admin` | `Org` |
+| `DELETE /v1/orgs/{org}` | `delete` | 204; 409 `not_empty` |
+| `GET /v1/orgs/{org}/members` | `read` | `OrgMember[]` |
+| `PATCH /v1/orgs/{org}/members/{user} {role}` | `admin` | `OrgMember`; 403 past your role; 409 `last_owner` |
+| `DELETE /v1/orgs/{org}/members/{user}` | `admin` | 204; 409 `last_owner` |
+| `DELETE /v1/orgs/{org}/members/me` | `read` | 204: leave; 409 `last_owner` |
+| `GET /v1/orgs/{org}/invites` | `admin` | `OrgInvite[]` |
+| `POST /v1/orgs/{org}/invites {handle | email, role}` | `admin` | 201 `OrgInvite & {url}` |
+| `DELETE /v1/orgs/{org}/invites/{invite}` | `admin` | 204 |
+| `GET /v1/org-invites` | a person's session only | `OrgInvite[]` for them |
+| `POST /v1/org-invites/{invite}/accept` | a person's session only | `OrgMember` |
+| `POST /v1/org-invites/{invite}/decline` | a person's session only | 204 |
+| `POST /v1/workspace/projects {name, …, org?}` | a person's own | 201 `Project` in the org's namespace (org admin) |
+| `POST /v1/workspace/projects/{id}/transfer {org}` | workspace `admin` on the project | `Project` (org admin too) |
+| `POST /v1/code/repos/{owner}/{repo}/transfer {owner}` | code `admin` on the repo | `Repo` (manages the target too) |
+
+A project's `owner` is `org_…` for an org's. `GET /v1/workspace/projects` lists the org's projects
+for its members, with their role there.
+
+### CLI
+
+```
+roll org list | create NAME [--display-name N] | show ORG
+roll org set ORG [--name NEW] [--base-repo read] [--base-project viewer] [--display-name N]
+roll org delete ORG
+roll org members ORG | invite ORG (HANDLE | EMAIL) [--role member] | set-role ORG USER --role ROLE
+roll org remove ORG USER | leave ORG | invites ORG | revoke-invite ORG INVITE
+roll org transfer-project PROJECT ORG | transfer-repo OWNER/REPO ORG
+```
+
+Accepting an invite is the person's session's: `roll org accept INVITE` only prints the dashboard's
+link for it.
+
+### MCP
+
+`workspace_list_orgs`, `workspace_get_org` and `workspace_list_org_members` (read). The rest are a
+person's calls (`crates/roll-mcp/src/no-tool.txt`).
+
+## Tables
+
+In the workspace database:
+
+```sql
+orgs(id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
+     code_owner TEXT, base_repo TEXT NOT NULL DEFAULT 'read', base_project TEXT NOT NULL DEFAULT 'viewer',
+     created_by TEXT NOT NULL, created_at INTEGER NOT NULL);
+org_names(name TEXT PRIMARY KEY, org_id TEXT NOT NULL);       -- old names, for redirects
+org_members(org_id, user_id, role, added_by, added_at, PRIMARY KEY (org_id, user_id));
+org_invites(id, org_id, token_hash UNIQUE, user_id, email, role, state, created_by, created_at,
+            expires_at, used_by, used_at);
+```
+
+roll code keeps an owner's old names in `owner_redirects(name_lower, owner_id)`.
+
+## Deferred
+
+- **Teams**: groups of an org's members with roles on its repos and projects (members-v1-1.md's
+  groups are the model).
+- **SSO and SCIM for an org**: roll accounts' SSO connections are server-wide today.
+- **Billing**: the seam above; plans, seats and invoices are a billing crate's.
+- **Outside collaborators** on one repo, and members' per-repo permissions.
+- A base permission lowered doesn't end secrets leases at once (a removal does, through `org.lost`);
+  the next request already sees the lower role.
+- Transferring a project **out** of an org, or into a person's namespace.
+- A person's own `rlc_` code tokens don't carry their orgs; their roll tokens do.
+- Deleting an org leaves its code owner's review apps, host connections and billing rows; it
+  refuses while repos remain, so those are empty in practice.
+- Resending an invite is revoking it and inviting again (a fresh link); there's no resend route.
+
+## In the dashboard
+
+- **The org's page** (`/<org>`, public): its members see Projects and People (members with their
+  roles; Leave on their own row); its owners and admins see Settings: the profile, Members (roles
+  up to the viewer's own, `coversOrgRole`), Invitations (by handle or email; resend, revoke), Base
+  permissions, Rename (the page 308s from the old name) and, for owners, Delete (typed, refused
+  while it holds anything). `lib/orgs-seam.ts` decides the tabs; `GET /v1/code`'s `caller.orgs`
+  says what a person reaches of each org's owner, so repo pages show their actions too.
+- **Making one**: `/app/orgs/new`, from the account menu and the app's context switcher; the name
+  is checked as it's typed (`GET /v1/code/names/{name}`).
+- **Accepting**: an invite's link is `/app/invites?org_invite=…`; the page also lists the person's
+  pending org invites to accept or decline by id.
+- **The context switcher** atop the app's sidebar (`lib/org-scope.ts`): you or one of your orgs,
+  scoping the sidebar's and Home's projects and Code's repositories; remembered per browser.
+- **Owner pickers**: New project and New repository offer you and the orgs you own or administer;
+  a repo's settings (Transfer) and a project's settings (Move to an organisation) move one in.

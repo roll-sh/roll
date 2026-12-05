@@ -23,6 +23,7 @@ mod unstored;
 pub mod mcp;
 pub mod model;
 pub mod names;
+pub mod orgs;
 pub mod queue;
 mod reads;
 mod render;
@@ -35,6 +36,7 @@ pub mod trackers;
 pub mod webhooks;
 
 pub use ext::{About, Asker, Cause, CredentialValue, FoundLeak, GrantReach, PreviewBackend, PushScan, Ran, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
+pub use orgs::{OrgAccess, OrgReach, Orgs, RepoPermission};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
 
 use axum::Json;
@@ -307,6 +309,9 @@ pub enum Error {
     /// A renamed repo: where it lives now (`owner/name`).
     #[error("moved to {0}")]
     Moved(String),
+    /// A renamed owner (an org, docs/orgs.md): its name now.
+    #[error("moved to {0}")]
+    OwnerMoved(String),
     /// A land that conflicted: the 409 body.
     #[error("conflict")]
     LandConflict(Value),
@@ -384,6 +389,13 @@ impl IntoResponse for Error {
                 }
                 return r;
             }
+            Error::OwnerMoved(to) => {
+                let mut r = (StatusCode::MOVED_PERMANENTLY, Json(json!({ "error": format!("moved to {to}"), "redirect": to }))).into_response();
+                if let Ok(v) = HeaderValue::from_str(&format!("/v1/code/owners/{to}")) {
+                    r.headers_mut().insert(header::LOCATION, v);
+                }
+                return r;
+            }
             Error::LandConflict(body) => return (StatusCode::CONFLICT, Json(body.clone())).into_response(),
             Error::InvalidComment(msg, i) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("comment {i}: {msg}"), "comment": i }))).into_response(),
             Error::Blocked(blockers) => {
@@ -414,8 +426,10 @@ impl IntoResponse for Error {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Caller {
     Admin,
-    /// An owner token: the owner's id and name, and the token's name.
-    Owner { id: String, name: String, token: String },
+    /// An owner token: the owner's id and name, and the token's name. A signed-in person's
+    /// (`session_caller`) also carries what they reach of their orgs' owners (docs/orgs.md), read
+    /// on the request; an owner token (`rlc_…`) is its owner's alone.
+    Owner { id: String, name: String, token: String, orgs: Orgs },
     /// A review app's token: it reads the repos it's installed on (`repos`; empty: all of its
     /// owner's) and reviews their changes, nothing else.
     App { id: String, owner_id: String, name: String, repos: Arc<Vec<String>> },
@@ -503,6 +517,8 @@ pub struct Code {
     pub(crate) secret_env: std::sync::OnceLock<Arc<dyn SecretEnv>>,
     /// roll-access's answer to "may this grant read that repo" ([`Code::set_grant_reach`]).
     pub(crate) grant_reach: std::sync::OnceLock<Arc<dyn GrantReach>>,
+    /// The workspace's orgs: what a signed-in person reaches of each ([`Code::set_org_reach`]).
+    pub(crate) org_reach: std::sync::OnceLock<Arc<dyn OrgReach>>,
     pub(crate) queues: queue::Queues,
     pub(crate) settings_cache: Mutex<HashMap<String, SettingsAt>>,
     /// Checks failing on a head the queue built a batch on.
@@ -660,6 +676,7 @@ impl Code {
             hosts: hosts::Hosts::default(),
             secret_env: std::sync::OnceLock::new(),
             grant_reach: std::sync::OnceLock::new(),
+            org_reach: std::sync::OnceLock::new(),
             queues: queue::Queues::default(),
             settings_cache: Mutex::new(HashMap::new()),
             baselines: Cache::new(1024),
@@ -812,7 +829,7 @@ impl Code {
             && let Some((owner_id, token_name)) = self.db.token_owner(&hash_token(token))?
             && let Some(o) = self.db.owner_by_id(&owner_id)?
         {
-            return Ok(Caller::Owner { id: o.id, name: o.name, token: token_name });
+            return Ok(Caller::Owner { id: o.id, name: o.name, token: token_name, orgs: Orgs::default() });
         }
         Err(Error::Unauthorized)
     }
@@ -820,15 +837,15 @@ impl Code {
 
 impl Code {
     /// The caller a signed-in user is (docs/accounts.md): an admin is the admin, anyone else
-    /// their own user owner, looked up on every request. A user whose owner doesn't exist (yet)
-    /// is anonymous here.
+    /// their own user owner with what they reach of their orgs' (docs/orgs.md), looked up on every
+    /// request. A user whose owner doesn't exist (yet) is anonymous here.
     pub fn session_caller(&self, user: &roll_auth::SignedIn) -> Result<Caller> {
         if user.admin {
             return Ok(Caller::Admin);
         }
         let Some(id) = &user.code_owner else { return Ok(Caller::Anonymous) };
         Ok(match self.db.owner_by_id(id)? {
-            Some(o) => Caller::Owner { id: o.id, name: o.name, token: SESSION_TOKEN_NAME.into() },
+            Some(o) => Caller::Owner { id: o.id, name: o.name, token: SESSION_TOKEN_NAME.into(), orgs: self.orgs_of(&user.user)? },
             None => Caller::Anonymous,
         })
     }

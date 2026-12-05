@@ -1,94 +1,160 @@
-import { Mail } from "lucide-react";
+import { Building2, Mail } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-api";
+import { orgsApi, type OrgInvite } from "@/lib/orgs-api";
+import { addOrg, loadOrgs } from "@/lib/org-scope";
 import { workspaceApi, type Invite } from "@/lib/workspace-api";
 import { loadWorkspace } from "@/lib/workspace-store";
+import { Monogram } from "../repo/avatar";
 import { btn, Connecting, EmptyPanel, ErrorNote, panel, primary } from "../ui";
 
 const when = (ms: number) => new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 
+type Joined = { kind: "project"; project: string } | { kind: "org"; org: string };
+
 /**
- * Invites to projects for the signed-in person (docs/members.md, "Invite and accept"). An invite's
- * link lands here with `?token=`: accepting it takes this session, signed in as the invited address.
+ * Invites to projects (docs/members.md) and organisations (docs/orgs.md) for the signed-in person.
+ * A project invite's link lands here with `?token=`, an org's with `?org_invite=`: accepting takes
+ * this session, signed in as the invited person. Org invites waiting for them can be answered here
+ * by their id too; a project's only from its link.
  */
-export function Invites({ token: linked }: { token?: string }) {
+export function Invites({ token: linked, orgToken: orgLinked }: { token?: string; orgToken?: string }) {
   const session = useSession();
-  // The link's token, kept here and taken out of the address bar (and so out of history, a
-  // screenshot or a shared URL) as soon as it's read.
+  // The links' tokens, kept here and taken out of the address bar (and so out of history, a
+  // screenshot or a shared URL) as soon as they're read.
   const [token] = useState(linked);
+  const [orgToken] = useState(orgLinked);
   useEffect(() => {
-    if (linked && typeof window !== "undefined") window.history.replaceState(window.history.state, "", window.location.pathname);
-  }, [linked]);
+    if ((linked || orgLinked) && typeof window !== "undefined") window.history.replaceState(window.history.state, "", window.location.pathname);
+  }, [linked, orgLinked]);
   const [list, setList] = useState<Invite[] | null>(null);
+  const [orgList, setOrgList] = useState<OrgInvite[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [joined, setJoined] = useState<{ project: string } | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [joined, setJoined] = useState<Joined | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
   const signedIn = session.status === "signed_in";
 
   const load = useCallback(() => {
     workspaceApi.myInvites().then(setList, (e: Error) => setError(e.message));
+    orgsApi.myInvites().then(setOrgList, () => setOrgList([]));
   }, []);
   useEffect(() => {
     if (signedIn) load();
   }, [signedIn, load]);
 
-  const answer = async (accept: boolean, t: string) => {
-    setBusy(true);
+  const answer = async (key: string, fn: () => Promise<Joined | null>) => {
+    setBusy(key);
     setError(null);
     try {
-      if (accept) {
-        const m = await workspaceApi.accept(t);
-        setJoined({ project: m.project });
-        void loadWorkspace();
-      } else {
-        await workspaceApi.decline(t);
-      }
+      const j = await fn();
+      if (j) setJoined(j);
       load();
     } catch (e) {
       setError((e as Error).message);
     }
-    setBusy(false);
+    setBusy(null);
   };
+  const project = (accept: boolean, t: string) =>
+    answer(`p:${t}`, async () => {
+      if (!accept) {
+        await workspaceApi.decline(t);
+        return null;
+      }
+      const m = await workspaceApi.accept(t);
+      void loadWorkspace();
+      return { kind: "project", project: m.project };
+    });
+  const org = (accept: boolean, t: string) =>
+    answer(`o:${t}`, async () => {
+      if (!accept) {
+        await orgsApi.decline(t);
+        return null;
+      }
+      const m = await orgsApi.accept(t);
+      // Its projects and repositories are theirs to see now, and it's in the switcher.
+      const o = await orgsApi.get(m.org).catch(() => null);
+      if (o) addOrg(o, true);
+      else void loadOrgs();
+      void loadWorkspace();
+      return { kind: "org", org: o?.name ?? m.org };
+    });
 
+  const nothing = list !== null && orgList !== null && list.length === 0 && orgList.length === 0;
   return (
     <div className="mx-auto flex w-full max-w-2xl flex-col gap-4">
       <div>
         <h1 className="text-2xl font-semibold tracking-[-0.04em]">Invites</h1>
-        <p className="text-[13px] text-muted">Projects people have invited you to. Each invite is for your address only.</p>
+        <p className="text-[13px] text-muted">Organisations and projects people have invited you to. Each invite is for you only.</p>
       </div>
       <ErrorNote error={error} />
       {!signedIn && session.status !== "loading" && (
         <EmptyPanel>
           <span className="text-[13px] text-muted">
-            Sign in as the address the invite went to, then open its link again. <Link href={`/signin?return_to=${encodeURIComponent("/app/invites")}`} className="text-accent">Sign in</Link>
+            Sign in as the person the invite went to, then open its link again.{" "}
+            <Link href={`/signin?return_to=${encodeURIComponent("/app/invites")}`} className="text-accent">
+              Sign in
+            </Link>
           </span>
         </EmptyPanel>
       )}
       {joined && (
-        <div className="rise rounded-xl border border-line bg-panel px-4 py-3 text-[13px]">
-          You're in. <Link href={`/app/projects/${encodeURIComponent(joined.project)}`} className="text-accent">Open the project</Link>
+        <div role="status" className="rise rounded-xl border border-line bg-panel px-4 py-3 text-[13px]">
+          {joined.kind === "org" ? (
+            <>
+              You&apos;re in {joined.org}.{" "}
+              <Link href={`/${joined.org}`} className="text-accent">
+                Open {joined.org}
+              </Link>
+            </>
+          ) : (
+            <>
+              You&apos;re in.{" "}
+              <Link href={`/app/projects/${encodeURIComponent(joined.project)}`} className="text-accent">
+                Open the project
+              </Link>
+            </>
+          )}
         </div>
+      )}
+      {signedIn && orgToken && !joined && (
+        <section className={`${panel} rise flex flex-col gap-3 p-4`}>
+          <h2 className="flex items-center gap-2 text-[14px] font-medium">
+            <Building2 className="size-4 text-muted" strokeWidth={1.5} /> This link&apos;s organisation invite
+          </h2>
+          <p className="text-[13px] text-muted">Accept it to join the organisation with the role it names. Nobody else can use it.</p>
+          <div className="flex gap-2">
+            <button className={primary} disabled={busy !== null} onClick={() => org(true, orgToken)}>
+              {busy === `o:${orgToken}` ? <span className="shimmer">Joining…</span> : "Accept"}
+            </button>
+            <button className={btn} disabled={busy !== null} onClick={() => org(false, orgToken)}>
+              Decline
+            </button>
+          </div>
+        </section>
       )}
       {signedIn && token && !joined && (
         <section className={`${panel} rise flex flex-col gap-3 p-4`}>
-          <h2 className="text-[14px] font-medium">This link's invite</h2>
+          <h2 className="text-[14px] font-medium">This link&apos;s invite</h2>
           <p className="text-[13px] text-muted">Accept it to join the project with the role it names. Nobody else can use it.</p>
           <div className="flex gap-2">
-            <button className={primary} disabled={busy} onClick={() => answer(true, token)}>
-              {busy ? <span className="shimmer">Joining…</span> : "Accept"}
+            <button className={primary} disabled={busy !== null} onClick={() => project(true, token)}>
+              {busy === `p:${token}` ? <span className="shimmer">Joining…</span> : "Accept"}
             </button>
-            <button className={btn} disabled={busy} onClick={() => answer(false, token)}>
+            <button className={btn} disabled={busy !== null} onClick={() => project(false, token)}>
               Decline
             </button>
           </div>
         </section>
       )}
       {signedIn &&
-        (list === null ? (
-          <div className="text-[13px] text-muted"><Connecting shape="lines" rows={2} label="Loading invites…" /></div>
-        ) : list.length === 0 ? (
-          !token && (
+        (list === null || orgList === null ? (
+          <div className="text-[13px] text-muted">
+            <Connecting shape="lines" rows={2} label="Loading invites…" />
+          </div>
+        ) : nothing ? (
+          !token &&
+          !orgToken && (
             <EmptyPanel>
               <Mail className="size-6 text-muted" strokeWidth={1.5} />
               <span className="text-[13px] text-muted">No invites waiting.</span>
@@ -98,9 +164,29 @@ export function Invites({ token: linked }: { token?: string }) {
           <section className={`${panel} overflow-hidden`}>
             <h2 className="border-b border-line px-4 py-2.5 text-[13px] font-medium">Waiting for you</h2>
             <ul className="divide-y divide-line">
+              {orgList.map((i) => (
+                <li key={i.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 text-[13px]">
+                  <Monogram name={i.org_name} size={24} org />
+                  <span title={i.org_name} className="min-w-0 flex-1 truncate font-medium">
+                    {i.org_name}
+                  </span>
+                  <span className="text-muted">as {i.role}</span>
+                  <span className="font-mono text-[12px] text-subtle">until {when(i.expires_at)}</span>
+                  <span className="flex gap-2">
+                    <button className={`${primary} py-1 text-[12px]`} disabled={busy !== null} onClick={() => org(true, i.id)}>
+                      {busy === `o:${i.id}` ? <span className="shimmer">Joining…</span> : "Accept"}
+                    </button>
+                    <button className={btn} disabled={busy !== null} onClick={() => org(false, i.id)}>
+                      Decline
+                    </button>
+                  </span>
+                </li>
+              ))}
               {list.map((i) => (
                 <li key={i.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3 text-[13px]">
-                  <span title={i.project_name} className="min-w-0 flex-1 truncate font-medium">{i.project_name}</span>
+                  <span title={i.project_name} className="min-w-0 flex-1 truncate font-medium">
+                    {i.project_name}
+                  </span>
                   <span className="text-muted">as {i.role}</span>
                   <span className="font-mono text-[12px] text-subtle">until {when(i.expires_at)}</span>
                   <span className="w-full text-[12px] text-subtle">Open the link in your invite email to accept or decline it.</span>

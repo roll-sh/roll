@@ -21,6 +21,8 @@ GET /v1/code → {storage, git_url /* e.g. "https://roll.sh" or "http://127.0.0.
                        operator: bool /* the token is rolld's operator token (ROLL_ADMIN_TOKEN): every product's API takes it */,
                        caller: {kind: "admin" | "owner" | "app" | "anonymous" | "invalid", owner: string | null,
                                 app?: string /* kind app */,
+                                orgs?: {[owner: string]: {repos: "read" | "write" | "admin" | null, manages: bool}}
+                                       /* kind owner: a signed-in person's reach into their orgs' owners (docs/orgs.md) */,
                                 reviewer: {kind: "user" | "agent" | "app", name} | null /* who it reviews and comments as,
                                            with the request's X-Roll-Agent / X-Roll-User; null when anonymous or invalid */}}}
                 The caller is whoever the request's Bearer token is; the dashboard checks a token with it, and
@@ -59,9 +61,18 @@ Owner = {name, kind: "user" | "org", display_name, bio: string | null, url: stri
 GET  /v1/code/owners → Owner[]
 POST /v1/code/owners {name, kind, display_name?} → Owner          admin only (401 without a token, 403 with another);
                                                                   409 when the name is taken, 422 when reserved or invalid
-GET  /v1/code/owners/{owner} → Owner & {repos: Repo[]}            only public repos without a token
+GET  /v1/code/owners/{owner} → Owner & {repos: Repo[]}            the repos the caller reads: public ones to everyone, private ones to
+                                                                  the owner and, for an org, its members as its base permission allows;
+                                                                  a renamed org's old name answers 301 with Location
+                                                                  /v1/code/owners/{new} and {redirect: "new"}
 PATCH /v1/code/owners/{owner} {display_name?, bio?, url?} → Owner the owner's own token or admin (401 without a token, 403 others)
 ```
+
+An org's owner (kind `org`) is made, renamed and deleted with its org (docs/orgs.md): `POST
+/v1/orgs`, not here. A signed-in person's reach into an org's owner is asked of the workspace on
+every request: its owners and admins manage it (`Code::manages`; never an agent token) and are
+admins of its repos; its members get the org's base repo permission (`none`, `read`, `write`,
+`admin`). A private repo is a 404 to anyone it gives nothing.
 
 ## Repos
 
@@ -105,6 +116,9 @@ GET    /v1/code/repos/{owner}/{repo} → Repo     an old name answers 301 with L
 PATCH  /v1/code/repos/{owner}/{repo} {name?, description?, visibility?, land_policy?, required_checks?, default_branch?} → Repo
        409 when `name` is taken, as for POST
 DELETE /v1/code/repos/{owner}/{repo} → 204
+POST   /v1/code/repos/{owner}/{repo}/transfer {owner} → Repo   the repo moves to another owner (an org, docs/orgs.md): who
+       manages both (403 otherwise, and to agent tokens), 400 no `owner`, 404 no such owner, 409 the name is taken there;
+       the old name answers 301 as a rename's does. Its history, changes and work items go with it
 GET    /v1/code/search?q=&kinds=&limit= → {results: [{id /* chg_… | wi_… */, title, url, kind: "change" | "work_item", repo, number, state,
                                                text /* a snippet */, outside, updated_at}
                                              | {id /* f.… */, title, url, kind: "file", repo, path, line, text /* the line */, outside: false}],

@@ -23,10 +23,23 @@ const DEFAULT_EVENTS = ["change.opened", "change.revised", "thread.comment"];
  * connections, agents and access tokens, review apps, billing and the reviewer's provider.
  * `#review-apps` and `#billing` link straight to their panels.
  */
-export function OwnerPanels({ owner, repos, info, onChanged }: { owner: string; repos: Repo[]; info: CodeInfo; onChanged: () => Promise<unknown> }) {
+export function OwnerPanels({
+  owner,
+  repos,
+  info,
+  onChanged,
+  manages,
+}: {
+  owner: string;
+  repos: Repo[];
+  info: CodeInfo;
+  onChanged: () => Promise<unknown>;
+  /** The viewer manages it by another way than its own caller (an org's owner or admin). */
+  manages?: boolean;
+}) {
   const [tokensTick, setTokensTick] = useState(0);
   const { busy, error, run } = useAction(onChanged);
-  const manage = canWrite(info, { owner });
+  const manage = manages || canWrite(info, { owner });
   return (
     <div className="space-y-4">
       <ErrorNote error={error} />

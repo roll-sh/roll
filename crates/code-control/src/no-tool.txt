@@ -115,6 +115,7 @@ POST /v1/code/repos/{owner}/{repo}/queue/resume                                 
 GET /v1/code/repos/{owner}/{repo}/readme/{rev}                                  read_file reads it
 PATCH /v1/code/repos/{owner}/{repo}/review-settings                             an admin's: what a change needs to land
 PATCH /v1/code/repos/{owner}/{repo}/reviewer                                    an admin's: the repo's reviewer settings
+POST /v1/code/repos/{owner}/{repo}/transfer                                     an admin's: the repo moves to another owner (an org) they manage too
 GET /v1/code/repos/{owner}/{repo}/webhooks                                      an admin's: a webhook's URL and signing secret
 PUT /v1/code/repos/{owner}/{repo}/remote                                        a credential: connecting a repo to its host again is a person's, with their connection or token
 POST /v1/code/repos/{owner}/{repo}/webhooks                                     an admin's: a webhook's URL and signing secret

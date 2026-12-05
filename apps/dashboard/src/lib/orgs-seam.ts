@@ -1,70 +1,73 @@
 /**
- * ─── SEAM: organisations (`feat/orgs`, docs/orgs.md) ───
+ * Organisations on the public owner pages and the account menu (docs/orgs.md), in one module:
  *
- * Everything the public owner pages and the account menu need to know about organisation
- * membership, in one module, answered from today's API until `feat/orgs` lands:
+ * - `yourOrgs`: the account menu's "Your organisations": the person's memberships.
+ * - `useOwnerOrg`: the org behind an owner page, as the viewer sees it (their role in it, or none
+ *   for a stranger, whom the API answers 404).
+ * - `canManageOwner`: who gets an owner's Settings tab: roll code's own rule (an admin, or the
+ *   owner's own caller) plus an org's owners and admins.
+ * - `isOwnerMember`: who gets an owner's Projects and People tabs: any member.
  *
- * - `yourOrgs`: the account menu's "Your organisations". Today: an admin sees every org
- *   (`GET /v1/code/owners`), anyone else none. Wire to the person's memberships.
- * - `orgPeople`: an org's People tab. Today: `null` (no members API), and the tab says so.
- *   Wire to the org's members with their roles.
- * - `canManageOwner`: who gets an owner's Settings tab. Today roll code's own rule (an admin,
- *   or the owner's own caller; `Code::manages` on the server). Wire to "org owner/admin".
- * - `isOwnerMember`: who gets an owner's Projects tab. Today the same as managing. Wire to
- *   "any member".
- * - `ORG_SETTINGS`: the org-only Settings sections (members and roles, base permissions,
- *   invitations) shown as "arrives with organisations" until `ORGS_WIRED`.
- *
- * Nothing else in the dashboard decides org membership; the server decides access either way.
+ * Nothing else in the dashboard decides org membership for these pages; the server decides access
+ * either way, so this only chooses what to show.
  */
 
+import { useEffect, useState } from "react";
 import type { CodeInfo, Owner } from "./code-api";
-import { codeCall } from "./code-call";
-import { getToken } from "./code-token";
+import { orgsApi, type Org, type OrgMember, type OrgRole } from "./orgs-api";
 import { isAdmin } from "./queue";
-import { ROLL_API } from "./roll-api";
 
-/** Flip once the functions below read `feat/orgs`' API. */
-export const ORGS_WIRED = false;
+export type { OrgRole };
 
-export type OrgRole = "owner" | "admin" | "member";
-
-export interface OrgPerson {
-  name: string;
-  display_name: string;
-  role: OrgRole;
-}
-
-const { call } = codeCall(ROLL_API, getToken);
+/** Whether the viewer is someone the orgs API answers: a person's session, or the operator. */
+type Asker = { user: unknown; admin: boolean } | null;
+const asks = (v: Asker) => !!v && (v.user != null || v.admin);
 
 /** The organisations the viewer belongs to, for the account menu. */
-export async function yourOrgs(info: CodeInfo | null): Promise<Owner[]> {
-  if (!info || !isAdmin(info) || !info.auth.required) return [];
-  const owners = await call<Owner[]>("GET", "/v1/code/owners").catch(() => [] as Owner[]);
-  return owners.filter((o) => o.kind === "org");
+export async function yourOrgs(viewer: Asker): Promise<Org[]> {
+  if (!asks(viewer)) return [];
+  const list = await orgsApi.list();
+  return [...list].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/** An org's people with their roles; null while roll has no members API. */
-export async function orgPeople(_org: string): Promise<OrgPerson[] | null> {
-  return null;
+/** An org's people with their roles, owners first. */
+export async function orgPeople(org: string): Promise<OrgMember[]> {
+  const rank = (r: OrgRole) => ["owner", "admin", "member"].indexOf(r);
+  return (await orgsApi.members(org)).sort((a, b) => rank(a.role) - rank(b.role) || a.handle.localeCompare(b.handle));
 }
 
-/** Whether the viewer manages this owner: its profile, hosts, review apps, billing. */
-export function canManageOwner(info: CodeInfo | null, owner: Pick<Owner, "name">): boolean {
+/**
+ * The org behind owner `owner` as this viewer sees it: `undefined` while asking, `null` for a
+ * person's page, a stranger, or someone the API can't answer (a saved roll code token).
+ */
+export function useOwnerOrg(owner: Pick<Owner, "name" | "kind">, viewer: Asker): Org | null | undefined {
+  const [org, setOrg] = useState<{ for: string; org: Org | null } | null>(null);
+  const key = owner.kind === "org" && asks(viewer) ? owner.name : null;
+  useEffect(() => {
+    if (!key) return;
+    let alive = true;
+    orgsApi.get(key).then(
+      (o) => alive && setOrg({ for: key, org: o }),
+      () => alive && setOrg({ for: key, org: null }),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [key]);
+  if (!key) return null;
+  return org?.for === key ? org.org : undefined;
+}
+
+/** Whether the viewer manages this owner: its profile, members, hosts, review apps, billing. */
+export function canManageOwner(info: CodeInfo | null, owner: Pick<Owner, "name">, org?: Org | null): boolean {
+  if (org && (org.role == null || org.role === "owner" || org.role === "admin")) return true;
   if (!info) return false;
   if (isAdmin(info)) return true;
   const c = info.auth.caller;
-  return c.kind === "owner" && c.owner === owner.name;
+  return c.kind === "owner" && (c.owner === owner.name || !!c.orgs?.[owner.name]?.manages);
 }
 
-/** Whether the viewer belongs to this owner (their projects are theirs to see). */
-export function isOwnerMember(info: CodeInfo | null, owner: Pick<Owner, "name">): boolean {
-  return canManageOwner(info, owner);
+/** Whether the viewer belongs to this owner (its projects and people are theirs to see). */
+export function isOwnerMember(info: CodeInfo | null, owner: Pick<Owner, "name">, org?: Org | null): boolean {
+  return !!org || !!info?.auth.caller.orgs?.[owner.name] || canManageOwner(info, owner, org);
 }
-
-/** The org-only settings sections `feat/orgs` fills in. */
-export const ORG_SETTINGS = [
-  { id: "members", label: "Members and roles", about: "Who belongs to the organisation, and whether they're an owner, an admin or a member." },
-  { id: "base", label: "Base permissions", about: "What every member can do in every repository, before a repository's own settings." },
-  { id: "invites", label: "Invitations", about: "People invited to join, and the links that let them." },
-] as const;

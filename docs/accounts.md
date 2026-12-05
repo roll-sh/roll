@@ -13,6 +13,9 @@ signs up unless an admin added their address, or their address's domain is open 
   operator route refuses a non-admin session with 403).
 - Phase 1 is the backend and this contract. The dashboard's sign-in screen and account settings
   are built against it.
+- Orgs (docs/orgs.md): anyone signed in makes one. An org's name shares one namespace with
+  people's handles and roll code's owners, and a person's own handle is their personal namespace
+  (`Namespace::Person`, where billing will attach).
 
 Why a crate of its own: accounts need a database, HTTP clients, SES and crypto. `roll-auth` is the
 gate every product links, so it stays free of all that and only defines what a session looks like

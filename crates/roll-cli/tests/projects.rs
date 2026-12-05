@@ -69,6 +69,30 @@ fn members_are_invited_listed_changed_and_removed() {
     assert!(s.roll(&["invites", "accept", "pit_x"]).contains("/app/invites?token=pit_x"));
 }
 
+/// `roll org …` (docs/orgs.md): ana makes an org (its owner), invites bob by email (he accepts in
+/// process: it's his session's), gives him a role, changes the base permission, moves a project
+/// in, and takes him out.
+#[test]
+fn an_org_is_made_joined_and_changed_from_the_cli() {
+    let s = server();
+    assert!(s.roll(&["org", "create", "acme"]).contains("made acme"));
+    let out = s.roll(&["org", "invite", "acme", "bob@example.com"]);
+    assert!(out.contains("invited bob@example.com to acme as member") && out.contains("org_invite=rlv_"), "{out}");
+    let token = out.split("org_invite=").nth(1).unwrap().trim().to_string();
+    assert!(s.roll(&["org", "invites", "acme"]).contains("bob@example.com"));
+    s.ws.answer_org_invite("usr_bob", &token, true, None).unwrap();
+    let members = s.roll(&["org", "members", "acme"]);
+    assert!(members.contains("ana") && members.contains("owner") && members.contains("bob"), "{members}");
+    assert!(s.roll(&["org", "set-role", "acme", "bob", "--role", "admin"]).contains("admin"));
+    let set = s.roll(&["org", "set", "acme", "--base-repo", "write", "--base-project", "developer"]);
+    assert!(set.contains("repos:write") && set.contains("projects:developer"), "{set}");
+    assert!(s.roll(&["org", "transfer-project", "shop", "acme"]).contains("shop is acme's now"));
+    s.roll(&["org", "remove", "acme", "bob"]);
+    assert!(!s.roll(&["org", "members", "acme"]).contains("bob"));
+    let list = s.roll(&["org", "list"]);
+    assert!(list.contains("acme") && list.contains("1 members"), "{list}");
+}
+
 /// docs/members-v1-1.md, "Dashboard and CLI": a project's elevation policy is shown and changed
 /// with `roll projects elevation-policy`, and `roll access request` opens the dashboard's request
 /// sheet filled in (asking takes a session).
