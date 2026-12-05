@@ -66,6 +66,7 @@ import { Route as AppRedisIndexRouteImport } from './routes/app/redis/index'
 import { Route as AppRedisIdRouteImport } from './routes/app/redis/$id'
 import { Route as AppSearchIndexRouteImport } from './routes/app/search/index'
 import { Route as AppSearchIdRouteImport } from './routes/app/search/$id'
+import { Route as AppSettingsBillingRouteImport } from './routes/app/settings/billing'
 import { Route as AppStorageIndexRouteImport } from './routes/app/storage/index'
 import { Route as AppStorageBucketRouteImport } from './routes/app/storage/$bucket'
 import { Route as OwnerRepoChangesIndexRouteImport } from './routes/$owner/$repo/changes/index'
@@ -76,6 +77,7 @@ import { Route as OwnerRepoInfoRefsRouteImport } from './routes/$owner/$repo/inf
 import { Route as AgentsSIdIndexRouteImport } from './routes/agents/s/$id/index'
 import { Route as AgentsSIdOpengraphImageRouteImport } from './routes/agents/s/$id/opengraph-image'
 import { Route as AppAccessTokensIdRouteImport } from './routes/app/access/tokens.$id'
+import { Route as AppOrgsOrgBillingRouteImport } from './routes/app/orgs/$org/billing'
 import { Route as AppProjectsIdLogsRouteImport } from './routes/app/projects/$id/logs'
 import { Route as AppProjectsIdMembersRouteImport } from './routes/app/projects/$id/members'
 import { Route as AppProjectsIdMetricsRouteImport } from './routes/app/projects/$id/metrics'
@@ -375,6 +377,11 @@ const AppSearchIdRoute = AppSearchIdRouteImport.update({
   path: '/app/search/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
+const AppSettingsBillingRoute = AppSettingsBillingRouteImport.update({
+  id: '/app/settings/billing',
+  path: '/app/settings/billing',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const AppStorageIndexRoute = AppStorageIndexRouteImport.update({
   id: '/app/storage/',
   path: '/app/storage/',
@@ -423,6 +430,11 @@ const AgentsSIdOpengraphImageRoute = AgentsSIdOpengraphImageRouteImport.update({
 const AppAccessTokensIdRoute = AppAccessTokensIdRouteImport.update({
   id: '/app/access/tokens/$id',
   path: '/app/access/tokens/$id',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AppOrgsOrgBillingRoute = AppOrgsOrgBillingRouteImport.update({
+  id: '/app/orgs/$org/billing',
+  path: '/app/orgs/$org/billing',
   getParentRoute: () => rootRouteImport,
 } as any)
 const AppProjectsIdLogsRoute = AppProjectsIdLogsRouteImport.update({
@@ -546,6 +558,7 @@ export interface FileRoutesByFullPath {
   '/app/queues/vhosts': typeof AppQueuesVhostsRoute
   '/app/redis/$id': typeof AppRedisIdRoute
   '/app/search/$id': typeof AppSearchIdRoute
+  '/app/settings/billing': typeof AppSettingsBillingRoute
   '/app/storage/$bucket': typeof AppStorageBucketRoute
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
   '/app/access/': typeof AppAccessIndexRoute
@@ -562,6 +575,7 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/app/access/tokens/$id': typeof AppAccessTokensIdRoute
+  '/app/orgs/$org/billing': typeof AppOrgsOrgBillingRoute
   '/app/projects/$id/logs': typeof AppProjectsIdLogsRoute
   '/app/projects/$id/members': typeof AppProjectsIdMembersRoute
   '/app/projects/$id/metrics': typeof AppProjectsIdMetricsRoute
@@ -627,6 +641,7 @@ export interface FileRoutesByTo {
   '/app/queues/vhosts': typeof AppQueuesVhostsRoute
   '/app/redis/$id': typeof AppRedisIdRoute
   '/app/search/$id': typeof AppSearchIdRoute
+  '/app/settings/billing': typeof AppSettingsBillingRoute
   '/app/storage/$bucket': typeof AppStorageBucketRoute
   '/$owner/$repo': typeof OwnerRepoIndexRoute
   '/app/access': typeof AppAccessIndexRoute
@@ -643,6 +658,7 @@ export interface FileRoutesByTo {
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/app/access/tokens/$id': typeof AppAccessTokensIdRoute
+  '/app/orgs/$org/billing': typeof AppOrgsOrgBillingRoute
   '/app/projects/$id/logs': typeof AppProjectsIdLogsRoute
   '/app/projects/$id/members': typeof AppProjectsIdMembersRoute
   '/app/projects/$id/metrics': typeof AppProjectsIdMetricsRoute
@@ -710,6 +726,7 @@ export interface FileRoutesById {
   '/app/queues/vhosts': typeof AppQueuesVhostsRoute
   '/app/redis/$id': typeof AppRedisIdRoute
   '/app/search/$id': typeof AppSearchIdRoute
+  '/app/settings/billing': typeof AppSettingsBillingRoute
   '/app/storage/$bucket': typeof AppStorageBucketRoute
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
   '/app/access/': typeof AppAccessIndexRoute
@@ -726,6 +743,7 @@ export interface FileRoutesById {
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/app/access/tokens/$id': typeof AppAccessTokensIdRoute
+  '/app/orgs/$org/billing': typeof AppOrgsOrgBillingRoute
   '/app/projects/$id/logs': typeof AppProjectsIdLogsRoute
   '/app/projects/$id/members': typeof AppProjectsIdMembersRoute
   '/app/projects/$id/metrics': typeof AppProjectsIdMetricsRoute
@@ -794,6 +812,7 @@ export interface FileRouteTypes {
     | '/app/queues/vhosts'
     | '/app/redis/$id'
     | '/app/search/$id'
+    | '/app/settings/billing'
     | '/app/storage/$bucket'
     | '/$owner/$repo/'
     | '/app/access/'
@@ -810,6 +829,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/info/refs'
     | '/agents/s/$id/opengraph-image'
     | '/app/access/tokens/$id'
+    | '/app/orgs/$org/billing'
     | '/app/projects/$id/logs'
     | '/app/projects/$id/members'
     | '/app/projects/$id/metrics'
@@ -875,6 +895,7 @@ export interface FileRouteTypes {
     | '/app/queues/vhosts'
     | '/app/redis/$id'
     | '/app/search/$id'
+    | '/app/settings/billing'
     | '/app/storage/$bucket'
     | '/$owner/$repo'
     | '/app/access'
@@ -891,6 +912,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/info/refs'
     | '/agents/s/$id/opengraph-image'
     | '/app/access/tokens/$id'
+    | '/app/orgs/$org/billing'
     | '/app/projects/$id/logs'
     | '/app/projects/$id/members'
     | '/app/projects/$id/metrics'
@@ -957,6 +979,7 @@ export interface FileRouteTypes {
     | '/app/queues/vhosts'
     | '/app/redis/$id'
     | '/app/search/$id'
+    | '/app/settings/billing'
     | '/app/storage/$bucket'
     | '/$owner/$repo/'
     | '/app/access/'
@@ -973,6 +996,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/info/refs'
     | '/agents/s/$id/opengraph-image'
     | '/app/access/tokens/$id'
+    | '/app/orgs/$org/billing'
     | '/app/projects/$id/logs'
     | '/app/projects/$id/members'
     | '/app/projects/$id/metrics'
@@ -1034,6 +1058,7 @@ export interface RootRouteChildren {
   AppQueuesVhostsRoute: typeof AppQueuesVhostsRoute
   AppRedisIdRoute: typeof AppRedisIdRoute
   AppSearchIdRoute: typeof AppSearchIdRoute
+  AppSettingsBillingRoute: typeof AppSettingsBillingRoute
   AppStorageBucketRoute: typeof AppStorageBucketRoute
   AppAccessIndexRoute: typeof AppAccessIndexRoute
   AppAgentsIndexRoute: typeof AppAgentsIndexRoute
@@ -1045,6 +1070,7 @@ export interface RootRouteChildren {
   AppStorageIndexRoute: typeof AppStorageIndexRoute
   AgentsSIdOpengraphImageRoute: typeof AgentsSIdOpengraphImageRoute
   AppAccessTokensIdRoute: typeof AppAccessTokensIdRoute
+  AppOrgsOrgBillingRoute: typeof AppOrgsOrgBillingRoute
   AppProjectsIdSecretsRoute: typeof AppProjectsIdSecretsRoute
   AppStorageChar91Char93AccountsRoute: typeof AppStorageChar91Char93AccountsRoute
   AppStorageChar91Char93ApiRoute: typeof AppStorageChar91Char93ApiRoute
@@ -1456,6 +1482,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppSearchIdRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/app/settings/billing': {
+      id: '/app/settings/billing'
+      path: '/app/settings/billing'
+      fullPath: '/app/settings/billing'
+      preLoaderRoute: typeof AppSettingsBillingRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/app/storage/': {
       id: '/app/storage/'
       path: '/app/storage'
@@ -1524,6 +1557,13 @@ declare module '@tanstack/react-router' {
       path: '/app/access/tokens/$id'
       fullPath: '/app/access/tokens/$id'
       preLoaderRoute: typeof AppAccessTokensIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/app/orgs/$org/billing': {
+      id: '/app/orgs/$org/billing'
+      path: '/app/orgs/$org/billing'
+      fullPath: '/app/orgs/$org/billing'
+      preLoaderRoute: typeof AppOrgsOrgBillingRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/app/projects/$id/logs': {
@@ -1720,6 +1760,7 @@ const rootRouteChildren: RootRouteChildren = {
   AppQueuesVhostsRoute: AppQueuesVhostsRoute,
   AppRedisIdRoute: AppRedisIdRoute,
   AppSearchIdRoute: AppSearchIdRoute,
+  AppSettingsBillingRoute: AppSettingsBillingRoute,
   AppStorageBucketRoute: AppStorageBucketRoute,
   AppAccessIndexRoute: AppAccessIndexRoute,
   AppAgentsIndexRoute: AppAgentsIndexRoute,
@@ -1731,6 +1772,7 @@ const rootRouteChildren: RootRouteChildren = {
   AppStorageIndexRoute: AppStorageIndexRoute,
   AgentsSIdOpengraphImageRoute: AgentsSIdOpengraphImageRoute,
   AppAccessTokensIdRoute: AppAccessTokensIdRoute,
+  AppOrgsOrgBillingRoute: AppOrgsOrgBillingRoute,
   AppProjectsIdSecretsRoute: AppProjectsIdSecretsRoute,
   AppStorageChar91Char93AccountsRoute: AppStorageChar91Char93AccountsRoute,
   AppStorageChar91Char93ApiRoute: AppStorageChar91Char93ApiRoute,
