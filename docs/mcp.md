@@ -1886,9 +1886,11 @@ It answers one of:
 - `{"decision": "redact", "replace": [{"text": "…"}, …]}`, after the call only: every occurrence of
   each span in the answer's strings is replaced with roll's own `[redacted]` (at most 256 spans,
   each 1 to 4,096 bytes). Keys are left alone, and so are the bytes a content block carries: an
-  `image` or `audio` block's `data`, a resource's `blob` (`roll_auth::sensitive::At`, the one rule
-  the hook, recordings and masking share). A field named `data` anywhere else (structured content)
-  is text: the hook is shown it and its spans are redacted.
+  `image` or `audio` block's `data` (a tool's `content[]`, a prompt's `messages[].content`), a
+  resource's `blob` (`roll_auth::sensitive::At`, the one rule the hook, recordings and masking
+  share). A field named `data` anywhere else (structured content) is text: the hook is shown it and
+  its spans are redacted. A call's arguments are never an answer: walked from `At::Inside`, a
+  block's shape in them is text like the rest.
 
 Decided 2026-12-03, each the safest choice:
 
@@ -2112,9 +2114,11 @@ Decided 2026-12-03, each the safest choice:
 - **Marking feeds the existing flow guard as `private`.** There's no new decision path: the flow
   guard's rules, policy (`flow_guard`) and approvals decide, as for any other private read.
 - **Text only.** The detectors read the parsed text of what was sent and answered (each string,
-  never an object's keys); the bytes a content block carries (an `image` or `audio` block's
-  `data`, a resource's `blob`) aren't scanned and are counted as `unscanned`. A field named `data`
-  anywhere else is text, scanned and masked like any other.
+  never an object's keys); the bytes a content block carries in an answer (an `image` or `audio`
+  block's `data` in a tool's `content[]` or a prompt's `messages[].content`, a resource's `blob`)
+  aren't scanned and are counted as `unscanned`. A field named `data` anywhere else is text,
+  scanned and masked like any other, and so is every string of a call's arguments, whatever its
+  shape: arguments are walked as arguments, never as an answer.
 - **No model judges.** Each kind is a format and its check digit: deterministic, so the same text
   always finds the same, and nothing in an answer can talk a detector out of a finding (a model
   reading the upstream's text could be prompt-injected by it).

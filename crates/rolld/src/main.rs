@@ -717,6 +717,12 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         let a = access.clone();
         offboarding.on_offboarded(Box::new(move |user| a.sponsor_offboarded(user).map(|_| ()).map_err(|e| e.to_string())));
     }
+    // A person who can't sign in any more: their own tokens' pending approvals end, each card
+    // saying why (docs/permissions.md, "Suspending a grant"); a request one held is refused anyway.
+    {
+        let a = access.clone();
+        offboarding.on_offboarded(Box::new(move |user| a.person_offboarded(user).map(|_| ()).map_err(|e| e.to_string())));
+    }
     // SCIM's groups are the workspace's (docs/members-v1-1.md): a person's grant reads their
     // group roles in the same query as their memberships.
     accounts.set_directory(std::sync::Arc::new(workspace::Directory(workspace.clone())));
