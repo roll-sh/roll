@@ -6031,6 +6031,9 @@ impl Planner<'_, '_> {
             // (A cursor's fraction of the rows is the same fraction of the scan / join
             // under the qual: one relation's paths, as PostgreSQL has them.)
             Plan::Filter { .. } if lim.is_some_and(|l| cursor_fraction(l.0).is_some()) => lim,
+            // (A grouping's HAVING: the LIMIT's fraction is the level's, the grouping's paths
+            // compared by it as without one.)
+            Plan::Filter { input, .. } if matches!(**input, Plan::Agg { sets: None, .. }) => lim,
             // (A UNION ALL's arms are planned for the fraction the LIMIT reads:
             // set_subquery_pathlist passes the tuple_fraction down.)
             Plan::Append { inh: None, .. }

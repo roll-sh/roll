@@ -10416,6 +10416,7 @@ impl Planner<'_, '_> {
                     input_presorted: 0,
                     disabled: 0,
                     has_alt: false,
+                    unique_keys: None,
                     cols: Vec::new(),
                 },
                 _ => crate::sql::explain::estimate(&Arc::new(plan.clone()), self.ctx),
