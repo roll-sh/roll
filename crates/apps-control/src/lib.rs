@@ -13,7 +13,7 @@
 //! runs its deploys, instances, cron and meter; other nodes forward to it.
 
 pub mod api;
-mod audit;
+pub mod audit;
 pub mod challenge;
 pub mod chat;
 pub mod bots;
@@ -127,6 +127,12 @@ const SERVICES_SCAN: usize = 500;
 /// How long a deleted service is kept, stopped, for a restore (Railway's 48 hours).
 pub const DELETED_KEPT_MS: i64 = 48 * 3600 * 1000;
 use store::{EnvRow, ServiceRow, Store};
+pub use audit::Audit;
+
+tokio::task_local! {
+    /// The audit entries of the change this task is making ([`Apps::audit_scope`]).
+    static AUDIT: Arc<audit::Pending>;
+}
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -1138,10 +1144,19 @@ impl Apps {
         })
     }
 
-    /// Run a store call off the async runtime (it blocks on its database).
+    /// Run a store call off the async runtime (it blocks on its database). Inside a change's
+    /// [`Apps::audit_scope`], its first write commits the change's audit entries.
     pub async fn db<T: Send + 'static>(self: &Arc<Self>, f: impl FnOnce(&Store) -> Result<T> + Send + 'static) -> Result<T> {
         let this = self.clone();
-        tokio::task::spawn_blocking(move || f(&this.store)).await.map_err(|e| Error::Internal(e.to_string()))?
+        let Some(p) = AUDIT.try_with(|p| p.clone()).ok().filter(|p| !p.written()) else {
+            return tokio::task::spawn_blocking(move || f(&this.store)).await.map_err(|e| Error::Internal(e.to_string()))?;
+        };
+        let q = p.clone();
+        let out = tokio::task::spawn_blocking(move || f(&this.store.audited(&q))).await.map_err(|e| Error::Internal(e.to_string()));
+        if p.written() && p.deferred_id().is_none() {
+            self.audit_written(p.entries());
+        }
+        out?
     }
 
     pub fn owns(&self, service: &str) -> bool {
@@ -1342,19 +1357,19 @@ impl Apps {
         }
         for (kind, r, body) in links {
             // A link that doesn't check out makes no service: nothing to clean up by hand.
-            if let Err(e) = self.put_link(&row.id, &kind, &r, body).await {
+            if let Err(e) = self.put_link(&row.id, &kind, &r, body, None).await {
                 let _ = self.purge_service(&row.id, integrations::Deleter::Nobody, None).await;
                 return Err(e);
             }
         }
         if let Some((g, _)) = git_login
-            && let Err(e) = self.put_git_login(&row.id, g, None).await
+            && let Err(e) = self.put_git_login(&row.id, g, None, Some(Audit::service("git_login.set", &row.id, "", actor.clone(), json!({})))).await
         {
             let _ = self.purge_service(&row.id, integrations::Deleter::Nobody, None).await;
             return Err(e);
         }
         if let Some(r) = registry
-            && let Err(e) = self.put_registry(&row.id, r).await
+            && let Err(e) = self.put_registry(&row.id, r, None).await
         {
             // A login that doesn't check out makes no service: nothing to clean up by hand.
             let _ = self.purge_service(&row.id, integrations::Deleter::Nobody, None).await;
@@ -1490,7 +1505,7 @@ impl Apps {
 
     /// `PUT …/registry`: the login a service's image pulls with. `server` defaults to the image's
     /// registry (Docker Hub when it names none).
-    pub async fn put_registry(self: &Arc<Self>, service: &str, body: Value) -> Result<Service> {
+    pub async fn put_registry(self: &Arc<Self>, service: &str, body: Value, audit: Option<Audit>) -> Result<Service> {
         let o = body.as_object().cloned().unwrap_or_default();
         let ecr = o.get("kind").and_then(Value::as_str) == Some("ecr");
         let fields: &[&str] = if ecr { &["kind", "access_key_id", "secret_access_key", "region"] } else { &["kind", "server", "username", "password"] };
@@ -1522,7 +1537,8 @@ impl Apps {
                 return Err(Error::BadRequest(format!("region {region} isn't {from_host}, the registry's")));
             }
             let (sid, server) = (service.to_string(), host.to_string());
-            self.db(move |s| s.set_registry(&sid, &server, &key, &secret, Some(&region))).await?;
+            let audit = audit.map(|a| a.with("server", &server));
+            self.audited(audit, move |s| s.set_registry(&sid, &server, &key, &secret, Some(&region))).await?;
             self.ecr_tokens.lock().remove(service);
             let login = self.pull_login(service, image).await?;
             self.registry_changed(service, login.as_ref()).await;
@@ -1538,7 +1554,8 @@ impl Apps {
         };
         let sid = service.to_string();
         let login = crate::runtime::RegistryLogin { server: server.clone(), username: username.clone(), password: password.clone() };
-        self.db(move |s| s.set_registry(&sid, &server, &username, &password, None)).await?;
+        let audit = audit.map(|a| a.with("server", &server));
+        self.audited(audit, move |s| s.set_registry(&sid, &server, &username, &password, None)).await?;
         self.ecr_tokens.lock().remove(service);
         // Wakes and new instances pull with it from now on, not at the next deploy.
         self.registry_changed(service, Some(&login)).await;
@@ -1549,7 +1566,7 @@ impl Apps {
     /// deploy token, app password or access token as `password`), sent only to the source URL's
     /// host. The URL itself stays without credentials.
     /// `who`: who sets it (a `roll://` secret is bound to them).
-    pub async fn put_git_login(self: &Arc<Self>, service: &str, body: Value, who: Option<crate::integrations::Asker<'_>>) -> Result<Service> {
+    pub async fn put_git_login(self: &Arc<Self>, service: &str, body: Value, who: Option<crate::integrations::Asker<'_>>, audit: Option<Audit>) -> Result<Service> {
         let o = body.as_object().cloned().unwrap_or_default();
         only_fields(&o, &["username", "password", "secret"])?;
         let text = |k: &str, max: usize| -> Result<String> {
@@ -1591,20 +1608,21 @@ impl Apps {
             _ => None,
         };
         let sid = service.to_string();
-        self.db(move |s| s.set_git_login(&sid, &host, &username, &password, secret.as_deref(), maker.as_deref())).await?;
+        let audit = audit.map(|a| a.with("host", &host));
+        self.audited(audit, move |s| s.set_git_login(&sid, &host, &username, &password, secret.as_deref(), maker.as_deref())).await?;
         self.service(service).await
     }
 
-    pub async fn delete_git_login(self: &Arc<Self>, service: &str) -> Result<Service> {
+    pub async fn delete_git_login(self: &Arc<Self>, service: &str, actor: Option<String>) -> Result<Service> {
         let sid = service.to_string();
-        self.db(move |s| s.delete_git_login(&sid)).await?;
+        self.audited([Audit::service("git_login.removed", service, "", actor, json!({}))], move |s| s.delete_git_login(&sid)).await?;
         self.service(service).await
     }
 
     /// `PUT …/github`: connect a Git URL service on the App's host to roll's GitHub App, through
     /// the installation that sees its repository (admin: installations span tenants). Fetches
     /// then use the installation's short-lived tokens, and deploys post commit statuses.
-    pub async fn put_github(self: &Arc<Self>, service: &str) -> Result<Service> {
+    pub async fn put_github(self: &Arc<Self>, service: &str, actor: Option<String>) -> Result<Service> {
         let app = self.github.get().cloned().ok_or_else(|| Error::Conflict("roll's GitHub App isn't set up on this node".into()))?;
         let sid = service.to_string();
         let svc = self.db(move |s| s.service(&sid)).await?;
@@ -1617,13 +1635,14 @@ impl Apps {
             .map_err(|e| Error::Internal(format!("asking GitHub: {e:#}")))?
             .ok_or_else(|| Error::Conflict(format!("roll's GitHub App isn't installed on {owner}/{repo}: install it there first")))?;
         let (sid, full) = (service.to_string(), format!("{owner}/{repo}"));
-        self.db(move |s| s.set_git_github(&sid, installation, &full)).await?;
+        let entry = Audit::service("github.connected", service, "", actor, json!({ "repo": full, "installation": installation }));
+        self.audited([entry], move |s| s.set_git_github(&sid, installation, &full)).await?;
         self.service(service).await
     }
 
-    pub async fn delete_github(self: &Arc<Self>, service: &str) -> Result<Service> {
+    pub async fn delete_github(self: &Arc<Self>, service: &str, actor: Option<String>) -> Result<Service> {
         let sid = service.to_string();
-        self.db(move |s| s.delete_git_github(&sid)).await?;
+        self.audited([Audit::service("github.disconnected", service, "", actor, json!({}))], move |s| s.delete_git_github(&sid)).await?;
         self.service(service).await
     }
 
@@ -1829,9 +1848,9 @@ impl Apps {
         git_source::Remote::new(self.cfg.allow_private, url, login)
     }
 
-    pub async fn delete_registry(self: &Arc<Self>, service: &str) -> Result<Service> {
+    pub async fn delete_registry(self: &Arc<Self>, service: &str, actor: Option<String>) -> Result<Service> {
         let sid = service.to_string();
-        self.db(move |s| s.delete_registry(&sid)).await?;
+        self.audited([Audit::service("registry.removed", service, "", actor, json!({}))], move |s| s.delete_registry(&sid)).await?;
         self.registry_changed(service, None).await;
         self.service(service).await
     }
@@ -1908,11 +1927,15 @@ impl Apps {
         Ok(EnvironmentSummary { name: e.name.clone(), state, url: public.then(|| self.url(&e.slug)), active, latest, attention, needs_deploy, ephemeral: e.ephemeral })
     }
 
-    pub async fn patch_service(self: &Arc<Self>, id: &str, body: Value) -> Result<Service> {
+    pub async fn patch_service(self: &Arc<Self>, id: &str, body: Value, actor: Option<String>) -> Result<Service> {
         let o = body.as_object().ok_or_else(|| Error::BadRequest("the body is an object".into()))?.clone();
         only_fields(&o, &["name", "source", "build", "run"])?;
         let sid = id.to_string();
         let mut row = self.db(move |s| s.service(&sid)).await?;
+        // The settings as the service's GET shows them (they hold no secret: its logins and
+        // variables have routes of their own).
+        let settings = |r: &ServiceRow| json!({ "name": r.name, "source": r.source, "build": r.build, "run": r.run });
+        let before = settings(&row);
         if let Some(n) = o.get("name") {
             let n = n.as_str().ok_or_else(|| Error::BadRequest("name is a string".into()))?;
             check_name("a service name", n)?;
@@ -1963,7 +1986,9 @@ impl Apps {
             }
         }
         let r = row.clone();
-        self.db(move |s| {
+        let changes = crate::audit::changes(&body, &before, &settings(&row), |_| true);
+        let entry = Audit::service("settings", id, "", actor, json!({ "changed": crate::audit::keys(&body), "changes": changes }));
+        self.audited([entry], move |s| {
             s.update_service(&r)?;
             if forget_login {
                 s.delete_registry(&r.id)?;
@@ -2038,7 +2063,7 @@ impl Apps {
             let _ = self.db(move |s| s.end_release_wait(&dep, DeployStatus::Canceled, "the service was deleted")).await;
         }
         let (sid, now) = (id.to_string(), self.store.now()?);
-        if !self.db(move |s| s.set_deleted(&sid, Some(now), by.as_deref())).await? {
+        if !self.audited([Audit::service("deleted", id, "", actor, json!({}))], move |s| s.set_deleted(&sid, Some(now), by.as_deref())).await? {
             return Ok(None);
         }
         // From here no request, hostname, hook or sweep finds it: what runs stops.
@@ -2053,7 +2078,6 @@ impl Apps {
             self.deps.runtime.remove(&name).await;
         }
         self.settings_changed();
-        self.audit("deleted", id, "", actor, json!({})).await;
         self.unplace(id).await;
         Ok(None)
     }
@@ -2067,7 +2091,7 @@ impl Apps {
             return Err(Error::Refused(Code::Stale, format!("{} isn't deleted", row.name)));
         }
         let sid = id.to_string();
-        if !self.db(move |s| s.set_deleted(&sid, None, None)).await? {
+        if !self.audited([Audit::service("restored", id, "", actor, json!({}))], move |s| s.set_deleted(&sid, None, None)).await? {
             return Err(Error::Refused(Code::Stale, format!("{} isn't deleted", row.name)));
         }
         self.hosts_changed();
@@ -2080,7 +2104,6 @@ impl Apps {
             })
             .await;
         }
-        self.audit("restored", id, "", actor, json!({})).await;
         self.resume_service(id).await;
         self.service(id).await
     }
@@ -4654,15 +4677,15 @@ impl Apps {
         let answer = match wrote {
             Ok(FolderWrite::Applied { seq }) => {
                 let (sid, e, n, b) = (svc.id.clone(), env.to_string(), names.clone(), by_name.clone());
-                self.db(move |s| s.start_move(&sid, &e, &n, (seq > 0).then_some(seq), None, &b)).await?;
-                self.audit("variables.moved", service, env, by.clone(), json!({ "folder": folder, "names": names, "seq": seq })).await;
+                let entry = Audit::service("variables.moved", service, env, by.clone(), json!({ "folder": folder, "names": names, "seq": seq }));
+                self.audited([entry], move |s| s.start_move(&sid, &e, &n, (seq > 0).then_some(seq), None, &b)).await?;
                 log.line(format!("variables: {} moved into roll secrets' {folder}; roll apps keeps its copies until a deploy resolves from there", if names.is_empty() { "none to move, so new ones go".to_string() } else { names.join(", ") }));
                 json!({ "state": "moved", "folder": folder, "moved": names, "kept": kept, "seq": seq })
             }
             Ok(FolderWrite::Requested { id }) => {
                 let (sid, e, n, b, r) = (svc.id.clone(), env.to_string(), names.clone(), by_name.clone(), id.clone());
-                self.db(move |s| s.start_move(&sid, &e, &n, None, Some(&r), &b)).await?;
-                self.audit("variables.move_requested", service, env, by.clone(), json!({ "folder": folder, "names": names, "request": id })).await;
+                let entry = Audit::service("variables.move_requested", service, env, by.clone(), json!({ "folder": folder, "names": names, "request": id }));
+                self.audited([entry], move |s| s.start_move(&sid, &e, &n, None, Some(&r), &b)).await?;
                 let message = format!("{env} needs approval for changes to {folder}: roll secrets' change request {id} is open, and the variables stay in roll apps until it's applied");
                 log.line(format!("variables: {message}"));
                 json!({ "state": "requested", "folder": folder, "request": id, "moved": names, "kept": kept, "message": message })
@@ -4670,8 +4693,8 @@ impl Apps {
             Err(e) => {
                 let why = format!("{e:#}");
                 let (sid, e) = (svc.id.clone(), env.to_string());
-                self.db(move |s| s.refuse_move(&sid, &e, &caller)).await?;
-                self.audit("variables.move_refused", service, env, by.clone(), json!({ "folder": folder, "why": why })).await;
+                let entry = Audit::service("variables.move_refused", service, env, by.clone(), json!({ "folder": folder, "why": why }));
+                self.audited([entry], move |s| s.refuse_move(&sid, &e, &caller)).await?;
                 let message = format!("the variables stay in roll apps, untouched: roll secrets refused moving them into {folder} ({why})");
                 log.line(format!("variables: {message}"));
                 if !auto {
@@ -4857,7 +4880,13 @@ impl Apps {
         Ok(out)
     }
 
-    pub async fn put_link(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str, body: Value) -> Result<Link> {
+    pub async fn put_link(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str, body: Value, audit: Option<Audit>) -> Result<Link> {
+        // Its entry goes with the first write: a new credential swapped in, or the link itself.
+        let p = Arc::new(audit::Pending::new(audit.into_iter().collect()));
+        self.audit_scope(p, self.put_link_in(service, kind, r#ref, body)).await
+    }
+
+    async fn put_link_in(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str, body: Value) -> Result<Link> {
         let kind = LinkKind::parse(kind)?;
         let sid = service.to_string();
         let svc = self.db(move |s| s.service(&sid)).await?;
@@ -4908,9 +4937,9 @@ impl Apps {
         if let Some(old) = had.as_ref().filter(|_| had_opts.as_deref().unwrap_or("{}") != opts_text) {
             let new = self.deps.resources.link(kind, r#ref, service, &options).await.map_err(|e| Error::BadRequest(e.to_string()))?.ok_or_else(|| Error::BadRequest(format!("{} made no credential for the link", kind.as_str())))?;
             let (sid, r, was, n, o) = (service.to_string(), r#ref.to_string(), old.kept.clone(), new.clone(), opts_text.clone());
-            if !self.db(move |s| s.swap_link_minted(&sid, kind, &r, &was, &n, &o)).await? {
+            if let Err(e) = self.db(move |s| s.swap_link_minted(&sid, kind, &r, &was, &n, &o)).await {
                 let _ = self.deps.resources.unlink(kind, r#ref, &new.kept).await;
-                return Err(Error::Refused(Code::Stale, "the link changed meanwhile: try again".into()));
+                return Err(e);
             }
             self.revoke_link(service, kind, r#ref, &old.kept).await;
         }
@@ -5002,12 +5031,12 @@ impl Apps {
         Ok(v)
     }
 
-    pub async fn delete_link(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str) -> Result<()> {
+    pub async fn delete_link(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str, audit: Audit) -> Result<()> {
         let kind = LinkKind::parse(kind)?;
         let sid = service.to_string();
         let minted = self.db(move |s| s.links_minted(&sid)).await?.into_iter().find(|(k, rr, _, _)| *k == kind && rr == r#ref).and_then(|(_, _, _, m)| m);
         let (sid, r) = (service.to_string(), r#ref.to_string());
-        self.db(move |s| s.delete_link(&sid, kind, &r)).await?;
+        self.audited([audit], move |s| s.delete_link(&sid, kind, &r)).await?;
         // Each environment's branch of it goes too.
         let sid = service.to_string();
         for e in self.db(move |s| s.environments(&sid)).await.unwrap_or_default() {
@@ -5347,7 +5376,7 @@ impl Apps {
     /// of the environment's hostnames (its own, or another custom domain that doesn't redirect),
     /// or (`null`) serve them again; `port`: to another of the app's ports, published from the
     /// next deploy (`null`: the service's own). A field left out stays as it is.
-    pub async fn patch_domain(self: &Arc<Self>, service: &str, env: &str, host: &str, body: Value) -> Result<Domain> {
+    pub async fn patch_domain(self: &Arc<Self>, service: &str, env: &str, host: &str, body: Value, actor: Option<String>) -> Result<Domain> {
         let o = body.as_object().cloned().unwrap_or_default();
         only_fields(&o, &["redirect_to", "port"])?;
         let h = host.to_ascii_lowercase();
@@ -5392,8 +5421,15 @@ impl Apps {
                 return Err(Error::BadRequest(format!("another domain redirects to {h}: it serves, so it can't redirect")));
             }
         }
+        let mut entries = Vec::new();
+        if let Some(t) = &to {
+            entries.push(Audit::service("domain.redirect", service, env, actor.clone(), json!({ "hostname": h, "redirect_to": t })));
+        }
+        if let Some(p) = port {
+            entries.push(Audit::service("domain.port", service, env, actor, json!({ "hostname": h, "port": p })));
+        }
         let hh = h.clone();
-        self.db(move |s| {
+        self.audited(entries, move |s| {
             if let Some(t) = &to {
                 s.set_redirect(&hh, t.as_deref())?;
             }
@@ -5428,36 +5464,75 @@ impl Apps {
         self.db(move |s| s.serving_domain(&wild)).await.ok().flatten().filter(|(_, _, d)| d.status == DomainStatus::Active)
     }
 
-    /// Write the audit trail's entry for a change someone made (`audit.<what>`): who, and what
-    /// changed, never a value. Best effort: the change already happened.
-    pub async fn audit(self: &Arc<Self>, what: &str, service: &str, env: &str, actor: Option<String>, mut data: Value) {
-        data["actor"] = json!(actor);
-        let (kind, sid, e) = (format!("audit.{what}"), service.to_string(), env.to_string());
-        // To the drains that take `audit` too, as it's written (a SIEM's copy; best effort as
-        // drains are: webhooks follow the event log, durably).
-        let text = json!({ "event": kind, "data": data }).to_string();
-        if let Err(err) = self.db(move |s| s.add_event(&kind, &sid, &e, None, &data)).await {
-            tracing::warn!(service, error = %err, "apps: an audit entry wasn't written");
-        } else {
-            let line = crate::logs::LogLine { t: code_sql::now_ms(), stream: crate::logs::Stream::System, instance: None, deployment: None, text, level: None, trace: None };
-            self.logs.to_drains(&format!("audit:{service}/{env}"), line);
-        }
-        self.changed(service);
+    /// [`Apps::db`] for a change someone made, with its audit entries: they commit in the same
+    /// transaction as the change's first write. A change that fails, or writes nothing, has none.
+    pub async fn audited<T: Send + 'static>(self: &Arc<Self>, entries: impl IntoIterator<Item = Audit>, f: impl FnOnce(&Store) -> Result<T> + Send + 'static) -> Result<T> {
+        self.audit_scope(Arc::new(audit::Pending::new(entries.into_iter().collect())), self.db(f)).await
     }
 
-    /// The audit entry for a project's own change (`audit.<what>`, no service): signing, drains,
-    /// limits, notification targets. Never a value.
-    pub async fn audit_project(self: &Arc<Self>, what: &str, project: &str, actor: Option<String>, mut data: Value) {
-        data["actor"] = json!(actor);
-        data["project"] = json!(project);
-        let (kind, p) = (format!("audit.{what}"), project.to_string());
-        let text = json!({ "event": kind, "data": data }).to_string();
-        if let Err(err) = self.db(move |s| s.add_project_event(&kind, &p, &data)).await {
-            tracing::warn!(project, error = %err, "apps: an audit entry wasn't written");
-        } else {
-            let line = crate::logs::LogLine { t: code_sql::now_ms(), stream: crate::logs::Stream::System, instance: None, deployment: None, text, level: None, trace: None };
-            self.logs.to_drains(&format!("audit-project:{project}"), line);
+    /// `change`, a change of several store calls (each through [`Apps::db`], here or in what it
+    /// calls), with `p`'s entries: the first write any of them makes commits them. A change that
+    /// wrote nothing (a statement that matched no row) has none.
+    pub(crate) async fn audit_scope<T>(self: &Arc<Self>, p: Arc<audit::Pending>, change: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        AUDIT.scope(p, change).await
+    }
+
+    /// [`Apps::audit_scope`] for one entry: `change` commits it with its first write.
+    pub(crate) async fn audit_change<T>(self: &Arc<Self>, entry: Audit, change: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        self.audit_scope(Arc::new(audit::Pending::new(vec![entry])), change).await
+    }
+
+    /// `change` with an entry that says what it did only once it's done (what it made, a
+    /// before→after, often over many writes): the entry is kept with the change's first write,
+    /// then finished with `more(&outcome)` ([`Apps::finish_audit`]; `None`: it did nothing to
+    /// record after all, and the kept entry goes).
+    pub(crate) async fn audit_deferred<T>(self: &Arc<Self>, entry: Audit, change: impl std::future::Future<Output = Result<T>>, more: impl FnOnce(&Result<T>) -> Option<Vec<(&'static str, Value)>>) -> Result<T> {
+        let p = Arc::new(audit::Pending::deferred(entry));
+        let out = self.audit_scope(p.clone(), change).await;
+        self.finish_audit(&p, out.is_ok(), more(&out)).await;
+        out
+    }
+
+    /// A deferred entry's change is done ([`audit::Pending::deferred`]): its entry, with `more`
+    /// in its data, moved to `events` in one write (`None`: dropped). One no write kept goes in
+    /// on its own when the change answered `ok` (it changed nothing new), and not at all when it
+    /// failed.
+    pub(crate) async fn finish_audit(self: &Arc<Self>, p: &audit::Pending, ok: bool, more: Option<Vec<(&str, Value)>>) {
+        let (Some(id), Some(entry)) = (p.deferred_id().map(str::to_string), p.entries().first().cloned()) else { return };
+        let full = more.map(|m| m.into_iter().fold(entry, |a, (k, v)| a.with(k, v)));
+        if !p.written() {
+            if let Some(full) = full.filter(|_| ok) {
+                let _ = self.audited([full], |s| s.commit_audit()).await;
+            }
+            return;
         }
+        let f2 = full.clone();
+        match self.db(move |s| s.finish_audit(&id, f2.as_ref())).await {
+            Ok(true) => self.audit_written(full.as_slice()),
+            Ok(false) => {}
+            // Kept in `audit_pending`: the sweep publishes it as it was first written.
+            Err(err) => tracing::warn!(error = %err, "apps: an audit entry wasn't finished"),
+        }
+    }
+
+    /// Once entries are in `events`: to the drains that take `audit` too (a SIEM's copy; best
+    /// effort as drains are: webhooks follow the event log, durably), and the service's followers.
+    fn audit_written(&self, entries: &[Audit]) {
+        for e in entries {
+            let (key, text) = e.drain_copy();
+            let line = crate::logs::LogLine { t: code_sql::now_ms(), stream: crate::logs::Stream::System, instance: None, deployment: None, text, level: None, trace: None };
+            self.logs.to_drains(&key, line);
+            if !e.service_id().is_empty() {
+                self.changed(e.service_id());
+            }
+        }
+    }
+
+    /// The audit entry for something done outside the database, once it's done: a container's
+    /// action, a read of values or files, another product's call. A change the store makes goes
+    /// through [`Apps::audited`] instead, in the change's own write.
+    pub async fn audit(self: &Arc<Self>, what: &str, service: &str, env: &str, actor: Option<String>, data: Value) {
+        let _ = self.audited([Audit::service(what, service, env, actor, data)], |_| Ok(())).await;
     }
 
     /// `GET /v1/apps/projects/{project}/activity`: its own changes and every service's, newest first.

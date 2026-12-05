@@ -84,7 +84,13 @@ impl Apps {
         let now = code_sql::now_ms();
         // Read and turned on in one write: a PUT turning it off in between isn't undone.
         let k = key(service, env);
-        let tripped = self
+        // Its entry kept with the write that turns it on, and said once it's on (none otherwise).
+        let entry = crate::Audit::service("attack_mode.on", service, env, Some("roll".into()), serde_json::json!({}));
+        let said = |r: &Result<Option<String>>| {
+            let a = r.as_ref().ok()?.as_deref().and_then(|v| serde_json::from_str::<Attack>(v).ok())?;
+            Some(vec![("requests", serde_json::json!(last_minute_requests)), ("per_minute", serde_json::json!(a.mode?.per_minute)), ("until", serde_json::json!(a.until?))])
+        };
+        let trip = self
             .db(move |s| {
                 s.update_state(&k, |old| {
                     let a: Attack = old.and_then(|v| serde_json::from_str(v).ok())?;
@@ -94,15 +100,14 @@ impl Apps {
                     }
                     serde_json::to_string(&Attack { until: Some(now + mode.minutes as i64 * 60_000), ..a }).ok()
                 })
-            })
-            .await;
+            });
+        let tripped = self.audit_deferred(entry, trip, said).await;
         let Some(a) = tripped.ok().flatten().and_then(|v| serde_json::from_str::<Attack>(&v).ok()) else { return };
         let (Some(mode), Some(until)) = (a.mode, a.until) else { return };
         self.live(service, env).forget_gate();
         let data = serde_json::json!({ "requests": last_minute_requests, "per_minute": mode.per_minute, "until": until });
         let (sid, e, dep, d) = (service.to_string(), env.to_string(), deployment.to_string(), data.clone());
         let _ = self.db(move |s| s.add_event("attack.mode", &sid, &e, Some(&dep), &d)).await;
-        self.audit("attack_mode.on", service, env, Some("roll".into()), data).await;
         self.live(service, env).log.stream(crate::logs::Stream::System).line(format!("attack mode on for {} minutes: {last_minute_requests} requests in a minute (its threshold is {})", mode.minutes, mode.per_minute));
     }
 }
