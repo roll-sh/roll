@@ -691,6 +691,26 @@ async fn every_control_plane_route_needs_the_operator_token() {
     assert_eq!(call("migrate", writer.clone(), body.clone()).await, 403, "a write grant starts a migration");
     assert_eq!(call("migrate/inspect", writer, serde_json::json!({ "source": { "host": "https://*" } })).await, 400, "a write grant lists a remote");
     assert_eq!(call("migrate", full.clone(), body).await, 400, "an admin grant reaches the migration");
+    // A Prometheus scraper's token reads one cluster's scrape (OpenMetrics text) and no other's.
+    let other: serde_json::Value = http.post(format!("{api}/v1/search/clusters")).header("authorization", &operator).json(&serde_json::json!({ "name": "other" })).send().await.unwrap().json().await.unwrap();
+    let scraper: serde_json::Value = http
+        .post(format!("{api}/v1/access/tokens"))
+        .header("authorization", &operator)
+        .json(&serde_json::json!({ "name": "scraper", "rules": [{ "product": "search", "resources": [{ "id": mig }], "actions": { "read": "allow" } }] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let scraper = format!("Bearer {}", scraper["token"].as_str().expect("a token"));
+    for (id, want) in [(mig.as_str(), 200), (other["id"].as_str().unwrap_or_else(|| panic!("{other}")), 403)] {
+        let r = http.get(format!("{api}/v1/search/clusters/{id}/metrics/prometheus")).header("authorization", &scraper).send().await.unwrap();
+        let (status, open) = (r.status().as_u16(), r.headers().get("content-type").is_some_and(|t| t.to_str().unwrap_or("").starts_with("application/openmetrics-text")));
+        let text = r.text().await.unwrap_or_default();
+        assert_eq!((status, open), (want, want == 200), "{id}: {text}");
+        assert_eq!(text.contains("roll_search_requests_total"), want == 200, "{id}: {text}");
+    }
     // search's own events reach roll-access's audit log through the gate's hook (search-control
     // `audit::record`): the cluster's making by the operator, the failed migration by the token.
     let full_id = made["grant"]["id"].as_str().expect("the token's grant id").to_string();

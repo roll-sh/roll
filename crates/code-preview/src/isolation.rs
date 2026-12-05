@@ -66,6 +66,9 @@ pub struct Job {
     /// joins it instead of the default one, publishes nothing, and is reached at its address
     /// there; `host.docker.internal` is the network's gateway (roll's products).
     pub network: Option<Network>,
+    /// A check of roll CI's: hardened ([`crate::docker::Hardening`]). Others (previews, roll
+    /// previews' seeds) run as they always have.
+    pub hardened: bool,
 }
 
 /// A job's own network ([`Job::network`]).
@@ -168,6 +171,10 @@ pub trait Isolation: Send + Sync {
     fn reach(&self, url: &str) -> String;
     /// Drop a job cache ([`Job::cache`]); nothing where caches aren't kept.
     async fn drop_cache(&self, _name: &str) {}
+    /// Whether a finished job's container was killed for its memory limit.
+    async fn oom_killed(&self, _name: &str) -> bool {
+        false
+    }
     /// A running job's output as it comes, after its last `tail` lines: `None` where it can't be
     /// followed (the caller reads [`Isolation::logs_tail`] again instead). Dropping the receiver
     /// stops following.
