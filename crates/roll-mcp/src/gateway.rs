@@ -1163,7 +1163,7 @@ async fn call_seen(g: &Gateway, id: String, tool: String, ext: &Extensions, body
         return Ok(*r);
     }
     // Sensitive data going out is counted, never stopped ([`sensitive`]).
-    g.screen_arguments(&hooked).await;
+    g.screen_arguments(&hooked, seen).await;
     let params = json!({ "name": pin.name, "arguments": arguments });
     let extra = param_headers(&pin.definition, &arguments);
     let sent = Instant::now();
@@ -1172,7 +1172,7 @@ async fn call_seen(g: &Gateway, id: String, tool: String, ext: &Extensions, body
     let found;
     let (is_error, blocks, structured) = match g.request(&up, &lane, "tools/call", params, extra, CALL).await {
         Ok(mut r) => {
-            found = g.screen_answer(&hooked, &mut r).await;
+            found = g.screen_answer(&hooked, &mut r, seen).await;
             // And its answer, before anyone reads it: allowed, redacted, or withheld (the call
             // was answered all the same, and counts so).
             if let Err(refused) = g.hook_after(&hooked, &mut r).await {
@@ -1185,7 +1185,7 @@ async fn call_seen(g: &Gateway, id: String, tool: String, ext: &Extensions, body
         // Its own error is its answer (its words, marked as any of its text is).
         Err(Failure::Rpc { code, message }) => {
             let mut r = json!({ "error": { "code": code, "message": message } });
-            found = g.screen_answer(&hooked, &mut r).await;
+            found = g.screen_answer(&hooked, &mut r, seen).await;
             if let Err(refused) = g.hook_after(&hooked, &mut r).await {
                 g.health.record(&up.id, Outcome::ToolError(sent.elapsed(), "its answer was withheld by its hook"));
                 return Ok(*refused);
@@ -2018,19 +2018,19 @@ impl Gateway {
         let hooked = hook::Call { up, kind: what, name: &item.name, method, arguments: &params, ext, person: lane.person.is_some() };
         *seen = recording::Seen::of(&hooked);
         self.hook_before(&hooked).await?;
-        self.screen_arguments(&hooked).await;
+        self.screen_arguments(&hooked, seen).await;
         let sent = Instant::now();
         match self.request(up, lane, method, params.clone(), Vec::new(), CALL).await {
             Ok(mut r) => {
                 self.health.record(&up.id, Outcome::Answered(sent.elapsed()));
-                let found = self.screen_answer(&hooked, &mut r).await;
+                let found = self.screen_answer(&hooked, &mut r, seen).await;
                 self.hook_after(&hooked, &mut r).await?;
                 Ok((r, found))
             }
             // Its own error, in its words, marked as its answers are.
             Err(Failure::Rpc { code, message }) => {
                 let mut r = json!({ "error": { "code": code, "message": message } });
-                self.screen_answer(&hooked, &mut r).await;
+                self.screen_answer(&hooked, &mut r, seen).await;
                 let hooked = self.hook_after(&hooked, &mut r).await;
                 let said = Failure::Rpc { code, message: r["error"]["message"].as_str().unwrap_or_default().to_string() }.words();
                 self.health.record(&up.id, Outcome::ToolError(sent.elapsed(), &said));

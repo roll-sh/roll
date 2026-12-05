@@ -30,6 +30,7 @@
 pub mod api;
 mod password;
 mod patch;
+pub mod tenants;
 
 use super::privileges::Permission;
 use super::{AuthKind, Principal};
@@ -167,6 +168,12 @@ pub struct Identity {
     pub reserved: bool,
     /// A linked cluster's user (a link's request, [`authenticate_link`]).
     pub link: Option<Box<Linked>>,
+    /// The Dashboards tenant the request asked for (its `securitytenant` header).
+    pub requested_tenant: Option<String>,
+    /// The tenant index (and what it names) a tenant's request runs on, whatever its roles
+    /// say ([`tenants::intercept`]), for every action when `tenant_write`, else reading.
+    pub tenant_indices: Vec<String>,
+    pub tenant_write: bool,
 }
 
 /// What a linked cluster's user is besides the user sent ([`Identity::link`]).
@@ -199,6 +206,7 @@ fn principal_of(st: &ClusterState, name: &str, user: &Value, owner: bool) -> Pri
             owner,
             reserved: flag(user, "reserved"),
             link: None,
+            ..Identity::default()
         })),
     }
 }
@@ -290,7 +298,7 @@ pub fn authenticate_link(cluster: &Cluster, user: &str, password: &str, access: 
         realm_type: "internal",
         authenticating: None,
         mapped_from: None,
-        kind: AuthKind::OpenSearch(Box::new(Identity { backend_roles, attributes, owner: false, reserved: false, link: Some(Box::new(Linked { ceiling, owner })) })),
+        kind: AuthKind::OpenSearch(Box::new(Identity { backend_roles, attributes, link: Some(Box::new(Linked { ceiling, owner })), ..Identity::default() })),
     })
 }
 
@@ -410,7 +418,7 @@ pub fn expand(st: &ClusterState, names: &[String]) -> Vec<String> {
 
 /// The user variables of index patterns and DLS queries (`${user.name}`, `${user_name}`,
 /// `${user.roles}`: backend roles, `${user.securityRoles}`, `${attr.internal.<name>}`).
-fn substitute(s: &str, p: &Principal, id: &Identity) -> String {
+pub(crate) fn substitute(s: &str, p: &Principal, id: &Identity) -> String {
     substitute_with(s, p, id, |v| v.to_string())
 }
 
@@ -477,7 +485,9 @@ pub fn descriptor(st: &ClusterState, role: &Value, p: &Principal, id: &Identity)
 
 /// The permissions of an OpenSearch principal's roles (roles that don't exist grant nothing).
 pub fn permissions(st: &ClusterState, p: &Principal, id: &Identity) -> Vec<Permission> {
-    role_permissions(st, &p.roles, p, id)
+    let mut out = role_permissions(st, &p.roles, p, id);
+    out.extend(tenants::grant(id).map(|d| Permission::of_descriptor(&d)));
+    out
 }
 
 /// The permissions of roles `roles` for `p` (its variables substituted).
@@ -499,7 +509,8 @@ pub fn is_cluster_action(action: &str) -> bool {
 
 /// How the plugin names a user in messages.
 pub fn user_string(p: &Principal, id: &Identity) -> String {
-    format!("User [name={}, backend_roles=[{}], requestedTenant=null]", p.username, id.backend_roles.join(", "))
+    let tenant = id.requested_tenant.as_deref().unwrap_or("null");
+    format!("User [name={}, backend_roles=[{}], requestedTenant={tenant}]", p.username, id.backend_roles.join(", "))
 }
 
 /// The plugin's 403 for an action no role permits.
