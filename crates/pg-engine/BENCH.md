@@ -2062,6 +2062,32 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Bulk writes, round 40: the rewrite's rows by `add_row` (2026-12-05, agent 351)
+
+HANDOFF "Bulk writes, round 40" has what changed and why. Lane C, plain dist builds:
+- **b24**: `ce49382480`, sha256 `8c5a1c31...`.
+- **n45**: the candidate on it, `f42f5c9f...`.
+
+| | b24 | n45 | % |
+|---|---:|---:|---:|
+| UPDATE half | 12.015-12.016 | 12.015-12.016 | 0 |
+| **DELETE a quarter, with its compaction** | **3.661** | **3.623** | **-1.04** |
+| of it the background thread (profile) | 2.255 | 2.217 | -1.7 |
+| the rewrite's writer (profile) | 0.357 | 0.276 | -23 |
+| count after | 0.271 | 0.271 | 0 |
+| the whole script (two runs an arm) | 64.567 | 64.509 | -0.09 |
+| TPC-H's 22 once (two runs an arm) | 11.4443 | 11.4420 | -0.02 |
+
+- The rewrite's writer: `add_from` 0.266 + `Out::row` 0.092 on b24. On n45, `Out::row` (with
+  `add_row` in line) 0.223, `hash64_2` 0.031 and `common_prefix` 0.021. `Vec::append_elements`
+  is +0.034 on n45.
+- Every other step of the whole script is level. `CREATE INDEX` varies on both, as a parallel
+  build.
+- Rows, sums, ctid hashes, disk use after the DELETE and after VACUUM, TPC-H's hashes and the
+  peak are equal.
+- `tools/crash-binary.py --kinds rewrite,...` on n45, 8 seeds: all ok, the rewrite installed in 5
+  of the rounds.
+
 ## Bulk writes, round 39: against pgrust; the UPDATE's index check without a set (2026-12-05, agent 351)
 
 HANDOFF "Bulk writes, round 39" has what changed, why, and two designs kept for later. Lane C,

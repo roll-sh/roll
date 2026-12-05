@@ -10635,6 +10635,66 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Bulk writes, round 40: a table's rewrite writes its rows without their keys put together again (agent 351)
+
+`cand/a351-18`: one code commit on origin's `11cb893b8b` and this section, measured on `ce49382480`.
+BENCH "Bulk writes, round 40" has the tables.
+
+**The DELETE's background thread, by part** (plain dist on `ce49382480`, `prof4.sh`): 2.26 G.
+- The index files' marking: about 0.8 G (`compact_within`, zstd decoding, block reads,
+  `DeadSet::add`). The dead runs would end it; they wait for the user.
+- The rewrite: about 0.96 G.
+  - LZ4 0.44. `lz4_flex` has no faster setting at equal bytes.
+  - The writer 0.27 (`add_from`, about 357 instructions a row).
+  - The filter 0.14. `bloom_set` is about 26 instructions a bit already, and taking the base
+    file's filter would change the file's bytes.
+  - `Out::row` 0.09.
+
+**Built** (meaning and stored bytes unchanged):
+- **`SstWriter::add_row(user key, version, value)`**: `put2`'s entry for a run of rows in key
+  order sharing one version, the rewrite's (`rewrite::Out::row`).
+  - What changed: `Out::row` used to assemble each row's key with the version and call `add`.
+    `add_from` then copied the whole key as the key before and called `common_prefix` and
+    `put_varint` (three times) out of line.
+  - Now the key before keeps its version and only the user key is copied. The entry's three
+    numbers and the shared bytes are worked out in line.
+  - `add_from`'s counters, version range, filter hash and block-size test are as before.
+  - What still goes `add_from`'s way: a block's first entry, another version, a user key of
+    another length or past 32 bytes, a value that may be derived from its key (its first 8 bytes
+    the key's first 4 and four zeros), a tagged writer, an index run, column blocks, format 1.
+
+**Results** (plain dist, lane C; b24 = `ce49382480`, n45 = the candidate on it):
+- **The bulk script.**
+  - The DELETE with its compaction: 3.661 → 3.623 G (−1.0%), the same every run.
+  - The rewrite's writer: 0.357 → 0.276 G. That is `add_from` and `Out::row` before; `Out::row`
+    with `add_row` in line, `common_prefix` and `hash64_2` after. The value's copy is now a call
+    of its own (`Vec::append_elements`, +0.034).
+  - Every other step level. The whole script: 64.567 → 64.509.
+  - Rows, sums, ctid hashes, disk use after the DELETE and after VACUUM (the rewrite's file among
+    them) and the peak: equal.
+- **TPC-H SF 0.1:** the 22 once, two runs an arm, 11.4443 → 11.4420. Hashes equal.
+
+Verification:
+- `storage::sst::tests::add_row_writes_what_add_writes`: the rewrite's writer (format 2, LZ4),
+  with and without a filter sized ahead. Keys of 8 to 40 bytes with shared prefixes, values of 1
+  to 300 bytes, one in nine shaped as a derived value, several blocks: the same file byte for
+  byte.
+- Debug: `storage::sst::tests`, `storage::rewrite`, `big_tables bulk_delete`, `crash_bulk kill_`,
+  `crash_random power_cut_at_every_point`.
+- `tools/crash-binary.py --kinds rewrite,...` on n45, 8 seeds (`--power drop` 6, `--power keep`
+  2): all ok. In seeds 2, 3 (twice), 4 and 8 the rewrite went in before the kill, and its file was
+  read after the later cuts.
+- `tools/quick-check.sh` (`QC_CHECKED=1`, `QC_TESTS="big_tables crash_bulk storage_linked_gc
+  disk_full"`) on the candidate on `11cb893b8b`: 463 tests in 21 binaries, the checked build too,
+  crash seeds 1-3 and both power-cut tests, regress 51,148 / 51,150, isolation 1,647 / 1,648 (its
+  compact-lock pass 87 / 87), pg_dump_tap 14,609: all ok.
+
+**Left on the DELETE** (3.62 G):
+- the index files' marking, about 0.8 (the dead runs, the user's)
+- the rewrite's LZ4 (0.44) and filter (0.14), both fixed at equal bytes
+- the statement's `zip_rows` (0.35; the block arrays, a design for later in round 39)
+- writing the deletion runs (about 0.25)
+
 ## Bulk writes, round 39: where the bulk script stands against pgrust; the UPDATE's per-row index check without a set; two designs for later (agent 351)
 
 `cand/a351-17`: one code commit on origin's `ce49382480` and this section, measured on `7f919cb097`.
