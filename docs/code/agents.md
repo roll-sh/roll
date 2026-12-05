@@ -1433,7 +1433,9 @@ A sandbox is a machine roll hosts: a container running `roll agent up` with a ma
 appears on the canvas like any other machine (`Machine.sandbox`: backend, size, status, price). It's
 the product for people who don't want to connect their own machine. Hosted, it runs on roll's own
 machine fleet (the `machines` backend): a `standard` 2 vCPU / 4 GB is $5.00 a 730-hour month running
-($0.0068 an hour), a `vm` of the same shape $12.00, at the fleet's list price with no markup on top.
+($0.0068 an hour), a `vm` of the same shape $12.00, at roll billing's list price with no markup,
+billed to the account of the namespace it's for (an org's, or the person's own) and held to that
+account's plan ("Billing on roll's machines" below).
 On a provider's hardware it costs what the provider charges roll, plus roll's 20% ("Metering"
 below): a `standard` on agent37 is $0.0084 a running hour ($0.0070 agent37's, $0.0014 roll's). It runs only while its agents work: it
 sleeps when idle and wakes when an agent needs it ("Sleep and wake" below). It's charged from the
@@ -1448,7 +1450,8 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
     `ROLL_MACHINES_IMAGE`, the image built from `deploy/agent/Dockerfile` and pinned by digest (a tag
     is refused), with its disk on `/home/roll`, public egress (the service always blocks private,
     metadata and other machines' addresses), `metadata.roll_sandbox` = roll's id, the size
-    (`memory_mb` = GB × 1024) and its tier, in `ROLL_MACHINES_REGION` if set. The env goes in the
+    (`memory_mb` = GB × 1024) and its tier, in the billing `account` that pays for it (there are no
+    regions to pick: `ROLL_MACHINES_REGION` is ignored). The env goes in the
     machine's write-only `env`. A create whose answer was lost is found again by
     `GET /v1/machines?metadata.roll_sandbox=<id>`; the sweep lists every machine and leaves out
     those being deleted or asked to be. Sleeping is the service's (`POST …/sleep`: a memory
@@ -1458,7 +1461,9 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
     change reaches a fresh boot rather than a checkpoint that still holds the old values. While a
     machine's `desired` and `state` disagree (asked to run but still asleep, or the other way) it's
     on its way, and the reconciler waits. Errors: unreachable, 5xx (`no_capacity` too), 409
-    `invalid_state` and 429 are retried; 400 `invalid_spec`, 401 and 403 aren't. The key goes only to
+    `invalid_state` and the tenant's own 429 are retried; 400 `invalid_spec` and 401 aren't. A
+    refusal by the account's plan (429 `limit_reached` / `rate_limited`, 403 `size_not_allowed` /
+    `account_suspended`, 402) is a plan limit ("Billing on roll's machines"). The key goes only to
     the service, never into `Debug`, a log or an error; every call has timeouts, follows no
     redirects and reads a bounded body. Tests use a mock service.
     - The image: nothing in this repository publishes it yet. Build `deploy/agent/Dockerfile` for
@@ -1545,18 +1550,20 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
   logged and left alone: another deployment may share the account (roll never removes sandbox
   rows, so its own are always known).
 - **Metering**: a sandbox costs what its provider charges roll for it, plus roll's markup
-  (`ROLL_SANDBOX_MARKUP_PERCENT`, 20; 0 on the machines backend). The rule is
+  (`ROLL_SANDBOX_MARKUP_PERCENT`, 20; none on the machines backend, where it's a config error). The rule is
   `code-control/src/pricing.rs`, for any compute roll passes on (roll CI's runner time next):
   integer nano-dollars, the price the exact cost × (1 + markup) rounded once. Each backend says what
   an hour of a size costs (`SandboxBackend::hourly_cost`), running and stopped:
-  - **machines**: the fleet's list prices per 730-hour month (`GET /v1/prices`, `per_month_usd`):
-    `shared` $0.64 a vCPU, $0.85 a GB of memory, `vm` $1.44 and $2.20, and $0.04 a GB of disk in
-    every state, so asleep or stopped it's the disk alone (`MonthlyRates::MACHINES_SHARED`,
-    `MACHINES_VM`). A size's month is added up, then made an hour once (to the nano-dollar): a
-    `standard` is $5.00 a month ($0.006849 an hour; 730 of them come to $4.99999995), a `vm`
-    $12.00 ($0.016438), the disk of either $0.32 ($0.000438). The list price already holds roll's
-    margin, so the markup is 0% unless the operator sets one. `ROLL_SANDBOX_RATES` replaces the
-    `shared` rates and `ROLL_SANDBOX_VM_RATES` (the same form) the `vm` ones.
+  - **machines**: roll billing's list prices (`roll_billing::machines::Prices`, docs/billing.md),
+    per 730-hour month: `shared` $0.64 a vCPU, $0.85 a GB of memory, `vm` $1.44 and $2.20, and
+    $0.04 a GB of disk in every state, so asleep or stopped it's the disk alone. No price is kept
+    in the machines backend: `machines::list_price` asks roll billing's `Prices::hour` (a size's
+    month added up, then made an hour once, to the nano-dollar): a `standard` is $5.00 a month
+    ($0.006849 an hour; 730 of them come to $4.99999995), a `vm` $12.00 ($0.016438), the disk of
+    either $0.32 ($0.000438). What's charged is roll billing's, from machines' own usage feed (per
+    millisecond, to the account); these figures are what the canvas shows. The list price holds
+    roll's margin, so there's no markup: `ROLL_SANDBOX_MARKUP_PERCENT`, `ROLL_SANDBOX_RATES` or a
+    size's cost with this backend is a config error.
   - **agent37**: their published rates for `default` instances, $0.80 a vCPU, $0.70 a GB of memory
     and $0.09 a GB of disk per 730-hour month, metered by the minute (agent37.com/pricing and their
     billing docs, read 2026-12-04). Stopped or asleep they charge for the disk alone. Their API
@@ -1592,8 +1599,35 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
   it first. `agent_sandbox_usage` keeps each month's running and stopped time, what the provider
   charged roll (`cost_nanos`) and what it's charged (`price_nanos`). `GET …/sandboxes/usage` shows
   them, and every price the API, the canvas and MCP show comes with the provider's cost and the
-  markup. There's no payment processor. A month from before prices followed the provider keeps
-  what it was charged at roll's own price list, its cost unknown (`cost_usd: null`).
+  markup. On the other backends there's no payment processor. A month from before prices followed
+  the provider keeps what it was charged at roll's own price list, its cost unknown
+  (`cost_usd: null`).
+- **Billing on roll's machines** (`sandbox/billing.rs`; docs/billing.md): a machine is in a
+  billing account, and roll billing charges it from machines' usage feed and holds it to the
+  account's plan through machines' quotas.
+  - **The account** is a namespace's (`roll_workspace::Namespace::of`): the namespace of the
+    workspace project the sandbox was made for (`project` on create, one of the owner's own
+    namespace), else its owner's: an org's roll code owner bills the org (`org_…`), a person's own
+    owner bills them (`usr_…`). The operator's namespace is roll's own account (`roll`), which
+    roll billing doesn't bill. rolld says whose namespace an owner or project is
+    (`Namespaces`, read at every create and look, never cached); without it every sandbox is
+    roll's.
+  - **Before each create** roll billing is asked: a reached spend cap answers the create 402
+    `spend_cap_reached` (`plan_limit` in the body), and fails a create the reconciler still had to
+    make; `ensure_account` makes the account (on `free`) and sets its quotas at machines before its
+    first machine is made there, so machines never holds an account to nothing.
+  - **Moves**: each look resolves the account again. When it's another than the one the machine is
+    in (the project moved into an org, or a machine from before accounts), the new account is
+    ensured and the machine moved (`PUT /v1/machines/{id}/account`). rolld kicks the looks of a
+    project at its `project.transfer`, so it moves at once.
+  - **Limits come from the plan**, as machines' quotas: a refusal is kept on the sandbox as
+    `plan_limit` (`code`, `limit`, `account`, `retry_after`) with an error naming the limit. A 429
+    (`limit_reached`: `awake`, `machines`, `vm_memory_gb`; `rate_limited`: `creates_per_minute`,
+    `creates_per_day`) is transient: the sandbox stays `creating` (or stopped) and isn't tried
+    again before its `Retry-After`. A 403 (`size_not_allowed`: `tiers`, `max_shared`, `max_vm`,
+    `max_disk_gb`; `account_suspended`) and a 402 fail it until the plan changes. The canvas names
+    the limit and links to the account's billing page (`/app/settings/billing`, or
+    `/app/orgs/<org>/billing`).
 - **Limits** (config): sandboxes per owner (`ROLL_SANDBOX_MAX_PER_OWNER`, 5), sizes
   (`ROLL_SANDBOX_SIZES`, `name=cpu:memory_gb:disk_gb[:cost][@shared|@vm]`), the URL sandboxes connect to
   (`ROLL_SANDBOX_API_URL`, default the API URL).
