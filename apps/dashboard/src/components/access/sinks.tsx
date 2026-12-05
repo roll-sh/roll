@@ -95,7 +95,7 @@ export function Sinks() {
           <div className="rise space-y-1 rounded-lg border border-line bg-panel-2 p-3">
             <p className="text-muted">The signing secret, shown this once:</p>
             <div className="flex items-center gap-2">
-              <code className="min-w-0 flex-1 truncate font-mono">{made}</code>
+              <code className="min-w-0 flex-1 break-all font-mono">{made}</code>
               <CopyButton id="sink-secret" text={made} copied={copied} onCopy={copy} />
             </div>
           </div>

@@ -181,7 +181,7 @@ function Made({ made }: { made: { grant: Grant; token: string } }) {
               <p className="mt-1 text-[13px] text-muted">Copy it now: it isn&apos;t shown again. roll keeps only its hash.</p>
             </div>
             <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-3 py-2">
-              <code className="min-w-0 flex-1 truncate font-mono text-[12px]">{made.token}</code>
+              <code className="min-w-0 flex-1 break-all font-mono text-[12px]">{made.token}</code>
               <CopyButton id="token" text={made.token} copied={copied} onCopy={copy} />
             </div>
             <p className="text-[12px] text-subtle">

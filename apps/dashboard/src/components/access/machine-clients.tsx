@@ -121,7 +121,7 @@ function RotateClient({ client, refresh }: { client: MachineClient; refresh: () 
     return (
       <span className="rise flex min-w-0 flex-1 items-center gap-2">
         <span className="text-muted">New secret, shown once:</span>
-        <code className="min-w-0 flex-1 truncate font-mono">{secret}</code>
+        <code className="min-w-0 flex-1 break-all font-mono">{secret}</code>
         <CopyButton id={`rotated-${client.client_id}`} text={secret} copied={copied} onCopy={copy} />
       </span>
     );
@@ -318,7 +318,7 @@ function Made({ made }: { made: MadeMachineClient }) {
     <div className="space-y-1">
       <span className="block text-[12px] text-subtle">{label}</span>
       <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-3 py-2">
-        <code className="min-w-0 flex-1 truncate font-mono text-[12px]">{text}</code>
+        <code className="min-w-0 flex-1 break-all font-mono text-[12px]">{text}</code>
         <CopyButton id={id} text={text} copied={copied} onCopy={copy} />
       </div>
     </div>

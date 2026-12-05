@@ -7,7 +7,7 @@ export function CopyLine({ text, label, className = "" }: { text: string; label?
   return (
     <div className={`flex min-w-0 items-center gap-2 rounded-lg border border-line bg-panel px-2.5 py-1.5 ${className}`}>
       {label && <span className="shrink-0 text-[10px] font-medium tracking-wide text-subtle uppercase">{label}</span>}
-      <code className="min-w-0 flex-1 truncate font-mono text-[12px]">{text}</code>
+      <code title={text} className="min-w-0 flex-1 truncate font-mono text-[12px]">{text}</code>
       <button
         type="button"
         onClick={() => {

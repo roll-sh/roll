@@ -80,7 +80,7 @@ function Form({ target, onClose, onCreated }: { target: RequestTarget; onClose: 
           Send this link to whoever has the values. It takes {made.request.answers_left === 1 ? "one answer" : `${made.request.answers_left} answers`} until {until(made.request.expires_at)}, and shows only your note and the key names.
         </p>
         <div className="mt-2 flex items-center gap-2">
-          <code aria-label="Request link" className="min-w-0 flex-1 truncate rounded-md border border-line-2 bg-panel-2 px-2 py-1.5 font-mono text-[12px] select-all">
+          <code aria-label="Request link" className="min-w-0 flex-1 break-all rounded-md border border-line-2 bg-panel-2 px-2 py-1.5 font-mono text-[12px] select-all">
             {made.link}
           </code>
           <button

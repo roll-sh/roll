@@ -925,7 +925,7 @@ function SecretRow({
           {!s.comment && !s.tags.length && <span className="truncate text-subtle" title={`by ${s.updated_by}`}>v{s.version} · {ago(s.updated_at)}</span>}
           {insight && (
             <span
-              className={`ml-auto shrink-0 pl-2 text-[11px] ${insight.last_read_at ? "text-faint" : "text-subtle"}`}
+              className={`ml-auto shrink-0 pl-2 text-[11px] text-subtle`}
               title={insight.last_read_at ? `Last read by ${insight.last_read_by ?? "?"} · ${insight.reads_30d} ${insight.reads_30d === 1 ? "read" : "reads"} in 30 days` : addedLately(insight) ? `Added ${ago(insight.updated_at)}; nobody has read it yet` : "Nobody revealed, exported, resolved or synced it in 90 days"}
             >
               {insight.last_read_at ? `read ${ago(insight.last_read_at)}` : addedLately(insight) ? "not read since added" : "never in 90 days"}
