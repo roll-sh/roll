@@ -254,9 +254,9 @@ pub trait SyncTarget: Send + Sync {
     }
 }
 
-/// The kinds rolld registered.
+/// The kinds rolld registered, and the local fake their outside hosts go to instead, if any.
 #[derive(Clone, Default)]
-pub struct Syncs(BTreeMap<String, Arc<dyn SyncTarget>>);
+pub struct Syncs(BTreeMap<String, Arc<dyn SyncTarget>>, Option<String>);
 
 impl std::fmt::Debug for Syncs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -275,6 +275,16 @@ impl Syncs {
 
     pub fn kinds(&self) -> impl Iterator<Item = &Arc<dyn SyncTarget>> {
         self.0.values()
+    }
+
+    /// Every sync's outside host is `base`, a local fake (rolld's `ROLL_SECRETS_SYNC_FAKE`, local
+    /// development only): Health says so (`syncs_faked`).
+    pub fn faked(&mut self, base: &str) {
+        self.1 = Some(base.to_string());
+    }
+
+    pub fn fake(&self) -> Option<&str> {
+        self.1.as_deref()
     }
 }
 
