@@ -309,8 +309,10 @@ do. It speaks the same HTTP API as the CLI and the clients, with a roll token or
   request instead, which Terraform reports as an error.
 - **`roll_secrets_identity`** is a workload identity (CI's OIDC login) and **`roll_secrets_sync`** a
   sync to a platform. roll changes neither in place, so every attribute replaces them. roll makes
-  identities for people and the operator only, never for a token. A sync's target is listed by host
-  only, so a target changed outside Terraform isn't seen; its signing secret (webhooks) is shown
+  identities for people and the operator only, never for a token. A sync's `target` is sensitive
+  (a webhook's or notify's URL is often a deploy hook with its token in the path), so plans and
+  diffs show none of it, but it's in the state as written. roll lists it by host only, so a target
+  changed outside Terraform isn't seen; its signing secret (webhooks) is shown
   once and kept, sensitive, in the state.
 - **`roll_secrets_token`** is a token for CI or a service: a roll token with one rule on the
   project's secrets, made through `POST /v1/access/tokens` as the dashboard's New token. Its
@@ -334,7 +336,7 @@ do. It speaks the same HTTP API as the CLI and the clients, with a roll token or
     which is in the plan and the state. Its signing secret is shown once, so it's kept, sensitive,
     in `secret` from creation. Changing `rotate_secret` (a keepers map) rotates it
     (`…/rotate-secret`) and keeps the new one.
-  - **`roll_secrets_audit_sink`**: an HTTPS endpoint, or `bucket:`, `search:` or `stream:` on the
+  - **`roll_secrets_audit_sink`**: an HTTPS endpoint (`url`, sensitive), or `bucket:`, `search:` or `stream:` on the
     canvas. A SIEM `format` takes `token_wo`. A roll sink's signing secret is kept in `secret`.
   - **`roll_secrets_github_app`**: `private_key_wo`, never returned.
   - **`roll_secrets_aws_role`** and **`roll_secrets_aws_user`**: both change in place (`PATCH`),
@@ -373,7 +375,14 @@ do. It speaks the same HTTP API as the CLI and the clients, with a roll token or
     change). Such a value isn't read back, so a change made outside Terraform isn't seen.
 
 `value` and the data source still land in Terraform's state, as with every provider: keep that
-state as private as the values, or use the two above.
+state as private as the values, or use the two above. Sensitive only keeps an attribute out of
+plans, diffs and output; as Terraform's own docs say, the state holds every sensitive attribute
+(a sync's `target`, a once-shown `secret` or `token`) in plain text, so keep it in an encrypted
+backend only those who apply can read.
+
+The provider never follows a redirect, as the Go client doesn't: Go would send the token again to
+the same host over plain http, and a 307 or 308 would send a value's body again wherever it points.
+rolld answering one is an error; set `api_url` to rolld's own URL.
 
 ## Pulumi
 
@@ -566,7 +575,10 @@ Three ways, as the best products offer (the steps for each, and a sidecar agent:
   whoever may edit a service account opts it in, and the annotation is read on every pass. A
   RollSecret whose service account hasn't opted in stops syncing, its Secret as it was: its
   `Ready` condition is `False` (reason `ServiceAccountNotOptedIn`), `status.error` names the
-  annotation, and a Warning event says it (the operator's README, "Upgrading").
+  annotation, and a Warning event says it (the operator's README, "Upgrading"). The chart's
+  `watchNamespaces` (least privilege, documented first) grants a Role and a RoleBinding in each
+  listed namespace and nothing cluster-wide, and the operator lists RollSecrets there alone
+  (`ROLL_WATCH_NAMESPACES`); left out, as before, a ClusterRole reaches every namespace.
   `spec.rolloutRestart` names the Deployments, StatefulSets and DaemonSets that read the Secret: a change restarts them (`kubectl rollout
   restart`'s annotation), each one that opts in with a `roll.sh/restart-on` annotation naming the
   RollSecret (so a RollSecret's author can't restart a workload that didn't ask). One that couldn't
