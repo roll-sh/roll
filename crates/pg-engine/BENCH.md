@@ -3397,6 +3397,75 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A grouping over a join read in order: the plain dist pair (2026-12-05, agent 361)
+
+HANDOFF "A grouping over a join or in parallel workers read in order, a cast's length coercion charged, a
+Unique's Sort counted" has what changed. Plain dist builds (`tools/dist.sh`): **b10** = cand/a361-10
+(`32f709afc6`), **n12** = cand/a361-11's code on it (`c1da3e13d9`). PostgreSQL 18.6 is `a361-pg` with the same
+tables and statistics.
+
+### User instructions a statement (M; `pinstr.sh`: `perf stat -e instructions:u` of the server over 40 runs after a warm-up pass)
+
+`a360_n` (20,000 rows, 97 values of `g`, an index on it) joined to `a360_m` (97 rows, primary key `g`), agent
+360's tables; enable_hashagg off, no parallel workers.
+
+| statement | b10 | n12 | change | PostgreSQL 18.6 |
+|---|---|---|---|---|
+| `SELECT n.g, sum(n.f) FROM a360_n n JOIN a360_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g` | 107.37 | 80.28 | -25.2% | 27.99 |
+| the same with `LIMIT 3` | 107.65 | 80.56 | -25.2% | 2.10 |
+| `SELECT d, a, count(*) FROM a361_b GROUP BY d, a LIMIT 5`, work_mem 64 kB (the last section's) | 1.01 | 1.02 | | 0.56 |
+| that grouping read to its end | 152.65 | 153.95 | +0.9% | 89.36 |
+
+The plan is PostgreSQL's now (GroupAggregate over the nested loop of index scans; b10 sorted a hash join). The
+LIMIT doesn't stop a plain run's grouping over a nested loop, on b10's own nested-loop plans either (`GROUP BY
+m.g LIMIT 3`: 81.3 M on n12; HANDOFF "Left"). Planning time, n12 as b10: four 1.75 (a first reading after the
+server's start was 3.92; 1.75 measured again), chain9 7.77, chain12 22.54, star10 737.06, star8 76.28, snow7
+3.85, geqo12 151.23 M an EXPLAIN. The 104 EXPLAINs of "The join search PostgreSQL 18.6 makes" on n12: all
+PostgreSQL's.
+
+### TPC-H SF1, the 22 (lane C, two passes each, b10 / n12 / n12 / b10; hashes equal in every pass)
+
+EXPLAIN of the 22 with costs shown, b10 against n12 on one copy of the data: all 582 lines the same.
+
+| | b10 -> n12, G user instructions | passes |
+|---|---|---|
+| q01 | 6.0595 -> 6.0593 (-0.00%) | 2 / 2 |
+| q02 | 1.5662 -> 1.5672 (+0.06%) | 2 / 2 |
+| q03 | 3.2435 -> 3.2438 (+0.01%) | 2 / 2 |
+| q04 | 0.9265 -> 0.9259 (-0.06%) | 2 / 2 |
+| q05 | 1.7932 -> 1.7938 (+0.03%) | 2 / 2 |
+| q06 | 2.7182 -> 2.7183 (+0.01%) | 2 / 2 |
+| q07 | 2.2181 -> 2.2197 (+0.07%) | 2 / 2 |
+| q08 | 1.0132 -> 1.0134 (+0.03%) | 2 / 2 |
+| q09 | 6.9001 -> 6.9017 (+0.02%) | 2 / 2 |
+| q10 | 4.2494 -> 4.2528 (+0.08%) | 2 / 2 |
+| q11 | 0.5690 -> 0.5694 (+0.07%) | 2 / 2 |
+| q12 | 5.7065 -> 5.7064 (-0.00%) | 2 / 2 |
+| q13 | 3.5619 -> 3.5578 (-0.11%) | 2 / 2 |
+| q14 | 0.9683 -> 0.9673 (-0.11%) | 2 / 2 |
+| q15 | 1.0660 -> 1.0662 (+0.02%) | 2 / 2 |
+| q16 | 1.9590 -> 1.9594 (+0.02%) | 2 / 2 |
+| q17 | 1.3213 -> 1.3207 (-0.04%) | 2 / 2 |
+| q18 | 14.1138 -> 14.1137 (-0.00%) | 2 / 2 |
+| q19 | 0.3624 -> 0.3625 (+0.04%) | 2 / 2 |
+| q20 | 0.5430 -> 0.5429 (-0.02%) | 2 / 2 |
+| q21 | 4.6989 -> 4.6973 (-0.03%) | 2 / 2 |
+| q22 | 0.4456 -> 0.4457 (+0.02%) | 2 / 2 |
+| sum | 66.003 -> 66.005 (+0.00%) | |
+
+Foreign cores on the servers' CPUs per pass: b10 2.14, n12 2.74, n12 2.39, b10 1.98 (over the 1.0 limit: the
+instructions only). Peak anon + shmem (MB): b10 1605.9, n12 1610.3, n12 1605.6, b10 1610.7.
+
+### Point select (`oltp.sh` S8: pgbench -S, scale 32, 8 clients, prepared; lane A; user instructions a read)
+
+| pair | first arm | second arm |
+|---|---|---|
+| 1 | b10: 37,178 (56,036 tps, 1.24 foreign) | n12: 36,101 (35,042 tps, 2.29 foreign) |
+| 2 | n12: 40,478 (23,589 tps, 2.81 foreign) | b10: 40,340 (25,823 tps, 2.71 foreign) |
+
+No cell is under the 1.0 foreign core limit, so none counts for throughput; by instructions the arms are level
+(the means 38,759 and 38,290, -1.2%).
+
 ## A grouping over a scan runs as its plan reads it: the plain dist pair (2026-12-05, agent 361)
 
 HANDOFF "A grouping or DISTINCT over a scan runs as its plan reads it" has what changed. Plain dist builds
