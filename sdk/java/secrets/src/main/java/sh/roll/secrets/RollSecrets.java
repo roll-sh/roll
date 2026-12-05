@@ -902,6 +902,11 @@ public final class RollSecrets {
         return Lease.of(call("POST", "/v1/secrets/projects/" + seg(projectId()) + "/leases/" + seg(lease) + "/renew", body));
     }
 
+    /** Ends a dynamic lease now ({@code DELETE …/leases/{id}}): its credential stops working. */
+    public void revoke(String lease) {
+        call("DELETE", "/v1/secrets/projects/" + seg(projectId()) + "/leases/" + seg(lease), null);
+    }
+
     // Encryption keys.
 
     /**

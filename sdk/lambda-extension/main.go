@@ -154,6 +154,8 @@ func run(ctx context.Context, env func(string) string, name string, now func() t
 			if err := srv.Shutdown(sctx); err != nil {
 				_ = srv.Close()
 			}
+			// Nothing can ask for a lease now: end the ones this sandbox was issued.
+			st.revokeAll(sctx)
 			return nil
 		}
 		// INVOKE: nothing to do; the function asks for what it needs.

@@ -335,7 +335,16 @@ func (c *Client) send(ctx context.Context, token, method, path string, body, out
 		*text = string(data)
 		return nil
 	}
-	return json.Unmarshal(data, out)
+	if json.Unmarshal(data, out) != nil {
+		return notJSON()
+	}
+	return nil
+}
+
+// notJSON is a success whose body doesn't parse (a proxy's page, a body cut short). The parser's
+// error can quote the body (a byte of it, a number), so it's dropped, never wrapped.
+func notJSON() *Error {
+	return &Error{Code: "invalid", Message: "the answer isn't JSON"}
 }
 
 // failure is an answer that isn't a success as an *Error: roll's message and code, or the status.
@@ -935,8 +944,8 @@ func (c *Client) revalidate(ctx context.Context, token, path string, hit cached,
 		return nil, failure(res, data)
 	}
 	var v Values
-	if err := json.Unmarshal(data, &v); err != nil {
-		return nil, err
+	if json.Unmarshal(data, &v) != nil {
+		return nil, notJSON()
 	}
 	etag := strings.Trim(strings.TrimPrefix(res.Header.Get("ETag"), "W/"), `"`)
 	if v.Digest == "" {
@@ -1039,6 +1048,16 @@ func (c *Client) Renew(ctx context.Context, lease string, ttlMinutes int) (*Leas
 	}
 	var l Lease
 	return &l, c.call(ctx, http.MethodPost, "/v1/secrets/projects/"+url.PathEscape(p)+"/leases/"+url.PathEscape(lease)+"/renew", body, &l)
+}
+
+// Revoke ends a dynamic lease now (`DELETE …/leases/{id}`): its credential stops working, for a
+// consumer that's done with it before its TTL.
+func (c *Client) Revoke(ctx context.Context, lease string) error {
+	p, err := c.ProjectID(ctx)
+	if err != nil {
+		return err
+	}
+	return c.call(ctx, http.MethodDelete, "/v1/secrets/projects/"+url.PathEscape(p)+"/leases/"+url.PathEscape(lease), nil, nil)
 }
 
 // Watch is what Client.Watch follows and how often.

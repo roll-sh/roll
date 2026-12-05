@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,13 +8,18 @@ import type { WorkspaceState } from "@/lib/workspace-store";
 import { api, resetApi } from "@/test/api";
 import { repo, T0 } from "@/test/fixtures";
 import { RepoPicker } from "../workspace/repo-picker";
+import { HostConnections } from "./host-connections";
 import { RemoteSheet } from "./remote-panel";
 
 vi.mock("@/lib/code-api", async (orig) => ({ ...(await orig<typeof import("@/lib/code-api")>()), ...(await import("@/test/api")).apiModule }));
+const place = vi.fn();
 vi.mock("@/lib/workspace-store", async (orig) => ({
   ...(await orig<typeof import("@/lib/workspace-store")>()),
   useWorkspace: () => ({ projects: [] }) as unknown as WorkspaceState,
+  workspace: { place: (...a: unknown[]) => place(...a), refreshViews: () => {} },
 }));
+vi.mock("@tanstack/react-router", async (orig) => ({ ...(await orig<typeof import("@tanstack/react-router")>()), useNavigate: () => vi.fn() }));
+vi.mock("@/components/link", () => ({ Link: ({ href, children, className }: { href: string; children: ReactNode; className?: string }) => <a href={href} className={className}>{children}</a> }));
 
 /**
  * Connecting a repository from a host other than GitHub's App (docs/code/hosts.md): a connection
@@ -158,6 +164,35 @@ describe("connecting a repository from another host", () => {
     expect(api.createRepo).toHaveBeenCalledWith(
       expect.objectContaining({ owner: "acme", name: "tool", source: { git: { url: "https://git.example.com/acme/tool.git", username: "bot", token: "s3cret" } } }),
     );
+  });
+});
+
+describe("an owner's connected hosts", () => {
+  it("brings a repository in from a connection that has none yet, under that owner and on no project", async () => {
+    const u = user();
+    const onMade = vi.fn();
+    const forgejo = connection({ id: "hc_9", kind: "gitea", base_url: "https://git.example.com", scheme: null });
+    api.hostConnections.mockResolvedValue({ connections: [forgejo] });
+    api.hostRepos.mockResolvedValue({ repos: [hostRepo({ path: "acme/site", id: "7" }), hostRepo({ path: "acme/web", id: "8", connected_repo: "acme/web" })], next: null });
+    api.repo.mockRejectedValue(new ApiError("not found", 404, { error: "not found" }));
+    const made = repo({ name: "site", source: "gitea" });
+    api.createRepo.mockResolvedValue(made);
+    render(<HostConnections owner="acme" onMade={onMade} />);
+
+    expect(await screen.findByText("No repository yet.")).toBeInTheDocument();
+    await u.click(screen.getByRole("button", { name: /Bring in a repository/ }));
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(await screen.findByText("Connected as acme/web")).toBeInTheDocument();
+    await u.click(screen.getByRole("button", { name: /acme\/site/ }));
+
+    await u.click(await screen.findByRole("button", { name: "Public" }));
+    await act(() => vi.advanceTimersByTimeAsync(600));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Connect and import" })).toBeEnabled());
+    await u.click(screen.getByRole("button", { name: "Connect and import" }));
+
+    await waitFor(() => expect(onMade).toHaveBeenCalledWith(made));
+    expect(api.createRepo).toHaveBeenCalledWith({ owner: "acme", name: "site", visibility: "public", source: { host: { connection: "hc_9", path: "acme/site" } } });
+    expect(place).not.toHaveBeenCalled();
   });
 });
 
