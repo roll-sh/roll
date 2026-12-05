@@ -471,6 +471,10 @@ impl Forge for Client {
         let place = self.locate(repo).await?;
         let mut segments = vec!["diff"];
         segments.extend(at.path.split('/').filter(|s| !s.is_empty()));
+        // A git tree never names `.` or `..`, and a URL would climb out of the diff with them.
+        if segments.iter().any(|s| matches!(*s, "." | "..")) {
+            return Err(ForgeError::Invalid(format!("not a file in the pull request: {}", at.path)));
+        }
         let mut url = self.pr_url(&place, number, &segments);
         url.query_pairs_mut().append_pair("withComments", "false");
         let diff: model::Diff = self.get(url).await?;

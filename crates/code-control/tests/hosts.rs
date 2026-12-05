@@ -919,7 +919,7 @@ async fn bitbucket_data_center_connects_through_its_own_client() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/bitbucket", listener.local_addr().unwrap());
     let web = base.clone();
-    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, h: HeaderMap| {
+    let server = axum::Router::new().fallback(move |uri: axum::http::Uri, h: HeaderMap| {
         let web = web.clone();
         async move {
             if h.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer BBDC-good") {
@@ -939,7 +939,7 @@ async fn bitbucket_data_center_connects_through_its_own_client() {
             }
         }
     });
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
 
     let a = app(None);
     a.ok("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" }))).await;

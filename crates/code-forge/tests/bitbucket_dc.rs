@@ -405,6 +405,9 @@ async fn pull_requests_are_opened_once_declined_and_commented_on() {
     let moved = "0000000000000000000000000000000000000001";
     assert!(matches!(c.start_thread(&repo(), 9, moved, &at(Side::New, 4), &B::new().roll("x")).await, Err(ForgeError::Refused { status: 409, .. })));
     assert!(m.take().iter().all(|s| s.method == "GET"));
+    let climbing = Position { path: "src/../../../../users".into(), side: Side::New, line: 4, start_line: 4 };
+    assert!(matches!(c.start_thread(&repo(), 9, FULL, &climbing, &B::new().roll("x")).await, Err(ForgeError::Invalid(_))));
+    assert!(m.take().is_empty(), "nothing requested");
 
     // A reply names its parent; resolving sets the thread's state at its version.
     c.reply(&repo(), 9, "21", &B::new().roll("yes")).await.unwrap();
