@@ -1,7 +1,7 @@
 import { ArrowLeft, LoaderCircle } from "lucide-react";
 import { useState } from "react";
 import type { Repo, Visibility } from "@/lib/code-api";
-import { HOSTS, hostLabel, hostOf } from "@/lib/hosts";
+import { HOSTS, hostLabel, hostOf, remoteHost } from "@/lib/hosts";
 import { addRepo, pickKey, pickName, type RepoOverrides, type RepoPick } from "@/lib/project-repos";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { RemoteTerms } from "../code/connect-host";
@@ -147,8 +147,8 @@ export function RepoDetails({
   };
 
   const host = from.host === "native" || from.host === "git" ? null : HOSTS[from.host];
-  // The host as the person knows it: Codeberg by its address.
-  const hostCalled = pick.type === "host" ? hostLabel(pick.connection) : host?.name;
+  // Where it's kept, as the person knows it: Codeberg, a self-hosted server by its address.
+  const hostCalled = pick.type === "host" ? remoteHost(pick.connection) : host?.name;
   return (
     <div className="flex min-h-0 flex-1 flex-col" onKeyDown={enterSubmits(ready, () => void submit())}>
       <Head tile={<RepoMark host={from.host} size={30} />} title={from.title} sub={<>{from.sub}</>} onClose={onClose} />
@@ -189,7 +189,7 @@ export function RepoDetails({
             </button>
           ))}
         </div>
-        <p className="mt-1.5 text-[11px] text-subtle">{visibility === "public" ? "Anyone can read it on roll.sh and clone it." : "Only the project's people and tokens can read it."}</p>
+        <p className="mt-1.5 text-[11px] text-subtle">{visibility === "public" ? "Anyone can read it on roll.sh and clone it." : `Only ${ownerName ? `${ownerName}'s` : "its owner's"} people and tokens can read it.`}</p>
         {fresh && (
           <>
             <Label>Default branch</Label>

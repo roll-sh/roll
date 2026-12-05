@@ -231,7 +231,7 @@ function BringIn({ owner, connection, onClose, onMade }: { owner: string; connec
   const navigate = useNavigate();
   return (
     <div
-      className="rise mt-3 flex h-[22rem] flex-col overflow-hidden rounded-lg border border-line-2 bg-canvas"
+      className={`rise mt-3 flex max-w-2xl flex-col overflow-hidden rounded-lg border border-line-2 bg-canvas ${pick ? "" : "h-[22rem]"}`}
       onKeyDown={(e) => e.key === "Escape" && !pick && (e.stopPropagation(), onClose())}
     >
       {pick ? (
