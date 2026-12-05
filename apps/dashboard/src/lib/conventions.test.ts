@@ -50,6 +50,44 @@ it("copies go through lib/clipboard, so they work over plain http and a value is
   expect(direct, "copy with copyPlain (text) or copySecret (a value) from @/lib/clipboard").toEqual([]);
 });
 
+const isFn = (n: ts.Node): n is ts.FunctionLikeDeclaration => ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n) || ts.isMethodDeclaration(n);
+/** Whether `n` holds a `kind` node outside any function nested in it. */
+function holds(n: ts.Node, test: (m: ts.Node) => boolean): ts.Node | null {
+  if (test(n)) return n;
+  let found: ts.Node | null = null;
+  ts.forEachChild(n, (c) => {
+    if (!found && !isFn(c)) found = holds(c, test);
+  });
+  return found;
+}
+const isHookCall = (m: ts.Node) =>
+  ts.isCallExpression(m) && ((ts.isIdentifier(m.expression) && /^use[A-Z0-9]/.test(m.expression.text)) || (ts.isPropertyAccessExpression(m.expression) && /^use[A-Z0-9]/.test(m.expression.name.text)));
+
+it("a component or hook calls its hooks before anything returns (React's order of hooks)", { timeout: 30_000 }, () => {
+  const found: string[] = [];
+  const all = [...sources(srcRoot)].filter((p) => !p.includes(`${join("src", "test")}`));
+  for (const path of all) {
+    const src = readFileSync(path, "utf8");
+    // Only files that could: a hook call somewhere after a return somewhere.
+    if (!/\breturn\b[\s\S]*\buse[A-Z0-9]\w*\(/.test(src)) continue;
+    const rel = relative(srcRoot, path);
+    const s = ts.createSourceFile(rel, src, ts.ScriptTarget.Latest, true, path.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+    walk(s, (n) => {
+      if (!isFn(n) || !n.body || !ts.isBlock(n.body)) return;
+      const name =
+        n.name && ts.isIdentifier(n.name) ? n.name.text : ts.isVariableDeclaration(n.parent) && ts.isIdentifier(n.parent.name) ? n.parent.name.text : "";
+      if (!/^[A-Z]|^use[A-Z0-9]/.test(name)) return;
+      let returned = false;
+      for (const st of n.body.statements) {
+        const hook = returned && holds(st, isHookCall);
+        if (hook) found.push(`${rel}:${line(s, hook)} ${name}`);
+        if (holds(st, ts.isReturnStatement)) returned = true;
+      }
+    });
+  }
+  expect(found, "move the hook above the early return: React calls a component's hooks in the same order on every render").toEqual([]);
+});
+
 it("asks in roll's own dialog, never the browser's confirm(), alert() or prompt()", () => {
   const found: string[] = [];
   for (const f of files) {
@@ -236,14 +274,14 @@ it("server functions live in src/lib, and loaders import them on demand", () => 
  */
 /** Modules the shell and Home use only a part of, that part kept in a file of its own. */
 const SHELL_PARTS_ONLY = [
-  ...["access-api", "accounts-api", "apps-api", "storage-api", "nosql-api", "redis-api", "mcp-gateway-api", "search-api", "code-api"].map((c) => `lib/${c}.ts`),
+  ...["access-api", "accounts-api", "apps-api", "storage-api", "nosql-api", "redis-api", "mcp-gateway-api", "search-api", "code-api", "secrets-api"].map((c) => `lib/${c}.ts`),
   "components/workspace/elevation.tsx", // the sidebar's part: elevation-notes.tsx
 ];
 
 // Every page loads the app shell's static imports first, and Home is the page most visits start
 // on; a bundle keeps a module whole, so what they import is all of it. These stay out: the motion
 // library, and the product clients whose few calls the shell makes are in a file of their own
-// (`SHELL_PARTS_ONLY`: access, accounts, apps, storage, NoSQL, Redis, search, code, the MCP gateway, a project's elevation
+// (`SHELL_PARTS_ONLY`: access, accounts, apps, storage, NoSQL, Redis, search, code, secrets, the MCP gateway, a project's elevation
 // panel).
 it("nothing every page or Home loads imports the motion library or a whole product client", () => {
   const src = fileURLToPath(new URL("..", import.meta.url));

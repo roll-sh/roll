@@ -605,6 +605,16 @@ impl Secrets {
         db.add_column("syncs", "keep_removed", "INTEGER NOT NULL DEFAULT 0")?;
         // The names a sync made at its target (JSON; NULL: a sync from before, whose stamps count).
         db.add_column("syncs", "made", "TEXT")?;
+        // Every kind keeps the record now, not only GitHub: another kind's sync made since has an
+        // empty one it never filled, so its stamps count, as an older sync's do.
+        db.migrate("secrets-syncs-made-every-kind", |c| {
+            c.execute("UPDATE syncs SET made = NULL WHERE kind <> 'github' AND made = '[]' AND state <> '{}'", ())?;
+            Ok(())
+        })?;
+        // A kind's notes about its target (JSON; syncs.rs, `Owned::note`), and what deleted syncs
+        // made, for a sync made again to the same place to adopt (`sync_tombstones`).
+        db.add_column("syncs", "notes", "TEXT")?;
+        db.ensure_schema(syncs::TOMBSTONES)?;
         // Change requests (requests.rs): how long an approval counts (NULL: 7 days), who may apply
         // without approval (JSON; NULL: the environment's standing admins), the round a request's
         // approvers were last mailed for, and the mails themselves.

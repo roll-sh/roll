@@ -12,9 +12,8 @@ import type { Grant } from "./access-api";
 import { withSession } from "./code-token";
 import { grantFor, tokenOf } from "./secrets-tokens";
 import { apiHeaders, onApiStatus, ROLL_API } from "./roll-api";
-import { startEarly, viaEarly } from "./prefetch";
-import { noteRefusal } from "./elevation-offer";
-import { reaching } from "./reach";
+import { startEarly } from "./prefetch";
+import { earlyKey, req, SecretsError, send } from "./secrets-call";
 
 /** The API's shapes live in the `@roll/secrets` package, shared with services. */
 export type * from "@roll/secrets/types";
@@ -22,78 +21,13 @@ export type * from "@roll/secrets/types";
 export const ACTIONS: readonly Action[] = ["read", "reveal", "write", "delete", "admin", "scan"];
 export const KEY_TYPES: readonly KeyType[] = ["url", "int", "port", "bool", "json", "email", "totp"];
 
-/** An answer that isn't 2xx: the API's `error`, its `code` (`approval_required`, `stale`, `conflict`…) and the status. */
-export class SecretsError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-    readonly code: string | null,
-  ) {
-    super(message);
-    this.name = "SecretsError";
-  }
-}
-
-/** A write to a protected environment: it needs a change request with the same operations. */
-export const needsApproval = (e: unknown): e is SecretsError => e instanceof SecretsError && e.code === "approval_required";
-
-/**
- * Like `call` in roll-api.ts, but keeps the error's `code`, which the approval flow needs. Through
- * `viaEarly` (lib/prefetch.ts), keyed by who's asking too: another token never takes an answer
- * started for someone else. Identical GETs in flight share one request (two panels reading the
- * same list, React's double effects in development); a write lets the next GET start afresh.
- */
-function req<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const key = earlyKey(path);
-  if (method !== "GET") {
-    inflight.clear();
-    return viaEarly(method, key, () => send<T>(method, path, body));
-  }
-  const on = inflight.get(key);
-  if (on) return on as Promise<T>;
-  const answer = viaEarly(method, key, () => send<T>(method, path, body));
-  inflight.set(key, answer);
-  const done = () => inflight.get(key) === answer && inflight.delete(key);
-  answer.then(done, done);
-  return answer;
-}
-
-const inflight = new Map<string, Promise<unknown>>();
-
-const earlyKey = (path: string) => `${ROLL_API}${path}|${JSON.stringify(apiHeaders())}`;
+export { needsApproval, SecretsError } from "./secrets-call";
 
 /** Start the reads a project's secrets page makes first (its route's `loader`: on hover, and as its navigation starts). */
 export function prefetchSecrets(project: string) {
   const P = `/v1/secrets/projects/${enc(project)}`;
   // Not instant: the secrets page doesn't poll, so a remembered answer would stay on screen.
   for (const path of [P, `${P}/required`, `${P}/health`]) startEarly(earlyKey(path), () => send("GET", path, undefined, true), false);
-}
-
-// `quiet`: started early, so it never asks for sign-in itself.
-async function send<T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> {
-  const res = await reaching(fetch(
-    `${ROLL_API}${path}`,
-    withSession({
-      method,
-      headers: apiHeaders(body),
-      body: body === undefined ? undefined : JSON.stringify(body),
-      cache: "no-store",
-    }),
-  ));
-  if (!quiet) onApiStatus(res.status);
-  const text = await res.text();
-  let data: unknown = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    if (res.ok) throw new Error(`${method} ${path}: the response isn't JSON`);
-  }
-  if (!res.ok) {
-    const err = (data ?? {}) as { error?: string; code?: string };
-    noteRefusal(res.status, data);
-    throw new SecretsError(err.error ?? (`${res.status} ${res.statusText}`.trim() || "request failed"), res.status, err.code ?? null);
-  }
-  return data as T;
 }
 
 const enc = encodeURIComponent;
@@ -444,15 +378,7 @@ export const secretsPolicyReport = () => req<PolicyReport>("GET", "/v1/secrets/p
 /** roll's OIDC issuer, which a GCP pool or an Azure federated credential trusts (public). */
 export const secretsIssuer = () => req<{ issuer: string; jwks_uri: string }>("GET", "/v1/secrets/oidc/.well-known/openid-configuration");
 /** Every project, environment and folder holding `key` (`PREFIX*` for a prefix) that the caller may read. */
-/** Every project's findings the caller may read, projects with none left out. */
-export const allFindings = () => req<ProjectFindings[]>("GET", "/v1/secrets/findings");
 export const findSecret = (key: string) => req<Place[]>("GET", `/v1/secrets/search?key=${encodeURIComponent(key)}`);
-/** Deleted projects in their recovery window that the caller may recover, soonest purged first. */
-export const deletedProjects = () => req<DeletedProject[]>("GET", "/v1/secrets/deleted");
-/** Brings a deleted project back (its workspace project and canvas too): 410 `gone` once its window ended, 409 `name_taken` if another project has its name now. */
-export const recoverProject = (project: string) => req<Recovered>("POST", `/v1/secrets/projects/${enc(project)}/recover`);
-/** Brings a deleted environment back within its window (`admin` there): 404 once it was purged. */
-export const recoverEnvironment = (project: string, env: string) => req<RecoveredEnvironment>("POST", `/v1/secrets/projects/${enc(project)}/environments/${enc(env)}/recover`);
 
 /** The rule for keys (docs/secrets.md, "Secrets"). */
 export const SECRET_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;

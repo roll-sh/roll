@@ -576,8 +576,8 @@ func (r *mcpHookResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 		Attributes: map[string]schema.Attribute{
 			"id":       schema.StringAttribute{Computed: true, Description: "The upstream's id.", PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"upstream": schema.StringAttribute{Required: true, PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}, Description: "The upstream (mcpu_…)."},
-			"url": schema.StringAttribute{Required: true, PlanModifiers: []planmodifier.String{replaceUnlessAtOrigin("A new URL sets the hook again, with a new secret.")},
-				Description: "Where roll POSTs each call (https on a public address). roll answers only its origin, so a new path at the same origin is taken as the same hook; another origin sets it again, with a new secret."},
+			"url": schema.StringAttribute{Required: true, Sensitive: true, PlanModifiers: []planmodifier.String{replaceUnlessAtOrigin("A new URL sets the hook again, with a new secret.")},
+				Description: "Where roll POSTs each call (https on a public address). Sensitive (a URL can carry a token), and in the state as written. roll answers only its origin, so a new path at the same origin is taken as the same hook; another origin sets it again, with a new secret."},
 			"origin":      schema.StringAttribute{Computed: true, Description: "The URL's origin, as roll answers it.", PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"secret_file": schema.StringAttribute{Optional: true, Description: "A file the signing secret is written to (0600) when roll makes one. The secret is never in the state."},
 		},

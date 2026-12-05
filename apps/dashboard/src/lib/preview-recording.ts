@@ -85,9 +85,6 @@ const CANVAS_MAX = 64 << 10;
 /** A picture roll served, by its URL in the recording: a `data:` image of a type this plays. */
 export type Pictures = ReadonlyMap<string, string>;
 
-/** The image types a served picture may be (roll's `PICTURE_TYPES`): what `url` lets in as `data:`. */
-export const PICTURE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"];
-
 /** A recording as the player gets it: a note's (`GET …/notes/{note}/recording`) or a kept
  * session's (`GET …/sessions/{session}`). */
 export interface ReplayData {

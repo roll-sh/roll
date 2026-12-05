@@ -1848,9 +1848,27 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     or a `data: "branch"` environment, for their branches); a Postgres URL's parts (`PGHOST`…) still come from it, and a
     deleted linked database leaves its variables out with a notice. Not moved: a preview's and
     a `data: "branch"` environment's (their branches come through roll apps), a name roll secrets
-    already holds for the service (it wins over the link, as before), links with credentials of
-    their own (buckets, streams, search, queues, tasks: next, issued per environment by roll
-    secrets) and `service` links.
+    already holds for the service (it wins over the link, as before), a tasks link (roll secrets
+    has no tasks provider: its key stays roll apps') and `service` links.
+  - **Links with credentials of their own** (a bucket's access key, a stream's API key, a search
+    cluster's key, a queue's user): their keys move the same way, as roll secrets' provider for
+    the kind suggests them, the credential `managed`: roll secrets issues each environment's own
+    in the move's change, with the link's options and a 7-day grace, so production's and
+    staging's differ and a preview gets neither. One of a credential's names someone else holds
+    keeps the link roll apps' there. Once every environment that used the link's own credential
+    (minted once, shared by them all) has its keys in the folder, that credential is handed over:
+    roll apps stops keeping it and revokes it through `link_revocations` once no deployment made
+    before then runs, 7 days at most whatever runs (an environment made since, or whose move was
+    refused, gets one minted again at its deploy). That revocation has no deadline: a held or
+    frozen environment never loses it. Rotating the link (`POST …/links/{kind}/{ref}/rotate`, as
+    the caller) checks every moved environment first (refused anywhere, nothing rotates; 409 while
+    another service's folder shares the credential), rotates each one's keys in roll secrets, then
+    redeploys; roll apps ends the old credential through roll secrets' `retire_previous_now`, as
+    whoever rotated it, once nothing made before the rotation runs there, and the key's 7-day
+    grace ends it otherwise: a day before, the environment says which deployment will lose its
+    credential (`credentials_ending`). A rotation roll secrets makes on its own (scheduled, a
+    person's) keeps its grace. A search link's `indices` or `access` don't change once its keys are
+    in a folder (409: unlink and link again).
     `rolld/tests/secrets.rs::a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_productions`.
 - Reference variables (Railway's): a variable's value may hold `${{ VAR }}` (another of the
   environment's variables as it resolves: roll's, a link's, a secret, its own) or `${{ api.VAR }}`
