@@ -156,12 +156,15 @@ pub(crate) async fn review(code: &Code, side: &HostSide, r: &RepoRow, d: ReviewD
     Ok(())
 }
 
-/// What a review event said about its author's verdict: only which head they gave it on, never the
-/// verdict itself (that comes from a read).
+/// What a review event said about its author's verdict: which head they gave it on, and that
+/// they asked for changes. The verdict itself always comes from a read; the event's is only ever
+/// used to tell a request for changes made again from the one a person dismissed in roll (a host
+/// with one state per person reads the same for both), so it can add a block and nothing else.
 pub(crate) struct Hint {
     pub author: String,
     pub author_id: Option<String>,
     pub head: Option<String>,
+    pub asked_for_changes: bool,
 }
 
 /// Every person's verdict on merge request `number`, read whole from the host and made roll's
@@ -269,11 +272,30 @@ async fn match_read(code: &Code, side: &HostSide, r: &RepoRow, c: &Change, read:
             };
             let kept = || code.db.review_by_external(&r.id, source, &d.id).ok().flatten().and_then(|v| git(&v.head));
             d.head = hint.and_then(|h| h.head.clone()).or_else(kept).or_else(|| (verdict == Verdict::RequestChanges).then(|| git(&c.head)).flatten());
+            // Asked for again since a person dismissed it in roll: a new request, under a new key
+            // (the read alone can't tell it from the dismissed one, which would stand).
+            if verdict == Verdict::RequestChanges
+                && hint.is_some_and(|h| h.asked_for_changes)
+                && let Some(v) = code.db.review_by_external(&r.id, source, &d.id)?
+                && v.dismissed
+                && v.dismissed_by.as_deref() != Some("roll")
+            {
+                code.db.set_review_external(&v.id, &format!("{}#{}", d.id, v.id), v.url.as_deref())?;
+            }
         }
         review(code, side, r, d).await?;
     }
     for v in code.db.reviews(&c.id)? {
-        let gone = v.source == source && !v.dismissed && v.external_id.as_ref().is_some_and(|id| !listed.contains(id) && !id.contains('#'));
+        let unlisted = v.source == source && v.external_id.as_ref().is_some_and(|id| !listed.contains(id) && !id.contains('#'));
+        // Already dismissed, and gone from the host now: its key is retired, so that person's
+        // next verdict there is a new one, not the dismissed one read again.
+        if unlisted && v.dismissed {
+            if let Some(id) = &v.external_id {
+                code.db.set_review_external(&v.id, &format!("{id}#{}", v.id), v.url.as_deref())?;
+            }
+            continue;
+        }
+        let gone = unlisted && !v.dismissed;
         if gone && code.db.dismiss_review(&v.id, "roll", &format!("no longer on {}", side.remote.kind.display()))? {
             if let Some(v) = code.db.review(&v.id)? {
                 code.emit(&r.id, "review", serde_json::to_value(&v).unwrap_or_default());

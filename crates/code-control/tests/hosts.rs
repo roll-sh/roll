@@ -955,6 +955,27 @@ async fn reviews_go_both_ways_and_only_writers_approvals_decide() {
     host.reviews.lock().as_mut().unwrap().retain(|d| d.author.as_deref() != Some("cy"));
     assert_eq!(deliver(&a, &repo_id, &secret, "m4", json!({ "change": 5 })).await, 200);
     until("cy's deleted review gone", || async { !deciding("cy", "request_changes").await }).await;
+
+    // A request for changes a person dismissed in roll stays dismissed while the host says the
+    // same; taken back there and made again, it is a new request and blocks again.
+    let dismiss_bos = || async {
+        let all = a.ok("GET", &format!("/v1/code/changes/{c5}/reviews"), None).await;
+        let id = all.as_array().unwrap().iter().find(|r| r["reviewer"]["name"] == "bo" && r["verdict"] == "request_changes" && r["dismissed"] != true).unwrap()["id"].as_str().unwrap().to_string();
+        a.ok("POST", &format!("/v1/code/changes/{c5}/reviews/{id}/dismiss"), Some(json!({ "reason": "talked it through" }))).await;
+    };
+    dismiss_bos().await;
+    assert_eq!(deliver(&a, &repo_id, &secret, "m5", json!({ "change": 5 })).await, 200);
+    assert!(!deciding("bo", "request_changes").await, "a read that says the same undid a person's dismissal");
+    host.reviews.lock().as_mut().unwrap().retain(|d| d.author.as_deref() != Some("bo"));
+    assert_eq!(deliver(&a, &repo_id, &secret, "m6", json!({ "change": 5 })).await, 200);
+    host.reviews.lock().as_mut().unwrap().push(said("bo", code_forge::Verdict::RequestChanges));
+    assert_eq!(deliver(&a, &repo_id, &secret, "m7", json!({ "change": 5 })).await, 200);
+    until("bo's new request for changes blocks", || async { deciding("bo", "request_changes").await }).await;
+    // And when no read fell between the two (the host reads the same before and after), the
+    // event that says bo asked again is what makes it new.
+    dismiss_bos().await;
+    assert_eq!(deliver(&a, &repo_id, &secret, "w3", json!({ "review": { "on": 5, "author": "bo", "verdict": "request_changes", "head": pushed } })).await, 200);
+    until("bo asked again", || async { deciding("bo", "request_changes").await }).await;
 }
 
 /// Reviews from Gitea and Forgejo are shown in roll but don't decide (their list can't yet be read
