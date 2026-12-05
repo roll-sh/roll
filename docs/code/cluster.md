@@ -211,6 +211,15 @@ the node item, above).
   passing on to other nodes; for what's left of the drain timeout, between 5 and 10 s, after
   which open event streams are cut), so a request that reached it is answered rather than cut.
   Set the stop timeout above the drain timeout (at least 15 s) plus 10 s.
+- **Schema changes across a rolling upgrade.** A migration runs once, on the first node of the new
+  release to open the database, while nodes of the previous release still write. Migrations keep
+  the previous release's statements valid until every node is upgraded: a table's key is never
+  changed in place. Example: outside check reports moved from `checks` (key `(change_id, name)`,
+  kept) to `check_reports` (key `(change_id, source, name)`). During the upgrade a node of the
+  previous release still writes its runner results and outside reports to `checks`; nodes of the
+  new release read both tables, preferring `check_reports`. An old node doesn't see outside reports
+  that new nodes wrote to `check_reports`, so a change gated on one can wait until the next node
+  serving it is upgraded.
 
 ## A repo's work, on its owner
 

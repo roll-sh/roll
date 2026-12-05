@@ -112,6 +112,19 @@ CREATE TABLE IF NOT EXISTS checks (
     summary TEXT,
     started_at INTEGER,
     finished_at INTEGER,
+    PRIMARY KEY (change_id, name)
+);
+-- Reports from outside roll's runner (`POST …/checks`, a host's statuses): one row per source, so
+-- one never overwrites or stands for the runner's check of the same name in `checks`.
+CREATE TABLE IF NOT EXISTS check_reports (
+    change_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    source TEXT NOT NULL,
+    url TEXT,
+    summary TEXT,
+    started_at INTEGER,
+    finished_at INTEGER,
     decision TEXT,
     diagnosis TEXT,
     PRIMARY KEY (change_id, source, name)
@@ -611,17 +624,18 @@ impl Db {
             )?;
             Ok(())
         })?;
-        // Databases from before checks were keyed by their source: an external report of a name
-        // roll's runner also checks is its own row, and never overwrites the runner's.
-        sql.migrate("checks_keyed_by_source", |c| {
-            c.execute_batch(
-                "CREATE TABLE checks_by_source (change_id TEXT NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL, source TEXT NOT NULL, \
-                 url TEXT, summary TEXT, started_at INTEGER, finished_at INTEGER, decision TEXT, diagnosis TEXT, PRIMARY KEY (change_id, source, name)); \
-                 INSERT INTO checks_by_source (change_id, name, status, source, url, summary, started_at, finished_at, decision, diagnosis) \
-                 SELECT change_id, name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM checks; \
-                 DROP TABLE checks; \
-                 ALTER TABLE checks_by_source RENAME TO checks;",
+        // Outside reports move to `check_reports`. `checks` keeps its key `(change_id, name)`, so a
+        // node of the previous release still writes it during a rolling upgrade (its outside
+        // reports land in `checks` as they always did; a new node reads both and prefers
+        // `check_reports`; a later release moves what old nodes left there, once none is left).
+        sql.migrate("check_reports_from_checks", |c| {
+            c.execute(
+                "INSERT INTO check_reports (change_id, name, status, source, url, summary, started_at, finished_at, decision, diagnosis) \
+                 SELECT change_id, name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM checks WHERE source <> 'runner' \
+                 ON CONFLICT (change_id, source, name) DO NOTHING",
+                (),
             )?;
+            c.execute("DELETE FROM checks WHERE source <> 'runner'", ())?;
             Ok(())
         })?;
         // Every merge request before `changes.host` was a GitHub pull request.
@@ -879,6 +893,7 @@ impl Db {
     pub fn delete_repo(&self, id: &str) -> Result<()> {
         self.write(|c| {
             c.execute("DELETE FROM checks WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
+            c.execute("DELETE FROM check_reports WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM change_revisions WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM review_requests WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM changes WHERE repo_id = ?", [id])?;
@@ -1007,6 +1022,7 @@ impl Db {
             c.execute("INSERT INTO change_revisions (change_id, revision, base, head, created_at) VALUES (?, ?, ?, ?, ?)", params![id, rev, base, head, t])?;
             // Checks belong to a revision: a new one starts without results.
             c.execute("DELETE FROM checks WHERE change_id = ?", [id])?;
+            c.execute("DELETE FROM check_reports WHERE change_id = ?", [id])?;
             Ok(())
         })
     }
@@ -1180,12 +1196,24 @@ impl Db {
 
     // ── checks ──
 
+    /// The change's checks: roll's runner's (`checks`) and outside reports (`check_reports`), by
+    /// name. An outside report a node of the previous release left in `checks` counts only when
+    /// `check_reports` has none from that source.
     pub fn checks(&self, change_id: &str) -> Result<Vec<Check>> {
-        Ok(self.sql.query(
-            "SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM checks WHERE change_id = ? ORDER BY name",
+        let reports: Vec<Check> = self.sql.query(
+            "SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM check_reports WHERE change_id = ?",
             [change_id],
             check_row,
-        )?)
+        )?;
+        let mut all: Vec<Check> = self
+            .sql
+            .query("SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM checks WHERE change_id = ?", [change_id], check_row)?
+            .into_iter()
+            .filter(|k| k.source == "runner" || !reports.iter().any(|r| r.source == k.source && r.name == k.name))
+            .collect();
+        all.extend(reports);
+        all.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| (a.source != "runner").cmp(&(b.source != "runner"))));
+        Ok(all)
     }
 
     /// Record a check. With `head`, only while the change is still at that head (`None`
@@ -1200,21 +1228,25 @@ impl Db {
             {
                 return Ok(None);
             }
-            // One row per (change, source, name): an outside report never touches the runner's
-            // row. A new result of the same source replaces its decision and drops its diagnosis.
+            // roll's runner's checks are `checks` rows, one per name; an outside report is a
+            // `check_reports` row of its own source, which never touches the runner's. A new result
+            // replaces its row's decision and drops its diagnosis.
             let decision = ch.decision.as_ref().map(|d| serde_json::to_string(d).unwrap_or_default());
+            let (table, key) = if ch.source == "runner" { ("checks", "change_id, name") } else { ("check_reports", "change_id, source, name") };
             c.execute(
-                "INSERT INTO checks (change_id, name, status, source, url, summary, started_at, finished_at, decision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT (change_id, source, name) DO UPDATE SET status = excluded.status, \
-                 url = COALESCE(excluded.url, checks.url), summary = COALESCE(excluded.summary, checks.summary), \
-                 started_at = COALESCE(checks.started_at, excluded.started_at), finished_at = excluded.finished_at, decision = excluded.decision, \
-                 diagnosis = NULL",
+                &format!(
+                    "INSERT INTO {table} (change_id, name, status, source, url, summary, started_at, finished_at, decision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                     ON CONFLICT ({key}) DO UPDATE SET status = excluded.status, source = excluded.source, \
+                     url = COALESCE(excluded.url, {table}.url), summary = COALESCE(excluded.summary, {table}.summary), \
+                     started_at = COALESCE({table}.started_at, excluded.started_at), finished_at = excluded.finished_at, decision = excluded.decision, \
+                     diagnosis = NULL"
+                ),
                 params![change_id, ch.name, ch.status.as_str(), ch.source, ch.url, ch.summary, ch.started_at, ch.finished_at, decision],
             )?;
             let mut p = crate::webhooks::Promises::default();
             if let Some((_, repo)) = &current {
                 let row = c.query_row(
-                    "SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM checks WHERE change_id = ? AND source = ? AND name = ?",
+                    &format!("SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM {table} WHERE change_id = ? AND source = ? AND name = ?"),
                     params![change_id, ch.source, ch.name],
                     check_row,
                 )?;

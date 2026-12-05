@@ -46,7 +46,7 @@ impl Code {
         let (mut lo, mut hi) = (0usize, chain.len());
         while hi - lo > 1 {
             let mid = (lo + hi) / 2;
-            let result: TestResult = self.test_at(r, &settings, &chain[mid - 1], Some(failing), None, crate::queue::Under::main()).await?;
+            let result: TestResult = self.test_at(r, &settings, &chain[mid - 1], Some(failing), None, crate::queue::Under::base_now()).await?;
             // A step that didn't finish, or that roll couldn't run, names no culprit: blaming
             // from it could revert an innocent change.
             if result.incomplete {

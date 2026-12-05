@@ -99,6 +99,9 @@ pub struct Under<'a> {
     /// tree may lack those that are `credited`; any other required check it lacks fails (saying
     /// which change removed it, when one did).
     pub removed: Option<&'a BTreeMap<String, Removal>>,
+    /// Run what's asked afresh, taking no substitute (no skip, reuse or tested tree): a question
+    /// about now (the base answering for a batch's failure).
+    pub probe: bool,
 }
 
 /// A required check a batch's change removed from `roll.toml` ([`Under::removed`]).
@@ -115,7 +118,13 @@ pub struct Removal {
 impl Under<'static> {
     /// A head of the default branch (a batch's base, bisecting a broken main).
     pub fn main() -> Under<'static> {
-        Under { stage: Stage::Main, base: None, trusted: true, removed: None }
+        Under { stage: Stage::Main, base: None, trusted: true, removed: None, probe: false }
+    }
+
+    /// The head a batch is built on, answering now whether a check the batch failed fails there
+    /// too: run afresh, never from an earlier pass or a skip.
+    pub fn base_now() -> Under<'static> {
+        Under { probe: true, ..Under::main() }
     }
 }
 
@@ -899,7 +908,7 @@ impl Code {
             // What was deferred is a change-stage run of the change's own head (its class
             // `change`: a landing never takes a pass from it), shown in the batch while it runs.
             let cs = self.store.resolve_or_404(repo_id, &m.change.head)?;
-            let own = Under { stage: Stage::Change, base: None, trusted: m.change.trusted && !m.change.outside, removed: None };
+            let own = Under { stage: Stage::Change, base: None, trusted: m.change.trusted && !m.change.outside, removed: None, probe: false };
             let res = self.test_at(&r, &settings, &cs, Some(&owed), Some(w), own).await?;
             let failed = res.failed();
             // Only a run answers for the change: an owed check roll couldn't run, that timed out
@@ -928,7 +937,7 @@ impl Code {
         }
         // Checks the default branch requires that this batch removes from roll.toml itself.
         let removed = self.removed_by(&r, head, &members, &paid).await?;
-        let under = Under { stage: Stage::Queue, base: head, trusted: trusted(members.len()), removed: Some(&removed) };
+        let under = Under { stage: Stage::Queue, base: head, trusted: trusted(members.len()), removed: Some(&removed), probe: false };
         let result = self.test_at(&r, &settings, &tip, None, Some(w), under).await?;
         if self.restart_if_dirty(&r, &members, w)? {
             return Ok(true);
@@ -943,8 +952,9 @@ impl Code {
             Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, &settings, head, &members, w, &k).await,
         };
         if regressions.is_empty() {
-            // Green only when nothing was excused and the result is whole.
-            let green = result.failed().is_empty() && !result.incomplete;
+            // Green only when nothing was excused, the result is whole, and every check is known
+            // to pass on this tree.
+            let green = self.green(&r, head.as_ref(), &result)?;
             if self.land_members(&r, head, &members, &batch_id, w, green).await? {
                 self.db.set_batch_size(repo_id, (size * 2).min(max))?;
                 self.trouble_over(&r);
@@ -987,7 +997,7 @@ impl Code {
             };
             if against.is_empty() {
                 lo = mid;
-                lo_green = result.failed().is_empty() && !result.incomplete;
+                lo_green = self.green(&r, head.as_ref(), &result)?;
             } else {
                 hi = mid;
                 failure = result;
@@ -1046,19 +1056,37 @@ impl Code {
         }
         *w.view.lock() = None;
         let retry = self.config.ci_retry;
-        let before = self.ci_trouble(&r.id).into_iter().find(|t| t.scope == "queue");
+        let changes: Vec<u64> = members.iter().map(|m| m.change.number).collect();
+        // The count is this batch's, for this check: trouble with another batch (a change was
+        // dequeued, the batch was halved) or another check starts it again.
+        let before = self.ci_trouble(&r.id).into_iter().find(|t| t.scope == "queue" && t.check == k.name && t.changes == changes);
         let since = before.as_ref().map_or(now(), |t| t.since);
         let mut attempt = before.as_ref().map_or(1, |t| t.attempt + 1);
         if let ([m], Some(base)) = (members, base)
             && attempt > retry.attempts
-            && self.runs_on(r, settings, &base, &k.name).await?
         {
             let why: String = k.summary.as_deref().unwrap_or("").chars().take(1500).collect();
-            let message = format!("roll couldn't run {} on this change, while it runs on {}", k.name, r.default_branch);
-            self.eject_with(r, &m.entry, &m.change, &message, Some(&why).filter(|w| !w.is_empty()).map(|w| w.as_str()), None)?;
-            info!(repo = %r.full_name(), change = m.change.number, check = %k.name, "merge queue ejected a change whose check runs only on the default branch");
-            self.trouble_over(r);
-            return Ok(true);
+            let eject = |message: String| -> anyhow::Result<bool> {
+                self.eject_with(r, &m.entry, &m.change, &message, Some(&why).filter(|w| !w.is_empty()).map(|w| w.as_str()), None)?;
+                info!(repo = %r.full_name(), change = m.change.number, check = %k.name, "merge queue: {message}");
+                self.trouble_over(r);
+                Ok(true)
+            };
+            // A check the default branch doesn't declare can't be compared with it: making a
+            // check this change adds runnable is the change's to do (as `blame` holds for `Spec`).
+            if self.declared_checks(&r.id, &base).await?.is_some_and(|d| !d.contains(&k.name)) {
+                return eject(format!("roll couldn't run {}, a check this change adds; it can't be compared with {}, which doesn't declare it", k.name, r.default_branch));
+            }
+            // Both fresh, in this order: the check runs on the base, and then still can't run on
+            // the change. A partial outage that ended meanwhile ejects nobody.
+            if self.runs_on(r, settings, &base, &k.name, Stage::Main, true).await? {
+                let trusted = m.change.trusted && !m.change.outside;
+                if self.runs_on(r, settings, &m.tip, &k.name, Stage::Queue, trusted).await? {
+                    info!(repo = %r.full_name(), change = m.change.number, check = %k.name, "merge queue: the check runs again; the change goes back in line");
+                    return Ok(true);
+                }
+                return eject(format!("roll couldn't run {} on this change, while it runs on {}", k.name, r.default_branch));
+            }
         }
         let mut why: String = k.summary.as_deref().unwrap_or("").chars().take(300).collect();
         if attempt > retry.attempts && members.len() > 1 {
@@ -1068,7 +1096,6 @@ impl Code {
             why = format!("{why}; trying the batch of {} in halves of {half} to find the change it's about", members.len());
         }
         let state = if attempt <= retry.attempts { "retrying" } else { "stalled" };
-        let changes = members.iter().map(|m| m.change.number).collect();
         let t = crate::ci::Trouble { scope: "queue", state, check: k.name.clone(), attempt: attempt.min(retry.attempts), of: retry.attempts, why, since, changes };
         warn!(repo = %r.full_name(), "{}", t.said());
         self.set_ci_trouble(&r.id, "queue", Some(t));
@@ -1077,13 +1104,13 @@ impl Code {
         Ok(true)
     }
 
-    /// Whether `check` runs on `base` now: run there afresh (an earlier pass, a skip or a
-    /// reuse proves nothing about now), it ran to an end, passing or failing (not roll's failure,
-    /// not one its table makes impossible, not the queue's timeout).
-    async fn runs_on(&self, r: &RepoRow, settings: &Settings, base: &ChangesetId, check: &str) -> anyhow::Result<bool> {
+    /// Whether `check` runs on `cs` now: run there afresh (an earlier pass, a skip or a reuse
+    /// proves nothing about now), it ran to an end, passing or failing (not roll's failure, not
+    /// one its table makes impossible, not the queue's timeout).
+    async fn runs_on(&self, r: &RepoRow, settings: &Settings, cs: &ChangesetId, check: &str, stage: Stage, trusted: bool) -> anyhow::Result<bool> {
         let Some(runner) = self.runner.read().clone() else { return Ok(false) };
         let only: BTreeSet<String> = [check.to_string()].into();
-        let job = Job { repo: r, settings, stage: Stage::Main, cs: *base, trusted: true, change: None, base: None, only: Some(&only), probe: true };
+        let job = Job { repo: r, settings, stage, cs: *cs, trusted, change: None, base: None, only: Some(&only), probe: true };
         let timeout = Duration::from_secs(settings.queue.timeout_s);
         let Ok(checks) = tokio::time::timeout(timeout, self.ci_check(&job, &*runner, &|| true, &|_| {})).await else { return Ok(false) };
         Ok(checks.unwrap_or_default().iter().any(|k| k.name == check && k.ran() && !k.decision.as_ref().is_some_and(|d| d.unrunnable)))
@@ -1273,7 +1300,7 @@ impl Code {
                 absent.push(k);
             }
         }
-        let job = Job { repo: r, settings, stage: under.stage, cs: *cs, trusted: under.trusted, change: None, base: under.base, only: run_only.as_ref(), probe: false };
+        let job = Job { repo: r, settings, stage: under.stage, cs: *cs, trusted: under.trusted, change: None, base: under.base, only: run_only.as_ref(), probe: under.probe };
         let timeout = Duration::from_secs(settings.queue.timeout_s);
         let mut incomplete = false;
         let mut checks = match tokio::time::timeout(timeout, self.ci_check(&job, &*runner, &|| true, &report)).await {
@@ -1339,6 +1366,24 @@ impl Code {
         })
     }
 
+    /// Whether a batch's tip (built on `base`) may be recorded as the default branch's last green
+    /// head: its result is whole, nothing failed, and every check passed on evidence about this
+    /// tree (it ran, or a pass on the same inputs, or the tested-tree rule), or was skipped for
+    /// unchanged paths on a base that is itself the recorded green (a skip only says the tip
+    /// behaves like its base). A check a batch removed is the tip's own table's business. Not
+    /// green, the batch still lands: `last_green` just doesn't move.
+    fn green(&self, r: &RepoRow, base: Option<&ChangesetId>, result: &TestResult) -> Result<bool> {
+        if result.incomplete || !result.failed().is_empty() {
+            return Ok(false);
+        }
+        let path_skip = |k: &Check| k.status == CheckStatus::Skipped && k.decision.as_ref().is_some_and(|d| d.kind == crate::model::DecisionKind::Skipped);
+        if !result.checks.iter().any(path_skip) {
+            return Ok(true);
+        }
+        let last = self.db.repo_queue(&r.id)?.last_green;
+        Ok(base.is_some_and(|b| last.as_deref() == Some(cs_id(b).as_str())))
+    }
+
     /// Checks that fail in `result` but pass on `base` (the head a batch is built on): only
     /// those count against the batch. Only checks the tip failed are asked of the base, each
     /// once per head. A failure on the tip is excused only by the same check having run and
@@ -1350,17 +1395,16 @@ impl Code {
         if failed.is_empty() || result.incomplete {
             return Ok(Judged::Against(failed));
         }
+        // Even a recorded green base is asked: a check can start failing everywhere since (a
+        // mutable image tag moved), and only a run now says so.
         let Some(base) = base else { return Ok(Judged::Against(failed)) };
-        if self.db.repo_queue(&r.id)?.last_green.as_deref() == Some(cs_id(base).as_str()) {
-            return Ok(Judged::Against(failed));
-        }
         let key = (r.id.clone(), *base);
         let mut known: BTreeMap<String, bool> = self.baselines.get(&key).map(|b| (*b).clone()).unwrap_or_default();
         let ask: BTreeSet<String> = failed.iter().filter(|n| !known.contains_key(*n)).cloned().collect();
         if !ask.is_empty() {
             // Never green from here: a run of only the tip's failed checks isn't the base's
             // required checks.
-            let b = self.test_at(r, settings, base, Some(&ask), None, Under::main()).await?;
+            let b = self.test_at(r, settings, base, Some(&ask), None, Under::base_now()).await?;
             if let Some(k) = b.checks.iter().find(|k| k.errored()) {
                 return Ok(Judged::BaseCouldntRun(Box::new(k.clone())));
             }

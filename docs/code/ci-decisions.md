@@ -246,8 +246,9 @@ The rule lives in two functions in `model.rs`:
 | Decision | Reads | Enforced in |
 | --- | --- | --- |
 | A batch fails | every required check not `satisfied` | `TestResult::failed` |
-| A failure is excused by the batch's base | `ran` on the tip and on the base, asked only for checks the tip failed; a base where roll couldn't run the check, or whose run didn't finish, decides nothing and the batch is retried as roll's (never cached) | `Code::regressions` (`Judged::BaseCouldntRun`) |
-| The default branch is recorded green | a whole result, nothing failed and nothing excused | `Code::land_members` (queue), `Service::after_main` (post-merge) |
+| A failure is excused by the batch's base | `ran` on the tip and on the base, asked only for checks the tip failed, and run there afresh (`Under::base_now`: no skip, reuse or tested tree, since a check can start failing everywhere when a mutable image tag moves; a recorded green base is asked too); a base where roll couldn't run the check, or whose run didn't finish, decides nothing and the batch is retried as roll's (never cached) | `Code::regressions` (`Judged::BaseCouldntRun`) |
+| The default branch is recorded green | a whole result, nothing failed and nothing excused, and every check passed on evidence about that tree: it ran, a pass on the same inputs, the tested-tree rule, or (post-merge) a skip since that check's own last pass on the default branch. A queue tip skipped by `paths` is green only when its base is the recorded green (a skip says only "like the base"); otherwise the batch lands and `last_green` stays | `Code::green` and `Code::land_members` (queue), `Service::after_main` (post-merge) |
+| A culprit is bisected from | the recorded green head, each step run afresh (`Under::base_now`) | `Code::find_culprit` |
 | A change may be queued | `satisfied` for what's required (a runner check first, an external one only without it) | `Code::base_blockers`, `Change::check` |
 | A culprit is named, a revert opened | every failing check `ran`; every bisecting step complete | `Service::after_main`, `Code::find_culprit` |
 | A post-merge run with a check roll couldn't do | the checks that `ran` and failed are reported and bisected; the head is never green; the one that couldn't run is retried | `Service::check_main` |
@@ -266,20 +267,26 @@ The rule lives in two functions in `model.rs`:
   in a batch, a change's owed check, a bisecting step or the post-merge run, ejects nobody, lands
   nothing and opens no broken-main item. The batch goes back in line, or the post-merge run waits,
   and roll tries again (`ci_retry`: 5 tries, 5 s apart and doubling; a wake-up doesn't cut a wait
-  short). Past the bound, a batch of more than one change is halved and the count starts again, so
+  short). The count belongs to the batch and the check: another set of changes (one was dequeued,
+  the batch was halved) or another check starts it at 1. Past the bound, a batch of more than one change is halved and the count starts again, so
   a failure the runner took for roll's but that really belongs to one change's tree ends up alone,
   and the changes before it land. A change alone past the bound is compared with the batch's base,
   the default branch's own tree and table: the same check runs there once, afresh (no skip,
   reuse or tested tree: an earlier pass says nothing about now).
-  - If it **runs** on the base (it passes or fails there, as a run), the inability is the change's:
-    the runner can't tell some of a change's own mistakes from roll's (a misspelled registry host
-    fails DNS like an outage). Its check fails as "roll couldn't run <check> on this change, while
-    it runs on <branch>", the change is ejected with the runner's words, and the queue goes on.
+  - If it **runs** on the base (it passes or fails there, as a run), the change's check runs once
+    more, afresh too. Still unable to run there, the inability is the change's: the runner can't
+    tell some of a change's own mistakes from roll's (a misspelled registry host fails DNS like an
+    outage). Its check fails as "roll couldn't run <check> on this change, while it runs on
+    <branch>", the change is ejected with the runner's words, and the queue goes on. Running now,
+    the outage ended meanwhile: the change goes back in line and nobody is ejected.
+  - If the default branch doesn't declare the check (the change adds it), it can't be compared:
+    making it runnable is the change's to do (as `ci::blame` holds for `Spec`), and the change is
+    ejected saying "roll couldn't run <check>, a check this change adds".
   - If it can't run on the base either, it's roll's (or the default branch's own table): the queue
-    is `stalled`, ejects nothing, and probes every 2 minutes until a run works. A check the
-    default branch doesn't declare can't be compared, so a new check stalls too, naming its change. The trouble ends only when a batch ends: it lands, a change is
-  ejected, or nothing waits any more (the worker going idle, or the repo moving to another node,
-  clears it too). Meanwhile:
+    is `stalled`, ejects nothing, and probes every 2 minutes until a run works.
+
+  The trouble ends only when a batch ends: it lands, a change is ejected, or nothing waits any
+  more (the worker going idle, or the repo moving to another node, clears it too). Meanwhile:
   - the queue's state says `retrying` or `stalled`, with `trouble` (the check, the attempt, why, and
     the changes in the batch) in the API and the `queue` event;
   - each waiting change carries a `ci` blocker, which keeps nothing out of line;
@@ -292,6 +299,19 @@ The rule lives in two functions in `model.rs`:
   environment was removed), every batch stalls on it. The way out is a change that repairs the
   table: a check that passes on the tip needs no base, so the repair lands through the queue once
   it's at the front (put it in the `urgent` lane), or an admin bypass lands it (audited).
+
+  Every state the queue can wait in, what it shows and the way out:
+
+  | State | Shows | The way out |
+  | --- | --- | --- |
+  | `held` | a `settings` blocker on each waiting change: why the default branch's `roll.toml` can't be used | a head with a usable `roll.toml`: an admin bypass lands the fix (audited); the queue resumes on the landing |
+  | `retrying` | `trouble`: the check, attempt n of N, why, the batch's changes; a `ci` blocker | none needed: it retries, halves the batch, compares a lone change with the base |
+  | `stalled` | the same, past the bound, for one change whose check can't run on the base either | roll's side ending (it probes every 2 minutes and lands once a run works); or, when it's the default branch's own table, a repair through the `urgent` lane or an admin bypass; or dequeuing the change |
+  | `paused` | `paused: true` | a writer resumes the queue (`POST …/queue/resume`) |
+
+  A post-merge run roll couldn't do is `trouble` with scope `main` in `GET …/ci` (`retrying`, then
+  `stalled`): it holds nothing, opens no broken-main item, and ends when a run works or a newer
+  head lands.
 
   A check that can't run because of what its own `roll.toml` asks for (an image that doesn't
   exist, a registry that refuses it, a secrets environment it may not have) is the tree's failure
@@ -337,6 +357,20 @@ This is sound because every file a pattern can match lies under that pattern's f
 directory's tree id changes whenever anything under it changes. If the ids match, the files the
 check reads match. Finding the ids takes a few tree reads per pattern, which the store caches. roll
 never reads the whole tree or scans history.
+
+The identity is the check's table as written, not what it resolves to: a mutable image tag
+(`rust:1`, `node:22`) that moves to a new image, or a secret value that changes in roll secrets,
+doesn't change it. Such a pass stands until `reuse_hours` (24 by default) runs out. Pin images by
+digest (`image = "rust@sha256:…"`) when that matters, or set `reuse = false` on the check. Where a
+landing is decided against the default branch, the base is always run afresh (see "What counts as
+a result"), so a moved tag never excuses or blames anyone there.
+
+The root tree id comes from the head's derived git tree. A decision derives it only one step past
+its parents (the work of the paths the head changes), and stores it as any derivation is stored,
+next to the changeset itself; neither is removed later, a speculative batch tip's included, as for
+every changeset the queue builds. A head whose parents were never derived (history landed but never
+read over git) isn't walked back: it gets no identity, so nothing is reused or kept for it and its
+checks run.
 
 What the identity doesn't cover is the `paths` contract itself. A check that reads files outside
 its `paths`, the network, or a moving image tag (`rust:1`) can pass on inputs that later fail.

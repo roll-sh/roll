@@ -359,7 +359,10 @@ impl Code {
         if !matches!(e.file_mode(), Some(code_store::Mode::Regular | code_store::Mode::Executable)) {
             return Ok(RollTomlAt::Unreadable(format!("{FILE} must be a file (not a symlink or a directory)")));
         }
-        if self.store.blob_size(repo, &e.oid)?.is_none_or(|n| n > ROLL_TOML_BYTES) {
+        // A blob the tree names but the store has no row for is the store's failure (roll's,
+        // retried, never kept), not the tree's.
+        let size = self.store.blob_size(repo, &e.oid)?.ok_or_else(|| anyhow::anyhow!("{FILE}'s blob {} has no row in the store", e.oid.hex()))?;
+        if size > ROLL_TOML_BYTES {
             return Ok(RollTomlAt::Unreadable(format!("{FILE} is larger than {} KiB", ROLL_TOML_BYTES >> 10)));
         }
         Ok(match self.store.read_file(repo, cs, FILE).await? {
@@ -700,7 +703,8 @@ impl Code {
     }
 
     fn ci_keep_pass(&self, job: &Job<'_>, name: &str, key: &str) {
-        let Ok((_, tree)) = self.store.derive_git(&job.repo.id, &job.cs) else { return };
+        // The tree id the decision derived (`ci_context`); none, nothing is kept.
+        let Ok(Some((_, tree))) = self.store.git_of(&job.repo.id, &job.cs) else { return };
         let landing = job.stage != Stage::Change;
         let pass = store::Pass { tree: tree.hex(), changeset: cs_id(&job.cs), stage: job.stage.as_str().into(), at: now(), landing };
         if let Err(e) = self.db.put_ci_pass(&job.repo.id, name, key, &pass) {
@@ -769,12 +773,29 @@ impl Code {
 
     fn ci_context(&self, job: &Job<'_>, specs: BTreeMap<String, String>) -> Ctx {
         let repo = &job.repo.id;
-        let tree = match self.store.derive_git(repo, &job.cs) {
-            Ok((_, t)) => Some(t.hex()),
-            Err(e) => {
-                warn!(repo = %repo, error = %format!("{e:#}"), "deriving a head's tree for CI decisions: its checks run");
-                None
+        // The head's git tree id: derived here only one step past its parents (O(the paths it
+        // changes), stored like any derivation, as the changeset itself is). A head whose
+        // parents aren't derived yet (history landed but never read over git) isn't walked
+        // back: it gets no identity, so nothing is reused or kept for it, and its checks run.
+        let derivable = || -> anyhow::Result<bool> {
+            let Some(m) = self.store.meta(repo, &job.cs)? else { return Ok(false) };
+            for p in &m.cs.parents {
+                if self.store.git_of(repo, p)?.is_none() {
+                    return Ok(false);
+                }
             }
+            Ok(true)
+        };
+        let tree = match self.store.git_of(repo, &job.cs) {
+            Ok(Some((_, t))) => Some(t.hex()),
+            Ok(None) if derivable().unwrap_or(false) => match self.store.derive_git(repo, &job.cs) {
+                Ok((_, t)) => Some(t.hex()),
+                Err(e) => {
+                    warn!(repo = %repo, error = %format!("{e:#}"), "deriving a head's tree for CI decisions: its checks run");
+                    None
+                }
+            },
+            _ => None,
         };
         let (touched, since, base) = match job.stage {
             // No merge base within reach: the changed set would be a guess (the newest commits'
