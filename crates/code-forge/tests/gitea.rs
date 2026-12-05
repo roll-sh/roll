@@ -370,6 +370,20 @@ async fn reviews_are_the_hosts_reviews() {
     assert_eq!(reviews.len(), 4);
 }
 
+/// A pull request with more reviews than roll reads (anyone who can read the repository can add
+/// them) is an error, never a partial read: taking roll's approval back fails rather than passing
+/// over it, and the verdicts read are unknown.
+#[tokio::test]
+async fn a_review_read_past_the_cap_is_an_error() {
+    let m = mock().await;
+    m.on_with("GET /api/v1/repos/acme/app/pulls/4/reviews", 200, vec![("x-total-count", "5000".into())], b"[]".to_vec());
+    m.on("GET /api/v1/user", 200, json!({"id": 3, "login": "roll-bot"}));
+    let c = client(&m);
+    assert!(matches!(c.reviews(&repo(), 4).await, Err(ForgeError::Invalid(_))));
+    assert!(matches!(c.set_verdict(&repo(), 4, "abc123", Verdict::Comment, &B::new()).await, Err(ForgeError::Invalid(_))));
+    assert_eq!(m.seen().iter().filter(|s| s.path.ends_with("/reviews")).count(), 2, "one page each, then the count said no");
+}
+
 #[tokio::test]
 async fn comments_issue_states_and_pull_requests_are_written_through_the_api() {
     let m = mock().await;

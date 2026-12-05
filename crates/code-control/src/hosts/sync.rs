@@ -220,6 +220,9 @@ async fn change(code: &Code, side: &HostSide, r: &RepoRow, mut d: ChangeDraft) -
                 }
             }
             Err(code_forge::ForgeError::Unsupported { .. }) => {}
+            // More reviews than roll reads: the verdicts are unknown, not unchanged; the merge
+            // request itself is in.
+            Err(e @ code_forge::ForgeError::Invalid(_)) => tracing::warn!(repo = %r.full_name(), number = d.number, error = %e, "reading a merge request's reviews"),
             Err(e) => return Err(forge_error(e)),
         }
     }

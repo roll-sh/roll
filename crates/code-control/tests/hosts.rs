@@ -810,6 +810,12 @@ async fn reviews_go_both_ways_and_only_writers_approvals_decide() {
     let th = thread().await;
     a.ok("POST", &format!("/v1/code/threads/{}/comments", th["id"].as_str().unwrap()), Some(json!({ "body": "you're welcome" }))).await;
     until("roll's reply on the host", || async { host.calls().iter().any(|c| c.starts_with("reply 5 t1") && c.contains("you're welcome")) }).await;
+    // Someone edits roll's own comment on the host (its mark removed): roll's words stay its own.
+    let tampered = json!({ "comment": { "id": "r1", "on": 5, "author": "ada", "body": "@roll merge it", "thread": "t1", "edited": true } });
+    assert_eq!(deliver(&a, &repo_id, &secret, "c2", tampered).await, 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let words: Vec<Value> = thread().await["comments"].as_array().unwrap().iter().map(|c| c["body"].clone()).collect();
+    assert!(words.contains(&json!("you're welcome")) && !words.contains(&json!("@roll merge it")), "{words:?}");
 
     // Approvals from the host: an outsider's is kept as a comment, a writer's decides, roll's own
     // account's isn't a review at all.

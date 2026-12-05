@@ -197,8 +197,10 @@ pub(crate) async fn comment(code: &Code, side: &HostSide, r: &RepoRow, cm: &Comm
 }
 
 /// A comment edited on the host: the text roll keeps of it, when it's in a thread here.
+/// Never one roll posted, whoever edited it there (an admin who removes roll's mark doesn't change
+/// what roll said).
 pub(crate) fn edited(code: &Code, side: &HostSide, r: &RepoRow, cm: &CommentDraft) -> Result<()> {
-    if let Some(x) = code.db.comment_by_external(&r.id, side.remote.kind.as_str(), &cm.id)? {
+    if let Some(x) = code.db.comment_by_external(&r.id, side.remote.kind.as_str(), &cm.id)?.filter(|x| x.source != "roll") {
         code.db.edit_comment(&x.id, &cm.body)?;
         emit_thread(code, r, &x.thread)?;
     }

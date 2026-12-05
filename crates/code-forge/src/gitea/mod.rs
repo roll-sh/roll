@@ -107,23 +107,48 @@ impl Client {
         Ok(self.url(&segments, query))
     }
 
-    /// Every review of pull request `number`, oldest first, page by page (the host serves 50 a
-    /// page whatever is asked), up to [`MAX_REVIEW_PAGES`].
+    /// Every review of pull request `number`, oldest first. The host serves 50 a page, oldest
+    /// first, and says how many there are (`X-Total-Count`): the newest pages are read first. More
+    /// than [`MAX_REVIEW_PAGES`] pages (anyone who can read the repository can add reviews) is an
+    /// error, never a partial read: a verdict roll can't see whole is unknown, not "unchanged".
     async fn all_reviews(&self, repo: &RepoPath, number: u64) -> Result<Vec<api::Review>> {
         let n = number.to_string();
-        let mut all = Vec::new();
-        let mut page = 1;
-        loop {
-            let answer = self.send(Method::GET, self.repo_url(repo, &["pulls", &n, "reviews"], &page_query(page, 50))?, None).await?;
-            let got: Vec<api::Review> = answer.json()?;
-            let count = got.len();
-            all.extend(got.into_iter().take(50));
-            if count == 0 || page >= MAX_REVIEW_PAGES || !self.has_next(&answer.headers, count, 50) {
-                break;
+        let too_many = || ForgeError::Invalid(format!("pull request {number} has more reviews than roll reads ({} pages of 50)", MAX_REVIEW_PAGES));
+        let first = self.send(Method::GET, self.repo_url(repo, &["pulls", &n, "reviews"], &page_query(1, 50))?, None).await?;
+        let total = first.headers.get("x-total-count").and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
+        let mut pages: Vec<Vec<api::Review>> = vec![first.json::<Vec<api::Review>>()?.into_iter().take(50).collect()];
+        match total {
+            Some(t) => {
+                let count = t.div_ceil(50).max(1);
+                if count > MAX_REVIEW_PAGES as u64 {
+                    return Err(too_many());
+                }
+                // Newest first: the last page, then back to the second.
+                let mut rest = Vec::new();
+                for page in (2..=count as u32).rev() {
+                    let answer = self.send(Method::GET, self.repo_url(repo, &["pulls", &n, "reviews"], &page_query(page, 50))?, None).await?;
+                    rest.push(answer.json::<Vec<api::Review>>()?.into_iter().take(50).collect::<Vec<_>>());
+                }
+                pages.extend(rest.into_iter().rev());
             }
-            page += 1;
+            None => {
+                let mut page = 1;
+                let mut headers = first.headers.clone();
+                let mut got = pages[0].len();
+                while self.has_next(&headers, got, 50) && got > 0 {
+                    if page >= MAX_REVIEW_PAGES {
+                        return Err(too_many());
+                    }
+                    page += 1;
+                    let answer = self.send(Method::GET, self.repo_url(repo, &["pulls", &n, "reviews"], &page_query(page, 50))?, None).await?;
+                    let items: Vec<api::Review> = answer.json()?;
+                    got = items.len();
+                    headers = answer.headers.clone();
+                    pages.push(items.into_iter().take(50).collect());
+                }
+            }
         }
-        Ok(all)
+        Ok(pages.into_iter().flatten().collect())
     }
 
     /// A review that only comments, holding one comment on `line` of `path`: its id.
