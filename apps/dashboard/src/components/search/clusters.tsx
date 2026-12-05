@@ -164,7 +164,9 @@ function UsageAcross() {
           {total.request_cpu_seconds.toFixed(1)} CPU-s
         </span>
       </div>
-      <table className="w-full text-[13px]">
+      {/* Six columns: on a phone the table scrolls sideways (the fade says there's more). */}
+      <div className="scroll-fade-x overflow-x-auto">
+      <table className="w-full min-w-[560px] text-[13px]">
         <thead className="text-left text-[11px] text-subtle">
           <tr>
             <th className="px-5 py-2 font-normal">Cluster</th>
@@ -200,6 +202,7 @@ function UsageAcross() {
           ))}
         </tbody>
       </table>
+      </div>
     </section>
   );
 }
