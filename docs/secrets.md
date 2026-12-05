@@ -120,6 +120,34 @@ behave alike in these places:
   `Authorization`: fetch and Go's and Python's clients drop it there, .NET's on every redirect, and
   Java's and Ruby's follow none. No client cuts an answer short: the Go, Python, Java, .NET and
   Ruby clients fail on one over 16 MiB.
+- **Plain http:// stays on this machine.** An API that's `http://` to anything but loopback
+  (`localhost`, `127.0.0.0/8`, `::1`) is refused (400 `config`), since the token would cross the
+  network in the clear, unless the caller opts in: `insecureHttp`, `insecure_http`,
+  `InsecureHTTP`, `insecureHttp(true)`, `InsecureHttp`, or `ROLL_INSECURE_HTTP=1` in the
+  environment (`roll`'s `--insecure-http`, the same variable). The CSI provider's `-allow-http`
+  sets it; sandboxes get it with a plain-http API the operator configured.
+
+  **Upgrading:** anything pointed at a plain `http://` roll API on another machine (an in-cluster
+  `http://rolld.roll.svc:7070`, a LAN address) stops at its first request until it opts in. Per
+  component:
+
+  | Component | Opt-in |
+  | --- | --- |
+  | `roll` (the CLI, `roll run`, `roll agent up`) | `--insecure-http`, or `ROLL_INSECURE_HTTP=1` |
+  | TypeScript (`@roll/secrets`) | `insecureHttp: true`, or `ROLL_INSECURE_HTTP=1` |
+  | Go (`sdk/go/secrets`) | `Client.InsecureHTTP`, or `ROLL_INSECURE_HTTP=1` |
+  | Python (`roll_secrets`) | `insecure_http=True` (`Client`, `login_with_identity`), or `ROLL_INSECURE_HTTP=1` |
+  | Java | `Builder.insecureHttp(true)`, or `ROLL_INSECURE_HTTP=1` |
+  | .NET | `RollSecretsOptions.InsecureHttp`, or `ROLL_INSECURE_HTTP=1` |
+  | Ruby | `insecure_http: true`, or `ROLL_INSECURE_HTTP=1` |
+  | Kubernetes operator | the chart's `roll.insecureHttp=true`, or `ROLL_INSECURE_HTTP=1` in `deploy/operator.yaml` |
+  | Secrets Store CSI provider | `-allow-http` (as before), which sets it |
+  | AWS Lambda extension | `ROLL_INSECURE_HTTP=1` on the function |
+  | Terraform provider | `insecure_http = true`, or `ROLL_INSECURE_HTTP=1` |
+  | Ansible (`roll.secrets`) | `insecure_http: true` on the lookup or the module, or `ROLL_INSECURE_HTTP=1` |
+  | Sandboxes (roll code) | set by roll when the operator's API URL is `http://` |
+
+  `https://` and loopback (`localhost`, `127.0.0.0/8`, `::1`) need nothing.
 - **No answer is the client's own error, and a read is tried again.** A network failure or a
   timeout is the client's error type (`SecretsError`, `*secrets.Error`, `RollSecretsException`)
   with status 0 and the code `io` or `timeout`, the transport's error as its cause, named by its
@@ -4382,7 +4410,9 @@ roll completions bash|zsh|fish|powershell
     production values to the code it ships): `roll run` asks the environment's answer, which says
     whether it's `protected` (or `trusted` to read a protected base), and refuses, naming `-e`,
     `ROLL_ENV` and `roll secrets setup -e` instead. The check is made on every use, so a later
-    `envs protect` applies at once, and an outage refuses rather than guesses.
+    `envs protect` applies at once, and an outage refuses rather than guesses. `roll run --watch`
+    makes it again before each re-read: an environment that became protected while it ran stops
+    the command (a check that fails keeps it running on what it had, as a failed read does).
   - Precedence, per value: flags, then the variables, then the person's own setup, then the
     approved table, then `development` and `/`. The table speaks for the project it names: given
     another project, none of it applies.
@@ -6310,7 +6340,10 @@ request` alone lists them, `roll secrets request --cancel ID` cancels one.
   the MCP guard and leak scanning: one written where others read it is refused, and one found in a
   landing or reported by GitHub's secret scanning cancels its request at once (audited as
   `value_request.cancel` by `leak`).
-- **The page** (`<dashboard>/request/<token>`) shows only the note and the key names: never the project, the environment or who asked. Whoever has the link
+- **The page** (`<dashboard>/request/<token>`) shows the note, the key names, and who asked and for which project as roll
+  knows them now (`asked_by`: a person's handle, a token's person's, or "the operator"; `project`: its name), so a note
+  can't pass itself off as someone else's on roll's domain (1Password's item sharing names its sender). Never the
+  environment. Whoever has the link
   pastes the values and sends them; the page shows nothing back.
 - **Sealed from their browser.** Each request has its own X25519 key pair, made by roll. The page
   seals each value to its public key (`roll-seal-v1`, as backups and endpoint keys are, with
@@ -6338,7 +6371,7 @@ request` alone lists them, `roll secrets request --cancel ID` cancels one.
   the answerer's address) and cancelled (`value_request.cancel`); the change or change request is
   audited as any other. The environment's notify URL hears that it landed (key names and the
   change, never a value); a change request's own notice goes to its approvers.
-- **The public routes** are `GET /v1/secrets/value-requests/{token}` (`{id, note, keys,
+- **The public routes** are `GET /v1/secrets/value-requests/{token}` (`{id, note, keys, asked_by, project,
   expires_at, public_key}`) and `POST /v1/secrets/value-requests/{token}/answer` (`{values: {KEY:
   box}}`, 204). An unknown token, a request's id, or text whose checksum fails is the same 404
   naming nothing; one answered as often as allowed, expired or cancelled is a 410 `gone`.
@@ -8439,7 +8472,7 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/value-requests?path=` | `NewValueRequest` | 201 `ValueRequest` with its `token` (`rlq_…`, only here) and `link` (`write` on the folder) |
 | `GET /value-requests` | | `ValueRequest[]` newest first (never a key or a token) |
 | `DELETE /value-requests/{id}` | | 204 (whoever asked, or an admin of the folder) |
-| `GET /v1/secrets/value-requests/{token}` (public) | | `{id, note, keys, expires_at, public_key}`; 404 for anything but a live token; 410 `gone` once answered, expired or cancelled, or once whoever asked can't write there (which closes it) |
+| `GET /v1/secrets/value-requests/{token}` (public) | | `{id, note, keys, expires_at, public_key, asked_by, project}` (who asked and the project, as roll knows them now); 404 for anything but a live token; 410 `gone` once answered, expired or cancelled, or once whoever asked can't write there (which closes it) |
 | `POST /v1/secrets/value-requests/{token}/answer` (public) | `{values: Record<string, Sealed>}` | 204; 410 `gone`; 429 past 5 a minute per request or 10 per address |
 | `GET /audit/verify?since=` | | `AuditVerification`: the chain walked from its start (or the last digest before `since`) and the first break; `legacy` (digests the issuer key signed before the digest key) and `pulled` (digests on pulled keys, and the good digest covering each) when there are any |
 | `GET /notifications` | | `Notification[]`: the caller's own; an admin of the project, every one in it ("Being told") |
@@ -8623,7 +8656,17 @@ type NewDecoy = { key: string; kind: "rlt"; path?: string } | { key: string; kin
 type SetSecret = { value?: string; comment?: string; tags?: string[]; type?: "shared" | "personal"; link?: Link | null; message?: string; expires_at?: number | null; if_version?: number; confirm?: string /* as Batch's */ };
 type Op =
   | { op: "set"; key: string; value?: string; comment?: string; tags?: string[]; type?: "shared" | "personal"; link?: Link | null; if_version?: number }
-  | { op: "delete"; key: string; type?: "shared" | "personal"; if_version?: number };
+  | { op: "delete"; key: string; type?: "shared" | "personal"; if_version?: number }
+  | { op: "move"; key: string; to: string; path?: string; if_version?: number; replace?: boolean };
+// move: a shared key to the folder `to` of the same environment, on the server (path: where it is, default the batch's;
+// if_version: checked there). The row goes as it is: its value (never leaving the server, a sensitive key's too), comment,
+// tags, link, expiry, host bindings, and its history (its versions are read at the new folder); its version goes on by one.
+// The caller needs write and delete where it is and write where it goes (delete there too with replace: a key already at
+// `to` is deleted in the same change, else 409 exists). Refused: a key with personal overrides where it is (409
+// personal_overrides: they're their owners'), a decoy (409 decoy), a value referencing what the caller may not reveal
+// (403, as a set). A protected environment or a folder policy covering either folder makes it a change request, as any
+// write. One change; Item.what is "moved from <path>" (and "replaced"). Between environments: not offered (a key moving
+// there would cross a protection or a permission the batch can't see whole).
 type Batch = { path?: string; message?: string; ops: Op[]; if_seq?: number; confirm?: string /* public certificate ids a 409 confirm_required named, comma separated */ };
 type Written = { change: Change | null; secret: Secret | null; warnings: string[] };
 type Applied = { change: Change | null; items: Item[]; warnings: string[]; request?: Request }; // change: null when nothing changed; request: opened instead (promote into a protected environment)

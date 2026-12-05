@@ -130,7 +130,9 @@ export type SetSecret = { value?: string; comment?: string; tags?: string[]; typ
 /** `path`: another folder for this one operation (default: the batch's). */
 export type Op =
   | { op: "set"; key: string; value?: string; comment?: string; tags?: string[]; type?: SecretType; link?: Link | null; path?: string; expires_at?: number | null; if_version?: number }
-  | { op: "delete"; key: string; type?: SecretType; path?: string; if_version?: number };
+  | { op: "delete"; key: string; type?: SecretType; path?: string; if_version?: number }
+  /** A shared key moved to the folder `to` on the server (value, history, version and all; a sensitive one too). `path`: where it is; `replace`: a key already at `to` goes. */
+  | { op: "move"; key: string; to: string; path?: string; if_version?: number; replace?: boolean };
 /** `confirm`: the public certificate ids a 409 `confirm_required` named, to share one's private key between a protected environment and one that isn't anyway. */
 export type Batch = { path?: string; message?: string; ops: Op[]; if_seq?: number; confirm?: string };
 export type ChangeKind = "write" | "rollback" | "promote" | "rotate" | "request" | "rename";

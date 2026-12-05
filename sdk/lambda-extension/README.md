@@ -102,6 +102,7 @@ Everything that runs as the role can log in as the identity, so give each functi
 | Variable | Default | |
 | --- | --- | --- |
 | `ROLL_API_URL` | (required) | rolld's API, e.g. `https://api.roll.example` |
+| `ROLL_INSECURE_HTTP` | | `1` allows a plain `http://` `ROLL_API_URL` that isn't loopback (the Go client refuses one otherwise: the token would cross the network in the clear). roll's API is normally `https://`, so this is rarely needed |
 | `ROLL_IDENTITY` | | the workload identity to log in as (see above) |
 | `ROLL_TOKEN` | | a roll token instead |
 | `ROLL_OIDC_AUDIENCE` | `ROLL_API_URL` | the audience STS signs the token for (the identity's `audience`) |

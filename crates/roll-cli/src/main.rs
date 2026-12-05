@@ -55,6 +55,10 @@ struct Cli {
     /// login`'s (the last one, with several), else to a local rolld. roll has no hosted default yet.
     #[arg(long, env = "ROLL_API_URL", default_value = "http://127.0.0.1:7070", global = true)]
     api: String,
+    /// Talk to a plain `http://` API on another machine, credentials in the clear (a network you
+    /// trust, local development). Without it, only `https://` or loopback.
+    #[arg(long, env = "ROLL_INSECURE_HTTP", global = true)]
+    insecure_http: bool,
     /// roll tasks API (default: `<api>/v1/tasks`, served by rolld).
     #[arg(long, env = "ROLL_TASKS_URL", global = true)]
     tasks_url: Option<String>,
@@ -787,6 +791,9 @@ async fn main() -> anyhow::Result<()> {
         _ => login::chosen()?.unwrap_or(cli.api),
     };
     let base = base.trim_end_matches('/').to_string();
+    if plain_http_elsewhere(&base) && !cli.insecure_http && !matches!(cli.cmd, Cmd::Completions { .. }) {
+        bail!("{base} is plain http:// to another machine: roll's token would cross the network in the clear. Use https://, or --insecure-http (ROLL_INSECURE_HTTP=1) on a network you trust");
+    }
     let http = reqwest::Client::new();
     // `roll login`'s, last: any credential set for this run wins over it (a workload's identity, a
     // streams key too).
@@ -1057,9 +1064,30 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether `base` is plain `http://` to anything but this machine (loopback): a token sent there
+/// crosses the network in the clear.
+fn plain_http_elsewhere(base: &str) -> bool {
+    let Some(rest) = base.get(..7).filter(|s| s.eq_ignore_ascii_case("http://")).map(|_| &base[7..]) else { return false };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host.rsplit_once(':').map_or(host, |(h, _)| h),
+    };
+    !(host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_http_is_refused_unless_it_stays_on_this_machine() {
+        assert!(plain_http_elsewhere("http://api.roll.example:7070"));
+        assert!(plain_http_elsewhere("HTTP://10.0.0.5"));
+        assert!(!plain_http_elsewhere("http://127.0.0.1:7070") && !plain_http_elsewhere("http://localhost/x") && !plain_http_elsewhere("http://[::1]:7070"));
+        assert!(!plain_http_elsewhere("https://api.roll.example"));
+    }
 
     /// Every `roll code` command (and subcommand) has a row with tests in
     /// docs/code/test-coverage.md, like the routes and MCP tools do (code-control's
