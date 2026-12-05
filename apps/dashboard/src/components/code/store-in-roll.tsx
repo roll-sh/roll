@@ -145,7 +145,7 @@ function Stored({ stored, onClose }: { stored: UnstoredStored; onClose: () => vo
         Replace the value at {stored.file}:{stored.line} with
       </p>
       <div className="mt-1 flex items-center gap-2 rounded-md border border-line-2 bg-panel-2 py-1.5 pr-1.5 pl-2.5">
-        <code aria-label="Replacement" className="min-w-0 flex-1 truncate font-mono text-[12px] text-fg">
+        <code title={stored.replacement} aria-label="Replacement" className="min-w-0 flex-1 truncate font-mono text-[12px] text-fg">
           {stored.replacement}
         </code>
         <button

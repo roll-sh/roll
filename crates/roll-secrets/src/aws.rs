@@ -121,6 +121,46 @@ pub(crate) fn role_account(arn: &str) -> Option<&str> {
     arn.split(':').nth(4).filter(|a| a.len() == 12 && a.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// What roll still has to revoke as registration `id` of link kind `kind`: the keys linked to it
+/// (each holds the credential it issued last), else how many retired credentials wait out their
+/// grace period. `None` when nothing does.
+pub(crate) fn issued_through(c: &code_sql::Conn<'_>, project: &str, kind: &str, id: &str) -> Result<Option<String>> {
+    let (kind_like, ref_like) = (format!("%\"kind\":\"{kind}\"%"), format!("%\"ref\":\"{id}\"%"));
+    let linked: Vec<String> = c.query("SELECT key FROM secrets WHERE project_id = ? AND link LIKE ? AND link LIKE ? ORDER BY key LIMIT 5", params![project, kind_like, ref_like], |r| r.get(0))?;
+    if !linked.is_empty() {
+        return Ok(Some(format!("linked to {}", linked.join(", "))));
+    }
+    let waiting: i64 = c.query_row("SELECT COUNT(*) FROM leases WHERE project_id = ? AND revoked_at IS NULL AND link LIKE ? AND link LIKE ?", params![project, kind_like, ref_like], |r| r.get(0))?;
+    Ok((waiting > 0).then(|| format!("{waiting} retired credential(s) still to revoke after their grace period")))
+}
+
+/// What roll issued through role `id` and revokes through it: an IAM user's access keys, a Cognito
+/// client's secrets. Named for a 409.
+fn issued_through_role(c: &code_sql::Conn<'_>, project: &str, id: &str) -> Result<Option<String>> {
+    let users: Vec<(String, String)> = c.query("SELECT id, name FROM aws_users WHERE project_id = ? AND role_id = ? ORDER BY name", [project, id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    for (user, name) in users {
+        if let Some(why) = issued_through(c, project, crate::iam::KIND, &user)? {
+            return Ok(Some(format!("IAM user {name}'s keys ({why})")));
+        }
+    }
+    let cognito: Vec<(String, String)> = c.query("SELECT id, name FROM saas_rotators WHERE project_id = ? AND vendor = 'cognito' AND target LIKE ? ORDER BY name", params![project, format!("%\"aws_role\":\"{id}\"%")], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    for (rotator, name) in cognito {
+        if let Some(why) = issued_through(c, project, crate::saas::KIND, &rotator)? {
+            return Ok(Some(format!("Cognito rotator {name}'s client secrets ({why})")));
+        }
+    }
+    Ok(None)
+}
+
+/// 409 for a role moving to another account while `why` still depends on the one it's in.
+fn moved_away(old: &AwsRole, to: &str, why: &str) -> Error {
+    let account = |arn: &str| role_account(arn).unwrap_or("?").to_string();
+    Error::Conflict(
+        "in_use",
+        format!("{} is in AWS account {} and roll revokes {why} through it there: it can't move to account {} until they're unlinked and revoked (or register the new account's role as another role)", old.name, account(&old.role_arn), account(to)),
+    )
+}
+
 /// SigV4 for a `POST /` to an AWS service's JSON or query API: the `Authorization` header and
 /// `X-Amz-Date`, signing content-type, host, the date and every header in `extra` (lowercase names,
 /// such as `x-amz-target` and a session's `x-amz-security-token`).
@@ -335,7 +375,16 @@ impl Secrets {
         {
             return Err(Error::Conflict("in_use", format!("{u} rotates its keys through {}: IAM users need a role that trusts roll by ExternalId", old.name)));
         }
-        if role_arn != old.role_arn || trust != old.trust {
+        // What roll issued through the role is revoked through it: in another account the keys
+        // wouldn't be found, so they'd count as deleted while they stay live.
+        let moves_account = role_account(&role_arn) != role_account(&old.role_arn);
+        if moves_account && let Some(why) = self.db.read(|c| issued_through_role(c, project, id))? {
+            return Err(moved_away(&old, &role_arn, &why));
+        }
+        // A new ARN or trust is the role registered again: it acts at its new maker's rights.
+        let remade = role_arn != old.role_arn || trust != old.trust;
+        let replacer = remade.then(|| self.replacer(caller)).transpose()?;
+        if remade {
             self.verify_role(project, &role_arn, &trust)?;
         }
         let now = self.db.now_ms()?;
@@ -343,20 +392,28 @@ impl Secrets {
             if c.query_row("SELECT 1 FROM aws_roles WHERE project_id = ? AND name = ? AND id <> ?", [project, &name, id], |_| Ok(())).optional()?.is_some() {
                 return Err(Error::Conflict("exists", format!("an AWS role named {name} exists")));
             }
-            // Again in the write: a user added meanwhile.
+            // Again in the write: a user added, or a key issued, meanwhile.
             if trust != "external_id"
                 && let Some(u) = user(c)?
             {
                 return Err(Error::Conflict("in_use", format!("{u} rotates its keys through {}: IAM users need a role that trusts roll by ExternalId", old.name)));
             }
+            if moves_account && let Some(why) = issued_through_role(c, project, id)? {
+                return Err(moved_away(&old, &role_arn, &why));
+            }
             if c.execute("UPDATE aws_roles SET name = ?, role_arn = ?, trust = ? WHERE id = ? AND project_id = ?", params![name, role_arn, trust, id, project])? == 0 {
                 return Err(Error::NotFound(format!("no AWS role {id}")));
             }
+            let moved = match &replacer {
+                Some(by) => crate::caller::remake_aws_role(c, id, by)?,
+                None => String::new(),
+            };
             // Public certificates name the role they write Route 53's records as: renamed with it.
             c.execute("UPDATE public_certs SET aws_role = ? WHERE project_id = ? AND aws_role = ?", params![name, project, old.name])?;
-            audit::record(c, self.keys()?, project, caller, "aws_role.update", None, None, &[], &format!("changed AWS role {name} ({role_arn}, trust {trust})"), now)
+            audit::record(c, self.keys()?, project, caller, "aws_role.update", None, None, &[], &format!("changed AWS role {name} ({role_arn}, trust {trust}){moved}"), now)
         })?;
-        Ok(AwsRole { name, role_arn, trust, ..old })
+        let created_by = self.db.read(|c| c.query_row("SELECT created_by FROM aws_roles WHERE id = ?", [id], |r| r.get::<_, String>(0)))?;
+        Ok(AwsRole { name, role_arn, trust, created_by, ..old })
     }
 
     /// That roll can assume `role_arn` for this project with `trust`, and that its trust refuses

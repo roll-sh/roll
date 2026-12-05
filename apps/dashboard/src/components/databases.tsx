@@ -547,7 +547,7 @@ function BranchSettings({
           </div>
         ) : (
           <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
-            <code className="min-w-0 flex-1 truncate font-mono text-[11px]">{reveal ? uri : maskUri(uri)}</code>
+            <code title={reveal ? uri : maskUri(uri)} className="min-w-0 flex-1 truncate font-mono text-[11px]">{reveal ? uri : maskUri(uri)}</code>
             <button onClick={() => setReveal((r) => !r)} className="p-1 text-subtle hover:text-fg" title="Reveal">
               {reveal ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
             </button>
