@@ -45,8 +45,8 @@ export function SidecarsPanel({ service, runner }: { service: Service; runner: R
           {list.map((s) => (
             <li key={s.name} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-5 py-2.5 text-[12.5px]">
               <span className="font-medium">{s.name}</span>
-              <code className="min-w-0 flex-1 truncate font-mono text-[12px]">{s.image}</code>
-              {s.command && <code className="min-w-0 max-w-[40%] truncate font-mono text-[12px] text-muted">{s.command}</code>}
+              <code title={s.image} className="min-w-0 flex-1 truncate font-mono text-[12px]">{s.image}</code>
+              {s.command && <code title={s.command} className="min-w-0 max-w-[40%] truncate font-mono text-[12px] text-muted">{s.command}</code>}
               <span className="text-[11.5px] text-subtle">
                 {[...Object.keys(s.env ?? {}), ...(s.variables ?? []).map((v) => `$${v}`)].join(", ") || "no variables"} · {s.cpu ?? 0.25} vCPU · {s.memory_mb ?? 128} MB
               </span>
