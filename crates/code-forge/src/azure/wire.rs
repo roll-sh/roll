@@ -171,6 +171,7 @@ pub(crate) fn change_draft(pr: &PullRequest, place: &Place<'_>) -> ChangeDraft {
         url: place.web.map(|w| format!("{w}/pullrequest/{}", pr.pull_request_id)),
         author: pr.created_by.as_ref().and_then(Identity::login),
         fork,
+        outside: false,
         head_clone_url,
         labels: pr.labels.iter().filter(|l| l.active != Some(false) && !l.name.is_empty()).map(|l| l.name.clone()).collect(),
     }

@@ -14,6 +14,8 @@ provider "roll" {
   # Or ROLL_API_URL, ROLL_TOKEN and ROLL_PROJECT, as the CLI reads them.
   api_url = "https://api.roll.example"
   project = "prj_…"
+  # insecure_http = true  # (or ROLL_INSECURE_HTTP=1) for a plain http:// API that isn't loopback,
+  #                       # such as an in-cluster rolld: the token then crosses that network in the clear.
 }
 
 resource "roll_secrets_environment" "production" {
@@ -453,6 +455,16 @@ resource "roll_mcp_upstream" "files" {
   }
 }
 
+# An MCP server deployed as a roll apps service of the project, reached privately.
+resource "roll_mcp_upstream" "tracker" {
+  name                  = "tracker"
+  project               = "prj_…"
+  service               = "svc_…"
+  service_path          = "/mcp"
+  credential_wo         = var.tracker_token
+  credential_wo_version = 1
+}
+
 # roll search (docs/search/README.md, "Terraform"): a cluster, a key for a client, a snapshot
 # repository. The operator's token, an admin's, or a person's own (their clusters, within their caps).
 resource "roll_search_cluster" "shop" {
@@ -576,7 +588,11 @@ provider "elasticstack" {
   when it's at the origin roll shows. `stdio` instead of `url` registers a stdio server roll runs
   on roll apps in `project` (docs/mcp.md, "stdio servers"): what runs (an image pinned by digest,
   or a package at an exact version), its `args` and `hosts` change in place (roll deploys it
-  again); its `env`, the variable `credential_wo` goes in, registers it again. Not in Terraform
+  again); its `env`, the variable `credential_wo` goes in, registers it again. `service` (with
+  `service_path`, `/mcp` when left out) instead of `url` registers an MCP server deployed as a roll
+  apps service of `project`, reached privately through roll apps (docs/mcp.md, "Upstreams"): only
+  a service its project stands for, checked again at every request; a new `service` or
+  `service_path` registers it again. Not in Terraform
   yet: an `oauth` upstream's client registered by hand (`auth = "oauth"` has roll find the
   authorization server and register itself), and its enterprise sign-in (`roll mcp upstream ema`).
 - `roll_mcp_upstream_pins` is an upstream's review as code (docs/mcp.md, "As code"): its tools,

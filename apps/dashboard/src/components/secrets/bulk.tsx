@@ -11,24 +11,6 @@ export type BulkWrite = (run: () => Promise<{ warnings?: string[]; change?: { se
 type Mode = null | "tag" | "move" | "promote" | "delete";
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
-/** Values a move reveals at once: a big selection isn't hundreds of audited reads in parallel. */
-const REVEALS_AT_ONCE = 8;
-const isSensitive = (s: Secret) => s.tags.includes("sensitive");
-
-/** `f` over `items`, at most `limit` at a time, the answers in order. */
-async function mapLimited<T, U>(items: T[], limit: number, f: (t: T) => Promise<U>): Promise<U[]> {
-  const out: U[] = new Array(items.length);
-  let next = 0;
-  const worker = async () => {
-    while (next < items.length) {
-      const i = next++;
-      out[i] = await f(items[i]);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
-  return out;
-}
-
 const owner = (s: Secret) => (s.type === "personal" ? ("personal" as const) : undefined);
 
 /**
@@ -91,32 +73,21 @@ export function BulkBar({ env, path, picked, onWrite, onDone, onClear, onNote }:
     });
 
   /**
-   * Each shared secret deleted here and set at `dest` with its own value (revealed unresolved,
-   * audited, at most `REVEALS_AT_ONCE` at a time) or its link. A sensitive key is never revealed
-   * in the browser, so it stays where it is and the note says so; the rest move. (A move done by
-   * the server, keeping versions and every key, is a follow-up: there's no batch op for it yet.)
+   * The shared secrets moved to `dest` by the server, one change: each keeps its value (never in
+   * the browser; a sensitive one too), link, comment, tags, expiry and history, at the version it
+   * was listed at (`if_version`). Keys already in `dest` are replaced only once confirmed.
    */
   const move = (confirmed: boolean) =>
     run(async () => {
-      const movable = shared.filter((s) => !isSensitive(s));
-      const stays = shared.length - movable.length;
-      if (!movable.length) return void onNote(`Nothing moved: ${plural(stays, "sensitive key")} can't be read in the browser to move`);
       if (!confirmed) {
         const there = new Set((await api.secrets(env.slug, dest).catch(() => [])).filter((s) => s.source.kind === "own" && s.type === "shared").map((s) => s.key));
-        const clash = movable.filter((s) => there.has(s.key)).map((s) => s.key);
+        const clash = shared.filter((s) => there.has(s.key)).map((s) => s.key);
         if (clash.length) return void setReplace(clash);
       }
-      const sets = await mapLimited(movable, REVEALS_AT_ONCE, async (s): Promise<Op> => {
-        // A linked secret keeps its link and stores no value of its own here (a managed one is issued anew).
-        const value = s.link ? undefined : (await api.value(env.slug, s.key, path, false)).value;
-        return { op: "set", key: s.key, path: dest, value, comment: s.comment, tags: s.tags, link: s.link ?? undefined };
-      });
-      const ops: Op[] = [...movable.map((s): Op => ({ op: "delete", key: s.key, path })), ...sets];
-      const what = `moved ${plural(movable.length, "key")} to ${dest}`;
+      const ops: Op[] = shared.map((s): Op => ({ op: "move", key: s.key, path, to: dest, if_version: s.version, replace: confirmed || undefined }));
+      const what = `moved ${plural(shared.length, "key")} from ${path} to ${dest}`;
       const batch: Batch = { path, ops, message: what };
-      const skipped = [personal ? plural(personal, "personal override") : "", stays ? `${plural(stays, "sensitive key")}, which can't be read here` : ""].filter(Boolean).join(" and ");
-      const ok = await onWrite(() => api.batch(env.slug, batch), batch, `Moved ${plural(movable.length, "key")} to ${dest}${skipped ? ` (${skipped}, left in ${path})` : ""}`);
-      return ok;
+      return onWrite(() => api.batch(env.slug, batch), batch, `Moved ${plural(shared.length, "key")} to ${dest}${personal ? ` (${plural(personal, "personal override")} left in ${path}: they're their owners')` : ""}`);
     });
 
   // Promoting goes through Compare's review: what it adds and overwrites there, then a confirm.

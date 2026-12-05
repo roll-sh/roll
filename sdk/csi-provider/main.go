@@ -41,6 +41,11 @@ func main() {
 		log.Fatalf("roll-csi-provider: %v", err)
 	}
 	p := &provider{http: &http.Client{Timeout: 30 * time.Second}, version: version, allowHTTP: *allowHTTP}
+	// The Go client refuses plain http:// elsewhere unless told: -allow-http is that, for the
+	// cluster-local rolld its operator named.
+	if *allowHTTP {
+		_ = os.Setenv("ROLL_INSECURE_HTTP", "1")
+	}
 	for _, a := range strings.Split(*apis, ",") {
 		if a = strings.TrimRight(strings.TrimSpace(a), "/"); a != "" {
 			p.apis = append(p.apis, a)

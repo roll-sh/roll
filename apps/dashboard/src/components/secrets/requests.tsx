@@ -44,7 +44,7 @@ export function ApprovalOffer({ env, pending, onOpened, onCancel }: { env: Envir
         </div>
       </div>
       <div className="mt-2.5 flex flex-wrap items-center gap-2 pl-5.5">
-        <input value={message} onChange={(e) => setMessage(e.target.value)} placeholder="Why (for the reviewers)" className={`${field} max-w-sm flex-1`} />
+        <input value={message} onChange={(e) => setMessage(e.target.value)} placeholder="Why (for the reviewers)" className={`${field} max-w-sm flex-1 max-sm:max-w-none max-sm:basis-full`} />
         <button className={primary} onClick={openIt} disabled={busy}>
           <GitPullRequestArrow className="size-3.5" /> {busy ? "Opening…" : "Open a change request"}
         </button>

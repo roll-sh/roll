@@ -59,8 +59,8 @@ resources.
 3. **roll secrets issues, rotates and revokes. apps decides when.**
    - **Unlinking** deletes the keys in every environment's folder as the caller. roll secrets
      revokes what it issued when a key goes.
-   - **Deleting a service** deletes its link keys, but not the folder (#1805's sync concern is
-     about the folder's other keys, and a link's credential must go anyway).
+   - **Deleting a service** for good deletes its whole folder, link keys included (#1850:
+     roll secrets' folder delete as whoever deleted it). roll secrets revokes what it issued.
    - **Postgres's rotation** is `live`: roll secrets' rotate already calls apps' rotation, which
      redeploys first, so nothing changes there.
    - **A managed key's rotation:** apps' "revoke only when nothing that may hold it runs" is
@@ -87,8 +87,9 @@ resources.
 - **roll-secrets:** the `no-inherit` tag (`names.rs`, the base step of `view_in`, sticky like
   `sensitive`) and `retire_previous_now` (point B). Nothing else changes: links, providers, `followed`
   and the move's change requests already exist.
-- **rolld:** `ForApps::write_folder` takes link ops (`FolderVar` with `link`). Unlinking and
-  deleting a service delete link keys through it.
+- **rolld:** `ForApps::write_folder` takes link ops (`FolderVar` with `link`), and unlinking
+  deletes link keys through it. `ForApps::service_keys` lists the root's and the folder's keys
+  (no value).
 - **apps-control:** link keys are written on link, on the move and for new environments. A moved
   link is skipped in `resolve_vars`, and the minted credential is retired through
   `link_revocations`. The listing shows a moved link's keys with `path` and `source: "link"`.
@@ -106,4 +107,4 @@ resources.
 - **C.** Agreed: apps writes link keys as the caller, and unlinking makes roll secrets revoke.
 
 Build order: this PR is Postgres and Redis (live, nothing minted) on top of A, with the flow
-test. Managed kinds, B's use and service delete come in the next one.
+test. Managed kinds and B's use come in the next one.

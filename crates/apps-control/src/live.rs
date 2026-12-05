@@ -719,6 +719,8 @@ pub struct EnvLive {
     pub meter: Mutex<Meter>,
     /// The minutes of the routes its objective names ([`crate::metrics::RouteMeter`]).
     pub route_meter: Mutex<crate::metrics::RouteMeter>,
+    /// What the project's other services sent its instances ([`crate::flows`]).
+    pub flows: Mutex<crate::flows::FlowMeter>,
     over_since: Mutex<Option<Instant>>,
     /// A tick is running (the reaper never runs two of one environment at once).
     pub ticking: std::sync::atomic::AtomicBool,
@@ -792,6 +794,7 @@ impl EnvLive {
             log,
             meter: Mutex::new(Meter::default()),
             route_meter: Mutex::new(Default::default()),
+            flows: Mutex::new(Default::default()),
             over_since: Mutex::new(None),
             ticking: std::sync::atomic::AtomicBool::new(false),
             answering: std::sync::atomic::AtomicBool::new(false),
@@ -816,6 +819,11 @@ impl EnvLive {
 
     pub fn instances(&self) -> Vec<Arc<Inst>> {
         self.insts.lock().clone()
+    }
+
+    /// Whether this process made instance `name` (not one it adopted from an earlier one).
+    pub fn made_here(&self, name: &str) -> bool {
+        self.mine.lock().contains(name)
     }
 
     /// Whether its template, its canary's or one of its instances read its variables after

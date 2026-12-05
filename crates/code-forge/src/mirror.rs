@@ -1,4 +1,4 @@
-//! When to mirror a ref to GitHub. roll lands at a rate GitHub's merge APIs can't take, so the
+//! When to mirror a ref to a host. roll lands at a rate no host's merge API can take, so the
 //! landed head is pushed as one fast-forward that carries every commit since the last push. This
 //! is the decision logic only: the caller owns the clock, does the git push and answers ancestry
 //! questions, which keeps it deterministic and testable.
@@ -6,7 +6,7 @@
 //! ```text
 //! landed(head) ──► poll() ──► Push { from, to } ──► push_succeeded(to)
 //!                    │                          └─► push_failed(..) ──► backoff, poll() again
-//!                    └─ Wait(d): debounce / backoff      Blocked: GitHub has commits roll doesn't
+//!                    └─ Wait(d): debounce / backoff      Blocked: the host has commits roll doesn't
 //! ```
 
 use std::time::{Duration, Instant};
@@ -18,7 +18,7 @@ pub struct MirrorConfig {
     /// …or once the oldest unpushed landing is this old, even if landings keep coming.
     pub max_delay: Duration,
     pub backoff_initial: Duration,
-    /// The longest wait between failed pushes: a GitHub that comes back is caught up within it.
+    /// The longest wait between failed pushes: a host that comes back is caught up within it.
     pub backoff_max: Duration,
 }
 
@@ -51,26 +51,26 @@ pub enum MirrorAction {
     Idle,
     /// Call `poll` again after this long (debounce or backoff).
     Wait(Duration),
-    /// Push `to` to GitHub. `from` is the sha GitHub is expected to have (`None`: create the ref);
+    /// Push `to` to the host. `from` is the sha the host is expected to have (`None`: create the ref);
     /// use it as the old value of the ref update so a concurrent writer makes the push fail.
     Push { from: Option<String>, to: String },
-    /// GitHub's ref holds commits roll doesn't have, so a fast-forward is impossible until the
+    /// The host's ref holds commits roll doesn't have, so a fast-forward is impossible until the
     /// caller ingests them (`remote_ahead`) or someone resolves a real fork (`diverged`).
     Blocked(Blocked),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Blocked {
-    /// What GitHub's ref points at.
+    /// What the host's ref points at.
     pub remote: String,
     pub kind: BlockedKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockedKind {
-    /// GitHub is ahead of roll's head: ingest the remote commits, then `landed` + `resolve`.
+    /// The host is ahead of roll's head: ingest the remote commits, then `landed` + `resolve`.
     RemoteAhead,
-    /// GitHub and roll each have commits the other doesn't.
+    /// The host and roll each have commits the other doesn't.
     Diverged,
 }
 
@@ -78,7 +78,7 @@ pub enum BlockedKind {
 pub enum PushFailure {
     /// Network error, 5xx, rate limit, a declined hook: retry with backoff.
     Transient(String),
-    /// Not a fast-forward. `remote` is where GitHub's ref is now (`None`: it doesn't exist).
+    /// Not a fast-forward. `remote` is where the host's ref is now (`None`: it doesn't exist).
     Rejected { remote: Option<String> },
 }
 
@@ -96,9 +96,9 @@ pub struct MirrorStatus {
 #[derive(Clone, Debug)]
 pub struct Mirror {
     config: MirrorConfig,
-    /// What GitHub's ref is known to point at.
+    /// What the host's ref is known to point at.
     mirrored: Option<String>,
-    /// The latest landed head: where GitHub should end up.
+    /// The latest landed head: where the host should end up.
     head: Option<String>,
     /// When the oldest landing not yet pushed (or in flight) happened.
     oldest_unpushed: Option<Instant>,
@@ -113,7 +113,7 @@ pub struct Mirror {
 }
 
 impl Mirror {
-    /// `mirrored`: GitHub's current sha for the ref, if known (e.g. right after import).
+    /// `mirrored`: the host's current sha for the ref, if known (e.g. right after import).
     pub fn new(config: MirrorConfig, mirrored: Option<String>) -> Self {
         Mirror {
             config,
@@ -197,12 +197,12 @@ impl Mirror {
             }
             PushFailure::Rejected { remote } => {
                 self.last_error = Some(format!(
-                    "non-fast-forward; github is at {}",
+                    "non-fast-forward; the host is at {}",
                     remote.as_deref().unwrap_or("(no ref)")
                 ));
                 let before = self.mirrored.clone();
                 self.remote_observed(remote.as_deref(), ancestry);
-                // A stale view of GitHub (our last push landed but its response was lost) fixes
+                // A stale view of the host (our last push landed but its response was lost) fixes
                 // itself: retry now. Otherwise back off so a hook that keeps rejecting can't spin.
                 let learned = self.mirrored != before;
                 self.retry_at = Some(if learned { now } else { now + self.backoff() });
@@ -210,10 +210,10 @@ impl Mirror {
         }
     }
 
-    /// GitHub's ref was seen at `remote`: a push webhook, or the answer to a rejected push.
+    /// The host's ref was seen at `remote`: a push webhook, or the answer to a rejected push.
     pub fn remote_observed(&mut self, remote: Option<&str>, ancestry: &dyn Ancestry) {
         let Some(remote) = remote else {
-            // The ref is gone on GitHub; the next push recreates it.
+            // The ref is gone on the host; the next push recreates it.
             self.mirrored = None;
             self.blocked = None;
             return;
@@ -241,7 +241,7 @@ impl Mirror {
         }
     }
 
-    /// Re-check a block after the caller ingested GitHub's commits (and called `landed`) or
+    /// Re-check a block after the caller ingested the host's commits (and called `landed`) or
     /// otherwise reconciled. Returns whether pushing can resume.
     pub fn resolve(&mut self, ancestry: &dyn Ancestry) -> bool {
         let Some(b) = self.blocked.take() else {

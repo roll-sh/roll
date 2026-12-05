@@ -1316,7 +1316,9 @@ async fn apps_shows_a_staging_reference_to_production_only_to_who_may_reveal_pro
 /// variables move there as whoever asks (their grant): one who may only read roll secrets is
 /// refused and the variables stay in roll apps untouched; one who may write moves the plain ones
 /// as one change of theirs, sealed ones as sensitive keys, and a reference variable stays. Then a
-/// plain variable set through roll apps is written there, as the setter.
+/// plain variable set through roll apps is written there, as the setter. A service deleted for good
+/// takes its folder with it, as whoever deletes it (a sync on it pauses); one who may not delete
+/// the folder still deletes the service, and the folder stays, the answer saying why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_service_reads_its_own_folder_and_its_variables_move_there_as_the_caller() {
     // With search: the harness reads every rolld's search address.
@@ -1367,7 +1369,7 @@ async fn each_service_reads_its_own_folder_and_its_variables_move_there_as_the_c
     let token = |name: &str, actions: Value| {
         let rules = json!([
             { "product": "secrets", "resources": [{ "project": project }], "environments": ["production"], "actions": actions },
-            { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "reveal": "allow", "deploy": "allow", "admin": "allow" } },
+            { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "reveal": "allow", "deploy": "allow", "admin": "allow", "delete": "allow" } },
         ]);
         let body = json!({ "name": name, "rules": rules });
         async move { r.post("/v1/access/tokens", body).await["token"].as_str().unwrap().to_string() }
@@ -1422,7 +1424,7 @@ async fn each_service_reads_its_own_folder_and_its_variables_move_there_as_the_c
     assert!(k.get("SIGNING_KEY").is_none(), "still never shown: {k}");
 
     // A plain variable set through roll apps now goes to the folder, as whoever sets it.
-    let (s, e) = as_token(reader, reqwest::Method::PATCH, vars.clone(), Some(json!({ "set": { "REGION": "eu" } }))).await;
+    let (s, e) = as_token(reader.clone(), reqwest::Method::PATCH, vars.clone(), Some(json!({ "set": { "REGION": "eu" } }))).await;
     assert_eq!(s, 403, "{e}");
     let (s, e) = as_token(writer, reqwest::Method::PATCH, vars.clone(), Some(json!({ "set": { "REGION": "eu" } }))).await;
     assert_eq!(s, 200, "{e}");
@@ -1431,6 +1433,42 @@ async fn each_service_reads_its_own_folder_and_its_variables_move_there_as_the_c
     // The sibling still reads none of it.
     let w = values(&web).await;
     assert!(w.get("REGION").is_none() && w.get("LOG_LEVEL").is_none(), "{w}");
+
+    // Deleted for good, a service's folder goes as whoever deletes it; a sync on it pauses.
+    let sync = r.post(&format!("/v1/secrets/projects/{project}/syncs"), json!({ "environment": "production", "path": format!("/services/{worker}"), "kind": "notify", "target": { "url": "https://hooks.example.invalid/deploy" } })).await;
+    let folders = || {
+        let url = format!("{secrets}/folders?path=/services");
+        async move { r.get(&url).await["folders"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap().to_string()).collect::<Vec<_>>() }
+    };
+    let remover = token("remover", json!({ "read": "allow", "delete": "allow" })).await;
+    let (s, e) = as_token(remover.clone(), reqwest::Method::DELETE, format!("/v1/apps/services/{worker}"), None).await;
+    assert_eq!(s, 204, "{e}");
+    assert!(folders().await.contains(&format!("/services/{worker}")), "kept while a restore can bring the service back");
+    let (s, gone) = as_token(remover, reqwest::Method::DELETE, format!("/v1/apps/services/{worker}"), None).await;
+    assert_eq!(s, 200, "{gone}");
+    let gone: Value = serde_json::from_str(&gone).unwrap();
+    assert_eq!(gone["secrets"], json!({ "deleted": ["production"], "kept": [] }), "{gone}");
+    assert!(!folders().await.contains(&format!("/services/{worker}")));
+    let change = &r.get(&format!("{secrets}/changes?limit=1")).await[0];
+    assert!(change["message"] == format!("deleted folder /services/{worker}") && change["by"] != "operator", "deleted as the remover: {change}");
+    let syncs = r.get(&format!("/v1/secrets/projects/{project}/syncs")).await;
+    let paused = syncs["syncs"].as_array().unwrap().iter().find(|s| s["id"] == sync["id"]).unwrap_or_else(|| panic!("{syncs}"));
+    assert!(paused["paused_why"].as_str().is_some_and(|w| w.contains("was deleted")), "{paused}");
+
+    // One who may not delete the folder still deletes the service; the folder stays, and why.
+    let (s, e) = as_token(reader.clone(), reqwest::Method::DELETE, format!("/v1/apps/services/{web}"), None).await;
+    assert_eq!(s, 204, "{e}");
+    let (s, gone) = as_token(reader, reqwest::Method::DELETE, format!("/v1/apps/services/{web}"), None).await;
+    assert_eq!(s, 200, "{gone}");
+    let gone: Value = serde_json::from_str(&gone).unwrap();
+    let kept = &gone["secrets"]["kept"][0];
+    assert!(kept["environment"] == "production" && kept["kept"].as_str().is_some_and(|w| w.contains("may not delete")), "{gone}");
+    assert!(!gone.to_string().contains("fake-web-key"), "never a value: {gone}");
+    let s = r.http.get(format!("{}/v1/apps/services/{web}", r.api)).bearer_auth(TOKEN).send().await.unwrap().status();
+    assert_eq!(s.as_u16(), 404, "the service is gone");
+    assert!(folders().await.contains(&format!("/services/{web}")));
+    let audit = r.get(&format!("/v1/apps/projects/{project}/activity?service={web}&action=purged")).await;
+    assert!(audit.to_string().contains("may not delete"), "the audit log names it: {audit}");
 }
 
 /// A service's links become roll secrets' own links in its folder (docs/apps/links-in-secrets.md):

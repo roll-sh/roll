@@ -14,7 +14,7 @@
 mod hooks;
 mod wire;
 
-pub use hooks::{delivery, delivery_id, parse, parse_all, verify, Delivery, HOOK_USER};
+pub use hooks::{delivery, delivery_id, parse, parse_all, repository_id, verify, Delivery, HOOK_USER, PARSE_HEADERS};
 
 use crate::draft::ChangeDraft;
 use crate::error::ForgeError;
@@ -389,12 +389,16 @@ impl Forge for Client {
     /// HTTP Basic for git over HTTPS. A PAT goes as the password with any username; so does an
     /// Entra token (Azure Repos takes one as the Basic password, as Git Credential Manager sends
     /// it), so it never needs a header of its own.
-    async fn git_credentials(&self, repo: &RepoPath) -> Result<GitCredentials> {
+    async fn git_credentials(&self, repo: &RepoPath) -> Result<Option<GitCredentials>> {
         self.at(repo)?;
         let password = match &self.credential {
             Credential::Pat(t) | Credential::Entra(t) => t.clone(),
         };
-        Ok(GitCredentials { username: HOOK_USER.into(), password })
+        Ok(Some(GitCredentials { username: HOOK_USER.into(), password }))
+    }
+
+    async fn change(&self, repo: &RepoPath, number: u64) -> Result<ChangeDraft> {
+        Client::change(self, repo, number).await
     }
 
     /// Protected when a required (blocking) branch policy applies to it: Azure then takes changes

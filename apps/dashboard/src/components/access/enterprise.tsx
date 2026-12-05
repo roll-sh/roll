@@ -78,7 +78,7 @@ function Providers({ idps, audience, save }: { idps: EnterpriseIdp[]; audience: 
       <div className="flex items-center gap-3 px-5 pt-4 text-[12px]">
         <span className="font-medium text-fg">Identity providers</span>
         <span className="flex min-w-0 items-center gap-1 text-subtle">
-          audience <code className="truncate font-mono">{audience}</code>
+          audience <code title={audience} className="truncate font-mono">{audience}</code>
           <CopyButton id="enterprise-audience" text={audience} copied={copied} onCopy={copy} />
         </span>
         <span className="flex-1" />

@@ -185,7 +185,7 @@ function Row({ row, cols, path, names, onOpen, onSet }: { row: GridRow; cols: st
       ))}
       <td className="border-t border-line px-2 py-1.5 text-right text-[11px] group-hover/row:bg-fg/[0.02]">
         {row.status === "missing" ? (
-          <span className="text-danger/80" title={`Not set in ${missingIn.join(", ")}`}>
+          <span className="text-danger" title={`Not set in ${missingIn.join(", ")}`}>
             missing
           </span>
         ) : row.status === "different" ? (

@@ -32,7 +32,7 @@ test("a key's record and stored value, after a login whose OIDC token comes from
   }) as typeof globalThis.fetch;
 
   let sourced = 0;
-  const client = await loginWithIdentity({ api: "http://rolld.test", identity: "idn_ci", tokenSource: () => (sourced++, "fake-oidc"), fetch, cacheTtlMs: 3_600_000 });
+  const client = await loginWithIdentity({ api: "http://127.0.0.1", identity: "idn_ci", tokenSource: () => (sourced++, "fake-oidc"), fetch, cacheTtlMs: 3_600_000 });
   assert.deepEqual([sourced, logins, await client.project()], [1, 1, "prj_a"], "the source gives the login its OIDC token");
 
   const a = await client.secret("staging", "A", { path: "/api" });
@@ -61,7 +61,7 @@ test("a Values logged, inspected or stringified names its keys, never a value; e
   }) as typeof globalThis.fetch;
   const { inspect } = await import("node:util");
   for (const cacheTtlMs of [0, 60_000]) {
-    const client = createClient({ api: "http://rolld.test", token: "rlt_fake", project: "prj_a", fetch, cacheTtlMs });
+    const client = createClient({ api: "http://127.0.0.1", token: "rlt_fake", project: "prj_a", fetch, cacheTtlMs });
     const v = await client.values("staging");
     assert.equal(v.values.FAKE_TOKEN, "fake-value-1", "read through `values`");
     for (const shown of [inspect(v), inspect({ nested: v }, { depth: 5 }), JSON.stringify(v), JSON.stringify({ nested: v }), String(v), `${v}`]) {
@@ -76,7 +76,8 @@ test("no answer is a SecretsError (status 0, io); a read is tried again on 5xx, 
   const down = (async () => {
     throw new TypeError("fetch failed");
   }) as typeof globalThis.fetch;
-  const offline = createClient({ api: "http://rolld.test", token: "rlt_fake", project: "prj_a", fetch: down, retries: 0 });
+  assert.throws(() => createClient({ api: "http://api.roll.example", token: "rlt_fake", project: "prj_a" }), (e: unknown) => e instanceof SecretsError && e.code === "config", "plain http:// elsewhere is refused");
+  const offline = createClient({ api: "http://127.0.0.1", token: "rlt_fake", project: "prj_a", fetch: down, retries: 0 });
   const err = await offline.values("staging").catch((e: unknown) => e);
   assert.ok(err instanceof SecretsError && err.status === 0 && err.code === "io" && err.cause instanceof TypeError, String(err));
   assert.ok(!String(err).includes("rlt_fake"), "never the token");
@@ -91,7 +92,7 @@ test("no answer is a SecretsError (status 0, io); a read is tried again on 5xx, 
     if (n < 3) return new Response(JSON.stringify({ error: "busy" }), { status: 503 });
     return new Response(JSON.stringify({ values: { FAKE: "fake-value" }, problems: [], leases: [], dynamic: [], linked: [] }), { status: 200 });
   }) as typeof globalThis.fetch;
-  const client = createClient({ api: "http://rolld.test", token: "rlt_fake", project: "prj_a", fetch: flaky });
+  const client = createClient({ api: "http://127.0.0.1", token: "rlt_fake", project: "prj_a", fetch: flaky });
   assert.equal((await client.values("staging")).values.FAKE, "fake-value", "two 503s, then the answer");
   assert.equal(seen.length, 3);
   await assert.rejects(client.set("staging", "FAKE", "fake-value-2"), (e: unknown) => e instanceof SecretsError && e.status === 503);

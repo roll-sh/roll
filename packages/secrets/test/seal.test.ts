@@ -36,7 +36,7 @@ const fromRustV2: SealedValues = {
 
 test("a box the server sealed opens here, only for its context", async () => {
   assert.equal(publicKey(secretKey), "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw");
-  const client = createClient({ api: "http://unused", token: "t", project: "prj_fzuo337olof3" });
+  const client = createClient({ api: "http://127.0.0.1", token: "t", project: "prj_fzuo337olof3" });
   assert.deepEqual(openJson(openSealed(fromRust.sealed, secretKey, fromRust.context)), { DATABASE_URL: "postgres://app:hunter2@db/main" });
   assert.deepEqual(await client.open(fromRustV2, secretKey, { environment: "sdk-vector", path: "/api/", consumer: " app:web" }), { DATABASE_URL: "postgres://app:hunter2@db/main" });
   // Opened as what was asked, never as what the answer says it is: the folder too.
