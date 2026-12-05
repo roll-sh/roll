@@ -572,6 +572,13 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   asks "Replace and move" now, tested. A folder whose keys are all in folders below said
   "Staging has no secrets yet" beside a tab saying 4; it names the folders. On a phone a change
   request hid a set value's dots, so "after" read nearly empty beside "now not set".
+- My own flows from today held to the keyboard and to tests: the secrets bulk bar's fields did
+  nothing on Enter; Enter moves (or adds tags) now, never "Replace and move", which waits for its
+  button (in bulk.test.tsx). A certificate sync's row following its first push got its test
+  (syncs.test.tsx, failing with the poll taken out). Code hosting's "Bring in a repository"
+  (42441fb5ba), driven on a local Forgejo: it imports and lists the repository; a connection whose
+  token stopped working answers "Try again" forever with no way to give it a new token, which went
+  to the hosts thread with roll.sh in a self-hosted name check and a tall empty picker on a phone.
 - The sweep and axe at 09:00 (after secrets' #1915 and apps' review-16 batch), the sweep now also
   catching text an `overflow: hidden` box cuts with no ellipsis (#1930): search's usage table cut
   its last two columns on a phone (it scrolls now), `Stats` broke an address inside its port (an
