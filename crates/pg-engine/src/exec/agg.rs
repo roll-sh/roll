@@ -4092,23 +4092,6 @@ impl Node for AggNode {
     }
 }
 
-/// A node's rows counted for EXPLAIN ANALYZE under `key` as they are read: a sort the grouping
-/// makes for itself where the plan has a node (`AggNode::incr_stream`).
-struct CountedRows {
-    input: BoxNode,
-    key: usize,
-}
-
-impl Node for CountedRows {
-    fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
-        let r = self.input.next(ctx)?;
-        if r.is_some() {
-            ctx.count(self.key, |s| s.rows += 1);
-        }
-        Ok(r)
-    }
-}
-
 /// A GroupAggregate whose input comes in its groups' order (`Node::key_order`): each group
 /// is finished when the next one starts, as Postgres's agg_retrieve_direct does, so one
 /// group is held at a time, not every group (TPC-H q18's 1.5M groups over lineitem_pkey).
@@ -4211,13 +4194,9 @@ impl AggNode {
                 let types = crate::sql::paths::analyzejoins::col_types(plan_in);
                 // (EXPLAIN shows that sort with its input's key: its sorts' figures go there, the
                 // rows it returns to the key after it.)
-                let counted = ctx.instrumented().then_some(Arc::as_ptr(plan_in) as usize);
+                let counted = ctx.instrumented().then(|| super::nodes::shown_key(plan_in));
                 let input = self.input.take().unwrap();
-                let mut input = super::nodes::sort_presorted(input, &keys, types, self.sort_held(), presorted, counted);
-                if let Some(k) = counted {
-                    ctx.count(k + 1, |s| s.loops += 1);
-                    input = Box::new(CountedRows { input, key: k + 1 });
-                }
+                let input = super::nodes::sort_presorted(input, &keys, types, self.sort_held(), presorted, counted, ctx);
                 return Ok(Some(Stream {
                     input,
                     parts: false,
