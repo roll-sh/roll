@@ -47,6 +47,15 @@
 //! - `PGISOLATION_DB`: the database name (default `isolation_regression`, the one
 //!   pg_isolation_regress uses; specs naming it get the name given here instead).
 //! - `PGISOLATION_REPORT_DIR`: where `REPORT.md` and `hunks/` go (default `tests/isolation`).
+//! - `PGISOLATION_COMPACT=0`: leave out the compact row locks' pass (below).
+//!
+//! Compact row locks. A transaction past a few thousand row locks keeps its next ones in compact
+//! sets (`txn::bulklocks`), and a bulk DELETE takes and marks its rows there; the specs' few rows
+//! never get that far. So after the schedule, every spec that takes row locks (a DELETE, an
+//! UPDATE, a MERGE or a `FOR UPDATE` / `FOR SHARE` lock in its text) and matched the reference
+//! runs again on a second engine started with `ROLL_COMPACT_LOCKS_AFTER=0`, which puts every row
+//! lock in the compact sets. Each must still match (once more on a difference: a timing step), or
+//! the test fails: the compact sets conflict, wait and error as the lock manager's own entries.
 //!
 //! The database is dropped on both servers at the end, and so are roles the specs create that
 //! a spec left behind on the reference.
@@ -153,6 +162,8 @@ fn pg_isolation() {
     }
     let results: Vec<SpecResult> = schedule.iter().filter_map(|t| analyze(&cfg, t)).collect();
     write_report(&cfg, &results);
+    let compact = (!cfg.report_only && std::env::var("PGISOLATION_COMPACT").map_or(true, |v| v != "0"))
+        .then(|| run_compact(&cfg, &schedule));
     let sum = |f: fn(&SpecResult) -> usize| results.iter().map(f).sum::<usize>();
     eprintln!(
         "pg_isolation: {}/{} specs, {}/{} permutations, {}/{} steps match; report in {}",
@@ -164,6 +175,72 @@ fn pg_isolation() {
         sum(|r| r.steps),
         cfg.report_dir.join("REPORT.md").display()
     );
+    if let Some(differ) = compact {
+        assert!(differ.is_empty(), "with every row lock compact these specs read otherwise: {differ:?} (outputs in {})", cfg.out.join("engine-compact").display());
+    }
+}
+
+/// Whether a spec's steps take row locks: a DELETE, UPDATE or MERGE, or a row lock clause.
+fn takes_row_locks(src: &str) -> bool {
+    let s = src.to_ascii_lowercase();
+    ["delete ", "update ", "merge ", "for update", "for no key update", "for share", "for key share"].iter().any(|w| s.contains(w))
+}
+
+/// The compact row locks' pass (see the module's doc): the specs of `schedule` that take row
+/// locks and matched the reference, run again on an engine started with every row lock compact.
+/// The ones that read otherwise there, twice.
+fn run_compact(cfg: &Config, schedule: &[String]) -> Vec<String> {
+    let specs: Vec<String> = schedule
+        .iter()
+        .filter(|t| std::fs::read_to_string(spec_path(cfg, t)).is_ok_and(|src| takes_row_locks(&src)))
+        .filter(|t| {
+            let out = |d: &str| std::fs::read_to_string(cfg.out.join(d).join(format!("{t}.out")));
+            matches!((out("engine"), out("reference")), (Ok(e), Ok(r)) if e == r)
+        })
+        .cloned()
+        .collect();
+    let dir = cfg.out.join("engine-compact");
+    std::fs::create_dir_all(&dir).unwrap();
+    let data = cfg.root.join("enginedata-compact");
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::create_dir_all(&data).unwrap();
+    let log = cfg.out.join("engine-compact.log");
+    let _ = std::fs::remove_file(&log);
+    let bin = cfg.root.join("roll-engine.bin");
+    let mut engine = EngineProc::start_with(&bin, &data, &log, cfg.port, &[("ROLL_COMPACT_LOCKS_AFTER", "0")]);
+    let addr = format!("127.0.0.1:{}", cfg.port);
+    let roles = spec_roles(cfg, &specs);
+    let t0 = Instant::now();
+    let mut differ = Vec::new();
+    for test in &specs {
+        let Ok(spec) = load_spec(cfg, test) else { continue };
+        let want = std::fs::read_to_string(cfg.out.join("reference").join(format!("{test}.out"))).unwrap_or_default();
+        let mut got = run_spec_on(&addr, cfg, test, &spec);
+        if got != want {
+            if !engine.alive() {
+                engine = EngineProc::start_with(&bin, &data, &log, cfg.port, &[("ROLL_COMPACT_LOCKS_AFTER", "0")]);
+            }
+            got = run_spec_on(&addr, cfg, test, &spec);
+        }
+        std::fs::write(dir.join(format!("{test}.out")), &got).unwrap();
+        if got != want {
+            eprintln!("{test}: differs with compact row locks");
+            differ.push(test.clone());
+        }
+        if !engine.alive() {
+            eprintln!("{test}: the engine died; restarting it");
+            engine = EngineProc::start_with(&bin, &data, &log, cfg.port, &[("ROLL_COMPACT_LOCKS_AFTER", "0")]);
+        }
+    }
+    cleanup(&addr, cfg, &roles);
+    drop(engine);
+    eprintln!(
+        "pg_isolation: compact row locks: {} of {} specs taking row locks read as with the lock manager's own entries ({:.0}s)",
+        specs.len() - differ.len(),
+        specs.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    differ
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1644,6 +1721,11 @@ struct EngineProc {
 
 impl EngineProc {
     fn start(bin: &Path, data: &Path, log: &Path, port: u16) -> Self {
+        Self::start_with(bin, data, log, port, &[])
+    }
+
+    /// `start` with `env` in the engine's environment.
+    fn start_with(bin: &Path, data: &Path, log: &Path, port: u16, env: &[(&str, &str)]) -> Self {
         assert!(
             TcpStream::connect(("127.0.0.1", port)).is_err(),
             "port {port} is in use (PGISOLATION_PORT picks another)"
@@ -1671,6 +1753,7 @@ impl EngineProc {
             ])
             .env("RUST_LOG", "warn")
             .env("RUST_BACKTRACE", "0")
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(logf.try_clone().unwrap())
             .stderr(logf)

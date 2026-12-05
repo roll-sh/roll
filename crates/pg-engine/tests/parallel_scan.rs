@@ -6,6 +6,7 @@
 use pg_engine::engine::{Engine, EngineOptions};
 use pg_engine::session::Session;
 use std::time::Duration;
+use pg_engine::exec::scan::ROWS_FROM_INDEX_ENTRIES;
 
 fn open(dir: &std::path::Path) -> std::sync::Arc<Engine> {
     Engine::open(EngineOptions {
@@ -1721,4 +1722,97 @@ fn reordered_heaps_through_batches_inner() {
         assert_eq!(c, b, "{q}: column batches");
     }
     assert!(serial[2].len() > 10, "{:?}", serial[2]);
+}
+
+/// `t_pkey`'s idx_scan, idx_tup_read, idx_tup_fetch, and the table's idx_tup_fetch.
+fn ios_stats(s: &mut Session) -> [i64; 4] {
+    out(s, "SELECT pg_stat_force_next_flush()");
+    let r = out(
+        s,
+        "SELECT i.idx_scan, i.idx_tup_read, i.idx_tup_fetch, t.idx_tup_fetch FROM pg_stat_user_indexes i \
+         JOIN pg_stat_user_tables t USING (relid) WHERE i.indexrelname = 't_pkey'",
+    );
+    let n: Vec<i64> = r[0].split("Int8(").skip(1).map(|x| x[..x.find(')').unwrap()].parse().unwrap()).collect();
+    [n[0], n[1], n[2], n[3]]
+}
+
+fn delta(a: [i64; 4], b: [i64; 4]) -> [i64; 4] {
+    [b[0] - a[0], b[1] - a[1], b[2] - a[2], b[3] - a[3]]
+}
+
+#[test]
+fn modelled_index_only_counts() {
+    on_session_thread(modelled_index_only_counts_inner);
+}
+
+/// An aggregation's index-only scan of a modelled heap read in parallel (`sizing::IosVis`):
+/// each entry on a page the visibility map marks all-visible read from the index alone,
+/// one on a page that isn't a heap fetch, as PostgreSQL 18.6 takes them. The counts and
+/// statistics are 18.6's on the same table (recorded there: `SELECT count(*)` after VACUUM,
+/// after an UPDATE of 200 rows, and with 100 rows updated by another session after the
+/// scan's snapshot and before it read an entry, a cursor's scan in 18.6). idx_tup_read counts
+/// the entries of versions the scan doesn't see too, as 18.6's index scan returns them: the
+/// new entries of those updates that weren't HOT (+84), from the btree model (`Kills`).
+fn modelled_index_only_counts_inner() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(
+        "CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL, pad text); \
+         INSERT INTO t SELECT g, g % 97, repeat('x', 100) FROM generate_series(1, 200000) g",
+    )
+    .unwrap();
+    s.query("VACUUM (ANALYZE) t").unwrap();
+    s.query(
+        "SET enable_seqscan = off; SET enable_bitmapscan = off; SET max_parallel_workers_per_gather = 2; \
+         SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; SET min_parallel_index_scan_size = 0",
+    )
+    .unwrap();
+    let count = "SELECT count(*) FROM t";
+    assert!(out(&mut s, &format!("EXPLAIN {count}")).iter().any(|l| l.contains("Parallel Index Only Scan using t_pkey")));
+    // Every page all-visible: from the index alone, in the workers.
+    let (a, made, started) = (ios_stats(&mut s), ROWS_FROM_INDEX_ENTRIES.load(Relaxed), pg_engine::exec::parscan::started());
+    assert_eq!(out(&mut s, count), ["[Int8(200000)]"]);
+    assert_eq!(delta(a, ios_stats(&mut s)), [1, 200000, 0, 0]);
+    assert!(pg_engine::exec::parscan::started() > started && ROWS_FROM_INDEX_ENTRIES.load(Relaxed) >= made + 200000);
+    // 200 rows updated, their pages and their new versions' not all-visible: the entries
+    // there fetched (EXPLAIN ANALYZE's scan first, a row at a time, as in 18.6's run).
+    s.query("UPDATE t SET v = v + 1 WHERE id % 1000 = 7").unwrap();
+    out(&mut s, &format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {count}"));
+    let a = ios_stats(&mut s);
+    assert_eq!(out(&mut s, count), ["[Int8(200000)]"]);
+    assert_eq!(delta(a, ios_stats(&mut s)), [1, 200000, 11616, 11616]);
+    // The scan begun (its snapshot taken, its chunks started), another session updates 100
+    // rows before it reads an entry: the pages those rows were on and the pages their new
+    // versions went to are fetched as the scan reaches them; it returns its snapshot's rows.
+    s.query("VACUUM t").unwrap();
+    s.query("SET max_parallel_workers_per_gather = 1").unwrap();
+    let a = ios_stats(&mut s);
+    let reached = pg_engine::exec::parscan::pause_index_only();
+    let e = engine.clone();
+    let scan = std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            pg_engine::stack::set_limit(60 << 20);
+            pg_engine::exec::sizing::with_max_versions(400_000, || {
+                let mut s = e.connect(2, "postgres", "postgres", "t").unwrap();
+                s.query(
+                    "SET enable_seqscan = off; SET enable_bitmapscan = off; SET max_parallel_workers_per_gather = 1; \
+                     SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; SET min_parallel_index_scan_size = 0",
+                )
+                .unwrap();
+                out(&mut s, "SELECT count(*) FROM t")
+            })
+        })
+        .unwrap();
+    let paused = reached.recv_timeout(Duration::from_secs(120));
+    // (By a sequential scan, as in 18.6's run: no index statistics of its own.)
+    s.query("SET enable_seqscan = on").unwrap();
+    s.query("SET enable_indexscan = off").unwrap();
+    s.query("UPDATE t SET v = v + 1 WHERE id % 1000 = 7 AND id > 100000").unwrap();
+    pg_engine::exec::parscan::resume_index_only();
+    paused.expect("the scan stopped before its entries");
+    assert_eq!(scan.join().unwrap(), ["[Int8(200000)]"]);
+    assert_eq!(delta(a, ios_stats(&mut s)), [1, 200084, 4888, 4888]);
 }

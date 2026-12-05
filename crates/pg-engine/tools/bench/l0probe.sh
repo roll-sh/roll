@@ -20,6 +20,12 @@
 # Reads (L0P_READS): point (a point select by primary key, prepared), range100 (64 fixed 100-row
 # ranges, aid 1 + 50000 j), range1k (64 fixed 1,000-row ranges, aid 25001 + 50000 j); 8 clients,
 # L0P_SECS seconds each, after a 1-second warm-up of the same read.
+# Before the phases, the first point selects after the server's start are a cell of their own,
+# `none point_cold` (L0P_SECS seconds, no warm-up): they read blocks from the files into the
+# cache, decompressing them (ZSTD ~7% of their profile, none in any later read), so they ran
+# ~7% above the warm point select and wandered run to run. Then L0P_WARM seconds (10) of point
+# selects, unmeasured, before `none`'s reads: every cell after it reads a warm cache. The
+# pgbench tables (and `fill`) have autovacuum off: it ran inside a read's window now and then.
 #
 # Lines in <out file>: `S <label> <phase> <manifest>` before a phase's reads, `R <label> <phase>
 # <read> instr=… cycles=… reads=… <manifest>` a read (the manifest as the read ended), `H <label>
@@ -33,8 +39,9 @@
 #
 # Environment: L0P_W (work directory, default ~/.cache/l0probe), L0P_NAME (prefix of its
 # containers and perf image, default l0probe), L0P_PORT (the server's port: tools/ports.sh),
-# LANE (a|b|c, default b), L0P_SCALE (32), L0P_SECS (3). Containers: <name>-srv (removed at the
-# end), <name>-cli and <name>-perf (kept, label keep=true: remove them by name when done).
+# LANE (a|b|c, default b), L0P_SCALE (32), L0P_SECS (3), L0P_WARM (10). Containers: <name>-srv
+# (removed at the end), <name>-cli and <name>-perf (kept, label keep=true: remove them by name
+# when done).
 set -uo pipefail
 W=${L0P_W:-$HOME/.cache/l0probe}
 N=${L0P_NAME:-l0probe}
@@ -175,6 +182,10 @@ srv_stop; rm -rf "$D"; mkdir -p "$D"
 srv_start || exit 1
 PSQL_DB=postgres psqlc 'CREATE DATABASE bench' || exit 1
 docker exec $CLI pgbench -h 127.0.0.1 -p $PORT -U postgres -i -I dtGvp -s $SCALE bench > "$W/logs/init-$N.log" 2>&1 || { tail -3 "$W/logs/init-$N.log"; exit 1; }
+# (No autovacuum: after a phase's updates it ran inside the next reads' window now and then,
+# `catalog::heapsim::Heap::prune_with` / `vacuum_frz` in the server's profile, and the L0 point
+# select read ~34.8 k or ~38 k instructions run to run.)
+psqlc "ALTER TABLE pgbench_accounts SET (autovacuum_enabled = off); ALTER TABLE pgbench_branches SET (autovacuum_enabled = off); ALTER TABLE pgbench_tellers SET (autovacuum_enabled = off); ALTER TABLE pgbench_history SET (autovacuum_enabled = off)" || exit 1
 psqlc CHECKPOINT || exit 1
 srv_stop
 i=0
@@ -186,6 +197,19 @@ until [ "$(l0)" = 0 ]; do
 done
 srv_start || exit 1
 
+run() { # run <read> <seconds>: pgbench of the read, its output on stdout
+  docker exec $CLI pgbench -h 127.0.0.1 -p $PORT -U postgres -n -f "$W/sql/$1.sql" -M prepared -c 8 -j 4 -T "$2" bench 2>&1
+}
+cell() { # cell <phase> <read> <cell name>: the read measured, one R line
+  local n
+  perf_start
+  run "$2" ${L0P_SECS:-3} > "$W/logs/pgbench-$N.log"
+  perf_stop "$LABEL-$1-$3" || exit 1
+  n=$(grep -o 'actually processed: [0-9]*' "$W/logs/pgbench-$N.log" | grep -o '[0-9]*$')
+  [ -n "$n" ] && [ "$n" -gt 0 ] || { echo "pgbench $2 failed" >&2; tail -3 "$W/logs/pgbench-$N.log" >&2; exit 1; }
+  echo "R $LABEL $1 $3 instr=$((INSTR / n)) cycles=$((CYC / n)) reads=$n $(manifest)" >> "$OUT"
+}
+
 reads() { # reads <phase> <l0 test: 0 | +>
   local m; m=$(manifest)
   case ${2:-} in
@@ -193,15 +217,10 @@ reads() { # reads <phase> <l0 test: 0 | +>
     +) [ "$(l0)" -ge 1 ] || { echo "$LABEL $1: L0 empty: $m" | tee -a "$OUT" >&2; exit 1; } ;;
   esac
   echo "S $LABEL $1 $m" >> "$OUT"
-  local r n
+  local r
   for r in $(echo ${L0P_READS:-point,range100,range1k} | tr , ' '); do
-    docker exec $CLI pgbench -h 127.0.0.1 -p $PORT -U postgres -n -f "$W/sql/$r.sql" -M prepared -c 8 -j 4 -T 1 bench > /dev/null 2>&1
-    perf_start
-    docker exec $CLI pgbench -h 127.0.0.1 -p $PORT -U postgres -n -f "$W/sql/$r.sql" -M prepared -c 8 -j 4 -T ${L0P_SECS:-3} bench > "$W/logs/pgbench-$N.log" 2>&1
-    perf_stop "$LABEL-$1-$r" || exit 1
-    n=$(grep -o 'actually processed: [0-9]*' "$W/logs/pgbench-$N.log" | grep -o '[0-9]*$')
-    [ -n "$n" ] && [ "$n" -gt 0 ] || { echo "pgbench $r failed" >&2; tail -3 "$W/logs/pgbench-$N.log" >&2; exit 1; }
-    echo "R $LABEL $1 $r instr=$((INSTR / n)) cycles=$((CYC / n)) reads=$n $(manifest)" >> "$OUT"
+    run "$r" 1 > /dev/null
+    cell "$1" "$r" "$r"
   done
   local s1 s2
   s1=$(psqlc "SELECT sum(abalance), count(*) FROM generate_series(0, 63) j, LATERAL (SELECT abalance FROM pgbench_accounts WHERE aid BETWEEN 25001 + 50000 * j AND 25001 + 50000 * j + 999) x")
@@ -221,10 +240,12 @@ upd() {
     echo "UPDATE pgbench_accounts SET abalance = abalance + $2 WHERE aid IN (SELECT 1 + 50000 * j + $at FROM generate_series(0, 63) j);" >> $1
   done
 }
+cell none point point_cold
+run point ${L0P_WARM:-10} > /dev/null
 reads none 0
 u=$W/sql/upd-$N.sql; : > $u
 upd $u 1 0 0
-echo "CREATE TABLE fill (id int, pad text); INSERT INTO fill SELECT g, repeat('x', 200) FROM generate_series(1, 200000) g;" >> $u
+echo "CREATE TABLE fill (id int, pad text) WITH (autovacuum_enabled = off); INSERT INTO fill SELECT g, repeat('x', 200) FROM generate_series(1, 200000) g;" >> $u
 docker exec -i $CLI psql -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -p $PORT -U postgres -d bench < $u > /dev/null || { echo "update failed" >&2; exit 1; }
 psqlc CHECKPOINT || exit 1
 sleep 5

@@ -3738,6 +3738,40 @@ impl TxnState {
         })
     }
 
+    /// `scan_snap`'s first entry of [start, end) as of the snapshot `s`, or (`last`) its
+    /// last, from a kept hot range (`Store::end_kept`: one row read, the range not copied).
+    /// None: scan instead (as `first_snap`, or no kept range holds it). Values as stored: for
+    /// an index's entries.
+    pub fn end_snap(&self, start: &[u8], end: &[u8], s: &Snap, last: bool) -> Option<Option<(Vec<u8>, Bytes)>> {
+        self.catch_up(s);
+        let st = s.st.borrow();
+        let range = (Bound::Included(start), Bound::Excluded(end));
+        if st.mark < self.journal_base
+            || self.runs.is_some()
+            || self.writes.range::<[u8], _>(range).next().is_some()
+            || st.prev.range::<[u8], _>(range).next().is_some()
+            || self.rdels.iter().any(|r| r.ts <= st.mark as u64 && r.overlaps(start, end))
+        {
+            return None;
+        }
+        let row = self.db.store.end_kept(start, end, st.ts, last)?;
+        Some(row.map(|(k, v)| (k.to_vec(), v)))
+    }
+
+    /// `end_snap` for `scan`'s view (the transaction's own, with all its writes): None also
+    /// when a write of ours is in the range.
+    pub fn end_now(&self, start: &[u8], end: &[u8], last: bool) -> Option<Option<(Vec<u8>, Bytes)>> {
+        let range = (Bound::Included(start), Bound::Excluded(end));
+        if self.runs.is_some()
+            || self.writes.range::<[u8], _>(range).next().is_some()
+            || !self.own_excluded(start, end, LATEST).is_empty()
+        {
+            return None;
+        }
+        let row = self.db.store.end_kept(start, end, self.snapshot_ts, last)?;
+        Some(row.map(|(k, v)| (k.to_vec(), v)))
+    }
+
     /// `it` (a forward `scan_snap` at snapshot `s`) over [start, end) instead, its store
     /// sources keeping their places (`storage::Scan::reseek`): the next of ascending lookups
     /// reads on in the blocks the last one read. False: not such a scan (spilled writes, range
@@ -4381,17 +4415,26 @@ impl TxnState {
         self.db.locks.mark_rows_modified(keys, self.id, holder);
     }
 
+    /// `rows_modified`, each key with its place in the compact set when `lock_rows_compact`
+    /// locked it (`LockManager::mark_rows_modified_compact`).
+    pub(crate) fn rows_modified_compact<'k>(&mut self, keys: impl IntoIterator<Item = (&'k [u8], Option<bulklocks::Placed>)>) {
+        let holder = self.holder();
+        self.table_used = true;
+        self.db.locks.mark_rows_modified_compact(keys, self.id, holder);
+    }
+
     /// `lock_row` of a bulk statement's next rows `keys` of a table, in their order, in one
     /// trip to the lock manager where nothing can conflict: past the transaction's first row
     /// locks, those its compact set takes at once (`LockManager::lock_rows_compact`). Returns
-    /// how many it locked: the row after them is for `lock_row`, which may wait.
-    pub fn lock_rows_compact<'k>(&mut self, keys: impl IntoIterator<Item = &'k [u8]>, mode: RowLockMode) -> usize {
+    /// how many it locked (their places pushed to `placed`): the row after them is for
+    /// `lock_row`, which may wait.
+    pub(crate) fn lock_rows_compact<'k>(&mut self, keys: impl IntoIterator<Item = &'k [u8]>, mode: RowLockMode, placed: &mut Vec<bulklocks::Placed>) -> usize {
         if self.row_locks.len() < bulklocks::compact_after() {
             return 0;
         }
         let holder = self.holder();
         self.table_used = true;
-        let n = self.db.locks.lock_rows_compact(keys, holder, self.id, self.lock_proc(), mode);
+        let n = self.db.locks.lock_rows_compact(keys, holder, self.id, self.lock_proc(), mode, placed);
         if n > 0 && !self.xact_locks.contains(&holder) {
             self.xact_locks.push(holder);
         }

@@ -363,7 +363,13 @@ fn take_bytes<'a>(b: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
     take(b, pos, n)
 }
 
-fn text(b: &[u8]) -> Result<Arc<str>> {
+pub(crate) fn text(b: &[u8]) -> Result<Arc<str>> {
+    // (ASCII, checked a word at a time, needs no validation: a short string's cost a byte at
+    // a time was a third of making it.)
+    if b.is_ascii() {
+        // SAFETY: ASCII bytes are valid UTF-8.
+        return Ok(Arc::from(unsafe { std::str::from_utf8_unchecked(b) }));
+    }
     std::str::from_utf8(b)
         .map(Arc::from)
         .map_err(|_| internal("invalid UTF-8 in stored row"))
@@ -1015,10 +1021,17 @@ pub fn decode_row_need_spare(b: &[u8], need: &[bool], spare: usize) -> Result<Ve
 /// to `out`, the values between stepped over and none after the last walked; those past the
 /// row's own values aren't pushed. The row's count of values.
 pub fn decode_cols(b: &[u8], cols: &[u32], out: &mut Vec<Value>) -> Result<usize> {
+    decode_cols_with(b, cols, out, |_, b| text(b))
+}
+
+/// `decode_cols` with each string made by `text` from its place in `cols` and its bytes
+/// (`row::text`, or a caller that shares equal strings: `parscan::Strings`). An int4 is read
+/// in place, as `decode_value` reads it.
+pub fn decode_cols_with(b: &[u8], cols: &[u32], out: &mut Vec<Value>, mut text: impl FnMut(usize, &[u8]) -> Result<Arc<str>>) -> Result<usize> {
     let mut pos = 0;
     let n = get_varint(b, &mut pos)? as usize;
     let mut at = 0;
-    for &c in cols {
+    for (place, &c) in cols.iter().enumerate() {
         let c = c as usize;
         if c >= n {
             break;
@@ -1027,7 +1040,17 @@ pub fn decode_cols(b: &[u8], cols: &[u32], out: &mut Vec<Value>) -> Result<usize
             skip_value_fast(b, &mut pos)?;
             at += 1;
         }
-        out.push(decode_value(b, &mut pos)?);
+        match b.get(pos) {
+            Some(&tag::TEXT) => {
+                pos += 1;
+                out.push(Value::Text(text(place, take_bytes(b, &mut pos)?)?));
+            }
+            Some(&tag::INT4) if pos + 5 <= b.len() => {
+                out.push(Value::Int4(i32::from_le_bytes(b[pos + 1..pos + 5].try_into().unwrap())));
+                pos += 5;
+            }
+            _ => out.push(decode_value(b, &mut pos)?),
+        }
         at += 1;
     }
     Ok(n)

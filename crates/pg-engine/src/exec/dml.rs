@@ -3191,9 +3191,13 @@ pub fn update_row_rls(
             if new_key != dkey {
                 return true;
             }
-            let mut cols = HashSet::new();
-            super::sizing::index_columns(bix, &mut cols);
-            cols.is_empty() || cols.iter().any(|&c| !same_image(old.get(c), new.get(c)))
+            // (Its columns walked, no set made: one may come twice, which changes no answer.)
+            let (mut any, mut differ) = (false, false);
+            super::sizing::each_index_column(bix, &mut |c| {
+                any = true;
+                differ = differ || !same_image(old.get(c), new.get(c));
+            });
+            !any || differ
         })
         .collect();
     let mut new_vals: Vec<Option<Option<Vec<Value>>>> = vec![None; rules.indexes.len()];
@@ -6444,7 +6448,8 @@ impl BulkDels {
         if self.read.is_empty() {
             return Ok(true);
         }
-        let data = super::scan::row_data(bytes)?;
+        // (The values past the header, its numbers stepped over unread.)
+        let Some(data) = super::scan::row_data_fast(bytes) else { return Ok(false) };
         let mut pos = 0;
         let n = crate::storage::sst::get_varint(data, &mut pos)? as usize;
         let mut col = 0;
@@ -6481,8 +6486,9 @@ impl BulkDels {
                 (Some(cols), true) => {
                     crate::storage::keys::put_u32(out, t.oid);
                     crate::storage::keys::put_u32(out, ix.bix.index.id);
-                    for &(j, desc, nulls_first) in cols {
-                        crate::storage::keys::encode_index_value(out, &Value::Int8(self.vals[j]), desc, nulls_first, None);
+                    // (Never NULL here, so the NULLs' place doesn't matter: `ints`.)
+                    for &(j, desc, _) in cols {
+                        crate::storage::keys::encode_index_int(out, self.vals[j], desc);
                     }
                     out.extend_from_slice(&key[8..]);
                     #[cfg(debug_assertions)]
@@ -6662,7 +6668,10 @@ impl BulkDelete {
     /// Whether row `i`'s stored values went out of line in its tuple (`sizing::toast_gone_old`,
     /// sized from its stored bytes where they size it: under the threshold, none did).
     fn toast_gone(&self, t: &Table, bytes: &[u8], ctx: &ExecCtx) -> Result<bool> {
-        let data = super::scan::row_data(bytes)?;
+        let data = match super::scan::row_data_fast(bytes) {
+            Some(d) => d,
+            None => super::scan::row_data(bytes)?,
+        };
         // (A row with every value in line and every column stored, its tuple under the
         // threshold by its bytes alone: not sized value by value.)
         if let Some(slack) = self.slack
@@ -6920,11 +6929,15 @@ impl DeleteNode {
         // alone (it may wait), and so on. A row locked: unchanged since the snapshot, or its
         // newer version (READ COMMITTED: deleted if it still passes the recheck).
         let mut gone: Vec<usize> = Vec::with_capacity(n);
+        // (Each of `gone`'s place in the compact set when `lock_rows_compact` locked it.)
+        let mut compact = Vec::with_capacity(n);
         let mut newer: Vec<(usize, Row)> = Vec::new();
+        let mut placed = Vec::with_capacity(n);
         let mut i = 0;
         while i < n {
-            let fast = ctx.txn.borrow_mut().lock_rows_compact(keys[i..].iter().copied(), mode);
-            let upto = i + fast;
+            placed.clear();
+            let fast = ctx.txn.borrow_mut().lock_rows_compact(keys[i..].iter().copied(), mode, &mut placed);
+            let (from, upto) = (i, i + fast);
             while i < n {
                 let locked = if i < upto {
                     super::scan::after_lock(&t, keys[i], mode, Xltw::Delete, false, ctx)?
@@ -6935,7 +6948,10 @@ impl DeleteNode {
                 };
                 match locked {
                     Locked::Skip => {}
-                    Locked::Same => gone.push(i),
+                    Locked::Same => {
+                        gone.push(i);
+                        compact.push(placed.get(i - from).copied().filter(|_| i < upto));
+                    }
                     Locked::Newer(bytes) => {
                         let fresh = decode_table_row(&t, &bytes)?;
                         let keep = match &self.plan.recheck {
@@ -6945,6 +6961,7 @@ impl DeleteNode {
                         if keep {
                             newer.push((gone.len(), fresh));
                             gone.push(i);
+                            compact.push(placed.get(i - from).copied().filter(|_| i < upto));
                         }
                     }
                 }
@@ -6968,7 +6985,7 @@ impl DeleteNode {
         }
         let gone_keys: Vec<&[u8]> = gone.iter().map(|&i| keys[i]).collect();
         // heap_delete sets their xmax: writers of their unique keys wait for us now.
-        ctx.txn.borrow_mut().rows_modified(gone_keys.iter().copied());
+        ctx.txn.borrow_mut().rows_modified_compact(gone_keys.iter().copied().zip(compact.iter().copied()));
         let indexes = &self.plan.indexes;
         let mut was_gone = |j: usize| -> Result<bool> {
             if bulk.toast_locked.get() {

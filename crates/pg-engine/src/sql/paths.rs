@@ -5767,12 +5767,26 @@ impl Planner<'_, '_> {
             let trans = match &*p {
                 Plan::Agg { aggs, .. } => (
                     aggs.len(),
-                    aggs.iter().map(|a| parallel::agg_trans_space(a.def.sig.oid)).sum::<f64>(),
+                    aggs.iter().map(parallel::agg_call_space).sum::<f64>(),
                 ),
                 _ => (0, 0.0),
             };
+            let plain_group = matches!(p, Plan::Agg { sets: None, .. });
+            // (The aggregates' own order, make_pathkeys_for_groupagg's: after the group keys
+            // that group something, `hinted_scan`.)
+            let agg_keys: Vec<Expr> = match &*p {
+                Plan::Agg { sets: None, aggs, .. } => {
+                    presort_agg_keys(aggs).unwrap_or_default().into_iter().map(|k| k.expr).collect()
+                }
+                _ => Vec::new(),
+            };
+            // (An aggregate with DISTINCT or ORDER BY is never hashed: numOrderedAggs.)
+            let no_hash = matches!(&*p, Plan::Agg { aggs, .. } if aggs.iter().any(|a| a.distinct || !a.order_by.is_empty()));
+            let n_agg = agg_keys.len();
+            let mut keys = keys;
+            keys.extend(agg_keys);
             if let Plan::Agg { input, .. } | Plan::Distinct { input, .. } = p
-                && self.hinted_scan(take(input), &n, keys, distinct, trans, lim, sorted_by.as_ref())
+                && self.hinted_scan(take(input), &n, keys, distinct, (plain_group, n_agg, no_hash), trans, lim, sorted_by.as_ref())
             {
                 return;
             }
@@ -6017,6 +6031,9 @@ impl Planner<'_, '_> {
             // (A cursor's fraction of the rows is the same fraction of the scan / join
             // under the qual: one relation's paths, as PostgreSQL has them.)
             Plan::Filter { .. } if lim.is_some_and(|l| cursor_fraction(l.0).is_some()) => lim,
+            // (A grouping's HAVING: the LIMIT's fraction is the level's, the grouping's paths
+            // compared by it as without one.)
+            Plan::Filter { input, .. } if matches!(**input, Plan::Agg { sets: None, .. }) => lim,
             // (A UNION ALL's arms are planned for the fraction the LIMIT reads:
             // set_subquery_pathlist passes the tuple_fraction down.)
             Plan::Append { inh: None, .. }
@@ -6542,17 +6559,23 @@ impl Planner<'_, '_> {
         needed: &[bool],
         keys: Vec<Expr>,
         distinct: bool,
+        (plain_group, n_agg, no_hash): (bool, usize, bool),
         trans: (usize, f64),
         lim: Option<(f64, f64)>,
         sorted_by: Option<&(GroupDirs, Option<Option<(f64, f64)>>)>,
     ) -> bool {
         let scan_needed = scan_needs(p, needed);
-        let Some((s, mapped)) = sort_target(p, keys) else {
+        let Some((s, mut mapped)) = sort_target(p, keys) else {
             return false;
         };
         if !plannable(s) {
             return false;
         }
+        // (The last `n_agg` keys are the aggregates' own sort keys, beyond the group keys:
+        // an order by one is useful to the grouping too, pathkeys_useful_for_grouping over
+        // group_pathkeys as make_pathkeys_for_groupagg extends them, so a path in it is kept
+        // beside one in a group key's; a path in the keys' order is sorted further for them.)
+        let agg_mapped: Vec<Expr> = mapped.split_off(mapped.len().saturating_sub(n_agg));
         // The GROUP BY keys' directions, an ORDER BY's above it (transformGroupClause takes
         // its sort operators), as the scan's columns; and the ORDER BY as such keys, when it
         // is all GROUP BY keys and the grouping can give its order.
@@ -6569,6 +6592,9 @@ impl Planner<'_, '_> {
         let dir_of = |e: &Expr| {
             dir_cols.iter().find(|(c, ..)| same_key(c, e)).map_or((false, false), |&(_, d, n)| (d, n))
         };
+        // (Every key a column of the scan: a path in the order of some of them can have
+        // the rest sorted within, below.)
+        let all_cols = mapped.iter().all(|e| matches!(e, Expr::Col(i, _) if *i < s.table.columns.len()));
         let merge: Vec<Expr> = mapped
             .into_iter()
             .filter_map(|e| match e {
@@ -6587,6 +6613,20 @@ impl Planner<'_, '_> {
         if merge.is_empty() {
             return false;
         }
+        // (remove_useless_groupby_columns: the keys a unique key of the table among them
+        // determines group nothing more, and are no pathkeys of the grouping; not with
+        // grouping sets. One that is an aggregate's sort key is that still, below.)
+        let merge: Vec<Expr> = if plain_group {
+            let redundant = crate::sql::explain::unique_key_redundant(&self.cat, merge.len(), &|k| match &merge[k] {
+                Expr::Col(i, _) => Some((s.table.clone(), *i)),
+                _ => None,
+            });
+            merge.into_iter().zip(redundant).filter(|(_, r)| !*r).map(|(e, _)| e).collect()
+        } else {
+            merge
+        };
+        // (The aggregates' sort keys that aren't group keys left: sorted for within a group.)
+        let agg_sorts = agg_mapped.iter().any(|e| !merge.iter().any(|m| same_key(m, e)));
         // (Keys in a direction of their own: the grouping's pathkeys, which index paths read
         // backward may have, the ORDER BY's first.)
         let keys = if merge.iter().any(|m| dir_of(m) != (false, false)) {
@@ -6615,7 +6655,21 @@ impl Planner<'_, '_> {
         // The grouping over each path (create_final_distinct_paths / add_paths_to_grouping_rel,
         // as far as they differ): the cheapest path hashed or sorted, or a path already in
         // the keys' order grouped as it comes.
-        let list = self.paths(&rel, &want);
+        let agg_cols: Vec<Expr> = agg_mapped
+            .iter()
+            .filter_map(|e| match e {
+                Expr::Col(i, _) if *i < s.table.columns.len() => Some(Expr::Col(*i, s.table.columns[*i].ty.clone())),
+                _ => None,
+            })
+            .filter(|e| !want.merge.iter().any(|m| same_key(m, e)))
+            .collect();
+        let list = if agg_cols.is_empty() {
+            self.paths(&rel, &want)
+        } else {
+            let mut w = want.clone();
+            w.merge.extend(agg_cols.iter().cloned());
+            self.paths(&rel, &w)
+        };
         let Some(c) = cheapest(&list).cloned() else {
             return false;
         };
@@ -6629,7 +6683,7 @@ impl Planner<'_, '_> {
         // aggregation's do either way. Hashing spills groups that outgrow hash_mem.)
         let spill = self.g.hashagg_spill(c.rows, width, groups, trans.0, trans.1).1;
         let hashed = (
-            !self.g.hashagg as u32,
+            if no_hash { 1000 } else { !self.g.hashagg as u32 },
             c.total + spill + if distinct { groups * costs::CPU_TUPLE_COST } else { 0.0 },
         );
         let sort_total = costs::sort_cost(c.total, c.rows, width, None).1;
@@ -6646,6 +6700,58 @@ impl Planner<'_, '_> {
                 && p.keys[..n].iter().all(|k| {
                     (k.desc, k.nulls_first) == dir_of(&k.expr) && want.merge.iter().any(|m| same_key(m, &k.expr))
                 })
+        };
+        // A path in the order of some of the keys, the rest sorted within its runs
+        // (make_ordered_path: an Incremental Sort over a path with presorted keys, never a
+        // full sort of a path that isn't the cheapest). The keys lead with the path's
+        // (get_useful_group_keys_orderings / get_useful_pathkeys_for_distinct:
+        // group_keys_reorder_by_pathkeys), or with those settings off stay as the query has
+        // them (an ORDER BY's first: preprocess_groupclause). How many keys of the path
+        // lead them (0: none, or all of them, which `covers` is).
+        let reorder = if distinct {
+            self.g.distinct_reordering
+        } else {
+            self.ctx
+                .sess
+                .settings
+                .borrow()
+                .get_str("enable_group_by_reordering")
+                .is_none_or(|v| v != "off" && v != "false")
+        };
+        let written: Vec<&Expr> = order_seq.iter().flatten().map(|(e, ..)| e).chain(want.merge.iter()).fold(
+            Vec::new(),
+            |mut v, e| {
+                if !v.iter().any(|x| same_key(x, e)) {
+                    v.push(e);
+                }
+                v
+            },
+        );
+        let presorted_of = |p: &Path| -> usize {
+            if !all_cols || !self.g.incremental_sort {
+                return 0;
+            }
+            let mut n = 0;
+            for (i, k) in p.keys.iter().enumerate() {
+                let ok = (k.desc, k.nulls_first) == dir_of(&k.expr)
+                    && if reorder {
+                        want.merge.iter().any(|m| same_key(m, &k.expr))
+                            && !p.keys[..i].iter().any(|x| same_key(&x.expr, &k.expr))
+                    } else {
+                        written.get(i).is_some_and(|w| same_key(w, &k.expr))
+                    };
+                if !ok {
+                    break;
+                }
+                n += 1;
+            }
+            if n >= want.merge.len() { 0 } else { n }
+        };
+        // (cost_incremental_sort over it: its runs as many as the presorted keys' groups.)
+        let inc_sorted = |p: &Path, pre: usize| -> (f64, f64) {
+            let exprs: Vec<&Expr> = p.keys[..pre].iter().map(|k| &k.expr).collect();
+            let runs = self.num_groups(&rel, &exprs, p.rows);
+            costs::incremental_sort_cost(p.startup, p.total, p.rows, width, runs, None)
         };
         // An ORDER BY of GROUP BY keys alone above: the grouping's paths ordered for it
         // (create_ordered_paths over the grouping's): those in its order as they are, the
@@ -6695,9 +6801,41 @@ impl Planner<'_, '_> {
                 (sorted_at, c.clone())
             };
             for p in list.iter().filter(|p| covers(p)) {
-                let total = p.total + per_input + per_group;
+                // (Sorted further for the aggregates' own order: below.)
+                let (pst, ptot) = match agg_sorts {
+                    true if !self.g.incremental_sort => continue,
+                    true => inc_sorted(p, want.merge.len()),
+                    false => (p.startup, p.total),
+                };
+                let total = ptot + per_input + per_group;
                 let at = if in_order(p) {
-                    at_limit(p.disabled, p.startup, total)
+                    at_limit(p.disabled, pst, total)
+                } else {
+                    let (ts, tt) = top_sort(total);
+                    at_limit(p.disabled + !self.g.sort as u32, ts, tt)
+                };
+                if at.0 < pick.0.0 || (at.0 == pick.0.0 && at.1 < pick.0.1) {
+                    pick = (at, p.clone());
+                }
+            }
+            // (Sorted within a path's runs: its groups come out in the path's keys, then the
+            // rest as written.)
+            for p in &list {
+                let pre = presorted_of(p);
+                if pre == 0 {
+                    continue;
+                }
+                let (ist, itot) = inc_sorted(p, pre);
+                let total = itot + per_input + per_group;
+                let out: Vec<&Expr> = p.keys[..pre]
+                    .iter()
+                    .map(|k| &k.expr)
+                    .chain(written.iter().copied().filter(|w| !p.keys[..pre].iter().any(|k| same_key(&k.expr, w))))
+                    .collect();
+                let ordered = out.len() >= seq.len()
+                    && out.iter().zip(seq).all(|(k, (e, d, n))| same_key(k, e) && dir_of(k) == (*d, *n));
+                let at = if ordered {
+                    at_limit(p.disabled, ist, total)
                 } else {
                     let (ts, tt) = top_sort(total);
                     at_limit(p.disabled + !self.g.sort as u32, ts, tt)
@@ -6716,7 +6854,25 @@ impl Planner<'_, '_> {
             if !covers(p) {
                 continue;
             }
-            let cost = (p.disabled, p.total);
+            // (A grouping whose aggregates sort its input further, make_pathkeys_for_groupagg:
+            // the path sorted within the keys' groups, an Incremental Sort or nothing.)
+            let total = match agg_sorts {
+                true if !self.g.incremental_sort => continue,
+                true => inc_sorted(p, want.merge.len()).1,
+                false => p.total,
+            };
+            let cost = (p.disabled, total);
+            if cost.0 < best_cost.0 || (cost.0 == best_cost.0 && cost.1 < best_cost.1) {
+                best = p.clone();
+                best_cost = cost;
+            }
+        }
+        for p in &list {
+            let pre = presorted_of(p);
+            if pre == 0 {
+                continue;
+            }
+            let cost = (p.disabled, inc_sorted(p, pre).1);
             if cost.0 < best_cost.0 || (cost.0 == best_cost.0 && cost.1 < best_cost.1) {
                 best = p.clone();
                 best_cost = cost;
@@ -6743,8 +6899,23 @@ impl Planner<'_, '_> {
                 (c.disabled + sorted.0, frac(sst, per_group), c.clone())
             };
             for p in &list {
-                let cost = frac(p.startup, p.total - p.startup + per_input + per_group);
+                if agg_sorts && (!covers(p) || !self.g.incremental_sort) {
+                    continue;
+                }
+                let (st, tot) = if agg_sorts { inc_sorted(p, want.merge.len()) } else { (p.startup, p.total) };
+                let cost = frac(st, tot - st + per_input + per_group);
                 if covers(p) && (p.disabled < pick.0 || (p.disabled == pick.0 && cost < pick.1)) {
+                    pick = (p.disabled, cost, p.clone());
+                }
+            }
+            for p in &list {
+                let pre = presorted_of(p);
+                if pre == 0 {
+                    continue;
+                }
+                let (ist, itot) = inc_sorted(p, pre);
+                let cost = frac(ist, itot - ist + per_input + per_group);
+                if p.disabled < pick.0 || (p.disabled == pick.0 && cost < pick.1) {
                     pick = (p.disabled, cost, p.clone());
                 }
             }

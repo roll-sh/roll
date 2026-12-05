@@ -1,0 +1,306 @@
+> CREATE TABLE a362_dim (id int, a text, b text, c text, name text, d int, e text, f bigint, g text, s smallint)
+-- CREATE TABLE
+
+> INSERT INTO a362_dim
+>   SELECT i, 'a' || i, repeat('b', 200), 'c', 'name ' || (i % 97), i % 7, 'e', i::bigint * 3, repeat('g', 200), (i % 300)::smallint
+>   FROM generate_series(1, 24000) i
+-- INSERT 0 24000
+
+> ALTER TABLE a362_dim ADD COLUMN extra int DEFAULT 7
+-- ALTER TABLE
+
+> ALTER TABLE a362_dim ADD COLUMN note text DEFAULT 'né'
+-- ALTER TABLE
+
+> INSERT INTO a362_dim
+>   SELECT i, NULL, 'b', 'c', 'naïve ' || (i % 11), i, 'e', i, 'g', 1, i, 'x' || (i % 3)
+>   FROM generate_series(24001, 24200) i
+-- INSERT 0 200
+
+> INSERT INTO a362_dim VALUES (NULL, 'nokey', 'b', 'c', 'null key', 1, 'e', NULL, 'g', NULL, 1, 'x')
+-- INSERT 0 1
+
+> INSERT INTO a362_dim VALUES (NULL, 'nokey2', 'b', 'c', 'null key 2', 2, 'e', NULL, 'g', NULL, 2, 'y')
+-- INSERT 0 1
+
+> CREATE TABLE a362_fact (k int, v int, kb bigint, ks smallint, kt text, pad text)
+-- CREATE TABLE
+
+> INSERT INTO a362_fact
+>   SELECT (i * 7) % 24500, i, ((i * 7) % 24500)::bigint * 3, (i % 320)::smallint, 'name ' || (i % 120), repeat('p', 60)
+>   FROM generate_series(1, 30000) i
+-- INSERT 0 30000
+
+> INSERT INTO a362_fact VALUES (NULL, -1, NULL, NULL, NULL, '')
+-- INSERT 0 1
+
+> ANALYZE a362_dim
+-- ANALYZE
+
+> ANALYZE a362_fact
+-- ANALYZE
+
+> SET parallel_setup_cost = 0
+-- SET
+
+> SET parallel_tuple_cost = 0
+-- SET
+
+> SET min_parallel_table_scan_size = 0
+-- SET
+
+> SET max_parallel_workers_per_gather = 2
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> EXPLAIN (COSTS OFF)
+> SELECT count(*), sum(length(d.name)), min(d.name), max(d.name) FROM a362_fact f JOIN a362_dim d ON f.k = d.id
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 2
+        ->  Partial Aggregate
+              ->  Parallel Hash Join
+                    Hash Cond: (f.k = d.id)
+                    ->  Parallel Seq Scan on a362_fact f
+                    ->  Parallel Hash
+                          ->  Parallel Seq Scan on a362_dim d
+-- EXPLAIN
+
+> SELECT count(*), sum(length(d.name)), min(d.name), max(d.name) FROM a362_fact f JOIN a362_dim d ON f.k = d.id
+count:int8 | sum:int8 | min:text | max:text
+29656 | 204569 | name 0 | naïve 9
+-- SELECT 1
+
+> SELECT count(*), sum(d.extra), min(d.note), max(d.note), count(d.a) FROM a362_fact f JOIN a362_dim d ON f.k = d.id
+count:int8 | sum:int8 | min:text | max:text | count:int8
+29656 | 5797400 | né | x2 | 29424
+-- SELECT 1
+
+> SELECT count(*), sum(d.d), min(d.name) FROM a362_fact f JOIN a362_dim d ON f.kb = d.f
+count:int8 | sum:int8 | min:text
+29514 | 2168775 | name 0
+-- SELECT 1
+
+> SELECT count(*), sum(d.d), max(d.name) FROM a362_fact f JOIN a362_dim d ON f.ks = d.s WHERE f.v <= 600
+count:int8 | sum:int8 | max:text
+46800 | 9779398 | naïve 9
+-- SELECT 1
+
+> SELECT count(*), sum(d.d) FROM a362_fact f JOIN a362_dim d ON f.k = d.f
+count:int8 | sum:int8
+10226 | 5591432
+-- SELECT 1
+
+> SELECT count(*), sum(d.id) FROM a362_fact f JOIN a362_dim d ON f.kt = d.name WHERE f.v <= 300 AND d.id % 50 = 0
+count:int8 | sum:int8
+1258 | 15098700
+-- SELECT 1
+
+> SELECT count(*), sum(d.d) FROM a362_fact f JOIN a362_dim d ON f.k = d.id AND f.ks = d.s
+count:int8 | sum:int8
+183 | 0
+-- SELECT 1
+
+> SELECT count(*), sum(d.d), min(d.note) FROM a362_fact f JOIN a362_dim d ON f.k + 1 = d.id + 1
+count:int8 | sum:int8 | min:text
+29656 | 5591432 | né
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF)
+> SELECT count(*), count(d.id), count(f.k), sum(d.d), min(d.name) FROM a362_fact f FULL JOIN a362_dim d ON f.k = d.id
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 2
+        ->  Partial Aggregate
+              ->  Parallel Hash Full Join
+                    Hash Cond: (f.k = d.id)
+                    ->  Parallel Seq Scan on a362_fact f
+                    ->  Parallel Hash
+                          ->  Parallel Seq Scan on a362_dim d
+-- EXPLAIN
+
+> SELECT count(*), count(d.id), count(f.k), sum(d.d), min(d.name) FROM a362_fact f FULL JOIN a362_dim d ON f.k = d.id
+count:int8 | count:int8 | count:int8 | sum:int8 | min:text
+50746 | 50399 | 30000 | 9784604 | name 0
+-- SELECT 1
+
+> SELECT count(*), count(f.k), sum(d.extra), max(d.name) FROM a362_fact f RIGHT JOIN a362_dim d ON f.k = d.id
+count:int8 | count:int8 | sum:int8 | max:text
+50401 | 29656 | 10062578 | null key 2
+-- SELECT 1
+
+> SELECT count(*), count(d.id), max(d.note) FROM a362_fact f LEFT JOIN a362_dim d ON f.k = d.id
+count:int8 | count:int8 | max:text
+30001 | 29656 | x2
+-- SELECT 1
+
+> SELECT d.id, d.name, d.note, d.extra, f.v FROM a362_fact f JOIN a362_dim d ON f.k = d.id WHERE f.v IN (3, 3457, 20000) ORDER BY f.v
+id:int4 | name:text | note:text | extra:int4 | v:int4
+21 | name 21 | né | 7 | 3
+24199 | naïve 10 | x1 | 24199 | 3457
+17500 | name 40 | né | 7 | 20000
+-- SELECT 3
+
+> SELECT count(*), md5(string_agg(d.id || '=' || d.name || '/' || coalesce(d.a, '-') || '/' || d.note, ',' ORDER BY f.v)) FROM a362_fact f JOIN a362_dim d ON f.k = d.id
+count:int8 | md5:text
+29656 | 6b59605ad0a8de27f48b89185f86901a
+-- SELECT 1
+
+> SELECT d.name, count(*), min(d.id), max(d.id) FROM a362_fact f JOIN a362_dim d ON f.k = d.id WHERE d.name LIKE 'name 9%' OR d.name LIKE 'na_ve%' GROUP BY d.name ORDER BY d.name
+name:text | count:int8 | min:int4 | max:int4
+name 9 | 309 | 203 | 23968
+name 90 | 300 | 672 | 23758
+name 91 | 309 | 91 | 23856
+name 92 | 309 | 189 | 23954
+name 93 | 301 | 287 | 23373
+name 94 | 301 | 385 | 23471
+name 95 | 300 | 483 | 23569
+name 96 | 300 | 581 | 23667
+naïve 0 | 24 | 24024 | 24178
+naïve 1 | 24 | 24003 | 24157
+naïve 10 | 24 | 24045 | 24199
+naïve 2 | 16 | 24059 | 24136
+naïve 3 | 24 | 24038 | 24192
+naïve 4 | 24 | 24017 | 24171
+naïve 5 | 16 | 24073 | 24150
+naïve 6 | 16 | 24052 | 24129
+naïve 7 | 24 | 24031 | 24185
+naïve 8 | 24 | 24010 | 24164
+naïve 9 | 16 | 24066 | 24143
+-- SELECT 19
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> CREATE TEMP TABLE a362_before AS SELECT seq_tup_read FROM pg_stat_user_tables WHERE relname = 'a362_dim'
+-- SELECT 1
+
+> SELECT count(*), sum(d.d) FROM a362_fact f JOIN a362_dim d ON f.k = d.id
+count:int8 | sum:int8
+29656 | 5591432
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.seq_tup_read - b.seq_tup_read AS read FROM pg_stat_user_tables s, a362_before b WHERE s.relname = 'a362_dim'
+read:int8
+24202
+-- SELECT 1
+
+> DROP TABLE a362_before
+-- DROP TABLE
+
+> SET work_mem = '64kB'
+-- SET
+
+> SELECT count(*), sum(length(d.name)), sum(d.extra), max(d.note) FROM a362_fact f JOIN a362_dim d ON f.k = d.id
+count:int8 | sum:int8 | sum:int8 | max:text
+29656 | 204569 | 5797400 | x2
+-- SELECT 1
+
+> SELECT count(*), count(d.id), count(f.k), sum(d.d) FROM a362_fact f FULL JOIN a362_dim d ON f.k = d.id
+count:int8 | count:int8 | count:int8 | sum:int8
+50746 | 50399 | 30000 | 9784604
+-- SELECT 1
+
+> RESET work_mem
+-- RESET
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF)
+> SELECT count(*), sum(length(d.name)), min(d.name), max(d.name) FROM a362_fact f JOIN a362_dim d ON f.k = d.id
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (f.k = d.id)
+        ->  Seq Scan on a362_fact f
+        ->  Hash
+              ->  Seq Scan on a362_dim d
+-- EXPLAIN
+
+> SELECT count(*), sum(length(d.name)), min(d.name), max(d.name) FROM a362_fact f JOIN a362_dim d ON f.k = d.id
+count:int8 | sum:int8 | min:text | max:text
+29656 | 204569 | name 0 | naïve 9
+-- SELECT 1
+
+> SELECT count(*), sum(d.d), min(d.name) FROM a362_fact f JOIN a362_dim d ON f.kb = d.f
+count:int8 | sum:int8 | min:text
+29514 | 2168775 | name 0
+-- SELECT 1
+
+> SELECT count(*), sum(d.d), max(d.name) FROM a362_fact f JOIN a362_dim d ON f.ks = d.s WHERE f.v <= 600
+count:int8 | sum:int8 | max:text
+46800 | 9779398 | naïve 9
+-- SELECT 1
+
+> SELECT count(*), sum(d.id) FROM a362_fact f JOIN a362_dim d ON f.kt = d.name WHERE f.v <= 300 AND d.id % 50 = 0
+count:int8 | sum:int8
+1258 | 15098700
+-- SELECT 1
+
+> SELECT count(*), count(d.id), count(f.k), sum(d.d), min(d.name) FROM a362_fact f FULL JOIN a362_dim d ON f.k = d.id
+count:int8 | count:int8 | count:int8 | sum:int8 | min:text
+50746 | 50399 | 30000 | 9784604 | name 0
+-- SELECT 1
+
+> SELECT count(*), count(f.k), sum(d.extra), max(d.name) FROM a362_fact f RIGHT JOIN a362_dim d ON f.k = d.id
+count:int8 | count:int8 | sum:int8 | max:text
+50401 | 29656 | 10062578 | null key 2
+-- SELECT 1
+
+> SELECT d.id, d.name, d.note, d.extra, f.v FROM a362_fact f JOIN a362_dim d ON f.k = d.id WHERE f.v IN (3, 3457, 20000) ORDER BY f.v
+id:int4 | name:text | note:text | extra:int4 | v:int4
+21 | name 21 | né | 7 | 3
+24199 | naïve 10 | x1 | 24199 | 3457
+17500 | name 40 | né | 7 | 20000
+-- SELECT 3
+
+> SET work_mem = '64kB'
+-- SET
+
+> SELECT count(*), sum(length(d.name)), sum(d.extra), max(d.note) FROM a362_fact f JOIN a362_dim d ON f.k = d.id
+count:int8 | sum:int8 | sum:int8 | max:text
+29656 | 204569 | 5797400 | x2
+-- SELECT 1
+
+> RESET work_mem
+-- RESET
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> RESET min_parallel_table_scan_size
+-- RESET
+
+> RESET parallel_tuple_cost
+-- RESET
+
+> RESET parallel_setup_cost
+-- RESET
+
+> RESET enable_mergejoin
+-- RESET
+
+> RESET enable_nestloop
+-- RESET
+
+> DROP TABLE a362_fact
+-- DROP TABLE
+
+> DROP TABLE a362_dim
+-- DROP TABLE
+

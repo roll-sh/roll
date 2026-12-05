@@ -574,13 +574,24 @@ impl Planner<'_, '_> {
         }
         let (ro, ko) = (leaves[r].1, leaves[k].1);
         let n = rs.table.columns.len();
-        let in_r = |e: &Expr| {
-            let cs = e.columns();
-            !cs.is_empty() && cs.iter().all(|&c| c >= ro && c < ro + n)
+        // (Whether an expression reads columns, and only ones of the scan at `off`: walked,
+        // no list made of them.)
+        let within = |e: &Expr, off: usize| {
+            let (mut any, mut all) = (false, true);
+            e.walk(&mut |x| {
+                if let Expr::Col(c, _) = x {
+                    any = true;
+                    all &= *c >= off && *c < off + n;
+                }
+            });
+            any && all
         };
-        let in_k = |e: &Expr| {
-            let cs = e.columns();
-            !cs.is_empty() && cs.iter().all(|&c| c >= ko && c < ko + n)
+        let in_r = |e: &Expr| within(e, ro);
+        let in_k = |e: &Expr| within(e, ko);
+        let reads = |e: &Expr| {
+            let mut any = false;
+            e.walk(&mut |x| any |= matches!(x, Expr::Col(..)));
+            any
         };
         let filter = |s: &ScanPlan, off: usize| {
             let mut v = Vec::new();
@@ -595,19 +606,21 @@ impl Planner<'_, '_> {
         // equalities: the removed scan's own, the join's, the kept scan's own. (Not an outer
         // join's ON clauses: they don't equate the columns of its sides' rows, which
         // `t7 CROSS JOIN t8 LEFT JOIN t9 ON t8.id = t9.a AND t7.id = t9.a` keeps unequal.)
-        let mut ecs: Vec<Vec<Expr>> = Vec::new();
-        let quals = filter(rs, ro)
-            .into_iter()
-            .chain(clauses.iter().filter(|(_, outer)| !outer).map(|(e, _)| e.clone()))
-            .chain(filter(ks, ko));
+        // (The members read where they are: no clause is copied to look at it.)
+        let mut ecs: Vec<Vec<&Expr>> = Vec::new();
+        let (rf, kf) = (filter(rs, ro), filter(ks, ko));
+        let quals = rf
+            .iter()
+            .chain(clauses.iter().filter(|(_, outer)| !outer).map(|(e, _)| e))
+            .chain(kf.iter());
         for q in quals {
-            let Some((a, b)) = equality(&q) else { continue };
-            if a.columns().is_empty() || b.columns().is_empty() {
+            let Some((a, b)) = equality(q) else { continue };
+            if !reads(a) || !reads(b) {
                 continue;
             }
-            let (a, b) = (bare(a).clone(), bare(b).clone());
-            let pos = |e: &Expr, ecs: &[Vec<Expr>]| ecs.iter().position(|m| m.iter().any(|x| x.same_as(e)));
-            match (pos(&a, &ecs), pos(&b, &ecs)) {
+            let (a, b) = (bare(a), bare(b));
+            let pos = |e: &Expr, ecs: &[Vec<&Expr>]| ecs.iter().position(|m| m.iter().any(|x| x.same_as(e)));
+            match (pos(a, &ecs), pos(b, &ecs)) {
                 (Some(i), Some(j)) if i != j => {
                     let (lo, hi) = (i.min(j), i.max(j));
                     let moved = ecs.remove(hi);
@@ -628,8 +641,8 @@ impl Planner<'_, '_> {
                 continue;
             };
             joined = true;
-            let x = x.clone().shift_cols(-(ro as isize));
-            let y = y.clone().shift_cols(-(ko as isize));
+            let x = (*x).clone().shift_cols(-(ro as isize));
+            let y = (*y).clone().shift_cols(-(ko as isize));
             if x.same_as(&y) {
                 cands.push((y, None));
             }

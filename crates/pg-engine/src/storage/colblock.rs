@@ -218,6 +218,10 @@ struct Split<'a> {
     ncols: usize,
 }
 
+/// `split`'s step for a column of strings (text, bytea) of a length under 128: its tag, a
+/// length byte, the bytes.
+const STR_STEP: u8 = 0xFE;
+
 fn split<'a>(rows: &'a [&'a [u8]]) -> Option<Split<'a>> {
     let first = *rows.first()?.first()?;
     let tid = match first {
@@ -230,6 +234,7 @@ fn split<'a>(rows: &'a [&'a [u8]]) -> Option<Split<'a>> {
     let mut spans = Vec::new();
     let mut tags = Vec::new();
     let mut ncols = None;
+    let mut plan: Vec<(u8, u8)> = Vec::new();
     for (r, v) in rows.iter().enumerate() {
         if v.first() != Some(&first) {
             return None;
@@ -250,11 +255,38 @@ fn split<'a>(rows: &'a [&'a [u8]]) -> Option<Split<'a>> {
         if *ncols.get_or_insert(c) != c {
             return None;
         }
-        for x in 0..c {
-            let s = p;
-            super::cols::skip(v, &mut p).ok()?;
-            spans[x * n + r] = (s as u32, p as u32);
-            tags[x * n + r] = v[s];
+        if r == 0 {
+            for x in 0..c {
+                let s = p;
+                super::cols::skip(v, &mut p).ok()?;
+                spans[x * n] = (s as u32, p as u32);
+                tags[x * n] = v[s];
+            }
+            // (Each column's step by its first row's tag: a value of that tag is stepped over
+            // by one compare, any other by `cols::skip`.)
+            plan.extend((0..c).map(|x| {
+                let t = tags[x * n];
+                (t, match t {
+                    tag::TEXT | tag::BYTEA => STR_STEP,
+                    _ => fixed_width(t).unwrap_or(0),
+                })
+            }));
+        } else {
+            for (x, &(pt, w)) in plan.iter().enumerate() {
+                let s = p;
+                let t = *v.get(s)?;
+                p = match w {
+                    STR_STEP if t == pt && v.get(s + 1).is_some_and(|&l| l < 0x80) => s + 2 + v[s + 1] as usize,
+                    1..=8 if t == pt => s + 1 + w as usize,
+                    _ => {
+                        let mut q = s;
+                        super::cols::skip(v, &mut q).ok()?;
+                        q
+                    }
+                };
+                spans[x * n + r] = (s as u32, p as u32);
+                tags[x * n + r] = t;
+            }
         }
         if p != v.len() {
             return None;
@@ -301,8 +333,42 @@ fn fixed_width(t: u8) -> Option<u8> {
     })
 }
 
+/// A string's bytes in a word that equal strings share: its length, its first 8 bytes and its
+/// last 8 (fewer: zeros), mixed (`encode_in`'s dictionary: unequal words, unequal strings).
+#[inline(always)]
+fn str_key(b: &[u8]) -> u64 {
+    let n = b.len();
+    // (Two loads of 8 bytes, or the bytes of a shorter one a byte at a time: no copy call.)
+    let (head, tail) = match n {
+        8.. => (word_at(b, 0), word_at(b, n - 8)),
+        _ => {
+            let x = le_bytes(b);
+            (x, x)
+        }
+    };
+    (head ^ tail.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ n as u64
+}
+
+/// The 8 bytes of `b` from `at` (`at + 8 <= b.len()`), little-endian.
+#[inline(always)]
+fn word_at(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
+}
+
+/// Up to 8 bytes, little-endian, the rest zero.
+#[inline(always)]
+fn le_bytes(s: &[u8]) -> u64 {
+    s.iter().take(8).enumerate().fold(0, |x, (i, &c)| x | (c as u64) << (8 * i))
+}
+
 /// A string value's bytes when it is `tag`, its length as `put_varint` writes it, then them.
 fn str_body(v: &[u8]) -> Option<&[u8]> {
+    // (A length under 128: its one byte, and the body the rest.)
+    if let Some(&l) = v.get(1)
+        && l < 0x80
+    {
+        return (v.len() == 2 + l as usize).then(|| &v[2..]);
+    }
     let mut p = 1;
     let n = get_varint(v, &mut p).ok()? as usize;
     (p == 1 + varint_len(n as u64) && p + n == v.len()).then(|| &v[p..])
@@ -320,9 +386,14 @@ fn num_parts(v: &[u8]) -> Option<(u32, i64, usize)> {
     if !(1..=8).contains(&n) || p + n != v.len() {
         return None;
     }
-    let mut w = [if v[p + n - 1] & 0x80 != 0 { 0xFF } else { 0 }; 8];
-    w[..n].copy_from_slice(&v[p..p + n]);
-    let x = i64::from_le_bytes(w);
+    // (Its `n` bytes, the value's last, sign-extended: one load of the value's last 8 bytes
+    // where it has them, no copy call.)
+    let raw = match v.len() {
+        8.. => word_at(v, v.len() - 8) >> (8 * (8 - n)),
+        _ => le_bytes(&v[p..]),
+    };
+    let sh = 64 - 8 * n as u32;
+    let x = ((raw << sh) as i64) >> sh;
     // (The shortest form, as the row encoder writes it: else the row wouldn't come back. Its
     // length from the bits the value needs with its sign, `decint::i128_signed_le`'s.)
     let bits = 65 - if x < 0 { (!x).leading_zeros() } else { x.leading_zeros() } as usize;
@@ -339,7 +410,7 @@ pub fn encode_lens(vals: &[u8], lens: &[u32], keys: &[u8], kends: &[u32], vbase:
         o += *l as usize;
     }
     let ks: Vec<&[u8]> = kends.iter().scan(0usize, |a, &e| Some(&keys[std::mem::replace(a, e as usize)..e as usize])).collect();
-    encode_keyed(&rows, &ks, vbase, out)
+    encode_with(&rows, &ks, Some(&vals[..o]), vbase, out)
 }
 
 /// The rows (`rows`, each a stored row's bytes) as a column section appended to `out` (the block's
@@ -351,15 +422,20 @@ pub fn encode(rows: &[&[u8]], vbase: usize, out: &mut Vec<u8>) -> bool {
 /// `encode`, with the rows' keys (`keys`, ascending, one a row; empty: none) as a key column
 /// when they are of its form.
 pub fn encode_keyed(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) -> bool {
+    encode_with(rows, keys, None, vbase, out)
+}
+
+/// `encode_keyed`; `whole`: the rows one after another (`encode_lens`'), compared at once.
+fn encode_with(rows: &[&[u8]], keys: &[&[u8]], whole: Option<&[u8]>, vbase: usize, out: &mut Vec<u8>) -> bool {
     let start = out.len();
-    let ok = encode_in(rows, keys, vbase, out);
+    let ok = encode_in(rows, keys, whole, vbase, out);
     if !ok {
         out.truncate(start);
     }
     ok
 }
 
-fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) -> bool {
+fn encode_in(rows: &[&[u8]], keys: &[&[u8]], whole: Option<&[u8]>, vbase: usize, out: &mut Vec<u8>) -> bool {
     let Some(s) = split(rows) else { return false };
     let n = rows.len();
     let vlen: usize = rows.iter().map(|r| r.len()).sum();
@@ -509,18 +585,23 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) ->
                 raw(&mut dir, &mut pay);
                 continue;
             }
-            // (Few distinct strings: a dictionary.)
+            // (Few distinct strings: a dictionary. Each distinct one's `str_key` beside it, the
+            // bytes compared only where the keys are equal: a column of strings all different
+            // gives up after 33 rows, which were ~500 compares of their bytes.)
             let mut distinct: Vec<&[u8]> = Vec::new();
+            let mut dkeys: Vec<u64> = Vec::new();
             let mut codes = Vec::with_capacity(n);
             for (r, b) in bodies.iter().enumerate() {
                 if null(r) {
                     codes.push(0u8);
                     continue;
                 }
-                let k = match distinct.iter().position(|d| d == b) {
+                let key = str_key(b);
+                let k = match dkeys.iter().zip(&distinct).position(|(&x, d)| x == key && d == b) {
                     Some(k) => k,
                     None if distinct.len() < 32 => {
                         distinct.push(b);
+                        dkeys.push(key);
                         distinct.len() - 1
                     }
                     None => {
@@ -574,20 +655,44 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) ->
     // at a time (`rows_into`), and every key the key column's at its row, the keys ascending
     // there: so a seek finds each where it is.)
     let Some(d) = ColDir::parse(out, vbase, out.len()) else { return false };
-    let all: Vec<u32> = (0..n as u32).collect();
-    let (mut buf, mut ends) = (Vec::with_capacity(vlen + n * 8), Vec::with_capacity(n));
-    d.rows_into(out, &all, None, &mut buf, &mut ends);
-    let mut o = 0;
-    for (row, &e) in rows.iter().zip(&ends) {
-        if buf[o..e] != **row {
-            return false;
+    let same = CHECK.with(|c| {
+        // (The row numbers, the rows made and their ends: kept from block to block.)
+        let (all, buf, ends) = &mut *c.borrow_mut();
+        if all.len() < n {
+            all.extend(all.len() as u32..n as u32);
         }
-        o = e;
+        buf.clear();
+        ends.clear();
+        buf.reserve(vlen + n * 8);
+        d.rows_into(out, &all[..n], None, buf, ends);
+        let mut e = 0;
+        let same = ends.iter().zip(rows).all(|(&x, r)| {
+            e += r.len();
+            x == e
+        }) && match whole {
+            Some(w) => buf[..] == *w,
+            None => rows.iter().zip(std::iter::once(0).chain(ends.iter().copied())).all(|(r, a)| buf[a..a + r.len()] == **r),
+        };
+        if buf.capacity() > CHECK_KEEP {
+            *buf = Vec::new();
+        }
+        same
+    });
+    if !same {
+        return false;
     }
     if kc.is_some() && !d.keys_are(out, keys) {
         return false;
     }
     true
+}
+
+/// A block's buffer the encoder's check keeps between blocks, at most.
+const CHECK_KEEP: usize = 1 << 20;
+
+thread_local! {
+    /// The encoder's check's buffers (`encode_in`).
+    static CHECK: std::cell::RefCell<(Vec<u32>, Vec<u8>, Vec<usize>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
 
 impl ColDir {
@@ -1162,14 +1267,19 @@ impl ColDir {
         // (Per row its length, then where its next byte goes.)
         let hdr = 1 + varint_len(self.ncols as u64);
         // (On the stack for a few rows: a lookup's run is often one row.)
-        let mut at: smallvec::SmallVec<[usize; 8]> = rows
-            .iter()
-            .map(|&r| {
+        // (The header's fixed bytes for every row first, then its numbers': a loop of its own, no
+        // iterator's call a row.)
+        let mut at: smallvec::SmallVec<[usize; 8]> = smallvec::smallvec![hdr; rows.len()];
+        for (a, &r) in at.iter_mut().zip(rows) {
+            let r = r as usize;
+            *a += varint_len(self.xmin.get(d, r));
+        }
+        if self.tid {
+            for (a, &r) in at.iter_mut().zip(rows) {
                 let r = r as usize;
-                let tid = if self.tid { varint_len(self.tb.get(d, r)) + varint_len(self.to.get(d, r)) } else { 0 };
-                hdr + varint_len(self.xmin.get(d, r)) + tid
-            })
-            .collect();
+                *a += varint_len(self.tb.get(d, r)) + varint_len(self.to.get(d, r));
+            }
+        }
         // (A run of columns not read: a NULL each, the run at once.)
         let unread = |c: usize| (c..self.ncols as usize).take_while(|&x| !read(x)).count();
         let mut c = 0;

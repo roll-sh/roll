@@ -49,6 +49,27 @@ impl FastHasher {
     }
 }
 
+/// The last `n` (1 to 7) bytes of `bytes` as a little-endian word, zero above them, read by
+/// loads that may overlap the bytes before them. (Copied into a zeroed word, they were a call
+/// to memcpy for every key whose length isn't a multiple of 8: a row key is 17 bytes.)
+#[inline(always)]
+fn tail_word(bytes: &[u8], n: usize) -> u64 {
+    debug_assert!((1..8).contains(&n) && n <= bytes.len());
+    let len = bytes.len();
+    if len >= 8 {
+        return u64::from_le_bytes(bytes[len - 8..].try_into().unwrap()) >> (64 - 8 * n as u32);
+    }
+    // (The whole key is shorter than a word: `n` is its length.)
+    let r = bytes;
+    if n >= 4 {
+        let lo = u32::from_le_bytes(r[..4].try_into().unwrap()) as u64;
+        let hi = u32::from_le_bytes(r[n - 4..n].try_into().unwrap()) as u64;
+        lo | hi << (8 * (n - 4))
+    } else {
+        r[0] as u64 | (r[n / 2] as u64) << (8 * (n / 2)) | (r[n - 1] as u64) << (8 * (n - 1))
+    }
+}
+
 impl Hasher for FastHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
@@ -57,9 +78,7 @@ impl Hasher for FastHasher {
             self.add(u64::from_le_bytes(*w));
         }
         if !rest.is_empty() {
-            let mut w = [0u8; 8];
-            w[..rest.len()].copy_from_slice(rest);
-            self.add(u64::from_le_bytes(w) ^ ((rest.len() as u64) << 59));
+            self.add(tail_word(bytes, rest.len()) ^ ((rest.len() as u64) << 59));
         }
     }
 
@@ -183,5 +202,21 @@ mod tests {
         assert_eq!(distinct(&mut (0..n).map(|v| int8(&[], v))), 0, "int8 keys");
         assert_eq!(distinct(&mut (0..n).map(|v| int8(&crate::storage::keys::index_prefix(16384, 0), v))), 0, "data keys");
         assert_eq!(distinct(&mut (0..n).map(|v| format!("key-{v}").into_bytes())), 0, "text keys");
+    }
+
+    /// A key's last bytes read by `tail_word` are the word they were copied into before.
+    #[test]
+    fn tail_words_are_the_copied_bytes() {
+        let bytes: Vec<u8> = (0..40u32).map(|i| (i.wrapping_mul(97) ^ 0xa5) as u8 | 0x80).collect();
+        for len in 1..=bytes.len() {
+            let b = &bytes[..len];
+            let n = len % 8;
+            if n == 0 {
+                continue;
+            }
+            let mut w = [0u8; 8];
+            w[..n].copy_from_slice(&b[len - n..]);
+            assert_eq!(tail_word(b, n), u64::from_le_bytes(w), "{len} bytes");
+        }
     }
 }

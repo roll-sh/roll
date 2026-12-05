@@ -39,8 +39,10 @@ pub(crate) fn row_data(bytes: &[u8]) -> Result<&[u8]> {
 }
 
 /// `row_data` stepping over the header's numbers without reading them (None: not a row
-/// with a header, or a truncated one).
-fn row_data_fast(bytes: &[u8]) -> Option<&[u8]> {
+/// with a header, or a truncated one). (Always in line: called for every row a scan's
+/// filter reads.)
+#[inline(always)]
+pub(crate) fn row_data_fast(bytes: &[u8]) -> Option<&[u8]> {
     let n = match *bytes.first()? {
         ROW_HEADER | ROW_HEADER_EXT => 1,
         ROW_HEADER_TID | ROW_HEADER_TID_EXT => 3,
@@ -733,6 +735,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             ios_cols: None,
             am: None,
             keyset: None,
+            ios_vis: None,
         }));
     }
     // A GiST point_ops index scan: the rows the index's consistent and distance functions
@@ -841,6 +844,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             ios_cols: None,
             am: None,
             keyset: None,
+            ios_vis: None,
         }));
     }
     // An index of a native access method (pgvector's ivfflat and hnsw): the rows its scan
@@ -939,6 +943,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             ios_cols: None,
             am: Some(Box::new(state)),
             keyset: None,
+            ios_vis: None,
         }));
     }
     if s.index.is_none() && s.current_of.is_none() && s.sample.is_some() {
@@ -1106,6 +1111,7 @@ fn open_scan_as(
         ios_cols,
         am: None,
         keyset: None,
+        ios_vis: None,
         one_run: collation_equal_run(s),
         distinct: distinct_entries(s),
     }))
@@ -1582,6 +1588,27 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Resul
     };
     // The first entry in the direction of the end asked for that isn't a NULL's.
     let rev = min == first.desc;
+    // (From a kept hot range: that one entry, of the entries that aren't a NULL's (they sort
+    // before or after every NULL's); a scan of the range would copy every entry of it.)
+    {
+        let mut from = prefix.clone();
+        let mut to = end.clone();
+        if null_byte == 0x00 {
+            from.push(0x01);
+        } else {
+            to = prefix.clone();
+            to.push(0xFF);
+        }
+        let found = match snap.as_deref() {
+            Some(s) => ctx.txn.borrow().end_snap(&from, &to, s, rev),
+            None => ctx.txn.borrow().end_now(&from, &to, rev),
+        };
+        match found {
+            Some(Some((_, dkey))) => return Ok(value(&dkey)?.map(Some)),
+            Some(None) => return Ok(Some(None)),
+            None => {}
+        }
+    }
     let txn = ctx.txn.borrow();
     let entries: Box<dyn Iterator<Item = Result<(Vec<u8>, bytes::Bytes)>>> = match (rev, snap.as_deref()) {
         (true, s) => Box::new(txn.scan_rev(&prefix, &end, s)),
@@ -1645,6 +1672,8 @@ struct IosEntries {
     entries: Vec<(crate::catalog::heapsim::Tid, bool)>,
     at: std::collections::HashMap<crate::catalog::heapsim::Tid, usize>,
     next: usize,
+    /// The rows the scan returned (`upto_row`).
+    rows: u64,
 }
 
 impl IosEntries {
@@ -1653,12 +1682,13 @@ impl IosEntries {
         for (i, (t, _)) in entries.iter().enumerate() {
             at.entry(*t).or_insert(i);
         }
-        IosEntries { entries, at, next: 0 }
+        IosEntries { entries, at, next: 0, rows: 0 }
     }
 
     /// The heap fetches up to and including the entry of the row at data key `key` (None:
     /// the row has no entry here).
     fn upto_row(&mut self, t: &Table, key: &[u8], ctx: &ExecCtx) -> Option<u64> {
+        self.rows += 1;
         let root = super::sizing::row_roots(t, &[key.to_vec()], ctx)?.into_iter().next()??;
         let i = *self.at.get(&root)?;
         if i < self.next {
@@ -1667,6 +1697,13 @@ impl IosEntries {
         let n = self.entries[self.next..=i].iter().filter(|(_, f)| *f).count() as u64;
         self.next = i + 1;
         Some(n)
+    }
+
+    /// Its entries past the rows it returned: those of versions the snapshot doesn't see,
+    /// which PostgreSQL's index scan returns too (idx_tup_read) before kill_prior_tuple marks
+    /// them (`index_scanned` marks them as it lists them: a scan after this one reads none).
+    fn read_past_rows(&self) -> u64 {
+        (self.next.min(self.entries.len()) as u64).saturating_sub(self.rows)
     }
 
     /// The heap fetches of the entries not passed yet.
@@ -2401,6 +2438,7 @@ fn dense_bitmap_scan(
         ios_cols: None,
         am: None,
         keyset,
+        ios_vis: None,
     })))
 }
 
@@ -3002,6 +3040,9 @@ struct ScanNode {
     /// A dense bitmap heap scan's row keys (`dense_bitmap_scan`): its parallel chunks pass
     /// over the rows of other keys unread (`KeyedFill`).
     keyset: Option<Arc<super::parscan::KeySet>>,
+    /// A modelled heap's index-only scan read in parallel (`start_parallel_index`): what its
+    /// chunks fetched and reclaimed (`sizing::IosVis`), counted at its end.
+    ios_vis: Option<Arc<super::sizing::IosCounts>>,
 }
 
 /// Index scans rescanned in place (`ScanNode::rescan_index`), for tests.
@@ -3100,6 +3141,12 @@ fn entry_into(row: &mut [Value], cols: &[(usize, crate::types::DataType, bool)],
 /// as it does), so the row isn't read: the planner asked for nothing outside the index,
 /// as Postgres's index-only scans do.
 fn index_only_columns(s: &ScanPlan, ctx: &ExecCtx) -> Option<Vec<(usize, crate::types::DataType, bool)>> {
+    index_only_columns_of(s, false, ctx)
+}
+
+/// `index_only_columns`; `modelled`: of a table whose heap is modelled too (for
+/// `start_parallel_index`, whose chunks take each entry through the model: `sizing::IosVis`).
+fn index_only_columns_of(s: &ScanPlan, modelled: bool, ctx: &ExecCtx) -> Option<Vec<(usize, crate::types::DataType, bool)>> {
     use crate::catalog::IndexKey;
     use crate::types::DataType as T;
     let (ix, b) = s.index.as_ref()?;
@@ -3111,7 +3158,7 @@ fn index_only_columns(s: &ScanPlan, ctx: &ExecCtx) -> Option<Vec<(usize, crate::
         || s.mark.is_some()
         || s.sys
         || s.sample.is_some()
-        || !super::sizing::is_estimated(s.table.oid, &ctx.sess.db)
+        || !(modelled || super::sizing::is_estimated(s.table.oid, &ctx.sess.db))
         || super::sizing::tracked(s.table.oid)
         // (SSI predicate-locks the heap tuples a scan fetches: `ssi_fetched`.)
         || predicate_locked(&s.table, ctx)
@@ -4518,17 +4565,21 @@ impl ScanNode {
             self.rb.advance();
         }
         loop {
-            let Some((k, v)) = self.rb.peek() else {
+            if self.rb.remaining() == 0 {
                 if !self.refill(ctx)? {
                     return Ok(false);
                 }
                 continue;
-            };
-            let skip = self.only.as_ref().is_some_and(|o| o.as_slice() != k)
-                || self.sample.as_mut().is_some_and(|s| !s.keep(k, v));
-            if skip {
-                self.rb.advance();
-                continue;
+            }
+            // (The row looked at only for a key asked for or a sample: the caller peeks at it.)
+            if self.only.is_some() || self.sample.is_some() {
+                let (k, v) = self.rb.peek().expect("a row");
+                let skip = self.only.as_ref().is_some_and(|o| o.as_slice() != k)
+                    || self.sample.as_mut().is_some_and(|s| !s.keep(k, v));
+                if skip {
+                    self.rb.advance();
+                    continue;
+                }
             }
             self.held = true;
             return Ok(true);
@@ -4582,7 +4633,10 @@ impl ScanNode {
                 return self.next_plain(ctx);
             }
             if self.tid_order {
-                self.heap_mode(ctx);
+                // (Decided once: a streamed scan's mode doesn't change.)
+                if !self.streamed {
+                    self.heap_mode(ctx);
+                }
                 if self.streamed {
                     return self.next_plain(ctx);
                 }
@@ -5057,6 +5111,7 @@ impl ScanNode {
                     vplan: Default::default(),
                     keyed: None,
                     ahead: None,
+                    proj: None,
                 };
                 let buf = super::parscan::LazyBuf::new(&d);
                 let cmps = d.filter.as_ref().and_then(super::kernel::StoredCmps::of);
@@ -6016,6 +6071,7 @@ impl ScanNode {
             vplan: Default::default(),
             keyed: None,
             ahead: None,
+            proj: computed.proj,
         };
         // (A table too big to model, its chunks read as stored, under a probe of few keys:
         // the rows that have one of them are known from an index on the probed column.)
@@ -6077,11 +6133,32 @@ impl ScanNode {
         // (A scan run for each outer row, its range bound by the outer row's values, a SubPlan's
         // or a nested loop's inner side: PostgreSQL puts no Gather there, and threads started
         // per run cost more than its few rows. TPC-H q20's 8,332 runs took 9 s.)
-        if workers == 0 || !ctx.outer.borrow().is_empty() || super::sizing::heap_modelled_or_kept(&p.table, ctx) {
+        if workers == 0 || !ctx.outer.borrow().is_empty() {
             return Ok(None);
         }
+        // A modelled heap (its rows' heap order and pages the model's): only an aggregation's
+        // index-only scan, its entries' order not seen, each entry taken through the model as
+        // PostgreSQL's index-only scan takes it (`sizing::IosVis`: on a page the visibility map
+        // marks all-visible read from the index alone; else a heap fetch, the page reached and
+        // pruned as the row-at-a-time scan's fetch prunes it). Its rows came a row at a time,
+        // each fetched and decoded: `SELECT count(*) FROM part`, 2,906 instructions a row.
+        let mut ios_cols = self.ios_cols.clone();
+        let mut vis = None;
+        if super::sizing::heap_modelled_or_kept(&p.table, ctx) {
+            let counts = Arc::new(super::sizing::IosCounts::default());
+            let snap = super::sizing::IosVis::snapshot(ctx);
+            if spec.is_none()
+                || !stages.is_empty()
+                || super::sizing::IosVis::new(p.table.oid, counts.clone(), snap.clone(), ctx).is_none()
+            {
+                return Ok(None);
+            }
+            let Some(cols) = index_only_columns_of(p, true, ctx) else { return Ok(None) };
+            ios_cols = Some(cols);
+            vis = Some((counts, snap));
+        }
         let txn = ctx.txn.borrow();
-        let fetch = match &self.ios_cols {
+        let fetch = match &ios_cols {
             Some(_) => None,
             None => match txn.store_reader(&snap) {
                 Some(r) => Some(r),
@@ -6110,10 +6187,15 @@ impl ScanNode {
             let t = index_prefix(p.table.oid, 0);
             ctx.sess.db.store.bulk_range(&t, &prefix_end(&t))
         };
-        let scans = bounds
-            .windows(2)
-            .map(|w| super::parscan::fill_source(IndexChunk::new(txn.scan_snap(&w[0], &w[1], &snap), fetch.clone()), bulk))
-            .collect();
+        let mut scans = Vec::with_capacity(bounds.len() - 1);
+        for w in bounds.windows(2) {
+            let mut c = IndexChunk::new(txn.scan_snap(&w[0], &w[1], &snap), fetch.clone());
+            if let Some((counts, snap)) = &vis {
+                let Some(v) = super::sizing::IosVis::new(p.table.oid, counts.clone(), snap.clone(), ctx) else { return Ok(None) };
+                c.vis = Some(v);
+            }
+            scans.push(super::parscan::fill_source(c, bulk));
+        }
         drop(txn);
         // (The index has an entry: initplans its filter reads first run now, `initplans_put_in`.)
         let filter = match &p.filter {
@@ -6133,7 +6215,7 @@ impl ScanNode {
             filtered: p.filter.is_some(),
             spec,
             stages,
-            ios: self.ios_cols.clone(),
+            ios: ios_cols,
             extra: Vec::new(),
             drop: Vec::new(),
             raw: Vec::new(),
@@ -6143,12 +6225,17 @@ impl ScanNode {
             vplan: Default::default(),
             keyed: None,
             ahead: None,
+            proj: None,
         };
         // (An index-only scan below a probe: its entries probed before they are made rows. In a
         // store writing column blocks too: an index's entries are never column blocks.)
         let ahead = super::parscan::IosAhead::of(&d);
         let d = Decode { ahead, ..d };
-        Ok(ParScan::start(scans, workers, pool, d))
+        let par = ParScan::start(scans, workers, pool, d);
+        if par.is_some() {
+            self.ios_vis = vis.map(|(counts, _)| counts);
+        }
+        Ok(par)
     }
 }
 
@@ -6222,6 +6309,7 @@ impl ScanNode {
             vplan: Default::default(),
             keyed: None,
             ahead: None,
+            proj: None,
         };
         let par = ParScan::start(scans, workers, pool, d);
         // (No worker started: the keys are read here after all.)
@@ -6230,20 +6318,70 @@ impl ScanNode {
     }
 
     /// `n` rows a parallel scan read, in its statistics as the serial scan counts them.
-    fn count_read(&self, n: i64, ctx: &ExecCtx) {
+    fn count_read(&mut self, n: i64, ctx: &ExecCtx) {
         if n == 0 {
             return;
+        }
+        if let Some(k) = &mut self.kills {
+            k.rows_read(n as u64);
         }
         match self.stat {
             StatTarget::Seq(t) => super::pgstat::count_returned(ctx, t, n),
             StatTarget::Index(ix) => {
                 super::pgstat::count_returned(ctx, ix, n);
-                super::pgstat::count_fetched(ctx, ix, n);
+                // (A modelled heap's index-only scan: its heap fetches alone, at its end.)
+                if self.ios_vis.is_none() {
+                    super::pgstat::count_fetched(ctx, ix, n);
+                }
                 super::pgstat::count_blocks(ctx, ix, n);
             }
             StatTarget::Fetched(t) => super::pgstat::count_fetched(ctx, t, n),
             StatTarget::Off => {}
         }
+    }
+
+    /// A modelled heap's index-only scan read in parallel, at its end: its chunks' heap
+    /// fetches (pgstat_count_heap_fetch through the index), the dead tuples their prunes
+    /// reclaimed, and its ranges' dead entries marked (kill_prior_tuple: every entry was
+    /// passed, as the row-at-a-time scan marks them as it goes).
+    fn count_ios_vis(&mut self, ctx: &ExecCtx) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(c) = self.ios_vis.take() else { return };
+        if let Some(k) = &mut self.kills {
+            k.done();
+        }
+        self.count_kill_reads(ctx);
+        let (fetched, reclaimed) = (c.fetched.swap(0, Relaxed), c.reclaimed.swap(0, Relaxed));
+        if let StatTarget::Index(ix) = self.stat
+            && fetched > 0
+        {
+            super::pgstat::count_fetched(ctx, ix, fetched as i64);
+        }
+        super::pgstat::count_reclaimed(ctx, self.plan.table.oid, reclaimed);
+    }
+
+    /// Whether a parallel sequential scan's workers make this scan's rows of `cols` alone
+    /// (`Computed::proj`), `c`'s values after them: a scan `start_parallel` reads by its
+    /// table's rows (not an index's entries, not a list of keys), with no filter (its kernel
+    /// reads the table's columns by their places), each value one of `cols`, none read
+    /// from the stored bytes or dropped, no bounded sort, every one of `cols` among the
+    /// columns the scan decodes (their out-of-line values are fetched); not of column blocks
+    /// (storage format 5), whose rows are made from their columns whole
+    /// (`parscan::run_rows_cols`).
+    fn projects(&self, cols: &[u32], c: &super::Computed, ctx: &ExecCtx) -> bool {
+        let p = &self.plan;
+        !self.secondary
+            && self.keys.is_none()
+            && p.filter.is_none()
+            && !p.with_key
+            && c.topk.is_none()
+            && c.raw.is_empty()
+            && c.drop.is_empty()
+            && cols.windows(2).all(|w| w[0] < w[1])
+            && cols.last().is_some_and(|&l| (l as usize) < p.table.columns.len())
+            && self.need.as_deref().is_none_or(|n| cols.iter().all(|&c| n.get(c as usize).copied().unwrap_or(false)))
+            && c.extra.iter().all(|k| matches!(k, super::kernel::K::Col(i) if cols.binary_search(&(*i as u32)).is_ok()))
+            && !ctx.sess.db.store.colblocks()
     }
 
     /// A parallel scan's next row (with its level) or part.
@@ -6255,6 +6393,7 @@ impl ScanNode {
             let Some(piece) = par.next_piece()? else {
                 let n = par.trailing() as i64;
                 self.count_read(n, ctx);
+                self.count_ios_vis(ctx);
                 // (A modelled heap's pages, as the serial scan's end prunes them.)
                 self.prune_to(self.nblocks, ctx);
                 return Ok(None);
@@ -6539,20 +6678,23 @@ impl Node for ScanNode {
             // (A row left out, for `rest`: as stored only when it came in the store's batch,
             // of a scan that leaves out-of-line values where they are, `seek`.)
             let stored = self.one.is_none() && self.toast.is_some();
-            let leave = |rest: &mut Option<&mut dyn super::Rest>, left: &mut Vec<u32>, at: usize| match rest {
-                Some(_) if stored => left.push(at as u32),
-                Some(r) => {
-                    r.none();
-                    *rest = None;
+            #[inline(always)]
+            fn leave(stored: bool, rest: &mut Option<&mut dyn super::Rest>, left: &mut Vec<u32>, at: usize) {
+                match rest {
+                    Some(_) if stored => left.push(at as u32),
+                    Some(r) => {
+                        r.none();
+                        *rest = None;
+                    }
+                    None => {}
                 }
-                None => {}
-            };
+            }
             let r = match pass {
                 Some(pass) => {
                     read += 1;
                     if !pass {
                         ctx.filtered(self.key);
-                        leave(&mut rest, &mut left, self.rb.pos());
+                        leave(stored, &mut rest, &mut left, self.rb.pos());
                         Ok(())
                     } else {
                         self.emitted += 1;
@@ -6575,7 +6717,7 @@ impl Node for ScanNode {
                             read += 1;
                             if !pass {
                                 ctx.filtered(self.key);
-                                leave(&mut rest, &mut left, rb.pos());
+                                leave(stored, &mut rest, &mut left, rb.pos());
                                 Ok(())
                             } else {
                                 self.emitted += 1;
@@ -6585,7 +6727,7 @@ impl Node for ScanNode {
                         None => match self.emit(key, bytes, ctx) {
                             Ok(Some(row)) => f(key, super::Stored::Row(row)),
                             Ok(None) => {
-                                leave(&mut rest, &mut left, rb.pos());
+                                leave(stored, &mut rest, &mut left, rb.pos());
                                 Ok(())
                             }
                             Err(e) => Err(e),
@@ -6599,6 +6741,50 @@ impl Node for ScanNode {
             if let Err(e) = r {
                 self.count_rows(ctx, read);
                 return Err(e);
+            }
+            // (The rows after it in the store's batch, while the filter decides each on its
+            // stored values: each handed to `f` here, as `next_raw_ref` would hand it out next,
+            // without its calls. The batch's last row, one the filter can't decide so, and the
+            // rows of a scan that does more for each (heap order, kills) go the way above.)
+            if self.held && (if self.tid_order { self.streamed } else { self.kills.is_none() }) {
+                let kf = match self.kfilter.as_ref().and_then(|k| k.as_ref()) {
+                    Some((_, Some(c))) if ios => Some(c),
+                    _ => None,
+                };
+                while self.rb.remaining() > 1 {
+                    if let Err(e) = ctx.check() {
+                        self.count_rows(ctx, read);
+                        return Err(e);
+                    }
+                    let at = self.rb.pos() + 1;
+                    let (key, bytes) = self.rb.get(at);
+                    let pass = if crate::storage::toast::has_external(bytes) {
+                        None
+                    } else if !filtered {
+                        Some(true)
+                    } else {
+                        match (kf, row_data_fast(bytes)) {
+                            (Some(c), Some(d)) => c.passes(d),
+                            _ => None,
+                        }
+                    };
+                    let Some(pass) = pass else { break };
+                    read += 1;
+                    // (A row filtered out isn't counted, `ExecCtx::filtered`: nothing counts
+                    // under this way, which EXPLAIN ANALYZE doesn't take.)
+                    let r = if !pass {
+                        leave(stored, &mut rest, &mut left, at);
+                        Ok(())
+                    } else {
+                        self.emitted += 1;
+                        f(key, super::Stored::Bytes(bytes))
+                    };
+                    self.rb.advance();
+                    if let Err(e) = r {
+                        self.count_rows(ctx, read);
+                        return Err(e);
+                    }
+                }
             }
         }
     }
@@ -6627,18 +6813,25 @@ impl Node for ScanNode {
         };
         // (A store writing column blocks, storage format 5: loops of its own.)
         let colblocks = ctx.txn.borrow().colblocks();
+        // (The entries the scan's marks walked past its rows counted once it ends, not a
+        // row at a time: `count_kill_reads`.)
         if self.point {
-            return match colblocks {
-                true => self.each_picked_point_cols(&cols, f, ctx).map(Some),
-                false => self.each_picked_point(&cols, f, ctx).map(Some),
+            let r = match colblocks {
+                true => self.each_picked_point_cols(&cols, f, ctx),
+                false => self.each_picked_point(&cols, f, ctx),
             };
+            self.count_kill_reads(ctx);
+            return r.map(Some);
         }
         if !self.owned && colblocks {
-            return self.each_picked_cols(&cols, f, ctx).map(Some);
+            let r = self.each_picked_cols(&cols, f, ctx);
+            self.count_kill_reads(ctx);
+            return r.map(Some);
         }
         loop {
             ctx.check()?;
             if !self.next_raw_ref(ctx)? {
+                self.count_kill_reads(ctx);
                 return Ok(Some(()));
             }
             // (The row borrowed from the batch while it is offered, as `next` makes its rows.)
@@ -6715,12 +6908,27 @@ impl Node for ScanNode {
             let reads = super::need::of([f]);
             c.raw.retain(|&i| reads.as_ref().is_some_and(|n| !n.get(i).copied().unwrap_or(false)));
         }
+        // (The rows of `c.proj`'s columns alone where the workers only decode them and each
+        // value is one of those columns, read from the row so made.)
+        let proj = c.proj.take();
+        c.proj = proj.filter(|cols| self.projects(cols, &c, ctx));
+        if let Some(cols) = &c.proj {
+            for k in &mut c.extra {
+                if let super::kernel::K::Col(i) = k {
+                    *i = cols.binary_search(&(*i as u32)).unwrap_or(usize::MAX);
+                }
+            }
+        }
+        let width = match &c.proj {
+            Some(cols) => cols.len(),
+            None => self.plan.table.columns.len() + usize::from(self.plan.with_key),
+        };
         let Some(par) = self.start_parallel(None, Vec::new(), c, ctx)? else {
             return Ok(None);
         };
         self.par_tried = true;
         self.par = Some(par);
-        Ok(Some(self.plan.table.columns.len() + usize::from(self.plan.with_key)))
+        Ok(Some(width))
     }
 
     fn take_skipped(&mut self) -> usize {
@@ -6734,7 +6942,31 @@ impl Node for ScanNode {
         Ok(self.next(ctx)?.map(|r| super::pipe::Item::Row(r, super::pipe::ALL)))
     }
 
+    /// (`next`, then the rest of the workers' batch its row came in, where `next` does nothing
+    /// to a row but count it: no filter left to this thread, no limit, no columns picked.
+    /// The reads counted once for the run; a cancel is seen at the next run.)
+    fn next_run(&mut self, out: &mut Vec<Row>, ctx: &ExecCtx) -> Result<bool> {
+        let Some(r) = self.next(ctx)? else { return Ok(false) };
+        out.push(r);
+        if self.plan.filter.is_none()
+            && self.plan.limit.is_none()
+            && self.proj.is_none()
+            && let Some(par) = &mut self.par
+        {
+            let (mut read, mut level) = (0i64, 0usize);
+            for (row, lvl, _, rd) in par.rest_of_batch() {
+                read += rd as i64;
+                level += usize::from(lvl == 0);
+                out.push(row);
+            }
+            self.emitted += level;
+            self.count_read(read, ctx);
+        }
+        Ok(true)
+    }
+
     fn rescan(&mut self, ctx: &ExecCtx) -> Result<bool> {
+        self.count_kill_reads(ctx);
         self.rescan_index(ctx)
     }
 
@@ -6873,8 +7105,10 @@ impl Node for ScanNode {
             ios_cols,
             am: _,
             keyset,
+            ios_vis,
         } = self;
         *keyset = None;
+        *ios_vis = None;
         // (One range's buffers stay for the restart to write its key into: `ranges_again`.)
         ranges.truncate(1);
         *cur_range = 0;
@@ -7038,7 +7272,14 @@ impl Node for ScanNode {
                     if n > 0 {
                         ctx.count(self.key, |s| s.fetches += n);
                     }
+                    let past = e.read_past_rows();
+                    if let StatTarget::Index(ix) = self.stat
+                        && past > 0
+                    {
+                        super::pgstat::count_returned(ctx, ix, past as i64);
+                    }
                 }
+                self.count_kill_reads(ctx);
                 return Ok(None);
             };
             // (The row borrowed from the batch while its row is made.)
@@ -7093,6 +7334,39 @@ impl ScanNode {
             StatTarget::Index(ix) => super::pgstat::count_index_tuple(ctx, ix),
             StatTarget::Fetched(t) => super::pgstat::count_fetched(ctx, t, 1),
         }
+    }
+
+    /// The index tuples the scan's marks walked past its rows (`Kills::take_read`: entries
+    /// of versions the snapshot doesn't see, which PostgreSQL's index scan returns and counts
+    /// in idx_tup_read before its heap fetch or kill_prior_tuple passes them), counted. Where
+    /// the scan ends (`each_picked`'s paths, `next`'s end, `count_ios_vis`) and before a
+    /// rescan, not a row at a time (that cost range reads ~5 instructions a row). A scan
+    /// stopped before its end and parked (under a LIMIT) leaves its out: `park` has no context.
+    /// (Out of line: inlined at `each_picked`'s exits, it changed the registers of the row loop
+    /// `pick` is inlined into: range reads +0.1%.)
+    #[inline(never)]
+    fn count_kill_reads(&mut self, ctx: &ExecCtx) {
+        if let (Some(k), StatTarget::Index(ix)) = (&mut self.kills, self.stat) {
+            let n = k.take_read();
+            if n > 0 {
+                super::pgstat::count_returned(ctx, ix, n as i64);
+            }
+        }
+    }
+
+    /// Whether an index-only scan's row under `key` was a heap fetch, as PostgreSQL's
+    /// index-only scan decides it (pgstat_count_heap_fetch, idx_tup_fetch): its page not
+    /// all-visible. Every page all-visible (the model's watch, `Fetcher::all_visible`): none.
+    /// A heap not modelled (its visibility map not known): a fetch, as before.
+    fn ios_heap_fetch(&self, key: &[u8], ctx: &ExecCtx) -> bool {
+        if let Some(Some(f)) = &self.fetcher
+            && f.all_visible()
+        {
+            return false;
+        }
+        super::sizing::row_locations(&self.plan.table, &[key.to_vec()], ctx)
+            .and_then(|l| l.into_iter().next().flatten())
+            .is_none_or(|(_, all_visible)| !all_visible)
     }
 
     /// The row under `key` (stored with the heap TID `tid`) fetched, for the heap's model:
@@ -7472,9 +7746,22 @@ impl ScanNode {
     }
 
     fn emit(&mut self, key: &[u8], bytes: &[u8], ctx: &ExecCtx) -> Result<Option<Row>> {
-        self.count_row(ctx);
         let tid = stored_tid(bytes);
-        self.note_fetch(key, tid, ctx);
+        match (matches!(self.plan.access, Access::Index { only: true, .. }), self.stat) {
+            // (An index-only scan's row: a heap fetch only where its page isn't all-visible.)
+            (true, StatTarget::Index(ix)) => {
+                self.note_fetch(key, tid, ctx);
+                super::pgstat::count_returned(ctx, ix, 1);
+                if self.ios_heap_fetch(key, ctx) {
+                    super::pgstat::count_fetched(ctx, ix, 1);
+                }
+                super::pgstat::count_blocks(ctx, ix, 1);
+            }
+            _ => {
+                self.count_row(ctx);
+                self.note_fetch(key, tid, ctx);
+            }
+        }
         // (An UPDATE's or DELETE's row: the TID its old version is stored with, for a table
         // past the model's page record, `sizing::scanned_for_change`.)
         if self.plan.with_key {
@@ -8400,6 +8687,7 @@ fn keyed_scan(s: &ScanPlan, plan: ScanPlan, ix: &Index, keys: Keys, ctx: &ExecCt
         ios_cols: None,
         am: None,
         keyset: None,
+        ios_vis: None,
     })
 }
 

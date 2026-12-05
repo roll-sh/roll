@@ -545,7 +545,9 @@ impl RowBatch {
         self.ents[i].len as usize
     }
 
-    /// Row `i`'s key and value.
+    /// Row `i`'s key and value. (Always in line: a scan's loop over its batch calls it for
+    /// every row.)
+    #[inline(always)]
     pub fn get(&self, i: usize) -> (&[u8], &[u8]) {
         let e = self.ents[i];
         let k = &self.keys[self.key_start(i)..e.key_end as usize];

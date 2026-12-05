@@ -550,6 +550,9 @@ struct ExNode {
     details: Vec<Detail>,
     /// The plan node whose counters these are.
     key: Option<usize>,
+    /// Where the executor counted this node apart from `key`'s node, when it did (a merge
+    /// join's Materialize: `HashJoinNode::merge_reads`).
+    counted_at: Option<usize>,
     /// The planner had to use it although its enable_* setting is off.
     disabled: bool,
     initplans: Vec<ExNode>,
@@ -8459,6 +8462,15 @@ impl Builder<'_, '_> {
                     next = a.alt.take();
                     forms.push(*a);
                 }
+                // (A DISTINCT's other form, a Unique beside the hashed one, is the same plan
+                // node: its counts under ANALYZE are that node's.)
+                if let Some(k) = forms[0].key.filter(|_| matches!(forms[0].node_type, "Aggregate" | "Unique")) {
+                    for f in forms.iter_mut().skip(1) {
+                        if f.key.is_none() && matches!(f.node_type, "Aggregate" | "Unique") {
+                            f.key = Some(k);
+                        }
+                    }
+                }
                 forms.extend(serial);
                 // (A Gather Merge of sorted partial plans: also as create_ordered_paths
                 // costs it for the rows the LIMIT reads.)
@@ -8942,6 +8954,10 @@ impl Builder<'_, '_> {
                                 "Presorted Key",
                                 ord[..common].iter().map(|k| presorted_name(k)).collect(),
                             ));
+                            // (Under ANALYZE: its sorts' figures, and the rows it returned
+                            // counted apart from its input's, `nodes::UniqueNode`.)
+                            sn.details.push(Detail::IncSortInfo);
+                            sn.counted_at = input_node.key.map(|k| k + 1);
                             let pre_cols: Vec<ColInfo> = ord[..common]
                                 .iter()
                                 .filter_map(|k| named.iter().find(|x| x.1 == *k).map(|x| x.0))
@@ -13891,6 +13907,15 @@ impl Builder<'_, '_> {
                     sa.add_qual(label, removed, text.clone(), Some(Removed::Diff(input_key)));
                     sa.key = Some(key);
                 }
+                // (And a grouping's other forms, `ExNode::alt`: a LIMIT above may take one.)
+                if having {
+                    let mut other = c.node.alt.as_deref_mut();
+                    while let Some(a) = other {
+                        a.add_qual(label, removed, text.clone(), Some(Removed::Diff(input_key)));
+                        a.key = Some(key);
+                        other = a.alt.as_deref_mut();
+                    }
+                }
                 c.node
                     .add_qual(label, removed, text, Some(Removed::Diff(input_key)));
                 c.node.key = Some(key);
@@ -13918,6 +13943,14 @@ impl Builder<'_, '_> {
                 if let Some(sa) = &mut c.node.safe_alt {
                     sa.total_cost += sa.rows * qc;
                     sa.rows = costs::clamp_rows(sa.rows * sel);
+                }
+                if having {
+                    let mut other = c.node.alt.as_deref_mut();
+                    while let Some(a) = other {
+                        a.total_cost += a.rows * qc;
+                        a.rows = costs::clamp_rows(a.rows * sel);
+                        other = a.alt.as_deref_mut();
+                    }
                 }
                 // (A relation's distinct counts are no more than its rows.)
                 if scan_like {
@@ -15400,6 +15433,10 @@ impl Builder<'_, '_> {
                     if incremental {
                         sn.details
                             .push(Detail::List("Presorted Key", group_names[..common].to_vec()));
+                        // (Under ANALYZE: its sorts' figures, and the rows it returned counted
+                        // apart from its input's, `AggNode::incr_stream`.)
+                        sn.details.push(Detail::IncSortInfo);
+                        sn.counted_at = input.key.map(|k| k + 1);
                         let pre_cols: Vec<ColInfo> = ord[..common]
                             .iter()
                             .map(|&i| match &groups[i] {
@@ -15578,6 +15615,14 @@ impl Builder<'_, '_> {
         // Or partly in parallel workers (its partial forms count as it).
         if n.key.is_none() {
             n.key = my_key;
+        }
+        // (Its other forms are the same plan node: a LIMIT that takes one shows its counts.)
+        let mut other = n.alt.as_deref_mut();
+        while let Some(a) = other {
+            if a.key.is_none() {
+                a.key = my_key;
+            }
+            other = a.alt.as_deref_mut();
         }
         if sets.is_none()
             && let Some(pi) = part_in
@@ -16406,9 +16451,24 @@ impl Builder<'_, '_> {
                 _ => copy(b),
             }
         };
-        let (lu, ru) = (unsorted(&l), unsorted(&r));
-        let unsorted_parts = lu.node.partial.is_some() || ru.node.partial.is_some();
-        let (mut lg, mut rg) = (copy(&l), copy(&r));
+        // (Whether `unsorted` of a side has a partial plan, without the copy.)
+        let unsorted_partial = |b: &Built| match &b.node.presort {
+            Some(p)
+                if meta.method == Some(super::plan::JoinMethod::Merge)
+                    && matches!(b.node.node_type, "Sort" | "Gather Merge") =>
+            {
+                p.0.partial.is_some()
+            }
+            _ => b.node.partial.is_some(),
+        };
+        let unsorted_parts = unsorted_partial(&l) || unsorted_partial(&r);
+        // (The sides as gathered: copies only where a partial plan makes them differ from
+        // the sides themselves. A copy is the side's whole tree, at every join above it.)
+        let (mut lg, mut rg) = match (parts && !lateral) || (lateral && l.node.partial.is_some()) {
+            true => (copy(&l), copy(&r)),
+            false => (Built::passthrough(ExNode::new(""), Vec::new()), Built::passthrough(ExNode::new(""), Vec::new())),
+        };
+        let gathered_copies = (parts && !lateral) || (lateral && l.node.partial.is_some());
         let mut lateral_gathered = false;
         if parts && !lateral {
             // (A join's inputs gathered as their relations' cheapest paths: in no order.)
@@ -16433,12 +16493,14 @@ impl Builder<'_, '_> {
         let lkey = l.node.key;
         // (An input read in the order the query wants: the join keeps that order.)
         let ordered_input = !l.node.wanted_order.is_empty() || !r.node.wanted_order.is_empty();
-        let (lgath, rgath) = (parallel::has_gather(&lg.node), parallel::has_gather(&rg.node));
+        // (Without copies the gathered sides are the sides.)
+        let (lgn, rgn) = if gathered_copies { (&lg.node, &rg.node) } else { (&l.node, &r.node) };
+        let (lgath, rgath) = (parallel::has_gather(lgn), parallel::has_gather(rgn));
         // (A merge join reads its sides in its keys' order: a side gathered in no order
         // isn't one it can read without a sort.)
         let merge_unordered = meta.method == Some(super::plan::JoinMethod::Merge)
-            && ((lgath && !lg.node.order.starts_with(&l.node.order))
-                || (rgath && !rg.node.order.starts_with(&r.node.order)));
+            && ((lgath && !lgn.order.starts_with(&l.node.order))
+                || (rgath && !rgn.order.starts_with(&r.node.order)));
         let nl_inner_gathered = |p: &ExNode| -> bool {
             if !p.title.ends_with("Nested Loop") && !p.title.contains("Nested Loop ") {
                 return false;
@@ -16466,7 +16528,7 @@ impl Builder<'_, '_> {
                 kind,
                 JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Semi | JoinKind::Anti
             ))
-        .then_some((lu, ru));
+        .then(|| (unsorted(&l), unsorted(&r)));
         // (A nested loop keeps its outer side's order: that side's partial plan sorted in
         // the query's order under a Gather Merge, generate_useful_gather_paths at its
         // relation, makes a path in that order; either side outside for an inner join.)
@@ -16647,6 +16709,8 @@ impl Builder<'_, '_> {
                 b1.node.partial = None;
             }
             if (lgath || rgath) && !merge_unordered {
+                // (`parts`, or a gathered LATERAL outer side: the copies were made.)
+                debug_assert!(gathered_copies);
                 let mut b2 = self.join_built(at, kind, left, right, lg, rg, cond, hash, params, meta);
                 if b2.node.subplans.is_empty() {
                     b2.node.subplans = b1.node.subplans.clone();
@@ -17466,9 +17530,8 @@ impl Builder<'_, '_> {
         }
         self.num_exec = saved_num_exec;
         if let Some(t) = and_text(join_filter) {
-            // (Under ANALYZE, the pairs a nested loop's filter rejected.)
-            let removed = (method == JoinMethod::NestLoop).then_some(Removed::Scan(at));
-            n.add_qual("Join Filter", "Rows Removed by Join Filter", t, removed);
+            // (Under ANALYZE, the pairs the join's filter rejected.)
+            n.add_qual("Join Filter", "Rows Removed by Join Filter", t, Some(Removed::Scan(at)));
         }
         if material {
             let mut m = joins::material(&input(&r.node), &g);
@@ -17478,8 +17541,11 @@ impl Builder<'_, '_> {
                 m.startup = r.node.startup_cost;
                 m.total = r.node.total_cost + costs::CPU_OPERATOR_COST * r.node.rows;
             }
+            // (A merge join's Materialize returns the rows the join asked it for, some more
+            // than once: the executor counts it apart, at its input's key + 2.)
             let mut mn = ExNode {
                 key: r.node.key,
+                counted_at: r.node.key.map(|k| k + 2).filter(|_| method == JoinMethod::Merge),
                 rows: r.node.rows,
                 width: r.node.width,
                 cols: r.node.cols.clone(),
@@ -19370,7 +19436,7 @@ impl Render<'_> {
                 ..Default::default()
             });
         }
-        let s = self.stats(n.key)?;
+        let s = self.stats(n.counted_at).or_else(|| self.stats(n.key))?;
         // A plain partial aggregation under a Gather returns a row from each process that
         // runs it (the run here made one), and the Gather above gets them all.
         let partial_plain = |n: &ExNode| n.node_type == "Aggregate" && n.strategy == Some("Plain") && n.partial_mode == Some("Partial");
@@ -19784,8 +19850,23 @@ impl Render<'_> {
                     }
                     if executed {
                         // (What the executor counted as nodeAgg does, `exec::hashspill`.)
-                        let (batches, kb, disk) =
-                            self.stats(n.key).and_then(|s| s.hashagg).unwrap_or((1, self.memory_kb(n, 32), 0));
+                        // (With its HAVING folded into it the node is counted under the
+                        // filter: the aggregation's own figures are its input's, the one its
+                        // removed rows are counted from.)
+                        let below = || {
+                            n.details.iter().find_map(|d| match d {
+                                Detail::Removed(_, list) => list.iter().find_map(|r| match r {
+                                    Removed::Diff(k) => self.instr.and_then(|i| i.get(*k)).and_then(|s| s.hashagg),
+                                    Removed::Scan(_) => None,
+                                }),
+                                _ => None,
+                            })
+                        };
+                        let (batches, kb, disk) = self
+                            .stats(n.key)
+                            .and_then(|s| s.hashagg)
+                            .or_else(below)
+                            .unwrap_or((1, self.memory_kb(n, 32), 0));
                         let disk_text = if batches > 1 { format!("  Disk Usage: {disk}kB") } else { String::new() };
                         if shown {
                             self.w.prop(
@@ -19914,11 +19995,11 @@ impl Render<'_> {
                     let v = self.instr.and_then(|i| i.get(*k)).map_or(0, |s| s.searches);
                     self.w.prop("Index Searches", &v.to_string(), true);
                 }
+                // (The scan's total over its loops and workers, as 18.6 shows instrument->ntuples2:
+                // a nested loop's inner scan of 5 loops 307, a parallel one's three workers 11,811.)
                 Detail::HeapFetches(k) if self.o.analyze => {
                     let v = self.instr.and_then(|i| i.get(*k)).map_or(0, |s| s.fetches);
-                    let loops = self.stats(n.key).map_or(1, |s| s.loops.max(1));
-                    let v = (v as f64 / loops as f64).round();
-                    self.w.prop("Heap Fetches", &format!("{v:.0}"), true);
+                    self.w.prop("Heap Fetches", &v.to_string(), true);
                 }
                 Detail::MergeTuples(k) if self.o.analyze => {
                     let s = self.instr.and_then(|i| i.get(*k)).unwrap_or_default();
@@ -20025,7 +20106,8 @@ impl Render<'_> {
             }
         }
         if executed && matches!(n.node_type, "WindowAgg" | "Materialize") {
-            let rows = self.stats(n.key).map_or(0, |s| s.rows / s.loops.max(1));
+            let own = self.stats(n.counted_at).or_else(|| self.stats(n.key));
+            let rows = own.map_or(0, |s| s.rows / s.loops.max(1));
             let bytes = rows * (n.width as u64 + 40);
             let disk = bytes > (self.jg.work_mem * 1024.0) as u64;
             let kb = if disk {
@@ -20034,7 +20116,7 @@ impl Render<'_> {
                 17.max(bytes / 1024 + 9)
             };
             // (A Materialize or WindowAgg the executor counted as PostgreSQL's tuplestore.)
-            let ran = self.stats(n.key).and_then(|s| match n.node_type {
+            let ran = own.and_then(|s| match n.node_type {
                 "Materialize" => s.material,
                 _ => s.winstore.get(n.win_seq).copied().flatten(),
             });
@@ -20275,6 +20357,9 @@ pub struct PlanEstimate {
     pub node_type: &'static str,
     /// An Incremental Sort on top: its presorted keys.
     pub presorted: usize,
+    /// The top node's first child is an Incremental Sort: its presorted keys (a grouping's
+    /// input sorted within the runs of a path's order).
+    pub input_presorted: usize,
     /// Per output column: its width, the base column it is, a known distinct count.
     pub cols: Vec<(u32, Option<costs::VarRef>, Option<f64>)>,
     /// Its disabled nodes (add_path compares them before costs).
@@ -20282,6 +20367,8 @@ pub struct PlanEstimate {
     /// The top node has other paths beside it (`ExNode::alt`: a grouping's sorted form, a
     /// relation's paths in other orders).
     pub has_alt: bool,
+    /// A Unique on top: the columns its input comes sorted on (`ExNode::unique_keys`).
+    pub unique_keys: Option<Vec<usize>>,
 }
 
 /// cost_subplan for the sub-selects in `exprs`: (startup, per evaluation). A hashed one
@@ -21540,7 +21627,29 @@ fn estimate_in(plan: &Arc<Plan>, ctx: &ExecCtx, sublevel: bool, parallel: bool) 
         b.outer_depth = vec![usize::MAX; 16];
     }
     let n = b.level(plan);
-    let width_of = super::binder::plan_width(plan);
+    plan_estimate(n, super::binder::plan_width(plan))
+}
+
+/// The grouping or DISTINCT right under the LIMIT `limit` (a plan node; through projections
+/// and the grouping's HAVING) as the LIMIT's plan has it: its cheapest-to-start form
+/// (`ExNode::alt`) when the LIMIT's fraction of it costs less than its cheapest form's. None:
+/// none shown there.
+pub fn grouping_under_limit(limit: &Arc<Plan>, ctx: &ExecCtx) -> Option<PlanEstimate> {
+    let o = estimate_options();
+    let mut b = estimate_builder(limit, ctx, &o);
+    let mut n = b.level(limit);
+    if n.node_type != "Limit" || n.children.is_empty() {
+        return None;
+    }
+    let child = n.children.swap_remove(0);
+    matches!(child.node_type, "Aggregate" | "Group" | "Unique").then(|| {
+        let w = child.cols.len();
+        plan_estimate(child, w)
+    })
+}
+
+/// `PlanEstimate` of the EXPLAIN node `n`, of `width_of` columns.
+fn plan_estimate(n: ExNode, width_of: usize) -> PlanEstimate {
     let cols = if n.cols.len() == width_of {
         n.cols
             .iter()
@@ -21567,8 +21676,20 @@ fn estimate_in(plan: &Arc<Plan>, ctx: &ExecCtx, sublevel: bool, parallel: bool) 
         group_sort: (n.strategy == Some("Sorted") || n.node_type == "Group").then(|| group_sort_of(&n.details)),
         node_type: n.node_type,
         presorted,
+        input_presorted: n
+            .children
+            .first()
+            .filter(|c| c.node_type == "Incremental Sort")
+            .and_then(|c| {
+                c.details.iter().find_map(|d| match d {
+                    Detail::List("Presorted Key", v) => Some(v.len()),
+                    _ => None,
+                })
+            })
+            .unwrap_or(0),
         disabled: parallel::disabled_nodes(&n),
         has_alt: n.alt.is_some(),
+        unique_keys: n.unique_keys.clone(),
         cols,
     }
 }

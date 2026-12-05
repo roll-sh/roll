@@ -87,6 +87,53 @@ pub(super) fn open_agg_input(input: &Arc<Plan>, groups: &[Expr], aggs: &[crate::
     open_need(input, agg_input_need(groups, aggs), ctx)
 }
 
+/// An Aggregate over a projection of which it reads some outputs only (`agg_input_need`): the
+/// same Aggregate over a projection of those outputs alone, its groups' and aggregates' columns
+/// numbered in it, for `AggNode::narrowed` (None: not such an Aggregate, or one this doesn't
+/// take). A projection under the Aggregate's mask made its unread outputs NULL and still a row
+/// of all of them, which the Aggregate dropped: TPC-H q11's of 16, 3 read. Not under EXPLAIN
+/// ANALYZE (nothing is masked there), nor for grouping sets, user-defined aggregates, direct
+/// arguments, or a projection a worker's part is keyed by.
+fn narrow_agg(plan: &Plan, ctx: &ExecCtx) -> Option<Arc<Plan>> {
+    let Plan::Agg { input, groups, sets: None, aggs } = plan else { return None };
+    let Plan::Project { input: below, exprs } = &**input else { return None };
+    if ctx.instrumented() || aggs.iter().any(|a| a.user.is_some() || !a.direct.is_empty()) {
+        return None;
+    }
+    if ctx.worker_parts.borrow().iter().any(|p| p.key == Arc::as_ptr(input) as usize) {
+        return None;
+    }
+    let need = agg_input_need(groups, aggs)?;
+    let keep: Vec<usize> = (0..exprs.len()).filter(|&i| need.get(i).copied().unwrap_or(false)).collect();
+    if keep.is_empty() || keep.len() == exprs.len() || need.len() > exprs.len() {
+        return None;
+    }
+    let mut at = vec![usize::MAX; exprs.len()];
+    for (j, &i) in keep.iter().enumerate() {
+        at[i] = j;
+    }
+    let map = |i: usize| at[i];
+    let re = |e: &Expr| e.clone().remap_cols(&map);
+    let aggs = aggs
+        .iter()
+        .map(|a| {
+            let mut a = a.clone();
+            a.args = a.args.iter().map(re).collect();
+            a.filter = a.filter.as_ref().map(re);
+            for k in &mut a.order_by {
+                k.expr = re(&k.expr);
+            }
+            a
+        })
+        .collect();
+    Some(Arc::new(Plan::Agg {
+        input: Arc::new(Plan::Project { input: below.clone(), exprs: keep.iter().map(|&i| exprs[i].clone()).collect() }),
+        groups: groups.iter().map(re).collect(),
+        sets: None,
+        aggs,
+    }))
+}
+
 /// The columns an Aggregate's groups and aggregates read of its input (None: all).
 fn agg_input_need(groups: &[Expr], aggs: &[crate::sql::plan::AggCall]) -> Option<Vec<bool>> {
     let mut ex: Vec<&Expr> = groups.iter().collect();
@@ -591,6 +638,17 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             sets,
             aggs,
         } => {
+            // (Its estimates from the plan as it is; its expressions and input from the narrowed
+            // one, `narrow_agg`.)
+            if let Some(narrow) = narrow_agg(plan, ctx)
+                && let Plan::Agg { input, groups, aggs, .. } = &*narrow
+            {
+                return Ok(Box::new(
+                    super::agg::AggNode::new(open_agg_input(input, groups, aggs, ctx)?, groups.clone(), sets.clone(), aggs.clone())
+                        .planned(plan.clone())
+                        .narrowed(narrow.clone()),
+                ));
+            }
             Box::new(
                 super::agg::AggNode::new(
                     open_agg_input(input, groups, aggs, ctx)?,
@@ -707,6 +765,18 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             with_ties,
         } => Box::new(LimitNode {
             input: {
+                // (A grouping right below runs in the form the LIMIT's plan has of it.)
+                {
+                    let mut q = input;
+                    while let Plan::Project { input: i, .. } | Plan::Filter { input: i, .. } = &**q {
+                        q = i;
+                    }
+                    match &**q {
+                        Plan::Agg { sets: None, .. } => super::pghash::note_limit_grouping(plan, q, ctx),
+                        Plan::Distinct { on: None, .. } => super::pghash::note_limit_distinct(plan, q, ctx),
+                        _ => {}
+                    }
+                }
                 // ExecSetTupleBound: a sort right below needs only LIMIT + OFFSET rows; a
                 // scan right below is read for them (its choice of workers).
                 ctx.sort_bound.set(tuple_bound(input, limit, offset, with_ties, ctx));
@@ -806,11 +876,12 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                     anti: *kind == JoinKind::Anti,
                     nbuckets: meta.hash_buckets,
                     est: meta.hash_inner,
+                    key: Arc::as_ptr(plan) as usize,
                 })
             } else if let Some((lk, rk)) = hash
                 && params.is_empty()
             {
-                Box::new(HashJoinNode::new(
+                let mut join = HashJoinNode::new(
                     *kind,
                     open_need(left, nd::join_left(need, *nleft, lk, cond.as_ref()), ctx)?,
                     left.clone(),
@@ -822,7 +893,9 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                     *nright,
                     meta,
                     need,
-                ))
+                );
+                join.filter_key = Arc::as_ptr(plan) as usize;
+                Box::new(join)
             } else if *kind == JoinKind::Full
                 && params.iter().all(|e| e.columns().is_empty())
                 && matches!(cond, Some(Expr::Const(Value::Bool(false) | Value::Null, _)))
@@ -3103,7 +3176,7 @@ impl ProjectNode {
             .collect();
         // (The sort's key among the computed values.)
         let topk = self.topk.and_then(|t| Some(super::TopK { col: (*places.get(t.col)?)?, ..t }));
-        if let Some(base) = self.input.compute_in_workers(super::Computed { extra: kernels, drop, raw, topk, any_order: false }, ctx)? {
+        if let Some(base) = self.input.compute_in_workers(super::Computed { extra: kernels, drop, raw, topk, any_order: false, proj: None }, ctx)? {
             self.computed = Some((base, places));
         }
         Ok(())
@@ -3196,6 +3269,19 @@ impl Node for ProjectNode {
     /// first row decided, and a node above asked for, start over.)
     fn restartable(&self, ctx: &ExecCtx) -> bool {
         self.input.restartable(ctx)
+    }
+
+    /// Its input's order, as far as its leading columns are passed through as they are.
+    fn key_order(&self) -> Option<Vec<(usize, bool, bool)>> {
+        let below = self.input.key_order()?;
+        let mut out = Vec::new();
+        for (c, desc, nf) in below {
+            match self.exprs.iter().position(|e| matches!(e, Expr::Col(i, _) if *i == c)) {
+                Some(p) => out.push((p, desc, nf)),
+                None => break,
+            }
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     fn park(&mut self) {
@@ -4152,9 +4238,10 @@ pub(super) fn sort_all(
     keys: &[SortKey],
     types: Vec<crate::types::DataType>,
     held: Option<Vec<usize>>,
+    counted: Option<usize>,
     ctx: &ExecCtx,
 ) -> Result<BoxNode> {
-    sort_counted(input, keys, types, held, None, ctx)
+    sort_counted(input, keys, types, held, counted, ctx)
 }
 
 /// `sort_all`, its tuplesort's figures EXPLAIN ANALYZE's for instrumentation key `counted`.
@@ -4250,6 +4337,81 @@ pub(super) fn incremental_sort(input: BoxNode, keys: Vec<SortKey>, presorted: us
         batch: Vec::new().into_iter(),
         spill: None,
         tup: None,
+    })
+}
+
+/// `input`'s rows (of columns `types`), sorted on its first `presorted` keys already, sorted on
+/// `keys` by the Incremental Sort PostgreSQL's plan has below a grouping (`IncrSortNode`: a
+/// batch at a time, as the grouping reads them; a prefix group past work_mem on disk).
+/// `held`: the columns the grouping reads (what PostgreSQL's sort tuple holds, which its
+/// memory counts; None: all). `counted`: EXPLAIN ANALYZE's key for its sorts' figures; the
+/// rows it returns are counted at the key after it (EXPLAIN shows the sort with its input's
+/// key, `ExNode::counted_at`).
+pub(super) fn sort_presorted(
+    input: BoxNode,
+    keys: &[SortKey],
+    types: Vec<crate::types::DataType>,
+    held: Option<Vec<usize>>,
+    presorted: usize,
+    counted: Option<usize>,
+    ctx: &ExecCtx,
+) -> BoxNode {
+    let mask = held.map(|cols| (0..types.len()).map(|i| cols.contains(&i)).collect());
+    let sorted = sort_presorted_node(input, keys, types, mask, presorted, counted);
+    match counted {
+        Some(k) => {
+            ctx.count(k + 1, |s| s.loops += 1);
+            Box::new(CountedRows { input: sorted, key: k + 1 })
+        }
+        None => sorted,
+    }
+}
+
+/// The key EXPLAIN gives the node it shows for `p`: a scan's own under the projections of its
+/// columns, which it shows as the scan's target list.
+pub(super) fn shown_key(p: &Arc<Plan>) -> usize {
+    let mut q = p;
+    while let Plan::Project { input, .. } = &**q {
+        q = input;
+    }
+    Arc::as_ptr(if matches!(**q, Plan::Scan(_)) { q } else { p }) as usize
+}
+
+/// A node's rows counted for EXPLAIN ANALYZE under `key` as they are read (`sort_presorted`).
+struct CountedRows {
+    input: BoxNode,
+    key: usize,
+}
+
+impl Node for CountedRows {
+    fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        let r = self.input.next(ctx)?;
+        if r.is_some() {
+            ctx.count(self.key, |s| s.rows += 1);
+        }
+        Ok(r)
+    }
+}
+
+fn sort_presorted_node(
+    input: BoxNode,
+    keys: &[SortKey],
+    types: Vec<crate::types::DataType>,
+    mask: Option<Vec<bool>>,
+    presorted: usize,
+    counted: Option<usize>,
+) -> BoxNode {
+    SortNode::boxed(SortNode {
+        presorted,
+        key: counted.unwrap_or(0),
+        input: Some(input),
+        keys: keys.to_vec(),
+        out: Default::default(),
+        types,
+        mask,
+        bound: None,
+        need: None,
+        narrow: None,
     })
 }
 
@@ -4728,7 +4890,8 @@ impl<K: DistinctKey> HashedDistinct<K> {
         let nbuckets = sizing.nbuckets(e.rows, super::pghash::hash_mem(ctx));
         order.size(nbuckets);
         let spill = spills.then(|| {
-            let mem = super::workmem::HashAggMem::new(super::workmem::work_mem(ctx), 0, Vec::new());
+            let mut mem = super::workmem::HashAggMem::new(super::workmem::work_mem(ctx), 0, Vec::new());
+            mem.shape(types.len(), types.len());
             let need = vec![true; types.len()];
             super::hashspill::HashSpill::new(mem, sizing.entry_size(), e.rows, super::pghash::hash_mem(ctx), need, types.clone())
         });
@@ -4847,7 +5010,7 @@ impl<K: DistinctKey> HashedDistinct<K> {
         self.emit = self.order.order(self.nbuckets).into_iter();
         match &mut self.spill {
             Some(sp) => {
-                sp.end_input(from_tape)?;
+                sp.end_input(from_tape, self.order.slots())?;
                 self.spilling = false;
                 self.table.clear();
                 self.keys.clear();
@@ -5101,6 +5264,14 @@ struct UniqueNode {
     norms: Vec<Option<super::agg::KeyNorm>>,
     sorted: Option<BoxNode>,
     prev: Option<Row>,
+    /// The sort EXPLAIN shows below the Unique: None when it shows none (the input is in the
+    /// keys' order), else the keys an Incremental Sort has presorted (0: a Sort); and EXPLAIN
+    /// ANALYZE's key for an Incremental Sort's figures.
+    below: Option<usize>,
+    counted: Option<usize>,
+    /// Right under a LIMIT: an Incremental Sort's runs are read as they are needed (else,
+    /// read to its end, the input is sorted whole, which costs less a row).
+    early: bool,
 }
 
 impl UniqueNode {
@@ -5115,7 +5286,15 @@ impl UniqueNode {
         if types.is_empty() || types.iter().any(|t| *t == crate::types::DataType::Unknown || !equal_is_identical(t)) {
             return Ok(None);
         }
-        let Some(cols) = crate::sql::explain::distinct_order(plan, ctx) else { return Ok(None) };
+        // (Right under a LIMIT whose plan has it so: `pghash::note_limit_distinct`.)
+        let noted = ctx.agg_estimates.borrow().get(&(Arc::as_ptr(plan) as usize)).cloned();
+        let cols = match noted.as_ref().and_then(|e| e.sorted.as_ref()) {
+            Some(s) => s.iter().map(|k| k.0).collect(),
+            None => match crate::sql::explain::distinct_order(plan, ctx) {
+                Some(cols) => cols,
+                None => return Ok(None),
+            },
+        };
         let mut covered = vec![false; types.len()];
         for &c in &cols {
             if let Some(x) = covered.get_mut(c) {
@@ -5134,14 +5313,46 @@ impl UniqueNode {
             .iter()
             .map(|t| matches!(t, crate::types::DataType::Bpchar(_)).then_some(super::agg::KeyNorm::Bpchar(None)))
             .collect();
-        Ok(Some(Box::new(UniqueNode { input: Some(open(input, ctx)?), keys, types, norms, sorted: None, prev: None })))
+        let below = match &noted {
+            Some(e) if e.incr > 0 => Some(e.incr),
+            Some(e) => e.presort.as_ref().map(|_| 0),
+            None => {
+                let e = crate::sql::explain::estimate(plan, ctx);
+                match e.input_type {
+                    "Sort" => Some(0),
+                    "Incremental Sort" => Some(e.input_presorted),
+                    _ => None,
+                }
+            }
+        };
+        let counted = ctx.instrumented().then(|| shown_key(input));
+        let early = noted.as_ref().is_some_and(|e| e.under_limit);
+        Ok(Some(Box::new(UniqueNode { input: Some(open(input, ctx)?), keys, types, norms, sorted: None, prev: None, below, counted, early })))
     }
 }
 
 impl Node for UniqueNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         if let Some(input) = self.input.take() {
-            self.sorted = Some(sort_all(input, &self.keys, std::mem::take(&mut self.types), None, ctx)?);
+            // (As PostgreSQL's plan reads it: an input in the keys' order as it comes, one in
+            // the order of the first of them through an Incremental Sort, a run at a time, so
+            // a LIMIT above stops the input early; else sorted whole. Only as far as the input
+            // really comes ordered, `Node::key_order`.)
+            let ordered = input.key_order().map_or(0, |o| {
+                self.keys
+                    .iter()
+                    .zip(&o)
+                    .take_while(|(k, (c, desc, nf))| matches!(k.expr, Expr::Col(i, _) if i == *c) && !*desc && !*nf)
+                    .count()
+            });
+            let types = std::mem::take(&mut self.types);
+            self.sorted = Some(match self.below {
+                None if ordered == self.keys.len() => input,
+                Some(pre) if pre > 0 && pre <= ordered && pre < self.keys.len() && (self.early || self.counted.is_some()) => {
+                    sort_presorted(input, &self.keys, types, None, pre, self.counted, ctx)
+                }
+                _ => sort_all(input, &self.keys, types, None, None, ctx)?,
+            });
         }
         let Some(sorted) = self.sorted.as_mut() else { return Ok(None) };
         while let Some(r) = sorted.next(ctx)? {
@@ -5312,7 +5523,7 @@ impl SortedSetOpNode {
                             };
                             rows.push(r);
                             let rest = Box::new(PrefixNode { rows: rows.into_iter(), input: Some(node) });
-                            return Ok(Err((Some(sort_all(rest, &keys, types.clone(), None, ctx)?), keys)));
+                            return Ok(Err((Some(sort_all(rest, &keys, types.clone(), None, None, ctx)?), keys)));
                         }
                     }
                     rows.push(r);
@@ -7314,6 +7525,14 @@ struct HashJoinNode {
     /// table: a planned hash join's table is modelled (`hashjoin`), and batched past
     /// hash_mem.
     inner_est: Option<(f64, u32)>,
+    /// A merge join under EXPLAIN ANALYZE: what ExecMergeJoin would have read of its inner
+    /// side, walked as the outer rows are read (`merge_reads`).
+    msim: Option<Box<MergeAsk>>,
+    /// The join's plan (EXPLAIN ANALYZE's "Rows Removed by Join Filter" is counted under
+    /// it; 0: not counted), and whether an outer row is done at its first match
+    /// (single_match: no pair of it is tried after).
+    filter_key: usize,
+    single: bool,
     /// The inner columns read above the join (its output), apart from its keys and
     /// condition: they come first in the Hash's tuple (the relation's reltarget lists the
     /// target list's columns before the join clauses').
@@ -7369,6 +7588,8 @@ struct Batching {
     cat: Arc<crate::catalog::Catalog>,
     /// The table's rows' keys, while it has one batch (`build_hashed`).
     prekeys: Option<Vec<Vec<Value>>>,
+    /// Those keys where each is one integer, none NULL (`prekeys` is then empty).
+    preints: Option<Vec<i64>>,
 }
 
 /// A Merge Join of a Gather's part that PostgreSQL's plan has as a Parallel Hash Join
@@ -7511,6 +7732,11 @@ impl HashJoinNode {
             merge_end: None,
             merge_ended: false,
             inner_est: meta.hash_inner.filter(|_| meta.method != Some(crate::sql::plan::JoinMethod::Merge)),
+            msim: (meta.method == Some(crate::sql::plan::JoinMethod::Merge)
+                && matches!(kind, JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti))
+            .then(|| Box::new(MergeAsk { inner_unique: meta.inner_unique, material: meta.material, run: None })),
+            filter_key: 0,
+            single: meta.inner_unique,
             left_plan,
             batching: None,
         }
@@ -7664,6 +7890,58 @@ impl HashJoinNode {
             }
         }
         Ok(false)
+    }
+
+    /// EXPLAIN ANALYZE of a merge join: the join read an outer row with keys `k` (None: the
+    /// outer side's end), for what ExecMergeJoin's walk of the two sorted inputs has its
+    /// inner plan return (`mergesim::Run`, started here over the inner rows). `l`: the
+    /// outer row, for a join filter's verdict on its pairs.
+    #[inline(never)]
+    fn merge_reads(&mut self, k: Option<&[Value]>, l: Option<&[Value]>, ctx: &ExecCtx) -> Result<()> {
+        use super::mergesim::{Flags, Run};
+        let Some(mut m) = self.msim.take() else { return Ok(()) };
+        if m.run.is_none() {
+            let (Some(t), Some(instr)) = (self.table.as_ref(), ctx.instr.borrow().clone()) else { return Ok(()) };
+            // (A volatile join filter is asked once a pair, by the join alone.)
+            if self.cond.as_ref().is_some_and(Expr::is_volatile) || self.level != super::pipe::ALL || self.batching.is_some() {
+                return Ok(());
+            }
+            let types = crate::sql::paths::analyzejoins::col_types(&self.right_plan);
+            let cols = self.inner_cols();
+            let mut ikeys = Vec::with_capacity(t.rows.len());
+            let mut lens = m.material.then(Vec::new);
+            for j in 0..t.rows.len() {
+                let row = t.inner(j).to_row();
+                ikeys.push(normed(eval_all(&self.rkeys, &row, ctx)?, &self.rnorm));
+                if let Some(l) = &mut lens {
+                    l.push(super::workmem::minimal_tuple_len_cols(&row, &types, cols.as_deref(), ctx));
+                }
+            }
+            let anti = self.kind == JoinKind::Anti;
+            let single_match = self.kind == JoinKind::Semi || m.inner_unique;
+            let flags = Flags {
+                fill_outer: matches!(self.kind, JoinKind::Left | JoinKind::Anti),
+                anti,
+                single_match,
+                // (final_cost_mergejoin: only when every join clause is a merge clause.)
+                skip_mark_restore: (single_match || anti) && self.cond.is_none(),
+                extra_marks: m.material,
+            };
+            let inner_key = Arc::as_ptr(&self.right_plan) as usize;
+            m.run = Some(Run::new(self.merge_keys(), ikeys, lens, flags, inner_key, instr, ctx));
+        }
+        let more = {
+            let (t, keep, cond) = (self.table.as_ref(), self.keep.as_deref(), self.cond.as_ref());
+            let mut qual = |j: usize| match (cond, t, l) {
+                (Some(c), Some(t), Some(l)) => eval_bool(c, &super::pipe::joined(l, t.inner(j), keep, 0), ctx),
+                _ => Ok(true),
+            };
+            m.run.as_mut().unwrap().outer(k, &mut qual, ctx)?
+        };
+        if more && k.is_some() {
+            self.msim = Some(m);
+        }
+        Ok(())
     }
 
     /// A merge join's keys in its inputs' order: the inner input's sort, when it is a Sort
@@ -7828,6 +8106,10 @@ impl HashJoinNode {
         // (The keys of the rows in the table, in its rows' order while it has one batch: the
         // batch's table is made of them, not of the keys evaluated again.)
         let mut prekeys = Some(Vec::new());
+        // (One key compared as an integer, the workers' value or a column of the row: the
+        // keys kept as integers while every one is an integer, no vector a row;
+        // `Built::of_ints`.)
+        let mut preints = (rkeys.len() == 1 && self.rnorm.first().is_none_or(|n| *n == super::pipe::Norm::Int)).then(Vec::new);
         // (The tuples' lengths, the columns that stay from row to row counted once a run.)
         let mut lens = super::workmem::OrderLen::default();
         // (A Parallel Hash over a whole index-only scan: its rows read as the table's, the
@@ -7843,19 +8125,47 @@ impl HashJoinNode {
             // there (after each row's columns).
             let base = match (&ph, &*inner_plan) {
                 (Some(_), Plan::Scan(_)) if st.is_none() => match self.rkeys.iter().map(super::kernel::compile).collect::<Option<Vec<_>>>() {
-                    Some(extra) => node.compute_in_workers(super::Computed { extra, any_order: true, ..Default::default() }, ctx)?,
+                    // (The rows wanted narrowed, of the columns the table keeps.)
+                    Some(extra) => {
+                        let proj = narrow.as_ref().map(|(n, ..)| n.cols.clone());
+                        node.compute_in_workers(super::Computed { extra, any_order: true, proj, ..Default::default() }, ctx)?
+                    }
                     None => None,
                 },
                 _ => None,
             };
-            // (A join below makes the narrowed rows itself, of the columns kept.)
-            let picked = base.is_none()
-                && st.is_none()
-                && matches!(&*inner_plan, Plan::Join { .. })
-                && narrow.as_ref().is_some_and(|(n, ..)| node.project_columns(&n.cols, ctx));
+            // (A scan whose workers make the narrowed rows says so by their length; a join
+            // below makes them itself, of the columns kept.)
+            let picked = narrow.as_ref().is_some_and(|(n, ..)| base == Some(n.kept()))
+                || (base.is_none()
+                    && st.is_none()
+                    && matches!(&*inner_plan, Plan::Join { .. })
+                    && narrow.as_ref().is_some_and(|(n, ..)| node.project_columns(&n.cols, ctx)));
             // (The build reads the inner side to its end.)
             node.read_whole(ctx);
-            while let Some(mut r) = node.next(ctx)? {
+            // (One key that is a column of the rows held: read there where the workers
+            // didn't compute it.)
+            let kcol = match &rkeys[..] {
+                [Expr::Col(c, _)] => Some(*c),
+                _ => None,
+            };
+            // (A scan's workers' rows a batch at a call, `Node::next_run`, read from its end.)
+            let mut run: Vec<Row> = Vec::new();
+            while let Some(mut r) = match run.pop() {
+                Some(r) => Some(r),
+                None if base.is_some() => {
+                    node.next_run(&mut run, ctx)?;
+                    run.reverse();
+                    run.pop()
+                }
+                None => node.next(ctx)?,
+            } {
+                // (The workers' one key, while the keys are kept as integers: taken off the
+                // row's end, no vector made for it.)
+                let tail = match (base, &preints) {
+                    (Some(b), Some(_)) if r.len() == b + 1 => r.pop(),
+                    _ => None,
+                };
                 let computed = match base {
                     Some(b) if r.len() > b => Some(r.split_off(b)),
                     _ => None,
@@ -7867,9 +8177,40 @@ impl HashJoinNode {
                 if let Some(st) = &mut st {
                     st.add(&r, &self.rkeys, ctx)?;
                 }
-                let k = match computed {
-                    Some(k) => k,
-                    None => eval_all(&rkeys, &r, ctx)?,
+                if let Some(ints) = &mut preints
+                    && computed.is_none()
+                {
+                    let kv = tail.as_ref().or_else(|| kcol.and_then(|c| r.get(c)));
+                    let x = match kv {
+                        Some(Value::Int4(x)) => Some(*x as i64),
+                        Some(Value::Int8(x)) => Some(*x),
+                        Some(Value::Int2(x)) => Some(*x as i64),
+                        Some(Value::Null) if !keep_nulls => continue,
+                        _ => None,
+                    };
+                    if let (Some(x), Some(kv)) = (x, kv) {
+                        let h = super::pghash::combine(std::slice::from_ref(kv), &ktypes, Some(&cat));
+                        let tlen = lens.of(&r, &ttypes, &order, ctx);
+                        hj.build_insert(r, h, tlen, ctx)?;
+                        if hj.batched() {
+                            prekeys = None;
+                            preints = None;
+                        } else {
+                            ints.push(x);
+                        }
+                        continue;
+                    }
+                }
+                // (A key that isn't an integer: the keys so far as the others are kept.)
+                if let Some(ints) = preints.take()
+                    && let Some(p) = &mut prekeys
+                {
+                    p.extend(ints.into_iter().map(|x| vec![Value::Int8(x)]));
+                }
+                let k = match (computed, tail) {
+                    (Some(k), _) => k,
+                    (None, Some(v)) => vec![v],
+                    (None, None) => eval_all(&rkeys, &r, ctx)?,
                 };
                 if !keep_nulls && k.iter().any(Value::is_null) {
                     continue;
@@ -7887,6 +8228,7 @@ impl HashJoinNode {
         })?;
         if hj.batched() {
             prekeys = None;
+            preints = None;
         }
         if let Some(st) = st {
             st.record(&self.right_plan, ctx);
@@ -7911,6 +8253,7 @@ impl HashJoinNode {
             oktypes: key_types(&self.lkeys),
             cat,
             prekeys,
+            preints,
         }));
         self.load_batch(ctx)
     }
@@ -7919,8 +8262,11 @@ impl HashJoinNode {
     fn load_batch(&mut self, ctx: &ExecCtx) -> Result<()> {
         let b = self.batching.as_mut().unwrap();
         let (rows, table, decoded) = b.hj.take_batch();
-        let mut by_key = Vec::with_capacity(rows.len());
+        let ints = b.preints.take().filter(|p| p.len() == rows.len());
+        let mut by_key = Vec::with_capacity(if ints.is_some() { 0 } else { rows.len() });
         match b.prekeys.take().filter(|p| p.len() == rows.len()) {
+            // (The keys are `ints`.)
+            _ if ints.is_some() => {}
             Some(pre) => {
                 for (i, k) in pre.into_iter().enumerate() {
                     if !k.iter().any(Value::is_null) {
@@ -7941,7 +8287,10 @@ impl HashJoinNode {
                 }
             }
         }
-        let mut built = super::pipe::Built::new(rows, by_key, table, false);
+        let mut built = match ints {
+            Some(ints) => super::pipe::Built::of_ints(rows, ints, table),
+            None => super::pipe::Built::new(rows, by_key, table, false),
+        };
         if let Some(p) = &b.places {
             built.narrowed(p.clone());
         } else if let Some(c) = &b.compact {
@@ -8116,6 +8465,9 @@ impl HashJoinNode {
         // ExecMergeJoin reads the outer side first: without rows, the inner side never
         // runs.
         if self.merge && self.table.is_none() {
+            if !ctx.instrumented() {
+                self.msim = None;
+            }
             let Some(l) = self.left.next(ctx)? else {
                 return Ok(None);
             };
@@ -8205,6 +8557,9 @@ impl HashJoinNode {
                 if self.merge_ended {
                     return Ok(None);
                 }
+                if self.msim.is_some() && self.table.is_none() {
+                    self.msim = None;
+                }
                 let batched = self.batching.as_ref().is_some_and(|b| b.hj.batched());
                 let next = match self.first.take() {
                     first if batched => {
@@ -8229,6 +8584,9 @@ impl HashJoinNode {
                         k.clear();
                         for (e, n) in self.lkeys.iter().zip(&self.lnorm) {
                             k.push(super::pipe::norm(eval(e, &l, ctx)?, *n));
+                        }
+                        if self.msim.is_some() {
+                            self.merge_reads(Some(&k), Some(&l[..]), ctx)?;
                         }
                         if self.merge
                             && matches!(self.kind, JoinKind::Inner | JoinKind::Semi)
@@ -8264,6 +8622,7 @@ impl HashJoinNode {
                         if self.next_batch(ctx)? {
                             continue;
                         }
+                        self.merge_reads(None, None, ctx)?;
                         return Ok(None);
                     }
                 }
@@ -8277,10 +8636,18 @@ impl HashJoinNode {
                 if let Some(c) = &self.cond
                     && !eval_bool(c, &combined, ctx)?
                 {
+                    // (ExecHashJoin / ExecMergeJoin: InstrCountFiltered1.)
+                    if self.filter_key != 0 && !(*matched && self.single) {
+                        ctx.filtered(self.filter_key);
+                    }
                     continue;
                 }
                 *matched = true;
                 self.matched[j] = true;
+                if let Some(r) = self.msim.as_mut().and_then(|m| m.run.as_mut()) {
+                    let (keep, cond) = (self.keep.as_deref(), self.cond.as_ref());
+                    r.joined(&mut |j| cond.map_or(Ok(true), |c| eval_bool(c, &super::pipe::joined(&l[..], t.inner(j), keep, 0), ctx)), ctx)?;
+                }
                 match self.kind {
                     JoinKind::Semi => {
                         let Some((l, ..)) = self.cur.take() else { unreachable!() };
@@ -8296,6 +8663,14 @@ impl HashJoinNode {
             let Some((l, _, _, matched)) = self.cur.take() else {
                 continue;
             };
+            // (A merge join's walk under EXPLAIN ANALYZE passes the pairs its filter left.)
+            if self.cond.is_some()
+                && let Some(r) = self.msim.as_mut().and_then(|m| m.run.as_mut())
+                && let (Some(t), Some(c)) = (self.table.as_ref(), self.cond.as_ref())
+            {
+                let keep = self.keep.as_deref();
+                r.rest(&mut |j| eval_bool(c, &super::pipe::joined(&l[..], t.inner(j), keep, 0), ctx), ctx)?;
+            }
             if !matched {
                 match self.kind {
                     JoinKind::Left | JoinKind::Full => {
@@ -8397,6 +8772,8 @@ struct RightSemiNode {
     /// The planner's estimate of the hashed (left) side: PostgreSQL's table, in batches
     /// past hash_mem (`hashjoin`).
     est: Option<(f64, u32)>,
+    /// The join's plan: EXPLAIN ANALYZE's "Rows Removed by Join Filter" is counted under it.
+    key: usize,
 }
 
 impl RightSemiNode {
@@ -8522,11 +8899,23 @@ impl RightSemiNode {
         for c in 0..span.1 {
             let j = built.cand(span, c);
             if emitted[j] {
+                // (ExecHashJoin tries a right anti join's hashed row that matched before
+                // again, a right semi join's not: under EXPLAIN ANALYZE its filter's
+                // rejections of those pairs are counted with the others.)
+                if self.anti
+                    && ctx.instrumented()
+                    && let Some(c) = &self.cond
+                    && !eval_bool(c, &concat_rows(&built.rows[j], r), ctx)?
+                {
+                    ctx.filtered(self.key);
+                }
                 continue;
             }
             if let Some(c) = &self.cond
                 && !eval_bool(c, &concat_rows(&built.rows[j], r), ctx)?
             {
+                // (InstrCountFiltered1.)
+                ctx.filtered(self.key);
                 continue;
             }
             emitted[j] = true;
@@ -8933,4 +9322,14 @@ impl Node for ContextNode {
         }
         r
     }
+}
+
+/// `HashJoinNode::msim`.
+struct MergeAsk {
+    /// The join's inner side is unique for its clauses (single_match, no mark and restore).
+    inner_unique: bool,
+    /// The plan has a Materialize over the inner side.
+    material: bool,
+    /// The walk, from the first outer row probed on.
+    run: Option<super::mergesim::Run>,
 }

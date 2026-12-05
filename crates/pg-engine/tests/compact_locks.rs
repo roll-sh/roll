@@ -1,8 +1,9 @@
 //! Compact row and unique-key locks (`txn::bulklocks`): a transaction past a few thousand
 //! locks keeps its next ones in compact sets, and other transactions see them exactly as
 //! the lock manager's own entries: NOWAIT, SKIP LOCKED, lock_timeout, lock strengths, waits
-//! for an in-progress unique key, savepoints, commit and rollback. (The isolation suite runs
-//! with every lock compact as well: `ROLL_COMPACT_LOCKS_AFTER=0`.)
+//! for an in-progress unique key, savepoints, commit and rollback. (`pg_isolation` runs the
+//! suite's specs that take row locks again with every lock compact, `ROLL_COMPACT_LOCKS_AFTER=0`,
+//! and fails when one reads otherwise there.)
 
 use pg_engine::engine::{Engine, EngineOptions};
 use pg_engine::session::Session;

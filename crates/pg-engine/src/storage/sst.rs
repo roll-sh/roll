@@ -1115,6 +1115,86 @@ impl SstWriter {
         self.add(&key, Some(&value))
     }
 
+    /// `add` of row `ukey` at `version` with value `value` (the storage key `ukey` + `version`), as
+    /// `add_from` writes it, byte for byte, for a run of rows in key order sharing one version (a
+    /// table's rewrite, `rewrite::Out::row`): the key isn't assembled, the key before keeps its
+    /// version (only the user key copied), and the entry's numbers and shared bytes are worked
+    /// out in line. Anything else (a block's first entry, another version, a user key of another
+    /// length or past 32 bytes, a value that may be derived from its key, a tagged writer, an
+    /// index run, column blocks, format 1) takes `add_from`'s way.
+    pub fn add_row(&mut self, ukey: &[u8], version: &[u8; 8], value: &[u8]) -> Result<()> {
+        let ul = ukey.len();
+        let klen = ul + 8;
+        // (`derived_tail`'s first tests: a value that passes them goes `add_from`'s way.)
+        let derived = value.len() >= 8 && ul >= 4 && value[..4] == ukey[..4] && value[4..8] == [0; 4];
+        let fast = self.v2
+            && !self.index_run
+            && !self.tagged
+            && !self.colblocks
+            && !derived
+            && (8..=32).contains(&ul)
+            && self.block_entries > 0
+            && self.prev_key.len() == klen
+            && self.prev_key[ul..] == version[..]
+            && self.b2.ts == Some(*version);
+        if !fast {
+            let mut key = Vec::with_capacity(klen);
+            key.extend_from_slice(ukey);
+            key.extend_from_slice(version);
+            return self.add_from(&key, Some(value), None);
+        }
+        #[inline(always)]
+        fn varint(out: &mut Vec<u8>, v: usize) {
+            match v < 0x80 {
+                true => out.push(v as u8),
+                false => put_varint(out, v as u64),
+            }
+        }
+        // (`put2`'s entry: its version the block's, `F_TS`; no derived value.)
+        let restart = self.block_entries.is_multiple_of(1 << self.rlog);
+        let common = if restart { 0 } else { common_prefix(&self.prev_key[..ul], ukey) };
+        debug_assert!(common < ul, "rows in key order, each key once");
+        let vl = value.len() + 1;
+        self.raw1 += varint_len(common) + varint_len(klen - common) + varint_len(vl) + klen - common + vl - 1;
+        let b = &mut self.b2;
+        if restart {
+            b.roffs.push(self.block.len() as u32);
+            b.rvals.push(b.vals.len() as u32);
+            b.rkeys.extend_from_slice(ukey);
+            b.rkeys.extend_from_slice(version);
+            b.rends.push(b.rkeys.len() as u32);
+        }
+        varint(&mut self.block, common);
+        varint(&mut self.block, (ul - common) << 2 | F_TS);
+        varint(&mut self.block, vl);
+        self.block.extend_from_slice(&ukey[common..]);
+        b.vals.extend_from_slice(value);
+        // (`add_from`'s: the key before is this one, its version the same; not a deletion.)
+        self.prev_key[..ul].copy_from_slice(ukey);
+        self.block_entries += 1;
+        self.entries += 1;
+        let ts = key_ts(&self.prev_key);
+        self.min_ts = self.min_ts.min(ts);
+        self.max_ts = self.max_ts.max(ts);
+        let index = index_entry(ukey);
+        self.rows |= !index;
+        let h = hash64_2(ukey);
+        if self.last_user_hash != Some(h) {
+            match &mut self.bloom {
+                Some((b, m)) => bloom_set(b, *m, h),
+                None => self.hashes.push(h),
+            }
+            self.last_user_hash = Some(h);
+        } else {
+            self.dirty = true;
+        }
+        let target = self.target(index) << self.stretched as u32;
+        if self.block_bytes1() >= target {
+            self.finish_block()?;
+        }
+        Ok(())
+    }
+
     /// `add` of a deletion of user key `ukey` at `version` (the storage key `ukey` + `version`),
     /// as `add_from` writes it, byte for byte, for a run of deletions in key order sharing one
     /// version (`spill::Runs::write_deletes`): the key isn't assembled, the one before isn't
@@ -1147,9 +1227,35 @@ impl SstWriter {
             key.extend_from_slice(version);
             return self.add_from(&key, None, None);
         }
-        // (`put2` of the key and no value: its version the block's, `F_TS`.)
+        // (`put2` of the key and no value: its version the block's, `F_TS`. Its helpers in
+        // line: `common_prefix` and `put_varint` were calls of their own here, as they aren't
+        // in `add_from`. The key's bytes copied as before: a loop of pushes cost more than the
+        // call to memcpy.)
+        #[inline(always)]
+        fn prefix(a: &[u8], b: &[u8]) -> usize {
+            let n = a.len().min(b.len());
+            let mut i = 0;
+            while i + 8 <= n {
+                let x = u64::from_le_bytes(a[i..i + 8].try_into().unwrap()) ^ u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+                if x != 0 {
+                    return i + (x.trailing_zeros() / 8) as usize;
+                }
+                i += 8;
+            }
+            while i < n && a[i] == b[i] {
+                i += 1;
+            }
+            i
+        }
+        #[inline(always)]
+        fn varint(out: &mut Vec<u8>, v: usize) {
+            match v < 0x80 {
+                true => out.push(v as u8),
+                false => put_varint(out, v as u64),
+            }
+        }
         let restart = self.block_entries.is_multiple_of(1 << self.rlog);
-        let common = if restart { 0 } else { common_prefix(&self.prev_key[..ul], ukey) };
+        let common = if restart { 0 } else { prefix(&self.prev_key[..ul], ukey) };
         debug_assert!(common < ul, "deletions in key order, each key once");
         self.raw1 += varint_len(common) + varint_len(klen - common) + 1 + klen - common;
         let b = &mut self.b2;
@@ -1161,8 +1267,8 @@ impl SstWriter {
             b.rends.push(b.rkeys.len() as u32);
         }
         let share = if restart { 0 } else { common };
-        put_varint(&mut self.block, share as u64);
-        put_varint(&mut self.block, ((ul - share) << 2 | F_TS) as u64);
+        varint(&mut self.block, share);
+        varint(&mut self.block, (ul - share) << 2 | F_TS);
         self.block.push(0);
         self.block.extend_from_slice(&ukey[share..]);
         b.odd = true;
@@ -1801,6 +1907,32 @@ fn head(b: &[u8], pos: &mut usize) -> (usize, usize, usize) {
     (shared, unshared, v(b, pos))
 }
 
+/// `head` for a seek's walk (`Block::seek_from`): an entry whose shared and unshared counts
+/// take a byte each and whose value field one or two (a row's: its length) read from one
+/// 4-byte word, its bytes tested together; any other as `head` reads it. (A point read's
+/// seek walks up to 15 entries before the one it wants: `head`'s bytes read and tested one
+/// at a time were about half of the walk, TPC-H q20's row fetches.)
+#[inline(always)]
+fn head_word(b: &[u8], pos: &mut usize) -> (usize, usize, usize) {
+    let p = *pos;
+    if let Some(w) = b.get(p..p + 4) {
+        let w = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        if w & 0x8080 == 0 {
+            let (shared, us, x) = ((w & 0xff) as usize, (w >> 8 & 0xff) as usize, w >> 16 & 0xff);
+            if x < 0x80 {
+                *pos = p + 3;
+                return (shared, us, x as usize);
+            }
+            let y = w >> 24;
+            if y < 0x80 {
+                *pos = p + 4;
+                return (shared, us, (x & 0x7f) as usize | (y as usize) << 7);
+            }
+        }
+    }
+    head(b, pos)
+}
+
 /// The number of a checked block's varint at `at` and its length in bytes (`head`'s numbers
 /// of three bytes or more).
 #[cold]
@@ -2102,7 +2234,7 @@ impl Block {
         let mut m = 0;
         for i in r << self.rlog..end {
             let at = (p, v);
-            let (shared, us, vf) = head(b, &mut p);
+            let (shared, us, vf) = head_word(b, &mut p);
             let unshared = us >> 2;
             // (Most entries of a block of rows: keys alike but for their row id's last byte. An
             // entry sharing `m` bytes whose next byte is below `key`'s is below `key`, sharing
@@ -2665,6 +2797,8 @@ impl Block {
                 i += 1;
                 continue;
             }
+            // (Not `move_key`: in this walk its words cost more than the `memcpy` call they save,
+            // `run_wanted` +9% in q06's profile: q06 +2.9%, q15 +3.1%, q04 / q05 +1.6%.)
             match b.get(p..p + 16) {
                 Some(w) if ukn <= 16 => kb[shared..shared + 16].copy_from_slice(w),
                 _ => kb[shared..nk].copy_from_slice(&b[p..p + ukn]),
@@ -2835,10 +2969,7 @@ impl Block {
                 i += 1;
                 continue;
             }
-            match b.get(p..p + 16) {
-                Some(w) if ukn <= 16 => kb[shared..shared + 16].copy_from_slice(w),
-                _ => kb[shared..nk].copy_from_slice(&b[p..p + ukn]),
-            }
+            move_key(&mut kb, shared, b, p, ukn);
             pend = false;
             kts0 = !u64::from_be_bytes(ever);
             kvis = if fts { own } else { kts0 <= ts };
@@ -3041,10 +3172,7 @@ impl Block {
                 break;
             }
             if short && nk <= KEY {
-                match b.get(p..p + 16) {
-                    Some(w) if ukn <= 16 => kb[shared..shared + 16].copy_from_slice(w),
-                    _ => kb[shared..nk].copy_from_slice(suffix),
-                }
+                move_key(&mut kb, shared, b, p, ukn);
                 // (Sharing up to `d` exactly, the key's byte there decides, unless equal.)
                 let mut hit = false;
                 if STOP
@@ -3981,6 +4109,33 @@ impl Overlay {
 /// with room for a 16-byte move past them.
 const ZK: usize = KEY + 8 + 16;
 
+/// Puts an entry's `n` key bytes of its own, `b[p..p + n]`, in `k` after the `shared` it shares.
+/// Up to 32 go as one or two 16-byte words, with the block's bytes after them where it has them
+/// (past the key's end, they are written over or never read). Words, not a fixed-length
+/// `copy_from_slice`: LLVM merged those with the copy of `n` bytes into one `memcpy` call with
+/// the length in a register, a libc call for every entry a run walked (0.97 a row in the bulk
+/// script's count after its DELETE, ~10 instructions in libc). The words' bounds are taken as
+/// `first_chunk`s of the tails, one compare each: ranges `p..p + 16` add a test for overflow.
+#[inline(always)]
+fn move_key(k: &mut [u8; ZK], shared: usize, b: &[u8], p: usize, n: usize) {
+    let src = b.get(p..).unwrap_or_default();
+    let dst = &mut k[shared..];
+    if n <= 16
+        && let (Some(s), Some(d)) = (src.first_chunk::<16>(), dst.first_chunk_mut::<16>())
+    {
+        d.copy_from_slice(&u128::from_ne_bytes(*s).to_ne_bytes());
+    } else if n <= 32
+        && let (Some(s), Some(d)) = (src.first_chunk::<32>(), dst.first_chunk_mut::<32>())
+    {
+        let (lo, hi) = s.split_at(16);
+        let (w0, w1) = (u128::from_ne_bytes(lo.try_into().unwrap()), u128::from_ne_bytes(hi.try_into().unwrap()));
+        d[..16].copy_from_slice(&w0.to_ne_bytes());
+        d[16..].copy_from_slice(&w1.to_ne_bytes());
+    } else {
+        dst[..n].copy_from_slice(&src[..n]);
+    }
+}
+
 /// One block's side of `zip_rows`: the entry it is on, decoded, its whole key in `k`.
 struct ZipSide<'a> {
     blk: &'a Block,
@@ -4051,10 +4206,7 @@ impl<'a> ZipSide<'a> {
             self.stuck = true;
             return false;
         }
-        match b.get(p..p + 16) {
-            Some(w) if unshared <= 16 => self.k[shared..shared + 16].copy_from_slice(w),
-            _ => self.k[shared..shared + unshared].copy_from_slice(&b[p..p + unshared]),
-        }
+        move_key(&mut self.k, shared, b, p, unshared);
         if us & F_TS != 0 {
             self.k[klen - 8..klen].copy_from_slice(&self.blk.ts);
         }
@@ -4999,6 +5151,7 @@ impl SstReader {
             common: 0,
             words: Vec::new(),
             top: Vec::new(),
+            words2: Vec::new(),
         };
         for _ in 0..n {
             let kl = get_varint(&index_buf, &mut pos)? as usize;
@@ -5453,7 +5606,16 @@ struct BlockIndex {
     /// Every `TOP`th word: the search starts here (a few cache lines), then reads one run
     /// of `TOP` words.
     top: Vec<u64>,
+    /// Each last key's next 8 bytes, after its word, where more than `RUN` blocks share a
+    /// word (else empty): blocks of one word share those 8 bytes too, so their keys order
+    /// as these do. (Where a file holds more than one relation, `common` stops in the
+    /// relations' prefix: every block of pgbench's accounts had one word, and a point read's
+    /// search went on to the keys, ~16 `memcmp` compares, ~1,100 instructions.)
+    words2: Vec<u64>,
 }
+
+/// The longest run of equal words `find` compares the keys of.
+const RUN: usize = 8;
 
 const TOP: usize = 64;
 
@@ -5501,6 +5663,8 @@ impl BlockIndex {
         self.common = a.iter().zip(b).take_while(|(x, y)| x == y).count();
         let words: Vec<u64> = (0..n).map(|i| word(&self.key(i)[self.common..])).collect();
         self.top = words.iter().step_by(TOP).copied().collect();
+        let long = words.windows(RUN + 1).any(|r| r[0] == r[RUN]);
+        self.words2 = if long { (0..n).map(|i| word(self.key(i).get(self.common + 8..).unwrap_or_default())).collect() } else { Vec::new() };
         self.words = words;
     }
 
@@ -5530,14 +5694,49 @@ impl BlockIndex {
         let lo = from + self.words[from..to].partition_point(|&x| x < w);
         // (Equal words are few but for keys alike in their first 8 bytes past `common`.)
         let mut hi = lo;
-        while hi < n && self.words[hi] == w {
-            hi += 1;
-            if hi - lo == 8 {
-                hi = lo + self.words[lo..].partition_point(|&x| x == w);
-                break;
+        let (mut a, mut b) = loop {
+            if hi == n || self.words[hi] != w {
+                break (lo, hi);
             }
-        }
-        let (mut a, mut b) = (lo, hi);
+            hi += 1;
+            if hi - lo > RUN {
+                if self.words2.is_empty() {
+                    break (lo, lo + self.words[lo..].partition_point(|&x| x == w));
+                }
+                // (A long run: by the next 8 bytes, then the keys of those equal in them too. Past
+                // `lo`, the run's blocks below `key` by them are first, then the run's others,
+                // then the blocks past the run.)
+                let w2 = word(key.get(c + 8..).unwrap_or_default());
+                let (words, words2) = (&self.words[..n], &self.words2[..n]);
+                let (mut a, mut z) = (lo, n);
+                while a < z {
+                    let m = (a + z) / 2;
+                    if words[m] == w && words2[m] < w2 {
+                        a = m + 1;
+                    } else {
+                        z = m;
+                    }
+                }
+                // (Then the blocks equal in both: few, as above.)
+                let mut b = a;
+                while b < n && words[b] == w && words2[b] == w2 {
+                    b += 1;
+                    if b - a > RUN {
+                        z = n;
+                        while b < z {
+                            let m = (b + z) / 2;
+                            if words[m] == w && words2[m] == w2 {
+                                b = m + 1;
+                            } else {
+                                z = m;
+                            }
+                        }
+                        break;
+                    }
+                }
+                break (a, b);
+            }
+        };
         while a < b {
             let mid = (a + b) / 2;
             if self.key(mid) < key {
@@ -5580,6 +5779,7 @@ mod tests {
     #[test]
     fn block_index_find() {
         let mut seed = 7u64;
+        let mut long = 0;
         let mut rnd = |n: u64| {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (seed >> 33) % n
@@ -5589,13 +5789,19 @@ mod tests {
             let mut keys: Vec<Vec<u8>> = (0..1 + rnd(if case % 3 == 0 { 40 } else { 400 }))
                 .map(|_| {
                     let mut k = pre.clone();
+                    // (Most keys alike in the 8 bytes past what the first and last share: long
+                    // runs of one word, `words2`.)
+                    if case % 4 == 3 {
+                        k.push(if rnd(40) == 0 { rnd(3) as u8 } else { 1 });
+                        k.extend_from_slice(&[2, 3, 4, 5, 6, 7, 8][..rnd(8) as usize]);
+                    }
                     k.extend((0..rnd(14)).map(|_| if case % 2 == 0 { rnd(3) as u8 } else { rnd(256) as u8 }));
                     k
                 })
                 .collect();
             keys.sort();
             keys.dedup();
-            let mut ix = BlockIndex { keys: Vec::new(), ends: Vec::new(), at: Vec::new(), common: 0, words: Vec::new(), top: Vec::new() };
+            let mut ix = BlockIndex { keys: Vec::new(), ends: Vec::new(), at: Vec::new(), common: 0, words: Vec::new(), top: Vec::new(), words2: Vec::new() };
             for k in &keys {
                 ix.keys.extend_from_slice(k);
                 ix.ends.push(ix.keys.len() as u32);
@@ -5612,7 +5818,9 @@ mod tests {
             for (i, k) in keys.iter().enumerate() {
                 assert_eq!(ix.find(k), i);
             }
+            long += !ix.words2.is_empty() as usize;
         }
+        assert!(long > 10, "{long}");
     }
 
     /// A full cache's bulk read goes through a ring (`BlockCache::insert_bulk`): the block it
@@ -5852,6 +6060,62 @@ mod tests {
             };
             let (a, b) = (write(2 * case as u64 + 1, false), write(2 * case as u64 + 2, true));
             assert!(a == b, "case {case}: index {index}, keys of {len} bytes");
+        }
+    }
+
+    /// `SstWriter::add_row` writes what `add` of the whole key and its value writes.
+    #[test]
+    fn add_row_writes_what_add_writes() {
+        // Runs of rows in key order sharing a version, keys of 8 to 40 bytes with shared
+        // prefixes, values of 1 to 300 bytes (some made to look derived from their key), several
+        // blocks, a writer with a filter and one sized for it: `add_row` and `add` of the whole
+        // keys make the same file, byte for byte.
+        let dir = tempfile::tempdir().unwrap();
+        let mut x: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let version = (!91u64).to_be_bytes();
+        for (case, (len, sized)) in [(17usize, false), (25, true), (40, false), (8, true), (17, true)].into_iter().enumerate() {
+            let mut keys: Vec<Vec<u8>> = (0..4_000)
+                .map(|_| {
+                    let mut k = [0, 0, 0, 9, 0, 0, 0, 0][..len.min(8)].to_vec();
+                    while k.len() < len {
+                        k.push((next() % 4) as u8);
+                    }
+                    k
+                })
+                .collect();
+            keys.sort();
+            keys.dedup();
+            let vals: Vec<Vec<u8>> = keys
+                .iter()
+                .map(|k| match next() % 9 {
+                    // (A value made of the key's first 4 bytes, 4 zero bytes and its tail.)
+                    0 if k.len() >= 8 => [&k[..4], &[0; 4], &k[k.len() - 2..]].concat(),
+                    _ => (0..1 + next() % 300).map(|_| next() as u8).collect(),
+                })
+                .collect();
+            let write = |id: u64, fast: bool| {
+                // (The writer `Store::rewrite_writer` makes: format 2, LZ4.)
+                let mut w = SstWriter::create_with(dir.path(), id, Codec::Lz4, true).unwrap();
+                if sized {
+                    w.expect_keys(keys.len());
+                }
+                for (k, v) in keys.iter().zip(&vals) {
+                    match fast {
+                        true => w.add_row(k, &version, v).unwrap(),
+                        false => w.add(&[&k[..], &version[..]].concat(), Some(v)).unwrap(),
+                    }
+                }
+                w.finish().unwrap();
+                std::fs::read(sst_path(dir.path(), id)).unwrap()
+            };
+            let (a, b) = (write(2 * case as u64 + 101, false), write(2 * case as u64 + 102, true));
+            assert!(a == b, "case {case}: keys of {len} bytes, filter sized {sized}");
         }
     }
 
