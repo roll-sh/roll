@@ -48,6 +48,20 @@ class SealedBoxesTest < Minitest::Test
     assert_equal "config", assert_raises(RollSecrets::SecretsError) { RollSecrets::Client.new("http://api.roll.example", "rlt_fake", insecure_http: false) }.code, "plain http:// elsewhere is refused"
   end
 
+  def test_a_login_answered_307_is_an_error_and_where_it_points_gets_nothing
+    reached = Queue.new
+    elsewhere = FakeServer.new { |*req| reached << req && FakeServer.json(200, {}) }
+    server = FakeServer.new { |*| FakeServer.json(307, { "error" => "fake-s3cr3t body" }, "Location" => "#{elsewhere.url}/v1/secrets/login") }
+    e = assert_raises(RollSecrets::SecretsError) { RollSecrets.login(server.url, "idn_fake", "fake-oidc") }
+    assert_equal [307, "redirect"], [e.status, e.code]
+    assert_includes e.message, "never followed"
+    refute_includes e.message, "s3cr3t"
+    assert reached.empty?, "the OIDC token goes nowhere else"
+  ensure
+    server&.close
+    elsewhere&.close
+  end
+
   def test_a_malformed_answer_is_a_secrets_error_quoting_none_of_it
     # A 200 cut short (a proxy closed it): JSON::ParserError's message would quote the rest.
     server = FakeServer.new { |*| [200, { "Content-Type" => "application/json" }, '{"values":{"FAKE":"fake-s3cr3t'] }
