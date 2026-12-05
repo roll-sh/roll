@@ -5,6 +5,10 @@ import { KIND_HOME, fleet, mapBox, spendByKind, tally, viewsOf, type Step, type 
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { CARD_H, CARD_W, KIND_LABEL, missing, monthOf, projectMonth, resourceKey, usd, type ResourceState, type ResourceView } from "@/lib/workspace-resources";
 import { spendOf, type WorkspaceState } from "@/lib/workspace-store";
+import { formatUsd, type BillingSummary } from "@/lib/billing-api";
+import type { ContextBilling } from "@/lib/billing-summary";
+import { monthView, usdOf } from "@/lib/billing-view";
+import { UsageMeter } from "../billing/billing-month";
 import { Skeleton } from "../loading";
 import { KIND_ICON, KindTile } from "./kind";
 import { openNewProject } from "./new-project-open";
@@ -160,10 +164,57 @@ const cents = (v: number) => Math.round(v * 100);
  * listed again here.
  * `known` false: the workspace didn't load, so there are no figures (never "$0.00").
  */
-export function MonthPanel({ ws, known, ready }: { ws: WorkspaceState; known: boolean; ready: boolean }) {
+export function MonthPanel({ ws, projects, billing, known, ready }: { ws: WorkspaceState; projects: WorkspaceProject[]; billing: ContextBilling; known: boolean; ready: boolean }) {
+  if (billing.status === "ready") return <BilledMonthPanel summary={billing.summary} href={billing.href} />;
+  return <EstimatedMonthPanel ws={ws} projects={projects} known={known && billing.status !== "loading"} ready={ready && billing.status !== "loading"} />;
+}
+
+/**
+ * The context's month as billing has it: used against the plan's included usage (the meter, its
+ * cap's room hatched past it), the overage so far, and where the month is heading. Opens billing.
+ */
+function BilledMonthPanel({ summary, href }: { summary: BillingSummary; href: string }) {
+  const now = Date.now();
+  const v = monthView(summary, now);
+  const month = monthOf(new Date(now));
+  return (
+    <Panel
+      id="usage"
+      title={month.label}
+      aside={
+        <Link href={href} className="flex items-center gap-1 font-sans text-[11.5px] text-muted transition-colors hover:text-fg">
+          {summary.plan_name} · billing <ArrowUpRight className="size-3" />
+        </Link>
+      }
+    >
+      <div className="px-3.5 pb-3.5">
+        <div className="flex h-8 items-baseline gap-2.5 font-mono">
+          <span className="text-[24px] leading-8 font-semibold tracking-[-0.05em]">{formatUsd(summary.usage_usd)}</span>
+          <span className="font-sans text-[11.5px] text-subtle">of {formatUsd(summary.included_usd)} included</span>
+        </div>
+        <UsageMeter v={v} capped={summary.capped} />
+        <dl className="mt-3 grid grid-cols-2 gap-2 text-[11.5px]">
+          <div>
+            <dt className="text-subtle">Overage so far</dt>
+            <dd className="font-mono text-[12.5px] text-fg tabular-nums">{formatUsd(summary.overage_usd)}</dd>
+          </div>
+          <div>
+            <dt className="text-subtle">By {month.end}</dt>
+            <dd className="font-mono text-[12.5px] text-fg tabular-nums">≈ {formatUsd(usdOf(v.projected))}</dd>
+          </div>
+        </dl>
+        {summary.capped && <p className="mt-3 text-[11.5px] leading-relaxed text-muted">At the spend cap: machines are asleep and nothing is deleted. Raise the cap on the billing page and they can wake.</p>}
+        {summary.past_due_since != null && <p className="mt-3 text-[11.5px] leading-relaxed text-danger">The last payment failed. Billing says how long the plan holds.</p>}
+      </div>
+    </Panel>
+  );
+}
+
+/** Where billing isn't on: the workspace's own estimate of the context's projects. */
+function EstimatedMonthPanel({ ws, projects, known, ready }: { ws: WorkspaceState; projects: WorkspaceProject[]; known: boolean; ready: boolean }) {
   const month = monthOf(new Date());
-  const total = spendOf(ws, ws.projects.flatMap((p) => p.resources));
-  const kinds = spendByKind(ws.projects, ws.spend);
+  const total = spendOf(ws, projects.flatMap((p) => p.resources));
+  const kinds = spendByKind(projects, ws.spend);
   const most = Math.max(0, ...kinds.map((k) => cents(k.usd)));
   const figure = (v: string) => (known ? v : ready ? "—" : <Skeleton className="h-5 w-20" />);
 
