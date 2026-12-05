@@ -6,12 +6,12 @@
 //! the index's metadata; its field table is rebuilt (and pushed to the shards as a new schema)
 //! whenever the published mapping changes, detected by pointer identity of the mapping `Arc`.
 //!
-//! Refresh follows Elasticsearch's visible behaviour without a timer: a shard with unrefreshed
-//! writes refreshes before a search when its periodic refresh (`index.refresh_interval`, 1 s)
-//! would have run by now, or when it has been search-idle (`index.search.idle.after`, 30 s)
-//! — the case where Elasticsearch makes the search wait for a refresh. Searches that come while
-//! that refresh runs wait for it too ([`ShardEngine::before_search`]). Shards nobody reads do
-//! no work.
+//! Refresh follows Elasticsearch's: a shard searched in the last `index.search.idle.after`
+//! (30 s) publishes its writes every `index.refresh_interval` (1 s) on refresh threads of its
+//! own (`refresh`), so searches read the searcher already published and never wait for one. A
+//! search on a search-idle shard with unrefreshed writes refreshes it and waits, as on
+//! Elasticsearch, and searches that come while that refresh runs wait for it too
+//! ([`ShardEngine::before_search`]). Shards nobody reads do no work.
 //!
 //! Durability (WAL, flush to object storage, recovery) plugs in through [`ShardStorage`]; the
 //! default keeps shards in memory.
@@ -22,6 +22,7 @@ pub mod fields;
 pub mod ignored_source;
 pub mod pattern_text;
 pub mod ranges;
+mod refresh;
 pub mod request_cache;
 pub mod shapes;
 pub mod synthetic;
@@ -318,9 +319,13 @@ pub struct ShardEngine {
     dirty_since: AtomicI64,
     /// The last search (ms since the engine epoch).
     last_search: AtomicI64,
-    /// Held while a refresh publishes the writes it took off `dirty_since`: a search finding it
-    /// held waits for that refresh instead of reading the searcher from before it.
+    /// Held while a refresh publishes the writes it took off `dirty_since`.
     refreshing: Mutex<()>,
+    /// Searches on a search-idle shard running (each refreshes it): searches that come
+    /// meanwhile wait for that refresh instead of reading the searcher from before it.
+    idle_searches: std::sync::atomic::AtomicUsize,
+    /// Its place in the scheduled refreshes ([`refresh`]).
+    bg: refresh::Slot,
     /// The shard request cache (size-0 search results), cleared when a refresh publishes changes.
     pub request_cache: request_cache::ShardCache,
     /// Where applied operations are logged (search-server's WAL; `None` in memory).
@@ -518,10 +523,15 @@ impl ShardEngine {
         Ok(())
     }
 
-    /// Called after every write.
-    pub fn wrote(&self) {
+    /// Called after every write. The first write since a refresh puts a shard that isn't
+    /// search-idle in the refresh schedule ([`refresh`]).
+    pub fn wrote(self: &Arc<Self>) {
         let now = self.now().max(1);
-        let _ = self.dirty_since.compare_exchange(0, now, Ordering::AcqRel, Ordering::Relaxed);
+        // SeqCst: the write's mark and the schedule's `listed` flag pair up with the refresh
+        // thread's unlisting (`refresh::keep`).
+        if self.dirty_since.compare_exchange(0, now, Ordering::SeqCst, Ordering::Relaxed).is_ok() && now - self.last_search.load(Ordering::Acquire) < SEARCH_IDLE_MS {
+            refresh::keep(self);
+        }
     }
 
     /// The shard reopened on a commit with writes its searcher didn't show yet (search-server's
@@ -533,15 +543,43 @@ impl ShardEngine {
 
     /// Refreshes the shard (external refresh).
     pub fn refresh(&self) -> EsResult<bool> {
-        let _refreshing = self.refreshing.lock();
-        self.dirty_since.store(0, Ordering::Release);
         self.counters.refresh_external.fetch_add(1, Ordering::Relaxed);
-        let changed = self.shard.refresh().map_err(convert::index_error)?;
-        if changed {
-            self.clear_request_cache();
-            REFRESH_EPOCH.fetch_add(1, Ordering::Relaxed);
+        self.publish()
+    }
+
+    /// Publishes every write so far, as a refresh does, without counting as one the client asked
+    /// for: what a clone, a snapshot or a force-merge does to the shards it reads.
+    pub fn publish(&self) -> EsResult<bool> {
+        let _refreshing = self.refreshing.lock();
+        let dirty = self.dirty_since.swap(0, Ordering::SeqCst);
+        self.publish_taken(dirty)
+    }
+
+    /// Publishes the writes a refresh took off `dirty_since` (`dirty`, its value then), with
+    /// `refreshing` held. Every refresh goes through here, scheduled or not: when it changed
+    /// the searcher, the request cache (keyed on the request, not the searcher) is dropped, so
+    /// a size-0 search never answers from before it. When it fails, the writes go back on
+    /// `dirty_since` rather than wait for the next write to be published.
+    fn publish_taken(&self, dirty: i64) -> EsResult<bool> {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            refresh_tests::maybe_panic(self.instance);
+            self.shard.refresh()
+        }));
+        if !matches!(r, Ok(Ok(_))) && dirty != 0 {
+            let _ = self.dirty_since.compare_exchange(0, dirty, Ordering::SeqCst, Ordering::Relaxed);
         }
-        Ok(changed)
+        match r {
+            Ok(Ok(changed)) => {
+                if changed {
+                    self.clear_request_cache();
+                    REFRESH_EPOCH.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(changed)
+            }
+            Ok(Err(e)) => Err(convert::index_error(e)),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
 
     /// Drops the request cache (refresh, `_cache/clear`).
@@ -557,26 +595,64 @@ impl ShardEngine {
     /// Makes writes visible that a scheduled refresh would have published by now; see the
     /// module documentation. `interval_ms < 0` disables periodic refreshes.
     ///
-    /// One refresh runs at a time (`refreshing`), and it takes the writes off `dirty_since`
-    /// before it publishes them: a search that comes while it runs waits for it, as
-    /// Elasticsearch's searches on a search-idle shard wait for its pending refresh, rather than
-    /// read the searcher from before it, and doesn't refresh again. The wait is bounded by
-    /// [`REFRESH_WAIT`].
-    pub fn before_search(&self, interval_ms: i64) -> EsResult<()> {
+    /// On a shard searched in the last 30 s, the refresh threads publish writes on schedule
+    /// ([`refresh`]): a search reads what they published and waits for none of them. It
+    /// refreshes here only when they are late (the writes are due and none is refreshing them).
+    ///
+    /// On a search-idle shard, the search refreshes and waits, as Elasticsearch's searches on a
+    /// search-idle shard wait for its pending refresh. One refresh runs at a time
+    /// (`refreshing`), and it takes the writes off `dirty_since` before it publishes them: a
+    /// search that comes while it runs waits for it rather than read the searcher from before
+    /// it, and doesn't refresh again. The wait is bounded by [`REFRESH_WAIT`].
+    pub fn before_search(self: &Arc<Self>, interval_ms: i64) -> EsResult<()> {
         let now = self.now();
-        let last = self.last_search.swap(now, Ordering::AcqRel);
+        let idle = now - self.last_search.load(Ordering::Acquire) >= SEARCH_IDLE_MS;
+        // Counted before the search is recorded: a search that sees this one's time sees it.
+        struct IdleSearch<'a>(Option<&'a std::sync::atomic::AtomicUsize>);
+        impl Drop for IdleSearch<'_> {
+            fn drop(&mut self) {
+                if let Some(n) = self.0 {
+                    n.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
+        let _idle = IdleSearch(idle.then(|| {
+            self.idle_searches.fetch_add(1, Ordering::SeqCst);
+            &self.idle_searches
+        }));
+        self.last_search.store(now, Ordering::Release);
         if interval_ms < 0 {
             return Ok(());
         }
-        let due = |dirty: i64| dirty != 0 && (now - last >= 30_000 || now - dirty >= interval_ms);
+        // An idle search publishes every write; the others, writes a refresh is due for.
+        let due = |dirty: i64| dirty != 0 && (idle || now - dirty >= interval_ms);
+        if !idle && self.idle_searches.load(Ordering::SeqCst) == 0 {
+            let dirty = self.dirty_since.load(Ordering::Acquire);
+            if dirty != 0 {
+                refresh::keep(self);
+            }
+            if due(dirty)
+                && let Some(_refreshing) = self.refreshing.try_lock()
+                && due(self.dirty_since.load(Ordering::Acquire))
+            {
+                let dirty = self.dirty_since.swap(0, Ordering::SeqCst);
+                self.publish_taken(dirty)?;
+            }
+            return Ok(());
+        }
+        self.refresh_and_wait(&due)
+    }
+
+    /// A search-idle shard's refresh before a search, or the wait for the one running.
+    fn refresh_and_wait(&self, due: &dyn Fn(i64) -> bool) -> EsResult<()> {
         if due(self.dirty_since.load(Ordering::Acquire)) {
             let Some(_refreshing) = self.refreshing.try_lock_for(REFRESH_WAIT) else { return Ok(()) };
             // Another search's refresh may have published them while this one waited.
             if due(self.dirty_since.load(Ordering::Acquire)) {
-                self.dirty_since.store(0, Ordering::Release);
+                let dirty = self.dirty_since.swap(0, Ordering::SeqCst);
                 #[cfg(test)]
                 refresh_tests::at_refresh(self.instance);
-                self.shard.refresh().map_err(convert::index_error)?;
+                self.publish_taken(dirty)?;
             }
         } else if self.refreshing.is_locked() {
             // A refresh holding writes it took off `dirty_since` (a clean `dirty_since` read
@@ -584,6 +660,26 @@ impl ShardEngine {
             drop(self.refreshing.try_lock_for(REFRESH_WAIT));
         }
         Ok(())
+    }
+
+    /// A scheduled refresh ([`refresh`]): publishes the shard's writes once they are due.
+    /// `false`: the refresh failed (the writes stay on `dirty_since`); a panic goes on to the
+    /// refresh thread, which retries later.
+    fn scheduled_refresh(&self) -> bool {
+        let _refreshing = self.refreshing.lock();
+        let dirty = self.dirty_since.load(Ordering::Acquire);
+        if dirty == 0 || self.now() - dirty < self.bg.interval() {
+            return true;
+        }
+        let dirty = self.dirty_since.swap(0, Ordering::SeqCst);
+        self.publish_taken(dirty).is_ok()
+    }
+
+    /// `index.refresh_interval` applied: a shard holding writes is queued at its new due time.
+    fn apply_refresh_interval(self: &Arc<Self>, ms: i64) {
+        if self.bg.set_interval(ms) && self.dirty_since.load(Ordering::SeqCst) != 0 {
+            refresh::rekey(self);
+        }
     }
 
     pub fn searcher(&self) -> search_index::Searcher {
@@ -716,6 +812,9 @@ impl ShardEngine {
 /// searcher it has: a refresh only converts buffers, so this is a bound for a stuck one, not a
 /// timeout a slow one meets.
 const REFRESH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `index.search.idle.after`: a shard not searched for this long is search-idle.
+const SEARCH_IDLE_MS: i64 = 30_000;
 
 fn epoch_ms() -> i64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -1112,6 +1211,8 @@ impl Engine {
                             dirty_since: AtomicI64::new(0),
                             last_search: AtomicI64::new(epoch_ms()),
                             refreshing: Mutex::new(()),
+                            idle_searches: Default::default(),
+                            bg: Default::default(),
                             request_cache: request_cache::ShardCache::new(cluster.request_cache.clone()),
                             log: self.storage.log(&idx.uuid, i),
                             follower: std::sync::atomic::AtomicBool::new(crate::xpack::ccr::is_follower(st, idx)),
@@ -1191,6 +1292,7 @@ pub(crate) fn apply_shard_settings(idx: &IndexMeta, shards: &[Arc<ShardEngine>])
         s.shard.set_gc_deletes(gc);
         s.shard.set_best_compression(best);
         s.slow.apply(idx);
+        s.apply_refresh_interval(IndexEngine::refresh_interval(idx));
     }
 }
 
@@ -1247,6 +1349,23 @@ mod refresh_tests {
         }
     }
 
+    /// The shard instance whose next refresh panics (once).
+    static PANIC_ONCE: Mutex<Option<u64>> = Mutex::new(None);
+
+    pub(super) fn maybe_panic(instance: u64) {
+        if PANIC_ONCE.lock().take_if(|i| *i == instance).is_some() {
+            panic!("a refresh panicked (refresh_tests)");
+        }
+    }
+
+    fn wait_for(what: &str, f: impl Fn() -> bool) {
+        let t = std::time::Instant::now();
+        while !f() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(10), "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn shard_engine(instance: u64) -> Arc<ShardEngine> {
         Arc::new(ShardEngine {
             id: 0,
@@ -1257,6 +1376,8 @@ mod refresh_tests {
             dirty_since: AtomicI64::new(0),
             last_search: AtomicI64::new(epoch_ms()),
             refreshing: Mutex::new(()),
+            idle_searches: Default::default(),
+            bg: Default::default(),
             request_cache: request_cache::ShardCache::new(Default::default()),
             log: None,
             follower: Default::default(),
@@ -1299,5 +1420,117 @@ mod refresh_tests {
         assert_eq!(first.recv().unwrap(), 1);
         assert_eq!(second.recv().unwrap(), 1);
         assert_eq!(se.shard.stats().refresh_calls - calls, 1, "one refresh for both searches");
+    }
+
+    /// On a shard searched lately, writes are published on schedule with no search asking, and
+    /// a search that comes while a refresh runs reads the searcher it has instead of waiting
+    /// (a search on a shard indexing 20,000 documents a second paid ~90 ms for the refresh).
+    #[test]
+    fn a_searched_shard_refreshes_off_the_search_path() {
+        let se = shard_engine(rand::random());
+        se.bg.set_interval(50);
+        se.before_search(50).unwrap();
+        se.shard.index(search_index::IndexOp::new(search_index::IndexableDoc::new(b"1".to_vec()))).unwrap();
+        se.wrote();
+        wait_for("the write was never published", || se.searcher().num_docs() == 1);
+        // A refresh runs (held here) with a write due: the search doesn't wait for it.
+        let running = se.refreshing.lock();
+        se.shard.index(search_index::IndexOp::new(search_index::IndexableDoc::new(b"2".to_vec()))).unwrap();
+        se.wrote();
+        se.dirty_since.store(se.now() - 90_000, Ordering::Release);
+        let t = std::time::Instant::now();
+        se.before_search(50).unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "the search waited for the refresh");
+        assert_eq!(se.searcher().num_docs(), 1);
+        drop(running);
+        wait_for("the second write was never published", || se.searcher().num_docs() == 2);
+    }
+
+    /// A scheduled refresh that panics keeps its writes, and the refresh threads try again
+    /// (before, the shard stayed marked as refreshing and its thread was lost).
+    #[test]
+    fn a_refresh_that_panics_is_tried_again() {
+        let se = shard_engine(rand::random());
+        se.bg.set_interval(20);
+        se.before_search(20).unwrap();
+        *PANIC_ONCE.lock() = Some(se.instance);
+        se.shard.index(search_index::IndexOp::new(search_index::IndexableDoc::new(b"1".to_vec()))).unwrap();
+        se.wrote();
+        wait_for("the refresh never ran", || PANIC_ONCE.lock().is_none());
+        wait_for("the write was never published after the panic", || se.searcher().num_docs() == 1);
+        assert!(refresh::threads() >= 1, "the refresh thread survives");
+    }
+
+    /// Writes made while periodic refreshes were off are published on schedule once an
+    /// interval is set again, with no search asking.
+    #[test]
+    fn an_interval_set_back_after_minus_one_schedules_held_writes() {
+        let se = shard_engine(rand::random());
+        se.apply_refresh_interval(-1);
+        se.shard.index(search_index::IndexOp::new(search_index::IndexableDoc::new(b"1".to_vec()))).unwrap();
+        se.wrote();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(se.searcher().num_docs(), 0, "published with refreshes off");
+        se.apply_refresh_interval(20);
+        wait_for("the held write was never published", || se.searcher().num_docs() == 1);
+    }
+
+    async fn call(c: &crate::Cluster, method: &str, uri: &str, body: &str) -> crate::json::Value {
+        let r = if body.is_empty() { crate::EsRequest::new(method, uri) } else { crate::EsRequest::json(method, uri, body.to_string()) };
+        let resp = crate::handle(c, r).await;
+        crate::json::parse(&resp.body).ok().flatten().unwrap_or(crate::json::Value::Null)
+    }
+
+    fn total(v: &crate::json::Value) -> i64 {
+        v.get("hits").and_then(|h| h.get("total")).and_then(|t| t.get("value")).and_then(crate::json::Value::as_i64).unwrap_or(-1)
+    }
+
+    /// A size-0 search answered from the shard request cache stops answering with the count
+    /// from before a periodic refresh that published a write (Elasticsearch keys its cache on
+    /// the reader). #1888 review probe.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_periodic_refresh_busts_the_request_cache() {
+        let c = crate::Cluster::in_memory("refresh-cache").await;
+        call(&c, "PUT", "/i", r#"{"settings":{"number_of_shards":1,"refresh_interval":"100ms"}}"#).await;
+        call(&c, "PUT", "/i/_doc/1?refresh=true", r#"{"a":1}"#).await;
+        assert_eq!(total(&call(&c, "POST", "/i/_search", r#"{"size":0}"#).await), 1);
+        call(&c, "PUT", "/i/_doc/2", r#"{"a":2}"#).await;
+        let t = std::time::Instant::now();
+        while total(&call(&c, "POST", "/i/_search?request_cache=false", r#"{"size":0}"#).await) != 2 {
+            assert!(t.elapsed() < std::time::Duration::from_secs(10), "the write was never published");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(total(&call(&c, "POST", "/i/_search", r#"{"size":0}"#).await), 2, "the request cache answered from before the refresh");
+    }
+
+    /// `_clone` publishes the source's unrefreshed writes: a cached size-0 search on the source
+    /// agrees with an uncached one after it. #1888 review probe.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_clone_that_publishes_the_source_busts_its_request_cache() {
+        let c = crate::Cluster::in_memory("refresh-clone").await;
+        call(&c, "PUT", "/i", r#"{"settings":{"number_of_shards":1,"refresh_interval":"-1"}}"#).await;
+        call(&c, "PUT", "/i/_doc/1?refresh=true", r#"{"a":1}"#).await;
+        call(&c, "PUT", "/i/_doc/2", r#"{"a":2}"#).await;
+        // Blocked before the cached search: a settings update changes the cache key.
+        call(&c, "PUT", "/i/_settings", r#"{"index":{"blocks.write":true}}"#).await;
+        assert_eq!(total(&call(&c, "POST", "/i/_search", r#"{"size":0}"#).await), 1);
+        let v = call(&c, "POST", "/i/_clone/j", "{}").await;
+        assert_eq!(v.get("acknowledged").and_then(crate::json::Value::as_bool), Some(true), "{v:?}");
+        let uncached = total(&call(&c, "POST", "/i/_search?request_cache=false", r#"{"size":0}"#).await);
+        let cached = total(&call(&c, "POST", "/i/_search", r#"{"size":0}"#).await);
+        assert_eq!(cached, uncached, "the request cache disagrees with the searcher after a clone published the source");
+    }
+
+    /// `refresh_interval: -1` set on a searched index: a write after it is never published by
+    /// a scheduled refresh. #1888 review probe.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn refresh_interval_minus_one_set_later_stops_scheduled_refreshes() {
+        let c = crate::Cluster::in_memory("refresh-off").await;
+        call(&c, "PUT", "/i", r#"{"settings":{"number_of_shards":1}}"#).await;
+        call(&c, "POST", "/i/_search", "{}").await;
+        call(&c, "PUT", "/i/_doc/1", r#"{"a":1}"#).await;
+        call(&c, "PUT", "/i/_settings", r#"{"index":{"refresh_interval":"-1"}}"#).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+        assert_eq!(total(&call(&c, "POST", "/i/_search?request_cache=false", "{}").await), 0, "a scheduled refresh ran after refresh_interval was set to -1");
     }
 }

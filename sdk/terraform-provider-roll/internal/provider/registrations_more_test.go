@@ -77,6 +77,7 @@ resource "roll_secrets_rotator" "vendor" {
   name           = "vendor-%[2]d"
   url_wo         = "https://rotate%[2]d.example/hook?token=${var.hook_token}"
   url_wo_version = %[2]d
+  test           = %[2]d > 1
   rotate_secret  = { round = "%[2]d" }
 }
 resource "roll_secrets_audit_sink" "splunk" {
@@ -165,6 +166,7 @@ resource "roll_secrets_project" "settings" {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("roll_secrets_rotator.vendor", "id", "rot_1"),
 					resource.TestCheckResourceAttr("roll_secrets_rotator.vendor", "host", "rotate1.example"),
+					resource.TestCheckResourceAttr("roll_secrets_rotator.vendor", "test", "false"),
 					resource.TestCheckResourceAttr("roll_secrets_rotator.vendor", "secret", "whsec_made_rot_1"),
 					resource.TestCheckResourceAttr("roll_secrets_audit_sink.search", "format", "roll"),
 					resource.TestCheckResourceAttrSet("roll_secrets_audit_sink.search", "secret"),
@@ -201,6 +203,7 @@ resource "roll_secrets_project" "settings" {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("roll_secrets_rotator.vendor", "id", "rot_1"),
 					resource.TestCheckResourceAttr("roll_secrets_rotator.vendor", "host", "rotate2.example"),
+					resource.TestCheckResourceAttr("roll_secrets_rotator.vendor", "test", "true"),
 					resource.TestMatchResourceAttr("roll_secrets_rotator.vendor", "secret", regexp.MustCompile(`^whsec_rotated_`)),
 					resource.TestCheckResourceAttr("roll_secrets_aws_user.legacy", "name", "legacy-2"),
 					resource.TestCheckResourceAttr("roll_secrets_required_keys.all", "keys.#", "3"),

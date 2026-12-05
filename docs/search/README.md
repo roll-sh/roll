@@ -1942,6 +1942,9 @@ differential suite against a real Elasticsearch (`crates/search-server/tests/dif
 and the client matrix (`tests/search/clients/run.sh`) run when present. CI:
 `.github/workflows/search.yml`, triggered from `ci.yml` when search code changes.
 
+[test-coverage.md](test-coverage.md) maps search's flows to the tests that guard them: every
+`/v1/search` route, MCP tool, `roll search` command and dashboard flow, with the gaps.
+
 ## Status
 
 Measured on the tree merged with `main` (2026-11-12), on ai-server (a shared 18-core host):
@@ -1972,8 +1975,12 @@ Ranked; the top item is in progress. Updated as work lands (the watchdog reads t
 Working order (2026-12-05; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
 on the watchdog's machine, are folded in):
 - **searches ahead of bulk work on a busy node** (gap 5, the size ceiling's follow-up; in
-  progress on `feature/search-ahead-of-bulk`: a top-10 match takes 91 ms at 20,000 docs/s and
-  2.4 ms idle; find what the search waits on first, then keep it off bulk's path);
+  review, #1888: scheduled refreshes on refresh threads of their own, `_bulk` off the reactor,
+  writes holding at most half the node's running slots; a top-10 match at 20,000 docs/s: p90
+  173 → 12–13 ms, p99 392 → 31–34 ms, the same as with refreshes off; at full speed p99
+  0.70–1.24 s → 0.09–0.32 s, the rest CPU; docs/benchmarks/search.md, "Searches ahead of bulk").
+  Left after it: bulk preparation on a pool of its own if a sliced search shows it queueing
+  there;
 - then the size ceiling's runs on S3 and with several shards and tenants, and #1677's
   before/after rerun on its final version when the disk allows;
 - the fleet front's HTTP/2 limits (#1514's LOW-1) and the audit follow-ups in item 36 (refused
@@ -1987,7 +1994,10 @@ on the watchdog's machine, are folded in):
 - single sign-on's next slices: OIDC (the browser flow, for Kibana and Dashboards) and SAML;
 - item 16 (cold start at size): the lazy-sections build rerun under one load before deciding;
 - the review's other gaps, in its order: dashboard component tests and a search coverage map
-  (10); a path from roll streams into search (11); region, uptime and a status page (12); a
+  (10; in review: component tests of the flows that hold credentials or destroy data, and
+  [test-coverage.md](test-coverage.md) with its gaps; left: a browser-level run of the search
+  pages against a real rolld, as `scripts/agents-e2e.mjs` does for the agents, and the map's
+  dashboard gaps, Restore to a moment first); a path from roll streams into search (11); region, uptime and a status page (12); a
   version policy, with Elasticsearch 9.6 out (13); a cluster's metrics, slow logs and audit to
   the outside (14); the cluster page's sixteen tabs (15);
 - the review LOWs left open: #1299's L-3 and L-8, #1354's H2, a pattern in

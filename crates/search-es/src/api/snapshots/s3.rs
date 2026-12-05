@@ -1288,7 +1288,7 @@ async fn export_index(ctx: &Ctx<'_>, bucket: &Bucket, uuid: &str, location: &str
         let searcher = match &loaded {
             Some(ie) => match ie.shards.get(n as usize) {
                 Some(s) => {
-                    s.shard.refresh().map_err(crate::engine::convert::index_error)?;
+                    s.publish()?;
                     Some(s.searcher())
                 }
                 None => None,

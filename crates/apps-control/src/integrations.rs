@@ -391,6 +391,15 @@ pub trait FeedbackNotes: Send + Sync {
     /// preview's, or one that doesn't run on `service` (roll apps' service id: a preview found by
     /// its environment's name alone could be someone else's).
     async fn notes(&self, service: &str, env: &str, path: &str) -> anyhow::Result<Vec<Note>>;
+    /// Whether roll previews keeps notes' session replays here (only sealed: roll previews'
+    /// `Store::keeps_recordings`). Until it does, the button's script records nothing.
+    fn keeps_recordings(&self) -> bool;
+    /// A team visitor's session replay from `env` (`pv-<id>`)'s page (`POST /__roll/recording`),
+    /// at most [`crate::feedback::RECORDING_MAX`] bytes, cleaned and kept sealed by roll previews
+    /// (`Engine::keep_recording`) for the note `visitor` (who sent it, counted per visitor) is
+    /// leaving: the token the note claims, `None` where nothing is kept, or why not (an HTTP
+    /// status and a line). Refused for a preview that doesn't run on `service`.
+    async fn keep_recording(&self, service: &str, env: &str, visitor: &str, bytes: Vec<u8>) -> Result<Option<String>, (u16, String)>;
 }
 
 /// roll previews' share links (someone outside the team, until the link ends) for a preview

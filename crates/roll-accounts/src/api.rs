@@ -70,6 +70,7 @@ pub fn router(accounts: Arc<Accounts>) -> Router {
         .route("/v1/accounts/me/passkeys/options", post(passkey_options))
         .route("/v1/accounts/me/passkeys/{id}", axum::routing::patch(rename_passkey).delete(remove_passkey))
         .route("/v1/accounts/me/ssh-keys", get(my_ssh_keys).post(add_ssh_key))
+        .route("/v1/accounts/me/ssh-keys/challenge", post(ssh_key_challenge))
         .route("/v1/accounts/me/ssh-keys/{id}", delete(remove_ssh_key))
         .route("/v1/accounts/invites", get(list_invites).post(create_invite))
         .route("/v1/accounts/invites/peek", post(peek_invite))
@@ -1061,17 +1062,34 @@ async fn my_ssh_keys(State(a): S, me: Me) -> Result<Json<Value>> {
 }
 
 #[derive(Deserialize)]
+struct SshKeyToProve {
+    public_key: String,
+}
+
+/// The nonce to sign with the key (sudo mode, as adding it is: asked before the person goes to
+/// sign, not after).
+async fn ssh_key_challenge(State(a): S, me: Me, b: Bytes) -> Result<Json<Value>> {
+    let u = signed_in(me)?;
+    sudo(&a, &u).await?;
+    let SshKeyToProve { public_key } = body(&b)?;
+    Ok(Json(json!(blocking(&a, move |a| a.ssh_key_challenge(&u.user, &public_key)).await?)))
+}
+
+#[derive(Deserialize)]
 struct NewSshKey {
     public_key: String,
     name: Option<String>,
+    /// `ssh-keygen -Y sign`'s armored signature over the challenge's nonce.
+    signature: String,
 }
 
-/// A key signs its person in to instances: a fresh session, as a passkey needs.
+/// A key signs its person in to instances: a fresh session, as a passkey needs, and the key's
+/// signature over its challenge.
 async fn add_ssh_key(State(a): S, me: Me, b: Bytes) -> Result<(StatusCode, Json<Value>)> {
     let u = signed_in(me)?;
     sudo(&a, &u).await?;
-    let NewSshKey { public_key, name } = body(&b)?;
-    let made = blocking(&a, move |a| a.ssh_key_add(&u.user, name.as_deref(), &public_key)).await?;
+    let NewSshKey { public_key, name, signature } = body(&b)?;
+    let made = blocking(&a, move |a| a.ssh_key_add(&u.user, name.as_deref(), &public_key, &signature)).await?;
     Ok((StatusCode::CREATED, Json(json!(made))))
 }
 

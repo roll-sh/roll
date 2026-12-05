@@ -1208,7 +1208,8 @@ environments and approvals"). Teams add, rename, reorder and delete their own en
   rename onto `staging` would hand everything that names `staging` the renamed environment, and
   one away from it leaves those rules for whatever takes the name next. So a rename is a standing
   admin's own call, of both slugs, from their signed-in session or the operator's token (D16: an
-  elevated admin's session gets 403, any other token 403 `needs_session`), and it's refused (409
+  elevated admin's session gets 403; any other token, or a call through roll's MCP server even on
+  the admin's own session, 403 `needs_session`), and it's refused (409
   `confirm_required`, naming up to five of them) while anything names the old or the new slug,
   until it's changed or the rename is confirmed with `?confirm=<new slug>`. A name, an expiry or a
   max age is any admin's, as before.
@@ -1553,6 +1554,22 @@ URI.
   right away, not a long-running one (`--watch` doesn't restart for a new code). Such a read is
   never a 304. `roll secrets totp KEY [-e ENV] [--path P] [--wait]` prints the code and the seconds
   left; `--wait` waits for the next code when fewer than 5 s are left.
+- **`POST …/secrets/{key}/totp/verify {code}`** checks a code a person typed against the seed, as
+  Vault's `POST /totp/code/:name` does, so a service checks second factors without holding the seed:
+  it answers `{valid}`, never the seed or the code it expected. The code is 6–8 digits (anything
+  else is a 400); the step before and after the current one count too, for a clock a period off.
+  - It needs `write` on the key, not `reveal`: it hands out nothing, but every call is a guess at a
+    million codes, so only whoever could set the seed may ask, and a service that checks codes
+    never gets to read one. `read` alone is a 403.
+  - Each code is accepted once: a code (or an older one) after one was accepted answers `false`.
+  - Five wrong codes in 15 minutes lock the seed until that window ends (429 `rate_limited`, a right
+    code too), counted per seed in the database every node shares (`totp_checks`), so asking another
+    node gives no more guesses. A lock is checked before the seed is opened.
+  - Audited as `secrets.totp_verify`: the key and `valid`, `wrong` or `already used`, never the
+    code (a 429 isn't). An untrusted caller (`Secrets::untrusted`, an untrusted ephemeral
+    environment) never checks against a protected environment's seed; a sensitive key's seed is
+    checked too, since nothing leaves.
+  - `roll secrets totp verify KEY` reads the code from stdin and exits 1 unless it's valid.
 - The dashboard shows a TOTP key's code on its row (**Code**) with a ring counting down its step,
   hidden again as a revealed value is (typed keys only: the row doesn't know an untyped key's
   value). The clients ask for a code (`totp(env, key)` in TypeScript, `TOTP` in Go, `totp` in
@@ -2231,14 +2248,24 @@ every roll webhook is (`X-Roll-Signature-256`, `X-Roll-Timestamp`, `X-Roll-Deliv
   (at most 96 KiB). `handle` is anything the endpoint needs to revoke that value later; it's kept
   as given (not sealed, like a product's credential handle), so it names the value, never holds it.
 - `{"action": "revoke", "rotator", "handle"}`: retire it; any 2xx.
+- `{"action": "test", "rotator", "handle", "value"}`, only to a rotator registered with `test: true`
+  (`roll secrets rotators add NAME --test`, the dashboard's "Test each new value"): check the value
+  it just issued works (a login with it, a harmless read) before roll serves it, as AWS Secrets
+  Manager's `testSecret` step does. Any 2xx passes. Anything else, or no answer in time, fails it:
+  roll revokes the new value at once (`revoke` with its handle, outside any transaction), the
+  rotation fails with 409 `test_failed` and the old value stays current, untouched. A scheduled or
+  asked rotation that fails so is on health (`rotation_failing`, with the endpoint's status) until
+  one works, and audited as `secrets.rotator_test_failed` (the key and the reason, never the
+  value). A first link to a rotator that tests fails the same way, and nothing's stored. Off by
+  default, so a rotator registered before keeps its two calls.
 
 The URL (which may carry a token) and the signing secret are sealed with the project's data key;
 only the host is shown. An answer is read once, never logged, and never part of an error. A rotator
 a key still links to can't be deleted, nor one with a retired credential still waiting out its
 grace period (its revocation goes through the rotator).
 
-A rotator is edited in place (`PATCH …/rotators/{id} {name?, url?}`, the pencil, `roll secrets
-rotators update ID [--name N] [--url]`; a new URL is
+A rotator is edited in place (`PATCH …/rotators/{id} {name?, url?, test?}`, the pencil, `roll
+secrets rotators update ID [--name N] [--url] [--test true|false]`; a new URL is
 checked as adding one is, and makes the caller the rotator's maker, as a new credential does for
 every registration: see below) and its signing secret rotated (`POST …/rotators/{id}/rotate-secret`,
 the key button, `roll secrets rotators rotate ID`): the new `whsec_…` is shown once and signs every call from then on. Put it in the
@@ -4377,6 +4404,7 @@ numbers, tokens, notes) in its own database without holding a key.
 roll secrets ls      [-p project] [-e env] [--path /]          # subfolders, then keys (masked), comments, tags, your overrides
 roll secrets get     KEY [--raw]
 roll secrets totp    KEY [--wait]                               # a TOTP key's current code and the seconds left
+roll secrets totp verify KEY                                    # check a code from stdin (write on the key); exits 1 unless it's valid
 roll secrets set     KEY=VALUE… | KEY (value from stdin) [--comment] [--tag]
 roll secrets rm      KEY…
 roll secrets allow-use apps.dns KEY… [--off]                   # a sensitive key for one of roll's uses (the folder's admin only): apps.dns (Cloudflare), apps.dnsdigitalocean
@@ -5499,7 +5527,9 @@ the binding, issues placeholders, decides each swap and audits it, and ships the
   - Placement: where the placeholder goes, so the code holding it can't pick a header the host
     echoes. `header: "Authorization: Bearer {}"` (or `"X-Api-Key: {}"`, `{}` exactly once) swaps it
     only in that header, written exactly as the template says; `query: "api_key"` only as that query
-    parameter's whole value. Not both. `Host`, `Content-Length`, `Transfer-Encoding` and
+    parameter's whole value (its `%XX` escapes decoded). A key sent as a Basic credential's password
+    (Twilio, Stripe's Basic mode) binds the decoded credential, user included:
+    `header: "Authorization: Basic AC123:{}"`. Not both. `Host`, `Content-Length`, `Transfer-Encoding` and
     `Connection` can't be templates. A placeholder anywhere else blocks the request. The dashboard's
     binding form (a key's menu, "Bind to hosts…") and `roll secrets bind KEY --host api.stripe.com`
     default to `Authorization: Bearer {}` (`--header` or `--query` for another).
@@ -5629,6 +5659,12 @@ the binding, issues placeholders, decides each swap and audits it, and ships the
     or a second host is checked again;
   - anything starting `rlph_` that doesn't swap (unknown, malformed, refused, or in the path) is
     left as it is, and the request is refused (`Blocked`), so the proxy doesn't send it;
+  - it finds a placeholder inside a `Basic` credential the client encoded (`Authorization: Basic
+    base64(user:rlph_…)`): decoded (no more bytes than the header's), swapped, and encoded again;
+    the binding's template is matched against the decoded `Basic user:rlph_…`, a value with a `:`
+    is refused in the user, and the scrub also looks for the credential as sent. And through a
+    query value's `%XX` escapes (`key=%72lph_…`): only the placeholder's bytes are rewritten, as
+    the value percent-encoded, the rest of the parameter as it was (a `+` stays a `+`);
   - a value with CR, LF or NUL is refused in a header; a query value is percent-encoded;
   - it's bounded: 64 KiB of headers, 16 KiB of query, 8 KiB of path, 16 placeholders and 16 KiB
     per value (`Limits`), or the request is refused before anything is asked;
@@ -5999,7 +6035,8 @@ opened archive; admin, audited `project.restore`), on this server or another. Ar
 1 still restore. An archive that sets who must approve (a protected environment, its approvers and
 `bypass`, a folder's policy) or who may push past the leak hook (`breakglass`) decides for others,
 as setting each does: it takes a standing admin's signed-in session or the operator's token (an
-elevated admin's session 403, any other token 403 `needs_session`), asked before anything is
+elevated admin's session 403; any other token, or a call through roll's MCP server even on the
+admin's own session, 403 `needs_session`), asked before anything is
 written. One without them is any admin's.
 
 **A restore that stops part-way resumes.** Its first write checks the project is empty and marks it
@@ -7257,7 +7294,8 @@ write, and put them back) from their signed-in session or the operator's token: 
 gets 403 `needs_session` (from the gate for the policies, with `url`; from roll secrets for a
 bypass and the rest, which roll secrets asks in the functions that make each change, so every
 path to one asks it, its message naming the page), as does a call through roll's MCP server even
-on the person's own session for the policies (`bypass` isn't a tool's argument at all), and an
+on the person's own session (an agent would be acting through their open session: the gate refuses
+it for the policies, roll secrets for the rest, from roll-access's mark on the request), and an
 elevated admin's session gets 403. The same
 goes for agents' requests: a request a person's MCP connection or
 token proposes is theirs, so **another person approves it**; the one who connected the agent can't
@@ -7959,7 +7997,8 @@ approval). A request:
   without one; at most 500 characters) and the audit log's `approval.bypass` row carries it
   ("applied req_… without approval: <reason>"); a rollback's `bypass` takes one the same way, and
   the same list. Either is a standing admin's from their signed-in session or the operator's token
-  (403 for an elevation; 403 `needs_session` for any other token, `roll login`'s too). The
+  (403 for an elevation; 403 `needs_session` for any other token, `roll login`'s too, and for a
+  call through roll's MCP server even on the admin's own session). The
   dashboard asks for it in a confirm step, never on a plain click;
 - names its author as the audit log does: `by` is an admin's session as its person (`usr_…`), a
   token as itself (a request an admin opened before this was recorded as `operator` and answers
@@ -8498,7 +8537,7 @@ isn't in the workspace is 404.
 | `GET /v1/secrets/health` | | `{ok, fips, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"pkcs11"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days) |
 | `GET`, `POST /v1/secrets/unseal` | `{share}` (`POST`) | `{sealed, have?, need?, error?}`: a sealed node's progress (public; see "Starting sealed"); 429 with `Retry-After` past the limits |
 | `GET` | | `{project, environments: Environment[], previews: number, history_days: number \| null, validity_checks: "on" \| "off", leaks: {rotate: "managed" \| "off"}, breakglass: string[], deletion: {window_days, holds: string \| null}}` (`deletion`: what deleting the workspace project takes with it, as its refusal says it, and how many days it stays recoverable; `leaks.rotate`: "When a value leaks") |
-| `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of a pusher's login through one hook's token, `alice@token:<id>` (taken once that token's hook has named a pusher), a bare `alice` (bound to the one scan-only token whose hook has named alice; 400 when none has, or several have), `token:<id>` and `*`; `[]` no one; a list that lets anyone past is a standing admin's signed-in session or the operator's (an elevation 403, any other token 403 `needs_session`), `[]` any admin's; the answer is the list as stored, and `breakglass_hooks: {"token:<id>": name}`, each bound scan-only token's name as roll-access has it now) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |
+| `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of a pusher's login through one hook's token, `alice@token:<id>` (taken once that token's hook has named a pusher), a bare `alice` (bound to the one scan-only token whose hook has named alice; 400 when none has, or several have), `token:<id>` and `*`; `[]` no one; a list that lets anyone past is a standing admin's signed-in session or the operator's (an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`), `[]` any admin's; the answer is the list as stored, and `breakglass_hooks: {"token:<id>": name}`, each bound scan-only token's name as roll-access has it now) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |
 | `GET /grid?path=` | | `Grid` |
 | `GET /environments` | | `Environment[]` in order |
 | `POST /environments` | `NewEnvironment` | 201 `Environment` |
@@ -8506,7 +8545,7 @@ isn't in the workspace is 404.
 | `PUT /environments/order` | `{order: slug[]}` | `Environment[]` |
 | `GET /environments/{env}` | | `Environment` |
 | `PUT /environments/{env}` | `Ensure` | 201 or 200 `{environment, created, change}` (409 `mismatch`; `branches` on a standard environment is a 400, an addition by anyone but roll previews or the operator a 403) |
-| `PATCH /environments/{env}?confirm=` | `{slug?, name?, expires_at?, max_age_days?}` | `Environment` (`slug`: a standing admin's of both slugs, from their signed-in session or the operator: an elevation 403, any other token 403 `needs_session`; 409 `confirm_required` while a role, token or identity names either slug, unless `confirm` is the new slug) |
+| `PATCH /environments/{env}?confirm=` | `{slug?, name?, expires_at?, max_age_days?}` | `Environment` (`slug`: a standing admin's of both slugs, from their signed-in session or the operator: an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`; 409 `confirm_required` while a role, token or identity names either slug, unless `confirm` is the new slug) |
 | `DELETE /environments/{env}?confirm=` | | 204 for an ephemeral one; 200 `{environment, deleted_at, purge_at}` for a standard one, kept for the window; 202 `{request}` when its policy asks for approvals (409 `confirm_required`, naming what breaks, until `confirm` repeats the slug of a protected or referenced one) |
 | `GET /environments/{env}/deletion` | | `{environment, secrets, window_days, confirm, needs_request, approvals, breaks: {project?, environment, path, key?, via: "reference" \| "import" \| "service" \| "sandbox" \| "sync" \| "identity" \| "token", name?, id?}[]}` (`delete`; `name`: the service, sandbox, identity or token's, or a sync's `kind target`; an identity's or token's `name` and `id` only for a project admin) |
 | `POST /environments/{env}/recover` | | `{project, environment, recovered_at, rotated, rotation_failed: string[]}`: a deleted environment back within its window (`admin`; audited as `environment.recover`) |
@@ -8526,7 +8565,7 @@ isn't in the workspace is 404.
 | `GET /backup/schedule` | | `BackupSchedule` or null (admin): bucket, recipient, `every_hours`, `keep`, `next_at`, `last_at`, `last_key`, `last_error`, `created_by`, `registrations`, `paused_at`, `paused_why` |
 | `PUT /backup/schedule` | `{bucket, recipient, every_hours?, keep?}` | `BackupSchedule` (admin and reveal over the whole project; one of the project's roll buckets; the first backup at once; lifts a cut-off's pause) |
 | `DELETE /backup/schedule` | | 204 (admin; the backups made stay) |
-| `POST /restore` | `Archive` (an opened backup, version 1 or 2; a body up to 65 MiB) | `{environments, secrets, registrations, identities, syncs, resumed, warnings}` (admin; an archive with protection, folder policies or `breakglass` a standing admin's signed-in session or the operator: an elevation 403, any other token 403 `needs_session`; an empty project, or one a restore of the same backup stopped part-way in, which it finishes: `resumed`; identities disabled and syncs paused until an admin resumes them) |
+| `POST /restore` | `Archive` (an opened backup, version 1 or 2; a body up to 65 MiB) | `{environments, secrets, registrations, identities, syncs, resumed, warnings}` (admin; an archive with protection, folder policies or `breakglass` a standing admin's signed-in session or the operator: an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`; an empty project, or one a restore of the same backup stopped part-way in, which it finishes: `resumed`; identities disabled and syncs paused until an admin resumes them) |
 | `GET /suggestions` | | `Suggestion[]`: canvas resources linked nowhere yet, with their usual keys and where they'd go |
 | `GET /shared` | | `Import[]`: the folders other projects share with this one |
 | `PUT /environments/{env}/exports?path=` | `{project}[]` | `Export[]` (admin) |
@@ -8537,6 +8576,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/secrets/{key}/value?path=&resolve=` | | `{value, problems}` |
 | `POST /environments/{env}/decoys` | `NewDecoy` | 201 `Secret` (admin, signed in or the operator; 403 for any token; a new key, never its value; 409 `exists` when the key is there; "Decoys") |
 | `GET /environments/{env}/secrets/{key}/totp?path=` | | `{code, expires_at, period}` (`reveal`; a key that isn't a TOTP key is a 400; audited as `secrets.totp`, without the code) |
+| `POST /environments/{env}/secrets/{key}/totp/verify?path=` | `{code}` | `{valid}` (`write` on the key; 6–8 digits or a 400; each code accepted once; five wrong ones in 15 minutes are a 429 `rate_limited` until the window ends; audited as `secrets.totp_verify`, without the code) |
 | `GET /environments/{env}/secrets/{key}/versions?path=&type=` | | `Version[]` newest first |
 | `GET /environments/{env}/secrets/{key}/versions/{v}/value?path=&type=` | | `{value}` |
 | `POST /environments/{env}/secrets/{key}/rotate?path=` | | `Applied` |
@@ -8556,7 +8596,7 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/diff` | `{dotenv} \| {json}, path?` | `{added, changed, same, missing, references, linked}`: a local copy against the folder by fingerprint, names only (`reveal`, audited) |
 | `POST /environments/{env}/import` | `{dotenv \| json, path?, overwrite?, replace?, message?, request?, if_seq?}` (`json`'s array items may say `sensitive: true`: the key gets the tag) | 201 `Applied & {skipped}` or `{request, skipped}` |
 | `GET /environments/{env}/changes/{seq}?state=` | | `ChangeDetail` (a personal value's item only for its owner; 404 for a change that only wrote another person's; fingerprints only where the caller may reveal the key: `null` in an item, `""` in `state`) |
-| `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` is a standing admin's from their signed-in session or the operator: an elevation 403, any other token 403 `needs_session`) | 201 `Applied` (shared keys and the caller's own personal values) |
+| `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` is a standing admin's from their signed-in session or the operator: an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`) | 201 `Applied` (shared keys and the caller's own personal values) |
 | `GET /compare?from=&to=&path=` | | `Compare` |
 | `POST /environments/{env}/promote?from=` | `{path?, keys?, message?, dry_run?}` | 201 `Applied`; with `dry_run`, 200 `PromotePlan` and nothing written |
 | `GET /environments/{env}/requests?state=&limit=&before=` | | `Request[]`, newest first (200 at most); with `limit` (1-200) or `before`: `{requests: Request[], next?}`, `next` the next page's `before` while more may follow (`state` filters in SQL, one of `Request.state`'s or a 400, folder reach after it: a page is read again, 10 times at most, until it's full) |
@@ -8634,9 +8674,9 @@ isn't in the workspace is 404.
 | `PATCH /aws-users/{id}` | `{name?, role?}` | `AwsUser` (admin; another ExternalId role of the project, proved by listing the user's keys through it; keys already issued keep working; 409 `in_use` for a role in another account while a key is linked or a retired one waits to be deleted) |
 | `GET /rotations` | | `Rotation[]`: every managed credential the caller may read (environment, keys, resource, `rotate_days`, `rotate_window`, `issued_at`, `next_due`: with a window, its next opening once due, `last_error`) |
 | `GET /rotators` | | `Rotator[]` (`read` on the project) |
-| `POST /rotators` | `{name, url}` | 201 `Rotator & {secret}` (`admin`; the signing secret shown once) |
+| `POST /rotators` | `{name, url, test?}` | 201 `Rotator & {secret}` (`admin`; the signing secret shown once; `test`: each value it issues is tested first, default `false`) |
 | `DELETE /rotators/{id}` | | 204; 409 while a key links to it (`admin`) |
-| `PATCH /rotators/{id}` | `{name?, url?}` | `Rotator` (`admin`; a new URL is checked first, and makes the caller the rotator's `created_by` (the audit row names both; a workload identity's login is a 400); a name change keeps the maker) |
+| `PATCH /rotators/{id}` | `{name?, url?, test?}` | `Rotator` (`admin`; a new URL is checked first, and makes the caller the rotator's `created_by` (the audit row names both; a workload identity's login is a 400); a name change keeps the maker) |
 | `POST /rotators/{id}/rotate-secret` | | `Rotator & {secret}` (`admin`; the new signing secret, shown once) |
 | `GET /saas` | | `SaasRotator[]` (`read` on the project; never the credential) |
 | `POST /saas` | `{name, vendor, target, credential?, credential_expires_at?, retire_original?}` (`credential` for every vendor but `cognito`, which takes none) (`credential_expires_at`: when the credential ends at the vendor, ms, in the future; `retire_original`: `cognito` only, "SaaS rotators") | 201 `SaasRotator` (`admin`; never the credential; `credential_expires_at` when given) |
@@ -8822,7 +8862,7 @@ type Sink = { id: string; url: string; status: "new" | "ok" | "error"; error: st
 type ProjectFindings = { project: string; project_name: string; findings: Finding[] };
 type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy }; // decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
 type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
-type Rotator = { id: string; name: string; host: string; created_at: number; created_by: string };
+type Rotator = { id: string; name: string; host: string; test: boolean; created_at: number; created_by: string }; // test: each value it issues is tested (`{"action": "test"}`) before it's served
 type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle" | "cognito"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };
 // PATCH …/saas/{id}: the vendor and target stay. `credential_expires_at`: absent keeps it (a new
 // credential drops the old one's), null clears it, ms in the future sets it.

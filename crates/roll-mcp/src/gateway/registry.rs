@@ -77,11 +77,12 @@ async fn entries(g: &super::Gateway, ext: &Extensions) -> Result<Vec<Entry>, rol
     let (api, web) = (g.settings.api_url.trim_end_matches('/').to_string(), g.settings.web_url.trim_end_matches('/').to_string());
     let ns = namespace(&api);
     let mut out = blocking(move || {
+        let (mut all_pins, mut all_items) = (a.pinned_all()?, a.pinned_items_all()?);
         let mut out = Vec::new();
         for up in a.upstreams()?.into_iter().filter(|u| reach.shows(u)) {
             let Some(reviewed) = up.reviewed_at else { continue };
-            let tools = a.pinned(&up.id)?.iter().filter(|p| reach.tool(&up, p)).count();
-            let items = a.pinned_items(&up.id)?;
+            let tools = all_pins.remove(&up.id).unwrap_or_default().iter().filter(|p| reach.tool(&up, p)).count();
+            let items = all_items.remove(&up.id).unwrap_or_default();
             let count = |kind: ItemKind| items.iter().filter(|i| i.kind == kind && reach.item(&up, i)).count();
             let (prompts, resources) = (count(ItemKind::Prompt), count(ItemKind::Resource));
             if tools + prompts + resources == 0 {

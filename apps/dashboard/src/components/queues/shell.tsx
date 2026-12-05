@@ -7,7 +7,7 @@ import { AppShell } from "../app-shell";
 import { useMarkState } from "../mark-state";
 import { useLoadingMark } from "./hooks";
 import { ErrorNote } from "./ui";
-import { Connecting } from "../ui";
+import { Connecting, Offline as SharedOffline } from "../ui";
 
 const tabs = [
   { label: "Overview", href: "/dashboard/queues" },
@@ -97,26 +97,11 @@ export function QueuesShell({
 
 /** Shown when rolld (and so the queues API) can't be reached. */
 export function QueuesOffline() {
-  const { state } = useMarkState();
   return (
-    <section className="relative isolate mt-6 overflow-hidden rounded-2xl border border-line bg-panel">
-      <DotField spacing={18} radius={90} mode={state === "thinking" ? "thinking" : "idle"} className="-z-10 text-fg" />
-      <div className="flex flex-col items-start gap-3 p-8">
-        <HorizonMark state="sleep" size={40} />
-        <h2 className="text-[15px] font-medium">roll queues isn&apos;t reachable</h2>
-        <p className="max-w-lg text-[13px] text-muted">
-          The dashboard talks to the queues API on the local control plane at{" "}
-          <code className="font-mono text-fg">{ROLL_API}</code>. Start rolld from the repo root. Queues start with it
-          (AMQP on <span className="font-mono">127.0.0.1:55672</span>, user <span className="font-mono">guest</span>):
-        </p>
-        <pre className="rounded-lg border border-line bg-bg px-3 py-2 font-mono text-[12px]">cargo run -p rolld</pre>
-        <p className="max-w-lg text-[12px] text-subtle">
-          Running it elsewhere? Set <code className="font-mono">ROLL_API=host:port</code> for rolld and{" "}
-          <code className="font-mono">VITE_ROLL_API=http://host:port</code> for the dashboard. Make sure
-          queues aren&apos;t turned off with <code className="font-mono">--no-queues</code> or{" "}
-          <code className="font-mono">ROLL_QUEUES_DISABLED</code>.
-        </p>
-      </div>
-    </section>
+    <SharedOffline what="roll queues">
+      <p>
+        Queues start with rolld (AMQP on <span className="font-mono">127.0.0.1:55672</span>, user <span className="font-mono">guest</span>). Running it elsewhere? Set <code className="font-mono">ROLL_API=host:port</code> for rolld and <code className="font-mono">VITE_ROLL_API=http://host:port</code> for the dashboard, and check queues aren&apos;t off (<code className="font-mono">--no-queues</code>, <code className="font-mono">ROLL_QUEUES_DISABLED</code>).
+      </p>
+    </SharedOffline>
   );
 }

@@ -2,6 +2,7 @@ import { ArrowUpRight, FolderInput, Tag, Trash2, X } from "lucide-react";
 import { useState } from "react";
 import { FOLDER_PATH, TAG, type Batch, type Environment, type Op, type Secret } from "@/lib/secrets-api";
 import { Select } from "../agents/ui/select";
+import { enterSubmits } from "../ui";
 import { useSecrets } from "./secrets-page";
 import { button, dangerButton, errorText, ghost, iconButton, primary, sized } from "./ui";
 
@@ -125,7 +126,12 @@ export function BulkBar({ env, path, picked, onWrite, onDone, onClear, onNote }:
       </div>
 
       {mode && (
-        <div className="mt-1.5 flex flex-wrap items-center gap-2 border-t border-line pt-1.5 text-[12px]">
+        // Enter in its field does the mode's own action: Move once the folder reads (never "Replace and
+        // move", which waits for its button), Add for tags.
+        <div
+          className="mt-1.5 flex flex-wrap items-center gap-2 border-t border-line pt-1.5 text-[12px]"
+          onKeyDown={mode === "move" ? enterSubmits(destOk && !busy && !replace, () => void move(false)) : mode === "tag" ? enterSubmits(tagsOk && !busy, () => void tag(true)) : undefined}
+        >
           {mode === "delete" && (
             <>
               <span className="text-muted">Delete {plural(n, "secret")} in one change you can roll back?</span>

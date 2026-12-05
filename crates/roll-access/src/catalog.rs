@@ -2135,6 +2135,10 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/value", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
     // A TOTP key's current code is a credential: reveal, never the prefix's read.
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/totp", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
+    // Checking a code reveals nothing (`{valid}`), but it's a guessing oracle over a million codes:
+    // write, as an HMAC verify is, so only who could set the seed may ask. Not reveal: a service
+    // that checks codes never needs to read one.
+    row("POST", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/totp/verify", "secrets", W, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/versions/{v}/value", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
     // What hands out more than the request itself: syncs (they push values
     // elsewhere), audit sinks and required keys are admin; a share link of a value reveals it.

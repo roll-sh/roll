@@ -21,6 +21,13 @@
  * text; the others are empty and name it (`data-roll-same`), and get its text here, again each
  * time it changes.
  *
+ * A same-origin frame's document is a node of its own (`d`) under its `<iframe>`: played in a frame
+ * of the player's inside the frame's box, with no `src` (its document is the `about:blank` one,
+ * the player's origin), `sandbox` and the player's policy, so it gains nothing the player hasn't:
+ * no script, no host. Another origin's frame is a box that says so (`data-roll-frame="other"`).
+ * A canvas is a box showing the last picture of it the recording has (`{k: "canvas"}`), as a
+ * `data:` image.
+ *
  * Pictures: a private preview's host answers the frame nothing (its session cookie is the
  * visitor's, never the viewer's), so roll lists the pictures a recording shows from its page's own
  * origin (`pictures`) and serves each to whoever reads the note. The player asks roll for them and
@@ -43,6 +50,8 @@ export interface RecordedNode {
   s?: number;
   /** Its parent's shadow root (nothing of its own). */
   r?: number;
+  /** Its parent `<iframe>`'s document (nothing of its own). */
+  d?: number;
 }
 
 export type RecordedEvent =
@@ -50,7 +59,8 @@ export type RecordedEvent =
   | { k: "mut"; t: number; rm?: number[]; add?: RecordedNode[]; attr?: [number, string, string | null][]; text?: [number, string][] }
   | { k: "scroll"; t: number; id: number; x: number; y: number }
   | { k: "move" | "click"; t: number; x: number; y: number }
-  | { k: "size"; t: number; w: number; h: number };
+  | { k: "size"; t: number; w: number; h: number }
+  | { k: "canvas"; t: number; id: number; d: string };
 
 export interface Recording {
   v: 1;
@@ -66,6 +76,11 @@ export interface Recording {
 
 /** A served picture as the player plays it: base64 of a type it shows, nothing else in it. */
 const PICTURE = /^data:image\/(png|jpeg|gif|webp|avif|svg\+xml);base64,[A-Za-z0-9+/]*={0,2}$/;
+
+/** A canvas's picture as the player draws it (roll's `canvas_picture_ok`): base64 of PNG, JPEG or
+ * WebP, 64 KiB at most. */
+const CANVAS = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]*={0,2}$/;
+const CANVAS_MAX = 64 << 10;
 
 /** A picture roll served, by its URL in the recording: a `data:` image of a type this plays. */
 export type Pictures = ReadonlyMap<string, string>;
@@ -96,6 +111,16 @@ const DROPPED = new Set(["script", "noscript", "base", "meta", "link", "applet",
 const REPLACED = new Set(["iframe", "object", "embed", "video", "audio", "canvas"]);
 /** Never set (with every `on…`): what runs, submits, navigates, or changes how something loads. */
 const BLOCKED = new Set(["srcdoc", "formaction", "action", "ping", "background", "manifest", "http-equiv", "autofocus", "autoplay", "nonce", "integrity", "target", "download", "sandbox", "allow", "is", "contenteditable", "accesskey", "crossorigin", "loading", "referrerpolicy"]);
+/** What a frame of the player's (a recorded frame's document) carries of its `<iframe>`: its box
+ * is the recorded one's, and it fills it whatever the page's CSS says of frames. */
+const INNER_FRAME = "display:block!important;width:100%!important;height:100%!important;border:0!important;margin:0!important;padding:0!important;background:none!important";
+/** The player's own: how a box that holds nothing looks, another origin's frame, and a box holding
+ * a frame's document or a canvas's picture. */
+const BOXES =
+  "[data-roll-gone]{background:rgba(127,127,127,.16);outline:1px solid rgba(127,127,127,.3);outline-offset:-1px}[data-roll-gone]:not(img){display:inline-block}" +
+  "[data-roll-gone=iframe][data-roll-frame=other]::after{content:\"Another site's frame: not recorded\";display:block;padding:8px;font:12px/1.4 system-ui,sans-serif;color:rgba(127,127,127,.9)}" +
+  "[data-roll-gone][data-roll-filled]{background:none;outline:none}";
+
 /** Attributes whose value is a URL. */
 const URLS = new Set(["href", "src", "poster", "data", "xlink:href", "cite", "codebase", "longdesc", "usemap"]);
 
@@ -150,8 +175,12 @@ export class Stage {
   private served = new Set<string>();
   private readonly base: string | null;
   private readonly nodes = new Map<number, Node>();
-  /** The shadow roots made, for what's found in each (a box to size). */
+  /** The shadow roots made, and frames' documents, for what's found in each (a box to size). */
   private readonly shadows = new Set<ShadowRoot>();
+  private readonly docs = new Set<Document>();
+  /** Each frame box's frame of the player's, and each canvas box's picture. */
+  private readonly inner = new WeakMap<Element, HTMLIFrameElement>();
+  private readonly drawn = new WeakMap<Element, HTMLImageElement>();
   private readonly ids = new WeakMap<Node, number>();
   /** Each `<style>` that copies another's text, and the id of the one it copies; and those made
    * since their text was last copied. */
@@ -252,7 +281,7 @@ export class Stage {
         for (const n of e.add ?? []) this.add(n);
         for (const [id, name, value] of e.attr ?? []) {
           const el = this.nodes.get(id);
-          if (el instanceof this.view.Element && typeof name === "string") this.attr(el, this.tags.get(el) ?? "", name, typeof value === "string" ? value : null);
+          if (isEl(el) && typeof name === "string") this.attr(el, this.tags.get(el) ?? "", name, typeof value === "string" ? value : null);
         }
         const changed = new Set<number>();
         for (const [id, value] of e.text ?? []) {
@@ -266,10 +295,15 @@ export class Stage {
         this.settle();
         break;
       case "scroll": {
-        const el = e.id === 0 ? (this.doc.scrollingElement ?? this.doc.documentElement) : this.nodes.get(e.id);
-        if (el instanceof this.view.Element) this.scrollTo(el, e.x, e.y);
+        const at = e.id === 0 ? this.doc : this.nodes.get(e.id);
+        // A document (the page's, a frame's) scrolls its viewport.
+        const el = isDoc(at) ? (at.scrollingElement ?? at.documentElement) : at;
+        if (isEl(el)) this.scrollTo(el, e.x, e.y);
         break;
       }
+      case "canvas":
+        this.draw(this.nodes.get(e.id), e.d);
+        break;
       case "size":
         this.width = clamp(e.w, 200, 4000);
         this.height = clamp(e.h, 200, 4000);
@@ -284,17 +318,13 @@ export class Stage {
     }
   }
 
-  /** The frame's own globals: its nodes aren't the dashboard's `Element`s. */
-  private get view(): typeof globalThis {
-    return (this.doc.defaultView ?? window) as unknown as typeof globalThis;
-  }
-
   private build(snap: Extract<RecordedEvent, { k: "snap" }>): void {
     const root = this.doc.documentElement;
     for (const c of [...root.childNodes]) root.removeChild(c);
     for (const a of [...root.attributes]) root.removeAttribute(a.name);
     this.nodes.clear();
     this.shadows.clear();
+    this.docs.clear();
     this.copies.clear();
     this.fresh = [];
     this.root = 0;
@@ -310,7 +340,7 @@ export class Stage {
     // a box that holds nothing looks.
     const head = this.doc.head ?? root.appendChild(this.doc.createElement("head"));
     const style = this.doc.createElement("style");
-    style.textContent = "[data-roll-gone]{background:rgba(127,127,127,.16);outline:1px solid rgba(127,127,127,.3);outline-offset:-1px}[data-roll-gone]:not(img){display:inline-block}";
+    style.textContent = BOXES;
     head.insertBefore(style, head.firstChild);
     this.settle();
     this.scrollTo(this.doc.scrollingElement ?? root, snap.x, snap.y);
@@ -332,13 +362,16 @@ export class Stage {
     }
     const parent = this.nodes.get(n.p);
     if (n.r === 1) return this.shadow(n.i, parent);
-    if (!(parent instanceof this.view.Element || parent instanceof this.view.ShadowRoot)) return;
-    const made = typeof n.n === "string" ? this.element(n, n.n) : typeof n.x === "string" ? this.doc.createTextNode(this.styleText(parent, n.x)) : null;
+    if (n.d === 1) return this.frame(n.i, parent);
+    if (isDoc(parent)) return this.frameRoot(n, parent);
+    if (!(isEl(parent) || isShadow(parent))) return;
+    const owner = parent.ownerDocument ?? this.doc;
+    const made = typeof n.n === "string" ? this.element(n, n.n, owner) : typeof n.x === "string" ? owner.createTextNode(this.styleText(parent, n.x)) : null;
     if (!made) return;
     const before = n.b ? this.nodes.get(n.b) : undefined;
     // Last is before the adopted sheets' `<style>`s (always last), which cascade after every other.
     let last: Element | null = null;
-    if (!(made instanceof this.view.Element && made.hasAttribute("data-roll-adopted")))
+    if (!(isEl(made) && made.hasAttribute("data-roll-adopted")))
       for (let c = parent.lastElementChild; c?.hasAttribute("data-roll-adopted"); c = c.previousElementSibling) last = c;
     parent.insertBefore(made, before && before.parentNode === parent ? before : last);
     this.nodes.set(n.i, made);
@@ -347,13 +380,82 @@ export class Stage {
 
   /** A text node's text in `parent`: a `<style>`'s with the served pictures in place. */
   private styleText(parent: Node | null | undefined, text: string): string {
-    return parent instanceof this.view.Element && this.tags.get(parent) === "style" ? this.css(text) : text;
+    return isEl(parent) && this.tags.get(parent) === "style" ? this.css(text) : text;
+  }
+
+  /** A recorded frame's document, played in a frame of the player's inside the frame's box, empty
+   * (one there already is emptied: a frame shows one document). Its frame has no `src` (its
+   * document is the `about:blank` one, of the player's origin) and is sandboxed as the player is,
+   * with the player's policy, set before anything's in it: it can do nothing the player can't. */
+  private frame(id: number, box: Node | undefined): void {
+    if (!isEl(box) || this.tags.get(box) !== "iframe") return;
+    let f = this.inner.get(box);
+    if (!f || f.parentNode !== box) {
+      const owner = box.ownerDocument;
+      f = owner.createElement("iframe");
+      f.setAttribute("sandbox", "allow-same-origin");
+      f.setAttribute("referrerpolicy", "no-referrer");
+      f.setAttribute("tabindex", "-1");
+      f.setAttribute("style", INNER_FRAME);
+      box.appendChild(f);
+      this.inner.set(box, f);
+      const doc = f.contentDocument;
+      if (!doc) return;
+      const head = doc.head ?? doc.documentElement.appendChild(doc.createElement("head"));
+      for (const [name, content] of [["Content-Security-Policy", policy(this.origin)], ["", "no-referrer"]]) {
+        const meta = doc.createElement("meta");
+        if (name) meta.setAttribute("http-equiv", name);
+        else meta.setAttribute("name", "referrer");
+        meta.setAttribute("content", content);
+        head.appendChild(meta);
+      }
+    }
+    const doc = f.contentDocument;
+    if (!doc) return;
+    box.setAttribute("data-roll-filled", "");
+    const was = this.ids.get(doc);
+    if (was !== undefined && this.nodes.get(was) === doc) this.drop(doc);
+    this.docs.add(doc);
+    this.nodes.set(id, doc);
+    this.ids.set(doc, id);
+  }
+
+  /** A frame's document's `<html>`: its element, with the recorded one's attributes, emptied. */
+  private frameRoot(n: RecordedNode, doc: Document): void {
+    if (typeof n.n !== "string" || n.n.toLowerCase() !== "html") return;
+    const root = doc.documentElement;
+    const was = this.ids.get(root);
+    if (was !== undefined && this.nodes.get(was) === root) return;
+    root.replaceChildren();
+    for (const a of [...root.attributes]) root.removeAttribute(a.name);
+    for (const [k, v] of Object.entries(n.a ?? {})) if (typeof v === "string") this.attr(root, "html", k, v);
+    const style = doc.createElement("style");
+    style.textContent = BOXES;
+    root.appendChild(style);
+    this.nodes.set(n.i, root);
+    this.ids.set(root, n.i);
+    this.tags.set(root, "html");
+  }
+
+  /** A canvas's box showing picture `d` (none but a small PNG, JPEG or WebP), its last till then. */
+  private draw(box: Node | undefined, d: unknown): void {
+    if (!isEl(box) || this.tags.get(box) !== "canvas" || typeof d !== "string" || d.length > CANVAS_MAX || !CANVAS.test(d)) return;
+    let img = this.drawn.get(box);
+    if (!img || img.parentNode !== box) {
+      img = box.ownerDocument.createElement("img");
+      img.setAttribute("alt", "");
+      img.setAttribute("style", INNER_FRAME);
+      box.appendChild(img);
+      this.drawn.set(box, img);
+    }
+    img.setAttribute("src", d);
+    box.setAttribute("data-roll-filled", "");
   }
 
   /** An element's shadow root, open, empty (one it has already is emptied: an element has one at
    * most). None on an element that can't have one. */
   private shadow(id: number, host: Node | undefined): void {
-    if (!(host instanceof this.view.Element)) return;
+    if (!isEl(host)) return;
     let root = host.shadowRoot;
     if (root) for (const c of [...root.childNodes]) this.drop(c);
     else {
@@ -369,13 +471,13 @@ export class Stage {
   }
 
   /** The element a node is played as, or none for what's never made. */
-  private element(n: RecordedNode, name: string): Element | null {
+  private element(n: RecordedNode, name: string, doc: Document): Element | null {
     const tag = name.toLowerCase();
     // An SVG element's name keeps its case (`linearGradient`); what it's checked by doesn't.
     if (!/^[a-z][a-z0-9-]{0,63}$/.test(tag) || DROPPED.has(tag)) return null;
     const attrs = Object.entries(n.a ?? {}).filter((kv): kv is [string, string] => typeof kv[1] === "string");
     const gone = REPLACED.has(tag);
-    const el = gone ? this.doc.createElement("div") : n.s === 1 ? this.doc.createElementNS(SVG, name) : this.doc.createElement(tag);
+    const el = gone ? doc.createElement("div") : n.s === 1 ? doc.createElementNS(SVG, name) : doc.createElement(tag);
     this.tags.set(el, tag);
     if (gone) el.setAttribute("data-roll-gone", tag);
     for (const [k, v] of attrs) this.attr(el, tag, k, v);
@@ -491,7 +593,7 @@ export class Stage {
       if (!fresh.has(el) && !changed.has(of)) continue;
       const from = this.nodes.get(of);
       // Its own text only, what a `<style>` applies (never text under an element in it).
-      if (from instanceof this.view.Element && this.tags.get(from) === "style" && !this.copies.has(from)) el.textContent = ownText(from, this.view.Node.TEXT_NODE);
+      if (isEl(from) && this.tags.get(from) === "style" && !this.copies.has(from)) el.textContent = ownText(from);
     }
   }
 
@@ -501,6 +603,10 @@ export class Stage {
     for (const root of this.shadows) {
       if (!root.host.isConnected) this.shadows.delete(root);
       else for (const el of root.querySelectorAll("[data-roll-gone]")) this.hold(el);
+    }
+    for (const doc of this.docs) {
+      if (!doc.defaultView?.frameElement?.isConnected) this.docs.delete(doc);
+      else for (const el of doc.querySelectorAll("[data-roll-gone]")) this.hold(el);
     }
     for (const [el, x, y] of this.scrolls) this.scrollTo(el, x, y);
     this.scrolls = [];
@@ -512,27 +618,42 @@ export class Stage {
     el.scrollTop = y;
   }
 
-  /** Take a node out, and forget it and everything under it (in its shadow root too). A shadow
-   * root stays on its host, emptied. */
+  /** Take a node out, and forget it and everything under it (in its shadow root and its frame's
+   * document too). A shadow root stays on its host, emptied, and a frame's document in its frame. */
   private drop(node: Node | undefined): void {
     if (!node || node === this.doc.documentElement) return;
     const forget = (n: Node) => {
       const id = this.ids.get(n);
       if (id !== undefined && this.nodes.get(id) === n) this.nodes.delete(id);
       for (let c = n.firstChild; c; c = c.nextSibling) forget(c);
-      if (n instanceof this.view.Element && n.shadowRoot) forget(n.shadowRoot);
+      if (isEl(n) && n.shadowRoot) forget(n.shadowRoot);
+      const inner = isEl(n) ? this.inner.get(n) : undefined;
+      if (inner?.contentDocument) forget(inner.contentDocument);
     };
     forget(node);
-    if (node instanceof this.view.ShadowRoot) node.replaceChildren();
+    if (isShadow(node)) node.replaceChildren();
+    else if (isDoc(node)) node.documentElement?.replaceChildren();
     else node.parentNode?.removeChild(node);
   }
 }
 
 /** The text of `el`'s own text children: what a `<style>` applies. */
-function ownText(el: Element, textNode: number): string {
+function ownText(el: Element): string {
   let text = "";
-  for (const c of el.childNodes) if (c.nodeType === textNode) text += c.nodeValue ?? "";
+  for (const c of el.childNodes) if (c.nodeType === 3) text += c.nodeValue ?? "";
   return text;
+}
+
+// A node's kind, by its type: the player's frame and each frame of a recorded document are realms
+// of their own, whose nodes are none of the dashboard's `Element`s.
+function isEl(n: unknown): n is Element {
+  return !!n && (n as Node).nodeType === 1;
+}
+function isShadow(n: unknown): n is ShadowRoot {
+  return !!n && (n as Node).nodeType === 11 && "host" in (n as object);
+}
+function isDoc(n: unknown): n is Document {
+  return !!n && (n as Node).nodeType === 9;
 }
 
 function clamp(n: number, low: number, high: number): number {

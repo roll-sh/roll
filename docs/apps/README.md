@@ -2030,6 +2030,12 @@ button then shows no list). The script is roll previews' own (`roll-previews/src
 so a note carries what went wrong on the page and what the reviewer did before it, as on roll
 previews' proxy; a reviewer's flags are previews' proxy's only. The tagger is a copy of
 previews' (`feedback.rs`).
+A team visitor's note (through the access link, its cookie checked, or a roll person's session)
+carries a session replay as on previews' proxy: where roll previews keeps recordings
+(`FeedbackNotes::keeps_recordings`) their script gets previews' `recorder.js`, and
+`POST /__roll/recording` from their page is read in chunks up to 2 MiB (a 413 past it) and handed
+to previews (`FeedbackNotes::keep_recording`), answered `201 {"recording": …}` or `{}`; anyone
+else, and any other method, gets a 404 (`api.rs::a_team_visitors_note_carries_a_session_replay`).
 
 roll previews' share links (someone outside the team, until the link ends) open a preview
 environment too, through a port roll previews fills (`integrations::PreviewShares`,
@@ -5864,7 +5870,10 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
 ```
 
 - **Keys.** A person adds public keys on their account page (`POST /v1/accounts/me/ssh-keys`,
-  from a fresh session, as a passkey; docs/accounts.md, "SSH keys"): Ed25519, ECDSA and RSA
+  from a fresh session, as a passkey; docs/accounts.md, "SSH keys") with the key's signature
+  over a nonce roll issued for it (`ssh-keygen -Y sign`, or `roll apps ssh-key-sign <nonce>`), so
+  nobody adds someone else's public key as theirs. Keys added before that proof are accepted
+  until 2027-03-01 (marked unverified; proving one keeps it). Ed25519, ECDSA and RSA
   of 2048 bits or more (not the `sk-` hardware forms yet: nothing here checks that one was
   touched), at most 20, each on one account only (a key on two
   couldn't say who signed in). The listener finds the key by its SHA-256 fingerprint on every

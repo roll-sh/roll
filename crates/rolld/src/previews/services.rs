@@ -794,6 +794,11 @@ impl apps_control::integrations::PreviewRouter for DomainRouter {
 /// have named one after another's preview), so it's looked up as a deploy does
 /// ([`RollApps::find`]). Every hook roll apps calls with a preview's environment asks this first.
 async fn preview_on(engine: &roll_previews::Engine, apps: &RollApps, service: &str, env: &str) -> Option<String> {
+    preview_service_on(engine, apps, service, env).await.map(|(preview, _)| preview)
+}
+
+/// [`preview_on`], with the name roll previews knows that service by.
+async fn preview_service_on(engine: &roll_previews::Engine, apps: &RollApps, service: &str, env: &str) -> Option<(String, String)> {
     let preview = roll_previews::Engine::preview_of_env(env)?;
     for s in engine.store.services(&preview).ok()? {
         // An id this lookup cached may be a service since deleted and made again (a new id):
@@ -803,7 +808,7 @@ async fn preview_on(engine: &roll_previews::Engine, apps: &RollApps, service: &s
                 apps.forget(&preview, &s.name);
             }
             match apps.find(&preview, &s.name).await {
-                Ok(Some((id, e))) if id == service && e == env => return Some(preview),
+                Ok(Some((id, e))) if id == service && e == env => return Some((preview, s.name)),
                 Ok(Some(_)) => continue,
                 _ => break,
             }
@@ -833,7 +838,29 @@ impl apps_control::integrations::FeedbackNotes for Notes {
             .map(|n| apps_control::integrations::Note { path: n.path, selector: n.selector, note: n.note, by: n.by, at: n.at })
             .collect())
     }
+
+    fn keeps_recordings(&self) -> bool {
+        self.engine.upgrade().is_some_and(|e| e.store.keeps_recordings())
+    }
+
+    /// Kept as previews' own proxy keeps a team visitor's (`Engine::keep_recording`), answered
+    /// as it answers: a rate limit a 429.
+    async fn keep_recording(&self, service: &str, env: &str, visitor: &str, bytes: Vec<u8>) -> Result<Option<String>, (u16, String)> {
+        let Some(engine) = self.engine.upgrade() else { return Err((503, "roll previews is stopping".into())) };
+        let Some((preview, name)) = preview_service_on(&engine, &self.apps, service, env).await else { return Err((404, "this service doesn't run that preview".into())) };
+        match engine.keep_recording(&preview, None, visitor, &name, bytes).await {
+            Ok(token) => Ok(token),
+            Err(roll_previews::Error::Conflict(m)) => Err((429, m)),
+            Err(e) => {
+                let why = e.to_string();
+                Err((axum::response::IntoResponse::into_response(e).status().as_u16(), why))
+            }
+        }
+    }
 }
+
+// roll apps reads a replay up to the size roll previews takes.
+const _: () = assert!(apps_control::feedback::RECORDING_MAX == roll_previews::recording::MAX);
 
 /// roll apps' proxy hands a team's snapshot (`POST /__roll/snapshot` on a `pv-` host, its bypass
 /// secret checked there) to the engine (`Engine::snapshot`), for a preview that runs on that

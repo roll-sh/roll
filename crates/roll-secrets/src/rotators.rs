@@ -4,6 +4,10 @@
 //! from the rotator, rotates on its schedule, and the old value is revoked after the grace period,
 //! all through the managed-link machinery (write.rs, sweep.rs).
 //!
+//! A rotator registered with `test` is also asked to check each value it issued before roll
+//! serves it (`{"action": "test", …}`): a refusal revokes the value at once and fails the rotation,
+//! the old value staying current, as AWS Secrets Manager's `testSecret` step does.
+//!
 //! The call is rolld's ([`Deliver::call`]): HTTPS to a public address, no redirects, signed like
 //! every roll webhook, the answer bounded. The URL and the signing secret are sealed with the
 //! project's data key.
@@ -44,6 +48,8 @@ pub struct Rotator {
     pub name: String,
     /// Where it calls (the URL itself is sealed: it may carry a token).
     pub host: String,
+    /// Whether each value it issues is tested (`{"action": "test"}`) before it's served.
+    pub test: bool,
     pub created_at: i64,
     pub created_by: String,
 }
@@ -53,12 +59,14 @@ pub struct Rotator {
 pub struct NewRotator {
     pub name: String,
     pub url: String,
+    #[serde(default)]
+    pub test: bool,
 }
 
 /// Never the URL (it may carry a token).
 impl std::fmt::Debug for NewRotator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NewRotator").field("name", &self.name).field("url", &"<redacted>").finish()
+        f.debug_struct("NewRotator").field("name", &self.name).field("url", &"<redacted>").field("test", &self.test).finish()
     }
 }
 
@@ -70,13 +78,21 @@ pub struct RotatorChange {
     pub name: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
+    #[serde(default)]
+    pub test: Option<bool>,
 }
 
 /// Never the URL (it may carry a token).
 impl std::fmt::Debug for RotatorChange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RotatorChange").field("name", &self.name).field("url", &crate::crypto::redacted(&self.url)).finish()
+        f.debug_struct("RotatorChange").field("name", &self.name).field("url", &crate::crypto::redacted(&self.url)).field("test", &self.test).finish()
     }
+}
+
+const COLUMNS: &str = "id, name, host, test, created_at, created_by";
+
+fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Rotator> {
+    Ok(Rotator { id: r.get(0)?, name: r.get(1)?, host: r.get(2)?, test: r.get::<_, i64>(3)? != 0, created_at: r.get(4)?, created_by: r.get(5)? })
 }
 
 fn check_name(name: &str) -> Result<()> {
@@ -129,6 +145,32 @@ impl Provider {
         let (url, secret) = self.open(id)?;
         self.deliver.call(url.expose(), id, &secret, body, limit)
     }
+
+    /// Whether rotator `id` tests what it issues.
+    fn tests(&self, id: &str) -> Result<bool> {
+        Ok(self.db.read(|c| c.query_row("SELECT test FROM rotators WHERE id = ?", [id], |r| r.get::<_, i64>(0)).optional())?.is_some_and(|t| t != 0))
+    }
+
+    /// The test step: a 2xx is a pass; anything else (a refusal, a timeout, no answer) revokes the
+    /// new value at once and is a 409 `test_failed`. Never the value or the answer in the error.
+    fn test(&self, id: &str, value: &Value, handle: &Json) -> Result<()> {
+        let body = json!({ "action": "test", "rotator": id, "handle": handle, "value": value.expose() });
+        let Err(e) = self.call(id, &body, 4096) else { return Ok(()) };
+        drop(body);
+        let revoked = match self.call(id, &json!({ "action": "revoke", "rotator": id, "handle": handle }), 4096) {
+            Ok(_) => "it was revoked".to_string(),
+            Err(r) => format!("revoking it failed too ({}): revoke it at the rotator", short(&r)),
+        };
+        Err(Error::Conflict(TEST_FAILED, format!("rotator {id}'s test refused the value it issued ({}): {revoked}, and nothing changed", short(&e))))
+    }
+}
+
+/// The code of a rotation whose rotator refused its own new value.
+pub(crate) const TEST_FAILED: &str = "test_failed";
+
+/// An error's first 200 characters (a rotator's errors name the host and status, never an answer).
+fn short(e: &Error) -> String {
+    e.to_string().chars().take(200).collect()
 }
 
 impl LinkProvider for Provider {
@@ -160,6 +202,10 @@ impl LinkProvider for Provider {
             return Err(Error::Link(format!("rotator {ref} answered an empty value", ref = r#ref)));
         }
         names::value(a.value.expose()).map_err(|_| Error::Link(format!("rotator {ref} answered a value roll can't keep (over 64 KiB)", ref = r#ref)))?;
+        // Outside any transaction (issue is): nothing's stored until the test passes.
+        if self.tests(r#ref)? {
+            self.test(r#ref, &a.value, &a.handle)?;
+        }
         Ok(Issued { expires_at: None, parts: BTreeMap::from([("value".to_string(), a.value)]), handle: json!({ "handle": a.handle }) })
     }
 
@@ -188,9 +234,7 @@ impl Secrets {
         caller.need(Action::Read, &Scope::whole(project))?;
         self.project(project)?;
         self.db.read(|c| {
-            Ok(c.query("SELECT id, name, host, created_at, created_by FROM rotators WHERE project_id = ? ORDER BY name", [project], |r| {
-                Ok(Rotator { id: r.get(0)?, name: r.get(1)?, host: r.get(2)?, created_at: r.get(3)?, created_by: r.get(4)? })
-            })?)
+            Ok(c.query(&format!("SELECT {COLUMNS} FROM rotators WHERE project_id = ? ORDER BY name"), [project], row)?)
         })
     }
 
@@ -206,23 +250,24 @@ impl Secrets {
         let url = dek.seal(&aad(project, &id, "url"), &Value::new(n.url.clone()));
         let sealed = dek.seal(&aad(project, &id, "secret"), &Value::new(secret.clone()));
         let now = self.db.now_ms()?;
-        let r = Rotator { id: id.clone(), name: n.name, host: names::url_host(&n.url), created_at: now, created_by: caller.made_by().to_string() };
+        let r = Rotator { id: id.clone(), name: n.name, host: names::url_host(&n.url), test: n.test, created_at: now, created_by: caller.made_by().to_string() };
         self.db.write(|c| {
             if c.query_row("SELECT 1 FROM rotators WHERE project_id = ? AND name = ?", [project, &r.name], |_| Ok(())).optional()?.is_some() {
                 return Err(Error::Conflict("exists", format!("a rotator named {} exists", r.name)));
             }
             c.execute(
-                "INSERT INTO rotators (id, project_id, name, host, url, secret, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, project, r.name, r.host, url, sealed, now, r.created_by],
+                "INSERT INTO rotators (id, project_id, name, host, url, secret, test, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, project, r.name, r.host, url, sealed, i64::from(r.test), now, r.created_by],
             )?;
-            audit::record(c, self.keys()?, project, caller, "rotator.add", None, None, &[], &format!("added rotator {} ({})", r.name, r.host), now)
+            let tested = if r.test { ", testing each value it issues" } else { "" };
+            audit::record(c, self.keys()?, project, caller, "rotator.add", None, None, &[], &format!("added rotator {} ({}){tested}", r.name, r.host), now)
         })?;
         Ok((r, secret))
     }
 
     fn rotator(&self, project: &str, id: &str) -> Result<Rotator> {
         self.db
-            .read(|c| c.query_row("SELECT id, name, host, created_at, created_by FROM rotators WHERE project_id = ? AND id = ?", [project, id], |r| Ok(Rotator { id: r.get(0)?, name: r.get(1)?, host: r.get(2)?, created_at: r.get(3)?, created_by: r.get(4)? })).optional())?
+            .read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM rotators WHERE project_id = ? AND id = ?"), [project, id], row).optional())?
             .ok_or_else(|| Error::NotFound(format!("no rotator {id}")))
     }
 
@@ -256,6 +301,10 @@ impl Secrets {
                 }
                 c.execute("UPDATE rotators SET name = ? WHERE id = ?", [n.as_str(), id])?;
                 changed.push("name");
+            }
+            if let Some(t) = ch.test.filter(|t| *t != r.test) {
+                c.execute("UPDATE rotators SET test = ? WHERE id = ?", params![i64::from(t), id])?;
+                changed.push(if t { "test (on)" } else { "test (off)" });
             }
             let mut moved = String::new();
             if let (Some((host, sealed)), Some(by)) = (&url, &replacer) {

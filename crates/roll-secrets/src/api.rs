@@ -66,6 +66,7 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(K, get(secret).put(set_secret).delete(delete_secret))
         .route(&format!("{K}/value"), get(reveal))
         .route(&format!("{K}/totp"), get(totp))
+        .route(&format!("{K}/totp/verify"), post(verify_totp))
         .route(&format!("{K}/versions"), get(versions))
         .route(&format!("{K}/versions/{{version}}/value"), get(version_value))
         .route(&format!("{K}/rotate"), post(rotate))
@@ -707,6 +708,12 @@ async fn reveal(State(s): S, Who(c): Who, Path((project, env, key)): Path<(Strin
 async fn totp(State(s): S, Who(c): Who, Path((project, env, key)): Path<(String, String, String)>, Query(q): Q) -> crate::Result<Response> {
     let code = blocking(s, move |s| s.totp(&project, &env, &path_of(&q), &key, &c)).await?;
     Ok(secret_response(ok(code)))
+}
+
+/// Check a one-time code against a TOTP key's seed (docs/secrets.md, "TOTP keys"): `{valid}`.
+async fn verify_totp(State(s): S, Who(c): Who, Path((project, env, key)): Path<(String, String, String)>, Query(q): Q, b: Bytes) -> crate::Result<Response> {
+    let code = body::<crate::totp::VerifyCode>(&b)?;
+    Ok(ok(blocking(s, move |s| s.verify_totp(&project, &env, &path_of(&q), &key, &code, &c)).await?))
 }
 
 async fn versions(State(s): S, Who(c): Who, Path((project, env, key)): Path<(String, String, String)>, Query(q): Q) -> crate::Result<Response> {

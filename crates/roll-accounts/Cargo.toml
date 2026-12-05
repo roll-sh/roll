@@ -20,6 +20,7 @@ code-sql.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 ipnet.workspace = true
+p521.workspace = true
 percent-encoding.workspace = true
 reqwest = { workspace = true, features = ["rustls", "form"] }
 ring.workspace = true
