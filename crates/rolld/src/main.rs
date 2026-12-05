@@ -830,7 +830,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 "code.sandboxes",
                 Box::new(move |user| {
                     let theirs = |by: &str| s.made_by(by, user).map_err(|e| e.to_string());
-                    tokio::runtime::Handle::current().block_on(code.stop_sandboxes_copied_by(theirs)).map_err(|e| e.to_string())
+                    tokio::runtime::Handle::current().block_on(code.stop_sandboxes_copied_by(theirs)).map(|_| ()).map_err(|e| e.to_string())
                 }),
             );
         }
