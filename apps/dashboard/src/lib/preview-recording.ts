@@ -17,7 +17,9 @@
  *
  * A web component's open shadow root is a node of its own (`r`) under its host: played as an open
  * shadow root of the frame's (`attachShadow`), its nodes and its `<style>`s inside it, made and
- * checked as every other node is.
+ * checked as every other node is. A sheet many shadow roots adopt comes once, as one `<style>`'s
+ * text; the others are empty and name it (`data-roll-same`), and get its text here, again each
+ * time it changes.
  */
 
 export interface RecordedNode {
@@ -130,6 +132,10 @@ export class Stage {
   /** The shadow roots made, for what's found in each (a box to size). */
   private readonly shadows = new Set<ShadowRoot>();
   private readonly ids = new WeakMap<Node, number>();
+  /** Each `<style>` that copies another's text, and the id of the one it copies; and those made
+   * since their text was last copied. */
+  private readonly copies = new Map<Element, number>();
+  private fresh: Element[] = [];
   /** The tag each element was recorded as (a replaced one is a box). */
   private readonly tags = new WeakMap<Element, string>();
   private readonly boxes = new WeakMap<Element, [number, number]>();
@@ -184,10 +190,15 @@ export class Stage {
           const el = this.nodes.get(id);
           if (el instanceof this.view.Element && typeof name === "string") this.attr(el, this.tags.get(el) ?? "", name, typeof value === "string" ? value : null);
         }
+        const changed = new Set<number>();
         for (const [id, value] of e.text ?? []) {
           const node = this.nodes.get(id);
-          if (node?.nodeType === 3 && typeof value === "string") (node as Text).data = value;
+          if (node?.nodeType !== 3 || typeof value !== "string") continue;
+          (node as Text).data = value;
+          const of = node.parentNode && this.ids.get(node.parentNode);
+          if (of) changed.add(of);
         }
+        this.copy(changed);
         this.settle();
         break;
       case "scroll": {
@@ -220,12 +231,15 @@ export class Stage {
     for (const a of [...root.attributes]) root.removeAttribute(a.name);
     this.nodes.clear();
     this.shadows.clear();
+    this.copies.clear();
+    this.fresh = [];
     this.root = 0;
     this.scrolls = [];
     this.pointer = this.click = null;
     this.width = clamp(snap.w, 200, 4000);
     this.height = clamp(snap.h, 200, 4000);
     for (const n of Array.isArray(snap.nodes) ? snap.nodes : []) this.add(n);
+    this.copy(new Set());
     // No `<base>`: the frame inherits the dashboard's `base-uri 'self'`, which refuses one, and
     // nothing needs it. An attribute's URL is resolved against the page's own address as it's set
     // (`url`), and the recording's CSS comes with its URLs absolute (#1797). The player's own: how
@@ -296,6 +310,11 @@ export class Stage {
     this.tags.set(el, tag);
     if (gone) el.setAttribute("data-roll-gone", tag);
     for (const [k, v] of attrs) this.attr(el, tag, k, v);
+    const same = Number(n.a?.["data-roll-same"]);
+    if (tag === "style" && Number.isInteger(same) && same > 0) {
+      this.copies.set(el, same);
+      this.fresh.push(el);
+    }
     if (tag === "img") el.addEventListener("error", () => this.hold(el), { once: true });
     if (el.hasAttribute("data-roll-gone")) this.hold(el);
     return el;
@@ -344,7 +363,7 @@ export class Stage {
       const [x, y] = value.split(",").map(Number);
       if (Number.isFinite(x) && Number.isFinite(y)) this.scrolls.push([el, x, y]);
       return;
-    } else if (k === "data-roll-gone") return;
+    } else if (k === "data-roll-gone" || k === "data-roll-same") return;
     try {
       el.setAttribute(name, v);
     } catch {
@@ -381,6 +400,24 @@ export class Stage {
     }
   }
 
+  /** Copied `<style>`s given the text of the one they name (a `<style>` with text of its own):
+   * those just made, and those whose `<style>` is one of `changed`. One whose `<style>` is gone
+   * keeps the text it has. */
+  private copy(changed: Set<number>): void {
+    const fresh = new Set(this.fresh);
+    this.fresh = [];
+    for (const [el, of] of this.copies) {
+      if (!el.isConnected) {
+        this.copies.delete(el);
+        continue;
+      }
+      if (!fresh.has(el) && !changed.has(of)) continue;
+      const from = this.nodes.get(of);
+      // Its own text only, what a `<style>` applies (never text under an element in it).
+      if (from instanceof this.view.Element && this.tags.get(from) === "style" && !this.copies.has(from)) el.textContent = ownText(from, this.view.Node.TEXT_NODE);
+    }
+  }
+
   /** After nodes went in: boxes sized, and what was scrolled put where it was. */
   private settle(): void {
     for (const el of this.doc.querySelectorAll("[data-roll-gone]")) this.hold(el);
@@ -412,6 +449,13 @@ export class Stage {
     if (node instanceof this.view.ShadowRoot) node.replaceChildren();
     else node.parentNode?.removeChild(node);
   }
+}
+
+/** The text of `el`'s own text children: what a `<style>` applies. */
+function ownText(el: Element, textNode: number): string {
+  let text = "";
+  for (const c of el.childNodes) if (c.nodeType === textNode) text += c.nodeValue ?? "";
+  return text;
 }
 
 function clamp(n: number, low: number, high: number): number {

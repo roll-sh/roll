@@ -149,7 +149,8 @@ async fn a_token_from_the_cli_is_held_to_its_rules() {
 }
 
 /// `roll mcp audit verify` walks the audit log's chain and checks roll's digests: it holds as
-/// written, and an export with one row changed fails, naming it.
+/// written, an export whose last rows no digest signs yet fails unless `--allow-unsigned-tail`
+/// (the file alone can't vouch for them), and an export with one row changed fails, naming it.
 #[tokio::test(flavor = "multi_thread")]
 async fn roll_mcp_audit_verify_checks_the_chain() {
     let (api, dir, access) = serve_access().await;
@@ -169,6 +170,20 @@ async fn roll_mcp_audit_verify_checks_the_chain() {
     let ok = roll(&api, "", &["mcp", "audit", "verify", "--save", export.to_str().unwrap()]);
     assert!(ok.status.success(), "{}{}", String::from_utf8_lossy(&ok.stdout), String::from_utf8_lossy(&ok.stderr));
     std::fs::write(&keys, roll(&api, "", &["--json", "mcp", "audit", "digests"]).stdout).unwrap();
+    let verify = |file: &std::path::Path, more: &[&str]| {
+        let mut args = vec!["mcp", "audit", "verify", "--file", file.to_str().unwrap(), "--jwks", keys.to_str().unwrap()];
+        args.extend_from_slice(more);
+        roll(&api, "", &args)
+    };
+    // A row after the last digest: chained, but the file alone can't vouch for it.
+    json_of(&roll(&api, "", &["--json", "token", "create", "late", "--product", "postgres", "--allow", "read", "--expires", "7d"]));
+    assert!(access.store.flush_audit(std::time::Duration::from_secs(5)));
+    let tail = dir.path().join("tail.jsonl");
+    assert!(roll(&api, "", &["mcp", "audit", "verify", "--save", tail.to_str().unwrap()]).status.success());
+    let unsigned = verify(&tail, &[]);
+    let err = String::from_utf8_lossy(&unsigned.stderr);
+    assert!(!unsigned.status.success() && err.contains("aren't signed by a digest yet"), "{err}");
+    assert!(verify(&tail, &["--allow-unsigned-tail"]).status.success());
     let text = std::fs::read_to_string(&export).unwrap();
     assert!(text.contains("\"seq\":3") && text.contains("\"digest\":"), "{text}");
     std::fs::write(&export, text.replacen("\"grant_name\":\"b\"", "\"grant_name\":\"c\"", 1)).unwrap();

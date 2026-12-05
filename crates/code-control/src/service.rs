@@ -43,6 +43,12 @@ const MAX_WRITE_FILE: usize = 32 << 20;
 const MAX_WRITE_FILES: usize = 10_000;
 const DEFAULT_LEASE_S: i64 = 900;
 
+/// The 409 for taking `name`, an old name of `held` that a project's required previews rules hold
+/// (a canvas follows the old name to `held`; [`crate::db::NameClaim::Held`]).
+fn old_name_held(name: &str, held: &str) -> String {
+    format!("{name} is {held}'s old name, and a project's required previews rules hold {held}: a canvas may still name it {name}, so the name can't be taken while those rules stand")
+}
+
 pub(crate) fn short_ref(name: &str) -> String {
     name.strip_prefix("refs/heads/").unwrap_or(name).to_string()
 }
@@ -152,7 +158,7 @@ impl Code {
     }
 
     /// [`Self::manages`] as an error for writes to an owner: 401 without a token, 403 otherwise.
-    fn check_manages_owner(&self, caller: &Caller, o: &Owner, what: &str) -> Result<()> {
+    pub(crate) fn check_manages_owner(&self, caller: &Caller, o: &Owner, what: &str) -> Result<()> {
         match caller {
             Caller::Anonymous => Err(Error::Unauthorized),
             c if !Self::manages(c, &o.id) => Err(Error::Forbidden(format!("not allowed to {what} {}", o.name))),
@@ -303,9 +309,18 @@ impl Code {
             Some("private") => Visibility::Private,
             Some(v) => return Err(Error::Invalid(format!("visibility must be public or private, not {v}"))),
         };
+        let mut host = None;
         let github = match input.get("source") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) if s == "native" => None,
+            Some(Value::Object(o)) if o.contains_key("host") || o.contains_key("git") => {
+                // Connecting a host with the owner's own credentials is the owner's to manage.
+                if !Self::manages(caller, &owner.id) {
+                    return Err(Error::Forbidden(format!("not allowed to connect repositories for {}", owner.name)));
+                }
+                host = Some(crate::hosts::prepare(self, &owner.id, &Value::Object(o.clone())).await?);
+                None
+            }
             Some(Value::Object(o)) if o.contains_key("github") => {
                 // Any installation's repositories could be imported with the admin token (see
                 // `api::github_installations`); anyone else only what their own GitHub
@@ -316,7 +331,7 @@ impl Code {
                 }
                 Some(crate::github::prepare(self, &spec).await?)
             }
-            Some(_) => return Err(Error::Invalid("source must be \"native\" or {github: {…}}".into())),
+            Some(_) => return Err(Error::Invalid("source must be \"native\", {github: {…}}, {host: {connection, path}} or {git: {url}}".into())),
         };
         if let Some(g) = &github {
             // GitHub decides the default branch; privacy follows GitHub unless asked otherwise.
@@ -325,7 +340,20 @@ impl Code {
                 visibility = Visibility::Private;
             }
         }
-        let source = if github.is_some() { "github" } else { "native" };
+        if let Some(h) = &host {
+            // The host decides the default branch; privacy follows it unless asked otherwise.
+            if let Some(b) = &h.default_branch {
+                default_branch = names::branch(b).map_err(Error::Invalid)?;
+            }
+            if h.private && s("visibility").is_none() {
+                visibility = Visibility::Private;
+            }
+        }
+        let source = match (&github, &host) {
+            (Some(_), _) => "github",
+            (_, Some(h)) => h.kind.as_str(),
+            _ => "native",
+        };
         let t = now();
         let row = RepoRow {
             id: new_id("repo"),
@@ -339,19 +367,29 @@ impl Code {
             land_policy: LandPolicy::PostMerge,
             required_checks: Vec::new(),
             github: github.as_ref().map(|g| serde_json::to_value(&g.link).unwrap_or_default()),
-            import: github.as_ref().map(|_| json!({ "state": "importing", "commits": 0, "total": null, "error": null })),
+            remote: host.as_ref().map(|h| serde_json::to_value(&h.remote).unwrap_or_default()),
+            import: (github.is_some() || host.is_some()).then(|| json!({ "state": "importing", "commits": 0, "total": null, "error": null })),
             created_at: t,
             updated_at: t,
             preview_rules: Default::default(),
         };
         self.store.create_repo(&row.id)?;
-        if !self.db.insert_repo(&row)? {
-            self.store.delete_repo(&row.id).await?;
-            return Err(Error::Conflict(format!("{} already exists", row.full_name())));
+        match self.db.insert_repo(&row)? {
+            crate::db::NameClaim::Claimed => {}
+            claim => {
+                self.store.delete_repo(&row.id).await?;
+                return Err(Error::Conflict(match claim {
+                    crate::db::NameClaim::Held(held) => old_name_held(&row.full_name(), &held),
+                    _ => format!("{} already exists", row.full_name()),
+                }));
+            }
         }
         if github.is_some() {
             crate::github::connected(self, &row.id);
             self.lookups_changed(&row.owner_id, "github");
+        }
+        if let Some(h) = host {
+            crate::hosts::connected(self, &row, h.login)?;
         }
         Ok(row)
     }
@@ -363,8 +401,10 @@ impl Code {
         if let Some(n) = s("name") {
             let n = names::repo(n).map_err(Error::Unprocessable)?;
             if n != r.name {
-                if !self.db.rename_repo(&r, &n)? {
-                    return Err(Error::Conflict(format!("{}/{n} already exists", r.owner)));
+                match self.db.rename_repo(&r, &n)? {
+                    crate::db::NameClaim::Claimed => {}
+                    crate::db::NameClaim::Taken => return Err(Error::Conflict(format!("{}/{n} already exists", r.owner))),
+                    crate::db::NameClaim::Held(held) => return Err(Error::Conflict(old_name_held(&format!("{}/{n}", r.owner), &held))),
                 }
                 r.name = n;
                 if r.github.is_some() {
@@ -424,6 +464,7 @@ impl Code {
         self.drop_worktrees(&r.id);
         self.forget_repo_hooks(&r.id)?;
         crate::github::inbox::delete_repo(self, &r.id)?;
+        crate::hosts::deleted(self, &r).await?;
         self.store.delete_repo(&r.id).await?;
         // In a cluster: the lease goes too, once this request is done.
         self.retire_repo(&r.id);
@@ -481,6 +522,7 @@ impl Code {
             clone_url: self.clone_url(r),
             web_url: self.web_url(r),
             github: r.github.clone(),
+            remote: crate::hosts::remote_view(self, r),
             import: r.import.clone(),
             languages,
             readme,

@@ -761,11 +761,12 @@ impl Db {
     }
 
     /// Pending deliveries due by `now_ms`, oldest first: to webhooks and review apps when
-    /// `github` is false, to GitHub (`gh_…`, sent by each repo's owner) when it's true.
+    /// `github` is false, to GitHub and other hosts (`gh_…`, `hs_…`, sent by each repo's owner)
+    /// when it's true.
     pub fn due_deliveries(&self, now_ms: i64, limit: usize, github: bool) -> Result<Vec<DeliveryRow>> {
-        let op = if github { "=" } else { "<>" };
+        let op = if github { "IN" } else { "NOT IN" };
         Ok(self.sql().query(
-            &format!("SELECT {DELIVERY_COLS} FROM review_deliveries WHERE state = 'pending' AND next_at <= ? AND substr(app_id, 1, 3) {op} 'gh_' ORDER BY next_at, rowid LIMIT ?"),
+            &format!("SELECT {DELIVERY_COLS} FROM review_deliveries WHERE state = 'pending' AND next_at <= ? AND substr(app_id, 1, 3) {op} ('gh_', 'hs_') ORDER BY next_at, rowid LIMIT ?"),
             params![now_ms, crate::db::limit(limit)],
             delivery_row,
         )?)
@@ -777,7 +778,7 @@ impl Db {
         Ok(match github_after {
             None => self.sql().query_row("SELECT MIN(next_at) FROM review_deliveries WHERE state = 'pending'", (), |r| r.get(0))?,
             Some(after) => self.sql().query_row(
-                "SELECT MIN(next_at) FROM review_deliveries WHERE state = 'pending' AND (substr(app_id, 1, 3) <> 'gh_' OR next_at > ?)",
+                "SELECT MIN(next_at) FROM review_deliveries WHERE state = 'pending' AND (substr(app_id, 1, 3) NOT IN ('gh_', 'hs_') OR next_at > ?)",
                 [after],
                 |r| r.get(0),
             )?,

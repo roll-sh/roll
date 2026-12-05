@@ -4965,8 +4965,12 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 "every environment of the service (it stops; `roll apps restore` brings it back within 48 hours)"
             };
             confirm(yes, &s(&svc["name"]), what)?;
-            api.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{}", enc(&s(&svc["id"]))), None).await?;
-            json!({ "deleted": svc["id"], "for_good": gone })
+            let answer = api.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{}", enc(&s(&svc["id"]))), None).await?;
+            // For good: a roll secrets folder the caller may not delete stays, and why.
+            for k in answer["secrets"]["kept"].as_array().into_iter().flatten() {
+                eprintln!("kept /services/{} in {}: {}", s(&svc["id"]), s(&k["environment"]), s(&k["kept"]));
+            }
+            json!({ "deleted": svc["id"], "for_good": gone, "secrets": answer["secrets"] })
         }
         AppsCmd::Restore { target, list: true } => {
             let path = match &target.project {

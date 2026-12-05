@@ -55,6 +55,15 @@ pub struct Rotation {
     pub failed_at: Option<i64>,
 }
 
+/// What [`Secrets::retire_previous_now`] did.
+#[derive(Clone, Debug, Serialize)]
+pub struct Retired {
+    pub key: String,
+    pub version: i64,
+    /// Its credential is revoked (false: revoking it failed, and the sweeper retries at once).
+    pub revoked: bool,
+}
+
 const LEASE_SELECT: &str = "SELECT l.id, e.slug, COALESCE(l.path, '/'), l.key, l.kind, l.link, l.consumer, l.issued_at, l.expires_at, l.revoked_at FROM leases l JOIN environments e ON e.id = l.env_id";
 
 fn lease_row(r: &code_sql::Row<'_>) -> code_sql::Result<Lease> {
@@ -443,6 +452,60 @@ impl Secrets {
             Err(e) => self.note_rotation(project, slug, path, key, Some(&e.to_string()), true),
         }
         out
+    }
+
+    /// End a managed key's previous `version`'s credential now rather than after its grace (roll
+    /// apps, once every instance runs on the new one): its retirement is due now, and it's revoked
+    /// as soon as that commits, outside the transaction (a failed revoke is the sweeper's, at
+    /// once). Checked as `by`, the maker of what asks, now, with a rotation's action. The current
+    /// version (or a later one) is refused; one already revoked is left as it is.
+    pub fn retire_previous_now(&self, project: &str, slug: &str, path: &str, key: &str, version: i64, by: &str) -> Result<Retired> {
+        let caller = self.maker_caller(by, "retire_previous_now")?;
+        let path = names::path(path)?;
+        caller.need(Action::Write, &Scope::at(project, slug, &path).key(key))?;
+        self.project(project)?;
+        let env = self.db.read(|c| envs::by_slug(c, project, slug))?;
+        let now = self.db.now_ms()?;
+        let due: Vec<String> = self.db.write(|c| {
+            let cur: Option<(i64, Option<String>)> = c
+                .query_row("SELECT version, link FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", params![env.id, path, key], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let Some((current, link)) = cur else { return Err(Error::NotFound(format!("no secret {key} in {slug}:{path}"))) };
+            if !link.and_then(|l| serde_json::from_str::<Link>(&l).ok()).is_some_and(|l| l.mode == Mode::Managed) {
+                return Err(Error::BadRequest(format!("{key} isn't a managed link: it has no previous credential to retire")));
+            }
+            if version >= current {
+                return Err(Error::BadRequest(format!("version {version} is {key}'s current one or later: only a previous version's credential is retired")));
+            }
+            // The retirements its version held (a pair's credential is held by both its keys): the
+            // key's name narrows the rows, the exact (folder, key, version) decides.
+            let this: crate::write::Held = (path.clone(), key.to_string(), version);
+            let rows: Vec<(String, Option<i64>, String)> = c.query(
+                "SELECT id, revoked_at, held FROM leases WHERE env_id = ? AND kind = 'retired' AND held LIKE ?",
+                params![env.id, format!("%\"{key}\"%")],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let rows: Vec<(String, Option<i64>)> = rows.into_iter().filter(|(_, _, h)| serde_json::from_str::<Vec<crate::write::Held>>(h).is_ok_and(|h| h.contains(&this))).map(|(id, revoked, _)| (id, revoked)).collect();
+            if rows.is_empty() {
+                return Err(Error::NotFound(format!("{key}'s version {version} has no retired credential here (another key may still hold it)")));
+            }
+            let live: Vec<String> = rows.into_iter().filter(|(_, revoked)| revoked.is_none()).map(|(id, _)| id).collect();
+            for id in &live {
+                c.execute("UPDATE leases SET expires_at = ? WHERE id = ? AND revoked_at IS NULL AND expires_at > ?", params![now, id, now])?;
+            }
+            if !live.is_empty() {
+                crate::audit::record(c, self.keys()?, project, &caller, "secrets.rotate", Some(slug), Some(&path), &[key.to_string()], &format!("retired {key}'s version {version} now, before its grace"), now)?;
+            }
+            Ok::<_, Error>(live)
+        })?;
+        let mut revoked = true;
+        for id in &due {
+            if let Err(e) = self.revoke_one(id) {
+                tracing::warn!(%project, env = %slug, %key, "revoking a retired credential failed (the sweeper retries): {e}");
+                revoked = false;
+            }
+        }
+        Ok(Retired { key: key.to_string(), version, revoked })
     }
 
     /// Whether a leak of `key` that `caller` reported may take back at its source what its link
@@ -870,7 +933,7 @@ impl Secrets {
                         crate::requests::close_superseded(c, self.keys()?, project, &env, &leaked, version, caller, now)?;
                     }
                     if let (None, Some(h)) = (&old, state.as_ref().and_then(|s| s.get("handle"))) {
-                        retire(c, &env, &link, h, &caller.principal, now + link.grace_minutes() as i64 * 60_000, now)?;
+                        retire(c, &env, &link, h, &[(path.clone(), key.to_string(), version - 1)], &caller.principal, now + link.grace_minutes() as i64 * 60_000, now)?;
                     }
                     // A leaked credential gets no grace: its retirement (above, or the change's
                     // own) is due now, and revoked once this commits.

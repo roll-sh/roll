@@ -64,6 +64,7 @@ mod recording;
 mod registry;
 mod scan;
 mod sensitive;
+pub mod service;
 pub mod stdio;
 
 pub use ema::{Enterprise, EnterpriseRefusal, IdJag, IdJagAsk};
@@ -635,8 +636,8 @@ impl Reach {
 async fn create(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
     let body: Value = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
     let fields = body.as_object().ok_or_else(|| Error::BadRequest("the body is a JSON object".into()))?;
-    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "name" | "url" | "stdio" | "credential" | "auth" | "oauth" | "limits" | "project")) {
-        return Err(Error::BadRequest(format!("unknown field {k:?}: an upstream is name, url or stdio, auth, credential, oauth, limits and project")));
+    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "name" | "url" | "service" | "path" | "stdio" | "credential" | "auth" | "oauth" | "limits" | "project")) {
+        return Err(Error::BadRequest(format!("unknown field {k:?}: an upstream is name, url, service (with path) or stdio, auth, credential, oauth, limits and project")));
     }
     let project = match fields.get("project") {
         None | Some(Value::Null) => None,
@@ -670,8 +671,18 @@ async fn create(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result
         tracing::info!(upstream = %up.id, name = %up.name, url = %up.url, project = up.project.as_deref().unwrap_or("-"), "a stdio MCP server was registered on roll apps");
         return Ok((StatusCode::CREATED, Json(json!(up))).into_response());
     }
-    let url = body["url"].as_str().unwrap_or_default().trim().to_string();
-    g.check_url(&url).map_err(Error::BadRequest)?;
+    // An MCP server deployed as a roll apps service of the upstream's project, reached privately
+    // ([`service`]); otherwise a URL.
+    let url = if fields.get("service").is_some_and(|s| !s.is_null()) {
+        g.service_url(fields, auth, project.as_deref(), &ext).await?
+    } else {
+        if fields.get("path").is_some_and(|p| !p.is_null()) {
+            return Err(Error::BadRequest("path goes with service: a URL holds its own".into()));
+        }
+        let url = body["url"].as_str().unwrap_or_default().trim().to_string();
+        g.check_url(&url).map_err(Error::BadRequest)?;
+        url
+    };
     let credential = match fields.get("credential") {
         None | Some(Value::Null) => None,
         Some(_) if auth == Auth::Oauth => return Err(Error::BadRequest("an oauth upstream takes each person's own authorization: it has no credential of the operator's".into())),
@@ -1152,7 +1163,7 @@ async fn call_seen(g: &Gateway, id: String, tool: String, ext: &Extensions, body
         return Ok(*r);
     }
     // Sensitive data going out is counted, never stopped ([`sensitive`]).
-    g.screen_arguments(&hooked).await;
+    g.screen_arguments(&hooked, seen).await;
     let params = json!({ "name": pin.name, "arguments": arguments });
     let extra = param_headers(&pin.definition, &arguments);
     let sent = Instant::now();
@@ -1161,7 +1172,7 @@ async fn call_seen(g: &Gateway, id: String, tool: String, ext: &Extensions, body
     let found;
     let (is_error, blocks, structured) = match g.request(&up, &lane, "tools/call", params, extra, CALL).await {
         Ok(mut r) => {
-            found = g.screen_answer(&hooked, &mut r).await;
+            found = g.screen_answer(&hooked, &mut r, seen).await;
             // And its answer, before anyone reads it: allowed, redacted, or withheld (the call
             // was answered all the same, and counts so).
             if let Err(refused) = g.hook_after(&hooked, &mut r).await {
@@ -1174,7 +1185,7 @@ async fn call_seen(g: &Gateway, id: String, tool: String, ext: &Extensions, body
         // Its own error is its answer (its words, marked as any of its text is).
         Err(Failure::Rpc { code, message }) => {
             let mut r = json!({ "error": { "code": code, "message": message } });
-            found = g.screen_answer(&hooked, &mut r).await;
+            found = g.screen_answer(&hooked, &mut r, seen).await;
             if let Err(refused) = g.hook_after(&hooked, &mut r).await {
                 g.health.record(&up.id, Outcome::ToolError(sent.elapsed(), "its answer was withheld by its hook"));
                 return Ok(*refused);
@@ -2007,19 +2018,19 @@ impl Gateway {
         let hooked = hook::Call { up, kind: what, name: &item.name, method, arguments: &params, ext, person: lane.person.is_some() };
         *seen = recording::Seen::of(&hooked);
         self.hook_before(&hooked).await?;
-        self.screen_arguments(&hooked).await;
+        self.screen_arguments(&hooked, seen).await;
         let sent = Instant::now();
         match self.request(up, lane, method, params.clone(), Vec::new(), CALL).await {
             Ok(mut r) => {
                 self.health.record(&up.id, Outcome::Answered(sent.elapsed()));
-                let found = self.screen_answer(&hooked, &mut r).await;
+                let found = self.screen_answer(&hooked, &mut r, seen).await;
                 self.hook_after(&hooked, &mut r).await?;
                 Ok((r, found))
             }
             // Its own error, in its words, marked as its answers are.
             Err(Failure::Rpc { code, message }) => {
                 let mut r = json!({ "error": { "code": code, "message": message } });
-                self.screen_answer(&hooked, &mut r).await;
+                self.screen_answer(&hooked, &mut r, seen).await;
                 let hooked = self.hook_after(&hooked, &mut r).await;
                 let said = Failure::Rpc { code, message: r["error"]["message"].as_str().unwrap_or_default().to_string() }.words();
                 self.health.record(&up.id, Outcome::ToolError(sent.elapsed(), &said));
@@ -2262,6 +2273,10 @@ impl Gateway {
         // A stdio server is reached through roll apps, never the outbound client.
         if up.url.starts_with(upstreams::STDIO_SCHEME) {
             return self.stdio_post(up, headers, msg, Bounds { limit, timeout }).await;
+        }
+        // So is a service of its project, never at an address.
+        if up.url.starts_with(upstreams::SERVICE_SCHEME) {
+            return self.service_post(up, credential, headers, msg, Bounds { limit, timeout }).await;
         }
         let url = up.url.as_str();
         // Checked on every request, as it was when it was registered.

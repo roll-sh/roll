@@ -102,7 +102,7 @@ pub use audit::{AuditEntry, AuditFilter, VerifyQuery};
 pub use chain::Verification;
 pub use consumers::{Maker, Reference, Refusal, Resolved, ResourceRef};
 pub use events::{EventPage, EventsQuery, FeedEvent};
-pub use envs::{Branch, EnvChange, Ensure, Ensured, Environment, Folder, Import, Kind as EnvironmentKind, NewEnvironment, Policy};
+pub use envs::{Branch, EnvChange, Ensure, Ensured, Environment, Folder, FolderDeleted, FolderKept, Import, Kept, Kind as EnvironmentKind, NewEnvironment, Policy};
 pub use leaks::Leak;
 pub use found::{FoundStored, FoundTarget};
 pub use links::{Link, LinkProvider, Links, Mode, Planted};
@@ -116,7 +116,7 @@ pub use issuer::Subject;
 pub use required::Required;
 pub use shares::{NewShare, Peek, Share};
 pub use value_requests::{Answer, NewValueRequest, ValuePeek, ValueRequest};
-pub use sweep::{Lease, Pending, Swept};
+pub use sweep::{Lease, Pending, Retired, Swept};
 pub use sinks::{Deliver, NewSink, Sink};
 pub use notifications::{Channel, NewNotification, Notification, Notifier};
 pub use syncs::{NewSync, Push, SecretSync, SyncField, SyncKind, SyncTarget, Syncs};
@@ -603,6 +603,8 @@ impl Secrets {
         // Syncs a change marked due (checked_at NULL), found every couple of seconds (syncs.rs).
         db.ensure_schema("CREATE INDEX IF NOT EXISTS syncs_due ON syncs (retry_at) WHERE checked_at IS NULL;")?;
         db.add_column("leases", "path", "TEXT")?;
+        // The key versions that held a retired credential (JSON; write.rs, `retire`).
+        db.add_column("leases", "held", "TEXT")?;
         db.add_column("audit", "approval", "TEXT")?;
         // The audit log's hash chain and signed digests (roll-secrets-chain): rows before it have none.
         db.add_column("audit", "seq", "INTEGER")?;

@@ -501,7 +501,7 @@ impl Secrets {
                     Err(err) if ops.iter().any(linked) => {
                         let (links, plain): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(linked);
                         let keys: Vec<String> = links.iter().map(|o| match o {
-                            Op::Set { key, .. } | Op::Delete { key, .. } => key.clone(),
+                            Op::Set { key, .. } | Op::Delete { key, .. } | Op::Move { key, .. } => key.clone(),
                         }).collect();
                         warnings.push(format!("{}:{path}: links not restored ({}): {err}", e.slug, keys.join(", ")));
                         if !plain.is_empty() {

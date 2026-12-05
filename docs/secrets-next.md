@@ -4,6 +4,43 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-05 01:30.** The sixty-third review is done, and every finding from it is fixed on main, including its one live security bug. Landed since 17:00, each with main's CI green:
+- #1859, security (the 63rd's item 1): a restored sync starts with no `made` names, an empty `state` and no `remote_id`, so nothing a backup archive carries grants authority. A restore takes only `admin`.
+- #1866: `roll run --watch` and `render --watch`.
+  - A failed re-read is retried with backoff.
+  - A restart stops the whole command: a process group on Unix (the terminal is handed over for dev servers), a job object on Windows.
+  - A refused token ends the watch with one line and a non-zero exit.
+- #1862 (dashboard and clients):
+  - every copy of a secret clears from the clipboard after 90 s;
+  - "set in several environments" retries only what's left;
+  - Health's fixes send `if_version` and update in place;
+  - all six clients wrap network errors in their own type and retry GETs twice.
+- #1873:
+  - A server-side batch `move` (same environment, sensitive keys too, history kept, no reveal), and the dashboard's bulk move uses it.
+  - The request page shows who asked.
+  - `--watch` stops a command whose environment becomes protected.
+  - Windows `--fallback` files are owner-only.
+  - The CLI, all six clients, the operator, Terraform and Ansible refuse a non-loopback `http://` API unless `ROLL_INSECURE_HTTP=1` (or their own option). The upgrade table is in docs/secrets.md.
+- #1871: for roll apps' env-links, a reserved `no-inherit` tag (a based environment doesn't inherit the key) and `Secrets::retire_previous_now`, which revokes a managed key's previous credential before its grace ends.
+- From the other threads:
+  - roll MCP's #1876: `roll mcp audit verify --file` fails on an unsigned tail too.
+  - roll apps' #1850: a service's folder goes at purge, through `delete_folder_as_maker`.
+
+In flight: nothing of roll secrets'. FIPS past step 1 waits on the user's four decisions:
+- MD5 and SHA-1 for non-security uses;
+- argon2 or PBKDF2;
+- Ed25519 or P-256;
+- the P-256 sealed box in all six clients at once.
+
+Ranked next:
+1. The sixty-fourth review (cold, read only). Candidates with no cold read lately:
+   - the change-request flow end to end (`requests.rs`: open, review, apply, bypass);
+   - folder policies;
+   - the decoy keys and their alerts;
+   - the one-time share links.
+2. FIPS past step 1, once the user decides.
+3. Whatever the sixty-fourth review finds.
+
 **State, 2026-12-04 17:00.** The sixty-second review is done, and every finding from it is fixed on main, including its one live security bug. Landed since 13:00, each with main's CI green:
 - #1839, security (the 62nd's item 1): a GitHub sync writes and deletes only secrets it created.
   - Each sync keeps a `made` record and looks a new name up before writing it.
