@@ -2054,9 +2054,34 @@ impl Apps {
             self.deps.runtime.remove(&name).await;
         }
         self.settings_changed();
+        self.drop_link_keys(id, who).await;
         self.audit("deleted", id, "", actor, json!({})).await;
         self.unplace(id).await;
         Ok(None)
+    }
+
+    /// A deleted service's link keys out of its folders at once, as whoever deletes it (roll
+    /// secrets revokes what it issued for them); the rest of the folder goes at the purge
+    /// ([`SecretSource::delete_folders`](integrations::SecretSource::delete_folders)). Only keys
+    /// linked to what the service links, never a key someone put there themselves. Refused, they
+    /// stay until the purge, said in the environment's log; a restore brings the links back and
+    /// roll apps resolves them until its next move writes them again.
+    async fn drop_link_keys(self: &Arc<Self>, id: &str, who: integrations::Asker<'_>) {
+        let sid = id.to_string();
+        let Ok(((svc, _), links, envs)) = self.db(move |s| Ok((s.service_any(&sid)?, s.links_minted(&sid)?, s.environments(&sid)?))).await else { return };
+        let linked: Vec<(LinkKind, String)> = links.into_iter().map(|(k, r, _, _)| (k, r)).collect();
+        for env in envs.into_iter().filter(|e| !e.ephemeral) {
+            let Ok(keys) = self.deps.secrets.service_keys(&svc.project, &env.name, id).await else { continue };
+            let gone: Vec<String> = keys.into_iter().filter(|k| k.folder && k.link.as_ref().is_some_and(|l| linked.contains(l))).map(|k| k.name).collect();
+            if gone.is_empty() {
+                continue;
+            }
+            let log = self.logs.sink(format!("env:{id}/{}", env.name), crate::logs::Stream::System);
+            match self.deps.secrets.write_folder(who, &svc.project, &env.name, id, Vec::new(), gone.clone(), &format!("{}'s links, deleted with the service", svc.name)).await {
+                Ok(_) => log.line(format!("links: {} deleted from {} with the service", gone.join(", "), crate::model::service_folder(id))),
+                Err(e) => log.line(format!("links: {} stay in {} until the service is purged: {e:#}", gone.join(", "), crate::model::service_folder(id))),
+            }
+        }
     }
 
     /// `POST …/services/{id}/restore`: a deleted service back as it was, its environments'

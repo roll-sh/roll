@@ -1553,10 +1553,22 @@ async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_
         assert!(v.get(name).is_none(), "{name} isn't inherited: {v}");
     }
 
-    // Unlinking deletes its keys from the folder.
-    r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{web}/links/redis/{cache}"), None).await;
-    let folder = r.get(&format!("{secrets}/production/secrets?path=/services/{web}")).await;
-    assert!(!folder.as_array().unwrap().iter().any(|k| k["key"] == "REDIS_URL"), "{folder}");
+    // Unlinking deletes its keys from the folder; linking again after the move puts it straight
+    // back, as whoever links it.
+    let folder_has = |name: &'static str| {
+        let url = format!("{secrets}/production/secrets?path=/services/{web}");
+        async move { r.get(&url).await.as_array().unwrap().iter().any(|k| k["key"] == name) }
+    };
+    let link = format!("/v1/apps/services/{web}/links/redis/{cache}");
+    r.call(reqwest::Method::DELETE, &link, None).await;
+    assert!(!folder_has("REDIS_URL").await);
+    r.call(reqwest::Method::PUT, &link, Some(json!({}))).await;
+    assert!(folder_has("REDIS_URL").await);
+    // Deleting the service takes its link keys at once (the folder itself goes at the purge).
+    r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{web}"), None).await;
+    for (_, _, name) in &linked {
+        assert!(!folder_has(name).await, "{name} went with the service");
+    }
 }
 
 /// A production deploy writes roll secrets as its caller (the env store): roll apps moves the

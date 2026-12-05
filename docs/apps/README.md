@@ -1831,7 +1831,8 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     inherits them, so a preview reads its branch's URL, which roll previews sets at its root, and
     never production's, even for a parent it didn't branch. A link made after the move goes in
     each moved environment's folder as whoever links it; unlinking deletes its keys there first,
-    as the caller (refused: it stays linked). Roll apps doesn't resolve a link whose keys are in
+    as the caller (refused: it stays linked), and deleting the service deletes them at once as
+    whoever deletes it (the folder goes at the purge; refused, they wait for it). Roll apps doesn't resolve a link whose keys are in
     the folder; a Postgres URL's parts (`PGHOST`…) still come from it. Not moved: a preview's and
     a `data: "branch"` environment's (their branches come through roll apps), a name roll secrets
     already holds for the service (it wins over the link, as before), links with credentials of

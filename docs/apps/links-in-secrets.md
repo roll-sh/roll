@@ -59,8 +59,9 @@ resources.
 3. **roll secrets issues, rotates and revokes. apps decides when.**
    - **Unlinking** deletes the keys in every environment's folder as the caller. roll secrets
      revokes what it issued when a key goes.
-   - **Deleting a service** for good deletes its whole folder, link keys included (#1850:
-     roll secrets' folder delete as whoever deleted it). roll secrets revokes what it issued.
+   - **Deleting a service** deletes its link keys at once, as the person. Deleted for good, its
+     whole folder goes (#1850: roll secrets' folder delete as whoever deleted it). roll secrets
+     revokes what it issued.
    - **Postgres's rotation** is `live`: roll secrets' rotate already calls apps' rotation, which
      redeploys first, so nothing changes there.
    - **A managed key's rotation:** apps' "revoke only when nothing that may hold it runs" is
