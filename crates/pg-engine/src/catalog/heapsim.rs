@@ -1478,6 +1478,21 @@ impl Heap {
         self.locate_row(key, v).map(|(_, tid)| tid)
     }
 
+    /// `locate` as a snapshot sees the row: its newest version whose inserter the snapshot
+    /// sees (`sees`), the one an index entry the snapshot's scan returns points into (an
+    /// index-only scan reads that page's visibility bit, `sizing::Fetcher::index_only`).
+    pub fn locate_seen(&self, key: &[u8], v: &Vis, sees: &dyn Fn(u64) -> bool) -> Option<Tid> {
+        let row = self.keys.find(key)?;
+        let mut tid = self.keys.tid(row);
+        loop {
+            let t = self.pages.get(tid.0 as usize)?.tup(tid.1)?;
+            if v.state(t.xmin) != Xs::Aborted && sees(t.xmin) {
+                return Some(tid);
+            }
+            tid = self.prev_of(tid)?;
+        }
+    }
+
     /// `locate`, and the row under `key`.
     fn locate_row(&self, key: &[u8], v: &Vis) -> Option<(u32, Tid)> {
         let row = self.keys.find(key)?;

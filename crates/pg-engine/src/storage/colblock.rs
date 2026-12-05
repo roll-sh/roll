@@ -218,6 +218,10 @@ struct Split<'a> {
     ncols: usize,
 }
 
+/// `split`'s step for a column of strings (text, bytea) of a length under 128: its tag, a
+/// length byte, the bytes.
+const STR_STEP: u8 = 0xFE;
+
 fn split<'a>(rows: &'a [&'a [u8]]) -> Option<Split<'a>> {
     let first = *rows.first()?.first()?;
     let tid = match first {
@@ -230,6 +234,7 @@ fn split<'a>(rows: &'a [&'a [u8]]) -> Option<Split<'a>> {
     let mut spans = Vec::new();
     let mut tags = Vec::new();
     let mut ncols = None;
+    let mut plan: Vec<(u8, u8)> = Vec::new();
     for (r, v) in rows.iter().enumerate() {
         if v.first() != Some(&first) {
             return None;
@@ -250,11 +255,38 @@ fn split<'a>(rows: &'a [&'a [u8]]) -> Option<Split<'a>> {
         if *ncols.get_or_insert(c) != c {
             return None;
         }
-        for x in 0..c {
-            let s = p;
-            super::cols::skip(v, &mut p).ok()?;
-            spans[x * n + r] = (s as u32, p as u32);
-            tags[x * n + r] = v[s];
+        if r == 0 {
+            for x in 0..c {
+                let s = p;
+                super::cols::skip(v, &mut p).ok()?;
+                spans[x * n] = (s as u32, p as u32);
+                tags[x * n] = v[s];
+            }
+            // (Each column's step by its first row's tag: a value of that tag is stepped over
+            // by one compare, any other by `cols::skip`.)
+            plan.extend((0..c).map(|x| {
+                let t = tags[x * n];
+                (t, match t {
+                    tag::TEXT | tag::BYTEA => STR_STEP,
+                    _ => fixed_width(t).unwrap_or(0),
+                })
+            }));
+        } else {
+            for (x, &(pt, w)) in plan.iter().enumerate() {
+                let s = p;
+                let t = *v.get(s)?;
+                p = match w {
+                    STR_STEP if t == pt && v.get(s + 1).is_some_and(|&l| l < 0x80) => s + 2 + v[s + 1] as usize,
+                    1..=8 if t == pt => s + 1 + w as usize,
+                    _ => {
+                        let mut q = s;
+                        super::cols::skip(v, &mut q).ok()?;
+                        q
+                    }
+                };
+                spans[x * n + r] = (s as u32, p as u32);
+                tags[x * n + r] = t;
+            }
         }
         if p != v.len() {
             return None;
@@ -299,6 +331,20 @@ fn fixed_width(t: u8) -> Option<u8> {
         tag::INT8 | tag::FLOAT8 | tag::TIMESTAMP | tag::TIMESTAMPTZ | tag::TIME | tag::MONEY | tag::LSN | tag::XID8 => 8,
         _ => return None,
     })
+}
+
+/// A string's bytes in a word that equal strings share: its length, its first 8 bytes and its
+/// last 8 (fewer: zeros), mixed (`encode_in`'s dictionary: unequal words, unequal strings).
+#[inline(always)]
+fn str_key(b: &[u8]) -> u64 {
+    let w = |s: &[u8]| {
+        let mut x = [0u8; 8];
+        x[..s.len()].copy_from_slice(s);
+        u64::from_le_bytes(x)
+    };
+    let n = b.len();
+    let (head, tail) = (w(&b[..n.min(8)]), w(&b[n.saturating_sub(8)..]));
+    (head ^ tail.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ n as u64
 }
 
 /// A string value's bytes when it is `tag`, its length as `put_varint` writes it, then them.
@@ -514,18 +560,23 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], whole: Option<&[u8]>, vbase: usize,
                 raw(&mut dir, &mut pay);
                 continue;
             }
-            // (Few distinct strings: a dictionary.)
+            // (Few distinct strings: a dictionary. Each distinct one's `str_key` beside it, the
+            // bytes compared only where the keys are equal: a column of strings all different
+            // gives up after 33 rows, which were ~500 compares of their bytes.)
             let mut distinct: Vec<&[u8]> = Vec::new();
+            let mut dkeys: Vec<u64> = Vec::new();
             let mut codes = Vec::with_capacity(n);
             for (r, b) in bodies.iter().enumerate() {
                 if null(r) {
                     codes.push(0u8);
                     continue;
                 }
-                let k = match distinct.iter().position(|d| d == b) {
+                let key = str_key(b);
+                let k = match dkeys.iter().zip(&distinct).position(|(&x, d)| x == key && d == b) {
                     Some(k) => k,
                     None if distinct.len() < 32 => {
                         distinct.push(b);
+                        dkeys.push(key);
                         distinct.len() - 1
                     }
                     None => {

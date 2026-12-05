@@ -75,6 +75,10 @@ pub struct Computed {
     /// insert in no set order): a modelled heap's rows may come as stored, not put in heap
     /// order first.
     pub any_order: bool,
+    /// The rows wanted with these columns alone (ascending), in this order, the values after
+    /// them: a hash join's inner rows as its table holds them (`nodes::Narrow`). A scan that
+    /// makes them so says it by the length it returns (`Node::compute_in_workers`).
+    pub proj: Option<Box<[u32]>>,
 }
 
 /// What a bounded sort wants of the rows below it (`Node::topk_below`): its bound, and its
@@ -130,6 +134,19 @@ pub trait Rest {
 /// A running plan node.
 pub trait Node {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>>;
+
+    /// `next`'s row and, after it, the rows the node holds ready that the next calls of
+    /// `next` would give (a parallel scan: the rest of the batch its workers sent), pushed to
+    /// `out` in that order: what `next` alone gives, a run at a call. False: no row is left.
+    fn next_run(&mut self, out: &mut Vec<Row>, ctx: &ExecCtx) -> Result<bool> {
+        Ok(match self.next(ctx)? {
+            Some(r) => {
+                out.push(r);
+                true
+            }
+            None => false,
+        })
+    }
 
     /// How many rows `next` would still return, counted without making them, by a node that
     /// can (its filter evaluated on each as `next` would; None: it can't, and nothing was
@@ -265,7 +282,8 @@ pub trait Node {
     /// Compute `c.extra` over this scan's rows in a parallel scan's workers, when it can (a
     /// sequential scan that hasn't started reading and can go parallel). Some(the row's
     /// length without them): a row with the values computed (all of them: none where a
-    /// kernel left one to `eval`) has them after its columns (`Computed`).
+    /// kernel left one to `eval`) has them after its columns (`Computed`). The length of
+    /// `c.proj` where the rows are made of those columns alone, the table's width where not.
     fn compute_in_workers(&mut self, _c: Computed, _ctx: &ExecCtx) -> Result<Option<usize>> {
         Ok(None)
     }

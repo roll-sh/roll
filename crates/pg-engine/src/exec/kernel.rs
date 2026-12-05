@@ -374,6 +374,18 @@ struct IntCmp {
     op: Option<(IntOp, i64, bool, (i64, i64))>,
 }
 
+/// An integer value as an i64 (Some(None): NULL; None: another kind of value).
+#[inline(always)]
+fn int_of(v: &Value) -> Option<Option<i64>> {
+    Some(Some(match v {
+        Value::Int4(x) => *x as i64,
+        Value::Int8(x) => *x,
+        Value::Int2(x) => *x as i64,
+        Value::Null => return Some(None),
+        _ => return None,
+    }))
+}
+
 /// The stored integer at `pos` (Some(None): NULL; None: another value).
 #[inline]
 pub(crate) fn stored_int(data: &[u8], pos: usize) -> Option<Option<i64>> {
@@ -728,7 +740,13 @@ impl StoredCmps {
     /// type changed) goes `passes_any`'s way.
     #[inline(never)]
     fn passes_ints(&self, data: &[u8], outer: &[Value]) -> Option<bool> {
-        use crate::storage::{cols::skip, sst::get_varint};
+        use crate::storage::sst::get_varint;
+        // (Out of line: inlined, its loop's registers put `self` on the stack, reloaded at
+        // every comparison of a row that walks over nothing.)
+        #[inline(never)]
+        fn skip_cols(data: &[u8], pos: &mut usize, n: usize) -> crate::error::Result<()> {
+            crate::storage::cols::skip_cols(data, pos, n)
+        }
         let mut pos = 0;
         let n = get_varint(data, &mut pos).ok()? as usize;
         if n < self.upto {
@@ -739,9 +757,9 @@ impl StoredCmps {
             if !pass && self.exact {
                 return Some(false);
             }
-            while col < c.col {
-                skip(data, &mut pos).ok()?;
-                col += 1;
+            if col < c.col {
+                skip_cols(data, &mut pos, c.col - col).ok()?;
+                col = c.col;
             }
             let ic = c.int?;
             match stored_int(data, pos) {
@@ -767,7 +785,7 @@ impl StoredCmps {
     /// `passes_with` of any comparisons it makes.
     #[inline(always)]
     fn passes_any(&self, data: &[u8], outer: &[Value]) -> Option<bool> {
-        use crate::storage::{cols::skip, row::{Dt, peek_dt, peek_num, peek_text}, sst::get_varint};
+        use crate::storage::{cols::{skip, skip_cols}, row::{Dt, peek_dt, peek_num, peek_text}, sst::get_varint};
         let mut pos = 0;
         let n = get_varint(data, &mut pos).ok()? as usize;
         if n < self.upto {
@@ -782,15 +800,17 @@ impl StoredCmps {
             if !pass && self.exact {
                 return Some(false);
             }
-            while col < c.col {
-                if self.pairs {
-                    at[col] = pos as u32;
-                }
-                skip(data, &mut pos).ok()?;
-                col += 1;
-            }
+            // (Each column's place kept only for a comparison with another column.)
             if self.pairs {
+                while col < c.col {
+                    at[col] = pos as u32;
+                    skip(data, &mut pos).ok()?;
+                    col += 1;
+                }
                 at[col] = pos as u32;
+            } else if col < c.col {
+                skip_cols(data, &mut pos, c.col - col).ok()?;
+                col = c.col;
             }
             // (NULL: the comparison is NULL, and the AND not true; the others still read, as
             // a value one of them can't decide leaves the row to the kernel.)
@@ -840,6 +860,21 @@ impl StoredCmps {
                     }
                 };
                 pass &= (c.test)(if c.col_first { o } else { o.reverse() });
+                continue;
+            }
+            // (An integer stored and an integer of the outer row, as the numbers of scale 0
+            // `cmp_got` compares; a NULL on either side not true. Other values go on below.)
+            if let (Other::Outer(j), How::Num, None) = (&c.other, c.how, &c.op)
+                && let Some(x) = stored_int(data, pos)
+                && let Some(y) = outer.get(*j).and_then(int_of)
+            {
+                match (x, y) {
+                    (Some(x), Some(y)) => {
+                        let o = x.cmp(&y);
+                        pass &= (c.test)(if c.col_first { o } else { o.reverse() });
+                    }
+                    _ => pass = false,
+                }
                 continue;
             }
             let Some(mut x) = c.how.peek(data, pos)? else {
@@ -1428,6 +1463,52 @@ impl K {
 #[cfg(test)]
 mod tests {
     use super::{NumOp, num_op};
+
+    /// `cols::skip_cols` steps over n values to where `skip_value` n times does, for every
+    /// kind of value a row holds, and fails where it fails (a row cut short).
+    #[test]
+    fn skip_cols_is_skip_value_n_times() {
+        use crate::storage::{cols::skip_cols, row::{encode_value, skip_value}};
+        use crate::types::{Value, numeric::Numeric};
+        let num = |s: &str| Value::numeric(s.parse::<Numeric>().unwrap());
+        let vals = [
+            Value::Int4(-7),
+            Value::Null,
+            Value::Int2(3),
+            Value::Int8(1 << 40),
+            num("1234.56"),
+            num("-0.01"),
+            num(&format!("1{}", "0".repeat(60))),
+            Value::Text("x".repeat(3).into()),
+            Value::Text("y".repeat(200).into()),
+            Value::Float8(2.5),
+            Value::Date(9000),
+            Value::Timestamp(123_456_789),
+            Value::Bool(true),
+            Value::Float4(1.5),
+            Value::Text("".into()),
+        ];
+        let mut data = Vec::new();
+        for v in &vals {
+            encode_value(&mut data, v);
+        }
+        for cut in [data.len(), data.len() - 1, data.len() / 2] {
+            let d = &data[..cut];
+            for from in 0..vals.len() {
+                let mut start = 0;
+                for _ in 0..from {
+                    skip_value(&data, &mut start).unwrap();
+                }
+                for n in 0..=vals.len() - from {
+                    let mut want = start;
+                    let w = (0..n).try_for_each(|_| skip_value(d, &mut want)).map(|_| want);
+                    let mut got = start;
+                    let g = skip_cols(d, &mut got, n).map(|_| got);
+                    assert_eq!(w.ok(), g.ok(), "{n} values from {from}, {cut} bytes");
+                }
+            }
+        }
+    }
 
     /// `num_op`'s fast paths give what the checked i128 arithmetic gives, overflows (None)
     /// included, around the i64 and i128 limits and numeric's scale limit.

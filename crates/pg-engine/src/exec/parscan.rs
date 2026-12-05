@@ -168,6 +168,10 @@ pub struct Decode {
     /// An index-only scan below a hash join's probe: what the probe reads of an entry, to
     /// turn it away before it is made a row (`IosAhead::of`; None: not such a scan).
     pub ahead: Option<IosAhead>,
+    /// The rows made of these columns alone (ascending; `Computed::proj`), `extra` computed
+    /// over them: a scan that only decodes its rows (no filter, no stage, no aggregate), for
+    /// a hash join's table, which holds no other column (`ScanNode::projects`).
+    pub proj: Option<Box<[u32]>>,
 }
 
 /// What an index-only scan whose first stage is a hash join's probe reads of an entry the
@@ -2120,6 +2124,9 @@ pub struct IndexChunk {
     /// The columns the reader reads (`FillRows::read_cols`): rows fetched by key are made of
     /// those alone.
     mask: Option<Arc<[bool]>>,
+    /// An index-only scan of a modelled heap's index: each entry taken as PostgreSQL's
+    /// index-only scan takes it (`sizing::IosVis`: a page not all-visible is a heap fetch).
+    pub vis: Option<super::sizing::IosVis>,
 }
 
 /// Where a chunk's entries come from.
@@ -2133,6 +2140,45 @@ enum Entries {
 /// Index entries a chunk's rows are fetched for at a time.
 const FETCH: usize = 256;
 
+/// A test's pause of a modelled heap's index-only scan read in parallel (`IndexChunk::vis`):
+/// its chunks wait before their first entries until released, to have another session write
+/// after the scan's snapshot and before it reaches any page (`pause_index_only`).
+static IOS_PAUSE_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static IOS_PAUSE: std::sync::Mutex<(Option<std::sync::mpsc::Sender<()>>, bool)> = std::sync::Mutex::new((None, false));
+static IOS_RESUME: std::sync::Condvar = std::sync::Condvar::new();
+
+/// For tests: the next modelled heap's index-only scan read in parallel stops before its
+/// chunks read anything; a message on the channel says it has, `resume_index_only` lets it
+/// go on.
+#[doc(hidden)]
+pub fn pause_index_only() -> std::sync::mpsc::Receiver<()> {
+    let (reached, rx) = std::sync::mpsc::channel();
+    *IOS_PAUSE.lock().unwrap_or_else(|e| e.into_inner()) = (Some(reached), false);
+    IOS_PAUSE_ARMED.store(true, std::sync::atomic::Ordering::Release);
+    rx
+}
+
+#[doc(hidden)]
+pub fn resume_index_only() {
+    let mut g = IOS_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
+    g.1 = true;
+    IOS_PAUSE_ARMED.store(false, std::sync::atomic::Ordering::Release);
+    IOS_RESUME.notify_all();
+}
+
+/// `pause_index_only`'s point, before a chunk's first entries.
+#[cold]
+#[inline(never)]
+fn ios_pause() {
+    let mut g = IOS_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(reached) = g.0.take() {
+        let _ = reached.send(());
+    }
+    while !g.1 {
+        g = IOS_RESUME.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 impl IndexChunk {
     pub fn new(entries: TxnScan, fetch: Option<(Arc<crate::storage::Store>, u64)>) -> IndexChunk {
         IndexChunk::with(Entries::Scan(Box::new(entries)), fetch)
@@ -2144,7 +2190,7 @@ impl IndexChunk {
     }
 
     fn with(entries: Entries, fetch: Option<(Arc<crate::storage::Store>, u64)>) -> IndexChunk {
-        IndexChunk { entries, fetch, err: None, done: false, ents: RowBatch::default(), rows: RowBatch::default(), lz: LazyRows::default(), mask: None }
+        IndexChunk { entries, fetch, err: None, done: false, ents: RowBatch::default(), rows: RowBatch::default(), lz: LazyRows::default(), mask: None, vis: None }
     }
 
     /// The rows of the next `FETCH` entries into `b`, in the entries' order.
@@ -2156,11 +2202,14 @@ impl IndexChunk {
     /// into `b` unmade, noted in `lazy`.
     #[inline(always)]
     fn fetch_in<const L: bool>(&mut self, b: &mut RowBatch, mut lazy: Option<&mut LazyRows>) -> Result<()> {
-        let IndexChunk { entries, fetch, err, done, ents, rows, lz, mask } = self;
+        let IndexChunk { entries, fetch, err, done, ents, rows, lz, mask, vis } = self;
         ents.clear();
         // (Each entry's data key, in the entries' order.)
         let ds: Vec<&[u8]> = match entries {
             Entries::Scan(scan) => {
+                if vis.is_some() && IOS_PAUSE_ARMED.load(std::sync::atomic::Ordering::Relaxed) {
+                    ios_pause();
+                }
                 while ents.len() < FETCH {
                     let n = ents.len();
                     if let Err(e) = scan.fill_batch(ents, FETCH - n) {
@@ -2185,6 +2234,9 @@ impl IndexChunk {
         };
         match &*fetch {
             None => {
+                if let Some(vis) = vis {
+                    vis.entries(&ds);
+                }
                 // (Rows an index-only scan makes from its entries, as `index_row` counts.)
                 super::scan::ROWS_FROM_INDEX_ENTRIES.fetch_add(ents.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 for i in 0..ents.len() {
@@ -2393,6 +2445,37 @@ impl Decode {
         self.row_with(key, bytes, self.need.as_ref())
     }
 
+    /// The row of `cols` alone (`Decode::proj`): the columns listed and no other, a column the
+    /// row was stored without as its `missing` value (they follow the stored ones).
+    fn row_proj(&self, cols: &[u32], bytes: &[u8]) -> Result<Row> {
+        let data = match super::scan::row_data_fast(bytes) {
+            Some(d) => d,
+            None => super::scan::row_data(bytes)?,
+        };
+        let mut row = Vec::with_capacity(cols.len() + self.extra.len());
+        crate::storage::row::decode_cols(data, cols, &mut row)?;
+        for &c in &cols[row.len()..] {
+            row.push(self.missing.get(c as usize).cloned().flatten().unwrap_or(Value::Null));
+        }
+        Ok(row)
+    }
+
+    /// `row_proj`'s values pushed to `out` (a batch's rows one after another,
+    /// `run_rows_proj`), a string a worker's rows repeat shared, not made again (`Strings`).
+    /// On an error `out` may hold some of the row's values: the caller cuts it back.
+    fn proj_into(&self, cols: &[u32], bytes: &[u8], strings: &mut Strings, out: &mut Vec<Value>) -> Result<()> {
+        let data = match super::scan::row_data_fast(bytes) {
+            Some(d) => d,
+            None => super::scan::row_data(bytes)?,
+        };
+        let at = out.len();
+        crate::storage::row::decode_cols_with(data, cols, out, |place, b| strings.get(place, b))?;
+        for &c in &cols[out.len() - at..] {
+            out.push(self.missing.get(c as usize).cloned().flatten().unwrap_or(Value::Null));
+        }
+        Ok(())
+    }
+
     /// The row with the columns `need` marks decoded (None: all).
     fn row_with(&self, key: &[u8], bytes: &[u8], need: Option<&Arc<[bool]>>) -> Result<Row> {
         if let Some(cols) = &self.ios {
@@ -2411,7 +2494,14 @@ impl Decode {
             }
             return Ok(row);
         }
-        let data = super::scan::row_data(bytes)?;
+        if let Some(cols) = &self.proj {
+            return self.row_proj(cols, bytes);
+        }
+        // (The header's numbers stepped over, not read: nothing here reads them.)
+        let data = match super::scan::row_data_fast(bytes) {
+            Some(d) => d,
+            None => super::scan::row_data(bytes)?,
+        };
         let mut row = match need {
             Some(n) => crate::storage::row::decode_row_need_spare(data, n, self.extra.len() + super::pipe::spare(&self.stages, 0))?,
             None => crate::storage::row::decode_row(data)?,
@@ -2512,6 +2602,77 @@ impl Decode {
     }
 }
 
+/// The strings a worker made for the rows of a scan that makes some columns alone
+/// (`Decode::proj`: a hash join's inner rows, held until the join ends), by their bytes: a
+/// column of few values (TPC-H's p_type: 150 in 200,000 rows) gets each value's string once
+/// and a reference a row after, where each row's own string was an allocation in the worker
+/// and a free on the thread that drops the table, the costlier kind. Per column of the rows
+/// made, a table of 1,024 places, a string in the place its bytes hash to (the last one made
+/// there); strings over 64 bytes are not looked up. A column is tried on 512 strings at a
+/// time and given up for the scan's rest in this worker when fewer than half were found (a
+/// column of mostly different values).
+#[derive(Default)]
+pub(super) struct Strings {
+    cols: Vec<Shared>,
+}
+
+/// One column's `Strings`.
+#[derive(Default)]
+struct Shared {
+    slots: Vec<Option<Arc<str>>>,
+    tried: u32,
+    found: u32,
+    off: bool,
+}
+
+impl Strings {
+    const SLOTS: usize = 1024;
+    const LONGEST: usize = 64;
+    const WINDOW: u32 = 512;
+
+    /// The string of bytes `b` for the column at `place` of the rows made.
+    fn get(&mut self, place: usize, b: &[u8]) -> Result<Arc<str>> {
+        if b.is_empty() || b.len() > Strings::LONGEST {
+            return crate::storage::row::text(b);
+        }
+        if self.cols.len() <= place {
+            self.cols.resize_with(place + 1, Shared::default);
+        }
+        let col = &mut self.cols[place];
+        if col.off {
+            return crate::storage::row::text(b);
+        }
+        if col.slots.is_empty() {
+            col.slots.resize(Strings::SLOTS, None);
+        }
+        // (The bytes eight at a time, the length first.)
+        let mut h = b.len() as u64;
+        for c in b.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            h = (h ^ u64::from_le_bytes(w)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        let i = (h >> 54) as usize;
+        col.tried += 1;
+        if let Some(s) = &col.slots[i]
+            && s.as_bytes() == b
+        {
+            col.found += 1;
+            return Ok(s.clone());
+        }
+        let s = crate::storage::row::text(b)?;
+        col.slots[i] = Some(s.clone());
+        if col.tried >= Strings::WINDOW {
+            if col.found * 2 < col.tried {
+                col.off = true;
+                col.slots = Vec::new();
+            }
+            (col.tried, col.found) = (0, 0);
+        }
+        Ok(s)
+    }
+}
+
 /// A worker's buffers for reading stored rows in place (`Lazy`), kept from row to row.
 pub(super) struct LazyBuf {
     /// Per column walked, where its value starts (`u32::MAX`: not stored, added since).
@@ -2529,6 +2690,8 @@ pub(super) struct LazyBuf {
     spare: usize,
     /// The worker's reader of the rows' out-of-line values (`Decode::toast`).
     reader: std::cell::RefCell<Option<crate::txn::toast::Reader>>,
+    /// The strings shared among the rows made of some columns alone (`Decode::proj_into`).
+    strings: Strings,
 }
 
 impl LazyBuf {
@@ -2545,6 +2708,7 @@ impl LazyBuf {
             upto,
             spare: d.extra.len() + super::pipe::spare(&d.stages, 0),
             reader: std::cell::RefCell::new(d.toast.clone().map(crate::txn::toast::Reader::new)),
+            strings: Strings::default(),
         }
     }
 
@@ -2723,6 +2887,9 @@ pub enum Piece {
 
 enum Msg {
     Rows(Vec<Item>),
+    /// Rows of one width, their values one after another (`run_rows_proj`): the values, the
+    /// width, and the rows read besides them.
+    Flat(Vec<Value>, u32, u32),
     Seg(super::partial::Seg),
     Err(Error),
     /// The chunk's end, after this many dropped rows.
@@ -2858,9 +3025,10 @@ pub static COL_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// Whether `run_rows_cols` takes a scan's rows: nothing read from a row's bytes but its
 /// columns (no filter, no bounded sort, not an index-only scan's entries, no distance read
 /// from the stored bytes: values computed over the row, a hash join's build keys, come from
-/// its columns, `Decode::with_extra`).
+/// its columns, `Decode::with_extra`). Not rows of some columns alone (`Decode::proj`: no
+/// scan of column blocks is given one).
 fn cols_rows_fit(d: &Decode) -> bool {
-    d.filter.is_none() && !d.filtered && d.topk.is_none() && d.ios.is_none() && d.need_raw.is_none() && d.raw.is_empty()
+    d.filter.is_none() && !d.filtered && d.topk.is_none() && d.ios.is_none() && d.need_raw.is_none() && d.raw.is_empty() && d.proj.is_none()
 }
 
 /// `run_rows` of a scan of column blocks (storage format 5) without batch kernels (`Pre`), its
@@ -2942,12 +3110,102 @@ fn run_rows<'d>(
     lazy: &mut LazyBuf,
     held: Option<&mut Option<super::partial::Partials<'d>>>,
 ) -> bool {
+    // (Rows of some columns alone, each value computed one of them: their own loop.)
+    if let Some(cols) = &d.proj
+        && scan.lazy.is_none()
+        && let Some(keys) = proj_keys(d, cols.len())
+    {
+        return run_rows_proj(scan, out, d, cols, &keys, stopped, lazy);
+    }
     // (Storage format 5: a filtered scan of column blocks whose rows the filter is done with in
     // place has its own instance, the rows the batch filter passed decoded from the columns.)
     match scan.lazy.is_some() && d.spec.is_none() && cols_passed_fit(d) {
         true => run_rows_passed(scan, out, d, stopped, scratch, lazy),
         false => run_rows_in::<false>(scan, out, d, stopped, scratch, lazy, held),
     }
+}
+
+/// The places, in a row of `Decode::proj`'s `width` columns, of the values the scan computes
+/// over it, when each is one of the row's columns (None: some value is not; `ScanNode::projects`
+/// gives a scan the columns only where every one is).
+fn proj_keys(d: &Decode, width: usize) -> Option<Vec<usize>> {
+    d.extra
+        .iter()
+        .map(|k| match k {
+            K::Col(i) if *i < width => Some(*i),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `run_rows` of a scan that makes its rows of some columns alone (`Decode::proj`: a hash
+/// join's inner rows, no filter, no stage): the rows' values go one after another into one
+/// buffer a batch (`Msg::Flat`), each row its `cols` and then the values at `keys`. No
+/// vector is made a row here: the thread that takes the batch makes them (`rows_of`), and
+/// frees them, where a row made here was freed across threads when the join's table was
+/// dropped. A string a column repeats is shared (`Strings`).
+#[inline(never)]
+fn run_rows_proj(scan: &mut Reader<'_>, out: Sender<Msg>, d: &Decode, cols: &[u32], keys: &[usize], stopped: &dyn Fn() -> bool, lazy: &mut LazyBuf) -> bool {
+    let width = cols.len() + keys.len();
+    let mut flat: Vec<Value> = Vec::with_capacity(BATCH * width);
+    // (Rows in `flat`, and rows read besides them since the last batch sent.)
+    let (mut rows, mut over, mut n, mut err) = (0usize, 0u32, 0u32, None);
+    let fill_passed = scan.passed();
+    let mask = d.need.as_ref();
+    while let Some(r) = scan.next_row() {
+        n = n.wrapping_add(1);
+        if n % 1024 == 1023 && stopped() {
+            return false;
+        }
+        over += fill_passed.take() as u32;
+        let at = flat.len();
+        let made = r.and_then(|(key, bytes)| match lazy.splice(key, bytes, mask.map(|m| &m[..])) {
+            Ok(b) => d.proj_into(cols, &b, &mut lazy.strings, &mut flat),
+            Err(e) => Err(e),
+        });
+        if let Err(e) = made {
+            flat.truncate(at);
+            err = Some(e);
+            break;
+        }
+        for &k in keys {
+            let v = flat[at + k].clone();
+            flat.push(v);
+        }
+        rows += 1;
+        if rows >= BATCH {
+            let full = std::mem::replace(&mut flat, Vec::with_capacity(BATCH * width));
+            if out.send(Msg::Flat(full, width as u32, std::mem::take(&mut over))).is_err() {
+                return false;
+            }
+            rows = 0;
+        }
+    }
+    if rows > 0 && out.send(Msg::Flat(flat, width as u32, std::mem::take(&mut over))).is_err() {
+        return false;
+    }
+    scan.credit_all();
+    over += fill_passed.take() as u32;
+    let _ = out.send(match err {
+        Some(e) => Msg::Err(e),
+        None => Msg::Done(over, 0),
+    });
+    true
+}
+
+/// The rows of a `Msg::Flat` as `next_piece` hands rows out: each a vector of `width` values
+/// made here, read (`Item`'s last field) once, the first with the rows read besides.
+fn rows_of(vals: Vec<Value>, width: usize, over: u32) -> Vec<Item> {
+    let n = vals.len() / width.max(1);
+    let mut out = Vec::with_capacity(n);
+    let mut vals = vals.into_iter();
+    let mut read = 1 + over;
+    for _ in 0..n {
+        let mut row = Vec::with_capacity(width);
+        row.extend(vals.by_ref().take(width));
+        out.push((row, 0, true, std::mem::replace(&mut read, 1)));
+    }
+    out
 }
 
 /// Whether `run_rows_in::<true>` takes a scan's rows: a filter with nothing computed over the
@@ -3321,6 +3579,12 @@ fn run_ios_ahead(scan: &mut Reader<'_>, out: Sender<Msg>, d: &Decode, a: &IosAhe
 }
 
 impl ParScan {
+    /// The rows left of the batch `next_piece` is handing out, as it would give them one by
+    /// one (`Piece::Row`'s fields; none: the batch is at its end, or the scan gives parts).
+    pub fn rest_of_batch(&mut self) -> std::vec::IntoIter<Item> {
+        std::mem::replace(&mut self.batch, Vec::new().into_iter())
+    }
+
     /// Rows dropped after the last row returned (at the scan's end).
     pub fn trailing(&mut self) -> u32 {
         std::mem::take(&mut self.carry).saturating_add(self.passed())
@@ -3864,6 +4128,7 @@ impl ParScan {
             };
             match rx.recv() {
                 Ok(Msg::Rows(rows)) => self.batch = rows.into_iter(),
+                Ok(Msg::Flat(vals, width, over)) => self.batch = rows_of(vals, width as usize, over).into_iter(),
                 Ok(Msg::Seg(Seg::Part(p))) => return Ok(Some(Piece::Part(p))),
                 Ok(Msg::Seg(Seg::Rows(rows))) => self.seg = rows.into_iter(),
                 Ok(Msg::Err(e)) => {

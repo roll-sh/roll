@@ -115,6 +115,13 @@ enum KeyMap {
     Vals(super::fasthash::HashMap<Box<[Value]>, Span>),
 }
 
+/// The keys a table is built from (`Built::keyed`): each row's normalised key with the row's
+/// place, or one integer a row in the rows' order.
+enum Keys {
+    Vals(Vec<(Vec<Value>, usize)>),
+    Ints(Vec<i64>),
+}
+
 /// A hash join table's integer keys as bits (`Built::filter`): one bit per key in a table of
 /// at least 16 bits a key (a power of two, at most 2^23 bits: 1 MB), the key's bit its
 /// multiplicative hash's top bits. A clear bit: not a key (a set one: maybe).
@@ -168,11 +175,37 @@ impl Built {
     /// and the chains model; `pos[i]`: row i's place in its chain; `merge`: equal rows in
     /// their order instead.
     pub fn new(rows: Vec<Row>, keys: Vec<(Vec<Value>, usize)>, table: super::pghash::JoinTable, merge: bool) -> Built {
+        Built::keyed(rows, Keys::Vals(keys), table, merge)
+    }
+
+    /// `new` of a hash join's rows with one integer key each, none NULL: `keys[i]` is row
+    /// `i`'s, as an int8 (what `new` makes of such keys, without a vector a row).
+    pub fn of_ints(rows: Vec<Row>, keys: Vec<i64>, table: super::pghash::JoinTable) -> Built {
+        debug_assert_eq!(rows.len(), keys.len());
+        Built::keyed(rows, Keys::Ints(keys), table, false)
+    }
+
+    fn keyed(rows: Vec<Row>, keys: Keys, table: super::pghash::JoinTable, merge: bool) -> Built {
+        // (One integer a row, every one different, a primary key's: each row is its key's one
+        // candidate, so the map's ranges are the rows' places and nothing is grouped. Found
+        // out by the insertions themselves; the first key seen twice ends the try and the
+        // general way starts over.)
+        if let Keys::Ints(ints) = &keys {
+            let mut m: super::fasthash::HashMap<i64, Span> = Default::default();
+            m.reserve(ints.len());
+            if ints.iter().enumerate().all(|(i, &x)| m.insert(x, (i as u32, 1)).is_none()) {
+                let filter = Some(KeyFilter::new(ints.iter().copied(), ints.len()));
+                let cands = (0..ints.len() as u32).collect();
+                return Built { rows, map: KeyMap::Int(m), filter, cands, table, cols: None };
+            }
+        }
         // (Each key's group, the groups' sizes, then each group's rows put in its range of
         // `cands` in chain order (a merge join's: row order); the map's values made the
         // ranges at the end. No vector per key.)
-        let single_int = !keys.is_empty() && keys.iter().all(|(k, _)| k.len() == 1 && matches!(k[0], Value::Int8(_)));
-        let n = keys.len();
+        let (single_int, n) = match &keys {
+            Keys::Vals(keys) => (!keys.is_empty() && keys.iter().all(|(k, _)| k.len() == 1 && matches!(k[0], Value::Int8(_))), keys.len()),
+            Keys::Ints(keys) => (true, keys.len()),
+        };
         let mut group = vec![u32::MAX; rows.len()];
         let mut sizes: Vec<u32> = Vec::new();
         let mut add = |g: &mut Span, i: usize, sizes: &mut Vec<u32>| {
@@ -183,22 +216,33 @@ impl Built {
             sizes[g.0 as usize] += 1;
             group[i] = g.0;
         };
-        let mut map = if single_int || keys.is_empty() {
-            let mut m: super::fasthash::HashMap<i64, Span> = Default::default();
-            m.reserve(n);
-            for (k, i) in keys {
-                if let Value::Int8(x) = k[0] {
+        let mut map = match keys {
+            Keys::Ints(keys) => {
+                let mut m: super::fasthash::HashMap<i64, Span> = Default::default();
+                m.reserve(n);
+                for (i, x) in keys.into_iter().enumerate() {
                     add(m.entry(x).or_insert((0, u32::MAX)), i, &mut sizes);
                 }
+                KeyMap::Int(m)
             }
-            KeyMap::Int(m)
-        } else {
-            let mut m: super::fasthash::HashMap<Box<[Value]>, Span> = Default::default();
-            m.reserve(n);
-            for (k, i) in keys {
-                add(m.entry(k.into_boxed_slice()).or_insert((0, u32::MAX)), i, &mut sizes);
+            Keys::Vals(keys) if single_int || keys.is_empty() => {
+                let mut m: super::fasthash::HashMap<i64, Span> = Default::default();
+                m.reserve(n);
+                for (k, i) in keys {
+                    if let Value::Int8(x) = k[0] {
+                        add(m.entry(x).or_insert((0, u32::MAX)), i, &mut sizes);
+                    }
+                }
+                KeyMap::Int(m)
             }
-            KeyMap::Vals(m)
+            Keys::Vals(keys) => {
+                let mut m: super::fasthash::HashMap<Box<[Value]>, Span> = Default::default();
+                m.reserve(n);
+                for (k, i) in keys {
+                    add(m.entry(k.into_boxed_slice()).or_insert((0, u32::MAX)), i, &mut sizes);
+                }
+                KeyMap::Vals(m)
+            }
         };
         let mut starts = Vec::with_capacity(sizes.len());
         let mut at = 0u32;
@@ -207,22 +251,32 @@ impl Built {
             at += s;
         }
         let mut cands = vec![0u32; at as usize];
-        let mut fill = starts.clone();
-        let mut place = |i: usize, group: &mut [u32]| {
-            let g = std::mem::replace(&mut group[i], u32::MAX);
-            if g != u32::MAX {
-                cands[fill[g as usize] as usize] = i as u32;
-                fill[g as usize] += 1;
+        if sizes.len() == n {
+            // (Every key its own group, a primary key's: each group's one row is its range,
+            // with no chain to order them by.)
+            for (i, &g) in group.iter().enumerate() {
+                if g != u32::MAX {
+                    cands[g as usize] = i as u32;
+                }
             }
-        };
-        if !merge {
-            for i in table.scan() {
+        } else {
+            let mut fill = starts.clone();
+            let mut place = |i: usize, group: &mut [u32]| {
+                let g = std::mem::replace(&mut group[i], u32::MAX);
+                if g != u32::MAX {
+                    cands[fill[g as usize] as usize] = i as u32;
+                    fill[g as usize] += 1;
+                }
+            };
+            if !merge {
+                for i in table.scan() {
+                    place(i, &mut group);
+                }
+            }
+            // (A merge join's rows, and any row the chains don't have, in row order.)
+            for i in 0..rows.len() {
                 place(i, &mut group);
             }
-        }
-        // (A merge join's rows, and any row the chains don't have, in row order.)
-        for i in 0..rows.len() {
-            place(i, &mut group);
         }
         let span = |v: &mut Span| *v = (starts[v.0 as usize], sizes[v.0 as usize]);
         match &mut map {
