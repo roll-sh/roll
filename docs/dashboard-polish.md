@@ -692,6 +692,10 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   button. The editor names the open list and its pick (`aria-activedescendant`), the list is
   "Suggestions", and the option takes the click itself. #1937's rotator form reads right; its
   "Test each new value" says why only on hover, and the list shows "tests each value".
+- roll secrets' client was on Home for four calls (findings across projects, recently deleted
+  projects, recovering one). Its call layer is `secrets-call.ts`, Home's calls `secrets-home.ts`,
+  and `secrets-api` is in `SHELL_PARTS_ONLY`: Home's closure went from 870 KiB (304 gzipped) to
+  856 (300), measured by source. Home's "Secrets to fix" and recovery read the same answers.
 - #1933's SSH key proof, driven as a person (`review-1205/sshproof.mjs`: an invite from the mail
   outbox, the code signed in, a throwaway ed25519 key, the shown `ssh-keygen -Y sign` line run for
   real, its signature pasted): the key is added and proved. The prompt said "this key" even after
