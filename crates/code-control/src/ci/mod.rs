@@ -193,6 +193,18 @@ const PRUNE_EVERY: u64 = 32;
 /// Passes a check keeps of each class (landing, change).
 const KEEP_PASSES: usize = 256;
 
+/// Whether the runner said it couldn't run the check at all (not the check's own failure).
+/// `Ran` doesn't say so yet (code-preview's runner adds `errored`); until then only an `Err`
+/// from `run` is one.
+fn runner_errored(_ran: &crate::Ran) -> bool {
+    false
+}
+
+/// `GET …/ci`'s unmatched-patterns list, per repo and default-branch head.
+static UNMATCHED: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<(String, ChangesetId), std::sync::Arc<Vec<String>>>>> = std::sync::LazyLock::new(Default::default);
+/// Pattern-by-file matches one listing may do before it says it was cut short.
+const UNMATCHED_BUDGET: usize = 2_000_000;
+
 /// The largest `roll.toml` read (as the runner's parser).
 const ROLL_TOML_BYTES: u64 = 64 << 10;
 
@@ -205,7 +217,7 @@ pub enum RollTomlAt {
 }
 
 fn decision(kind: DecisionKind, reason: String) -> Decision {
-    Decision { kind, reason, from: None, stage: None, retried: false }
+    Decision { kind, reason, from: None, stage: None, retried: false, errored: false }
 }
 
 impl Code {
@@ -261,7 +273,7 @@ impl Code {
                 self.ci_settled(job, &d, &stats, &mut counters);
                 out.push(d.check);
             }
-            self.ci_count(repo, &counters);
+            self.ci_count(job, &counters);
             return Ok(out);
         }
         // The runner's class follows the stage: a change's head, or what decides a landing.
@@ -326,7 +338,7 @@ impl Code {
         });
         out.extend(join_all(futs).await);
         let counters = shared.counters.into_inner();
-        self.ci_count(repo, &counters);
+        self.ci_count(job, &counters);
         Ok(out)
     }
 
@@ -340,14 +352,26 @@ impl Code {
             let t0 = Instant::now();
             // History keeps the check's own run time when the runner measured it (not the wait
             // for room or the sync, which say nothing of the check).
-            let (done, ms) = match runner.run(job.repo, job.change, tree, &k).await {
+            // roll's own inability to run it (the runner, an image pull, its secrets) is marked
+            // `errored` and said so: it isn't the check's result.
+            let (done, ms, errored) = match runner.run(job.repo, job.change, tree, &k).await {
                 Ok(ran) => {
                     let ms = ran.timings.as_ref().map_or(t0.elapsed(), |t| t.run).as_millis() as u64;
-                    (ran.check, ms)
+                    let errored = runner_errored(&ran);
+                    (ran.check, ms, errored)
                 }
-                Err(e) => (Check { status: CheckStatus::Failure, summary: Some(format!("the runner failed: {e:#}")), finished_at: Some(now()), ..k.clone() }, t0.elapsed().as_millis() as u64),
+                Err(e) => (Check { status: CheckStatus::Failure, summary: Some(format!("{e:#}")), finished_at: Some(now()), ..k.clone() }, t0.elapsed().as_millis() as u64, true),
             };
-            (Check { decision: k.decision.clone(), ..done }, ms)
+            let mut decision = k.decision.clone();
+            let mut done = done;
+            if errored {
+                done.status = CheckStatus::Failure;
+                done.summary = Some(format!("roll couldn't run this check (its runner failed, not the check): {}", done.summary.as_deref().unwrap_or("")));
+                if let Some(d) = decision.as_mut() {
+                    d.errored = true;
+                }
+            }
+            (Check { decision, ..done }, ms)
         };
         // Revised or landed while it waited: this head doesn't matter any more.
         if !live() {
@@ -355,6 +379,11 @@ impl Code {
         }
         let (mut done, ms) = run_once(k.clone()).await;
         counters.lock().ran += 1;
+        if done.errored() {
+            // Nothing to learn, retry or keep: roll's runner, not the check, failed.
+            report(&done);
+            return done;
+        }
         self.ci_learn(job, &done, ms, prefixes, d.key.as_deref());
         let landing = job.stage != Stage::Change;
         // A tree with an untrusted member is never retried: its runs are no evidence of
@@ -449,7 +478,12 @@ impl Code {
         }
     }
 
-    fn ci_count(&self, repo: &str, n: &Counters) {
+    fn ci_count(&self, job: &Job<'_>, n: &Counters) {
+        // An untrusted tree's runs are counted nowhere, the counters included.
+        if !job.trusted {
+            return;
+        }
+        let repo = &job.repo.id;
         if let Err(e) = self.db.add_ci_counters(repo, n) {
             warn!(repo, error = %e, "counting CI decisions");
         }
@@ -627,7 +661,7 @@ impl Code {
             {
                 let from = stats.main_cs.clone().unwrap_or_default();
                 let reason = format!("skipped: nothing under {} changed since {}, where it passed on {}", listed(&rule.paths), short(&from), job.repo.default_branch);
-                let d = Decision { kind: DecisionKind::Skipped, reason, from: Some(from), stage: Some("main".into()), retried: false };
+                let d = Decision { kind: DecisionKind::Skipped, reason, from: Some(from), stage: Some("main".into()), retried: false, errored: false };
                 return Decided { check: finished(name, CheckStatus::Skipped, d), key, rank: 0.0 };
             }
             // The same inputs passed already: the same tree, or the same files under its paths.
@@ -642,7 +676,7 @@ impl Code {
                 } else {
                     (DecisionKind::Reused, format!("reused: passed on the same inputs ({} and its spec) at {} ({}), {}", listed(&rule.paths), short(&p.changeset), stage_said(&p.stage), ago(p.at)))
                 };
-                let d = Decision { kind, reason, from: Some(p.changeset), stage: Some(p.stage), retried: false };
+                let d = Decision { kind, reason, from: Some(p.changeset), stage: Some(p.stage), retried: false, errored: false };
                 return Decided { check: finished(name, CheckStatus::Success, d), key, rank: 0.0 };
             }
         }
@@ -661,7 +695,7 @@ impl Code {
                     let touched = history::prefixes_of(ctx.touched.as_deref().unwrap_or_default());
                     match stats.defer(&touched) {
                         Ok(because) => {
-                            let d = Decision { kind: DecisionKind::Deferred, reason: format!("deferred to {said}: {because}"), from: None, stage: Some(stage.into()), retried: false };
+                            let d = Decision { kind: DecisionKind::Deferred, reason: format!("deferred to {said}: {because}"), from: None, stage: Some(stage.into()), retried: false, errored: false };
                             return Decided { check: finished(name, CheckStatus::Skipped, d), key, rank: 0.0 };
                         }
                         Err(not) => why.push_str(&format!("; not deferred: {not}")),
@@ -678,25 +712,61 @@ impl Code {
     /// at when deciding, only shown. Reads the head's file list, bounded like `GET …/paths`.
     pub async fn ci_unmatched(&self, r: &RepoRow, settings: &Settings) -> crate::Result<Vec<String>> {
         let Some(head) = self.head(r)? else { return Ok(Vec::new()) };
+        // Once per default-branch head (the settings come from it too).
+        let key = (r.id.clone(), head);
+        if let Some(v) = UNMATCHED.lock().get(&key) {
+            return Ok((**v).clone());
+        }
         let listing = self.paths(r, &cs_id(&head)).await?;
-        let files: Vec<&str> = listing["paths"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let files: Vec<String> = listing["paths"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
         let truncated = listing["truncated"].as_bool().unwrap_or(false);
-        let mut out = Vec::new();
+        let mut patterns: Vec<(String, String)> = Vec::new();
         for (name, rule) in &settings.ci.checks {
             for p in &rule.paths {
-                if self.ci_dead(&r.id, &head, p) {
-                    continue;
-                }
-                let Some(pat) = Pattern::new(p) else { continue };
-                if !files.iter().any(|f| pat.matches(f)) {
-                    out.push(if truncated {
-                        format!("[checks.{name}] paths {p:?} matches none of the first {} files on {} (more weren't looked at)", files.len(), r.default_branch)
-                    } else {
-                        format!("[checks.{name}] paths {p:?} matches no file on {}: check its spelling", r.default_branch)
-                    });
+                if !self.ci_dead(&r.id, &head, p) {
+                    patterns.push((name.clone(), p.clone()));
                 }
             }
         }
+        let branch = r.default_branch.clone();
+        // Off the async threads, and bounded: patterns × files matches at most.
+        let out = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            let mut budget = UNMATCHED_BUDGET;
+            for (name, p) in patterns {
+                let Some(pat) = Pattern::new(&p) else { continue };
+                let mut matched = false;
+                for f in &files {
+                    if budget == 0 {
+                        break;
+                    }
+                    budget -= 1;
+                    if pat.matches(f) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if budget == 0 && !matched {
+                    out.push(format!("patterns weren't all checked against {branch}'s files (too many to match): the rest may match nothing too"));
+                    break;
+                }
+                if !matched {
+                    out.push(if truncated {
+                        format!("[checks.{name}] paths {p:?} matches none of the first {} files on {branch} (more weren't looked at)", files.len())
+                    } else {
+                        format!("[checks.{name}] paths {p:?} matches no file on {branch}: check its spelling")
+                    });
+                }
+            }
+            out
+        })
+        .await
+        .map_err(|e| crate::Error::Internal(e.into()))?;
+        let mut cache = UNMATCHED.lock();
+        if cache.len() > 1000 {
+            cache.clear();
+        }
+        cache.insert(key, std::sync::Arc::new(out.clone()));
         Ok(out)
     }
 

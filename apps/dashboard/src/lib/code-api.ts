@@ -279,6 +279,7 @@ export interface Blocker {
     | "state"
     | "draft"
     | "untrusted"
+    | "settings"
     | "checks"
     | "needs_approval"
     | "needs_codeowner"
@@ -413,6 +414,8 @@ export interface CheckDecision {
   stage?: "change" | "queue" | "main";
   /** It failed, its history says it's flaky, and it ran once more. */
   retried?: boolean;
+  /** roll couldn't run it (its runner, not the check): never a pass. */
+  errored?: boolean;
 }
 
 /** `GET …/ci`: what roll CI's decisions saved in a repo, each check's history, the rules in force. */
@@ -604,7 +607,7 @@ export type ChangeInput = { title: string; body?: string; work_item?: string; au
 
 // ── merge queue ──
 
-export type QueueState = "idle" | "paused" | "testing" | "bisecting" | "landing";
+export type QueueState = "idle" | "paused" | "held" | "testing" | "bisecting" | "landing";
 
 export interface QueueBatch {
   id: string;

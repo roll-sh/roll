@@ -93,9 +93,21 @@ pub struct Under<'a> {
     pub stage: Stage,
     pub base: Option<ChangesetId>,
     pub trusted: bool,
-    /// Checks of the default branch's that this tree may lack because a change in it removed
-    /// them, with why ("removed by change #12"); any other required check it lacks fails.
-    pub removed: Option<&'a BTreeMap<String, String>>,
+    /// Checks of the default branch's that changes in this tree removed from `roll.toml`: the
+    /// tree may lack those that are `credited`; any other required check it lacks fails (saying
+    /// which change removed it, when one did).
+    pub removed: Option<&'a BTreeMap<String, Removal>>,
+}
+
+/// A required check a batch's change removed from `roll.toml` ([`Under::removed`]).
+#[derive(Clone, Debug)]
+pub struct Removal {
+    /// It may be missing: a trusted change removed it and no member owes it.
+    pub credited: bool,
+    /// "removed by change #12", or why that doesn't count.
+    pub why: String,
+    /// The number of the change that removed it.
+    pub by: u64,
 }
 
 impl Under<'static> {
@@ -132,6 +144,8 @@ impl Code {
         {
             return s.clone();
         }
+        // A store that didn't answer isn't the head's settings: never kept, read again next time.
+        let mut keep = true;
         let s = match head {
             None => Settings::default(),
             Some(h) => match self.store.read_file(&r.id, &h, FILE).await {
@@ -149,7 +163,10 @@ impl Code {
                         Err(e) => Settings { error: Some(e), ..Settings::default() },
                     }
                 }
-                Err(e) => Settings { error: Some(format!("{FILE}: {e}")), ..Settings::default() },
+                Err(e) => {
+                    keep = false;
+                    Settings { error: Some(format!("{FILE} couldn't be read: {e}")), ..Settings::default() }
+                }
             },
         };
         let mut s = s;
@@ -161,7 +178,9 @@ impl Code {
             s.secrets_allow = roll_auth::credentials::Allow::parse(&String::from_utf8_lossy(&f.data));
         }
         let s = Arc::new(s);
-        self.settings_cache.lock().insert(r.id.clone(), (head, s.clone()));
+        if keep {
+            self.settings_cache.lock().insert(r.id.clone(), (head, s.clone()));
+        }
         s
     }
 
@@ -216,6 +235,13 @@ impl Code {
         match env {
             Some(e) => out.extend(rules.iter().filter_map(|rule| Self::preview_rule(c, e, rule))),
             None => out.extend(Self::preview_held(c, c.preview_hold.as_ref().and_then(|h| h.last.as_ref()), &rules)),
+        }
+        // What a batch must pass comes from the default branch's roll.toml: while it can't be
+        // read, the queue holds rather than test against defaults (an admin's bypass lands the fix).
+        if r.land_policy == LandPolicy::Queue
+            && let Some(e) = &settings.error
+        {
+            out.push(Blocker::new("settings", format!("the merge queue holds: {FILE} on the default branch can't be used ({e}); an admin can bypass the queue to land a fix")));
         }
         if r.land_policy == LandPolicy::Queue {
             let pending: Vec<String> = settings
@@ -505,6 +531,7 @@ impl Code {
         let state = match (&batch, q.paused) {
             (Some(b), _) => b.state,
             (None, true) => "paused",
+            (None, false) if settings.error.is_some() => "held",
             (None, false) => "idle",
         };
         // A batch with a fork's change in it ran its code: what its checks said is its author's too
@@ -547,9 +574,11 @@ impl Code {
         let paused = self.db.repo_queue(&r.id).map(|q| q.paused).unwrap_or(false);
         let depth = self.db.active_entries(&r.id).map(|a| a.len()).unwrap_or(0);
         let batch = self.queues.workers.lock().get(&r.id).and_then(|w| w.view.lock().clone());
+        let held = self.settings_cached(&r.id).error.is_some();
         let state = match (&batch, paused) {
             (Some(b), _) => b.state,
             (None, true) => "paused",
+            (None, false) if held => "held",
             (None, false) => "idle",
         };
         self.emit(&r.id, "queue", json!({ "state": state, "paused": paused, "depth": depth, "batch": batch }));
@@ -724,6 +753,12 @@ impl Code {
         if waiting.is_empty() {
             return Ok(false);
         }
+        // The default branch's roll.toml can't be used: nothing is tested or landed against
+        // defaults. Waiting changes stay (their blocker says why) until a readable head arrives.
+        if settings.error.is_some() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            return Ok(true);
+        }
         w.dirty.store(false, Ordering::SeqCst);
         let head = self.head(&r)?;
 
@@ -798,12 +833,60 @@ impl Code {
         // A tree holding a fork's change (approved to run) is tested alone, sharing nothing, and
         // neither reads nor keeps passes or history; a bisect's prefix without it is the repo's own.
         let trusted = |upto: usize| members[..upto].iter().all(|m| m.change.trusted && !m.change.outside);
+        // A check a member deferred to the queue that this batch's tip no longer declares (a
+        // batch-mate removed it) is run for that member now, on its own head: the queue still
+        // tests what it was promised, and the member answers for its own result.
+        let tip_declared = self.declared_checks(&r.id, &tip).await?;
+        let removals = self.removed_by(&r, head, &members, &BTreeSet::new()).await?;
+        let mut paid = BTreeSet::new();
+        for (i, m) in members.iter().enumerate() {
+            let owed: BTreeSet<String> = self
+                .db
+                .checks(&m.change.id)?
+                .into_iter()
+                .filter(|k| k.decision.as_ref().is_some_and(|d| d.kind == crate::model::DecisionKind::Deferred))
+                .map(|k| k.name)
+                .filter(|n| tip_declared.as_ref().is_some_and(|d| !d.contains(n)))
+                .collect();
+            if owed.is_empty() {
+                continue;
+            }
+            let cs = self.store.resolve_or_404(repo_id, &m.change.head)?;
+            let own = Under { stage: Stage::Queue, base: head, trusted: m.change.trusted && !m.change.outside, removed: None };
+            let res = self.test_at(&r, &settings, &cs, Some(&owed), None, own).await?;
+            if let Some(k) = res.checks.iter().find(|k| k.errored()) {
+                anyhow::bail!("roll couldn't run {} for change {}: {}", k.name, m.change.number, k.summary.as_deref().unwrap_or(""));
+            }
+            let failed = res.failed();
+            if !failed.is_empty() {
+                let names = failed.iter().cloned().collect::<Vec<_>>().join(", ");
+                let output: String = res.checks.iter().filter(|k| failed.contains(&k.name)).filter_map(|k| k.summary.as_deref().map(|s| format!("{}:\n{s}", k.name))).collect::<Vec<_>>().join("\n\n");
+                let by: BTreeSet<String> = failed.iter().filter_map(|n| removals.get(n)).map(|rm| format!("#{}", rm.by)).collect();
+                let by = if by.is_empty() { "the batch".to_string() } else { format!("change {}", by.into_iter().collect::<Vec<_>>().join(", ")) };
+                let why = format!("failed the checks it deferred to the merge queue ({names}), run on its own head because {by} removed them from {FILE}");
+                self.eject_with(&r, &m.entry, &m.change, &why, Some(&output).filter(|o| !o.is_empty()).map(|o| o.as_str()), None)?;
+                for (j, other) in members.iter().enumerate() {
+                    if j != i {
+                        self.db.set_entry(&other.entry.id, EntryState::Waiting, None, None)?;
+                    }
+                }
+                *w.view.lock() = None;
+                self.emit_queue(&r);
+                return Ok(true);
+            }
+            paid.extend(owed);
+        }
         // Checks the default branch requires that this batch removes from roll.toml itself.
-        let removed = self.removed_by(&r, head, &members).await?;
+        let removed = self.removed_by(&r, head, &members, &paid).await?;
         let under = Under { stage: Stage::Queue, base: head, trusted: trusted(members.len()), removed: Some(&removed) };
         let result = self.test_at(&r, &settings, &tip, None, Some(w), under).await?;
         if self.restart_if_dirty(&r, &members, w)? {
             return Ok(true);
+        }
+        // roll couldn't run a check (its runner, not the change): no one is blamed. The batch
+        // goes back in line and is tried again a little later.
+        if let Some(k) = result.checks.iter().find(|k| k.errored()) {
+            anyhow::bail!("roll couldn't run {} on the batch's tip: {}", k.name, k.summary.as_deref().unwrap_or(""));
         }
         let regressions = self.regressions(&r, &settings, head.as_ref(), &result).await?;
         if regressions.is_empty() {
@@ -833,8 +916,11 @@ impl Code {
                 v.tip = Some(cs_id(&members[mid - 1].tip));
             }
             self.emit_queue(&r);
-            let removed = self.removed_by(&r, head, &members[..mid]).await?;
+            let removed = self.removed_by(&r, head, &members[..mid], &paid).await?;
             let result = self.test_at(&r, &settings, &members[mid - 1].tip, None, Some(w), Under { trusted: trusted(mid), removed: Some(&removed), ..under }).await?;
+            if let Some(k) = result.checks.iter().find(|k| k.errored()) {
+                anyhow::bail!("roll couldn't run {} while bisecting: {}", k.name, k.summary.as_deref().unwrap_or(""));
+            }
             if self.restart_if_dirty(&r, &members, w)? {
                 return Ok(true);
             }
@@ -1029,19 +1115,16 @@ impl Code {
         };
         // A required check this tree no longer declares: removed by a change in it (said so),
         // or a failure of the batch. Shown before anything runs.
-        let declared: Option<BTreeSet<String>> = match self.roll_toml_at(&r.id, cs).await? {
-            crate::ci::RollTomlAt::None => Some(BTreeSet::new()),
-            crate::ci::RollTomlAt::Text(t) => t.parse::<toml::Table>().ok().map(|t| t.get("checks").and_then(|c| c.as_table()).map(|c| c.keys().cloned().collect()).unwrap_or_default()),
-            crate::ci::RollTomlAt::Unreadable => None,
-        };
+        let declared = self.declared_checks(&r.id, cs).await?;
         let mut absent: Vec<Check> = Vec::new();
         if let Some(declared) = &declared {
             for name in required.iter().filter(|n| !declared.contains(*n)) {
                 let k = match under.removed.and_then(|m| m.get(name)) {
-                    Some(why) => {
-                        let d = crate::model::Decision { kind: crate::model::DecisionKind::Removed, reason: why.clone(), from: None, stage: None, retried: false };
+                    Some(Removal { credited: true, why }) => {
+                        let d = crate::model::Decision { kind: crate::model::DecisionKind::Removed, reason: why.clone(), from: None, stage: None, retried: false, errored: false };
                         Check { name: name.clone(), status: CheckStatus::Skipped, source: "runner".into(), url: None, summary: Some(why.clone()), started_at: None, finished_at: Some(now()), decision: Some(d), diagnosis: None }
                     }
+                    Some(Removal { credited: false, why }) => failure(name.clone(), format!("required by the merge queue (the default branch declares it): {why}")),
                     None => failure(name.clone(), format!("required by the merge queue (the default branch declares it), but this tree's {FILE} doesn't")),
                 };
                 report(&k);
@@ -1081,6 +1164,9 @@ impl Code {
             checks.push(failure(name, format!("required by the merge queue, but {FILE} doesn't declare it")));
         }
         set_view(&checks);
+        // A check roll couldn't run makes the whole result unusable: it excuses nothing and isn't
+        // kept as a baseline.
+        let incomplete = incomplete || checks.iter().any(Check::errored);
         Ok(TestResult { checks, incomplete })
     }
 
@@ -1125,40 +1211,51 @@ impl Code {
         Ok(failed.into_iter().filter(|n| !(base_failed.contains(n) && result.checks.iter().any(|k| &k.name == n && k.status == CheckStatus::Failure && k.ran()))).collect())
     }
 
+    /// The `[checks.*]` names of `cs`'s `roll.toml`: none without one, `None` when it can't be read.
+    async fn declared_checks(&self, repo: &str, cs: &ChangesetId) -> anyhow::Result<Option<BTreeSet<String>>> {
+        Ok(match self.roll_toml_at(repo, cs).await? {
+            crate::ci::RollTomlAt::None => Some(BTreeSet::new()),
+            crate::ci::RollTomlAt::Text(t) => t.parse::<toml::Table>().ok().map(|t| t.get("checks").and_then(|c| c.as_table()).map(|c| c.keys().cloned().collect()).unwrap_or_default()),
+            crate::ci::RollTomlAt::Unreadable => None,
+        })
+    }
+
     /// The checks the default branch requires that `members` (a batch, or a prefix of one, in
-    /// landing order) remove from `roll.toml` themselves, each with the change that did: the tip
-    /// may lack those. A removal counts only by a trusted change, and never for a check one of
-    /// the members owes (deferred from its own head to the queue).
-    async fn removed_by(&self, r: &RepoRow, base: Option<ChangesetId>, members: &[Member]) -> anyhow::Result<BTreeMap<String, String>> {
-        async fn declared(code: &Code, repo: &str, cs: &ChangesetId) -> anyhow::Result<Option<BTreeSet<String>>> {
-            Ok(match code.roll_toml_at(repo, cs).await? {
-                crate::ci::RollTomlAt::None => Some(BTreeSet::new()),
-                crate::ci::RollTomlAt::Text(t) => t.parse::<toml::Table>().ok().map(|t| t.get("checks").and_then(|c| c.as_table()).map(|c| c.keys().cloned().collect()).unwrap_or_default()),
-                // Unreadable: no removal can be read from it.
-                crate::ci::RollTomlAt::Unreadable => None,
-            })
-        }
+    /// landing order) remove from `roll.toml`, each with the change that did. The tip may lack a
+    /// removal that's `credited`: by a trusted change, of a check no member still owes (deferred
+    /// from its head to the queue and not yet run for it: `paid` ones were).
+    async fn removed_by(&self, r: &RepoRow, base: Option<ChangesetId>, members: &[Member], paid: &BTreeSet<String>) -> anyhow::Result<BTreeMap<String, Removal>> {
         let mut prev = match base {
-            Some(b) => declared(self, &r.id, &b).await?.unwrap_or_default(),
+            Some(b) => self.declared_checks(&r.id, &b).await?.unwrap_or_default(),
             None => BTreeSet::new(),
         };
-        let mut owed = BTreeSet::new();
+        let mut owed: BTreeMap<String, u64> = BTreeMap::new();
         let mut out = BTreeMap::new();
         for m in members {
             for k in self.db.checks(&m.change.id)? {
-                if k.decision.as_ref().is_some_and(|d| d.kind == crate::model::DecisionKind::Deferred) {
-                    owed.insert(k.name);
+                if k.decision.as_ref().is_some_and(|d| d.kind == crate::model::DecisionKind::Deferred) && !paid.contains(&k.name) {
+                    owed.entry(k.name).or_insert(m.change.number);
                 }
             }
-            let Some(now) = declared(self, &r.id, &m.tip).await? else { continue };
-            if m.change.trusted && !m.change.outside {
-                for n in prev.difference(&now) {
-                    out.entry(n.clone()).or_insert_with(|| format!("removed by change #{}: this batch's {FILE} no longer declares it", m.change.number));
-                }
+            // Unreadable: no removal can be read from it.
+            let Some(now) = self.declared_checks(&r.id, &m.tip).await? else { continue };
+            for n in prev.difference(&now) {
+                let trusted = m.change.trusted && !m.change.outside;
+                let why = if trusted {
+                    format!("removed by change #{}: this batch's {FILE} no longer declares it", m.change.number)
+                } else {
+                    format!("change #{} removed it from {FILE}, but a change from outside the repo can't remove a check", m.change.number)
+                };
+                out.entry(n.clone()).or_insert(Removal { credited: trusted, why, by: m.change.number });
             }
             prev = now;
         }
-        out.retain(|n, _| !owed.contains(n));
+        for (n, by) in owed {
+            if let Some(rm) = out.get_mut(&n) {
+                rm.credited = false;
+                rm.why = format!("{}, but change #{by} still owes it (deferred from its head to the merge queue)", rm.why.split(':').next().unwrap_or(&rm.why));
+            }
+        }
         Ok(out)
     }
 

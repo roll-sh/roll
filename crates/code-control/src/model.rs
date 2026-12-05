@@ -289,7 +289,12 @@ impl Check {
     /// not a timeout, a plan's or `roll.toml`'s failure, or "required but not declared", which
     /// say nothing of the check itself.
     pub fn ran(&self) -> bool {
-        matches!(self.status, CheckStatus::Success | CheckStatus::Failure) && self.decision.as_ref().is_some_and(|d| d.kind == DecisionKind::Run)
+        matches!(self.status, CheckStatus::Success | CheckStatus::Failure) && self.decision.as_ref().is_some_and(|d| d.kind == DecisionKind::Run && !d.errored)
+    }
+
+    /// roll's runner couldn't run it (see [`Decision::errored`]).
+    pub fn errored(&self) -> bool {
+        self.decision.as_ref().is_some_and(|d| d.errored)
     }
 }
 
@@ -309,6 +314,10 @@ pub struct Decision {
     /// It failed once and ran again, its history saying it's flaky.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retried: bool,
+    /// roll couldn't run it (the runner, an image pull, its secrets): its result says nothing of
+    /// the check, so it neither passes, excuses nor is excused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub errored: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

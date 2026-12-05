@@ -54,7 +54,9 @@ reuse_hours = 24     # how long a pass may stand for another run (1-168)
   and its reason names the pattern, or says "its directory was removed by this change" when the
   base still had it. A typo after a wildcard (`crates/*/srcc/**`) can't be told apart from a
   pattern for files still to come, so roll doesn't guess when deciding. Instead, `GET …/ci` lists
-  under `problems` every pattern that matches no file on the default branch's head.
+  under `problems` every pattern that matches no file on the default branch's head. That list is
+  worked out once per head, off the request threads, within a budget of 2,000,000 pattern-by-file
+  matches; the answer says so if the budget cut it short. A `roll.toml` declares at most 32 checks.
 - `needs`: checks that run first. On a change's head, if one of them doesn't pass, this check
   doesn't run (`blocked`), and that never counts as passed. Where a landing is decided (the merge
   queue, the default branch), `needs` only orders the checks: the dependent check still runs. A red
@@ -153,9 +155,54 @@ batch may lack a check when all three of these hold:
 
 - A trusted change in that batch removed it: the tip's `roll.toml` at that change against the one
   before it.
-- No change in the batch owes the check because it deferred it from its own head to the queue.
+- No change in the batch still owes the check because it deferred it from its own head to the
+  queue.
 - The batch shows it, while it tests, as `removed` with "removed by change #N". A fork's change
   can't remove a check this way.
+
+A deferred check is owed by the change that deferred it. When the batch's tip no longer declares
+it, because a batch-mate removed it, the queue first runs it for that change on the change's own
+head, whatever the order of the two changes in the batch. If it passes, the debt is paid and the
+removal counts. If it fails, that change alone is ejected, and its message names the change that
+removed the check. A required check that's missing for any other reason fails the batch, and its
+summary names the change that removed it when one did.
+
+While the default branch's `roll.toml` can't be used, the queue holds. That covers a store that
+didn't answer (never kept, so the next look reads it again), a file that isn't a regular file or
+doesn't parse, and a check table the runner refuses. While it holds, the queue tests nothing and
+lands nothing against defaults. It shows the state `held`, and each waiting change carries a
+`settings` blocker saying why. It resumes by itself once a head with a readable `roll.toml`
+arrives; an admin's audited bypass is how a fix to a broken `roll.toml` lands. The other readers
+fail safe on the same error: with no rules, every check is undeclared on the default branch, so it
+runs, and nothing is skipped, reused or deferred.
+
+## What counts as a result
+
+A result decides a landing (the merge queue lands a batch, or the default branch is recorded green)
+only when it is one of these:
+
+- a completed run of the check on that exact tree: roll decided to run it, and it passed or failed
+  on its own; or
+- one of three substitutes:
+  - a skip proven by `paths`;
+  - a `landing`-class pass for identical inputs;
+  - the tested-tree rule.
+
+Nothing else is a pass. That covers a timeout, a runner that couldn't run the check, a plan or
+`roll.toml` failure, unreadable settings, an incomplete run, a deferred check, a blocked check, and
+a missing check. None of these excuses a failure, and none is ever excused.
+
+The rule lives in one place, `model.rs`:
+
+- `Check::satisfied` says what passes: a success, a `paths` skip, or a `removed` check.
+- `Check::ran` says what may excuse or be excused: a completed run that roll didn't mark `errored`.
+
+`TestResult::failed` (every check that isn't satisfied) and `Code::regressions` (excuses only from
+`ran` checks of a complete base) apply it to the merge queue. `find_culprit` applies it to culprit
+finding: a step that is incomplete, or that fails without a completed run, names no culprit, so
+nothing innocent is reverted. A result with an `errored` check is incomplete. It is never kept as a
+baseline, and on a batch's tip the batch goes back in line to be tried again, because no change is
+to blame for roll's own failure.
 
 ## Reusing a result
 
@@ -192,9 +239,9 @@ Trust has limits as well:
 - A pass is stored only from a trusted head: a change by someone with write access, a queue batch
   with no fork's change in it (its bisects and baselines included), or the default branch.
 - A landing (the queue, the default branch) reads only landing passes, as above.
-- An untrusted head (a fork's pull request, approved to run) neither reads nor writes passes or
-  history of any kind. It also gets no flaky retry, so its failures can't stop the retries of trusted
-  runs.
+- An untrusted head (a fork's pull request, approved to run) neither reads nor writes passes,
+  history or counters. It also gets no flaky retry, so its failures can't stop the retries of
+  trusted runs.
 - Passes never leave their repo.
 - A pass that needed a flaky retry isn't stored.
 

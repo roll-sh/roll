@@ -41,6 +41,8 @@ struct QueueRunner {
     plan_delay_ms: AtomicUsize,
     /// The checks it ran, in order.
     names: parking_lot::Mutex<Vec<String>>,
+    /// Runs it couldn't do (a tree with a `runner-broken` file: the runner errs).
+    errors: AtomicUsize,
 }
 
 impl QueueRunner {
@@ -88,6 +90,10 @@ impl Runner for QueueRunner {
         self.seen.lock().push((tree.stage, tree.trusted));
         self.names.lock().push(check.name.clone());
         let store = &tree.code.store;
+        if store.entry(tree.repo, &tree.cs, "runner-broken")?.is_some() {
+            self.errors.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("couldn't pull the image");
+        }
         let flake = self.flaky.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
         let bad = flake
             || store.entry(tree.repo, &tree.cs, "bad")?.is_some_and(|e| e.is_tree())
@@ -1903,9 +1909,8 @@ async fn a_base_run_that_times_out_excuses_no_tip_failure() {
 const TWO: &str = "[checks.ci]\nimage = \"busybox\"\nrun = \"true\"\n[checks.test]\nimage = \"busybox\"\nrun = \"true\"\n";
 
 /// roll CI: what a batch must pass is the default branch's, not the tip's: a change dropping
-/// `[checks.test]` can't carry another change's deferred `test` past the queue (the dropper is
-/// ejected, the other lands after `test` ran); a change that removes a check on its own lands,
-/// and the batch says so.
+/// `[checks.test]` can't carry another change's deferred `test` past the queue untested (it runs
+/// for that change first); a change that removes a check lands, and the batch says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_must_pass_the_default_branchs_checks_unless_it_removes_one_itself() {
     let (runner, gate) = QueueRunner::gated();
@@ -1927,10 +1932,10 @@ async fn a_batch_must_pass_the_default_branchs_checks_unless_it_removes_one_itse
     enqueue(&a, &cb, "normal").await;
     runner.names.lock().clear();
     a.code.start_queues().unwrap();
+    // A's deferred `test` runs for A (on its own head, the batch no longer declaring it); then
+    // B's removal counts and both land.
     a.wait_change(&ca.id, "landed").await;
-    let b = a.wait_change(&id(&cb), "open").await;
-    assert_eq!(b["queue"]["state"], "ejected", "{b}");
-    assert!(b["queue"]["error"].as_str().unwrap().contains("test"), "{b}");
+    a.wait_change(&id(&cb), "landed").await;
     assert!(runner.names.lock().iter().any(|n| n == "test"), "A's test ran before it landed");
 
     // On its own, a change removing `test` lands; while its batch tests, it says why.
@@ -1942,4 +1947,81 @@ async fn a_batch_must_pass_the_default_branchs_checks_unless_it_removes_one_itse
     assert!(test["summary"].as_str().unwrap().starts_with(&format!("removed by change #{}", c["number"])), "{test}");
     gate.add_permits(held + 1000);
     a.wait_change(&id(&c), "landed").await;
+}
+
+/// roll CI: a base whose check roll couldn't run (its runner failed) excuses nothing and isn't
+/// kept as a baseline: the tip's real failure ejects its change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_base_whose_check_couldnt_run_excuses_nothing() {
+    let runner = Arc::new(QueueRunner::default());
+    let files = json!({ "roll.toml": { "content": toml("") }, "runner-broken": { "content": "x\n" }, "bad-ci": { "content": "x\n" } });
+    let (a, _, _) = plain(runner.clone(), files).await;
+    a.ok("PATCH", P, Some(json!({ "land_policy": "queue" }))).await;
+    let x = change(&a, "runs, and fails", json!({ "runner-broken": { "delete": true } })).await;
+    enqueue(&a, &x, "normal").await;
+    a.code.start_queues().unwrap();
+    let x = a.wait_change(&id(&x), "open").await;
+    assert_eq!((x["queue"]["state"].as_str(), x["queue"]["error"].as_str()), (Some("ejected"), Some("failed the queue's checks: ci")), "{x}");
+    assert_eq!(runner.errors.load(Ordering::SeqCst), 2, "the base was tried again: an errored run isn't a baseline");
+}
+
+/// roll CI: while the default branch's roll.toml can't be used, the merge queue holds (each
+/// waiting change says why) instead of testing against defaults; a readable head resumes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_settings_hold_the_queue_until_a_readable_head() {
+    let a = queue_app("", Arc::new(QueueRunner::default())).await;
+    let x = change(&a, "waits", json!({ "x": { "content": "x\n" } })).await;
+    enqueue(&a, &x, "normal").await;
+    a.ok("POST", &format!("{P}/land"), Some(json!({ "message": "broken", "files": { "roll.toml": { "content": "[checks.ci\n" } }, "bypass": true }))).await;
+    a.code.start_queues().unwrap();
+    wait_queue(&a, "the queue to hold", |q| q["state"] == "held").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let c = a.ok("GET", &format!("/v1/code/changes/{}", id(&x)), None).await;
+    assert_eq!(c["state"], "queued", "{c}");
+    assert!(c["blockers"].as_array().unwrap().iter().any(|b| b["kind"] == "settings"), "{c}");
+    a.ok("POST", &format!("{P}/land"), Some(json!({ "message": "fixed", "files": { "roll.toml": { "content": toml("") } }, "bypass": true }))).await;
+    a.wait_change(&id(&x), "landed").await;
+}
+
+/// roll CI: a bisecting step of a broken default branch that times out names no culprit, so
+/// nothing innocent is reverted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_culprit_step_that_times_out_names_no_culprit() {
+    let runner = Arc::new(QueueRunner::default());
+    let (a, r, green) = plain(runner, json!({ "roll.toml": { "content": toml("[queue]\ntimeout = 1\n") } })).await;
+    a.code.db.set_last_green(&r.id, &code_control::cs_id(&green)).unwrap();
+    land_files(&a, &r, json!({ "slow-plan": { "content": "x\n" } })).await;
+    let bad = land_files(&a, &r, json!({ "bad/x": { "content": "x\n" } })).await;
+    let failing: std::collections::BTreeSet<String> = ["ci".to_string()].into();
+    assert_eq!(a.code.find_culprit(&r, &bad, &failing).await.unwrap(), None, "the slow step decides nothing");
+}
+
+/// roll CI: when the change removing a check comes first in a batch and a later one deferred
+/// that check, the check still runs for the deferring change (on its own head); failing, that
+/// change is ejected with a message naming the remover, and the remover lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deferred_check_runs_even_when_its_remover_comes_first() {
+    let runner = Arc::new(QueueRunner::default());
+    let (a, _, _) = plain(runner.clone(), json!({ "roll.toml": { "content": format!("{TWO}[ci]\nselect = \"auto\"\n") } })).await;
+    a.ok("PATCH", P, Some(json!({ "land_policy": "queue" }))).await;
+    let r = a.code.find_repo("acme", "api").unwrap();
+    a.code.db.update_ci_stats(&r.id, "test", |s| {
+        s.runs = 200;
+        s.failures = 1;
+        s.prefixes.insert("a.txt".into(), [40, 0]);
+        s.prefixes.insert("bad-test".into(), [40, 0]);
+    }).unwrap();
+    let remover = change(&a, "B drops test", json!({ "roll.toml": { "content": "[checks.ci]\nimage = \"busybox\"\nrun = \"true\"\n[ci]\nselect = \"auto\"\n" } })).await;
+    let ca = a.code.change_or_404(&id(&change(&a, "A", json!({ "a.txt": { "content": "a\n" }, "bad-test": { "content": "x\n" } })).await)).unwrap();
+    check_change_head(&a, &r, &runner, &ca).await;
+    assert_eq!(a.code.change_or_404(&ca.id).unwrap().checks.iter().find(|k| k.name == "test").and_then(|k| k.decision.as_ref()).map(|d| d.kind), Some(DecisionKind::Deferred));
+    enqueue(&a, &remover, "normal").await;
+    enqueue(&a, &json!({ "id": ca.id }), "normal").await;
+    runner.names.lock().clear();
+    a.code.start_queues().unwrap();
+    let ejected = a.wait_change(&ca.id, "open").await;
+    let why = ejected["queue"]["error"].as_str().unwrap();
+    assert!(why.contains("(test)") && why.contains(&format!("change #{} removed them", remover["number"])), "{why}");
+    assert!(runner.names.lock().iter().any(|n| n == "test"), "the deferred check ran");
+    a.wait_change(&id(&remover), "landed").await;
 }

@@ -129,6 +129,8 @@ pub struct CiSettings {
 
 pub const DEFAULT_REUSE_HOURS: u32 = 24;
 pub const MAX_REUSE_HOURS: u32 = 168;
+/// The most `[checks.*]` tables (as the runner's parser).
+pub const MAX_CHECKS: usize = 32;
 /// The most `paths` patterns a check lists (as `[preview] watch`).
 pub const MAX_PATHS: usize = 50;
 
@@ -217,6 +219,9 @@ pub fn path_pattern_ok(p: &str) -> bool {
 /// Validate the CI keys of every `[checks.*]` table (`paths`, `needs`, `reuse`; the rest are
 /// the runner's) and `[ci]`.
 pub fn ci(checks: &toml::Table, raw: Option<RawCi>) -> Result<CiSettings, String> {
+    if checks.len() > MAX_CHECKS {
+        return Err(format!("{FILE}: at most {MAX_CHECKS} checks"));
+    }
     let mut rules = std::collections::BTreeMap::new();
     for (name, table) in checks {
         let at = format!("[checks.{name}]");

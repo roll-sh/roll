@@ -7,7 +7,7 @@
 //! rebases it onto the current head with the usual 3-way merges: changes that landed later on
 //! the same files are kept, or the revert conflicts.
 
-use crate::model::{Change, LandPolicy, Lane, RepoRow};
+use crate::model::{Change, CheckStatus, LandPolicy, Lane, RepoRow};
 use crate::queue::TestResult;
 use crate::{Caller, Code, Error, Result, cs_id};
 use code_store::{ChangesetId, Edit, NewChangeset, Signature};
@@ -47,10 +47,24 @@ impl Code {
         while hi - lo > 1 {
             let mid = (lo + hi) / 2;
             let result: TestResult = self.test_at(r, &settings, &chain[mid - 1], Some(failing), None, crate::queue::Under::main()).await?;
-            if result.failed().is_disjoint(failing) {
-                lo = mid;
-            } else {
+            // A step that didn't finish, or that roll couldn't run, names no culprit: blaming
+            // from it could revert an innocent change.
+            if result.incomplete {
+                info!(repo = %r.full_name(), changeset = %cs_id(&chain[mid - 1]), "a bisecting step didn't complete: no culprit named");
+                return Ok(None);
+            }
+            // A step fails only for a check that ran and failed there; any other non-pass (a
+            // check its roll.toml doesn't declare, a plan that failed) can't decide it.
+            let ran_failed = result.checks.iter().any(|k| failing.contains(&k.name) && k.status == CheckStatus::Failure && k.ran());
+            let undecided = !ran_failed && !result.failed().is_disjoint(failing);
+            if undecided {
+                info!(repo = %r.full_name(), changeset = %cs_id(&chain[mid - 1]), "a bisecting step couldn't tell: no culprit named");
+                return Ok(None);
+            }
+            if ran_failed {
                 hi = mid;
+            } else {
+                lo = mid;
             }
         }
         Ok(Some(chain[hi - 1]))

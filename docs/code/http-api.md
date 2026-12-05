@@ -176,7 +176,8 @@ Check   = {name, status: "queued" | "running" | "success" | "failure" | "cancell
            decision?: {kind: "run" | "skipped" | "blocked" | "reused" | "tested_tree" | "deferred" | "removed", reason: string,
                        from?: string /* reused, tested_tree: the changeset whose pass stands (cs_…) */,
                        stage?: "change" | "queue" | "main" /* deferred: who runs it instead; reused: where the pass came from */,
-                       retried?: true /* failed, flaky by its history, ran once more */}
+                       retried?: true /* failed, flaky by its history, ran once more */,
+                       errored?: true /* roll couldn't run it (its runner, not the check): never a pass, never an excuse */}
              /* roll CI's, on runner checks only (docs/code/ci-decisions.md); a reported check has none */,
            diagnosis?: {what, cause, look_at: [{path, why}] /* 5 at most */, model}
              /* a model's read of a failed runner check on a trusted change, with the owner's reviewer on: advice only */}
@@ -227,7 +228,7 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
            notices?: Blocker[] /* what it should know but needn't block on: secret_missing (it reads an environment variable a roll secrets environment doesn't set), secret_unstored (a credential roll secrets doesn't hold, unless roll.toml makes it a blocker); absent when none */,
            review: ReviewSummary /* see Reviews */,
            created_at, updated_at}
-Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "needs_approval" | "needs_codeowner" | "changes_requested"
+Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "settings" /* queue repos: the default branch's roll.toml can't be used, the queue holds */ | "needs_approval" | "needs_codeowner" | "changes_requested"
                    | "unresolved_threads" | "review_pending" | "review_required"
                    | "visual" /* its preview's pages differ from main's and nobody accepted them (visual_review = "required") */
                    | "secret_leak" /* it adds a roll secrets value; names keys, never values (docs/secrets.md) */
@@ -305,7 +306,7 @@ POST /v1/code/repos/{owner}/{repo}/ci/suggest → {suggestions: [{check, paths, 
                                                           `files`; nothing applied. 422: the reviewer is off, no roll.toml, no model, past the cap
 
 Queue = {repo /* full name */, policy: "post_merge" | "queue",
-         state: "idle" | "paused" | "testing" | "bisecting" | "landing", paused: bool,
+         state: "idle" | "paused" | "held" /* the default branch's roll.toml can't be used (settings.error) */ | "testing" | "bisecting" | "landing", paused: bool,
          batch: null | {id /* qb_… */, changes: string[] /* change ids, landing order */, tip: string | null,
                         started_at, state: "testing" | "bisecting" | "landing",
                         testing_prefix: number | null /* how many of `changes` (from the first) the test running
