@@ -467,7 +467,9 @@ function Row({ mark, title, sub, locked, disabled, done, onClick }: { mark: Reac
  * one the dashboard shows first), a new organisation, or, with no owner yet, the name they claim
  * on roll. A name that's typed is only made by `ensure`, when the repository is.
  */
-export function useRepoOwner() {
+/** `inProject`: the project's owner (`usr_…`, `org_…`): an org's project makes its repos under
+ * the org when the person manages it. */
+export function useRepoOwner(inProject?: string) {
   const [owners, setOwners] = useState<Owner[] | null>(null);
   const [owner, setOwner] = useState("");
   // A new organisation instead of one of `owners`.
@@ -483,7 +485,8 @@ export function useRepoOwner() {
       const list = isAdmin(info) ? all : all.filter((o) => o.name === shown || managed.has(o.name));
       setOwners(list);
       const scoped = scopedOrg(orgsState());
-      const want = scoped && managed.has(scoped.name) ? scoped.name : shown;
+      const projects = orgs.find((o) => o.id === inProject && managed.has(o.name));
+      const want = projects?.name ?? (scoped && managed.has(scoped.name) ? scoped.name : shown);
       setOwner((list.find((o) => o.name === want) ?? list.find((o) => o.kind === "user") ?? list[0])?.name ?? "");
     });
     return () => {

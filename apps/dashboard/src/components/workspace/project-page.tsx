@@ -33,6 +33,7 @@ import { MissingProject } from "./missing-project";
 import { DeployChanges, stagedChanges } from "./deploy-changes";
 import { PreviewsOverlay } from "./previews-overlay";
 import { rememberEnvs } from "@/lib/known-envs";
+import { orgsState, setScope, useOrgs, type Scope } from "@/lib/org-scope";
 
 // Opened from a click, never on the first paint: each brings a product's admin (roll MCP's upstream
 // review and the access client, apps' project panels and domains), loaded when asked for.
@@ -106,6 +107,16 @@ function useSecretsSummary(project: string) {
  * `/app/projects/$id`: the project's resources on a canvas, or (`children`, the route's
  * outlet) another of its views under the same header.
  */
+/** An org's project is that org's context (Vercel's team in the URL): the sidebar follows it there,
+ * and back to you on one of yours. */
+function useProjectScope(owner: string | undefined) {
+  const orgs = useOrgs();
+  const want: Scope | null = !owner ? null : owner.startsWith("org_") ? (orgs.orgs.some((o) => o.id === owner) ? (owner as Scope) : null) : "personal";
+  useEffect(() => {
+    if (want && want !== orgsState().scope) setScope(want);
+  }, [want]);
+}
+
 export function ProjectPage({ id, tab = "canvas", children }: { id: string; tab?: ProjectTab; children?: ReactNode }) {
   const ws = useWorkspace();
   const project = ws.projects.find((p) => p.id === id);
@@ -120,6 +131,7 @@ export function ProjectPage({ id, tab = "canvas", children }: { id: string; tab?
 
 function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: WorkspaceProject; tab: ProjectTab; children?: ReactNode }) {
   const navigate = useNavigate();
+  useProjectScope(project.owner);
   const [selected, setSelected] = useState<string | null>(null);
   /** The Add list, open: over the dock's button, or (`screen`) where the canvas was right-clicked, for a card `at` that spot. */
   const [adding, setAdding] = useState<{ at?: Spot; screen?: Spot } | null>(null);

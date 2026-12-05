@@ -35,7 +35,7 @@ export function NewRepoSheet({
 }) {
   const [pick, setPick] = useState<Exclude<RepoPick, { type: "existing" }> | null>(null);
   // One owner for the sheet: whose GitHub the list reads, and who a new repository is made under.
-  const at = useRepoOwner();
+  const at = useRepoOwner(project.owner);
   const [adding, setAdding] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
