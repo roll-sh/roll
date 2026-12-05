@@ -2082,13 +2082,17 @@ async fn audit_rows_reach_an_otlp_collector_with_its_sealed_header() {
     assert!(d.access.store.sweep_audit_chain_at(old + 10, days90, days90).unwrap());
 
     // Taken only in part: never again (OTLP's rule), past it, and said so. On the chain a batch is
-    // every committed row in `seq` order (the daemon's own rows too), with no wait to settle.
+    // every committed row in `seq` order (the daemon's own rows too), with no wait to settle. The
+    // rows this test's calls queued are written first: one the writer commits after the sweep is a
+    // new row, rightly sent next time, which "nothing twice" below would take for the batch again.
+    assert!(d.access.store.flush_audit(std::time::Duration::from_secs(5)));
     assert_eq!(d.access.sweep_sinks().await.unwrap(), (1, 0));
     let batch: Value = serde_json::from_slice(&got.lock().unwrap()[0].1).unwrap();
     let n = batch["resourceLogs"][0]["scopeLogs"][0]["logRecords"].as_array().unwrap().len();
     let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/audit/sinks", None).await;
     assert_eq!((list[0]["status"].as_str(), list[0]["error"].as_str()), (Some("partial"), Some(format!("127.0.0.1 rejected 2 of {n} log records: over quota").as_str())), "{list}");
-    assert_eq!(d.access.sweep_sinks().await.unwrap(), (0, 0), "nothing twice");
+    let again = d.access.sweep_sinks().await.unwrap();
+    assert_eq!(again, (0, 0), "nothing twice; sent after the first: {:?}", got.lock().unwrap().iter().skip(1).map(|(_, b)| String::from_utf8_lossy(b).into_owned()).collect::<Vec<_>>());
     let (_, feed) = d.call(OPERATOR, Method::GET, "/v1/access/alerts?after=0", None).await;
     assert!(feed["events"].as_array().unwrap().iter().any(|e| e["kind"] == "sink_partial" && e["sink"] == id.as_str()), "{feed}");
     let sent = got.lock().unwrap().clone();
