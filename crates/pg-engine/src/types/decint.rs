@@ -268,15 +268,14 @@ fn digits_u32(x: u32) -> usize {
 }
 
 /// `v`'s two's complement bytes, least significant first, as `DecInt::to_signed_bytes_le`
-/// gives them: the first `n` of the array (no allocation).
+/// gives them: the first `n` of the array (no allocation). `n` is the fewest bytes whose sign
+/// extension is `v`: its bits but the sign's copies, and one sign bit, in whole bytes (from the
+/// leading zeros of `v`, or of `!v` for a negative one). (A byte at a time from the top, up to
+/// 15 steps for a small value, was 1.3% of TPC-H q02: its numerics written to a hash join's
+/// batch files.)
 pub fn i128_signed_le(v: i128) -> ([u8; 16], usize) {
-    let b = v.to_le_bytes();
-    let mut n = 16;
-    let fill = if v < 0 { 0xFF } else { 0 };
-    while n > 1 && b[n - 1] == fill && (b[n - 2] & 0x80 == fill & 0x80) {
-        n -= 1;
-    }
-    (b, n)
+    let mag = (if v < 0 { !v } else { v }) as u128;
+    (v.to_le_bytes(), (136 - mag.leading_zeros() as usize) / 8)
 }
 
 impl DecInt {
@@ -934,6 +933,31 @@ impl num_traits::ToPrimitive for DecInt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `i128_signed_le` gives the bytes and length the byte-at-a-time strip gives (the fewest
+    /// whose sign extension is the value), for every i16, each power of two and its neighbours
+    /// of both signs, and the extremes.
+    #[test]
+    fn i128_signed_le_is_the_fewest_bytes() {
+        let strip = |v: i128| {
+            let b = v.to_le_bytes();
+            let mut n = 16;
+            let fill = if v < 0 { 0xFF } else { 0 };
+            while n > 1 && b[n - 1] == fill && (b[n - 2] & 0x80 == fill & 0x80) {
+                n -= 1;
+            }
+            (b, n)
+        };
+        let mut vals: Vec<i128> = (i16::MIN as i128..=i16::MAX as i128).collect();
+        for k in 0..127 {
+            let p = 1i128 << k;
+            vals.extend([p - 1, p, p + 1, -p - 1, -p, -p + 1]);
+        }
+        vals.extend([i128::MIN, i128::MIN + 1, i128::MAX, i128::MAX - 1]);
+        for v in vals {
+            assert_eq!(i128_signed_le(v), strip(v), "{v}");
+        }
+    }
     use num_bigint::BigInt;
 
     /// A deterministic stream of digit strings of assorted lengths.
