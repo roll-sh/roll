@@ -3478,6 +3478,11 @@ sweeper:
   digests it signed before vouch for nothing again. Each is covered by the next digest under the
   digest key (signed within the hour of the upgrade), so `audit verify` stays `ok`; it lists the
   pulled kid in `pulled`, `countersigned` by that digest.
+- **A retired key.** A key the schedule retired is out of the JWKS and never signs again, but
+  stays on the digest keys' `legacy` list. If it may have leaked, the same call pulls it
+  (`--now --retire KID`): no new key is needed, so none is made (`kid` and `signs_from` are null).
+  It's marked `pulled_at` and leaves the `legacy` list in one write, with the same audit row and
+  `issuer_pulled` finding. A key pulled already is a 409.
 - **Audited.** Each operator's rotation, either kind, is an `issuer.rotate` row (actor
   `operator`, or an admin account's person with `as_operator`) in every project's audit log: the
   key signs for all of them.
@@ -5021,6 +5026,14 @@ webhook design do.
   scan (`roll secrets scan`, a pre-commit or pre-receive hook, roll MCP's guard) is text that hasn't left yet, so
   it reports values and never rotates. GitHub's secret scanning reports only roll's own token
   formats, which roll-access revokes.
+- **roll's own tokens in it.** Text that has left also goes to roll-access, which revokes each live
+  roll secret in it (`rlt_`, `rlo_`, and every other product's prefix it knows: `rlk_`, `rpb_`,
+  `rlq_`…), audits it and mails its person, as for a landing or GitHub's secret scanning
+  (`Workloads::revoke_leaked`, then `Access::revoke_leaked`; outside any write). That's `POST
+  …/leaks` with `leaked: true` ("text … reported published"), a push let through with break glass,
+  and every push roll code's GitHub App reads ("GitHub repository …", private repositories too,
+  whatever the scan's budget says). Whether anything was revoked is never in the answer. A decoy is
+  never revoked this way ("Decoys").
 - **Live links.** A live link stores no value, so what's matched is its value's fingerprint as a
   digest last read it from the product (`live_fingerprints`: written when a digest's read finds it
   changed, at most every 10 seconds per link and node, and taken only at the resource's current
@@ -7689,6 +7702,15 @@ would have (`LEGACY_DEPLOY_TOKEN`, `ROLL_ADMIN_TOKEN`). For example:
 
 One decoy per place tells you which place leaked.
 
+A leak scan that finds an `rlt` decoy leaves it armed: being found is what it's for, and it allows
+nothing. That's roll code's landings, GitHub's secret scanning, a report (`leaked: true`), break
+glass and pushes to GitHub (roll-access's `revoke_leaked` skips a decoy and writes an audit row,
+`decision: decoy`, saying where it was seen). roll secrets still answers its value as any key's
+there (a token can't tell a decoy by what a scan says), so a roll code change that adds it is
+blocked by `secret_leak` like any stored value, and health's `leaked` leaves a live decoy out for
+whoever sees decoys (nobody should rotate one). Plant it in a roll code repo only with an admin's
+`bypass`; anywhere roll doesn't scan, it needs nothing.
+
 **When it's used.** roll secrets counts every use and raises `decoy_used` at most once an hour per
 decoy:
 - an audit row (`secrets.alert.decoy_used`, by `roll:decoys`, with the source address), which the
@@ -7715,7 +7737,10 @@ from 203.0.113.7 on ep-abc123, 2m ago").
 its project too) ends the decoy. The write marks it ended in its own transaction, and its token is
 revoked (or its role dropped from the database and from the proxy's table) right after, outside the
 transaction (roll-access and roll Postgres are other stores). The sweeper retries what fails. A copy promoted or rolled back into another key holds a token that stops working
-once the decoy ends.
+once the decoy ends. An `rlt` decoy whose token was revoked in roll access (its tokens page) ends
+too, at the sweeper's next pass (`Workloads::decoys_revoked`): its badge goes, and a
+`secrets.alert.decoy_ended` row (only for those who see decoys) says why, so nobody counts on a
+trap that's gone.
 
 ### Workload identities (OIDC)
 
@@ -7771,8 +7796,23 @@ minutes.
   never matches. A pointer has at most 8 segments,
   none empty, and can't start at `iss`, `aud`, `sub`, `exp`, `nbf` or `iat`. Claims only narrow
   the subject: a shared issuer's subject still names one tenant, whatever the claims say. The rules
-  are `roll_oidc::check_identity` and `Jwt::unmatched`, which roll-access's trusted machine clients
-  use too.
+  are `roll_oidc::check_identity` when an identity is made and `roll_oidc::admits` at each login,
+  which roll-access's trusted machine clients and roll apps' and roll previews' OIDC rules use too.
+- **Runs from a pull request, in the base repository.** GitHub's `pull_request_target` and
+  `workflow_run` run the base repository's workflow, with its permissions and the base branch's
+  `sub` (`repo:acme/site:ref:refs/heads/main`), on something anyone can start: a fork's pull
+  request, or that pull request's workflow finishing. A workflow there that checks out the pull
+  request's code (a "pwn request") hands that code a token roll would otherwise take for `main`.
+  So an identity takes a GitHub token from either event only when its `claims` name `event_name`:
+  `{"event_name": "pull_request_target"}` for that event, `"*"` for every event. Otherwise the login
+  is a 403 naming the event and `event_name`. Every gate that takes workload tokens applies the same
+  rule (`roll_oidc::admits`): roll-access's trusted machine clients, roll apps' and roll previews'
+  OIDC rules.
+- **Which run logged in.** The `identity.login` audit row keeps the token's `sub` and a few claims
+  that say which run it was, each at most 128 characters: GitHub's `event_name`, `run_id`, `sha`,
+  `workflow_ref` and `actor`, GitLab's `pipeline_id` and `user_login`, a Kubernetes pod's name and
+  uid (`roll_oidc::run_claims`; never other claims, never the token). roll-access's machine-client
+  sign-ins keep the same under `run`.
 - **Pinned keys, for an issuer roll can't reach.** A cluster signs its service accounts' tokens as
   `https://kubernetes.default.svc.cluster.local` (k3s, kind, kubeadm, a private EKS endpoint), an
   issuer roll can't and shouldn't fetch. An identity can carry the issuer's public keys instead
@@ -8749,7 +8789,7 @@ isn't in the workspace is 404.
 | `GET /v1/secrets/policy` | | `Guardrails` (the operator's, or an admin account's): `{production_approvals: number \| null, leaks_rotate: "managed" \| null, sync_kinds: string[] \| null, no_stored_cloud_keys: boolean, max_token_days: number \| null, no_breakglass: boolean, updated_at: number \| null, updated_by: string \| null}` ("Guardrails") |
 | `GET /v1/secrets/policy/report` | | `{policy: Guardrails, projects: [{project, project_name, findings: Finding[]}], grants: [{id, name, kind: "token" \| "oauth", user: string \| null, created_at, expires_at: number \| null}]}` (the operator's, or an admin account's): each project below a floor (its `off_policy` findings), and grants with a secrets rule that outlive `max_token_days` ("Guardrails") |
 | `PUT /v1/secrets/policy` | `{production_approvals?, leaks_rotate?, sync_kinds?, no_stored_cloud_keys?, max_token_days?, no_breakglass?}` | `Guardrails` (the operator's, or an admin account's): replaces the policy, a field left out having no floor; 400 for an unknown sync kind or a number out of range; audited in every project as `policy.set`. A write below a floor anywhere else answers 403 naming it |
-| `POST /v1/secrets/issuer/rotate` | `{now?, retire?}` | `{kid, signs_from, pulled}` (the operator's): the next issuer key, published now, signing two days later; the one already waiting, if any. `{now: true, retire: kid}` (both or neither): a new key signs now and `kid` leaves the JWKS at once (`pulled`), and the digest keys' `legacy` list; 404 for a kid not in it |
+| `POST /v1/secrets/issuer/rotate` | `{now?, retire?}` | `{kid, signs_from, pulled}` (the operator's): the next issuer key, published now, signing two days later; the one already waiting, if any. `{now: true, retire: kid}` (both or neither): a new key signs now and `kid` leaves the JWKS at once (`pulled`), and the digest keys' `legacy` list. A `kid` the schedule retired already is only pulled (`kid` and `signs_from` null): off the `legacy` list. 404 for a kid that isn't roll's, 409 for one pulled already |
 | `GET /v1/secrets/audit/jwks` | | `{keys, legacy, pulled}` (public): the audit log's digest keys (Ed25519 JWKs, retired ones too, never pulled ones), the issuer keys whose legacy digests count (RSA JWKs), and `[{kid, pulled_at}]` for keys pulled in an emergency, either kind. What `audit verify --file` takes |
 | `POST /v1/secrets/audit/key/rotate` | `{now?, retire?}` | `{kid, pulled, signed}` (the operator's): a new digest key signs now and the previous one retires. `{now: true, retire: kid}` (both or neither): `kid` is pulled too, and every project's chain is signed under the new key before the answer (`signed`, how many); 404 for a kid not roll's or pulled already |
 | `GET /cas` | | `Ca[]` (`read` on the project; certificates, never keys) |

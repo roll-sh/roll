@@ -272,13 +272,20 @@ pub async fn federated(a: Arc<Access>, f: &HashMap<String, String>, ip: Option<s
                     why = e;
                     continue;
                 }
-                if !roll_oidc::wildcard(&i.subject, jwt.str("sub").unwrap_or_default()) {
-                    why = "the token's subject isn't the one this client trusts".into();
-                    continue;
-                }
-                if let Some(k) = jwt.unmatched(&i.claims) {
-                    why = format!("the token's {k} isn't the one this client trusts");
-                    continue;
+                match roll_oidc::admits(&i.issuer, &i.subject, &i.claims, &jwt) {
+                    Ok(()) => {}
+                    Err(roll_oidc::Unadmitted::Subject) => {
+                        why = "the token's subject isn't the one this client trusts".into();
+                        continue;
+                    }
+                    Err(roll_oidc::Unadmitted::Claim(k)) => {
+                        why = format!("the token's {k} isn't the one this client trusts");
+                        continue;
+                    }
+                    Err(roll_oidc::Unadmitted::Event(e)) => {
+                        why = format!("the token is a {e} run's (the base repository's workflow, started from a pull request): this client takes one only with a claim rule on event_name");
+                        continue;
+                    }
                 }
                 trusted = Some(i);
                 break;
@@ -299,7 +306,9 @@ pub async fn federated(a: Arc<Access>, f: &HashMap<String, String>, ip: Option<s
         let made = a.store.issue_client_access(&client.grant_id, &client_id, client.generation, read_only)?;
         // Which CI run it was: the token's subject (`repo:acme/web:…`), never the token.
         let sub = jwt.str("sub").unwrap_or_default();
-        audit_sign_in(&a, &made.0, &client_id, json!({ "by": client_id, "credential": "oidc", "issuer": i.issuer, "subject": sub, "read_only": read_only, "named": named.is_some() }), ip);
+        // Which run, from listed claims only (`roll_oidc::run_claims`).
+        let run: serde_json::Map<String, serde_json::Value> = roll_oidc::run_claims(&jwt).into_iter().map(|(k, v)| (k.to_string(), v.into())).collect();
+        audit_sign_in(&a, &made.0, &client_id, json!({ "by": client_id, "credential": "oidc", "issuer": i.issuer, "subject": sub, "run": run, "read_only": read_only, "named": named.is_some() }), ip);
         Ok(made)
     })
     .await
