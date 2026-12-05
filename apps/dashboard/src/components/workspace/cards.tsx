@@ -4,6 +4,7 @@ import type { Environment } from "@/lib/secrets-api";
 import { KIND_BLURB, KIND_LABEL, metered, usd, type ResourceState, type ResourceView } from "@/lib/workspace-resources";
 import type { Staged } from "@/lib/workspace-store";
 import { KindTile } from "./kind";
+import { copyPlain } from "@/lib/clipboard";
 
 const DOT: Record<ResourceState, string> = {
   online: "bg-ok",
@@ -64,10 +65,10 @@ function CopyConnect({ view }: { view: ResourceView }) {
     <button
       type="button"
       onClick={() =>
-        navigator.clipboard.writeText(view.copy ?? view.connect!).then(() => {
+        copyPlain(view.copy ?? view.connect!).then(() => {
           setDone(true);
           setTimeout(() => setDone(false), 1200);
-        })
+        }, () => {})
       }
       aria-label={`Copy how to connect to ${view.name}`}
       title={view.connect}

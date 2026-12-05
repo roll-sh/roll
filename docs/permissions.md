@@ -312,8 +312,15 @@ endpoint for an hour's access token, rather than holding a long-lived token in a
 - **In the audit log** (source `access`, on the client's grant): `create_client`, `rotate_client`,
   `revoke_client` with who did it, and a `sign_in` row for every token a client gets. That row
   holds the client, the kind of credential (`secret`, `key`, or `oidc` with the CI token's issuer
-  and subject, such as `repo:acme/web:ref:refs/heads/main`), whether it was read-only, and the
-  address it came from. It never holds a secret or a token.
+  and subject, such as `repo:acme/web:ref:refs/heads/main`, and `run`, the few claims that say
+  which run it was: `roll_oidc::run_claims`, as roll secrets' logins keep), whether it was
+  read-only, and the address it came from. It never holds a secret or a token.
+- **Runs from a pull request, in the base repository:** a GitHub token from a
+  `pull_request_target` or `workflow_run` run (the base repo's workflow, with the base branch's
+  `sub`, started by anyone's pull request) signs in only when the trusted identity's claims name
+  `event_name` (`--claim event_name=pull_request_target`, or `=*`). Otherwise it's refused, saying
+  so. The rule is `roll_oidc::admits`, the one roll secrets' identities, roll apps and roll
+  previews use (docs/secrets.md, "Runs from a pull request, in the base repository").
 - **In the checkup:** a client that signs in with a secret is `secret_client`, with the fix to
   rotate to a key or to CI's own identity, as GitHub nudges secrets toward OIDC. One whose CI
   identity the shared-issuer rule refuses now (an issuer that became shared, CircleCI's or
@@ -3044,14 +3051,18 @@ look (an old repo, a wiki page, a backup's config):
 - It never allows anything, whatever its rules say, and never waits for an admin's approval.
 - Any use answers exactly as a revoked or made-up token does (401 `invalid_token`), so whoever
   holds it learns nothing, and the gate checks it before anything else (the idle-token rule would
-  otherwise retire a token nobody uses).
+  otherwise retire a token nobody uses). The refusal goes out first: what follows is recorded on
+  a blocking thread after it (`spawn_blocking`, the gate's and the token exchange's), so its
+  timing is an unknown token's, never a decoy's.
 - Each use is written on the token (`last_used_at`, `last_used_ip`), to the audit log
   (`source: "decoy"`, the route and the client), mailed to its owner and every admin (once an
   hour per decoy and person), and kept on the operator's alert feed (`GET /v1/access/alerts`, MCP
   Events' `access.alert`, `decoy_used`, once an hour per decoy across nodes). A decoy can't be
   turned into a working token.
-- It's checksummed like any `rlt_`, so scanners report a leaked decoy too (roll revokes it, which
-  ends the trap: plant another).
+- It's checksummed like any `rlt_`, so scanners report a leaked decoy too. `Access::revoke_leaked`
+  leaves it armed: it allows nothing, and being found is what it's for. Where it was seen goes in
+  the audit log (`source: "leak"`, `decision: "decoy"`); its use, wherever it was found, still
+  alerts as above. Revoking it by hand ends the trap (roll secrets' decoy key ends too).
 - roll secrets plants them as decoy keys (docs/secrets.md, "Decoys"). rolld mints each with
   `Access::mint_decoy`, owned by whoever planted it, and revokes it with `Access::revoke_decoy`
   when its key changes or goes. A product hears each use through `Access::on_decoy`, after the
@@ -3085,6 +3096,12 @@ it's found, as GitHub does for its own tokens:
   a minute and one fetch at a time, and a failed fetch leaves the keys there were). roll revokes the live tokens and answers each with its
   `token_hash` and `true_positive` or `false_positive`. An unsigned or wrongly signed report
   changes nothing.
+- **From roll secrets.** Text roll secrets sees leave goes to `Access::revoke_leaked` too (rolld's
+  `Workloads::revoke_leaked`, docs/secrets.md "When a value leaks"): a report of published text
+  (`POST /v1/secrets/projects/{id}/leaks` with `leaked: true`), a push let through a pre-receive
+  hook with break glass, and every push roll code's GitHub App reads, private repositories too.
+  A plain scan or a refused push is text that hasn't left, and revokes nothing.
+- A decoy is never revoked as a leak ("Decoy tokens").
 - A revoked token answers 401 on its next request. The grant keeps `revoked_why` ("found in
   acme/site .env at 1a2b…", shown in the dashboard), and the audit log gets a row (`source:
   "leak"`, `decision: "revoke"`).

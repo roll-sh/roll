@@ -16,6 +16,7 @@ import { MentionText, MentionTextarea } from "./preview-mentions";
 import { NoteReplay } from "./preview-replay";
 import { errorText, host, money, previewOf, since, STATE_LABEL, StateDot } from "./previews-common";
 import { Connecting } from "../ui";
+import { copyPlain } from "@/lib/clipboard";
 
 /** Refuse a visual change (Chromatic's Deny): asks why in one line first, then refuses every page. */
 function RefuseButton({ disabled, busy, onRefuse }: { disabled: boolean; busy: boolean; onRefuse: (why: string) => void }) {
@@ -887,7 +888,7 @@ function Shares({ id }: { id: string }) {
           <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={made}>
             {made}
           </span>
-          <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => void navigator.clipboard?.writeText(made)}>
+          <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => void copyPlain(made).catch(() => {})}>
             Copy
           </button>
         </div>
@@ -969,7 +970,7 @@ function Webhooks({ id }: { id: string }) {
           <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={made}>
             {made}
           </span>
-          <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => void navigator.clipboard?.writeText(made)}>
+          <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => void copyPlain(made).catch(() => {})}>
             Copy
           </button>
         </div>
@@ -1886,7 +1887,7 @@ function CopyConnection({ previewId, kind, parent, name }: { previewId: string; 
           const { branches } = await previewsApi.connections(previewId);
           const url = Object.values(branches.find((b) => b.kind === kind && b.parent === parent)?.vars ?? {})[0];
           if (!url) return setState("none");
-          await navigator.clipboard.writeText(url);
+          await copyPlain(url);
           setState("copied");
           setTimeout(() => setState("idle"), 1500);
         } catch {

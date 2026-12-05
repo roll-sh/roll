@@ -339,6 +339,11 @@ impl Secrets {
         let (alerts, dismissed) = self.db.read(|c| Ok::<_, crate::Error>((crate::leak_alerts::open(c, project)?, crate::dismissals::of(c, project)?)))?;
         for a in alerts {
             let Some(e) = slug.get(a.env_id.as_str()) else { continue };
+            // A live decoy found somewhere is doing its job: nobody should rotate it (its
+            // `secret.leaked` row stays, so a token's view is a normal key's).
+            if decoys.contains(&(a.env_id.clone(), a.path.clone(), a.key.clone())) {
+                continue;
+            }
             if !caller.allows(Action::Read, &Scope::at(project, &e.slug, &a.path)) {
                 continue;
             }

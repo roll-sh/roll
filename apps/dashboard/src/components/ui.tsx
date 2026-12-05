@@ -5,6 +5,7 @@ import { ROLL_API } from "@/lib/roll-api";
 import { ago as since } from "@/lib/time";
 import { SkeletonLines, SkeletonList, SkeletonPage } from "./loading";
 import { useMarkBusy } from "./mark-state";
+import { copyPlain } from "@/lib/clipboard";
 
 /** Shared building blocks of the dashboard pages (Postgres, Redis). */
 
@@ -24,11 +25,12 @@ export function ago(ts: number) {
 
 export function useCopy() {
   const [copied, setCopied] = useState<string | null>(null);
-  const copy = (key: string, text: string) => {
-    navigator.clipboard?.writeText(text);
-    setCopied(key);
-    setTimeout(() => setCopied((c) => (c === key ? null : c)), 1200);
-  };
+  // "Copied" only once it was: a roll served over plain http copies through a selection instead.
+  const copy = (key: string, text: string) =>
+    void copyPlain(text).then(() => {
+      setCopied(key);
+      setTimeout(() => setCopied((c) => (c === key ? null : c)), 1200);
+    }, () => {});
   return { copied, copy };
 }
 
@@ -375,6 +377,7 @@ export function Confirm({
   word,
   action,
   busy,
+  disabled = false,
   onConfirm,
   onCancel,
   children,
@@ -382,6 +385,8 @@ export function Confirm({
   word: string;
   action: string;
   busy: boolean;
+  /** Holds the action back even once the word is typed (what it acts on isn't valid yet). */
+  disabled?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
   children: ReactNode;
@@ -392,7 +397,7 @@ export function Confirm({
       className="rise space-y-3 rounded-lg border border-danger/40 bg-danger/5 p-4"
       onSubmit={(e) => {
         e.preventDefault();
-        if (typed === word) onConfirm();
+        if (typed === word && !disabled) onConfirm();
       }}
     >
       <div className="text-[13px] text-muted">{children}</div>
@@ -409,7 +414,7 @@ export function Confirm({
         />
       </label>
       <div className="flex gap-2">
-        <button type="submit" disabled={busy || typed !== word} className={danger}>
+        <button type="submit" disabled={busy || disabled || typed !== word} className={danger}>
           {busy ? <span className="shimmer">Working…</span> : action}
         </button>
         <button type="button" onClick={onCancel} className={btn}>

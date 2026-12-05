@@ -4,6 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { prettyBody, prettyJson, type MsgState, type RunStatus } from "@/lib/tasks-api";
 import { SkeletonLines } from "../loading";
 import { useMarkActions, useMarkBusy } from "../mark-state";
+import { copyPlain } from "@/lib/clipboard";
 
 // Same control styles as databases.tsx.
 export const btn =
@@ -122,7 +123,7 @@ export function useNow(ms = 1000) {
 export function useCopy() {
   const [copied, setCopied] = useState<string | null>(null);
   const copy = (key: string, text: string) => {
-    navigator.clipboard?.writeText(text);
+    copyPlain(text).catch(() => {});
     setCopied(key);
     setTimeout(() => setCopied((c) => (c === key ? null : c)), 1200);
   };

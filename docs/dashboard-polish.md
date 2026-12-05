@@ -533,19 +533,14 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The sweep and axe pass, then by hand what other threads changed since 09:00**: search's
-   cluster tabs grouped by job (#1949), secrets' rotators testing a new value and TOTP verify
-   (#1937), SSH keys added with proof of possession (#1933), a preview replay's frames and
-   canvases (#1929). Needs a rolld from main (`build-rolld-paced.sh`: three readings over 70 GB,
-   load under 48, stopped under 55).
-2. **A sheet opened before its code arrives**: the canvas's Add sheets and project settings load
-   on demand (warmed 3 s after the canvas is up), and until then the Inspector slides in empty
-   (`Suspense fallback={null}`). On a slow connection a click shows a blank panel for as long as
-   the chunk takes. Give them the sheet's own header and a skeleton as the fallback.
-3. **⌘K and secrets' environments**: "production" finds nothing. The workspace store doesn't hold
+1. **By hand, what other threads changed since 09:00** (the sweep is done, below): secrets'
+   rotators testing a new value and TOTP verify (#1937), SSH keys added with proof of possession
+   (#1933, a signed-in person on a rolld with its SSH listener), a preview replay's frames and
+   canvases (#1929). Then axe in both schemes.
+2. **⌘K and secrets' environments**: "production" finds nothing. The workspace store doesn't hold
    a project's environments, and ⌘K fetches nothing to search; the secrets canvas panel has them
    once it has loaded, so the store could keep the names it last saw.
-4. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
    the three marks shown are 5 of it, and the file is generated), `hosts.ts` on Home (4.6, for
@@ -667,6 +662,23 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   by keyboard once something matched; it closes now. The other comboboxes in dialogs (secrets'
   and apps' references, the agents' palettes and pickers) each handle Escape themselves. The
   harness's alternating empty answers were that bug, not the search.
+- A canvas sheet opened before its code arrived (on demand since #1951) slid the Inspector in
+  empty for as long as the chunk took. New service, Add a repository and Add an MCP server show
+  their own head (it closes) over skeleton rows until then (`SheetLoading` in inspector.tsx),
+  checked with the sheet's module held back 2.5 s. The MCP server sheet and project settings
+  warm with the Add sheets now; settings had loaded only on its first click.
+- The sweep at 15:15 (after #1946–#1956 and other threads' afternoon), now over a search
+  cluster's 15 tabs too (they open by hash; the sweep had seen only Overview): Performance's two
+  pickers ran 34 px off a phone (they wrap). Search's tabs grouped by job (#1949) read well at both
+  widths. A stream's and a Postgres project's card and ⌘K row opened the product's list, though both
+  pages open one from their address (`?stream=`, `?project=`); they open that one now.
+- Copying over plain http (this server's own preview links, a roll on its LAN address): the
+  Clipboard API exists only in a secure context, and 29 copies called it directly, so they copied
+  nothing and some still said Copied. Every copy goes through `copyPlain` (lib/clipboard.ts:
+  a selection and the copy command where there's no API, connect-agent-body's fallback shared),
+  which rejects when neither worked, so "Copied" shows only for a copy. A codemod moved them
+  (`review-1205/clipboard-codemod.mjs`); `conventions.test.ts` fails a `navigator.clipboard` outside
+  lib/clipboard.ts. Checked by copying the install command from `http://172.17.0.1`.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
