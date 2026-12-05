@@ -605,8 +605,12 @@ impl Workspace {
         self.db.read(|c| Ok(c.query_row("SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?", [group, user], |r| r.get::<_, i64>(0)).optional()?.is_some()))
     }
 
-    /// Whether `user` holds any role on `project`, directly or through a group, now.
+    /// Whether `user` holds any role on `project`, directly, through a group or through an org,
+    /// now (an org's id: whether they're in it).
     pub fn reaches(&self, project: &str, user: &str) -> Result<bool> {
+        if project.starts_with(roles::ORG_PREFIX) {
+            return self.db.read(|c| Ok(crate::orgs::role_in(c, project, user)?.is_some()));
+        }
         self.db.read(|c| Ok(c.query_row(&format!("SELECT 1 WHERE {REACHES}"), [project, user], |r| r.get::<_, i64>(0)).optional()?.is_some()))
     }
 

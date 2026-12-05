@@ -627,8 +627,9 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
 ];
 
 /// What a person's session does for itself, past the member rules (docs/members.md): making a
-/// project, which they then own. Tokens are decided by its row as ever.
-pub const PERSON_OWN: &[(&str, &str)] = &[("POST", "/v1/workspace/projects")];
+/// project or an org (docs/orgs.md), which they then own (a project in an org: the workspace asks
+/// their org role). Tokens are decided by its row as ever.
+pub const PERSON_OWN: &[(&str, &str)] = &[("POST", "/v1/workspace/projects"), ("POST", "/v1/orgs")];
 
 /// Creates on a member product that are a person's own when they name no project
 /// (`X-Roll-Project`): a person's search cluster is theirs, held to their caps by the product, as
@@ -1523,6 +1524,25 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/workspace/projects/{id}/groups/{group}", "workspace", ADMIN, one(&["id"], "project")),
     // The built-in roles and their rules: any grant.
     row("GET", "/v1/workspace/roles", "workspace", R, Tgt::AnyGrant),
+    // Moving a project into an org (docs/orgs.md, "Transfer"): admin on the project; the workspace
+    // also asks admin on the org of the caller's own rules.
+    row("POST", "/v1/workspace/projects/{id}/transfer", "workspace", ADMIN, one(&["id"], "project")),
+    // ── orgs (docs/orgs.md) ── An org is in itself, as a project is (kind `org`: its id, name or
+    // an old name), and a member's role is rules on it: a member reads, an admin manages its
+    // members and settings, an owner deletes it. Making one is a person's own (`PERSON_OWN`);
+    // answering an invite is a person's session's (`/v1/org-invites`, no row).
+    row("GET", "/v1/orgs", "workspace", R, list("id")),
+    row("POST", "/v1/orgs", "workspace", W, Tgt::Product),
+    row("GET", "/v1/orgs/{org}", "workspace", R, one(&["org"], "org")),
+    row("PATCH", "/v1/orgs/{org}", "workspace", ADMIN, one(&["org"], "org")),
+    row("DELETE", "/v1/orgs/{org}", "workspace", D, one(&["org"], "org")),
+    row("GET", "/v1/orgs/{org}/members", "workspace", R, one(&["org"], "org")),
+    row("DELETE", "/v1/orgs/{org}/members/me", "workspace", R, one(&["org"], "org")),
+    row("PATCH", "/v1/orgs/{org}/members/{user}", "workspace", ADMIN, one(&["org"], "org")),
+    row("DELETE", "/v1/orgs/{org}/members/{user}", "workspace", ADMIN, one(&["org"], "org")),
+    row("GET", "/v1/orgs/{org}/invites", "workspace", ADMIN, one(&["org"], "org")),
+    row("POST", "/v1/orgs/{org}/invites", "workspace", ADMIN, one(&["org"], "org")),
+    row("DELETE", "/v1/orgs/{org}/invites/{invite}", "workspace", ADMIN, one(&["org"], "org")),
     // ── Postgres ──
     row("GET", "/v1/health", "postgres", R, Tgt::AnyGrant),
     row("GET", "/v1/projects", "postgres", R, list("id")).reveals(PG_SECRETS),
@@ -2578,6 +2598,9 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/repos/{owner}/{repo}", "code", R, one(REPO, "repo")),
     row("PATCH", "/v1/code/repos/{owner}/{repo}", "code", ADMIN, one(REPO, "repo")),
     row("DELETE", "/v1/code/repos/{owner}/{repo}", "code", D, one(REPO, "repo")),
+    // A repo moves to another owner (docs/orgs.md, "Transfer"): the repo's admin, and roll code
+    // checks the caller manages the new owner too.
+    row("POST", "/v1/code/repos/{owner}/{repo}/transfer", "code", ADMIN, one(REPO, "repo")),
     row("*", "/v1/code/repos/{owner}/{repo}/", "code", M, one(REPO, "repo")),
     // Where a repo's committed secrets are (key, environment, path, line; never the value): it
     // tells a reader which line holds production's key, so it's the repo's managers' (roll code
