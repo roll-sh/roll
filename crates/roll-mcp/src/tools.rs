@@ -789,6 +789,7 @@ const TOPIC: P = req("topic", "Topic name");
 const VHOST: P = req("vhost", "Virtual host name");
 const QUEUE: P = req("queue", "Queue name");
 const WS: P = req("id", "Workspace project id (prj_…)");
+const ORG: P = req("org", "The org's name or id (org_…)");
 const DAYS: P = q("days", Ty::Int, "Days of history (default 30)");
 const SECRET_PROJECT: P = req("project", "Workspace project id (prj_…)");
 const ENV: P = req("env", "Environment name (development, staging, production, …)");
@@ -967,6 +968,11 @@ static TOOLS: &[Tool] = &[
     )
     .destructive(),
     t("workspace_remove_group_role", "Take a group's role away", "Take a group's role on a project away: its members keep only their own roles (and other groups'), at once.", "workspace", "DELETE", "/v1/workspace/projects/{id}/groups/{group}", &[WS, req("group", "The group (grp_…)")]).destructive(),
+    // Orgs (docs/orgs.md): reading them is a tool; making, inviting, changing roles and moving
+    // things are a person's calls in the dashboard or `roll org`.
+    t("workspace_list_orgs", "List orgs", "The orgs the caller is in: name, display name, their role (member, admin, owner), the base repo permission and base project role members get, and the member count.", "workspace", "GET", "/v1/orgs", &[]),
+    t("workspace_get_org", "Get an org", "One org by name or id (org_…): its settings and the caller's role in it.", "workspace", "GET", "/v1/orgs/{org}", &[ORG]),
+    t("workspace_list_org_members", "List an org's members", "Who is in an org: handle, role (member, admin, owner), who added them and when.", "workspace", "GET", "/v1/orgs/{org}/members", &[ORG]),
     // ── Postgres ──
     t("postgres_list_projects", "List Postgres projects", "Postgres projects with their branches and endpoints.", "postgres", "GET", "/v1/projects", &[]),
     t("postgres_get_project", "Get a Postgres project", "A Postgres project with its branches and endpoints (connection strings need reveal).", "postgres", "GET", "/v1/projects/{project}", &[PROJECT]),

@@ -3239,6 +3239,9 @@ previews are listed once those products are on.
 | `workspace_list_groups` | The groups with a role on a project: each one's role, a developer role's environments and its member count. | `GET /v1/workspace/projects/{id}/groups` |
 | `workspace_set_group_role` | Give a group a role on a project (never owner, never more than the caller's own, only a group they may assign); its members get it added to their own. | `PUT /v1/workspace/projects/{id}/groups/{group}` |
 | `workspace_remove_group_role` | Take a group's role on a project away. | `DELETE /v1/workspace/projects/{id}/groups/{group}` |
+| `workspace_list_orgs` | The orgs the caller is in: their role, the base repo permission and project role, the member count (docs/orgs.md). | `GET /v1/orgs` |
+| `workspace_get_org` | One org by name or id: its settings and the caller's role in it. | `GET /v1/orgs/{org}` |
+| `workspace_list_org_members` | Who is in an org: handle, role (member, admin, owner), who added them and when. | `GET /v1/orgs/{org}/members` |
 | `postgres_list_projects` | Postgres projects with their branches and endpoints. | `GET /v1/projects` |
 | `postgres_get_project` | A Postgres project with its branches and endpoints (connection strings need reveal). | `GET /v1/projects/{project}` |
 | `postgres_quote` | What a Postgres project would cost a month before making it: its compute range and suspend timeout, and its storage, at this roll's prices (compute only while it runs; an idle project pays its storage). | `POST /v1/projects/quote` |
