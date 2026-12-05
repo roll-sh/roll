@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +27,11 @@ type fakeKube struct {
 	restarted []string
 	// Workloads by path, with their annotations (roll.sh/restart-on).
 	workloads map[string]map[string]string
+	// Service accounts by ns/name, with their annotations (roll.sh/rollsecrets); the ones a token
+	// was requested for; the events recorded ("ns/RollSecret reason: message").
+	accounts      map[string]map[string]string
+	tokenRequests []string
+	events        []string
 }
 
 func (f *fakeKube) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -78,7 +84,24 @@ func (f *fakeKube) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&b)
 		parts := strings.Split(strings.TrimPrefix(p, "/api/v1/namespaces/"), "/") // {ns}/serviceaccounts/{sa}/token
+		f.tokenRequests = append(f.tokenRequests, parts[0]+"/"+parts[2])
 		write(200, map[string]any{"status": map[string]string{"token": "sa:" + parts[0] + ":" + parts[2] + ":" + strings.Join(b.Spec.Audiences, ",")}})
+	case strings.Contains(p, "/serviceaccounts/") && r.Method == http.MethodGet:
+		parts := strings.Split(strings.TrimPrefix(p, "/api/v1/namespaces/"), "/") // {ns}/serviceaccounts/{sa}
+		ann, ok := f.accounts[parts[0]+"/"+parts[2]]
+		if !ok {
+			write(404, map[string]string{"message": "not found"})
+			return
+		}
+		write(200, map[string]any{"metadata": map[string]any{"name": parts[2], "annotations": ann}})
+	case strings.HasSuffix(p, "/events") && r.Method == http.MethodPost:
+		var e struct {
+			Type, Reason, Message string
+			InvolvedObject        struct{ Kind, Namespace, Name string }
+		}
+		_ = json.NewDecoder(r.Body).Decode(&e)
+		f.events = append(f.events, e.InvolvedObject.Namespace+"/"+e.InvolvedObject.Kind+"/"+e.InvolvedObject.Name+" "+e.Type+" "+e.Reason+": "+e.Message)
+		write(201, nil)
 	case strings.HasPrefix(p, "/api/v1/namespaces/"):
 		parts := strings.Split(strings.TrimPrefix(p, "/api/v1/namespaces/"), "/") // {ns}/secrets[/{name}]
 		ns := parts[0]
@@ -347,8 +370,14 @@ func TestAChangeReachesTheSecretWithoutWaitingForTheInterval(t *testing.T) {
 
 // Outside the operator's own namespaces a RollSecret logs in as a service account of its own
 // namespace: creating one there can't borrow the operator's login, or another team's identity.
+// And only as one that opted in to it (roll.sh/rollsecrets): creating a RollSecret isn't a way to
+// act as every service account of the namespace.
 func TestARollSecretElsewhereLogsInAsItsOwnNamespacesServiceAccount(t *testing.T) {
-	kubeAPI := &fakeKube{secrets: map[string]*secretObj{}, status: map[string]rollStatus{}}
+	kubeAPI := &fakeKube{secrets: map[string]*secretObj{}, status: map[string]rollStatus{}, accounts: map[string]map[string]string{
+		"team-a/app":      {"roll.sh/rollsecrets": "other, web"},
+		"team-a/deployer": {}, // reads production; hasn't opted in
+		"team-b/app":      {"roll.sh/rollsecrets": "*"},
+	}}
 	add := func(ns, name, sa, identity string) {
 		var rs rollSecret
 		rs.Metadata = meta{Name: name, Namespace: ns, UID: "uid-" + ns + "-" + name, Generation: 1}
@@ -358,6 +387,7 @@ func TestARollSecretElsewhereLogsInAsItsOwnNamespacesServiceAccount(t *testing.T
 	add("team-a", "web", "app", "idn_team_a")
 	add("team-b", "borrowed", "", "")            // the operator's own login
 	add("team-b", "stolen", "app", "idn_team_a") // team-a's identity, team-b's account
+	add("team-a", "unasked", "deployer", "idn_team_a")
 	rolld := &fakeRolld{digest: "d1", value: "postgres://db/one"}
 	k8s, roll := httptest.NewServer(kubeAPI), httptest.NewServer(rolld)
 	defer k8s.Close()
@@ -381,6 +411,41 @@ func TestARollSecretElsewhereLogsInAsItsOwnNamespacesServiceAccount(t *testing.T
 	}
 	if len(kubeAPI.secrets) != 1 {
 		t.Fatalf("Secrets written: %d", len(kubeAPI.secrets))
+	}
+	// The account that didn't opt in: no token for it, and the status, its Ready condition and an
+	// event say which annotation it needs.
+	notOptedIn := func(name string) {
+		t.Helper()
+		st := kubeAPI.status["team-a/"+name]
+		want := "its roll.sh/rollsecrets annotation doesn't name RollSecret " + name
+		if !strings.Contains(st.Error, want) || len(st.Conditions) != 1 || st.Conditions[0].Type != "Ready" || st.Conditions[0].Status != "False" ||
+			st.Conditions[0].Reason != "ServiceAccountNotOptedIn" || !strings.Contains(st.Conditions[0].Message, want) {
+			t.Fatalf("%s: %+v", name, st)
+		}
+		if e := kubeAPI.events[len(kubeAPI.events)-1]; !strings.HasPrefix(e, "team-a/RollSecret/"+name+" Warning ServiceAccountNotOptedIn: ") || !strings.Contains(e, want) {
+			t.Fatalf("%s's events: %q", name, kubeAPI.events)
+		}
+	}
+	notOptedIn("unasked")
+	if strings.Join(kubeAPI.tokenRequests, ",") != "team-a/app,team-b/app" {
+		t.Fatalf("tokens requested for %v", kubeAPI.tokenRequests)
+	}
+	if st := kubeAPI.status["team-a/web"]; len(st.Conditions) != 1 || st.Conditions[0].Status != "True" {
+		t.Fatalf("a synced RollSecret's condition: %+v", st)
+	}
+	// Taking the annotation away stops a RollSecret whose login the operator still holds; the
+	// failure is one event, not one per pass.
+	kubeAPI.mu.Lock()
+	kubeAPI.accounts["team-a/app"] = map[string]string{"roll.sh/rollsecrets": "other"}
+	kubeAPI.mu.Unlock()
+	for range 2 {
+		if err := o.pass(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notOptedIn("web")
+	if n := strings.Count(strings.Join(kubeAPI.events, "\n"), "RollSecret/web "); n != 1 || strings.Count(strings.Join(kubeAPI.tokenRequests, ","), "team-a/app") != 1 || slices.Contains(kubeAPI.tokenRequests, "team-a/deployer") {
+		t.Fatalf("%d events for web, tokens requested for %v", n, kubeAPI.tokenRequests)
 	}
 }
 

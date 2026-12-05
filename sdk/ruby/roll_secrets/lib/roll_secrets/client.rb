@@ -555,8 +555,15 @@ module RollSecrets
       end
     end
 
-    # The API's error and code, or the status when the body isn't one.
+    REDIRECTS = [301, 302, 303, 307, 308].freeze
+
+    # The API's error and code, or the status when the body isn't one. A redirect is named by its
+    # status, nothing of its body: Net::HTTP never follows one, and neither does this client (a
+    # followed 307 or 308 would send the body, a login's OIDC token, wherever it points).
     def error(status, reason, text, retry_after = nil)
+      if REDIRECTS.include?(status)
+        return SecretsError.new("roll secrets answered #{status} #{reason}".strip + ": a redirect is never followed (the token would go with it), so set the API's URL to where it points", status, "redirect")
+      end
       err = begin
         JSON.parse(text.empty? ? "{}" : text)
       rescue JSON::ParserError

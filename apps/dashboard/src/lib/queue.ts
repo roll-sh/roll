@@ -3,20 +3,8 @@
  * blocker copy and what a land answer means. The contract is docs/code/http-api.md "Merge queue".
  */
 
-import {
-  shortId,
-  type Blocker,
-  type CodeInfo,
-  type LandPolicy,
-  type LandResult,
-  type Queue,
-  type QueueBatch,
-  type QueueEntry,
-  type QueueEvent,
-  type QueueState,
-  type Repo,
-  type RepoStats,
-} from "./code-api";
+import type { Blocker, CodeInfo, LandPolicy, LandResult, Queue, QueueBatch, QueueEntry, QueueEvent, QueueState, Repo, RepoStats } from "./code-api";
+import { shortId } from "./code-names";
 
 // ── permissions ──
 

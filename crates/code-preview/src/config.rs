@@ -110,9 +110,6 @@ pub struct CheckSpec {
     /// A roll secrets environment (`development`, `staging:/api`) of the repo's workspace project
     /// whose values the check gets (docs/secrets.md); never a protected one.
     pub secrets: Option<String>,
-    /// A container of its own for every run (`fresh = true`), instead of a slot in the repo's
-    /// warm runners (docs/code/ci.md).
-    pub fresh: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -246,7 +243,6 @@ struct RawCheck {
     #[serde(default)]
     env: BTreeMap<String, String>,
     secrets: Option<String>,
-    fresh: Option<bool>,
     /// roll CI's keys, checked by `code_control::settings::ci` (read from the default branch).
     #[serde(rename = "paths")]
     _paths: Option<toml::Value>,
@@ -298,15 +294,16 @@ impl RollToml {
         Self::parse(&text).map(Some)
     }
 
-    /// The same from a tree in the store, before anything is checked out.
-    /// The tree's `roll.toml`, read the one way roll reads it everywhere
-    /// (`code_control::Code::roll_toml_at`: the settings and CI's decisions read it the same).
-    pub async fn load_at(tree: &code_control::Tree<'_>) -> Result<Option<RollToml>, String> {
-        match tree.code.roll_toml_at(tree.repo, &tree.cs).await.map_err(|e| format!("{FILE}: {e}"))? {
+    /// The same from a tree in the store, before anything is checked out, read the one way roll
+    /// reads it everywhere (`code_control::Code::roll_toml_at`: the settings and CI's decisions
+    /// read it the same). The outer error is the store's (roll's); the inner one is the tree's
+    /// `roll.toml`.
+    pub async fn load_at(tree: &code_control::Tree<'_>) -> anyhow::Result<Result<Option<RollToml>, String>> {
+        Ok(match tree.code.roll_toml_at(tree.repo, &tree.cs).await? {
             code_control::ci::RollTomlAt::None => Ok(None),
             code_control::ci::RollTomlAt::Text(text) => Self::parse(&text).map(Some),
             code_control::ci::RollTomlAt::Unreadable(why) => Err(why),
-        }
+        })
     }
 
     pub fn parse(text: &str) -> Result<RollToml, String> {
@@ -337,7 +334,6 @@ impl RollToml {
                     cpus: cpus(&at, c.cpus)?,
                     env: env(&at, c.env)?,
                     secrets: secrets(&at, c.secrets)?,
-                    fresh: c.fresh.unwrap_or(false),
                 },
             );
         }

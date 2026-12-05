@@ -1,8 +1,8 @@
 import { KeyRound, LogOut, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { codeApi, createCodeApi, type CodeInfo } from "@/lib/code-api";
+import type { CodeInfo } from "@/lib/code-api";
+import { codeInfoWith, codeShell } from "@/lib/code-shell";
 import { getToken, markOperator, onSignInRequest, setToken, subscribeToken } from "@/lib/code-token";
-import { ROLL_API } from "@/lib/roll-api";
 import { btn, input, primary } from "../ui";
 
 type Caller = CodeInfo["auth"]["caller"];
@@ -18,7 +18,7 @@ export function SignIn() {
   const [open, setOpen] = useState(false);
 
   const load = useCallback(() => {
-    codeApi
+    codeShell
       .info()
       .then((i) => {
         setAuth(i.auth ?? null);
@@ -94,7 +94,7 @@ function SignInDialog({ current, onClose }: { current: Caller | null; onClose: (
     setBusy(true);
     setError(null);
     try {
-      const info = await createCodeApi(ROLL_API, token).info();
+      const info = await codeInfoWith(token);
       const kind = info.auth?.caller.kind;
       if (kind === "admin" || kind === "owner") {
         setToken(token, Boolean(info.auth?.operator));

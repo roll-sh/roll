@@ -1619,9 +1619,8 @@ async fn changes_that_stop_being_mergeable_while_waiting_are_ejected() {
     assert_eq!(file(&a, "f").await, None);
 }
 
-/// A batch holding a fork's change (approved to run) is tested as a landing that isn't all the
-/// repo's own, so the runner gives it no warm runner and no cache (code-preview's runner then
-/// runs it alone); a batch of the repo's own changes is trusted.
+/// A batch holding a fork's change (approved to run) reaches the runner as a landing that isn't
+/// all the repo's own; a batch of the repo's own changes is trusted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_holding_a_forks_change_is_tested_as_untrusted() {
     let runner = Arc::new(QueueRunner::default());

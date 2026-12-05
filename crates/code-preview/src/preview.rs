@@ -366,7 +366,6 @@ impl Previews {
             deadline: self.cfg.idle + Duration::from_secs(120),
             cache: None,
             network: None,
-            hardened: false,
         };
         {
             let tree = code.checkout(&repo.id, &head).await?;

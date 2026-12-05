@@ -6,7 +6,7 @@
  * `memoryLinear` answers the same interface in memory, for the demo and tests.
  */
 import type { Millis } from "./agents-api";
-import { ApiError } from "./code-api";
+import { ApiError } from "./code-call";
 import { array, bool, decode, int, literal, map, nullable, obj, optional, str, withDefault } from "./decode";
 import type { Call } from "./automations-api";
 

@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { codeApi } from "@/lib/code-api";
+import { codeShell } from "@/lib/code-shell";
 import { btn, input, primary } from "../ui";
 import { chooseOwner } from "./use-connection";
 
@@ -18,7 +18,7 @@ export function NoOwner() {
     setBusy(true);
     setError(null);
     try {
-      await codeApi.createOwner(n, "user");
+      await codeShell.createOwner(n, "user");
       chooseOwner(n);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

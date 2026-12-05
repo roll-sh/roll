@@ -87,14 +87,12 @@ impl Service {
                         Err(RecvError::Lagged(n)) => warn!(missed = n, "post-merge checks fell behind on landings"),
                         Err(RecvError::Closed) => return,
                     },
-                    Some(o) = ownership.recv() => {
-                        match o {
-                            RepoOwnership::Acquired(repo) => this.resume_repo(&repo),
-                            // A repo's runners live only on its owner.
-                            RepoOwnership::Lost(repo) => {
-                                let runner = this.runner.clone();
-                                tokio::spawn(async move { runner.drop_repo(&repo).await });
-                            }
+                    Some(o) = ownership.recv() => match o {
+                        RepoOwnership::Acquired(repo) => this.resume_repo(&repo),
+                        // What a runner keeps for a repo lives only on its owner.
+                        RepoOwnership::Lost(repo) => {
+                            let runner = this.runner.clone();
+                            tokio::spawn(async move { runner.drop_repo(&repo).await });
                         }
                     }
                 }

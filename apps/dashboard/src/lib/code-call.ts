@@ -1,0 +1,73 @@
+/**
+ * roll code's call layer: one base URL, its token, and what a request does on the way (`before`)
+ * and on a 401 (`onUnauthorized`). `createCodeApi` (code-api.ts) and the shell's few calls
+ * (code-shell.ts) are both built on it, so every page reaches code's API without loading the
+ * whole client.
+ */
+
+import { withSession } from "./code-token";
+import { startEarly, viaEarly } from "./prefetch";
+import { reaching } from "./reach";
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly body: unknown,
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * Requests against `base`. Requests aren't cached; pass `token` (or a function that reads it) for
+ * private repos and writes. `before` runs ahead of every request. `onUnauthorized` hears every 401.
+ */
+export function codeCall(base: string, token?: string | (() => string | undefined), before?: () => Promise<unknown>, onUnauthorized?: () => void) {
+  const auth = (): Record<string, string> => {
+    const t = typeof token === "function" ? token() : token;
+    return t ? { authorization: `Bearer ${t}` } : {};
+  };
+  const request = async (method: string, path: string, body?: unknown): Promise<Response> => {
+    await before?.();
+    const headers: Record<string, string> = auth();
+    if (body !== undefined) headers["content-type"] = "application/json";
+    return reaching(fetch(
+      `${base}${path}`,
+      withSession({
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        cache: "no-store",
+      }),
+    ));
+  };
+
+  // `quiet`: a GET started ahead of the page (`prefetch`), which must never ask for sign-in itself.
+  const send = async <T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> => {
+    const res = await request(method, path, body);
+    const text = await res.text();
+    let data: unknown = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = text;
+    }
+    if (!res.ok) {
+      if (res.status === 401 && !quiet) onUnauthorized?.();
+      const message = (data as { error?: string } | null)?.error ?? `${res.status} ${res.statusText}`;
+      throw new ApiError(message, res.status, data);
+    }
+    return data as T;
+  };
+
+  /** A GET a route started early (`prefetch`, lib/prefetch.ts) is taken instead of asked again; any write drops those. */
+  const call = <T>(method: string, path: string, body?: unknown): Promise<T> => viaEarly(method, `${base}${path}`, () => send<T>(method, path, body));
+
+  /** Start the GETs a page will make (a route's `loader`: on hover, and as its navigation starts). */
+  const prefetch = (...paths: string[]) => {
+    for (const path of paths) startEarly(`${base}${path}`, () => send("GET", path, undefined, true));
+  };
+
+  return { auth, request, send, call, prefetch };
+}

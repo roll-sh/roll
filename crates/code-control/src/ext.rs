@@ -5,8 +5,8 @@
 //! ([`crate::Code::set_secret_env`]).
 
 use crate::model::{Change, Check, Preview, RepoRow};
-use code_store::ChangesetId;
 use async_trait::async_trait;
+use code_store::ChangesetId;
 use std::path::Path;
 
 /// What `@roll preview …` asks of a change's preview.
@@ -37,47 +37,30 @@ pub trait PreviewBackend: Send + Sync {
     }
 }
 
-/// The tree a check plans or runs on: a changeset of a repo, where it stands, and whether all of
-/// its code is the repo's own. A runner reads files from the store ([`Tree::read`]) and takes a
-/// work tree ([`Tree::checkout`]) only for as long as it copies it: the work trees are few and
-/// shared, so a lease is never held while customer code runs.
+/// The tree a check plans or runs on (docs/code/architecture.md, "The seam"): a changeset of a
+/// repo, where the run happens, and whether all of its code is the repo's own. A runner reads
+/// files from the store ([`Tree::read`]) and leases a work tree ([`Tree::checkout`]) only while
+/// it copies it: work trees are few and shared, so no lease is held while a check runs.
 pub struct Tree<'a> {
     pub code: &'a crate::Code,
     pub repo: &'a str,
     pub cs: ChangesetId,
     pub stage: Stage,
-    /// `false` when anything in it was written outside the repo (a fork's change, approved to
-    /// run): then it shares nothing with anything (no warm runner, no cache), wherever it's
-    /// tested (a change's checks, a queue batch holding it, a bisect of one).
+    /// `false` when anything in it was written outside the repo (a fork's change approved to run,
+    /// or a queue batch or bisect step holding one). Every caller sets it from the change records;
+    /// it never defaults to trusted.
     pub trusted: bool,
 }
 
-/// Which runners a tree's checks may share (docs/code/ci.md, "Trust"): nothing an unlanded
-/// change wrote ever reaches what decides a landing.
+/// Where a tree's checks run: before anything decided the change may land, or for what decides
+/// or guards the default branch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
-    /// A change's head, checked before anything decided it may land.
+    /// A change's head.
     Change,
-    /// What decides or guards the default branch: queue batch tips, their baselines and
-    /// bisects, post-merge runs on it and finding the culprit of a red one.
+    /// Queue batch tips, their baselines and bisects, post-merge runs on the default branch and
+    /// finding the culprit of a red one.
     Landing,
-}
-
-impl Stage {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Stage::Change => "change",
-            Stage::Landing => "landing",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Stage> {
-        match s {
-            "change" => Some(Stage::Change),
-            "landing" => Some(Stage::Landing),
-            _ => None,
-        }
-    }
 }
 
 impl Tree<'_> {
@@ -86,28 +69,29 @@ impl Tree<'_> {
         Ok(self.code.store.read_file(self.repo, &self.cs, path).await?.map(|f| f.data))
     }
 
-    /// A leased work tree of it: drop it once its files are copied.
+    /// A leased work tree of it: drop it as soon as its files are copied.
     pub async fn checkout(&self) -> anyhow::Result<crate::checkout::Checkout> {
         self.code.checkout(self.repo, &self.cs).await
     }
 }
 
-/// How long a run took, by part, and how it got its sandbox: what metering bills.
+/// How long a run took, by part: what metering bills.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Timings {
-    /// Waiting for room (a slot in a runner, or capacity on the node).
+    /// Waiting for room on the node.
     pub queued: std::time::Duration,
-    /// Getting the tree into the sandbox.
+    /// Getting the sandbox ready: the image, the container, the tree copied in.
     pub sync: std::time::Duration,
     /// The check's own command.
     pub run: std::time::Duration,
-    /// From asking for the run to the check's first output, when it printed any.
+    /// From the run's start (before `queued`) to the check's first output, when it printed any.
     pub first_output: Option<std::time::Duration>,
     pub cpus: f64,
     pub memory_mb: u32,
 }
 
-/// A finished run: the check as it ended, its [`Timings`] when it ran at all, and whether it ran.
+/// A finished run: the check as it ended, its [`Timings`] when it got room on the node, and
+/// whether its job ran at all.
 #[derive(Clone, Debug)]
 pub struct Ran {
     pub check: Check,
@@ -130,20 +114,14 @@ pub enum RunOutcome {
     CouldntRun { cause: Cause, about: Option<About> },
 }
 
-/// Why a check couldn't run ([`RunOutcome::CouldntRun`]). Where the two can't be told apart,
-/// what the tree's own `roll.toml` asked for is [`Cause::Spec`] and anything else is
-/// [`Cause::Roll`].
+/// Whose a [`RunOutcome::CouldntRun`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
-    /// roll's side, nobody's change: the Docker daemon or a registry unreachable or erroring, a
-    /// checkout or I/O error, the node unable to make room, a timeout of roll's own, roll secrets
-    /// not on this server or starting, a lost check that couldn't run alone either. A caller may
-    /// retry.
+    /// roll's side: Docker or ECS unreachable or erroring, a registry or roll secrets unreachable
+    /// or starting, a store or I/O error, preparing past its own limit. Retrying may help.
     Roll,
-    /// The tree's own `roll.toml` asks for what can't run: an image the registry says doesn't
-    /// exist or denies, a secrets environment it may not have (missing, protected, unreadable), a
-    /// size no runner or node can hold, a `roll.toml` that doesn't load. The change's failure:
-    /// retrying won't help.
+    /// What the check's own table asks for can't run ([`About`] says which part). Retrying won't
+    /// help.
     Spec,
 }
 
@@ -179,7 +157,8 @@ impl Ran {
 pub trait Runner: Send + Sync {
     /// The checks to run for this tree, as queued [`Check`]s.
     async fn plan(&self, repo: &RepoRow, tree: &Tree<'_>) -> anyhow::Result<Vec<Check>>;
-    /// Run one check to completion.
+    /// Run one check to completion. An `Err` is a failure of roll's, as a
+    /// [`RunOutcome::CouldntRun`] with [`Cause::Roll`] would be.
     async fn run(&self, repo: &RepoRow, change: Option<&Change>, tree: &Tree<'_>, check: &Check) -> anyhow::Result<Ran>;
     /// Why the runner can't use this `roll.toml` text (its `[checks.*]` tables), if it can't.
     /// The landing settings only read `[queue]` and `[main]`, so without this a broken check

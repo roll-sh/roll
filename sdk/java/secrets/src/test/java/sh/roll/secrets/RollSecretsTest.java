@@ -57,6 +57,29 @@ class RollSecretsTest {
     }
 
     @Test
+    void aLoginAnswered307IsAnErrorAndWhereItPointsGetsNothing() throws Exception {
+        AtomicInteger reached = new AtomicInteger();
+        try (FakeRolld elsewhere = new FakeRolld(r -> {
+            reached.incrementAndGet();
+            r.answer(200, Map.of());
+        }); FakeRolld rolld = new FakeRolld(r -> {
+            r.header("Location", elsewhere.url() + "/v1/secrets/login");
+            r.answerText(307, "fake-s3cr3t body");
+        })) {
+            // A caller's client that follows redirects is used without its redirects.
+            java.net.http.HttpClient follows = java.net.http.HttpClient.newBuilder().followRedirects(java.net.http.HttpClient.Redirect.ALWAYS).build();
+            RollSecretsException e = assertThrows(RollSecretsException.class, () -> RollSecrets.builder(k -> null).api(rolld.url())
+                    .identity("idn_fake").oidcToken(() -> "fake-oidc").httpClient(follows).build().values("staging"));
+            assertEquals(307, e.status());
+            assertEquals("redirect", e.code());
+            assertTrue(e.getMessage().contains("never followed"), e.getMessage());
+            assertFalse(e.getMessage().contains("s3cr3t"));
+            assertEquals(0, reached.get(), "the OIDC token goes nowhere else");
+            assertEquals(java.net.http.HttpClient.Redirect.ALWAYS, follows.followRedirects(), "the caller's client is left as it is");
+        }
+    }
+
+    @Test
     void aBoxSealedByRollOpensOnlyForItsContext() {
         SealKey k = vectorKey();
         assertEquals("{\"DB_URL\":\"postgres://db/shop\"}", new String(k.open(VECTOR_BOX, VECTOR_CONTEXT), StandardCharsets.UTF_8));

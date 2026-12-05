@@ -462,10 +462,6 @@ impl Code {
         // Its queue worker notices the repo is gone and stops.
         self.unsettle(&r.id);
         self.drop_worktrees(&r.id);
-        let runner = self.runner.read().clone();
-        if let Some(runner) = runner {
-            runner.drop_repo(&r.id).await;
-        }
         self.forget_repo_hooks(&r.id)?;
         crate::github::inbox::delete_repo(self, &r.id)?;
         crate::hosts::deleted(self, &r).await?;

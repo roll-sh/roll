@@ -100,9 +100,6 @@ image = "rust:1"
 run = "cargo test"
 timeout = 900          # seconds
 secrets = "development"  # roll secrets: this environment's values (or "staging:/api"); never a protected one
-cpus = 2               # what the check asks for (default 1 CPU, 1024 MiB): checks are packed by it
-memory = 2048
-fresh = true           # a container of its own every run instead of a slot in a warm runner
 paths = ["crates/**", "/Cargo.lock"]  # roll CI: runs only when one of these changed (default: always)
 needs = ["build"]      # runs after build; skipped when build didn't pass
 reuse = true           # a pass on the same inputs may stand for a run (default)
@@ -122,10 +119,6 @@ redis = "rdb_…"        # roll Redis database to branch
 - **Checks** run on every revision of a change, and on main after landings, coalesced so only
   the latest head runs. A red main opens one P0 `broken-main` work item, which closes itself when
   main is green again.
-- **Runners.** Checks run in warm runners kept for the repo: several checks share one, each gets
-  only the files that changed since its slot's last check, and what `.gitignore` covers (build
-  outputs, `node_modules`) stays between checks. A fork's head and a check with `fresh = true`
-  get a container of their own. See [ci.md](ci.md).
 - **roll CI decides first.** A check is skipped when nothing under its `paths` changed. A pass on
   the same inputs is reused, and a tree the merge queue already passed isn't tested again after
   it lands. A flaky check is retried once. With `select = "auto"`, a check that history says won't
