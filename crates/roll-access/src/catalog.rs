@@ -1842,6 +1842,9 @@ static ROWS: &[Row] = &[
     // Request metrics and the slow logs (queries' and documents' sources, cut): reads of the
     // cluster's data.
     row("GET", "/v1/search/clusters/{id}/metrics", "search", R, one(PG, "cluster")),
+    // The same numbers as a Prometheus scrape target (OpenMetrics text): a read, so a scraper's
+    // token needs only `read` on the one cluster.
+    row("GET", "/v1/search/clusters/{id}/metrics/prometheus", "search", R, one(PG, "cluster")),
     row("GET", "/v1/search/clusters/{id}/slowlog", "search", R, one(PG, "cluster")),
     // The security audit log: a read, not a reveal (entries never hold a credential).
     row("GET", "/v1/search/clusters/{id}/audit", "search", R, one(PG, "cluster")),

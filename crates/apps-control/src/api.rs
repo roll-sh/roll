@@ -8,7 +8,8 @@
 
 use crate::logs::LogLine;
 use crate::model::{By, Trigger};
-use crate::{Apps, Error, lease_key};
+use crate::audit::Pending;
+use crate::{Apps, Audit, Error, lease_key};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{Extensions, HeaderMap, StatusCode, header};
 use axum::middleware::Next;
@@ -648,15 +649,7 @@ async fn create_service(State(apps): S, ext: Extensions, b: Bytes) -> R {
         apps.check_references(project, name, crate::model::PRODUCTION, &values, asker(&ext)).await?;
     }
     let s = apps.create_service(b, actor(&ext)).await?;
-    created_audit(&apps, &s, &ext).await;
     Ok((StatusCode::CREATED, Json(s)).into_response())
-}
-
-/// A service made with a private repository's login: the login's audit entry, as `PUT …/git-login`'s.
-async fn created_audit(apps: &Arc<Apps>, s: &crate::model::Service, ext: &Extensions) {
-    if let Some(l) = &s.git_login {
-        apps.audit("git_login.set", &s.id, "", actor(ext), json!({ "host": l.host })).await;
-    }
 }
 
 async fn create_project_service(State(apps): S, Path(project): Path<String>, ext: Extensions, b: Bytes) -> R {
@@ -668,7 +661,6 @@ async fn create_project_service(State(apps): S, Path(project): Path<String>, ext
     }
     v["project"] = Value::String(project);
     let s = apps.create_service(v, actor(&ext)).await?;
-    created_audit(&apps, &s, &ext).await;
     Ok((StatusCode::CREATED, Json(s)).into_response())
 }
 
@@ -677,13 +669,8 @@ async fn get_service(State(apps): S, Path(id): Path<String>) -> R {
 }
 
 async fn patch_service(State(apps): S, Path(id): Path<String>, ext: Extensions, b: Bytes) -> R {
-    let patch = body(&b)?;
-    let before = serde_json::to_value(apps.service(&id).await?).unwrap_or_default();
-    let s = apps.patch_service(&id, patch.clone()).await?;
+    let s = apps.patch_service(&id, body(&b)?, actor(&ext)).await?;
     apps.settings_changed();
-    // A service's settings hold no secret (its logins and variables have routes of their own).
-    let changes = crate::audit::changes(&patch, &before, &serde_json::to_value(&s).unwrap_or_default(), |_| true);
-    apps.audit("settings", &id, "", actor(&ext), json!({ "changed": crate::audit::keys(&patch), "changes": changes })).await;
     ok(s)
 }
 
@@ -746,14 +733,14 @@ async fn project_activity(State(apps): S, Path(project): Path<String>, Query(q):
 }
 
 async fn put_link(State(apps): S, Path((id, kind, r)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
-    let l = apps.put_link(&id, &kind, &r, body(&b)?).await?;
+    let entry = Audit::service("link.added", &id, "", actor(&ext), json!({ "kind": kind, "ref": r }));
+    let l = apps.put_link(&id, &kind, &r, body(&b)?, Some(entry)).await?;
     // Where the service's variables live in roll secrets, its link's keys go there too, as the
     // caller; refused, roll apps resolves the link there as before (the environment's log says so).
     if let Err(e) = apps.link_into_folders(&id, &kind, &r, asker(&ext), actor(&ext)).await {
         tracing::warn!(service = %id, kind = %kind, error = %e, "apps: a new link's keys couldn't go into roll secrets");
     }
     apps.settings_changed();
-    apps.audit("link.added", &id, "", actor(&ext), json!({ "kind": kind, "ref": r })).await;
     ok(l)
 }
 
@@ -769,31 +756,13 @@ async fn rotate_link(State(apps): S, Path((id, kind, r)): Path<(String, String, 
 async fn delete_link(State(apps): S, Path((id, kind, r)): Path<(String, String, String)>, ext: Extensions) -> R {
     // Its keys in the service's roll secrets folders first, as the caller: refused, it stays linked.
     apps.unlink_from_folders(&id, &kind, &r, asker(&ext), actor(&ext)).await?;
-    apps.delete_link(&id, &kind, &r).await?;
+    apps.delete_link(&id, &kind, &r, Audit::service("link.removed", &id, "", actor(&ext), json!({ "kind": kind, "ref": r }))).await?;
     apps.settings_changed();
-    apps.audit("link.removed", &id, "", actor(&ext), json!({ "kind": kind, "ref": r })).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// A drain's settings before→after: where it sends (its URL, header values) only by name.
-fn plain_drain_key(k: &str) -> bool {
-    !matches!(k, "url" | "headers" | "bucket" | "search")
-}
-
-/// What an audit entry says of a drain: never its URL's path or a header's value.
-fn drain_audited(d: &Value) -> Value {
-    json!({ "drain": d["id"], "host": d["host"], "format": d["format"], "sources": d["sources"] })
-}
-
 async fn update_drain(State(apps): S, Path((project, did)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
-    let patch = body(&b)?;
-    let before = apps.drains(&project).await?.into_iter().find(|d| d.id == did).map(|d| serde_json::to_value(d).unwrap_or_default()).unwrap_or_default();
-    let d = apps.update_drain(&project, &did, patch.clone()).await?;
-    let after = serde_json::to_value(&d).unwrap_or_default();
-    let mut data = drain_audited(&after);
-    data["changes"] = json!(crate::audit::changes(&patch, &before, &after, plain_drain_key));
-    apps.audit_project("drain.changed", &project, actor(&ext), data).await;
-    ok(d)
+    ok(apps.update_drain(&project, &did, body(&b)?, actor(&ext)).await?)
 }
 
 async fn test_drain(State(apps): S, Path((project, did)): Path<(String, String)>) -> R {
@@ -809,15 +778,12 @@ async fn drains(State(apps): S, Path(project): Path<String>) -> R {
 }
 
 async fn add_drain(State(apps): S, Path(project): Path<String>, ext: Extensions, b: Bytes) -> R {
-    let d = apps.add_drain(&project, body(&b)?).await?;
-    apps.audit_project("drain.added", &project, actor(&ext), drain_audited(&d)).await;
+    let d = apps.add_drain(&project, body(&b)?, actor(&ext)).await?;
     Ok((StatusCode::CREATED, Json(d)).into_response())
 }
 
 async fn delete_drain(State(apps): S, Path((project, id)): Path<(String, String)>, ext: Extensions) -> R {
-    let before = apps.drains(&project).await?.into_iter().find(|d| d.id == id).map(|d| serde_json::to_value(d).unwrap_or_default());
-    apps.delete_drain(&project, &id).await?;
-    apps.audit_project("drain.removed", &project, actor(&ext), before.as_ref().map_or_else(|| json!({ "drain": id }), drain_audited)).await;
+    apps.delete_drain(&project, &id, actor(&ext)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -836,14 +802,11 @@ async fn signing(State(apps): S, Path(project): Path<String>) -> R {
 }
 
 async fn set_signing(State(apps): S, Path(project): Path<String>, ext: Extensions, b: Bytes) -> R {
-    let v = apps.set_signing(&project, body(&b)?).await?;
-    apps.audit_project("signing.set", &project, actor(&ext), json!({ "keys": v["keys"].as_array().map_or(0, Vec::len), "required": v["required"] })).await;
-    ok(v)
+    ok(apps.set_signing(&project, body(&b)?, actor(&ext)).await?)
 }
 
 async fn delete_signing(State(apps): S, Path(project): Path<String>, ext: Extensions) -> R {
-    apps.delete_signing(&project).await?;
-    apps.audit_project("signing.removed", &project, actor(&ext), json!({})).await;
+    apps.delete_signing(&project, actor(&ext)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -852,32 +815,15 @@ async fn limits(State(apps): S, Path(project): Path<String>) -> R {
 }
 
 async fn set_limits(State(apps): S, Path(project): Path<String>, ext: Extensions, b: Bytes) -> R {
-    let patch = body(&b)?;
-    let before = apps.limits(&project).await?;
-    let after = apps.set_limits(&project, patch.clone()).await?;
-    // Both are set each time: one left out is cleared, so both sides are said.
-    let both = json!({ "alert_usd": patch.get("alert_usd").cloned().unwrap_or(Value::Null), "hard_usd": patch.get("hard_usd").cloned().unwrap_or(Value::Null) });
-    apps.audit_project("limits", &project, actor(&ext), json!({ "changes": crate::audit::changes(&both, &before, &after, |_| true) })).await;
-    ok(after)
+    ok(apps.set_limits(&project, body(&b)?, actor(&ext)).await?)
 }
 
 async fn targets(State(apps): S, Path(project): Path<String>) -> R {
     ok(apps.targets(&project).await?)
 }
 
-/// What an audit entry says of a notification target: never its URL's path, a key or a secret.
-fn target_audited(t: &Value) -> Value {
-    json!({ "target": t["id"], "kind": t["kind"], "host": t["host"], "events": t["events"] })
-}
-
-/// A target's settings before→after: its URL and keys only by name.
-fn plain_target_key(k: &str) -> bool {
-    !matches!(k, "url" | "routing_key" | "api_key")
-}
-
 async fn add_target(State(apps): S, Path(project): Path<String>, ext: Extensions, b: Bytes) -> R {
-    let t = apps.add_target(&project, body(&b)?).await?;
-    apps.audit_project("notification.added", &project, actor(&ext), target_audited(&t)).await;
+    let t = apps.add_target(&project, body(&b)?, Some(Audit::project("notification.added", &project, actor(&ext), json!({})))).await?;
     Ok((StatusCode::CREATED, Json(t)).into_response())
 }
 
@@ -893,8 +839,7 @@ async fn bind_chat(State(apps): S, Path(project): Path<String>, ext: Extensions,
         (None, _) if operator || apps.cfg.open => Some(ChatBinder::Operator),
         _ => None,
     };
-    let t = apps.bind_chat(&project, by, body(&b)?).await?;
-    apps.audit_project("chat.bound", &project, actor(&ext), json!({ "target": t.id, "to": t.host })).await;
+    let t = apps.bind_chat(&project, by, body(&b)?, actor(&ext)).await?;
     Ok((StatusCode::CREATED, Json(t)).into_response())
 }
 
@@ -968,20 +913,11 @@ async fn unsubscribe(State(apps): S, Query(q): Query<UnsubscribeQuery>) -> Respo
 }
 
 async fn update_target(State(apps): S, Path((project, nid)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
-    let patch = body(&b)?;
-    let before = apps.targets(&project).await?.into_iter().find(|t| t.id == nid).map(|t| serde_json::to_value(t).unwrap_or_default()).unwrap_or_default();
-    let t = apps.update_target(&project, &nid, patch.clone()).await?;
-    let after = serde_json::to_value(&t).unwrap_or_default();
-    let mut data = target_audited(&after);
-    data["changes"] = json!(crate::audit::changes(&patch, &before, &after, plain_target_key));
-    apps.audit_project("notification.changed", &project, actor(&ext), data).await;
-    ok(t)
+    ok(apps.update_target(&project, &nid, body(&b)?, actor(&ext)).await?)
 }
 
 async fn delete_target(State(apps): S, Path((project, nid)): Path<(String, String)>, ext: Extensions) -> R {
-    let before = apps.targets(&project).await?.into_iter().find(|t| t.id == nid).map(|t| serde_json::to_value(t).unwrap_or_default());
-    apps.delete_target(&project, &nid).await?;
-    apps.audit_project("notification.removed", &project, actor(&ext), before.as_ref().map_or_else(|| json!({ "target": nid }), target_audited)).await;
+    apps.delete_target(&project, &nid, actor(&ext)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -1100,38 +1036,33 @@ async fn changes(State(apps): S, Path(id): Path<String>) -> R {
 }
 
 async fn put_git_login(State(apps): S, Path(id): Path<String>, ext: Extensions, b: Bytes) -> R {
-    let s = apps.put_git_login(&id, body(&b)?, Some(asker(&ext))).await?;
-    apps.audit("git_login.set", &id, "", actor(&ext), json!({ "host": s.git_login.as_ref().map(|l| l.host.clone()) })).await;
+    let audit = Audit::service("git_login.set", &id, "", actor(&ext), json!({}));
+    let s = apps.put_git_login(&id, body(&b)?, Some(asker(&ext)), Some(audit)).await?;
     ok(s)
 }
 
 async fn delete_git_login(State(apps): S, Path(id): Path<String>, ext: Extensions) -> R {
-    let s = apps.delete_git_login(&id).await?;
-    apps.audit("git_login.removed", &id, "", actor(&ext), json!({})).await;
+    let s = apps.delete_git_login(&id, actor(&ext)).await?;
     ok(s)
 }
 
 async fn put_github(State(apps): S, Path(id): Path<String>, ext: Extensions) -> R {
-    let s = apps.put_github(&id).await?;
-    apps.audit("github.connected", &id, "", actor(&ext), json!({ "repo": s.github.as_ref().map(|g| g.repo.clone()), "installation": s.github.as_ref().map(|g| g.installation) })).await;
+    let s = apps.put_github(&id, actor(&ext)).await?;
     ok(s)
 }
 
 async fn delete_github(State(apps): S, Path(id): Path<String>, ext: Extensions) -> R {
-    let s = apps.delete_github(&id).await?;
-    apps.audit("github.disconnected", &id, "", actor(&ext), json!({})).await;
+    let s = apps.delete_github(&id, actor(&ext)).await?;
     ok(s)
 }
 
 async fn put_registry(State(apps): S, Path(id): Path<String>, ext: Extensions, b: Bytes) -> R {
-    let s = apps.put_registry(&id, body(&b)?).await?;
-    apps.audit("registry.set", &id, "", actor(&ext), json!({ "server": s.registry.as_ref().map(|r| r.server.clone()) })).await;
+    let s = apps.put_registry(&id, body(&b)?, Some(Audit::service("registry.set", &id, "", actor(&ext), json!({})))).await?;
     ok(s)
 }
 
 async fn delete_registry(State(apps): S, Path(id): Path<String>, ext: Extensions) -> R {
-    let s = apps.delete_registry(&id).await?;
-    apps.audit("registry.removed", &id, "", actor(&ext), json!({})).await;
+    let s = apps.delete_registry(&id, actor(&ext)).await?;
     ok(s)
 }
 
@@ -1157,8 +1088,8 @@ async fn rotate_config(State(apps): S, Path((id, env)): Path<(String, String)>, 
         return Err(Error::Conflict("the last rotation isn't finished: redeploy, so nothing runs with the address before it, then rotate again".into()));
     }
     let (sid, e) = (id.clone(), env.clone());
-    apps.db(move |s| s.rotate_runtime_config(&sid, &e)).await?.ok_or_else(|| Error::NotFound(format!("{env} has no runtime config")))?;
-    apps.audit("config.rotated", &id, &env, actor(&ext), json!({})).await;
+    let entry = Audit::service("config.rotated", &id, &env, actor(&ext), json!({}));
+    apps.audited([entry], move |s| s.rotate_runtime_config(&sid, &e)?.ok_or_else(|| Error::NotFound(format!("{e} has no runtime config")))).await?;
     ok(apps.environment(&id, &env).await?)
 }
 
@@ -1197,18 +1128,26 @@ async fn put_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
         Ok(e) => serde_json::to_value(e).unwrap_or_default(),
         Err(_) => Value::Null,
     };
-    let e = apps.put_environment_by(&id, &env, put.clone(), maker(&ext)).await?;
-    apps.settings_changed();
+    // Its entry is kept with the change's first write and says what changed once it's done (its
+    // writes are many), failed part way or not.
+    let changed = put.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+    let p = Arc::new(Pending::deferred(Audit::service("environment", &id, &env, actor(&ext), json!({ "changed": changed }))));
+    let out = apps.audit_scope(p.clone(), apps.put_environment_by(&id, &env, put.clone(), maker(&ext))).await;
+    let after = match &out {
+        Ok(e) => serde_json::to_value(e).unwrap_or_default(),
+        Err(_) => apps.environment(&id, &env).await.ok().and_then(|e| serde_json::to_value(e).ok()).unwrap_or_default(),
+    };
     // Its access (a token, a password), runtime config and the like can hold a secret: the trail
     // names them, never what they are.
-    let changes = crate::audit::changes(&put, &before, &serde_json::to_value(&e).unwrap_or_default(), crate::audit::plain_env_key);
-    apps.audit("environment", &id, &env, actor(&ext), json!({ "changed": put.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(), "changes": changes })).await;
+    let changes = crate::audit::changes(&put, &before, &after, crate::audit::plain_env_key);
+    apps.finish_audit(&p, out.is_ok(), Some(vec![("changes", json!(changes))])).await;
+    let e = out?;
+    apps.settings_changed();
     ok(e)
 }
 
 async fn delete_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
-    apps.delete_environment(&id, &env).await?;
-    apps.audit("environment.removed", &id, &env, actor(&ext), json!({})).await;
+    apps.delete_environment(&id, &env, Some(Audit::service("environment.removed", &id, &env, actor(&ext), json!({})))).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -1341,14 +1280,12 @@ async fn deploy_output(State(apps): S, Path((id, env, dep)): Path<(String, Strin
 }
 
 async fn pin_deploy(State(apps): S, Path((id, env, dep)): Path<(String, String, String)>, ext: Extensions) -> R {
-    let d = apps.pin_deployment(&id, &env, &dep, true).await?;
-    apps.audit("deployment.pinned", &id, &env, actor(&ext), json!({ "deployment": dep })).await;
+    let d = apps.audit_change(Audit::service("deployment.pinned", &id, &env, actor(&ext), json!({ "deployment": dep })), apps.pin_deployment(&id, &env, &dep, true)).await?;
     ok(d)
 }
 
 async fn unpin_deploy(State(apps): S, Path((id, env, dep)): Path<(String, String, String)>, ext: Extensions) -> R {
-    let d = apps.pin_deployment(&id, &env, &dep, false).await?;
-    apps.audit("deployment.unpinned", &id, &env, actor(&ext), json!({ "deployment": dep })).await;
+    let d = apps.audit_change(Audit::service("deployment.unpinned", &id, &env, actor(&ext), json!({ "deployment": dep })), apps.pin_deployment(&id, &env, &dep, false)).await?;
     ok(d)
 }
 
@@ -1802,14 +1739,12 @@ async fn restore_volume(State(apps): S, Path((id, env, bid)): Path<(String, Stri
 }
 
 async fn put_hook(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
-    let v = apps.put_hook(&id, &env).await?;
-    apps.audit("hook.created", &id, &env, actor(&ext), json!({})).await;
+    let v = apps.audit_change(Audit::service("hook.created", &id, &env, actor(&ext), json!({})), apps.put_hook(&id, &env)).await?;
     Ok((StatusCode::CREATED, Json(v)).into_response())
 }
 
 async fn delete_hook(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
-    apps.delete_hook(&id, &env).await?;
-    apps.audit("hook.removed", &id, &env, actor(&ext), json!({})).await;
+    apps.audit_change(Audit::service("hook.removed", &id, &env, actor(&ext), json!({})), apps.delete_hook(&id, &env)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -1857,14 +1792,16 @@ async fn run_hook(State(apps): S, Path((id, env, token)): Path<(String, String, 
         (None, Some(event)) => Some(crate::hooks::Webhook { body: json!({ "event": event }), event: Some(event), sender: None }),
         (None, None) => None,
     };
-    let d = match apps.run_hook(&id, &env, &token, q.image, payload).await? {
+    // The gate never saw it: who called is in the service's activity, written with the write
+    // that makes (or answers) its deployment and naming it; an ignored call has none.
+    let address = ext.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_string());
+    let entry = Audit::service("hook.deployed", &id, &env, Some("deploy hook".into()), json!({ "address": address }));
+    let made = Arc::new(Pending::on_made(entry, "deployment"));
+    let d = match apps.audit_scope(made, apps.run_hook(&id, &env, &token, q.image, payload)).await? {
         crate::hooks::HookOutcome::Deployed(d) => *d,
         crate::hooks::HookOutcome::Ignored(why) => return ok(json!({ "ignored": why })),
         crate::hooks::HookOutcome::Plain => unreachable!("run_hook deploys a plain call"),
     };
-    // The gate never saw it: who called is in the service's activity.
-    let address = ext.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_string());
-    apps.audit("hook.deployed", &id, &env, Some("deploy hook".into()), json!({ "deployment": d.id, "address": address })).await;
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
 }
 
@@ -1887,8 +1824,8 @@ async fn rollback(State(apps): S, Path((id, env, dep)): Path<(String, String, St
         }
         let vars: std::collections::BTreeMap<String, String> = serde_json::from_value(vars.clone()).map_err(|_| Error::BadRequest("variables is {NAME: value}".into()))?;
         let names: Vec<String> = vars.keys().cloned().collect();
-        let d = apps.rollback_view(&id, &env, &dep, actor(&ext), vars).await?;
-        apps.audit("deploy.view", &id, &env, actor(&ext), json!({ "of": dep, "deployment": d.id, "variables": names })).await;
+        let entry = Audit::service("deploy.view", &id, &env, actor(&ext), json!({ "of": dep, "variables": names }));
+        let d = apps.audit_scope(Arc::new(Pending::on_made(entry, "deployment")), apps.rollback_view(&id, &env, &dep, actor(&ext), vars)).await?;
         return Ok((StatusCode::ACCEPTED, Json(d)).into_response());
     }
     if o.get("no_traffic").is_some() {
@@ -2063,11 +2000,11 @@ async fn change_variables(State(apps): S, Path((id, env)): Path<(String, String)
         let svc = apps.service(&id).await?;
         apps.check_references(&svc.project, &svc.name, &env, &values, asker(&ext)).await?;
     }
-    let v = apps.change_variables(&id, &env, change.clone(), Some(asker(&ext))).await?;
-    apps.settings_changed();
     // Names only: a value never reaches the trail.
     let set: Vec<String> = change["set"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
-    apps.audit("variables", &id, &env, actor(&ext), json!({ "set": set, "unset": change["unset"], "seal": change["seal"] })).await;
+    let entry = Audit::service("variables", &id, &env, actor(&ext), json!({ "set": set, "unset": change["unset"], "seal": change["seal"] }));
+    let v = apps.audit_change(entry, apps.change_variables(&id, &env, change.clone(), Some(asker(&ext)))).await?;
+    apps.settings_changed();
     ok(v)
 }
 
@@ -2142,9 +2079,8 @@ async fn profiles(State(apps): S, Path((id, env)): Path<(String, String)>, Query
 }
 
 async fn error_state(State(apps): S, Path((id, env, fp)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
-    let body = body(&b)?;
-    let out = apps.set_error_state(&id, &env, &fp, body.clone()).await?;
-    apps.audit("error.state", &id, &env, actor(&ext), json!({ "fingerprint": fp, "state": out["state"] })).await;
+    let entry = Audit::service("error.state", &id, &env, actor(&ext), json!({ "fingerprint": fp }));
+    let out = apps.audit_deferred(entry, apps.set_error_state(&id, &env, &fp, body(&b)?), |o| Some(vec![("state", o.as_ref().map_or(Value::Null, |o| o["state"].clone()))])).await?;
     ok(out)
 }
 
@@ -2170,8 +2106,8 @@ async fn form_submissions(State(apps): S, Path((id, env, form)): Path<(String, S
 }
 
 async fn delete_form_submission(State(apps): S, Path((id, env, form, sub)): Path<(String, String, String, String)>, ext: Extensions) -> R {
-    apps.delete_form_submission(&id, &env, &form, &sub).await?;
-    apps.audit("forms.deleted", &id, &env, actor(&ext), json!({ "form": form, "submission": sub })).await;
+    let entry = Audit::service("forms.deleted", &id, &env, actor(&ext), json!({ "form": form, "submission": sub }));
+    apps.audit_change(entry, apps.delete_form_submission(&id, &env, &form, &sub)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -2203,8 +2139,7 @@ async fn visitors(State(apps): S, Path((id, env)): Path<(String, String)>) -> R 
 }
 
 async fn sign_out_visitor(State(apps): S, Path((id, env, visitor)): Path<(String, String, String)>, ext: Extensions) -> R {
-    apps.sign_out_visitor(&id, &env, &visitor).await?;
-    apps.audit("visitor.signed_out", &id, &env, actor(&ext), json!({ "session": visitor })).await;
+    apps.audit_change(Audit::service("visitor.signed_out", &id, &env, actor(&ext), json!({ "session": visitor })), apps.sign_out_visitor(&id, &env, &visitor)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -2548,15 +2483,14 @@ async fn private_network(State(apps): S, Path((id, env)): Path<(String, String)>
 /// Its WireGuard config's reference is bound to whoever sets it (read as them at each use).
 async fn set_private_network(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
     apps.environment(&id, &env).await?;
-    let v = apps.set_private_network(&id, &env, body(&b)?, asker(&ext)).await?;
-    apps.audit("private_network.set", &id, &env, actor(&ext), json!({ "secret": v["secret"], "routes": v["routes"] })).await;
+    let entry = Audit::service("private_network.set", &id, &env, actor(&ext), json!({}));
+    let v = apps.audit_deferred(entry, apps.set_private_network(&id, &env, body(&b)?, asker(&ext)), |v| Some(v.as_ref().map_or_else(|_| Vec::new(), |v| vec![("secret", v["secret"].clone()), ("routes", v["routes"].clone())]))).await?;
     ok(v)
 }
 
 async fn delete_private_network(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
     apps.environment(&id, &env).await?;
-    apps.delete_private_network(&id, &env).await?;
-    apps.audit("private_network.removed", &id, &env, actor(&ext), json!({})).await;
+    apps.audit_change(Audit::service("private_network.removed", &id, &env, actor(&ext), json!({})), apps.delete_private_network(&id, &env)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -2566,10 +2500,8 @@ async fn data_copy(State(apps): S, Path((id, env)): Path<(String, String)>, ext:
     let body = body(&b)?;
     // What it was asked for: names, never the URL they hold.
     let asked = json!({ "from_var": body.get("from_var"), "from_secret_ref": body.get("from_secret_ref"), "into_existing": body.get("into_existing").and_then(Value::as_bool).unwrap_or(false), "link": body.get("link"), "follow": body.get("follow").and_then(Value::as_bool).unwrap_or(false), "publication": body.get("publication") });
-    let job = apps.start_data_copy(&id, &env, body, asker(&ext), [roll_auth::Grant::on(&ext), roll_auth::SessionGrant::on(&ext)]).await?;
-    let mut data = asked;
-    data["job"] = json!(job.id);
-    apps.audit("data.copy_started", &id, &env, actor(&ext), data).await;
+    let change = apps.start_data_copy(&id, &env, body, asker(&ext), [roll_auth::Grant::on(&ext), roll_auth::SessionGrant::on(&ext)]);
+    let job = apps.audit_deferred(Audit::service("data.copy_started", &id, &env, actor(&ext), asked), change, |j| Some(j.as_ref().map_or_else(|_| Vec::new(), |j| vec![("job", json!(j.id))]))).await?;
     Ok((StatusCode::ACCEPTED, Json(job)).into_response())
 }
 
@@ -2619,8 +2551,8 @@ async fn get_sandbox(State(apps): S, Path((id, env, sbx)): Path<(String, String,
 }
 
 async fn delete_sandbox(State(apps): S, Path((id, env, sbx)): Path<(String, String, String)>, ext: Extensions) -> R {
-    apps.delete_sandbox(&id, &env, &sbx).await?;
-    apps.audit("sandbox.deleted", &id, &env, actor(&ext), json!({ "sandbox": sbx })).await;
+    // Its entry goes with its row's delete, after its container is gone.
+    apps.audit_change(Audit::service("sandbox.deleted", &id, &env, actor(&ext), json!({ "sandbox": sbx })), apps.delete_sandbox(&id, &env, &sbx)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -2656,8 +2588,8 @@ async fn domains(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
 }
 
 async fn add_domain(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
-    let d = apps.add_domain(&id, &env, body(&b)?).await?;
-    apps.audit("domain.added", &id, &env, actor(&ext), json!({ "hostname": d.hostname })).await;
+    let entry = Audit::service("domain.added", &id, &env, actor(&ext), json!({}));
+    let d = apps.audit_deferred(entry, apps.add_domain(&id, &env, body(&b)?), |d| Some(d.as_ref().map_or_else(|_| Vec::new(), |d| vec![("hostname", json!(d.hostname))]))).await?;
     Ok((StatusCode::CREATED, Json(d)).into_response())
 }
 
@@ -2666,19 +2598,10 @@ async fn verify_domain(State(apps): S, Path((id, env, host)): Path<(String, Stri
 }
 
 async fn patch_domain(State(apps): S, Path((id, env, host)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
-    let patch = body(&b)?;
-    let d = apps.patch_domain(&id, &env, &host, patch.clone()).await?;
-    if patch.get("redirect_to").is_some() {
-        apps.audit("domain.redirect", &id, &env, actor(&ext), json!({ "hostname": d.hostname, "redirect_to": d.redirect_to })).await;
-    }
-    if patch.get("port").is_some() {
-        apps.audit("domain.port", &id, &env, actor(&ext), json!({ "hostname": d.hostname, "port": d.port })).await;
-    }
-    ok(d)
+    ok(apps.patch_domain(&id, &env, &host, body(&b)?, actor(&ext)).await?)
 }
 
 async fn delete_domain(State(apps): S, Path((id, env, host)): Path<(String, String, String)>, ext: Extensions) -> R {
-    apps.delete_domain(&id, &env, &host).await?;
-    apps.audit("domain.removed", &id, &env, actor(&ext), json!({ "hostname": host })).await;
+    apps.audit_change(Audit::service("domain.removed", &id, &env, actor(&ext), json!({ "hostname": host })), apps.delete_domain(&id, &env, &host)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

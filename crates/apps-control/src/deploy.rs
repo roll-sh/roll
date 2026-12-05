@@ -432,9 +432,9 @@ impl Apps {
             if !set.is_empty() || !unset.is_empty() {
                 // Sealed as they were then (and what's sealed since stays so).
                 let (sid, e, s2, u2, sealed) = (service.to_string(), env.to_string(), set.clone(), unset.clone(), then.sealed);
-                self.db(move |s| s.change_variables(&sid, &e, &s2, &u2, &sealed)).await?;
+                let entry = crate::Audit::service("variables.restored", service, env, actor.clone(), json!({ "from": old.id, "set": set.keys().collect::<Vec<_>>(), "unset": unset }));
+                self.audited([entry], move |s| s.change_variables(&sid, &e, &s2, &u2, &sealed)).await?;
                 self.settings_changed();
-                self.audit("variables.restored", service, env, actor.clone(), json!({ "from": old.id, "set": set.keys().collect::<Vec<_>>(), "unset": unset })).await;
             }
         }
         // Its settings as they were (a rollback over a bad start command needs them), but the
@@ -877,10 +877,12 @@ impl Apps {
             return Err(Error::Forbidden(format!("{who} started {dep}: someone else approves it")));
         }
         // Recorded and counted in one write: only the approval that reaches the count acts.
+        // Its entry with the approval's write, saying how many count once it's in.
         let (id, w, au) = (dep.to_string(), who.clone(), author.clone());
-        let (all, crossed) = self.db(move |s| s.approve(&id, &w, au.as_deref(), code_sql::now_ms(), row.approvals)).await?;
-        let counted = all.iter().filter(|a| Some(a.as_str()) != author.as_deref()).count() as u32;
-        self.audit("deploy.approved", service, env, Some(who.clone()), json!({ "deployment": dep, "approvals": counted, "needed": row.approvals })).await;
+        let counted = |all: &[String]| all.iter().filter(|a| Some(a.as_str()) != author.as_deref()).count() as u32;
+        let entry = crate::Audit::service("deploy.approved", service, env, Some(who.clone()), json!({ "deployment": dep, "needed": row.approvals }));
+        let approve = self.db(move |s| s.approve(&id, &w, au.as_deref(), code_sql::now_ms(), row.approvals));
+        let (all, crossed) = self.audit_deferred(entry, approve, |r| Some(r.as_ref().map_or_else(|_| Vec::new(), |(all, _)| vec![("approvals", json!(counted(all)))]))).await?;
         let mut out = json!({ "deployment": dep, "approved_by": all, "needed": row.approvals, "live": null });
         if crossed {
             match self.rollback(service, env, dep, Some(who), true, false).await {
@@ -3281,6 +3283,10 @@ impl Apps {
                     if let Ok(now) = this.db(|s| s.now()).await {
                         this.revoke_pass(now).await;
                         this.retired_drain_keys_pass(now).await;
+                        // Audit entries whose change never finished (a crash part way): as they are.
+                        if let Ok(published) = this.db(move |s| s.publish_stale_audits(now - crate::audit::STALE_PENDING_MS)).await {
+                            this.audit_written(&published);
+                        }
                     }
                 });
             }

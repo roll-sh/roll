@@ -38,7 +38,7 @@
 
 use crate::model::{DeployStatus, LinkKind};
 use crate::store::Revocation;
-use crate::{Apps, Code, Error, Result};
+use crate::{Apps, Audit, Error, Result};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -249,7 +249,12 @@ impl Apps {
         for env in &in_secrets {
             in_folders.push((env.clone(), self.key_to_rotate(service, kind, r#ref, env, who).await?));
         }
-        let (cred, until) = match old {
+        // Its entry commits with the change's first write (the swap, else roll secrets' first
+        // rotation's retirement row), whatever the redeploys do next: which environments, never
+        // a value; then what roll secrets didn't rotate.
+        let entry = Audit::service("link.rotated", service, "", actor.clone(), json!({ "kind": kind.as_str(), "ref": r#ref, "environments": targets }));
+        let change = async {
+            let (cred, until) = match old {
             None if !held => (None, self.db(|s| s.now()).await?),
             Some(old) => {
                 let new = self.deps.resources.link(kind, r#ref, service, &options).await.map_err(|e| Error::BadRequest(e.to_string()))?.ok_or_else(|| Error::BadRequest(format!("{} made no credential for the link", kind.as_str())))?;
@@ -258,13 +263,12 @@ impl Apps {
                 let until = self.db(|s| s.now()).await?;
                 let (sid, r, was, n) = (service.to_string(), r#ref.to_string(), old.kept.clone(), new.clone());
                 let swapped = self.db(move |s| s.rotate_link_minted(&sid, kind, &r, &was, &n, until)).await;
-                if !matches!(swapped, Ok(true)) {
+                if let Err(e) = swapped {
                     // Not kept: what was just made goes again.
                     if let Err(e) = self.deps.resources.unlink(kind, r#ref, &new.kept).await {
                         tracing::warn!(service, kind = kind.as_str(), r#ref, error = %e, "apps: a rotation's unused credential couldn't be revoked");
                     }
-                    swapped?;
-                    return Err(Error::Refused(Code::Stale, "the link changed meanwhile: try again".into()));
+                    return Err(e);
                 }
                 (Some(Credential::Minted { old, new: new.kept }), until)
             }
@@ -283,21 +287,22 @@ impl Apps {
                 }
                 (Some(Credential::Held(rotated)), until)
             }
-        };
-        // Then roll secrets, past every check: one that fails now (roll secrets itself) leaves the
-        // rest rotated, redeployed and said, and the answer names it.
-        let mut until = until;
-        let mut not_rotated = Vec::new();
-        for (env, key) in &in_folders {
-            match self.rotate_in_secrets(service, kind, r#ref, env, key, who).await {
-                Ok(at) => until = until.max(at),
-                Err(e) => not_rotated.push(format!("{env}: {e}")),
+            };
+            // Then roll secrets, past every check: one that fails now (roll secrets itself) leaves
+            // the rest rotated, redeployed and said, and the answer names it.
+            let mut until = until;
+            let mut not_rotated = Vec::new();
+            for (env, key) in &in_folders {
+                match self.rotate_in_secrets(service, kind, r#ref, env, key, who).await {
+                    Ok(at) => until = until.max(at),
+                    Err(e) => not_rotated.push(format!("{env}: {e}")),
+                }
             }
-        }
+            Ok::<_, Error>((cred, until, not_rotated))
+        };
+        let (cred, until, not_rotated) = self.audit_deferred(entry, change, |r| r.as_ref().ok().map(|(_, _, n)| vec![("not_rotated", json!(n.len()))])).await?;
         self.settings_changed();
         self.changed(service);
-        // Audited once it's swapped, whatever the redeploys do next: which environments, never a value.
-        self.audit("link.rotated", service, "", actor.clone(), json!({ "kind": kind.as_str(), "ref": r#ref, "environments": targets, "not_rotated": not_rotated.len() })).await;
         // The redeploys are made after `until`, so none of them counts as holding the old one.
         while self.db(|s| s.now()).await? <= until {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -323,7 +328,8 @@ impl Apps {
         }
         if let Some(why) = failed {
             // The old one back, and the new one revoked once what went live with it is gone.
-            let (back, message) = match cred {
+            let entry = Audit::service("link.rotated", service, "", actor, json!({ "kind": kind.as_str(), "ref": r#ref }));
+            let roll_back = async { Ok::<_, Error>(match cred {
                 None => (false, format!("{why}: roll secrets' new credential stays; the old one works until nothing runs with it, {} days at most", GRACE_MINUTES / 1440)),
                 Some(Credential::Minted { old, new }) => {
                     let now = self.db(|s| s.now()).await?;
@@ -335,10 +341,11 @@ impl Apps {
                     })
                 }
                 Some(Credential::Held(rotated)) => self.roll_back_held(service, kind, r#ref, rotated, &settled, until, why).await?,
-            };
+            }) };
+            // Its entry kept with the roll back's first write, saying whether it went back.
+            let (_, message) = self.audit_deferred(entry, roll_back, |r: &Result<(bool, String)>| Some(vec![("rolled_back", json!(r.as_ref().ok().map(|(b, _)| *b)))])).await?;
             self.settings_changed();
             self.changed(service);
-            self.audit("link.rotated", service, "", actor, json!({ "kind": kind.as_str(), "ref": r#ref, "rolled_back": back })).await;
             return Err(Error::Conflict(message));
         }
         let live = settled.iter().all(|d| !d.status.pending() && d.status != DeployStatus::Ready);
