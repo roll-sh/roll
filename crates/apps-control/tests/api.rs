@@ -12201,18 +12201,28 @@ async fn logs_past_their_retention_are_deleted() {
 /// What it was asked, in order, and the CA it answers (a test swaps it: a renewal).
 struct FakeVault(Mutex<Vec<String>>, Mutex<String>);
 
-/// Its CA's name answers `covers("ca:<name>")`: which CA a network's proxy serves.
-struct FakeInterception(String);
+/// Its CA's name answers `covers("ca:<name>")`: which CA a network's proxy serves. It counts the
+/// connections it was asked about (`live`) and the leaves it made.
+struct FakeInterception(String, std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize);
+
+impl FakeInterception {
+    fn new(ca: String) -> FakeInterception {
+        FakeInterception(ca, Default::default(), Default::default())
+    }
+}
 
 impl roll_intercept::Interception for FakeInterception {
     fn live(&self) -> anyhow::Result<bool> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         Ok(true)
     }
     fn covers(&self, host: &str) -> bool {
         host == "api.stripe.com" || host.strip_prefix("ca:") == Some(self.0.as_str())
     }
-    fn leaf(&self, _host: &str) -> anyhow::Result<roll_intercept::Leaf> {
-        anyhow::bail!("no leaves in the fake")
+    fn leaf(&self, host: &str) -> anyhow::Result<roll_intercept::Leaf> {
+        self.2.fetch_add(1, Ordering::SeqCst);
+        let made = rcgen::generate_simple_self_signed(vec![host.to_string()])?;
+        Ok(roll_intercept::Leaf { cert_pem: made.cert.pem(), key_pem: made.signing_key.serialize_pem().into() })
     }
     fn filter(&self, _req: roll_intercept::Outgoing<'_>) -> Result<roll_intercept::Filtered, String> {
         Ok(Default::default())
@@ -12244,7 +12254,7 @@ impl apps_control::integrations::SecretSource for FakeVault {
     async fn intercept(&self, project: &str, env: &str, _hosts: &[String]) -> anyhow::Result<Option<apps_control::integrations::Intercept>> {
         self.0.lock().push(format!("intercept {project}/{env}"));
         let ca = self.1.lock().clone();
-        Ok(Some(apps_control::integrations::Intercept { ca_pem: format!("-----BEGIN CERTIFICATE-----\n{ca}\n-----END CERTIFICATE-----"), expires_at: code_sql::now_ms() + 86_400_000, interception: Arc::new(FakeInterception(ca)) }))
+        Ok(Some(apps_control::integrations::Intercept { ca_pem: format!("-----BEGIN CERTIFICATE-----\n{ca}\n-----END CERTIFICATE-----"), expires_at: code_sql::now_ms() + 86_400_000, interception: Arc::new(FakeInterception::new(ca)) }))
     }
     async fn end_intercept(&self, project: &str, env: &str) -> anyhow::Result<()> {
         self.0.lock().push(format!("end {project}/{env}"));
@@ -12418,6 +12428,50 @@ async fn a_closed_environment_uses_its_keys_without_seeing_them() {
         assert!(call(&w.api, "DELETE", &format!("/v1/apps/services/{svc}/environments/staging"), None).await.0.is_success());
     }
     assert!(vault.0.lock().contains(&format!("end {}/staging", w.project)), "{:?}", vault.0.lock());
+}
+
+/// A closed network's code chooses how often it connects to a host its keys are bound to: at
+/// most 16 of those connections are served at once (the rest closed at once, and counted as
+/// refused), and the host's leaf is made once, however many race for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_networks_intercepted_connections_are_bounded() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let proxies = apps_control::runtime::egress::Proxies::new(dir.path().to_path_buf(), false);
+    let i = Arc::new(FakeInterception::new("CA".into()));
+    proxies.set_interception("net", Some(i.clone()));
+    let sock = proxies.socket_dir(&proxies.serve("net", &["api.stripe.com".to_string()]).unwrap()).join("s.sock");
+    // Each says CONNECT, then sends nothing: one served waits for its TLS handshake, holding its
+    // place.
+    let conns = (0..40).map(|_| {
+        let sock = sock.clone();
+        tokio::spawn(async move {
+            let mut c = tokio::net::UnixStream::connect(&sock).await.unwrap();
+            c.write_all(b"CONNECT api.stripe.com:443 HTTP/1.1\r\nhost: api.stripe.com:443\r\n\r\n").await.unwrap();
+            let mut head = [0u8; 39];
+            c.read_exact(&mut head).await.unwrap();
+            assert!(head.starts_with(b"HTTP/1.1 200"), "{:?}", String::from_utf8_lossy(&head));
+            // Closed (EOF) or held past a few seconds.
+            let closed = matches!(tokio::time::timeout(Duration::from_secs(3), c.read(&mut [0u8; 1])).await, Ok(Ok(0) | Err(_)));
+            (closed, c)
+        })
+    });
+    let conns: Vec<_> = conns.collect();
+    let mut held = Vec::new();
+    let mut closed = 0;
+    for c in conns {
+        let (was_closed, c) = c.await.unwrap();
+        if was_closed {
+            closed += 1;
+        } else {
+            held.push(c);
+        }
+    }
+    assert_eq!((held.len(), closed), (16, 24));
+    assert_eq!(i.1.load(Ordering::SeqCst), 16, "only the ones served were asked about");
+    assert_eq!(i.2.load(Ordering::SeqCst), 1, "one leaf for the host");
+    let refused = proxies.intercepted("net").unwrap().refused;
+    assert!(!refused.is_empty() && refused.iter().all(|r| r.contains("more than 16 intercepted connections at once")), "{refused:?}");
 }
 
 /// Work after an answer (Vercel's `waitUntil`): an instance that asks at `ROLL_AWAKE_URL` isn't
