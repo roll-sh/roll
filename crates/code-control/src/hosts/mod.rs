@@ -293,6 +293,9 @@ pub struct Hosts {
     pub(crate) outbox_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// What hosts said about who can push, for a short while ([`trust`]).
     pub(crate) vouched: trust::Vouched,
+    /// Where each repo's rotation of merge requests to read verdicts of again goes on
+    /// ([`sync`]'s `verdicts_again`).
+    pub(crate) verdict_cursor: Mutex<HashMap<String, String>>,
     started: std::sync::atomic::AtomicBool,
 }
 

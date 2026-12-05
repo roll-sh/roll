@@ -131,16 +131,32 @@ pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>> {
     }
     let pr: Option<PullRequest> = matches!(env.event_type.as_str(), "git.pullrequest.created" | "git.pullrequest.updated").then(|| serde_json::from_value(env.resource.clone()).ok()).flatten();
     let mut out = vec![one(headers, env)?];
-    // Every reviewer's vote as it is now, each named after its reviewer (one vote per person).
+    // Every reviewer's vote as it is now: a reason to read them.
     if let Some(pr) = pr {
-        for r in pr.reviewers.iter().filter(|r| !r.is_container).take(crate::MAX_PAGE) {
-            let Some(who) = r.unique_name.clone().filter(|n| !n.is_empty()) else { continue };
+        let head = pr.last_merge_source_commit.as_ref().map(|c| c.commit_id.clone()).filter(|s| !s.is_empty());
+        out.extend(votes(&pr).into_iter().map(|mut d| {
+            d.head = head.clone();
+            Event::Review(d)
+        }));
+    }
+    Ok(out)
+}
+
+/// Every reviewer's vote on `pr` as it is now, each named after its reviewer (one vote per
+/// person), with no head (a vote names none).
+pub(crate) fn votes(pr: &super::wire::PullRequest) -> Vec<ReviewDraft> {
+    pr.reviewers
+        .iter()
+        .filter(|r| !r.is_container)
+        .take(crate::MAX_PAGE)
+        .filter_map(|r| {
+            let who = r.unique_name.clone().filter(|n| !n.is_empty())?;
             let verdict = match r.vote {
                 v if v > 0 => Verdict::Approve,
                 v if v < 0 => Verdict::RequestChanges,
                 _ => Verdict::Comment,
             };
-            out.push(Event::Review(ReviewDraft {
+            Some(ReviewDraft {
                 change: pr.pull_request_id,
                 id: format!("vote:{}", who.to_lowercase()),
                 author: Some(who),
@@ -149,12 +165,11 @@ pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>> {
                 body: String::new(),
                 // Azure can't say who may push: a vote never decides in roll.
                 outside: true,
-                head: pr.last_merge_source_commit.as_ref().map(|c| c.commit_id.clone()).filter(|s| !s.is_empty()),
+                head: None,
                 url: None,
-            }));
-        }
-    }
-    Ok(out)
+            })
+        })
+        .collect()
 }
 
 /// Azure sends no event header: the kind is the body's `eventType`.

@@ -158,6 +158,17 @@ pub(super) struct PullRequest {
     pub source: Endpoint,
     pub destination: Endpoint,
     pub links: Links,
+    /// Everyone who took part, each with their verdict now (one per person).
+    pub participants: Vec<Participant>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct Participant {
+    pub user: Option<Account>,
+    /// `approved`, `changes_requested`, or none.
+    pub state: Option<String>,
+    pub approved: bool,
 }
 
 impl PullRequest {

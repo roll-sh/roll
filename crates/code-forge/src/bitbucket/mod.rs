@@ -430,6 +430,37 @@ impl Forge for Client {
     }
 
     /// An approval or a request for changes, each one per person; `Comment` takes back both.
+    /// Each participant's verdict now, from the pull request itself (`participants`: one approval
+    /// and one request for changes per person, the whole list in the one answer). It names no
+    /// head: the caller knows it from the verdict's event.
+    async fn reviews(&self, repo: &RepoPath, number: u64) -> Result<Vec<crate::event::ReviewDraft>> {
+        let pr: PullRequest = self.get(self.repo_url(repo, &["pullrequests", &number.to_string()])?).await?;
+        Ok(pr
+            .participants
+            .iter()
+            .filter_map(|p| {
+                let who = p.user.as_ref().and_then(model::Account::id)?;
+                let verdict = match p.state.as_deref() {
+                    Some("changes_requested") => Verdict::RequestChanges,
+                    _ if p.approved || p.state.as_deref() == Some("approved") => Verdict::Approve,
+                    _ => return None,
+                };
+                Some(crate::event::ReviewDraft {
+                    change: number,
+                    id: format!("verdict:{who}"),
+                    author: Some(who),
+                    author_id: None,
+                    verdict,
+                    body: String::new(),
+                    outside: true,
+                    head: None,
+                    url: pr.links.html(),
+                })
+            })
+            .take(crate::MAX_PAGE)
+            .collect())
+    }
+
     async fn set_verdict(&self, repo: &RepoPath, number: u64, _head: &str, verdict: Verdict, _body: &crate::body::Body) -> Result<bool> {
         let n = number.to_string();
         let url = |what: &str| self.repo_url(repo, &["pullrequests", &n, what]);

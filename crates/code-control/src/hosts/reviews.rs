@@ -110,7 +110,10 @@ pub(crate) async fn review(code: &Code, side: &HostSide, r: &RepoRow, d: ReviewD
     };
     let existing = code.db.review_by_external(&r.id, source, &d.id)?;
     if let Some(v) = &existing {
-        if !v.dismissed && v.verdict == verdict && v.body == d.body && v.head == head {
+        // Unchanged; or unchanged since a person dismissed it in roll, which stands until the
+        // host's verdict changes (only roll's own dismissals, of a read that wasn't whole or of a
+        // verdict that left the host, give way to the next read).
+        if v.verdict == verdict && v.body == d.body && v.head == head && (!v.dismissed || v.dismissed_by.as_deref() != Some("roll")) {
             return Ok(());
         }
         // Retired: a later verdict takes its key.
@@ -142,7 +145,8 @@ pub(crate) async fn review(code: &Code, side: &HostSide, r: &RepoRow, d: ReviewD
         url: d.url.as_deref(),
         outside: !inside,
     })?;
-    if head == c.head {
+    // A review that's only shown answers nobody's request for one.
+    if head == c.head && crate::review::decides(source) {
         code.db.finish_review_requests(&c.id, &reviewer, Some(&c.head))?;
     }
     if let Some(v) = code.db.review_by_external(&r.id, source, &d.id)? {
@@ -152,29 +156,39 @@ pub(crate) async fn review(code: &Code, side: &HostSide, r: &RepoRow, d: ReviewD
     Ok(())
 }
 
-/// Every person's verdict on merge request `number`, read from the host (for hosts that send no
-/// webhook when a review is dismissed).
+/// What a review event said about its author's verdict: only which head they gave it on, never the
+/// verdict itself (that comes from a read).
+pub(crate) struct Hint {
+    pub author: String,
+    pub author_id: Option<String>,
+    pub head: Option<String>,
+}
+
+/// Every person's verdict on merge request `number`, read whole from the host and made roll's
+/// ([`match_read`]). A review event on any host is only a reason to call this: its payload's
+/// verdict is never applied, so a delivery retried late can't put back what a newer read took
+/// away. One read-and-apply per merge request at a time (its lock; every caller also holds the
+/// repo's), so a read is never applied after a newer one.
 ///
-/// The rule: any read that doesn't come back whole, whatever kept it from being (a list that
-/// moved under it, a page that couldn't be read, more reviews than roll reads, a host that's
-/// down or refuses roll), leaves the merge request's approvals from the host unknown at once:
-/// they stop deciding (unknown is "not approved"), while the change requests roll last read
-/// keep deciding (unknown never lifts a block). A `host_verdict` notice says why, and the next
-/// whole read takes it away and puts each verdict back. A read that failed for a reason that can
-/// pass goes back as an error, to be retried with backoff; one with more reviews than roll reads
-/// is done (it would fail the same), and is read again at the merge request's next review event
-/// and at each reconcile.
-pub(crate) async fn read_verdicts(code: &Code, side: &HostSide, r: &RepoRow, number: u64) -> Result<()> {
+/// Any read that doesn't come back whole, whatever kept it from being (a list that moved under
+/// it, a page that couldn't be read, more reviews than roll reads, a host that's down or refuses
+/// roll), leaves the merge request's approvals from the host unknown at once: they stop counting
+/// (unknown is "not approved"), while the change requests roll last read keep counting (unknown
+/// never lifts a block). A `host_verdict` notice says why, and the next whole read takes it away
+/// and puts each verdict back. A read that failed for a reason that can pass goes back as an
+/// error, to be retried with backoff; one with more reviews than roll reads is done (it would fail
+/// the same) and is read again at the merge request's next review event and in reconcile's
+/// rotation.
+pub(crate) async fn read_verdicts(code: &Code, side: &HostSide, r: &RepoRow, number: u64, hints: &[Hint]) -> Result<()> {
+    let lock = code.hosts.lock(&format!("{}#mr{number}", r.id));
+    let _one = lock.lock().await;
     let Some(c) = change_for(code, r, number)? else { return Ok(()) };
     let unknown = format!("host-unknown:{}", c.id);
     let e = match side.forge.reviews(&side.remote.repo_path(), number).await {
-        Ok(all) => {
+        Ok(read) => {
             let ours = |d: &ReviewDraft| d.author.as_deref().is_some_and(|a| trust::is_ours(side, a, d.author_id.as_deref()));
-            let approved = all.iter().any(|d| ours(d) && d.verdict == code_forge::Verdict::Approve);
-            let was_unknown = crate::github::mark(code, &unknown)?.is_some();
-            for v in all {
-                review(code, side, r, v).await?;
-            }
+            let approved = read.iter().any(|d| ours(d) && d.verdict == code_forge::Verdict::Approve);
+            match_read(code, side, r, &c, read, hints).await?;
             // An approval roll's account couldn't take back that's gone now (taken back by hand,
             // or a later try that failed only to answer): nothing is left to say.
             if !approved && crate::github::mark(code, &format!("host-withdraw:{}", c.id))?.is_some() {
@@ -184,7 +198,7 @@ pub(crate) async fn read_verdicts(code: &Code, side: &HostSide, r: &RepoRow, num
                 }
                 note_withdrawal(code, r, &c.id, number, None)?;
             }
-            if was_unknown {
+            if crate::github::mark(code, &unknown)?.is_some() {
                 crate::github::clear_mark(code, &unknown)?;
                 code.emit_change(&code.change_or_404(&c.id)?);
             }
@@ -198,10 +212,14 @@ pub(crate) async fn read_verdicts(code: &Code, side: &HostSide, r: &RepoRow, num
         ForgeError::TooMany(_) => format!("this merge request has more reviews on {host} than roll reads ({e})"),
         _ => format!("this merge request's reviews on {host} couldn't be read whole ({e})"),
     };
-    let why = format!("{what}: approvals there don't count in roll until they can be read, and change requests read before still do. Approving in roll counts.");
     let source = side.remote.kind.as_str();
+    let why = if crate::review::decides(source) {
+        format!("{what}: approvals there don't count in roll until they can be read, and the change requests roll read before still do. To land without one, someone who can push dismisses it in roll.")
+    } else {
+        format!("{what}: what roll shows of them may be out of date (on {host} reviews are shown for information; approve or request changes in roll).")
+    };
     for v in code.db.reviews(&c.id)?.into_iter().filter(|v| v.source == source && !v.dismissed && v.verdict == Verdict::Approve) {
-        if code.db.dismiss_review(&v.id, "roll", "the host's reviews couldn't be read whole")?
+        if code.db.dismiss_review(&v.id, "roll", UNKNOWN)?
             && let Some(v) = code.db.review(&v.id)?
         {
             code.emit(&r.id, "review", serde_json::to_value(&v).unwrap_or_default());
@@ -217,15 +235,53 @@ pub(crate) async fn read_verdicts(code: &Code, side: &HostSide, r: &RepoRow, num
     }
 }
 
-/// A review event on merge request `number` whose verdicts are unknown: read them again.
-pub(crate) async fn reread_if_unknown(code: &Code, side: &HostSide, r: &RepoRow, number: u64) {
-    let unknown = match change_for(code, r, number) {
-        Ok(Some(c)) => crate::github::mark(code, &format!("host-unknown:{}", c.id)).ok().flatten().is_some(),
-        _ => false,
-    };
-    if unknown && let Err(e) = read_verdicts(code, side, r, number).await {
-        tracing::warn!(repo = %r.full_name(), number, error = %e, "reading a merge request's reviews; the next look tries again");
+/// Why roll set aside a host approval while the host's reviews couldn't be read whole.
+const UNKNOWN: &str = "the host's reviews couldn't be read whole";
+
+/// Make roll's verdicts from the host on change `c` equal `read`, one whole read of the host's
+/// current state: each verdict in it applied ([`review`]), and every verdict from the host that it
+/// doesn't list dismissed (every host's read names each person's verdict by one key per person,
+/// so one it doesn't list is gone: a review deleted on the host, which no host sends an event
+/// for, stops deciding at the next read).
+///
+/// The head a verdict is of: the one the host names for that review (Gitea), else the one its
+/// event named (`hints`, for its author), else the head of roll's latest record of that person's
+/// verdict (a verdict that changed since was given on that head or a later one, so this errs
+/// towards stale), else, for a change request, the change's head now. An approval with none of
+/// those (first seen by a read, its event lost) is of no head roll knows, and decides nothing
+/// until an event names one.
+async fn match_read(code: &Code, side: &HostSide, r: &RepoRow, c: &Change, read: Vec<ReviewDraft>, hints: &[Hint]) -> Result<()> {
+    let source = side.remote.kind.as_str();
+    let git = |cs: &str| code.store.resolve(&r.id, cs).ok().flatten().and_then(|cs| code.store.git_of(&r.id, &cs).ok().flatten()).map(|(g, _)| g.hex());
+    let mut listed = std::collections::HashSet::new();
+    for mut d in read {
+        listed.insert(d.id.clone());
+        if d.head.is_none() {
+            let author = d.author.as_deref().unwrap_or("");
+            let hint = hints.iter().find(|h| match (h.author_id.as_deref(), d.author_id.as_deref()) {
+                (Some(a), Some(b)) => a == b,
+                _ => h.author.eq_ignore_ascii_case(author),
+            });
+            let verdict = match d.verdict {
+                code_forge::Verdict::Approve => Verdict::Approve,
+                code_forge::Verdict::RequestChanges => Verdict::RequestChanges,
+                code_forge::Verdict::Comment => Verdict::Comment,
+            };
+            let kept = || code.db.review_by_external(&r.id, source, &d.id).ok().flatten().and_then(|v| git(&v.head));
+            d.head = hint.and_then(|h| h.head.clone()).or_else(kept).or_else(|| (verdict == Verdict::RequestChanges).then(|| git(&c.head)).flatten());
+        }
+        review(code, side, r, d).await?;
     }
+    for v in code.db.reviews(&c.id)? {
+        let gone = v.source == source && !v.dismissed && v.external_id.as_ref().is_some_and(|id| !listed.contains(id) && !id.contains('#'));
+        if gone && code.db.dismiss_review(&v.id, "roll", &format!("no longer on {}", side.remote.kind.display()))? {
+            if let Some(v) = code.db.review(&v.id)? {
+                code.emit(&r.id, "review", serde_json::to_value(&v).unwrap_or_default());
+            }
+            code.emit_change(&code.change_or_404(&c.id)?);
+        }
+    }
+    Ok(())
 }
 
 /// A comment on lines, or a reply in a thread roll keeps: into that thread, running its `@roll`
@@ -514,16 +570,26 @@ fn note_withdrawal(code: &Code, r: &RepoRow, change: &str, number: u64, why: Opt
 }
 
 /// What a change on a host should know about its verdicts there: an approval roll's account
-/// couldn't take back, and verdicts the host's reviews couldn't be read whole for.
+/// couldn't take back, verdicts the host's reviews couldn't be read whole for, and, where the
+/// host's reviews are only shown (Gitea, Forgejo), that they don't decide.
 pub(crate) fn notices(code: &Code, c: &Change) -> Vec<crate::model::Blocker> {
-    if c.origin.is_none() {
-        return Vec::new();
-    }
-    ["host-withdraw", "host-unknown"]
+    let Some(origin) = &c.origin else { return Vec::new() };
+    let mut out: Vec<crate::model::Blocker> = ["host-withdraw", "host-unknown"]
         .into_iter()
         .filter_map(|k| crate::github::mark(code, &format!("{k}:{}", c.id)).ok().flatten())
         .map(|why| crate::model::Blocker::new("host_verdict", why))
-        .collect()
+        .collect();
+    let source = origin.host.as_str();
+    if !crate::review::decides(source)
+        && code.db.reviews(&c.id).is_ok_and(|all| all.iter().any(|v| v.source == source && !v.dismissed && matches!(v.verdict, Verdict::Approve | Verdict::RequestChanges)))
+    {
+        let host = origin.host.display();
+        out.push(crate::model::Blocker::new(
+            "host_verdict",
+            format!("Reviews on {host} are shown for information and don't decide here: approve or request changes in roll."),
+        ));
+    }
+    out
 }
 
 /// Comments made in roll in a thread on a merge request's change: a new thread starts one on the

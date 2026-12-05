@@ -45,7 +45,7 @@ struct Host {
     whoami_down: AtomicBool,
     /// The host refuses to take roll's account's approval back (a token without the right).
     refuse_withdrawal: AtomicBool,
-    /// Each person's verdict, where the host keeps reviews (Gitea's); none: it doesn't.
+    /// Each person's verdict now, as the host lists it (none: it lists no reviews yet).
     reviews: Mutex<Option<Vec<code_forge::ReviewDraft>>>,
     /// Why its reviews can't be read whole now, if they can't.
     reviews_error: Mutex<Option<fn() -> ForgeError>>,
@@ -262,9 +262,24 @@ impl Connector for Wire {
                 sender: Some("ada".into()),
             })]);
         }
+        // A verdict given on the host: the host's state changes (unless it's a delivery sent again
+        // late, `replay`), and the delivery says so.
         if let Some(r) = v.get("review") {
-            let verdict = if r["verdict"] == "approve" { code_forge::Verdict::Approve } else { code_forge::Verdict::Comment };
+            let verdict = match r["verdict"].as_str() {
+                Some("approve") => code_forge::Verdict::Approve,
+                Some("request_changes") => code_forge::Verdict::RequestChanges,
+                _ => code_forge::Verdict::Comment,
+            };
             let who = r["author"].as_str().unwrap_or_default().to_string();
+            let on = r["on"].as_u64().unwrap_or(0);
+            if r["replay"] != true {
+                let mut all = self.0.reviews.lock();
+                let all = all.get_or_insert_with(Vec::new);
+                all.retain(|d| !(d.change == on && d.author.as_deref() == Some(who.as_str())));
+                if verdict != code_forge::Verdict::Comment {
+                    all.push(code_forge::ReviewDraft { change: on, id: format!("approval:{who}"), author: Some(who.clone()), author_id: None, verdict, body: String::new(), outside: true, head: None, url: None });
+                }
+            }
             return Ok(vec![Event::Review(code_forge::ReviewDraft {
                 change: r["on"].as_u64().unwrap_or(0),
                 id: format!("approval:{who}"),
@@ -927,6 +942,66 @@ async fn reviews_go_both_ways_and_only_writers_approvals_decide() {
     *host.reviews_error.lock() = None;
     assert_eq!(deliver(&a, &repo_id, &secret, "v8", json!({ "review": { "on": 5, "author": "ada", "verdict": "approve", "head": pushed } })).await, 200);
     until("read whole at the next review", || async { deciding("ada", "approve").await && !unknown().await }).await;
+
+    // A verdict in roll is what a read of the host says, never what a delivery says: cy requests
+    // changes (W2), then an older delivery of cy's approval (W1) is handled late. The read still
+    // says changes are requested.
+    host.members.lock().push("cy".into());
+    assert_eq!(deliver(&a, &repo_id, &secret, "w2", json!({ "review": { "on": 5, "author": "cy", "verdict": "request_changes", "head": pushed } })).await, 200);
+    until("cy's request for changes", || async { deciding("cy", "request_changes").await }).await;
+    assert_eq!(deliver(&a, &repo_id, &secret, "w1", json!({ "review": { "on": 5, "author": "cy", "verdict": "approve", "head": pushed, "replay": true } })).await, 200);
+    assert!(deciding("cy", "request_changes").await && !deciding("cy", "approve").await, "a late delivery's verdict was applied");
+    // A review deleted on the host (no host says so) stops deciding at the next read.
+    host.reviews.lock().as_mut().unwrap().retain(|d| d.author.as_deref() != Some("cy"));
+    assert_eq!(deliver(&a, &repo_id, &secret, "m4", json!({ "change": 5 })).await, 200);
+    until("cy's deleted review gone", || async { !deciding("cy", "request_changes").await }).await;
+}
+
+/// Reviews from Gitea and Forgejo are shown in roll but don't decide (their list can't yet be read
+/// whole with certainty): a writer's approval there doesn't meet `required_approvals`, and their
+/// request for changes doesn't block. The same verdicts from GitLab do both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gitea_reviews_are_shown_but_dont_decide() {
+    let Setup { a, repo_id, .. } = connected().await;
+    let changes = a.ok("GET", "/v1/code/repos/acme/app/changes", None).await;
+    let c5 = changes.as_array().unwrap().iter().find(|c| c["origin"]["number"] == 5).unwrap()["id"].as_str().unwrap().to_string();
+    a.ok("PATCH", "/v1/code/repos/acme/app/review-settings", Some(json!({ "required_approvals": 1 }))).await;
+    let blockers = || async {
+        let c = a.ok("GET", &format!("/v1/code/changes/{c5}"), None).await;
+        c["blockers"].as_array().unwrap().iter().map(|b| b["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let c = a.code.change_or_404(&c5).unwrap();
+    let say = |source: &str, who: &str, verdict| {
+        let reviewer = code_control::review::Reviewer::user(who);
+        a.code
+            .db
+            .insert_review(&code_control::review::store::NewReview {
+                id: &format!("rv_{source}_{who}"),
+                change_id: &c.id,
+                repo_id: &repo_id,
+                revision: c.revision,
+                head: &c.head,
+                reviewer: &reviewer,
+                verdict,
+                body: "",
+                source,
+                external_id: Some(&format!("verdict:{who}")),
+                url: None,
+                outside: false,
+            })
+            .unwrap();
+    };
+    assert!(blockers().await.contains(&"needs_approval".to_string()));
+    say("gitea", "lee", code_control::review::Verdict::Approve);
+    say("gitea", "bo", code_control::review::Verdict::RequestChanges);
+    let now = blockers().await;
+    assert!(now.contains(&"needs_approval".to_string()) && !now.contains(&"changes_requested".to_string()), "{now:?}");
+    let shown = a.ok("GET", &format!("/v1/code/changes/{c5}/reviews"), None).await;
+    assert!(shown.as_array().unwrap().iter().any(|r| r["source"] == "gitea" && r["verdict"] == "approve" && r["decides"] == false), "{shown}");
+    say("gitlab", "lee", code_control::review::Verdict::Approve);
+    say("gitlab", "bo", code_control::review::Verdict::RequestChanges);
+    let now = blockers().await;
+    assert!(!now.contains(&"needs_approval".to_string()) && now.contains(&"changes_requested".to_string()), "{now:?}");
 }
 
 /// While the host can't say which account is roll's, nobody's words are read (roll's own approval
