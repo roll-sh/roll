@@ -7867,12 +7867,13 @@ approval). A request:
   principal with `admin`). An approver named by role, `role:admin`, is anyone with that role **or a
   higher one** (an owner is above an admin, so `role:admin` counts owners; `role:owner` is owners
   alone);
-- **mails each person who may approve it** when it opens, and again when it's reopened after a
-  reject: the people named, those with a named role or higher, or (no approvers named) the
+- **mails each person who may approve it** when it opens (every kind: a change, an environment's
+  delete, a leak's rotation), and again when it's reopened after a reject: the people named, those with a named role or higher, or (no approvers named) the
   project's admins and owners; never its author, at most 20, once per request and person each time,
   queued in the request's own transaction and sent by the notifications worker through the
   person's own account address (as an elevation mails its approvers). The mail names the keys, the
-  environment, the folder and the request's message, with a link to it, never a value. No
+  environment, the folder and the request's message, with a link to it, never a value (a delete
+  names the environment; a rotation, the key that leaked). No
   preference turns it off (none exists); tokens and identities aren't mailed. A request shows
   `waiting_on_you` to a caller who may approve a gate that still needs approvals and hasn't
   approved it yet (the dashboard's list marks it "waiting on you");
@@ -7943,7 +7944,9 @@ reviewer needs `admin` on each folder the request changes (a folder's own admin 
 folder's requests), and a review counts only for the gates whose scope its reviewer is admin of:
 an admin of `/payments` approves for `/payments`' gate, never for a protected environment's own
 (`gates` on each review); applying checks the gates in the applying transaction, and a bypass of gates
-that aren't met is audited. Backups carry folder policies, and a restore sets them last. Only who
+that aren't met is audited. Backups carry folder policies, and each environment's protection with
+its `approval_ttl_days` and `bypass` list (a backup from before them restores the defaults: 7 days,
+the standing admins), and a restore sets them last. Only who
 may change what is per folder: reading (untrusted readers, exposure in health) stays the
 environment's.
 
