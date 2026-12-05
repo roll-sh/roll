@@ -1,7 +1,9 @@
 import { ArrowDown, Pause, Play, Search, X } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode, useMemo } from "react";
-import { deployStatus, instanceStateLabel, instanceTone, type AccessLine, type DeployStatus, type InstanceState, type LogLine, type Tone } from "@/lib/apps-api";
+import { deployStatus, instanceStateLabel, instanceTone, type AccessLine, type DeployAnswer, type DeployStatus, type InstanceState, type LogLine, type Tone, type VariablesMove } from "@/lib/apps-api";
+import { Link } from "@/components/link";
 import { ApiError } from "@/lib/roll-api";
+import { stringifySearch } from "@/lib/search";
 import { useMarkActions } from "../mark-state";
 
 export const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -42,6 +44,17 @@ export function StateBadge({ state }: { state: InstanceState }) {
   );
 }
 
+/** A queued deploy that moved its environment's variables on the way (`variables_move`). */
+export interface DeployMove {
+  environment: string;
+  move: VariablesMove;
+}
+
+function deployMove(out: unknown): DeployMove | null {
+  const d = out as Partial<DeployAnswer> | null;
+  return d && typeof d === "object" && d.variables_move && typeof d.environment === "string" ? { environment: d.environment, move: d.variables_move } : null;
+}
+
 /** Runs an action against rolld; a failure shows and plays `error` on every mark. */
 export function useRunner(after: () => unknown) {
   const { play } = useMarkActions();
@@ -49,11 +62,15 @@ export function useRunner(after: () => unknown) {
   const [error, setError] = useState<string | null>(null);
   // What failed (the action's key: "firewall", "restart:<instance>"), for the toast to name.
   const [failed, setFailed] = useState<string | null>(null);
+  // What a deploy the action queued did with the environment's variables, for a toast to say.
+  const [moved, setMoved] = useState<DeployMove | null>(null);
   const run = async <T,>(key: string, fn: () => Promise<T>): Promise<T | undefined> => {
     setBusy(key);
     setError(null);
+    setMoved(null);
     try {
       const out = await fn();
+      setMoved(deployMove(out));
       await after();
       return out;
     } catch (e) {
@@ -65,16 +82,52 @@ export function useRunner(after: () => unknown) {
       setBusy(null);
     }
   };
-  return { busy, error, failed, setError, run };
+  return { busy, error, failed, setError, moved, setMoved, run };
 }
 export type Runner = ReturnType<typeof useRunner>;
+
+/** What a deploy's `variables_move` says, as a toast: its words, its dot, and where to look in roll secrets. */
+export function moveNote(project: string, { environment, move: m }: DeployMove): { text: string; tone: Tone; href?: string; link?: string } | null {
+  const at = (more: Record<string, string> = {}) => `/dashboard/projects/${project}/secrets${stringifySearch({ env: environment, path: m.folder, ...more })}`;
+  switch (m.state) {
+    case "moved":
+      return { text: `Variables moved to roll secrets (${m.folder})`, tone: "ok", href: at(), link: "Open in roll secrets" };
+    case "requested":
+      return { text: m.moved ? `Change request ${m.request} opened` : `Change request ${m.request} is waiting for approval`, tone: "busy", href: at({ tab: "requests" }), link: "Open the request" };
+    case "declined":
+      return { text: `Stayed in roll apps: change request ${m.request} ended without being applied`, tone: "muted" };
+    case "apps":
+      return { text: `Stayed in roll apps: ${m.refused ?? m.message ?? "roll secrets didn't take them"}`, tone: "muted" };
+    default:
+      return null;
+  }
+}
 
 /**
  * A runner's error where it can be seen whatever was clicked: fixed to the bottom of the window
  * (Settings is screens tall: a note above the tabs is off-screen), naming what failed, until
- * dismissed or the next action.
+ * dismissed or the next action. With `project`, what a queued deploy did with the environment's
+ * variables shows there too ([`moveNote`]).
  */
-export function RunnerError({ runner }: { runner: Runner }) {
+export function RunnerError({ runner, project }: { runner: Runner; project?: string }) {
+  const note = !runner.error && project && runner.moved ? moveNote(project, runner.moved) : null;
+  if (note)
+    return (
+      <div role="status" className="rise fixed inset-x-4 bottom-4 z-50 mx-auto flex max-w-xl items-start gap-3 rounded-xl border border-line-2 bg-panel px-4 py-3 text-[13px]">
+        <i className={`mt-1.5 size-1.5 shrink-0 rounded-full ${TONE_DOT[note.tone]}`} />
+        <p className="min-w-0 flex-1 text-fg">
+          {note.text}
+          {note.href && (
+            <Link href={note.href} className="ml-2 text-accent hover:underline">
+              {note.link}
+            </Link>
+          )}
+        </p>
+        <button type="button" className="text-muted hover:text-fg" aria-label="Dismiss" onClick={() => runner.setMoved(null)}>
+          <X className="size-3.5" strokeWidth={1.5} />
+        </button>
+      </div>
+    );
   if (!runner.error) return null;
   return (
     <div role="alert" className="rise fixed inset-x-4 bottom-4 z-50 mx-auto flex max-w-xl items-start gap-3 rounded-xl border border-danger/40 bg-panel px-4 py-3 text-[13px]">

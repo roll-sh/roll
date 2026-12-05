@@ -349,6 +349,11 @@ pub enum Error {
     /// placeholders); any other 403 is `forbidden`.
     #[error("{0}")]
     MakerUnreachable(String),
+    /// 403 `needs_session`: a person's own call (applying or rolling back without approval) that
+    /// only their signed-in session or the operator's token makes, never a token, as the gate
+    /// answers its `session_only` rows.
+    #[error("{0}")]
+    NeedsSession(String),
     #[error("{0}")]
     NotFound(String),
     /// 409 with a code: `conflict`, `approval_required`, `stale`, `last_environment`.

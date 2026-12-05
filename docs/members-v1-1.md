@@ -499,8 +499,9 @@ role's product rules (no workspace rule), narrowed to the environment. Then:
 - making or widening tokens: `may_grant(maker, scope)` covers by standing rules, as a token's
   temporary rules never let it make a wider token (permissions.md, "Remembered approvals");
 - being a `role:` approver of a change request, a folder policy or another elevation;
-- reviewing or bypassing a roll secrets change request (`…/requests/{id}/review`, `…/apply` with
-  `bypass`);
+- reviewing or bypassing a roll secrets change request (`…/requests/{id}/review`, `…/apply` or
+  `…/rollback` with `bypass`), or changing who must approve one (an environment's protection,
+  approvals and approvers, `…/policy`; a folder's policy, `…/folder-policies`);
 - previews' `visual/accept`, `regressions/accept` and `approve` (accepting a review, letting a
   fork's pull request run with the project's data);
 - seeing and planting decoys (`Secrets::sees_decoys` asks `standing_allows(Admin, whole project)`).

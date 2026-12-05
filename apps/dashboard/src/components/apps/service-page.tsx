@@ -655,7 +655,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
         />
       )}
 
-      <RunnerError runner={runner} />
+      <RunnerError runner={runner} project={service.project} />
       {env && <Conditions service={service} env={env} runner={runner} go={go} />}
       {env && <RedeployBanner service={service.id} env={env} runner={runner} onRedeploy={redeploy} />}
       {env?.crash_loop && (

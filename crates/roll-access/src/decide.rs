@@ -485,16 +485,27 @@ impl Access {
                 return Ok(Decision { product: Some(about.0.to_string()), action: Some(action), route: Some(route), ..Decision::deny(format!("the person's roles can't {action} {}", about.0)) });
             }
         }
+        // A list that never asks (the MCP registry): where the rules would, it answers only the
+        // items they allow outright; past a quota it's refused.
+        if row.never_asks && outcome == Outcome::Ask {
+            if quota.is_some() {
+                outcome = Outcome::Deny;
+                why = why.map(|w| format!("{w}, but this list never asks: refused"));
+            } else {
+                outcome = Outcome::Allow;
+                why = Some("this list never asks: it answers only the items the rules allow outright".into());
+            }
+        }
         // An agent asks a person first for what the policy says agents always ask about, whatever
-        // its token allows.
+        // its token allows (a list that never asks is refused instead).
         if outcome == Outcome::Allow && agent {
             let env = match target {
                 Target::One(r) => r.environment.clone(),
                 _ => None,
             };
             if policy.agent_asks(about.0, action, env.as_deref(), Some(at)) {
-                outcome = Outcome::Ask;
-                why = Some("roll's policy asks a person first when an agent does this (agents_ask)".into());
+                outcome = if row.never_asks { Outcome::Deny } else { Outcome::Ask };
+                why = Some(if row.never_asks { "roll's policy asks a person first when an agent does this (agents_ask), and this list never asks: refused" } else { "roll's policy asks a person first when an agent does this (agents_ask)" }.into());
             }
         }
         // Unusual for the token (crate::unusual), as the gate reads its month now: named whatever
@@ -517,7 +528,7 @@ impl Access {
             .await?;
             if !open.is_empty() {
                 unusual = Some(json!(open));
-                if policy.unusual == crate::unusual::Unusual::Ask && !g.read_only {
+                if policy.unusual == crate::unusual::Unusual::Ask && !g.read_only && !row.never_asks {
                     outcome = Outcome::Ask;
                     why = Some(format!("would ask: {}", crate::unusual::why(&open)));
                 }

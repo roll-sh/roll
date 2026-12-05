@@ -12,7 +12,7 @@ vi.mock("@/lib/apps-api", async (orig) => ({ ...(await orig<typeof import("@/lib
 const T0 = 1_760_000_000_000;
 const svc = (id: string, name: string, staging: string | null) =>
   ({ id, name, environments: [{ name: "staging", active: staging ? { id: staging, revision: `${staging}-rev`, created_at: T0 } : null }, { name: "production", active: null }] }) as unknown as Service;
-const runner: Runner = { busy: null, error: null, failed: null, setError: () => {}, run: async (_k, fn) => fn() } as Runner;
+const runner: Runner = { busy: null, error: null, failed: null, setError: () => {}, moved: null, setMoved: () => {}, run: async (_k, fn) => fn() } as Runner;
 
 describe("PromotePanel", () => {
   it("promotes every service live in staging, each with its own expect, and says which one failed", async () => {

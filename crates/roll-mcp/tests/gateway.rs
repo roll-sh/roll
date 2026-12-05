@@ -2989,3 +2989,47 @@ async fn a_registry_entry_the_caller_cant_reach_is_a_404() {
     let (s, versions) = d.http(&one, Method::GET, "/v1/mcp/registry/v0/servers/test.roll%2Ftracker/versions", None).await;
     assert_eq!((s, registry_names(&versions)), (StatusCode::OK, vec!["test.roll/tracker"]), "{versions}");
 }
+
+/// The registry never holds or asks (clients poll it): a token whose rules ask about `mcp` reads
+/// is answered at once with only what they allow outright, nobody is asked, and its count and its
+/// entries agree. A person reaches the upstreams that take their own sign-in and their projects',
+/// in their session and with a token of theirs alike.
+#[tokio::test]
+async fn the_registry_never_asks_and_lists_only_what_a_grant_is_allowed_outright() {
+    let (d, base, ids) = registry_daemon().await;
+    let servers = "/v1/mcp/registry/v0.1/servers";
+    let latest = |name: &str| format!("{servers}/test.roll%2F{name}/versions/latest");
+    let asker = d.token(json!([{ "product": "mcp", "resources": "*", "actions": { "read": "ask" } }])).await;
+    let (s, list) = d.http(&asker, Method::GET, servers, None).await;
+    assert_eq!((s, registry_names(&list), list["metadata"]["count"].as_u64()), (StatusCode::OK, vec![], Some(0)), "{list}");
+    assert_eq!(d.http(&asker, Method::GET, &latest("tracker"), None).await.0, StatusCode::NOT_FOUND);
+    let mixed = d.token(json!([{ "product": "mcp", "resources": [{ "id": ids["tracker"] }], "actions": { "read": "allow" } }, { "product": "mcp", "resources": "*", "actions": { "read": "ask" } }])).await;
+    let (s, list) = d.http(&mixed, Method::GET, servers, None).await;
+    assert_eq!((s, registry_names(&list), list["metadata"]["count"].as_u64()), (StatusCode::OK, vec!["test.roll/tracker"], Some(1)), "{list}");
+    assert_eq!(d.http(&mixed, Method::GET, &latest("wiki"), None).await.0, StatusCode::NOT_FOUND);
+    let (_, asked) = d.http(OPERATOR, Method::GET, "/v1/access/approvals", None).await;
+    assert_eq!(asked, json!([]), "a registry read made an approval");
+
+    // People: an upstream that takes each person's own sign-in (pinned as a review would), and
+    // one at home in a project, reviewed by its admin.
+    for user in ["usr_ada", "usr_dev", "usr_eve"] {
+        d.people.add(user, false);
+    }
+    let (s, work) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "work", "url": format!("{base}/work"), "auth": "oauth" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{work}");
+    d.access.pin(work["id"].as_str().unwrap(), "2025-06-18", &[json!({ "name": "search", "inputSchema": { "type": "object" }, "annotations": { "readOnlyHint": true } })], &[], "usr_ada").unwrap();
+    let project = d.workspace.create("usr_ada", "shop", "", None).unwrap().id;
+    d.join(&project, "usr_dev", "developer");
+    let (s, shop, _) = d.person("usr_ada", Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "shop", "url": format!("{base}/mcp"), "credential": { "value": UPSTREAM_KEY }, "project": project }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{shop}");
+    assert_eq!(d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{}/review", shop["id"].as_str().unwrap()), None).await.0, StatusCode::OK);
+    for (user, want) in [("usr_dev", vec!["test.roll/shop", "test.roll/work"]), ("usr_eve", vec!["test.roll/work"])] {
+        let (s, list, _) = d.person(user, Method::GET, servers, None).await;
+        assert_eq!((s, registry_names(&list), list["metadata"]["count"].as_u64()), (StatusCode::OK, want.clone(), Some(want.len() as u64)), "{user}'s session: {list}");
+        let own = d.token_of(user).await;
+        let (s, list) = d.http(&own, Method::GET, servers, None).await;
+        assert_eq!((s, registry_names(&list)), (StatusCode::OK, want.clone()), "{user}'s token: {list}");
+        assert_eq!(d.http(&own, Method::GET, &latest("tracker"), None).await.0, StatusCode::NOT_FOUND, "the operator's credential isn't {user}'s");
+    }
+    assert_eq!(d.http(OPERATOR, Method::GET, "/v1/access/approvals", None).await.1, json!([]));
+}

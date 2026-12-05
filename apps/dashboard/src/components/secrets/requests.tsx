@@ -286,7 +286,8 @@ function RequestCard({ env, request: r, name, onChanged }: { env: Environment; r
         </ul>
       )}
       {r.state === "stale" && <p className="mt-2 text-[11.5px] text-danger">A key it touches changed since it was opened. Close it and open a fresh one.</p>}
-      {live && <p className="mt-2 text-[11px] text-subtle">An approval counts for {ttl} days: an older one doesn't when it's applied.</p>}
+      {/* Said where it matters: once the request has an approval that could run out. */}
+      {live && r.reviews.some((v) => v.verdict === "approve") && <p className="mt-2 text-[11px] text-subtle">An approval counts for {ttl} days: an older one doesn't when it's applied.</p>}
       {(live || r.state === "rejected") && (
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
           {r.state === "open" && r.yours && <span className="text-[11.5px] text-muted">You opened this: waiting for another person to approve it.</span>}
