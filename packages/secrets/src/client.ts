@@ -119,6 +119,19 @@ async function fetchRetrying(doFetch: typeof fetch, retries: number, url: string
   }
 }
 
+/**
+ * A success's body, parsed. One that doesn't parse (a proxy's page, a body cut short) is a
+ * `SecretsError` that holds none of it: `JSON.parse`'s `SyntaxError` can quote the text, so it's
+ * neither the message nor the `cause`.
+ */
+function parseAnswer(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new SecretsError("the answer isn't JSON", 0, "invalid");
+  }
+}
+
 /** An answer that isn't 2xx as a `SecretsError`: roll's message and code, or the status. */
 function failure(res: Response, text: string): SecretsError {
   let err: { error?: string; code?: string } = {};
@@ -190,7 +203,7 @@ function relogin(base: string, identity: string, source: TokenSource, doFetch: t
     });
     const text = await res.text();
     if (!res.ok) throw failure(res, text);
-    const a = JSON.parse(text) as { token?: string; project?: string | null; expires_at?: number | null };
+    const a = parseAnswer(text) as { token?: string; project?: string | null; expires_at?: number | null };
     if (!a.token) throw new SecretsError("the login answered no token", 502);
     [token, issued, expires, project] = [a.token, Date.now(), a.expires_at ?? 0, a.project ?? null];
     return token;
@@ -328,7 +341,7 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
     );
     const text = await res.text();
     if (!res.ok) throw failure(res, text);
-    return raw ? text : text ? JSON.parse(text) : null;
+    return raw ? text : text ? parseAnswer(text) : null;
   }
 
   /** The project: as given, or the scoped token's own (`GET /v1/secrets/whoami`). */
@@ -388,7 +401,7 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
     }
     const text = await res.text();
     if (!res.ok) throw failure(res, text);
-    const v = JSON.parse(text) as Values;
+    const v = parseAnswer(text) as Values;
     const etag = res.headers.get("etag")?.replace(/^W\//, "").replace(/"/g, "") ?? null;
     // Never kept: dynamic credentials (they end with their lease; with `dynamic=false` there are
     // none, only their names) or a key that didn't resolve (the digest may not move when the link
@@ -535,6 +548,11 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
     return (await call("POST", `/v1/secrets/projects/${enc(await projectId())}/leases/${enc(lease)}/renew`, ttlMinutes ? { ttl_minutes: ttlMinutes } : {})) as Lease;
   }
 
+  /** Ends a dynamic lease now (`DELETE …/leases/{id}`): its credential stops working. */
+  async function revoke(lease: string): Promise<void> {
+    await call("DELETE", `/v1/secrets/projects/${enc(await projectId())}/leases/${enc(lease)}`);
+  }
+
   /**
    * Calls `onChange` with the values now, then follows the digest and calls it again whenever they
    * change, renewing the dynamic leases of the latest values every 10 minutes meanwhile (as
@@ -663,7 +681,7 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
     return redacted({ ...rest, values });
   }
 
-  return { values, export: exportValues, secret, storedValue, set, delete: del, resolve, resolveSealed, digest, totp, renew, watch, open, transit, project: projectId };
+  return { values, export: exportValues, secret, storedValue, set, delete: del, resolve, resolveSealed, digest, totp, renew, revoke, watch, open, transit, project: projectId };
 }
 
 export type SecretsClient = ReturnType<typeof createClient>;

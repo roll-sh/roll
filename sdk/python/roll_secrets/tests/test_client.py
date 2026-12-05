@@ -272,6 +272,38 @@ class ACache(unittest.TestCase):
         self.assertEqual((c.values("production").values["A"], c.values("production").values["A"], len(asked)), ("2", "2", 4))
 
 
+class CutShort(BaseHTTPRequestHandler):
+    """A 200 whose body was cut short (a proxy closed it)."""
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        body = b'{"values":{"FAKE":"fake-s3cr3t'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class AMalformedAnswer(unittest.TestCase):
+    def test_is_a_secrets_error_holding_none_of_it(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), CutShort)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.shutdown)
+        for ttl in (0, 60):
+            c = roll_secrets.Client(f"http://127.0.0.1:{server.server_address[1]}", "rlt_x", project="prj_1", cache_ttl=ttl)
+            with self.assertRaises(roll_secrets.SecretsError) as e:
+                c.values("staging")
+            err = e.exception
+            self.assertEqual((err.status, err.code), (0, "invalid"))
+            # JSONDecodeError's .doc is the whole body: neither the cause nor the context.
+            self.assertIsNone(err.__cause__)
+            self.assertIsNone(err.__context__)
+            self.assertNotIn("s3cr3t", f"{err} {err!r} {vars(err)}")
+
+
 class Echo(BaseHTTPRequestHandler):
     """A transit endpoint that "encrypts" by echoing: enough to check the encoding both ways."""
 
