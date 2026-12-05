@@ -116,10 +116,25 @@ behave alike in these places:
   that throws waits for the next change. Closing Java's watch (and so a Spring
   context with `roll.secrets.refresh`) starts no request once it has begun, cancels the one in
   flight, and waits (5 s at most) for the watch's thread to end.
-- **The token goes only where it was sent.** No client follows a redirect to another origin with
-  `Authorization`: fetch and Go's and Python's clients drop it there, .NET's on every redirect, and
-  Java's and Ruby's follow none. No client cuts an answer short: the Go, Python, Java, .NET and
-  Ruby clients fail on one over 16 MiB.
+- **No client follows a redirect.** roll never answers one, and a followed 307 or 308 sends the
+  request's body again wherever it points: a login's OIDC token or credentials, to any host. Every
+  call to roll goes out with redirects off, whatever client the caller handed in, and the caller's
+  own is never changed: Go's `HTTP` and Java's `httpClient` are copied with redirects off (Java's
+  only when it follows them), TypeScript's `fetch` is called with `redirect: "manual"`, and
+  Python's urllib, Ruby's Net::HTTP and .NET's own `HttpClient` follow none. A 301, 302, 303, 307
+  or 308 is the client's error with the code `redirect`, naming the status and nothing of the
+  body (a browser's opaque redirect is status 0): set the API's URL to where it points. .NET can't
+  change an `HttpClient` from outside, so one passed in `RollSecretsOptions.HttpClient` must be
+  built on a handler with `AllowAutoRedirect = false`; an answer that one followed a redirect for
+  is the same error (status 0), never read, but the request went there (without `Authorization`,
+  which .NET drops on every redirect). Calls to other services keep their own behaviour: GitHub
+  Actions' OIDC token (every client), and Python's AWS calls (STS, the container and instance
+  credentials endpoints). No client cuts an answer short: the Go, Python, Java, .NET and Ruby
+  clients fail on one over 16 MiB.
+
+  **Upgrading:** an API URL that answered with a redirect (a proxy sending `http://` to
+  `https://`, an old host name, a trailing slash) fails at its first request with the code
+  `redirect` instead of following it: set the URL to where it pointed.
 - **Plain http:// stays on this machine.** An API that's `http://` to anything but loopback
   (`localhost`, `127.0.0.0/8`, `::1`) is refused (400 `config`), since the token would cross the
   network in the clear, unless the caller opts in: `insecureHttp`, `insecure_http`,
