@@ -1,21 +1,24 @@
 import { ArrowLeft, LoaderCircle } from "lucide-react";
 import { useState } from "react";
 import type { Repo, Visibility } from "@/lib/code-api";
-import { addRepo, type RepoPick } from "@/lib/project-repos";
+import { HOSTS, hostName, hostOf } from "@/lib/hosts";
+import { addRepo, pickKey, pickName, type RepoPick } from "@/lib/project-repos";
 import type { WorkspaceProject } from "@/lib/workspace-api";
+import { RemoteTerms } from "../code/connect-host";
+import { RepoMark } from "../code/host-mark";
 import { NameHint, useRepoName } from "../code/names";
 import { enterSubmits } from "../ui";
 import { Head, Label } from "./inspector";
 import { KindTile } from "./kind";
-import { OwnerField, RepoMark, RepoPicker, useRepoOwner, type RepoOwner } from "./repo-picker";
+import { OwnerField, RepoPicker, useRepoOwner, type RepoOwner } from "./repo-picker";
 
 const field = "h-8 w-full rounded-lg border border-line-2 bg-canvas px-2.5 font-mono text-[12px] outline-none placeholder:text-subtle focus:border-accent/60";
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
  * A repository for the project, in the canvas's sheet (like New service): pick one that's on roll
- * already and it's on the canvas at once; one on GitHub, or a new one, is named first, then made
- * and placed. A project takes as many as it has.
+ * already and it's on the canvas at once; one on GitHub or another host, a git remote, or a new
+ * one, is named first, then made and placed. A project takes as many as it has.
  */
 export function NewRepoSheet({
   project,
@@ -47,12 +50,12 @@ export function NewRepoSheet({
     });
   };
 
-  if (pick) return <Details key={pick.type === "github" ? pick.repo.full_name : pick.name} project={project} pick={pick} at={at} spot={spot} onBack={() => setPick(null)} onClose={onClose} onAdded={onAdded} />;
+  if (pick) return <Details key={pickKey(pick)} project={project} pick={pick} at={at} spot={spot} onBack={() => setPick(null)} onClose={onClose} onAdded={onAdded} />;
   return (
     <>
       <Head tile={<KindTile kind="repo" size={30} />} title="Add a repository" sub={<>The code {project.name} is built from</>} onClose={onClose} />
       <div className="relative flex min-h-0 flex-1 flex-col border-t border-line">
-        <RepoPicker owner={at.owner} suggest={project.name} returnTo={`/dashboard/projects/${project.id}?add=repo`} onPick={choose} autoFocus className="flex-1" />
+        <RepoPicker owner={at.owner} suggest={project.name} returnTo={`/dashboard/projects/${project.id}?add=repo`} onPick={choose} autoFocus className="min-h-0 flex-1" />
         {adding && (
           <div className="fade-in absolute inset-0 grid place-items-center bg-sheet/80 text-[12px] text-muted" role="status">
             <span className="flex items-center gap-2">
@@ -66,7 +69,21 @@ export function NewRepoSheet({
   );
 }
 
-/** What roll makes for a GitHub repository or a new one: who it's under, its name, who can read it. */
+/** Where a pick comes from, as the sheet's head says it. */
+function origin(pick: Exclude<RepoPick, { type: "existing" }>) {
+  switch (pick.type) {
+    case "github":
+      return { host: "github" as const, title: pick.repo.full_name, sub: `GitHub · ${pick.repo.default_branch}`, branch: pick.repo.default_branch };
+    case "host":
+      return { host: pick.connection.kind, title: pick.repo.path, sub: `${hostName(pick.connection.kind)} · ${pick.repo.default_branch ?? hostOf(pick.connection.base_url)}`, branch: pick.repo.default_branch };
+    case "git":
+      return { host: "git" as const, title: pick.url.replace(/^https:\/\//, ""), sub: "Any git remote", branch: null };
+    case "new":
+      return { host: "native" as const, title: "New repository", sub: "Empty, on roll", branch: null };
+  }
+}
+
+/** What roll makes for a pick from a host, a git remote or a new one: who it's under, its name, who can read it. */
 function Details({
   project,
   pick,
@@ -84,49 +101,58 @@ function Details({
   onClose: () => void;
   onAdded: (r: Repo) => void;
 }) {
-  const github = pick.type === "github" ? pick.repo : null;
-  const [name, setName] = useState(github ? github.name : pick.type === "new" ? pick.name : "");
-  const [visibility, setVisibility] = useState<Visibility>(github ? (github.private ? "private" : "public") : "private");
+  const from = origin(pick);
+  const fresh = pick.type === "new";
+  // A host's repository is made under the owner whose connection reaches it.
+  const fixedOwner = pick.type === "host" ? pick.owner : null;
+  const [name, setName] = useState(pickName(pick));
+  const [visibility, setVisibility] = useState<Visibility>(pick.type === "github" || pick.type === "host" ? (pick.repo.private ? "private" : "public") : "private");
   const [branch, setBranch] = useState("main");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const status = useRepoName(at.name, name);
-  const ready = at.ready && status.state === "available" && (!!github || !!branch.trim()) && !busy;
+  const ownerName = fixedOwner ?? at.name;
+  const status = useRepoName(ownerName, name);
+  const ready = (fixedOwner !== null || at.ready) && status.state === "available" && (!fresh || !!branch.trim()) && !busy;
 
   const submit = async () => {
     if (!ready) return;
     setBusy(true);
     setError(null);
     try {
-      const owner = await at.ensure();
-      onAdded(await addRepo(project.id, pick, owner, spot, { name, visibility, ...(github ? {} : { default_branch: branch.trim() }) }));
+      const owner = fixedOwner ?? (await at.ensure());
+      onAdded(await addRepo(project.id, pick, owner, spot, { name, visibility, ...(fresh ? { default_branch: branch.trim() } : {}) }));
     } catch (e) {
       setError(message(e));
       setBusy(false);
     }
   };
 
+  const host = from.host === "native" || from.host === "git" ? null : HOSTS[from.host];
   return (
     <div className="flex min-h-0 flex-1 flex-col" onKeyDown={enterSubmits(ready, () => void submit())}>
-      <Head
-        tile={<RepoMark github={!!github} size={30} />}
-        title={github ? github.full_name : "New repository"}
-        sub={github ? <>GitHub · {github.default_branch}</> : <>Empty, on roll</>}
-        onClose={onClose}
-      />
+      <Head tile={<RepoMark host={from.host} size={30} />} title={from.title} sub={<>{from.sub}</>} onClose={onClose} />
       <div className="rise flex-1 overflow-y-auto border-t border-line p-3 [scrollbar-width:none]">
-        {github && (
+        {host && (
           <p className="mb-4 text-[11.5px] leading-relaxed text-muted">
-            roll imports its history, lands changes on <span className="font-mono text-fg">{github.default_branch}</span> and mirrors every landed commit back to GitHub. Its issues
-            become work items and its pull requests become changes, so your team keeps GitHub.
+            roll imports its history, lands changes{from.branch ? <> on <span className="font-mono text-fg">{from.branch}</span></> : null} and pushes every landed commit back to {host.name}. Its{" "}
+            {host.change}s become changes{host.issues ? " and its issues become work items" : ""}, so your team keeps {host.name}.
           </p>
         )}
-        <Label>{at.first ? "Your name on roll" : "Owner"}</Label>
-        <OwnerField at={at} />
+        {pick.type === "git" && (
+          <div className="mb-4">
+            <RemoteTerms />
+          </div>
+        )}
+        <Label>{fixedOwner ? "Owner" : at.first ? "Your name on roll" : "Owner"}</Label>
+        {fixedOwner ? (
+          <p className="flex h-8 items-center rounded-lg border border-line-2 bg-canvas px-2.5 font-mono text-[12px] text-muted">{fixedOwner}</p>
+        ) : (
+          <OwnerField at={at} />
+        )}
         <Label>Name</Label>
         <input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder={project.name} spellCheck={false} autoComplete="off" aria-label="Repository name" className={field} />
         <span className="mt-1 block">
-          <NameHint status={status} available={at.name ? `roll.sh/${at.name}/${name}` : "available"} />
+          <NameHint status={status} available={ownerName ? `roll.sh/${ownerName}/${name}` : "available"} />
         </span>
         <Label>Visibility</Label>
         <div className="flex rounded-lg border border-line-2 bg-canvas p-0.5" role="group" aria-label="Visibility">
@@ -143,13 +169,13 @@ function Details({
           ))}
         </div>
         <p className="mt-1.5 text-[11px] text-subtle">{visibility === "public" ? "Anyone can read it on roll.sh and clone it." : "Only the project's people and tokens can read it."}</p>
-        {!github && (
+        {fresh && (
           <>
             <Label>Default branch</Label>
             <input value={branch} onChange={(e) => setBranch(e.target.value)} spellCheck={false} aria-label="Default branch" className={field} />
           </>
         )}
-        {error && <p className="mt-3 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-[11.5px] text-danger">{error}</p>}
+        {error && <p role="alert" className="mt-3 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-[11.5px] text-danger">{error}</p>}
       </div>
       <div className="flex items-center gap-2 border-t border-line px-3 py-2">
         <button type="button" onClick={onBack} disabled={busy} className="mr-auto flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-muted hover:bg-fg/[0.05] hover:text-fg disabled:opacity-50">
@@ -162,7 +188,7 @@ function Details({
           className="flex h-7 items-center gap-1.5 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-50"
         >
           {busy && <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />}
-          {busy ? (github ? "Connecting…" : "Creating…") : github ? "Connect and import" : "Create repository"}
+          {busy ? (fresh ? "Creating…" : "Connecting…") : fresh ? "Create repository" : "Connect and import"}
         </button>
       </div>
     </div>

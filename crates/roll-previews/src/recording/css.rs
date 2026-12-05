@@ -32,12 +32,13 @@ const VECTORS: &[&str] = &["behavior", "-ms-behavior", "-moz-binding", "binding"
 
 /// A `<style>`'s text as it's kept.
 pub fn sheet(text: &str) -> String {
-    if text.len() > MAX { String::new() } else { clean(text) }
+    if text.len() > MAX { String::new() } else { clean(text, true) }
 }
 
-/// A `style=` attribute as it's kept (its length is bounded as every attribute's is).
-pub fn inline(text: &str) -> String {
-    clean(text)
+/// A `style=` attribute as it's kept (its length is bounded as every attribute's is): with no
+/// picture when it's a masked region's (`masked`), as its `src` isn't kept either.
+pub fn inline(text: &str, masked: bool) -> String {
+    clean(text, !masked)
 }
 
 #[derive(Debug)]
@@ -398,7 +399,7 @@ fn skip_at_rule(toks: &[T], mut j: usize) -> usize {
 
 /// Whether `value` is a URL a replay may load: in a `@font-face`, a `data:` font only;
 /// elsewhere an `https:` URL, a `data:` image, or a place in the document (SVG's `url(#id)`).
-fn url_ok(value: &str, font: bool) -> bool {
+fn url_ok(value: &str, font: bool, images: bool) -> bool {
     let v = value.trim_matches(ws);
     if v.is_empty() || v.chars().any(|c| c.is_control()) {
         return false;
@@ -417,6 +418,9 @@ fn url_ok(value: &str, font: bool) -> bool {
     if let Some(id) = v.strip_prefix('#') {
         return !id.is_empty() && id.chars().all(|c| c.is_alphanumeric() || "-_.:".contains(c));
     }
+    if !images {
+        return false;
+    }
     if head.starts_with("https://") {
         return v.len() <= URL_MAX && v[8..].chars().next().is_some_and(|c| c != '/' && c != '\\');
     }
@@ -425,8 +429,8 @@ fn url_ok(value: &str, font: bool) -> bool {
 
 /// A URL as it's written back: quoted, or `none` when it's not one to keep (the declaration it's
 /// in then means nothing, or nothing loads).
-fn url(value: Option<&str>, font: bool) -> String {
-    match value.filter(|v| url_ok(v, font)) {
+fn url(value: Option<&str>, font: bool, images: bool) -> String {
+    match value.filter(|v| url_ok(v, font, images)) {
         Some(v) => {
             let mut s = String::from("url(\"");
             for c in v.trim_matches(ws).chars() {
@@ -457,7 +461,8 @@ enum Frame {
 /// nobody read.
 const SUBSTITUTIONS: &[&str] = &["var", "env", "attr", "if", "inherit"];
 
-fn clean(text: &str) -> String {
+/// `images`: an image's URL may stay (never in a masked region's own `style=`).
+fn clean(text: &str, images: bool) -> String {
     let chars = preprocess(text);
     let toks = lex(&chars);
     let mut out = String::with_capacity(text.len());
@@ -468,12 +473,12 @@ fn clean(text: &str) -> String {
     while i < toks.len() {
         let font = stack.iter().rev().find_map(|f| if let Frame::Block(face) = f { Some(*face) } else { None }).unwrap_or(false);
         // In an `image-set()` (not in its `type()`), however deep: strings are URLs.
-        let images = stack.iter().rev().find_map(|f| match f {
+        let in_images = stack.iter().rev().find_map(|f| match f {
             Frame::Images => Some(true),
             Frame::Type | Frame::Block(_) => Some(false),
             _ => None,
         });
-        let images = images.unwrap_or(false);
+        let in_images = in_images.unwrap_or(false);
         let t = &toks[i];
         match &t.tok {
             Tok::At(name) => {
@@ -501,11 +506,11 @@ fn clean(text: &str) -> String {
                     "url" | "src" => {
                         let end = skip_block(&toks, i + 1, ')');
                         let value = toks[i + 1..end].iter().find_map(|t| if let Tok::Str(s) = &t.tok { Some(s.as_str()) } else { None });
-                        out.push_str(&url(value, font));
+                        out.push_str(&url(value, font, images));
                         i = end;
                         continue;
                     }
-                    n if images && SUBSTITUTIONS.contains(&n) => {
+                    n if in_images && SUBSTITUTIONS.contains(&n) => {
                         i = skip_block(&toks, i + 1, ')');
                         out.push_str(NONE);
                         continue;
@@ -516,8 +521,8 @@ fn clean(text: &str) -> String {
                 }
                 out.push_str(&t.raw);
             }
-            Tok::Url(value) => out.push_str(&url(value.as_deref(), font)),
-            Tok::Str(value) if images => out.push_str(&url(Some(value), font)),
+            Tok::Url(value) => out.push_str(&url(value.as_deref(), font, images)),
+            Tok::Str(value) if in_images => out.push_str(&url(Some(value), font, images)),
             Tok::Ident(name) if VECTORS.iter().any(|v| name.eq_ignore_ascii_case(v)) => out.push_str("-roll-dropped"),
             Tok::Open(c) => {
                 let frame = if *c == '{' { Frame::Block(face.take_if(|d| *d == stack.len()).is_some()) } else { Frame::Other(closer(*c)) };
