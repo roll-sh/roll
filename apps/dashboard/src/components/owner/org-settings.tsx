@@ -1,11 +1,13 @@
 import { useNavigate } from "@tanstack/react-router";
-import { Mail, RotateCw, Trash2, UserMinus, X } from "lucide-react";
+import { ArrowUpRight, Mail, RotateCw, Trash2, UserMinus, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { Field, Segmented, useAction } from "@/components/code/shared";
 import { Link } from "@/components/link";
+import { Select } from "@/components/agents/ui/select";
 import { Monogram } from "@/components/repo/avatar";
 import { useSession } from "@/lib/accounts-session";
 import { appHref } from "@/lib/app-path";
+import { billingPage } from "@/lib/billing-api";
 import {
   BASE_PROJECT_ROLES,
   BASE_REPO_PERMISSIONS,
@@ -33,7 +35,10 @@ export const ORG_SECTIONS = [
 ] as const;
 
 const day = (ms: number) => new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
-const select = `${input} h-8 py-0 pr-7`;
+/** A role picker's trigger: as tall as the row's buttons, wide enough for "member". */
+const ROLE_SELECT = "h-8 w-32";
+const ROLE_HINT: Record<OrgRole, string> = { owner: "everything", admin: "manages", member: "base permissions" };
+const roleOptions = (roles: OrgRole[]) => roles.map((r) => ({ value: r, label: r, hint: ROLE_HINT[r] }));
 
 function Section({ id, title, lead, children }: { id: string; title: string; lead: string; children: React.ReactNode }) {
   return (
@@ -67,6 +72,11 @@ export function OrgSettings({ org, onChanged }: { org: Org; onChanged: () => voi
       <Members org={org} members={members} reload={reload} />
       <Invitations org={org} invites={invites} reload={reload} />
       <BasePermissions org={org} onChanged={onChanged} />
+      <Section id="org-billing" title="Billing" lead={`${org.name}'s plan, this month's usage, its spend cap and statements.`}>
+        <Link href={billingPage({ org: org.name })} className={btn}>
+          Open billing <ArrowUpRight className="size-3.5" strokeWidth={1.5} />
+        </Link>
+      </Section>
       <Rename org={org} />
       {(org.role == null || org.role === "owner") && <DeleteOrg org={org} />}
     </>
@@ -99,19 +109,14 @@ export function Members({ org, members, reload }: { org: Org; members: OrgMember
                   <span className="block truncate font-mono text-[12px] text-subtle">{m.inactive ? "can't sign in" : (m.email ?? `@${m.handle}`)}</span>
                 </span>
                 {may ? (
-                  <select
-                    aria-label={`${m.handle}'s role`}
+                  <Select
+                    label={`${m.handle}'s role`}
                     value={m.role}
                     disabled={busy !== null}
-                    onChange={(e) => void run(`role:${m.user}`, () => orgsApi.setRole(org.id, m.user, e.target.value as OrgRole))}
-                    className={select}
-                  >
-                    {grantable.map((r) => (
-                      <option key={r} value={r}>
-                        {r}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(r) => r !== m.role && void run(`role:${m.user}`, () => orgsApi.setRole(org.id, m.user, r))}
+                    options={roleOptions(grantable)}
+                    className={ROLE_SELECT}
+                  />
                 ) : (
                   <span className="rounded-full border border-line px-2 py-0.5 text-[11.5px] text-muted">{m.role}</span>
                 )}
@@ -196,15 +201,11 @@ function Invitations({ org, invites, reload }: { org: Org; invites: OrgInvite[] 
         <Field label="Handle or email">
           <input className={`${input} h-8 w-64 max-w-full`} value={who} onChange={(e) => setWho(e.target.value)} placeholder="grace or grace@example.com" spellCheck={false} autoComplete="off" />
         </Field>
-        <Field label="Role">
-          <select aria-label="Role" className={select} value={role} onChange={(e) => setRole(e.target.value as OrgRole)}>
-            {grantable.map((r) => (
-              <option key={r} value={r}>
-                {r}
-              </option>
-            ))}
-          </select>
-        </Field>
+        {/* Not a <label>: a press on its text would open the list and close it again. */}
+        <div className="min-w-0 space-y-1">
+          <span className="block text-[11px] text-subtle">Role</span>
+          <Select label="Role" value={role} onChange={setRole} options={roleOptions(grantable)} className={ROLE_SELECT} />
+        </div>
         <button type="submit" className={`${primary} h-8`} disabled={!target || busy !== null}>
           <Mail className="size-3.5" strokeWidth={1.5} /> {busy === "invite" ? "Inviting…" : "Invite"}
         </button>
@@ -244,12 +245,12 @@ function Invitations({ org, invites, reload }: { org: Org; invites: OrgInvite[] 
                       title="A fresh link; the old one stops working"
                       onClick={() =>
                         void run(`resend:${i.id}`, async () => {
-                          await orgsApi.revokeInvite(org.id, i.id);
-                          await send(w, i.role);
+                          const again = await orgsApi.resendInvite(org.id, i.id);
+                          setLink({ to: w, url: again.url });
                         })
                       }
                     >
-                      <RotateCw className="size-3.5" strokeWidth={1.5} /> Resend
+                      <RotateCw className="size-3.5" strokeWidth={1.5} /> {busy === `resend:${i.id}` ? "Resending…" : "Resend"}
                     </button>
                     <button type="button" aria-label={`Revoke ${w}'s invite`} className={btn} disabled={busy !== null} onClick={() => void run(`revoke:${i.id}`, () => orgsApi.revokeInvite(org.id, i.id))}>
                       <X className="size-3.5" strokeWidth={1.5} /> Revoke

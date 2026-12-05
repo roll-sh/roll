@@ -1,4 +1,5 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MarkStateProvider } from "@/components/mark-state";
 import type { Org, OrgMember, OrgRole } from "@/lib/orgs-api";
@@ -44,21 +45,24 @@ describe("changing roles in an org", () => {
     expect(within(row("grace")).queryByRole("combobox")).toBeNull();
     expect(within(row("grace")).getByRole("button", { name: "Leave" })).toBeInTheDocument();
 
-    const linus = within(row("linus")).getByRole("combobox", { name: "linus's role" });
-    expect(within(linus).getAllByRole("option").map((o) => o.textContent)).toEqual(["member", "admin"]);
-    fireEvent.change(linus, { target: { value: "admin" } });
+    // The shared Select, never a native one: its list holds what the viewer may give.
+    await userEvent.click(within(row("linus")).getByRole("combobox", { name: "linus's role" }));
+    expect(await screen.findAllByRole("option")).toHaveLength(2);
+    expect(screen.queryByRole("option", { name: /^owner/ })).toBeNull();
+    await userEvent.click(screen.getByRole("option", { name: /^admin/ }));
     await vi.waitFor(() => expect(orgs.setRole).toHaveBeenCalledWith("org_1", "usr_linus", "admin"));
     expect(reload).toHaveBeenCalled();
   });
 
-  it("offers an owner every role, on every row but their own", () => {
+  it("offers an owner every role, on every row but their own", async () => {
     render(
       <MarkStateProvider>
         <Members org={org("owner")} members={people} reload={async () => {}} />
       </MarkStateProvider>,
     );
-    const ada = within(row("ada")).getByRole("combobox", { name: "ada's role" });
-    expect(within(ada).getAllByRole("option").map((o) => o.textContent)).toEqual(["member", "admin", "owner"]);
+    await userEvent.click(within(row("ada")).getByRole("combobox", { name: "ada's role" }));
+    expect(await screen.findAllByRole("option")).toHaveLength(3);
+    expect(screen.getByRole("option", { name: /^owner/ })).toBeInTheDocument();
     expect(within(row("linus")).getByRole("button", { name: "Remove linus" })).toBeInTheDocument();
   });
 });

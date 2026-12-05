@@ -8,6 +8,7 @@ import { Monogram } from "@/components/repo/avatar";
 import { ProjectIcon } from "@/components/workspace/project-icon";
 import { useSession } from "@/lib/accounts-session";
 import { appHref } from "@/lib/app-path";
+import { billingPage } from "@/lib/billing-api";
 import { codeApi, type CodeInfo, type Owner, type Repo } from "@/lib/code-api";
 import { managesOrg, orgsApi, type Org, type OrgMember } from "@/lib/orgs-api";
 import { orgPeople } from "@/lib/orgs-seam";
@@ -110,6 +111,11 @@ export function OwnerPeople({ org }: { org: Org }) {
 /** Settings: the profile, an org's own sections, and the owner's panels (hosts, agents, tokens, review apps, billing). */
 export function OwnerSettings({ owner, repos, info, org }: { owner: Owner; repos: Repo[]; info: CodeInfo; org: Org | null }) {
   const router = useRouter();
+  const session = useSession();
+  // The account's plan, usage and statements live in the app (docs/billing.md): an org's, or the
+  // person's own when this page is theirs.
+  const billing = org ? billingPage({ org: org.name }) : session.status === "signed_in" && session.user.handle === owner.name ? billingPage("me") : null;
+  const item = "flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-muted transition-colors duration-150 hover:bg-panel hover:text-fg";
   return (
     <div className="grid gap-10 lg:grid-cols-[13rem_minmax(0,1fr)]">
       <nav className="hidden text-[13px] lg:block" aria-label="Settings">
@@ -118,14 +124,22 @@ export function OwnerSettings({ owner, repos, info, org }: { owner: Owner; repos
             ["profile", "Profile"],
             ...(org ? ORG_SECTIONS.filter(([id]) => id !== "danger" || org.role == null || org.role === "owner") : []),
             ["review-apps", "Review apps"],
-            ["billing", "Billing"],
+            ["billing", "Review spend"],
           ].map(([id, label]) => (
             <li key={id}>
-              <a href={`#${id}`} className="block rounded-md px-2.5 py-1.5 text-muted transition-colors duration-150 hover:bg-panel hover:text-fg">
+              <a href={`#${id}`} className={item}>
                 {label}
               </a>
             </li>
           ))}
+          {billing && (
+            <li className="mt-2 border-t border-line pt-2">
+              <Link href={billing} className={item}>
+                Billing
+                <ArrowUpRight className="ml-auto size-3.5 text-subtle" strokeWidth={1.5} />
+              </Link>
+            </li>
+          )}
         </ul>
       </nav>
       <div className="min-w-0 space-y-10">

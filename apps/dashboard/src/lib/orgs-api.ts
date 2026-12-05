@@ -93,6 +93,8 @@ export const orgsApi = {
     call<OrgInvite & { url: string }>("POST", `${org(o)}/invites`, { ...who, role }),
   invites: (o: string) => call<OrgInvite[]>("GET", `${org(o)}/invites`),
   revokeInvite: (o: string, invite: string) => call<null>("DELETE", `${org(o)}/invites/${encodeURIComponent(invite)}`),
+  /** A fresh link for a pending invite, mailed again: the old link stops working. In the answer once. */
+  resendInvite: (o: string, invite: string) => call<OrgInvite & { url: string }>("POST", `${org(o)}/invites/${encodeURIComponent(invite)}/resend`),
   /** The signed-in person's own pending org invites (a session's, never a token's). */
   myInvites: () => call<OrgInvite[]>("GET", "/v1/org-invites"),
   /** `invite`: its id (`oin_…`) or the link's token (`?org_invite=`). */
@@ -100,6 +102,8 @@ export const orgsApi = {
   decline: (invite: string) => call<null>("POST", `/v1/org-invites/${encodeURIComponent(invite)}/decline`),
   /** Moves a workspace project into the org (an admin of both). */
   transferProject: (project: string, o: string) => call<WorkspaceProject>("POST", `/v1/workspace/projects/${encodeURIComponent(project)}/transfer`, { org: o }),
+  /** Moves an org's project out of it, to the person asking (an owner or admin of both), who owns it from then on. */
+  takeProject: (project: string) => call<WorkspaceProject>("POST", `/v1/workspace/projects/${encodeURIComponent(project)}/transfer`, { to: "me" }),
 };
 
 /** Whether a caller with `me` (none: the operator) manages the org's members and settings. */

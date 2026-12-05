@@ -5,7 +5,10 @@ import { DESCRIPTION_MAX, PROJECT_NAME, type WorkspaceIcon, type WorkspaceProjec
 import { loadWorkspace, workspace } from "@/lib/workspace-store";
 import { managesOrg, orgsApi } from "@/lib/orgs-api";
 import { setScope, useOrgs, type Scope } from "@/lib/org-scope";
+import { useSession } from "@/lib/accounts-session";
 import { Dialog } from "../agents/ui/dialog";
+import { Select } from "../agents/ui/select";
+import { Monogram } from "../repo/avatar";
 import { ProjectApps } from "../apps/project-apps";
 import { IconEditor } from "./project-icon";
 
@@ -156,16 +159,51 @@ function Form({ project, onDone }: { project: WorkspaceProject; onDone: () => vo
 }
 
 /**
- * Moving a project into an org the person owns or administers (docs/orgs.md): its members and
- * homes stay, the namespace changes, and the org's members get its base role. Only out of a
- * person's namespace (moving one out of an org isn't built), and only when there's an org to take it.
+ * Where the project lives (docs/orgs.md, "Transfer"). A person's own moves into an org they own or
+ * administer: its members and homes stay, and the org's members get its base role. An org's moves
+ * out to the owner or admin who takes it: they own it from then on, and the org's members keep
+ * only what they were given on the project itself. The API asks the same either way.
  */
 function MoveToOrg({ project }: { project: WorkspaceProject }) {
   const orgs = useOrgs();
+  const session = useSession();
   const into = orgs.orgs.filter((o) => managesOrg(o.role) && o.id !== project.owner);
+  const from = project.owner?.startsWith("org_") ? orgs.orgs.find((o) => o.id === project.owner) : undefined;
   const [to, setTo] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const move = async (go: () => Promise<unknown>, scope: Scope) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await go();
+      await loadWorkspace();
+      setScope(scope);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+    setBusy(false);
+  };
+  const button = "h-8 shrink-0 rounded-lg border border-line-2 px-3 text-[12px] transition-colors hover:border-line-3 disabled:opacity-40";
+
+  if (from) {
+    // Out of an org: only someone who runs it, and only to themselves (a session's person).
+    if (!managesOrg(from.role) || session.status !== "signed_in") return null;
+    return (
+      <div className="rounded-xl border border-line-2 p-3">
+        <div className="text-[12.5px] font-medium">Move out of {from.display_name || from.name}</div>
+        <p className="mt-0.5 text-[11.5px] text-subtle">
+          It becomes yours ({session.user.handle}): you own it, its own members and canvas stay, and {from.name}&apos;s members keep only what they were given here.
+        </p>
+        <div className="mt-2.5 flex justify-end">
+          <button type="button" disabled={busy} onClick={() => void move(() => orgsApi.takeProject(project.id), "personal")} className={button}>
+            {busy ? "Moving…" : "Move to me"}
+          </button>
+        </div>
+        {error && <p className="mt-2 text-[11.5px] text-danger">{error}</p>}
+      </div>
+    );
+  }
   if (project.owner?.startsWith("org_") || !into.length) return null;
   const target = into.find((o) => o.id === to) ?? into[0];
   return (
@@ -175,30 +213,14 @@ function MoveToOrg({ project }: { project: WorkspaceProject }) {
         Its members and canvas stay; {target.name}&apos;s members get its base role ({target.base_project_role}) here.
       </p>
       <div className="mt-2.5 flex gap-2">
-        <select value={target.id} onChange={(e) => setTo(e.target.value)} aria-label="Organisation" className={`${field} h-8 flex-1 text-[12.5px]`}>
-          {into.map((o) => (
-            <option key={o.id} value={o.id}>
-              {o.display_name || o.name}
-            </option>
-          ))}
-        </select>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={async () => {
-            setBusy(true);
-            setError(null);
-            try {
-              await orgsApi.transferProject(project.id, target.id);
-              await loadWorkspace();
-              setScope(target.id as Scope);
-            } catch (e) {
-              setError(e instanceof Error ? e.message : String(e));
-            }
-            setBusy(false);
-          }}
-          className="h-8 rounded-lg border border-line-2 px-3 text-[12px] transition-colors hover:border-line-3 disabled:opacity-40"
-        >
+        <Select
+          label="Organisation"
+          value={target.id}
+          onChange={setTo}
+          options={into.map((o) => ({ value: o.id, label: o.display_name || o.name, hint: o.display_name && o.display_name !== o.name ? o.name : undefined, icon: <Monogram name={o.name} size={16} org /> }))}
+          className="h-8 min-w-0 flex-1 text-[12.5px]"
+        />
+        <button type="button" disabled={busy} onClick={() => void move(() => orgsApi.transferProject(project.id, target.id), target.id as Scope)} className={button}>
           {busy ? "Moving…" : "Move"}
         </button>
       </div>

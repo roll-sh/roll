@@ -10,6 +10,8 @@ import { useSession } from "@/lib/accounts-session";
 import { managesOrg } from "@/lib/orgs-api";
 import { projectInScope, useOrgs, type Scope } from "@/lib/org-scope";
 import { Dialog } from "../agents/ui/dialog";
+import { Select } from "../agents/ui/select";
+import { Monogram } from "../repo/avatar";
 import { KindTile } from "./kind";
 import { RESUME, resumed, resuming, setNewProjectOpen, useNewProjectOpen } from "./new-project-open";
 import { IconEditor } from "./project-icon";
@@ -143,26 +145,23 @@ function Form({ onDone }: { onDone: () => void }) {
       </label>
 
       {mine.length > 0 && (
-        <label className="block">
+        <div className="block">
           <span className="mb-1.5 block text-[11.5px] font-medium text-subtle">Owner</span>
-          <select
+          <Select<Scope>
+            label="Project owner"
             value={space}
             disabled={!!made}
-            onChange={(e) => pickSpace(e.target.value as Scope)}
-            aria-label="Project owner"
-            className="h-9 w-full rounded-lg border border-line-2 bg-canvas px-2.5 text-[13px] outline-none transition-colors focus:border-accent/60"
-          >
-            <option value="personal">{session.status === "signed_in" ? `${session.user.handle} (you)` : "You"}</option>
-            {mine.map((o) => (
-              <option key={o.id} value={o.id}>
-                {o.display_name || o.name} · organisation
-              </option>
-            ))}
-          </select>
+            onChange={pickSpace}
+            options={[
+              { value: "personal", label: session.status === "signed_in" ? session.user.handle : "You", hint: "you", icon: <Monogram name={session.status === "signed_in" ? session.user.handle : "you"} size={16} /> },
+              ...mine.map((o) => ({ value: o.id as Scope, label: o.display_name || o.name, hint: "organisation", icon: <Monogram name={o.name} size={16} org /> })),
+            ]}
+            className="h-9"
+          />
           <span className="mt-1 block text-[11px] text-subtle">
             {spaceOrg ? `${spaceOrg.name}'s members get its base role (${spaceOrg.base_project_role}) here.` : "Only you and the people you invite."}
           </span>
-        </label>
+        </div>
       )}
 
       <label className="block">
