@@ -4084,6 +4084,104 @@ The first point cell is the noisy one in every run (round 22, round 3 of the ran
 | range100 | 275,040 | 277,332 | 273,390 (-0.6%) | 275,911 (-0.5%) |
 | range1k | 1,730,742 | 1,733,947 | 1,723,776 (-0.4%) | 1,726,997 (-0.4%) |
 
+## Analytic CPU, round 31: a point fetch's seek by its parts; a key's word read with one load (2026-12-05, agent 360)
+
+HANDOFF "Analytic CPU, round 31" has what it means. Plain dist builds of origin's `ed3e47c5b7`: **b20** = the base,
+**n21** = this change; dropped forms **n22** (+ the found key by fixed-size moves) and **n23** (+ the walk's key byte
+kept with `m`). Harness `~/.cache/a360/bench`; `tools/bench/l0probe.sh` and `lsm-states.sh` as on origin.
+
+### Each part on its own (q02, q20; 5 runs a window, both orders)
+
+| | q02 | q20 |
+|---|---:|---:|
+| b20 -> n21 (`word`) | -0.50% | -0.46% |
+| n21 -> n22 (+ fixed-size key moves) | -0.05% | -0.17% |
+| n22 -> n23 (+ the key byte kept with `m`) | +0.56% | +0.55% |
+
+### TPC-H SF1, the 22 (lane C, b20 / n21 / n21 / b20; hashes equal in every pass)
+
+| | b20 -> n21, G user instructions | passes |
+|---|---|---|
+| q01 | 6.0592 -> 6.0593 (+0.00%) | 2 / 2 |
+| q02 | 1.5649 -> 1.5601 (-0.31%) | 2 / 2 |
+| q03 | 3.2437 -> 3.2396 (-0.13%) | 2 / 2 |
+| q04 | 0.9258 -> 0.9214 (-0.48%) | 2 / 2 |
+| q05 | 1.7932 -> 1.7828 (-0.58%) | 2 / 2 |
+| q06 | 2.7182 -> 2.6919 (-0.97%) | 2 / 2 |
+| q07 | 2.2192 -> 2.2100 (-0.42%) | 2 / 2 |
+| q08 | 1.0132 -> 1.0090 (-0.41%) | 2 / 2 |
+| q09 | 6.8984 -> 6.8743 (-0.35%) | 2 / 2 |
+| q10 | 4.2502 -> 4.2431 (-0.17%) | 2 / 2 |
+| q11 | 0.4818 -> 0.4831 (+0.28%) | 2 / 2 |
+| q12 | 5.7083 -> 5.7070 (-0.02%) | 2 / 2 |
+| q13 | 3.5275 -> 3.5147 (-0.36%) | 2 / 2 |
+| q14 | 0.9683 -> 0.9664 (-0.20%) | 2 / 2 |
+| q15 | 1.0660 -> 1.0570 (-0.84%) | 2 / 2 |
+| q16 | 1.9594 -> 1.9589 (-0.03%) | 2 / 2 |
+| q17 | 1.3208 -> 1.3204 (-0.03%) | 2 / 2 |
+| q18 | 14.1193 -> 14.1205 (+0.01%) | 2 / 2 |
+| q19 | 0.3624 -> 0.3617 (-0.19%) | 2 / 2 |
+| q20 | 0.5432 -> 0.5408 (-0.45%) | 2 / 2 |
+| q21 | 4.7003 -> 4.6945 (-0.12%) | 2 / 2 |
+| q22 | 0.4457 -> 0.4452 (-0.12%) | 2 / 2 |
+| sum | 65.889 -> 65.762 (-0.19%) | |
+
+### Alternated (5 runs a window, both orders)
+
+| | b20 -> n21, G user instructions | passes |
+|---|---|---|
+| q02 | 1.5660 -> 1.5579 (-0.52%) | 2 / 2 |
+| q11 | 0.4836 -> 0.4812 (-0.51%) | 4 / 4 |
+| q13 | 3.5147 -> 3.5119 (-0.08%) | 2 / 2 |
+| q20 | 0.5416 -> 0.5391 (-0.47%) | 2 / 2 |
+| sum | 6.106 -> 6.090 (-0.26%) | |
+
+### Scan counts and EXPLAIN ANALYZE (`st.sh`, b20 against n21)
+
+All 22 at the default work_mem: the results, every pg_stat and pg_statio row and the EXPLAIN ANALYZE output the
+same, line for line.
+
+### `l0probe.sh` (lane B; user instructions a read; b20 / n21 / n21 / b20, the two runs of each arm)
+
+| phase | read | b20 | n21 | n21 against b20 |
+|---|---|---|---|---:|
+| none | point (cold) | 42,999 / 44,002 | 43,434 / 43,680 | +0.13% |
+| none | point | 33,497 / 33,504 | 33,425 / 33,426 | -0.22% |
+| none | range100 | 264,701 / 264,776 | 264,472 / 264,761 | -0.05% |
+| none | range1k | 1,668,615 / 1,668,566 | 1,668,491 / 1,668,735 | +0.00% |
+| l0_30 | point | 34,131 / 34,219 | 34,187 / 34,059 | -0.15% |
+| l0_30 | range100 | 271,402 / 271,376 | 271,850 / 271,397 | +0.09% |
+| l0_30 | range1k | 1,709,093 / 1,709,461 | 1,709,345 / 1,709,325 | +0.00% |
+| l0mem | point | 34,383 / 34,295 | 34,230 / 34,211 | -0.35% |
+| l0mem | range100 | 277,580 / 277,287 | 277,319 / 277,515 | -0.01% |
+| l0mem | range1k | 1,753,586 / 1,753,578 | 1,753,575 / 1,753,237 | -0.01% |
+
+Rows read equal between the arms.
+
+### `lsm-states.sh`, states a and b (n21 against b20; one run an arm a state for tpch, two for oltp; hashes equal)
+
+| read | a | b |
+|---|---:|---:|
+| keyed_batch | -0.77% | -0.78% |
+| keyed_batch_io | -0.83% | -0.85% |
+| keyed_single | -0.28% | -0.28% |
+| keyed_single_io | -0.66% | -0.65% |
+| point_simple | -0.74% | -0.52% |
+| point | +0.03% | -0.57% |
+| range100 | -0.02% | +0.04% |
+| range1k | +0.00% | -0.01% |
+| the 22 | -0.18% | -0.18% |
+
+Every query within +0.2% but q13 in b (+0.53%, one run; alternated 5 runs a window: -0.08%).
+
+### `oltp.sh` (user instructions a read; b20 / n21 / n21 / b20)
+
+| | b20 | n21 | n21 | b20 |
+|---|---|---|---|---|
+| point select (8 clients) | 37,761 | 37,900 | 34,818 | 38,453 |
+| 100-row range | 290,287 | 279,592 | 272,383 | 286,365 |
+| 1,000-row range | 1,717,169 | 1,782,650 | 1,745,109 | 1,823,566 |
+
 ## Analytic CPU, round 30: a numeric's bytes counted from its leading zeros; q02's profile; a GroupAggregate's float sum is the planner's (2026-12-05, agent 360)
 
 HANDOFF "Analytic CPU, round 30" has what it means. Plain dist builds of `cand/a362-15`'s head `9bc57a7559`:

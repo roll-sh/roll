@@ -27519,6 +27519,61 @@ rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_poi
 count's walk is ~144 instructions a row in `run_rows_to` (n36, Intel PT) for an 8-byte value: varint decodes of shared / unshared /
 value length, the visibility test, the batch push (32 key bytes and a 16-byte entry a row).
 
+## Analytic CPU, round 31: a point fetch's seek by its parts; a key's word read with one load (agent 360)
+
+BENCH "Analytic CPU, round 31" has the tables. Measured on origin's `ed3e47c5b7`; handed in as `cand/a360-12` on
+`9448fc735c` (a360-11, agent 351's UPDATE round and agent 362's parallel scans' pg_stat counts between: none
+touches `sst.rs`).
+
+**The fetch by its parts** (q02 on `893341df0f`, plain dist with line tables, 20 runs; `bench/seekparts2.py`: the
+multi-get's own samples by the innermost frame in pg-engine's source, the callees compiled apart from the call
+stacks). The multi-get with what it calls is about 22% of q02, about 2.05 k instructions a fetched row (159 k
+fetches a run; 1% of q02 is about 98 a fetch):
+
+| part | % of q02 | a fetch |
+|---|---:|---:|
+| the walk in a restart interval (`seek_from`'s loop, `head_word`, the compare of a tail) | 5.5 | ~535 |
+| bookkeeping (`get_sorted_in`'s seek keys, L1 file walk, steps, plan; `multi_get`'s keys and results) | 4.2 | ~410 |
+| the block's place (`find_block` / `BlockIndex::find`, its words and prefetch) | 3.0 | ~290 |
+| the restart (`first_restart`, the restarts' words, `prefetch_restart`) | 2.6 | ~255 |
+| the block from the cache (`block_with`, the `Bytes` clone) | 2.1 | ~210 |
+| libc (memcpy and memcmp: variable-length copies) | 2.0 | ~195 |
+| the entry found (`Block::read`) | 1.1 | ~107 |
+| a value stored out of line, a newer version | 0.4 | ~40 |
+
+The search forward from the key before (`seek_on`) is 0.18% of q02: a batch's keys sorted are almost never in one
+block (a supplier's 80 partsupp rows are 80 parts, spread over the table), and the block is taken once a run of keys
+in it already. No part is large; this round takes the libc calls a seek's searches make.
+
+**What changed** (`storage/sst.rs`). `word`, a key's first 8 bytes as a big-endian `u64` (zero-padded when
+shorter), copied them with `copy_from_slice` of up to 8 bytes: a call to memcpy with the length in a register, made
+by the restart search (`Block::first_restart`) and the block index's (`BlockIndex::find`, once or twice) for every
+key sought. Now one load (`first_chunk::<8>`) when the key has 8 bytes; the copy otherwise (the call site stays, for
+short keys).
+
+**Tried and dropped** (each measured on its own, as the coordinator asked).
+
+- **The found entry's key by fixed-size moves** (`seek_from`'s copy of the shared prefix, `Block::read`'s tail: a
+  fixed 16 or 32 bytes appended and the rest cut): on top of the change, q02 -0.05%, q20 -0.17%. The disassembly
+  showed why: LLVM turned the fixed copy and the cut back into one memcpy of the cut length (the bytes past the
+  `Vec`'s length are dead to it): `Block::read` and `Block::seek` kept their calls. Moving the words into the key's
+  spare capacity would need the key held otherwise than as a `Vec` (agent 352's `move_key` writes a fixed array).
+- **The walk keeping `key`'s byte at `m` with `m`** (the "below" test without a bounds test an entry): q02 +0.56%,
+  q20 +0.55% against the build without it.
+
+**Measured** (BENCH has the tables; plain dist b20 = `ed3e47c5b7` against n21). Alternated, 5 runs a window, both
+orders: q02 -0.52%, q11 -0.61%, q20 -0.47%, q13 -0.08%. The 22, two passes each: the 22 65.889 -> 65.762 G (-0.19%;
+q06 -0.97%, q15 -0.84%, q05 -0.58%; q11 +0.28% and the rest within +0.01 / -0.48%; q11's 5-run pairs -0.61%), hashes
+equal. All 22 queries' results, pg_stat and pg_statio rows and EXPLAIN ANALYZE as the base's. The read gates, level
+or better: `l0probe.sh` every cell within +0.13 / -0.35% (two runs an arm); `lsm-states.sh` a and b the keyed
+fetches -0.28 to -0.85%, point selects +0.03 to -0.74%, ranges within +0.04%, the 22 -0.18% in both states (q13 +0.53%
+in b's one run; 5-run pairs -0.08%), hashes equal; `oltp.sh` point select, 100- and 1,000-row ranges within their
+spread. `crash-binary.py` ok; `quick-check.sh` with `QC_CHECKED=1` on this head: all ok.
+
+**Left.** The walk (~535 a fetch) and the bookkeeping (~410) are most of what is left of a fetch; with keys one to a
+block, a seek's own work (find the block, the restart, walk ~8 entries, decode one) is what PostgreSQL's fetch by a
+TID doesn't do.
+
 ## Analytic CPU, round 30: where q02's instructions go; a numeric's bytes counted from its leading zeros; a GroupAggregate's float sum is the planner's (agent 360)
 
 BENCH "Analytic CPU, round 30" has the tables. Measured on `cand/a362-15`'s head (`9bc57a7559`), handed in as
