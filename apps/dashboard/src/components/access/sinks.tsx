@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { accessApi, type AuditSink } from "@/lib/access-api";
+import { confirmAction } from "../confirm-dialog";
 import { btn, CopyButton, ErrorNote, input, Panel, primary, useCopy } from "../ui";
 import { relative } from "./shell";
 
@@ -45,9 +46,9 @@ export function Sinks() {
     <Panel title="Stream to a SIEM">
       <div className="space-y-3 p-5 text-[12px]">
         <p className="text-muted">
-          New rows go to each URL in order, in signed batches (<code className="font-mono">X-Roll-Signature</code>, as roll's
-          webhooks) or as OpenTelemetry logs to a collector's <code className="font-mono">/v1/logs</code>, and a failed batch is
-          sent again later.
+          New rows go to each URL in order, in signed batches (<code className="font-mono">X-Roll-Signature-256</code>, as
+          roll's webhooks) or as OpenTelemetry logs to a collector's <code className="font-mono">/v1/logs</code>. A failed batch
+          is held and sent again later, a 4xx too; a batch a collector took only in part is never sent again.
         </p>
         {sinks.length > 0 && (
           <ul className="divide-y divide-line rounded-lg border border-line">
@@ -64,10 +65,28 @@ export function Sinks() {
                     Retry now
                   </button>
                 )}
+                {s.status === "error" && (
+                  <button
+                    onClick={() =>
+                      void act(async () => {
+                        const ok = await confirmAction("Skip the batch this sink holds? Its receiver never gets those rows (roll's own audit log keeps them).", { action: "Skip this batch", danger: true });
+                        if (ok) await accessApi.skipSink(s.id);
+                      })
+                    }
+                    className={btn}
+                  >
+                    Skip this batch
+                  </button>
+                )}
                 <button onClick={() => void act(() => accessApi.removeSink(s.id))} className={btn}>
                   Remove
                 </button>
-                {s.error && <p className="basis-full text-danger">{s.error}</p>}
+                {s.error && <p className={`basis-full [overflow-wrap:anywhere] ${s.status === "partial" ? "text-muted" : "text-danger"}`}>{s.error}</p>}
+                {s.last_partial_at && s.status !== "partial" ? (
+                  <p className="basis-full text-muted">
+                    Last taken in part {relative(s.last_partial_at)}: {s.last_partial_rejected ?? 0} records rejected.
+                  </p>
+                ) : null}
               </li>
             ))}
           </ul>

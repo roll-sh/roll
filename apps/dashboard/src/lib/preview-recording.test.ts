@@ -200,3 +200,61 @@ it("plays a sheet shared by shadow roots from one copy, and its changes in each"
   stage.seek(200);
   expect(sheets()).toEqual([before, before]);
 });
+
+/** A private preview's host answers the player's frame nothing, so roll serves the pictures the
+ * recording lists and the player plays each as a `data:` image in its place: an `<img>`'s `src`,
+ * the one `srcset` candidate roll served (the others would be asked of the host), and a CSS
+ * `url()`. The frame's policy stays as it is; anything that isn't a picture of a type it shows
+ * is never played as one. */
+it("plays the pictures roll served in their place, once they're here", () => {
+  const doc = new DOMParser().parseFromString(shell(ORIGIN), "text/html");
+  const png = "data:image/png;base64,iVBORw0KGgo=";
+  const webp = "data:image/webp;base64,UklGRg==";
+  const bg = "data:image/jpeg;base64,/9j/4AAQ";
+  const recording: Recording = {
+    v: 1,
+    path: "/shop/item",
+    at: 0,
+    pictures: [`${ORIGIN}/hero.png`, `${ORIGIN}/photo-640.webp`, `${ORIGIN}/bg.jpg`, `${ORIGIN}/page`],
+    events: [
+      {
+        k: "snap",
+        t: 0,
+        w: 1280,
+        h: 800,
+        x: 0,
+        y: 0,
+        nodes: [
+          { i: 1, p: 0, n: "html" },
+          { i: 2, p: 1, n: "head" },
+          { i: 3, p: 2, n: "style" },
+          { i: 4, p: 3, x: `.hero { background: url("${ORIGIN}/bg.jpg"); }` },
+          { i: 5, p: 1, n: "body" },
+          { i: 6, p: 5, n: "img", a: { src: "../hero.png#top" } },
+          { i: 7, p: 5, n: "img", a: { src: "/photo-3840.webp", srcset: "/photo-320.webp 320w, /photo-640.webp 640w" } },
+          { i: 8, p: 5, n: "img", a: { src: "/page" } },
+          { i: 9, p: 5, n: "div", a: { style: `background: url("${ORIGIN}/bg.jpg")` } },
+        ],
+      },
+    ],
+  };
+  const stage = new Stage(doc, recording, ORIGIN);
+  stage.seek(0);
+  const imgs = () => [...doc.querySelectorAll("img")];
+  // Before they're here: the page as it was recorded (a public preview's host serves these).
+  expect(imgs()[0].getAttribute("src")).toBe(`${ORIGIN}/hero.png#top`);
+  stage.show(new Map([
+    [`${ORIGIN}/hero.png`, png],
+    [`${ORIGIN}/photo-640.webp`, webp],
+    [`${ORIGIN}/bg.jpg`, bg],
+    [`${ORIGIN}/page`, "data:text/html;base64,PHNjcmlwdD4="],
+  ]));
+  stage.seek(0);
+  expect(imgs()[0].getAttribute("src")).toBe(png);
+  expect(imgs()[1].getAttribute("srcset")).toBe(`${webp} 640w`);
+  expect(imgs()[2].getAttribute("src")).toBe(`${ORIGIN}/page`);
+  expect(doc.querySelector("div")?.getAttribute("style")).toContain(bg);
+  expect([...doc.querySelectorAll("style")].some((s) => s.textContent?.includes(`url("${bg}")`))).toBe(true);
+  expect(doc.documentElement.outerHTML).not.toContain("text/html");
+  expect(policy(ORIGIN)).toBe(`default-src 'none'; script-src 'none'; img-src ${ORIGIN} data:; style-src 'unsafe-inline'; font-src data:; base-uri ${ORIGIN}; form-action 'none'`);
+});

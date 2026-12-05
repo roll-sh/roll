@@ -1,4 +1,5 @@
-//! `roll mcp adopt` and `roll mcp policy export` (docs/mcp.md, "Adopting other servers"): the
+//! `roll mcp adopt`, `roll mcp policy export` (docs/mcp.md, "Adopting other servers") and the
+//! connect paths writing search mode: the
 //! real binary, a home of clients' files, and the MCP gateway's routes behind rolld's gate in
 //! process, with a fake upstream on loopback (one URL with OAuth metadata, one without).
 
@@ -200,4 +201,43 @@ fn policy_exports_allow_roll_alone() {
     assert!(!roll(api, home.path(), &["mcp", "policy", "export", "--for", "copilot", "--out", file.to_str().unwrap()]).status.success());
     let refused = roll(api, home.path(), &["mcp", "policy", "export", "--for", "vscode", "--out", "/etc/vscode/policy.json"]);
     assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("system path"));
+}
+
+/// Every connect path writes roll's server in search mode (docs/mcp.md, "Toolsets"): `config`,
+/// `install` and `plugin` unless `--all-tools`, and `policy export`'s managed server, which its
+/// allowlist still matches.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_connect_path_writes_search_mode() {
+    // A server whose MCP endpoint offers no skills: all `plugin` reads.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().route("/v1/mcp", axum::routing::post(|| async { axum::Json(json!({ "jsonrpc": "2.0", "id": 1, "result": { "skills": [] } })) }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let search = format!("{api}/v1/mcp?tools=search");
+
+    let config = out(&roll(&api, h, &["mcp", "config", "cursor"]));
+    assert!(config.contains(&format!("\"{search}\"")), "{config}");
+    let every = out(&roll(&api, h, &["mcp", "config", "cursor", "--all-tools"]));
+    assert!(every.contains(&format!("\"{api}/v1/mcp\"")), "{every}");
+
+    out(&roll(&api, h, &["mcp", "install", "--client", "cursor"]));
+    let cursor: Value = serde_json::from_str(&std::fs::read_to_string(h.join(".cursor/mcp.json")).unwrap()).unwrap();
+    assert_eq!(cursor["mcpServers"]["roll"]["url"], json!(search));
+
+    let plugin = |dir: &str, extra: &[&str]| -> Value {
+        let dir = h.join(dir);
+        out(&roll(&api, h, &[&["mcp", "plugin", "--out", dir.to_str().unwrap()], extra].concat()));
+        let mcp: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("mcp.json")).unwrap()).unwrap();
+        mcp["mcpServers"]["roll"]["url"].clone()
+    };
+    assert_eq!(plugin("plugin", &[]), json!(search));
+    assert_eq!(plugin("plugin-all", &["--all-tools"]), json!(format!("{api}/v1/mcp")));
+
+    // Policy export provides an https roll only, in search mode, inside its own allowlist.
+    let https = "https://roll.example";
+    let managed: Value = serde_json::from_slice(&roll(https, h, &["mcp", "policy", "export", "--for", "claude-code"]).stdout).unwrap();
+    assert_eq!(managed["managedMcpServers"]["roll"]["url"], json!(format!("{https}/v1/mcp?tools=search")));
+    assert_eq!(managed["allowedMcpServers"], json!([{ "serverUrl": format!("{https}/v1/mcp*") }]));
 }

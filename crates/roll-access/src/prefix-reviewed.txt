@@ -198,6 +198,7 @@ POST /v1/previews/{id}/notes/{note}/screen
 POST /v1/previews/{id}/notes/{note}/requests
 GET /v1/previews/{id}/notes/{note}/recording
 POST /v1/previews/{id}/notes/{note}/recording
+GET /v1/previews/{id}/notes/{note}/recording/pictures/{n}
 POST /v1/previews/{id}/notes/{note}/draft
 GET /v1/previews/{id}/drafts/{draft}
 GET /v1/previews/{id}/logs

@@ -147,7 +147,7 @@ const FEEDS: &[Feed] = &[
                 "found_at": { "type": "string", "description": "Where a leaked one was found" },
                 "finding": { "type": "string", "description": "The checkup's kind (everything, never_expires, unused, narrower, roams…)" },
                 "why": { "type": "string" },
-                "fix": { "type": "string", "description": "tighten, expire, revoke, limit_addresses, rotate_client, approve, confirm, resume or sponsor" },
+                "fix": { "type": "string", "description": "tighten, expire, revoke, limit_addresses, rotate_client, rotate_identity, approve, confirm, resume or sponsor" },
                 "due_at": { "type": "integer", "description": "When a review was due (review_due), Unix milliseconds" },
                 "suspends_at": { "type": "integer", "description": "When it's suspended unless confirmed (review_due)" },
                 "sponsor": { "type": ["string", "null"], "description": "Who answers for it (suspended)" },

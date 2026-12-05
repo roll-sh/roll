@@ -66,10 +66,12 @@ export function MachineClients({ clients, refresh }: { clients: MachineClient[];
       <ul className="divide-y divide-line">
         {live.map((c) => (
           <li key={c.client_id}>
-            <div className="flex items-center gap-3 px-5 pt-3 text-[12px]">
-              <span className="font-mono text-subtle">{c.client_id}</span>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-5 pt-3 text-[12px]">
+              <span className="min-w-0 font-mono [overflow-wrap:anywhere] text-subtle">{c.client_id}</span>
               <span className="text-subtle">{c.last_sign_in ? `signed in ${relative(c.last_sign_in)}` : "never signed in"}</span>
-              {c.trusts ? <span className="text-muted">{trustedLabel(c.trusts)}</span> : <RotateClient client={c} refresh={refresh} />}
+              {c.trusts && <span className="min-w-0 [overflow-wrap:anywhere] text-muted">{trustedLabel(c.trusts)}</span>}
+              {/* One that trusts CI's identity rotates too: the checkup's fix for an identity refused at sign-in. */}
+              <RotateClient client={c} refresh={refresh} />
             </div>
             <ul>
               <GrantRow g={c.grant} refresh={refresh} kindLabel={c.trusts ? "trusts CI's identity" : c.signs_with_key ? "signs with a key" : "signs with a secret"} />

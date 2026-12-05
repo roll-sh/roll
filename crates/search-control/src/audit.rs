@@ -19,10 +19,9 @@
 //!   filtered: somebody the list locks out can still change the list.
 //! - **roll's own work** (jobs, sampling, migrations' copies, in-process calls with nobody's
 //!   address) is exempt from the allowlist and named [`SYSTEM`]. So are rolld's own calls in
-//!   process ([`InProcess`], carried across a forward as [`crate::cluster::INTERNAL_CLIENT`]) and,
-//!   for now, the operator's token from a loopback peer (roll previews call over loopback HTTP):
-//!   no address, no allowlist. The loopback rule goes once previews call in process
-//!   (docs/search/README.md, the open LOWs).
+//!   process ([`InProcess`], carried across a forward as [`crate::cluster::INTERNAL_CLIENT`]), and
+//!   only they: the operator's token over HTTP, from loopback too, is audited with its address
+//!   and asked by the allowlist like any other caller.
 //! - **A deleted cluster's entry** goes with its kept storage (back with a restore, gone with its
 //!   purge), and every entry is also a line of the operator's log (`search audit`), which is
 //!   what outlives the cluster's data.
@@ -92,13 +91,6 @@ impl Via {
         let grant = roll_auth::Grant::on(ext);
         // rolld's own call in process, here or on the node that forwarded it.
         let own = ext.get::<InProcess>().is_some() || ext.get::<roll_cluster::Forwarded>().is_some_and(|f| f.client.as_deref() == Some(crate::cluster::INTERNAL_CLIENT));
-        // A second way in, for now: the operator's own token from this machine (no grant, no
-        // person, a loopback peer) is rolld calling itself over HTTP, as roll previews do, and no
-        // list filters it either. It goes once previews call in process with `InProcess`: a
-        // same-host proxy would make every caller look local (the residual risk; the operator's
-        // token can rewrite the list anyway).
-        let loopback_own = roll_auth::Operator::on(ext) && grant.is_none() && ext.get::<roll_auth::SignedIn>().is_none() && address.is_some_and(|a| a.is_loopback());
-        let address = address.filter(|_| !loopback_own);
         let (actor, actor_name, token) = match (ext.get::<roll_auth::SignedIn>(), grant) {
             (Some(s), g) => (s.user.clone(), Some(s.handle.clone()), g.filter(|g| g.kind != roll_auth::GrantKind::Session).map(|g| g.id.to_string())),
             (None, Some(g)) => (g.id.to_string(), Some(g.name.to_string()), None),
