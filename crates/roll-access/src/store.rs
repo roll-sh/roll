@@ -27,7 +27,7 @@ mod usage;
 pub use quota::{Over, Settled, day_of, resets_at, rule_key};
 pub use exchange::{CHILD_MAX_MS, EXCHANGED, MAX_EXCHANGE_DEPTH, MAX_LIVE_CHILDREN, parent_of};
 pub(crate) use exchange::{end_approvals, revoke_children};
-pub use exchange::{ENDED_REVOKED, ENDED_SUSPENDED};
+pub use exchange::{ENDED_PERSON, ENDED_REVOKED, ENDED_SUSPENDED};
 pub use bootstrap::{BOOTSTRAP_MINUTES, BOOTSTRAP_PREFIX, ChainSecret, ChainState, Issued, MACHINE_HOURS, MACHINE_PREFIX, Machine, Presented};
 pub use machine::{CLIENT_SECRET_PREFIX, ClientKey, ListedClient, MAX_TRUSTING, MachineClient, TrustedIdentity};
 pub use tasks::{McpTask, TASK_STALE_MS, TASK_TTL_MS, TASKS_PER_OWNER, TaskUpdate, iso};

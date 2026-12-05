@@ -200,6 +200,7 @@ impl Code {
             t.abort();
         }
         crate::github::stop(self, repo_id);
+        crate::hosts::forget(self, repo_id);
         self.forget_repo(repo_id);
         // A node keeps no index of a repo it doesn't own: the next owner builds its own, and a
         // copy left here would go stale (or outlive the repo). Not at once: a node that fenced
@@ -238,7 +239,7 @@ impl Code {
             Ok(None) => return false,
             Err(_) => return true,
         };
-        if crate::github::link_of(&r).is_some_and(|l| l.connected) {
+        if crate::github::link_of(&r).is_some_and(|l| l.connected) || crate::hosts::remote_of(&r).is_some_and(|rm| rm.connected) {
             return true;
         }
         // GitHub delivery parts waiting for it (the table exists once the App is on).
@@ -255,7 +256,8 @@ impl Code {
                          WHERE c.repo_id = ?1 AND c.state IN ('open', 'queued', 'conflict') AND k.status IN ('queued', 'running'))) \
              OR (EXISTS (SELECT 1 FROM changes WHERE repo_id = ?1 AND preview LIKE '%\"state\":\"running\"%')) \
              OR (EXISTS (SELECT 1 FROM webhook_outbox WHERE repo_id = ?1)) \
-             OR (EXISTS (SELECT 1 FROM review_deliveries WHERE app_id = 'gh_' || ?1 AND state = 'pending'))",
+             OR (EXISTS (SELECT 1 FROM review_deliveries WHERE app_id IN ('gh_' || ?1, 'hs_' || ?1) AND state = 'pending')) \
+             OR (EXISTS (SELECT 1 FROM host_inbox WHERE repo_id = ?1 AND state = 'pending'))",
             [repo_id],
             |r| r.get::<_, bool>(0),
         );
@@ -351,6 +353,7 @@ impl Code {
         }
         self.ai.wake.notify_one();
         crate::github::resume(self, &r);
+        crate::hosts::resume(self, &r);
         if let Some(index) = &self.ai.index {
             // An index this node built before catches up; a repo whose reviewer needs one
             // (deep reviews) builds it in the background; others build on first use.

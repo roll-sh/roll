@@ -39,7 +39,7 @@ pub(crate) async fn pr_comment(code: &Code, hub: &Hub, r: &RepoRow, link: &Link,
     if matches!(cmd, commands::Command::Ask(_)) && crate::chatops::anyone_listens(code, &r.owner_id, crate::chatops::github::SOURCE, "comment.mention") {
         return Ok(());
     }
-    let Some(change) = super::sync::change_by_pr(code, &r.id, e.issue.number)? else { return Ok(()) };
+    let Some(change) = crate::hosts::ingest::change_by_number(code, &r.id, e.issue.number)? else { return Ok(()) };
     let c = code.change_or_404(&change)?;
     if !can_write(hub, link, &user.login).await {
         tracing::debug!(change = %c.id, user = %user.login, "ignoring @roll from someone without write access");

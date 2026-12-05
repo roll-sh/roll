@@ -1642,8 +1642,9 @@ function NoteRequests({ previewId, requests }: { previewId: string; requests: Re
  * kept by previews), and the page stops listing it. */
 function NoteThread({ previewId, change, review, where, onDone }: { previewId: string; change: string | null; review: string; where: Pick<Preview, "repo" | "number" | "project">; onDone?: () => void }) {
   const [note, setNote] = useState<string | null>(null);
-  // Its words are someone's outside the team (a guest's, a reader's who can't push): they mention nobody.
-  const [outside, setOutside] = useState(false);
+  // Its author, when roll code counts its words outside the team (a guest's, a reader's who can't
+  // push): they mention only if the author is a member who opens previews.
+  const [outsideBy, setOutsideBy] = useState<string | undefined>();
   // The work item roll made of it (`POST …/notes/{review}/work`), if any.
   const [made, setMade] = useState<number | null>(null);
   // Its reviewer's own requests through roll before it, when they kept them.
@@ -1680,7 +1681,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
         const mine = n.notes.find((x) => x.id === review);
         if (!mine) return setError("That note isn't open on this preview.");
         setNote(mine.note);
-        setOutside(mine.by.startsWith("guest:"));
+        setOutsideBy(mine.by.startsWith("guest:") ? mine.by : undefined);
         setRequests(mine.requests ?? []);
         setRecorded(mine.recording === true);
         setReplies(mine.replies.map((x) => ({ id: x.id, by: x.by, text: x.note, outside: x.outside })));
@@ -1695,7 +1696,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
             const r = all.find((x) => x.id === review);
             if (!r) return setError("That note isn't on this change.");
             setNote(r.body.split("\n\n")[1] ?? r.body);
-            setOutside(r.outside === true || r.reviewer.name.startsWith("guest:"));
+            setOutsideBy(r.outside === true || r.reviewer.name.startsWith("guest:") ? r.reviewer.name : undefined);
             previewsApi.notes(previewId).then(
               (n) => {
                 const mine = n.notes.find((x) => x.id === review);
@@ -1726,7 +1727,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
       <p className="text-muted">A note on the preview's page</p>
       {note && (
         <p className="mt-1 break-words text-fg">
-          <MentionText text={note} project={outside ? undefined : where.project} />
+          <MentionText text={note} project={where.project} by={outsideBy} />
         </p>
       )}
       {crop && (
@@ -1745,7 +1746,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
         <div key={r.id} className="mt-1.5 border-l border-line-2 pl-2">
           <p className="text-subtle">{r.by}</p>
           <p className="break-words text-fg">
-            <MentionText text={r.text} project={r.outside ? undefined : where.project} />
+            <MentionText text={r.text} project={where.project} by={r.outside ? r.by : undefined} />
           </p>
         </div>
       ))}

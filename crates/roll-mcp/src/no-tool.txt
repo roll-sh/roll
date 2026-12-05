@@ -273,6 +273,7 @@ GET /v1/apps/services/{id}/environments/{env}/deploys/{dep}/image              a
 GET /v1/mcp/registry/{api}/servers                                             the private MCP registry, for clients' settings (Copilot's and VS Code's registry URL), not an agent's step: mcp_list_upstreams is the tool
 GET /v1/mcp/registry/{api}/servers/{name}/versions                             the private MCP registry, for clients' settings (Copilot's and VS Code's registry URL), not an agent's step: mcp_list_upstreams is the tool
 GET /v1/mcp/registry/{api}/servers/{name}/versions/{version}                   the private MCP registry, for clients' settings (Copilot's and VS Code's registry URL), not an agent's step: mcp_list_upstreams is the tool
+GET /v1/mcp/projects/{project}/services                                        the dashboard's picker for registering an upstream on a roll apps service, which is a person's call (POST /v1/mcp/upstreams has no tool either)
 POST /v1/mcp/upstreams                                                         a person's call (it decides what every agent is offered), and it sets a credential (the upstream's)
 GET /v1/mcp/upstreams/{id}                                                     the operator's (an upstream's definitions, read to review them: text from outside roll)
 PATCH /v1/mcp/upstreams/{id}                                                   a person's call (how many calls of an upstream every caller gets, and what's masked in its answers, is the operator's to say)

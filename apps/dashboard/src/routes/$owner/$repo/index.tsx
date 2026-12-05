@@ -64,7 +64,7 @@ function Rail({ repo, landings, now }: { repo: Repo; landings: ChangesetSummary[
         <h2 className="text-[13px] font-semibold tracking-[-0.01em]">About</h2>
         <p className="mt-2 leading-relaxed text-muted">{repo.description ?? <span className="text-subtle">No description.</span>}</p>
         <p className="mt-3 font-mono text-[11px] text-subtle">
-          {repo.source === "github" ? "mirrored to GitHub" : "native on roll"} · since {formatDate(repo.created_at)}
+          {repo.remote ? `mirrored to ${repo.remote.kind === "github" ? "GitHub" : repo.remote.base_url.replace(/^https?:\/\//, "")}` : "native on roll"} · since {formatDate(repo.created_at)}
         </p>
       </section>
       {Object.keys(repo.languages).length > 0 && (

@@ -45,7 +45,6 @@ const fake = vi.hoisted(() => ({
 }));
 vi.mock("@/lib/mcp-gateway-api", async (orig) => ({ ...(await orig<typeof import("@/lib/mcp-gateway-api")>()), gatewayApi: fake, browser: { leave: fake.leave } }));
 vi.mock("@/lib/workspace-api", async (orig) => ({ ...(await orig<typeof import("@/lib/workspace-api")>()), workspaceApi: { projects: fake.projects } }));
-vi.mock("@/lib/apps-services", async (orig) => ({ ...(await orig<typeof import("@/lib/apps-services")>()), servicesApi: { services: fake.services } }));
 
 beforeEach(() => {
   for (const f of Object.values(fake)) f.mockReset();
@@ -119,10 +118,8 @@ describe("the MCP servers panel", () => {
     const shop = { id: "prj_shop", name: "shop", description: "", icon: null, created_at: 0, role: "admin" as const, resources: [] };
     fake.projects.mockResolvedValue([shop]);
     fake.upstreams.mockResolvedValue([]);
-    fake.services.mockResolvedValue([
-      { id: "svc_worker", name: "worker", run: { type: "worker" } },
-      { id: "svc_tracker", name: "tracker", run: { type: "web" } },
-    ]);
+    // The gateway lists the project's web services itself: apps' own list is the operator's.
+    fake.services.mockResolvedValue([{ id: "svc_tracker", name: "tracker" }]);
     const made: Upstream = { ...upstream("tracker", undefined), auth: "shared", oauth: null, origin: "apps-service://svc_tracker/production", reviewed_at: null, reviewed_by: null, tools: [], project: "prj_shop" };
     fake.register.mockResolvedValue(made);
     fake.upstream.mockResolvedValue({ ...made, reachable: true, error: null, tools: [], unpinned: [] });
@@ -132,9 +129,8 @@ describe("the MCP servers panel", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Add a server" }));
     await userEvent.click(screen.getByRole("radio", { name: /A service in this project/ }));
     expect(fake.services).toHaveBeenCalledWith("prj_shop");
-    // Only a web service has an endpoint; no URL and no person's own sign-in for it.
+    // No URL and no person's own sign-in for it.
     await waitFor(() => expect(screen.getByRole("combobox", { name: /^Service/ })).toHaveValue("svc_tracker"));
-    expect(screen.queryByRole("option", { name: "worker" })).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/^URL/)).not.toBeInTheDocument();
     expect(screen.queryByRole("radio", { name: /Each person's own sign-in/ })).not.toBeInTheDocument();
     await userEvent.type(screen.getByLabelText(/^Name/), "tracker");
@@ -146,6 +142,20 @@ describe("the MCP servers panel", () => {
     await waitFor(() =>
       expect(fake.register).toHaveBeenCalledWith({ name: "tracker", service: "svc_tracker", path: "/v1/mcp", credential: { header: "Authorization", scheme: "Bearer", value: "key-1" }, project: "prj_shop" }),
     );
+  });
+
+  it("says why the project's services didn't load, never that it has none", async () => {
+    const shop = { id: "prj_shop", name: "shop", description: "", icon: null, created_at: 0, role: "admin" as const, resources: [] };
+    fake.projects.mockResolvedValue([shop]);
+    fake.upstreams.mockResolvedValue([]);
+    fake.services.mockRejectedValue(new Error("roll apps isn't on this server"));
+    window.history.replaceState(null, "", "/dashboard/access");
+    render(<McpServers admin={false} />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Add a server" }));
+    await userEvent.click(screen.getByRole("radio", { name: /A service in this project/ }));
+    expect(await screen.findByText(/didn't load: roll apps isn't on this server/)).toBeInTheDocument();
+    expect(screen.queryByText(/no web service yet/)).not.toBeInTheDocument();
   });
 
   it("fills the register form from a known server, every field still editable, and sends nothing until Add", async () => {

@@ -91,6 +91,11 @@ struct Envelope {
     resource: Value,
 }
 
+/// The repository a delivery is about: its GUID, as [`crate::RemoteRepo::id`] has it.
+pub fn repository_id(_headers: &Headers, body: &[u8]) -> Option<String> {
+    delivery(body).and_then(|d| d.repository_id)
+}
+
 /// The delivery's unique id, the same on every retry of it: the event's `id` (as
 /// [`delivery`] gives it).
 pub fn delivery_id(_headers: &Headers, body: &[u8]) -> Option<String> {
@@ -110,6 +115,10 @@ pub fn parse(headers: &Headers, body: &[u8]) -> Result<Event> {
     }
     one(headers, env)
 }
+
+/// The headers [`parse_all`], [`delivery_id`] and [`repository_id`] read: none (everything is in
+/// the body), so a recorded delivery keeps none (never `Authorization`, the secret).
+pub const PARSE_HEADERS: &[&str] = &[];
 
 /// Every event a delivery carries: one [`Event::Push`] per ref a push moved, in Azure's order;
 /// one event for anything else.
