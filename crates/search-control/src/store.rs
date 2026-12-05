@@ -828,6 +828,14 @@ impl Store {
         // When each tenant's delivery was last claimed: the one served longest ago goes next.
         db.ensure_schema("CREATE TABLE IF NOT EXISTS search_alert_tenants (tenant TEXT PRIMARY KEY, served_at INTEGER NOT NULL)")?;
         db.ensure_schema("CREATE INDEX IF NOT EXISTS search_alert_deliveries_rule ON search_alert_deliveries (rule_id, created_at)")?;
+        // Exports to a collector (`crate::exports`): one per cluster, its headers sealed, and each
+        // stream's read position and state.
+        db.ensure_schema(
+            "CREATE TABLE IF NOT EXISTS search_exports (cluster_id TEXT PRIMARY KEY, url TEXT NOT NULL, headers TEXT, header_names TEXT NOT NULL, streams TEXT NOT NULL, made_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, test_asked INTEGER, test TEXT)",
+        )?;
+        db.ensure_schema(
+            "CREATE TABLE IF NOT EXISTS search_export_streams (cluster_id TEXT NOT NULL, signal TEXT NOT NULL, cursor TEXT NOT NULL, state TEXT NOT NULL, error TEXT, error_at INTEGER, delivered_at INTEGER, failures INTEGER NOT NULL, retry_at INTEGER NOT NULL, running_until INTEGER NOT NULL, records INTEGER NOT NULL, bytes INTEGER NOT NULL, rejected INTEGER NOT NULL, PRIMARY KEY (cluster_id, signal))",
+        )?;
         // Browser keys' usage, in the metrics' rings (`record_browser_usage`).
         db.ensure_schema(
             "CREATE TABLE IF NOT EXISTS search_browser_usage (cluster_id TEXT NOT NULL, key_id TEXT NOT NULL, res INTEGER NOT NULL, slot INTEGER NOT NULL, at INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (cluster_id, key_id, res, slot))",
@@ -1557,6 +1565,8 @@ impl Store {
             x.execute("DELETE FROM search_alert_rules WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_alert_deliveries WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_saved_searches WHERE cluster_id = ?1", params![id])?;
+            x.execute("DELETE FROM search_exports WHERE cluster_id = ?1", params![id])?;
+            x.execute("DELETE FROM search_export_streams WHERE cluster_id = ?1", params![id])?;
             Ok(true)
         })?)
     }
@@ -1755,6 +1765,8 @@ impl Store {
                 params![id, now],
             )?;
             x.execute("DELETE FROM search_clusters WHERE id = ?1", params![id])?;
+            x.execute("DELETE FROM search_exports WHERE cluster_id = ?1", params![id])?;
+            x.execute("DELETE FROM search_export_streams WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_alert_rules WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_alert_deliveries WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_metrics WHERE cluster_id = ?1", params![id])?;

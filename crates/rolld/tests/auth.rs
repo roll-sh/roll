@@ -711,6 +711,36 @@ async fn every_control_plane_route_needs_the_operator_token() {
         assert_eq!((status, open), (want, want == 200), "{id}: {text}");
         assert_eq!(text.contains("roll_search_requests_total"), want == 200, "{id}: {text}");
     }
+    // A cluster's OTLP export sends its slow log and audit log out of roll with a collector's key:
+    // setting or stopping it is the cluster admin's, and a token for one cluster sets no other's.
+    let admin_of_mig: serde_json::Value = http
+        .post(format!("{api}/v1/access/tokens"))
+        .header("authorization", &operator)
+        .json(&serde_json::json!({ "name": "exporter", "rules": [{ "product": "search", "resources": [{ "id": mig }], "actions": { "read": "allow", "write": "allow", "admin": "allow" } }] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let admin_of_mig = format!("Bearer {}", admin_of_mig["token"].as_str().expect("a token"));
+    let export = serde_json::json!({ "url": "https://collector.example.com/otlp", "headers": { "authorization": "Bearer a-collector-key-0123" } });
+    let other_id = other["id"].as_str().unwrap().to_string();
+    for (id, auth, method, want) in [
+        (mig.as_str(), &scraper, "PUT", 403),
+        (mig.as_str(), &scraper, "GET", 200),
+        (other_id.as_str(), &admin_of_mig, "PUT", 403),
+        (other_id.as_str(), &admin_of_mig, "DELETE", 403),
+        (mig.as_str(), &admin_of_mig, "PUT", 200),
+        (mig.as_str(), &scraper, "DELETE", 403),
+    ] {
+        let req = http.request(method.parse().unwrap(), format!("{api}/v1/search/clusters/{id}/export")).header("authorization", auth);
+        let r = if method == "PUT" { req.json(&export) } else { req }.send().await.unwrap();
+        let status = r.status().as_u16();
+        let text = r.text().await.unwrap_or_default();
+        assert_eq!(status, want, "{method} {id}'s export: {text}");
+        assert!(!text.contains("a-collector-key"), "{text}");
+    }
     // search's own events reach roll-access's audit log through the gate's hook (search-control
     // `audit::record`): the cluster's making by the operator, the failed migration by the token.
     let full_id = made["grant"]["id"].as_str().expect("the token's grant id").to_string();

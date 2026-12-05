@@ -2000,20 +2000,19 @@ on the watchdog's machine, are folded in):
   pages against a real rolld, as `scripts/agents-e2e.mjs` does for the agents, and the map's
   dashboard gaps, Restore to a moment first); a path from roll streams into search (11); region, uptime and a status page (12); a
   version policy, with Elasticsearch 9.6 out (13); a cluster's metrics, slow logs and audit to
-  the outside (14; in review: a Prometheus scrape target per cluster, `GET …/metrics/prometheus`
-  in OpenMetrics text, read-only tokens per cluster, and
-  [guides/metrics-prometheus-datadog.md](guides/metrics-prometheus-datadog.md) for Prometheus,
-  Grafana and Datadog. Left, push over OTLP/HTTP to a collector the tenant names per cluster:
-  one sender with roll-access's audit sinks rather than a third copy (apps' `otlp` drains are the
-  second): move `sinks.rs`'s header rules and sealing (`collector_headers`, `headers_binding`),
-  `otlp_rejected`'s `partialSuccess` reading and `Retry-After` handling into one place both
-  call, and hand search-control rolld's `SinkTransport` (`PublicOnly`, no redirects, bounded
-  reads) as alerts get their sender; `…/exports` routes (admin: a URL a tenant chooses, headers
-  sealed and never answered, an MCP `no-tool.txt` line for the credential); a cursor per signal
-  in the catalog, claimed in a write on the cluster's owner and retried with alerts' threefold
-  backoff: metrics as OTLP sums per finished minute from the minute ring, slow log rows by
-  `at` and rowid, and the cluster's own audit objects by their keys' time range; tests against a
-  fake collector, a private address refused, headers never echoed); the cluster page's sixteen tabs (15: in review, #1949, grouped as
+  the outside (14; landed #1954: a Prometheus scrape target per cluster; in review: push over
+  OTLP/HTTP, `PUT …/export` (search-control's `exports`; the guide's "Push over OTLP"): one
+  collector per cluster, its headers sealed and never answered, the URL checked as public and
+  sent through `roll_net::PublicOnly`; metrics per finished minute, the slow log by row id and
+  the audit objects by watermark, each stream's read position in the catalog, claimed in a write
+  on the cluster's owner, backing off threefold or as `Retry-After` asks; the shared parts in a
+  new `roll-otlp` crate that roll-access's audit sinks now use too. Left: apps' `otlp` drains onto
+  `roll-otlp` (their header rules and answer reading are still their own: a per-node log tap
+  with its own API, too invasive for that PR); billing an export's CPU and egress (nothing
+  meters egress yet, and whether background CPU is billed is the user's call, as merges' is);
+  the export in the dashboard's cluster page and `roll search export`; an export to a second
+  collector, or metrics and logs to different URLs, which Datadog's agentless intakes need);
+  the cluster page's sixteen tabs (15: in review, #1949, grouped as
   Overview, Data, Search, Logs and Operate, the cluster's use ordering them: a `logs-*` data
   stream, a search application or a crawler connector);
 - the review LOWs left open: #1299's L-3 and L-8, #1354's H2, a pattern in

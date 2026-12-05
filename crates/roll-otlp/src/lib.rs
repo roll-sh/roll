@@ -1,0 +1,357 @@
+//! OTLP/HTTP export's shared parts: roll-access's audit sinks of kind `otlp` and roll search's
+//! per-cluster exports (search-control's `exports`) send with these, so a collector's URL, its
+//! headers and its answers follow one set of rules wherever roll pushes OTLP. Both encode OTLP's
+//! JSON (`application/json`).
+//!
+//! - [`check_url`]: https (plain http only where private addresses are allowed: local
+//!   development), a host, at most [`URL_MAX`] bytes, and never a private address written as one.
+//!   A name that resolves to one is refused when sent: the client handed to [`post`] resolves
+//!   through `roll_net::PublicOnly` and follows no redirects.
+//! - [`Headers`]: a collector's own headers (its key): names HTTP tokens (lowercased), values
+//!   plain text, none roll sets itself, at most [`HEADERS_MAX`] and [`HEADER_BYTES_MAX`]. Errors
+//!   name a header, never a value; `Debug` shows names only; [`Headers::redact`] takes their
+//!   values out of anything a collector answered before roll shows it. Callers seal
+//!   [`Headers::sealed_text`] with their own key, bound to the row it belongs to.
+//! - [`post`]: the status, `Retry-After` as sent, and at most [`ANSWER_MAX`] of the body; an error
+//!   names the host only (a URL's path or query may hold the collector's token).
+//! - [`outcome`]: a batch taken whole, taken in part (OTLP's `partialSuccess`: never sent again,
+//!   since that would duplicate what was taken and still not take the rest), or held, with how
+//!   long a 429 or 503 asked roll to wait (at most [`RETRY_AFTER_MAX_MS`]) and the collector's
+//!   own words (its `google.rpc.Status` message, short, plain text).
+
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+/// The longest URL roll sends to.
+pub const URL_MAX: usize = 2048;
+/// A collector's headers: how many, and their bytes all told (names and values).
+pub const HEADERS_MAX: usize = 8;
+pub const HEADER_BYTES_MAX: usize = 8 << 10;
+/// What [`post`] reads of an answer.
+pub const ANSWER_MAX: usize = 64 << 10;
+/// The longest a collector's `Retry-After` holds roll back.
+pub const RETRY_AFTER_MAX_MS: i64 = 6 * 3_600_000;
+
+/// Whether `url` may be sent to (see the module docs); `what` names it in errors ("a sink").
+pub fn check_url(url: &str, allow_private: bool, what: &str) -> Result<url::Url, String> {
+    if url.len() > URL_MAX {
+        return Err(format!("{what}'s URL is over {URL_MAX} bytes"));
+    }
+    let u = url::Url::parse(url).map_err(|_| format!("{what} isn't a URL"))?;
+    let ok_scheme = u.scheme() == "https" || (allow_private && u.scheme() == "http");
+    if !ok_scheme || u.host_str().is_none_or(str::is_empty) {
+        return Err(format!("{what} is an https URL"));
+    }
+    if !allow_private && roll_net::literal_private_host(&u) {
+        return Err(format!("{what} is on a public address"));
+    }
+    Ok(u)
+}
+
+/// A URL's host, for logs and errors (never its path or query: they may hold a token).
+pub fn host(url: &str) -> String {
+    url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default()
+}
+
+/// A collector's headers, checked ([`Headers::check`]).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Headers(Vec<(String, String)>);
+
+impl std::fmt::Debug for Headers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.0.iter().map(|(n, _)| n)).finish()
+    }
+}
+
+impl Headers {
+    /// Checks `given` (see the module docs). Errors name a header, never a value.
+    pub fn check(given: &BTreeMap<String, String>) -> Result<Headers, String> {
+        if given.len() > HEADERS_MAX {
+            return Err(format!("at most {HEADERS_MAX} headers"));
+        }
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut bytes = 0;
+        for (name, value) in given {
+            let name = name.trim().to_ascii_lowercase();
+            let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+            if name.is_empty() || name.len() > 64 || !name.bytes().all(token) {
+                return Err("a header's name is an HTTP token of at most 64 characters".into());
+            }
+            if matches!(name.as_str(), "host" | "content-type" | "content-length" | "content-encoding" | "transfer-encoding" | "connection" | "keep-alive" | "te" | "trailer" | "upgrade" | "expect" | "proxy-authorization") {
+                return Err(format!("roll sets {name} itself"));
+            }
+            let value = value.trim();
+            if value.is_empty() || !value.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b)) {
+                return Err(format!("header {name}'s value is empty or isn't plain text"));
+            }
+            if out.iter().any(|(n, _)| *n == name) {
+                return Err(format!("header {name} is given twice"));
+            }
+            bytes += name.len() + value.len();
+            out.push((name, value.to_string()));
+        }
+        if bytes > HEADER_BYTES_MAX {
+            return Err(format!("the headers are over {} KiB", HEADER_BYTES_MAX >> 10));
+        }
+        Ok(Headers(out))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.0.iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    pub fn pairs(&self) -> &[(String, String)] {
+        &self.0
+    }
+
+    /// What a caller seals (JSON `[[name, value], …]`).
+    pub fn sealed_text(&self) -> String {
+        serde_json::to_string(&self.0).unwrap_or_default()
+    }
+
+    /// Headers from what [`Headers::sealed_text`] gave, once opened.
+    pub fn from_opened(plain: &str) -> Result<Headers, String> {
+        serde_json::from_str::<Vec<(String, String)>>(plain).map(Headers).map_err(|_| "the collector's headers don't open".to_string())
+    }
+
+    /// `text` with every header value of at least 4 characters taken out: a collector may echo
+    /// what it was sent.
+    pub fn redact(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for (_, v) in &self.0 {
+            if v.len() >= 4 {
+                out = out.replace(v.as_str(), "[redacted]");
+                // A bearer token echoed without its scheme.
+                if let Some((_, rest)) = v.split_once(' ').filter(|(_, r)| r.len() >= 4) {
+                    out = out.replace(rest, "[redacted]");
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A collector's answer ([`post`]).
+pub struct Answered {
+    pub status: u16,
+    /// `Retry-After` as sent (at most 64 characters).
+    pub retry_after: Option<String>,
+    /// At most [`ANSWER_MAX`].
+    pub body: Vec<u8>,
+}
+
+/// POSTs `body` to `url` with `headers` through `client` (which the caller built with
+/// `roll_net::PublicOnly` and no redirects), answering whatever the status. `Err` only when
+/// nothing answered, naming the host and never the URL.
+pub async fn post(client: &reqwest::Client, url: &str, headers: &[(String, String)], body: Vec<u8>) -> Result<Answered, String> {
+    let host = host(url);
+    let mut req = client.post(url).body(body);
+    for (k, v) in headers {
+        req = req.header(k, v);
+    }
+    let mut resp = req.send().await.map_err(|e| format!("{host}: {}", why(&e.without_url())))?;
+    let status = resp.status().as_u16();
+    let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).map(|v| v.chars().take(64).collect());
+    let mut body = Vec::new();
+    while body.len() < ANSWER_MAX {
+        match resp.chunk().await {
+            Ok(Some(c)) => body.extend_from_slice(&c[..c.len().min(ANSWER_MAX - body.len())]),
+            _ => break,
+        }
+    }
+    Ok(Answered { status, retry_after, body })
+}
+
+/// Why a send failed: reqwest's words, and a private address said plainly.
+fn why(e: &reqwest::Error) -> String {
+    let mut src: Option<&dyn std::error::Error> = std::error::Error::source(e);
+    while let Some(c) = src {
+        if c.to_string().contains("private") {
+            return "a private address: not sent".into();
+        }
+        src = c.source();
+    }
+    if e.is_timeout() { "timed out".into() } else { e.to_string() }
+}
+
+/// What an OTLP batch carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signal {
+    Logs,
+    Metrics,
+}
+
+impl Signal {
+    /// The path OTLP/HTTP gives the signal under a collector's base URL.
+    pub fn path(self) -> &'static str {
+        match self {
+            Signal::Logs => "/v1/logs",
+            Signal::Metrics => "/v1/metrics",
+        }
+    }
+
+    fn rejected_field(self) -> &'static str {
+        match self {
+            Signal::Logs => "rejectedLogRecords",
+            Signal::Metrics => "rejectedDataPoints",
+        }
+    }
+
+    fn records(self) -> &'static str {
+        match self {
+            Signal::Logs => "log records",
+            Signal::Metrics => "data points",
+        }
+    }
+}
+
+/// A collector's base URL (`OTEL_EXPORTER_OTLP_ENDPOINT`'s sense) with the signal's path added
+/// to its path (a query stays where it is).
+pub fn endpoint(base: &str, signal: Signal) -> String {
+    match url::Url::parse(base) {
+        Ok(mut u) => {
+            let path = format!("{}{}", u.path().trim_end_matches('/'), signal.path());
+            u.set_path(&path);
+            u.to_string()
+        }
+        Err(_) => format!("{}{}", base.trim_end_matches('/'), signal.path()),
+    }
+}
+
+/// What became of a batch ([`outcome`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Taken; with how many records the collector rejected and why, when it took it in part.
+    Taken(Option<(i64, String)>),
+    /// Held: why, and how long the collector asked roll to wait (ms).
+    Held(String, Option<i64>),
+}
+
+/// What `sent` means for a batch of `records` (`otlp`: the signal and how many records; `None`
+/// for a receiver that isn't a collector, whose body roll doesn't read). Any status other than
+/// 2xx holds the batch; a 429 or 503 waits as long as its `Retry-After` says.
+pub fn outcome(sent: Result<Answered, String>, otlp: Option<(Signal, usize)>, host: &str, now_ms: i64) -> Outcome {
+    let a = match sent {
+        Ok(a) => a,
+        Err(why) => return Outcome::Held(why, None),
+    };
+    if (200..300).contains(&a.status) {
+        let Some((signal, records)) = otlp else { return Outcome::Taken(None) };
+        return Outcome::Taken(match rejected(&a.body, signal) {
+            (0, _) => None,
+            (n, why) => Some((n, format!("{host} rejected {n} of {records} {}{}", signal.records(), why.map(|w| format!(": {w}")).unwrap_or_default()))),
+        });
+    }
+    let status = reqwest::StatusCode::from_u16(a.status).map_or_else(|_| a.status.to_string(), |s| s.to_string());
+    let words = otlp.and_then(|_| collector_message(&a.body)).map(|m| format!(": {m}")).unwrap_or_default();
+    let wait = matches!(a.status, 429 | 503).then(|| a.retry_after.as_deref().and_then(|r| retry_after_ms(r, now_ms))).flatten();
+    Outcome::Held(format!("{host} answered {status}{words}"), wait)
+}
+
+/// How long `Retry-After` (seconds, or an HTTP date) says to wait from `now`, within
+/// [`RETRY_AFTER_MAX_MS`]; `None` when it says neither.
+pub fn retry_after_ms(value: &str, now: i64) -> Option<i64> {
+    let v = value.trim();
+    let ms = match v.parse::<i64>() {
+        Ok(s) => s.checked_mul(1000)?,
+        Err(_) => chrono::DateTime::parse_from_rfc2822(v).ok()?.timestamp_millis() - now,
+    };
+    Some(ms.clamp(0, RETRY_AFTER_MAX_MS))
+}
+
+/// A collector's words on a failed batch: OTLP/HTTP's `google.rpc.Status` (`message`), or a
+/// short plain-text body; never markup. At most 200 characters, no control characters.
+pub fn collector_message(body: &[u8]) -> Option<String> {
+    let text = match serde_json::from_slice::<Value>(body) {
+        Ok(v) => v["message"].as_str()?.to_string(),
+        Err(_) => std::str::from_utf8(body).ok().filter(|t| !t.trim_start().starts_with('<'))?.to_string(),
+    };
+    let m: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(200).collect();
+    (!m.is_empty()).then_some(m)
+}
+
+/// How many records a collector's answer says it rejected (`partialSuccess`, a number or its
+/// string), and its words; 0 for an empty or other answer.
+fn rejected(answer: &[u8], signal: Signal) -> (i64, Option<String>) {
+    let Ok(v) = serde_json::from_slice::<Value>(answer) else { return (0, None) };
+    let p = &v["partialSuccess"];
+    let field = &p[signal.rejected_field()];
+    let n = field.as_i64().or_else(|| field.as_str().and_then(|s| s.parse().ok())).unwrap_or(0);
+    let why = p["errorMessage"].as_str().map(|m| m.chars().filter(|c| !c.is_control()).take(200).collect::<String>()).filter(|m| !m.is_empty());
+    (n, why)
+}
+
+/// A JSON value as an OTLP `AnyValue` (JSON encoding: 64-bit integers are strings); objects and
+/// lists go as their JSON text. `None` for a null.
+pub fn any_value(v: &Value) -> Option<Value> {
+    Some(match v {
+        Value::Null => return None,
+        Value::Bool(b) => json!({ "boolValue": b }),
+        Value::Number(n) if n.is_i64() || n.is_u64() => json!({ "intValue": n.to_string() }),
+        Value::Number(n) => json!({ "doubleValue": n.as_f64() }),
+        Value::String(s) => json!({ "stringValue": s }),
+        other => json!({ "stringValue": other.to_string() }),
+    })
+}
+
+/// An OTLP `KeyValue`; `None` for a null value.
+pub fn attribute(key: &str, value: &Value) -> Option<Value> {
+    Some(json!({ "key": key, "value": any_value(value)? }))
+}
+
+/// Unix milliseconds as OTLP's `fixed64` nanoseconds (a string in JSON).
+pub fn nanos(ms: i64) -> String {
+    (i128::from(ms) * 1_000_000).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn given(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn headers_are_checked_and_never_shown() {
+        let h = Headers::check(&given(&[("Authorization", "Bearer s3cret-token"), ("X-Scope-OrgID", "7")])).unwrap();
+        assert_eq!(h.names(), ["authorization", "x-scope-orgid"]);
+        assert!(!format!("{h:?}").contains("s3cret"));
+        assert_eq!(Headers::from_opened(&h.sealed_text()).unwrap(), h);
+        assert_eq!(h.redact("bad token s3cret-token (Bearer s3cret-token)"), "bad token [redacted] ([redacted])");
+        for (bad, why) in [(given(&[("host", "x")]), "roll sets host itself"), (given(&[("a b", "x")]), "HTTP token"), (given(&[("k", "line\nbreak")]), "isn't plain text")] {
+            let e = Headers::check(&bad).unwrap_err();
+            assert!(e.contains(why) && !e.contains("break"), "{e}");
+        }
+        assert!(Headers::check(&(0..9).map(|i| (format!("h{i}"), "v".to_string())).collect()).is_err());
+    }
+
+    #[test]
+    fn answers_take_hold_or_take_in_part() {
+        let a = |status: u16, retry: Option<&str>, body: &str| Ok(Answered { status, retry_after: retry.map(str::to_string), body: body.as_bytes().to_vec() });
+        assert_eq!(outcome(a(200, None, "{}"), Some((Signal::Logs, 3)), "c.example", 0), Outcome::Taken(None));
+        assert_eq!(
+            outcome(a(200, None, r#"{"partialSuccess":{"rejectedDataPoints":"2","errorMessage":"too old"}}"#), Some((Signal::Metrics, 5)), "c.example", 0),
+            Outcome::Taken(Some((2, "c.example rejected 2 of 5 data points: too old".into())))
+        );
+        assert_eq!(outcome(a(429, Some("120"), r#"{"message":"slow down"}"#), Some((Signal::Logs, 1)), "c.example", 0), Outcome::Held("c.example answered 429 Too Many Requests: slow down".into(), Some(120_000)));
+        assert_eq!(outcome(a(400, Some("120"), "<html>"), Some((Signal::Logs, 1)), "c.example", 0), Outcome::Held("c.example answered 400 Bad Request".into(), None));
+        assert_eq!(outcome(Err("c.example: timed out".into()), None, "c.example", 0), Outcome::Held("c.example: timed out".into(), None));
+        assert_eq!(retry_after_ms("99999999", 0), Some(RETRY_AFTER_MAX_MS));
+    }
+
+    #[test]
+    fn urls_are_https_and_public() {
+        assert!(check_url("https://otlp.example.com/otlp", false, "a collector").is_ok());
+        for bad in ["http://otlp.example.com", "https://10.0.0.1/v1/logs", "https://[::1]:4318", "not a url"] {
+            assert!(check_url(bad, false, "a collector").is_err(), "{bad}");
+        }
+        assert!(check_url("http://127.0.0.1:4318", true, "a collector").is_ok());
+        assert_eq!(endpoint("https://c.example/otlp/", Signal::Metrics), "https://c.example/otlp/v1/metrics");
+        assert_eq!(endpoint("https://c.example?k=1", Signal::Logs), "https://c.example/v1/logs?k=1");
+    }
+}

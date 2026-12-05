@@ -26,6 +26,7 @@ async-trait.workspace = true
 hex.workspace = true
 hmac.workspace = true
 roll-net.workspace = true
+roll-otlp.workspace = true
 sha2.workspace = true
 url.workspace = true
 axum.workspace = true

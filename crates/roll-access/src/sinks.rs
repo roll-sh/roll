@@ -27,6 +27,8 @@
 //!
 //! roll-access has no HTTP client and no key: rolld's [`SinkTransport`] checks URLs, posts through
 //! roll-net's `PublicOnly` client and seals each sink's secret and headers with `ROLL_SECRET_KEY`.
+//! A collector's header rules, the bounded POST and what its answer means are `roll_otlp`'s, which
+//! roll search's per-cluster exports share.
 
 use crate::audit_chain::{CHAIN_COLUMNS, ChainRow, chain_row};
 use crate::store::AUDIT_COLUMNS;
@@ -36,6 +38,7 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use roll_otlp::Outcome;
 use std::sync::Arc;
 
 pub(crate) const SCHEMA: &str = "
@@ -65,9 +68,6 @@ const RETRY_MS: i64 = 5 * 60_000;
 /// skip an older one still being written. A chained log's cursor is `seq`, which needs none.
 pub const SETTLE_MS: i64 = 30_000;
 const SINKS_MAX: i64 = 10;
-/// A collector's headers: how many, and their bytes all told (names and values).
-const HEADERS_MAX: usize = 8;
-const HEADER_BYTES_MAX: usize = 8 << 10;
 
 /// The columns that came after the table: added where it's older.
 pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
@@ -120,43 +120,7 @@ pub trait SinkTransport: Send + Sync {
 }
 
 /// A receiver's answer ([`SinkTransport::post_answered`]).
-pub struct Answered {
-    pub status: u16,
-    pub retry_after: Option<String>,
-    pub body: Vec<u8>,
-}
-
-/// The longest a receiver's `Retry-After` holds a sink back.
-const RETRY_AFTER_MAX_MS: i64 = 6 * 3_600_000;
-
-/// How long `Retry-After` (seconds, or an HTTP date) says to wait from `now`, within
-/// [`RETRY_AFTER_MAX_MS`]; `None` when it says neither.
-fn retry_after_ms(value: &str, now: i64) -> Option<i64> {
-    let v = value.trim();
-    let ms = match v.parse::<i64>() {
-        Ok(s) => s.checked_mul(1000)?,
-        Err(_) => chrono::DateTime::parse_from_rfc2822(v).ok()?.timestamp_millis() - now,
-    };
-    Some(ms.clamp(0, RETRY_AFTER_MAX_MS))
-}
-
-/// A collector's words on a failed batch: OTLP/HTTP's `google.rpc.Status` (`message`), or a short
-/// plain-text body; never markup. At most 200 characters, no control characters.
-fn collector_message(body: &[u8]) -> Option<String> {
-    let text = match serde_json::from_slice::<Value>(body) {
-        Ok(v) => v["message"].as_str()?.to_string(),
-        Err(_) => std::str::from_utf8(body).ok().filter(|t| !t.trim_start().starts_with('<'))?.to_string(),
-    };
-    let m: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(200).collect();
-    (!m.is_empty()).then_some(m)
-}
-
-/// What became of a batch: taken (whole, or with how many records a collector rejected and why),
-/// or held, with how long the receiver asked roll to wait.
-enum Outcome {
-    Taken(Option<(i64, String)>),
-    Held(String, Option<i64>),
-}
+pub use roll_otlp::Answered;
 
 /// What a sink is sent: roll's signed webhook batches, or OTLP/HTTP logs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,56 +206,9 @@ fn sink_row(r: &code_sql::Row<'_>) -> code_sql::Result<Sink> {
     })
 }
 
-/// A collector's headers, checked: names an HTTP token (lowercased), values visible ASCII, none
-/// roll sets itself, within [`HEADERS_MAX`] and [`HEADER_BYTES_MAX`]. Errors name a header, never
-/// a value.
-fn collector_headers(given: &BTreeMap<String, String>) -> Result<Vec<(String, String)>> {
-    if given.len() > HEADERS_MAX {
-        return Err(Error::BadRequest(format!("at most {HEADERS_MAX} headers")));
-    }
-    let mut out: Vec<(String, String)> = Vec::new();
-    let mut bytes = 0;
-    for (name, value) in given {
-        let name = name.trim().to_ascii_lowercase();
-        let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
-        if name.is_empty() || name.len() > 64 || !name.bytes().all(token) {
-            return Err(Error::BadRequest("a header's name is an HTTP token of at most 64 characters".into()));
-        }
-        if matches!(name.as_str(), "host" | "content-type" | "content-length" | "content-encoding" | "transfer-encoding" | "connection" | "keep-alive" | "te" | "trailer" | "upgrade" | "expect" | "proxy-authorization") {
-            return Err(Error::BadRequest(format!("roll sets {name} itself")));
-        }
-        let value = value.trim();
-        if value.is_empty() || !value.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b)) {
-            return Err(Error::BadRequest(format!("header {name}'s value is empty or isn't plain text")));
-        }
-        if out.iter().any(|(n, _)| *n == name) {
-            return Err(Error::BadRequest(format!("header {name} is given twice")));
-        }
-        bytes += name.len() + value.len();
-        out.push((name, value.to_string()));
-    }
-    if bytes > HEADER_BYTES_MAX {
-        return Err(Error::BadRequest(format!("the headers are over {} KiB", HEADER_BYTES_MAX >> 10)));
-    }
-    Ok(out)
-}
-
 /// What a sink's headers are sealed to, apart from its secret: one can't be opened as the other.
 fn headers_binding(id: &str) -> String {
     format!("{id}/headers")
-}
-
-/// A row's field as an OTLP `AnyValue` (JSON encoding: 64-bit integers are strings); objects and
-/// lists go as their JSON text. `None` for a null.
-fn otlp_value(v: &Value) -> Option<Value> {
-    Some(match v {
-        Value::Null => return None,
-        Value::Bool(b) => json!({ "boolValue": b }),
-        Value::Number(n) if n.is_i64() || n.is_u64() => json!({ "intValue": n.to_string() }),
-        Value::Number(n) => json!({ "doubleValue": n.as_f64() }),
-        Value::String(s) => json!({ "stringValue": s }),
-        other => json!({ "stringValue": other.to_string() }),
-    })
 }
 
 /// A row as an OTLP log record: at the row's time, a short summary as its body, and the fields
@@ -302,7 +219,7 @@ fn otlp_record(r: &ChainRow) -> Value {
     let attributes: Vec<Value> = match fields.as_object_mut() {
         Some(o) => {
             o.remove("args");
-            o.iter().filter_map(|(k, v)| Some(json!({ "key": k, "value": otlp_value(v)? }))).collect()
+            o.iter().filter_map(|(k, v)| roll_otlp::attribute(k, v)).collect()
         }
         None => Vec::new(),
     };
@@ -316,7 +233,7 @@ fn otlp_record(r: &ChainRow) -> Value {
     };
     let warn = e.decision == "deny" || e.status >= 500;
     json!({
-        "timeUnixNano": (i128::from(e.at) * 1_000_000).to_string(),
+        "timeUnixNano": roll_otlp::nanos(e.at),
         "severityNumber": if warn { 13 } else { 9 },
         "severityText": if warn { "WARN" } else { "INFO" },
         "body": { "stringValue": body },
@@ -335,17 +252,6 @@ fn otlp_logs(rows: &[ChainRow]) -> Value {
     })
 }
 
-/// How many records a collector's answer says it rejected (`partialSuccess.rejectedLogRecords`,
-/// a number or its string); 0 for an empty or other answer.
-fn otlp_rejected(answer: &[u8]) -> (i64, Option<String>) {
-    let Ok(v) = serde_json::from_slice::<Value>(answer) else { return (0, None) };
-    let p = &v["partialSuccess"];
-    let n = p["rejectedLogRecords"].as_i64().or_else(|| p["rejectedLogRecords"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0);
-    // The collector's own words, as text and short: they go on the sink's status and the alert.
-    let why = p["errorMessage"].as_str().map(|m| m.chars().filter(|c| !c.is_control()).take(200).collect::<String>()).filter(|m| !m.is_empty());
-    (n, why)
-}
-
 /// `sha256=` and the hex HMAC-SHA256 of `"{timestamp}.{body}"`.
 pub fn signature(secret: &str, timestamp: i64, body: &[u8]) -> String {
     use hmac::Mac;
@@ -356,10 +262,7 @@ pub fn signature(secret: &str, timestamp: i64, body: &[u8]) -> String {
     format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
 }
 
-/// A URL's host, for logs (never its path or query: they may hold a token of the receiver's).
-fn host(url: &str) -> String {
-    url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default()
-}
+use roll_otlp::host;
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(f).await.map_err(|e| Error::Internal(e.to_string()))?
@@ -383,7 +286,7 @@ impl Access {
             return Err(Error::BadRequest("the URL is too long".into()));
         }
         t.check(&url).map_err(Error::BadRequest)?;
-        let headers = collector_headers(&n.headers)?;
+        let headers = roll_otlp::Headers::check(&n.headers).map_err(Error::BadRequest)?;
         if n.kind == SinkKind::Webhook && !headers.is_empty() {
             return Err(Error::BadRequest("headers are for an otlp sink (a webhook's batches are signed)".into()));
         }
@@ -399,9 +302,8 @@ impl Access {
         let (sealed_headers, names) = if headers.is_empty() {
             (None, None)
         } else {
-            let names = json!(headers.iter().map(|(n, _)| n).collect::<Vec<_>>()).to_string();
-            let plain = serde_json::to_string(&headers).map_err(|e| Error::Internal(e.to_string()))?;
-            (Some(t.seal(&headers_binding(&id), &plain).map_err(Error::Internal)?), Some(names))
+            let names = json!(headers.names()).to_string();
+            (Some(t.seal(&headers_binding(&id), &headers.sealed_text()).map_err(Error::Internal)?), Some(names))
         };
         let kind = n.kind.as_str();
         let now = self.store.db.now_ms()?;
@@ -532,13 +434,15 @@ impl Access {
             let full = rows.len() as i64 == BATCH;
             let (end_at, end_id) = rows.last().map(|r| (r.event.at, r.event.id.clone())).unwrap_or((at, last));
             let otlp = SinkKind::parse(&kind) == SinkKind::Otlp;
+            // A collector's own headers: sent with the batch, and taken out of whatever it answers.
+            let collector = match (otlp, &sealed_headers) {
+                (true, Some(sealed)) => t.open(&headers_binding(&id), sealed).and_then(|plain| roll_otlp::Headers::from_opened(&plain)),
+                _ => Ok(roll_otlp::Headers::default()),
+            };
             let sent: std::result::Result<Answered, String> = async {
                 if otlp {
                     let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
-                    if let Some(sealed) = &sealed_headers {
-                        let plain = t.open(&headers_binding(&id), sealed)?;
-                        headers.extend(serde_json::from_str::<Vec<(String, String)>>(&plain).map_err(|_| "the sink's headers don't open".to_string())?);
-                    }
+                    headers.extend(collector.clone()?.pairs().iter().cloned());
                     let body = serde_json::to_vec(&otlp_logs(&rows)).map_err(|e| e.to_string())?;
                     return t.post_answered(url.clone(), headers, body).await;
                 }
@@ -558,27 +462,14 @@ impl Access {
                 t.post_answered(url.clone(), headers, body).await
             }
             .await;
-            let outcome = match sent {
-                Err(why) => Outcome::Held(why, None),
-                // A collector may take a batch only in part. OTLP says never to send it again (it
-                // would duplicate what was taken and never take the rest): the cursor moves on,
-                // and the sink says what was rejected, as an alert does.
-                Ok(a) if (200..300).contains(&a.status) => Outcome::Taken(if otlp {
-                    match otlp_rejected(&a.body) {
-                        (0, _) => None,
-                        (n, why) => Some((n, format!("{} rejected {n} of {} log records{}", host(&url), rows.len(), why.map(|w| format!(": {w}")).unwrap_or_default()))),
-                    }
-                } else {
-                    None
-                }),
-                // Anything else holds the batch, a 4xx too: only an admin skips it. A 429 or 503
-                // waits as long as the receiver asked; a collector says why in its own words.
-                Ok(a) => {
-                    let status = axum::http::StatusCode::from_u16(a.status).map_or_else(|_| a.status.to_string(), |s| s.to_string());
-                    let words = otlp.then(|| collector_message(&a.body)).flatten().map(|m| format!(": {m}")).unwrap_or_default();
-                    let wait = matches!(a.status, 429 | 503).then(|| a.retry_after.as_deref().and_then(|r| retry_after_ms(r, now))).flatten();
-                    Outcome::Held(format!("{} answered {status}{words}", host(&url)), wait)
-                }
+            // Taken in part: OTLP says never to send it again (it would duplicate what was taken and
+            // never take the rest), so the cursor moves on and the sink says what was rejected, as
+            // an alert does. Anything but a 2xx holds the batch, a 4xx too: only an admin skips it.
+            let clean = |why: String| collector.as_ref().map_or_else(|_| why.clone(), |h| h.redact(&why));
+            let outcome = match roll_otlp::outcome(sent, otlp.then_some((roll_otlp::Signal::Logs, rows.len())), &host(&url), now) {
+                Outcome::Held(why, wait) => Outcome::Held(clean(why), wait),
+                Outcome::Taken(Some((n, why))) => Outcome::Taken(Some((n, clean(why)))),
+                taken => taken,
             };
             let (me, id2) = (self.clone(), id.clone());
             let row = match &outcome {

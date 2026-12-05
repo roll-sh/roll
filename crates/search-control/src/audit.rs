@@ -208,6 +208,9 @@ pub const ROUTES: &[(&str, &str, Does)] = &[
     ("POST", "/alerts", Action("cluster.alert.create")),
     ("DELETE", "/alerts/{rule}", Action("cluster.alert.delete")),
     ("POST", "/alerts/{rule}/test", Action("cluster.alert.test")),
+    ("PUT", "/export", Action("cluster.export.set")),
+    ("DELETE", "/export", Action("cluster.export.delete")),
+    ("POST", "/export/test", Action("cluster.export.test")),
     ("PUT", "/remotes/{alias}", Action("cluster.remote.link")),
     ("DELETE", "/remotes/{alias}", Action("cluster.remote.unlink")),
     ("PUT", "/indices/{index}", Action("cluster.index.create")),
@@ -273,7 +276,7 @@ pub const SPEND_CAP_SET: &str = "cluster.spend_cap.set";
 /// Branching isn't one: a branch is a copy of the cluster's data, so the parent's list decides it.
 /// Nor is a reset: it puts a copy's data in the cluster, so the cluster's list and the copy's
 /// decide it.
-const MANAGEMENT: &[&str] = &["/password", "/unload", "/restore", "/usage", "/metrics", "/audit", "/keys", "/browser-keys", "/remotes", "/alerts", "/site-verifications"];
+const MANAGEMENT: &[&str] = &["/password", "/unload", "/restore", "/usage", "/metrics", "/audit", "/keys", "/browser-keys", "/remotes", "/alerts", "/export", "/site-verifications"];
 
 /// The pattern past the cluster (`/keys/{key}` of `/v1/search/clusters/{id}/keys/{key}`).
 fn tail(pattern: &str) -> Option<&str> {

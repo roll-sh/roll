@@ -1433,6 +1433,17 @@ search and indexing slow logs, in the dashboard's Performance tab and through
   takes it from the node before it's in the catalog and a scrape between the two would see a
   counter go down, which a scraper reads as a restart. The latency histogram folds the 256 log
   buckets into 13 bounds, a log bucket counting under a bound once it ends there.
+- **Pushed out** (`search-control` `exports.rs`, the guide's "Push over OTLP"): a cluster's
+  export sends its finished minutes (from the minute ring, as OTLP delta sums and histograms),
+  its slow log rows (by row id) and its audit objects (by a watermark on their keys' time range,
+  and by line within one) to a collector over OTLP/HTTP. Each stream's read position is a row of
+  `search_export_streams`, claimed in a catalog write on the database's clock before a batch is
+  sent and moved only while the claim is still the sender's, so a restart or a takeover neither
+  repeats nor skips. Delivery runs on the cluster's owner after each metering pass, in a worker
+  the pass doesn't await; it reads the catalog and object storage only, so a sleeping cluster
+  stays asleep. A refused batch is held and retried threefold from `alert_retry`, or as a 429's
+  or 503's `Retry-After` asks. URL and header rules and the bounded POST are `roll-otlp`'s,
+  shared with roll-access's audit sinks.
 - **On a fleet** the owner records (requests run there), and every node's pass writes to the
   shared catalog, so a cluster that moves (a drain, a takeover) keeps its history: the old
   owner's last minutes go in with its next pass, or its shutdown's. Two owners writing the same

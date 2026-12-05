@@ -1835,6 +1835,16 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/search/clusters/{id}/alerts/{rule}", "search", D, one(PG, "cluster")),
     row("POST", "/v1/search/clusters/{id}/alerts/{rule}/test", "search", W, one(PG, "cluster")),
     row("GET", "/v1/search/clusters/{id}/alerts/{rule}/deliveries", "search", R, one(PG, "cluster")),
+    // The cluster's push export over OTLP (search-control's `exports`): it sends the cluster's
+    // metrics, slow log (queries' and documents' sources) and audit log to a URL the caller
+    // chooses, with a collector's key in its headers (sealed, never answered), so setting it is
+    // admin, as an outside integration's setup is; stopping it too (it silences the audit
+    // log's copy). Reading it (state, never the headers' values or the URL's query) is a read; a
+    // test send to where it already points, a write, as a health alert's is.
+    row("GET", "/v1/search/clusters/{id}/export", "search", R, one(PG, "cluster")),
+    row("PUT", "/v1/search/clusters/{id}/export", "search", ADMIN, one(PG, "cluster")),
+    row("DELETE", "/v1/search/clusters/{id}/export", "search", ADMIN, one(PG, "cluster")),
+    row("POST", "/v1/search/clusters/{id}/export/test", "search", W, one(PG, "cluster")),
     // Inference endpoints keyed by a project's secret: making one changes the cluster as the
     // console does; roll secrets checks `reveal` on the secret itself, as the caller.
     row("GET", "/v1/search/clusters/{id}/inference/secrets", "search", R, one(PG, "cluster")),
