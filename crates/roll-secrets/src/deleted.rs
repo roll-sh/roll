@@ -434,7 +434,7 @@ impl Secrets {
         let rotator = Caller::consumer("roll:recover");
         for (slug, path, key, state) in managed {
             let cred = serde_json::from_str::<serde_json::Value>(&state).ok().and_then(|s| s.get("credential").and_then(|c| c.as_str()).map(String::from)).unwrap_or_else(|| format!("{slug}{path}{key}"));
-            if !seen.insert(cred) {
+            if !self.first_of(&mut seen, project, &slug, &path, &key, &cred)? {
                 continue;
             }
             match self.rotate(project, &slug, &path, &key, &rotator) {

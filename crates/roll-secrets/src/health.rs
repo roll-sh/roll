@@ -95,6 +95,11 @@ pub enum Issue {
     /// made developer), so it stopped: its target keeps what it had. `key` is the sync's id,
     /// `detail` why. Making it again from someone who may resumes it.
     SyncStopped,
+    /// A key tagged `sensitive` after a sync pushed it: the sync never pushes it again (only roll's
+    /// runtimes get a sensitive key), and never deletes it either, so the target still holds its
+    /// last value in plain text. `key` is the sync's id, `detail` the key, its name there and what
+    /// to do (delete it there, rotate it).
+    SyncHoldsSensitive,
     /// Every sync goes to a local fake (rolld's `ROLL_SECRETS_SYNC_FAKE`, local development only):
     /// nothing reaches the real platforms. `detail` names the fake; `environment`, `path` and `key`
     /// are empty. Gone once the server runs without it.
@@ -142,7 +147,7 @@ impl Issue {
     pub fn level(self) -> Level {
         match self {
             Issue::Leaked | Issue::DecoyUsed => Level::Critical,
-            Issue::Expired | Issue::Missing | Issue::Exposed | Issue::Public | Issue::SyncStopped | Issue::BackupFailing | Issue::SyncsFaked => Level::Serious,
+            Issue::Expired | Issue::Missing | Issue::Exposed | Issue::Public | Issue::SyncStopped | Issue::SyncHoldsSensitive | Issue::BackupFailing | Issue::SyncsFaked => Level::Serious,
             _ => Level::Warning,
         }
     }
@@ -622,6 +627,13 @@ impl Secrets {
         for (env, path, id, kind, why) in stopped {
             if caller.allows(Action::Read, &Scope::at(project, &env, &path)) {
                 out.push(Finding { issue: Issue::SyncStopped, environment: env, path, key: id, detail: format!("{kind} sync stopped: {why}"), owner: None, decoy: None, leak: None, dismissed: None, version: None });
+            }
+        }
+        // Keys made sensitive after a sync pushed them: still at its target.
+        for s in self.sensitive_at_targets(project, caller)? {
+            for (key, name) in &s.held {
+                let detail = format!("{key} is sensitive, but {} sync {} pushed it before and the target still holds it as {name}: roll never pushes or deletes it now; delete {name} there, and rotate {key} if its value matters", s.kind, s.sync);
+                out.push(Finding { issue: Issue::SyncHoldsSensitive, environment: s.environment.clone(), path: s.path.clone(), key: s.sync.clone(), detail, owner: None, decoy: None, leak: None, dismissed: None, version: None });
             }
         }
         // Every sync goes to a local fake: never silent.

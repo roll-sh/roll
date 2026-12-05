@@ -666,7 +666,11 @@ impl Code {
         }
         match self.store.land(&r.id, &branch, cs).await {
             Ok(l) => {
-                self.db.touch_repo(&r.id)?;
+                // The landing is durable: an error here would tell the caller it didn't happen
+                // (git shows "remote rejected", and the retry conflicts with what just landed).
+                if let Err(e) = self.db.touch_repo(&r.id) {
+                    tracing::warn!(repo = %r.full_name(), error = %e, "landed, but the repo's updated time wasn't written");
+                }
                 Ok(LandOutcome::Landed(l))
             }
             Err(LandError::Conflict(c)) => Ok(LandOutcome::Conflict(c)),

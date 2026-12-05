@@ -105,8 +105,9 @@ pub struct Field {
     /// The key the dashboard suggests (`DATABASE_URL`, `AWS_ACCESS_KEY_ID`).
     pub suggest: &'static str,
     /// Issued fields that come from one credential share its name (`key`: an access key's id
-    /// and secret). Secrets of one environment linked to the same resource and credential share
-    /// one issue: rotating one rotates them all, in one change.
+    /// and secret). Secrets of one folder linked to the same resource and credential share one
+    /// issue: rotating one rotates them all, in one change. Another folder gets its own
+    /// ([`crate::Secrets::shared_within`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential: Option<&'static str>,
 }

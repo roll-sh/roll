@@ -72,7 +72,8 @@ impl<S: Send + Sync, T: serde::de::DeserializeOwned> FromRequestParts<S> for Par
 }
 
 /// The account a request acts in: `x-roll-account: <account id>` or `?account=<account id>`;
-/// the default account without either. An unknown account is a 404.
+/// the default account without either. Read by [`roll_auth::account_named`], as roll-access
+/// decided the request by it: an ambiguous one is a 400, an unknown one a 404.
 pub struct Acct(pub String);
 
 impl FromRequestParts<AppState> for Acct {
@@ -83,9 +84,7 @@ impl FromRequestParts<AppState> for Acct {
         if let Some(crate::console::Caller(s)) = parts.extensions.get::<crate::console::Caller>() {
             return Ok(Self(s.account().to_string()));
         }
-        let header = parts.headers.get("x-roll-account").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-        let query = || parts.uri.query().and_then(|q| url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "account").map(|(_, v)| v.trim().to_string())).filter(|s| !s.is_empty());
-        let id = header.or_else(query).unwrap_or_else(|| c.store.default_account_id());
+        let id = roll_auth::account_named(&parts.headers, parts.uri.query()).map_err(ControlError::Invalid)?.unwrap_or_else(|| c.store.default_account_id());
         c.store.require_account(&id)?;
         Ok(Self(id))
     }

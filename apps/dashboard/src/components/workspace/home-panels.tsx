@@ -243,7 +243,28 @@ export function FleetPanel({ ws }: { ws: WorkspaceState }) {
 
 // ── not in a project ──
 
-/** Resources no project holds yet; a row opens the resource in its product. */
+/** One resource no project holds: a link to it in its product, or plain where it has no page. */
+function LooseRow({ v }: { v: ResourceView }) {
+  const row = (
+    <>
+      <KindTile kind={v.kind} />
+      <span className="min-w-0 flex-1 leading-tight">
+        <span title={v.name} className="block truncate text-[12.5px] font-medium">{v.name}</span>
+        <span title={v.sub} className="block truncate font-mono text-[10.5px] text-subtle">{v.sub}</span>
+      </span>
+      <span className="shrink-0 text-[11px] text-muted">{KIND_LABEL[v.kind]}</span>
+    </>
+  );
+  return v.href ? (
+    <Link href={v.href} className="flex items-center gap-2.5 rounded-lg px-2 py-1.5 transition-colors duration-150 hover:bg-fg/[0.04]">
+      {row}
+    </Link>
+  ) : (
+    <div className="flex items-center gap-2.5 px-2 py-1.5">{row}</div>
+  );
+}
+
+/** Resources no project holds yet; a row opens the resource in its product (where it has a page). */
 export function LoosePanel({ loose }: { loose: ResourceView[] }) {
   return (
     <Panel title="Not in a project" aside={loose.length}>
@@ -251,14 +272,7 @@ export function LoosePanel({ loose }: { loose: ResourceView[] }) {
       <ul className="border-t border-line p-1.5">
         {loose.map((v) => (
           <li key={resourceKey(v)}>
-            <Link href={v.href} className="flex items-center gap-2.5 rounded-lg px-2 py-1.5 transition-colors duration-150 hover:bg-fg/[0.04]">
-              <KindTile kind={v.kind} />
-              <span className="min-w-0 flex-1 leading-tight">
-                <span title={v.name} className="block truncate text-[12.5px] font-medium">{v.name}</span>
-                <span title={v.sub} className="block truncate font-mono text-[10.5px] text-subtle">{v.sub}</span>
-              </span>
-              <span className="shrink-0 text-[11px] text-muted">{KIND_LABEL[v.kind]}</span>
-            </Link>
+            <LooseRow v={v} />
           </li>
         ))}
       </ul>

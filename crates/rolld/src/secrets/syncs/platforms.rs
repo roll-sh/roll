@@ -230,6 +230,30 @@ pub(super) async fn azure_token(h: &Http, client: &reqwest::Client, login: &str,
     }
 }
 
+/// Whether a lookup of `name` found it: a 2xx is there, a 404 isn't, anything else stops the push
+/// (whether it's roll's must be known before anything is written). For [`Push::writable`].
+fn found(status: reqwest::StatusCode, what: &str, name: &str) -> Result<bool> {
+    match status {
+        s if s.is_success() => Ok(true),
+        reqwest::StatusCode::NOT_FOUND => Ok(false),
+        s => Err(Error::Link(format!("{what}: looking up {name}: {s}"))),
+    }
+}
+
+/// The names of `listed` among the changed names this sync didn't make ([`Push::unowned`]).
+fn listed_there<'a>(p: &Push<'_>, listed: impl IntoIterator<Item = &'a str>) -> std::collections::BTreeSet<String> {
+    let unowned = p.unowned();
+    listed.into_iter().filter(|k| unowned.iter().any(|n| n.as_str() == *k)).map(String::from).collect()
+}
+
+/// Why a platform that takes environment variables won't take `name`: `[A-Za-z_][A-Za-z0-9_]*`,
+/// 255 characters at most (a template's `.`, `-` and `/` aren't one).
+fn env_var_name(kind: &str, name: &str) -> Option<String> {
+    let mut chars = name.chars();
+    let ok = name.len() <= 255 && chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    (!ok).then(|| format!("{name} can't be a {kind} variable's name ([A-Za-z_][A-Za-z0-9_]*, 255 at most): change the template, or leave the key out with keys"))
+}
+
 /// A value over `max` bytes, named.
 fn too_long(p: &Push<'_>, max: usize, what: &str) -> Result<()> {
     match p.changed.iter().find(|n| p.values.get(*n).is_some_and(|v| v.expose().len() > max)) {
@@ -301,6 +325,9 @@ impl SyncTarget for Vercel {
     fn kind(&self) -> &str {
         "vercel"
     }
+    fn refuses(&self, name: &str) -> Option<String> {
+        env_var_name("vercel", name)
+    }
     fn label(&self) -> &str {
         "Vercel environment variables"
     }
@@ -334,30 +361,40 @@ impl SyncTarget for Vercel {
         };
         let code = |v: &Json| v["error"]["code"].as_str().unwrap_or_default().to_string();
         block_on(async {
-            for names in p.changed.chunks(50) {
+            // The project's variables: a name this sync didn't make that already serves one of its
+            // environments is the team's (never upserted over), and deleting takes an id.
+            let delete = p.deletable();
+            let mut listed = vec![];
+            if !p.unowned().is_empty() || !delete.is_empty() {
+                let (status, v) = self.0.send(self.0.client.get(format!("{env}{}", query(&[]))).bearer_auth(token), &what).await?;
+                if !status.is_success() {
+                    return Err(Error::Link(format!("{what}: listing: {status} {}", code(&v))));
+                }
+                listed = v["envs"].as_array().cloned().unwrap_or_default();
+            }
+            let serves = |var: &Json, any: bool| {
+                let mine = |x: &Json| x.as_str().is_some_and(|x| t.targets.iter().any(|y| y == x));
+                var["target"].as_array().is_some_and(|ts| if any { ts.iter().any(mine) } else { ts.iter().all(mine) })
+            };
+            let there = listed_there(p, listed.iter().filter(|var| serves(var, true)).filter_map(|var| var["key"].as_str()));
+            let write = p.writable(&there, &what);
+            for names in write.chunks(50) {
                 let body: Vec<Json> = names
                     .iter()
-                    .filter_map(|n| p.values.get(n).map(|v| json!({ "key": n, "value": v.expose(), "type": t.kind_of(n), "target": t.targets })))
+                    .filter_map(|n| p.values.get(*n).map(|v| json!({ "key": n, "value": v.expose(), "type": t.kind_of(n), "target": t.targets })))
                     .collect();
                 let req = self.0.client.post(format!("{env}{}", query(&["upsert=true"]))).bearer_auth(token).json(&body);
                 let (status, v) = self.0.send(req, &what).await?;
                 if !status.is_success() {
                     return Err(Error::Link(format!("{what}: {status} {}", code(&v))));
                 }
+                names.iter().for_each(|n| p.owned.made(n));
             }
-            if p.removed.is_empty() {
-                return Ok(());
-            }
-            // Deleting takes the variable's id. Only variables of this sync's environments go:
-            // one that also serves another environment is the team's own.
-            let (status, v) = self.0.send(self.0.client.get(format!("{env}{}", query(&[]))).bearer_auth(token), &what).await?;
-            if !status.is_success() {
-                return Err(Error::Link(format!("{what}: listing: {status} {}", code(&v))));
-            }
-            for var in v["envs"].as_array().into_iter().flatten() {
+            // Only variables of this sync's environments go: one that also serves another
+            // environment is the team's own.
+            for var in &listed {
                 let (Some(id), Some(key)) = (var["id"].as_str(), var["key"].as_str()) else { continue };
-                let ours = var["target"].as_array().is_some_and(|ts| ts.iter().all(|x| x.as_str().is_some_and(|x| t.targets.iter().any(|y| y == x))));
-                if !ours || !p.removed.iter().any(|r| r == key) {
+                if !serves(var, false) || !delete.iter().any(|r| r.as_str() == key) {
                     continue;
                 }
                 let url = format!("{}/v9/projects/{project}/env/{}{}", self.0.vercel, urlencoding::encode(id), query(&[]));
@@ -366,6 +403,7 @@ impl SyncTarget for Vercel {
                     return Err(Error::Link(format!("{what}: deleting {key}: {status} {}", code(&v))));
                 }
             }
+            delete.iter().for_each(|n| p.owned.deleted(n));
             Ok(())
         })
     }
@@ -396,6 +434,9 @@ impl SyncTarget for Cloudflare {
     fn kind(&self) -> &str {
         "cloudflare"
     }
+    fn refuses(&self, name: &str) -> Option<String> {
+        env_var_name("cloudflare", name)
+    }
     fn label(&self) -> &str {
         "Cloudflare Workers secrets"
     }
@@ -420,20 +461,31 @@ impl SyncTarget for Cloudflare {
         let what = format!("cloudflare {script}");
         let base = format!("{}/client/v4/accounts/{account}/workers/scripts/{script}/secrets", self.0.cloudflare);
         block_on(async {
-            for name in p.changed {
+            // The Worker's secrets by name, when a name this sync didn't make is to be written.
+            let mut there = Default::default();
+            if !p.unowned().is_empty() {
+                let (status, body) = self.0.send(self.0.client.get(&base).bearer_auth(token), &what).await?;
+                if !status.is_success() {
+                    return Err(Error::Link(format!("{what}: listing secrets: {status} {}", cf_codes(&body))));
+                }
+                there = listed_there(p, body["result"].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str()));
+            }
+            for name in p.writable(&there, &what) {
                 let Some(v) = p.values.get(name) else { continue };
                 let req = self.0.client.put(&base).bearer_auth(token).json(&json!({ "name": name, "text": v.expose(), "type": "secret_text" }));
                 let (status, body) = self.0.send(req, &what).await?;
                 if !status.is_success() {
                     return Err(Error::Link(format!("{what}: {name}: {status} {}", cf_codes(&body))));
                 }
+                p.owned.made(name);
             }
-            for name in p.removed {
+            for name in p.deletable() {
                 let req = self.0.client.delete(format!("{base}/{}", urlencoding::encode(name))).bearer_auth(token);
                 let (status, body) = self.0.send(req, &what).await?;
                 if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
                     return Err(Error::Link(format!("{what}: deleting {name}: {status} {}", cf_codes(&body))));
                 }
+                p.owned.deleted(name);
             }
             Ok(())
         })
@@ -499,6 +551,10 @@ fn k8s_reason(v: &Json) -> String {
 impl SyncTarget for Kubernetes {
     fn kind(&self) -> &str {
         "kubernetes"
+    }
+    /// A Secret's data keys are `[-._A-Za-z0-9]`, 253 at most.
+    fn refuses(&self, name: &str) -> Option<String> {
+        (!ident(name, 253, "-._")).then(|| format!("{name} can't be a Kubernetes Secret's key (letters, digits, -, _ and .): change the template, or leave the key out with keys"))
     }
     fn label(&self) -> &str {
         "Kubernetes Secret"
@@ -583,6 +639,9 @@ impl SyncTarget for Render {
     fn kind(&self) -> &str {
         "render"
     }
+    fn refuses(&self, name: &str) -> Option<String> {
+        env_var_name("render", name)
+    }
     fn label(&self) -> &str {
         "Render environment variables"
     }
@@ -605,19 +664,28 @@ impl SyncTarget for Render {
         let what = format!("render {service}");
         let base = format!("{}/v1/services/{service}/env-vars", self.0.render);
         block_on(async {
-            for name in p.changed {
+            let mut there = std::collections::BTreeSet::new();
+            for name in p.unowned() {
+                let (status, _) = self.0.send(self.0.client.get(format!("{base}/{}", urlencoding::encode(name))).bearer_auth(token), &what).await?;
+                if found(status, &what, name)? {
+                    there.insert(name.clone());
+                }
+            }
+            for name in p.writable(&there, &what) {
                 let Some(v) = p.values.get(name) else { continue };
                 let req = self.0.client.put(format!("{base}/{}", urlencoding::encode(name))).bearer_auth(token).json(&json!({ "value": v.expose() }));
                 let (status, _) = self.0.send(req, &what).await?;
                 if !status.is_success() {
                     return Err(Error::Link(format!("{what}: {name}: {status}")));
                 }
+                p.owned.made(name);
             }
-            for name in p.removed {
+            for name in p.deletable() {
                 let (status, _) = self.0.send(self.0.client.delete(format!("{base}/{}", urlencoding::encode(name))).bearer_auth(token), &what).await?;
                 if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
                     return Err(Error::Link(format!("{what}: deleting {name}: {status}")));
                 }
+                p.owned.deleted(name);
             }
             Ok(())
         })
@@ -645,6 +713,9 @@ impl SyncTarget for Heroku {
     fn kind(&self) -> &str {
         "heroku"
     }
+    fn refuses(&self, name: &str) -> Option<String> {
+        env_var_name("heroku", name)
+    }
     fn label(&self) -> &str {
         "Heroku config vars"
     }
@@ -664,26 +735,40 @@ impl SyncTarget for Heroku {
     fn push(&self, t: &Json, p: &Push<'_>) -> Result<()> {
         let (app, token_key) = self.target(t)?;
         let token = credential(p, &token_key)?;
-        let mut vars = serde_json::Map::new();
-        for name in p.changed {
-            if let Some(v) = p.values.get(name) {
-                vars.insert(name.clone(), json!(v.expose()));
-            }
-        }
-        for name in p.removed {
-            vars.insert(name.clone(), Json::Null);
-        }
-        if vars.is_empty() {
-            return Ok(());
-        }
         let what = format!("heroku {app}");
-        let req = self.0.client.patch(format!("{}/apps/{app}/config-vars", self.0.heroku)).bearer_auth(token).header("accept", "application/vnd.heroku+json; version=3").json(&Json::Object(vars));
+        let url = format!("{}/apps/{app}/config-vars", self.0.heroku);
+        let heroku = |r: reqwest::RequestBuilder| r.bearer_auth(token).header("accept", "application/vnd.heroku+json; version=3");
         block_on(async {
+            // The app's config vars by name (their values are dropped unread), when a name this
+            // sync didn't make is to be set.
+            let mut there = Default::default();
+            if !p.unowned().is_empty() {
+                let (status, v) = self.0.send(heroku(self.0.client.get(&url)), &what).await?;
+                if !status.is_success() {
+                    return Err(Error::Link(format!("{what}: listing config vars: {status} {}", v["id"].as_str().unwrap_or_default())));
+                }
+                there = listed_there(p, v.as_object().into_iter().flat_map(|o| o.keys().map(String::as_str)));
+            }
+            let (write, delete) = (p.writable(&there, &what), p.deletable());
+            let mut vars = serde_json::Map::new();
+            for name in &write {
+                if let Some(v) = p.values.get(*name) {
+                    vars.insert((*name).clone(), json!(v.expose()));
+                }
+            }
+            for name in &delete {
+                vars.insert((*name).clone(), Json::Null);
+            }
+            if vars.is_empty() {
+                return Ok(());
+            }
             // Heroku's `id` (`unauthorized`, `not_found`), never the answer, which echoes the vars.
-            let (status, v) = self.0.send(req, &what).await?;
+            let (status, v) = self.0.send(heroku(self.0.client.patch(&url)).json(&Json::Object(vars)), &what).await?;
             if !status.is_success() {
                 return Err(Error::Link(format!("{what}: {status} {}", v["id"].as_str().unwrap_or_default())));
             }
+            write.iter().for_each(|n| p.owned.made(n));
+            delete.iter().for_each(|n| p.owned.deleted(n));
             Ok(())
         })
     }
@@ -782,6 +867,10 @@ impl SyncTarget for GoogleSecrets {
     fn credentials(&self, t: &Json) -> Vec<String> {
         credential_keys(t, &["service_account_key"])
     }
+    /// Secret Manager's ids are `[A-Za-z0-9_-]`, 255 at most.
+    fn refuses(&self, name: &str) -> Option<String> {
+        (!ident(name, 255, "_-")).then(|| format!("{name} can't be a Secret Manager secret's id (letters, digits, _ and -): change the template, or leave the key out with keys"))
+    }
     fn federation(&self, t: &Json) -> Option<roll_secrets::clouds::Account> {
         self.target(t).ok()?.auth.err()
     }
@@ -809,13 +898,14 @@ impl SyncTarget for GoogleSecrets {
             for name in p.changed {
                 let Some(v) = p.values.get(name) else { continue };
                 let id = format!("{}{name}", t.prefix);
-                let (status, got) = self.0.send(self.0.client.get(format!("{base}/{id}")).bearer_auth(&token), &what).await?;
+                let at = urlencoding::encode(&id);
+                let (status, got) = self.0.send(self.0.client.get(format!("{base}/{at}")).bearer_auth(&token), &what).await?;
                 if status.is_success() && !ours(&got) {
                     return Err(Error::Link(format!("{what}: {id} exists and roll didn't create it (no {}={} label): roll never writes to it", GSM_LABEL.0, GSM_LABEL.1)));
                 }
                 if status == reqwest::StatusCode::NOT_FOUND {
                     let body = json!({ "replication": { "automatic": {} }, "labels": { GSM_LABEL.0: GSM_LABEL.1 } });
-                    let (status, got) = self.0.send(self.0.client.post(format!("{base}?secretId={id}")).bearer_auth(&token).json(&body), &what).await?;
+                    let (status, got) = self.0.send(self.0.client.post(format!("{base}?secretId={at}")).bearer_auth(&token).json(&body), &what).await?;
                     if !status.is_success() {
                         return Err(Error::Link(format!("{what}: creating {id}: {status} {}", status_of(&got))));
                     }
@@ -823,14 +913,15 @@ impl SyncTarget for GoogleSecrets {
                     return Err(Error::Link(format!("{what}: {id}: {status} {}", status_of(&got))));
                 }
                 let payload = json!({ "payload": { "data": base64::engine::general_purpose::STANDARD.encode(v.expose()) } });
-                let (status, got) = self.0.send(self.0.client.post(format!("{base}/{id}:addVersion")).bearer_auth(&token).json(&payload), &what).await?;
+                let (status, got) = self.0.send(self.0.client.post(format!("{base}/{at}:addVersion")).bearer_auth(&token).json(&payload), &what).await?;
                 if !status.is_success() {
                     return Err(Error::Link(format!("{what}: {id}: {status} {}", status_of(&got))));
                 }
             }
             for name in p.removed {
                 let id = format!("{}{name}", t.prefix);
-                let (status, got) = self.0.send(self.0.client.get(format!("{base}/{id}")).bearer_auth(&token), &what).await?;
+                let at = urlencoding::encode(&id);
+                let (status, got) = self.0.send(self.0.client.get(format!("{base}/{at}")).bearer_auth(&token), &what).await?;
                 // Gone already, or someone else's: nothing of roll's to delete. Unknown: stop.
                 if status == reqwest::StatusCode::NOT_FOUND || (status.is_success() && !ours(&got)) {
                     continue;
@@ -838,7 +929,7 @@ impl SyncTarget for GoogleSecrets {
                 if !status.is_success() {
                     return Err(Error::Link(format!("{what}: reading {id}: {status} {}", status_of(&got))));
                 }
-                let (status, got) = self.0.send(self.0.client.delete(format!("{base}/{id}")).bearer_auth(&token), &what).await?;
+                let (status, got) = self.0.send(self.0.client.delete(format!("{base}/{at}")).bearer_auth(&token), &what).await?;
                 if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
                     return Err(Error::Link(format!("{what}: deleting {id}: {status} {}", status_of(&got))));
                 }
@@ -888,6 +979,11 @@ impl AzureKeyVault {
     }
 }
 
+/// A name as Key Vault holds it: `_` as `-`.
+fn akv_name(name: &str) -> String {
+    name.replace('_', "-")
+}
+
 impl SyncTarget for AzureKeyVault {
     fn kind(&self) -> &str {
         "azure-key-vault"
@@ -916,12 +1012,20 @@ impl SyncTarget for AzureKeyVault {
     fn check(&self, _: &str, _: &Resources, t: &Json) -> Result<()> {
         self.target(t).map(|_| ())
     }
+    /// Key Vault's names are `[0-9A-Za-z-]`, 127 at most, once `_` is `-`.
+    fn refuses(&self, name: &str) -> Option<String> {
+        (!ident(&akv_name(name), 127, "-")).then(|| format!("{name} can't be a Key Vault secret's name (letters, digits and -, with _ as -): change the template, or leave the key out with keys"))
+    }
+    /// Key Vault ignores case, and `_` is `-` there: `db_url`, `DB_URL` and `DB-URL` are one secret.
+    fn fold(&self, name: &str) -> String {
+        akv_name(name).to_ascii_lowercase()
+    }
     fn push(&self, t: &Json, p: &Push<'_>) -> Result<()> {
         let t = self.target(t)?;
         too_long(p, 25_000, "Key Vault's 25 KB")?;
         let what = format!("azure-key-vault {}", t.vault);
         let vault = self.0.azure_vault.clone().unwrap_or_else(|| format!("https://{}.vault.azure.net", t.vault));
-        let url = |name: &str, rest: &str| format!("{vault}{rest}/{}?{AKV_API}", name.replace('_', "-"));
+        let url = |name: &str, rest: &str| format!("{vault}{rest}/{}?{AKV_API}", urlencoding::encode(&akv_name(name)));
         // Key Vault's `error.code` (`SecretNotFound`, `Forbidden`), never the answer.
         let code_of = |v: &Json| v["error"]["code"].as_str().unwrap_or_default().to_string();
         block_on(async {
@@ -942,11 +1046,11 @@ impl SyncTarget for AzureKeyVault {
                 let mut put = self.0.send(self.0.client.put(url(name, "/secrets")).bearer_auth(token).json(&body), &what).await?;
                 // Deleted before, and kept by the vault's soft delete: recover it only if it was roll's.
                 if put.0 == reqwest::StatusCode::CONFLICT && code_of(&put.1) == "Conflict" {
-                    let (status, deleted) = self.0.send(self.0.client.get(format!("{vault}/deletedsecrets/{}?{AKV_API}", name.replace('_', "-"))).bearer_auth(token), &what).await?;
+                    let (status, deleted) = self.0.send(self.0.client.get(format!("{vault}/deletedsecrets/{}?{AKV_API}", urlencoding::encode(&akv_name(name)))).bearer_auth(token), &what).await?;
                     if !status.is_success() || !ours(&deleted) {
                         return Err(Error::Link(format!("{what}: {name} is soft-deleted and roll can't tell it was its own ({status}): roll never recovers it")));
                     }
-                    let (status, got) = self.0.send(self.0.client.post(format!("{vault}/deletedsecrets/{}/recover?{AKV_API}", name.replace('_', "-"))).bearer_auth(token), &what).await?;
+                    let (status, got) = self.0.send(self.0.client.post(format!("{vault}/deletedsecrets/{}/recover?{AKV_API}", urlencoding::encode(&akv_name(name)))).bearer_auth(token), &what).await?;
                     if !status.is_success() {
                         return Err(Error::Link(format!("{what}: recovering {name}: {status} {}", code_of(&got))));
                     }
@@ -1070,6 +1174,13 @@ impl SyncTarget for AzureDevOps {
     fn check(&self, _: &str, _: &Resources, t: &Json) -> Result<()> {
         self.target(t).map(|_| ())
     }
+    fn refuses(&self, name: &str) -> Option<String> {
+        ado_name(name).err().map(|e| e.to_string())
+    }
+    /// A variable group's names ignore case.
+    fn fold(&self, name: &str) -> String {
+        name.to_ascii_lowercase()
+    }
     fn push(&self, t: &Json, p: &Push<'_>) -> Result<()> {
         let t = self.target(t)?;
         for name in p.changed {
@@ -1117,8 +1228,16 @@ impl SyncTarget for AzureDevOps {
             // value, so one roll doesn't manage can't be written back as it was: a group holding
             // one is refused rather than risk clearing it. Roll's own are always sent with their
             // values (every one, not only what changed), and plain variables go back as they came.
-            let ours = |k: &str| p.values.keys().chain(p.removed).any(|n| n.eq_ignore_ascii_case(k));
+            // A variable of a name this sync didn't make is the team's: left as it came, and the
+            // key named under "not synced".
             let current = group["variables"].as_object().cloned().unwrap_or_default();
+            let holds = |n: &str| current.keys().any(|k| k.eq_ignore_ascii_case(n));
+            for n in p.values.keys().filter(|n| !p.owned.owns(n) && holds(n)) {
+                p.owned.refuse(n, format!("a variable of that name exists in {what} {} and roll didn't make it", t.group));
+            }
+            let send: Vec<&String> = p.values.keys().filter(|n| p.owned.owns(n) || !holds(n)).collect();
+            let delete = p.deletable();
+            let ours = |k: &str| send.iter().chain(&delete).any(|n| n.eq_ignore_ascii_case(k));
             let foreign: Vec<&str> = current.iter().filter(|(k, v)| !ours(k) && v["isSecret"] == true).map(|(k, _)| k.as_str()).collect();
             if !foreign.is_empty() {
                 return Err(Error::Link(format!(
@@ -1127,9 +1246,9 @@ impl SyncTarget for AzureDevOps {
                     foreign.join(", ")
                 )));
             }
-            let mut variables: serde_json::Map<String, Json> = current.into_iter().filter(|(k, _)| !ours(k)).collect();
-            for (name, v) in p.values {
-                variables.insert(name.clone(), json!({ "value": v.expose(), "isSecret": true }));
+            let mut variables: serde_json::Map<String, Json> = current.clone().into_iter().filter(|(k, _)| !ours(k)).collect();
+            for name in &send {
+                variables.insert((*name).clone(), json!({ "value": p.values[*name].expose(), "isSecret": true }));
             }
             let mut body = json!({
                 "name": group["name"], "description": group["description"], "type": "Vsts", "variables": variables,
@@ -1143,6 +1262,8 @@ impl SyncTarget for AzureDevOps {
             if !status.is_success() || v["id"].as_i64() != Some(id) {
                 return Err(Error::Link(format!("{what}: updating {}: {status} {}", t.group, code_of(&v))));
             }
+            send.iter().for_each(|n| p.owned.made(n));
+            delete.iter().for_each(|n| p.owned.deleted(n));
             Ok(())
         })
     }
@@ -1171,6 +1292,9 @@ impl SyncTarget for CircleCi {
     fn kind(&self) -> &str {
         "circleci"
     }
+    fn refuses(&self, name: &str) -> Option<String> {
+        env_var_name("circleci", name)
+    }
     fn label(&self) -> &str {
         "CircleCI project variables"
     }
@@ -1193,19 +1317,28 @@ impl SyncTarget for CircleCi {
         let what = format!("circleci {slug}");
         let base = format!("{}/project/{slug}/envvar", self.0.circleci);
         block_on(async {
-            for name in p.changed {
+            let mut there = std::collections::BTreeSet::new();
+            for name in p.unowned() {
+                let (status, _) = self.0.send(self.0.client.get(format!("{base}/{}", urlencoding::encode(name))).header("circle-token", token), &what).await?;
+                if found(status, &what, name)? {
+                    there.insert(name.clone());
+                }
+            }
+            for name in p.writable(&there, &what) {
                 let Some(v) = p.values.get(name) else { continue };
                 let req = self.0.client.post(&base).header("circle-token", token).json(&json!({ "name": name, "value": v.expose() }));
                 let (status, _) = self.0.send(req, &what).await?;
                 if !status.is_success() {
                     return Err(Error::Link(format!("{what}: {name}: {status}")));
                 }
+                p.owned.made(name);
             }
-            for name in p.removed {
+            for name in p.deletable() {
                 let (status, _) = self.0.send(self.0.client.delete(format!("{base}/{}", urlencoding::encode(name))).header("circle-token", token), &what).await?;
                 if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
                     return Err(Error::Link(format!("{what}: deleting {name}: {status}")));
                 }
+                p.owned.deleted(name);
             }
             Ok(())
         })
@@ -1241,6 +1374,9 @@ impl Bitbucket {
 impl SyncTarget for Bitbucket {
     fn kind(&self) -> &str {
         "bitbucket"
+    }
+    fn refuses(&self, name: &str) -> Option<String> {
+        env_var_name("bitbucket", name)
     }
     fn label(&self) -> &str {
         "Bitbucket Pipelines variables"
@@ -1286,7 +1422,8 @@ impl SyncTarget for Bitbucket {
                 }
                 page = v["next"].as_str().filter(|n| n.starts_with(&self.0.bitbucket)).map(String::from);
             }
-            for name in p.changed {
+            let there = listed_there(p, uuid.keys().map(String::as_str));
+            for name in p.writable(&there, &what) {
                 let Some(v) = p.values.get(name) else { continue };
                 let body = json!({ "key": name, "value": v.expose(), "secured": true });
                 let req = match uuid.get(name) {
@@ -1297,13 +1434,16 @@ impl SyncTarget for Bitbucket {
                 if !status.is_success() {
                     return Err(Error::Link(format!("{what}: {name}: {status}")));
                 }
+                p.owned.made(name);
             }
-            for name in p.removed {
-                let Some(u) = uuid.get(name) else { continue };
-                let (status, _) = self.0.send(self.0.client.delete(format!("{base}/{}", urlencoding::encode(u))).bearer_auth(token), &what).await?;
-                if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
-                    return Err(Error::Link(format!("{what}: deleting {name}: {status}")));
+            for name in p.deletable() {
+                if let Some(u) = uuid.get(name) {
+                    let (status, _) = self.0.send(self.0.client.delete(format!("{base}/{}", urlencoding::encode(u))).bearer_auth(token), &what).await?;
+                    if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
+                        return Err(Error::Link(format!("{what}: deleting {name}: {status}")));
+                    }
                 }
+                p.owned.deleted(name);
             }
             Ok(())
         })
@@ -1337,6 +1477,9 @@ impl TerraformCloud {
 impl SyncTarget for TerraformCloud {
     fn kind(&self) -> &str {
         "terraform-cloud"
+    }
+    fn refuses(&self, name: &str) -> Option<String> {
+        env_var_name("terraform-cloud", name)
     }
     fn label(&self) -> &str {
         "Terraform Cloud workspace variables"
@@ -1428,6 +1571,9 @@ impl SyncTarget for DigitalOcean {
     fn kind(&self) -> &str {
         "digitalocean"
     }
+    fn refuses(&self, name: &str) -> Option<String> {
+        env_var_name("digitalocean", name)
+    }
     fn label(&self) -> &str {
         "DigitalOcean App Platform"
     }
@@ -1471,9 +1617,15 @@ impl SyncTarget for DigitalOcean {
                 }
             };
             let mut list: Vec<Json> = envs.as_array().cloned().unwrap_or_default();
-            list.retain(|e| !e["key"].as_str().is_some_and(|k| p.changed.iter().any(|c| c == k) || p.removed.iter().any(|r| r == k)));
-            for name in p.changed {
-                if let Some(v) = p.values.get(name) {
+            // A variable of a name this sync didn't make is the team's: it stays as it is.
+            let there = listed_there(p, list.iter().filter_map(|e| e["key"].as_str()));
+            let (write, delete) = (p.writable(&there, &what), p.deletable());
+            if write.is_empty() && delete.is_empty() {
+                return Ok(());
+            }
+            list.retain(|e| !e["key"].as_str().is_some_and(|k| write.iter().chain(&delete).any(|n| n.as_str() == k)));
+            for name in &write {
+                if let Some(v) = p.values.get(*name) {
                     list.push(json!({ "key": name, "value": v.expose(), "scope": "RUN_AND_BUILD_TIME", "type": "SECRET" }));
                 }
             }
@@ -1482,6 +1634,8 @@ impl SyncTarget for DigitalOcean {
             if !status.is_success() {
                 return Err(Error::Link(format!("{what}: updating the spec: {status} {}", got["id"].as_str().unwrap_or_default())));
             }
+            write.iter().for_each(|n| p.owned.made(n));
+            delete.iter().for_each(|n| p.owned.deleted(n));
             Ok(())
         })
     }
@@ -1517,6 +1671,9 @@ impl SyncTarget for Fly {
     fn kind(&self) -> &str {
         "fly"
     }
+    fn refuses(&self, name: &str) -> Option<String> {
+        env_var_name("fly", name)
+    }
     fn label(&self) -> &str {
         "Fly.io app secrets"
     }
@@ -1542,17 +1699,36 @@ impl SyncTarget for Fly {
         let (app, token_key) = (t["app"].as_str().unwrap_or_default().trim().to_string(), t["token_key"].as_str().unwrap_or_default().trim().to_string());
         let auth = fly_auth(credential(p, &token_key)?);
         let what = format!("fly {app}");
+        let graphql = |body: Json| self.0.client.post(&self.0.fly).header("authorization", &auth).json(&body);
         block_on(async {
-            let set: Vec<Json> = p.changed.iter().filter_map(|n| p.values.get(n).map(|v| json!({ "key": n, "value": v.expose() }))).collect();
-            let calls = [
-                (!set.is_empty()).then(|| json!({ "query": "mutation($input: SetSecretsInput!) { setSecrets(input: $input) { release { id } } }", "variables": { "input": { "appId": app, "secrets": set } } })),
-                (!p.removed.is_empty()).then(|| json!({ "query": "mutation($input: UnsetSecretsInput!) { unsetSecrets(input: $input) { release { id } } }", "variables": { "input": { "appId": app, "keys": p.removed } } })),
-            ];
-            for body in calls.into_iter().flatten() {
-                let (status, answer) = self.0.send(self.0.client.post(&self.0.fly).header("authorization", &auth).json(&body), &what).await?;
+            // The app's secrets by name (Fly never returns a value), when a name this sync didn't
+            // make is to be set.
+            let mut there = Default::default();
+            if !p.unowned().is_empty() {
+                let body = json!({ "query": "query($appName: String!) { app(name: $appName) { secrets { name } } }", "variables": { "appName": app } });
+                let (status, answer) = self.0.send(graphql(body), &what).await?;
+                if !status.is_success() || graphql_error(&answer).is_some() {
+                    return Err(Error::Link(format!("{what}: listing secrets: {status} {}", graphql_error(&answer).unwrap_or_default())));
+                }
+                there = listed_there(p, answer["data"]["app"]["secrets"].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str()));
+            }
+            let (write, delete) = (p.writable(&there, &what), p.deletable());
+            let set: Vec<Json> = write.iter().filter_map(|n| p.values.get(*n).map(|v| json!({ "key": n, "value": v.expose() }))).collect();
+            if !set.is_empty() {
+                let body = json!({ "query": "mutation($input: SetSecretsInput!) { setSecrets(input: $input) { release { id } } }", "variables": { "input": { "appId": app, "secrets": set } } });
+                let (status, answer) = self.0.send(graphql(body), &what).await?;
                 if !status.is_success() || graphql_error(&answer).is_some() {
                     return Err(Error::Link(format!("{what}: {status} {}", graphql_error(&answer).unwrap_or_default())));
                 }
+                write.iter().for_each(|n| p.owned.made(n));
+            }
+            if !delete.is_empty() {
+                let body = json!({ "query": "mutation($input: UnsetSecretsInput!) { unsetSecrets(input: $input) { release { id } } }", "variables": { "input": { "appId": app, "keys": delete } } });
+                let (status, answer) = self.0.send(graphql(body), &what).await?;
+                if !status.is_success() || graphql_error(&answer).is_some() {
+                    return Err(Error::Link(format!("{what}: {status} {}", graphql_error(&answer).unwrap_or_default())));
+                }
+                delete.iter().for_each(|n| p.owned.deleted(n));
             }
             Ok(())
         })
@@ -1586,6 +1762,9 @@ impl SyncTarget for Railway {
     fn kind(&self) -> &str {
         "railway"
     }
+    fn refuses(&self, name: &str) -> Option<String> {
+        env_var_name("railway", name)
+    }
     fn label(&self) -> &str {
         "Railway variables"
     }
@@ -1611,27 +1790,42 @@ impl SyncTarget for Railway {
         let what = format!("railway {project}");
         let with_auth = |r: reqwest::RequestBuilder| if project_token { r.header("project-access-token", token) } else { r.bearer_auth(token) };
         block_on(async {
-            let mut calls = vec![];
-            let vars: serde_json::Map<String, Json> = p.changed.iter().filter_map(|n| p.values.get(n).map(|v| (n.clone(), json!(v.expose())))).collect();
+            // The variables by name (their values are dropped unread), when a name this sync didn't
+            // make is to be set.
+            let mut there = Default::default();
+            if !p.unowned().is_empty() {
+                let body = json!({ "query": "query($p: String!, $e: String!, $s: String) { variables(projectId: $p, environmentId: $e, serviceId: $s, unrendered: true) }", "variables": { "p": project, "e": environment, "s": service } });
+                let (status, answer) = self.0.send(with_auth(self.0.client.post(&self.0.railway)).json(&body), &what).await?;
+                if !status.is_success() || graphql_error(&answer).is_some() {
+                    return Err(Error::Link(format!("{what}: listing variables: {status} {}", graphql_error(&answer).unwrap_or_default())));
+                }
+                there = listed_there(p, answer["data"]["variables"].as_object().into_iter().flat_map(|o| o.keys().map(String::as_str)));
+            }
+            let (write, delete) = (p.writable(&there, &what), p.deletable());
+            let vars: serde_json::Map<String, Json> = write.iter().filter_map(|n| p.values.get(*n).map(|v| ((*n).clone(), json!(v.expose())))).collect();
             if !vars.is_empty() {
                 let mut input = json!({ "projectId": project, "environmentId": environment, "variables": vars });
                 if let Some(s) = &service {
                     input["serviceId"] = json!(s);
                 }
-                calls.push(json!({ "query": "mutation($input: VariableCollectionUpsertInput!) { variableCollectionUpsert(input: $input) }", "variables": { "input": input } }));
-            }
-            for name in p.removed {
-                let mut input = json!({ "projectId": project, "environmentId": environment, "name": name });
-                if let Some(s) = &service {
-                    input["serviceId"] = json!(s);
-                }
-                calls.push(json!({ "query": "mutation($input: VariableDeleteInput!) { variableDelete(input: $input) }", "variables": { "input": input } }));
-            }
-            for body in calls {
+                let body = json!({ "query": "mutation($input: VariableCollectionUpsertInput!) { variableCollectionUpsert(input: $input) }", "variables": { "input": input } });
                 let (status, answer) = self.0.send(with_auth(self.0.client.post(&self.0.railway)).json(&body), &what).await?;
                 if !status.is_success() || graphql_error(&answer).is_some() {
                     return Err(Error::Link(format!("{what}: {status} {}", graphql_error(&answer).unwrap_or_default())));
                 }
+                write.iter().for_each(|n| p.owned.made(n));
+            }
+            for name in delete {
+                let mut input = json!({ "projectId": project, "environmentId": environment, "name": name });
+                if let Some(s) = &service {
+                    input["serviceId"] = json!(s);
+                }
+                let body = json!({ "query": "mutation($input: VariableDeleteInput!) { variableDelete(input: $input) }", "variables": { "input": input } });
+                let (status, answer) = self.0.send(with_auth(self.0.client.post(&self.0.railway)).json(&body), &what).await?;
+                if !status.is_success() || graphql_error(&answer).is_some() {
+                    return Err(Error::Link(format!("{what}: {status} {}", graphql_error(&answer).unwrap_or_default())));
+                }
+                p.owned.deleted(name);
             }
             Ok(())
         })
@@ -1665,6 +1859,9 @@ impl SyncTarget for Netlify {
     fn kind(&self) -> &str {
         "netlify"
     }
+    fn refuses(&self, name: &str) -> Option<String> {
+        env_var_name("netlify", name)
+    }
     fn label(&self) -> &str {
         "Netlify environment variables"
     }
@@ -1690,7 +1887,15 @@ impl SyncTarget for Netlify {
         let base = format!("{}/api/v1/accounts/{}/env", self.0.netlify, urlencoding::encode(&account));
         let site_q = format!("site_id={}", urlencoding::encode(&site));
         block_on(async {
-            for name in p.changed {
+            // A variable this sync didn't make, in any context, is the team's.
+            let mut there = std::collections::BTreeSet::new();
+            for name in p.unowned() {
+                let (status, _) = self.0.send(self.0.client.get(format!("{base}/{}?{site_q}", urlencoding::encode(name))).bearer_auth(token), &what).await?;
+                if found(status, &what, name)? {
+                    there.insert(name.clone());
+                }
+            }
+            for name in p.writable(&there, &what) {
                 let Some(v) = p.values.get(name) else { continue };
                 // The context's value of a variable that exists; else the variable, with it.
                 let req = self.0.client.patch(format!("{base}/{}?{site_q}", urlencoding::encode(name))).bearer_auth(token).json(&json!({ "context": context, "value": v.expose() }));
@@ -1702,12 +1907,14 @@ impl SyncTarget for Netlify {
                 if !status.is_success() {
                     return Err(Error::Link(format!("{what}: {name}: {status}")));
                 }
+                p.owned.made(name);
             }
-            for name in p.removed {
+            for name in p.deletable() {
                 let (status, _) = self.0.send(self.0.client.delete(format!("{base}/{}?{site_q}", urlencoding::encode(name))).bearer_auth(token), &what).await?;
                 if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
                     return Err(Error::Link(format!("{what}: deleting {name}: {status}")));
                 }
+                p.owned.deleted(name);
             }
             Ok(())
         })
@@ -1753,6 +1960,9 @@ impl SyncTarget for GitLab {
     fn kind(&self) -> &str {
         "gitlab"
     }
+    fn refuses(&self, name: &str) -> Option<String> {
+        env_var_name("gitlab", name)
+    }
     fn label(&self) -> &str {
         "GitLab CI/CD variables"
     }
@@ -1787,7 +1997,16 @@ impl SyncTarget for GitLab {
         // A variable GitLab can mask is masked (8+ characters, no spaces): it stays out of job logs.
         let maskable = |v: &str| v.len() >= 8 && !v.contains(char::is_whitespace);
         block_on(async {
-            for name in p.changed {
+            // A variable of this scope this sync didn't make is the team's.
+            let mut there = std::collections::BTreeSet::new();
+            for name in p.unowned() {
+                let at = format!("{vars}/{}?filter[environment_scope]={scope}", urlencoding::encode(name));
+                let (status, _) = http.send(client.get(&at).header("PRIVATE-TOKEN", token), &what).await?;
+                if found(status, &what, name)? {
+                    there.insert(name.clone());
+                }
+            }
+            for name in p.writable(&there, &what) {
                 let Some(v) = p.values.get(name) else { continue };
                 let body = json!({ "key": name, "value": v.expose(), "environment_scope": g.scope, "masked": maskable(v.expose()), "raw": true });
                 let at = format!("{vars}/{}?filter[environment_scope]={scope}", urlencoding::encode(name));
@@ -1800,13 +2019,15 @@ impl SyncTarget for GitLab {
                 if !status.is_success() {
                     return Err(Error::Link(format!("{what}: {name}: {status}")));
                 }
+                p.owned.made(name);
             }
-            for name in p.removed {
+            for name in p.deletable() {
                 let at = format!("{vars}/{}?filter[environment_scope]={scope}", urlencoding::encode(name));
                 let (status, _) = http.send(client.delete(&at).header("PRIVATE-TOKEN", token), &what).await?;
                 if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
                     return Err(Error::Link(format!("{what}: deleting {name}: {status}")));
                 }
+                p.owned.deleted(name);
             }
             Ok(())
         })
@@ -1892,6 +2113,11 @@ impl SyncTarget for Ssm {
     fn kind(&self) -> &str {
         "aws-ssm"
     }
+    /// What goes after the prefix: letters, digits and `_.-/`, no empty level, 1,011 at most.
+    fn refuses(&self, name: &str) -> Option<String> {
+        let ok = ident(name, 1011, "_.-/") && !name.starts_with('/') && !name.ends_with('/') && !name.contains("//");
+        (!ok).then(|| format!("{name} can't follow a Parameter Store path (letters, digits and _.-/, no empty level): change the template, or leave the key out with keys"))
+    }
     fn label(&self) -> &str {
         "AWS Parameter Store"
     }
@@ -1934,20 +2160,29 @@ impl SyncTarget for Ssm {
         block_on(async {
             for name in p.changed {
                 let Some(v) = p.values.get(name) else { continue };
-                let mut body = json!({ "Name": format!("{}{name}", t.prefix), "Value": v.expose(), "Type": "SecureString", "Overwrite": true, "Tier": "Standard" });
+                // A parameter this sync didn't make is written only if none exists: one that does is
+                // the team's (`ParameterAlreadyExists`), left as it is.
+                let ours = p.owned.owns(name);
+                let mut body = json!({ "Name": format!("{}{name}", t.prefix), "Value": v.expose(), "Type": "SecureString", "Overwrite": ours, "Tier": "Standard" });
                 if let Some(k) = &t.kms_key_id {
                     body["KeyId"] = json!(k);
                 }
                 let (status, v) = self.0.send(call("PutParameter", body), &what).await?;
+                if !ours && kind(&v) == "ParameterAlreadyExists" {
+                    p.owned.refuse(name, format!("a parameter of that name exists in {what} {} and roll didn't make it", t.prefix));
+                    continue;
+                }
                 if !status.is_success() {
                     return Err(Error::Link(format!("{what}: {}{name}: {status} {}", t.prefix, kind(&v))));
                 }
+                p.owned.made(name);
             }
-            for name in p.removed {
+            for name in p.deletable() {
                 let (status, v) = self.0.send(call("DeleteParameter", json!({ "Name": format!("{}{name}", t.prefix) })), &what).await?;
                 if !status.is_success() && kind(&v) != "ParameterNotFound" {
                     return Err(Error::Link(format!("{what}: deleting {}{name}: {status} {}", t.prefix, kind(&v))));
                 }
+                p.owned.deleted(name);
             }
             Ok(())
         })
@@ -2195,9 +2430,11 @@ impl SyncTarget for Supabase {
         self.target(t).map(|_| ())
     }
     fn refuses(&self, name: &str) -> Option<String> {
-        name.to_ascii_uppercase()
-            .starts_with("SUPABASE_")
-            .then(|| format!("{name} can't be a Supabase secret's name (SUPABASE_ is Supabase's own): leave it out with keys, or set a prefix"))
+        env_var_name("supabase", name).or_else(|| {
+            name.to_ascii_uppercase()
+                .starts_with("SUPABASE_")
+                .then(|| format!("{name} can't be a Supabase secret's name (SUPABASE_ is Supabase's own): leave it out with keys, or set a prefix"))
+        })
     }
     fn push(&self, t: &Json, p: &Push<'_>) -> Result<()> {
         let (project, token_key) = self.target(t)?;
@@ -2209,8 +2446,19 @@ impl SyncTarget for Supabase {
         let url = format!("{}/v1/projects/{project}/secrets", self.0.supabase);
         let h = &self.0.http;
         block_on(async {
-            for names in p.changed.chunks(100) {
-                let body: Vec<Json> = names.iter().filter_map(|n| p.values.get(n).map(|v| json!({ "name": n, "value": v.expose() }))).collect();
+            // The project's secrets by name (Supabase answers digests, not values), when a name
+            // this sync didn't make is to be set.
+            let mut there = Default::default();
+            if !p.unowned().is_empty() {
+                let (status, v) = h.send(h.client.get(&url).bearer_auth(token), &what).await?;
+                if !status.is_success() {
+                    return Err(Error::Link(format!("{what}: listing secrets: {status}")));
+                }
+                there = listed_there(p, v.as_array().into_iter().flatten().filter_map(|x| x["name"].as_str()));
+            }
+            let write = p.writable(&there, &what);
+            for names in write.chunks(100) {
+                let body: Vec<Json> = names.iter().filter_map(|n| p.values.get(*n).map(|v| json!({ "name": n, "value": v.expose() }))).collect();
                 if body.is_empty() {
                     continue;
                 }
@@ -2219,12 +2467,15 @@ impl SyncTarget for Supabase {
                 if !status.is_success() {
                     return Err(Error::Link(format!("{what}: {status}")));
                 }
+                names.iter().for_each(|n| p.owned.made(n));
             }
-            if !p.removed.is_empty() {
-                let (status, _) = h.send(h.client.delete(&url).bearer_auth(token).json(&p.removed), &what).await?;
+            let delete = p.deletable();
+            if !delete.is_empty() {
+                let (status, _) = h.send(h.client.delete(&url).bearer_auth(token).json(&delete), &what).await?;
                 if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
-                    return Err(Error::Link(format!("{what}: deleting {}: {status}", p.removed.join(", "))));
+                    return Err(Error::Link(format!("{what}: deleting {}: {status}", delete.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", "))));
                 }
+                delete.iter().for_each(|n| p.owned.deleted(n));
             }
             Ok(())
         })
@@ -2259,6 +2510,9 @@ impl SyncTarget for CloudflarePages {
     fn kind(&self) -> &str {
         "cloudflare-pages"
     }
+    fn refuses(&self, name: &str) -> Option<String> {
+        env_var_name("cloudflare-pages", name)
+    }
     fn label(&self) -> &str {
         "Cloudflare Pages environment variables"
     }
@@ -2281,27 +2535,40 @@ impl SyncTarget for CloudflarePages {
         let (account, project, environment, token_key) = self.target(t)?;
         let token = credential(p, &token_key)?;
         too_long(p, 5 * 1024, "a Pages variable's 5 KiB")?;
-        let mut vars = serde_json::Map::new();
-        for name in p.changed {
-            if let Some(v) = p.values.get(name) {
-                vars.insert(name.clone(), json!({ "type": "secret_text", "value": v.expose() }));
-            }
-        }
-        for name in p.removed {
-            vars.insert(name.clone(), Json::Null);
-        }
-        if vars.is_empty() {
-            return Ok(());
-        }
         let what = format!("cloudflare-pages {project} {environment}");
         let h = &self.0.http;
-        let body = json!({ "deployment_configs": { environment.as_str(): { "env_vars": Json::Object(vars) } } });
-        let req = h.client.patch(format!("{}/client/v4/accounts/{account}/pages/projects/{project}", h.cloudflare)).bearer_auth(token).json(&body);
+        let url = format!("{}/client/v4/accounts/{account}/pages/projects/{project}", h.cloudflare);
         block_on(async {
-            let (status, v) = h.send(req, &what).await?;
+            // The environment's variables by name (a secret's value never comes back), when a name
+            // this sync didn't make is to be set.
+            let mut there = Default::default();
+            if !p.unowned().is_empty() {
+                let (status, v) = h.send(h.client.get(&url).bearer_auth(token), &what).await?;
+                if !status.is_success() {
+                    return Err(Error::Link(format!("{what}: reading the project: {status} {}", cf_codes(&v))));
+                }
+                there = listed_there(p, v["result"]["deployment_configs"][environment.as_str()]["env_vars"].as_object().into_iter().flat_map(|o| o.keys().map(String::as_str)));
+            }
+            let (write, delete) = (p.writable(&there, &what), p.deletable());
+            let mut vars = serde_json::Map::new();
+            for name in &write {
+                if let Some(v) = p.values.get(*name) {
+                    vars.insert((*name).clone(), json!({ "type": "secret_text", "value": v.expose() }));
+                }
+            }
+            for name in &delete {
+                vars.insert((*name).clone(), Json::Null);
+            }
+            if vars.is_empty() {
+                return Ok(());
+            }
+            let body = json!({ "deployment_configs": { environment.as_str(): { "env_vars": Json::Object(vars) } } });
+            let (status, v) = h.send(h.client.patch(&url).bearer_auth(token).json(&body), &what).await?;
             if !status.is_success() {
                 return Err(Error::Link(format!("{what}: {status} {}", cf_codes(&v))));
             }
+            write.iter().for_each(|n| p.owned.made(n));
+            delete.iter().for_each(|n| p.owned.deleted(n));
             Ok(())
         })
     }
@@ -2651,7 +2918,7 @@ mod tests {
             }
             // Bitbucket: OLD exists (by uuid), NEW doesn't.
             if pq.starts_with("/2.0/repositories/acme/web/pipelines_config/variables") && method == Method::GET {
-                return (StatusCode::OK, axum::Json(json!({ "values": [{ "uuid": "{old-1}", "key": "OLD", "secured": true }] })));
+                return (StatusCode::OK, axum::Json(json!({ "values": [{ "uuid": "{old-1}", "key": "OLD", "secured": true }, { "uuid": "{theirs-1}", "key": "THEIRS", "secured": false }] })));
             }
             // Azure DevOps: shop-production holds OLD (roll's, synced before), the team's KEEP (a
             // secret: no value comes back) and PLAIN; signed in with the PAT or an Entra token.
@@ -2728,6 +2995,8 @@ mod tests {
                 }
                 let asked: Json = serde_json::from_slice(&body).unwrap_or(Json::Null);
                 return match target {
+                    // The team's own parameter: written over only when asked to overwrite.
+                    "AmazonSSM.PutParameter" if asked["Name"] == "/shop/production/THEIRS" && asked["Overwrite"] == false => (StatusCode::BAD_REQUEST, axum::Json(json!({ "__type": "com.amazonaws.ssm#ParameterAlreadyExists", "message": "exists" }))),
                     "AmazonSSM.DeleteParameter" => (StatusCode::BAD_REQUEST, axum::Json(json!({ "__type": "com.amazonaws.ssm#ParameterNotFound", "message": "gone" }))),
                     // Secrets Manager: someone else's secret exists untagged; ours doesn't yet.
                     "secretsmanager.DescribeSecret" if asked["SecretId"] == "theirs/production" => (StatusCode::OK, axum::Json(json!({ "Name": "theirs/production", "Tags": [] }))),
@@ -2740,11 +3009,17 @@ mod tests {
                     _ => (StatusCode::OK, axum::Json(json!({ "Version": 1 }))),
                 };
             }
+            // A variable named NEW doesn't exist yet anywhere; THEIRS is the team's own.
+            if method == Method::GET && uri.path().ends_with("/NEW") {
+                return (StatusCode::NOT_FOUND, axum::Json(json!({ "message": "not found" })));
+            }
             if method == Method::GET {
+                // Vercel's list, which Heroku reads as its config vars (by name) too.
                 let envs = json!({ "envs": [
                     { "id": "env_old", "key": "OLD", "target": ["production"] },
                     { "id": "env_theirs", "key": "OLD", "target": ["production", "development"] },
-                ] });
+                    { "id": "env_their_own", "key": "THEIRS", "target": ["production"] },
+                ], "THEIRS": "their-value" });
                 return (StatusCode::OK, axum::Json(envs));
             }
             (StatusCode::OK, axum::Json(json!({ "success": true })))
@@ -2757,8 +3032,8 @@ mod tests {
         (base, seen)
     }
 
-    /// Check `target`, then push `NEW` and remove `OLD` with `credentials`, on a blocking thread
-    /// as the store does.
+    /// Check `target`, then push `NEW` and remove `OLD` (which the sync made) with `credentials`,
+    /// on a blocking thread as the store does.
     async fn push(t: Arc<dyn SyncTarget>, target: Json, credentials: &[(&str, &str)]) -> Result<()> {
         push_as(t, target, credentials, None).await
     }
@@ -2770,11 +3045,18 @@ mod tests {
 
     /// [`push`], signed in as the project's AWS role when `aws` is given.
     async fn push_as(t: Arc<dyn SyncTarget>, target: Json, credentials: &[(&str, &str)], aws: Option<roll_secrets::aws::Session>) -> Result<()> {
+        push_names(t, target, credentials, aws, ("NEW", "v-123"), "OLD", "OLD").await.0
+    }
+
+    /// Check `target`, then push `set` (changed) and remove `gone`, as a sync that made `made`.
+    async fn push_names(t: Arc<dyn SyncTarget>, target: Json, credentials: &[(&str, &str)], aws: Option<roll_secrets::aws::Session>, set: (&str, &str), gone: &str, made: &str) -> (Result<()>, Arc<roll_secrets::syncs::Owned>) {
         let credentials: BTreeMap<String, Value> = credentials.iter().map(|(k, v)| (k.to_string(), Value::new(v.to_string()))).collect();
-        tokio::task::spawn_blocking(move || {
+        let owned = Arc::new(roll_secrets::syncs::Owned::new([made.to_string()]));
+        let (set, gone, held) = ((set.0.to_string(), set.1.to_string()), gone.to_string(), owned.clone());
+        let pushed = tokio::task::spawn_blocking(move || {
             t.check("prj_1", &BTreeSet::new(), &target)?;
-            let values = BTreeMap::from([("NEW".to_string(), Value::new("v-123".to_string()))]);
-            let (changed, removed) = (vec!["NEW".to_string()], vec!["OLD".to_string()]);
+            let values = BTreeMap::from([(set.0.clone(), Value::new(set.1))]);
+            let (changed, removed) = (vec![set.0], vec![gone]);
             let p = Push {
                 sync: "syn_1",
                 project: "prj_1",
@@ -2790,12 +3072,48 @@ mod tests {
                 credentials: &credentials,
                 aws: aws.as_ref(),
                 cloud_token: None,
-                owned: &Default::default(),
+                owned: &held,
             };
             t.push(&target, &p)
         })
         .await
-        .unwrap()
+        .unwrap();
+        (pushed, owned)
+    }
+
+    /// #1839's rule on every kind that keeps no mark of its own: a variable the sync didn't make
+    /// (the team's `THEIRS`) is never written over, and one it didn't make is never deleted
+    /// (`ALSO_THEIRS`); the key is named under "not synced". Parameter Store is asked to write it
+    /// only if none exists, and refuses.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_token_kind_leaves_a_variable_it_didnt_make_alone() {
+        let (base, seen) = mock().await;
+        fn kind(t: impl SyncTarget + 'static, target: Json) -> (Arc<dyn SyncTarget>, Json) {
+            (Arc::new(t), target)
+        }
+        let kinds = [
+            kind(Vercel(http(&base)), json!({ "project": "shop-web", "target": ["production"], "token_key": "T" })),
+            kind(Render(http(&base)), json!({ "service": "srv-abc", "token_key": "T" })),
+            kind(Netlify(http(&base)), json!({ "account": "acme", "site": "site-1", "token_key": "T" })),
+            kind(Heroku(http(&base)), json!({ "app": "shop-web", "token_key": "T" })),
+            kind(CircleCi(http(&base)), json!({ "project": "gh/acme/web", "token_key": "T" })),
+            kind(Bitbucket(http(&base)), json!({ "workspace": "acme", "repo": "web", "token_key": "T" })),
+            kind(GitLab { allow_private: true }, json!({ "base_url": base, "project": "acme/web", "token_key": "T" })),
+            kind(Ssm(http(&base)), json!({ "region": "eu-west-1", "prefix": "/shop/production/", "access_key_id_key": "AK", "secret_access_key_key": "SK" })),
+        ];
+        let creds = [("T", "fake-token"), ("AK", "AKIATEST"), ("SK", "aws-secret")];
+        for (kind, target) in kinds {
+            let name = kind.kind().to_string();
+            seen.lock().unwrap().clear();
+            let (pushed, owned) = push_names(kind, target, &creds, None, ("THEIRS", "fake-roll-value"), "ALSO_THEIRS", "OLD").await;
+            pushed.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let refused = owned.refused();
+            assert!(!owned.owns("THEIRS") && refused["THEIRS"].contains("roll didn't make it"), "{name}: {refused:?}");
+            for (method, path, body) in seen.lock().unwrap().iter().filter(|(m, ..)| m != "GET") {
+                let touches = path.contains("THEIRS") || body.to_string().contains("THEIRS");
+                assert!(!touches || body["Overwrite"] == false, "{name}: {method} {path} {body}");
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2900,8 +3218,8 @@ mod tests {
         push(Arc::new(CircleCi(http(&base))), json!({ "project": "gh/acme/web", "token_key": "CIRCLECI_TOKEN" }), &[("CIRCLECI_TOKEN", "cc")]).await.unwrap();
         let calls = seen.lock().unwrap().clone();
         let route: Vec<(&str, &str)> = calls.iter().map(|(m, p, _)| (m.as_str(), p.as_str())).collect();
-        assert_eq!(route, [("POST", "/project/gh/acme/web/envvar"), ("DELETE", "/project/gh/acme/web/envvar/OLD")]);
-        assert_eq!(calls[0].2, json!({ "name": "NEW", "value": "v-123" }));
+        assert_eq!(route, [("GET", "/project/gh/acme/web/envvar/NEW"), ("POST", "/project/gh/acme/web/envvar"), ("DELETE", "/project/gh/acme/web/envvar/OLD")]);
+        assert_eq!(calls[1].2, json!({ "name": "NEW", "value": "v-123" }));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2972,8 +3290,10 @@ mod tests {
         push(Arc::new(Vercel(http(&base))), t, &[("VERCEL_TOKEN", "vtok")]).await.unwrap();
         {
             let seen = seen.lock().unwrap();
-            assert_eq!((seen[0].0.as_str(), seen[0].1.as_str()), ("POST", "/v10/projects/shop-web/env?teamId=team_1&upsert=true"));
-            assert_eq!(seen[0].2, json!([{ "key": "NEW", "value": "v-123", "type": "encrypted", "target": ["production"] }]));
+            // Listed first: NEW is no variable of the team's.
+            assert_eq!((seen[0].0.as_str(), seen[0].1.as_str()), ("GET", "/v10/projects/shop-web/env?teamId=team_1"));
+            assert_eq!((seen[1].0.as_str(), seen[1].1.as_str()), ("POST", "/v10/projects/shop-web/env?teamId=team_1&upsert=true"));
+            assert_eq!(seen[1].2, json!([{ "key": "NEW", "value": "v-123", "type": "encrypted", "target": ["production"] }]));
             let deleted: Vec<&str> = seen.iter().filter(|s| s.0 == "DELETE").map(|s| s.1.as_str()).collect();
             assert_eq!(deleted, ["/v9/projects/shop-web/env/env_old?teamId=team_1"]);
         }
@@ -2982,7 +3302,7 @@ mod tests {
         let (base, seen) = mock().await;
         let all = json!({ "project": "shop-web", "target": ["production"], "token_key": "VERCEL_TOKEN", "sensitive": "all" });
         push(Arc::new(Vercel(http(&base))), all, &[("VERCEL_TOKEN", "vtok")]).await.unwrap();
-        assert_eq!(seen.lock().unwrap()[0].2[0]["type"], "sensitive");
+        assert_eq!(seen.lock().unwrap()[1].2[0]["type"], "sensitive");
         let t = Vercel(http(&base)).target(&json!({ "project": "shop-web", "target": ["production"], "token_key": "VERCEL_TOKEN" })).unwrap();
         assert_eq!((t.kind_of("STRIPE_SECRET_KEY"), t.kind_of("API_URL")), ("sensitive", "encrypted"));
         let dev = json!({ "project": "shop-web", "target": ["production", "development"], "token_key": "VERCEL_TOKEN", "sensitive": "all" });
@@ -2996,8 +3316,9 @@ mod tests {
         push(Arc::new(Cloudflare(http(&base))), t, &[("CLOUDFLARE_API_TOKEN", "cftok")]).await.unwrap();
         let seen = seen.lock().unwrap();
         let path = "/client/v4/accounts/acc1/workers/scripts/shop-api/secrets";
-        assert_eq!((seen[0].0.as_str(), seen[0].1.as_str(), &seen[0].2), ("PUT", path, &json!({ "name": "NEW", "text": "v-123", "type": "secret_text" })));
-        assert_eq!((seen[1].0.as_str(), seen[1].1.as_str()), ("DELETE", format!("{path}/OLD").as_str()));
+        assert_eq!((seen[0].0.as_str(), seen[0].1.as_str()), ("GET", path));
+        assert_eq!((seen[1].0.as_str(), seen[1].1.as_str(), &seen[1].2), ("PUT", path, &json!({ "name": "NEW", "text": "v-123", "type": "secret_text" })));
+        assert_eq!((seen[2].0.as_str(), seen[2].1.as_str()), ("DELETE", format!("{path}/OLD").as_str()));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3046,13 +3367,15 @@ mod tests {
         assert_eq!(
             calls,
             [
+                ("GET", "/v1/services/srv-abc/env-vars/NEW"),
                 ("PUT", "/v1/services/srv-abc/env-vars/NEW"),
                 ("DELETE", "/v1/services/srv-abc/env-vars/OLD"),
+                ("GET", "/api/v1/accounts/acme/env/NEW?site_id=site-1"),
                 ("PATCH", "/api/v1/accounts/acme/env/NEW?site_id=site-1"),
                 ("DELETE", "/api/v1/accounts/acme/env/OLD?site_id=site-1"),
             ]
         );
-        assert_eq!((seen[0].2.clone(), seen[2].2.clone()), (json!({ "value": "v-123" }), json!({ "context": "production", "value": "v-123" })));
+        assert_eq!((seen[1].2.clone(), seen[4].2.clone()), (json!({ "value": "v-123" }), json!({ "context": "production", "value": "v-123" })));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3064,11 +3387,14 @@ mod tests {
         push(Arc::new(Railway(http(&base))), json!({ "project": "p1", "environment": "e1", "service": "s1", "token_key": "RAILWAY_TOKEN" }), &[("RAILWAY_TOKEN", "rw")]).await.unwrap();
         let seen = seen.lock().unwrap();
         let paths: Vec<&str> = seen.iter().map(|s| s.1.as_str()).collect();
-        assert_eq!(paths, ["/graphql", "/graphql", "/graphql/v2", "/graphql/v2"]);
-        assert_eq!(seen[0].2["variables"]["input"], json!({ "appId": "shop-api", "secrets": [{ "key": "NEW", "value": "v-123" }] }));
-        assert_eq!(seen[1].2["variables"]["input"], json!({ "appId": "shop-api", "keys": ["OLD"] }));
-        assert_eq!(seen[2].2["variables"]["input"], json!({ "projectId": "p1", "environmentId": "e1", "serviceId": "s1", "variables": { "NEW": "v-123" } }));
-        assert_eq!(seen[3].2["variables"]["input"]["name"], "OLD");
+        // Each lists the names first (NEW is no one's yet), then sets and unsets.
+        assert_eq!(paths, ["/graphql", "/graphql", "/graphql", "/graphql/v2", "/graphql/v2", "/graphql/v2"]);
+        assert_eq!(seen[0].2["variables"], json!({ "appName": "shop-api" }));
+        assert_eq!(seen[1].2["variables"]["input"], json!({ "appId": "shop-api", "secrets": [{ "key": "NEW", "value": "v-123" }] }));
+        assert_eq!(seen[2].2["variables"]["input"], json!({ "appId": "shop-api", "keys": ["OLD"] }));
+        assert_eq!(seen[3].2["variables"], json!({ "p": "p1", "e": "e1", "s": "s1" }));
+        assert_eq!(seen[4].2["variables"]["input"], json!({ "projectId": "p1", "environmentId": "e1", "serviceId": "s1", "variables": { "NEW": "v-123" } }));
+        assert_eq!(seen[5].2["variables"]["input"]["name"], "OLD");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3077,9 +3403,10 @@ mod tests {
         let t = json!({ "base_url": base, "project": "acme/web", "environment_scope": "production", "token_key": "GITLAB_TOKEN" });
         push(Arc::new(GitLab { allow_private: true }), t, &[("GITLAB_TOKEN", "glpat-x")]).await.unwrap();
         let seen = seen.lock().unwrap();
-        assert_eq!((seen[0].0.as_str(), seen[0].1.as_str()), ("PUT", "/api/v4/projects/acme%2Fweb/variables/NEW?filter[environment_scope]=production"));
-        assert_eq!(seen[0].2, json!({ "key": "NEW", "value": "v-123", "environment_scope": "production", "masked": false, "raw": true }));
-        assert_eq!((seen[1].0.as_str(), seen[1].1.as_str()), ("DELETE", "/api/v4/projects/acme%2Fweb/variables/OLD?filter[environment_scope]=production"));
+        assert_eq!((seen[0].0.as_str(), seen[0].1.as_str()), ("GET", "/api/v4/projects/acme%2Fweb/variables/NEW?filter[environment_scope]=production"));
+        assert_eq!((seen[1].0.as_str(), seen[1].1.as_str()), ("PUT", "/api/v4/projects/acme%2Fweb/variables/NEW?filter[environment_scope]=production"));
+        assert_eq!(seen[1].2, json!({ "key": "NEW", "value": "v-123", "environment_scope": "production", "masked": false, "raw": true }));
+        assert_eq!((seen[2].0.as_str(), seen[2].1.as_str()), ("DELETE", "/api/v4/projects/acme%2Fweb/variables/OLD?filter[environment_scope]=production"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3088,7 +3415,8 @@ mod tests {
         let t = json!({ "region": "eu-west-1", "prefix": "/shop/production/", "access_key_id_key": "AK", "secret_access_key_key": "SK", "kms_key_id": "alias/shop" });
         push(Arc::new(Ssm(http(&base))), t.clone(), &[("AK", "AKIATEST"), ("SK", "aws-secret")]).await.expect("signed as s3-proto's verifier checks");
         let put = seen.lock().unwrap()[0].2.clone();
-        assert_eq!(put, json!({ "Name": "/shop/production/NEW", "Value": "v-123", "Type": "SecureString", "Overwrite": true, "Tier": "Standard", "KeyId": "alias/shop" }));
+        // NEW isn't the sync's yet: written only if no parameter of the name exists.
+        assert_eq!(put, json!({ "Name": "/shop/production/NEW", "Value": "v-123", "Type": "SecureString", "Overwrite": false, "Tier": "Standard", "KeyId": "alias/shop" }));
         let wrong = push(Arc::new(Ssm(http(&base))), t, &[("AK", "AKIATEST"), ("SK", "not-it")]).await.unwrap_err().to_string();
         assert!(wrong.contains("InvalidSignatureException") && !wrong.contains("not-it") && !wrong.contains("v-123"), "{wrong}");
         let host_in_region = json!({ "region": "evil.com/x", "prefix": "/a/", "access_key_id_key": "AK", "secret_access_key_key": "SK" });
@@ -3219,8 +3547,8 @@ mod tests {
         push(Arc::new(Supabase(guarded(&base))), t.clone(), &[("SUPABASE_ACCESS_TOKEN", "sbp_fake_token")]).await.unwrap();
         let calls = seen.lock().unwrap().clone();
         let url = "/v1/projects/abcdefghijklmnopqrst/secrets";
-        assert_eq!(routes(&seen), [("POST".to_string(), url.to_string()), ("DELETE".to_string(), url.to_string())]);
-        assert_eq!((calls[0].2.clone(), calls[1].2.clone()), (json!([{ "name": "NEW", "value": "v-123" }]), json!(["OLD"])));
+        assert_eq!(routes(&seen), [("GET".to_string(), url.to_string()), ("POST".to_string(), url.to_string()), ("DELETE".to_string(), url.to_string())]);
+        assert_eq!((calls[1].2.clone(), calls[2].2.clone()), (json!([{ "name": "NEW", "value": "v-123" }]), json!(["OLD"])));
         let wrong = push(Arc::new(Supabase(guarded(&base))), t, &[("SUPABASE_ACCESS_TOKEN", "sbp_wrong_token")]).await.unwrap_err().to_string();
         assert!(wrong.contains("401") && !wrong.contains("sbp_wrong_token") && !wrong.contains("v-123"), "{wrong}");
         let s = Supabase(guarded(&base));
@@ -3233,7 +3561,7 @@ mod tests {
         let (base, seen) = fake_more().await;
         let t = json!({ "account": "acc1", "project": "shop-web", "environment": "preview", "token_key": "CLOUDFLARE_API_TOKEN" });
         push(Arc::new(CloudflarePages(guarded(&base))), t.clone(), &[("CLOUDFLARE_API_TOKEN", "cf-fake-token")]).await.unwrap();
-        let (method, path, body) = seen.lock().unwrap()[0].clone();
+        let (method, path, body) = seen.lock().unwrap()[1].clone();
         assert_eq!((method.as_str(), path.as_str()), ("PATCH", "/client/v4/accounts/acc1/pages/projects/shop-web"));
         assert_eq!(body, json!({ "deployment_configs": { "preview": { "env_vars": { "NEW": { "type": "secret_text", "value": "v-123" }, "OLD": null } } } }));
         let wrong = push(Arc::new(CloudflarePages(guarded(&base))), t.clone(), &[("CLOUDFLARE_API_TOKEN", "cf-wrong")]).await.unwrap_err().to_string();
