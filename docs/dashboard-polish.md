@@ -534,9 +534,9 @@ Ranked by what a person notices first. The top item is in progress.
    error, Run and the delete dialog's "also remove it". Asked secrets (2026-12-05) whether a live
    rolld can point one at a fake for local development.
 2. **The next review against Linear and Vercel, by hand** (in progress): what the scans can't see,
-   driven as a person uses it at 390 and 1440 px. Secrets' bulk Move is done (#1892); next the
-   request page's "who asked" (#1873), apps' review-16 work, previews' notes and replays, and
-   search's app preset (#1683).
+   driven as a person uses it at 390 and 1440 px. Secrets' bulk Move and request page are done
+   (#1892); next apps' review-16 work, previews' notes and replays, and search's app preset
+   (#1683).
 3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
@@ -571,7 +571,8 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
 - Secrets' bulk Move, by hand (#1892): moving onto a folder that already had one of the keys
   closed the bar, cleared the selection and moved nothing (its question was taken for done); it
   asks "Replace and move" now, tested. A folder whose keys are all in folders below said
-  "Staging has no secrets yet" beside a tab saying 4; it names the folders.
+  "Staging has no secrets yet" beside a tab saying 4; it names the folders. On a phone a change
+  request hid a set value's dots, so "after" read nearly empty beside "now not set".
 - A certificate sync's form: its preview said "It would push 1 name"; it says the key's
   certificate, private key and chain go. Two keys say "One key only" instead of only greying the
   buttons.
