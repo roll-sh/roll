@@ -6332,6 +6332,29 @@ async fn a_sensitive_keys_value_reaches_only_roll_s_runtimes() {
     let got = tokio::task::spawn_blocking(move || s.values(&p, "production", "/payments", true, Some("app:web"), &roll_secrets::Caller::consumer("app:web")).unwrap()).await.unwrap();
     assert_eq!(got.values["PAYMENTS_KEY"].expose(), "sk_live_sensitive");
     assert_eq!(api.ok(Method::GET, "/audit?action=secrets.reveal", None).await.as_array().unwrap().len(), reveals, "nothing revealed to move it");
+
+    // 64th review: a move needs `reveal` where the key is (write and delete never add up to
+    // reading it).
+    api.set("production", "PLAIN_KEY", "fake-plain").await;
+    let writer = api.token(json!({ "name": "pusher", "actions": ["read", "write", "delete"] }));
+    let (s, e) = api.req(Method::POST, "/environments/production/changes", Some(json!({ "ops": [{ "op": "move", "key": "PLAIN_KEY", "to": "/ci" }] })), Some(&writer)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{e}");
+    // …and a decoy's move answers as any key's: a probe whose second op fails can't tell one.
+    api.ok(Method::POST, "/environments/production/decoys", Some(json!({ "key": "LEGACY_DEPLOY_TOKEN", "kind": "rlt" }))).await;
+    let probe = |k: &str| json!({ "ops": [{ "op": "move", "key": k, "to": "/probe" }, { "op": "delete", "key": "NO_SUCH_KEY_X" }] });
+    let decoy = api.call(Method::POST, "/environments/production/changes", Some(probe("LEGACY_DEPLOY_TOKEN"))).await;
+    assert_eq!(decoy, api.call(Method::POST, "/environments/production/changes", Some(probe("PLAIN_KEY"))).await, "a decoy's move answers as any key's");
+    // …and an approved move moves what was approved: its source changed since, it's stale.
+    api.ok(Method::PUT, "/environments/staging/folder-policies?path=/payments", Some(json!({ "approvals": 1 }))).await;
+    api.ok(Method::PUT, "/environments/staging/secrets/DB_URL?path=/tmp", Some(json!({ "value": "fake-approved" }))).await;
+    let r = api.ok(Method::POST, "/environments/staging/requests", Some(json!({ "path": "/tmp", "ops": [{ "op": "move", "key": "DB_URL", "to": "/payments" }] }))).await;
+    let id = r["id"].as_str().unwrap().to_string();
+    let reviewer = api.token(json!({ "name": "lead", "actions": ["read", "admin", "write"] }));
+    let (s, r) = api.req(Method::POST, &format!("/environments/staging/requests/{id}/review"), Some(json!({ "verdict": "approve" })), Some(&reviewer)).await;
+    assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("approved")), "{r}");
+    api.ok(Method::PUT, "/environments/staging/secrets/DB_URL?path=/tmp", Some(json!({ "value": "fake-swapped" }))).await;
+    let (s, e) = api.call(Method::POST, &format!("/environments/staging/requests/{id}/apply"), None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("stale")), "{e}");
 }
 
 #[tokio::test]
