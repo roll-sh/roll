@@ -438,3 +438,73 @@ async fn nul_in_text_is_a_400_on_postgres() {
     let w = a.ok("POST", "/v1/code/repos/acme/app/work", Some(json!({ "title": "fine" }))).await;
     assert_eq!(w["number"], if postgres { 1 } else { 2 });
 }
+
+/// Orgs (docs/orgs.md): a signed-in person's reach into an org's owner is what rolld's
+/// [`code_control::OrgReach`] answers on that request. Ada, the org's owner, moves her private
+/// repo into it (her old URL answers 301); Bob, a member with the base permission `read`, reads it
+/// but neither writes nor moves it, nor moves his own repo into an org he doesn't manage; a base
+/// of `none` takes the repo away on his next request; a renamed org's old URLs answer 301.
+#[tokio::test]
+async fn an_orgs_roles_reach_its_repos_per_request_and_a_repo_moves_in() {
+    use code_control::{OrgAccess, OrgReach, Orgs, RepoPermission};
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    struct Reach(Mutex<BTreeMap<String, Orgs>>);
+    impl OrgReach for Reach {
+        fn orgs(&self, user: &str) -> Result<Orgs, String> {
+            Ok(self.0.lock().unwrap().get(user).cloned().unwrap_or_default())
+        }
+    }
+    let a = app(None);
+    let ada = a.code.create_user_owner("ada", "Ada").unwrap().unwrap();
+    let bob = a.code.create_user_owner("bob", "Bob").unwrap().unwrap();
+    let acme = a.code.create_org_owner("acme", "Acme").unwrap();
+    let reach = Arc::new(Reach(Mutex::new(BTreeMap::new())));
+    let set = |user: &str, repos: Option<RepoPermission>, manages: bool| {
+        reach.0.lock().unwrap().insert(user.into(), Orgs(Arc::new(BTreeMap::from([(acme.clone(), OrgAccess { repos, manages })]))));
+    };
+    set("usr_ada", Some(RepoPermission::Admin), true);
+    set("usr_bob", Some(RepoPermission::Read), false);
+    a.code.set_org_reach(reach.clone());
+    let as_person = |user: &'static str, method: &'static str, path: String, body: Option<serde_json::Value>| {
+        let owner = if user == "ada" { ada.clone() } else { bob.clone() };
+        let mut req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
+            .unwrap();
+        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin: false, code_owner: Some(owner), session: format!("ses_{user}") });
+        let a = &a;
+        async move {
+            let r = a.send(req).await;
+            let (s, to) = (r.status(), r.headers().get("location").map(|l| l.to_str().unwrap().to_string()));
+            let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            (s, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default(), to)
+        }
+    };
+    for (who, name) in [("ada", "notes"), ("bob", "mine")] {
+        let (s, v, _) = as_person(who, "POST", "/v1/code/repos".into(), Some(json!({ "owner": who, "name": name, "visibility": "private" }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    let (s, v, _) = as_person("bob", "POST", "/v1/code/repos/bob/mine/transfer".into(), Some(json!({ "owner": "acme" }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a member doesn't move a repo into the org: {v}");
+    let (s, v, _) = as_person("ada", "POST", "/v1/code/repos/ada/notes/transfer".into(), Some(json!({ "owner": "acme" }))).await;
+    assert_eq!((s, v["full_name"].as_str()), (StatusCode::OK, Some("acme/notes")), "{v}");
+    let (s, _, to) = as_person("ada", "GET", "/v1/code/repos/ada/notes".into(), None).await;
+    assert_eq!((s, to.as_deref()), (StatusCode::MOVED_PERMANENTLY, Some("/v1/code/repos/acme/notes")));
+    let notes = "/v1/code/repos/acme/notes".to_string();
+    assert_eq!(as_person("bob", "GET", notes.clone(), None).await.0, StatusCode::OK, "a member reads with the base permission");
+    let (s, v, _) = as_person("bob", "POST", format!("{notes}/work"), Some(json!({ "title": "t" }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "read isn't write: {v}");
+    assert_eq!(as_person("bob", "POST", format!("{notes}/transfer"), Some(json!({ "owner": "bob" }))).await.0, StatusCode::FORBIDDEN, "nor admin");
+    set("usr_bob", None, false);
+    assert_eq!(as_person("bob", "GET", notes.clone(), None).await.0, StatusCode::NOT_FOUND, "base none, on the next request");
+    let (_, page, _) = as_person("bob", "GET", "/v1/code/owners/acme".into(), None).await;
+    assert_eq!(page["repos"], json!([]), "{page}");
+    a.code.rename_owner(&acme, "acme-inc").unwrap();
+    let (s, _, to) = as_person("ada", "GET", "/v1/code/owners/acme".into(), None).await;
+    assert_eq!((s, to.as_deref()), (StatusCode::MOVED_PERMANENTLY, Some("/v1/code/owners/acme-inc")));
+    let (s, _, to) = as_person("ada", "GET", notes.clone(), None).await;
+    assert_eq!((s, to.as_deref()), (StatusCode::MOVED_PERMANENTLY, Some("/v1/code/repos/acme-inc/notes")));
+}

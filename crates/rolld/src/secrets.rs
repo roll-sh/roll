@@ -729,12 +729,12 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     // the project's DNS provider credential.
     secrets.set_public_ca(Arc::new(public_ca::RollPublicCa::new(allow_private, &args.edge.cloudflare_api)?));
     // A member removed, demoted or gone (docs/members.md), or narrowed by a group change (one
-    // `group.lost` per person, naming the projects, docs/members-v1-1.md): their shared folders, one-time
+    // `group.lost` per person, naming the projects, docs/members-v1-1.md; an org's `org.lost`, docs/orgs.md): their shared folders, one-time
     // shares and leases end once they no longer hold what those need.
     let s = secrets.clone();
     workspace.on_event(Box::new(move |e| match (e.action.as_str(), &e.subject) {
         ("member.remove" | "member.leave" | "member.role", Some(user)) => s.member_changed(&e.project, user).map_err(|e| e.to_string()),
-        ("group.lost", Some(user)) => e.lost_projects().iter().try_for_each(|p| s.member_changed(p, user)).map_err(|e| e.to_string()),
+        ("group.lost" | "org.lost", Some(user)) => e.lost_projects().iter().filter(|p| !p.starts_with(roll_auth::roles::ORG_PREFIX)).try_for_each(|p| s.member_changed(p, user)).map_err(|e| e.to_string()),
         _ => Ok(()),
     }));
     // A workspace project that holds secrets goes only when a secrets admin confirms; then its
@@ -2057,6 +2057,18 @@ pub struct People {
     pub accounts: Arc<roll_accounts::Accounts>,
     pub code: Option<Arc<code_control::Code>>,
     pub search: Option<Arc<search_control::Control>>,
+    /// The workspace, for an org's own resources (docs/orgs.md): weak, as the workspace holds
+    /// this.
+    pub workspace: std::sync::Weak<roll_workspace::Workspace>,
+}
+
+impl People {
+    /// The name of org `org`'s roll code owner (`org_…`), now.
+    fn org_code_owner(&self, org: &str) -> Option<String> {
+        let ws = self.workspace.upgrade()?;
+        let id = ws.org(roll_workspace::Scope::All, org).ok()?.code_owner?;
+        self.code.as_ref()?.db.owner_by_id(&id).ok()??.name.into()
+    }
 }
 
 impl roll_secrets::People for People {
@@ -2132,6 +2144,10 @@ impl roll_workspace::People for People {
         Some(roll_workspace::Person { handle: u.handle, email: Some(u.email).filter(|e| !e.is_empty()), admin: u.admin })
     }
 
+    fn user_by_handle(&self, handle: &str) -> Option<String> {
+        self.accounts.user_by_handle(handle).ok().flatten()
+    }
+
     fn scim_groups_on(&self, connection: &str) -> bool {
         self.accounts.scim_groups_on(connection)
     }
@@ -2158,6 +2174,10 @@ impl roll_workspace::People for People {
 /// A failed lookup is a no.
 impl roll_workspace::Owners for People {
     fn trusts(&self, user: &str, kind: roll_workspace::Kind, r#ref: &str) -> bool {
+        // An org's projects stand for its own repos (docs/orgs.md).
+        if user.starts_with(roll_auth::roles::ORG_PREFIX) {
+            return kind == roll_workspace::Kind::Repo && roll_secrets::access::owns_repo(self.org_code_owner(user).as_deref(), r#ref);
+        }
         let Ok(Some(p)) = roll_secrets::People::person(self, user) else { return false };
         p.admin || self.owns(user, kind, r#ref)
     }
@@ -4200,7 +4220,7 @@ mod tests {
         let (_, invite, _) = accounts.invite("operator", "dev@example.com", false, None).unwrap();
         let mail = accounts.email_start("chal-test", "dev@example.com", Some(&invite), None, None).unwrap().unwrap();
         let (user, _) = accounts.email_verify("chal-test", mail.subject.split(' ').next().unwrap()).unwrap();
-        let q = Queues::start(Some(super::People { accounts: accounts.clone(), code: None, search: None })).await;
+        let q = Queues::start(Some(super::People { accounts: accounts.clone(), code: None, search: None, workspace: std::sync::Weak::new() })).await;
         let mine = q.ws.create(&user, "side-project", "", None).unwrap().id;
         q.ws.place(roll_workspace::Scope::Member(&user), &mine, roll_workspace::Kind::Queue, "orders", 0.0, 0.0).unwrap();
         let path = format!("/v1/secrets/projects/{mine}/environments/production/secrets/AMQP_URL");

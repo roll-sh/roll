@@ -17,6 +17,79 @@ pub fn open(args: &crate::Args, home: &Path) -> anyhow::Result<Arc<roll_workspac
     Ok(Arc::new(tokio::task::block_in_place(|| roll_workspace::Workspace::open(&target, pg))?))
 }
 
+/// An org's roll code owner (docs/orgs.md): the org's name is a roll code owner's, in one namespace
+/// with people's handles, and the owner is made, renamed and deleted with the org. Without roll
+/// code on this node an org has no owner (it holds projects only), and its name is checked
+/// against people's handles alone.
+pub struct OrgOwners {
+    pub code: Option<Arc<code_control::Code>>,
+    pub accounts: Arc<roll_accounts::Accounts>,
+}
+
+fn refusal(e: code_control::Error) -> roll_workspace::Refusal {
+    let (status, code) = match &e {
+        code_control::Error::Conflict(_) => (409, "taken"),
+        code_control::Error::Unprocessable(_) | code_control::Error::Invalid(_) => (400, "invalid"),
+        code_control::Error::Unavailable(_) => (503, "unavailable"),
+        _ => (500, "internal"),
+    };
+    roll_workspace::Refusal { status, code: code.into(), message: e.to_string() }
+}
+
+impl roll_workspace::OrgOwners for OrgOwners {
+    fn check_name(&self, name: &str) -> Result<(), roll_workspace::Refusal> {
+        let taken = |m: String| roll_workspace::Refusal { status: 409, code: "taken".into(), message: m };
+        match self.accounts.user_by_handle(name) {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err(taken(format!("{name} is taken"))),
+            Err(e) => return Err(roll_workspace::Refusal { status: 503, code: "unavailable".into(), message: format!("reading accounts: {e}") }),
+        }
+        match &self.code {
+            Some(c) => c.check_org_owner_name(name).map(|_| ()).map_err(refusal),
+            None => code_control::names::owner(name).map(|_| ()).map_err(|(_, m)| roll_workspace::Refusal { status: 400, code: "invalid".into(), message: m }),
+        }
+    }
+
+    fn create(&self, name: &str, display_name: &str) -> Result<String, roll_workspace::Refusal> {
+        match &self.code {
+            Some(c) => c.create_org_owner(name, display_name).map_err(refusal),
+            None => Err(roll_workspace::Refusal { status: 503, code: "unavailable".into(), message: "roll code isn't running here".into() }),
+        }
+    }
+
+    fn rename(&self, code_owner: &str, name: &str) -> Result<(), roll_workspace::Refusal> {
+        self.code.as_ref().map_or(Ok(()), |c| c.rename_owner(code_owner, name).map_err(refusal))
+    }
+
+    fn repos(&self, code_owner: &str) -> Result<u64, roll_workspace::Refusal> {
+        self.code.as_ref().map_or(Ok(0), |c| c.owner_repo_count(code_owner).map_err(refusal))
+    }
+
+    fn delete(&self, code_owner: &str) -> Result<(), roll_workspace::Refusal> {
+        self.code.as_ref().map_or(Ok(()), |c| c.delete_owner(code_owner).map_err(refusal))
+    }
+}
+
+/// What a signed-in person reaches of their orgs' roll code owners, for roll code on every request
+/// (docs/orgs.md): an org's owners and admins manage its owner and are admins of its repos; its
+/// members have its base permission.
+pub struct OrgReach(pub Arc<roll_workspace::Workspace>);
+
+impl code_control::OrgReach for OrgReach {
+    fn orgs(&self, user: &str) -> Result<code_control::Orgs, String> {
+        let reach = self.0.org_reach(user).map_err(|e| e.to_string())?;
+        let map = reach
+            .into_iter()
+            .map(|r| {
+                let manages = r.role >= roll_workspace::OrgRole::Admin;
+                let repos = if manages { Some(code_control::RepoPermission::Admin) } else { code_control::RepoPermission::parse(&r.base_repo) };
+                (r.code_owner, code_control::OrgAccess { repos, manages })
+            })
+            .collect();
+        Ok(code_control::Orgs(Arc::new(map)))
+    }
+}
+
 /// roll accounts' SCIM `Groups` keep their groups here (docs/members-v1-1.md, "SCIM Groups"): each
 /// change is one workspace write, as the connection.
 pub struct Directory(pub Arc<roll_workspace::Workspace>);
