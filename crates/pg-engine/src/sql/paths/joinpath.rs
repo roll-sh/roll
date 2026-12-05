@@ -10413,6 +10413,7 @@ impl Planner<'_, '_> {
                     group_sort: None,
                     node_type: "Seq Scan",
                     presorted: 0,
+                    input_presorted: 0,
                     disabled: 0,
                     has_alt: false,
                     cols: Vec::new(),

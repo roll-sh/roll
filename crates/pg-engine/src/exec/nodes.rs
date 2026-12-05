@@ -4257,6 +4257,31 @@ pub(super) fn incremental_sort(input: BoxNode, keys: Vec<SortKey>, presorted: us
     })
 }
 
+/// `input`'s rows (of columns `types`), sorted on its first `presorted` keys already, sorted on
+/// `keys` by the Incremental Sort PostgreSQL's plan has below a grouping (`IncrSortNode`: a
+/// batch at a time, as the grouping reads them; a prefix group past work_mem on disk).
+/// `counted`: EXPLAIN ANALYZE's key for its sorts' figures.
+pub(super) fn sort_presorted(
+    input: BoxNode,
+    keys: &[SortKey],
+    types: Vec<crate::types::DataType>,
+    presorted: usize,
+    counted: Option<usize>,
+) -> BoxNode {
+    SortNode::boxed(SortNode {
+        presorted,
+        key: counted.unwrap_or(0),
+        input: Some(input),
+        keys: keys.to_vec(),
+        out: Default::default(),
+        types,
+        mask: None,
+        bound: None,
+        need: None,
+        narrow: None,
+    })
+}
+
 impl SortNode {
     /// The node: an Incremental Sort's own when its input is sorted on its leading keys
     /// already (`IncrSortNode`).
