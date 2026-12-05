@@ -1654,6 +1654,21 @@ async fn shared_key_waits_for_its_instances<F: std::future::Future<Output = bool
     let start = "mkdir -p /tmp/w; httpd -f -p $PORT -h /tmp/w";
     let svc = r.post("/v1/apps/services", json!({ "project": project, "name": "box", "source": { "kind": "image", "image": "busybox:1.37" }, "run": { "port": 8080, "start": start, "memory_mb": 256, "cpu": 0.5 } })).await;
     let id = svc["id"].as_str().unwrap().to_string();
+    // Its instances, and the project network's link relays and the network itself, removed
+    // whatever happens: they outlive rolld.
+    struct Gone(String, String);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let docker = |args: &[&str]| Command::new("docker").args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+            let mut names: Vec<String> = docker(&["ps", "-a", "--filter", &format!("label=sh.roll.apps={}", self.0), "--format", "{{.Names}}"]).split_whitespace().map(String::from).collect();
+            names.extend(docker(&["network", "inspect", &self.1, "-f", "{{range .Containers}}{{.Name}} {{end}}"]).split_whitespace().map(String::from));
+            for name in names.iter().filter(|n| n.starts_with("roll-")) {
+                docker(&["rm", "-f", "-v", name]);
+            }
+            docker(&["network", "rm", &self.1]);
+        }
+    }
+    let _gone = Gone(id.clone(), format!("roll-apps-net-{}-production", project.strip_prefix("prj_").unwrap_or(project)));
     let env = format!("/v1/apps/services/{id}/environments/production");
     let live = |deploy: String| {
         let url = format!("{env}/deploys/{deploy}");
