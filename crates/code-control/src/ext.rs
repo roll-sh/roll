@@ -6,6 +6,7 @@
 
 use crate::model::{Change, Check, Preview, RepoRow};
 use async_trait::async_trait;
+use code_store::ChangesetId;
 use std::path::Path;
 
 /// What `@roll preview …` asks of a change's preview.
@@ -36,13 +37,129 @@ pub trait PreviewBackend: Send + Sync {
     }
 }
 
-/// Runs the checks a repo's `roll.toml` declares against a materialized tree.
+/// The tree a check plans or runs on (docs/code/architecture.md, "The seam"): a changeset of a
+/// repo, where the run happens, and whether all of its code is the repo's own. A runner reads
+/// files from the store ([`Tree::read`]) and leases a work tree ([`Tree::checkout`]) only while
+/// it copies it: work trees are few and shared, so no lease is held while a check runs.
+pub struct Tree<'a> {
+    pub code: &'a crate::Code,
+    pub repo: &'a str,
+    pub cs: ChangesetId,
+    pub stage: Stage,
+    /// `false` when anything in it was written outside the repo (a fork's change approved to run,
+    /// or a queue batch or bisect step holding one). Every caller sets it from the change records;
+    /// it never defaults to trusted.
+    pub trusted: bool,
+}
+
+/// Where a tree's checks run: before anything decided the change may land, or for what decides
+/// or guards the default branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Stage {
+    /// A change's head.
+    Change,
+    /// Queue batch tips, their baselines and bisects, post-merge runs on the default branch and
+    /// finding the culprit of a red one.
+    Landing,
+}
+
+impl Tree<'_> {
+    /// A file of the tree (`None` when it isn't one).
+    pub async fn read(&self, path: &str) -> anyhow::Result<Option<bytes::Bytes>> {
+        Ok(self.code.store.read_file(self.repo, &self.cs, path).await?.map(|f| f.data))
+    }
+
+    /// A leased work tree of it: drop it as soon as its files are copied.
+    pub async fn checkout(&self) -> anyhow::Result<crate::checkout::Checkout> {
+        self.code.checkout(self.repo, &self.cs).await
+    }
+}
+
+/// How long a run took, by part: what metering bills.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Timings {
+    /// Waiting for room on the node.
+    pub queued: std::time::Duration,
+    /// Getting the sandbox ready: the image, the container, the tree copied in.
+    pub sync: std::time::Duration,
+    /// The check's own command.
+    pub run: std::time::Duration,
+    /// From the run's start (before `queued`) to the check's first output, when it printed any.
+    pub first_output: Option<std::time::Duration>,
+    pub cpus: f64,
+    pub memory_mb: u32,
+}
+
+/// A finished run: the check as it ended, its [`Timings`] when it got room on the node, and
+/// whether its job ran at all.
+#[derive(Clone, Debug)]
+pub struct Ran {
+    pub check: Check,
+    pub timings: Option<Timings>,
+    pub outcome: RunOutcome,
+}
+
+/// Whether a run says anything about its tree.
+///
+/// The runner reports facts. `about` names the part of the check's own `roll.toml` table the
+/// failure concerns, when it concerns one, and then `cause` is [`Cause::Spec`]. The caller, which
+/// has the default branch's table, may downgrade a `Spec` to [`Cause::Roll`] when that part of
+/// the table is identical to the default branch's (the tree didn't introduce it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunOutcome {
+    /// The job's process started: whatever it ended as (its exit code, its timeout, its
+    /// out-of-memory kill) is the tree's.
+    Ran,
+    /// It never started; the check is a failure that says nothing about the tree's code.
+    CouldntRun { cause: Cause, about: Option<About> },
+}
+
+/// Whose a [`RunOutcome::CouldntRun`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// roll's side: Docker or ECS unreachable or erroring, a registry or roll secrets unreachable
+    /// or starting, a store or I/O error, preparing past its own limit. Retrying may help.
+    Roll,
+    /// What the check's own table asks for can't run ([`About`] says which part). Retrying won't
+    /// help.
+    Spec,
+}
+
+/// The part of a check's `roll.toml` table a [`Cause::Spec`] failure is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum About {
+    /// `image`: the registry says it doesn't exist or denies it, or it has no `sh` to run.
+    Image,
+    /// `secrets`: an environment roll secrets says doesn't exist, is protected, or the repo may
+    /// not read.
+    Secrets,
+    /// `cpus` or `memory`: more than the node (or Fargate) can ever give one run.
+    Size,
+    /// The `roll.toml` itself doesn't load.
+    Table,
+}
+
+impl From<Check> for Ran {
+    fn from(check: Check) -> Ran {
+        Ran { check, timings: None, outcome: RunOutcome::Ran }
+    }
+}
+
+impl Ran {
+    /// A failure because the check couldn't run.
+    pub fn couldnt_run(check: Check, cause: Cause, about: Option<About>) -> Ran {
+        Ran { check, timings: None, outcome: RunOutcome::CouldntRun { cause, about } }
+    }
+}
+
+/// Runs the checks a repo's `roll.toml` declares against a tree.
 #[async_trait]
 pub trait Runner: Send + Sync {
     /// The checks to run for this tree, as queued [`Check`]s.
-    async fn plan(&self, repo: &RepoRow, dir: &Path) -> anyhow::Result<Vec<Check>>;
-    /// Run one check to completion.
-    async fn run(&self, repo: &RepoRow, change: Option<&Change>, dir: &Path, check: &Check) -> anyhow::Result<Check>;
+    async fn plan(&self, repo: &RepoRow, tree: &Tree<'_>) -> anyhow::Result<Vec<Check>>;
+    /// Run one check to completion. An `Err` is a failure of roll's, as a
+    /// [`RunOutcome::CouldntRun`] with [`Cause::Roll`] would be.
+    async fn run(&self, repo: &RepoRow, change: Option<&Change>, tree: &Tree<'_>, check: &Check) -> anyhow::Result<Ran>;
     /// Why the runner can't use this `roll.toml` text (its `[checks.*]` tables), if it can't.
     /// The landing settings only read `[queue]` and `[main]`, so without this a broken check
     /// table would look healthy in the queue's settings until a run failed.
@@ -51,6 +168,8 @@ pub trait Runner: Send + Sync {
     }
     /// Remove what a previous process of this node left running; called before checks resume.
     async fn remove_leftovers(&self) {}
+    /// The repo was deleted, or this node no longer owns it: remove what is kept for it here.
+    async fn drop_repo(&self, _repo: &str) {}
 }
 
 /// Whether the grant rolld's gate put on a request (and a person's session grant beside it) may

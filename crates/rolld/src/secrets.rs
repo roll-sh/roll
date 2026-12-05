@@ -3405,6 +3405,10 @@ impl ForCode {
         let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
         let (slug, path) = environment.split_once(':').unwrap_or((environment, "/"));
         let (slug, path, consumer) = (slug.to_string(), path.to_string(), consumer.to_string());
+        // A check (no asker) names its environment in its repo's roll.toml: one that's missing,
+        // protected or doesn't resolve is refused, so the check says it's the table's.
+        let check = asker.is_none();
+        let refuse = move |m: String| -> anyhow::Error { if check { code_control::Refused(m).into() } else { anyhow::anyhow!(m) } };
         tokio::task::spawn_blocking(move || {
             let (base, consumer) = match asker {
                 // As the person or token that asked: managing a code owner isn't revealing a
@@ -3429,14 +3433,15 @@ impl ForCode {
             let principal = base.made_by().to_string();
             let caller = secrets.untrusted(&project, &base.not_runtime())?;
             if !caller.allows(roll_secrets::Action::Reveal, &roll_secrets::Scope::at(&project, &slug, &path)) {
-                anyhow::bail!("{slug} is protected: protected environments never go to checks or sandboxes");
+                return Err(refuse(format!("{slug} is protected: protected environments never go to checks or sandboxes")));
             }
             let v = secrets.values(&project, &slug, &path, true, Some(&consumer), &caller).map_err(|e| match e {
                 roll_secrets::Error::Forbidden(m) => code_control::Refused(m).into(),
+                roll_secrets::Error::NotFound(m) => refuse(m),
                 e => anyhow::Error::from(e),
             })?;
             if let Some(p) = v.problems.first() {
-                anyhow::bail!("{} of {slug} didn't resolve ({}: {})", v.problems.len(), p.key, p.problem);
+                return Err(refuse(format!("{} of {slug} didn't resolve ({}: {})", v.problems.len(), p.key, p.problem)));
             }
             Ok((principal, v.values.into_iter().map(|(k, v)| (k, v.expose().to_string())).collect()))
         })
@@ -3494,7 +3499,7 @@ impl code_control::SecretEnv for ForCode {
         // on their canvas, and its checks and previews would get their values.
         let project = tokio::task::spawn_blocking(move || ws.projects_of(roll_workspace::Kind::Repo.as_str(), &r).map(|ps| ps.into_iter().find(|p| secrets.counts_for_repo(p, &r))))
             .await??
-            .ok_or_else(|| anyhow::anyhow!("{repo} isn't on a workspace project's canvas, so it has no secrets"))?;
+            .ok_or_else(|| code_control::Refused(format!("{repo} isn't on a workspace project's canvas, so it has no secrets")))?;
         Ok(self.resolve(project, environment, consumer, None).await?.1)
     }
 

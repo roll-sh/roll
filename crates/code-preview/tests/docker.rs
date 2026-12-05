@@ -5,8 +5,8 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use code_control::model::{CheckStatus, LandPolicy, RepoRow, Visibility};
-use code_control::{Code, Config, Runner};
+use code_control::model::{CheckStatus, RepoRow};
+use code_control::{About, Caller, Cause, Code, Config, RunOutcome, Runner, Stage, Tree};
 use code_preview::{CheckRunner, PreviewConfig, Previews, docker, route};
 use pg_storage::{Objects, StorageConfig};
 use serde_json::{Value, json};
@@ -108,58 +108,66 @@ async fn runner_reports_success_failure_and_timeouts() {
     // Checks a previous test's runtime abandoned mid-run (it ended under them) aren't ours.
     docker::remove_leftovers("check").await;
     check_containers_after(60).await;
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("README.md"), "# hi\n").unwrap();
-    std::fs::write(
-        dir.path().join("roll.toml"),
-        format!(
-            "[checks.ok]\nimage = \"{IMAGE}\"\nrun = \"test -f README.md && echo fine\"\n\
-             [checks.bad]\nimage = \"{IMAGE}\"\nrun = \"echo boom >&2; exit 3\"\n\
-             [checks.slow]\nimage = \"{IMAGE}\"\nrun = \"sleep 30\"\ntimeout = 2\n"
-        ),
-    )
-    .unwrap();
-    let repo = RepoRow {
-        id: "repo_t".into(),
-        owner_id: "own_t".into(),
-        owner: "acme".into(),
-        name: "web".into(),
-        description: None,
-        visibility: Visibility::Public,
-        source: "native".into(),
-        default_branch: "main".into(),
-        land_policy: LandPolicy::PostMerge,
-        required_checks: Vec::new(),
-        github: None,
-        remote: None,
-        import: None,
-        created_at: 0,
-        updated_at: 0,
-        preview_rules: Default::default(),
-    };
-    let runner = CheckRunner::new(Arc::new(docker::Docker), 3);
-    let plan = runner.plan(&repo, dir.path()).await.unwrap();
-    assert_eq!(plan.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["bad", "ok", "slow"]);
-    assert!(plan.iter().all(|k| k.status == CheckStatus::Queued));
-    let (bad, ok, slow) = tokio::join!(
-        runner.run(&repo, None, dir.path(), &plan[0]),
-        runner.run(&repo, None, dir.path(), &plan[1]),
-        runner.run(&repo, None, dir.path(), &plan[2]),
+    let toml = format!(
+        "[checks.ok]\nimage = \"{IMAGE}\"\nrun = \"test -f README.md && echo fine\"\n\
+         [checks.bad]\nimage = \"{IMAGE}\"\nrun = \"echo boom >&2; exit 3\"\n\
+         [checks.slow]\nimage = \"{IMAGE}\"\nrun = \"sleep 30\"\ntimeout = 2\n\
+         [checks.noimage]\nimage = \"Not-A-Reference:1\"\nrun = \"true\"\n"
     );
-    let (bad, ok, slow) = (bad.unwrap(), ok.unwrap(), slow.unwrap());
-    assert_eq!(ok.status, CheckStatus::Success, "{:?}", ok.summary);
-    assert!(ok.summary.as_deref().unwrap().contains("fine"));
-    assert_eq!(bad.status, CheckStatus::Failure);
-    let s = bad.summary.unwrap();
-    assert!(s.contains("exit code 3") && s.contains("boom"), "{s}");
-    assert_eq!(slow.status, CheckStatus::Failure);
-    assert!(slow.summary.unwrap().contains("timed out"));
+    let s = store(json!({ "README.md": { "content": "# hi\n" }, "roll.toml": { "content": toml } })).await;
+    let tree = s.tree();
+    let runner = CheckRunner::new(Arc::new(docker::Docker), 3);
+    let plan = runner.plan(&s.repo, &tree).await.unwrap();
+    assert_eq!(plan.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["bad", "noimage", "ok", "slow"]);
+    assert!(plan.iter().all(|k| k.status == CheckStatus::Queued));
+    let (bad, noimage, ok, slow) = tokio::join!(
+        runner.run(&s.repo, None, &tree, &plan[0]),
+        runner.run(&s.repo, None, &tree, &plan[1]),
+        runner.run(&s.repo, None, &tree, &plan[2]),
+        runner.run(&s.repo, None, &tree, &plan[3]),
+    );
+    let (bad, noimage, ok, slow) = (bad.unwrap(), noimage.unwrap(), ok.unwrap(), slow.unwrap());
+    assert_eq!(ok.check.status, CheckStatus::Success, "{:?}", ok.check.summary);
+    assert!(ok.check.summary.as_deref().unwrap().contains("fine"));
+    assert_eq!((bad.check.status, bad.outcome), (CheckStatus::Failure, RunOutcome::Ran));
+    let summary = bad.check.summary.unwrap();
+    assert!(summary.contains("exit code 3") && summary.contains("boom"), "{summary}");
+    assert_eq!((slow.check.status, slow.outcome), (CheckStatus::Failure, RunOutcome::Ran));
+    assert!(slow.check.summary.unwrap().contains("timed out"));
+    // Docker refuses the image itself (no registry asked): the table's, never an exit code.
+    assert_eq!(noimage.outcome, RunOutcome::CouldntRun { cause: Cause::Spec, about: Some(About::Image) }, "{:?}", noimage.check.summary);
+    assert!(noimage.check.summary.unwrap().starts_with("this check can't run: pulling Not-A-Reference:1"));
     // Nothing is left behind.
     assert_eq!(check_containers_after(30).await, "");
 
-    std::fs::write(dir.path().join("roll.toml"), "[checks.x]\nimage = \"a\"\n").unwrap();
-    let plan = runner.plan(&repo, dir.path()).await.unwrap();
+    let s = store(json!({ "roll.toml": { "content": "[checks.x]\nimage = \"a\"\n" } })).await;
+    let plan = runner.plan(&s.repo, &s.tree()).await.unwrap();
     assert_eq!((plan.len(), plan[0].name.as_str(), plan[0].status), (1, "roll.toml", CheckStatus::Failure));
+}
+
+/// acme/web in a store of its own with `files` landed.
+struct Stored {
+    code: Arc<Code>,
+    repo: RepoRow,
+    cs: code_store::ChangesetId,
+    _dir: tempfile::TempDir,
+}
+
+impl Stored {
+    fn tree(&self) -> Tree<'_> {
+        Tree { code: &self.code, repo: &self.repo.id, cs: self.cs, stage: Stage::Change, trusted: true }
+    }
+}
+
+async fn store(files: Value) -> Stored {
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Objects::new(&StorageConfig::Local(dir.path().join("objects"))).unwrap();
+    let code = Code::open(Config::local(dir.path().to_path_buf()), objects).unwrap();
+    code.create_owner(&Caller::Admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
+    let repo = code.create_repo(&Caller::Admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
+    code.land_api(&repo, &Caller::Admin, &serde_json::from_value(json!({ "message": "init", "files": files })).unwrap(), None, false).await.unwrap();
+    let cs = code.head(&repo).unwrap().unwrap();
+    Stored { code, repo, cs, _dir: dir }
 }
 
 #[tokio::test(flavor = "multi_thread")]
