@@ -2919,6 +2919,10 @@ pub struct AggNode {
     no_parts: std::cell::Cell<bool>,
     /// Whether its input was offered to `nodes::whole_scan` (once: the node it gave stays).
     whole_tried: std::cell::Cell<bool>,
+    /// The plan the node's input and expressions are of when they aren't `plan`'s: the same
+    /// Aggregate over a projection of the outputs it reads alone (`nodes::narrow_agg`). `plan`
+    /// stays for the estimates (its input's width, as PostgreSQL's planner has it).
+    narrow: Option<Arc<crate::sql::plan::Plan>>,
 }
 
 impl AggNode {
@@ -2940,6 +2944,7 @@ impl AggNode {
             spent: None,
             no_parts: std::cell::Cell::new(false),
             whole_tried: std::cell::Cell::new(false),
+            narrow: None,
         }
     }
 
@@ -2971,6 +2976,22 @@ impl AggNode {
     pub fn planned(mut self, plan: Arc<crate::sql::plan::Plan>) -> Self {
         self.plan = Some(plan);
         self
+    }
+
+    /// Its input and expressions are `narrow`'s (`nodes::narrow_agg`): a rescan opens that
+    /// input again, and sorts of it take its columns' types.
+    pub fn narrowed(mut self, narrow: Arc<crate::sql::plan::Plan>) -> Self {
+        self.narrow = Some(narrow);
+        self
+    }
+
+    /// The types of the input's columns as the node reads them: `narrow`'s input's, else
+    /// `plan_in`'s (the plan's input).
+    fn input_types(&self, plan_in: &crate::sql::plan::Plan) -> Vec<crate::types::DataType> {
+        match self.narrow.as_deref() {
+            Some(crate::sql::plan::Plan::Agg { input, .. }) => crate::sql::paths::analyzejoins::col_types(input),
+            _ => crate::sql::paths::analyzejoins::col_types(plan_in),
+        }
     }
 
     /// The order groups come out in: a GroupAggregate's (the input sorted by the group
@@ -3477,7 +3498,7 @@ impl AggNode {
                     }
                     ok.then_some(cols)
                 })();
-                let types = crate::sql::paths::analyzejoins::col_types(plan_in);
+                let types = self.input_types(plan_in);
                 let counted = ctx.instrumented().then_some(Arc::as_ptr(plan_in) as usize);
                 input = super::nodes::sort_all(input, keys, types, held, counted, ctx)?;
             } else if let Some(keys) = presort {
@@ -4044,7 +4065,7 @@ impl Node for AggNode {
         if !input.rescan(ctx)? {
             // (An input that can't rescan, a bitmap heap scan's, opened again from the plan:
             // the aggregation's node and what it compiled stay.)
-            let Some(crate::sql::plan::Plan::Agg { input: plan, groups, aggs, .. }) = self.plan.as_deref() else {
+            let Some(crate::sql::plan::Plan::Agg { input: plan, groups, aggs, .. }) = self.narrow.as_deref().or(self.plan.as_deref()) else {
                 return Ok(false);
             };
             *input = super::nodes::open_agg_input(plan, groups, aggs, ctx)?;
@@ -4417,7 +4438,7 @@ impl AggNode {
             self.aggs = a;
         }
         let input = self.input.take().unwrap();
-        let types = crate::sql::paths::analyzejoins::col_types(plan_in);
+        let types = self.input_types(plan_in);
         // (EXPLAIN shows that Sort with its input's key: the tuplesort's figures go there.)
         let counted = ctx.instrumented().then_some(Arc::as_ptr(plan_in) as usize);
         let input = super::nodes::sort_all(input, &keys, types, self.sort_held(), counted, ctx)?;
