@@ -27392,6 +27392,57 @@ rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_poi
 count's walk is ~144 instructions a row in `run_rows_to` (n36, Intel PT) for an 8-byte value: varint decodes of shared / unshared /
 value length, the visibility test, the batch push (32 key bytes and a 16-byte entry a row).
 
+## Analytic CPU, round 30: where q02's instructions go; a numeric's bytes counted from its leading zeros; a GroupAggregate's float sum is the planner's (agent 360)
+
+BENCH "Analytic CPU, round 30" has the tables. Measured on `cand/a362-15`'s head (`9bc57a7559`), handed in as
+`cand/a360-11` on origin's `893341df0f` (a362-15, a351-17, a360-10 and agent 361's grouping order landed between; none touches `decint.rs`).
+
+**q02 on a362-15's head** (b18g: plain dist with line tables, 1.56 G a run; q02 1.16 G on PostgreSQL 18.6, 1.03 on
+pgrust in "Standing, 2026-12-01"). The plan is PostgreSQL's: a hash join whose build side is a nested loop of the
+1,984 European suppliers and an index scan of partsupp by `ps_suppkey` (80 rows each: 158,720 rows, 8 batches),
+probed by 809 rows of part. The build side is 62.8% of q02:
+
+- the nested loop's batched lookups (`Lookup::batch`) 34.5%: the multi-get 18.8% (about 1.9 k instructions a
+  fetched row: the seek in each row's block, the keys spread over the whole table, one in a block), decoding the
+  2 columns read 10.5% (`ps_partkey`, `ps_supplycost`; the walk stops before `ps_comment`), the index's entries
+  3.8%. A batch of more outer rows doesn't help (round 23: 128 rows a batch 1.944 G, every outer row in one
+  1.938). PostgreSQL fetches a heap tuple by its block and offset; roll seeks its key in a block: most of the
+  distance.
+- inserting into the hash table 8.8%: seven of eight rows written to a batch file (`Files::save` 6.4%: the leading
+  values' bytes copied (`Lead`), the rest encoded; 1.3% was `i128_signed_le`), the inserted rows' values dropped
+  1.4%.
+- the tuples' lengths for work_mem (`OrderLen::of`) 4.7%: the supplier's and nation's values are counted once an
+  outer row (`same_value` compares their `Arc`s), the numerics' lengths in PostgreSQL's base-10000 digit groups
+  (`varlena_payload`) per row.
+- the keys' evaluation 2.5% and hashing 2.6%.
+
+**What changed** (`types/decint.rs`). `i128_signed_le`'s length is the fewest bytes whose sign extension is the
+value: `(136 - leading_zeros)/8` of the value (of `!v` for a negative one), where a loop stripped the top byte
+while it was a copy of the sign, up to 15 steps for a small value. Every numeric that `row::encode_value` writes
+(rows stored, batch and spill files), a column block's numerics and `DecInt`'s bytes take it.
+
+**Test.** `i128_signed_le_is_the_fewest_bytes`: the bytes and length the loop gave, for every i16, each power of two
+and its neighbours of both signs, and the extremes.
+
+**Measured** (BENCH has the tables; plain dist b18 = `9bc57a7559` against n20). The 22, two passes each: q02 1.5664
+-> 1.5405 G (-1.65%), q11 -0.22%, the rest within -0.08 / +0.10%, the 22 66.000 -> 65.974 G (-0.04%), hashes
+equal; q02 alternated (5 runs a window, both orders) -1.65%. All 22 queries' results, pg_stat and pg_statio rows
+and EXPLAIN ANALYZE as the base's. Point selects level (S8, both orders, the cell's spread). The load (numerics
+encoded as rows are stored) not measured. `quick-check.sh` with `QC_CHECKED=1` on this head: all ok.
+
+**A GroupAggregate's float sum** (round 29's finding in `a360_agg_narrow`: roll's float8 sum of a grouped join
+differs from PostgreSQL 18.6's in its last digits). Not the executor's: PostgreSQL plans that GroupAggregate over a
+nested loop of index scans (its input sorted by the index), roll over a Sort of a hash join of two sequential
+scans; with `enable_nestloop` and `enable_mergejoin` off PostgreSQL takes roll's plan and gives roll's sums and
+every group's rows in roll's order (59 groups, the rows' ids hashed per group). A hash aggregate, a parallel
+grouped aggregate and a parallel plain one give PostgreSQL's float sums, avg and stddev exactly; the parallel
+grouped one is planned otherwise too (PostgreSQL: Finalize GroupAggregate over Gather Merge; roll: Sort over a
+Finalize HashAggregate over Gather). Both plan choices are with agent 361 (the files in `~/.cache/a360/fo`);
+`a360_agg_narrow` sums numeric until then.
+
+**Left in q02.** The fetch (the seek in a block a row) is the storage's; the batch files and the work_mem lengths
+are PostgreSQL's to keep (its batches and memory are what EXPLAIN shows).
+
 ## Analytic CPU, round 29: an Aggregate reads a projection of the outputs it reads alone; the compiled typed walk shelved (agent 360)
 
 BENCH "Analytic CPU, round 29" has the tables. Measured on origin's `7f919cb097`; handed in as `cand/a360-10` on `ce49382480` (between: agent 352's index-only

@@ -4015,6 +4015,83 @@ The first point cell is the noisy one in every run (round 22, round 3 of the ran
 | range100 | 275,040 | 277,332 | 273,390 (-0.6%) | 275,911 (-0.5%) |
 | range1k | 1,730,742 | 1,733,947 | 1,723,776 (-0.4%) | 1,726,997 (-0.4%) |
 
+## Analytic CPU, round 30: a numeric's bytes counted from its leading zeros; q02's profile; a GroupAggregate's float sum is the planner's (2026-12-05, agent 360)
+
+HANDOFF "Analytic CPU, round 30" has what it means. Plain dist builds of `cand/a362-15`'s head `9bc57a7559`:
+**b18** = the base, **n20** = this change; **b18g** = b18 with line tables (the profile). Harness
+`~/.cache/a360/bench`; 2 GB cache, `max_parallel_workers_per_gather = 2`, `max_parallel_workers = 8`.
+
+### q02's build side (b18g, instructions:upp, LBR call graphs; % of q02)
+
+| what | % |
+|---|---|
+| the build side (`build_hashed`) | 62.8 |
+| the nested loop (`NestLoopNode::next`) | 41.5 |
+| its batched lookups (`Lookup::batch`) | 34.5 |
+| the multi-get | 18.8 |
+| decoding the rows found (`Lookup::add`) | 10.5 |
+| the index's entries (`EntryWalk::range`) | 3.8 |
+| inserting into the hash table (`build_insert`) | 8.8 |
+| writing to a batch file (`Files::save`) | 6.4 |
+| of it `i128_signed_le` | 1.3 |
+| work_mem's tuple lengths (`OrderLen::of`) | 4.7 |
+| the keys (`eval_all`) and hashing | 4.6 |
+
+### TPC-H SF1, the 22 (lane C, b18 / n20 / n20 / b18; hashes equal in every pass)
+
+| | b18 -> n20, G user instructions | passes |
+|---|---|---|
+| q01 | 6.0593 -> 6.0593 (-0.00%) | 2 / 2 |
+| q02 | 1.5664 -> 1.5405 (-1.65%) | 2 / 2 |
+| q03 | 3.2439 -> 3.2432 (-0.02%) | 2 / 2 |
+| q04 | 0.9258 -> 0.9258 (-0.00%) | 2 / 2 |
+| q05 | 1.7931 -> 1.7933 (+0.01%) | 2 / 2 |
+| q06 | 2.7181 -> 2.7181 (+0.00%) | 2 / 2 |
+| q07 | 2.2183 -> 2.2190 (+0.03%) | 2 / 2 |
+| q08 | 1.0128 -> 1.0131 (+0.03%) | 2 / 2 |
+| q09 | 6.9000 -> 6.9001 (+0.00%) | 2 / 2 |
+| q10 | 4.2496 -> 4.2537 (+0.10%) | 2 / 2 |
+| q11 | 0.5679 -> 0.5667 (-0.22%) | 2 / 2 |
+| q12 | 5.7059 -> 5.7071 (+0.02%) | 2 / 2 |
+| q13 | 3.5544 -> 3.5535 (-0.03%) | 2 / 2 |
+| q14 | 0.9682 -> 0.9674 (-0.08%) | 2 / 2 |
+| q15 | 1.0661 -> 1.0660 (-0.00%) | 2 / 2 |
+| q16 | 1.9589 -> 1.9596 (+0.03%) | 2 / 2 |
+| q17 | 1.3205 -> 1.3204 (-0.01%) | 2 / 2 |
+| q18 | 14.1238 -> 14.1205 (-0.02%) | 2 / 2 |
+| q19 | 0.3624 -> 0.3623 (-0.03%) | 2 / 2 |
+| q20 | 0.5426 -> 0.5430 (+0.06%) | 2 / 2 |
+| q21 | 4.6966 -> 4.6963 (-0.01%) | 2 / 2 |
+| q22 | 0.4456 -> 0.4456 (-0.01%) | 2 / 2 |
+| sum | 66.000 -> 65.974 (-0.04%) | |
+
+### Alternated (5 runs a window, both orders)
+
+| | b18 -> n20, G user instructions | passes |
+|---|---|---|
+| q02 | 1.5629 -> 1.5374 (-1.63%) | 2 / 2 |
+| q11 | 0.5693 -> 0.5685 (-0.15%) | 2 / 2 |
+| sum | 2.132 -> 2.106 (-1.24%) | |
+
+### Scan counts and EXPLAIN ANALYZE (`st.sh`, b18 against n20)
+
+All 22 at the default work_mem: the results, every pg_stat and pg_statio row and the EXPLAIN ANALYZE output the
+same, line for line.
+
+### Point selects (`oltp.sh` S8, lane A, user instructions a read; b18 / n20 / n20 / b18)
+
+37,636 / 40,619 / 43,347 / 43,354: the cell's usual spread (the change is not on its path).
+
+### A GroupAggregate's float sum (roll n19 against PostgreSQL 18.6, `a360_agg_narrow`'s tables; `~/.cache/a360/fo`)
+
+| case | plans | float results |
+|---|---|---|
+| GroupAggregate over a join (`enable_hashagg` off) | PostgreSQL: over a Nested Loop of index scans; roll: over a Sort of a Hash Join | differ in the last digits (59 groups) |
+| the same with `enable_nestloop`, `enable_mergejoin` off on PostgreSQL | both: Sort of a Hash Join | equal, every group's rows in the same order |
+| HashAggregate over the join | the same | equal (sum, avg, stddev) |
+| parallel grouped aggregate | PostgreSQL: Finalize GroupAggregate, Gather Merge; roll: Sort, Finalize HashAggregate, Gather | equal |
+| parallel plain aggregate | the same | equal |
+
 ## Analytic CPU, round 29: an Aggregate reads a projection of the outputs it reads alone; the compiled typed walk shelved (2026-12-05, agent 360)
 
 HANDOFF "Analytic CPU, round 29" has what it means. Plain dist builds of origin's `7f919cb097`: **b17** = the base,
