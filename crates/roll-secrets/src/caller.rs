@@ -384,7 +384,7 @@ impl Secrets {
     }
 
     /// Who may replace a registration's credential (a SaaS rotator's, a public certificate's DNS
-    /// token, a rotator's endpoint, an outside database's admin URL): as [`Secrets::maker_of`], since the new credential makes them
+    /// token, a rotator's endpoint, an outside database's admin URL, an AWS role's ARN or trust): as [`Secrets::maker_of`], since the new credential makes them
     /// its maker. Asked before the credential is checked with its vendor; a workload identity's
     /// login is refused (400).
     pub(crate) fn replacer(&self, caller: &Caller) -> Result<Replacer> {
@@ -502,7 +502,18 @@ pub(crate) fn replace_registration_credential(c: &code_sql::Conn<'_>, what: Regi
         Registration::RotatorUrl => ("rotators", "url"),
         Registration::OutsideUrl => ("outside_dbs", "url"),
     };
+    c.execute(&format!("UPDATE {table} SET {column} = ? WHERE id = ?"), code_sql::params![sealed, id])?;
+    remake(c, table, id, by)
+}
+
+/// An AWS role given a new ARN or trust: what roll assumes is what it trusts, so it's the role
+/// registered again by `by`, as [`replace_registration_credential`] (a name change keeps the maker).
+pub(crate) fn remake_aws_role(c: &code_sql::Conn<'_>, id: &str, by: &Replacer) -> Result<String> {
+    remake(c, "aws_roles", id, by)
+}
+
+fn remake(c: &code_sql::Conn<'_>, table: &str, id: &str, by: &Replacer) -> Result<String> {
     let old: String = c.query_row(&format!("SELECT created_by FROM {table} WHERE id = ?"), [id], |r| r.get(0))?;
-    c.execute(&format!("UPDATE {table} SET {column} = ?, created_by = ? WHERE id = ?"), code_sql::params![sealed, by.0, id])?;
+    c.execute(&format!("UPDATE {table} SET created_by = ? WHERE id = ?"), code_sql::params![by.0, id])?;
     Ok(if old == by.0 { String::new() } else { format!("; its maker moved from {old} to {}", by.0) })
 }
