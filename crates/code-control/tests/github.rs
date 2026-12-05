@@ -1165,7 +1165,9 @@ async fn reviews_both_ways() {
     let posted = g.mock.calls.lock().iter().find(|(_, p, _)| p.ends_with("/pulls/3/reviews")).unwrap().2.clone();
     assert_eq!(posted["event"], "APPROVE");
     assert_eq!(posted["commit_id"], feature_sha.as_str());
-    assert!(posted["body"].as_str().unwrap().starts_with("Ship it"), "{posted}");
+    // roll's mark first, then the review's words (mentions broken, as every body roll posts).
+    let body = posted["body"].as_str().unwrap();
+    assert!(code_forge::body::said_by_roll(body) && body.contains("Ship it"), "{posted}");
     assert_eq!(posted["comments"][0]["path"], "feature.txt");
     assert_eq!(posted["comments"][0]["side"], "RIGHT");
     until("review keyed", || async { reviews(&a).await.as_array().unwrap().iter().any(|r| r["id"] == mine["id"] && r["url"].is_string()) }).await;
@@ -1190,10 +1192,10 @@ async fn reviews_both_ways() {
 
     // A thread opened in roll on its own becomes a PR comment; a reply in roll, a reply there.
     let t = a.ok("POST", &format!("/v1/code/changes/{id}/threads"), Some(json!({ "path": "feature.txt", "line": 1, "body": "one more thing" }))).await;
-    until("thread posted", || async { g.mock.calls.lock().iter().any(|(_, p, b)| p.ends_with("/pulls/3/comments") && b["body"].as_str().unwrap_or("").starts_with("one more thing")) }).await;
+    until("thread posted", || async { g.mock.calls.lock().iter().any(|(_, p, b)| p.ends_with("/pulls/3/comments") && b["body"].as_str().unwrap_or("").contains("one more thing")) }).await;
     a.ok("POST", &format!("/v1/code/threads/{}/comments", t["id"].as_str().unwrap()), Some(json!({ "body": "and another" }))).await;
-    until("reply posted", || async { g.mock.calls.lock().iter().any(|(_, p, b)| p.contains("/replies") && b["body"].as_str().unwrap_or("").starts_with("and another")) }).await;
-    let posted_once = g.mock.calls.lock().iter().filter(|(_, p, b)| p.ends_with("/pulls/3/comments") && b["body"].as_str().unwrap_or("").starts_with("one more thing")).count();
+    until("reply posted", || async { g.mock.calls.lock().iter().any(|(_, p, b)| p.contains("/replies") && b["body"].as_str().unwrap_or("").contains("and another")) }).await;
+    let posted_once = g.mock.calls.lock().iter().filter(|(_, p, b)| p.ends_with("/pulls/3/comments") && b["body"].as_str().unwrap_or("").contains("one more thing")).count();
     assert_eq!(posted_once, 1, "each comment is posted once");
 
     // Resolving a thread in roll resolves it on GitHub (GraphQL; the node id looked up by the
@@ -1202,14 +1204,14 @@ async fn reviews_both_ways() {
     let tid = t["id"].as_str().unwrap().to_string();
     a.ok("POST", &format!("/v1/code/threads/{tid}/resolve"), Some(json!({}))).await;
     until("thread resolved on GitHub", || async { !gql("resolve").is_empty() }).await;
-    let root = g.mock.calls.lock().iter().find(|(_, p, b)| p.ends_with("/pulls/3/comments") && b["body"].as_str().unwrap_or("").starts_with("one more thing")).map(|_| ()).is_some();
+    let root = g.mock.calls.lock().iter().find(|(_, p, b)| p.ends_with("/pulls/3/comments") && b["body"].as_str().unwrap_or("").contains("one more thing")).map(|_| ()).is_some();
     assert!(root);
     let resolved_node = gql("resolve")[0].as_str().unwrap().to_string();
     assert!(resolved_node.starts_with("PRRT_8"), "the thread roll started: {resolved_node}");
     assert_eq!(gql("reviewThreads")[0]["number"], 3);
     // Another thread event for it (a reply in roll): nothing sent again.
     a.ok("POST", &format!("/v1/code/threads/{tid}/comments"), Some(json!({ "body": "done" }))).await;
-    until("reply posted", || async { g.mock.calls.lock().iter().any(|(_, p, b)| p.contains("/replies") && b["body"].as_str().unwrap_or("").starts_with("done")) }).await;
+    until("reply posted", || async { g.mock.calls.lock().iter().any(|(_, p, b)| p.contains("/replies") && b["body"].as_str().unwrap_or("").contains("done")) }).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(gql("resolve").len(), 1, "resolved once");
     a.ok("POST", &format!("/v1/code/threads/{tid}/unresolve"), Some(json!({}))).await;
@@ -1351,7 +1353,7 @@ async fn roll_commands_from_github_comments() {
 
     // A writer pauses roll's reviews from the conversation: done, and answered there.
     assert_eq!(hook(&a, "issue_comment", "ic-1", &convo("created", 900, "octo", "@roll pause", &issue), SECRET).await, StatusCode::OK);
-    until("the pause answer", || async { pr_comments(&g.mock).iter().any(|b| b.starts_with("Paused")) }).await;
+    until("the pause answer", || async { pr_comments(&g.mock).iter().any(|b| b.contains("Paused")) }).await;
     // Readers, strangers, edits, roll's own comments and plain issues: nothing happens.
     let before = pr_comments(&g.mock).len();
     hook(&a, "issue_comment", "ic-2", &convo("created", 901, "viewer", "@roll resume", &issue), SECRET).await;
@@ -1370,7 +1372,7 @@ async fn roll_commands_from_github_comments() {
     let backend = Arc::new(Accepted::default());
     a.code.set_preview_backend(backend.clone());
     hook(&a, "issue_comment", "ic-p1", &convo("created", 920, "octo", "@roll preview keep 48", &issue), SECRET).await;
-    until("the preview answer", || async { pr_comments(&g.mock).iter().any(|b| b.starts_with("Done: Keep(48).") && code_forge::body::said_by_roll(b)) }).await;
+    until("the preview answer", || async { pr_comments(&g.mock).iter().any(|b| b.contains("Done: Keep(48).") && code_forge::body::said_by_roll(b)) }).await;
     assert_eq!(backend.0.lock().clone(), vec![(id.clone(), "@octo".to_string(), "Keep(48)".to_string())]);
     hook(&a, "issue_comment", "ic-p2", &convo("created", 921, "viewer", "@roll preview reset", &issue), SECRET).await;
     hook(&a, "issue_comment", "ic-p3", &convo("created", 922, "octo", "@roll preview dance", &issue), SECRET).await;

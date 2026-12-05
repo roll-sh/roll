@@ -276,8 +276,9 @@ pub(crate) fn signed(author: &Reviewer, body: &str) -> code_forge::body::Body {
         _ => author.display(),
     };
     // Whoever wrote it, it isn't roll's: prose (a person's words relayed, a model's).
+    // Prose is a block of its own: the signature starts the next one.
     let text = if body.trim().is_empty() { code_forge::body::Body::new() } else { code_forge::body::Body::new().prose(body) };
-    text.roll("\n\n_").inline(who).roll(", in roll_")
+    text.roll("_").inline(who).roll(", in roll_")
 }
 
 /// [`signed`] as GitHub gets it.
