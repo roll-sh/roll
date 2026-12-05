@@ -528,13 +528,14 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **MCP's recordings and Settings tab (#1875), driven**: a recordings row's sensitive kinds and
-   counts, and a pinned server's Settings tab, at 390 and 1440 px with the fake upstream in
-   `~/.cache/roll-mcp-dash` (it needs a rolld from 5d03f19d1a or later).
-2. **A certificate sync's push, driven**: rolld calls Cloudflare, ACM and Key Vault at their real
+1. **A certificate sync's push, driven**: rolld calls Cloudflare, ACM and Key Vault at their real
    hosts (a mock base only in tests), so the dashboard can only reach Preview without sending a
    key out. Once secrets can point a live rolld at a fake target, drive Create, the first push's
-   error, Run and the delete dialog's "also remove it".
+   error, Run and the delete dialog's "also remove it". Asked secrets (2026-12-05) whether a live
+   rolld can point one at a fake for local development.
+2. **The next review against Linear and Vercel**: the pages other threads changed this week
+   (secrets' move op and request page #1873, apps' review-16 work, previews' notes and replays,
+   search's app preset #1683) through the sweep, a11y and phone scans in `review-1203/`.
 3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
@@ -558,6 +559,9 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   relevance tooling. The three calls the canvas makes and `formatCount` are `search-clusters.ts`,
   and `search-api` is in `SHELL_PARTS_ONLY` (#1882). Home's closure went from 879 to 864 KiB (305
   to 300 gzipped), measured on `vite build --manifest` of each.
+- MCP's #1875, driven on a rolld from main with it (the fake upstream sending a card): a recorded
+  call's row says `card ×1` without a reveal, an older record says nothing, and the Settings tab
+  holds health, limits, hook and masking. Both tabs hold at 390 px. Nothing to change.
 - A certificate sync's form: its preview said "It would push 1 name"; it says the key's
   certificate, private key and chain go. Two keys say "One key only" instead of only greying the
   buttons.
