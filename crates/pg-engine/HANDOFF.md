@@ -25530,6 +25530,130 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A grouping's scan in the order of some of its keys, a right anti hash join's removed rows, a merge join with a join filter (agent 361)
+
+The first three of the "Left" list of "EXPLAIN ANALYZE's lines counted as PostgreSQL 18.6 counts them, second
+part", in the coordinator's order: the `GROUP BY d, a` plan difference, the right anti hash join's count, a
+merge join with a join filter's inner figures. The other three (the unread WindowAgg, the Sort disk figures,
+the varchar(n) cast cost) are under "Left" with what was found. cand/a361-9, on cand/a361-8.
+
+**A grouping over a scan in the order of some of its keys** (a plan difference). `SELECT d, a, count(*) FROM
+t GROUP BY d, a` over a table with an index on `a`, at work_mem 64 kB or with enable_hashagg off, is in
+PostgreSQL 18.6
+
+```
+GroupAggregate  (cost=0.87..1655.23 rows=5000 width=16)
+  Group Key: a, d
+  ->  Incremental Sort  (cost=0.87..1455.23 rows=20000 width=8)
+        Sort Key: a, d
+        Presorted Key: a
+        ->  Index Scan using t_a on t  (cost=0.29..833.03 rows=20000 width=8)
+```
+
+and was a spilling HashAggregate over a Seq Scan in roll (cost 1484.00..1690.25), also for `GROUP BY a, d`.
+`paths.rs` `hinted_scan` chooses the scan under a grouping or DISTINCT (add_paths_to_grouping_rel,
+create_final_distinct_paths as far as they differ): it compared the cheapest path hashed or sorted with the
+paths already in the order of all the keys. It now also takes a path in the order of some of them, the rest
+sorted within its runs:
+
+- make_ordered_path: an Incremental Sort over a path with presorted keys (`cost_incremental_sort`, its runs
+  the presorted keys' groups, `num_groups`), never a full sort of a path that isn't the cheapest; nothing
+  with enable_incremental_sort off.
+- The keys lead with the path's (get_useful_group_keys_orderings / get_useful_pathkeys_for_distinct:
+  group_keys_reorder_by_pathkeys), or, with enable_group_by_reordering (a grouping) or
+  enable_distinct_reordering (DISTINCT) off, stay as the query has them, an ORDER BY's first
+  (preprocess_groupclause): then only a path in the order of their leading keys counts.
+- Under a LIMIT the candidates are compared by the fraction read (the Incremental Sort's startup is its
+  first run's); under an ORDER BY of the keys, in its order when the path's keys then the rest give it, else
+  with the groups sorted.
+- remove_useless_groupby_columns first: the keys a unique key of the table among them determines are no
+  pathkeys of the grouping (`explain::unique_key_redundant`, which EXPLAIN used for the Group Key line
+  already). `GROUP BY d, a, id` with `id` the primary key reads the primary key's index
+  (`GroupAggregate  (cost=0.29..940.29 ...)`; was a Sort of the whole table, 2423.77..2773.77). Not with
+  grouping sets, and not where an aggregate has an ORDER BY or DISTINCT of its own: its order extends the
+  grouping's (make_pathkeys_for_groupagg) by a column that may be one of the dropped ones (the regress
+  suite's `array_agg(c1 ORDER BY c2) ... GROUP BY c1` with `c1` the primary key: quick-check's regress step
+  caught the first version of this change there).
+- With such an aggregate, a path in the group keys' order is costed sorted within them (the Incremental Sort
+  the plan then has) against the cheapest path sorted; it was costed as if it needed no sort.
+
+EXPLAIN's builder and the executor needed nothing: a grouping over an input sorted on leading keys was
+there for a join's sorted trees. 23 EXPLAINs with costs at work_mem 64 kB and the default, with the two settings
+off, with HAVING, LIMIT, ORDER BY, DISTINCT, a WHERE, an expression key and a primary key among the keys
+(`~/.cache/a361/g1.sql` to `g3.sql`): 16 differed from PostgreSQL 18.6 on origin's build, none does; five such
+queries' results are PostgreSQL's.
+
+**A right anti hash join's "Rows Removed by Join Filter"** (`exec/nodes.rs` `RightSemiNode::probe`).
+ExecHashJoin skips a hashed row that matched before for a right semi join only; a right anti join tries it
+again for every outer row of its key, and counts the filter's rejections. roll's loop skips matched rows for
+both, so the count would have been low and the line was left out. Under EXPLAIN ANALYZE the filter is now
+asked of those pairs too and counted (`Rows Removed by Join Filter: 156` in the probe, PostgreSQL's); a plain
+run asks nothing more.
+
+**A merge join with a join filter** (`exec/mergesim.rs`; "the walk is only run where the merge clauses
+alone decide a match"). The walk now asks the join's other clauses of each pair the merge clauses match, as
+EXEC_MJ_JOINTUPLES asks joinqual (`qual`): a pair they reject is passed over to the next inner row without a
+row returned, a semi join or a unique inner side is done with the outer row at the first pair they take, and
+there is no skip_mark_restore (final_cost_mergejoin sets it only when every join clause is a merge clause),
+so such a join marks and restores. The join evaluates the filter for the walk's pairs a second time under
+EXPLAIN ANALYZE (in the inner input's order, where its own probe is in its table's); a volatile filter keeps
+the old figures. Eleven joins (`~/.cache/a361/j1.sql`: inner, left, semi, anti, a self join with `<`, under a
+LIMIT, over index scans and Sorts, with the three right anti joins): 8 of the 11 EXPLAIN ANALYZE differed from
+PostgreSQL 18.6 on origin's build, none does (the inner side's `actual rows` 2,928 of 300 rows re-read after
+restores, 14 under the LIMIT; were the input's).
+
+**exec/nodes.rs** is agent 360's; the edits are small and listed in the commit message: the `emitted` branch
+of `RightSemiNode::probe`; `HashJoinNode::merge_reads` (an `l` parameter for the outer row, the `qual`
+closure, a volatile-filter test where `cond.is_some()` was, `skip_mark_restore`), its two call sites'
+arguments, `r.joined`'s closure, and one `r.rest` call where the join is done with an outer row.
+
+**Tests.** `tests/sql/a361_group_order.sql` (golden: 27 plans with costs and 5 results, recorded from
+PostgreSQL 18.6); `tests/sql/a361_explain_counted.sql` + 10 EXPLAIN ANALYZE (two right anti joins, seven merge
+joins with filters, and the q11-shaped HashAggregate with its HAVING folded in from the last round: 47 plans);
+`mergesim.rs` `a_join_filter_passes_pairs_over`.
+
+**Gates.** quick-check with `QC_CHECKED=1` on cand/a361-8 and this together, on origin's `8a3f298f87`
+(`14e08f9a09`): all ok (462 tests in 13 binaries, the same 462 on the checked build, regress 51148/51150 with 0
+newly differing, isolation 1647/1648, pg_dump 14609); a first run failed its regress step on one EXPLAIN
+(`aggregates`: the aggregate's own order above), fixed before this one. Every golden passes, the new one and the
+additions recorded from PostgreSQL 18.6. Plain dist pair on that origin, b7 = origin against n9 = this code
+(`14e08f9a09`; BENCH "A grouping's scan in the order of some of its keys: the plain dist pair"): TPC-H's 22 with
+costs shown plan the same (582 lines), 67.828 -> 67.812 G user instructions (-0.02%; the largest q08 -0.23%),
+hashes equal in every pass; point select level (the cells ran under 1.6 to 3.4 foreign cores and follow their
+throughput; the samples outside the idle read over 240,000 statements are level inside the arms' own spread);
+planning time as cand/a361-8's; the 104 EXPLAINs of the join search PostgreSQL's. `crash-binary` on n9: ok (7
+rounds, 174 s).
+
+**Left.**
+
+- The new plan under EXPLAIN ANALYZE: PostgreSQL's Incremental Sort line (`Full-sort Groups: 500  Sort
+  Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB`) is missing under a grouping or a Unique, and
+  under a LIMIT the Incremental Sort and the index scan show every row read (20,000) where PostgreSQL's
+  read 11 and 41: the grouping sorts its whole input itself (`agg.rs` `sorted_stream`, `nodes::sort_all`)
+  where the plan has an Incremental Sort. `nodes::IncrSortNode` is the streaming, counted sort it needs;
+  the grouping's estimate would have to say how many keys are presorted. Results are the same.
+- Two groupings over a scan still differ, as before this round (`~/.cache/a361/r2.sql`, `r3.sql`):
+  `count(DISTINCT d) ... GROUP BY a` at work_mem 64 kB is a Sort of the Seq Scan where PostgreSQL has the
+  Incremental Sort over the index on `a` (that grouping doesn't reach `hinted_scan`'s comparison), and
+  `array_agg(c2 ORDER BY c1), c2 ... GROUP BY c2 ORDER BY 2` with enable_hashagg and enable_seqscan off
+  takes the index in the ORDER BY's order with an Incremental Sort (20.08) where PostgreSQL sorts the
+  cheapest path (19.14): the scan there is chosen for the ORDER BY above the grouping.
+- The unread WindowAgg, not done. What PostgreSQL does (12 EXPLAINs, `~/.cache/a361/w1.sql`):
+  remove_unused_subquery_outputs makes an unread window function's output a NULL, and a window left without
+  functions is not active, so no WindowAgg and no Sort for it is made (`SELECT id FROM (SELECT id, count(*)
+  OVER (PARTITION BY e) c FROM t) s` is `Subquery Scan on s` over `Seq Scan on t`); a window still read
+  keeps its own node; a volatile argument keeps the function. The Subquery Scan stays (cost + 0.01 a row)
+  and the scan's width counts the NULLs (`width=16`: id, a NULL bigint, the partition column). roll keeps
+  every WindowAgg. `paths/unused.rs` drops unread aggregates of a projection over an Agg; the same over a
+  Window needs the Subquery Scan kept without the node that carries it (`WindowCall::subquery`): a
+  `Plan::Barrier` over the window's input, whose column names are the subquery's outputs, not the
+  window's row.
+- The Sort disk figures (`SELECT DISTINCT id` 235 kB for 280; a GroupAggregate's Sort of `(id, numeric)`
+  rows 624 kB for 632) and the varchar(n) cast cost (`costs.rs` treats text to varchar(n) as free;
+  PostgreSQL charges the length coercion cpu_operator_cost a row unless the target has no length or the
+  source's is known to fit): not started.
+- A merge join in batches, or run again by a nested loop, keeps the old inner figures, as before.
+
 ## Planning time of large join searches, third part: the search's memo kept while the plan is made, no clause list for a pair nothing joins, the classes' members kept, settings and the statement's tree read once (agent 361)
 
 The coordinator's next round after "Planning time of large join searches, second part": the chains (nine and
