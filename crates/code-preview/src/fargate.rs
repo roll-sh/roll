@@ -19,7 +19,8 @@
 //! whose object is deleted when the run ends.
 
 use crate::docker::Tail;
-use crate::isolation::{Isolation, Job, Kind};
+use crate::isolation::{Couldnt, Isolation, Job, Kind};
+use code_control::About;
 use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
 use aws_sdk_ecs::types::{
@@ -250,6 +251,29 @@ pub fn container_override(name: &str, command: Vec<String>) -> ContainerOverride
 fn container<'a>(t: &'a Task, name: &str) -> Option<&'a Container> {
     t.containers().iter().find(|c| c.name() == Some(name))
 }
+
+/// Why a task stopped before its check's process started, and whose that is: the run
+/// container's image refused by its registry (ECS's `CannotPullContainerError` with Docker's
+/// refusal, [`crate::docker::image_refused`]) is the table's `image`; anything else (the fetch, the
+/// guard, capacity, the network, a registry erroring) is roll's.
+pub fn never_ran(t: &Task) -> Couldnt {
+    let why = format!("the task stopped before the check ran: {}", stopped_reason(t));
+    let pull = container(t, RUN).and_then(Container::reason).and_then(|r| r.strip_prefix("CannotPullContainerError: "));
+    match pull {
+        Some(r) if crate::docker::image_refused(r) || ecs_image_refused(r) => Couldnt::spec(About::Image, why),
+        _ => Couldnt::roll(why),
+    }
+}
+
+/// ECS's own words for a registry refusing an image (beyond Docker's): ECR's and containerd's.
+/// Each phrase holds a space, which no image reference can.
+fn ecs_image_refused(reason: &str) -> bool {
+    reason.ends_with(": not found") || reason.contains(": 403 Forbidden") || reason.contains(": 401 Unauthorized") || reason.contains("pull access denied")
+}
+
+/// The largest task Fargate runs: 16 vCPU, 120 GiB.
+const MAX_CPU: u32 = 16384;
+const MAX_MEMORY_MB: u32 = 122880;
 
 /// Why a stopped task stopped, in a line.
 fn stopped_reason(t: &Task) -> String {
@@ -607,6 +631,10 @@ impl Isolation for Fargate {
             Kind::Check => &self.cfg.check_task,
             Kind::Preview => &self.cfg.preview_task,
         };
+        if (job.cpus.max(0.0) * 1024.0).ceil() > MAX_CPU as f64 || job.memory_mb > MAX_MEMORY_MB {
+            let why = format!("it asks for {} CPUs and {} MiB; a Fargate task has at most {} and {MAX_MEMORY_MB}", job.cpus, job.memory_mb, MAX_CPU / 1024);
+            return Err(Couldnt::spec(About::Size, why).into());
+        }
         let template = self.template(family).await?;
         let task_def = self.task_def(&template, &job.image).await?;
         let env: BTreeMap<String, String> = job.env.iter().cloned().collect();
@@ -638,7 +666,7 @@ impl Isolation for Fargate {
             }
             // It never ran: the fetch's log says why, or the task's reason.
             self.log_into(&p.template, FETCH, &arn, &tail).await;
-            bail!("the task stopped before the check ran: {}", stopped_reason(&t));
+            return Err(never_ran(&t).into());
         }
     }
 
