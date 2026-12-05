@@ -4,7 +4,7 @@
  */
 
 import { withSession } from "./code-token";
-import type { NoteRecording } from "./preview-recording";
+import { type NoteRecording, PICTURE_TYPES } from "./preview-recording";
 import { followScreen, type ScreenHandlers } from "./sse";
 import { apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
 
@@ -853,6 +853,20 @@ export async function noteRecording(id: string, note: string): Promise<NoteRecor
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`.trim());
   return (await res.json()) as NoteRecording;
+}
+
+/** The `n`th picture a note's session replay shows (`GET …/notes/{note}/recording/pictures/{n}`)
+ * as a `data:` URL for its player, or `null` when roll serves none (not an image, too big, gone):
+ * a private preview's host answers the player's frame nothing, so roll reads its pictures. */
+export async function notePicture(id: string, note: string, n: number): Promise<string | null> {
+  const res = await fetch(`${ROLL_API}${one(id)}/notes/${encodeURIComponent(note)}/recording/pictures/${n}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  onApiStatus(res.status);
+  const type = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  if (!res.ok || !PICTURE_TYPES.includes(type)) return null;
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return `data:${type};base64,${btoa(bin)}`;
 }
 
 /** A note waiting on roll for its window (`GET …/drafts/{draft}`), as its reviewer's page sent
