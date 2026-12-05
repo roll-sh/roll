@@ -28,7 +28,7 @@
 
 use crate::model::{DeployStatus, LinkKind};
 use crate::store::Revocation;
-use crate::{Apps, Audit, Code, Error, Result};
+use crate::{Apps, Audit, Error, Result};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -262,7 +262,7 @@ impl Apps {
                 Credential::Held(rotated) => self.roll_back_held(service, kind, r#ref, rotated, &settled, until, why).await?,
             }) };
             // Its entry kept with the roll back's first write, saying whether it went back.
-            let (back, message) = self.audit_deferred(entry, roll_back, |r: &Result<(bool, String)>| Some(vec![("rolled_back", json!(r.as_ref().ok().map(|(b, _)| *b)))])).await?;
+            let (_, message) = self.audit_deferred(entry, roll_back, |r: &Result<(bool, String)>| Some(vec![("rolled_back", json!(r.as_ref().ok().map(|(b, _)| *b)))])).await?;
             self.settings_changed();
             self.changed(service);
             return Err(Error::Conflict(message));

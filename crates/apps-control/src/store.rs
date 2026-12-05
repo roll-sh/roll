@@ -2099,7 +2099,7 @@ impl Store {
     fn write<T, E: From<code_sql::Error>>(&self, mut f: impl FnMut(&code_sql::Conn<'_>) -> std::result::Result<T, E>) -> std::result::Result<T, E> {
         let Some(p) = self.audit.as_ref().filter(|p| !p.written()) else { return self.db.write(f) };
         let now = self.db.now_ms()?;
-        let t = self.db.write(|c| {
+        let t = self.db.write(|c| -> std::result::Result<T, E> {
             let t = f(c)?;
             p.insert(c, now)?;
             Ok(t)
@@ -7315,10 +7315,6 @@ impl Store {
 
     // ── log drains ──
 
-    pub fn add_drain(&self, id: &str, project: &str, host: &str, url: &str, secret: &str, format: &str, d: &DrainSettings) -> Result<LogDrain> {
-        self.add_drain_linked(id, project, host, url, secret, format, d, None, None)
-    }
-
     /// A drain, and (a bucket drain's) the minted key to revoke when it goes, in one write.
     /// `metrics`: a search drain's metrics data stream, its minutes going there from now.
     #[allow(clippy::too_many_arguments)]
@@ -7326,7 +7322,7 @@ impl Store {
         let (logs, metrics) = (streams.map(|(l, _)| l), streams.and_then(|(_, m)| m));
         let now = self.now()?;
         let (u, s) = (self.sealer.seal(&format!("drain:{id}:url"), url), self.sealer.seal(&format!("drain:{id}:secret"), secret));
-        let h = self.seal_drain_headers(&id, &d.headers);
+        let h = self.seal_drain_headers(id, &d.headers);
         let names = to_json(&d.headers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>());
         self.write(|c| {
             c.execute(

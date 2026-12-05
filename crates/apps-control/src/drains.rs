@@ -220,7 +220,7 @@ impl Apps {
         let id = crate::model::new_id("lgd");
         let entry = Audit::project("drain.added", project, actor, drain_audited(&id, &host, &format, &settings.sources));
         let (p, s2) = (project.to_string(), secret.clone());
-        let d = self.audited([entry], move |s| s.add_drain(&id, &p, &host, &url, &s2, &format, &settings)).await?;
+        let d = self.audited([entry], move |s| s.add_drain_linked(&id, &p, &host, &url, &s2, &format, &settings, None, None)).await?;
         self.drains_changed(project).await;
         let mut v = serde_json::to_value(&d).expect("JSON");
         v["secret"] = json!(secret);
@@ -337,7 +337,7 @@ impl Apps {
         }
         let p = project.to_string();
         let current = self.db(move |s| s.drain_secrets(&p)).await?.into_iter().find(|d| d.drain.id == id).ok_or_else(|| Error::NotFound(format!("no log drain {id}")))?;
-        let settings = self.drain_settings(project, &o, Some(&current)).await?;
+        let settings = self.drain_settings(project, o, Some(&current)).await?;
         let metrics = match o.get("metrics") {
             None => None,
             Some(Value::Bool(b)) if current.drain.format == "search" => Some(*b),
@@ -372,7 +372,7 @@ impl Apps {
         }
         let d = &current.drain;
         let mut data = drain_audited(&d.id, &d.host, &d.format, &settings.sources);
-        data["changes"] = json!(crate::audit::changes(&body, &before, &after, plain_drain_key));
+        data["changes"] = json!(crate::audit::changes(body, &before, &after, plain_drain_key));
         let entry = Pending::new(vec![Audit::project("drain.changed", project, actor, data)]);
         self.audit_scope(Arc::new(entry), self.drain_change(project, id, current, settings, metrics, o.contains_key("headers"))).await
     }
