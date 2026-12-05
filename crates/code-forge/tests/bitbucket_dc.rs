@@ -98,7 +98,14 @@ async fn handle(State(m): State<Mock>, method: Method, uri: Uri, headers: Header
     });
     let reply = {
         let mut routes = m.routes.lock().unwrap();
-        routes.get_mut(&(method.to_string(), uri.path().to_owned())).map(|r| if r.len() > 1 { r.remove(0) } else { r[0].clone() })
+        // A route for `path?name=value` answers a request carrying that pair, before `path`'s.
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()).into_owned().collect();
+        let key = pairs
+            .iter()
+            .map(|(k, v)| (method.to_string(), format!("{}?{k}={v}", uri.path())))
+            .find(|k| routes.contains_key(k))
+            .unwrap_or((method.to_string(), uri.path().to_owned()));
+        routes.get_mut(&key).map(|r| if r.len() > 1 { r.remove(0) } else { r[0].clone() })
     };
     match reply {
         Some(r) => {
@@ -190,6 +197,15 @@ async fn a_repository_is_read_by_path_or_id_and_listed() {
     m.on("GET", &format!("{REST}/repos"), 200, page(vec![repository(&m, "PROJ", "other", 7), repository(&m, "PROJ", "widgets", 84)], true, None));
     assert_eq!(c.repository(&RepoPath("84".into())).await.unwrap().path.as_str(), "PROJ/widgets");
     assert!(matches!(c.repository(&RepoPath("85".into())).await, Err(ForgeError::NotFound)), "read to its end and not there: gone");
+    // An archived repository is left out of the list unless it's asked for: archived, not gone.
+    let mut old = repository(&m, "PROJ", "old", 86);
+    old["archived"] = json!(true);
+    m.on("GET", &format!("{REST}/repos?archived=ALL"), 200, page(vec![repository(&m, "PROJ", "widgets", 84), old.clone()], true, None));
+    m.on("GET", &format!("{REST}/projects/PROJ/repos/old"), 200, old);
+    m.on("GET", &format!("{REST}/projects/PROJ/repos/old/default-branch"), 200, json!({ "id": "refs/heads/main" }));
+    let r = c.repository(&RepoPath("86".into())).await.unwrap();
+    assert_eq!((r.path.as_str(), r.archived), ("PROJ/old", true));
+    m.routes.lock().unwrap().remove(&("GET".to_string(), format!("{REST}/repos?archived=ALL")));
     // Across pages it can't say, which isn't "gone": a repository can move between pages read.
     m.reply("GET", &format!("{REST}/repos"), vec![
         Reply { status: 200, headers: vec![], body: serde_json::to_vec(&page(vec![repository(&m, "PROJ", "other", 7)], false, Some(1))).unwrap() },
@@ -283,7 +299,7 @@ async fn protection_and_push_rights() {
     m.on("GET", restrictions, 200, json!({ "values": [rule("no-deletes", "ANY_REF", "")], "isLastPage": false }));
     assert_eq!(c.branch_protected(&repo(), "topic").await.unwrap(), None);
     // Without repository admin the server won't say (401 naming a missing permission).
-    m.on("GET", restrictions, 401, json!({ "errors": [{ "message": "You are not permitted to access this resource", "exceptionName": "com.atlassian.bitbucket.AuthorisationException" }] }));
+    m.reply("GET", restrictions, vec![Reply { status: 401, headers: vec![("x-auserid", "42".into())], body: br#"{"errors":[{"message":"You are not permitted to access this resource","exceptionName":"com.atlassian.bitbucket.AuthorisationException"}]}"#.to_vec() }]);
     assert_eq!(c.branch_protected(&repo(), "main").await.unwrap(), None);
     m.take();
 
@@ -336,6 +352,28 @@ async fn pull_requests_since_a_time_and_forks_fetched_from_the_target() {
     assert_eq!((merged.state, merged.fork.as_deref()), (ChangeState::Merged, None));
     // A fork's head is on the target repository: fetched from there, never from the fork.
     assert_eq!(HostKind::BitbucketDc.change_head_ref(3).as_deref(), Some("refs/pull-requests/3/from"));
+
+    // An order the server doesn't keep by update (it may be by creation): nothing older than the
+    // look is taken, but the walk reads on, and stays wary on the next page.
+    m.on("GET", &list, 200, page(vec![
+        pull_request(&m, 3, "OPEN", ("PROJ", "widgets", 84), at + 5),
+        pull_request(&m, 2, "DECLINED", ("PROJ", "widgets", 84), at - 1),
+        pull_request(&m, 1, "MERGED", ("PROJ", "widgets", 84), at + 9),
+    ], false, Some(3)));
+    let p = c.changes(&repo(), Some(since), PageRequest::default()).await.unwrap();
+    assert_eq!((p.items.iter().map(|d| d.number).collect::<Vec<_>>(), p.next.as_deref()), (vec![3, 1], Some("3@unordered")));
+    m.on("GET", &list, 200, page(vec![pull_request(&m, 9, "OPEN", ("PROJ", "widgets", 84), at - 5)], false, Some(4)));
+    let p = c.changes(&repo(), Some(since), PageRequest { cursor: p.next, ..Default::default() }).await.unwrap();
+    assert_eq!((p.items.len(), p.next.as_deref()), (0, Some("4@unordered")));
+    // In order across pages: the page's last update rides in the cursor, and a next page that
+    // starts newer than it isn't in update order.
+    m.on("GET", &list, 200, page(vec![pull_request(&m, 3, "OPEN", ("PROJ", "widgets", 84), at + 5)], false, Some(1)));
+    let p = c.changes(&repo(), Some(since), PageRequest::default()).await.unwrap();
+    assert_eq!(p.next, Some(format!("1@{}", at + 5)));
+    m.on("GET", &list, 200, page(vec![pull_request(&m, 2, "OPEN", ("PROJ", "widgets", 84), at + 7), pull_request(&m, 1, "OPEN", ("PROJ", "widgets", 84), at - 1)], false, Some(3)));
+    let p = c.changes(&repo(), Some(since), PageRequest { cursor: p.next, ..Default::default() }).await.unwrap();
+    assert_eq!((p.items.len(), p.next.as_deref()), (1, Some("3@unordered")));
+    m.take();
 
     // First sight: open ones, every page.
     m.on("GET", &list, 200, page(vec![pull_request(&m, 3, "OPEN", ("PROJ", "widgets", 84), at)], false, Some(1)));
@@ -512,6 +550,7 @@ async fn answers_sort_by_what_the_caller_does_next() {
     let error = |name: &str, msg: &str| serde_json::to_vec(&json!({ "errors": [{ "context": null, "message": msg, "exceptionName": name }] })).unwrap();
     let cases = [
         (401, vec![], error("com.atlassian.bitbucket.auth.IncorrectPasswordAuthenticationException", "Authentication failed.")),
+        (401, vec![("x-auserid", "42".to_string())], error("com.atlassian.bitbucket.AuthorisationException", "You are not permitted to access this resource")),
         (401, vec![], error("com.atlassian.bitbucket.AuthorisationException", "You are not permitted to access this resource")),
         (404, vec![], b"<html>Not found</html>".to_vec()),
         (429, vec![("retry-after", "30".to_string())], error("", "Rate limit")),
@@ -523,11 +562,13 @@ async fn answers_sort_by_what_the_caller_does_next() {
         let e = c.repository(&repo()).await.unwrap_err();
         match i {
             0 => assert!(matches!(e, ForgeError::Unauthorized), "{e:?}"),
-            // A missing permission isn't a lost token.
+            // A missing permission (the server says who asked) isn't a lost token.
             1 => assert!(matches!(e, ForgeError::Refused { status: 403, .. }), "{e:?}"),
-            2 => assert!(matches!(e, ForgeError::NotFound)),
-            3 => assert!(matches!(e, ForgeError::RateLimited { retry_after: Some(d) } if d.as_secs() == 30)),
-            4 => assert!(matches!(&e, ForgeError::Refused { status: 400, message } if message.starts_with("bad "))),
+            // Without saying who asked, it may be a revoked token: renewed, never "missing permission" forever.
+            2 => assert!(matches!(e, ForgeError::Unauthorized), "{e:?}"),
+            3 => assert!(matches!(e, ForgeError::NotFound)),
+            4 => assert!(matches!(e, ForgeError::RateLimited { retry_after: Some(d) } if d.as_secs() == 30)),
+            5 => assert!(matches!(&e, ForgeError::Refused { status: 400, message } if message.starts_with("bad "))),
             _ => assert!(matches!(e, ForgeError::Transient(_))),
         }
         assert!(!format!("{e} {e:?}").contains(TOKEN));

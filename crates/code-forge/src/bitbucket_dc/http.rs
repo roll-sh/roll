@@ -112,14 +112,14 @@ impl Client {
 
 /// What a non-2xx answer means for the caller. Data Center answers 401 both for credentials it
 /// refuses and for a signed-in account that lacks a permission (its REST reference says "the
-/// currently authenticated user has insufficient permissions" under 401): the second names an
-/// `AuthorisationException`, and is a refusal of the request, not of the token.
+/// currently authenticated user has insufficient permissions" under 401). Only an answer that
+/// names who was asking (`X-AUSERID`) is the second: a refusal of the request, not of the token.
+/// Anything else is a token to renew, never a missing permission forever.
 fn refusal(status: StatusCode, headers: &HeaderMap, body: &[u8], token: &str) -> ForgeError {
     let errors = errors(body);
+    let signed_in = headers.get("x-auserid").and_then(|v| v.to_str().ok()).is_some_and(|v| !v.trim().is_empty());
     match status {
-        StatusCode::UNAUTHORIZED if errors.iter().any(|(name, _)| name.contains("AuthorisationException") || name.contains("AuthorizationException")) => {
-            ForgeError::Refused { status: 403, message: message(&errors, token) }
-        }
+        StatusCode::UNAUTHORIZED if signed_in => ForgeError::Refused { status: 403, message: message(&errors, token) },
         StatusCode::UNAUTHORIZED => ForgeError::Unauthorized,
         StatusCode::NOT_FOUND => ForgeError::NotFound,
         StatusCode::TOO_MANY_REQUESTS => ForgeError::RateLimited { retry_after: retry_after(headers) },
@@ -177,7 +177,11 @@ mod tests {
     #[test]
     fn a_missing_permission_is_a_refusal_not_a_lost_token() {
         let denied = br#"{"errors":[{"context":null,"message":"You are not permitted to access this resource","exceptionName":"com.atlassian.bitbucket.AuthorisationException"}]}"#;
-        assert!(matches!(refusal(StatusCode::UNAUTHORIZED, &HeaderMap::new(), denied, "t"), ForgeError::Refused { status: 403, .. }));
+        let mut known = HeaderMap::new();
+        known.insert("x-auserid", "42".parse().unwrap());
+        assert!(matches!(refusal(StatusCode::UNAUTHORIZED, &known, denied, "t"), ForgeError::Refused { status: 403, .. }));
+        // A revoked token's 401 names no one, whatever exception it names: renew the token.
+        assert!(matches!(refusal(StatusCode::UNAUTHORIZED, &HeaderMap::new(), denied, "t"), ForgeError::Unauthorized));
         let bad = br#"{"errors":[{"context":null,"message":"Authentication failed. Please check your credentials and try again.","exceptionName":"com.atlassian.bitbucket.auth.IncorrectPasswordAuthenticationException"}]}"#;
         assert!(matches!(refusal(StatusCode::UNAUTHORIZED, &HeaderMap::new(), bad, "t"), ForgeError::Unauthorized));
         assert!(matches!(refusal(StatusCode::UNAUTHORIZED, &HeaderMap::new(), b"<html>", "t"), ForgeError::Unauthorized));

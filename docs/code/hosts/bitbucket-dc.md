@@ -64,6 +64,10 @@ where a real server could disagree with the documents are listed at the end.
   page not yet read to one already read). A token that reads more (a person's, on a big server)
   finds a moved repository but never proves one gone, and roll follows renames from the webhook
   then. A project's or a repository's token reads few, which is one more reason to prefer it.
+  The search asks for archived repositories too (`archived=ALL`; the list holds only active ones
+  unless asked, since 8.0, and a server older than 8.0 has no archiving and ignores the
+  parameter): an archived repository is `archived`, never gone. The picker keeps the default and
+  lists active repositories only, since roll can't push to an archived one.
 - **roll's verdict with a project's or a repository's token.** The status call names the account
   by its slug, and a project's or repository's token acts as an account that has none. Its reviews
   still post comments, and their verdict is said in the text. Use a personal token on an account
@@ -102,7 +106,10 @@ roll asks the server for the users who hold `REPO_WRITE` on the repository, filt
 commenter's username (`/rest/api/latest/users?filter=…&permission.1=REPO_WRITE&permission.1.projectKey=…&permission.1.repositorySlug=…`),
 and counts them as inside only on an exact, active match. The server evaluates the permission
 however the user holds it: their own grant on the repository, a group's, the project's, or a
-global one. Anything else, or an error, counts as outside. Lists page by offset and can change
+global one. Anything else, or an error, counts as outside. The search finds the account by its
+login (it can't by id), so the answer is kept for a minute under that login and the account's id
+together: it is never reused for the account under a new login, nor for a login that changed
+hands. Lists page by offset and can change
 between pages, so a "no" that decides something (this, a protected branch, finding roll's own
 hook or account) is believed only from one page the server says is the last; past that the
 answer is unknown.
@@ -169,10 +176,13 @@ Everything here follows Atlassian's documents; a person with a licence should ch
    tools rely on them, but the REST reference doesn't document them.
 2. The user list's `permission.1=REPO_WRITE` filter counting group, project and global grants (the
    reference describes the filter, not how it's evaluated).
-3. 401 answers for a missing permission naming `com.atlassian.bitbucket.AuthorisationException`
-   (roll tells them from a refused token by that name).
-4. Pull request lists in `order=NEWEST` being by last update (roll's reads since a time stop at the
-   first older one).
+3. A 401 for a missing permission carrying `X-AUSERID` (the server knew who asked), and a refused
+   token's not: roll treats a 401 as a missing permission only with that header, and as a token
+   to renew otherwise.
+4. Pull request lists in `order=NEWEST` being by last update. roll's reads since a time stop at the
+   first older pull request only while the rows come in update order (a page, and the last row of
+   the page before); if they don't, it reads on to its bound, so a creation order costs reads, not
+   missed pull requests.
 5. The pull request diff's answer: the reference gives one file's diff; servers have wrapped it as
    `{fromHash, toHash, diffs}`. roll reads both.
 6. `threadResolved` on a comment (resolving a thread) being writable through the comment's `PUT`.
@@ -183,3 +193,8 @@ Everything here follows Atlassian's documents; a person with a licence should ch
 9. A project's or a repository's token reading `/rest/api/latest/users` and `application-properties`.
 10. The personal token page's address the dashboard links to
     (`<server>/plugins/servlet/access-tokens/manage`).
+11. Whether finishing a review (`PUT …/pull-requests/{id}/review`) moves a reviewer's
+    `lastReviewedCommit` to the pull request's head: then an approval given at an older head would
+    read as given at the new one.
+12. Whether a pull request record's `reviewers` and `participants` arrays always come whole: a cut
+    array would miss someone's "needs work".

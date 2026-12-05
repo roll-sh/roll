@@ -103,7 +103,9 @@ impl Client {
         match Client::at(repo)? {
             At::Path(key, slug) => Ok((key.to_owned(), slug.to_owned())),
             At::Id(id) => {
-                let (all, read) = self.scan::<Repository>(self.rest("api", &["repos"], &[]), ID_PAGES).await?;
+                // Archived ones too: the list holds only active ones unless asked (8.0 on), and an
+                // archived repository is archived, not gone.
+                let (all, read) = self.scan::<Repository>(self.rest("api", &["repos"], &[("archived", "ALL".into())]), ID_PAGES).await?;
                 match all.into_iter().find(|r| r.id == Some(id)) {
                     Some(r) => Ok((r.project.key, r.slug)),
                     // Gone only by one page the server said was the last: across pages, a repository
@@ -136,7 +138,7 @@ impl Client {
     /// Whether the token can push to `r`: it's among the project's repositories it writes to.
     /// `None` where the server won't say.
     async fn own_permission(&self, r: &Repository) -> Result<Option<bool>> {
-        let mut query = vec![("projectkey", r.project.key.clone()), ("permission", "REPO_WRITE".to_string())];
+        let mut query = vec![("projectkey", r.project.key.clone()), ("permission", "REPO_WRITE".to_string()), ("archived", "ALL".to_string())];
         if !r.name.is_empty() {
             query.push(("name", r.name.clone()));
         }
@@ -393,11 +395,22 @@ impl Forge for Client {
         }
     }
 
-    /// Open pull requests when there's no `since`; with one, every state, most recently updated
-    /// first, until one older than `since` (the cursor is where the next page starts).
+    /// Open pull requests when there's no `since`; with one, every state, newest first, those
+    /// updated since `since`. The reference doesn't say whether `NEWEST` means last updated or
+    /// created, so the walk stops at a row older than `since` only while every row so far (this
+    /// page's, and the last of the page before, which the cursor carries) came in update order;
+    /// otherwise it reads on to the caller's bound. The cursor is `<start>`, or with `since`
+    /// `<start>@<the last row's updatedDate>` or `<start>@unordered`.
     async fn changes(&self, repo: &RepoPath, since: Option<&str>, page: PageRequest) -> Result<Page<ChangeDraft>> {
         let at = self.locate(repo).await?;
-        let start = cursor(page.cursor.as_deref())?;
+        let bad = || ForgeError::Invalid("not a Bitbucket Data Center page cursor".into());
+        // Where the page starts, the last row's updatedDate, and whether every row so far came in
+        // update order, newest first.
+        let (start, mut last, mut ordered) = match page.cursor.as_deref().map(|c| c.split_once('@')) {
+            Some(Some((start, "unordered"))) => (cursor(Some(start))?, None, false),
+            Some(Some((start, at))) => (cursor(Some(start))?, Some(at.parse::<i64>().map_err(|_| bad())?), true),
+            _ => (cursor(page.cursor.as_deref())?, None, true),
+        };
         let since = since
             .map(|s| chrono::DateTime::parse_from_rfc3339(s).map(|t| t.timestamp_millis()).map_err(|_| ForgeError::Invalid(format!("not an RFC 3339 time: {s}"))))
             .transpose()?;
@@ -405,18 +418,26 @@ impl Forge for Client {
         let url = self.repo_url("api", &at, &["pull-requests"], &[("state", state.into()), ("order", "NEWEST".into())]);
         let (rows, after) = self.page::<PullRequest>(url, start, page.limit).await?;
         let mut next = after.next();
-        let mut items = Vec::with_capacity(rows.len());
-        for pr in &rows {
-            match (since, pr.updated_date) {
-                // Older than the look: so is everything after it.
-                (Some(s), Some(u)) if u < s => {
-                    next = None;
-                    break;
-                }
-                _ => items.push(pr.draft()),
+        // The whole page first: is it, with the row before it, in update order?
+        for u in rows.iter().filter_map(|pr| pr.updated_date) {
+            if last.is_some_and(|before| u > before) {
+                ordered = false;
             }
+            last = Some(u);
         }
-        Ok(Page { items, next: next.map(|n| n.to_string()) })
+        let older = |pr: &PullRequest| matches!((since, pr.updated_date), (Some(s), Some(u)) if u < s);
+        // Older than the look, and so is everything after it: only when the order held.
+        if ordered && rows.iter().any(older) {
+            next = None;
+        }
+        let items: Vec<ChangeDraft> = rows.iter().filter(|pr| !older(pr)).map(PullRequest::draft).collect();
+        let next = next.map(|n| match (since, last) {
+            // Out of order once, it stays so: no stopping early from here on.
+            (Some(_), _) if !ordered => format!("{n}@unordered"),
+            (Some(_), Some(at)) => format!("{n}@{at}"),
+            _ => n.to_string(),
+        });
+        Ok(Page { items, next })
     }
 
     async fn change(&self, repo: &RepoPath, number: u64) -> Result<ChangeDraft> {
