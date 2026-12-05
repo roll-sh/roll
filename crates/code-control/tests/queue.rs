@@ -49,6 +49,8 @@ struct QueueRunner {
     fail_runs: AtomicUsize,
     /// Every check fails on every tree (a mutable image tag that moved).
     all_bad: std::sync::atomic::AtomicBool,
+    /// Repos whose kept state the runner was told to drop.
+    dropped: parking_lot::Mutex<Vec<String>>,
 }
 
 impl QueueRunner {
@@ -138,6 +140,10 @@ impl Runner for QueueRunner {
 
     fn validate(&self, text: &str) -> Option<String> {
         text.contains("timeout = \"").then(|| "roll.toml [checks.ci]: timeout must be a number of seconds".into())
+    }
+
+    async fn drop_repo(&self, repo: &str) {
+        self.dropped.lock().push(repo.to_string());
     }
 }
 
@@ -1415,6 +1421,20 @@ async fn the_batch_size_halves_on_red_and_doubles_on_green() {
 
 /// Pausing stops new batches but lets the one under test finish; the queue's state goes
 /// testing → landing → paused, and the `queue` events say so.
+/// Someone who manages the repo resets its CI state: the runner drops what it keeps for the repo,
+/// and the audit log says who.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resetting_ci_drops_what_the_runner_keeps_for_the_repo() {
+    let runner = Arc::new(QueueRunner::default());
+    let a = queue_app("", runner.clone()).await;
+    let r = a.code.find_repo("acme", "api").unwrap();
+    let v = a.ok("POST", &format!("{P}/ci/reset"), None).await;
+    assert_eq!((v["repo"].as_str(), v["reset"].as_bool()), (Some("acme/api"), Some(true)));
+    assert_eq!(*runner.dropped.lock(), [r.id]);
+    let audit = a.ok("GET", &format!("{P}/audit"), None).await;
+    assert!(audit.as_array().unwrap().iter().any(|e| e["action"] == "ci_reset"), "{audit}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pausing_lets_the_batch_under_test_finish() {
     let (runner, gate) = QueueRunner::gated();

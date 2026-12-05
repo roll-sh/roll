@@ -51,6 +51,20 @@ pub const KEPT: usize = 20;
 /// The most recordings waiting for their notes, per preview and owner (the team, or one share
 /// link's guests): the oldest go.
 pub const WAITING: usize = 5;
+/// Sessions kept without a note (docs/previews.md, "Sessions kept without a note"): the most a
+/// preview keeps, the most of them only sampled (nothing went wrong in them), and the most sealed
+/// bytes of them a project keeps across its previews. Past any, the oldest go (sampled ones first).
+pub const SESSIONS_KEPT: usize = 50;
+pub const SAMPLED_KEPT: usize = 5;
+pub const PROJECT_SESSION_BYTES: usize = 64 << 20;
+
+/// Why a page sent a session (`?why=`), as the page says (its code shares the recorder's realm):
+/// the words roll knows, each once, in this order; none of them is a sample. Never what bounds
+/// what's kept: the caps above do.
+pub fn reasons(why: &str) -> Vec<&'static str> {
+    const KNOWN: [&str; 3] = ["error", "request", "rage"];
+    KNOWN.into_iter().filter(|k| why.split(',').any(|w| w == *k)).collect()
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -582,6 +596,38 @@ fn list(nodes: &[Node], known: &HashMap<u32, Known>, listed: &mut Listed) {
             None => listed.element(k, &n.a),
         }
     }
+}
+
+/// A cleaned recording's page and how long it runs (ms, from its first event to its moment).
+pub fn summary(json: &str) -> (String, u64) {
+    #[derive(Deserialize)]
+    struct At {
+        t: u64,
+    }
+    #[derive(Deserialize)]
+    struct Summary {
+        path: String,
+        at: u64,
+        events: Vec<At>,
+    }
+    serde_json::from_str::<Summary>(json).map(|s| (s.path, s.at.saturating_sub(s.events.first().map_or(s.at, |e| e.t)))).unwrap_or_default()
+}
+
+/// A cleaned recording ending at `at` on its clock instead (a session's moment a note was left
+/// at, "Note this moment"): that its moment, clamped to what it holds, and the events after it
+/// left out (the first, its snapshot, stays). Only ever a cleaned one: nothing is added.
+pub fn until(json: &str, at: u64) -> Option<String> {
+    let mut v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let first = v["events"].get(0)?["t"].as_u64()?;
+    let at = at.clamp(first, v["at"].as_u64()?);
+    let events = v["events"].as_array_mut()?;
+    let mut n = 0;
+    events.retain(|e| {
+        n += 1;
+        n == 1 || e["t"].as_u64().is_some_and(|t| t <= at)
+    });
+    v["at"] = at.into();
+    serde_json::to_string(&v).ok()
 }
 
 /// A cleaned recording packed for its row (gzip, then base64: what's sealed).

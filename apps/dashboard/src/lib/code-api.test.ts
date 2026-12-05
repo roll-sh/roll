@@ -138,6 +138,7 @@ describe("merge queue", () => {
     await api.queue("acme/web");
     await api.pauseQueue("acme/web");
     await api.resumeQueue("acme/web");
+    await api.resetCi("acme/web");
     await api.audit("acme/web");
     await api.enqueue("chg_1");
     await api.enqueue("chg_1", "urgent");
@@ -151,6 +152,7 @@ describe("merge queue", () => {
       ["GET", "http://api/v1/code/repos/acme/web/queue", null],
       ["POST", "http://api/v1/code/repos/acme/web/queue/pause", null],
       ["POST", "http://api/v1/code/repos/acme/web/queue/resume", null],
+      ["POST", "http://api/v1/code/repos/acme/web/ci/reset", null],
       ["GET", "http://api/v1/code/repos/acme/web/audit", null],
       ["POST", "http://api/v1/code/changes/chg_1/enqueue", "{}"],
       ["POST", "http://api/v1/code/changes/chg_1/enqueue", '{"lane":"urgent"}'],

@@ -243,8 +243,7 @@ impl Apps {
         }
         let options: crate::integrations::LinkOptions = options.and_then(|o| serde_json::from_str(&o).ok()).unwrap_or_default();
         // Every environment roll secrets rotates is checked first, so a refusal changes nothing:
-        // its keys there, the caller's write on them, and no other service's folder sharing the
-        // credential.
+        // its keys there, and the caller's write on them.
         let mut in_folders = Vec::new();
         for env in &in_secrets {
             in_folders.push((env.clone(), self.key_to_rotate(service, kind, r#ref, env, who).await?));
@@ -353,29 +352,13 @@ impl Apps {
     }
 
     /// The key of `env`'s managed link keys in the service's roll secrets folder a rotation
-    /// rotates (those sharing its credential rotate with it), checked before anything rotates:
-    /// it's there (409), the caller may rotate it (403), and no other service's folder there holds
-    /// the same link with the same options, whose credential roll secrets shares (409: rotating it
-    /// here would end theirs under their running deployments).
+    /// rotates (those sharing its credential rotate with it: the folder's own, as roll secrets
+    /// shares an issued credential only within one folder for every kind roll apps moves),
+    /// checked before anything rotates: it's there (409), and the caller may rotate it (403).
     async fn key_to_rotate(self: &Arc<Self>, service: &str, kind: LinkKind, r#ref: &str, env: &str, who: crate::integrations::Asker<'_>) -> Result<String> {
         let (sid, e, r) = (service.to_string(), env.to_string(), r#ref.to_string());
-        let (svc, rec, options, others) = self
-            .db(move |s| {
-                let rec = s.link_keys(&sid, &e)?.remove(&(kind, r.clone())).unwrap_or_default();
-                let options = s.link_options(&sid)?.remove(&(kind.as_str().to_string(), r.clone())).unwrap_or_else(|| "{}".into());
-                Ok((s.service(&sid)?, rec, options, s.others_moved(&sid, &e, kind, &r)?))
-            })
-            .await?;
+        let (svc, rec) = self.db(move |s| Ok((s.service(&sid)?, s.link_keys(&sid, &e)?.remove(&(kind, r)).unwrap_or_default()))).await?;
         let folder = crate::model::service_folder(service);
-        let same = |o: &str| serde_json::from_str::<Value>(o).ok() == serde_json::from_str::<Value>(&options).ok();
-        let sharing: Vec<&str> = others.iter().filter(|(_, o)| same(o)).map(|(s, _)| s.as_str()).collect();
-        if !sharing.is_empty() {
-            return Err(Error::Conflict(format!(
-                "{} {ref}'s keys in {env} share their credential with {}'s in roll secrets: rotating them here would end it under their running deployments; unlink it from all but one service first",
-                kind.as_str(),
-                sharing.join(", ")
-            )));
-        }
         let listed = self.deps.secrets.service_keys(&svc.project, env, service).await.map_err(|e| Error::Internal(format!("roll secrets' keys for {env} couldn't be listed: {e:#}")))?;
         let key = rec.names.iter().find(|n| listed.iter().any(|k| k.name == **n && k.managed && k.link_key_of(kind, r#ref))).cloned().ok_or_else(|| Error::Conflict(format!("{}'s {} {ref} keys aren't in its {folder} any more: move its variables again (POST …/variables/move) or unlink and link it", env, kind.as_str())))?;
         self.deps.secrets.may_rotate_key(who, &svc.project, env, service, &key).await.map_err(|e| Error::Forbidden(format!("{} {ref}'s credential in {env}'s {folder} can't be rotated as you ({e:#}): nothing was rotated", kind.as_str())))?;

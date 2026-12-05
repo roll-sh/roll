@@ -323,6 +323,9 @@ GET  /v1/code/repos/{owner}/{repo}/ci → Ci                readable by whoever 
 POST /v1/code/repos/{owner}/{repo}/ci/suggest → {suggestions: [{check, paths, why}], files: {"roll.toml": {content}} | null, model, note}
                                                           writers; a model's paths rules for checks without one, as a change's
                                                           `files`; nothing applied. 422: the reviewer is off, no roll.toml, no model, past the cap
+POST /v1/code/repos/{owner}/{repo}/ci/reset → {repo, reset: true}
+                                                         managers (not agent tokens); throws away what roll CI
+                                                         keeps for the repo (docs/code/ci.md); audited `ci_reset`
 
 Queue = {repo /* full name */, policy: "post_merge" | "queue",
          state: "idle" | "paused" | "held" /* the default branch's roll.toml can't be used (settings.error) */

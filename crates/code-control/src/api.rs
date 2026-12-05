@@ -142,6 +142,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route(&repo("/ci/suggest"), post(ci_suggest))
         .route(&repo("/queue/pause"), post(pause_queue))
         .route(&repo("/queue/resume"), post(resume_queue))
+        .route(&repo("/ci/reset"), post(reset_ci))
         .route(&repo("/audit"), get(audit))
         .route("/v1/code/changes/{id}", get(get_change).patch(update_change))
         .route("/v1/code/changes/{id}/enqueue", post(enqueue).delete(dequeue).patch(set_lane))
@@ -1005,6 +1006,16 @@ async fn resume_queue(State(code): S, caller: Caller, Path((owner, repo)): Path<
     let r = code.writable(&caller, &owner, &repo)?;
     code.check_manage(&caller, &r)?;
     Ok(Json(code.set_queue_paused(&r, &caller, false)?))
+}
+
+/// Throw away what roll CI keeps for the repo (its blessed states: build outputs and caches of
+/// landed runs). Whoever manages the repo; on a cluster it runs on the repo's owner, where they
+/// are kept.
+async fn reset_ci(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {
+    let r = code.writable(&caller, &owner, &repo)?;
+    code.check_manage(&caller, &r)?;
+    code.reset_ci(&r, &caller).await?;
+    Ok(Json(json!({ "repo": r.full_name(), "reset": true })))
 }
 
 /// Queue bypasses, pauses and approved runs: writers only.

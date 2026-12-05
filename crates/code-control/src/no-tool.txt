@@ -112,6 +112,7 @@ GET /v1/code/repos/{owner}/{repo}/leaks                                         
 POST /v1/code/repos/{owner}/{repo}/learnings                                    a person's: learnings steer roll's reviewer, whose approval can count toward landing
 DELETE /v1/code/repos/{owner}/{repo}/learnings/{id}                             a person's: learnings steer roll's reviewer, whose approval can count toward landing
 GET /v1/code/repos/{owner}/{repo}/paths/{rev}                                   the dashboard's file finder: list_tree and search_code cover it
+POST /v1/code/repos/{owner}/{repo}/ci/reset                                    a manager's: throws away what CI keeps for the repo (rare, after a bad landing)
 POST /v1/code/repos/{owner}/{repo}/queue/pause                                  an admin's: pausing the queue stops every landing
 POST /v1/code/repos/{owner}/{repo}/queue/resume                                 an admin's: the queue's pause
 GET /v1/code/repos/{owner}/{repo}/readme/{rev}                                  read_file reads it

@@ -85,6 +85,7 @@ beforeEach(() => {
   api.webhooks.mockResolvedValue([]);
   api.restorePoints.mockResolvedValue({ points: [], max: 3 });
   api.mail.mockResolvedValue({ mail: [] });
+  api.sessions.mockResolvedValue({ sessions: [], on: false, days: 3 });
   api.metrics.mockResolvedValue({ services: [] });
   api.errors.mockResolvedValue({ minutes: 60, groups: [] });
   api.errorCount.mockResolvedValue({ minutes: 60, count: 0 });

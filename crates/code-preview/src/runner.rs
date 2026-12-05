@@ -74,6 +74,12 @@ fn finished(name: &str, status: CheckStatus, summary: String, started: i64) -> C
     }
 }
 
+/// Room for a run, held until it ends: on the pool, or one of this node's slots.
+enum Room<'a> {
+    Pool(#[allow(dead_code)] pool::Reservation),
+    Slot(#[allow(dead_code)] tokio::sync::SemaphorePermit<'a>),
+}
+
 /// A check that couldn't run, its summary saying so plainly.
 fn couldnt_run(name: &str, cause: Cause, about: Option<About>, why: String, started: i64) -> Ran {
     let line = match cause {
@@ -141,6 +147,21 @@ impl Runner for CheckRunner {
             return Ok(finished(&check.name, CheckStatus::Skipped, format!("{FILE} no longer declares this check"), now()).into());
         };
         let begun = Instant::now();
+        // Room first, and on the pool the image: every refusal that needs no secret is decided
+        // before one is read, and values are read only for a run about to start (a run waiting
+        // for room holds none: a protected or unlinked environment, a rotated value, isn't missed).
+        let room = match &self.pool {
+            Some(pool) => match pool.admit(Size::new(spec.cpus, spec.memory_mb), &spec.image).await {
+                Ok(r) => Room::Pool(r),
+                Err(c) => {
+                    let mut r = couldnt_run(&check.name, c.cause, c.about, c.why, now());
+                    r.timings = Some(Timings { queued: begun.elapsed(), sync: Duration::ZERO, run: Duration::ZERO, first_output: None, cpus: spec.cpus, memory_mb: spec.memory_mb });
+                    return Ok(r);
+                }
+            },
+            None => Room::Slot(self.slots.acquire().await?),
+        };
+        let queued = begun.elapsed();
         // An environment's secrets go under roll.toml's own env, which wins.
         let mut spec = spec;
         let mut masks: Vec<String> = vec![];
@@ -182,8 +203,8 @@ impl Runner for CheckRunner {
         }
         let started = now();
         let tail = Arc::new(Mutex::new(Tail::new(SUMMARY_BYTES)));
-        let (end, how, mut timings) = match &self.pool {
-            Some(pool) => {
+        let (end, how, mut timings) = match (&self.pool, room) {
+            (Some(pool), Room::Pool(room)) => {
                 let key = Key { repo: repo.id.clone(), check: check.name.clone(), image: spec.image.clone(), secrets: spec.secrets.clone() };
                 let job = pool::Job {
                     image: spec.image.clone(),
@@ -192,17 +213,16 @@ impl Runner for CheckRunner {
                     size: Size::new(spec.cpus, spec.memory_mb),
                     timeout: spec.timeout,
                 };
-                let r = pool.run(&key, tree, &repo.default_branch, &job, spec.fresh, tail.clone()).await;
-                let t = Timings { queued: r.queued, sync: r.sync, run: r.run, first_output: None, cpus: spec.cpus, memory_mb: spec.memory_mb };
+                let r = pool.run(&key, tree, &repo.default_branch, &job, spec.fresh, room, tail.clone()).await;
+                let t = Timings { queued, sync: r.sync, run: r.run, first_output: None, cpus: spec.cpus, memory_mb: spec.memory_mb };
                 let how = r.warmth.map(how).map(|h| match r.note {
                     Some(n) => format!("{h}; {n}"),
                     None => h,
                 });
                 (r.end, how, t)
             }
-            None => {
-                let _slot = self.slots.acquire().await?;
-                let queued = begun.elapsed();
+            (_, room) => {
+                let _room = room;
                 // The work tree is leased only while it's copied in.
                 let out = run_job(&self.isolation, &spec, tree.checkout(), &env, None, true, &tail).await;
                 let end = match out.result {

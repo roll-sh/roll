@@ -13,6 +13,23 @@ describe("roll secrets' pages copy only through lib/clipboard", () => {
     expect(direct, "use copySecret (a value) or copyText (not a value) from @/lib/clipboard").toEqual([]);
   });
 
+  it("copies with copyText (never cleared) only what's been looked at and holds no credential", () => {
+    // Public material and references. Anything holding a token, a key or a value is copySecret's.
+    const reviewed = [
+      "cas.tsx: c.certificate",
+      "cas.tsx: signed.certificate",
+      "env-view.tsx: ref",
+      "identities.tsx: snippet.text",
+      "ssh-cas.tsx: what === \"key\" ? c.public_key : (c.known_hosts ?? \"\")",
+      "transit-keys.tsx: all[all.length - 1]?.pem ?? \"\"",
+    ];
+    const calls = readdirSync(dir)
+      .filter((f) => /\.tsx?$/.test(f) && !/\.test\.tsx?$/.test(f))
+      .flatMap((f) => [...readFileSync(join(dir, f), "utf8").matchAll(/\bcopyText\(((?:[^()]|\([^()]*\))*)\)/g)].map((m) => `${f}: ${m[1]}`))
+      .sort();
+    expect(calls, "a credential goes through copySecret; add plain text here once you've checked it holds none").toEqual(reviewed);
+  });
+
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
