@@ -123,11 +123,11 @@ export function MaskedCompare({ load, labels, held = [true, true] }: { load: () 
         <div className="overflow-hidden rounded-lg border border-line-2 font-mono text-[11.5px]">
           <div className="grid grid-cols-2 text-[10.5px] text-subtle">
             <span className="truncate px-2 py-1">
-              {labels[0]} {held[0] ? <span className="ml-1 hidden text-faint select-none sm:inline">••••••••</span> : <span className="ml-1 text-faint">not set</span>}
+              {labels[0]} {held[0] ? <span className="ml-1 text-faint select-none" aria-hidden>••••••••</span> : <span className="ml-1 text-subtle">not set</span>}
             </span>
             <span className="flex min-w-0 items-center border-l border-line-2 px-2 py-1">
               <span className="truncate">{labels[1]}</span>{" "}
-              {held[1] ? <span className="ml-1 hidden text-faint select-none sm:inline">••••••••</span> : <span className="ml-1 text-faint">not set</span>}
+              {held[1] ? <span className="ml-1 text-faint select-none" aria-hidden>••••••••</span> : <span className="ml-1 text-subtle">not set</span>}
               {eye}
             </span>
           </div>

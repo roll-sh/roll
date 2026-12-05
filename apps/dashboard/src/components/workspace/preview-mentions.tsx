@@ -1,5 +1,5 @@
 import { type TextareaHTMLAttributes, useEffect, useId, useMemo, useRef, useState } from "react";
-import { mentionAt, mentionParts, pickMention, suggest } from "@/lib/preview-mentions";
+import { mentionAt, mentionParts, opensPreviews, pickMention, suggest } from "@/lib/preview-mentions";
 import { type Member, workspaceApi } from "@/lib/workspace-api";
 
 /** Each project's members, read once a minute at most and shared by every composer and note. */
@@ -25,12 +25,15 @@ export function useMembers(project: string | undefined, want = true): Member[] {
   return members;
 }
 
-/** A note's or a reply's words, each `@handle` of a project member shown as a mention. */
-export function MentionText({ text, project }: { text: string; project: string | undefined }) {
+/** A note's or a reply's words, each `@handle` of a member who opens previews (whom roll mails)
+ * shown as a mention. `by`: its author, when roll code counts the words outside the team (a guest's,
+ * a reader's who can't push): they mention only if the author is such a member themselves, as roll
+ * decides (docs/previews.md, "Mentions"); a guest (`guest:…`) never is. */
+export function MentionText({ text, project, by }: { text: string; project: string | undefined; by?: string }) {
   const wanted = text.includes("@");
   const members = useMembers(project, wanted);
-  const known = useMemo(() => new Set(members.map((m) => m.handle.toLowerCase())), [members]);
-  if (!wanted) return <>{text}</>;
+  const known = useMemo(() => new Set(members.filter(opensPreviews).map((m) => m.handle.toLowerCase())), [members]);
+  if (!wanted || (by !== undefined && !known.has(by.toLowerCase()))) return <>{text}</>;
   return (
     <>
       {mentionParts(text, known).map((p, i) =>

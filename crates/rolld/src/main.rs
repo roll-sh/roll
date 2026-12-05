@@ -435,6 +435,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let home = std::path::absolute(&args.home)?;
     // The deployment key is wrapped by one KMS at a time (`ROLL_SECRET_KEY_KMS`, `_GCP_KMS`).
     secrets::check_wrappers()?;
+    secrets::check_fake()?;
     // A sealed start: nothing runs until the deployment key's shares unseal this node (sealed.rs).
     let mut api_listener = None;
     if let Some(s) = args.secret_key_sealed.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -721,6 +722,12 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     {
         let a = access.clone();
         offboarding.on_offboarded(Box::new(move |user| a.sponsor_offboarded(user).map(|_| ()).map_err(|e| e.to_string())));
+    }
+    // A person who can't sign in any more: their own tokens' pending approvals end, each card
+    // saying why (docs/permissions.md, "Suspending a grant"); a request one held is refused anyway.
+    {
+        let a = access.clone();
+        offboarding.on_offboarded(Box::new(move |user| a.person_offboarded(user).map(|_| ()).map_err(|e| e.to_string())));
     }
     // SCIM's groups are the workspace's (docs/members-v1-1.md): a person's grant reads their
     // group roles in the same query as their memberships.

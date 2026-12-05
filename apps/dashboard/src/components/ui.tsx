@@ -72,7 +72,10 @@ export function SecretField({
   const [reveal, setReveal] = useState(false);
   return (
     <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
-      <code className="min-w-0 flex-1 truncate font-mono text-[11px]">{reveal ? value : masked}</code>
+      {/* Cut to its row; the whole of what it shows on hover (masked until revealed). */}
+      <code title={reveal ? value : masked} className="min-w-0 flex-1 truncate font-mono text-[11px]">
+        {reveal ? value : masked}
+      </code>
       {masked !== value && (
         <button
           onClick={() => setReveal((r) => !r)}
