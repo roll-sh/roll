@@ -1606,7 +1606,8 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
   account's plan through machines' quotas.
   - **The account** is a namespace's (`roll_workspace::Namespace::of`): the namespace of the
     workspace project the sandbox was made for (`project` on create, one of the owner's own
-    namespace), else its owner's: an org's roll code owner bills the org (`org_…`), a person's own
+    namespace; the canvas's "New sandbox for this project" sends the one workspace project that
+    holds the project's repo, when the repo is the owner's), else its owner's: an org's roll code owner bills the org (`org_…`), a person's own
     owner bills them (`usr_…`). The operator's namespace is roll's own account (`roll`), which
     roll billing doesn't bill. rolld says whose namespace an owner or project is
     (`Namespaces`, read at every create and look, never cached); without it every sandbox is

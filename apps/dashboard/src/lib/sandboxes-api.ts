@@ -17,6 +17,7 @@ import { getToken, requestSignIn, withSession } from "./code-token";
 import { array, decode, int, literal, nullable, num, obj, str, withDefault, type Decoder } from "./decode";
 import { machineD, sandboxPriceD, sandboxTierD, type Machine, type Millis, type SandboxPrice, type SandboxStatus, type SandboxTier, type StopReason } from "./agents-api";
 import { ROLL_API } from "./roll-api";
+import type { WorkspaceProject } from "./workspace-api";
 
 /** A size on offer. */
 export interface SandboxSize {
@@ -100,6 +101,18 @@ export interface NewSandbox {
   env?: Record<string, string>;
   /** A workspace project of the owner's own namespace (`prj_…`): its namespace pays. */
   project?: string;
+}
+
+/**
+ * The workspace project a sandbox for `repo` is made for: the one project that holds the repo,
+ * when the repo is the sandbox owner's own (the server takes only a project of the owner's
+ * namespace). None when no project holds it, or more than one does.
+ */
+export function sandboxProjectFor(projects: readonly Pick<WorkspaceProject, "id" | "resources">[], owner: string, repo: { owner: string; repo: string }): string | undefined {
+  if (repo.owner !== owner) return undefined;
+  const ref = `${repo.owner}/${repo.repo}`;
+  const holding = projects.filter((p) => p.resources.some((r) => r.kind === "repo" && r.ref === ref));
+  return holding.length === 1 ? holding[0].id : undefined;
 }
 
 export interface CreatedSandbox {
