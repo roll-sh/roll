@@ -12,9 +12,9 @@ use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
-use code_control::Runner;
+use code_control::{About, Caller, Cause, Code, Config, RunOutcome, Runner, Stage, Tree};
 use code_control::agents::sandbox::{BackendState, SandboxBackend, SandboxSpec, default_sizes};
-use code_control::model::{CheckStatus, LandPolicy, RepoRow, Visibility};
+use code_control::model::CheckStatus;
 use code_preview::fargate::{Credentials, RUN_SCRIPT};
 use code_preview::sandbox::FargateSandboxes;
 use code_preview::{CheckRunner, Fargate, FargateConfig, PreviewConfig, Previews, route};
@@ -28,6 +28,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
 
 const IMAGE: &str = "busybox:1.37";
+/// An image the fake ECS can't pull: its tasks stop as Fargate's do when the registry has no such
+/// image.
+const MISSING: &str = "acme/missing:1";
 const BUCKET: &str = "roll";
 
 // ── the fake ECS and CloudWatch Logs ──
@@ -188,6 +191,16 @@ fn flag(cmd: &[String], name: &str) -> String {
 /// Run a task: fetch and unpack its bundle, then what its template does.
 async fn execute(f: Fake, arn: String, req: Value) {
     let id = arn.rsplit('/').next().unwrap().to_string();
+    let family = req["taskDefinition"].as_str().unwrap_or_default().rsplit('/').next().unwrap_or_default().split(':').next().unwrap_or_default().to_string();
+    let image = f.0.lock().defs.get(&family).and_then(|d| d["containerDefinitions"].as_array()?.iter().find(|c| c["name"] == "run")?["image"].as_str().map(str::to_string));
+    if image.as_deref() == Some(MISSING) {
+        let why = format!("CannotPullContainerError: pull image manifest has been retried 7 time(s): failed to resolve ref docker.io/{MISSING}: docker.io/{MISSING}: not found");
+        set(&f, &arn, |t| {
+            container(t, "run")["reason"] = json!(why);
+            stop(t, "TaskFailedToStart", &why);
+        });
+        return;
+    }
     let fetch = command(&req, "fetch");
     let dir = tempfile::tempdir().unwrap();
     let (tree, env) = (dir.path().join("tree"), dir.path().join("env"));
@@ -446,27 +459,6 @@ async fn until<T>(what: &str, secs: u64, mut f: impl AsyncFnMut() -> Option<T>) 
     }
 }
 
-fn repo() -> RepoRow {
-    RepoRow {
-        id: "repo_t".into(),
-        owner_id: "own_t".into(),
-        owner: "acme".into(),
-        name: "web".into(),
-        description: None,
-        visibility: Visibility::Public,
-        source: "native".into(),
-        default_branch: "main".into(),
-        land_policy: LandPolicy::PostMerge,
-        required_checks: Vec::new(),
-        github: None,
-        remote: None,
-        import: None,
-        created_at: 0,
-        updated_at: 0,
-        preview_rules: Default::default(),
-    }
-}
-
 /// What every `RunTask` must look like: the isolated network without a public IP, on-demand
 /// capacity, and nothing secret anywhere in the request.
 fn assert_isolated(run: &Value, secrets: &[&str]) {
@@ -488,26 +480,33 @@ fn assert_isolated(run: &Value, secrets: &[&str]) {
 async fn checks_run_as_fargate_tasks_and_leave_nothing_behind() {
     let e = env().await;
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("README.md"), "# hi\n").unwrap();
-    std::fs::write(
-        dir.path().join("roll.toml"),
-        format!(
-            "[checks.ok]\nimage = \"{IMAGE}\"\nrun = \"test -f README.md && echo \\\"fine $API_TOKEN\\\"\"\nenv = {{ API_TOKEN = \"tok-s3cr3t\" }}\n\
-             [checks.bad]\nimage = \"{IMAGE}\"\nrun = \"echo boom >&2; exit 3\"\n\
-             [checks.slow]\nimage = \"{IMAGE}\"\nrun = \"sleep 30\"\ntimeout = 2\n"
-        ),
-    )
-    .unwrap();
-    let runner = CheckRunner::new(e.fargate.clone(), 3);
-    let repo = repo();
-    let plan = runner.plan(&repo, dir.path()).await.unwrap();
-    assert_eq!(plan.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["bad", "ok", "slow"]);
-    let (bad, ok, slow) = tokio::join!(
-        runner.run(&repo, None, dir.path(), &plan[0]),
-        runner.run(&repo, None, dir.path(), &plan[1]),
-        runner.run(&repo, None, dir.path(), &plan[2]),
+    let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+    let code = Code::open(Config::local(dir.path().to_path_buf()), objects).unwrap();
+    code.create_owner(&Caller::Admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
+    let repo = code.create_repo(&Caller::Admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
+    let toml = format!(
+        "[checks.ok]\nimage = \"{IMAGE}\"\nrun = \"test -f README.md && echo \\\"fine $API_TOKEN\\\"\"\nenv = {{ API_TOKEN = \"tok-s3cr3t\" }}\n\
+         [checks.bad]\nimage = \"{IMAGE}\"\nrun = \"echo boom >&2; exit 3\"\n\
+         [checks.slow]\nimage = \"{IMAGE}\"\nrun = \"sleep 30\"\ntimeout = 2\n\
+         [checks.unpulled]\nimage = \"{MISSING}\"\nrun = \"true\"\n"
     );
-    let (bad, ok, slow) = (bad.unwrap(), ok.unwrap(), slow.unwrap());
+    let files = json!({ "message": "init", "files": { "README.md": { "content": "# hi\n" }, "roll.toml": { "content": toml } } });
+    code.land_api(&repo, &Caller::Admin, &serde_json::from_value(files).unwrap(), None, false).await.unwrap();
+    let cs = code.head(&repo).unwrap().unwrap();
+    let tree = Tree { code: &code, repo: &repo.id, cs, stage: Stage::Change, trusted: true };
+    let runner = CheckRunner::new(e.fargate.clone(), 4);
+    let plan = runner.plan(&repo, &tree).await.unwrap();
+    assert_eq!(plan.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["bad", "ok", "slow", "unpulled"]);
+    let (bad, ok, slow, unpulled) = tokio::join!(
+        runner.run(&repo, None, &tree, &plan[0]),
+        runner.run(&repo, None, &tree, &plan[1]),
+        runner.run(&repo, None, &tree, &plan[2]),
+        runner.run(&repo, None, &tree, &plan[3]),
+    );
+    // ECS couldn't pull the check's image (the registry says it doesn't exist): the table's.
+    let unpulled = unpulled.unwrap();
+    assert_eq!(unpulled.outcome, RunOutcome::CouldntRun { cause: Cause::Spec, about: Some(About::Image) }, "{:?}", unpulled.check.summary);
+    let (bad, ok, slow) = (bad.unwrap().check, ok.unwrap().check, slow.unwrap().check);
     // The env reached the check through the bundle.
     assert_eq!(ok.status, CheckStatus::Success, "{:?}", ok.summary);
     assert!(ok.summary.as_deref().unwrap().contains("fine tok-s3cr3t"), "{:?}", ok.summary);
@@ -517,17 +516,17 @@ async fn checks_run_as_fargate_tasks_and_leave_nothing_behind() {
     assert_eq!(slow.status, CheckStatus::Failure);
     assert!(slow.summary.unwrap().contains("timed out"));
 
-    // One task definition for the image, from the check template, with only the image changed.
+    // One task definition per image, from the check template, with only the image changed.
     let registered = e.fake.calls("RegisterTaskDefinition");
-    assert_eq!(registered.len(), 1, "{registered:?}");
-    let def = &registered[0];
+    assert_eq!(registered.len(), 2, "{registered:?}");
+    let def = registered.iter().find(|d| d["containerDefinitions"][2]["image"] == IMAGE).unwrap();
     assert!(def["family"].as_str().unwrap().starts_with("roll-check-"), "{def}");
     assert_eq!(def["taskRoleArn"], "arn:aws:iam::1:role/runner-task");
     assert_eq!(def["networkMode"], "awsvpc");
     let images: Vec<&str> = def["containerDefinitions"].as_array().unwrap().iter().map(|c| c["image"].as_str().unwrap()).collect();
     assert_eq!(images, ["fetch:1", "fetch:1", IMAGE]);
     let runs = e.fake.calls("RunTask");
-    assert_eq!(runs.len(), 3);
+    assert_eq!(runs.len(), 4);
     for run in &runs {
         assert_isolated(run, &["tok-s3cr3t", "acme/web"]);
         assert!(run["startedBy"].as_str().unwrap().starts_with("roll-check-"), "{run}");

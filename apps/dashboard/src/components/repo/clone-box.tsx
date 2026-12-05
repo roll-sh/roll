@@ -1,5 +1,6 @@
 import { Check, Copy } from "lucide-react";
 import { useState } from "react";
+import { copyPlain } from "@/lib/clipboard";
 
 /** A command in a hairline box with a copy button. */
 export function CopyLine({ text, label, className = "" }: { text: string; label?: string; className?: string }) {
@@ -11,7 +12,7 @@ export function CopyLine({ text, label, className = "" }: { text: string; label?
       <button
         type="button"
         onClick={() => {
-          navigator.clipboard?.writeText(text);
+          copyPlain(text).catch(() => {});
           setCopied(true);
           setTimeout(() => setCopied(false), 1200);
         }}
@@ -34,7 +35,7 @@ export function CopyBlock({ text }: { text: string }) {
       <button
         type="button"
         onClick={() => {
-          navigator.clipboard?.writeText(text);
+          copyPlain(text).catch(() => {});
           setCopied(true);
           setTimeout(() => setCopied(false), 1200);
         }}

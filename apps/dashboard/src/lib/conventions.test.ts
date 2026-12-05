@@ -33,6 +33,23 @@ function walk(n: ts.Node, visit: (n: ts.Node) => void) {
   ts.forEachChild(n, (c) => walk(c, visit));
 }
 
+const srcRoot = fileURLToPath(new URL("..", import.meta.url));
+function* sources(dir: string): Generator<string> {
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const q = join(dir, e.name);
+    if (e.isDirectory()) yield* sources(q);
+    else if (/\.tsx?$/.test(e.name) && !/\.test\.tsx?$/.test(e.name)) yield q;
+  }
+}
+
+it("copies go through lib/clipboard, so they work over plain http and a value is cleared after", () => {
+  const direct = [...sources(srcRoot)]
+    .map((p) => relative(srcRoot, p))
+    .filter((rel) => rel !== join("lib", "clipboard.ts") && !rel.startsWith("test/"))
+    .filter((rel) => /navigator\.clipboard\b/.test(readFileSync(join(srcRoot, rel), "utf8")));
+  expect(direct, "copy with copyPlain (text) or copySecret (a value) from @/lib/clipboard").toEqual([]);
+});
+
 it("asks in roll's own dialog, never the browser's confirm(), alert() or prompt()", () => {
   const found: string[] = [];
   for (const f of files) {
@@ -50,7 +67,8 @@ it("asks in roll's own dialog, never the browser's confirm(), alert() or prompt(
 it("a value cut to its row shows whole on hover (a title), and a credential shown once wraps whole", () => {
   const found: string[] = [];
   for (const f of files) {
-    if (!f.src.includes("<code")) continue;
+    // Parsed only where a cut <code> could be: the whole tree under load timed this test out.
+    if (!/<code\b[^>]*\btruncate\b/.test(f.src)) continue;
     const s = ast(f);
     walk(s, (n) => {
       if (!ts.isJsxOpeningElement(n) || n.tagName.getText() !== "code") return;
@@ -60,7 +78,8 @@ it("a value cut to its row shows whole on hover (a title), and a credential show
     });
   }
   expect(found, "A `<code>` with `truncate` cuts what people need (a host, a port, an id): give it `title={…}` with what it shows, or, for a secret or token shown once, `break-all` so it shows whole (never in a tooltip).").toEqual([]);
-});
+  // It parses files: on a loaded machine that takes longer than the default 5 s.
+}, 30_000);
 
 it("a solid red button's label is on the fill that reads (AA)", () => {
   const found = files.flatMap((f) => f.src.split("\n").flatMap((l, i) => (/\bbg-danger\b(?![/-])/.test(l) && /\btext-white\b/.test(l) ? [`${f.rel}:${i + 1}`] : [])));
@@ -151,7 +170,9 @@ const ENTRY_ALLOWED = new Set([
   "@/lib/public-pages",
   "@/lib/roll-api",
   "@/lib/search",
-  "@/lib/code-api",
+  // roll code's early GETs and short ids, not its client (code-api.ts loads with the code pages).
+  "@/lib/code-shell",
+  "@/lib/code-names",
   "@/lib/code-meta",
   // Skeletons small enough to show before the page's chunk.
   "@/components/repo/table-skeleton",
@@ -215,14 +236,14 @@ it("server functions live in src/lib, and loaders import them on demand", () => 
  */
 /** Modules the shell and Home use only a part of, that part kept in a file of its own. */
 const SHELL_PARTS_ONLY = [
-  ...["access-api", "accounts-api", "apps-api", "storage-api", "nosql-api", "redis-api", "mcp-gateway-api", "search-api"].map((c) => `lib/${c}.ts`),
+  ...["access-api", "accounts-api", "apps-api", "storage-api", "nosql-api", "redis-api", "mcp-gateway-api", "search-api", "code-api"].map((c) => `lib/${c}.ts`),
   "components/workspace/elevation.tsx", // the sidebar's part: elevation-notes.tsx
 ];
 
 // Every page loads the app shell's static imports first, and Home is the page most visits start
 // on; a bundle keeps a module whole, so what they import is all of it. These stay out: the motion
 // library, and the product clients whose few calls the shell makes are in a file of their own
-// (`SHELL_PARTS_ONLY`: access, accounts, apps, storage, NoSQL, Redis, search, the MCP gateway, a project's elevation
+// (`SHELL_PARTS_ONLY`: access, accounts, apps, storage, NoSQL, Redis, search, code, the MCP gateway, a project's elevation
 // panel).
 it("nothing every page or Home loads imports the motion library or a whole product client", () => {
   const src = fileURLToPath(new URL("..", import.meta.url));

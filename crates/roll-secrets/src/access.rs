@@ -430,6 +430,21 @@ pub trait Workloads: Send + Sync {
         let _ = (name, rule, owner);
         Err(crate::Error::BadRequest("decoys aren't on this server".into()))
     }
+    /// roll's own secrets (`rlt_`, `rlo_`, another product's `rlk_`, `rpb_`…) in `text` that has
+    /// left (a report of published text, a push let through with break glass, a push to GitHub):
+    /// each live one revoked as a leak, saying it was `found_at` (rolld: `roll_access::find_secrets`,
+    /// then `Access::revoke_leaked`, which audits and mails). How many. Never for text that hasn't
+    /// left (a plain scan, a refused push), and never inside a write. Blocking.
+    fn revoke_leaked(&self, text: &[String], found_at: &str) -> usize {
+        let _ = (text, found_at);
+        0
+    }
+    /// Which of these decoy tokens roll-access no longer holds live (revoked on its tokens page,
+    /// or gone), each with why: their decoy keys trap no one now. Blocking.
+    fn decoys_revoked(&self, ids: &[String]) -> crate::Result<Vec<(String, String)>> {
+        let _ = ids;
+        Ok(vec![])
+    }
     /// End a decoy token now (its key was deleted or changed). `Ok` when it's gone, whether or not
     /// it was live.
     fn revoke_decoy(&self, id: &str) -> crate::Result<()> {
@@ -630,6 +645,10 @@ pub struct Caller {
     /// A signed-in person's session or the operator ([`Caller::sees_decoys`]). Private, so only
     /// their constructors set it.
     session: bool,
+    /// The request came through roll's MCP server ([`ThroughMcp`]): an agent's tool call, even on a
+    /// person's session, so never their own call for others ([`Caller::in_session`]). Private, so
+    /// only [`Caller::through_mcp`] sets it.
+    mcp: bool,
     /// The person who signed this client in as themselves ([`Caller::signed_in_by`]): it reads and
     /// writes their personal values ([`Caller::owner`]). Private, so only that sets it.
     client_of: Option<String>,
@@ -647,12 +666,18 @@ pub(crate) fn approval(a: &roll_auth::Approved) -> Approval {
     Approval { id: a.id.to_string(), by: a.by.iter().map(|b| b.to_string()).collect(), until: a.until }
 }
 
+/// On a request roll's MCP server made for a tool call (rolld puts it there from roll-access's
+/// `McpCall`): an agent's call, even on a person's own session, which never decides a person's own
+/// call for others ([`Caller::in_session`]), as roll-access's gate refuses its `session_only` rows.
+#[derive(Clone, Copy, Debug)]
+pub struct ThroughMcp;
+
 /// roll previews' in-process consumer: the operator's equal for an environment's branches.
 pub const PREVIEWS: &str = "roll:previews";
 
 impl Caller {
     pub fn operator() -> Caller {
-        Caller { principal: "operator".into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true, client_of: None, login: None }
+        Caller { principal: "operator".into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true, mcp: false, client_of: None, login: None }
     }
 
     /// An admin's session: the operator, with the person (`usr_…`) as the maker of what it makes.
@@ -664,23 +689,23 @@ impl Caller {
     /// handing out the call may do, named for the audit log. Never past a freeze: the services,
     /// checks and previews reading a leaked folder are what a freeze stops.
     pub fn consumer(name: &str) -> Caller {
-        Caller { principal: name.into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: true, approval: None, frozen: false, maker: None, session: false, client_of: None, login: None }
+        Caller { principal: name.into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: true, approval: None, frozen: false, maker: None, session: false, mcp: false, client_of: None, login: None }
     }
 
     /// A signed-in person (`usr_…`), with what they may do.
     pub(crate) fn person(user: &str, grants: std::sync::Arc<dyn Grants>) -> Caller {
-        Caller { principal: user.into(), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true, client_of: None, login: None }
+        Caller { principal: user.into(), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true, mcp: false, client_of: None, login: None }
     }
 
     /// A roll-access token (`token:<id>`), with what its rules allow here.
     pub(crate) fn token(id: &str, grants: std::sync::Arc<dyn Grants>) -> Caller {
-        Caller { principal: format!("token:{id}"), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: false, client_of: None, login: None }
+        Caller { principal: format!("token:{id}"), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: false, mcp: false, client_of: None, login: None }
     }
 
     /// Something roll runs on someone's behalf that isn't a person or their token (a sync, a
     /// workload identity's login, a share link): not a runtime, never past a freeze.
     pub(crate) fn acting(principal: String, grants: std::sync::Arc<dyn Grants>) -> Caller {
-        Caller { principal, grants, ip: None, runtime: false, approval: None, frozen: false, maker: None, session: false, client_of: None, login: None }
+        Caller { principal, grants, ip: None, runtime: false, approval: None, frozen: false, maker: None, session: false, mcp: false, client_of: None, login: None }
     }
 
     /// This caller's access, acting as `principal` ([`Caller::acting`]): a sync runs as its maker.
@@ -748,10 +773,17 @@ impl Caller {
         self.session
     }
 
-    /// Whether it's a signed-in person's session or the operator: what decides a person's own call
-    /// for others ([`crate::Secrets::needs_session`]), never a token of any kind.
+    /// Whether it's a signed-in person's session or the operator, not through roll's MCP server:
+    /// what decides a person's own call for others ([`crate::Secrets::needs_session`]), never a
+    /// token of any kind, nor an agent acting through the person's open session.
     pub fn in_session(&self) -> bool {
-        self.session
+        self.session && !self.mcp
+    }
+
+    /// This caller as a tool call through roll's MCP server made it ([`ThroughMcp`]).
+    pub(crate) fn through_mcp(mut self) -> Caller {
+        self.mcp = true;
+        self
     }
 
     /// Whether it reads past an incident's freeze where it's an admin: the operator, a signed-in
@@ -796,7 +828,7 @@ impl Caller {
     /// otherwise do: an untrusted one ([`Secrets::untrusted`](crate::Secrets::untrusted)), which
     /// never reads past a freeze.
     pub fn without(&self, except: Vec<String>) -> Caller {
-        Caller { principal: self.principal.clone(), grants: std::sync::Arc::new(Narrowed(self.grants.clone(), Except(except))), ip: self.ip.clone(), runtime: self.runtime, approval: self.approval.clone(), frozen: false, maker: self.maker.clone(), session: false, client_of: self.client_of.clone(), login: self.login.clone() }
+        Caller { principal: self.principal.clone(), grants: std::sync::Arc::new(Narrowed(self.grants.clone(), Except(except))), ip: self.ip.clone(), runtime: self.runtime, approval: self.approval.clone(), frozen: false, maker: self.maker.clone(), session: false, mcp: self.mcp, client_of: self.client_of.clone(), login: self.login.clone() }
     }
 
     pub fn allows(&self, action: Action, at: &Scope<'_>) -> bool {

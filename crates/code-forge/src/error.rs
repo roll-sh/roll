@@ -27,11 +27,15 @@ pub enum ForgeError {
     /// A payload that couldn't be read, or a webhook that didn't verify.
     #[error("{0}")]
     Invalid(String),
+    /// A list that couldn't be read whole (more than roll reads, or changed under the read): what
+    /// it would say is unknown, never "nothing". Retried later, with the usual backoff.
+    #[error("{0}")]
+    Incomplete(String),
 }
 
 impl ForgeError {
     /// Worth trying again without anyone changing anything.
     pub fn retryable(&self) -> bool {
-        matches!(self, ForgeError::RateLimited { .. } | ForgeError::Transient(_))
+        matches!(self, ForgeError::RateLimited { .. } | ForgeError::Transient(_) | ForgeError::Incomplete(_))
     }
 }

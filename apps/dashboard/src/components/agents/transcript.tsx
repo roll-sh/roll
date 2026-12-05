@@ -42,6 +42,7 @@ import { StepRow, WorkGroup } from "./work-log";
 import { DeliveredText, elapsed, runStatusLabel, Stat, usageLine } from "./shared";
 import { useAgents } from "./use-agents";
 import { LocalTime } from "./local-time";
+import { copyPlain } from "@/lib/clipboard";
 
 export interface TranscriptActions {
   /** Answer a request (unset when read-only: requests show what they asked). */
@@ -236,7 +237,7 @@ function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) 
   return (
     <button
       onClick={() => {
-        void navigator.clipboard?.writeText(text);
+        void copyPlain(text).catch(() => {});
         setDone(true);
         setTimeout(() => setDone(false), 1200);
       }}

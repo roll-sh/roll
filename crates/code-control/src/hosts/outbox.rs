@@ -204,7 +204,8 @@ impl From<ForgeError> for Failure {
             ForgeError::RateLimited { retry_after } => {
                 Failure { error, status: Some(429), retry_at: retry_after.map(|d| crate::db::now_ms() + d.as_millis() as i64), refused: false }
             }
-            ForgeError::Transient(_) => Failure::transient(error),
+            // A partial read is retried with the usual backoff: what it would say is unknown.
+            ForgeError::Transient(_) | ForgeError::Incomplete(_) => Failure::transient(error),
             ForgeError::Refused { status, .. } => Failure { error, status: Some(status), retry_at: None, refused: true },
             ForgeError::NotFound => Failure { error, status: Some(404), retry_at: None, refused: true },
             ForgeError::Unauthorized => Failure { error, status: Some(401), retry_at: None, refused: true },

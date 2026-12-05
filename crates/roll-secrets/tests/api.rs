@@ -1101,6 +1101,10 @@ impl roll_secrets::Deliver for Sent {
         }
         let mut sent = self.0.lock().unwrap();
         sent.push(body.clone());
+        // One that tests what it issued, and refuses it.
+        if body["action"] == "test" && url.contains("refuse-tests") {
+            return Err(roll_secrets::Error::Link("rotator.example answered 422".into()));
+        }
         let n = sent.iter().filter(|b| b["action"] == "issue").count();
         let answer = if body["action"] == "issue" { json!({ "value": format!("vendor-key-{n}"), "handle": n }) } else { json!({}) };
         Ok(answer.to_string().into_bytes().into())
@@ -3985,11 +3989,20 @@ async fn legacy_digests_still_verify_and_the_issuers_emergency_rotation_leaves_d
     assert_eq!((v["ok"].as_bool(), v["digests"].as_i64(), v["legacy"].clone()), (Some(true), Some(2), json!({ "signer": "issuer key", "digests": 1, "through": 1 })), "{v}");
     assert!(verify_offline(&api, &[jwks]).await.ok, "the digest JWKS carries the legacy keys");
 
-    // Pulling the issuer key changes nothing the log rests on: its digest is covered by the next.
+    // The schedule retires the issuer key (the next one signs now): out of the JWKS, still on the
+    // digests' legacy list. Pulling it (it may have leaked) needs no new key, and changes nothing
+    // the log rests on: its digest is covered by the next.
     let through = v["through"].clone();
-    api.ok(Method::POST, "/v1/secrets/issuer/rotate", Some(json!({ "now": true, "retire": issuer }))).await;
+    let next = api.ok(Method::POST, "/v1/secrets/issuer/rotate", Some(json!({}))).await["kid"].as_str().unwrap().to_string();
+    api.db.write(|c| c.execute("UPDATE oidc_keys SET signs_from = 0, retired_at = 2000 WHERE kid = ?", [issuer.as_str()])).unwrap();
+    api.db.write(|c| c.execute("UPDATE oidc_keys SET signs_from = 1000 WHERE kid = ?", [next.as_str()])).unwrap();
+    let p = api.ok(Method::POST, "/v1/secrets/issuer/rotate", Some(json!({ "now": true, "retire": issuer }))).await;
+    assert_eq!((p["kid"].clone(), p["pulled"].as_str()), (Value::Null, Some(issuer.as_str())), "{p}");
+    let jwks = api.ok(Method::GET, "/v1/secrets/audit/jwks", None).await;
+    assert_eq!(jwks["legacy"], json!([]), "{jwks}");
     let v = api.ok(Method::GET, "/audit/verify", None).await;
-    assert_eq!((v["ok"].as_bool(), v["through"].clone(), v["pulled"][0]["kid"].as_str(), v["pulled"][0]["countersigned"].as_i64()), (Some(true), through, Some(issuer.as_str()), Some(4)), "{v}");
+    assert_eq!((v["ok"].as_bool(), v["through"].clone(), v["pulled"][0]["kid"].as_str()), (Some(true), through, Some(issuer.as_str())), "{v}");
+    assert_eq!(api.call(Method::POST, "/v1/secrets/issuer/rotate", Some(json!({ "now": true, "retire": issuer }))).await.0, StatusCode::CONFLICT, "pulled once");
 
     // The issuer key signing now (made since the digest key) vouches for no digest.
     api.db.write(|c| c.execute("UPDATE audit_heads SET digest_at = 0", ())).unwrap();
@@ -4329,6 +4342,38 @@ async fn a_rotator_outside_roll_issues_and_rotates_a_keys_value() {
     window(open);
     sweep().await;
     assert_ne!(api.values("production", "/").await["values"]["STRIPE_KEY"], before, "rotated inside its window");
+
+    // One that tests what it issues: each new value is checked (signed like every call) before
+    // it's served. A refusal revokes it at once, keeps the old value, and shows in health.
+    let checked = api.ok(Method::POST, "/rotators", Some(json!({ "name": "checked", "url": "https://rotator.example/checked", "test": true }))).await;
+    assert_eq!(checked["test"], true);
+    let cid = checked["id"].as_str().unwrap();
+    api.ok(Method::PUT, "/environments/production/secrets/CHECKED_KEY", Some(json!({ "link": { "kind": "rotator", "ref": cid, "field": "value", "mode": "managed" } }))).await;
+    let kept = api.values("production", "/").await["values"]["CHECKED_KEY"].clone();
+    let last = |n: usize| -> Vec<Value> { api.sent.0.lock().unwrap().iter().rev().take(n).rev().cloned().collect() };
+    let calls = last(2);
+    assert_eq!((calls[0]["action"].as_str(), calls[1]["action"].as_str(), &calls[1]["value"]), (Some("issue"), Some("test"), &kept));
+    assert_eq!(kept, format!("vendor-key-{}", calls[1]["handle"]));
+    api.ok(Method::PATCH, &format!("/rotators/{cid}"), Some(json!({ "url": "https://rotator.example/checked?refuse-tests" }))).await;
+    let (s, e) = api.call(Method::POST, "/environments/production/secrets/CHECKED_KEY/rotate", None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("test_failed")), "{e}");
+    let calls = last(3);
+    assert_eq!(calls.iter().map(|c| c["action"].as_str().unwrap()).collect::<Vec<_>>(), ["issue", "test", "revoke"]);
+    assert_eq!(calls[2]["handle"], calls[1]["handle"], "the value the test refused is the one revoked");
+    let refused = calls[1]["value"].as_str().unwrap().to_string();
+    assert_eq!(api.values("production", "/").await["values"]["CHECKED_KEY"], kept, "the old value stays");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.to_string().contains("rotation_failing") && health.to_string().contains("test refused"), "{health}");
+    let audit = api.ok(Method::GET, "/audit?action=secrets.rotator_test_failed", None).await;
+    assert_eq!(audit.as_array().unwrap().len(), 1, "{audit}");
+    assert!(!audit.to_string().contains(&refused) && !health.to_string().contains(&refused), "never the value: {audit}");
+    // Gone again (its rotator with it) before the project goes.
+    api.ok(Method::PATCH, &format!("/rotators/{cid}"), Some(json!({ "test": false }))).await;
+    api.ok(Method::DELETE, "/environments/production/secrets/CHECKED_KEY", None).await;
+    let p = api.project.clone();
+    api.db.write(move |c| c.execute("UPDATE leases SET expires_at = 0 WHERE project_id = ? AND revoked_at IS NULL", [p.as_str()])).unwrap();
+    sweep().await;
+    api.ok(Method::DELETE, &format!("/rotators/{cid}"), None).await;
 
     // The project goes while the rotator is down: what it issued is still revoked, by the
     // sweeper, which keeps the rotator (and the project's key) until then, past the purge.
@@ -6460,6 +6505,33 @@ async fn a_totp_key_hands_out_its_current_code_to_whoever_may_reveal_it() {
         r.as_object_mut().unwrap().retain(|k, _| !["id", "at", "seq"].contains(&k.as_str()));
         assert!(!r.to_string().contains(&code), "{r}");
     }
+
+    // A service checks a code a person typed without holding the seed: `{valid}`, nothing else.
+    // Write on the key, not reveal (it's a guessing oracle, and never answers a code); each code
+    // is accepted once; wrong ones lock the seed, a right one too then.
+    let a = &api;
+    let verify = move |code: String, token: Option<String>| async move { a.req(Method::POST, "/environments/production/secrets/REGISTRY_TOTP/totp/verify", Some(json!({ "code": code })), token.as_deref()).await };
+    let now = code_sql::now_ms() as u64 / 1000;
+    let right = t.code_at(now).to_string();
+    assert_eq!(verify(right.clone(), Some(reveal.clone())).await.0, StatusCode::FORBIDDEN);
+    let writer = api.token(json!({ "environments": ["production"], "paths": ["/"], "actions": ["write"] }));
+    assert_eq!(verify(right.clone(), Some(writer.clone())).await, (StatusCode::OK, json!({ "valid": true })));
+    assert_eq!(verify(right.clone(), Some(writer.clone())).await, (StatusCode::OK, json!({ "valid": false })), "a code is accepted once");
+    assert_eq!(verify("12ab".into(), Some(writer.clone())).await.0, StatusCode::BAD_REQUEST);
+    for _ in 0..5 {
+        assert_eq!(verify("00000000".into(), Some(writer.clone())).await, (StatusCode::OK, json!({ "valid": false })));
+    }
+    let (s, e) = verify(t.code_at(now + 30).to_string(), Some(writer.clone())).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("rate_limited")), "{e}");
+    // Untrusted code never checks against a protected environment's seed.
+    let untrusted = api.secrets.untrusted(&api.project, &roll_secrets::Caller::operator()).unwrap();
+    let asked: roll_secrets::totp::VerifyCode = serde_json::from_value(json!({ "code": right })).unwrap();
+    let refused = api.secrets.verify_totp(&api.project, "production", "/", "REGISTRY_TOTP", &asked, &untrusted).unwrap_err();
+    assert!(matches!(refused, roll_secrets::Error::Forbidden(_) | roll_secrets::Error::NotFound(_)), "{refused}");
+    let audit = api.ok(Method::GET, "/audit?action=secrets.totp_verify", None).await;
+    let said: Vec<&str> = audit.as_array().unwrap().iter().map(|r| r["summary"].as_str().unwrap()).collect();
+    assert_eq!(said.len(), 7, "{audit}");
+    assert!(said.contains(&"checked a one-time code of REGISTRY_TOTP: already used") && !audit.to_string().contains(&right), "{audit}");
 }
 
 #[tokio::test]
@@ -7353,7 +7425,7 @@ async fn a_workload_logs_in_with_its_oidc_token_for_a_short_lived_scoped_token()
     let health = api.ok(Method::GET, "/health", None).await;
     assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "identity_by_name" && f["key"] == id.as_str() && f["level"] == "warning" && f["detail"].as_str().unwrap().contains("repository_owner_id")), "{health}");
 
-    let claims = |sub: &str, git_ref: &str, exp: i64| json!({ "iss": ISSUER, "aud": "roll", "sub": sub, "ref": git_ref, "exp": exp, "iat": now });
+    let claims = |sub: &str, git_ref: &str, exp: i64| json!({ "iss": ISSUER, "aud": "roll", "sub": sub, "ref": git_ref, "exp": exp, "iat": now, "event_name": "push", "run_id": 4242 });
     let login = |token: String| api.call(Method::POST, "/v1/secrets/login", Some(json!({ "identity": id, "token": token })));
     let (s, l) = login(issuer.sign(claims("repo:acme/web:ref:refs/heads/main", "refs/heads/main", now + 300))).await;
     assert_eq!(s, StatusCode::OK, "{l}");
@@ -7376,8 +7448,15 @@ async fn a_workload_logs_in_with_its_oidc_token_for_a_short_lived_scoped_token()
     ] {
         assert_eq!(login(bad).await.0, want);
     }
+    // A pull_request_target run (the base repo's workflow, started by a fork's pull request) has
+    // the base branch's sub: taken only by an identity whose claims name event_name.
+    let mut prt = claims("repo:acme/web:ref:refs/heads/main", "refs/heads/main", now + 300);
+    prt["event_name"] = json!("pull_request_target");
+    let (s, e) = login(issuer.sign(prt.clone())).await;
+    assert!(s == StatusCode::FORBIDDEN && e.to_string().contains("pull_request_target") && e.to_string().contains("event_name"), "{e}");
     let audit = api.ok(Method::GET, &format!("/audit?actor=identity:{id}"), None).await;
     assert_eq!(audit.as_array().unwrap().iter().map(|a| a["action"].as_str().unwrap()).collect::<Vec<_>>(), ["secrets.export", "identity.login"]);
+    assert!(audit[1]["summary"].as_str().unwrap().ends_with("; run: event_name=push, run_id=4242"), "which run, never the token: {audit}");
     let listed = api.ok(Method::GET, "/identities", None).await;
     assert_eq!(listed[0]["last_subject"], "repo:acme/web:ref:refs/heads/main");
 
@@ -9122,6 +9201,31 @@ async fn a_placeholder_is_swapped_for_a_bound_host_and_refused_with_an_alert_for
     assert!(!alerts.to_string().contains("sk_test_fake") && !alerts.to_string().contains(&ph), "{alerts}");
     assert_eq!(notices("placeholder_consumer"), 1);
     assert_eq!(send("sandbox:sbx_2"), (Ok(1), "Bearer sk_test_fake_swap_2".to_string()));
+
+    // Inside a Basic credential a client encoded (its template names the user), and through a
+    // query value's escapes: swapped, encoded again, and the rest of the request as it was.
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    api.set("staging", "TWILIO_TOKEN", "fake_twilio_token_1").await;
+    api.ok(Method::PUT, "/environments/staging/secrets/TWILIO_TOKEN/hosts", Some(json!({ "hosts": ["api.twilio.com"], "header": "Authorization: Basic ACfake:{}" }))).await;
+    api.set("staging", "MAPS_KEY", "fake maps/key").await;
+    api.ok(Method::PUT, "/environments/staging/secrets/MAPS_KEY/hosts", Some(json!({ "hosts": ["maps.example.com"], "query": "key" }))).await;
+    let r = api.ok(Method::POST, "/environments/staging/resolve", Some(json!({ "consumer": "sandbox:sbx_2", "untrusted": true, "placeholders": true }))).await;
+    let (twilio, maps) = (r["values"]["TWILIO_TOKEN"].as_str().unwrap().to_string(), r["values"]["MAPS_KEY"].as_str().unwrap().to_string());
+    let basic = |user: &str| vec![("Authorization".to_string(), format!("Basic {}", b64.encode(format!("{user}:{twilio}"))))];
+    let mut headers = basic("ACfake");
+    let mut req = Outgoing { host: "api.twilio.com", path: "/2010-04-01/Accounts", headers: &mut headers, query: None };
+    let mut scrub = proxy::filter(&mut req, "sandbox:sbx_2", &*api.secrets, &proxy::Limits::default()).unwrap();
+    let sent = format!("Basic {}", b64.encode("ACfake:fake_twilio_token_1"));
+    assert_eq!(headers[0].1, sent);
+    assert!(scrub.chunk(format!(r#"{{"auth":"{sent}"}}"#).as_bytes()).is_err(), "the credential echoed back is caught");
+    let mut headers = basic("ACother");
+    let mut req = Outgoing { host: "api.twilio.com", path: "/", headers: &mut headers, query: None };
+    assert!(matches!(proxy::filter(&mut req, "sandbox:sbx_2", &*api.secrets, &proxy::Limits::default()), Err(Blocked::Refused { why: Refusal::WrongPlace(_), .. })), "another user than the binding's");
+    let mut query = format!("q=a+b&key=%72{}", &maps[1..]);
+    let mut req = Outgoing { host: "maps.example.com", path: "/geocode", headers: &mut vec![], query: Some(&mut query) };
+    assert_eq!(proxy::filter(&mut req, "sandbox:sbx_2", &*api.secrets, &proxy::Limits::default()).unwrap().swapped(), 1);
+    assert_eq!(query, "q=a+b&key=fake%20maps%2Fkey");
 }
 
 /// A response that echoes a swapped value back (in a header, split across two reads of the body,
@@ -11290,7 +11394,8 @@ async fn every_due_subscription_is_served_within_two_passes() {
 /// decoys, can't review a change request or apply one without approval, and the operator's apply
 /// doesn't count an approval of hers. Nor, elevated on every environment, does she restore a
 /// backup that sets protection, rename an environment, open break-glass or lift a freeze (66th
-/// review). As a standing admin she does all of it.
+/// review). As a standing admin she does all of it, from her session, never an agent's call
+/// through roll MCP on it.
 #[tokio::test]
 async fn an_elevated_admin_does_the_work_and_never_decides_for_others() {
     let api = Api::new().await;
@@ -11363,6 +11468,17 @@ async fn an_elevated_admin_does_the_work_and_never_decides_for_others() {
     let (s, e) = vic(Method::PATCH, "/environments/staging", Some(json!({ "slug": "staging-old" }))).await;
     assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("confirm_required")), "{e}");
     assert!(e["error"].as_str().is_some_and(|m| m.contains("token ci-staging")), "{e}");
+    // An agent's tool call through roll MCP on her standing admin's session decides nothing for
+    // others either (`secrets_update_environment` with `confirm`): told to do it signed in.
+    let mut mcp = Request::builder().method(Method::PATCH).uri(format!("{base}/environments/staging?confirm=staging-old")).header("content-type", "application/json").body(Body::from(json!({ "slug": "staging-old" }).to_string())).unwrap();
+    mcp.extensions_mut().insert(roll_auth::SignedIn { user: "usr_vic".into(), handle: "vic".into(), admin: false, code_owner: None, session: "ses_vic".into() });
+    mcp.extensions_mut().insert(api.gate.elevate(session_of(&api.ws, "usr_vic")));
+    mcp.extensions_mut().insert(roll_secrets::ThroughMcp);
+    let resp = api.router.clone().oneshot(mcp).await.unwrap();
+    let s = resp.status();
+    let e: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{e}");
+    assert!(e["error"].as_str().is_some_and(|m| m.contains("signed in")), "{e}");
     assert_eq!(vic(Method::PATCH, "/environments/staging?confirm=staging-old", Some(json!({ "slug": "staging-old" }))).await.0, StatusCode::OK);
     assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p2}/members/usr_vic"), Some(json!({ "role": "admin" }))).await.0, StatusCode::OK);
     let (s, e) = api.signed_in("vic", false, Method::POST, &restore, Some(archive)).await;

@@ -863,7 +863,17 @@ impl Secrets {
                 let shared = self.db.read(|c| sharing(c, &env.id, &path, key, old.as_deref()))?;
                 reaches_sharing(caller, project, slug, &path, key, &shared, leak)?;
                 let now = self.db.now_ms()?;
-                let issued = provider.issue(&link.r#ref, &cred, &asked, &format!("roll secrets {slug} {key} (rotated)"), None)?;
+                let issued = match provider.issue(&link.r#ref, &cred, &asked, &format!("roll secrets {slug} {key} (rotated)"), None) {
+                    Ok(issued) => issued,
+                    // A rotator refused its own new value (rotators.rs, the test step): revoked
+                    // already, the old value stays, and health lists it until a rotation works.
+                    Err(Error::Conflict(crate::rotators::TEST_FAILED, why)) => {
+                        self.note_rotation(project, slug, &path, key, Some(&why), leak);
+                        self.audit_now(project, caller, "secrets.rotator_test_failed", Some(slug), Some(&path), &[key.to_string()], &format!("{key}'s new value failed its rotator's test, so it wasn't served: {why}"));
+                        return Err(Error::Conflict(crate::rotators::TEST_FAILED, why));
+                    }
+                    Err(e) => return Err(e),
+                };
                 let handle = issued.handle.clone();
                 let parts = issued.parts.clone();
                 let new_state = seal_parts(&dek, project, issued, now);
@@ -1106,6 +1116,9 @@ impl Secrets {
         }
         if let Err(e) = self.end_decoys() {
             tracing::warn!("revoking ended decoys failed: {e}");
+        }
+        if let Err(e) = self.end_revoked_decoys() {
+            tracing::warn!("ending decoys revoked in roll access failed: {e}");
         }
         // The issuer key's rotation (issuer.rs).
         if let Err(e) = self.sweep_issuer() {

@@ -46,6 +46,7 @@ const EXPLAINED: &[(&str, &str, &str)] = &[
     ("roll-access/src/enterprise.rs", "update_app", "each connection's next sign-in meets the policy (`connect` replaces one that doesn't)"),
     ("roll-access/src/enterprise.rs", "ema_apply", "Claude's app's rules, as `update_app` sets them: each connection's next sign-in meets the policy"),
     ("rolld/src/secrets.rs", "a_cut_off_revokes_tokens_through_roll_access_500_at_a_time", "a test's tokens"),
+    ("rolld/src/secrets.rs", "a_decoy_keys_token_raises_decoy_used_and_dies_with_its_key", "a test's token"),
 ];
 
 fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {

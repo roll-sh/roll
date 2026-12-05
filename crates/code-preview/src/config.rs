@@ -282,6 +282,22 @@ impl RollToml {
         Self::parse(&text).map(Some)
     }
 
+    /// The same from a tree in the store, before anything is checked out. The outer error is
+    /// the store's (roll's); the inner one is the tree's `roll.toml`.
+    pub async fn load_at(tree: &code_control::Tree<'_>) -> anyhow::Result<Result<Option<RollToml>, String>> {
+        let Some(entry) = tree.code.store.entry(tree.repo, &tree.cs, FILE)? else { return Ok(Ok(None)) };
+        if !matches!(entry.file_mode(), Some(code_store::Mode::Regular | code_store::Mode::Executable)) {
+            return Ok(Err(format!("{FILE} must be a regular file")));
+        }
+        // Its size first: a big blob is never read.
+        if tree.code.store.blob_size(tree.repo, &entry.oid)?.is_none_or(|n| n as usize > MAX_BYTES) {
+            return Ok(Err(format!("{FILE} is larger than {} KiB", MAX_BYTES >> 10)));
+        }
+        let data = tree.code.store.get_blob(tree.repo, &entry.oid).await?.unwrap_or_default();
+        let Ok(text) = String::from_utf8(data.to_vec()) else { return Ok(Err(format!("{FILE} isn't valid UTF-8"))) };
+        Ok(Self::parse(&text).map(Some))
+    }
+
     pub fn parse(text: &str) -> Result<RollToml, String> {
         if text.len() > MAX_BYTES {
             return Err(format!("{FILE} is larger than {} KiB", MAX_BYTES >> 10));

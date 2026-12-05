@@ -1,7 +1,8 @@
 import { Minus, Plus, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
-import { codeApi, shortId, type Repo, type ReviewRules, type ReviewSettings } from "@/lib/code-api";
+import { codeApi, type Repo, type ReviewRules, type ReviewSettings } from "@/lib/code-api";
+import { shortId } from "@/lib/code-names";
 import { clampApprovals, parseGlobs, rulesPatch, tightened } from "@/lib/review";
 import { btn, Connecting, input, primary, Switch } from "../ui";
 import { Sheet, type Run } from "./shared";

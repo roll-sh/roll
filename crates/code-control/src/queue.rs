@@ -770,7 +770,9 @@ impl Code {
         }
         self.emit_queue(&r);
 
-        let result = self.test_at(&r, &settings, &tip, None, Some(w)).await?;
+        // A prefix of the batch is the repo's own only when every change in it is.
+        let trusted = |upto: usize| members[..upto].iter().all(|m| m.change.trusted && !m.change.outside);
+        let result = self.test_at(&r, &settings, &tip, trusted(members.len()), None, Some(w)).await?;
         if self.restart_if_dirty(&r, &members, w)? {
             return Ok(true);
         }
@@ -802,7 +804,7 @@ impl Code {
                 v.tip = Some(cs_id(&members[mid - 1].tip));
             }
             self.emit_queue(&r);
-            let result = self.test_at(&r, &settings, &members[mid - 1].tip, None, Some(w)).await?;
+            let result = self.test_at(&r, &settings, &members[mid - 1].tip, trusted(mid), None, Some(w)).await?;
             if self.restart_if_dirty(&r, &members, w)? {
                 return Ok(true);
             }
@@ -944,13 +946,16 @@ impl Code {
 
     // ── testing trees ──
 
-    /// Run checks on `cs`: the queue's required checks (or, with `only`, just those). Without
-    /// a runner (or a `roll.toml` and an explicit list) there's nothing to run: a pass.
+    /// Run checks on `cs` at the landing stage: the queue's required checks (or, with `only`,
+    /// just those). `trusted`: everything in it is the repo's own (a tree holding a fork's change
+    /// isn't). Without a runner (or a `roll.toml` and an explicit list) there's nothing to run: a
+    /// pass.
     pub async fn test_at(
         &self,
         r: &RepoRow,
         settings: &Settings,
         cs: &ChangesetId,
+        trusted: bool,
         only: Option<&BTreeSet<String>>,
         progress: Option<&Worker>,
     ) -> anyhow::Result<TestResult> {
@@ -959,24 +964,24 @@ impl Code {
             Some(only) => Some(only.clone()),
             None => settings.queue.checks.as_ref().map(|c| c.iter().cloned().collect()),
         };
-        // Most trees have no roll.toml: don't materialize them for nothing.
+        // Most trees have no roll.toml: nothing to plan.
         if self.store.entry(&r.id, cs, FILE)?.is_none() && required.as_ref().is_none_or(|r| r.is_empty()) {
             return Ok(TestResult::default());
         }
-        let tree = self.checkout(&r.id, cs).await?;
-        self.run_planned(r, settings, tree.path(), required.as_ref(), progress, &*runner).await
+        let tree = crate::Tree { code: self, repo: &r.id, cs: *cs, stage: crate::Stage::Landing, trusted };
+        self.run_planned(r, settings, &tree, required.as_ref(), progress, &*runner).await
     }
 
     async fn run_planned(
         &self,
         r: &RepoRow,
         settings: &Settings,
-        dir: &std::path::Path,
+        tree: &crate::Tree<'_>,
         required: Option<&BTreeSet<String>>,
         progress: Option<&Worker>,
         runner: &dyn crate::Runner,
     ) -> anyhow::Result<TestResult> {
-        let plan = runner.plan(r, dir).await?;
+        let plan = runner.plan(r, tree).await?;
         // A broken roll.toml shows up as an already failed check: it always counts.
         let mut checks: Vec<Check> =
             plan.into_iter().filter(|k| k.status != CheckStatus::Queued || required.is_none_or(|r| r.contains(&k.name))).collect();
@@ -1007,8 +1012,8 @@ impl Code {
         let runs = checks.iter().filter(|k| k.status == CheckStatus::Queued).cloned().map(|k| {
             let running = running.clone();
             async move {
-                let done = match runner.run(r, None, dir, &k).await {
-                    Ok(done) => done,
+                let done = match runner.run(r, None, tree, &k).await {
+                    Ok(done) => done.check,
                     Err(e) => Check { status: CheckStatus::Failure, summary: Some(format!("the runner failed: {e:#}")), ..k.clone() },
                 };
                 let mut all = running.lock();
@@ -1052,7 +1057,8 @@ impl Code {
         let base_failed = match self.baselines.get(&key) {
             Some(b) => b,
             None => {
-                let b = Arc::new(self.test_at(r, settings, base, Some(&failed), None).await?.failed());
+                // The default branch's head: landed, so the repo's own.
+                let b = Arc::new(self.test_at(r, settings, base, true, Some(&failed), None).await?.failed());
                 if b.is_empty() {
                     self.db.set_last_green(&r.id, &cs_id(base))?;
                 }

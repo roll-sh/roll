@@ -107,23 +107,63 @@ impl Client {
         Ok(self.url(&segments, query))
     }
 
-    /// Every review of pull request `number`, oldest first, page by page (the host serves 50 a
-    /// page whatever is asked), up to [`MAX_REVIEW_PAGES`].
+    /// The page size the instance serves: `limit` is clamped to its `[api] MAX_RESPONSE_ITEMS`
+    /// (`ToCorrectPageSize`), which `/settings/api` says (Gitea and Forgejo alike). Not knowing it
+    /// is an error: guessing it is how pages go unread.
+    async fn page_size(&self) -> Result<u32> {
+        #[derive(serde::Deserialize)]
+        struct ApiSettings {
+            max_response_items: Option<u32>,
+        }
+        let s: ApiSettings = self.get(self.url(&["settings", "api"], &[])).await?;
+        match s.max_response_items {
+            Some(n) if n > 0 => Ok(n.min(50)),
+            _ => Err(ForgeError::Incomplete("the host doesn't say how many items it serves a page".into())),
+        }
+    }
+
+    /// Every review of pull request `number`, oldest first, each once, or an error: never a part
+    /// of them read as if it were all.
+    ///
+    /// - What `X-Total-Count` counts (`ListPullReviews`: `CountReviews` over the issue's reviews)
+    ///   is every review row of the pull request, every type, other people's pending reviews
+    ///   included; a page then drops those (`ToPullReviewList`), so a page can be legitimately
+    ///   short and what was read can't be summed against the count. What is checked: the count is
+    ///   there, the pages read cover it at the instance's page size, no page holds more than that
+    ///   size, and they fit under the cap.
+    /// - The order: the host lists reviews oldest first (created, then id) and anyone may delete
+    ///   their own. A deletion moves later reviews onto earlier pages, so reading upwards could
+    ///   miss one (a review moved onto a page already read). Reading downwards, newest page
+    ///   first and page 1 last, can only see one twice (each kept once, by id), never miss one.
+    ///   A review added during the read goes on the newest page, already read: the read is the
+    ///   reviews as they were when it began, and the new one's own webhook brings it.
     async fn all_reviews(&self, repo: &RepoPath, number: u64) -> Result<Vec<api::Review>> {
         let n = number.to_string();
-        let mut all = Vec::new();
-        let mut page = 1;
-        loop {
-            let answer = self.send(Method::GET, self.repo_url(repo, &["pulls", &n, "reviews"], &page_query(page, 50))?, None).await?;
-            let got: Vec<api::Review> = answer.json()?;
-            let count = got.len();
-            all.extend(got.into_iter().take(50));
-            if count == 0 || page >= MAX_REVIEW_PAGES || !self.has_next(&answer.headers, count, 50) {
-                break;
-            }
-            page += 1;
+        let per = self.page_size().await?;
+        let total = |a: &http::Answer| {
+            a.headers
+                .get("x-total-count")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .ok_or_else(|| ForgeError::Incomplete(format!("the host didn't say how many reviews pull request {number} has")))
+        };
+        let first = self.send(Method::GET, self.repo_url(repo, &["pulls", &n, "reviews"], &page_query(1, 1))?, None).await?;
+        let before = total(&first)?;
+        let pages = before.div_ceil(per as u64).max(1);
+        if pages > MAX_REVIEW_PAGES as u64 {
+            return Err(ForgeError::Incomplete(format!("pull request {number} has more reviews than roll reads ({before})")));
         }
-        Ok(all)
+        let mut read: Vec<Vec<api::Review>> = Vec::new();
+        for page in (1..=pages as u32).rev() {
+            let answer = self.send(Method::GET, self.repo_url(repo, &["pulls", &n, "reviews"], &page_query(page, per as usize))?, None).await?;
+            let items: Vec<api::Review> = answer.json()?;
+            if items.len() > per as usize {
+                return Err(ForgeError::Incomplete(format!("the host served more than {per} reviews a page")));
+            }
+            read.push(items);
+        }
+        let mut seen = std::collections::HashSet::new();
+        Ok(read.into_iter().rev().flatten().filter(|r| seen.insert(r.id)).collect())
     }
 
     /// A review that only comments, holding one comment on `line` of `path`: its id.

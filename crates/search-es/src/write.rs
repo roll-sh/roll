@@ -1151,7 +1151,7 @@ pub fn copy_index(cluster: &Cluster, src: &Arc<IndexMeta>, dst: &Arc<IndexMeta>)
     let Some(se) = cluster.engine.loaded(&src.uuid) else { return Ok(()) };
     let mut searchers = Vec::with_capacity(se.shards.len());
     for shard in &se.shards {
-        shard.shard.refresh().map_err(convert::index_error)?;
+        shard.publish()?;
         searchers.push(shard.searcher());
     }
     copy_docs(cluster, &searchers, dst)

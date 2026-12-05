@@ -7375,6 +7375,12 @@ async fn a_previews_share_link_lets_its_guest_in_until_it_ends() {
             self.0.lock().push((env.into(), path.into()));
             Ok(vec![Note { path: path.into(), selector: "h1".into(), note: "bigger".into(), by: "ana".into(), at: 1 }])
         }
+        fn keeps_recordings(&self) -> bool {
+            false
+        }
+        async fn keep_recording(&self, _service: &str, _env: &str, _visitor: &str, _bytes: Vec<u8>) -> Result<Option<String>, (u16, String)> {
+            Ok(None)
+        }
     }
     let said = Arc::new(Said(Mutex::new(Vec::new())));
     w.apps.set_feedback_notes(said.clone());
@@ -7444,6 +7450,68 @@ async fn a_previews_share_link_lets_its_guest_in_until_it_ends() {
     // Revoked: out at the next request.
     links.revoked.store(true, Ordering::SeqCst);
     assert_eq!(send("GET", "/pricing", jar, None, "").await.unwrap().status(), StatusCode::UNAUTHORIZED);
+}
+
+/// A team visitor's note on a roll apps preview carries a session replay, as on previews' own
+/// proxy: their button records, their upload goes to roll previews and its token comes back;
+/// anyone else's upload is a 404 (a cookie by the link's name proves nothing), and one past
+/// 2 MiB a 413, read no further.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_team_visitors_note_carries_a_session_replay() {
+    use apps_control::integrations::{FeedbackNotes, Note};
+    let w = world_with(|c| c.web_url = Some("https://roll.test".into())).await;
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let mut hosts = BTreeMap::new();
+    for (env, access) in [("pv-team", json!({"token": "t".repeat(32)})), ("pv-open", Value::Null)] {
+        let base = format!("/v1/apps/services/{id}/environments/{env}");
+        let (st, e) = call(&w.api, "PUT", &base, Some(json!({"ephemeral": true, "access": access, "feedback": true}))).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+        let (_, d) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({}))).await;
+        settled(&w, &id, env, d["id"].as_str().unwrap()).await;
+        hosts.insert(env, host(&call(&w.api, "GET", &base, None).await.1["url"]));
+    }
+    struct Kept(Mutex<Vec<(String, String, usize)>>);
+    #[async_trait]
+    impl FeedbackNotes for Kept {
+        async fn notes(&self, _service: &str, _env: &str, _path: &str) -> anyhow::Result<Vec<Note>> {
+            Ok(Vec::new())
+        }
+        fn keeps_recordings(&self) -> bool {
+            true
+        }
+        async fn keep_recording(&self, _service: &str, env: &str, visitor: &str, bytes: Vec<u8>) -> Result<Option<String>, (u16, String)> {
+            self.0.lock().push((env.into(), visitor.into(), bytes.len()));
+            Ok(Some("rrc_1".into()))
+        }
+    }
+    let kept = Arc::new(Kept(Mutex::new(Vec::new())));
+    w.apps.set_feedback_notes(kept.clone());
+    let send = |env: &'static str, method: &'static str, path: &'static str, cookie: &str, body: Body| {
+        let h = &hosts[env];
+        let req = Request::builder().method(method).uri(path).header("host", h).header("origin", format!("http://{h}")).header("cookie", cookie).body(body).unwrap();
+        w.public.clone().oneshot(req)
+    };
+    let text = |r: axum::response::Response| async move { String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap() };
+    let team = format!("roll_access_pv-team={}", "t".repeat(32));
+    // The team's button records; nobody else's does.
+    let js = text(send("pv-team", "GET", "/__roll/feedback.js", &team, Body::empty()).await.unwrap()).await;
+    assert!(js.contains("roll previews' session recorder"), "the team's button records");
+    let r = send("pv-team", "POST", "/__roll/recording", &team, Body::from(r#"{"events":[]}"#)).await.unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    assert_eq!(serde_json::from_str::<Value>(&text(r).await).unwrap(), json!({"recording": "rrc_1"}));
+    {
+        let kept = kept.0.lock();
+        assert!(kept.len() == 1 && kept[0].0 == "pv-team" && kept[0].1.starts_with("link:") && kept[0].2 == 13, "{kept:?}");
+    }
+    assert_eq!(send("pv-team", "GET", "/__roll/recording", &team, Body::empty()).await.unwrap().status(), StatusCode::NOT_FOUND, "nothing of one goes out");
+    let anyone = "roll_access_pv-open=junk";
+    assert!(text(send("pv-open", "GET", "/__roll/feedback.js", anyone, Body::empty()).await.unwrap()).await.contains("recorder = null(host)"), "an outsider's button records nothing");
+    assert_eq!(send("pv-open", "POST", "/__roll/recording", anyone, Body::from("{}")).await.unwrap().status(), StatusCode::NOT_FOUND, "nor uploads");
+    // Past 2 MiB, in chunks with no length said: refused, nothing handed on.
+    let chunks = futures::stream::iter((0..33).map(|_| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b' '; 64 << 10]))));
+    assert_eq!(send("pv-team", "POST", "/__roll/recording", &team, Body::from_stream(chunks)).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(kept.0.lock().len(), 1);
 }
 
 /// A worker that follows its work: its instances follow a stream group's lag within its bounds,

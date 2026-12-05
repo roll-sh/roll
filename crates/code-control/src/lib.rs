@@ -34,7 +34,7 @@ pub mod streams;
 pub mod trackers;
 pub mod webhooks;
 
-pub use ext::{Asker, CredentialValue, FoundLeak, GrantReach, PreviewBackend, PushScan, Refused, Reread, Revealed, Runner, SecretEnv, SecretsAsker, StoreCredential, StoreTarget, StoredCredential};
+pub use ext::{About, Asker, Cause, CredentialValue, FoundLeak, GrantReach, PreviewBackend, PushScan, Ran, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
 
 use axum::Json;

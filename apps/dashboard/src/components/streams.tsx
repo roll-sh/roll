@@ -18,9 +18,10 @@ import {
 import { operatorHeaders } from "@/lib/code-token";
 import { streamSse } from "@/lib/sse";
 import { AppShell } from "./app-shell";
-import { Connecting, pressable } from "./ui";
+import { Connecting, Offline as SharedOffline, pressable } from "./ui";
 import { useMarkActions } from "./mark-state";
 import { confirmAction } from "@/components/confirm-dialog";
+import { copyPlain } from "@/lib/clipboard";
 
 const POLL_MS = 2500;
 const TAIL_ROWS = 40;
@@ -37,7 +38,7 @@ type Run = (key: string, fn: () => Promise<unknown>) => Promise<void>;
 function useCopy() {
   const [copied, setCopied] = useState<string | null>(null);
   const copy = (key: string, text: string) => {
-    navigator.clipboard?.writeText(text);
+    copyPlain(text).catch(() => {});
     setCopied(key);
     setTimeout(() => setCopied((c) => (c === key ? null : c)), 1200);
   };
@@ -332,18 +333,9 @@ function SecretOnce({ connect, onDone }: { connect: Connect; onDone: () => void 
 
 function Offline() {
   return (
-    <section className="relative isolate mt-6 overflow-hidden rounded-2xl border border-line bg-panel">
-      <DotField spacing={18} radius={90} className="-z-10 text-fg" />
-      <div className="flex flex-col items-start gap-3 p-8">
-        <HorizonMark state="sleep" size={40} />
-        <h2 className="text-[15px] font-medium">rolld isn&apos;t running</h2>
-        <p className="max-w-md text-[13px] text-muted">
-          The dashboard talks to the local control plane at <code className="font-mono text-fg">{ROLL_API}</code>. Start it
-          from the repo root; Kafka clients connect on port 9092:
-        </p>
-        <pre className="rounded-lg border border-line bg-bg px-3 py-2 font-mono text-[12px]">cargo run -p rolld</pre>
-      </div>
-    </section>
+    <SharedOffline what="roll streams">
+      <p>Kafka clients connect on port 9092.</p>
+    </SharedOffline>
   );
 }
 

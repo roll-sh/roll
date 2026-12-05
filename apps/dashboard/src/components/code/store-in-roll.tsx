@@ -4,6 +4,7 @@ import { Link } from "@/components/link";
 import { codeApi, type Blocker, type UnstoredStored, type UnstoredTarget } from "@/lib/code-api";
 import { Dialog } from "../agents/ui/dialog";
 import { button, ErrorNote, errorText, field, ghost, primary } from "../secrets/ui";
+import { copyPlain } from "@/lib/clipboard";
 
 /**
  * "Store in roll" for a `secret_unstored` notice (docs/secrets.md, "Credentials roll doesn't hold"):
@@ -152,7 +153,7 @@ function Stored({ stored, onClose }: { stored: UnstoredStored; onClose: () => vo
           type="button"
           className={button}
           onClick={() => {
-            void navigator.clipboard?.writeText(stored.replacement);
+            void copyPlain(stored.replacement).catch(() => {});
             setCopied(true);
             setTimeout(() => setCopied(false), 1200);
           }}

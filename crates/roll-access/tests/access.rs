@@ -4047,19 +4047,21 @@ async fn an_incident_is_noticed_and_cut_off() {
         let (s, used) = d.call(&token, Method::GET, "/v1/workspace/projects", None).await;
         let (_, unknown) = d.call(&roll_access::new_secret("rlt_"), Method::GET, "/v1/workspace/projects", None).await;
         assert_eq!((s, &used), (StatusCode::UNAUTHORIZED, &unknown));
-        // It's on the token and in the audit log; the admins and its owner are told.
-        let (_, got) = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{id}"), None).await;
-        assert!(got["last_used_at"].is_i64(), "{got}");
-        let (_, log) = d.call(OPERATOR, Method::GET, "/v1/access/audit?limit=50", None).await;
-        assert!(log.as_array().unwrap().iter().any(|e| e["source"] == "decoy" && e["grant_id"] == id.as_str() && e["route"] == "/v1/workspace/projects"), "{log}");
-        let mut told = Vec::new();
+        // It's on the token and in the audit log (recorded after the 401 went out); the admins
+        // and its owner are told.
+        let (mut got, mut log, mut told) = (Value::Null, Value::Null, Vec::new());
         for _ in 0..100 {
+            got = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{id}"), None).await.1;
+            log = d.call(OPERATOR, Method::GET, "/v1/access/audit?limit=50", None).await.1;
             told = d.people.1.lock().unwrap().clone();
-            if told.iter().any(|t| t.starts_with("usr_root: A decoy token was used")) && told.iter().any(|t| t.starts_with("usr_alice: A decoy token was used")) {
+            let logged = log.as_array().unwrap().iter().any(|e| e["source"] == "decoy" && e["grant_id"] == id.as_str() && e["route"] == "/v1/workspace/projects");
+            if got["last_used_at"].is_i64() && logged && told.iter().any(|t| t.starts_with("usr_root: A decoy token was used")) && told.iter().any(|t| t.starts_with("usr_alice: A decoy token was used")) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        assert!(got["last_used_at"].is_i64(), "{got}");
+        assert!(log.as_array().unwrap().iter().any(|e| e["source"] == "decoy" && e["grant_id"] == id.as_str() && e["route"] == "/v1/workspace/projects"), "{log}");
         assert!(told.iter().any(|t| t.starts_with("usr_root: A decoy token was used")) && told.iter().any(|t| t.starts_with("usr_alice: A decoy token was used")), "{told:?}");
         // On the operator's feed once an hour, however often it's tried.
         d.call(&token, Method::GET, "/v1/workspace/projects", None).await;

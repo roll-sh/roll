@@ -13,6 +13,7 @@ import type { Machine, ProviderInfo } from "@/lib/agents-api";
 import { readLogin, signInCommand, tail } from "@/lib/agents-login";
 import { input, primary } from "../ui";
 import { ProviderLogo } from "./provider-logo";
+import { copyPlain } from "@/lib/clipboard";
 
 type Phase = "starting" | "open" | "sent" | "done" | "failed";
 
@@ -245,7 +246,7 @@ export function SignInPanel({ s, client, focus }: { s: SignIn; client: AgentsCli
                     <code className="rounded-md border border-line-2 bg-bg px-2 py-1 font-mono text-[14px] tracking-[0.08em] text-fg">{view.code}</code>
                     <button
                       type="button"
-                      onClick={() => navigator.clipboard?.writeText(view.code!).then(() => setCopied(true), () => {})}
+                      onClick={() => copyPlain(view.code!).then(() => setCopied(true), () => {})}
                       className={quiet}
                     >
                       {copied ? <Check className="size-3.5" /> : <ClipboardCopy className="size-3.5" />} {copied ? "Copied" : "Copy"}

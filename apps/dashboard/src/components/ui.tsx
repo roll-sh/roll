@@ -5,6 +5,7 @@ import { ROLL_API } from "@/lib/roll-api";
 import { ago as since } from "@/lib/time";
 import { SkeletonLines, SkeletonList, SkeletonPage } from "./loading";
 import { useMarkBusy } from "./mark-state";
+import { copyPlain } from "@/lib/clipboard";
 
 /** Shared building blocks of the dashboard pages (Postgres, Redis). */
 
@@ -24,11 +25,12 @@ export function ago(ts: number) {
 
 export function useCopy() {
   const [copied, setCopied] = useState<string | null>(null);
-  const copy = (key: string, text: string) => {
-    navigator.clipboard?.writeText(text);
-    setCopied(key);
-    setTimeout(() => setCopied((c) => (c === key ? null : c)), 1200);
-  };
+  // "Copied" only once it was: a roll served over plain http copies through a selection instead.
+  const copy = (key: string, text: string) =>
+    void copyPlain(text).then(() => {
+      setCopied(key);
+      setTimeout(() => setCopied((c) => (c === key ? null : c)), 1200);
+    }, () => {});
   return { copied, copy };
 }
 
@@ -245,16 +247,29 @@ export function EmptyPanel({ children }: { children: ReactNode }) {
   );
 }
 
-export function Offline() {
+/**
+ * roll's API isn't answering: one message on every page, said the way a person needs it, with Try
+ * again. How to start rolld (and a product's own notes, `children`) shows only in a development
+ * build: a person on roll.sh never sees `cargo run`.
+ */
+export function Offline({ what = "roll", api = ROLL_API, children }: { what?: string; api?: string; children?: ReactNode }) {
   return (
     <EmptyPanel>
       <HorizonMark state="sleep" size={40} />
-      <h2 className="text-[15px] font-medium">rolld isn&apos;t running</h2>
+      <h2 className="text-[15px] font-medium">Can&apos;t reach {what}</h2>
       <p className="max-w-md text-[13px] text-muted">
-        The dashboard talks to the local control plane at <code className="font-mono text-fg">{ROLL_API}</code>.
-        Start it from the repo root (needs Docker):
+        roll&apos;s API at <code className="font-mono text-fg">{api.replace(/^https?:\/\//, "")}</code> isn&apos;t answering. Check your connection, then try again.
       </p>
-      <pre className="rounded-lg border border-line bg-bg px-3 py-2 font-mono text-[12px]">cargo run -p rolld</pre>
+      <button type="button" onClick={() => window.location.reload()} className={btn}>
+        <RefreshCw className="size-3.5" strokeWidth={1.5} /> Try again
+      </button>
+      {import.meta.env.DEV && (
+        <div className="space-y-2 border-t border-line pt-3 text-[12px] text-subtle">
+          <p>Developing? Start rolld from the repo root (needs Docker):</p>
+          <pre className="rounded-lg border border-line bg-bg px-3 py-2 font-mono text-[12px] text-fg">cargo run -p rolld</pre>
+          {children}
+        </div>
+      )}
     </EmptyPanel>
   );
 }
@@ -262,6 +277,8 @@ export function Offline() {
 /** Stat tiles in a hairline grid. Numbers are Geist Mono. */
 /** A figure that's a word ("scaled to zero", "active"), not a number or an id: set in the UI face. */
 const isWord = (v: ReactNode) => typeof v === "string" && /\p{L}{3}/u.test(v) && !/\d/.test(v);
+/** An address ("127.0.0.1:48211", "*.search.roll.sh"): smaller on a phone, so its port isn't broken onto a line of its own. */
+const isAddress = (v: ReactNode) => typeof v === "string" && /[:/*]/.test(v) && v.length > 10;
 
 export function Stats({
   items,
@@ -279,7 +296,12 @@ export function Stats({
           <p className="text-[12px] text-subtle">{s.label}</p>
           {/* On a phone two figures share a row: a word value ("scaled to zero") and the sub-line wrap
               rather than cut off. */}
-          <p className={`mt-2 text-lg leading-tight font-semibold tracking-[-0.03em] break-words sm:truncate sm:text-xl ${isWord(s.value) ? "" : "font-mono tabular-nums"}`}>{s.value}</p>
+          <p
+            title={typeof s.value === "string" ? s.value : undefined}
+            className={`mt-2 leading-tight font-semibold tracking-[-0.03em] break-words sm:truncate sm:text-xl ${isAddress(s.value) ? "text-[13px] break-all" : "text-lg"} ${isWord(s.value) ? "" : "font-mono tabular-nums"}`}
+          >
+            {s.value}
+          </p>
           <div className={`mt-1 text-[12px] leading-snug sm:truncate ${s.tone === "ok" ? "text-ok" : "text-muted"}`}>{s.hint ?? " "}</div>
         </div>
       ))}
@@ -355,6 +377,7 @@ export function Confirm({
   word,
   action,
   busy,
+  disabled = false,
   onConfirm,
   onCancel,
   children,
@@ -362,6 +385,8 @@ export function Confirm({
   word: string;
   action: string;
   busy: boolean;
+  /** Holds the action back even once the word is typed (what it acts on isn't valid yet). */
+  disabled?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
   children: ReactNode;
@@ -372,7 +397,7 @@ export function Confirm({
       className="rise space-y-3 rounded-lg border border-danger/40 bg-danger/5 p-4"
       onSubmit={(e) => {
         e.preventDefault();
-        if (typed === word) onConfirm();
+        if (typed === word && !disabled) onConfirm();
       }}
     >
       <div className="text-[13px] text-muted">{children}</div>
@@ -389,7 +414,7 @@ export function Confirm({
         />
       </label>
       <div className="flex gap-2">
-        <button type="submit" disabled={busy || typed !== word} className={danger}>
+        <button type="submit" disabled={busy || disabled || typed !== word} className={danger}>
           {busy ? <span className="shimmer">Working…</span> : action}
         </button>
         <button type="button" onClick={onCancel} className={btn}>

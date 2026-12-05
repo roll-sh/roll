@@ -34,16 +34,22 @@ mod syncs;
 /// roll search's inference endpoints keyed by a project's secret (`syncs::search`).
 pub use syncs::search::router as search_inference;
 
-/// `X-Roll-Guard` (a credential guard's scan, audited apart as `secrets.guard`) is roll MCP's
-/// alone: kept only on a request its guard tool makes in process (`McpCall` with tool `guard`),
-/// removed from anyone else's, so no caller can file deliberate scans under the guard's name.
-pub async fn guard_header(req: Request<Body>) -> Request<Body> {
-    keep_guard_header(req)
+/// What roll secrets knows of a call through roll's MCP server (roll-access's `McpCall`, which only
+/// roll MCP's in-process requests carry). Every such call is [`roll_secrets::ThroughMcp`]: a
+/// person's own call for others refuses it, even on their session. `X-Roll-Guard` (a credential
+/// guard's scan, audited apart as `secrets.guard`) is kept only on a request its guard tool makes
+/// (`McpCall` with tool `guard`), removed from anyone else's, so no caller can file deliberate scans
+/// under the guard's name.
+pub async fn from_roll_mcp(req: Request<Body>) -> Request<Body> {
+    mark_roll_mcp(req)
 }
 
-fn keep_guard_header(mut req: Request<Body>) -> Request<Body> {
-    let from_guard = req.extensions().get::<roll_access::evaluate::McpCall>().is_some_and(|m| &*m.tool == "guard");
-    if !from_guard {
+fn mark_roll_mcp(mut req: Request<Body>) -> Request<Body> {
+    let call = req.extensions().get::<roll_access::evaluate::McpCall>().map(|m| &*m.tool == "guard");
+    if call.is_some() {
+        req.extensions_mut().insert(roll_secrets::ThroughMcp);
+    }
+    if call != Some(true) {
         req.headers_mut().remove("x-roll-guard");
     }
     req
@@ -2305,6 +2311,29 @@ fn over_root(mut root: roll_secrets::Values, own: roll_secrets::Values) -> (roll
     (root, mine)
 }
 
+/// Of a service's resolve's `problems`, those that aren't roll apps' link keys in its folder (its
+/// own `no-inherit` links, docs/apps/links-in-secrets.md). Those are left out: a linked resource
+/// deleted or not answering leaves the link's variables out of the deploy, and roll apps, reading
+/// the link itself when the folder's keys are missing, says so in its notices, as before the keys
+/// moved. Names only, never a value.
+fn not_app_links(secrets: &Secrets, project: &str, env: &str, service: &str, problems: Vec<roll_secrets::Problem>) -> Vec<roll_secrets::Problem> {
+    if problems.is_empty() {
+        return problems;
+    }
+    let folder = apps_control::model::service_folder(service);
+    let listed = secrets.secrets(project, env, &folder, &roll_secrets::Caller::consumer("roll:apps")).unwrap_or_default();
+    let app_links: std::collections::HashSet<String> = listed
+        .into_iter()
+        .filter(|s| s.link.is_some() && s.source == roll_secrets::Source::Own && s.tags.iter().any(|t| t == roll_secrets::names::NO_INHERIT))
+        .map(|s| s.key)
+        .collect();
+    let (left_out, rest): (Vec<_>, Vec<_>) = problems.into_iter().partition(|p| app_links.contains(&p.key));
+    for p in &left_out {
+        tracing::info!(%project, %env, key = %p.key, "apps: a link key in the service's folder didn't resolve, so it's left out: {}", p.problem);
+    }
+    rest
+}
+
 /// A CA kept no closer than this to its end: a newer one is asked for, and apps redeploys to it.
 const CA_RENEW_MS: i64 = 3 * 3_600_000;
 
@@ -2345,7 +2374,8 @@ impl apps_control::integrations::SecretSource for ForApps {
             };
             // roll secrets narrows an untrusted environment's reader itself (no protected
             // environment, no sensitive key); dynamic keys are left out here.
-            let (v, own) = read_service(&service, |path| secrets.values_for(&project, &env, path, true, Some(&consumer), !untrusted, &caller))?;
+            let (mut v, own) = read_service(&service, |path| secrets.values_for(&project, &env, path, true, Some(&consumer), !untrusted, &caller))?;
+            v.problems = not_app_links(&secrets, &project, &env, &service, std::mem::take(&mut v.problems));
             if untrusted {
                 for p in &v.problems {
                     tracing::info!(%project, %env, key = %p.key, "apps: an untrusted preview's secret didn't resolve, so it's left out: {}", p.problem);
@@ -2456,7 +2486,8 @@ impl apps_control::integrations::SecretSource for ForApps {
                 }
                 Err(e) => return Err(e.into()),
             };
-            let (v, own) = v;
+            let (mut v, own) = v;
+            v.problems = not_app_links(&secrets, &project, &env, &service, std::mem::take(&mut v.problems));
             if untrusted {
                 for p in &v.problems {
                     tracing::info!(%project, %env, key = %p.key, "apps: a closed preview's secret didn't resolve, so it's left out: {}", p.problem);
@@ -2633,7 +2664,15 @@ impl apps_control::integrations::SecretSource for ForApps {
                 message: Some(message.clone()),
                 ops: set
                     .iter()
-                    .map(|v| roll_secrets::Op::Set { key: v.name.clone(), value: Some(v.value.clone()), comment: None, tags: v.sensitive.then(|| vec![roll_secrets::names::SENSITIVE.to_string()]), kind: None, link: None, path: None, expires_at: None, if_version: None })
+                    .map(|v| match &v.link {
+                        // A link's key (docs/apps/links-in-secrets.md): roll secrets' own live link,
+                        // never inherited by an environment based on this one (a preview's).
+                        Some(l) => {
+                            let link = roll_secrets::Link { kind: l.kind.as_str().to_string(), r#ref: l.r#ref.clone(), field: l.field.clone(), mode: roll_secrets::links::Mode::Live, options: Default::default() };
+                            roll_secrets::Op::Set { key: v.name.clone(), value: None, comment: None, tags: Some(vec![roll_secrets::names::NO_INHERIT.to_string()]), kind: None, link: Some(Some(link)), path: None, expires_at: None, if_version: None }
+                        }
+                        None => roll_secrets::Op::Set { key: v.name.clone(), value: Some(v.value.clone()), comment: None, tags: v.sensitive.then(|| vec![roll_secrets::names::SENSITIVE.to_string()]), kind: None, link: None, path: None, expires_at: None, if_version: None },
+                    })
                     .chain(unset.iter().map(|k| roll_secrets::Op::Delete { key: k.clone(), kind: None, path: None, if_version: None }))
                     .collect(),
                 if_seq: None,
@@ -2648,6 +2687,33 @@ impl apps_control::integrations::SecretSource for ForApps {
                 Err(roll_secrets::Error::Conflict("approval_required", _)) => Ok(FolderWrite::Requested { id: secrets.open_request(&project, &env, batch(), &caller).map_err(|e| anyhow::anyhow!("{e}"))?.id }),
                 Err(e) => Err(anyhow::anyhow!("{e}")),
             }
+        })
+        .await?
+    }
+
+    /// The root's and the service's folder's keys as roll apps lists them (no value read).
+    async fn service_keys(&self, project: &str, env: &str, service: &str) -> anyhow::Result<Vec<apps_control::integrations::ServiceKey>> {
+        let Some((secrets, _)) = self.0.get().cloned() else { return Ok(Vec::new()) };
+        let (project, env, service) = (project.to_string(), env.to_string(), service.to_string());
+        tokio::task::spawn_blocking(move || {
+            let caller = roll_secrets::Caller::consumer("roll:apps");
+            let [root, folder] = service_paths(&service);
+            let mut out = Vec::new();
+            for (path, mine) in [(root, false), (folder, true)] {
+                let listed = match secrets.secrets(&project, &env, &path, &caller) {
+                    Ok(l) => l,
+                    Err(roll_secrets::Error::NotFound(_)) => Vec::new(),
+                    Err(e) => return Err(anyhow::anyhow!("{e}")),
+                };
+                out.extend(listed.into_iter().map(|s| apps_control::integrations::ServiceKey {
+                    folder: mine,
+                    own: s.source == roll_secrets::Source::Own,
+                    no_inherit: s.tags.iter().any(|t| t == roll_secrets::names::NO_INHERIT),
+                    link: s.link.and_then(|l| Some((apps_control::model::LinkKind::parse(&l.kind).ok()?, l.r#ref))),
+                    name: s.key,
+                }));
+            }
+            Ok(out)
         })
         .await?
     }
@@ -3213,6 +3279,34 @@ impl roll_secrets::Workloads for Workloads {
         self.0.revoke_decoy(id, "its decoy key was changed or deleted").map(|_| ()).map_err(|e| Error::Internal(format!("revoking a decoy token: {e}")))
     }
 
+    fn decoys_revoked(&self, ids: &[String]) -> roll_secrets::Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        for id in ids {
+            match self.0.store.get(id) {
+                Ok(g) if g.revoked_at.is_some() => out.push((id.clone(), g.revoked_why.unwrap_or_else(|| "revoked".into()))),
+                Ok(_) => {}
+                Err(roll_access::Error::NotFound(_)) => out.push((id.clone(), "gone".into())),
+                Err(e) => return Err(Error::Internal(format!("reading a decoy token: {e}"))),
+            }
+        }
+        Ok(out)
+    }
+
+    /// roll's own secrets in text roll secrets saw leave: what roll code's landings and GitHub's
+    /// secret scanning do with theirs (`Access::revoke_leaked`: audited, its person mailed).
+    fn revoke_leaked(&self, text: &[String], found_at: &str) -> usize {
+        let mut found: Vec<String> = text.iter().flat_map(|t| roll_access::find_secrets(t)).collect();
+        found.sort();
+        found.dedup();
+        if found.is_empty() {
+            return 0;
+        }
+        self.0.revoke_leaked(&found, found_at).map(|g| g.len()).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "revoking leaked tokens");
+            0
+        })
+    }
+
     /// An incident's cut-off: `Access::revoke_many`, one write, all or none, an audit row per grant
     /// with why and who. Called from roll secrets' blocking threads, as `mint` is.
     fn revoke_many(&self, ids: &[String], why: &str, by: &str) -> roll_secrets::Result<()> {
@@ -3339,6 +3433,10 @@ impl ForCode {
         let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
         let (slug, path) = environment.split_once(':').unwrap_or((environment, "/"));
         let (slug, path, consumer) = (slug.to_string(), path.to_string(), consumer.to_string());
+        // A check (no asker) names its environment in its repo's roll.toml: one that's missing,
+        // protected or doesn't resolve is refused, so the check says it's the table's.
+        let check = asker.is_none();
+        let refuse = move |m: String| -> anyhow::Error { if check { code_control::Refused(m).into() } else { anyhow::anyhow!(m) } };
         tokio::task::spawn_blocking(move || {
             let (base, consumer) = match asker {
                 // As the person or token that asked: managing a code owner isn't revealing a
@@ -3363,14 +3461,15 @@ impl ForCode {
             let principal = base.made_by().to_string();
             let caller = secrets.untrusted(&project, &base.not_runtime())?;
             if !caller.allows(roll_secrets::Action::Reveal, &roll_secrets::Scope::at(&project, &slug, &path)) {
-                anyhow::bail!("{slug} is protected: protected environments never go to checks or sandboxes");
+                return Err(refuse(format!("{slug} is protected: protected environments never go to checks or sandboxes")));
             }
             let v = secrets.values(&project, &slug, &path, true, Some(&consumer), &caller).map_err(|e| match e {
                 roll_secrets::Error::Forbidden(m) => code_control::Refused(m).into(),
+                roll_secrets::Error::NotFound(m) => refuse(m),
                 e => anyhow::Error::from(e),
             })?;
             if let Some(p) = v.problems.first() {
-                anyhow::bail!("{} of {slug} didn't resolve ({}: {})", v.problems.len(), p.key, p.problem);
+                return Err(refuse(format!("{} of {slug} didn't resolve ({}: {})", v.problems.len(), p.key, p.problem)));
             }
             Ok((principal, v.values.into_iter().map(|(k, v)| (k, v.expose().to_string())).collect()))
         })
@@ -3428,7 +3527,7 @@ impl code_control::SecretEnv for ForCode {
         // on their canvas, and its checks and previews would get their values.
         let project = tokio::task::spawn_blocking(move || ws.projects_of(roll_workspace::Kind::Repo.as_str(), &r).map(|ps| ps.into_iter().find(|p| secrets.counts_for_repo(p, &r))))
             .await??
-            .ok_or_else(|| anyhow::anyhow!("{repo} isn't on a workspace project's canvas, so it has no secrets"))?;
+            .ok_or_else(|| code_control::Refused(format!("{repo} isn't on a workspace project's canvas, so it has no secrets")))?;
         Ok(self.resolve(project, environment, consumer, None).await?.1)
     }
 
@@ -3717,16 +3816,20 @@ mod tests {
     }
 
     #[test]
-    fn only_roll_mcps_guard_keeps_the_guard_header() {
+    fn only_roll_mcps_guard_keeps_the_guard_header_and_mcp_calls_are_marked() {
         let req = || super::Request::builder().uri("/v1/secrets/projects/p/leaks").header("x-roll-guard", "1").body(super::Body::empty()).unwrap();
-        assert!(super::keep_guard_header(req()).headers().get("x-roll-guard").is_none(), "a caller's own header is dropped");
+        let own = super::mark_roll_mcp(req());
+        assert!(own.headers().get("x-roll-guard").is_none(), "a caller's own header is dropped");
+        assert!(own.extensions().get::<roll_secrets::ThroughMcp>().is_none(), "a caller's own request isn't MCP's");
         let call = |tool: &str| roll_access::evaluate::McpCall { tool: tool.into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false };
         let mut other = req();
         other.extensions_mut().insert(call("secrets_scan"));
-        assert!(super::keep_guard_header(other).headers().get("x-roll-guard").is_none(), "another tool's isn't the guard");
+        let other = super::mark_roll_mcp(other);
+        assert!(other.headers().get("x-roll-guard").is_none(), "another tool's isn't the guard");
+        assert!(other.extensions().get::<roll_secrets::ThroughMcp>().is_some(), "a tool's call is MCP's (a person's own calls refuse it)");
         let mut guard = req();
         guard.extensions_mut().insert(call("guard"));
-        assert!(super::keep_guard_header(guard).headers().get("x-roll-guard").is_some(), "the guard's stays");
+        assert!(super::mark_roll_mcp(guard).headers().get("x-roll-guard").is_some(), "the guard's stays");
     }
 
     use axum::http::HeaderMap;
@@ -4202,7 +4305,9 @@ mod tests {
     }
 
     /// A decoy key's token, used where it was planted: roll-access refuses it and roll secrets
-    /// raises `decoy_used` on the key; deleting the key revokes the token (rolld's wiring).
+    /// raises `decoy_used` on the key; deleting the key revokes the token (rolld's wiring). Text
+    /// reported published revokes roll's own tokens in it, but never disarms a decoy; a decoy
+    /// revoked on roll access's tokens page ends in roll secrets too.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_decoy_keys_token_raises_decoy_used_and_dies_with_its_key() {
         use tower::ServiceExt;
@@ -4261,9 +4366,39 @@ mod tests {
         assert_eq!((first.issue, first.key.as_str()), (roll_secrets::health::Issue::DecoyUsed, "OLD_DEPLOY_TOKEN"));
         assert!(first.detail.contains("198.51.100.4"), "{}", first.detail);
         assert_eq!(first.decoy.as_ref().and_then(|d| d.used_route.as_deref()), Some("/v1/secrets/whoami"));
+
+        // Text someone reports published: a live roll token in it is revoked (roll-access's
+        // leak path); the decoy beside it stays armed, and a token's answer is a normal key's.
+        let rule = roll_secrets::access::rule(&project, None, None, &[roll_secrets::Action::Read]);
+        let new = roll_access::store::NewGrant { name: "ci deploy".into(), rules: roll_auth::scope::Scope(vec![rule]), ..Default::default() };
+        let (live, secret) = access.store.create(&new, roll_auth::GrantKind::Token, "operator", None, None).unwrap();
+        let (s2, p2) = (secrets.clone(), project.clone());
+        let (report, decoy) = (vec![format!("ROLL_TOKEN={secret}"), value.expose().to_string()], value.expose().to_string());
+        let found = tokio::task::spawn_blocking(move || s2.scan_as(&p2, &report, &roll_secrets::Caller::operator(), false, true)).await.unwrap().unwrap();
+        assert_eq!(found.iter().map(|f| f.leak.key.as_str()).collect::<Vec<_>>(), ["OLD_DEPLOY_TOKEN"]);
+        assert!(access.store.get(&live.id).unwrap().revoked_at.is_some() && access.store.by_secret(&secret).unwrap().is_none(), "the leaked token is revoked");
+        let armed = access.store.by_secret(&decoy).unwrap().expect("the decoy is still there");
+        assert!(armed.decoy && armed.revoked_at.is_none(), "found is what a decoy is for");
+        let health = secrets.project_health(&project, &operator, false).unwrap();
+        assert!(!health.iter().any(|f| f.issue == roll_secrets::health::Issue::Leaked), "no one rotates a decoy: {health:?}");
+
         assert!(call("DELETE", "/secrets/OLD_DEPLOY_TOKEN", None).await.unwrap().status().is_success());
         assert!(access.store.by_secret(value.expose()).unwrap().is_none());
         assert!(access.store.get(&g.id).unwrap().revoked_at.is_some());
+
+        // Another decoy, revoked on roll access's tokens page: roll secrets shows it armed no more.
+        let made = call("POST", "/decoys", Some(json!({ "key": "SPARE_DEPLOY_TOKEN", "kind": "rlt" }))).await.unwrap();
+        assert_eq!(made.status(), axum::http::StatusCode::CREATED);
+        let (spare, _) = secrets.reveal(&project, "production", "/", "SPARE_DEPLOY_TOKEN", false, &operator).unwrap();
+        let sg = access.store.by_secret(spare.expose()).unwrap().expect("a decoy grant");
+        let shown = |s: &Arc<roll_secrets::Secrets>| s.secret(&project, "production", "/", "SPARE_DEPLOY_TOKEN", None, &operator).unwrap().decoy.is_some();
+        assert!(shown(&secrets));
+        access.store.revoke(&sg.id).unwrap();
+        let s2 = secrets.clone();
+        tokio::task::spawn_blocking(move || s2.sweep().unwrap()).await.unwrap();
+        assert!(!shown(&secrets), "ended with its token");
+        let audit = secrets.audit(&project, roll_secrets::AuditFilter::default(), &operator).unwrap();
+        assert!(audit.iter().any(|a| a.action == "secrets.alert.decoy_ended" && a.summary.contains("SPARE_DEPLOY_TOKEN")), "{audit:?}");
     }
 
     /// A frozen folder stops roll's own readers, which do everything in-process: a service's

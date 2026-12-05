@@ -1830,10 +1830,28 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     `MYSQL_*`) and another service's `${{ <this>.NAME }}` read this service's own variables as its
     deploy reads them: its folder (resolved as this service, audited as it), then roll apps' own
     rows over it (`Apps::own_values`), never the environment's root or a closed environment's key
-    bound to hosts. A folder's `sensitive` key read by a reference seals the reference.
+    bound to hosts, and never the service's link keys. A folder's `sensitive` key read by a reference seals the reference.
     `api.rs::a_link_to_a_template_database_reads_its_credentials_after_they_move`.
-  - **Links** (`DATABASE_URL` and the rest) are still roll apps' own links: they're next to become
-    per-environment keys in the service's folder, as roll secrets' links are.
+  - **Links** (docs/apps/links-in-secrets.md): a Postgres link's `DATABASE_URL` and a Redis
+    link's `REDIS_URL` (and its REST pair, where the database has one) move with the variables, in
+    the same change as the caller, as roll secrets' own live links to the resource's field in
+    each environment's folder, tagged `no-inherit`: an environment based on it (a preview) never
+    inherits them, so a preview reads its branch's URL, which roll previews sets at its root, and
+    never production's, even for a parent it didn't branch. A link made after the move goes in
+    each moved environment's folder as whoever links it; unlinking deletes its keys there first,
+    as the caller (refused: it stays linked), and deleting the service deletes them at once as
+    whoever deletes it (the folder goes at the purge; refused, they wait for it). Only the names
+    roll apps wrote for the link go, never a person's key; an unlink waits (409) while a change
+    request for them is open. A link roll secrets refuses stays roll apps' and the variables move
+    without it (`links_refused`); deploys don't ask again until linking or a move asks. Roll apps
+    doesn't resolve a link whose keys it wrote are all in the folder (it always does in a preview's
+    or a `data: "branch"` environment, for their branches); a Postgres URL's parts (`PGHOST`…) still come from it, and a
+    deleted linked database leaves its variables out with a notice. Not moved: a preview's and
+    a `data: "branch"` environment's (their branches come through roll apps), a name roll secrets
+    already holds for the service (it wins over the link, as before), links with credentials of
+    their own (buckets, streams, search, queues, tasks: next, issued per environment by roll
+    secrets) and `service` links.
+    `rolld/tests/secrets.rs::a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_productions`.
 - Reference variables (Railway's): a variable's value may hold `${{ VAR }}` (another of the
   environment's variables as it resolves: roll's, a link's, a secret, its own) or `${{ api.VAR }}`
   (another service of the project in the same environment: its own variables, from its roll
@@ -1997,6 +2015,12 @@ button then shows no list). The script is roll previews' own (`roll-previews/src
 so a note carries what went wrong on the page and what the reviewer did before it, as on roll
 previews' proxy; a reviewer's flags are previews' proxy's only. The tagger is a copy of
 previews' (`feedback.rs`).
+A team visitor's note (through the access link, its cookie checked, or a roll person's session)
+carries a session replay as on previews' proxy: where roll previews keeps recordings
+(`FeedbackNotes::keeps_recordings`) their script gets previews' `recorder.js`, and
+`POST /__roll/recording` from their page is read in chunks up to 2 MiB (a 413 past it) and handed
+to previews (`FeedbackNotes::keep_recording`), answered `201 {"recording": …}` or `{}`; anyone
+else, and any other method, gets a 404 (`api.rs::a_team_visitors_note_carries_a_session_replay`).
 
 roll previews' share links (someone outside the team, until the link ends) open a preview
 environment too, through a port roll previews fills (`integrations::PreviewShares`,
@@ -5831,7 +5855,10 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
 ```
 
 - **Keys.** A person adds public keys on their account page (`POST /v1/accounts/me/ssh-keys`,
-  from a fresh session, as a passkey; docs/accounts.md, "SSH keys"): Ed25519, ECDSA and RSA
+  from a fresh session, as a passkey; docs/accounts.md, "SSH keys") with the key's signature
+  over a nonce roll issued for it (`ssh-keygen -Y sign`, or `roll apps ssh-key-sign <nonce>`), so
+  nobody adds someone else's public key as theirs. Keys added before that proof are accepted
+  until 2027-03-01 (marked unverified; proving one keeps it). Ed25519, ECDSA and RSA
   of 2048 bits or more (not the `sk-` hardware forms yet: nothing here checks that one was
   touched), at most 20, each on one account only (a key on two
   couldn't say who signed in). The listener finds the key by its SHA-256 fingerprint on every

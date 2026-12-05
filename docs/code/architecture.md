@@ -385,6 +385,8 @@ merges per second; most of the time goes into writing the tree out for each test
   - A failure opens one P0 `broken-main` work item. It closes itself when checks pass again,
     unless an agent has claimed it.
   - At most `--code-runner-concurrency` checks run at once (default 2).
+  - A check that never started says so in its summary: "roll couldn't run this check: …" when
+    it's roll's side, "this check can't run: …" when it's the check's own table (see "The seam").
   - External checks are reported through the API.
 - **Previews**: `roll.toml` `[preview]` sets an image, a command and a port, and optionally a
   roll Postgres project and a roll Redis database to branch.
@@ -416,6 +418,31 @@ redis = "rdb_…"        # roll Redis database to branch
 auto = true            # a preview for every change (default); they cost nothing until visited
 ```
 
+### The seam
+
+`code-control` decides what runs and when; `code-preview` runs it. Between them
+(`code-control/src/ext.rs`):
+
+- `Runner::plan(repo, &Tree)` and `Runner::run(repo, change, &Tree, check) -> Ran`.
+- A `Tree` is a changeset of a repo, its `Stage` (`Change`: a change's head; `Landing`: queue
+  batch tips, their baselines and bisects, post-merge runs and culprit finding) and `trusted`.
+  `trusted` is set from the change records at every call site and never defaults to true: a
+  change's own `trusted && !outside`; a batch tip or bisect step only when every change in it is;
+  the default branch's own history always.
+- A runner reads files from the store (`Tree::read`) and leases a work tree (`Tree::checkout`)
+  only while it copies it into its container, never while the check runs.
+- `Ran` is the check as it ended, its `Timings` (queued, sync, run, first output) and a
+  `RunOutcome`: `Ran` when the job's process started (its exit code, timeout or out-of-memory kill
+  are the tree's), else `CouldntRun { cause, about }`.
+- The runner reports facts. `about` (`Image`, `Secrets`, `Size`, `Table`) names the part of the
+  check's own table the failure concerns, and then `cause` is `Spec`; everything else is `Roll`.
+  The caller, which has the default branch's table, may downgrade a `Spec` to `Roll` when that
+  part of the table is the same on the default branch (the tree didn't introduce it).
+- Errors are typed, never matched from free text a tree can word: Docker's start state
+  (`StartedAt`, `State.Error`), ECS's stop reasons, roll secrets' `Refused`. Docker's own fixed
+  `docker pull` messages are the one exception (`docker::image_refused`, each phrase holding a
+  space no image reference can).
+
 ## Agents, integrations and work trees
 
 - **MCP** (`code-control/src/mcp.rs`, [mcp.md](mcp.md)): `/v1/code/mcp` is an MCP server
@@ -440,7 +467,8 @@ auto = true            # a preview for every change (default); they cost nothing
   answer for the rest.
 - **Work trees** (`code-control/src/checkout.rs`):
   - The merge queue and the checks runner lease one of up to 4 persistent trees per repo
-    (`<home>/code/worktrees/<repo>/<n>`) for each job.
+    (`<home>/code/worktrees/<repo>/<n>`) while a job copies it (a check's tree is free again
+    before the check runs).
   - A tree moves to the job's changeset by applying the diff from where it was
     (`Store::checkout_delta`). That's O(files changed), not O(repo), which is what makes testing a
     new batch tip cheap.

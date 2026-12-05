@@ -43,8 +43,19 @@ served under a sub-path such as `https://example.com/git`. roll speaks to the AP
 - **Pull requests can't be listed by update time.** roll finds the pull requests updated since
   its last sync through the issues list, then reads each one.
 - **No webhook for a dismissed review.** roll reads each person's verdict from the pull request's
-  reviews (every page) at the pull request's next event and at each reconcile, so a dismissed
-  approval stops deciding in roll within a reconcile at most.
+  reviews at the pull request's next event and at each reconcile, so a dismissed approval stops
+  deciding in roll within a reconcile at most. It reads every page at the instance's own page size
+  (`max_response_items` from `GET /api/v1/settings/api`, at most 50; `[api] MAX_RESPONSE_ITEMS`
+  caps any larger `limit`), as many pages as `X-Total-Count` says. That count is every review row
+  of the pull request, of every kind, others' pending reviews included, which the pages leave out:
+  a page can be short, but never longer than the page size. Pages are read last first, so a review
+  deleted during the read moves one already read onto the next page (read twice, counted once),
+  never one past the read. A read that can't be whole (no count or page size from the instance, a
+  page longer than the page size, or more than 40 pages, which anyone who can read the repository
+  can cause) isn't used in part: the pull request's verdicts from Gitea stop deciding in roll, a
+  `host_verdict` notice on the change says why, and the read is tried again with backoff; the next
+  whole read puts them back and takes the notice away. Taking roll's approval back fails there
+  too, and is shown until it's done.
 - **No resolving conversations over the API.** roll's line comments are reviews holding one comment
   each (a reply is another on the same lines, which the host shows as the same conversation), but
   resolving one is only in the web UI, so a thread resolved in roll stays open here. The hook's

@@ -8034,6 +8034,7 @@ dependencies = [
  "hex",
  "http-body-util",
  "ipnet",
+ "p521",
  "percent-encoding",
  "rcgen",
  "reqwest",

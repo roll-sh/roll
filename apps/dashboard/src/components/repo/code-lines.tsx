@@ -2,10 +2,12 @@ import { Check, Copy, History, Link2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { blameNote, blameRows, isBlameKey, type BlameRow } from "@/lib/blame";
-import { codeApi, firstLine, shortId, type Blame } from "@/lib/code-api";
+import { codeApi, type Blame } from "@/lib/code-api";
+import { firstLine, shortId } from "@/lib/code-names";
 import type { Token } from "@/lib/highlight";
 import { ago } from "@/lib/time";
 import { changesetHref } from "./paths";
+import { copyPlain } from "@/lib/clipboard";
 
 type Range = [number, number] | null;
 
@@ -88,7 +90,7 @@ export function CodeLines({
           <button
             type="button"
             onClick={() => {
-              navigator.clipboard?.writeText(`${window.location.origin}${permalink}${toHash(range)}`);
+              copyPlain(`${window.location.origin}${permalink}${toHash(range)}`).catch(() => {});
               flash("link");
             }}
             className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[12px] text-subtle transition hover:bg-panel-2 hover:text-fg"
@@ -101,7 +103,7 @@ export function CodeLines({
         <button
           type="button"
           onClick={() => {
-            navigator.clipboard?.writeText(text);
+            copyPlain(text).catch(() => {});
             flash("code");
           }}
           className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[12px] text-subtle transition hover:bg-panel-2 hover:text-fg"

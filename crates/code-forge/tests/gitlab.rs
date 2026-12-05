@@ -363,7 +363,7 @@ async fn bodies_never_run_quick_actions_as_rolls_account() {
     gl.reply(&repo(), 4, "6a9c1750b37d513a43987b574953fceb50b03ce7", &B::new().prose(steered)).await.unwrap();
     for s in m.seen() {
         let body = s.body["body"].as_str().unwrap();
-        assert!(body.contains("Looks right to me.\n\\/merge\n\\/approve\ncc @\u{200b}all\n\n```\n/merge\n```"), "{} {}: {body}", s.method, s.path);
+        assert!(body.contains("Looks right to me.\n\\/merge\n\\/approve\ncc @\u{200b}all\n\n```\n/\u{200b}merge\n```"), "{} {}: {body}", s.method, s.path);
         assert!(!body.lines().any(|l| l.starts_with("/approve")), "{body}");
         assert!(code_forge::body::said_by_roll(body) && body.starts_with("<!--"));
     }

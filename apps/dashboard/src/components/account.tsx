@@ -1,6 +1,6 @@
 import { Building2, Check, Copy, Fingerprint, KeyRound, LoaderCircle, Monitor, ShieldCheck, UserPlus } from "lucide-react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { accountsApi, peopleCsv, activityText, phishingResistant, sessionMethod, refreshSession, useSession, findPeople, dormant, DORMANT_DAYS, type AccountPolicy, type Activity, type Invite, type NetworkPolicy, type Passkey, type PasskeyPolicy, type SshKey, type Provider, type ResetRequest, type Session, type User, type PeopleFilter } from "@/lib/accounts-api";
+import { accountsApi, peopleCsv, activityText, phishingResistant, sessionMethod, refreshSession, useSession, findPeople, dormant, DORMANT_DAYS, type AccountPolicy, type Activity, type Invite, type NetworkPolicy, type Passkey, type PasskeyPolicy, type SshKey, type SshKeyChallenge, type Provider, type ResetRequest, type Session, type User, type PeopleFilter } from "@/lib/accounts-api";
 import { appsApi, type SshInfo } from "@/lib/apps-api";
 import { previewsApi, type NoteMail } from "@/lib/previews-api";
 import { creationOptions, credentialJSON, passkeyProblem, passkeysSupported } from "@/lib/webauthn";
@@ -10,6 +10,7 @@ import { SsoSection } from "./account-sso";
 import { AppShell } from "./app-shell";
 import { LoadFailed } from "./loading";
 import { Connecting, EmptyPanel } from "./ui";
+import { copyPlain } from "@/lib/clipboard";
 
 const card = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
 const btn = "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
@@ -324,7 +325,7 @@ function Codes({ codes }: { codes: string[] }) {
           <span key={c}>{c}</span>
         ))}
       </div>
-      <button onClick={() => navigator.clipboard.writeText(codes.join("\n")).then(() => setCopied(true))} className={`${btn} mt-3`}>
+      <button onClick={() => void copyPlain(codes.join("\n")).then(() => setCopied(true), () => {})} className={`${btn} mt-3`}>
         {copied ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />} Copy all
       </button>
     </div>
@@ -516,11 +517,14 @@ function Passkeys() {
   );
 }
 
-/** Your SSH public keys (docs/accounts.md, "SSH keys"): plain ssh, scp, sftp and rsync to roll apps' instances. Shown when roll has its SSH listener. */
+/** Your SSH public keys (docs/accounts.md, "SSH keys"): plain ssh, scp, sftp and rsync to roll apps' instances. Shown when roll has its SSH listener. Adding one takes the key's signature over a nonce roll issues for it, as GitHub's verified keys do. */
 function SshKeys() {
   const [info, setInfo] = useState<SshInfo | null>(null);
   const [list, setList] = useState<SshKey[] | null>(null);
   const [line, setLine] = useState("");
+  const [challenge, setChallenge] = useState<SshKeyChallenge | null>(null);
+  const [signature, setSignature] = useState("");
+  const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const load = useCallback(() => accountsApi.sshKeys().then(setList, (e) => setError(errorText(e))), []);
@@ -534,19 +538,33 @@ function SshKeys() {
     );
   }, [load]);
   if (!info?.listening) return null;
-  const add = async () => {
+  const run = async (step: () => Promise<void>) => {
     setBusy(true);
     setError(null);
     try {
-      await accountsApi.addSshKey(line.trim());
-      setLine("");
-      await load();
+      await step();
     } catch (e) {
       setError(errorText(e));
     } finally {
       setBusy(false);
     }
   };
+  // Step one: the nonce for this key. Step two: its signature, and the key is added.
+  const start = (key: string) =>
+    run(async () => {
+      setLine(key);
+      setChallenge(await accountsApi.sshKeyChallenge(key.trim()));
+      setSignature("");
+      setCopied(false);
+    });
+  const prove = () =>
+    run(async () => {
+      await accountsApi.addSshKey(line.trim(), signature.trim());
+      setLine("");
+      setChallenge(null);
+      setSignature("");
+      await load();
+    });
   return (
     <Section title="SSH keys" lead="Your own ssh, scp, sftp and rsync reach your services' instances with these, as roll apps ssh does. Only the public half comes to roll.">
       <div className={card}>
@@ -566,28 +584,72 @@ function SshKeys() {
                 <span className="block text-[11px] text-subtle">
                   Added {when(k.created_at)}
                   {k.last_used_at ? ` · last used ${when(k.last_used_at)}` : " · not used yet"}
+                  {!k.verified && " · not proved yet: it stops signing in on March 1, 2027 unless you sign for it"}
                 </span>
               </span>
+              {!k.verified && (
+                <button onClick={() => void start(k.public_key)} disabled={busy} className={btn}>
+                  Prove
+                </button>
+              )}
               <button onClick={() => accountsApi.removeSshKey(k.id).then(load, (e) => setError(errorText(e)))} className={`${btn} text-danger`}>
                 Remove
               </button>
             </div>
           ))
         )}
-        <form
-          className="flex items-center gap-3 border-t border-line px-4 py-3 first:border-t-0"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void add();
-          }}
-        >
-          <input value={line} onChange={(e) => setLine(e.target.value)} placeholder="ssh-ed25519 AAAA… you@laptop" aria-label="Public key" className={`${field} min-w-0 flex-1 font-mono`} />
-          <button type="submit" disabled={busy || !line.trim()} className={primary}>
-            Add a key
-          </button>
-        </form>
+        {!challenge ? (
+          <form
+            className="flex items-center gap-3 border-t border-line px-4 py-3 first:border-t-0"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void start(line);
+            }}
+          >
+            <input value={line} onChange={(e) => setLine(e.target.value)} placeholder="ssh-ed25519 AAAA… you@laptop" aria-label="Public key" className={`${field} min-w-0 flex-1 font-mono`} />
+            <button type="submit" disabled={busy || !line.trim()} className={primary}>
+              Add a key
+            </button>
+          </form>
+        ) : (
+          <form
+            className="grid gap-2.5 border-t border-line px-4 py-3 first:border-t-0"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void prove();
+            }}
+          >
+            <p className="text-[12px] text-muted">
+              Sign roll's nonce with this key, on the computer that has its private half (<code className="font-mono">-f</code> names it):
+            </p>
+            <div className="flex items-start gap-2 rounded-lg border border-line-2 bg-canvas px-2.5 py-2">
+              <code className="min-w-0 flex-1 break-all font-mono text-[11.5px]">{challenge.command}</code>
+              <button type="button" onClick={() => void copyPlain(challenge.command).then(() => setCopied(true), () => {})} className="p-0.5 text-subtle hover:text-fg" title="Copy" aria-label="Copy the command">
+                {copied ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
+              </button>
+            </div>
+            <textarea
+              value={signature}
+              onChange={(e) => setSignature(e.target.value)}
+              rows={5}
+              spellCheck={false}
+              aria-label="Signature"
+              placeholder="-----BEGIN SSH SIGNATURE----- what it printed"
+              className="rounded-lg border border-line-2 bg-canvas px-2.5 py-1.5 font-mono text-[11.5px] outline-none transition-colors focus:border-accent/60"
+            />
+            <div className="flex items-center gap-2">
+              <button type="submit" disabled={busy || !signature.trim()} className={primary}>
+                Verify and add
+              </button>
+              <button type="button" onClick={() => setChallenge(null)} className={btn}>
+                Cancel
+              </button>
+              <span className="text-[11.5px] text-subtle">The nonce works once, until {when(challenge.expires_at)}.</span>
+            </div>
+          </form>
+        )}
         <p className="px-4 pb-3 text-[11.5px] text-subtle">
-          Paste your <code className="font-mono">~/.ssh/id_ed25519.pub</code> (<code className="font-mono">ssh-keygen -t ed25519</code> makes one). roll's host key is{" "}
+          Paste your <code className="font-mono">~/.ssh/id_ed25519.pub</code> (<code className="font-mono">ssh-keygen -t ed25519</code> makes one), then sign roll's nonce with it to prove it's yours. roll's host key is{" "}
           <code className="font-mono">{info.fingerprint}</code>: <code className="font-mono">roll apps ssh-keyscan &gt;&gt; ~/.ssh/known_hosts</code> pins it.
         </p>
         {error && <p className="px-4 pb-3 text-[12px] text-danger">{error}</p>}
