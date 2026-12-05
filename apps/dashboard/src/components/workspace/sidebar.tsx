@@ -119,13 +119,10 @@ function BilledMonth({ summary, href }: { summary: BillingSummary; href: string 
       className={MONTH_CARD}
     >
       <div className="flex h-[18px] items-center justify-between gap-2 text-[11px] text-muted">
-        <span>
+        <span className="truncate">
           {label} · {summary.plan_name}
         </span>
-        <span className="font-mono tabular-nums">
-          <b className="text-[12.5px] font-semibold tracking-[-0.03em] text-fg">{formatUsd(summary.usage_usd)}</b>
-          <span className="text-subtle"> · ≈ {formatUsd(usdOf(v.projected))}</span>
-        </span>
+        <b className="shrink-0 font-mono text-[12.5px] font-semibold tracking-[-0.03em] text-fg tabular-nums">{formatUsd(summary.usage_usd)}</b>
       </div>
       <div className="relative mt-2 h-1 overflow-hidden rounded-full bg-fg/[0.06]">
         <i
@@ -133,11 +130,13 @@ function BilledMonth({ summary, href }: { summary: BillingSummary; href: string 
           style={{ width: `${Math.min(1, ratio(v.usage, v.included || 1n)) * 100}%` }}
         />
       </div>
-      {(over || summary.capped) && (
-        <div className={`mt-1.5 text-[10.5px] ${summary.capped ? "text-danger" : "text-subtle"}`}>
-          {summary.capped ? "At the spend cap: machines asleep" : `${formatUsd(summary.overage_usd)} past included`}
-        </div>
-      )}
+      <div className={`mt-1.5 truncate text-[10.5px] ${summary.capped ? "text-danger" : "text-subtle"}`}>
+        {summary.capped
+          ? "At the spend cap: machines asleep"
+          : over
+            ? `${formatUsd(summary.overage_usd)} past included`
+            : `≈ ${formatUsd(usdOf(v.projected))} by the month's end`}
+      </div>
     </Link>
   );
 }

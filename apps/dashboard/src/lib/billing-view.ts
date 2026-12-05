@@ -61,8 +61,10 @@ export interface MonthView {
   cap: bigint | null;
   /** How far through the month, 0–1. */
   through: number;
-  /** Usage by the month's end at the rate so far. */
+  /** Usage by the month's end at the rate so far, held at included + cap (where machines sleep). */
   projected: bigint;
+  /** The rate so far would pass included + cap this month: `projected` is held there. */
+  held: boolean;
   /** Overage by the month's end at that rate, held to the cap. */
   projectedOverage: bigint;
   /** When usage reaches included + cap at that rate, if it does this month. */
@@ -78,10 +80,11 @@ export function monthView(s: Pick<BillingSummary, "period" | "usage_usd" | "incl
   const usage = nanos(s.usage_usd);
   const included = nanos(s.included_usd);
   const cap = s.cap_usd == null ? null : nanos(s.cap_usd);
-  const projected = (usage * BigInt(span)) / BigInt(gone);
-  const over = projected > included ? projected - included : 0n;
-  const projectedOverage = cap == null || over < cap ? over : cap;
   const limit = cap == null ? null : included + cap;
+  const rate = (usage * BigInt(span)) / BigInt(gone);
+  const held = limit != null && rate > limit;
+  const projected = held ? limit : rate;
+  const projectedOverage = projected > included ? projected - included : 0n;
   let capAt: number | null = null;
   if (limit != null && usage > 0n) {
     // At the rate so far (usage per ms of the month gone), when usage meets the limit.
@@ -96,6 +99,7 @@ export function monthView(s: Pick<BillingSummary, "period" | "usage_usd" | "incl
     cap,
     through: gone / span,
     projected,
+    held,
     projectedOverage,
     capAt,
     ends: end - 1,

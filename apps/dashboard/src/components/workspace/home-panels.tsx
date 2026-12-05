@@ -261,9 +261,9 @@ function EstimatedMonthPanel({ ws, projects, known, ready }: { ws: WorkspaceStat
 // ── every resource, by product ──
 
 /** Every resource this rolld has, by state and by product; a product's row opens its own page. */
-export function FleetPanel({ ws }: { ws: WorkspaceState }) {
-  const all = tally(ws.inventory.values());
-  const rows = fleet(ws.inventory, ws.kinds);
+export function FleetPanel({ ws, inventory }: { ws: WorkspaceState; inventory: WorkspaceState["inventory"] }) {
+  const all = tally(inventory.values());
+  const rows = fleet(inventory, ws.kinds);
   return (
     <Panel title="Resources" aside={all.total}>
       <div className="px-3.5">

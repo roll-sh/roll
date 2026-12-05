@@ -41,7 +41,7 @@ export function ThisMonth({ summary, now }: { summary: BillingSummary; now: numb
         <dl className="mt-4 grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-4">
           <Figure label="Left of included" value={formatUsd(usdOf(v.left))} />
           <Figure label="Overage so far" value={formatUsd(summary.overage_usd)} hint={free ? "Free has none" : v.cap == null ? "No cap" : `cap ${formatUsd(usdOf(v.cap))}`} />
-          <Figure label={`Projected by ${dayOf(v.ends)}`} value={`≈ ${formatUsd(usdOf(v.projected))}`} hint={v.projectedOverage > 0n ? `${formatUsd(usdOf(v.projectedOverage))} past included` : "within included"} />
+          <Figure label={`Projected by ${dayOf(v.ends)}`} value={`≈ ${formatUsd(usdOf(v.projected))}`} hint={v.held ? (v.cap === 0n ? "where it stops" : "held at the cap") : v.projectedOverage > 0n ? `${formatUsd(usdOf(v.projectedOverage))} past included` : "within included"} />
           <Figure
             label="At this rate"
             value={summary.capped ? "At the cap" : v.capAt ? `Cap on ${dayOf(v.capAt)}` : "Under the cap"}

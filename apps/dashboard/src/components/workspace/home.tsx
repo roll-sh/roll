@@ -34,7 +34,11 @@ export function Home() {
   const billing = useContextBilling();
   const { data: agents, problem } = useAgentsState();
   const placed = new Set(ws.projects.flatMap((p) => p.resources.map(resourceKey)));
-  const loose = [...ws.inventory.values()].filter((v) => !placed.has(resourceKey(v)));
+  const personal = orgs.scope === "personal";
+  // What's on no project is a person's own: shown in their context only.
+  const loose = personal ? [...ws.inventory.values()].filter((v) => !placed.has(resourceKey(v))) : [];
+  const ours = new Set(projects.flatMap((p) => p.resources.map(resourceKey)));
+  const inventory = new Map([...ws.inventory].filter(([k]) => ours.has(k) || (personal && !placed.has(k))));
   const ready = ws.status !== "loading";
   const known = ws.status === "ready";
   const wants = known ? attention(ws.projects, ws.inventory) : [];
@@ -45,7 +49,7 @@ export function Home() {
   const emptiest = ws.projects.find((p) => !p.resources.length) ?? ws.projects[0];
 
   return (
-    <AppShell wide crumb={<HomeCrumb ws={ws} projects={projects} billing={billing} personal={orgs.scope === "personal"} />} actions={<HomeActions connected={steps.some((s) => s.key === "agent" && s.done)} />}>
+    <AppShell wide crumb={<HomeCrumb ws={ws} projects={projects} billing={billing} personal={personal} />} actions={<HomeActions connected={steps.some((s) => s.key === "agent" && s.done)} />}>
       <h1 className="sr-only">Home</h1>
       {(wants.length > 0 || waiting > 0) && (
         <ul className="arrive mb-3 flex flex-wrap gap-1.5">
@@ -117,7 +121,7 @@ export function Home() {
 
         <div className="flex min-w-0 flex-col gap-3 lg:col-span-4">
           <MonthPanel ws={ws} projects={projects} billing={billing} known={known} ready={ready} />
-          {known && <FleetPanel ws={ws} />}
+          {known && <FleetPanel ws={ws} inventory={inventory} />}
           {known && loose.length > 0 && <LoosePanel loose={loose} />}
         </div>
       </div>
