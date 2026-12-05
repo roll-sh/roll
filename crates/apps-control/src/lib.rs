@@ -5532,7 +5532,9 @@ impl Apps {
     /// action, a read of values or files, another product's call. A change the store makes goes
     /// through [`Apps::audited`] instead, in the change's own write.
     pub async fn audit(self: &Arc<Self>, what: &str, service: &str, env: &str, actor: Option<String>, data: Value) {
-        let _ = self.audited([Audit::service(what, service, env, actor, data)], |_| Ok(())).await;
+        if let Err(err) = self.audited([Audit::service(what, service, env, actor, data)], |s| s.commit_audit()).await {
+            tracing::warn!(service, error = %err, "apps: an audit entry wasn't written");
+        }
     }
 
     /// `GET /v1/apps/projects/{project}/activity`: its own changes and every service's, newest first.
