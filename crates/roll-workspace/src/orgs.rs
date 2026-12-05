@@ -874,6 +874,19 @@ impl Workspace {
             .flatten()
     }
 
+    /// Whether `user` may put `kind ref` on org project `project` as the org's own (the canvas
+    /// rule): they're one of the org's owners or admins, who are admins of its repos, and its
+    /// projects stand for it. A failed lookup is a no.
+    pub fn places_for_org(&self, user: &str, project: &str, kind: crate::Kind, r#ref: &str) -> bool {
+        let Ok(r#ref) = self.canonical(kind, r#ref) else { return false };
+        let manages = self.db.read(|c| {
+            let org: Option<String> = c.query_row("SELECT owner FROM projects WHERE id = ?", [project], |r| r.get(0)).optional()?;
+            let Some(org) = org.filter(|o| o.starts_with(roles::ORG_PREFIX)) else { return Ok::<_, Error>(None) };
+            Ok(matches!(role_in(c, &org, user)?, Some(OrgRole::Owner | OrgRole::Admin)).then_some(org))
+        });
+        matches!(manages, Ok(Some(org)) if self.owners.get().is_some_and(|o| o.trusts(&org, kind, &r#ref)))
+    }
+
     /// What `user` reaches of each of their orgs' roll code owners, read on every request roll
     /// code serves them (never cached).
     pub fn org_reach(&self, user: &str) -> Result<Vec<OrgReach>> {

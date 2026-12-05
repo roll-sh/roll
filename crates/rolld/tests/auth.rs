@@ -1480,6 +1480,14 @@ async fn an_orgs_private_repo_is_its_members_and_follows_its_base_and_name() {
     assert_eq!(listed(&owner), ["site"], "{owner}");
     assert_eq!(does(bob, reqwest::Method::PATCH, site.clone(), Some(serde_json::json!({ "visibility": "public" }))).await.0, 403, "read isn't admin");
     assert_eq!(does(bob, reqwest::Method::PATCH, "/v1/orgs/acme".into(), Some(serde_json::json!({ "base_repo_permission": "write" }))).await.0, 403, "a member doesn't change the org");
+    // The canvas rule: an org's owners and admins put its repos on its projects; a member doesn't.
+    let (s, p, _) = does(ada, reqwest::Method::POST, "/v1/workspace/projects".into(), Some(serde_json::json!({ "name": "web", "org": "acme" }))).await;
+    assert_eq!(s, 201, "{p}");
+    let place = format!("/v1/workspace/projects/{}/resources/repo/acme%2Fsite", p["id"].as_str().unwrap());
+    let (s, v, _) = does(ada, reqwest::Method::PUT, place.clone(), Some(serde_json::json!({ "x": 0, "y": 0 }))).await;
+    assert_eq!(s, 200, "the org's owner places its repo on its project: {v}");
+    let (s, v, _) = does(bob, reqwest::Method::PUT, place, Some(serde_json::json!({ "x": 40, "y": 0 }))).await;
+    assert_eq!(s, 403, "a member doesn't: {v}");
     // Base `none`: on his very next request the repo is gone for him.
     let (s, v, _) = does(ada, reqwest::Method::PATCH, "/v1/orgs/acme".into(), Some(serde_json::json!({ "base_repo_permission": "none" }))).await;
     assert_eq!(s, 200, "{v}");

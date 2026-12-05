@@ -139,6 +139,11 @@ A project in an org's namespace stands for (`Workspace::trusts`) its homes, what
 (members.md), and the org's own repos (`<org name>/…`). Moving a project into an org doesn't hand
 it anything of the person's: their repos count only while they're one of its owners.
 
+Putting a repo on a canvas needs it to be the person's (`Owners::owns`). An org's repo isn't any
+person's, so on the org's own projects its owners and admins (admins of its repos) put it there too
+(`Workspace::places_for_org`, asked by roll-access's placement check on every request); a member
+doesn't, and no one puts it on a personal project.
+
 ## Lifecycle
 
 ### Create
