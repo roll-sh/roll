@@ -1762,7 +1762,10 @@ its names, `path` its CA), `kubernetes_unscoped` (a Kubernetes cluster registere
 allowlists, `key` its name: a link to it may name any namespace and make cluster-wide roles until a
 project admin sets its namespaces; ["Kubernetes service-account tokens"](#kubernetes-service-account-tokens)), `sync_stopped` (serious: a sync whose maker may no longer push
 it, gone or no longer allowed to make it, `key` its id: its target keeps what it had until someone
-who may makes it again), `operator_made` (a sync, a workload identity, a folder shared with
+who may makes it again), `sync_holds_sensitive` (serious: a key tagged `sensitive` after a sync
+pushed it, `key` the sync's id, `detail` the key and its name at the target: the sync never pushes
+or deletes it now, so the platform keeps its last value in plain text until someone deletes it
+there; rotate it if its value matters), `operator_made` (a sync, a workload identity, a folder shared with
 another project (`key` the project), an open secret request or share link, a gateway, a live ACME
 binding, or a live placeholder, made as the operator account: "made by the
 operator account: re-save to bind it to a person"; or a personal value the operator account was
@@ -3089,8 +3092,10 @@ up). It's online when connected and seen within 90 s.
 gateway asks for one), the link looks up its token through roll-access, as the connect does, and
 the gateway's record, never cached. If either is gone (the token revoked or expired, its maker no
 longer reaching the project, the gateway deleted), the stream is refused and the link closes with
-4401. `DELETE …/gateways/{id}`, and deleting or re-keying the identity that logged a gateway in,
-also re-check the link on the lease's holder right away, through the same dispatch as the calls
+4401. `DELETE …/gateways/{id}`, deleting or re-keying the identity that logged a gateway in, and a
+person losing admin of the project (demoted, removed: `member_changed` re-checks every gateway of
+the project, so a link they opened or a gateway they made closes then, not 30 s later), also
+re-check the link on the lease's holder right away, through the same dispatch as the calls
 (`Call::Recheck`), so a link with no stream open closes too. A holder that can't be reached doesn't
 fail the delete: the next stream's check covers it. An idle link still re-checks every 30 s, as a
 backstop.
@@ -6129,9 +6134,10 @@ with no keys left, a new restore takes the project over. In order:
    roll secrets' policy as making it would, and its names' `template` and `keep_removed` the checks
    making it runs (a certificate sync has neither). A sync comes back with no names: the archive's
    `made` and stamps are its claim, never roll's record, so its first push sends every key, a
-   GitHub sync touches only names it creates again (its old ones show as not synced, "…exists and
-   roll didn't make it", until they're deleted on GitHub), and names the archive's sync had pushed
-   that the folder no longer has stay at the target. A certificate sync comes back with no
+   sync touches only names it creates again (its old ones show as not synced, "…exists and roll
+   didn't make it", until they're deleted there) or adopts from a sync of the same project deleted
+   at the same place in the last 30 days (roll's own record: "A sync made again"), and names the
+   archive's sync had pushed that the folder no longer has stay at the target. A certificate sync comes back with no
    `remote_id` either: a restore takes only `admin`, not `reveal`, so a forged archive's id would
    point the folder's own credential at any certificate it reaches (another team's) to replace or
    delete. Its first push after resuming imports a new certificate; the old one stays at the target
@@ -6568,10 +6574,16 @@ pub trait SyncTarget: Send + Sync {
     fn credentials(&self, target: &Json) -> Vec<String> { vec![] } // keys holding its token
     // On create and before every push; `resources`: the project's canvas, as (kind, ref).
     fn check(&self, project: &str, resources: &Resources, target: &Json) -> Result<()>;
-    // A name the platform keeps for itself (Supabase's `SUPABASE_`): refused on create and preview.
+    // A name the platform won't take (its charset, Supabase's `SUPABASE_`): refused on create,
+    // preview and every push.
     fn refuses(&self, name: &str) -> Option<String> { None }
+    // A name as the platform compares names (GitHub upper-cases): two that fold to one are a 409.
+    fn fold(&self, name: &str) -> String { name.to_string() }
+    // Exactly where it writes, for a sync made again to adopt its predecessor's names.
+    fn place(&self, target: &Json) -> String { default_place(target) }
     // `push`: the values by target name, which names changed, which were removed, the digest,
-    // the signing secret, the resolved credentials, an AWS session (`aws_role`).
+    // the signing secret, the resolved credentials, an AWS session (`aws_role`), and `owned`:
+    // the names the sync made there (`Push::unowned`, `writable`, `deletable`).
     fn push(&self, target: &Json, push: &Push) -> Result<()>;
     // A certificate kind: pushes one managed `pki` key's certificate through `push_certificate`.
     fn certificate(&self) -> bool { false }
@@ -6599,8 +6611,18 @@ certificate):
   literal `A-Z a-z 0-9 _ . - /` between them, 128 characters at most (`{{ENVIRONMENT}}__{{key}}`
   pushes `DB_URL` from `staging` as `STAGING__DB_URL`; `--template` on `syncs add`). `prefix` is
   the template `{{prefix}}{{key}}`, the default. A template is checked when the sync is made, and
-  so are the names it gives against the platform's own (GitHub's charset, Supabase's reserved
-  prefix), as each push checks them again. `keep_removed: true` (`--keep-removed`) keeps a key
+  so are the names it gives against the platform's own (`SyncTarget::refuses`), as each push checks
+  them again: an environment variable's `[A-Za-z_][A-Za-z0-9_]*` for the variable kinds (Vercel,
+  Cloudflare, Render, Netlify, Fly.io, Railway, Heroku, CircleCI, Bitbucket, GitLab, Cloudflare
+  Pages, DigitalOcean, Terraform Cloud, Supabase), GitHub's and Azure Pipelines' own rules, a
+  Secret's `[-._A-Za-z0-9]` for Kubernetes, `[A-Za-z0-9_-]` for Google Secret Manager,
+  `[0-9A-Za-z-]` (with `_` as `-`) for Key Vault, and a path's letters, digits and `_.-/` for
+  Parameter Store. Names that go into a URL path are percent-encoded too. **Two names that are one
+  at the target.** A platform that ignores case (GitHub, Azure Pipelines, Key Vault, where `_` is
+  `-` too) holds `db_url` and `DB_URL` as one variable, so removing one would delete the other's
+  value and the survivor would never be pushed again: a sync whose names fold together there is
+  refused, 409 naming the pair, when it's made or previewed, and a push that would send both fails
+  with that error before anything is sent. `keep_removed: true` (`--keep-removed`) keeps a key
   removed in roll (deleted, or left out by `keys`) at the target instead of deleting it there: it
   leaves the sync's stamps, so if it comes back it's pushed again. Neither applies to a
   certificate sync. Personal
@@ -6656,6 +6678,33 @@ certificate):
   too (it doesn't include `reveal`, and stopping a sync sends nothing).
 - **Who.** Creating, deleting and running a sync need `admin` on its environment: it sends values
   out of roll. Listing needs `read` and shows the syncs of environments the caller can read.
+- **Only what roll made.** roll never overwrites, narrows or deletes a variable or secret at a
+  target that it didn't make, on every kind. A sync records the names it created there (`made`,
+  kept whatever a push's outcome; a sync from before the record counts the names it had pushed).
+  Only those are updated or deleted (`keep_removed` still applies). Before its first write of a
+  name it looks the name up (a lookup per name, or one listing of the target: Vercel's variables,
+  a Worker's secrets, Heroku's config vars, Bitbucket's variables, an app spec's, Fly's and
+  Railway's GraphQL, Supabase's secrets, a Pages environment's; Parameter Store writes a name it
+  didn't make with `Overwrite: false`). One that exists is the team's: it's left alone, the key is
+  named under "not synced" ("a variable of that name exists in vercel shop-web and roll didn't make
+  it") and shows on Health, and the other keys still push. It's tried again at the next push, so it
+  syncs once that variable is gone there. A removed key is deleted only if the sync made it. Kinds
+  that keep a mark at the target instead (`managed-by=roll-secrets` on Google's, Key Vault's, App
+  Configuration's, Secrets Manager's, Vault's and Kubernetes' objects, Terraform Cloud's
+  description) go by the mark. A `webhook` or `notify` sync writes nothing of anyone's.
+- **A sync made again.** A sync's record is per sync, so one made again (the remedy for a stopped
+  sync, Terraform replacing a sync on any edit, a restore) would otherwise refuse every name its
+  predecessor made, and a rotated value would never reach the target. So deleting a sync keeps the
+  names it made as a tombstone (`sync_tombstones`, names only) keyed by its project and exactly
+  where it wrote: its kind, environment and folder, and its target (`SyncTarget::place`: the
+  target's fields but the keys holding credentials, URLs by host only; GitHub's
+  `github:repo:owner/name[:env:…][:dependabot]` or `github:org:…`, without `repos`). A sync of the
+  same project at the same place adopts them at its next push, audited as `sync.adopt` ("adopted
+  2 names that deleted sync syn_… made at the same github target"), and the tombstone goes. Another
+  project, folder or target never adopts them. Tombstones are kept 30 days, then forgotten (what
+  they name stays at the target, as it did when the sync was deleted). The `sync.delete` audit row
+  says how many names wait. A restore still starts with no names of the archive's; a restored sync
+  adopts from its own project's tombstones like any other.
 - **Certificate kinds** (`SyncTarget::certificate`: `aws-acm`, `azure-keyvault-cert`,
   `cloudflare-cert`; `GET …/syncs`'s kinds say `certificate: true`) push one key's certificate, not
   values: `keys` names exactly one key of the sync's own folder linked `managed` to a project CA, with
@@ -6694,14 +6743,11 @@ certificate):
   `code_github::seal_secret`), then `PUT …/actions/secrets/{name}` or
   `PUT …/environments/{environment}/secrets/{name}`. Removed names are deleted (a 404 counts as
   done), if the sync made them.
-- **Only secrets roll made.** A sync records the names it created at the target (`made`, kept
-  whatever a push's outcome; a sync from before the record counts the names it had pushed). Only
-  those are updated, narrowed or deleted (`keep_removed` still applies). Before its first write of
-  a name it looks it up: a secret of that name the sync didn't make (an org owner's `NPM_TOKEN`) is
-  left alone, the key is named under "not synced" ("an org secret of that name exists and roll
-  didn't make it"; for a repo or environment, "a secret of that name exists in owner/name…") and
-  shows on Health, and the other keys still push. It's tried again at the next push, so it syncs
-  once that secret is gone there. Repo, environment, Dependabot and organization secrets alike.
+- **Only secrets roll made**, as every sync ("Only what roll made" above): a secret of a name the
+  sync didn't make (an org owner's `NPM_TOKEN`) is left alone, "an org secret of that name exists
+  and roll didn't make it" (for a repo or environment, "a secret of that name exists in
+  owner/name…"). Repo, environment, Dependabot and organization secrets alike. GitHub's names
+  ignore case, so `db_url` and `DB_URL` in one sync are a 409.
 - **The App's permissions:** repository "Secrets" (read and write) for a repo's and an
   environment's, "Dependabot secrets" for Dependabot's, and for an organization's, the
   organization permissions "Secrets" (`organization_secrets: write`) or "Dependabot secrets"
@@ -6721,7 +6767,9 @@ certificate):
   canvas stands for (`Workspace::trusts`, as a repo sync's), checked when the sync is made and at
   every push: one that left the canvas, or isn't trusted any more, drops out of every secret's
   repositories at the next push (`PUT …/secrets/{name}/repositories` for the names that didn't
-  change), and is never pushed to. Removed names are deleted there as a repo's are.
+  change), and is never pushed to. Removed names are deleted there as a repo's are. That call goes
+  only when the list changed since the push that last set it (the sync keeps a digest of it), so a
+  push of one changed key spends no call of the App's rate limit per unchanged secret.
 
 ### Platform credentials (`vercel`, `cloudflare`, `aws-ssm`, `aws-secrets-manager`, `google-secret-manager`, `azure-key-vault`, `supabase`, `cloudflare-pages`, `azure-app-configuration`, `vault-kv`)
 
@@ -6742,16 +6790,19 @@ naming it. The calls go to the platforms' fixed hosts (`api.vercel.com`, `api.cl
   `credentials` (the default: a name that says it's a credential, `*_TOKEN`, `*_SECRET`,
   `*_PASSWORD`, `*_KEY`…, not `*_URL` or `*_ID`), `all`, or `none`. A target with `development` in
   it takes no sensitive variable: `all` is refused there (400), and the default sends `encrypted`.
-  (A key tagged `sensitive` in roll never syncs at all: only roll's runtimes get it.) A removed name is looked up by id
+  (A key tagged `sensitive` in roll never syncs at all: only roll's runtimes get it. One tagged after
+  a sync pushed it stays at the target with its last value, never pushed or deleted again, and
+  Health says so: `sync_holds_sensitive`.) A removed name is looked up by id
   (`GET …/env`) and deleted (`DELETE /v9/projects/{project}/env/{id}`) only where every
   environment it serves is one of the sync's: a variable that also serves another environment is
   the team's own. `target` may also be a comma-separated string (the dashboard's form). Values are
   at most 64 KB.
 - **`cloudflare`**: `PUT /client/v4/accounts/{account}/workers/scripts/{script}/secrets` with
   `{name, text, type: "secret_text"}` per changed name, `DELETE …/secrets/{name}` per removed one
-  (a 404 counts as done). Values are at most 5 KB.
-- **`aws-ssm`**: `PutParameter` (`SecureString`, standard tier, `Overwrite`, `KeyId` when
-  `kms_key_id` is set) and `DeleteParameter` (`ParameterNotFound` counts as done) over AWS JSON 1.1,
+  the sync made (a 404 counts as done). Values are at most 5 KB.
+- **`aws-ssm`**: `PutParameter` (`SecureString`, standard tier, `KeyId` when `kms_key_id` is set;
+  `Overwrite` only for a parameter the sync made, so `ParameterAlreadyExists` on another is the
+  team's and left alone) and `DeleteParameter` (`ParameterNotFound` counts as done) over AWS JSON 1.1,
   signed with SigV4 by hand from s3-proto's primitives (no AWS SDK in rolld), as the project's AWS
   role (`role`, a session per push, its token signed too) or an IAM user's stored keys (exactly one
   of the two). `prefix` is a path
@@ -7176,7 +7227,9 @@ verifies them all.
   platform without roll knowing it.
 - `notify` body: `{sync, project, environment, path, digest, changed_keys, removed_keys, at}`. No
   value, sealed or not, and nothing is resolved or revealed for it: a deploy hook ("redeploy when
-  production's secrets change").
+  production's secrets change"). Its push reads the folder's rows (`read` for its maker; making it
+  still takes `admin`), stamps each key from its id, version, fingerprint and link, and resolves
+  no reference and calls no live link: a key whose reference wouldn't resolve still notifies.
 
 ## Governance
 
@@ -7407,8 +7460,9 @@ and the operator always pass):
   as them (`person_caller`).
 
 When a member is removed, leaves, is demoted or deletes their account, rolld also calls
-`Secrets::member_changed`: the folders they shared with other projects stop being shared once they
-may no longer manage the project, and the one-time shares they made end and the dynamic leases
+`Secrets::member_changed`: the folders they shared with other projects stop being shared and the
+project's gateway links are re-checked at once (one they opened, or of a gateway they made,
+closes with 4401) once they may no longer manage the project, and the one-time shares they made end and the dynamic leases
 issued to them are revoked once they're no longer a member. Their personal overrides stay (only
 they read them, and they can't). When their account is disabled (an admin, SCIM), stops being an
 admin's or is deleted, rolld calls `Secrets::person_offboarded`, which runs the same hook in every
