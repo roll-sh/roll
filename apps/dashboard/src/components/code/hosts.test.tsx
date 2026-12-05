@@ -103,6 +103,7 @@ describe("connecting a repository from another host", () => {
     api.createHostConnection.mockResolvedValue(connection());
     api.hostRepos.mockResolvedValue({ repos: [hostRepo(), hostRepo({ path: "acme/web", id: "43", connected_repo: "acme/web" })], next: null });
 
+    await u.click(await screen.findByRole("button", { name: /^Connect a repository/ }));
     await u.click(await screen.findByRole("button", { name: /^GitLab/ }));
     const token = screen.getByLabelText("Access token");
     expect(token).toHaveAttribute("type", "password");
@@ -124,6 +125,7 @@ describe("connecting a repository from another host", () => {
     picker();
     api.createHostConnection.mockRejectedValue(new ApiError("GitLab refused the token", 422, { error: "GitLab refused the token" }));
 
+    await u.click(await screen.findByRole("button", { name: /^Connect a repository/ }));
     await u.click(await screen.findByRole("button", { name: /^GitLab/ }));
     await u.type(screen.getByLabelText("Access token"), TOKEN);
     await u.click(screen.getByRole("button", { name: "Connect GitLab" }));
@@ -136,6 +138,7 @@ describe("connecting a repository from another host", () => {
   it("takes any git remote by URL, says what it can't do, and sends its login with the new repository", async () => {
     const u = user();
     const onPick = picker();
+    await u.click(await screen.findByRole("button", { name: /^Connect a repository/ }));
     await u.click(await screen.findByRole("button", { name: /^Any git remote/ }));
     expect(screen.getByText(/bring merge requests or issues/)).toBeInTheDocument();
 
@@ -159,13 +162,19 @@ describe("connecting a repository from another host", () => {
 });
 
 describe("the Remote panel", () => {
-  it("says why pushes are paused, in the API's words", async () => {
+  it("says why pushes are paused, in the API's words, and looks at the host again on request", async () => {
+    const u = user();
+    const onChanged = vi.fn();
     const why = "GitLab and roll both changed src/app.ts, src/db.ts; merge on one side";
-    render(<RemoteSheet repo={repo({ source: "gitlab", remote: remote({ mirror: { state: "paused", last_push_at: T0, behind: 3, error: why } }) })} manage onChanged={() => {}} />);
+    const back = repo({ source: "gitlab", remote: remote({ mirror: { state: "pending", last_push_at: T0, behind: 3, error: null } }) });
+    api.reconnectRepo.mockResolvedValue(back);
+    render(<RemoteSheet repo={repo({ source: "gitlab", remote: remote({ mirror: { state: "paused", last_push_at: T0, behind: 3, error: why } }) })} manage onChanged={onChanged} />);
     const banner = screen.getByText("Pushes to GitLab are paused").closest("[role=status]") as HTMLElement;
     expect(within(banner).getByText(why)).toBeInTheDocument();
     expect(screen.getByText("3 to push")).toBeInTheDocument();
-    expect(within(banner).getByRole("button", { name: /Reconnect/ })).toBeInTheDocument();
+    await u.click(within(banner).getByRole("button", { name: /Check again/ }));
+    await waitFor(() => expect(onChanged).toHaveBeenCalledWith(back));
+    expect(api.reconnectRepo).toHaveBeenCalledWith("acme/web", {});
   });
 
   it("reconnects a disconnected repository through another of the owner's connections", async () => {

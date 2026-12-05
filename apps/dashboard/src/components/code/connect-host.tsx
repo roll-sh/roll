@@ -12,7 +12,7 @@ import { ArrowUpRight, Check, CircleSlash, LoaderCircle, Lock, Search } from "lu
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { codeApi, type HostConnection, type HostInfo, type HostKind, type HostRepo } from "@/lib/code-api";
 import { HOSTS, hostName, remoteUrlProblem } from "@/lib/hosts";
-import { walkArrows } from "../ui";
+import { enterSubmits, walkArrows } from "../ui";
 import { HostIcon } from "./host-mark";
 
 export const field =
@@ -103,10 +103,15 @@ export function Problem({ children }: { children: ReactNode }) {
   );
 }
 
-export function Submit({ busy, disabled, children, busyLabel }: { busy: boolean; disabled: boolean; children: ReactNode; busyLabel: string }) {
+/**
+ * A form's primary button. These forms are never `<form>`s: they sit inside others (New project's),
+ * so Enter in a field submits through `enterSubmits` on the container and this is a plain button.
+ */
+export function Submit({ busy, disabled, children, busyLabel, onClick }: { busy: boolean; disabled: boolean; children: ReactNode; busyLabel: string; onClick: () => void }) {
   return (
     <button
-      type="submit"
+      type="button"
+      onClick={onClick}
       disabled={disabled || busy}
       className="flex h-7 items-center gap-1.5 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-50"
     >
@@ -167,13 +172,7 @@ export function HostCredentials({
   };
 
   return (
-    <form
-      className="space-y-3"
-      onSubmit={(e) => {
-        e.preventDefault();
-        void submit();
-      }}
-    >
+    <div className="space-y-3" onKeyDown={enterSubmits(ready && !busy, () => void submit())}>
       {host.base && (
         <Labelled label={host.base.label} hint={host.base.hint}>
           {(id, described) => (
@@ -215,11 +214,11 @@ export function HostCredentials({
       <div className="flex items-center gap-2">
         {footer}
         <span className="ml-auto" />
-        <Submit busy={busy} disabled={!ready} busyLabel={`Checking with ${host.name}…`}>
+        <Submit busy={busy} disabled={!ready} busyLabel={`Checking with ${host.name}…`} onClick={() => void submit()}>
           Connect {host.name}
         </Submit>
       </div>
-    </form>
+    </div>
   );
 }
 
@@ -401,22 +400,19 @@ export function GitRemoteForm({
   const id = useId();
   const problem = remoteUrlProblem(url);
   const ready = !!url.trim() && !problem;
+  const submit = async () => {
+    if (!ready || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await onSubmit({ url: url.trim(), ...(username.trim() ? { username: username.trim() } : {}), ...(token ? { token } : {}) });
+    } catch (err) {
+      setError(message(err));
+    }
+    setBusy(false);
+  };
   return (
-    <form
-      className="space-y-3"
-      onSubmit={async (e) => {
-        e.preventDefault();
-        if (!ready || busy) return;
-        setBusy(true);
-        setError(null);
-        try {
-          await onSubmit({ url: url.trim(), ...(username.trim() ? { username: username.trim() } : {}), ...(token ? { token } : {}) });
-        } catch (err) {
-          setError(message(err));
-        }
-        setBusy(false);
-      }}
-    >
+    <div className="space-y-3" onKeyDown={enterSubmits(ready && !busy, () => void submit())}>
       {fixedUrl === undefined && (
         <>
           <Labelled label="Remote URL" hint={problem ? <span className="text-danger">{problem}</span> : undefined}>
@@ -449,11 +445,11 @@ export function GitRemoteForm({
       <div className="flex items-center gap-2">
         {footer}
         <span className="ml-auto" />
-        <Submit busy={busy} disabled={!ready} busyLabel={busyLabel}>
+        <Submit busy={busy} disabled={!ready} busyLabel={busyLabel} onClick={() => void submit()}>
           {submitLabel}
         </Submit>
       </div>
-    </form>
+    </div>
   );
 }
 

@@ -127,11 +127,17 @@ export function RemoteSheet({ repo, manage, onChanged }: { repo: Repo; manage: b
   const host = HOSTS[r.kind as HostKind];
   const name = remoteHost(r);
   const troubled = !r.connected || r.mirror.state === "paused";
-  const action = manage && troubled && !reconnecting && r.kind !== "github" && (
-    <button type="button" onClick={() => setReconnecting(true)} className="inline-flex h-7 items-center gap-1.5 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90">
-      <PlugZap className="size-3.5" /> Reconnect
-    </button>
-  );
+  const action = !manage || reconnecting ? undefined : !r.connected ? (
+    r.kind === "github" ? (
+      <GithubAccess />
+    ) : (
+      <button type="button" onClick={() => setReconnecting(true)} className={solid}>
+        <PlugZap className="size-3.5" /> Reconnect
+      </button>
+    )
+  ) : r.mirror.state === "paused" ? (
+    <CheckAgain repo={repo} name={name} onChanged={onChanged} />
+  ) : undefined;
   return (
     <Sheet
       title="Remote"
@@ -144,7 +150,7 @@ export function RemoteSheet({ repo, manage, onChanged }: { repo: Repo; manage: b
         ) : undefined
       }
     >
-      <Trouble repo={repo} remote={r} action={action || (r.kind === "github" && !r.connected ? <GithubAccess /> : undefined)} />
+      <Trouble repo={repo} remote={r} action={action} />
       {reconnecting && (
         <Reconnect
           repo={repo}
@@ -209,6 +215,40 @@ export function RemoteSheet({ repo, manage, onChanged }: { repo: Repo; manage: b
         </p>
       )}
     </Sheet>
+  );
+}
+
+const solid = "inline-flex h-7 items-center gap-1.5 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-50";
+
+/**
+ * A paused mirror, once someone merged on one side: look at the host again now rather than at the
+ * next push or reconcile (`PUT …/remote` with the connection it has). Still diverged, it pauses
+ * again with the reason.
+ */
+function CheckAgain({ repo, name, onChanged }: { repo: Repo; name: string; onChanged: (r: Repo) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <div className="space-y-2">
+      <button
+        type="button"
+        disabled={busy}
+        onClick={async () => {
+          setBusy(true);
+          setError(null);
+          try {
+            onChanged(await codeApi.reconnectRepo(repo.full_name, {}));
+          } catch (e) {
+            setError(e instanceof Error ? e.message : String(e));
+          }
+          setBusy(false);
+        }}
+        className={solid}
+      >
+        <RefreshCw className={`size-3.5 ${busy ? "animate-spin motion-reduce:animate-none" : ""}`} /> {busy ? `Asking ${name}…` : "Check again"}
+      </button>
+      {error && <Problem>{error}</Problem>}
+    </div>
   );
 }
 
@@ -324,13 +364,7 @@ function ThroughConnection({
       </div>
     );
   return (
-    <form
-      className="space-y-3"
-      onSubmit={(e) => {
-        e.preventDefault();
-        onSend(made?.id ?? pick);
-      }}
-    >
+    <div className="space-y-3">
       <Labelled label="Through" hint="roll checks that the host shows the repository through it before anything changes.">
         {(id, described) => (
           <select id={id} aria-describedby={described} value={made?.id ?? pick} onChange={(e) => (setMade(null), setChosen(e.target.value))} className={field} disabled={!!made}>
@@ -349,11 +383,11 @@ function ThroughConnection({
       <div className="flex items-center gap-2">
         {cancel}
         <span className="ml-auto" />
-        <Submit busy={busy} disabled={false} busyLabel={`Asking ${remoteHost(r)}…`}>
+        <Submit busy={busy} disabled={false} busyLabel={`Asking ${remoteHost(r)}…`} onClick={() => onSend(made?.id ?? pick)}>
           Reconnect
         </Submit>
       </div>
-    </form>
+    </div>
   );
 }
 

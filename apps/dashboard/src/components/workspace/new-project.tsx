@@ -175,7 +175,7 @@ function Form({ onDone }: { onDone: () => void }) {
                   taken={new Set(picks.map(pickKey))}
                   autoFocus
                   className="h-[232px] bg-canvas"
-                  flowClassName="max-h-[min(440px,58vh)] bg-canvas"
+                  flowClassName="max-h-[min(540px,64vh)] bg-canvas"
                   onPick={(p) => {
                     setPicks((l) => (l.some((x) => pickKey(x) === pickKey(p)) ? l : [...l, p]));
                     setPicking(false);
