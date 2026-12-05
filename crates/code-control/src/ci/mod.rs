@@ -201,7 +201,8 @@ fn runner_errored(_ran: &crate::Ran) -> bool {
 }
 
 /// `GET …/ci`'s unmatched-patterns list, per repo and default-branch head.
-static UNMATCHED: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<(String, ChangesetId), std::sync::Arc<Vec<String>>>>> = std::sync::LazyLock::new(Default::default);
+type UnmatchedCache = parking_lot::Mutex<std::collections::HashMap<(String, ChangesetId), std::sync::Arc<Vec<String>>>>;
+static UNMATCHED: std::sync::LazyLock<UnmatchedCache> = std::sync::LazyLock::new(Default::default);
 /// Pattern-by-file matches one listing may do before it says it was cut short.
 const UNMATCHED_BUDGET: usize = 2_000_000;
 

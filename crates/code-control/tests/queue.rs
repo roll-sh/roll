@@ -1938,7 +1938,9 @@ async fn a_batch_must_pass_the_default_branchs_checks_unless_it_removes_one_itse
     a.wait_change(&id(&cb), "landed").await;
     assert!(runner.names.lock().iter().any(|n| n == "test"), "A's test ran before it landed");
 
-    // On its own, a change removing `test` lands; while its batch tests, it says why.
+    // On its own, a change removing `test` lands; while its batch tests, it says why. (B took
+    // `test` out above: an admin puts it back first.)
+    a.ok("POST", &format!("{P}/land"), Some(json!({ "message": "test again", "files": { "roll.toml": { "content": TWO } }, "bypass": true }))).await;
     let c = change(&a, "C removes test", json!({ "roll.toml": { "content": "[checks.ci]\nimage = \"busybox\"\nrun = \"true\"\n" } })).await;
     let held = gate.forget_permits(usize::MAX >> 4);
     enqueue(&a, &c, "normal").await;
