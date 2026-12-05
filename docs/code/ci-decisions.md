@@ -269,7 +269,8 @@ The rule lives in two functions in `model.rs`:
   short). Past the bound, a batch of more than one change is halved and the count starts again, so
   a failure the runner took for roll's but that really belongs to one change's tree ends up alone,
   and the changes before it land. A change alone past the bound is compared with the batch's base,
-  the default branch's own tree and table: the same check runs there once.
+  the default branch's own tree and table: the same check runs there once, afresh (no skip,
+  reuse or tested tree: an earlier pass says nothing about now).
   - If it **runs** on the base (it passes or fails there, as a run), the inability is the change's:
     the runner can't tell some of a change's own mistakes from roll's (a misspelled registry host
     fails DNS like an outage). Its check fails as "roll couldn't run <check> on this change, while
@@ -297,9 +298,13 @@ The rule lives in two functions in `model.rs`:
   instead: it fails, is never retried, and bisecting ejects the change that introduced it (in the
   queue) or names it for a revert (after a merge).
 
-  The runner reports what it saw (`Cause::Spec` and, once it says so, what the failure was about:
-  the image, the secrets environment, the size, the table); roll CI decides whose it is
-  (`ci::blame`). A `Spec` outcome about a part of the check's table that the tree has exactly as
+  The runner reports what it saw (`Cause::Spec` and what the failure was about); roll CI decides
+  whose it is (`ci::blame`). The runner says `Image` for an image the registry refuses or
+  doesn't have, one with no `sh` to start (exit 126/127) or without the user it names, on the
+  cold path and the pool's alike; `Size` for more CPUs or memory than the pool's reservation can
+  ever give one run; `Secrets` for an environment roll secrets refuses; `Table` for a `roll.toml`
+  that doesn't load. `ci::blame` compares `image`, `cpus` and `memory`, `secrets`, or the whole
+  table for those. A `Spec` outcome about a part of the check's table that the tree has exactly as
   the default branch has it is roll's instead: the tree didn't introduce it (an expired registry
   credential, an upstream image deleted, a secrets environment someone else removed), so it's
   retried and then pauses, as above. Only a part the tree changed, or a check the default branch
