@@ -2079,7 +2079,9 @@ async fn the_tree_answers_for_what_cant_run_and_roll_for_its_own_failures() {
     a.ok("PATCH", P, Some(json!({ "land_policy": "queue" }))).await;
     a.code.set_runner(runner.clone());
     a.code.start_queues().unwrap();
-    let x = change(&a, "asks for a missing image", json!({ "unrunnable": { "content": "x\n" } })).await;
+    // The runner says the tree's roll.toml made it impossible, and the tree did change the
+    // check's table: its own failure.
+    let x = change(&a, "asks for a missing image", json!({ "unrunnable": { "content": "x\n" }, "roll.toml": { "content": toml("memory = 99999\n") } })).await;
     enqueue(&a, &x, "normal").await;
     let x = a.wait_change(&id(&x), "open").await;
     assert_eq!(x["queue"]["error"], "failed the queue's checks: ci", "{x}");

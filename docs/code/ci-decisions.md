@@ -259,6 +259,16 @@ The rule lives in two functions in `model.rs`:
   instead: it fails, is never retried, and bisecting ejects the change that introduced it (in the
   queue) or names it for a revert (after a merge).
 
+  The runner reports what it saw (`Cause::Spec` and, once it says so, what the failure was about:
+  the image, the secrets environment, the size, the table); roll CI decides whose it is
+  (`ci::blame`). A `Spec` outcome about a part of the check's table that the tree has exactly as
+  the default branch has it is roll's instead: the tree didn't introduce it (an expired registry
+  credential, an upstream image deleted, a secrets environment someone else removed), so it's
+  retried and then pauses, as above. Only a part the tree changed, or a check the default branch
+  doesn't have, is the tree's failure. The default branch's table is its head's for a change, the
+  batch's base's in the queue, and its last green head's for its own run (`paths`, `needs` and
+  `reuse` aren't compared: they change nothing the runner is asked for).
+
 ## Reusing a result
 
 A pass is stored under the identity of the check's inputs, and any later run with the same

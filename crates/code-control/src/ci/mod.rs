@@ -193,12 +193,66 @@ const PRUNE_EVERY: u64 = 32;
 /// Passes a check keeps of each class (landing, change).
 const KEEP_PASSES: usize = 256;
 
+/// The part of a check's table a run that couldn't happen was about, as the runner reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum About {
+    Image,
+    Secrets,
+    Size,
+    Table,
+}
+
+impl About {
+    /// The keys of the check's table it covers; `None`: the whole table.
+    fn keys(self) -> Option<&'static [&'static str]> {
+        match self {
+            About::Image => Some(&["image"]),
+            About::Secrets => Some(&["secrets"]),
+            About::Size => Some(&["memory", "cpus"]),
+            About::Table => None,
+        }
+    }
+}
+
+/// A run the runner couldn't do: whose side it said (a fact it saw) and what it was about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CouldntRun {
+    pub cause: crate::Cause,
+    pub about: Option<About>,
+}
+
+/// A check table's keys that only roll CI's decisions read (`paths`, `needs`, `reuse`): changing
+/// them changes nothing a runner is asked for.
+const DECISION_KEYS: [&str; 3] = ["paths", "needs", "reuse"];
+
+/// Whose a run that couldn't happen is. The runner reports facts; blame is decided here, against
+/// the default branch's table: a `Spec` outcome about a part of the check's table the tree has
+/// exactly as the default branch has it (an expired registry credential, an upstream image
+/// deleted, a secrets environment someone else removed) isn't the tree's doing, so it's roll's to
+/// retry and show. Only a part the tree changed, or a check the default branch doesn't have, is
+/// the tree's failure. `tree` and `main`: the check's table in each (`None`: not there).
+pub fn blame(c: CouldntRun, tree: Option<&toml::Table>, main: Option<&toml::Table>) -> crate::Cause {
+    use crate::Cause::{Roll, Spec};
+    if c.cause == Roll {
+        return Roll;
+    }
+    let (Some(t), Some(m)) = (tree, main) else { return Spec };
+    let same = match c.about.and_then(About::keys) {
+        Some(keys) => keys.iter().all(|k| t.get(*k) == m.get(*k)),
+        None => {
+            let run = |x: &toml::Table| x.iter().filter(|(k, _)| !DECISION_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect::<BTreeMap<_, _>>();
+            run(t) == run(m)
+        }
+    };
+    if same { Roll } else { Spec }
+}
+
 /// Why the runner couldn't run the check at all, when it couldn't (its `outcome`; an `Err` from
 /// `run` is the caller's, and roll's side).
-fn couldnt_run(ran: &crate::Ran) -> Option<crate::Cause> {
+fn couldnt_run(ran: &crate::Ran) -> Option<CouldntRun> {
     match ran.outcome {
         crate::RunOutcome::Ran => None,
-        crate::RunOutcome::CouldntRun(cause) => Some(cause),
+        crate::RunOutcome::CouldntRun(cause) => Some(CouldntRun { cause, about: None }),
     }
 }
 
@@ -438,7 +492,12 @@ impl Code {
                     let cause = couldnt_run(&ran);
                     (ran.check, ms, cause)
                 }
-                Err(e) => (Check { status: CheckStatus::Failure, summary: Some(format!("{e:#}")), finished_at: Some(now()), ..k.clone() }, t0.elapsed().as_millis() as u64, Some(crate::Cause::Roll)),
+                Err(e) => (Check { status: CheckStatus::Failure, summary: Some(format!("{e:#}")), finished_at: Some(now()), ..k.clone() }, t0.elapsed().as_millis() as u64, Some(CouldntRun { cause: crate::Cause::Roll, about: None })),
+            };
+            let reported = cause.map(|c| c.cause);
+            let cause = match cause {
+                Some(c) if c.cause == crate::Cause::Spec => Some(self.ci_blame(job, &k.name, c).await),
+                c => c.map(|c| c.cause),
             };
             let mut decision = k.decision.clone();
             let mut done = done;
@@ -447,7 +506,12 @@ impl Code {
                 // roll's side: retried, shown, never blamed (`errored`).
                 Some(crate::Cause::Roll) => {
                     done.status = CheckStatus::Failure;
-                    done.summary = Some(format!("roll couldn't run this check (its runner failed, not the check): {}", done.summary.as_deref().unwrap_or("")));
+                    let whose = if reported == Some(crate::Cause::Spec) {
+                        "roll couldn't run this check, which this tree asks for as the default branch does, so it isn't the tree's failure"
+                    } else {
+                        "roll couldn't run this check (its runner failed, not the check)"
+                    };
+                    done.summary = Some(format!("{whose}: {}", done.summary.as_deref().unwrap_or("")));
                     if let Some(d) = decision.as_mut() {
                         d.errored = true;
                     }
@@ -640,6 +704,35 @@ impl Code {
             s.main_cs = Some(cs.clone());
         }) {
             warn!(repo = %job.repo.id, check = %name, error = %e, "recording the default branch's pass");
+        }
+    }
+
+    /// [`blame`] for a run of `name` the runner says the tree's `roll.toml` made impossible,
+    /// against the default branch's table: its head (a change), the batch's base (the queue), or
+    /// its last green head (the default branch's own run). A table that couldn't be read is no
+    /// evidence against the tree: roll's, retried.
+    async fn ci_blame(&self, job: &Job<'_>, name: &str, c: CouldntRun) -> crate::Cause {
+        let repo = &job.repo.id;
+        let main = match job.stage {
+            Stage::Change => self.head(job.repo).ok().flatten(),
+            Stage::Queue => job.base.or_else(|| self.head(job.repo).ok().flatten()),
+            Stage::Main => self.db.repo_queue(repo).ok().and_then(|q| q.last_green).and_then(|g| self.store.resolve(repo, &g).ok().flatten()),
+        };
+        // Nothing to compare with but the tree itself: its first parent's table.
+        let main = match main {
+            Some(m) if m != job.cs => Some(m),
+            _ => self.store.meta(repo, &job.cs).ok().flatten().and_then(|m| m.cs.parents.first().copied()),
+        };
+        let table_at = |cs: ChangesetId| async move {
+            match self.roll_toml_at(repo, &cs).await? {
+                RollTomlAt::Text(t) => Ok::<_, anyhow::Error>(t.parse::<toml::Table>().ok().and_then(|t| t.get("checks")?.get(name)?.as_table().cloned())),
+                RollTomlAt::None | RollTomlAt::Unreadable(_) => Ok(None),
+            }
+        };
+        let Some(main) = main else { return crate::Cause::Spec };
+        match (table_at(job.cs).await, table_at(main).await) {
+            (Ok(t), Ok(m)) => blame(c, t.as_ref(), m.as_ref()),
+            _ => crate::Cause::Roll,
         }
     }
 
@@ -937,6 +1030,34 @@ mod tests {
         assert_eq!(literal_prefix("*.md"), None);
         assert_eq!(literal_prefix("**/x"), None);
         assert_eq!(canonical(&json!({ "b": [1, { "d": 1, "c": 2 }], "a": "x" })), r#"{"a":"x","b":[1,{"c":2,"d":1}]}"#);
+    }
+
+    fn table(s: &str) -> toml::Table {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn what_the_default_branch_asks_for_too_is_rolls_to_retry() {
+        use crate::Cause::Roll;
+        let main = table("image = \"gone\"\nrun = \"t\"\nsecrets = \"ci\"");
+        let tree = table("image = \"gone\"\nrun = \"other\"\nsecrets = \"ci\"\npaths = [\"src/**\"]");
+        let spec = |about| CouldntRun { cause: crate::Cause::Spec, about };
+        assert_eq!(blame(spec(Some(About::Image)), Some(&tree), Some(&main)), Roll, "the same image");
+        assert_eq!(blame(spec(Some(About::Secrets)), Some(&tree), Some(&main)), Roll, "the same environment");
+        assert_eq!(blame(spec(None), Some(&table("image = \"gone\"\nrun = \"t\"\nsecrets = \"ci\"\npaths = [\"x\"]")), Some(&main)), Roll, "a decision key changes nothing it runs");
+        assert_eq!(blame(CouldntRun { cause: Roll, about: None }, Some(&tree), None), Roll);
+    }
+
+    #[test]
+    fn what_the_tree_changed_or_added_is_its_own_failure() {
+        use crate::Cause::Spec;
+        let main = table("image = \"busybox\"\nrun = \"t\"");
+        let tree = table("image = \"no-such-image\"\nrun = \"t\"\nmemory = 99999");
+        let spec = |about| CouldntRun { cause: Spec, about };
+        assert_eq!(blame(spec(Some(About::Image)), Some(&tree), Some(&main)), Spec, "a changed image");
+        assert_eq!(blame(spec(Some(About::Size)), Some(&tree), Some(&main)), Spec, "a size it added");
+        assert_eq!(blame(spec(None), Some(&tree), Some(&main)), Spec, "a changed table");
+        assert_eq!(blame(spec(Some(About::Image)), Some(&main), None), Spec, "a check the default branch doesn't have");
     }
 }
 
