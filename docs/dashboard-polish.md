@@ -542,10 +542,7 @@ Ranked by what a person notices first. The top item is in progress.
 1. **The next sweep and axe pass** once more threads land (`review-1203/sweep.mjs` and `a11y.mjs`,
    both now over a search cluster's tabs; `axe-console.mjs` for the console's suggestions open),
    then by hand what they changed.
-2. **Adding a tasks tenant from the canvas throws its first key away**: `POST /_roll/tenants`
-   answers the new tenant's first API key (`token`) and `createResource` keeps only the name. Its
-   inspector now makes another, but the first one could be shown once there right after Add.
-3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+2. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
    the three marks shown are 5 of it, and the file is generated), `hosts.ts` on Home (4.6, for
