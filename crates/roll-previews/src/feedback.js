@@ -77,8 +77,8 @@
   // The session replay a note carries (Jam's and Marker.io's recordings): the page's DOM and what
   // was done on it in about the last minute, kept here in memory by roll's recorder
   // (`recorder.js`: nothing a person typed, no script, none of this toolbar) and sent only with a
-  // note. Only where roll previews keeps recordings; elsewhere (roll apps' hosts) the name is
-  // unset, and nothing is recorded.
+  // note. Only where roll previews keeps recordings (on roll apps' hosts, for a team visitor
+  // only); elsewhere the name is null, and nothing is recorded.
   let recorder = null;
   try { recorder = __ROLL_RECORDER__(host); } catch { recorder = null; }
   root.innerHTML = `<style>

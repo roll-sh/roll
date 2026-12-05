@@ -6,7 +6,8 @@
 //! dashboard, where the signed-in person posts the note on the change. The script is roll
 //! previews' own (`roll-previews/src/feedback.js`: what went wrong on the page and what the
 //! reviewer did go with a note), without what only previews' proxy serves (share links' guests,
-//! a reviewer's flags); the tagger is a copy of previews' `runtime.rs` `Tagger`.
+//! a reviewer's flags); the tagger is a copy of previews' `runtime.rs` `Tagger`. A team
+//! visitor's note carries a session replay where roll previews keeps them ([`recording`]).
 
 use axum::body::Body;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -23,8 +24,15 @@ pub const GUEST_NOTE: &str = "/__roll/notes";
 const GUEST_NOTE_MAX: usize = 64 << 10;
 /// The most a list holds.
 const MAX_NOTES: usize = 200;
+/// Where a team visitor's page sends its session replay with a note (roll previews'
+/// `RECORDING_PATH`).
+pub const RECORDING: &str = "/__roll/recording";
+/// The biggest replay a page sends: roll previews' `recording::MAX` (rolld asserts they agree).
+pub const RECORDING_MAX: usize = 2 << 20;
 const TAG: &[u8] = b"<script src=\"/__roll/feedback.js\" defer></script>";
 const SCRIPT: &str = include_str!("../../roll-previews/src/feedback.js");
+/// roll previews' session recorder, put into the script as previews' `feedback_script` does.
+const RECORDER: &str = include_str!("../../roll-previews/src/recorder.js");
 
 /// Adds the tag to a page as it streams: before the first `</body>` (matched across chunks, in
 /// any case), or at the end of a page without one. Memory stays one chunk.
@@ -174,11 +182,54 @@ pub async fn guest_note(shares: Option<std::sync::Arc<dyn crate::integrations::P
     }
 }
 
+/// A team visitor's session replay (`POST /__roll/recording`), sent with their note, handed to
+/// roll previews ([`crate::integrations::FeedbackNotes::keep_recording`]) and answered as
+/// previews' own proxy answers it: `201 {"recording": <token>}`, or `{}` where nothing is kept.
+/// `visitor`: the team visitor apps let in (none: a 404, as for any other method); from the
+/// page's own origin only; read in chunks up to [`RECORDING_MAX`], a 413 past it.
+pub async fn recording(notes: Option<std::sync::Arc<dyn crate::integrations::FeedbackNotes>>, service: &str, env: &str, visitor: Option<&str>, req: axum::extract::Request) -> Response {
+    let (Some(n), Some(visitor)) = (notes, visitor) else { return (StatusCode::NOT_FOUND, "a note's session replay is read in roll").into_response() };
+    if req.method() != axum::http::Method::POST {
+        return (StatusCode::NOT_FOUND, "a note's session replay is read in roll").into_response();
+    }
+    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
+    let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
+    if host.is_empty() || origin.split_once("://").map(|(_, h)| h) != Some(host.as_str()) {
+        return (StatusCode::FORBIDDEN, "recordings come from the preview's own pages").into_response();
+    }
+    let Some(bytes) = read_capped(req.into_body(), RECORDING_MAX).await else { return (StatusCode::PAYLOAD_TOO_LARGE, "a recording is 2 MiB at most").into_response() };
+    let headers = [(header::CACHE_CONTROL, "no-store")];
+    match n.keep_recording(service, env, visitor, bytes).await {
+        Ok(Some(token)) => (StatusCode::CREATED, headers, axum::Json(serde_json::json!({ "recording": token }))).into_response(),
+        Ok(None) => (headers, axum::Json(serde_json::json!({}))).into_response(),
+        Err((status, why)) => (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), axum::Json(serde_json::json!({ "error": why }))).into_response(),
+    }
+}
+
+/// A body read chunk by chunk, none once it's past `max` (or fails): nothing is sized from what
+/// the request says its length is, and nothing past `max` is kept.
+async fn read_capped(body: Body, max: usize) -> Option<Vec<u8>> {
+    let mut chunks = body.into_data_stream();
+    let mut read = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.ok()?;
+        if chunk.len() > max - read.len() {
+            return None;
+        }
+        read.extend_from_slice(&chunk);
+    }
+    Some(read)
+}
+
 /// The button's script, sending notes to `target` (the preview in roll's dashboard), or, for a
 /// share link's guest (`guest`), posting them from the page (they aren't told where roll is).
-pub fn script(target: &str, guest: bool) -> Response {
+/// `record`: the page keeps a session replay for a note (a team visitor's, where roll previews
+/// keeps recordings).
+pub fn script(target: &str, guest: bool, record: bool) -> Response {
     let target = if guest { "" } else { target };
+    let recorder = if record && !guest { format!("({RECORDER}\n)") } else { "null".to_string() };
     let js = SCRIPT
+        .replace("__ROLL_RECORDER__", &recorder)
         .replace("__ROLL_TARGET__", &serde_json::to_string(target).unwrap_or_else(|_| "\"\"".into()))
         .replace("__ROLL_GUEST__", if guest { "true" } else { "false" })
         .replace("__ROLL_FLAGS__", "[]")

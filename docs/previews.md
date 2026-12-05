@@ -3349,8 +3349,9 @@ service's: "Notes on every preview", below).
     changed on a rule by its named property (`rule.style.color =`: Chromium makes those named
     properties of each declaration, with no setter on a prototype to wrap; the sheet's next
     change or the next snapshot has it), and a font a page first loads after a snapshot (the
-    next snapshot has it). Not on roll apps' hosts (their proxy
-    keeps no recordings). A recording made before styles were inlined names its stylesheets by
+    next snapshot has it). On roll apps' hosts a team visitor's pages are recorded too (link
+    access or a roll person's session, never a share link's guest): apps' proxy hands the
+    upload to `Engine::keep_recording` through its feedback port. A recording made before styles were inlined names its stylesheets by
     `<link>`, which the player never makes: it plays unstyled.
   `a_notes_session_replay_is_kept_sealed_and_masked_for_its_readers`,
   `preview-replay.test.tsx`.
