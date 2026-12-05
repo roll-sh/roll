@@ -60,6 +60,10 @@ type Member = {
   viewer.
 - A project holds at most 500 members, and a person is a member of at most 1,000 projects. Each
   membership is a few rules, so a session's grant stays small (see [Evaluation](#evaluation)).
+- An org's project (docs/orgs.md) adds the org's roles: its owners and admins are admins there,
+  its members have the org's base project role, and a person's session grant is the most each
+  path gives them (their own role, their groups', their org's). An org membership is itself a
+  rule on the org's id, so the gate decides `/v1/orgs/{org}` as it decides a project's routes.
 
 ### Built-in roles
 

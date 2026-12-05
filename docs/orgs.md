@@ -226,7 +226,7 @@ OrgInvite = {id /* oin_… */, org, org_name, handle: string | null, email: stri
 | route | catalogue | answer |
 | --- | --- | --- |
 | `GET /v1/orgs` | workspace `read`, list | `Org[]`: the caller's (the operator: every org) |
-| `POST /v1/orgs {name, display_name?}` | a person's own | 201 `Org`; 409 taken, 422 invalid or reserved |
+| `POST /v1/orgs {name, display_name?}` | a person's own | 201 `Org`; 409 taken, 400 invalid or reserved |
 | `GET /v1/orgs/{org}` | `read` `{org}` | `Org`; 404 to non-members; an old name 301 `{redirect}` |
 | `PATCH /v1/orgs/{org} {name?, display_name?, base_repo_permission?, base_project_role?}` | `admin` | `Org` |
 | `DELETE /v1/orgs/{org}` | `delete` | 204; 409 `not_empty` |
@@ -250,15 +250,16 @@ for its members, with their role there.
 ### CLI
 
 ```
-roll org list | create NAME [--display-name N] | show ORG | rename ORG NEW
-roll org set ORG [--base-repo read] [--base-project viewer] [--display-name N]
+roll org list | create NAME [--display-name N] | show ORG
+roll org set ORG [--name NEW] [--base-repo read] [--base-project viewer] [--display-name N]
 roll org delete ORG
-roll org members ORG | invite ORG (HANDLE | EMAIL) [--role member] | set-role ORG USER ROLE
-roll org remove ORG USER | leave ORG | invites ORG | revoke ORG INVITE
-roll org transfer-project PROJECT ORG | transfer-repo OWNER/REPO OWNER
+roll org members ORG | invite ORG (HANDLE | EMAIL) [--role member] | set-role ORG USER --role ROLE
+roll org remove ORG USER | leave ORG | invites ORG | revoke-invite ORG INVITE
+roll org transfer-project PROJECT ORG | transfer-repo OWNER/REPO ORG
 ```
 
-Accepting an invite is the person's session's: `roll org accept` isn't there, the dashboard is.
+Accepting an invite is the person's session's: `roll org accept INVITE` only prints the dashboard's
+link for it.
 
 ### MCP
 
