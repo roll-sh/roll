@@ -7,6 +7,7 @@ import { allFindings, deletedProjects, recoverEnvironment, recoverProject, type 
 import { toFix } from "@/lib/secrets-health";
 import { resourceKey } from "@/lib/workspace-resources";
 import { loadWorkspace, useWorkspace, type WorkspaceState } from "@/lib/workspace-store";
+import { projectInScope, scopedOrg, useOrgs } from "@/lib/org-scope";
 import { AppShell } from "../app-shell";
 import { Loaded, LoadFailed, SkeletonCards } from "../loading";
 import { AgentRow, threadsOf, useAgentsState } from "./agents";
@@ -25,6 +26,10 @@ import { openNewProject } from "./new-project-open";
  */
 export function Home() {
   const ws = useWorkspace();
+  const orgs = useOrgs();
+  // The switcher's context (lib/org-scope.ts): the projects listed are its.
+  const projects = ws.projects.filter((p) => projectInScope(p, orgs.scope));
+  const inOrg = scopedOrg(orgs);
   const { data: agents, problem } = useAgentsState();
   const placed = new Set(ws.projects.flatMap((p) => p.resources.map(resourceKey)));
   const loose = [...ws.inventory.values()].filter((v) => !placed.has(resourceKey(v)));
@@ -67,19 +72,19 @@ export function Home() {
 
           <section>
             <div className="flex h-9 items-center gap-2 px-0.5">
-              <h2 className="text-[12.5px] font-semibold tracking-[-0.015em]">Projects</h2>
-              {known && <span className="font-mono text-[10.5px] text-subtle">{ws.projects.length}</span>}
+              <h2 className="text-[12.5px] font-semibold tracking-[-0.015em]">{inOrg ? `${inOrg.display_name || inOrg.name}'s projects` : "Projects"}</h2>
+              {known && <span className="font-mono text-[10.5px] text-subtle">{projects.length}</span>}
             </div>
             {ws.status === "error" ? (
               <LoadFailed what="Projects" error={ws.error ?? "unknown error"} onRetry={() => void loadWorkspace()} />
             ) : (
               <Loaded ready={ready} skeleton={<SkeletonCards count={2} className="lg:grid-cols-2" />}>
                 <div className="grid gap-3 sm:grid-cols-2">
-                  {ws.projects.map((p) => (
+                  {projects.map((p) => (
                     <ProjectCard key={p.id} project={p} ws={ws} />
                   ))}
                   {/* The row's free place (the header's button makes one too): never a card alone on a row. */}
-                  {ws.projects.length % 2 === (ws.projects.length ? 1 : 0) && <NewProjectCard first={!ws.projects.length} />}
+                  {projects.length % 2 === (projects.length ? 1 : 0) && <NewProjectCard first={!ws.projects.length} />}
                 </div>
               </Loaded>
             )}

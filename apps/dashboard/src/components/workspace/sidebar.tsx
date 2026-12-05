@@ -7,6 +7,8 @@ import { hideAgents, showAgents, useAgentsSurface } from "@/lib/agents-surface";
 import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
+import { projectInScope, useOrgs } from "@/lib/org-scope";
+import { OrgSwitcher } from "./org-switcher";
 import { Skeleton } from "../loading";
 import { MarkLogo } from "../mark-state";
 import { AccountMenu } from "./account";
@@ -35,10 +37,14 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
 
   return (
     <div className="flex h-full flex-col px-2.5 pt-3 pb-2.5">
-      <div className="flex items-center gap-2 px-1.5 pb-2.5">
-        <Link href="/app" aria-label="roll home" className="py-0.5">
+      <div className="flex items-center gap-1.5 pb-2.5 pl-1.5">
+        <Link href="/app" aria-label="roll home" className="shrink-0 py-0.5">
           <MarkLogo size={17} />
         </Link>
+        <span aria-hidden className="text-[13px] text-line-3 select-none">
+          /
+        </span>
+        <OrgSwitcher />
       </div>
 
       <button
@@ -146,6 +152,8 @@ function AgentsLink({ open }: { open: boolean }) {
 /** `covered`: the agents are open over the page, so no project's row is the current one. */
 function Projects({ pathname, covered }: { pathname: string; covered: boolean }) {
   const ws = useWorkspace();
+  const { scope } = useOrgs();
+  const projects = ws.projects.filter((p) => projectInScope(p, scope));
 
   return (
     <>
@@ -177,7 +185,7 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
           )
         ) : null}
         {ws.status === "loading" && <ProjectRowsSkeleton />}
-        {ws.projects.map((p) => {
+        {projects.map((p) => {
           const base = `/app/projects/${p.id}`;
           const inside = pathname === base || pathname.startsWith(`${base}/`);
           const active = !covered && pathname === base;
@@ -201,12 +209,12 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
             </Link>
           );
         })}
-        {ws.status === "ready" && !ws.projects.length && (
+        {ws.status === "ready" && !projects.length && (
           <button
             onClick={openNewProject}
             className="rounded-lg border border-dashed border-line-2 px-2 py-2 text-left text-[12px] text-muted transition-colors hover:border-line-3 hover:text-fg"
           >
-            Make your first project
+            {ws.projects.length ? "No projects here yet. Make one" : "Make your first project"}
           </button>
         )}
       </div>

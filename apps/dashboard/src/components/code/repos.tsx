@@ -6,6 +6,7 @@ import { codeApi, cloneCommand, languageShares, type CodeInfo, type Repo } from 
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { freeSpot, resourceKey } from "@/lib/workspace-resources";
 import { useWorkspace, workspace } from "@/lib/workspace-store";
+import { repoInScope, useOrgs } from "@/lib/org-scope";
 import { CodeShell } from "./shell";
 import { ago, Connecting, CopyButton, ErrorNote, Offline, useCopy, useDismiss, walkArrows } from "../ui";
 import { useShownOwner } from "../agents/use-connection";
@@ -64,12 +65,17 @@ const FILTER_FROM = 9;
  */
 export function CodeRepos() {
   const ws = useWorkspace();
-  const { info, repos: every, offline } = useRepoList();
+  const { info, repos: listed, offline } = useRepoList();
+  const orgs = useOrgs();
   const [error, setError] = useState<string | null>(null);
   const [q, setQ] = useState("");
   // An admin sees every owner's repositories; the owner they picked (the crumb's) shows first,
   // and "All owners" shows the rest.
   const shown = useShownOwner();
+  // The switcher's context (lib/org-scope.ts): an org's repositories, or (personal) those under
+  // none of the person's orgs. An admin's personal context keeps every owner's.
+  const ctx = orgs.scope !== "personal" || !shown?.admin;
+  const every = listed && ctx ? listed.filter((r) => repoInScope(r, orgs.scope, orgs.orgs)) : listed;
   const [allOwners, setAllOwners] = useState(false);
   const scope = shown?.admin && shown.owner ? shown.owner : null;
   const outside = every && scope ? every.filter((r) => r.owner !== scope).length : 0;
