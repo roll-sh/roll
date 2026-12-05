@@ -110,7 +110,8 @@ function pg(p: PgProject): ResourceView {
     ],
     connect: uri ? maskUri(uri) : undefined,
     copy: uri ?? undefined,
-    href: "/dashboard/databases",
+    // The page opens the project in its address, as roll MCP's links do.
+    href: `/dashboard/databases?project=${encodeURIComponent(p.id)}`,
     facts: [
       ["region", p.region],
       ["compute", ep ? `${ep.min_cu} – ${ep.max_cu} CU` : "—"],
@@ -164,7 +165,7 @@ function stream(s: StreamInfo): ResourceView {
       ["in", formatBytes(s.throughput.total_in_bytes)],
     ],
     connect: s.bootstrap,
-    href: "/dashboard/streams",
+    href: `/dashboard/streams?stream=${encodeURIComponent(s.id)}`,
     facts: [
       ["region", s.region],
       ["topics", String(s.topics)],
