@@ -14,6 +14,7 @@ import { Head, Label, Rows, Stat, Tabs } from "./inspector";
 import { FeedbackForm, replyBody, replyOf, type PreviewFeedback } from "./preview-feedback";
 import { MentionText, MentionTextarea } from "./preview-mentions";
 import { NoteReplay } from "./preview-replay";
+import { Sessions } from "./preview-sessions";
 import { errorText, host, money, previewOf, since, STATE_LABEL, StateDot } from "./previews-common";
 import { Connecting } from "../ui";
 
@@ -690,6 +691,7 @@ export function PreviewSheet({
               </p>
             )}
 
+            <Sessions preview={p} />
             <Mail id={p.id} />
             <Label>Cost</Label>
             <div className="grid grid-cols-3 gap-2">

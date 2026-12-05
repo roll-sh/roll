@@ -1937,6 +1937,21 @@ pub struct Visitor {
     pub last_at: i64,
 }
 
+/// A team visitor's session kept without a note ([`Store::sessions`]): who, which page, what the
+/// page said went wrong (`error`, `request`, `rage`; none: a sample), how long it runs and its
+/// size (ms; the cleaned recording's bytes), and when it was kept (ms).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Session {
+    pub id: String,
+    pub by: String,
+    pub service: String,
+    pub path: String,
+    pub why: Vec<String>,
+    pub ms: i64,
+    pub size: i64,
+    pub at: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Activity {
     pub at: i64,

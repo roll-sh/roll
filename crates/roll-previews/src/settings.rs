@@ -109,6 +109,10 @@ pub struct Settings {
     /// A feedback button on the pages of people who came in through roll (link access, or a team
     /// session): it pins a note to an element and posts it on the change, from roll.
     pub feedback: bool,
+    /// Session replays kept without a note (docs/previews.md, "Sessions kept without a note"): a
+    /// team-access visitor's last minute on a page where something went wrong (an error, a failed
+    /// request, a rage click), and a small sample of the rest, kept `days`. Off by default.
+    pub sessions: SessionsRule,
     /// Mail about notes (Vercel's comment notifications): a new note to the change's author, a
     /// reply or a resolve to the note's author, each to their own address while they may open
     /// the project's previews. Not to guests, nor to whoever wrote it.
@@ -477,6 +481,24 @@ pub enum ResourceRule {
     Schema,
     Subset,
     Skip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionsRule {
+    /// Keep team visitors' sessions where something went wrong (false).
+    pub on: bool,
+    /// How long a kept session stays: 1 to [`SESSION_DAYS_MAX`] days (3).
+    pub days: u32,
+}
+
+/// The longest a project keeps a session.
+pub const SESSION_DAYS_MAX: u32 = 14;
+
+impl Default for SessionsRule {
+    fn default() -> Self {
+        SessionsRule { on: false, days: 3 }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1260,6 +1282,7 @@ impl Default for Settings {
             data_forks: DataForks::Schema,
             data_at: None,
             feedback: true,
+            sessions: SessionsRule::default(),
             note_mail: true,
             flags: Vec::new(),
             oidc_audiences: Vec::new(),
@@ -1433,6 +1456,9 @@ impl Settings {
         }
         if self.reset_every_hours > 24 * 90 {
             return bad("reset_every_hours: 0 (never) to 2160".into());
+        }
+        if !(1..=SESSION_DAYS_MAX).contains(&self.sessions.days) {
+            return bad(format!("sessions.days: 1 to {SESSION_DAYS_MAX}"));
         }
         if !(1..=500).contains(&self.max_previews) {
             return bad("max_previews: 1 to 500".into());

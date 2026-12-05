@@ -201,6 +201,9 @@ POST /v1/previews/{id}/notes/{note}/recording
 GET /v1/previews/{id}/notes/{note}/recording/pictures/{n}
 POST /v1/previews/{id}/notes/{note}/draft
 GET /v1/previews/{id}/drafts/{draft}
+GET /v1/previews/{id}/sessions
+GET /v1/previews/{id}/sessions/{session}
+GET /v1/previews/{id}/sessions/{session}/pictures/{n}
 GET /v1/previews/{id}/logs
 GET /v1/previews/{id}/requests
 GET /v1/previews/{id}/metrics

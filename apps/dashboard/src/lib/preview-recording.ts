@@ -88,6 +88,17 @@ export type Pictures = ReadonlyMap<string, string>;
 /** The image types a served picture may be (roll's `PICTURE_TYPES`): what `url` lets in as `data:`. */
 export const PICTURE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"];
 
+/** A recording as the player gets it: a note's (`GET …/notes/{note}/recording`) or a kept
+ * session's (`GET …/sessions/{session}`). */
+export interface ReplayData {
+  /** Where the page was served from (roll's word, never the recording's): the one origin the
+   * player loads anything from. */
+  origin: string;
+  /** A fork's preview's, or a guest's: words from outside the team. */
+  outside?: boolean;
+  recording: Recording;
+}
+
 /** `GET …/notes/{note}/recording`. */
 export interface NoteRecording {
   note: string;
