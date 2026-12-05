@@ -56,6 +56,11 @@ CREATE TABLE IF NOT EXISTS account_offboardings (
     claimed_at INTEGER,
     done INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS account_offboarding_hooks (
+    user_id TEXT NOT NULL,
+    hook TEXT NOT NULL,
+    PRIMARY KEY (user_id, hook)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     email TEXT NOT NULL UNIQUE,
@@ -514,7 +519,7 @@ pub struct Accounts {
     on_deleted: std::sync::RwLock<Vec<deletion::OnDeleted>>,
     /// What other products do when someone loses rights (disabled, no longer an admin, deleted):
     /// rolld ends their leases, shares and sandboxes' copied values, from the outbox.
-    on_offboarded: std::sync::RwLock<Vec<offboarding::OnOffboarded>>,
+    on_offboarded: std::sync::RwLock<Vec<(String, offboarding::OnOffboarded)>>,
     /// What other products do when enterprise sign-ins end (rolld: the MCP gateway drops the
     /// tokens they gave); best effort, since those are checked on every use as well.
     on_sso_ended: std::sync::RwLock<Vec<ema::OnSsoEnded>>,
@@ -522,6 +527,8 @@ pub struct Accounts {
     sso_grant_locks: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Sudo mode's window (`sudo::SUDO_MS`; shorter in tests).
     sudo_ms: std::sync::atomic::AtomicI64,
+    /// How long a run holds an offboarding without renewing it (`offboarding::CLAIM_MS`).
+    offboarding_claim_ms: std::sync::atomic::AtomicI64,
     /// When [`Accounts::ssh_failed`] last removed stale SSH throttle rows (unix ms).
     ssh_pruned: std::sync::atomic::AtomicI64,
     /// Where SCIM's groups are kept (rolld: the workspace); none until it's set, and `/Groups`
@@ -623,6 +630,10 @@ impl Accounts {
             db.add_column("email_codes", "browser_hash", "TEXT")?;
             db.add_column("email_codes", "return_to", "TEXT")?;
         }
+        // Which run holds an offboarding (renewed while its hooks run).
+        if !db.has_column("account_offboardings", "claim")? {
+            db.add_column("account_offboardings", "claim", "TEXT")?;
+        }
         // Whether an SSH key was added with a signature by its private half (null: before the
         // proof existed).
         if !db.has_column("ssh_keys", "verified")? {
@@ -630,7 +641,7 @@ impl Accounts {
         }
         let doh = std::env::var("ROLL_ACCOUNTS_DOH").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "https://cloudflare-dns.com/dns-query".into());
         let txt: Arc<dyn sso::TxtLookup> = Arc::new(sso::Doh { client: sso_http.clone(), url: doh });
-        Ok(Accounts { db, config, mailer, http, sso_http, sso_discovery: Default::default(), txt: std::sync::RwLock::new(txt), audit: Default::default(), owners, on_deleted: Default::default(), on_offboarded: Default::default(), on_sso_ended: Default::default(), sso_grant_locks: Default::default(), sudo_ms: std::sync::atomic::AtomicI64::new(sudo::SUDO_MS), ssh_pruned: Default::default(), directory: Default::default(), visit_gate: Default::default() })
+        Ok(Accounts { db, config, mailer, http, sso_http, sso_discovery: Default::default(), txt: std::sync::RwLock::new(txt), audit: Default::default(), owners, on_deleted: Default::default(), on_offboarded: Default::default(), on_sso_ended: Default::default(), sso_grant_locks: Default::default(), sudo_ms: std::sync::atomic::AtomicI64::new(sudo::SUDO_MS), offboarding_claim_ms: std::sync::atomic::AtomicI64::new(offboarding::CLAIM_MS), ssh_pruned: Default::default(), directory: Default::default(), visit_gate: Default::default() })
     }
 
     /// Where SSO domains' TXT records are read (tests answer from a table).

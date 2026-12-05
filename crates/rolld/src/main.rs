@@ -715,20 +715,20 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // A person who can't sign in any more is `member.deactivated` in each project's events feed.
     {
         let ws = workspace.clone();
-        offboarding.on_offboarded(Box::new(move |user| ws.person_deactivated(user).map(|_| ()).map_err(|e| e.to_string())));
+        offboarding.on_offboarded("workspace.member_deactivated", Box::new(move |user| ws.person_deactivated(user).map(|_| ()).map_err(|e| e.to_string())));
     }
     // A sponsor who can't sign in any more: every grant they answer for is suspended until an admin
     // names a new sponsor or resumes it (docs/permissions.md, "Sponsors, suspending and access
     // reviews").
     {
         let a = access.clone();
-        offboarding.on_offboarded(Box::new(move |user| a.sponsor_offboarded(user).map(|_| ()).map_err(|e| e.to_string())));
+        offboarding.on_offboarded("access.sponsor", Box::new(move |user| a.sponsor_offboarded(user).map(|_| ()).map_err(|e| e.to_string())));
     }
     // A person who can't sign in any more: their own tokens' pending approvals end, each card
     // saying why (docs/permissions.md, "Suspending a grant"); a request one held is refused anyway.
     {
         let a = access.clone();
-        offboarding.on_offboarded(Box::new(move |user| a.person_offboarded(user).map(|_| ()).map_err(|e| e.to_string())));
+        offboarding.on_offboarded("access.approvals", Box::new(move |user| a.person_offboarded(user).map(|_| ()).map_err(|e| e.to_string())));
     }
     // SCIM's groups are the workspace's (docs/members-v1-1.md): a person's grant reads their
     // group roles in the same query as their memberships.
@@ -820,17 +820,21 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // "Offboarding"): what was handed out on their say ends now, not at its TTL. Their leases are
     // revoked and their open shares end (roll secrets, as for a removed member), and agents
     // sandboxes holding values they copied stop (a start asks roll secrets again). Run from roll
-    // accounts' outbox after the write, off the async threads, until it succeeds.
+    // accounts' outbox after the write, off the async threads, each until it succeeds (one
+    // failing doesn't run the other again).
     {
-        let (s, code) = (secrets.clone(), code.as_ref().map(|c| c.code.clone()));
-        offboarding.on_offboarded(Box::new(move |user| {
-            s.person_offboarded(user).map_err(|e| e.to_string())?;
-            if let Some(code) = &code {
-                let theirs = |by: &str| s.made_by(by, user).map_err(|e| e.to_string());
-                tokio::runtime::Handle::current().block_on(code.stop_sandboxes_copied_by(theirs)).map_err(|e| e.to_string())?;
-            }
-            Ok(())
-        }));
+        let s = secrets.clone();
+        offboarding.on_offboarded("secrets", Box::new(move |user| s.person_offboarded(user).map_err(|e| e.to_string())));
+        if let Some(code) = code.as_ref().map(|c| c.code.clone()) {
+            let s = secrets.clone();
+            offboarding.on_offboarded(
+                "code.sandboxes",
+                Box::new(move |user| {
+                    let theirs = |by: &str| s.made_by(by, user).map_err(|e| e.to_string());
+                    tokio::runtime::Handle::current().block_on(code.stop_sandboxes_copied_by(theirs)).map(|_| ()).map_err(|e| e.to_string())
+                }),
+            );
+        }
     }
     // roll secrets' placeholders found leaked (`rlph_`) stop working, like tokens.
     {
@@ -938,7 +942,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         // MCP servers end, and the authorization servers are told (docs/mcp.md, "A person's own
         // sign-in"). A demoted admin keeps theirs: it never rested on being an admin.
         let (g, people) = (g.clone(), offboarding.clone());
-        offboarding.on_offboarded(Box::new(move |user| {
+        offboarding.on_offboarded("mcp.gateway", Box::new(move |user| {
             match people.user(user) {
                 Ok(u) if !u.disabled => return Ok(()),
                 Ok(_) | Err(roll_accounts::Error::NotFound(_)) => {}
