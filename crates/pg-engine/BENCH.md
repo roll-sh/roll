@@ -2062,6 +2062,59 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Bulk writes, round 39: against pgrust; the UPDATE's index check without a set (2026-12-05, agent 351)
+
+HANDOFF "Bulk writes, round 39" has what changed, why, and two designs kept for later. Lane C,
+plain dist builds:
+- **b22**: `f7b00d1888`.
+- **b23**: `7f919cb097`, sha256 `7e7c303f...`.
+- **n44**: the candidate on b23, `7f1e9f41...`.
+
+The bulk script against pgrust (b22, two runs an arm, user instructions of the server's cgroup, G):
+
+| Step | roll | pgrust |
+|---|---:|---:|
+| copy_in | 6.291 | 7.120 |
+| CREATE INDEX | 2.205 | 4.944 |
+| CREATE UNIQUE INDEX | 1.623 | 1.873 |
+| copy_out | 2.050 | 2.023 |
+| INSERT … SELECT | 4.286 | 4.481 |
+| UPDATE half | 12.015 | 22.845 |
+| DELETE a quarter, with its compaction | 3.661 | 1.540 |
+| VACUUM | 1.307 | 3.136 |
+| ANALYZE | 0.408 | 0.572 |
+| count after | 0.278 | 0.206 |
+| copy into a keyed table | 17.827 | 20.004 |
+| copy into an indexed table | 12.617 | 14.319 |
+| CHECKPOINT | 0.001 | 2.654 |
+| the whole script | 64.576 | 85.858 |
+
+- Rows, sums and ctid hashes are equal.
+- Disk use after the DELETE: 51.8 MB for roll, 631.6 MB for pgrust. The peak: 255 MB, 547 MB.
+
+The candidate:
+
+| | b23 | n44 | % |
+|---|---:|---:|---:|
+| UPDATE half | 12.015 | 11.489 | -4.4 |
+| DELETE a quarter | 3.661 | 3.660 | 0 |
+| count after | 0.271 | 0.271 | 0 |
+| the whole script (two runs an arm) | 64.571 | 64.052 | -0.80 |
+| TPC-H's 22 once (three runs an arm) | 11.4412 | 11.4419 | +0.006 |
+| all 22, each alone | 34.5010 | 34.5053 | +0.01 |
+| range_scan_100 an operation | 288,906 | 289,445 | level |
+| secondary_lookup | 227,125 | 228,061 | level |
+| point_select | 41,625 | 42,368 | level |
+
+- TPC-H: a first set of the 22 once, in the other order, read 11.4428 → 11.4641. Its n44 runs
+  ranged 11.4539-11.4707, against 11.4407-11.4438 in the second set. Each query alone was within
+  its runs (q18 +0.13%, q16 −0.12%). Hashes equal.
+- The OLTP reads: b23's range_scan_100 runs alone span 284,841-292,970.
+- Disk use and the peak: within each build's own runs.
+
+The dropped `zip_two` (on `643b19381a`): `zip_rows` 0.349 → 0.332 G, the DELETE 3.661 → 3.645,
+every other step, TPC-H and the OLTP reads level.
+
 ## Stored filters: q20's lineitem filter (2026-12-05, agent 351)
 
 HANDOFF "Stored filters: the columns before a comparison stepped over by a table; outer integers

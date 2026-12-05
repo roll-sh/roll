@@ -10635,6 +10635,108 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Bulk writes, round 39: where the bulk script stands against pgrust; the UPDATE's per-row index check without a set; two designs for later (agent 351)
+
+`cand/a351-17`: one code commit on origin's `ce49382480` and this section, measured on `7f919cb097`.
+BENCH "Bulk writes, round 39" has the tables.
+
+**The bulk script against pgrust** (`f7b00d1888`, plain dist, lane C, user instructions of the
+server's cgroup, two runs an arm):
+- roll is behind on three steps only:
+  - the DELETE with its compaction: 3.661 against 1.540 (the index marking about 0.8, which the
+    dead runs would end; the rewrite about 1.0)
+  - the count after it: 0.278 against 0.206
+  - `copy_out`: 2.050 against 2.023
+- Every other step is lower:
+  - the UPDATE: 12.0 against 22.8
+  - `CREATE INDEX`: 2.2 against 4.9
+  - `VACUUM`: 1.3 against 3.1
+  - the loads: 12-13% lower
+- The whole script: 64.6 against 85.9. Disk use 52 MB against 632 MB.
+
+**The UPDATE (12.0 G, 500,000 rows) by part** (`prof4.sh`):
+- the size model 2.15
+- memcpy and memset 1.58
+- the UPDATE node and its expressions 1.31
+- the allocator 1.24
+- the scan 1.22
+- the transaction's write buffer 1.09
+- rows encoded and decoded, TOAST 0.98
+- row locks 0.50
+- the runs' writer 0.47
+- std (SipHash) maps 0.43
+- pg_stat counting 0.22
+
+A call graph (LBR) puts about 60% of the memcpy in the write buffer: `BTreeMap<Vec<u8>,
+spill::Ent>::insert`'s node shifts and `TxnState::buf_get`. Another 14% is the size model's.
+The allocator's callers are spread out.
+
+**Built** (meaning and stored bytes unchanged):
+- **The per-row index check.** For every row and index, `update_row_rls` asks whether a column
+  the index's entries depend on changed (heap_update's HOT test). It built a std `HashSet<usize>`
+  of those columns to ask it: SipHash inserts, a rehash, the set's allocation and drop.
+  - `sizing::each_index_column` now passes each column to a closure instead, and the check stops
+    at the first changed one, as `any` did.
+  - A column may come twice; that changes no answer.
+  - Its other callers put the columns into their own sets as before: the index builds in
+    `am_index`, `table`, `vacuum` and `parbuild` twice.
+- **`LockManager`'s backend pids** (looked up for every row lock, never iterated) are a
+  `fasthash::HashMap`.
+
+**Results** (plain dist, lane C; b23 = `7f919cb097`, n44 = the candidate on it):
+- **The bulk script.**
+  - The UPDATE: 12.015 → 11.489 G (−4.4%), the same every run.
+  - Every other step level. The whole script: 64.571 → 64.052 (−0.80%).
+  - Rows, sums, ctid hashes, disk use and the peak: equal, within each build's own runs.
+- **TPC-H SF 0.1.**
+  - The 22 once, three runs an arm: 11.4412 → 11.4419 (+0.006%) in one order. A first set in
+    the other order read +0.19%, its n44 runs ranging 11.4539-11.4707 against 11.4407-11.4438
+    later.
+  - Each query alone (three runs a window, both orders): +0.01% in all, every query within its
+    runs. Hashes equal.
+- **The OLTP reads:** level. range_scan_100 288,906 → 289,445, secondary_lookup 227,125 →
+  228,061, point_select 41,625 → 42,368, all inside each case's spread.
+
+Verification:
+- Debug: the size model's lib tests (`sizing relsize btsim`), `big_tables bulk_delete`.
+- `tools/quick-check.sh` (`QC_CHECKED=1`, `QC_TESTS="big_tables crash_bulk storage_linked_gc
+  disk_full"`) on the candidate on `ce49382480`: 246 tests in 30 binaries, the checked build too,
+  crash seeds 1-3 and both power-cut tests, regress 51,148 / 51,150, isolation 1,647 / 1,648 (its
+  compact-lock pass 87 / 87), pg_dump_tap 14,609: all ok.
+
+**Dropped: `zip_rows`' two sides in locals** (measured on `643b19381a`).
+- What it was: `zip_two`, `zip_rows`' two-side merge with each side copied into a local of its
+  own and taken from by a branch, not picked by index from the slice. The same merge, the sides
+  written back at the end.
+- What it gave: `zip_rows` 0.349 → 0.332 G (−5%), the bulk DELETE 3.661 → 3.645 (−0.44%), all
+  else level. Not worth its ≈120 lines.
+- Why so little: the sides' numbers still spill. Two sides of about ten live numbers each (entry
+  index, the next entry's and value's places, the current ones', key length, shared bytes, value
+  length, the moved and stuck flags) are more than the registers hold. The loop loaded and
+  stored them from the stack instead of through the slice.
+
+**For later, not built: a merge's blocks decoded into arrays.** Reviewed with agent 352, who
+owns the run loop.
+- **The idea**: for merges only (`zip_rows` and `zip_entries`, two to four sources; compaction's
+  merge through `zip_entries`), decode each side's block once into arrays, then merge over the
+  arrays.
+  - It would decode from the merge's position, in chunks of 64 entries.
+  - It would use `sst::Expanded`'s array form, which exists already, plus a flag for a derived
+    value or a tombstone.
+  - Short keys would go in fixed 32-byte slots, compared as two u128s.
+- **The merge** would run over per-side indices, which fit in registers, by `zip_n`'s rules (the
+  newest version at or before `ts`, older ones passed, the stops). It would hand back
+  `BlockPos` as now.
+- **Scratch**: per call, not in the block cache. Blocks are shared `Arc`s mostly read once.
+- **Not for one-source scans**: `run_rows_to` decodes each entry once into its `RowBatch`
+  already (about 120-145 instructions a row by 352's Intel PT counts). Arrays would store the
+  walk twice.
+- **Not for point lookups**: `Block::seek_from` compares tails without building keys.
+- **Not for column blocks or derived values**: the merge stops at those as it does now.
+- **Expected**: `zip_rows` 0.33 → about 0.15-0.20 G, −4 to −5% of the bulk DELETE and the same
+  per entry for other two-source scans. About 300-400 lines in `sst.rs`, tested by the merge
+  model tests plus a property test against the cursor merge.
+
 ## Stored filters: the columns before a comparison stepped over by a table; outer integers compared as i64s (agent 351)
 
 `cand/a351-16`: one code commit on origin's `643b19381a` and this section, measured on `8a3f298f87`.
