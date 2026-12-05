@@ -2011,26 +2011,47 @@ impl roll_access::sinks::SinkTransport for Loopback {
             if status.is_success() { Ok(answer[..answer.len().min(64 << 10)].to_vec()) } else { Err(format!("answered {status}")) }
         })
     }
+    fn post_answered(&self, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<roll_access::sinks::Answered, String>> {
+        let mut req = self.0.post(url).body(body);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        Box::pin(async move {
+            let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
+            let status = resp.status().as_u16();
+            let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_string);
+            let body = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+            Ok(roll_access::sinks::Answered { status, retry_after, body })
+        })
+    }
 }
 
 /// An audit sink of kind `otlp` (docs/permissions.md, "Audit sinks"): a collector gets OTLP/HTTP
 /// JSON logs, a record a row with its chain `seq` and `hash` and never its arguments, the hourly
 /// digest a record too, with its sealed header, which the sink's GET never shows; a 2xx whose
 /// `partialSuccess` rejected records is never sent again (OTLP's rule): the cursor moves on, the
-/// sink says `partial` with the collector's words, and the operator's feed hears of it.
+/// sink says `partial` with the collector's words, and the operator's feed hears of it. The sink
+/// keeps that partial until a batch is taken whole; a 4xx holds the batch, with the collector's
+/// message, until an admin skips it; a 503's `Retry-After` is when it goes again.
 #[tokio::test(flavor = "multi_thread")]
 async fn audit_rows_reach_an_otlp_collector_with_its_sealed_header() {
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
     let d = Daemon::with(50, |c| c.audit_key = roll_access::audit_chain::AuditKey::new("deployment-key-0123456789abcdef-0123"));
     let got: Arc<std::sync::Mutex<Vec<Sent>>> = Default::default();
-    let reject = Arc::new(AtomicBool::new(true));
-    let (g, r) = (got.clone(), reject.clone());
+    // What the collector answers: 1 takes it in part, 2 refuses it (400), 3 is busy (503), 0 takes it.
+    let mode = Arc::new(AtomicU8::new(1));
+    let (g, r) = (got.clone(), mode.clone());
     let collector = Router::new().route(
         "/v1/logs",
         post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
             g.lock().unwrap().push((headers.iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or_default().to_string())).collect(), body.to_vec()));
-            let rejected = if r.load(SeqCst) { json!({ "partialSuccess": { "rejectedLogRecords": "2", "errorMessage": "over quota" } }) } else { json!({}) };
-            axum::Json(rejected)
+            match r.load(SeqCst) {
+                1 => axum::Json(json!({ "partialSuccess": { "rejectedLogRecords": "2", "errorMessage": "over quota" } })).into_response(),
+                2 => (StatusCode::BAD_REQUEST, axum::Json(json!({ "code": 3, "message": "log record\n too large" }))).into_response(),
+                3 => (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "0")], "busy").into_response(),
+                _ => axum::Json(json!({})).into_response(),
+            }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2066,7 +2087,6 @@ async fn audit_rows_reach_an_otlp_collector_with_its_sealed_header() {
     assert_eq!(d.access.sweep_sinks().await.unwrap(), (0, 0), "nothing twice");
     let (_, feed) = d.call(OPERATOR, Method::GET, "/v1/access/alerts?after=0", None).await;
     assert!(feed["events"].as_array().unwrap().iter().any(|e| e["kind"] == "sink_partial" && e["sink"] == id.as_str()), "{feed}");
-    reject.store(false, SeqCst);
     let sent = got.lock().unwrap().clone();
     assert_eq!(sent.len(), 1, "the batch went once");
 
@@ -2089,6 +2109,38 @@ async fn audit_rows_reach_an_otlp_collector_with_its_sealed_header() {
     assert_eq!((&records[0]["timeUnixNano"], &records[0]["body"]), (&json!((i128::from(old) * 1_000_000).to_string()), &json!({ "stringValue": "allow tool postgres_query (200)" })));
     assert_eq!((attr(&records[0], "id"), attr(&records[0], "status")), (Some(json!({ "stringValue": "aud_000" })), Some(json!({ "intValue": "200" }))));
     assert!(attr(&records[2], "digest").is_some(), "the digest is a record too: {}", records[2]);
+
+    // A refused batch is held, with the collector's words, and the last partial is still said.
+    let sink = || async { d.call(OPERATOR, Method::GET, "/v1/access/audit/sinks", None).await.1[0].clone() };
+    let next_row = |n: i64, s: &Value| {
+        let row = audit_row(n, s["cursor_at"].as_i64().unwrap() + 1);
+        d.access.store.audit(&row);
+    };
+    next_row(10, &sink().await);
+    mode.store(2, SeqCst);
+    assert_eq!(d.access.sweep_sinks().await.unwrap(), (0, 1));
+    let s = sink().await;
+    assert_eq!((s["status"].as_str(), s["error"].as_str()), (Some("error"), Some("127.0.0.1 answered 400 Bad Request: log record too large")), "{s}");
+    assert_eq!((&s["last_partial_rejected"], s["last_partial_at"].is_i64()), (&json!(2), true), "{s}");
+    // Held, never skipped on its own; an admin skips it, audited, and only the operator.
+    let skip = format!("/v1/access/audit/sinks/{id}/skip");
+    assert_eq!(d.access.sweep_sinks().await.unwrap(), (0, 0), "it waits");
+    d.people.add("usr_sam", "sam");
+    assert_eq!(d.as_user("usr_sam", Method::POST, &skip, None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.call(OPERATOR, Method::POST, &skip, None).await, (StatusCode::OK, json!({ "skipped": 1 })));
+    assert_eq!(d.call(OPERATOR, Method::POST, &skip, None).await.0, StatusCode::CONFLICT, "nothing held now");
+    let log = d.audit_until("/v1/access/audit?source=access", |l| l.to_string().contains("skip_sink_batch")).await;
+    assert!(log.to_string().contains("skip_sink_batch"), "{log}");
+    // A busy collector's Retry-After (0 here) is when it goes again, not 5 minutes later.
+    next_row(11, &sink().await);
+    mode.store(3, SeqCst);
+    assert_eq!(d.access.sweep_sinks().await.unwrap(), (0, 1));
+    assert_eq!(d.access.sweep_sinks().await.unwrap(), (0, 1), "Retry-After: 0 goes again at once");
+    // Taken whole: the last partial is over.
+    mode.store(0, SeqCst);
+    assert_eq!(d.access.sweep_sinks().await.unwrap(), (1, 0));
+    let s = sink().await;
+    assert_eq!((s["status"].as_str(), &s["last_partial_at"], &s["last_partial_rejected"]), (Some("ok"), &Value::Null, &Value::Null), "{s}");
 }
 
 /// An MCP call's audit row, `aud_<n>` at `at`, as roll-access records one.

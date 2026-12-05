@@ -569,6 +569,8 @@ export interface Approval {
   method: string;
   route: string;
   path: string;
+  /** The request's query string (without `?`), which the approval is bound to as its path is. */
+  query?: string;
   summary: string;
   /** The request's body, secrets redacted. */
   args: unknown;
@@ -609,7 +611,16 @@ export interface AskedBecause {
 
 /** "Asked because one of the token's rules asks a person for this", and the rule that did, for the approvals page. */
 export function askedBecauseText(b: AskedBecause): { because: string; rule: string | null } {
-  return { because: askedBecause(b.kind), rule: b.rule && b.kind !== "ask_otherwise" ? decidedByText(b.rule) : null };
+  const because = askedBecause(b.kind);
+  if (!b.rule || b.kind === "ask_otherwise") return { because, rule: null };
+  // The policy's agents_ask and a spent quota ask about what a rule allowed: that rule allowed it, it didn't ask.
+  if (b.kind !== "agents_ask" && b.kind !== "over_quota") return { because, rule: decidedByText(b.rule) };
+  const quota = b.rule.kind === "over_quota" ? b.rule : null;
+  const allowed = quota ? quota.rule : b.rule;
+  const spent = quota ? `Over its quota of ${quota.quota} ${quota.action} a day (${quota.used} used${quota.grant ? `, on ${quota.grant}` : ""}). ` : "";
+  const text = decidedByText(allowed);
+  const named = ["rule", "temporary", "session", "elevation"].includes(allowed.kind);
+  return { because, rule: named ? `${spent}Allowed by ${text[0].toLowerCase()}${text.slice(1)}` : `${spent}${text}` };
 }
 
 /** A fresh second factor bound to one approval: a passkey assertion for `startFactor`'s challenge, or an authenticator code. */
@@ -980,6 +991,9 @@ export interface AuditSink {
   /** `partial`: the collector took the last batch only in part (`error` says what it rejected). */
   status: "new" | "ok" | "partial" | "error";
   error: string | null;
+  /** The last batch a collector took only in part, kept until a later one is taken whole. */
+  last_partial_at: number | null;
+  last_partial_rejected: number | null;
   /** When the last row it was sent happened. */
   cursor_at: number;
   delivered_at: number | null;
@@ -1305,6 +1319,8 @@ export const accessApi = {
   addSink: (url: string, from_start = false, otlp?: { headers: Record<string, string> }) =>
     call<{ sink: AuditSink; secret: string | null }>("POST", "/v1/access/audit/sinks", otlp ? { kind: "otlp", url, from_start, headers: otlp.headers } : { url, from_start }),
   retrySink: (id: string) => call<null>("POST", `/v1/access/audit/sinks/${encodeURIComponent(id)}/retry`),
+  /** An admin skips the batch a failed sink holds: its receiver never gets those rows. */
+  skipSink: (id: string) => call<{ skipped: number }>("POST", `/v1/access/audit/sinks/${encodeURIComponent(id)}/skip`),
   removeSink: (id: string) => call<null>("DELETE", `/v1/access/audit/sinks/${encodeURIComponent(id)}`),
   policy: () => call<Policy>("GET", "/v1/access/policy"),
   setPolicy: (p: Policy) => call<Policy>("PUT", "/v1/access/policy", p),

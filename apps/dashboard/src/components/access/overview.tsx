@@ -613,7 +613,8 @@ export function GrantRow({ g, refresh, linked = true, kindLabel }: { g: Grant; r
   };
   return (
     <li className={`px-5 py-3.5 ${status === "active" ? "" : "opacity-60"}`}>
-      <div className="flex items-start gap-3">
+      {/* On a phone the actions take their own line under the token, so the row never scrolls sideways. */}
+      <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
         <button onClick={() => setOpen((o) => !o)} className="mt-0.5 text-subtle hover:text-fg" aria-expanded={open} aria-label={open ? "Hide rules" : "Show rules"}>
           <ChevronRight className={`size-3.5 transition-transform duration-150 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} />
         </button>
@@ -656,7 +657,7 @@ export function GrantRow({ g, refresh, linked = true, kindLabel }: { g: Grant; r
             )}
           </div>
           <p className="mt-1 truncate text-[12px] text-muted">{g.rules.map((x) => describeRule(x, projectName)).join("  ·  ")}</p>
-          <p className="mt-1 font-mono text-[11px] text-subtle">
+          <p className="mt-1 font-mono text-[11px] [overflow-wrap:anywhere] text-subtle">
             {g.id}
             {g.hint ? ` · ${g.hint}` : ""} · {startsLater(g) ? `starts ${relative(startsLater(g))} · ` : ""}used {relative(g.last_used_at)}
             {g.last_used_ip ? ` from ${g.last_used_ip}` : ""} · {g.expires_at === null ? "never expires" : `expires ${relative(g.expires_at)}`}
@@ -678,7 +679,7 @@ export function GrantRow({ g, refresh, linked = true, kindLabel }: { g: Grant; r
           )}
         </div>
         {status === "active" && !confirm && (
-          <span className="flex shrink-0 gap-1.5">
+          <span className="flex shrink-0 flex-wrap gap-1.5 max-sm:basis-full max-sm:pl-6.5">
             {/* A waiting token's rules are fixed until an admin decides (the API answers 409). */}
             {g.kind !== "workload" && !g.pending && (
               <button onClick={() => setEditing((e) => !e)} className={btn} aria-expanded={editing}>
@@ -715,7 +716,7 @@ export function GrantRow({ g, refresh, linked = true, kindLabel }: { g: Grant; r
           </span>
         )}
         {confirm && (
-          <span className="flex shrink-0 gap-1.5">
+          <span className="flex shrink-0 flex-wrap gap-1.5 max-sm:basis-full max-sm:pl-6.5">
             <button onClick={revoke} disabled={busy} className={danger}>
               {busy ? <span className="shimmer">Revoking…</span> : "Revoke now"}
             </button>

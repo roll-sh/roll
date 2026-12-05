@@ -746,6 +746,8 @@ pub enum SinkCmd {
     },
     /// Send a failed sink's batch now rather than after its wait.
     Retry { id: String },
+    /// Move a failed sink past the batch it holds: its receiver never gets those rows (audited).
+    Skip { id: String },
     /// Stop streaming to a sink.
     Rm { id: String },
 }
@@ -2010,7 +2012,10 @@ fn asked_because(b: &Value) -> Option<String> {
     while matches!(rule["kind"].as_str(), Some("over_quota" | "unmet")) && !rule["rule"].is_null() {
         rule = &rule["rule"];
     }
+    // The policy's agents_ask and a spent quota ask about what one of its rules allowed.
+    let allowed = matches!(b["kind"].as_str(), Some("agents_ask" | "over_quota"));
     Some(match (rule["kind"].as_str(), rule["index"].as_u64()) {
+        (Some("rule"), Some(i)) if allowed => format!("{words} (its rule {} allowed it)", i + 1),
         (Some("rule"), Some(i)) => format!("{words} (its rule {})", i + 1),
         _ => words.to_string(),
     })
@@ -2109,6 +2114,7 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
                 }
                 Some(SinkCmd::Add { url, from_start, .. }) => api.post("/v1/access/audit/sinks", json!({ "url": url, "from_start": from_start })).await?,
                 Some(SinkCmd::Retry { id }) => api.post(&format!("/v1/access/audit/sinks/{id}/retry"), json!({})).await?,
+                Some(SinkCmd::Skip { id }) => api.post(&format!("/v1/access/audit/sinks/{id}/skip"), json!({})).await?,
                 Some(SinkCmd::Rm { id }) => api.call(reqwest::Method::DELETE, &format!("/v1/access/audit/sinks/{id}"), None).await?,
                 None => api.get("/v1/access/audit/sinks").await?,
             };
@@ -2127,7 +2133,12 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
                     let err = k["error"].as_str().map(|e| format!(" ({e})")).unwrap_or_default();
                     let kind = if k["kind"] == "otlp" { "otlp " } else { "" };
                     println!("{}  {:<6} {kind}{}  sent {}{err}", s(&k["id"]), s(&k["status"]), s(&k["url"]), when(&k["delivered_at"]));
+                    if k["status"] != "partial" && k["last_partial_at"].is_i64() {
+                        println!("  last taken in part {}: {} records rejected", when(&k["last_partial_at"]), k["last_partial_rejected"]);
+                    }
                 }
+            } else if let Some(n) = out["skipped"].as_i64() {
+                println!("skipped {n} rows: the sink goes on from the next");
             } else {
                 println!("done");
             }
