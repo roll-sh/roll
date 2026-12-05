@@ -1,6 +1,6 @@
 import { Bot, Eye, KeyRound, Plus, Settings } from "lucide-react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { secretsApi } from "@/lib/secrets-api";
 import { toFix } from "@/lib/secrets-health";
 import type { Search } from "@/lib/search";
@@ -22,7 +22,7 @@ import { useMarkBusy } from "../mark-state";
 import { Board, useNarrow, type Card } from "./board";
 import { GhostCard, ResourceCard, SecretsCard, StagedCard, type SecretsSummary } from "./cards";
 import { KindTile } from "./kind";
-import { Inspector, ResourceSheet, StagedSheet } from "./inspector";
+import { Inspector, ResourceSheet, SheetLoading, StagedSheet } from "./inspector";
 import { ProjectAgents, threadsOf, useAgents } from "./agents";
 import { AddList } from "./add-list";
 import { ConnectList } from "./connect-list";
@@ -35,14 +35,15 @@ import { PreviewsOverlay } from "./previews-overlay";
 
 // Opened from a click, never on the first paint: each brings a product's admin (roll MCP's upstream
 // review and the access client, apps' project panels and domains), loaded when asked for.
-const NewMcpServerSheet = lazy(() => import("./new-mcp-server").then((m) => ({ default: m.NewMcpServerSheet })));
-const ProjectSettings = lazy(() => import("./project-settings").then((m) => ({ default: m.ProjectSettings })));
-// The Add menu's sheets: New service brings apps' builds and imports (and four products' clients
-// for an import's links), a repository the picker and code hosting. They load once the canvas is
-// up and the browser idle, or on first opening, so the canvas's first load is the canvas.
+// The Add menu's sheets and project settings: New service brings apps' builds and imports (and four
+// products' clients for an import's links), a repository the picker and code hosting, settings
+// apps' domains. They load once the canvas is up and the browser idle, or on first opening (under
+// a `SheetLoading` of their own head), so the canvas's first load is the canvas.
 const NewServiceSheet = onDemand(() => import("../apps/new-service").then((m) => m.NewServiceSheet));
 const NewRepoSheet = onDemand(() => import("./new-repo").then((m) => m.NewRepoSheet));
-const ADD_SHEETS = [NewServiceSheet, NewRepoSheet];
+const NewMcpServerSheet = onDemand(() => import("./new-mcp-server").then((m) => m.NewMcpServerSheet));
+const ProjectSettings = onDemand(() => import("./project-settings").then((m) => m.ProjectSettings));
+const ON_DEMAND = [NewServiceSheet, NewRepoSheet, NewMcpServerSheet, ProjectSettings];
 
 const btn =
   "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3";
@@ -208,7 +209,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
   const real: Card[] = useMemo(() => (showSecrets ? [...resourceCards, { type: "secrets", key: SECRETS, ...secretsXY }] : resourceCards), [resourceCards, showSecrets, secretsXY]);
   // Once the canvas is known, so the card's spot is a free one.
   const ready = ws.status === "ready";
-  useWarm(ADD_SHEETS, ready);
+  useWarm(ON_DEMAND, ready);
   // Nothing here yet: the canvas sketches a start (a phone, whose canvas is a list, gets the list).
   const empty = canvas && ready && real.length === 0;
   const canSecret = !!secrets.summary;
@@ -646,7 +647,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
         )}
         <Inspector open={sheetOpen} wide={secretsOpen} roomy={roomy} hug={!!current && !secretsOpen} onClose={closeSheets}>
           {newRepo && !current ? (
-            <Suspense fallback={null}>
+            <Suspense fallback={<SheetLoading kind="repo" title="Add a repository" sub={<>The code {project.name} is built from</>} onClose={() => setNewRepo(null)} />}>
             <NewRepoSheet
               project={project}
               spot={newRepo}
@@ -659,7 +660,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             />
             </Suspense>
           ) : newMcp && !current ? (
-            <Suspense fallback={null}>
+            <Suspense fallback={<SheetLoading kind="mcp_upstream" title="Add an MCP server" sub="Its tools, for this project's agents" onClose={() => setNewMcp(null)} />}>
             <NewMcpServerSheet
               key={`mcp:${newMcp.x}:${newMcp.y}`}
               project={project}
@@ -675,7 +676,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             />
             </Suspense>
           ) : newService && !current ? (
-            <Suspense fallback={null}>
+            <Suspense fallback={<SheetLoading kind="service" title="New service" sub="Where is the code?" onClose={() => setNewService(null)} />}>
             <NewServiceSheet
               key={JSON.stringify(newService.preset ?? null)}
               project={project}

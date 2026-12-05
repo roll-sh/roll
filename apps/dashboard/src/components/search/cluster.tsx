@@ -175,7 +175,7 @@ export function SearchClusterPage({ id }: { id: string }) {
             title="Put its data back to how it was at an earlier moment"
           >
             <History className="size-3.5" strokeWidth={1.5} />
-            Restore to a moment
+            <span className="max-sm:sr-only">Restore to a moment</span>
           </button>
           {loaded && (
             <button
@@ -184,8 +184,8 @@ export function SearchClusterPage({ id }: { id: string }) {
               className={`${btn} shrink-0`}
               title="Unload from memory now; the next request wakes it"
             >
-              {busy === "unload" ? <HorizonMark state="thinking" size={14} interactive={false} /> : <Moon className="size-3.5" />}
-              Sleep now
+              {busy === "unload" ? <HorizonMark state="thinking" size={14} interactive={false} /> : <Moon className="size-3.5" strokeWidth={1.5} />}
+              <span className="max-sm:sr-only">Sleep now</span>
             </button>
           )}
         </>
@@ -1004,8 +1004,9 @@ function RestoreDialog({
             word={cluster.name}
             action="Restore"
             busy={busy}
+            disabled={!inWindow}
             onCancel={close}
-            onConfirm={() => inWindow && onRestore(at)}
+            onConfirm={() => onRestore(at)}
           >
             Restore <span className="text-fg">{cluster.name}</span> to <span className="font-mono text-fg">{formatTime(at)}</span>?
           </Confirm>
