@@ -1065,8 +1065,9 @@ impl Code {
                     k.finished_at = Some(now());
                 }
                 // Required checks it never got to fail with the timeout, not as undeclared.
-                for name in required.iter().filter(|n| !all.iter().any(|k| &k.name == *n) && !absent.iter().any(|a| &a.name == *n)) {
-                    all.push(failure(name.clone(), format!("{ran_out} before it ran")));
+                let unrun: Vec<String> = required.iter().filter(|n| !all.iter().any(|k| &k.name == *n) && !absent.iter().any(|a| &a.name == *n)).cloned().collect();
+                for name in unrun {
+                    all.push(failure(name, format!("{ran_out} before it ran")));
                 }
                 if !all.iter().any(|k| k.status == CheckStatus::Failure) {
                     all.push(failure("timeout".into(), format!("{ran_out} before its checks finished")));
