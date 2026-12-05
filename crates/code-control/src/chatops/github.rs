@@ -80,7 +80,7 @@ pub fn mention(body: &str, slug: &str) -> Option<String> {
 /// Whether code from this pull request may run: from the repo itself, or a fork's whose head a
 /// writer approved.
 fn pr_trusted(code: &Code, r: &RepoRow, number: u64, head_repo: Option<&str>, base_repo: &str) -> bool {
-    if let Ok(Some(id)) = crate::github::sync::change_by_pr(code, &r.id, number)
+    if let Ok(Some(id)) = crate::hosts::ingest::change_by_number(code, &r.id, number)
         && let Ok(Some(c)) = code.db.change(&id)
     {
         return c.trusted || c.run_approved;
@@ -91,7 +91,7 @@ fn pr_trusted(code: &Code, r: &RepoRow, number: u64, head_repo: Option<&str>, ba
 /// Whether this pull request's words are a fork's (MCP's lockdown), approved to run or not: roll
 /// marks its change outside; one roll doesn't have yet counts as a fork unless its head is the repo.
 fn fork_pr(code: &Code, r: &RepoRow, number: u64, head_repo: Option<&str>, base_repo: &str) -> bool {
-    if let Ok(Some(id)) = crate::github::sync::change_by_pr(code, &r.id, number)
+    if let Ok(Some(id)) = crate::hosts::ingest::change_by_number(code, &r.id, number)
         && let Ok(Some(c)) = code.db.change(&id)
     {
         return !c.trusted;
@@ -159,7 +159,7 @@ fn describe(code: &Code, hub: &Hub, r: &RepoRow, link: &Link, event: &Event) -> 
                 tracing::debug!(repo = %r.full_name(), pr = e.issue.number, "an @roll on a fork's unapproved pull request starts nothing");
                 return None;
             }
-            let change = is_pr.then(|| crate::github::sync::change_by_pr(code, &r.id, e.issue.number).ok().flatten()).flatten().and_then(|id| code.db.change(&id).ok().flatten());
+            let change = is_pr.then(|| crate::hosts::ingest::change_by_number(code, &r.id, e.issue.number).ok().flatten()).flatten().and_then(|id| code.db.change(&id).ok().flatten());
             let data = with(
                 base,
                 json!({

@@ -5345,7 +5345,7 @@ own repos block a value at landing. GitLab.com has only the Action's equivalent 
 
 #### On GitHub.com: roll code's GitHub App
 
-A repository connected to roll code through its GitHub App ("GitHub-connected repositories" in
+A repository connected to roll code through its GitHub App ("Connected repositories" in
 docs/code/architecture.md), and on the canvas of a project roll secrets trusts for it, gets each
 push checked: **after the push, reported, rotated and a failing check**. It's not a block: GitHub
 has the commit before roll hears of it, so a value found is a leak.

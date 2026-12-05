@@ -1,7 +1,7 @@
 //! The mirror scheduler: thousands of landings become one fast-forward push.
 
-use code_github::mirror::{Blocked, BlockedKind};
-use code_github::{Mirror, MirrorAction, MirrorConfig, PushFailure};
+use code_forge::mirror::{Blocked, BlockedKind};
+use code_forge::{Mirror, MirrorAction, MirrorConfig, PushFailure};
 use std::time::{Duration, Instant};
 
 const MS: Duration = Duration::from_millis(1);
@@ -15,14 +15,14 @@ fn config() -> MirrorConfig {
     }
 }
 
-/// Linear history c0 → c1 → … ; plus `x*` commits that only GitHub has, on top of `c3`.
+/// Linear history c0 → c1 → … ; plus `x*` commits that only the host has, on top of `c3`.
 fn ancestry(a: &str, d: &str) -> bool {
     let n = |s: &str| s[1..].parse::<u32>().unwrap();
     match (&a[..1], &d[..1]) {
         ("c", "c") => n(a) <= n(d),
         ("c", "x") => n(a) <= 3,
         ("x", "x") => n(a) <= n(d),
-        // c10+ descends from x1 once roll ingested GitHub's commits.
+        // c10+ descends from x1 once roll ingested the host's commits.
         ("x", "c") => n(d) >= 10,
         _ => false,
     }
@@ -124,7 +124,7 @@ fn transient_failures_back_off_exponentially() {
     assert_eq!((s.failures, s.last_error, s.retry_in), (0, None, None));
 }
 
-/// However long GitHub was down, the next attempt after it comes back is at most 30 s away.
+/// However long the host was down, the next attempt after it comes back is at most 30 s away.
 #[test]
 fn a_long_outage_retries_within_thirty_seconds() {
     let t0 = Instant::now();
@@ -147,7 +147,7 @@ fn stale_view_after_lost_response_retries_immediately() {
     m.landed("c5", t0);
     assert!(matches!(m.poll(t0 + 2000 * MS), MirrorAction::Push { .. }));
     m.landed("c6", t0 + 2100 * MS);
-    // Our push of c5 reached GitHub but the response was lost: GitHub is at c5, not c0.
+    // Our push of c5 reached the host but the response was lost: it is at c5, not c0.
     m.push_failed(
         PushFailure::Transient("timeout".into()),
         t0 + 2200 * MS,
@@ -174,11 +174,11 @@ fn stale_view_after_lost_response_retries_immediately() {
 }
 
 #[test]
-fn github_ahead_blocks_until_ingested() {
+fn host_ahead_blocks_until_ingested() {
     let t0 = Instant::now();
     let mut m = Mirror::new(config(), Some("c3".into()));
     m.landed("c4", t0);
-    // Someone pushed x1 straight to GitHub on top of c3.
+    // Someone pushed x1 straight to the host on top of c3.
     assert!(matches!(m.poll(t0 + 2000 * MS), MirrorAction::Push { .. }));
     m.push_failed(
         PushFailure::Rejected {
@@ -193,7 +193,7 @@ fn github_ahead_blocks_until_ingested() {
     });
     assert_eq!(m.poll(t0 + 60_000 * MS), blocked);
 
-    // Before roll landed anything new, GitHub moving ahead is just "remote ahead".
+    // Before roll landed anything new, the host moving ahead is just "remote ahead".
     let mut m2 = Mirror::new(config(), Some("c3".into()));
     m2.remote_observed(Some("x2"), &ancestry);
     assert_eq!(
@@ -204,7 +204,7 @@ fn github_ahead_blocks_until_ingested() {
         })
     );
 
-    // roll ingests GitHub's commits and lands on top of them; pushing resumes.
+    // roll ingests the host's commits and lands on top of them; pushing resumes.
     m.landed("c10", t0 + 61_000 * MS);
     assert!(m.resolve(&ancestry));
     assert_eq!(m.status(t0).mirrored.as_deref(), Some("x1"));
@@ -224,7 +224,7 @@ fn remote_observations() {
     // Our own echo (push webhook for what we pushed) changes nothing.
     m.remote_observed(Some("c2"), &ancestry);
     assert_eq!(m.poll(t0), MirrorAction::Idle);
-    // The ref was deleted on GitHub: recreate it.
+    // The ref was deleted on the host: recreate it.
     m.remote_observed(None, &ancestry);
     assert_eq!(
         m.poll(t0),
@@ -233,7 +233,7 @@ fn remote_observations() {
             to: "c2".into()
         }
     );
-    // Before any landing, whatever GitHub has is the baseline.
+    // Before any landing, whatever the host has is the baseline.
     let mut fresh = Mirror::new(config(), None);
     fresh.remote_observed(Some("c7"), &ancestry);
     assert_eq!(fresh.status(t0).mirrored.as_deref(), Some("c7"));

@@ -21,6 +21,7 @@ code-index.workspace = true
 code-review.workspace = true
 roll-cluster.workspace = true
 code-sql.workspace = true
+code-forge.workspace = true
 code-github.workspace = true
 code-chat.workspace = true
 code-store.workspace = true
