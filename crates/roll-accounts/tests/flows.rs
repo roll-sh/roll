@@ -1077,7 +1077,7 @@ async fn scim_provisions_and_deactivates_people() {
     // rolld ends her leases, shares and sandboxes); a reactivation gives nothing back, so it's silent.
     let offboarded = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let heard = offboarded.clone();
-    env.accounts.on_offboarded(Box::new(move |user| {
+    env.accounts.on_offboarded("heard", Box::new(move |user| {
         heard.lock().unwrap().push(user.to_string());
         Ok(())
     }));
@@ -2406,4 +2406,83 @@ async fn a_fresh_factor_is_bound_to_its_approval() {
     let FreshFactor::Passkey(o2) = env.accounts.fresh_factor(&bob_id, "apr-a").unwrap() else { panic!("a passkey challenge") };
     assert_ne!(o2["publicKey"]["challenge"], o["publicKey"]["challenge"], "a new challenge each time");
     assert!(env.accounts.check_fresh_factor(&bob_id, "apr-a", &FactorProof::Totp(code(step + 1))).unwrap().is_err(), "a passkey's holder uses it");
+}
+
+/// A person `email` who signed in once; their id.
+async fn signed_up(env: &Env, email: &str) -> String {
+    let invite = env.invite(email).await;
+    let mut b = Browser::default();
+    env.email_sign_in(&mut b, email, Some(&invite)).await;
+    env.call(&mut b, Method::GET, "/v1/accounts/me", None).await.json["id"].as_str().unwrap().to_string()
+}
+
+/// A hook that counts its calls for `user`, failing the first `fail` and taking `slow` each.
+fn counting(user: &str, fail: usize, slow: Duration) -> (Arc<std::sync::atomic::AtomicUsize>, roll_accounts::offboarding::OnOffboarded) {
+    let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (seen, user) = (n.clone(), user.to_string());
+    let hook = Box::new(move |u: &str| {
+        assert_eq!(u, user);
+        let i = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(slow);
+        if i < fail { Err("down".into()) } else { Ok(()) }
+    });
+    (n, hook)
+}
+
+// docs/accounts.md, "Offboarding": a run holds its person while their hooks run, however long.
+#[tokio::test]
+async fn an_offboarding_hook_that_outlasts_the_claim_runs_once() {
+    let env = Env::new().await;
+    let ada = signed_up(&env, "ada@example.com").await;
+    env.accounts.set_offboarding_claim(300);
+    let (slow, hook) = counting(&ada, 0, Duration::from_millis(1500));
+    env.accounts.on_offboarded("slow", hook);
+    let (after, hook) = counting(&ada, 0, Duration::ZERO);
+    env.accounts.on_offboarded("after", hook);
+    // Another node, running the outbox all along.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let other = {
+        let (accounts, stop) = (env.accounts.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                accounts.run_offboardings();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+    };
+    assert_eq!(env.operator(Method::PATCH, &format!("/v1/accounts/users/{ada}"), json!({ "disabled": true })).await.status, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    other.join().unwrap();
+    env.accounts.run_offboardings();
+    let n = |c: &Arc<std::sync::atomic::AtomicUsize>| c.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!((n(&slow), n(&after)), (1, 1), "five claims long, run once, and done");
+}
+
+// docs/accounts.md, "Offboarding": a retry runs only the hooks that failed.
+#[tokio::test]
+async fn a_failed_offboarding_hook_is_retried_alone() {
+    let env = Env::new().await;
+    let ada = signed_up(&env, "ada@example.com").await;
+    env.accounts.set_offboarding_claim(200);
+    let (ok, hook) = counting(&ada, 0, Duration::ZERO);
+    env.accounts.on_offboarded("ok", hook);
+    let (flaky, hook) = counting(&ada, 1, Duration::ZERO);
+    env.accounts.on_offboarded("flaky", hook);
+    let n = |c: &Arc<std::sync::atomic::AtomicUsize>| c.load(std::sync::atomic::Ordering::SeqCst);
+    let disabled = |on: bool| env.operator(Method::PATCH, &format!("/v1/accounts/users/{ada}"), json!({ "disabled": on }));
+    assert_eq!(disabled(true).await.status, StatusCode::OK);
+    assert_eq!((n(&ok), n(&flaky)), (1, 1));
+    env.accounts.run_offboardings();
+    assert_eq!((n(&ok), n(&flaky)), (1, 1), "tried again once the claim lapses, not at once");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    env.accounts.run_offboardings();
+    assert_eq!((n(&ok), n(&flaky)), (1, 2), "only the hook that failed");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    env.accounts.run_offboardings();
+    assert_eq!((n(&ok), n(&flaky)), (1, 2), "done");
+    // Losing rights again runs every hook again.
+    assert_eq!(disabled(false).await.status, StatusCode::OK);
+    assert_eq!(disabled(true).await.status, StatusCode::OK);
+    assert_eq!((n(&ok), n(&flaky)), (2, 3));
 }

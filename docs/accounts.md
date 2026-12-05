@@ -91,7 +91,9 @@ throttle(key TEXT PRIMARY KEY, n INTEGER NOT NULL, since INTEGER NOT NULL)
 account_deletions(user_id TEXT PRIMARY KEY, at INTEGER NOT NULL,     -- outboxes: other products
          claimed_at INTEGER, done INTEGER NOT NULL)                   -- act after the write
 account_offboardings(user_id TEXT PRIMARY KEY, at INTEGER NOT NULL,  -- (Deleting your account,
-         claimed_at INTEGER, done INTEGER NOT NULL)                   -- Offboarding)
+         claimed_at INTEGER, claim TEXT, done INTEGER NOT NULL)       -- Offboarding)
+account_offboarding_hooks(user_id TEXT, hook TEXT,                   -- hooks that succeeded for
+         PRIMARY KEY (user_id, hook))                                -- an offboarding not yet done
 ```
 
 ## Secrets at rest
@@ -888,9 +890,22 @@ checks again, ends at once rather than at its TTL, as Vault revokes a token's le
   an admin names a new sponsor or resumes it. A demoted admin still answers for theirs.
 
 The write records it in an outbox (`account_offboardings`, one row per person), and the hooks
-(`Accounts::on_offboarded`) run from it after the write, then every minute until each succeeds.
-Disabling again records it again (a retry finishes what a failure left). Enabling the account
-gives nothing back: revoked leases stay revoked, and the person asks for new ones.
+(`Accounts::on_offboarded`, each named) run from it after the write, then every minute until each
+succeeds. Disabling again records it again, and every hook runs again (a retry finishes what a
+failure left). Enabling the account gives nothing back: revoked leases stay revoked, and the person
+asks for new ones.
+
+On a fleet, a run claims one person at a time in a write and renews the claim every 20 seconds
+while their hooks run, so a slow hook (a bulk deactivation's mail, an authorization server that
+answers slowly) never lets another node take the person and run everything again. Each hook's
+success is kept (`account_offboarding_hooks`) while the claim is held, and a person whose hook
+failed is tried again once the claim lapses (a minute), running only the hooks that failed:
+
+- **Exactly once** when nothing fails and no node stops mid-run: each hook, for each time the
+  person loses rights.
+- **At least once** otherwise: a node that dies or stalls for a minute after a hook succeeded and
+  before that was kept leaves it to run again. Every hook is safe to run twice (a second run finds
+  nothing left to end: no second event, suspension, mail or revocation).
 
 ## Routes
 
