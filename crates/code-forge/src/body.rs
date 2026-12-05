@@ -155,7 +155,7 @@ fn words(kind: HostKind, line: &str) -> String {
     for (i, &c) in chars.iter().enumerate() {
         out.push(c);
         let next = chars.get(i + 1).copied();
-        if c == '@' && next.is_some_and(|n| n.is_alphanumeric() || matches!(n, '_' | '-' | '.' | '{' | '[' | '<')) {
+        if c == '@' && next.is_some_and(|n| n.is_alphanumeric() || matches!(n, '_' | '-' | '.' | '{' | '[' | '<' | '"')) {
             out.push(ZWSP);
         }
         if kind == HostKind::Gitea && c == ' ' && i > 0 && (chars[i - 1].is_alphabetic() || (chars[i - 1] == ':' && i > 1 && chars[i - 2].is_alphabetic())) && reference_at(&chars[i + 1..]) {
