@@ -6,17 +6,15 @@
 //! - [`webhook`]: `X-Hub-Signature-256` verification and typed events.
 //! - [`client::GitHub`]: the REST calls code-control needs, with rate-limit backoff, and the
 //!   Actions secrets roll secrets' syncs write ([`seal_secret`]).
-//! - [`mapping`]: GitHub issues, PRs and pushes as plain drafts for code-control to translate.
+//! - [`mapping`]: GitHub issues, PRs and pushes as `code_forge`'s plain drafts for code-control
+//!   to translate.
 //! - [`user`]: a person's own authorization of the App (user access tokens) and what roll reads
 //!   with it: their installations and the repositories they can reach.
-//! - [`mirror::Mirror`]: when to push landed heads to GitHub, so thousands of landings become
-//!   one fast-forward push.
 
 pub mod auth;
 pub mod client;
 pub mod config;
 pub mod mapping;
-pub mod mirror;
 pub mod model;
 pub mod user;
 pub mod webhook;
@@ -24,10 +22,6 @@ pub mod webhook;
 pub use auth::{AppAuth, InstallationToken};
 pub use client::{ActionsKey, BranchProtection, OrgVisibility, SecretsAt, ClientOptions, GitCredentials, GitHub, ListPage, RateLimit, impatiently, seal_secret};
 pub use config::AppConfig;
-pub use mapping::{ChangeDraft, DraftState, PrState, PushCommit, PushDraft, WorkItemDraft};
-pub use mirror::{
-    Ancestry, Blocked, BlockedKind, Mirror, MirrorAction, MirrorConfig, MirrorStatus, PushFailure,
-};
 pub use user::{GitHubUser, UserToken};
 pub use webhook::{Event, verify_signature};
 

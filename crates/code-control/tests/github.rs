@@ -10,7 +10,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use code_control::github::{self, Options};
-use code_github::{AppConfig, ClientOptions, MirrorConfig};
+use code_forge::MirrorConfig;
+use code_github::{AppConfig, ClientOptions};
 use common::{App, app, git, write};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -1717,7 +1718,7 @@ async fn push_webhooks_for_branches_tags_and_echoes() {
 struct PushSecrets(Mutex<Vec<Asked>>);
 
 /// (repo, installation, pusher, ref, keys found).
-type Asked = (String, u64, Option<String>, String, Vec<String>);
+type Asked = (String, String, Option<String>, String, Vec<String>);
 
 const PUSHED: &str = "sk_live_51Hx9Q2pushedROLL";
 
@@ -1742,7 +1743,7 @@ impl code_control::SecretEnv for PushSecrets {
             .filter(|(_, c)| *c == PUSHED)
             .map(|(index, _)| code_control::FoundLeak { index, key: "STRIPE_KEY".into(), environment: "production".into(), folder: "/".into(), rotatable: false })
             .collect();
-        self.0.lock().push((repo.to_string(), push.installation, push.pusher.clone(), push.r#ref.clone(), found.iter().map(|l| l.key.clone()).collect()));
+        self.0.lock().push((repo.to_string(), push.principal.clone(), push.pusher.clone(), push.r#ref.clone(), found.iter().map(|l| l.key.clone()).collect()));
         Ok(found)
     }
 }
@@ -1791,7 +1792,7 @@ async fn a_push_to_github_that_adds_a_value_fails_its_check_and_reports_the_leak
     let summary = run["output"]["summary"].as_str().unwrap();
     assert!(summary.contains(&format!("- `config.js:2` STRIPE_KEY (production) in {}", &leaked[..7])), "{summary}");
     assert!(!run.to_string().contains(PUSHED), "never the value: {run}");
-    assert_eq!(secrets.0.lock()[0], ("acme/app".to_string(), INSTALLATION, Some("human".to_string()), "refs/heads/pay".to_string(), vec!["STRIPE_KEY".to_string()]));
+    assert_eq!(secrets.0.lock()[0], ("acme/app".to_string(), format!("github:{INSTALLATION}"), Some("human".to_string()), "refs/heads/pay".to_string(), vec!["STRIPE_KEY".to_string()]));
 
     // Taken out of the branch: the next push's check passes (the branch since its merge base adds
     // nothing any more, and neither does the new commit).
