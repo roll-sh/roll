@@ -133,7 +133,7 @@ enum Judged {
     Against(BTreeSet<String>),
     /// The base had to answer for a check the tip failed, and roll couldn't run it there (or the
     /// run didn't finish): no answer, so nobody is blamed; the batch is retried as roll's.
-    BaseCouldntRun(Check),
+    BaseCouldntRun(Box<Check>),
 }
 
 /// One change in the batch: its entry, the change, and the changeset its rebased copy ends at.
@@ -1336,11 +1336,11 @@ impl Code {
             // required checks.
             let b = self.test_at(r, settings, base, Some(&ask), None, Under::main()).await?;
             if let Some(k) = b.checks.iter().find(|k| k.errored()) {
-                return Ok(Judged::BaseCouldntRun(k.clone()));
+                return Ok(Judged::BaseCouldntRun(Box::new(k.clone())));
             }
             if b.incomplete {
                 let k = b.checks.iter().find(|k| k.status == CheckStatus::Failure && !k.ran()).cloned();
-                return Ok(Judged::BaseCouldntRun(k.unwrap_or_else(|| errored("timeout", "the base's run didn't finish".into()))));
+                return Ok(Judged::BaseCouldntRun(Box::new(k.unwrap_or_else(|| errored("timeout", "the base's run didn't finish".into())))));
             }
             // A synthetic failure on the base (a check it doesn't declare, a plan that failed)
             // says nothing of the check: it excuses nothing.

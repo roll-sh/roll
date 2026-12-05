@@ -40,12 +40,29 @@ impl Runner for FakeRunner {
             let summary = Some("roll.toml: unknown key `broken-config`".to_string());
             return Ok(vec![Check { name: "roll.toml".into(), status: CheckStatus::Failure, source: "runner".into(), url: None, summary, started_at: None, finished_at: None, decision: None, diagnosis: None }]);
         }
-        Ok(vec![Check { name: "test".into(), status: CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: None, diagnosis: None }])
+        let queued = |name: &str| Check { name: name.into(), status: CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: None, diagnosis: None };
+        let mut plan = vec![queued("test")];
+        if read(tree, "roll.toml").await.contains("[checks.lint]") {
+            plan.push(queued("lint"));
+        }
+        Ok(plan)
     }
 
     async fn run(&self, _repo: &RepoRow, change: Option<&Change>, tree: &Tree<'_>, check: &Check) -> anyhow::Result<Ran> {
         if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
             anyhow::bail!("couldn't pull the image");
+        }
+        // `lint` can't be run by roll's runner while the tree has `lint-broken`.
+        if check.name == "lint" {
+            if !read(tree, "lint-broken").await.is_empty() {
+                anyhow::bail!("couldn't pull lint's image");
+            }
+            return Ok(Check { status: CheckStatus::Success, summary: Some("ok".into()), ..check.clone() }.into());
+        }
+        // The registry says the check's image doesn't exist: the runner reports `Spec` about it.
+        if read(tree, "unrunnable").await == "image" {
+            let k = Check { status: CheckStatus::Failure, summary: Some("manifest unknown".into()), ..check.clone() };
+            return Ok(Ran::couldnt_run(k, code_control::Cause::Spec, Some(code_control::About::Image)));
         }
         if let Ok(ms) = read(tree, "delay").await.parse::<u64>() {
             tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -757,4 +774,34 @@ async fn a_post_merge_run_roll_couldnt_do_reverts_nothing() {
     a.runner.broken.store(false, std::sync::atomic::Ordering::SeqCst);
     until("a run that works", 10, || a.code.ci_trouble(&a.repo.id).is_empty().then_some(())).await;
     until("main green again", 10, || a.main_green()).await;
+}
+
+/// roll CI: after a merge, an image gone upstream (the runner says `Spec`, about the image) on a
+/// landing that only edited another field of the check's table is roll's: retried and shown,
+/// nothing reverted, no broken-main item.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vanished_image_after_a_merge_is_rolls() {
+    let a = app(true, &format!("{TOML}[main]\nauto_revert = true\n")).await;
+    until("the first post-merge run", 10, || a.main_green()).await;
+    a.land(json!({ "roll.toml": { "content": format!("{TOML}timeout = 60\n[main]\nauto_revert = true\n") }, "unrunnable": { "content": "image" } })).await;
+    let t = until("roll's trouble shown", 10, || a.code.ci_trouble(&a.repo.id).into_iter().find(|t| t.scope == "main")).await;
+    assert!(t.why.contains("manifest unknown"), "{t:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(a.broken().is_empty(), "no broken-main item");
+    assert!(a.code.db.changes(&a.repo.id, None, 50).unwrap().iter().all(|c| !c.title.starts_with("Revert")), "nothing reverted");
+}
+
+/// roll CI: one check roll couldn't run after a merge doesn't hide another's real failure on the
+/// same head: the failure is reported, the head is never green, and the other is retried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_errored_post_merge_check_hides_no_real_failure() {
+    let lint = "[checks.lint]\nimage = \"busybox\"\nrun = \"true\"\n";
+    let a = app(true, &format!("{TOML}{lint}")).await;
+    until("the first post-merge run", 10, || a.main_green()).await;
+    a.land(json!({ "status": { "content": "fail" }, "lint-broken": { "content": "x" } })).await;
+    let item = until("a broken-main item", 10, || a.broken().into_iter().next()).await;
+    assert!(item.body.contains("test"), "{}", item.body);
+    let t = until("lint retried", 10, || a.code.ci_trouble(&a.repo.id).into_iter().find(|t| t.scope == "main")).await;
+    assert_eq!(t.check, "lint");
+    assert!(a.main_green().is_none());
 }
