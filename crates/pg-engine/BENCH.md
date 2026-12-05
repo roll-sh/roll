@@ -3851,6 +3851,134 @@ The first point cell is the noisy one in every run (round 22, round 3 of the ran
 | range100 | 275,040 | 277,332 | 273,390 (-0.6%) | 275,911 (-0.5%) |
 | range1k | 1,730,742 | 1,733,947 | 1,723,776 (-0.4%) | 1,726,997 (-0.4%) |
 
+## Analytic CPU, round 28: a TID header's row values found from one word; what a typed walk's row and step cost (2026-12-05, agent 360)
+
+HANDOFF "Analytic CPU, round 28" has what it means. Plain dist builds of origin's `8a3f298f87`: **b15** = the base,
+**n16** = this change, **n15** = the dropped form with the row's buffer by its index. Harness `~/.cache/a360/bench`
+(`run22.sh`, `qp.sh`, `st.sh`, `bulk.sh`, `oltp.sh`); 2 GB cache, `max_parallel_workers_per_gather = 2`,
+`max_parallel_workers = 8`.
+
+### Part's scan, its parts (plain dist of `c7ff6ea822`, `sqlperf.sh`, user instructions a statement over part's 200,000 rows)
+
+| statement | a row |
+|---|---|
+| `count(*) FROM part WHERE p_name LIKE 'forest%'` | 587 |
+| `count(*) FROM part WHERE p_name = 'x'` | 590 |
+| `count(*) FROM part WHERE p_size < 0` | 605 |
+| `count(*) FROM part` (an index scan with heap fetches) | 2,901 |
+
+### The typed walk alone (`decode_cost_layouts`, verify profile, perf stat of 1 and 101 reps over 2,048 rows; instructions a row)
+
+| layout (columns asked for) | base | values_at + buffer by index | + a fixed run at once | step-major, 64-row chunks |
+|---|---|---|---|---|
+| part (`p_partkey, p_name`; TID header) | 201 | 153 | 153 | 171 |
+| part (`p_partkey, p_size`) | 249 | 223 | 223 | 248 |
+| lineitem (q06's 4) | 395 | 388 | 388 | 481 |
+| lineitem (q01's 7) | 476 | 446 | 446 | 553 |
+
+Lineitem by the columns asked for (`A360_NEED`, values_at + buffer by index + a fixed run at once): none 61, column 0 104, column 3 155,
+column 4 179, column 5 211, column 10 294, column 15 411.
+
+### The dropped form in the dist build (b15 -> n15, two passes each; hashes equal)
+
+| | b15 -> n15, G user instructions | passes |
+|---|---|---|
+| q01 | 6.1094 -> 6.1958 (+1.41%) | 4 / 2 |
+| q02 | 1.6222 -> 1.6159 (-0.39%) | 4 / 2 |
+| q03 | 3.4611 -> 3.4658 (+0.14%) | 4 / 2 |
+| q04 | 0.9542 -> 0.9550 (+0.09%) | 4 / 2 |
+| q05 | 1.8310 -> 1.8327 (+0.09%) | 4 / 2 |
+| q06 | 2.7629 -> 2.7907 (+1.00%) | 4 / 2 |
+| q07 | 2.2650 -> 2.2625 (-0.11%) | 4 / 2 |
+| q08 | 1.0533 -> 1.0464 (-0.66%) | 4 / 2 |
+| q09 | 7.1400 -> 7.1251 (-0.21%) | 4 / 2 |
+| q10 | 4.3907 -> 4.3895 (-0.03%) | 4 / 2 |
+| q11 | 0.5842 -> 0.5847 (+0.08%) | 4 / 2 |
+| q12 | 5.7150 -> 5.8186 (+1.81%) | 4 / 2 |
+| q13 | 3.8073 -> 3.8053 (-0.05%) | 4 / 2 |
+| q14 | 1.3221 -> 1.3281 (+0.46%) | 4 / 2 |
+| q15 | 1.0758 -> 1.0841 (+0.77%) | 4 / 2 |
+| q16 | 1.9838 -> 1.9795 (-0.21%) | 4 / 2 |
+| q17 | 1.3279 -> 1.3274 (-0.03%) | 4 / 2 |
+| q18 | 14.1670 -> 14.2530 (+0.61%) | 4 / 2 |
+| q19 | 0.3729 -> 0.3680 (-1.31%) | 4 / 2 |
+| q20 | 0.5810 -> 0.5732 (-1.34%) | 4 / 2 |
+| q21 | 4.8419 -> 4.9036 (+1.27%) | 4 / 2 |
+| q22 | 0.4632 -> 0.4548 (-1.82%) | 4 / 2 |
+| sum | 67.832 -> 68.160 (+0.48%) | |
+
+### TPC-H SF1, the 22 (lane C, b15 / n16 / n16 / b15; b15's passes include the two of the n15 run, the same binary; hashes equal in every pass)
+
+| | b15 -> n16, G user instructions | passes |
+|---|---|---|
+| q01 | 6.1094 -> 6.0664 (-0.70%) | 4 / 2 |
+| q02 | 1.6222 -> 1.6160 (-0.38%) | 4 / 2 |
+| q03 | 3.4611 -> 3.4388 (-0.64%) | 4 / 2 |
+| q04 | 0.9542 -> 0.9535 (-0.07%) | 4 / 2 |
+| q05 | 1.8310 -> 1.8280 (-0.17%) | 4 / 2 |
+| q06 | 2.7629 -> 2.7550 (-0.29%) | 4 / 2 |
+| q07 | 2.2650 -> 2.2600 (-0.22%) | 4 / 2 |
+| q08 | 1.0533 -> 1.0470 (-0.60%) | 4 / 2 |
+| q09 | 7.1400 -> 7.1175 (-0.31%) | 4 / 2 |
+| q10 | 4.3907 -> 4.3848 (-0.13%) | 4 / 2 |
+| q11 | 0.5842 -> 0.5841 (-0.02%) | 4 / 2 |
+| q12 | 5.7150 -> 5.7265 (+0.20%) | 4 / 2 |
+| q13 | 3.8073 -> 3.7821 (-0.66%) | 4 / 2 |
+| q14 | 1.3221 -> 1.3250 (+0.22%) | 4 / 2 |
+| q15 | 1.0758 -> 1.0740 (-0.16%) | 4 / 2 |
+| q16 | 1.9838 -> 1.9795 (-0.22%) | 4 / 2 |
+| q17 | 1.3279 -> 1.3276 (-0.02%) | 4 / 2 |
+| q18 | 14.1670 -> 14.1311 (-0.25%) | 4 / 2 |
+| q19 | 0.3729 -> 0.3673 (-1.50%) | 4 / 2 |
+| q20 | 0.5810 -> 0.5745 (-1.12%) | 4 / 2 |
+| q21 | 4.8419 -> 4.8262 (-0.32%) | 4 / 2 |
+| q22 | 0.4632 -> 0.4530 (-2.20%) | 4 / 2 |
+| sum | 67.832 -> 67.618 (-0.31%) | |
+
+### Alternated (5 runs a window, both orders)
+
+| | b15 -> n16, G user instructions | passes |
+|---|---|---|
+| q01 | 6.1089 -> 6.0661 (-0.70%) | 2 / 2 |
+| q06 | 2.7623 -> 2.7543 (-0.29%) | 2 / 2 |
+| q12 | 5.7133 -> 5.7258 (+0.22%) | 2 / 2 |
+| q19 | 0.3742 -> 0.3685 (-1.50%) | 2 / 2 |
+| q20 | 0.5862 -> 0.5792 (-1.19%) | 2 / 2 |
+| q21 | 4.8372 -> 4.8221 (-0.31%) | 2 / 2 |
+| q22 | 0.4661 -> 0.4559 (-2.18%) | 2 / 2 |
+| sum | 20.848 -> 20.772 (-0.37%) | |
+
+| | b15 -> n16, G user instructions | passes |
+|---|---|---|
+| q13 | 3.7957 -> 3.7797 (-0.42%) | 2 / 2 |
+| q20 | 0.5943 -> 0.5876 (-1.14%) | 2 / 2 |
+| sum | 4.390 -> 4.367 (-0.52%) | |
+
+### Scan counts and EXPLAIN ANALYZE (`st.sh`, b15 against n16)
+
+All 22 at the default work_mem: the results, every pg_stat and pg_statio row and the EXPLAIN ANALYZE output the same,
+line for line.
+
+### The bulk script with its reads (`bulk.sh`, `READS=1`; b15 / n16 / n16 / b15; G user instructions)
+
+| step | b15 | n16 |
+|---|---|---|
+| count_after | 0.279 / 0.279 | 0.272 / 0.272 |
+| count_again | 0.279 / 0.279 | 0.272 / 0.272 |
+| ios | 1.954 / 1.954 | 1.954 / 1.954 |
+| points | 3.504 / 3.504 | 3.504 / 3.504 |
+| range | 0.028 / 0.028 | 0.028 / 0.028 |
+| copy_in | 6.293 / 6.293 | 6.293 / 6.293 |
+| update_half | 12.072 / 12.072 | 12.072 / 12.072 |
+| delete_quarter | 3.901 / 3.901 | 3.901 / 3.901 |
+| copy_pk | 17.841 / 17.841 | 17.842 / 17.842 |
+
+Every check's result equal; the other steps within 0.01 G.
+
+### Point selects (`oltp.sh` S8, lane A, user instructions a read; b15 / n16 / n16 / b15)
+
+42,607 / 37,170 / 42,470 / 41,609: the cell's usual spread.
+
 ## Analytic CPU, round 27: a seek's walk reads an entry's head from one word; a refused partial run not tried again (2026-12-04, agent 360)
 
 HANDOFF "Analytic CPU, round 27" has what it means. Plain dist builds: **b13** = origin's `1b1f65b0f6`, **n13** = this

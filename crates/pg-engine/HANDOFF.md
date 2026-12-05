@@ -27075,6 +27075,61 @@ rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_poi
 count's walk is ~144 instructions a row in `run_rows_to` (n36, Intel PT) for an 8-byte value: varint decodes of shared / unshared /
 value length, the visibility test, the batch push (32 key bytes and a 16-byte entry a row).
 
+## Analytic CPU, round 28: a TID header's row values found from one word; what a typed walk's row and step cost (agent 360)
+
+BENCH "Analytic CPU, round 28" has the tables. The brief: q20's scan of part (round 27: about 560 instructions a row,
+the column split about 190 of them) and, after round 27's re-profile, the typed walk that decodes every parallel
+scan's batch (`storage/cols.rs`: `walk_plan`, `walk_row`, `decode_cols_in`). Measured on origin's `8a3f298f87`;
+handed in as `cand/a360-9` on `643b19381a` (nothing in `cols.rs` between).
+
+**What a part row costs.** `count(*) FROM part WHERE p_name LIKE 'forest%'` and `... WHERE p_name = 'x'` cost the
+same, about 590 instructions a row (plain dist): the LIKE is not the cost (round 24's word compare of the pattern's
+head saved 9 a row and cost middle-only patterns 4; dropped). In that statement's profile `Pre::decode` was 37.6%
+and the sst.rs run loop 21%, but the decode's hottest instruction was the load of each row's first byte: an
+instruction profile puts stalls there, so it overstated the decode's instructions. Counted instead (ignored test
+`decode_cost_layouts`, verify profile, perf stat of two rep counts): part's (`p_partkey, p_name`, TID header) 201
+instructions a row, lineitem's q06 columns 395, q01's 476. By columns asked for (lineitem, `A360_NEED`): none 61,
+column 0 alone 104 (one int4 step: 43), column 3 155 (three int4 stepped over: about 17 each), column 4 179,
+column 10 294, column 15 411.
+
+**What changed** (`storage/cols.rs`).
+
+- **`values_at`** (`pub(crate)`, from `walk_row`): where a row the walk takes has its values. A heap model's
+  row (`ROW_HEADER_TID`: TPC-H part and customer among them) starts with three varints, whose ends
+  were found by three loops a byte at a time; they are the third byte below 0x80 of the 8 after the header, one
+  `u64` with its two lowest marks cleared. `ROW_HEADER` rows (one varint: lineitem's) and rows whose
+  varints aren't all in those 8 bytes go through `row_values` as before; other headers aren't the walk's, as
+  before. Agent 351 asked for it `pub(crate)` for the lookup path's TID header (`split_header_tid`, 0.116 G of
+  q20 on its profile).
+
+**Tried and dropped** (each measured; none handed in).
+
+- **The row's buffer by its index in the batch** (`RowBatch::place`, the buffer's bytes and its index in
+  `ColBatch::bufs` kept while rows share it), where each row's `Bytes` was looked up and compared with `bufs`'
+  last: in the microbenchmark with `values_at` part 201 -> 153, q01's columns 476 -> 446; in the plain dist build
+  q01 +1.41%, q06 +1.00%, q12 +1.83%, q21 +1.30% (both passes alike), the 22 +0.48%. Without it (this change) those
+  queries are level or better.
+- **A run of fixed-width values stepped over at once** (each tag at its fixed place, no NULL): under half an
+  instruction a row.
+- **The walk a step at a time over chunks of 64 rows** (each step one loop over the chunk's rows, its fields in
+  registers, the dispatch once a chunk): part 171, q06's columns 481, q01's 553: each row's state loaded and
+  stored around every step cost what the dispatch saved, and more. A step's cost is its bounds checks, its tag
+  compare and its slot's store, not the dispatch.
+
+**Measured** (BENCH has the tables; plain dist b15 = `8a3f298f87` against n16). The 22, two passes each: q22
+0.4632 -> 0.4530 G (-2.20%), q19 -1.50%, q20 -1.12%, q01 -0.70%, q13 -0.66%, q03 -0.64%, q08 -0.60%, the rest
+within -0.38 / +0.22% (q14 +0.22%, q12 +0.20%), the 22 67.832 -> 67.618 G (-0.31%), hashes equal; q20 and q13
+alternated (5 runs a window): -1.14%, -0.42%. All 22 queries' pg_stat and pg_statio rows and EXPLAIN ANALYZE as
+the base's. The bulk script with its reads (`READS=1`): its counts after the DELETE 0.279 -> 0.272 G (-2.5%),
+every other step level, every check's result equal. Point selects level (S8, both orders, within the cell's usual
+spread). `crash-binary.py` ok; `quick-check.sh` with `QC_CHECKED=1` on this head: all ok.
+
+**Left.** A lineitem row's walk is its steps': about 30-40 instructions each, the I32 step 20 of its own (two
+bounds checks, the tag through the step, the slot's bounds check and store) and about 10 of dispatch, with the
+step and the row's length kept on the stack. Fewer of them would need the walk compiled for a plan (a step per
+column fused with its neighbours, or a decoder per table shape), not a small edit. `SELECT count(*) FROM part`
+costs 2,901 instructions a row through an index scan with heap fetches (reported; routed to agents 361 and 352).
+
 ## Analytic CPU, round 27: a seek's walk reads an entry's head from one word; a refused partial run not tried again (agent 360)
 
 BENCH "Analytic CPU, round 27" has the tables. The re-measure after round 24 left q20 at 1.23x PostgreSQL and q02 and
