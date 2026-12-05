@@ -5071,6 +5071,7 @@ impl SstReader {
             common: 0,
             words: Vec::new(),
             top: Vec::new(),
+            words2: Vec::new(),
         };
         for _ in 0..n {
             let kl = get_varint(&index_buf, &mut pos)? as usize;
@@ -5525,7 +5526,16 @@ struct BlockIndex {
     /// Every `TOP`th word: the search starts here (a few cache lines), then reads one run
     /// of `TOP` words.
     top: Vec<u64>,
+    /// Each last key's next 8 bytes, after its word, where more than `RUN` blocks share a
+    /// word (else empty): blocks of one word share those 8 bytes too, so their keys order
+    /// as these do. (Where a file holds more than one relation, `common` stops in the
+    /// relations' prefix: every block of pgbench's accounts had one word, and a point read's
+    /// search went on to the keys, ~16 `memcmp` compares, ~1,100 instructions.)
+    words2: Vec<u64>,
 }
+
+/// The longest run of equal words `find` compares the keys of.
+const RUN: usize = 8;
 
 const TOP: usize = 64;
 
@@ -5573,6 +5583,8 @@ impl BlockIndex {
         self.common = a.iter().zip(b).take_while(|(x, y)| x == y).count();
         let words: Vec<u64> = (0..n).map(|i| word(&self.key(i)[self.common..])).collect();
         self.top = words.iter().step_by(TOP).copied().collect();
+        let long = words.windows(RUN + 1).any(|r| r[0] == r[RUN]);
+        self.words2 = if long { (0..n).map(|i| word(self.key(i).get(self.common + 8..).unwrap_or_default())).collect() } else { Vec::new() };
         self.words = words;
     }
 
@@ -5602,14 +5614,49 @@ impl BlockIndex {
         let lo = from + self.words[from..to].partition_point(|&x| x < w);
         // (Equal words are few but for keys alike in their first 8 bytes past `common`.)
         let mut hi = lo;
-        while hi < n && self.words[hi] == w {
-            hi += 1;
-            if hi - lo == 8 {
-                hi = lo + self.words[lo..].partition_point(|&x| x == w);
-                break;
+        let (mut a, mut b) = loop {
+            if hi == n || self.words[hi] != w {
+                break (lo, hi);
             }
-        }
-        let (mut a, mut b) = (lo, hi);
+            hi += 1;
+            if hi - lo > RUN {
+                if self.words2.is_empty() {
+                    break (lo, lo + self.words[lo..].partition_point(|&x| x == w));
+                }
+                // (A long run: by the next 8 bytes, then the keys of those equal in them too. Past
+                // `lo`, the run's blocks below `key` by them are first, then the run's others,
+                // then the blocks past the run.)
+                let w2 = word(key.get(c + 8..).unwrap_or_default());
+                let (words, words2) = (&self.words[..n], &self.words2[..n]);
+                let (mut a, mut z) = (lo, n);
+                while a < z {
+                    let m = (a + z) / 2;
+                    if words[m] == w && words2[m] < w2 {
+                        a = m + 1;
+                    } else {
+                        z = m;
+                    }
+                }
+                // (Then the blocks equal in both: few, as above.)
+                let mut b = a;
+                while b < n && words[b] == w && words2[b] == w2 {
+                    b += 1;
+                    if b - a > RUN {
+                        z = n;
+                        while b < z {
+                            let m = (b + z) / 2;
+                            if words[m] == w && words2[m] == w2 {
+                                b = m + 1;
+                            } else {
+                                z = m;
+                            }
+                        }
+                        break;
+                    }
+                }
+                break (a, b);
+            }
+        };
         while a < b {
             let mid = (a + b) / 2;
             if self.key(mid) < key {
@@ -5652,6 +5699,7 @@ mod tests {
     #[test]
     fn block_index_find() {
         let mut seed = 7u64;
+        let mut long = 0;
         let mut rnd = |n: u64| {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (seed >> 33) % n
@@ -5661,13 +5709,19 @@ mod tests {
             let mut keys: Vec<Vec<u8>> = (0..1 + rnd(if case % 3 == 0 { 40 } else { 400 }))
                 .map(|_| {
                     let mut k = pre.clone();
+                    // (Most keys alike in the 8 bytes past what the first and last share: long
+                    // runs of one word, `words2`.)
+                    if case % 4 == 3 {
+                        k.push(if rnd(40) == 0 { rnd(3) as u8 } else { 1 });
+                        k.extend_from_slice(&[2, 3, 4, 5, 6, 7, 8][..rnd(8) as usize]);
+                    }
                     k.extend((0..rnd(14)).map(|_| if case % 2 == 0 { rnd(3) as u8 } else { rnd(256) as u8 }));
                     k
                 })
                 .collect();
             keys.sort();
             keys.dedup();
-            let mut ix = BlockIndex { keys: Vec::new(), ends: Vec::new(), at: Vec::new(), common: 0, words: Vec::new(), top: Vec::new() };
+            let mut ix = BlockIndex { keys: Vec::new(), ends: Vec::new(), at: Vec::new(), common: 0, words: Vec::new(), top: Vec::new(), words2: Vec::new() };
             for k in &keys {
                 ix.keys.extend_from_slice(k);
                 ix.ends.push(ix.keys.len() as u32);
@@ -5684,7 +5738,9 @@ mod tests {
             for (i, k) in keys.iter().enumerate() {
                 assert_eq!(ix.find(k), i);
             }
+            long += !ix.words2.is_empty() as usize;
         }
+        assert!(long > 10, "{long}");
     }
 
     /// A full cache's bulk read goes through a ring (`BlockCache::insert_bulk`): the block it

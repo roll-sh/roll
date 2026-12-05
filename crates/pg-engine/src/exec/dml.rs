@@ -6925,13 +6925,15 @@ impl DeleteNode {
         // alone (it may wait), and so on. A row locked: unchanged since the snapshot, or its
         // newer version (READ COMMITTED: deleted if it still passes the recheck).
         let mut gone: Vec<usize> = Vec::with_capacity(n);
-        // (Whether each of `gone` was locked by `lock_rows_compact`.)
-        let mut compact: Vec<bool> = Vec::with_capacity(n);
+        // (Each of `gone`'s place in the compact set when `lock_rows_compact` locked it.)
+        let mut compact = Vec::with_capacity(n);
         let mut newer: Vec<(usize, Row)> = Vec::new();
+        let mut placed = Vec::with_capacity(n);
         let mut i = 0;
         while i < n {
-            let fast = ctx.txn.borrow_mut().lock_rows_compact(keys[i..].iter().copied(), mode);
-            let upto = i + fast;
+            placed.clear();
+            let fast = ctx.txn.borrow_mut().lock_rows_compact(keys[i..].iter().copied(), mode, &mut placed);
+            let (from, upto) = (i, i + fast);
             while i < n {
                 let locked = if i < upto {
                     super::scan::after_lock(&t, keys[i], mode, Xltw::Delete, false, ctx)?
@@ -6944,7 +6946,7 @@ impl DeleteNode {
                     Locked::Skip => {}
                     Locked::Same => {
                         gone.push(i);
-                        compact.push(i < upto);
+                        compact.push(placed.get(i - from).copied().filter(|_| i < upto));
                     }
                     Locked::Newer(bytes) => {
                         let fresh = decode_table_row(&t, &bytes)?;
@@ -6955,7 +6957,7 @@ impl DeleteNode {
                         if keep {
                             newer.push((gone.len(), fresh));
                             gone.push(i);
-                            compact.push(i < upto);
+                            compact.push(placed.get(i - from).copied().filter(|_| i < upto));
                         }
                     }
                 }

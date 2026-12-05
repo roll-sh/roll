@@ -1524,12 +1524,20 @@ impl<'a> ExecCtx<'a> {
         self.instr.borrow().is_some()
     }
 
+    #[inline]
     pub fn check(&self) -> Result<()> {
         let t = self.ticks.get().wrapping_add(1);
         self.ticks.set(t);
         if !t.is_multiple_of(256) {
             return Ok(());
         }
+        self.check_now()
+    }
+
+    /// `check`'s look at cancellation and the deadline, every 256th call.
+    #[cold]
+    #[inline(never)]
+    fn check_now(&self) -> Result<()> {
         self.txn.borrow().check_cancel()?;
         if let Some(d) = self.deadline
             && Instant::now() > d

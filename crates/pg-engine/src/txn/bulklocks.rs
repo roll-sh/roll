@@ -104,9 +104,10 @@ pub(crate) fn untag(t: u8) -> (RowLockMode, bool) {
 const MODIFIES: u8 = 0x10;
 
 /// A set of byte keys, each with a tag byte, in one arena.
-#[derive(Default)]
 pub(crate) struct KeySet {
-    /// Entries: the key's length (2 bytes, little-endian), the key, the tag.
+    /// Entries: the key's length (2 bytes, little-endian), the key, the tag. Appended to;
+    /// an entry stays where it was put until the arena is laid out again (`grow`), which
+    /// gives the set a new `epoch`.
     arena: Vec<u8>,
     /// A power of two of slots: 0 empty, else the key's hash's top 32 bits over its offset
     /// into `arena` + 1 (the arena is read only when those bits match).
@@ -117,6 +118,28 @@ pub(crate) struct KeySet {
     dead: usize,
     /// Entries carry a payload after the tag (its length byte, then its bytes).
     payloads: bool,
+    /// The arena's layout, unique in the process: a `Placed` of another set or layout is
+    /// looked up by its key.
+    epoch: u64,
+}
+
+impl Default for KeySet {
+    fn default() -> KeySet {
+        KeySet { arena: Vec::new(), slots: Vec::new(), len: 0, dead: 0, payloads: false, epoch: next_epoch() }
+    }
+}
+
+fn next_epoch() -> u64 {
+    static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Where a key's entry was put in a set (`KeySet::upsert_placed`), to tag it again without
+/// looking it up (`update_placed`).
+#[derive(Clone, Copy)]
+pub(crate) struct Placed {
+    epoch: u64,
+    off: u32,
 }
 
 /// The tag of a removed entry.
@@ -237,10 +260,23 @@ impl KeySet {
         self.upsert_with(key, &[], f)
     }
 
+    /// `upsert`, with where the key's entry is (None: as `upsert`'s false).
+    #[inline(always)]
+    pub fn upsert_placed(&mut self, key: &[u8], f: impl FnOnce(Option<u8>) -> u8) -> Option<Placed> {
+        let off = self.upsert_at(key, &[], f)?;
+        Some(Placed { epoch: self.epoch, off: off as u32 })
+    }
+
     fn upsert_with(&mut self, key: &[u8], payload: &[u8], f: impl FnOnce(Option<u8>) -> u8) -> bool {
+        self.upsert_at(key, payload, f).is_some()
+    }
+
+    /// `upsert_with`: the offset of the key's entry (None: it doesn't fit).
+    #[inline(always)]
+    fn upsert_at(&mut self, key: &[u8], payload: &[u8], f: impl FnOnce(Option<u8>) -> u8) -> Option<usize> {
         let payload = if payload.len() > u8::MAX as usize { &[][..] } else { payload };
         if key.len() > u16::MAX as usize || self.arena.len() + key.len() + payload.len() + 4 >= u32::MAX as usize {
-            return false;
+            return None;
         }
         if (self.len + self.dead + 1) * 4 > self.slots.len() * 3 {
             self.grow();
@@ -251,7 +287,7 @@ impl KeySet {
             let at = off + 2 + key.len();
             self.arena[at] = f(Some(self.arena[at]));
             debug_assert!(self.arena[at] != DEAD);
-            return true;
+            return Some(off);
         }
         let tag = f(None);
         debug_assert!(tag != DEAD);
@@ -265,7 +301,7 @@ impl KeySet {
         }
         self.slots[i] = slot_of(h, off);
         self.len += 1;
-        true
+        Some(off)
     }
 
     /// Give `key`, when it is in, the tag `f(its tag)`; whether it was in.
@@ -275,6 +311,20 @@ impl KeySet {
         }
         let (_, found) = self.find(key, hash(key));
         let Some(off) = found else { return false };
+        let at = off + 2 + key.len();
+        self.arena[at] = f(self.arena[at]);
+        true
+    }
+
+    /// `update` of `key`, whose entry `upsert_placed` put at `p`: there, when the arena is laid
+    /// out as it was then and the entry is live (else looked up, as `update`).
+    #[inline(always)]
+    pub fn update_placed(&mut self, p: Placed, key: &[u8], f: impl FnOnce(u8) -> u8) -> bool {
+        let off = p.off as usize;
+        if p.epoch != self.epoch || self.arena[off + 2 + key.len()] == DEAD {
+            return self.update(key, f);
+        }
+        debug_assert!(self.key_at(off).0 == key, "a placed entry holds its key");
         let at = off + 2 + key.len();
         self.arena[at] = f(self.arena[at]);
         true
@@ -321,6 +371,7 @@ impl KeySet {
             let live: Vec<(Vec<u8>, u8, Vec<u8>)> =
                 self.entries().map(|(k, t, p)| (k.to_vec(), t, p.to_vec())).collect();
             self.arena.clear();
+            self.epoch = next_epoch();
             self.dead = 0;
             self.len = 0;
             self.slots = vec![0; self.slots.len().max(16)];
@@ -349,11 +400,13 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    /// Inserts, re-tags and removals against a map, past several growths and a compaction.
+    /// Inserts, re-tags and removals against a map, past several growths and a compaction;
+    /// re-tags at the places keys were put, since taken out, put back or laid out again.
     #[test]
     fn keyset_matches_a_map() {
         let mut s = KeySet::default();
         let mut m: HashMap<Vec<u8>, u8> = HashMap::new();
+        let mut placed: HashMap<Vec<u8>, Placed> = HashMap::new();
         let mut x: u64 = 7;
         for i in 0..200_000u64 {
             x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -363,9 +416,18 @@ mod tests {
                 0 | 1 => {
                     assert_eq!(s.remove(&key), m.remove(&key).is_some());
                 }
+                2 => {
+                    if let Some(&p) = placed.get(&key) {
+                        let t = m.get_mut(&key);
+                        assert_eq!(s.update_placed(p, &key, |t| t ^ 1), t.is_some());
+                        if let Some(t) = t {
+                            *t ^= 1;
+                        }
+                    }
+                }
                 _ => {
                     let tag = (x >> 8) as u8 & 0x7f;
-                    assert!(s.insert(&key, tag));
+                    placed.insert(key.clone(), s.upsert_placed(&key, |_| tag).expect("it fits"));
                     m.insert(key.clone(), tag);
                 }
             }
