@@ -391,7 +391,8 @@ async fn get_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(Str
 
 /// `{owner}`: move the repo to another owner the caller manages (an org, docs/orgs.md).
 async fn transfer_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Body(b): Body) -> Result<Json<Repo>> {
-    let to = b.get("owner").and_then(Value::as_str).ok_or_else(|| Error::Invalid("owner is required".into()))?;
+    // The caller is checked before the body, so a denial says nothing about the body.
+    let to = b.get("owner").and_then(Value::as_str).unwrap_or_default();
     let r = code.transfer_repo(&caller, &owner, &repo, to)?;
     Ok(Json(code.repo_view(&r).await?))
 }

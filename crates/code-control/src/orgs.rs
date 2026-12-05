@@ -142,6 +142,9 @@ impl Code {
     pub fn transfer_repo(&self, caller: &Caller, owner: &str, name: &str, to: &str) -> Result<RepoRow> {
         let r = self.writable(caller, owner, name)?;
         self.check_manage(caller, &r)?;
+        if to.is_empty() {
+            return Err(Error::Invalid("owner is required".into()));
+        }
         let target = self.owner_or_404(to)?;
         if !Self::manages(caller, &target.id) {
             return Err(Error::Forbidden(format!("a repository moves only to an owner you manage, not {}", target.name)));

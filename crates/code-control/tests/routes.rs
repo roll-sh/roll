@@ -207,6 +207,7 @@ fn manages() -> Vec<(&'static str, String)> {
         repo("POST", "/queue/pause"),
         repo("POST", "/queue/resume"),
         repo("PUT", "/remote"),
+        repo("POST", "/transfer"),
         ("POST", "/v1/code/changes/{change}/approve-run".into()),
     ]
 }
