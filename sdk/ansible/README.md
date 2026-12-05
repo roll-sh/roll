@@ -37,6 +37,7 @@ each one as an option, or set it in the environment:
 | `identity` | `ROLL_IDENTITY` | A workload identity that logs in instead of a token. |
 | `oidc_token` | `ROLL_OIDC_TOKEN` | The workload's own OIDC token, for `identity`. |
 | `oidc_token_file` | `ROLL_OIDC_TOKEN_FILE` | A file holding that token (a Kubernetes projected token). The file is read at each login. |
+| `insecure_http` | `ROLL_INSECURE_HTTP` | Allow a plain `http://` API that isn't loopback (an in-cluster rolld): the token then crosses that network in the clear. Without it, the Python client refuses one. |
 
 If you set `identity` but give no OIDC token, the plugins use the job's token from GitHub Actions
 (`permissions: id-token: write`). Its audience is `ROLL_OIDC_AUDIENCE`, which defaults to the

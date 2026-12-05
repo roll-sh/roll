@@ -43,6 +43,7 @@ pub const RULES: &[Rule] = &[
     // home in a project (the catalogue's actions decide by their role there; docs/mcp.md, "In a
     // project"). The gateway refuses a person the deployment's.
     Rule { route: "/v1/mcp/upstreams/{id}", access: Access::User("the MCP gateway: an upstream at home in a project, as the person's role there allows") },
+    Rule { route: "/v1/mcp/projects/{project}/services", access: Access::User("the MCP gateway: the web services a project's admin may register an upstream on") },
     Rule { route: "/v1/mcp/upstreams/{id}/connect", access: Access::User("the MCP gateway: a person signs in to an upstream with their own account") },
     Rule { route: "/v1/mcp/upstreams/{id}/connect/client", access: Access::Public("the MCP gateway's client metadata document, which an upstream's authorization server fetches: who roll is and where a code may be sent") },
     Rule { route: "/v1/mcp/upstreams/{id}/connection", access: Access::User("the MCP gateway: a person ends their own connection to an upstream") },

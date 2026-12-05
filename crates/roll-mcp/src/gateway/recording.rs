@@ -67,7 +67,7 @@ impl Seen {
         // A person's own call keeps none of what was sent.
         let mut arguments = if c.person { Value::Null } else { c.arguments.clone() };
         if !c.up.mask.is_empty() {
-            roll_auth::sensitive::mask(&mut arguments, &c.up.mask);
+            roll_auth::sensitive::mask_at(&mut arguments, &c.up.mask, roll_auth::sensitive::At::Inside);
         }
         Some(Seen { upstream: c.up.id.clone(), kind: c.kind, name: c.name.to_string(), method: c.method.to_string(), arguments, started: Instant::now(), person: c.person, found: BTreeMap::new() })
     }

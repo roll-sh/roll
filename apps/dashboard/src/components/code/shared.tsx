@@ -10,8 +10,6 @@ import {
   ListOrdered,
   LoaderCircle,
   Lock,
-  ShieldAlert,
-  ShieldCheck,
   ShieldQuestion,
   type LucideIcon,
 } from "lucide-react";
@@ -20,18 +18,24 @@ import { mayPulse, prependBatch, prune, windowRate } from "@/lib/live-rate";
 import {
   subscribe,
   type Blocker,
+  type Change,
   type ChangeState,
   type Check,
   type CheckStatus,
   type LandedEvent,
+  type Origin,
   type QueueEvent,
   type QueueInfo,
   type Visibility,
 } from "@/lib/code-api";
+import { HOSTS, hostName, originText } from "@/lib/hosts";
 import { blockerCopy, shouldPlayLanding, type BlockerAction } from "@/lib/queue";
 import { useMarkState } from "../mark-state";
 
+import { HostIcon } from "./host-mark";
+
 export { POLL_MS, Field, Segmented, useAction, type Run } from "../redis/shared";
+export { GitHubMark } from "./host-mark";
 
 /** `public` / `private` (with a lock), next to repo names. */
 /** roll code's panels on the agents ladder (docs/code/agents-design.md): a sheet, its top edge lit. */
@@ -92,36 +96,6 @@ export function MirrorDot({ state }: { state: string }) {
   const cls =
     state === "ok" ? "bg-ok" : state === "error" ? "bg-danger" : state === "pending" ? "bg-accent animate-pulse motion-reduce:animate-none" : "border border-line-2";
   return <span className={`inline-block size-2 shrink-0 rounded-full ${cls}`} />;
-}
-
-/** Whether GitHub's branch protection leaves the default branch to roll. */
-export function Protection({ value }: { value: boolean | null }) {
-  if (value === true)
-    return (
-      <span className="inline-flex items-center gap-1.5">
-        <ShieldCheck className="size-3.5 text-ok" /> only roll can push
-      </span>
-    );
-  if (value === false)
-    return (
-      <span className="inline-flex items-center gap-1.5 text-muted">
-        <ShieldAlert className="size-3.5 text-danger" /> unprotected
-      </span>
-    );
-  return (
-    <span className="inline-flex items-center gap-1.5 text-subtle">
-      <ShieldQuestion className="size-3.5" /> unknown
-    </span>
-  );
-}
-
-/** The GitHub mark (lucide has no brand icons), drawn with currentColor at icon size. */
-export function GitHubMark({ className = "size-3.5" }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 16 16" aria-hidden className={className} fill="currentColor">
-      <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z" />
-    </svg>
-  );
 }
 
 const changeStyle: Record<ChangeState, { icon: typeof GitMerge; cls: string; label: string }> = {
@@ -241,23 +215,65 @@ export function BlockerList({ blockers, action, extra }: { blockers: Blocker[]; 
   );
 }
 
-/** `github#123` (linked when we know the URL) or `native`. */
+/** `gitlab#123` (linked when we know the URL), a preview note's Linear issue, or `native`. */
 export function SourceBadge({ source, url }: { source: string; url: string | null }) {
-  const github = source.startsWith("github");
+  const [prefix, number] = source.split("#");
+  const host = number !== undefined && prefix in HOSTS ? prefix : null;
   const body = (
     <>
-      {github && <GitHubMark className="size-3" />}
+      {host && <HostIcon kind={host} className="size-3" />}
       {/* A preview note's Linear issue: its id there isn't for reading (the item's body links it). */}
-      {github ? source.replace(/^github/, "") : source.startsWith("linear#") ? "Linear" : source}
+      {host ? `#${number}` : source.startsWith("linear#") ? "Linear" : source}
     </>
   );
   const cls = "inline-flex items-center gap-1 rounded border border-line px-1.5 py-px font-mono text-[10px] text-subtle";
+  const title = host ? `Issue #${number} on ${hostName(host)}` : undefined;
   return url ? (
-    <a href={url} target="_blank" rel="noreferrer" className={`${cls} hover:border-line-2 hover:text-fg`} onClick={(e) => e.stopPropagation()}>
+    <a href={url} target="_blank" rel="noreferrer" title={title} className={`${cls} hover:border-line-2 hover:text-fg`} onClick={(e) => e.stopPropagation()}>
       {body}
     </a>
   ) : (
-    <span className={cls}>{body}</span>
+    <span title={title} className={cls}>
+      {body}
+    </span>
+  );
+}
+
+/** Where a change came from on the repo's host: `origin`, or (from a server before it) GitHub's number. */
+export function changeOrigin(c: Pick<Change, "origin" | "github_pr" | "github_url">): Origin | null {
+  if (c.origin) return c.origin;
+  return c.github_pr != null ? { host: "github", number: c.github_pr, url: c.github_url } : null;
+}
+
+/** A change's merge request in a list: its host's icon and number, in the same quiet badge as a work item's issue. */
+export function OriginBadge({ origin }: { origin: Origin }) {
+  return (
+    <OriginLink
+      origin={{ ...origin, url: null }}
+      className="rounded border border-line px-1.5 py-px font-mono text-[10px] text-subtle"
+      iconClassName="size-3"
+    />
+  );
+}
+
+/** A change's merge request on its host, as the host writes it (`!12` on GitLab), linked when there's a URL. */
+export function OriginLink({ origin, className = "", iconClassName = "size-3.5" }: { origin: Origin; className?: string; iconClassName?: string }) {
+  const host = HOSTS[origin.host];
+  const text = originText(origin);
+  const title = host ? `${host.change.replace(/^./, (x) => x.toUpperCase())} ${text} on ${hostName(origin.host)}` : text;
+  const body = (
+    <>
+      <HostIcon kind={origin.host} className={iconClassName} /> {text}
+    </>
+  );
+  return origin.url ? (
+    <a href={origin.url} target="_blank" rel="noreferrer" title={title} className={`inline-flex items-center gap-1 hover:text-fg ${className}`} onClick={(e) => e.stopPropagation()}>
+      {body}
+    </a>
+  ) : (
+    <span title={title} className={`inline-flex items-center gap-1 ${className}`}>
+      {body}
+    </span>
   );
 }
 

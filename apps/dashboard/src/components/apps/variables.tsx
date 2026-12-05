@@ -400,7 +400,7 @@ export function VariablesTab({
                     <button
                       disabled={!editable || gone}
                       onClick={() => setEdits((x) => ({ ...x, [v.name]: v.sealed ? "" : (v.reference ?? values?.[v.name] ?? "") }))}
-                      className="min-w-0 flex-1 truncate text-left font-mono text-[12px] text-muted enabled:hover:text-fg"
+                      className="min-w-0 flex-1 truncate text-left font-mono text-[12px] text-muted enabled:hover:text-fg max-sm:basis-full"
                       title={editable ? "Edit" : `Set by ${v.source === "link" ? "a link" : v.source === "secret" ? "the project's secrets" : "roll"}`}
                     >
                       {v.sealed ? v.masked : (v.reference ?? values?.[v.name] ?? v.masked)}

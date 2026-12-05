@@ -34,6 +34,7 @@ import {
   type CuratedTool,
   type FindingKind,
   type Limits,
+  type ProjectService,
   type ReviewKind,
   type ReviewRow,
   type ToolAction,
@@ -49,8 +50,6 @@ import {
   type SensitiveKind,
 } from "@/lib/mcp-gateway-api";
 import { KNOWN_SERVERS, knownServer } from "@/lib/mcp-catalogue";
-import { servicesApi } from "@/lib/apps-services";
-import type { Service } from "@/lib/apps-api";
 import { accountsApi, type SsoConnection } from "@/lib/accounts-api";
 import { ApiError } from "@/lib/roll-api";
 import { btn, Confirm, Connecting, ErrorNote, input, primary } from "../ui";
@@ -109,20 +108,26 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { h
   const [source, setSource] = useState<"url" | "service">("url");
   const [service, setService] = useState("");
   const [path, setPath] = useState("/mcp");
-  const [services, setServices] = useState<Service[] | null>(null);
+  const [services, setServices] = useState<ProjectService[] | null>(null);
+  const [servicesError, setServicesError] = useState<string | null>(null);
   const onService = source === "service" && !!home;
   useEffect(() => {
     if (!onService || !home) return;
     let live = true;
     setServices(null);
-    servicesApi.services(home).then(
-      (all) => {
+    setServicesError(null);
+    // The project's web services, as the gateway lists them for its admin.
+    gatewayApi.services(home).then(
+      (web) => {
         if (!live) return;
-        const web = all.filter((s) => s.run.type === "web");
         setServices(web);
         setService((now) => (web.some((s) => s.id === now) ? now : (web[0]?.id ?? "")));
       },
-      () => live && setServices([]),
+      (e: unknown) => {
+        if (!live) return;
+        setServices([]);
+        setServicesError(said(e));
+      },
     );
     return () => {
       live = false;
@@ -235,7 +240,18 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { h
         </Field>
         {onService ? (
           <div className="grid gap-3 @xl:grid-cols-[minmax(0,1fr)_minmax(0,10rem)]">
-            <Field label="Service" hint={services && services.length === 0 ? "This project has no web service yet: deploy the server on roll apps first." : "Only while it stays in this project: roll checks at every call."}>
+            <Field
+              label="Service"
+              hint={
+                servicesError ? (
+                  <span className="text-danger">The project's services didn't load: {servicesError}</span>
+                ) : services && services.length === 0 ? (
+                  "This project has no web service yet: deploy the server on roll apps first."
+                ) : (
+                  "Only while it stays in this project: roll checks at every call."
+                )
+              }
+            >
               <select value={service} onChange={(e) => setService(e.target.value)} disabled={!services?.length} className={`${input} w-full text-[12px]`}>
                 {services === null && <option value="">Loading…</option>}
                 {services?.map((s) => (

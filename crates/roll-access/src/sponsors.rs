@@ -261,4 +261,17 @@ impl Access {
         }
         Ok(suspended.len())
     }
+
+    /// Person `user` lost rights (roll accounts' offboarding outbox): if they can no longer sign in,
+    /// the pending approvals of their own tokens (and of tokens exchanged from them) end in one
+    /// write, each card saying why ([`crate::store::ENDED_PERSON`]). How many. A request one held
+    /// is refused as the gate would refuse it now whatever happens to its card (docs/permissions.md,
+    /// "Suspending a grant"). Blocking; an error leaves it to the outbox to try again.
+    pub fn person_offboarded(self: &Arc<Self>, user: &str) -> Result<usize> {
+        let Some(people) = self.people.get() else { return Ok(0) };
+        if people.person_now(user).map_err(Error::Internal)?.is_some() {
+            return Ok(0);
+        }
+        self.store.end_approvals_of_person(user)
+    }
 }

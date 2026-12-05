@@ -2129,7 +2129,10 @@ their own there (`access.rs`). It's on with `ROLL_SECRET_KEY`; without the key n
   it signed, gaps, and the head (`truncated`, `rewritten`, `head` when the server says its MAC
   fails). `--since TIME` walks from the digest before then; `--save FILE` keeps what it read;
   `--file FILE --jwks keys.json` checks a saved export offline against keys saved earlier, with no
-  server. Without `--jwks` the server's own keys are used and the answer says so: keys fetched
+  server. An export's rows after its last signed digest are chained but unsigned (whoever holds the
+  file could rewrite them and their hashes, or add some), so `--file` names them (`unsigned:
+  {from, to}`) and exits non-zero unless `--allow-unsigned-tail`, as `roll secrets audit verify
+  --file` does (compare them with a sink's copy). Decided 2026-12-04. Without `--jwks` the server's own keys are used and the answer says so: keys fetched
   from the server being checked vouch for themselves. A break is `{seq, reason, detail}` with
   roll secrets' reasons (`edited`, `missing`, `rewritten`, `signature`, `truncated`, `cut`, `gap`,
   `head`, `stale`) and the command exits non-zero. An admin's export is the one that verifies: a
@@ -2927,6 +2930,12 @@ losing it, and is looked at again on a schedule (`crates/roll-access/src/sponsor
   exchanged from it, in the same write (`store::end_approvals`): each turns `expired`, decided by
   `roll`, with why on its card (the dashboard's list, a chat card), so nobody approves what can't
   run. Resuming brings none back: the request is sent again.
+- **Approved, it's decided again** as the gate would decide it now (`evaluate::decided_again`,
+  through the one evaluator, `Access::decide_as_gate`), before the approval is used: its person as
+  the gate finds them (disabled or gone while it waited: 401 `invalid_token`), then the guardrails
+  and its rules as they are now. Only Allow, or Ask (the approval it waited on is that ask's), lets
+  it through; a `never` added while it waited is 403 `policy_never`, rules narrowed 403 `forbidden`.
+  An approval never lets through what changed while it waited.
 - **Who:** an admin (`why: "admin"`); a person for a grant they own or sponsor, themselves or with a
   token of theirs (`why: "person"`); a token of no person's with `admin` on `access` for a grant it
   covers, as it may revoke it (counted as an admin's). Anyone else gets 404.
@@ -2963,6 +2972,11 @@ docs/accounts.md), every live grant they sponsor is suspended in one write, why
 stays suspended until an admin names a new sponsor (which resumes it) or resumes it. Someone who
 only stopped being an admin can still sign in, so they still answer for theirs.
 
+The same outbox ends the pending approvals of the person's own tokens (and of tokens exchanged from
+them) in one write (`Access::person_offboarded`): each turns `expired`, decided by `roll`, its card
+saying their person can't sign in any more. A request one held is refused anyway (401, "Suspending a
+grant"); the card going away means nobody is asked to approve what can't run.
+
 ### Decided (2026-12-03, the safest option each time)
 
 - **A missed review suspends, never revokes:** a person can resume it, and nothing is lost.
@@ -2989,7 +3003,10 @@ only stopped being an admin can still sign in, so they still answer for theirs.
   token takes no sponsor), `a_missed_access_review_suspends_the_token_with_an_alert`,
   `a_sponsors_offboarding_suspends_what_they_sponsor`,
   `a_held_request_is_refused_once_its_token_is_suspended_or_revoked` (a request held for an
-  approval, its token suspended or revoked meanwhile, approved after: refused, the approval ended);
+  approval, its token suspended or revoked meanwhile, approved after: refused, the approval ended),
+  `a_held_request_is_decided_again_after_its_wait` (its person disabled, a `never` added or its
+  rules narrowed while it waited, approved after: refused as the gate would now; offboarding ends a
+  person's tokens' approvals);
   `roll-cli/tests/token.rs::suspending_from_the_cli_stops_a_token_until_it_is_resumed`.
 
 ## Decoy tokens

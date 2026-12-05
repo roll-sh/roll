@@ -112,6 +112,16 @@ CREATE TABLE IF NOT EXISTS env_stores (
     at INTEGER NOT NULL,
     PRIMARY KEY (service, env)
 ) WITHOUT ROWID;
+-- Callers (a token's grant id, a person's `usr_…`, `operator`) roll secrets refused moving an
+-- environment's variables: a deploy of theirs doesn't ask again until the variables change or a
+-- move is asked for (`POST …/variables/move`).
+CREATE TABLE IF NOT EXISTS move_refusals (
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    caller TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (service, env, caller)
+) WITHOUT ROWID;
 -- Who chose a variable's roll:// reference into another environment (roll secrets' maker): each
 -- deploy reads it as them.
 CREATE TABLE IF NOT EXISTS variable_makers (
@@ -1802,6 +1812,9 @@ impl Store {
         // A deleted service is kept this long (`DELETED_KEPT_MS`), stopped, until it's restored
         // or the prune sweep deletes it for good.
         db.add_column("services", "deleted_at", "INTEGER")?;
+        // Who deleted it (`operator`, `usr_…`, `token:<id>`): its purge deletes its roll secrets
+        // folders as them, at their rights then.
+        db.add_column("services", "deleted_by", "TEXT")?;
         // Whether other builders' files name its commands when its build doesn't say
         // (`build.read_builder_files`): a service made before they were read keeps its build.
         db.add_column("services", "builder_files", "INTEGER NOT NULL DEFAULT 0")?;
@@ -2161,14 +2174,19 @@ impl Store {
         })
     }
 
-    /// Delete a service until it's restored (`at`), or restore it (`None`). Answers whether it
-    /// changed: deleting a deleted service, or restoring a live one, doesn't.
-    pub fn set_deleted(&self, id: &str, at: Option<i64>) -> Result<bool> {
+    /// Delete a service until it's restored (`at`, by whom), or restore it (`None`). Answers
+    /// whether it changed: deleting a deleted service, or restoring a live one, doesn't.
+    pub fn set_deleted(&self, id: &str, at: Option<i64>, by: Option<&str>) -> Result<bool> {
         let n = match at {
-            Some(at) => self.db.execute("UPDATE services SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL", params![at, id])?,
-            None => self.db.execute("UPDATE services SET deleted_at = NULL WHERE id = ? AND deleted_at IS NOT NULL", [id])?,
+            Some(at) => self.db.execute("UPDATE services SET deleted_at = ?, deleted_by = ? WHERE id = ? AND deleted_at IS NULL", params![at, by, id])?,
+            None => self.db.execute("UPDATE services SET deleted_at = NULL, deleted_by = NULL WHERE id = ? AND deleted_at IS NOT NULL", [id])?,
         };
         Ok(n > 0)
+    }
+
+    /// Who deleted a deleted service ([`Store::set_deleted`]), if roll apps kept it.
+    pub fn deleted_by(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.db.query_row("SELECT deleted_by FROM services WHERE id = ?", [id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())
     }
 
     pub fn create_service(&self, s: &ServiceRow) -> Result<()> {
@@ -2381,6 +2399,7 @@ impl Store {
             // old project's secrets below), and a deploy here starts as roll apps' own.
             c.execute("DELETE FROM variables WHERE service = ? AND moved = 1", [service])?;
             c.execute("DELETE FROM env_stores WHERE service = ?", [service])?;
+            c.execute("DELETE FROM move_refusals WHERE service = ?", [service])?;
             let mut left_out: Vec<String> = references.iter().map(|(e, n)| format!("{e} variable {n} (a roll:// reference)")).collect();
             let mut named_left = left_out.clone();
             if !secrets.is_empty() {
@@ -2586,7 +2605,7 @@ impl Store {
             c.execute("DELETE FROM deploy_git WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM state WHERE key LIKE ?", [format!("%:{id}/%")])?;
             c.execute("DELETE FROM status_days WHERE key LIKE ?", [format!("%:{id}/%")])?;
-            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "env_stores", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks"] {
+            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "env_stores", "move_refusals", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ?"), [id])?;
             }
             match c.execute("DELETE FROM services WHERE id = ?", [id])? {
@@ -2726,7 +2745,7 @@ impl Store {
             if n == 0 {
                 return Err(Error::NotFound(format!("service {service} has no environment {env}")));
             }
-            for t in ["variables", "env_stores", "variable_files", "error_groups", "domains", "preview_hosts", "runs", "jobs", "metrics", "deploy_keys", "env_access", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "form_submissions", "env_data", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives"] {
+            for t in ["variables", "env_stores", "move_refusals", "variable_files", "error_groups", "domains", "preview_hosts", "runs", "jobs", "metrics", "deploy_keys", "env_access", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "form_submissions", "env_data", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ? AND env = ?"), [service, env])?;
             }
             // Its schedules', challenge's and base images' state goes with it.
@@ -4269,6 +4288,8 @@ impl Store {
     pub fn change_variables_made(&self, service: &str, env: &str, set: &BTreeMap<String, String>, unset: &[String], seal: &BTreeSet<String>, makers: &BTreeMap<String, String>) -> Result<()> {
         let sealed: Vec<(String, String, String)> = set.iter().map(|(k, v)| (k.clone(), self.sealer.seal(&Self::aad(service, env, k), v), reference_of(v))).collect();
         self.db.write(|c| {
+            // Changed variables: a caller roll secrets refused moving them is asked again.
+            c.execute("DELETE FROM move_refusals WHERE service = ? AND env = ?", [service, env])?;
             for n in unset.iter().chain(set.keys()) {
                 c.execute("DELETE FROM variable_makers WHERE service = ? AND env = ? AND name = ?", [service, env, n])?;
             }
@@ -4351,6 +4372,25 @@ impl Store {
     /// again, and deploys don't ask again (`POST …/variables/move` does).
     pub fn decline_move(&self, service: &str, env: &str) -> Result<()> {
         self.db.execute("UPDATE env_stores SET state = 'declined' WHERE service = ? AND env = ? AND state = 'requested'", [service, env])?;
+        Ok(())
+    }
+
+    /// roll secrets refused `caller` moving `env`'s variables: its deploys don't ask again until
+    /// they change ([`Store::change_variables_made`]) or a move is asked for.
+    pub fn refuse_move(&self, service: &str, env: &str, caller: &str) -> Result<()> {
+        let now = self.now()?;
+        self.db.execute("INSERT INTO move_refusals (service, env, caller, at) VALUES (?, ?, ?, ?) ON CONFLICT (service, env, caller) DO UPDATE SET at = excluded.at", params![service, env, caller, now])?;
+        Ok(())
+    }
+
+    /// Whether `caller` was refused moving `env`'s variables as they are now.
+    pub fn refused_move(&self, service: &str, env: &str, caller: &str) -> Result<bool> {
+        Ok(self.db.query_row("SELECT 1 FROM move_refusals WHERE service = ? AND env = ? AND caller = ?", [service, env, caller], |_| Ok(())).optional()?.is_some())
+    }
+
+    /// A move was asked for: every refusal of `env` is forgotten.
+    pub fn clear_move_refusals(&self, service: &str, env: &str) -> Result<()> {
+        self.db.execute("DELETE FROM move_refusals WHERE service = ? AND env = ?", [service, env])?;
         Ok(())
     }
 
