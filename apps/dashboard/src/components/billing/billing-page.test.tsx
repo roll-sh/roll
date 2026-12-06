@@ -125,6 +125,17 @@ describe("an org's billing page", () => {
     to.mockRestore();
   });
 
+  it("back from Checkout, says the payment arrived, waits for Stripe's word and names the new plan", async () => {
+    orgs.get.mockResolvedValue(org("admin"));
+    billing.summary.mockResolvedValueOnce(summary("free")).mockResolvedValue(summary("team"));
+    window.history.replaceState(null, "", "/app/orgs/rollhq/billing?checkout=done");
+
+    show();
+    expect(await screen.findByText(/Payment received/)).toBeInTheDocument();
+    expect(window.location.search).toBe("");
+    expect(await screen.findByText("You're on Team now.", undefined, { timeout: 5000 })).toBeInTheDocument();
+  });
+
   it("lets an admin change the cap, and shows a member the cap without the editor", async () => {
     orgs.get.mockResolvedValue(org("admin"));
     billing.summary.mockResolvedValue(summary("team"));
