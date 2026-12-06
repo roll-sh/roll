@@ -25882,6 +25882,96 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A plain run finds the tree EXPLAIN shows without an EXPLAIN build of its own (agent 361)
+
+The coordinator's first item after "Where the LIMIT statements' time goes": cand/a361-12 made the plan a
+statement runs the tree EXPLAIN shows, by building EXPLAIN's text once as the statement is bound
+(`explain::ordered_plan`). Every plain run of a statement whose join group keeps a sorted tree beside its
+cheapest paid that build, with the tree it ran unchanged: TPC-H's q10 +10.9 M user instructions, q13 +5.7 M,
+q03 +5.0 M, q11 +3.2 M. cand/a361-14.
+
+**What changed.** A run of a plan that may have a Gather already builds the plan's EXPLAIN tree once, for its
+Gathers and its cost (`explain::total_and_gathers`: the builder's same choices, without the names and the
+text; kept with the plan, `BoundQuery::gathers`). The tree shown is read off that tree:
+
+- `explain::run_plan` (`explain/parallel.rs`) builds it once as the statement is bound, for a plan that keeps a
+  sorted tree (`has_alt`; nothing is built for the others, as before), notes the plan nodes it shows
+  (`shown_keys`), swaps the join groups whose sorted tree is among them (`swapped`, what `shown_plan` did), and
+  hands back the tree's total and Gathers.
+- `binder::Analyzed::run_plan` (both bindings, `plan` and `into_bound`) takes the swapped plan; where the plan
+  stays as planned it keeps the total and the Gathers found with it (`BoundQuery::cost`, `BoundQuery::found`).
+- `exec::parallel_part::start` makes the plan's Gathers of them the first time it runs (`of_explain` in the
+  run's own context, where its estimates are kept; none for a plan no Gather can be part of, as
+  `parallel_part::gathers` has it) instead of building the tree again.
+
+So a statement whose plan stays as planned builds that tree once, as before cand/a361-12; one whose plan is
+swapped (TPC-H's q18) builds it once more, for the plan it runs. A statement over tables too small for a
+Gather built nothing at run time before cand/a361-12 and builds the tree once now, where it built EXPLAIN's
+text since (the grouped LIMIT statements: under "Left").
+
+**The guarantee, pinned twice.**
+
+- Debug builds assert, where a statement is bound, that the plan to run is the one a build of EXPLAIN's own
+  tree gives (`ordered_plan`), unless the sizes or statistics changed between the two builds. quick-check's
+  checked stage runs the golden and wire suites through it.
+- `tests/sql/a361_run_tree.sql`, recorded from PostgreSQL 18.6: after plain runs of six statements (a hashed
+  grouping over the cheapest tree, the sorted tree under a GroupAggregate, under a LIMIT, the other table's
+  key over a merge join, a DISTINCT, a prepared statement twice) `pg_stat_user_tables` shows the scans the run
+  started: PostgreSQL's plan's. A build made to run the plan as planned fails five of its six checks (a
+  sequential scan of the 20,000-row table counted each time, no index scan).
+
+**Measured** (BENCH "A plain run finds the tree EXPLAIN shows without a build of its own: the plain dist
+pair"; plain dist builds, b15 = origin `5cede999e9`, n16 = this on it). TPC-H SF1, four passes an arm, hashes
+equal in every pass, the 582 plan lines and the scans each query's run starts unchanged:
+
+| | b15 -> n16 | cand/a361-12 had added |
+|---|---|---|
+| q10 | 4.2613 -> 4.2521 G user instructions (-9.2 M) | +10.9 M |
+| q03 | 3.2373 -> 3.2330 G (-4.3 M) | +5.0 M |
+| q11 | 0.4810 -> 0.4785 G (-2.5 M) | +3.2 M |
+| q13 | its lowest passes 3.5174 -> 3.5137 G (-3.7 M; passes up to 35 M apart on one binary) | +5.7 M |
+| the 22 | 65.538 -> 65.517 G (-0.03%) | |
+
+The build is gone from the run; 0.7 to 2 M a query of what cand/a361-12 added stays (under "Left"). q18, the
+one query whose plan is swapped, is level. Point select: level (four pairs with no foreign load: 34,582 ->
+34,651 instructions a read, +0.2%, 106,817 -> 109,470 transactions a second). The grouped LIMIT statements
+over the small join: 6.95 -> 6.91 M and 7.22 -> 7.18 M (PostgreSQL 2.10 and 2.11). EXPLAIN statements and the
+planning statements: level.
+
+**Agent 362's window case on the 1M-row table** (asked again by the coordinator; fixed in cand/a361-13, checked
+there on 30,000 rows). On this build, `EXPLAIN ANALYZE SELECT sum(r) FROM (SELECT row_number() OVER (PARTITION
+BY a % 1000 ORDER BY c) AS r FROM bulk) t` over `bulk1m.tsv`: Aggregate over WindowAgg over Sort over Seq Scan,
+no Subquery Scan, `Sort Method: external merge  Disk: 21616kB`: PostgreSQL 18.6's lines; the sum 500500000.
+
+**Gates.** quick-check with `QC_CHECKED=1` on the code commit as it stood on origin `5cede999e9`
+(`309383df3c`): all ok (106 tests in 5 binaries, the same on the checked build with the assertion above,
+regress 51148/51150 with 0 newly differing, isolation 1647/1648, pg_dump 14609; clippy with nothing new in
+the changed files). The whole golden suite (761 files; `golden`, `golden_shuffled`, `golden_wire`) passes,
+`a361_run_tree` recorded from PostgreSQL 18.6. The plain dist pair above. `crash-binary` on n16: ok (seed
+1721672413, 7 rounds of kills, 44 s). On n16: the 104 EXPLAINs of the join search all PostgreSQL's, the probes
+of the sections before (`fo1`-`fo8`, `c4`, `w3`) as on b15. All of that on `309383df3c`;
+the commit here is that one rebased onto origin `99ff470fc8` (no conflict: agent 352's change there is in
+`exec/sizing.rs`, with two new goldens). **Not built and not run on the rebased tip** when handed in: free disk
+stayed under the 70 GB floor for the hour after the dist pair.
+
+**Left.**
+
+- 0.7 to 2 M user instructions a query of what cand/a361-12 added to q10, q03, q11 and q13 stay. The tree is
+  built in the binding's context now, and the run's own estimates read the sizes and statistics again that the
+  build read; building it at the first run instead (the plan to run kept beside the plan as planned) would
+  give that back. Not tried.
+- A statement whose join group keeps a sorted tree, over tables too small for a Gather, builds the tree once
+  as it is bound (it built nothing at run time before cand/a361-12), and a grouping under a LIMIT builds two
+  more as it opens (`note_limit_grouping`): about 15% of the grouped LIMIT statement over the small join. The
+  tree built at bind has the answers of both; the estimates are kept by plan node in the run's context
+  (`ExecCtx::agg_estimates`), which the binding doesn't have.
+- A statement whose plan is swapped builds the tree twice (q18: +3.7 M of 13.9 G): the Gathers found are of
+  the plan as planned, whose nodes above the swapped join are copies in the plan run.
+- A grouping over a join inside a sub-select (an expression's subquery) is not looked at: `run_plan` swaps
+  in the statement's own tree only, as `ordered_plan` did.
+- The inner index scan of the LIMIT statements (64.7% of them): routed to agents 352 and 360.
+- The unread WindowAgg and the Subquery Scan's output names: next (in the working tree).
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
