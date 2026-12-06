@@ -1,16 +1,21 @@
 import { Building2, Check, Copy, Fingerprint, KeyRound, LoaderCircle, Monitor, ShieldCheck, UserPlus } from "lucide-react";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { Suspense, useCallback, useEffect, useState, type ReactNode } from "react";
 import { accountsApi, peopleCsv, activityText, phishingResistant, sessionMethod, refreshSession, useSession, findPeople, dormant, DORMANT_DAYS, type AccountPolicy, type Activity, type Invite, type NetworkPolicy, type Passkey, type PasskeyPolicy, type SshKey, type SshKeyChallenge, type Provider, type ResetRequest, type Session, type User, type PeopleFilter } from "@/lib/accounts-api";
-import { appsApi, type SshInfo } from "@/lib/apps-api";
-import { previewsApi, type NoteMail } from "@/lib/previews-api";
+import type { SshInfo } from "@/lib/apps-api";
+import { sshInfo } from "@/lib/apps-services";
+import type { NoteMail } from "@/lib/previews-api";
+import { myMail, setMyMail } from "@/lib/previews-mail";
 import { creationOptions, credentialJSON, passkeyProblem, passkeysSupported } from "@/lib/webauthn";
 import { Link } from "./link";
 import { GitHubMark, GoogleMark } from "./agents/brand-icons";
-import { SsoSection } from "./account-sso";
+import { onDemand } from "./on-demand";
 import { AppShell } from "./app-shell";
 import { LoadFailed } from "./loading";
 import { Connecting, EmptyPanel } from "./ui";
 import { copyPlain } from "@/lib/clipboard";
+
+// An admin's enterprise sign-in section brings access' client: it loads when an admin's page shows it.
+const SsoSection = onDemand(() => import("./account-sso").then((m) => m.SsoSection));
 
 const card = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
 const btn = "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
@@ -89,7 +94,11 @@ export function AccountPage() {
           <DeleteAccount user={user} />
           {user.admin && <Resets me={user.id} />}
           {user.admin && <Users me={user.id} />}
-          {user.admin && <SsoSection />}
+          {user.admin && (
+            <Suspense fallback={null}>
+              <SsoSection />
+            </Suspense>
+          )}
           {user.admin && <HardwareKeys />}
           {user.admin && <EveryoneSecondFactor />}
           {user.admin && <Networks />}
@@ -532,7 +541,7 @@ function SshKeys() {
   const [busy, setBusy] = useState(false);
   const load = useCallback(() => accountsApi.sshKeys().then(setList, (e) => setError(errorText(e))), []);
   useEffect(() => {
-    appsApi.sshInfo().then(
+    sshInfo().then(
       (i) => {
         setInfo(i);
         if (i.listening) void load();
@@ -910,7 +919,7 @@ function PreviewMail() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
-    previewsApi.myMail().then(
+    myMail().then(
       (m) => setMail(m.note_mail),
       (e: unknown) => setError(errorText(e)),
     );
@@ -919,7 +928,7 @@ function PreviewMail() {
     setBusy(true);
     setError(null);
     try {
-      setMail((await previewsApi.setMyMail(value)).note_mail);
+      setMail((await setMyMail(value)).note_mail);
     } catch (e) {
       setError(errorText(e));
     } finally {

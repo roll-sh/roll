@@ -6,7 +6,7 @@
  * re-exports all of this, and `appsApi` holds these calls too.
  */
 
-import type { DeployStatus, InstanceState, Link, LinkKind, Service, Source, Tone, Usage } from "./apps-api";
+import type { DeployStatus, InstanceState, Link, LinkKind, Service, SshInfo, Source, Tone, Usage } from "./apps-api";
 import { call, callPage } from "./roll-api";
 
 export const PRODUCTION = "production";
@@ -112,3 +112,6 @@ export function sourceLabel(s: Source) {
       return s.root ? `${s.url} · ${s.root}` : s.url;
   }
 }
+
+/** roll's SSH listener as the account page shows it (`GET /v1/apps/ssh`): `appsApi.sshInfo` too. */
+export const sshInfo = () => call<SshInfo>("GET", "/v1/apps/ssh");
