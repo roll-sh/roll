@@ -224,6 +224,7 @@ impl Analyzed {
             hidden_rtes: kept.hidden_rtes,
             param_domains: Vec::new(),
             gathers: (plan.clone(), crate::exec::parallel_part::of_explain(&plan, Vec::new(), ctx).into()).into(),
+            found: Default::default(),
             cost: (plan.clone(), total).into(),
             procs: kept.procs.clone(),
             plan,
