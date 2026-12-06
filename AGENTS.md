@@ -35,7 +35,7 @@ Monorepo for roll, serverless infrastructure. Use pnpm for the web side (`apps/*
   - Body text is 13–14px in the dashboard.
 - Icons are `lucide-react` at 14–16px with a 1.5 stroke.
 - Spacing is generous. Panels are flat (`bg-panel`, 1px border, radius 8–12) with no drop shadows.
-- **Exception: the agents surface and the dashboard's frame** (popup, `/dashboard/agents`, desktop
+- **Exception: the agents surface and the dashboard's frame** (popup, `/app/agents`, desktop
   Agents window; the dashboard shell, its projects sidebar and the project canvas). At the user's
   request they have layered surfaces, soft shadows on floating things, glass popovers and
   Linear-style weights. Their rules are in `docs/code/agents-design.md`. Everything else above still
@@ -129,7 +129,7 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     - compaction: `tests/compaction.rs`
     - the fleet (ownership, takeover, handoff, fencing): `tests/cluster.rs`
   - Set `ROLL_E2E_S3_BUCKET` (plus `ROLL_E2E_S3_ENDPOINT` and AWS credentials) to run the broker tests against S3.
-  - `roll stream …` in `crates/roll-cli` and `/dashboard/streams` both use the HTTP API.
+  - `roll stream …` in `crates/roll-cli` and `/app/streams` both use the HTTP API.
 - **Code (source control, "keep the code rolling"):**
   - `crates/code-store` is storage. It holds Bonsai-style changesets (the files changed relative to
     the first parent), the per-ref lander with 3-way merges, git derivation, and blobs in
@@ -343,7 +343,7 @@ The product should feel alive: dots react to the cursor and the marks "think". E
   product resource sits on its canvas (docs/workspace.md); the resources themselves stay in their
   products. The dashboard reads it through `lib/workspace-api.ts` (change both together), joins it
   with every product's own API in `lib/workspace-resources.ts`, and holds it in `lib/workspace-store.ts`
-  for the sidebar, Home and `/dashboard/projects/$id`. A new resource kind needs its row in all three.
+  for the sidebar, Home and `/app/projects/$id`. A new resource kind needs its row in all three.
 - **Apps (roll apps: hosting the user's own code; docs/apps/README.md):**
   - `crates/apps-build` detects how to build a tree and writes the Dockerfile (reads files only);
     `crates/apps-control` is the store, the deploy queue, the runtimes (`runtime/`: Docker, a fake
@@ -467,7 +467,7 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     `crates/code-control/src/agents/` is the relay and `/v1/code/agents` (machines, device login,
     the mirror, SSE, commands, grants, sandboxes, shares). `apps/dashboard` has them as a
     row in the sidebar's nav on every page, opening as a popup (canvas, conversations, new agent;
-    no page of their own in the shell), and filling the window at `/dashboard/agents`; `apps/desktop` is the Electron shell (roll in its
+    no page of their own in the shell), and filling the window at `/app/agents`; `apps/desktop` is the Electron shell (roll in its
     main window, the agents in an Agents window).
   - The daemon owns the truth for its machine; the relay only mirrors full records (upserts keyed
     by id, newest `seq` wins) and forwards commands. Never make the relay decide thread state.
@@ -535,7 +535,7 @@ The product should feel alive: dots react to the cursor and the marks "think". E
 - **Storage (S3-compatible):**
   - `crates/s3-proto` is the wire protocol with no I/O: SigV4, SigV4a and SigV2 (headers, presigned, aws-chunked with trailers, POST policies), SSE headers, XML, checksums, ranges and conditionals, S3 error codes.
   - `crates/s3-store` is the metadata (SQLite plus a durable log in object storage), branching, refcounts, trash, lifecycle, keys, metering, the blob backend (`aws-sdk-s3` or a local directory) and the GC/scrub jobs. It has no HTTP.
-  - `crates/s3-server` is the S3 HTTP API. `crates/s3-control` is `/v1/storage`, used by `roll storage …` and `/dashboard/storage`. `crates/s3-select` is S3 Select's SQL and CSV/JSON engine (no I/O, bounded memory).
+  - `crates/s3-server` is the S3 HTTP API. `crates/s3-control` is `/v1/storage`, used by `roll storage …` and `/app/storage`. `crates/s3-select` is S3 Select's SQL and CSV/JSON engine (no I/O, bounded memory).
   - Directory buckets (S3 Express) are ordinary roll buckets named `<base>--<zone>--x-s3`; appends write a new blob (old bytes copied server-side, then the new ones) and commit it only if the object didn't move. Renames move a blob's reference in one transaction.
   - The design is in `docs/storage/architecture.md`. Reliability comes first; keep these invariants:
     - One customer object is one backend blob. Never pack objects together, and never compact or rewrite a blob.

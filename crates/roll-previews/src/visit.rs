@@ -2,7 +2,7 @@
 //! apps' sign-in-gated environments (`apps_control::visit`), Vercel Authentication and Netlify's
 //! team access: only people signed in to roll who may open the project open its previews. A
 //! preview's host never sees roll's session cookie, so a page load with no session of the
-//! preview's own is sent to roll's dashboard (`/dashboard/previews/visit`), which asks the API,
+//! preview's own is sent to roll's dashboard (`/app/previews/visit`), which asks the API,
 //! as the person, for a one-use ticket (`POST /v1/previews/{id}/visit`, a minute) to the page they
 //! wanted. The ticket goes back to the preview's own host ([`PATH`]), which trades it for a
 //! host-only session cookie ([`cookie`], 12 hours) and sends them on. Tickets and sessions are
@@ -472,7 +472,7 @@ mod tests {
         assert_eq!((status, location.as_str()), (302, "/hello"));
         let (status, location, ..) = visit("/hello", "text/html", None).await;
         assert_eq!(status, 302);
-        assert!(location.starts_with(&format!("https://roll.test/dashboard/previews/visit?preview={id}&to=http%3A%2F%2Fweb-pr1-shop.preview.test%2Fhello")), "{location}");
+        assert!(location.starts_with(&format!("https://roll.test/app/previews/visit?preview={id}&to=http%3A%2F%2Fweb-pr1-shop.preview.test%2Fhello")), "{location}");
         assert_eq!(visit("/hello", "application/json", None).await.0, 401);
         // A ticket: only for a person who may open the project, only to the preview's own hosts,
         // and only good on its own preview.
@@ -522,7 +522,7 @@ mod tests {
         // The feedback button: its script sends notes to the preview in roll's dashboard (where
         // the person, signed in, posts them as themselves), and the page's notes name who left
         // them. Nobody without a session gets either.
-        let target = format!("\"https://roll.test/dashboard/projects/{project}/previews?preview={id}\"");
+        let target = format!("\"https://roll.test/app/projects/{project}/previews?preview={id}\"");
         let (status, _, _, script) = visit("/__roll/feedback.js", "*/*", Some(&session)).await;
         assert!(status == 200 && script.contains(&target), "{status} {script}");
         let (status, _, _, notes) = visit("/__roll/feedback.json?path=%2Fhello", "*/*", Some(&session)).await;

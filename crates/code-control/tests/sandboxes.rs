@@ -1,5 +1,6 @@
 //! roll-hosted sandboxes (`src/agents/sandbox/`, docs/code/agents.md "Sandboxes"): the API, the
-//! owner's reconciler and metering against a mock agent37 Sandbox API (no real account), the
+//! owner's reconciler and metering against a mock agent37 Sandbox API and a mock of roll's
+//! machines service (no real account), the
 //! machine a sandbox gets (its token really opens the relay link), and the docker backend against
 //! real Docker (skipped without it).
 
@@ -13,7 +14,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use code_control::agents::sandbox::agent37::Agent37Config;
 use code_control::agents::sandbox::docker::{Docker, DockerConfig, Runtime};
-use code_control::agents::sandbox::{BackendConfig, BackendError, BackendState, EnvChange, ExternalBackend, HourlyCost, SandboxBackend, SandboxConfig, SandboxSpec, Size, Tagged, default_sizes};
+use code_control::agents::sandbox::machines::{Machines, MachinesConfig, list_price};
+use code_control::agents::sandbox::{BackendConfig, BackendError, BackendState, EnvChange, ExternalBackend, HourlyCost, SandboxBackend, SandboxConfig, SandboxSpec, Size, Tagged, Tier, default_sizes, machines_sizes};
 use common::daemon::Daemon;
 use common::{App, app_with};
 use parking_lot::Mutex;
@@ -191,7 +193,12 @@ async fn world(f: impl FnOnce(&mut SandboxConfig)) -> World {
     let mut a37 = Agent37Config::new(KEY.into());
     a37.url = mock_url;
     a37.template = "roll-agent-sandbox@3".into();
-    let mut sc = SandboxConfig { backend: Some(BackendConfig::Agent37(a37)), reconcile_every: Duration::from_millis(100), ..Default::default() };
+    world_on(BackendConfig::Agent37(a37), mock, f).await
+}
+
+/// roll with sandboxes on `backend` (`mock` is agent37's, whether or not it's the backend).
+async fn world_on(backend: BackendConfig, mock: M, f: impl FnOnce(&mut SandboxConfig)) -> World {
+    let mut sc = SandboxConfig { backend: Some(backend), reconcile_every: Duration::from_millis(100), ..Default::default() };
     f(&mut sc);
     let config = sc.clone();
     let a = app_with(|c| {
@@ -330,7 +337,7 @@ async fn a_sandbox_runs_on_agent37_from_create_to_delete() {
     let id = made["sandbox"]["id"].as_str().unwrap().to_string();
     let machine = made["machine"]["id"].as_str().unwrap().to_string();
     assert_eq!((made["sandbox"]["status"].as_str(), made["sandbox"]["machine"].as_str()), (Some("creating"), Some(machine.as_str())));
-    assert_eq!(made["machine"]["sandbox"], json!({ "backend": "agent37", "size": "standard", "status": "creating", "hourly": standard }));
+    assert_eq!(made["machine"]["sandbox"], json!({ "backend": "agent37", "size": "standard", "tier": "shared", "status": "creating", "hourly": standard }));
 
     // The reconciler creates the instance from roll's template, with the machine's token.
     let running = w.until(&id, "running", status_is("running")).await;
@@ -880,6 +887,7 @@ async fn the_docker_backend_runs_hardened_containers() {
         name: "box".into(),
         size: default_sizes()[0].clone(),
         env: [("ROLL_AGENT_TOKEN".to_string(), "rlm_docker_test".to_string()), ("ANTHROPIC_API_KEY".to_string(), "sk-ant-x".to_string())].into(),
+        account: String::new(),
     };
     let name = d.create(&spec).await.unwrap();
     assert_eq!(name, format!("roll-sbx-test{}", std::process::id()));
@@ -1039,13 +1047,13 @@ fn each_look_is_charged_at_its_rate_plus_the_markup() {
     // 0.36¢ an hour, then 1.8¢ (0.1¢ asleep).
     let (before, after) = (rates(3_600_000, 0), rates(18_000_000, 1_000_000));
     let size = Size::new("standard", 2, 4, 8);
-    let new = NewSandbox { id: "sbx_1", owner_id: "own_1", machine_id: "mch_1", name: "box", backend: "docker", size: &size, rates: before, token_hash: "h", sealed: "s", max: 5, secrets_by: None, secrets_from: None };
+    let new = NewSandbox { id: "sbx_1", owner_id: "own_1", machine_id: "mch_1", name: "box", backend: "docker", size: &size, rates: before, token_hash: "h", sealed: "s", max: 5, secrets_by: None, secrets_from: None, project: None };
     assert!(matches!(store::create(db.sql(), &new).unwrap(), store::Created::Ok(..)));
     db.sql().execute("UPDATE agent_machines SET last_seen = 1 WHERE id = 'mch_1'", ()).unwrap();
     let hour = 3_600_000;
     let t0 = chrono::DateTime::parse_from_rfc3339("2026-11-10T00:00:00Z").unwrap().timestamp_millis();
     let look = |status, rates, at| {
-        let o = Observed { status, error: None, backend_id: None, unseal: false };
+        let o = Observed { status, error: None, plan_limit: None, backend_id: None, unseal: false };
         store::observe(db.sql(), "sbx_1", &o, rates, t0 + at).unwrap().unwrap()
     };
     look(SandboxStatus::Running, before, 0);
@@ -1200,4 +1208,575 @@ async fn a_sandbox_leaves_out_only_the_copied_keys_that_dont_resolve() {
     let unset = s["secrets_unset"].as_str().unwrap_or_default();
     assert!(unset.contains("DATABASE_URL (references production, which is protected)") && !unset.contains("STRIPE_KEY"), "{s}");
     assert!(s["secrets_dropped"].is_null(), "{s}");
+}
+
+// ── roll's machines ──
+
+const MK: &str = "mk_test_key_never_shown";
+const IMAGE: &str = "ghcr.io/roll-sh/agent@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+
+/// A mock of the machines service: what it holds, and what it was asked.
+#[derive(Default)]
+struct Fleet {
+    machines: BTreeMap<String, Value>,
+    /// Each machine's env (write-only: never in an answer), as created and changed.
+    envs: BTreeMap<String, BTreeMap<String, Value>>,
+    /// Create bodies received, in order.
+    creates: Vec<Value>,
+    /// `METHOD /path` of every call, with an action's body.
+    calls: Vec<(String, Value)>,
+    next: u32,
+    /// What the next creates answer instead of making a machine: a status, its `error` and its
+    /// `Retry-After`.
+    on_create: Vec<(StatusCode, Value, Option<u64>)>,
+}
+
+type F = Arc<Mutex<Fleet>>;
+
+impl Fleet {
+    /// The machine tagged with roll's sandbox: its id and record.
+    fn of(&self, sandbox: &str) -> (String, Value) {
+        self.machines.iter().find(|(_, m)| m["metadata"]["roll_sandbox"] == sandbox).map(|(k, m)| (k.clone(), m.clone())).expect("a machine")
+    }
+
+    /// The bodies of each `action` asked of machine `id`.
+    fn asked(&self, id: &str, action: &str) -> Vec<Value> {
+        let call = format!("POST /v1/machines/{id}/{action}");
+        self.calls.iter().filter(|(c, _)| *c == call).map(|(_, b)| b.clone()).collect()
+    }
+}
+
+fn machines_authed(h: &HeaderMap) -> bool {
+    h.get("authorization").and_then(|v| v.to_str().ok()) == Some(&format!("Bearer {MK}"))
+}
+
+async fn m_create(State(f): State<F>, h: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !machines_authed(&h) {
+        return err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let mut f = f.lock();
+    f.calls.push(("POST /v1/machines".into(), Value::Null));
+    f.creates.push(body.clone());
+    if !f.on_create.is_empty() {
+        let (status, error, retry_after) = f.on_create.remove(0);
+        let mut r = (status, Json(json!({ "error": error }))).into_response();
+        if let Some(s) = retry_after {
+            r.headers_mut().insert("retry-after", s.to_string().parse().unwrap());
+        }
+        return r;
+    }
+    f.next += 1;
+    let id = format!("m_{:026}", f.next);
+    let m = json!({
+        "id": id, "state": "running", "desired": "running", "tier": body["tier"], "image": body["image"], "size": body["size"],
+        "home": body["home"], "metadata": body["metadata"], "network": body["network"], "account": body["account"], "host_id": "h_1",
+        "last_wake": null, "disk_used_bytes": 0, "error": null, "usage": null, "created_at": 1, "updated_at": 1,
+    });
+    let env = body["env"].as_object().map(|e| e.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
+    f.envs.insert(id.clone(), env);
+    f.machines.insert(id, m.clone());
+    (StatusCode::CREATED, Json(m)).into_response()
+}
+
+/// `GET /v1/machines?metadata.roll_sandbox=…`: every filter must match.
+async fn m_list(State(f): State<F>, h: HeaderMap, axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>) -> Response {
+    if !machines_authed(&h) {
+        return err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let mut f = f.lock();
+    f.calls.push(("GET /v1/machines".into(), json!(q)));
+    let all: Vec<Value> = f.machines.values().filter(|m| q.get("metadata.roll_sandbox").is_none_or(|s| m["metadata"]["roll_sandbox"] == s.as_str())).cloned().collect();
+    Json(json!({ "machines": all })).into_response()
+}
+
+async fn m_one(State(f): State<F>, h: HeaderMap, Path(id): Path<String>) -> Response {
+    if !machines_authed(&h) {
+        return err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let mut f = f.lock();
+    f.calls.push((format!("GET /v1/machines/{id}"), Value::Null));
+    match f.machines.get(&id) {
+        Some(m) => Json(m.clone()).into_response(),
+        None => err(StatusCode::NOT_FOUND, "not_found"),
+    }
+}
+
+async fn m_delete(State(f): State<F>, h: HeaderMap, Path(id): Path<String>) -> Response {
+    if !machines_authed(&h) {
+        return err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let mut f = f.lock();
+    f.calls.push((format!("DELETE /v1/machines/{id}"), Value::Null));
+    match f.machines.remove(&id) {
+        Some(mut m) => {
+            (m["state"], m["desired"]) = (json!("deleting"), json!("deleted"));
+            (StatusCode::ACCEPTED, Json(m)).into_response()
+        }
+        None => err(StatusCode::NOT_FOUND, "not_found"),
+    }
+}
+
+/// `start` (its `env_change` merged into the stored env; a sleeping machine wakes), `stop` and
+/// `sleep`; one that doesn't apply is 409 `invalid_state`.
+async fn m_action(State(f): State<F>, h: HeaderMap, Path((id, action)): Path<(String, String)>, Json(body): Json<Value>) -> Response {
+    if !machines_authed(&h) {
+        return err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let mut f = f.lock();
+    f.calls.push((format!("POST /v1/machines/{id}/{action}"), body.clone()));
+    let Some(state) = f.machines.get(&id).map(|m| m["state"].as_str().unwrap_or("").to_string()) else { return err(StatusCode::NOT_FOUND, "not_found") };
+    let next = match (action.as_str(), state.as_str()) {
+        ("start", "stopped" | "sleeping") => "running",
+        ("stop", "running" | "sleeping") => "stopped",
+        ("sleep", "running") => "sleeping",
+        ("start" | "stop" | "sleep", _) => return err(StatusCode::CONFLICT, "invalid_state"),
+        _ => return err(StatusCode::NOT_FOUND, "not_found"),
+    };
+    if let Some(change) = body.get("env_change") {
+        let env = f.envs.get_mut(&id).unwrap();
+        for k in change["unset"].as_array().into_iter().flatten() {
+            env.remove(k.as_str().unwrap());
+        }
+        for (k, v) in change["set"].as_object().into_iter().flatten() {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    let m = f.machines.get_mut(&id).unwrap();
+    (m["state"], m["desired"]) = (json!(next), json!(next));
+    (StatusCode::ACCEPTED, Json(m.clone())).into_response()
+}
+
+/// `PUT /v1/machines/{id}/account {account}`: the machine moves to another billing account.
+async fn m_move(State(f): State<F>, h: HeaderMap, Path((id, what)): Path<(String, String)>, Json(body): Json<Value>) -> Response {
+    if !machines_authed(&h) {
+        return err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let mut f = f.lock();
+    f.calls.push((format!("PUT /v1/machines/{id}/{what}"), body.clone()));
+    let Some(m) = f.machines.get_mut(&id).filter(|_| what == "account") else { return err(StatusCode::NOT_FOUND, "not_found") };
+    m["account"] = body["account"].clone();
+    (StatusCode::ACCEPTED, Json(m.clone())).into_response()
+}
+
+/// Roll billing's calls about an account: `PUT …/quotas`, `POST …/suspend` and `…/resume`.
+async fn m_accounts(State(f): State<F>, h: HeaderMap, method: axum::http::Method, Path((account, what)): Path<(String, String)>, body: axum::body::Bytes) -> Response {
+    if !machines_authed(&h) {
+        return err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    f.lock().calls.push((format!("{method} /v1/accounts/{account}/{what}"), body));
+    Json(json!({})).into_response()
+}
+
+/// The mock on a free port: its URL and state.
+async fn fleet() -> (String, F) {
+    let f: F = Arc::default();
+    let router = Router::new()
+        .route("/v1/machines", get(m_list).post(m_create))
+        .route("/v1/machines/{id}", get(m_one).delete(m_delete))
+        .route("/v1/machines/{id}/{action}", post(m_action).put(m_move))
+        .route("/v1/accounts/{account}/{what}", axum::routing::put(m_accounts).post(m_accounts))
+        .with_state(f.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, f)
+}
+
+fn machines_config(url: &str) -> MachinesConfig {
+    let mut c = MachinesConfig::new(MK.into(), IMAGE.into()).unwrap();
+    c.url = url.into();
+    c
+}
+
+/// A machines client of its own (what the server's reconciler and sweep use).
+fn machines_client(url: &str) -> Machines {
+    Machines::new(machines_config(url)).unwrap()
+}
+
+/// roll with sandboxes on a mock machines service: the world, the mock's URL and its state.
+async fn machines_world(f: impl FnOnce(&mut SandboxConfig)) -> (World, String, F) {
+    let (url, fleet) = fleet().await;
+    let (_, unused) = agent37().await;
+    (world_on(BackendConfig::Machines(machines_config(&url)), unused, f).await, url, fleet)
+}
+
+/// A sandbox on roll's machines: created from the pinned image with its home, tier and roll's id,
+/// put to sleep once idle (a memory checkpoint, not a stop), and woken by a command with a plain
+/// start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_on_roll_machines_sleeps_and_a_command_wakes_it() {
+    let (w, _, fleet) = machines_world(|c| c.idle_stop = IDLE).await;
+    let (_, list) = w.req("GET", "/v1/code/agents/acme/sandboxes", None).await;
+    assert_eq!((list["backend"].as_str(), list["markup_percent"].as_u64()), (Some("machines"), Some(0)));
+    let sizes: Vec<(&str, &str)> = list["sizes"].as_array().unwrap().iter().map(|s| (s["name"].as_str().unwrap(), s["tier"].as_str().unwrap())).collect();
+    assert_eq!(sizes, [("standard", "shared"), ("large", "shared"), ("xlarge", "shared"), ("vm", "vm"), ("vm-large", "vm")]);
+
+    let made = w.create(json!({ "name": "box", "size": "vm", "env": { "ANTHROPIC_API_KEY": "sk-ant-owner-key" } })).await;
+    let (id, machine) = (made["sandbox"]["id"].as_str().unwrap().to_string(), made["machine"]["id"].as_str().unwrap().to_string());
+    assert_eq!((made["sandbox"]["size"]["tier"].as_str(), made["machine"]["sandbox"]["tier"].as_str()), (Some("vm"), Some("vm")));
+    w.until(&id, "running", status_is("running")).await;
+    let body = fleet.lock().creates[0].clone();
+    assert_eq!(body["image"], IMAGE);
+    assert_eq!(body["size"], json!({ "vcpus": 2, "memory_mb": 4096, "disk_gb": 8 }));
+    // Without the workspace (no namespaces), what it makes is roll's own, unbilled account.
+    assert_eq!((body["tier"].as_str(), body["home"].as_str(), body["account"].as_str()), (Some("vm"), Some("/home/roll"), Some("roll")));
+    assert_eq!((&body["metadata"], &body["network"]), (&json!({ "roll_sandbox": id }), &json!({ "egress": "public" })));
+    assert_eq!(body["env"]["ANTHROPIC_API_KEY"], "sk-ant-owner-key");
+    let token = body["env"]["ROLL_AGENT_TOKEN"].as_str().unwrap().to_string();
+
+    // Idle: asleep at the service (its memory checkpointed), not stopped.
+    let (d, _) = Daemon::connect(&w.url, &token).await;
+    let asleep = w.until(&id, "asleep", |s| s["stopped_reason"] == "idle").await;
+    assert_eq!((asleep["status"].as_str(), asleep["desired"].as_str()), (Some("stopped"), Some("asleep")), "{asleep}");
+    let (mid, m) = fleet.lock().of(&id);
+    assert_eq!(m["state"], "sleeping");
+    assert!(fleet.lock().asked(&mid, "stop").is_empty(), "slept, not stopped");
+    drop(d);
+    w.wait_online(&machine, false).await;
+
+    // A command wakes it with a plain start, and goes out once the daemon is back.
+    let w = Arc::new(w);
+    let path = format!("/v1/code/agents/acme/machines/{machine}/commands");
+    let send = {
+        let (w, path) = (w.clone(), path.clone());
+        tokio::spawn(async move { w.req("POST", &path, Some(message("wake-1"))).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fleet.lock().of(&id).1["state"] != "running" {
+        assert!(Instant::now() < deadline, "never woken");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(fleet.lock().asked(&mid, "start"), [json!({})]);
+    let (mut d, _) = Daemon::connect(&w.url, &token).await;
+    match d.recv().await {
+        Some(RelayFrame::Command { id, .. }) => assert_eq!(id, "wake-1"),
+        other => panic!("expected the command, got {other:?}"),
+    }
+    d.send(&DaemonFrame::Reply { id: "wake-1".into(), result: Reply::Ok }).await;
+    assert_eq!(send.await.unwrap().0, StatusCode::OK);
+    // The service never saw anything but its own API.
+    assert!(fleet.lock().calls.iter().all(|(c, _)| c.contains("/v1/machines")));
+}
+
+/// A start that reads copied secrets again sends only those keys (`env_change`): the owner's own
+/// env and the machine token never go again, and a revoked copier's keys are unset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_machines_start_sends_only_the_changed_env() {
+    let (w, _, fleet) = machines_world(|_| {}).await;
+    let secrets = Arc::new(Reveals::default());
+    w.a.code.set_secret_env(secrets.clone());
+    let id = w.create_as("usr_ada", json!({ "name": "box", "env": { "ANTHROPIC_API_KEY": "sk-ant-owner-key" }, "secrets": { "project": "acme", "environment": "development" } })).await;
+    w.until(&id, "running", status_is("running")).await;
+    let (mid, _) = fleet.lock().of(&id);
+    let env = |k: &str| fleet.lock().envs[&mid].get(k).and_then(Value::as_str).map(str::to_string);
+    assert_eq!(env("DATABASE_URL").as_deref(), Some("postgres://dev-only"));
+
+    *secrets.rotated.lock() = Some("postgres://rotated".into());
+    w.restart(&id).await;
+    let starts = fleet.lock().asked(&mid, "start");
+    assert_eq!(starts.last().unwrap(), &json!({ "env_change": { "set": { "DATABASE_URL": "postgres://rotated" }, "unset": [] } }));
+    assert_eq!(env("DATABASE_URL").as_deref(), Some("postgres://rotated"));
+
+    secrets.removed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let s = w.restart(&id).await;
+    assert!(s["secrets_dropped"].is_string(), "{s}");
+    let starts = fleet.lock().asked(&mid, "start");
+    assert_eq!(starts.last().unwrap(), &json!({ "env_change": { "set": {}, "unset": ["DATABASE_URL"] } }));
+    assert_eq!(env("DATABASE_URL"), None);
+    assert_eq!(env("ANTHROPIC_API_KEY").as_deref(), Some("sk-ant-owner-key"), "the owner's own env stays");
+    assert!(env("ROLL_AGENT_TOKEN").is_some_and(|t| t.starts_with("rlm_")), "it keeps its machine token");
+    let sent: String = starts.iter().map(Value::to_string).collect();
+    assert!(!sent.contains("sk-ant-owner-key") && !sent.contains("rlm_"), "{sent}");
+}
+
+/// Deleting a sandbox deletes its machine (repeatable: a 404 is gone), and the sweep lists the
+/// service's machines by roll's tag: a stray of a deleted sandbox goes; a machine being deleted,
+/// or asked to be, and one roll didn't make are left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn machines_are_deleted_and_strays_swept() {
+    let (w, url, fleet) = machines_world(|_| {}).await;
+    let ok = w.create(json!({ "name": "ok" })).await["sandbox"]["id"].as_str().unwrap().to_string();
+    w.until(&ok, "running", status_is("running")).await;
+    let gone = w.create(json!({ "name": "gone" })).await["sandbox"]["id"].as_str().unwrap().to_string();
+    w.until(&gone, "running", status_is("running")).await;
+    let (gone_machine, _) = fleet.lock().of(&gone);
+    assert_eq!(w.req("DELETE", &format!("/v1/code/agents/acme/sandboxes/{gone}"), None).await.0, StatusCode::NO_CONTENT);
+    assert!(!fleet.lock().machines.contains_key(&gone_machine));
+    let b = machines_client(&url);
+    b.delete(&gone_machine).await.expect("a repeat delete is fine");
+
+    let stray = |id: &str, sandbox: Option<&str>, state: &str, desired: &str| {
+        let metadata = sandbox.map_or(json!({}), |s| json!({ "roll_sandbox": s }));
+        fleet.lock().machines.insert(id.into(), json!({ "id": id, "state": state, "desired": desired, "metadata": metadata }));
+    };
+    stray("m_late", Some(&gone), "running", "running");
+    stray("m_going", Some(&gone), "running", "deleted");
+    stray("m_deleting", Some(&gone), "deleting", "deleted");
+    stray("m_mine", None, "running", "running");
+    let tagged: Vec<String> = b.tagged().await.unwrap().into_iter().map(|t| t.backend_id).collect();
+    assert!(tagged.contains(&"m_late".to_string()) && !tagged.iter().any(|t| ["m_going", "m_deleting", "m_mine"].contains(&t.as_str())), "{tagged:?}");
+    assert_eq!(w.a.code.sweep_sandboxes().await, 1);
+    let held: Vec<String> = fleet.lock().machines.keys().cloned().collect();
+    assert!(!held.contains(&"m_late".to_string()) && held.contains(&"m_mine".to_string()), "{held:?}");
+    assert_eq!(w.sandbox(&ok).await.unwrap()["status"], "running");
+}
+
+/// The machines client on its own: a lost create is found by roll's id; a sleeping machine is
+/// stopped before a start that changes its env (its memory checkpoint holds the old values); a
+/// wrong key is a clear, key-free error; huge answers are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_machines_client_restarts_for_new_env_and_keeps_its_key() {
+    let (url, fleet) = fleet().await;
+    let b = machines_client(&url);
+    let spec = SandboxSpec { id: "sbx_1".into(), name: "box".into(), size: default_sizes()[0].clone(), env: [("ROLL_AGENT_TOKEN".to_string(), "rlm_x".to_string())].into(), account: String::new() };
+    let id = b.create(&spec).await.unwrap();
+    assert_eq!(b.create(&spec).await.unwrap(), id, "found again, not made twice");
+    assert_eq!(fleet.lock().creates.len(), 1);
+    b.sleep(&id).await.unwrap();
+    assert_eq!(b.status(&id).await.unwrap(), BackendState::Stopped);
+    let change = EnvChange { set: [("DATABASE_URL".to_string(), "postgres://x".to_string())].into(), unset: vec![] };
+    assert!(b.start_with(&id, &spec, &change).await.unwrap());
+    let actions: Vec<String> = fleet.lock().calls.iter().filter(|(c, _)| c.starts_with("POST /v1/machines/m_")).map(|(c, _)| c.rsplit('/').next().unwrap().to_string()).collect();
+    assert_eq!(actions, ["sleep", "stop", "start"]);
+    // A start that doesn't apply (it runs) is worth trying again, not a failure.
+    assert!(matches!(b.start(&id).await, Err(BackendError::Transient(_))));
+
+    let mut cfg = machines_config(&url);
+    cfg.api_key = "mk_wrong_key".into();
+    let e = Machines::new(cfg).unwrap().status(&id).await.unwrap_err().to_string();
+    assert!(e.contains("ROLL_MACHINES_API_KEY") && !e.contains("mk_"), "{e}");
+
+    let router = Router::new().route("/v1/machines", get(|| async { "x".repeat(17 << 20) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let big = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    assert!(machines_client(&big).find("sbx_x").await.unwrap_err().to_string().contains("more than"));
+    assert!(matches!(machines_client("http://127.0.0.1:1").status("m_1").await, Err(BackendError::Transient(_))));
+}
+
+/// roll's machines' prices are roll billing's list prices (the backend keeps none): a `standard`
+/// is $5.00 a 730-hour month and a `vm` $12.00 (its disk alone, $0.32, asleep), with no markup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn machines_prices_are_their_list_prices() {
+    use code_control::pricing::{Amount, Markup, Rate};
+    let sizes = machines_sizes();
+    let (standard, vm) = (list_price(&sizes[0]), list_price(&sizes[3]));
+    assert_eq!((standard.running, standard.stopped), (6_849_315, 438_356));
+    assert_eq!((vm.running, vm.stopped), (16_438_356, 438_356));
+    // A month at the hourly rate, to the nano-dollar: the list price less what rounding an hour
+    // to the nano-dollar leaves (under 365 nano-dollars a month).
+    let month = |cost| Rate { cost, markup: Markup(0) }.over(730 * 3_600_000);
+    assert_eq!(month(standard.running), Amount { cost: 4_999_999_950, price: 4_999_999_950 });
+    assert_eq!(month(vm.running), Amount { cost: 11_999_999_880, price: 11_999_999_880 });
+    assert_eq!(month(standard.stopped), Amount { cost: 319_999_880, price: 319_999_880 });
+
+    let (w, _, _fleet) = machines_world(|_| {}).await;
+    let (_, list) = w.req("GET", "/v1/code/agents/acme/sandboxes", None).await;
+    let hourly = |name: &str| list["sizes"].as_array().unwrap().iter().find(|s| s["name"] == name).unwrap()["hourly"].clone();
+    assert_eq!(hourly("standard"), json!({ "markup_percent": 0, "running": { "cost_usd": 0.006849, "price_usd": 0.006849 }, "stopped": { "cost_usd": 0.000438, "price_usd": 0.000438 } }));
+    assert_eq!(hourly("vm"), json!({ "markup_percent": 0, "running": { "cost_usd": 0.016438, "price_usd": 0.016438 }, "stopped": { "cost_usd": 0.000438, "price_usd": 0.000438 } }));
+}
+
+/// `ROLL_MACHINES_API_KEY` makes the machines backend the default (ahead of agent37), with its
+/// sizes and no money of its own (no markup, rates or size costs: roll billing's prices); no
+/// region (there are none); its image must be pinned by digest; a `vm` size runs only there.
+#[test]
+fn machines_config_from_the_environment() {
+    let env = |pairs: Vec<(&'static str, String)>| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+    let both = vec![("ROLL_MACHINES_API_KEY", MK.to_string()), ("ROLL_AGENT37_API_KEY", KEY.to_string()), ("ROLL_MACHINES_IMAGE", IMAGE.to_string())];
+    let c = SandboxConfig::from_lookup(env(both.clone())).unwrap();
+    let Some(BackendConfig::Machines(m)) = &c.backend else { panic!("{:?}", c.backend) };
+    assert_eq!((m.url.as_str(), m.image.as_str()), ("https://machines.roll.sh", IMAGE));
+    assert_eq!((c.markup().0, c.sizes()), (0, machines_sizes()));
+    assert!(!format!("{c:?}").contains(MK), "the key never shows in Debug output");
+    let mut more = both.clone();
+    more.push(("ROLL_MACHINES_URL", "http://127.0.0.1:9".to_string()));
+    let c = SandboxConfig::from_lookup(env(more.clone())).unwrap();
+    assert!(matches!(&c.backend, Some(BackendConfig::Machines(m)) if m.url == "http://127.0.0.1:9"));
+    for money in [("ROLL_SANDBOX_MARKUP_PERCENT", "15"), ("ROLL_SANDBOX_RATES", "vcpu=0.001,memory_gb=0.001"), ("ROLL_SANDBOX_SIZES", "small=2:4:8:1.5")] {
+        let mut e = more.clone();
+        e.push((money.0, money.1.to_string()));
+        let err = SandboxConfig::from_lookup(env(e)).unwrap_err().to_string();
+        assert!(err.contains(money.0) && err.contains("roll billing"), "{err}");
+    }
+
+    // The image: needed, and pinned by digest.
+    for image in [None, Some("ghcr.io/roll-sh/agent:latest"), Some("ghcr.io/roll-sh/agent@sha256:abc")] {
+        let mut e = vec![("ROLL_MACHINES_API_KEY", MK.to_string())];
+        e.extend(image.map(|i| ("ROLL_MACHINES_IMAGE", i.to_string())));
+        let err = SandboxConfig::from_lookup(env(e)).unwrap_err().to_string();
+        assert!(err.contains("ROLL_MACHINES_IMAGE") && !err.contains(MK), "{err}");
+    }
+    assert!(SandboxConfig::from_lookup(env(vec![("ROLL_SANDBOX_BACKEND", "machines".into()), ("ROLL_MACHINES_IMAGE", IMAGE.into())])).is_err(), "needs its key");
+
+    // A vm size runs only on roll's machines.
+    let sizes = ("ROLL_SANDBOX_SIZES", "small=2:4:8, box=2:4:8@vm".to_string());
+    let err = SandboxConfig::from_lookup(env(vec![("ROLL_SANDBOX_BACKEND", "docker".into()), sizes.clone()])).unwrap_err().to_string();
+    assert!(err.contains("vm") && err.contains("docker"), "{err}");
+    assert!(SandboxConfig::from_lookup(env(vec![("ROLL_AGENT37_API_KEY", KEY.into()), sizes.clone()])).is_err());
+    let mut on_machines = both;
+    on_machines.push(sizes);
+    let c = SandboxConfig::from_lookup(env(on_machines)).unwrap();
+    assert_eq!(c.sizes().iter().map(|s| s.tier).collect::<Vec<_>>(), [Tier::Shared, Tier::Vm]);
+    // Other backends keep today's sizes and markup.
+    let c = SandboxConfig::from_lookup(env(vec![("ROLL_SANDBOX_BACKEND", "docker".into())])).unwrap();
+    assert_eq!((c.markup().0, c.sizes()), (20, default_sizes()));
+}
+
+// ── billing on roll's machines: accounts, spend caps and plan limits ──
+
+/// Whose namespace owners and projects are, as rolld's workspace would say (the test moves them).
+#[derive(Default)]
+struct Spaces {
+    owners: Mutex<BTreeMap<String, String>>,
+    projects: Mutex<BTreeMap<String, String>>,
+}
+
+impl code_control::agents::sandbox::Namespaces for Spaces {
+    fn owner(&self, owner_id: &str) -> Result<String, String> {
+        Ok(self.owners.lock().get(owner_id).cloned().unwrap_or_default())
+    }
+    fn project(&self, project: &str) -> Result<Option<String>, String> {
+        Ok(self.projects.lock().get(project).cloned())
+    }
+}
+
+/// Stripe isn't asked anything here (no checkout, no invoice).
+struct NoStripe;
+
+#[async_trait::async_trait]
+impl roll_billing::stripe::Stripe for NoStripe {
+    async fn create_customer(&self, _: &str, _: &str) -> Result<String, roll_billing::stripe::StripeError> {
+        Err(roll_billing::stripe::StripeError("not in this test".into()))
+    }
+    async fn checkout(&self, _: &roll_billing::stripe::Checkout) -> Result<String, roll_billing::stripe::StripeError> {
+        Err(roll_billing::stripe::StripeError("not in this test".into()))
+    }
+    async fn portal(&self, _: &str, _: &str) -> Result<String, roll_billing::stripe::StripeError> {
+        Err(roll_billing::stripe::StripeError("not in this test".into()))
+    }
+    async fn invoice_item(&self, _: &roll_billing::stripe::InvoiceItem) -> Result<String, roll_billing::stripe::StripeError> {
+        Err(roll_billing::stripe::StripeError("not in this test".into()))
+    }
+}
+
+struct NoOrgs;
+
+impl roll_billing::Directory for NoOrgs {
+    fn org_id(&self, _: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+}
+
+/// roll with sandboxes on the mock machines service and roll billing (its quotas go to the same
+/// mock), the acme owner in namespace `namespace`.
+struct Billed {
+    w: World,
+    fleet: F,
+    billing: Arc<roll_billing::Billing>,
+    spaces: Arc<Spaces>,
+    _dir: tempfile::TempDir,
+}
+
+async fn billed(namespace: &str) -> Billed {
+    let (w, url, fleet) = machines_world(|_| {}).await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("billing.db")), "billing").unwrap();
+    let api = roll_billing::machines::Http::new(roll_billing::machines::MachinesConfig { url, api_key: MK.into(), timeout: Duration::from_secs(5) }).unwrap();
+    let stripe = roll_billing::StripeSetup { api: Arc::new(NoStripe), webhook_secret: "whsec_test".into(), prices: BTreeMap::new() };
+    let billing = roll_billing::Billing::open(db, roll_billing::Config::new(stripe, Some(Arc::new(api)), "https://roll.test"), Arc::new(NoOrgs), Arc::new(roll_billing::Alone)).unwrap();
+    let spaces = Arc::new(Spaces::default());
+    spaces.owners.lock().insert(w.a.code.owner_or_404("acme").unwrap().id, namespace.into());
+    w.a.code.set_sandbox_billing(spaces.clone(), Some(billing.clone()));
+    Billed { w, fleet, billing, spaces, _dir: dir }
+}
+
+impl Billed {
+    /// Where `call` (`METHOD /path`) is in the mock's log.
+    fn at(&self, call: &str) -> Option<usize> {
+        self.fleet.lock().calls.iter().position(|(c, _)| c == call)
+    }
+}
+
+/// An org's sandbox is made in the org's account, and roll billing set that account's quotas at
+/// machines before its first machine was made there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_orgs_sandbox_is_made_in_the_orgs_account() {
+    let b = billed("org_acme").await;
+    let id = b.w.create(json!({ "name": "box" })).await["sandbox"]["id"].as_str().unwrap().to_string();
+    let s = b.w.until(&id, "running", status_is("running")).await;
+    assert_eq!((s["account"].as_str(), &s["plan_limit"]), (Some("org_acme"), &Value::Null), "{s}");
+    assert_eq!(b.fleet.lock().creates[0]["account"], "org_acme");
+    let (quotas, create) = (b.at("PUT /v1/accounts/org_acme/quotas").expect("its quotas"), b.at("POST /v1/machines").unwrap());
+    assert!(quotas < create, "the account's quotas before its first machine");
+}
+
+/// A reached spend cap answers the create 402 `spend_cap_reached`, naming the limit and the
+/// account, and nothing is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reached_spend_cap_refuses_a_sandbox_with_402() {
+    let b = billed("org_acme").await;
+    let spent = roll_billing::Usage {
+        key: "machines:test:1".into(),
+        account: "org_acme".into(),
+        product: "machines".into(),
+        resource: "m_before".into(),
+        description: "a month of machines".into(),
+        quantity: 1.0,
+        unit: "month".into(),
+        amount_nanos: 1_000_000_000_000,
+        at_ms: b.billing.now(),
+        floor: None,
+    };
+    b.billing.record(&[spent]).await.unwrap();
+    let (status, v) = b.w.req("POST", "/v1/code/agents/acme/sandboxes", Some(json!({ "name": "box" }))).await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{v}");
+    assert_eq!((v["code"].as_str(), v["plan_limit"]["limit"].as_str(), v["plan_limit"]["account"].as_str()), (Some("spend_cap_reached"), Some("spend_cap"), Some("org_acme")), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("spend cap"), "{v}");
+    assert!(b.fleet.lock().creates.is_empty());
+}
+
+/// Machines' 429 `limit_reached` keeps the sandbox creating with the plan limit named (which,
+/// whose, and when it's tried again), and it isn't tried again before its Retry-After.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plan_limit_from_machines_is_kept_with_its_limit() {
+    let b = billed("org_acme").await;
+    b.fleet.lock().on_create.push((StatusCode::TOO_MANY_REQUESTS, json!({ "code": "limit_reached", "message": "awake 3 of 3", "limit": "awake" }), Some(60)));
+    let id = b.w.create(json!({ "name": "box" })).await["sandbox"]["id"].as_str().unwrap().to_string();
+    let s = b.w.until(&id, "its plan limit", |s| !s["plan_limit"].is_null()).await;
+    assert_eq!(s["status"], "creating", "{s}");
+    assert_eq!(s["plan_limit"], json!({ "code": "limit_reached", "limit": "awake", "account": "org_acme", "retry_after": 60 }));
+    assert!(s["error"].as_str().unwrap().contains("awake"), "{s}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(b.fleet.lock().creates.len(), 1, "held back until its Retry-After");
+    assert_eq!(b.w.sandbox(&id).await.unwrap()["plan_limit"]["limit"], "awake");
+}
+
+/// A sandbox made for a person's project bills them; once the project moves into an org, its
+/// machine moves to the org's account (`PUT …/account`, the org's quotas set first). A project
+/// of another namespace is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_moved_into_an_org_moves_its_machines_account() {
+    let b = billed("usr_ada").await;
+    b.spaces.projects.lock().extend([("prj_ada".to_string(), "usr_ada".to_string()), ("prj_other".to_string(), "org_other".to_string())]);
+    let (status, v) = b.w.req("POST", "/v1/code/agents/acme/sandboxes", Some(json!({ "name": "box", "project": "prj_other" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+
+    let made = b.w.create(json!({ "name": "box", "project": "prj_ada" })).await;
+    let id = made["sandbox"]["id"].as_str().unwrap().to_string();
+    assert_eq!(made["sandbox"]["project"], "prj_ada");
+    let s = b.w.until(&id, "running", status_is("running")).await;
+    assert_eq!(s["account"], "usr_ada");
+    let (mid, m) = b.fleet.lock().of(&id);
+    assert_eq!(m["account"], "usr_ada");
+
+    b.spaces.projects.lock().insert("prj_ada".into(), "org_acme".into());
+    b.w.a.code.sandbox_project_moved("prj_ada");
+    let s = b.w.until(&id, "moved", |s| s["account"] == "org_acme").await;
+    assert_eq!((s["status"].as_str(), &s["error"]), (Some("running"), &Value::Null), "{s}");
+    assert_eq!(b.fleet.lock().machines[&mid]["account"], "org_acme");
+    let moved = b.at(&format!("PUT /v1/machines/{mid}/account")).expect("moved");
+    assert!(b.at("PUT /v1/accounts/org_acme/quotas").is_some_and(|q| q < moved), "the org's quotas before the move");
+    assert_eq!(b.fleet.lock().calls[moved].1, json!({ "account": "org_acme" }));
 }

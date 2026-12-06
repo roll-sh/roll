@@ -11,7 +11,7 @@ under an organisation.
 
 - **Homepage URL**: your roll web app, for example `https://roll.sh`.
 - **Setup URL**: `https://<rolld>/v1/code/github/setup`. After installing, users land back on
-  `/dashboard/code`. Tick *Redirect on update*.
+  `/app/code`. Tick *Redirect on update*.
 - **Webhook URL**: `https://<rolld>/v1/code/github/webhook`. rolld has to be reachable from
   GitHub; for local development, use a tunnel such as `cloudflared` or `ngrok`.
 - **Webhook secret**: a long random string. It becomes `ROLL_GITHUB_WEBHOOK_SECRET`.
@@ -53,7 +53,7 @@ reach. Without it, only the admin token lists installations and imports.
   dashboard asks the person to connect GitHub again.
 - *Request user authorization (OAuth) during installation*: optional. If it's on, GitHub sends
   people who install the App to the callback without roll's state; roll keeps nothing from that
-  visit (it isn't tied to a roll owner) and sends them on to `/dashboard/code?github=installed`.
+  visit (it isn't tied to a roll owner) and sends them on to `/app/code?github=installed`.
   They then connect from the dashboard as usual.
 - *Enable Device Flow*: off (roll uses the web flow).
 - Under the App's **General** page, generate a **client secret**, and note the **Client ID**.

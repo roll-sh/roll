@@ -1,4 +1,4 @@
-import { File, Search } from "lucide-react";
+import { File, Keyboard, Search } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { codeApi, isNotFound } from "@/lib/code-api";
@@ -78,27 +78,44 @@ interface Target {
 
 const TargetCtx = createContext<(t: Target | null) => void>(() => {});
 
+/** The repo keys, for the `?` sheet. */
+const KEYS: [string[], string][] = [
+  [["t"], "Find a file"],
+  [["⌘", "K"], "Find a file"],
+  [["/"], "Search the code"],
+  [["."], "Search the code"],
+  [["y"], "Pin the URL to this changeset (a permalink)"],
+  [["b"], "Blame, on a file"],
+  [["?"], "These keys"],
+];
+
 /**
- * Repo-wide keys: `t` opens a fuzzy file finder over every path at the current revision, `/` code search;
- * `y` swaps the URL for its permalink, pinned to a changeset id. Pages say what "current" is with
- * <KeysTarget>.
+ * Repo-wide keys, as GitHub has them where they fit: `t` (or ⌘K) opens a fuzzy file finder over
+ * every path at the current revision, `/` or `.` code search, `y` swaps the URL for its permalink
+ * pinned to a changeset id, `?` lists them. Pages say what "current" is with <KeysTarget>.
  */
 export function RepoKeys({ repo, defaultRev, children }: { repo: string; defaultRev: string; children: ReactNode }) {
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
+  const [help, setHelp] = useState(false);
   const [target, setTarget] = useState<Target | null>(null);
   const rev = target?.rev ?? defaultRev;
   const permalink = target?.permalink ?? null;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && !e.altKey && !e.defaultPrevented) {
+        e.preventDefault();
+        setOpen((o) => !o);
+        return;
+      }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const el = e.target as HTMLElement | null;
       if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))) return;
       if (e.key === "t") {
         e.preventDefault();
         setOpen(true);
-      } else if (e.key === "/") {
+      } else if (e.key === "/" || e.key === ".") {
         // A search box on the page takes `/` itself; elsewhere it opens code search.
         if (document.querySelector("[data-repo-search]")) return;
         e.preventDefault();
@@ -106,7 +123,10 @@ export function RepoKeys({ repo, defaultRev, children }: { repo: string; default
       } else if (e.key === "y" && permalink) {
         e.preventDefault();
         navigate({ href: `${permalink}${window.location.search}${window.location.hash}`, replace: true, resetScroll: false });
-      }
+      } else if (e.key === "?") {
+        e.preventDefault();
+        setHelp((h) => !h);
+      } else if (e.key === "Escape") setHelp(false);
     };
     const onOpen = () => setOpen(true);
     window.addEventListener("keydown", onKey);
@@ -121,7 +141,45 @@ export function RepoKeys({ repo, defaultRev, children }: { repo: string; default
     <TargetCtx.Provider value={setTarget}>
       {children}
       {open && <Finder repo={repo} rev={rev} onClose={() => setOpen(false)} />}
+      {help && <KeysSheet onClose={() => setHelp(false)} />}
     </TargetCtx.Provider>
+  );
+}
+
+/** `?`: the keys this page takes. */
+function KeysSheet({ onClose }: { onClose: () => void }) {
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Keyboard shortcuts"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 pt-[14vh] backdrop-blur-sm"
+      onMouseDown={(e) => e.target === e.currentTarget && onClose()}
+    >
+      <div className="rise w-full max-w-sm overflow-hidden rounded-xl border border-line bg-panel">
+        <div className="flex items-center gap-2.5 border-b border-line px-4 py-3">
+          <Keyboard className="size-4 text-subtle" />
+          <h2 className="text-[14px] font-medium">Keyboard shortcuts</h2>
+          <button type="button" onClick={onClose} autoFocus className="ml-auto rounded border border-line px-1.5 font-mono text-[10px] text-subtle hover:text-fg">
+            esc
+          </button>
+        </div>
+        <ul className="py-1.5">
+          {KEYS.map(([keys, what]) => (
+            <li key={keys.join("") + what} className="flex items-center justify-between gap-4 px-4 py-1.5 text-[13px]">
+              <span className="text-muted">{what}</span>
+              <span className="flex gap-1">
+                {keys.map((k) => (
+                  <kbd key={k} className="min-w-5 rounded border border-line bg-panel-2 px-1.5 text-center font-mono text-[11px] text-fg">
+                    {k}
+                  </kbd>
+                ))}
+              </span>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </div>
   );
 }
 
@@ -135,17 +193,21 @@ export function KeysTarget({ rev, permalink = null }: { rev: string; permalink?:
   return null;
 }
 
-/** The header's "Go to file" button; opens the finder the hotkeys own. */
+/** The header's "Go to file" box; opens the finder the keys own (`t`, ⌘K). An icon on a phone. */
 export function FinderButton() {
   return (
     <button
       type="button"
       onClick={() => window.dispatchEvent(new Event("roll:finder"))}
-      className="flex items-center gap-2 rounded-lg border border-line bg-panel px-2.5 py-1.5 text-[12px] text-subtle transition hover:border-line-2 hover:text-fg"
+      aria-label="Go to file"
+      className="mr-1 flex h-9 items-center gap-2 rounded-lg border border-line bg-panel px-2.5 text-[13px] text-subtle transition-colors duration-150 hover:border-line-2 hover:text-fg max-sm:w-9 max-sm:justify-center max-sm:px-0 sm:w-56 lg:w-72"
     >
-      <Search className="size-3.5" />
-      <span>Go to file</span>
-      <kbd className="rounded border border-line px-1.5 font-mono text-[10px]">t</kbd>
+      <Search className="size-4 shrink-0" />
+      <span className="max-sm:hidden">Go to file</span>
+      <span className="ml-auto flex gap-0.5 max-sm:hidden">
+        <kbd className="rounded border border-line px-1.5 font-mono text-[10.5px]">⌘</kbd>
+        <kbd className="rounded border border-line px-1.5 font-mono text-[10.5px]">K</kbd>
+      </span>
     </button>
   );
 }

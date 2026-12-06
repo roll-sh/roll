@@ -85,7 +85,7 @@ impl Accounts {
         let admins: Vec<String> = self.db.read(|c| c.query("SELECT email FROM users WHERE admin = 1 AND disabled = 0 AND id <> ? ORDER BY created_at LIMIT 50", [user], |r| r.get::<_, String>(0)))?;
         for to in admins {
             let text = format!(
-                "{} ({}) can't give their second factor and asks you to reset it:\n\n{}\n\nCheck it's them some other way first (a call, in person): their email code alone got them this far. Then approve or deny it at {}/dashboard/account#recovery.\n",
+                "{} ({}) can't give their second factor and asks you to reset it:\n\n{}\n\nCheck it's them some other way first (a call, in person): their email code alone got them this far. Then approve or deny it at {}/app/account#recovery.\n",
                 req.handle, req.email, req.reason, self.config.web_url
             );
             self.send_later(Mail { html: None, to, subject: format!("{} asks for a second-factor reset", req.handle), text }, "reset request");
@@ -130,7 +130,7 @@ impl Accounts {
             detail: json!({ "request": id }),
         });
         let text = if approve {
-            format!("An admin reset your roll account's second factor, as you asked. Sign in with your email code and set up an authenticator app or a passkey again: {}/dashboard/account\n\nIf you didn't ask for this, tell an admin now.\n", self.config.web_url)
+            format!("An admin reset your roll account's second factor, as you asked. Sign in with your email code and set up an authenticator app or a passkey again: {}/app/account\n\nIf you didn't ask for this, tell an admin now.\n", self.config.web_url)
         } else {
             "An admin declined to reset your roll account's second factor. Ask them what they need to check it's you.\n".to_string()
         };

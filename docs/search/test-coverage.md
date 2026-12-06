@@ -315,7 +315,7 @@ control plane's tests (`control.rs::migrating_from_another_cluster`, `importing_
 
 ## Dashboard flows
 
-`/dashboard/search` and a cluster's page, as a person uses them. The component tests render the
+`/app/search` and a cluster's page, as a person uses them. The component tests render the
 real components with Testing Library in jsdom and fake the API at `lib/search-api.ts` (or
 `lib/search-migrate.ts`), as `discover.test.tsx` does; they assert what a person sees and does.
 Logic the components share is tested in `src/lib/search-*.test.ts` (console completion, Discover's

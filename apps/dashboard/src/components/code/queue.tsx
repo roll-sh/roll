@@ -183,7 +183,7 @@ function BatchPanel({ queue, batch, repo }: { queue: Queue; batch: QueueEntry[];
             <li key={sg.change} className="flex items-stretch gap-1.5">
               {split != null && i === split && <span aria-hidden className="w-px self-stretch bg-line-2" />}
               <Link
-                href={`/dashboard/code/${repo.full_name}/changes/${sg.number ?? sg.change}`}
+                href={`/${repo.full_name}/changes/${sg.number ?? sg.change}`}
                 title={sg.title}
                 className={`flex max-w-[14rem] min-w-0 items-center gap-1.5 rounded-md border px-2 py-1 text-[12px] transition duration-300 motion-reduce:transition-none ${
                   b.state === "landing" ? "border-ok/50" : "border-accent/50"
@@ -235,7 +235,7 @@ function Lane({
         {entries.map((e) => (
           <li key={e.id} className="rise flex items-center gap-3 px-5 py-2.5">
             <span className="w-8 shrink-0 text-right font-mono text-[12px] text-subtle tabular-nums">{e.position ?? "—"}</span>
-            <Link href={`/dashboard/code/${repo.full_name}/changes/${e.number}`} className="min-w-0 flex-1 hover:text-fg">
+            <Link href={`/${repo.full_name}/changes/${e.number}`} className="min-w-0 flex-1 hover:text-fg">
               <p title={e.title} className="truncate text-[13px]">{e.title}</p>
               <p className="truncate font-mono text-[11px] text-subtle">
                 #{e.number} · {e.author}
@@ -286,7 +286,7 @@ function RecentRow({ entry: e, repo, now }: { entry: QueueEntry; repo: Repo; now
     <li className="border-b border-line px-5 py-2.5 last:border-0">
       <div className="flex items-center gap-3">
         {ejected ? <CircleX className="size-3.5 shrink-0 text-danger" /> : <GitMerge className="size-3.5 shrink-0 text-ok" />}
-        <Link href={`/dashboard/code/${repo.full_name}/changes/${e.number}`} className="min-w-0 flex-1 hover:text-fg">
+        <Link href={`/${repo.full_name}/changes/${e.number}`} className="min-w-0 flex-1 hover:text-fg">
           <p title={e.title} className="truncate text-[13px]">{e.title}</p>
           <p className="truncate font-mono text-[11px] text-subtle">
             #{e.number} · {e.author} · {ejected ? "ejected" : "landed"} after {formatWait(waitSeconds(e, now))}

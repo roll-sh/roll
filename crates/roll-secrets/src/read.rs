@@ -926,7 +926,7 @@ impl Secrets {
     /// stored with it for leak matching when this node hasn't stored that one yet: read first, a
     /// rotation in between leaves the new value under the old generation, which matching skips,
     /// never the old value under the new one.
-    fn live_fp(&self, project: &str, dek: &Dek, l: &Link, generation: i64, members: Option<&BTreeSet<(String, String)>>) -> String {
+    fn live_fp(&self, project: &str, dek: &Dek, l: &Link, generation: i64, members: Option<&BTreeSet<(String, String)>>, reads: &mut crate::links::ReadMemo) -> String {
         if members.is_some_and(|m| !m.contains(&(l.kind.clone(), l.r#ref.clone()))) {
             return "gone".into();
         }
@@ -938,7 +938,7 @@ impl Secrets {
         {
             return fp.clone();
         }
-        let fp = match self.provider_for(&l.kind, &l.r#ref).and_then(|p| p.read(&l.r#ref, &l.field, l)) {
+        let fp = match self.provider_for(&l.kind, &l.r#ref).and_then(|p| p.read_in(&l.r#ref, &l.field, l, reads)) {
             Ok(v) => dek.fingerprint(v.expose()),
             // A product that doesn't answer for a moment (an owner handing over, a timeout) leaves
             // the digest as it was: flipping it would redeploy apps and push syncs twice. Its
@@ -1668,7 +1668,8 @@ impl Secrets {
         }
         let generations = self.db.read(|c| d.live.iter().map(|(l, _, _)| generation(c, l)).collect::<Result<Vec<i64>>>())?;
         let members = self.members(project).ok();
-        Ok(d.live.iter().zip(generations).all(|((l, generation, fp), now)| now == *generation && self.live_fp(project, dek, l, now, members.as_ref()) == *fp))
+        let mut reads = crate::links::ReadMemo::default();
+        Ok(d.live.iter().zip(generations).all(|((l, generation, fp), now)| now == *generation && self.live_fp(project, dek, l, now, members.as_ref(), &mut reads) == *fp))
     }
 
     fn compute_digest(&self, project: &str, slug: &str, path: &str, dek: &Dek, caller: &Caller) -> Result<Digested> {
@@ -1743,6 +1744,7 @@ impl Secrets {
         let members = OnceCell::new();
         // Each row's line in the hash, by row id, worked out once (its stamp reads it again).
         let mut lines: HashMap<String, String> = HashMap::new();
+        let mut reads = crate::links::ReadMemo::default();
         // No stored value's fingerprint: a digest is readable without reveal, and a version moves
         // with every value. A live value's goes into the hash, which tells nothing of it.
         let mut line = |e: &Entry| -> Result<String> {
@@ -1766,7 +1768,7 @@ impl Secrets {
                     if generation > 0 {
                         rotated = format!("\0{generation}");
                     }
-                    let fp = self.live_fp(project, dek, l, generation, members.get_or_init(|| self.members(project).ok()).as_ref());
+                    let fp = self.live_fp(project, dek, l, generation, members.get_or_init(|| self.members(project).ok()).as_ref(), &mut reads);
                     now = format!("\0live:{fp}");
                     live.push((l.clone(), generation, fp));
                 }
@@ -2369,6 +2371,8 @@ pub(crate) struct Resolver<'a> {
     /// The rows read (`(id, project)`), referenced ones too: noted on them at `finish`
     /// ([`Secrets::note_read`]).
     read: Vec<(String, String)>,
+    /// What live links' products answered during this resolve.
+    reads: crate::links::ReadMemo,
 }
 
 /// How a read answers keys bound to hosts.
@@ -2390,7 +2394,7 @@ impl<'a> Resolver<'a> {
         // resolve, one key's reveal).
         let no_dynamic = caller.grants.untrusted();
         let branches = s.db.read(|c| envs::by_slug(c, project, slug))?.branches;
-        Ok(Resolver { s, project, dek, caller, resolve, consumer: consumer.into(), envs: HashMap::new(), views: HashMap::new(), done: HashMap::new(), stack: vec![], tainted: Default::default(), members: None, issued: BTreeMap::new(), capped: BTreeMap::new(), no_dynamic, deks: HashMap::new(), branches, withhold_bound: false, through_bound: HashMap::new(), by_key: false, keyed: HashMap::new(), opted_in: false, read: Vec::new() })
+        Ok(Resolver { s, project, dek, caller, resolve, consumer: consumer.into(), envs: HashMap::new(), views: HashMap::new(), done: HashMap::new(), stack: vec![], tainted: Default::default(), members: None, issued: BTreeMap::new(), capped: BTreeMap::new(), no_dynamic, deks: HashMap::new(), branches, withhold_bound: false, through_bound: HashMap::new(), by_key: false, keyed: HashMap::new(), opted_in: false, read: Vec::new(), reads: Default::default() })
     }
 
     /// `e`'s link, when it names a resource the read environment branched.
@@ -2511,7 +2515,7 @@ impl<'a> Resolver<'a> {
         match &e.row.link {
             Some(l) if l.mode == Mode::Live => {
                 let p = self.s.provider_for(&l.kind, &l.r#ref).map_err(|e| e.to_string())?;
-                p.read(&l.r#ref, &l.field, l).map_err(|err| format!("{} {}: {err}", l.kind, l.r#ref))
+                p.read_in(&l.r#ref, &l.field, l, &mut self.reads).map_err(|err| format!("{} {}: {err}", l.kind, l.r#ref))
             }
             Some(l) if l.mode == Mode::Dynamic && self.no_dynamic => Err(format!("{} {} is dynamic: short-lived credentials aren't issued to a sync or a read with dynamic=false", l.kind, l.r#ref)),
             Some(l) if l.mode == Mode::Dynamic => {
@@ -2575,6 +2579,10 @@ impl<'a> Resolver<'a> {
         let parts = refs::parse(raw.expose());
         if !parts.iter().any(|p| matches!(p, Part::Ref(..) | Part::Escaped)) {
             return (raw.clone(), None);
+        }
+        // One written before the limit: none of its folders is read.
+        if refs::folders(parts.iter().filter_map(|p| if let Part::Ref(r, _) = p { Some(r) } else { None })) > refs::FOLDERS_MAX {
+            return (raw.clone(), Some(format!("references more than {} folders", refs::FOLDERS_MAX)));
         }
         let mut out = zeroize::Zeroizing::new(String::new());
         let mut problem = None;

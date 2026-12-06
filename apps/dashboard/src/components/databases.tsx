@@ -48,7 +48,7 @@ export function Databases() {
   const [projectId, setProjectIdState] = useState<string | null>(linked ?? null);
   const setProjectId = (id: string | null) => {
     setProjectIdState(id);
-    void navigate({ href: id ? `/dashboard/databases?project=${encodeURIComponent(id)}` : "/dashboard/databases", replace: true, resetScroll: false });
+    void navigate({ href: id ? `/app/databases?project=${encodeURIComponent(id)}` : "/app/databases", replace: true, resetScroll: false });
   };
   const [branchId, setBranchId] = useState<string | null>(null);
   const [usage, setUsage] = useState<Usage | null>(null);
@@ -261,7 +261,7 @@ function CreateDatabase({
         placeholder="Database name"
         className={`${input} min-w-0 flex-1`}
       />
-      <select value={version} onChange={(e) => setVersion(Number(e.target.value))} className={input}>
+      <select value={version} onChange={(e) => setVersion(Number(e.target.value))} aria-label="Postgres version" className={input}>
         {health.pg_versions.map((v) => (
           <option key={v} value={v}>
             Postgres {v}
@@ -470,7 +470,7 @@ function Branches({
           className={`${input} min-w-0 flex-1 font-mono text-[12px]`}
         />
         <span className="text-[12px] text-subtle">from</span>
-        <select value={from} onChange={(e) => setFrom(e.target.value)} className={`${input} text-[12px]`}>
+        <select value={from} onChange={(e) => setFrom(e.target.value)} aria-label="Branch from" className={`${input} text-[12px]`}>
           {project.branches.map((b) => (
             <option key={b.id} value={b.name}>
               {b.name}

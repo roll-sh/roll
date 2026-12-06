@@ -326,10 +326,21 @@ export function Reveal({ load, className = "" }: { load: () => Promise<{ value: 
     const v = await fetchValue();
     if (v) setShown({ value: v.value, problems: v.problems ?? [] });
   };
+  // The value is fetched inside the copy, so the browser still counts it as the click's.
   const copy = async () => {
-    const v = shown ?? (await fetchValue());
-    if (!v) return;
-    await copySecret(v.value);
+    setError(null);
+    try {
+      await copySecret(
+        shown?.value ??
+          fetchValue().then((v) => {
+            if (!v) throw new Error("no value");
+            return v.value;
+          }),
+      );
+    } catch {
+      setError((e) => e ?? "Your browser didn't let roll copy.");
+      return;
+    }
     setCopied(true);
     setTimeout(() => setCopied(false), 1200);
   };
@@ -356,7 +367,7 @@ export function Reveal({ load, className = "" }: { load: () => Promise<{ value: 
       <button onClick={toggle} className={`${iconButton} shrink-0`} aria-hidden tabIndex={-1} title={shown ? "Hide" : "Reveal (audited)"}>
         {shown ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
       </button>
-      <button onClick={copy} className={`${iconButton} shrink-0`} aria-label="Copy the value" title={copied ? "Copied: cleared from the clipboard in 90 s" : "Copy (audited; cleared from the clipboard after 90 s)"}>
+      <button onClick={copy} className={`${iconButton} shrink-0`} aria-label="Copy the value" title={copied ? "Copied: cleared from the clipboard after 90 s, or when you come back to this page after that" : "Copy (audited; cleared from the clipboard after 90 s, or when you come back to this page after that)"}>
         {copied ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
       </button>
       {error && <span className="shrink-0 text-[11px] text-danger">{error}</span>}
@@ -408,7 +419,11 @@ export function TotpCode({ load }: { load: () => Promise<Totp> }) {
   };
   const copy = async () => {
     if (!shown) return;
-    await copySecret(shown.code);
+    try {
+      await copySecret(shown.code);
+    } catch {
+      return setError("Your browser didn't let roll copy.");
+    }
     setCopied(true);
     setTimeout(() => setCopied(false), 1200);
   };

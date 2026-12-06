@@ -10,9 +10,9 @@ API, once, in front of every route, so no surface can do more than another.
   `crates/roll-access` (the store, the catalogue, the evaluator, `/v1/access`, OAuth), wired in by
   `crates/rolld/src/access.rs`. The MCP server is `crates/roll-mcp` ([mcp.md](mcp.md)).
 - Client: `apps/dashboard/src/lib/access-api.ts`. Change it and the [HTTP API](#http-api) together.
-- Dashboard: `/dashboard/access` ("MCP & access"), the consent screen at `/oauth/authorize`, and
+- Dashboard: `/app/access` ("MCP & access"), the consent screen at `/oauth/authorize`, and
   `/oauth/device`, where a code a device shows is entered.
-  Each token has a page, `/dashboard/access/tokens/<id>`: what it may do in words (resources by
+  Each token has a page, `/app/access/tokens/<id>`: what it may do in words (resources by
   name), what approvals allow it for a while and until when, the approvals it asked for, its recent
   requests, and edit, rotate and revoke.
 - CLI: `roll token …` and `roll mcp …`.
@@ -455,7 +455,7 @@ roll token acting as that person, with no consent screen and no roll sign-in.
 
 A refused request's answer says what it needed (`needs: {product, action, resource}`) and where a
 person can allow it: `widen`, the token's own page with that one rule proposed
-(`/dashboard/access/tokens/{id}?add=postgres:delete&id=prj_a`). MCP's refusal text carries the
+(`/app/access/tokens/{id}?add=postgres:delete&id=prj_a`). MCP's refusal text carries the
 link, so the agent can hand it to the person. The page shows the rule and asks: "Allow", "Ask me
 each time" or "Not now". Nothing widens until they choose, the edit is theirs (the same route as
 any change to the token, audited as one), and a link never proposes a wildcard product. A workload's
@@ -1532,7 +1532,7 @@ type Approval = {
   together from the header's waiting list, each once; delete, deploy, reveal and admin are
   approved one by one.
 - The person decides on the dashboard (a notification in the header, and the list under
-  `/dashboard/access/approvals`), with `roll mcp approvals` / `roll mcp approve <id>`, or through the
+  `/app/access/approvals`), with `roll mcp approvals` / `roll mcp approve <id>`, or through the
   API. Only the operator (or an admin) decides, and a person decides their own tokens' requests
   unless the policy asks for someone else ("Two-person approvals"). A grant never approves its own request, not even with `admin` on
   `access`.
@@ -3368,6 +3368,7 @@ classify, so the check skips them):
 | `/v1/code/review-apps` | review apps' own tokens |
 | `/v1/accounts` | people's accounts (docs/accounts.md): sign-in, sessions and invites are a person's, never a token's |
 | `/v1/workspace/invites` | a person's own project invites (docs/members.md): listing, accepting and declining take their session, never a token |
+| `/v1/org-invites` | a person's own org invites (docs/orgs.md): listing, accepting and declining take their session, never a token |
 | `/v1/workspace/groups` | groups (docs/members-v1-1.md): making, changing and filling them is the operator's and roll's admins' (D12); a person's session lists the groups it's in and those with a role on a project it manages; never a token |
 | `/v1/code/mcp` | roll code's MCP server calls roll code without the gate; grants use `/v1/mcp` |
 | `/v1/access/elevations/{id}/confirm` | a person confirms an elevation their token asked for, in their own session; never a token |

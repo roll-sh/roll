@@ -7,6 +7,8 @@ import { TableSkeleton } from "@/components/repo/table-skeleton";
 import type { WorkItem } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
 import { ago } from "@/lib/time";
+import { canChange, useViewer } from "@/lib/viewer";
+import { lazy, Suspense } from "react";
 
 const FILTERS = [
   { key: "active", label: "Active", match: (w: WorkItem) => w.state === "open" || w.state === "claimed" || w.state === "review" },
@@ -26,15 +28,29 @@ const stateLabel: Record<WorkItem["state"], string> = {
 /** Work items (≈ issues): what agents pull, who holds what, and what it became. */
 export const Route = createFileRoute("/$owner/$repo/work")({
   loader: async ({ context: { repo } }) => {
-    const { loadWork } = await import("@/lib/repo-server");
-    return loadWork({ data: repo.full_name });
+    const data = await import("@/lib/repo-data");
+    return data.work(repo);
   },
-  head: ({ match }) => repoHead(match.context.repo, "Work"),
+  head: ({ match }) => repoHead(match, "Work"),
   component: Work,
   pendingComponent: () => <TableSkeleton rows={8} />,
 });
 
+const WorkManage = lazy(() => import("@/components/repo/manage").then((m) => ({ default: m.WorkManage })));
+
+/** Writers get the work board they act on (new work, claims, closing); everyone else reads the list. */
 function Work() {
+  const { repo } = Route.useRouteContext();
+  const viewer = useViewer();
+  if (!canChange(viewer, repo)) return <WorkList />;
+  return (
+    <Suspense fallback={<WorkList />}>
+      <WorkManage repo={repo} />
+    </Suspense>
+  );
+}
+
+function WorkList() {
   const repo = Route.useRouteContext().repo.full_name;
   const { state } = Route.useSearch();
   const { items, now } = Route.useLoaderData();
