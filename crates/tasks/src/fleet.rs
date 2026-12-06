@@ -598,6 +598,12 @@ fn fresh(req: Request, uri: Uri) -> Request {
     if let Some(f) = parts.extensions.get::<Forwarded>() {
         out.extensions_mut().insert(f.clone());
     }
+    // This node's gate found the operator: their token, or a signed-in admin's session (on a hop,
+    // the leader's gate finds it again from the cookie that travels). Dropped here, an admin's
+    // session got the tenants' 401 and the dashboard sent them to sign in again, and again.
+    if parts.extensions.get::<roll_auth::Operator>().is_some() {
+        out.extensions_mut().insert(roll_auth::Operator);
+    }
     // What this node's gate decided for a grant (on a hop the leader's gate decides it again):
     // a route that answers a credential asks it (`POST /v1/tasks/keys/rotate`).
     if let Some(g) = parts.extensions.get::<roll_auth::Grant>() {

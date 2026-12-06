@@ -209,7 +209,7 @@ export const atDomains = (domains: string[]) => domains.map((d) => `@${d}`).join
  * didn't ask for the mail, whose sign-in it is to confirm first. */
 export type LinkAnswer = (SignInAnswer & { return_to?: string }) | { status: "confirm"; email: string };
 
-/** Someone who can use roll, or was added and hasn't signed in yet: one row of the Testers list. */
+/** Someone who can use roll, or was added and hasn't signed in yet: one row of the People page's list. */
 export interface Tester {
   key: string;
   email: string;

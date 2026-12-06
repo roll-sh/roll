@@ -18,7 +18,7 @@ import type { RedisDb } from "./redis-api";
 import { redisDatabasesApi } from "./redis-databases";
 import type { SearchCluster } from "./search-api";
 import { clustersApi, formatCount } from "./search-clusters";
-import { api, call, formatBytes, maskUri, streams, type Product, type Project as PgProject, type StreamInfo } from "./roll-api";
+import { api, call, callQuiet, formatBytes, maskUri, streams, type Product, type Project as PgProject, type StreamInfo } from "./roll-api";
 import { qapi, type VHost } from "./queues-api";
 import type { Bucket } from "./storage-api";
 import { groupDigits } from "./digits";
@@ -439,7 +439,8 @@ export async function loadInventory(): Promise<Inventory> {
     on("nosql") ? nosqlDatabasesApi.list().then((l) => l.map(nosql), () => []) : [],
     on("search") ? clustersApi.list().then((l) => l.map(search), () => []) : [],
     on("queue") ? qapi.vhosts().then((l) => l.map(vhost), () => []) : [],
-    on("tasks") ? call<{ tenants: string[] }>("GET", "/_roll/tenants").then((t) => t.tenants.map(tenant), () => []) : [],
+    // Only the operator (or an admin's session) lists tenants: a refusal is "none for you", quietly.
+    on("tasks") ? callQuiet<{ tenants: string[] }>("/_roll/tenants").then((t) => t.tenants.map(tenant), () => []) : [],
     on("repo") ? codeShell.repos().then((l) => l.map(repo), () => []) : [],
     on("service") ? servicesApi.services().then((l) => l.map(service), () => []) : [],
     // Only a project's upstreams are its resources: the deployment's stay the operator's registry.
