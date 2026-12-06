@@ -58,7 +58,9 @@ pub fn open(plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<BoxNode> {
     let mut need = ctx.need.take();
     // (Under EXPLAIN ANALYZE a join or a window is told what its parent reads all the
     // same: the Sorts below count their tuples by it.)
-    if need.is_none() && matches!(**plan, Plan::Join { .. } | Plan::Project { .. } | Plan::Filter { .. } | Plan::Window { .. }) {
+    if need.is_none()
+        && matches!(**plan, Plan::Join { .. } | Plan::Project { .. } | Plan::Filter { .. } | Plan::Window { .. } | Plan::Barrier { .. })
+    {
         need = ctx.logical_need.take();
     }
     let mut node = crate::stack::guard(|| open_node(plan, need.as_deref(), ctx))?;
@@ -75,7 +77,10 @@ pub fn open(plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<BoxNode> {
 pub fn open_need(plan: &Arc<Plan>, need: Option<Vec<bool>>, ctx: &ExecCtx) -> Result<BoxNode> {
     if !ctx.instrumented() {
         ctx.need.set(need.map(Rc::from));
-    } else if matches!(**plan, Plan::Sort { .. } | Plan::Join { .. } | Plan::Project { .. } | Plan::Filter { .. } | Plan::Window { .. }) {
+    } else if matches!(
+        **plan,
+        Plan::Sort { .. } | Plan::Join { .. } | Plan::Project { .. } | Plan::Filter { .. } | Plan::Window { .. } | Plan::Barrier { .. }
+    ) {
         ctx.logical_need.set(need.map(Rc::from));
     }
     open(plan, ctx)
@@ -471,7 +476,8 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             narrow: None,
             target: None,
         }),
-        Plan::Barrier { input, .. } => return open(input, ctx),
+        // (Its row is its input's: what is read of it is read of that.)
+        Plan::Barrier { input, .. } => return open_need(input, need.map(<[bool]>::to_vec), ctx),
         Plan::Context {
             input,
             frame,
