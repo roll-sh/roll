@@ -376,12 +376,10 @@ impl Loaded {
     }
 
     /// [`Loaded::pinned`] but for `roll_stream` connectors' syncs, which keep the cluster loaded
-    /// while they write but aren't a use of it: they never move its idle clock. Nor do the job
-    /// scheduler's runs meanwhile, which their own writes wake (each page's cursor is one).
+    /// while they write but aren't a use of it: they never move its idle clock.
     fn in_use_by_work(&self) -> bool {
         let syncs = &self.cluster.xpack.connector_syncs;
-        let streams_only = syncs.busy() && syncs.only_streams();
-        !self.cluster.tasks.is_empty() || (self.cluster.jobs.busy() && !streams_only) || (syncs.busy() && !streams_only)
+        !self.cluster.tasks.is_empty() || self.cluster.jobs.busy() || (syncs.busy() && !syncs.only_streams())
             || self.cluster.xpack.alerting_runs.busy()
             || self.cluster.xpack.watcher_runs.busy()
             // A following cluster stays loaded (a sleeping follower would lag without bound),
