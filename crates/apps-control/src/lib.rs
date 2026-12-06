@@ -126,6 +126,8 @@ pub const MAX_SERVICES_PAGE: usize = 500;
 const SERVICES_SCAN: usize = 500;
 /// How long a deleted service is kept, stopped, for a restore (Railway's 48 hours).
 pub const DELETED_KEPT_MS: i64 = 48 * 3600 * 1000;
+/// How many environments' left link keys one prune pass tries again (`Apps::retry_left_link_keys_due`).
+const LEFT_KEYS_PER_PASS: usize = 50;
 use store::{EnvRow, ServiceRow, Store};
 pub use audit::Audit;
 
@@ -2156,7 +2158,7 @@ impl Apps {
             let log = self.logs.sink(format!("env:{id}/{}", env.name), crate::logs::Stream::System);
             // A count, never names: they were listed as roll apps, and the log's readers may not
             // read the environment in roll secrets.
-            match self.delete_link_keys(who, &svc.project, &env.name, id, &names, &format!("{}'s links, deleted with the service", svc.name)).await {
+            match self.delete_link_keys(integrations::Deleter::Asking(who), &svc.project, &env.name, id, &names, &format!("{}'s links, deleted with the service", svc.name)).await {
                 Ok(0) => {}
                 Ok(n) => {
                     self.clear_link_keys(id, &env.name, names.into_keys()).await;
@@ -2187,7 +2189,7 @@ impl Apps {
             if names.is_empty() {
                 continue;
             }
-            match self.delete_link_keys(who, &svc.project, &env.name, &svc.id, &names, &format!("{}'s links, left behind as it moved out of the project", svc.name)).await {
+            match self.delete_link_keys(integrations::Deleter::Asking(who), &svc.project, &env.name, &svc.id, &names, &format!("{}'s links, left behind as it moved out of the project", svc.name)).await {
                 Ok(_) => self.clear_link_keys(&svc.id, &env.name, names.into_keys()).await,
                 Err(kept) => left.push(format!("its {} link keys {} (roll secrets didn't delete them: {})", env.name, kept.names.join(", "), kept.until)),
             }
@@ -2196,46 +2198,75 @@ impl Apps {
     }
 
     /// After a transfer's write: the link keys it recorded as left in `from`'s folders (all of
-    /// them, [`crate::store::Store::accept_transfer`]) deleted from there as `who`, their issued
-    /// credentials ending at once: the move is in, so nothing of it reads them. Each environment's
-    /// record goes once its keys are gone; what roll secrets refuses stays recorded, as
+    /// them, [`crate::store::Store::accept_transfer`]) deleted from there, their issued
+    /// credentials ending at once (the move is in, so nothing of it reads them): as whoever offered
+    /// it, at their rights now (`offered_by`: the accepter is the other owner, whose token or
+    /// session may not reach that project), else as `who`, the accepter. What roll secrets refuses
+    /// both stays recorded, for the prune sweep to try again as the offerer, and comes back as
     /// `(links, "its <env> link keys <names> (why)")` for the old side.
     async fn leave_moved_link_keys(self: &Arc<Self>, id: &str, from: &str, who: integrations::Asker<'_>) -> Vec<(usize, String)> {
         let sid = id.to_string();
         let Ok(left) = self.db(move |s| s.left_link_keys(&sid)).await else { return Vec::new() };
+        self.delete_left_link_keys(left.into_iter().filter(|l| l.project == from).collect(), Some(who)).await
+    }
+
+    /// What earlier moves left in projects the service left, tried again as their makers, then as
+    /// `who` (whoever moves or deletes it now).
+    async fn retry_left_link_keys(self: &Arc<Self>, id: &str, who: integrations::Asker<'_>) {
+        let sid = id.to_string();
+        let Ok(left) = self.db(move |s| s.left_link_keys(&sid)).await else { return };
+        self.delete_left_link_keys(left, Some(who)).await;
+    }
+
+    /// The prune sweep's turn at left link keys whose maker is known and whose hour is up, the
+    /// service purged or not (their records outlive it), each claimed first so one node tries it.
+    pub(crate) async fn retry_left_link_keys_due(self: &Arc<Self>) {
+        let Ok(due) = self.db(|s| s.claim_left_link_keys(LEFT_KEYS_PER_PASS)).await else { return };
+        for (_, kept) in self.delete_left_link_keys(due, None).await {
+            tracing::info!(kept, "apps: a moved service's link keys stay in a project it left, tried again in an hour");
+        }
+    }
+
+    /// Each environment's left link keys deleted from the folder of the project the service left:
+    /// as the record's maker (who offered or made the move) at their rights now, else as `who`.
+    /// A record goes once its keys are gone; one that stays keeps why, and the prune sweep tries
+    /// it again an hour on. What stays, as `(links, "its <env> link keys <names> (why)")`.
+    async fn delete_left_link_keys(self: &Arc<Self>, left: Vec<crate::store::LeftKeys>, who: Option<integrations::Asker<'_>>) -> Vec<(usize, String)> {
         let mut kept = Vec::new();
-        for ((project, env), names) in left.into_iter().filter(|((p, _), _)| p == from) {
-            let message = "its links, left behind as it moved to another owner's project";
-            match self.delete_link_keys(who, &project, &env, id, &names, message).await {
-                Ok(_) => {
-                    let (sid, p, e) = (id.to_string(), project.clone(), env.clone());
-                    let _ = self.db(move |s| s.drop_left_link_keys(&sid, &p, &e)).await;
+        for l in left {
+            let message = "its links, left behind as it moved out of the project";
+            let mut refused: Vec<KeysKept> = Vec::new();
+            let tries = l.maker.as_deref().map(integrations::Deleter::Maker).into_iter().chain(who.map(integrations::Deleter::Asking));
+            let mut gone = false;
+            for by in tries {
+                match self.delete_link_keys(by, &l.project, &l.env, &l.service, &l.names, message).await {
+                    Ok(_) => {
+                        gone = true;
+                        break;
+                    }
+                    Err(k) => refused.push(k),
                 }
-                Err(k) => kept.push((names.len(), format!("its {env} link keys {} (roll secrets didn't delete them: {})", k.names.join(", "), k.until))),
             }
+            let (sid, p, e) = (l.service.clone(), l.project.clone(), l.env.clone());
+            if gone {
+                let _ = self.db(move |s| s.drop_left_link_keys(&sid, &p, &e)).await;
+                continue;
+            }
+            let Some(last) = refused.last() else { continue };
+            let why = refused.iter().map(|k| k.until.as_str()).collect::<Vec<_>>().join("; then ");
+            kept.push((l.names.len(), format!("its {} link keys {} (roll secrets didn't delete them: {why})", l.env, last.names.join(", "))));
+            let _ = self.db(move |s| s.keep_left_link_keys(&sid, &p, &e, &why)).await;
         }
         kept
     }
 
-    /// What earlier moves left in projects the service left, tried again as `who`: each
-    /// environment's record goes once its keys are gone from there.
-    async fn retry_left_link_keys(self: &Arc<Self>, id: &str, who: integrations::Asker<'_>) {
-        let sid = id.to_string();
-        let Ok(left) = self.db(move |s| s.left_link_keys(&sid)).await else { return };
-        for ((project, env), names) in left {
-            if self.delete_link_keys(who, &project, &env, id, &names, "a moved service's links, left behind as it moved out of the project").await.is_ok() {
-                let (sid, p, e) = (id.to_string(), project.clone(), env.clone());
-                let _ = self.db(move |s| s.drop_left_link_keys(&sid, &p, &e)).await;
-            }
-        }
-    }
-
     /// Delete the names roll apps recorded writing for each link (`wrote`) from `service`'s folder
-    /// of `env` in `project`, as `who`, their issued credentials ending at once (`retire_now`).
-    /// Only those still there as the folder's own `no-inherit` keys linked to that resource
+    /// of `env` in `project`, as `who` (the asker's grant, or a stored maker at their rights now),
+    /// their issued credentials ending at once (`retire_now`). Only those still there as the
+    /// folder's own `no-inherit` keys linked to that resource
     /// ([`integrations::ServiceKey::link_key_of`]), never a key someone put there. How many went
     /// (0: none is there any more), or the names that stay and until when.
-    async fn delete_link_keys(&self, who: integrations::Asker<'_>, project: &str, env: &str, service: &str, wrote: &crate::store::LinkNames, message: &str) -> std::result::Result<usize, KeysKept> {
+    async fn delete_link_keys(&self, who: integrations::Deleter<'_>, project: &str, env: &str, service: &str, wrote: &crate::store::LinkNames, message: &str) -> std::result::Result<usize, KeysKept> {
         if wrote.values().all(Vec::is_empty) {
             return Ok(0);
         }
@@ -2244,6 +2275,17 @@ impl Apps {
         if gone.is_empty() {
             return Ok(0);
         }
+        let who = match who {
+            integrations::Deleter::Asking(who) => who,
+            integrations::Deleter::Maker(m) => {
+                return match self.deps.secrets.delete_keys_as_maker(m, project, env, service, gone.clone()).await {
+                    Ok(Ok(_)) => Ok(gone.len()),
+                    Ok(Err(why)) => Err(KeysKept { names: gone, until: format!("whoever made or offered the move may delete them ({why})") }),
+                    Err(e) => Err(KeysKept { names: gone, until: format!("{e:#}") }),
+                };
+            }
+            integrations::Deleter::Nobody => return Err(KeysKept { names: gone, until: "someone who may write the folder deletes them".into() }),
+        };
         match self.deps.secrets.write_folder(who, project, env, service, Vec::new(), gone.clone(), true, message).await {
             Ok(integrations::FolderWrite::Applied { .. }) => Ok(gone.len()),
             Ok(integrations::FolderWrite::Requested { id }) => Err(KeysKept { names: gone, until: format!("roll secrets' change request {id} is applied") }),
