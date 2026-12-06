@@ -14162,8 +14162,9 @@ impl Builder<'_, '_> {
                 n.children.push(child.child("Subquery"));
                 c.node = n;
                 }
-                // (Above it, its columns are the subquery's.)
-                if setop && sub.is_some() {
+                // (Above it, its columns are the subquery's: a set operation's, and a
+                // subquery of windows' whose scan is made here.)
+                if sub.is_some() {
                     c.internal = names.clone();
                     c.exported = names;
                 }
