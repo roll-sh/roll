@@ -2062,6 +2062,35 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Bulk writes, round 42: the write buffer's keys in reverse order (2026-12-05, agent 351)
+
+HANDOFF "Bulk writes, round 42" has what changed and why. Plain dist builds:
+- **b27**: `037ad00386`, sha256 `3e094770...`.
+- **n48**: the dropped first try, keys compared by words, `39b6340e...`.
+- **n49**: the candidate, `1aec33d5...`.
+
+| | b27 | n48 | n49 | % (n49) |
+|---|---:|---:|---:|---:|
+| **UPDATE half** | **11.345** | **11.899** | **9.975** | **-12.1** |
+| DELETE a quarter | 3.622 | 3.622 | 3.622 | 0 |
+| count after | 0.271 | 0.271 | 0.271 | 0 |
+| the whole script (two runs an arm) | 63.879 | | 62.498 | -2.16 |
+| TPC-B-like, instructions a transaction (lane A, 8 clients) | 299,503 | | 294,756 | -1.6 |
+| OLTP insert, an operation | 81,890 | | 81,176 | -0.9 |
+| OLTP update_indexed | 102,898 | | 101,243 | -1.6 |
+| OLTP point_select | 46,094 | | 44,632 | level |
+| OLTP range_scan_100 (five runs an arm) | 289,330 | | 293,928 | level* |
+| TPC-H's 22 once (two runs an arm) | 11.504 | | 11.493 | level |
+
+\* range_scan_100's runs: b27 285,424-296,390, n49 289,485-300,225. A profile of each shows
+nothing of the write buffer, only timing paths (idle reads, clock reads).
+
+- The UPDATE's profile on b27: `BTreeMap::insert` 0.42 and `TxnState::buf_get` 0.40 G, plus the
+  memcmp calls under them, about 0.5 G of the libc 1.58.
+- On n49 neither is among the top functions.
+- The whole script's other steps are level, `INSERT … SELECT` −0.2%. Rows, sums, ctid hashes,
+  disk use and TPC-H's hashes are equal.
+
 ## Bulk writes, round 40: the rewrite's rows by `add_row` (2026-12-05, agent 351)
 
 HANDOFF "Bulk writes, round 40" has what changed and why. Lane C, plain dist builds:

@@ -10633,6 +10633,74 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Bulk writes, round 42: the transaction's write buffer keeps its keys in reverse order (agent 351)
+
+`cand/a351-20`: one code commit on origin's `9448fc735c` and this section, measured on `037ad00386`.
+BENCH "Bulk writes, round 42" has the tables.
+
+**Where it went.** The UPDATE's memcpy and memset (1.58 G of 11.3) was memcmp. An LBR call graph
+placed 61% of it in the transaction's write buffer, `TxnState::writes`, a
+`BTreeMap<Vec<u8>, Ent>`:
+- `BTreeMap::insert` under `TxnState::record` (the write itself): 30%
+- `TxnState::buf_get` under `written_by` (the look for an earlier write of its own): 31%
+
+A `BTreeMap` searches a node's keys from its first. A key past every one held, which is every
+row of a statement writing in key order, is compared with every key of every node on the way
+down: about forty memcmp calls a search, twice a row.
+
+**Built** (meaning and stored bytes unchanged):
+- **The buffer's keys in reverse order.** `txn::wkey::WKey`, borrowed `WK`: `[u8]`'s order
+  reversed, still memcmp. Such a key is then the smallest held, and each node's search ends at
+  its first key.
+- **Ranges** of the buffer take their bounds traded (`wk_range`, `wk_bounds`) and yield their
+  keys last first.
+- **Sites that read the keys in order iterate them reversed**: the spill, linking a fresh
+  buffer's runs, the commit's drain, `spilled_writes`' merge, `mem_in`, and the first own write
+  of a range.
+- **Unchanged**: lookups, inserts, removals, and the ranges that only ask whether one is there.
+- **Dropped first try**: comparing the keys by words (`sst::short_cmp`) instead of memcmp, in
+  the buffer's own order. The memcmp calls went (−0.85 G), but the inline compare at each of the
+  forty steps cost more: UPDATE 11.345 → 11.899 G (+4.9%). The number of comparisons was the
+  cost, not their kind.
+
+**Results** (plain dist, lane C; b27 = `037ad00386`, n49 = the candidate on it):
+- **The bulk script.**
+  - The UPDATE: 11.345 → 9.975 G (−12.1%), the same every run.
+  - Every other step level, `INSERT … SELECT` −0.2%. The whole script: 63.879 → 62.498
+    (−2.16%).
+  - Rows, sums, ctid hashes, disk use: equal.
+- **TPC-B-like** (`tpcb.sh`, lane A: 8 clients, 160,000 transactions, user instructions a
+  transaction): b27 298,876 and 300,129 → n49 298,396 and 291,116 (−1.6%).
+- **OLTP** (40,000 operations, two runs an arm): `insert` 81,890 → 81,176 (−0.9%),
+  `update_indexed` 102,898 → 101,243 (−1.6%), `point_select` level.
+  - `range_scan_100`, five runs an arm: b27 285-296 k, n49 289-300 k. A profile of both shows
+    nothing of the buffer, only timing paths (idle reads, clock reads).
+- **TPC-H SF 0.1:** the 22 once level (11.504 → 11.493), hashes equal.
+
+Verification:
+- `txn::wkey::tests::wkeys_order_as_bytes`: keys of every length to 40 bytes, alike but in one
+  byte or a prefix of one another, ordered as `[u8]` reversed.
+- `txn_spill::own_writes_read_in_key_order`: buffered, and spilled every few writes.
+  - Keys written out of order (descending) and in order.
+  - Reads of its own writes ascending and descending, and by ranges.
+  - A scroll cursor's `FETCH PRIOR` and `FETCH LAST`.
+  - A savepoint rolled back after spills, partway through a range.
+  - A unique violation of a later insert.
+  - Inserts, updates and deletes of the same keys, and the rows after commit.
+  - Each result asserted, not only the two compared.
+- Debug: `txn::`, `txn_spill`, `catalog_storage`, `big_tables bulk_delete`, `crash_bulk kill_`,
+  `crash_random power_cut_at_every_point`.
+- `tools/crash-binary.py --power drop --kinds rewrite,tpcb,ack --rounds 4` on a dist build of the
+  exact head (`2a9934bd10`), seeds 1-5: all ok; in seeds 1 and 5 a rewrite went in before a cut.
+- `tools/quick-check.sh` (`QC_CHECKED=1`, `QC_TESTS="big_tables crash_bulk storage_linked_gc
+  disk_full"`) on the candidate on `9448fc735c`: 466 tests in 21 binaries, the checked build too,
+  crash seeds 1-3 and both power-cut tests, regress 51,148 / 51,150, isolation 1,647 / 1,648 (its
+  compact-lock pass 87 / 87), pg_dump_tap 14,609: all ok.
+
+**Lines replaced** (for the push guard): in `txn/mod.rs`, two lines added by `da64207e64`
+(2026-12-04) and three by `656a9b9352` (2026-11-30, round 34) are replaced; every other replaced
+line is older.
+
 ## Bulk writes, round 40: a table's rewrite writes its rows without their keys put together again (agent 351)
 
 `cand/a351-18`: one code commit on origin's `11cb893b8b` and this section, measured on `ce49382480`.
