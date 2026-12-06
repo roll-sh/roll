@@ -985,12 +985,14 @@ impl Secrets {
         }
     }
 
-    /// One pass of all background work: [`Secrets::sweep_local`], then [`Secrets::sweep_outbound`].
+    /// One pass of all background work: [`Secrets::sweep_local`], [`Secrets::sweep_outbound`],
+    /// then [`Secrets::sweep_sinks`].
     pub fn sweep(&self) -> Result<Swept> {
         let mut out = self.sweep_local()?;
         let o = self.sweep_outbound()?;
         out.synced += o.synced;
         out.failed += o.failed;
+        out.failed += self.sweep_sinks()?.failed;
         let r = self.sweep_rotations()?;
         out.rotated += r.rotated;
         out.failed += r.failed;
@@ -1142,16 +1144,16 @@ impl Secrets {
         Ok(out)
     }
 
-    /// Background work that waits on the network outside roll: approval notices, syncs and audit
-    /// sinks. A separate task in rolld, so a slow platform never holds up leases or rotation.
+    /// Background work that waits on the network outside roll: approval notices, syncs and
+    /// scheduled backups. A separate task in rolld, so a slow platform never holds up leases or
+    /// rotation. Audit sinks have tasks of their own ([`Secrets::sweep_sinks`]), so a slow SIEM
+    /// holds up none of this.
     pub fn sweep_outbound(&self) -> Result<Swept> {
         let mut out = Swept::default();
         let (_, failed) = self.sweep_notices()?;
         out.failed += failed;
         let (synced, failed) = self.sweep_syncs()?;
         out.synced += synced;
-        out.failed += failed;
-        let (_, failed) = self.sweep_sinks()?;
         out.failed += failed;
         let (_, failed) = self.sweep_backups()?;
         out.failed += failed;

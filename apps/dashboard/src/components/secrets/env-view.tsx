@@ -13,22 +13,29 @@ import { Segmented } from "../agents/ui/toggle-group";
 import { FolderCrumbs } from "./folders";
 import { FolderPolicyChip } from "./folder-policy";
 import { useSlashFocus } from "./grid";
-import { HistoryDrawer, type Drawer } from "./history";
-import { ImportDialog } from "./import-dialog";
-import { ReachDialog } from "./reach-dialog";
-import { HostsDialog } from "./hosts-dialog";
-import { EsoDialog } from "./eso-dialog";
+import type { Drawer } from "./history";
 import { ImportsPanel } from "./imports";
 import { RefInput, useRefSource, useRefWarnings, type RefSource } from "./ref-input";
-import { RequestDialog, type RequestTarget } from "./request-dialog";
-import { ShareDialog, type ShareSource } from "./share-dialog";
+import type { RequestTarget } from "./request-dialog";
+import type { ShareSource } from "./share-dialog";
 import { Activity } from "./activity";
 import { BulkBar } from "./bulk";
-import { LinkDialog } from "./link-dialog";
-import { DecoyDialog } from "./decoy-dialog";
+import { whenOpened } from "../lazy-dialogs";
 import { ApprovalOffer, RequestsPanel, type Pending } from "./requests";
 import { secretsHref, useSecrets } from "./secrets-page";
 import { ago, button, Chip, CommentMark, dangerButton, ErrorNote, errorText, ExpiryMark, field, ghost, iconButton, label, LinkChip, PersonalMark, primary, RefMark, Reveal, saveText, TotpCode, sized, SourceMark, Teach, textareaField, until, useLoad, Warnings } from "./ui";
+
+// The view's dialogs and the history drawer open on a click: each loads once the page is idle or
+// when it's first opened (components/lazy-dialogs.tsx), not with the page.
+const HistoryDrawer = whenOpened(() => import("./history").then((m) => m.HistoryDrawer), (p) => p.drawer !== null);
+const HostsDialog = whenOpened(() => import("./hosts-dialog").then((m) => m.HostsDialog), (p) => p.open);
+const ReachDialog = whenOpened(() => import("./reach-dialog").then((m) => m.ReachDialog), (p) => p.open);
+const EsoDialog = whenOpened(() => import("./eso-dialog").then((m) => m.EsoDialog), (p) => p.open);
+const ImportDialog = whenOpened(() => import("./import-dialog").then((m) => m.ImportDialog), (p) => p.open);
+const ShareDialog = whenOpened(() => import("./share-dialog").then((m) => m.ShareDialog), (p) => p.source !== null);
+const RequestDialog = whenOpened(() => import("./request-dialog").then((m) => m.RequestDialog), (p) => p.target !== null);
+const LinkDialog = whenOpened(() => import("./link-dialog").then((m) => m.LinkDialog), (p) => p.open);
+const DecoyDialog = whenOpened(() => import("./decoy-dialog").then((m) => m.DecoyDialog), (p) => p.open);
 
 /**
  * One environment: its folder's secrets (inline edit, reveal, add, delete, overrides), requests and history.

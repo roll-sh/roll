@@ -539,20 +539,17 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Secrets' dialogs off its first load**: the page loads 1,186 KiB (411 gzipped), the second
-   heaviest. Its ten dialogs (link 455 lines, reach 371, history 378, import, share, ESO, decoy,
-   hosts, request) load with it though each opens on a click. Base UI's core stays (the page shows
-   menus, selects, switches and toggle groups at once); the dialogs can load on first open, as the
-   shell's do (`components/lazy-dialogs.tsx`). Secrets' files: tell their thread first.
-2. **Search's cluster page and apps' service page**: 1,077 KiB (363 gzipped) and 1,020 (350), the
-   next heaviest after secrets. Break each down by source beyond Home's closure, as secrets was.
-3. **The next sweep and axe pass** once more threads land (`review-1203/sweep.mjs` and `a11y.mjs`,
+1. **The first loads after this round, measured again**: the four heaviest went down (secrets
+   1,186 to 1,089 KiB, search's cluster 1,077 to 921, apps' service 1,020 to 889, the canvas 1,004
+   to 846). Measure every page again with the same table and take the next heaviest's parts that
+   only open after a click: access (874), previews (857), account (807).
+2. **The next sweep and axe pass** once more threads land (`review-1203/sweep.mjs` and `a11y.mjs`,
    both over a search cluster's tabs; `axe-console.mjs` for the console's suggestions open;
    `axe-open.mjs` for ⌘K open, both schemes, desktop and phone), then by hand what they changed.
-4. **Previews' sessions kept without a note (#1963), driven**: read and clean in the sweep, not
+3. **Previews' sessions kept without a note (#1963), driven**: read and clean in the sweep, not
    driven, because the local rolld predates the route. Build a rolld from main once free disk is
    back over 70 GB (`build-rolld-paced.sh`) and play a kept session, note a moment from it.
-5. Left as they are, with the reasons: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+4. Left as they are, with the reasons: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
@@ -765,6 +762,15 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   (296). `conventions.test.ts` checks the canvas's first load for Base UI too (one import walk now
   serves both checks), proved on the old menu import. Driven on a production build: a card's More
   opens its menu (Remove from project), its chunk loaded on demand.
+- Search's cluster page (1,077 KiB, 363 gzipped, the third heaviest): its Indices and Settings
+  tabs' panels (data streams, templates, new index, migrate, import, the index browser, browser
+  search, API keys, remotes, the audit log) loaded with the page, though eleven other tabs already
+  loaded with their own code. They load with that code now (`onDemand`, warmed once the cluster is
+  read); the ones a click opens (new index, migrate, import, an index's browser) have their own
+  skeleton, so the tab never falls back to its loading state. `parseAllowList` brought apps' whole
+  client (20 KiB) for one function; it's `lib/allow-list.ts` now. The page: 1,077 KiB (363) became
+  921 (319). Driven on a production build: Indices, New index, an index's browser and Settings'
+  panels all show; no errors.
 - An app's service page (1,020 KiB, 350 gzipped, the fourth heaviest) loaded New service, its
   import panel, the Inspector and code's, storage's and search's clients: the deployments tab took
   `PlanDetails` (a build plan's rows) from `new-service.tsx`. The plan is
@@ -777,6 +783,14 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   account 807 / 276; Storage 786 / 273; tasks 769 / 260; code 731 / 257; Home 730 / 255; search
   723 / 252; NoSQL 706 / 247; queues 707 / 246; databases 699 / 241; streams 698 / 241; Redis
   695 / 242; logs 534 / 181; a public repo 499 / 170. Next is ranked from it.
+- Secrets' view loaded its nine dialogs and the history drawer with it (link, reach, history,
+  import, share, ESO, decoy, hosts, request), each mounted closed and opened by a click. They load
+  on first open or once the page is idle now (`whenOpened` in `components/lazy-dialogs.tsx`: only
+  `env-view.tsx`'s imports changed, the dialogs themselves didn't; the secrets thread agreed). The
+  page: 144 chunks, 1,186 KiB (411 gzipped) became 135, 1,089 (381); Base UI's core stays for the
+  menus, selects and switches it shows at once. Driven on a production build before the warm-up:
+  Paste .env, Link a resource, Request a value open and close on Escape, History opens. Escape
+  doesn't close the History drawer, on main as before (its Close does); sent to the secrets thread.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who

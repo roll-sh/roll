@@ -771,18 +771,7 @@ export function formatHeaders(rules: HeaderRule[]): string {
   return rules.flatMap((r) => Object.entries(r.set).map(([k, v]) => `${r.replace ? "!" : ""}${r.path ? `${r.path} ` : ""}${k}: ${v}`)).join("\n");
 }
 
-/** An allow list as typed, one network per line with an optional description after it. */
-export function parseAllowList(text: string): IpRule[] {
-  return text
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .map((l) => {
-      const [cidr, ...rest] = l.split(/\s+/);
-      const description = rest.join(" ").replace(/^#\s*/, "");
-      return description ? { cidr, description } : { cidr };
-    });
-}
+export { parseAllowList } from "./allow-list";
 
 /** How an environment differs from another (`GET …/diff?from=`): never a value. */
 export interface EnvironmentDiff {
