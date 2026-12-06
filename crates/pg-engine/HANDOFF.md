@@ -31164,6 +31164,12 @@ format 4's alone), format 5 not.
 check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALYZE +8.2%, the rest as
 `cand/a356-9` below. The default stays off.
 
+**`cand/a356-14`** (plain dist, **r40** on `1303d649ef`; VACUUM and ANALYZE over column blocks): with
+the table in column blocks, format 4 against format 5 is VACUUM **-8.2%** (was +4.1%) and ANALYZE
++0.8% (was +6.3%); format 4 unchanged. **Still worse with format 5:** ANALYZE +0.8% on a table in
+column blocks, the rows the tables above list, and the load, OLTP and TPC-B-like to be measured again
+on the shipped build. The default stays off.
+
 **`cand/a356-13`** (plain dist, **r35** on `07ca513eca`; the encoder, -2.3% / -4.4% a block): the
 TPC-H SF1 load with format 5 -0.55%, format 5's DELETE -0.35% with the rewrite writing columns;
 nothing else in the table moves. The default stays off.
@@ -31290,6 +31296,80 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Storage format 5: VACUUM decodes indexed columns straight from column blocks; ANALYZE's sampled rows made once (`cand/a356-14`, agent 356)
+
+Measured on origin's `1303d649ef`; handed in rebased onto `88862ea1a1`, whose commits since touch
+none of its files (the patch applied as it was). Builds, plain dist: **h19** that head, **r40** this candidate on
+it (`c6f5b43084`). BENCH "Storage format 5, cand/a356-14" has every cell. This is the coordinator's
+item 4, the read side of whole-row consumers of a table in column blocks. That is a table a
+compaction re-encoded, or, while origin's bulk DELETE rewrite still writes columns, the bulk
+script's table after its DELETE.
+
+**Where it was** (all threads on the server's CPUs, `instructions:upp`, format 4 against format 5
+on r35, statement thread):
+- **VACUUM, +3.7%.** `Ddl::measure_rows_with` made the rows of the indexed columns from the column
+  blocks (`LazyRows::make_cols` and `rows_into`, about +850 samples) and decoded those bytes again
+  (`decode_table_row_need`).
+- **ANALYZE, +7.1% over ten ANALYZEs.** The scan itself is cheaper with columns
+  (`Cursor::run_into_cols` +2,797 against format 4's `run_rows_to` -3,640). But `stored_row` made each
+  sampled row from an empty `Vec`, grown a value at a time, with another `Vec` for its end. That was
+  about +900 samples of allocation churn (realloc, `mi_free`, `RawVec` growth).
+
+**What changed** (format 5's paths; format 4's code as it was):
+- **VACUUM.** A row its block sized below the TOAST threshold stays unmade.
+  - Its indexed columns are decoded from the block: `exec::scan::decode_table_row_need_block` over
+    `ColDir::decode_need`. That has `row::decode_row_need`'s contract: the columns marked are
+    decoded by `ColDir::decoded`, the others are NULL, and none is read after the last one marked.
+  - Its xmin is read from the block (`ColDir::xmin_of`), and only its key from the batch.
+  - `NEED_BLOCK_ROWS` counts these rows. Debug builds make every row whole, because the sizing's
+    check decodes it.
+  - The loop is compiled once for each value of `fast` (a local macro). In format 4's instance every
+    format 5 branch folds away, so its code is what it was. A single loop for both had made format
+    4's VACUUM +1.0%, and the same without the jump padding (`NOJCC=1` pair, +1.02%), so it was real
+    work, about 17 instructions a row.
+- **ANALYZE.** `Block::row_vec` (out of line) makes a sampled row in a buffer the thread keeps,
+  then copies it out once, at its length.
+- **A column block's row taken alone** (a lookup's, the keyed scan's, an index fetch's) goes
+  through `Block::row_into`, without the `Vec` its end was pushed onto.
+- **Inlining kept as it was.** `ColDir::row_one` stays inlined in `rows_into`
+  (`#[inline(always)]`), and `col_lens` keeps its one caller. A first form had a length pass for
+  `row_vec` that took `col_lens`' closures out of `rows_into`, and q17 with format 5 was +0.77%.
+
+**Measured.**
+- Gate (r40 against h19, two alternating pairs):
+  - Format 5: VACUUM -11.93 / -11.95%, ANALYZE -5.16 / -5.21%, the 22 +0.01 / -0.07%, the other
+    bulk steps within their spread.
+  - Switch off: within the spread. VACUUM -0.18 / 0.00%, ANALYZE 0.00 / 0.00%. q10 +5.04% in one
+    pair was h19's run that pair: 4.063 G against its 4.265 in the other.
+- Format 4 against format 5 on r40: VACUUM -8.2% with format 5 (was +4.1%), ANALYZE +0.8% (was
+  +6.3%).
+- q17 with format 5 (three alternating exact counts, an earlier form of the same code): -0.27%.
+
+**Tests.**
+- `colblock::tests::sections_give_their_rows_back` checks `decode_need` against
+  `row::decode_row_need` on every layout (NULLs, numerics of two scales, text, dates, booleans,
+  intervals, TID headers), for masks of all columns, some, none and more than the row's, and
+  `xmin_of`.
+- `parallel_scan::probe_keys_read_from_an_index` asserts, with `ROLL_COLBLOCKS=1`, that VACUUM
+  decoded rows from the columns (`NEED_BLOCK_ROWS`). A first form panicked there: an unmade row's
+  bytes were read from the batch.
+
+**Checks** on `c6f5b43084` (this code):
+- Quick-check (`QC_CHECKED=1`) with the switch off: 523 tests in 29 binaries, verify-checked,
+  regress, isolation, pg_dump, crash seeds 1-3 x 2.
+- Quick-check with the switch on (the diagnostic commit: 2,671 of 7,966 blocks written as column
+  blocks in regress): the same.
+- With the switch on, `disk_full`, the full-disk power cut with column blocks and the L0 merge's:
+  pass.
+- `tools/crash-binary.py` on r40 with `ROLL_COLBLOCKS=1`: seeds 1-5, `--power drop` seeds 1-5 and
+  `--kinds rewrite` seeds 1-5: pass.
+- The storage unit tests and `parallel_scan`, switch off and on, and clippy (nothing new in the
+  files changed): pass.
+
+**Also**: `ROLL_MEMTABLE_BYTES` isn't read anywhere anymore. The quick-check harness this work used
+set it, and doesn't now; HANDOFF's older entries that name it record how those runs were made. The
+repo's `tools/quick-check.sh` never set it.
 
 ## Storage format 5: the column encoder reads a string's one-byte length and a numeric's bytes without a copy call (`cand/a356-13`, agent 356)
 

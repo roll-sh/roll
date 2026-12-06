@@ -7100,6 +7100,123 @@ Exact counts with format 5 (three runs each, alternating, G): q11 r31 1.6362, 1.
 1,290, its header closure 0 / 262, `put_ints` 0 / 296, `encode_lens` 0 / 285, `add_from` 2,601 /
 2,872, LZ4 `compress_internal` 4,460 / 3,456.
 
+## Storage format 5, cand/a356-14: VACUUM and ANALYZE over column blocks (2026-12-06, agent 356)
+
+HANDOFF "Storage format 5: VACUUM decodes indexed columns straight from column blocks ...". Plain dist
+on `1303d649ef`: **h19** that head, **r40** the candidate (`c6f5b43084`). Lanes and windows as
+cand/a356-4's. The bulk script's VACUUM and ANALYZE run on its table in column blocks: origin's bulk
+DELETE rewrite still writes columns.
+
+**Switch off, r40 against h19** (two alternating pairs):
+
+```
+bulk (G instructions; pair 1, pair 2)   foreign max per round: {'1': 4.0, '2': 4.02}
+  copy_in                6.2902/6.2903 +0.00%   6.2900/6.2900 -0.00%
+  create_index           2.9187/2.9236 +0.17%   2.9477/2.9198 -0.95%
+  create_unique_index    1.6201/1.6223 +0.14%   1.6223/1.6223 -0.00%
+  copy_out               2.0516/2.0516 +0.00%   2.0516/2.0516 +0.00%
+  insert_select          4.2762/4.2761 -0.00%   4.2762/4.2762 -0.00%
+  update_half            10.0346/10.0342 -0.00%   10.0458/10.0462 +0.00%
+  delete_quarter         3.6192/3.6192 -0.00%   3.6193/3.6191 -0.01%
+  vacuum                 1.3076/1.3053 -0.18%   1.3053/1.3053 +0.00%
+  analyze                0.4044/0.4044 +0.00%   0.4044/0.4044 -0.00%
+  count_after            0.2796/0.2795 -0.02%   0.2796/0.2796 -0.00%
+  seq_count              0.1337/0.1337 +0.01%   0.1337/0.1337 +0.00%
+  seq_sum                0.2568/0.2567 -0.03%   0.2567/0.2567 +0.00%
+  count_star             0.1337/0.1336 -0.05%   0.1335/0.1336 +0.06%
+  sum_a                  0.2566/0.2566 +0.02%   0.2566/0.2566 +0.00%
+  truncate               0.0038/0.0039 +1.52%   0.0039/0.0039 +0.08%
+  drop_table             0.0024/0.0052 +115.08%   0.0024/0.0052 +116.01%
+tpch (G instructions per query)
+  q01 6.0595/6.0595 -0.00%   6.0595/6.0597 +0.00%
+  q02 1.5265/1.5276 +0.07%   1.5261/1.5276 +0.10%
+  q03 3.2380/3.2360 -0.06%   3.2380/3.2360 -0.06%
+  q04 0.9209/0.9209 +0.01%   0.9210/0.9209 -0.01%
+  q05 1.7836/1.7825 -0.06%   1.7830/1.7833 +0.02%
+  q06 2.6939/2.6939 +0.00%   2.6939/2.6940 +0.01%
+  q07 2.2227/2.2227 -0.00%   2.2227/2.2230 +0.01%
+  q08 1.0269/1.0274 +0.05%   1.0267/1.0267 +0.01%
+  q09 6.9003/6.9050 +0.07%   6.9009/6.9058 +0.07%
+  q10 4.2650/4.2681 +0.07%   4.0627/4.2673 +5.04%
+  q11 0.4827/0.4838 +0.24%   0.4822/0.4867 +0.92%
+  q12 5.7101/5.7058 -0.07%   5.7062/5.7055 -0.01%
+  q13 3.5159/3.5517 +1.02%   3.5396/3.5551 +0.44%
+  q14 0.9654/0.9661 +0.07%   0.9658/0.9658 +0.00%
+  q15 1.0488/1.0489 +0.01%   1.0490/1.0490 -0.00%
+  q16 1.9598/1.9600 +0.01%   1.9598/1.9597 -0.00%
+  q17 1.3202/1.3205 +0.02%   1.3203/1.3204 +0.00%
+  q18 13.8782/13.8795 +0.01%   13.8761/13.8789 +0.02%
+  q19 0.3620/0.3621 +0.02%   0.3621/0.3621 +0.01%
+  q20 0.5402/0.5403 +0.02%   0.5402/0.5403 +0.01%
+  q21 4.6910/4.6909 -0.00%   4.6859/4.6907 +0.10%
+  q22 0.4453/0.4450 -0.08%   0.4450/0.4450 +0.00%
+rg 490339/490643 +0.06% (foreign 1.83/2.53) 490869/490874 +0.00% (foreign 3.16/3.13)
+rk 3801020/3668195 -3.49% (foreign 0.84/0.82) 3811775/3805494 -0.16% (foreign 2.87/3.13)
+pt 41994/42030 +0.09% (foreign 1.42/2.16) 42199/42249 +0.12% (foreign 1.97/2.66)
+```
+
+**Format 5, r40 against h19** (two alternating pairs):
+
+```
+tpch format 5 h19 r40
+  q01 3.9831/3.9833 +0.01%   3.9831/3.9832 +0.00%
+  q02 1.4262/1.4330 +0.47%   1.4257/1.4250 -0.05%
+  q03 3.0513/3.0492 -0.07%   3.0521/3.0499 -0.07%
+  q04 0.8873/0.8871 -0.02%   0.8879/0.8871 -0.08%
+  q05 1.8047/1.8036 -0.06%   1.8048/1.8036 -0.07%
+  q06 2.4213/2.4210 -0.01%   2.4210/2.4210 +0.00%
+  q07 2.0406/2.0397 -0.04%   2.0402/2.0398 -0.02%
+  q08 0.9995/0.9990 -0.04%   0.9993/0.9991 -0.02%
+  q09 6.6427/6.6404 -0.04%   6.6433/6.6417 -0.02%
+  q10 3.2967/3.2893 -0.22%   3.2915/3.2943 +0.08%
+  q11 0.4466/0.4401 -1.46%   0.4406/0.4408 +0.05%
+  q12 3.6104/3.6175 +0.20%   3.6241/3.6177 -0.18%
+  q13 3.5147/3.5190 +0.12%   3.5370/3.5156 -0.61%
+  q14 1.1549/1.1524 -0.21%   1.1535/1.1525 -0.08%
+  q15 0.9831/0.9849 +0.18%   0.9827/0.9827 -0.01%
+  q16 1.9682/1.9690 +0.04%   1.9681/1.9687 +0.03%
+  q17 0.5853/0.5836 -0.29%   0.5852/0.5839 -0.23%
+  q18 13.7534/13.7588 +0.04%   13.7574/13.7525 -0.04%
+  q19 0.3339/0.3337 -0.05%   0.3337/0.3337 -0.00%
+  q20 0.5213/0.5210 -0.06%   0.5208/0.5209 +0.01%
+  q21 4.2422/4.2484 +0.14%   4.2510/4.2494 -0.04%
+  q22 0.4286/0.4279 -0.17%   0.4286/0.4283 -0.07%
+  the 22 58.096/58.102 +0.01%   58.132/58.091 -0.07%
+bulk format 5
+  copy_in              6.2900/6.2900 -0.00%   6.2902/6.2900 -0.00%
+  create_index         2.8931/2.9463 +1.84%   2.9116/2.9303 +0.64%
+  create_unique_index  1.6216/1.6223 +0.05%   1.6223/1.6223 -0.00%
+  copy_out             2.0516/2.0516 -0.00%   2.0516/2.0516 -0.00%
+  insert_select        4.2862/4.2860 -0.00%   4.2863/4.2862 -0.00%
+  update_half          10.0323/10.0356 +0.03%   10.0369/10.0698 +0.33%
+  delete_quarter       4.3438/4.3440 +0.01%   4.3437/4.3440 +0.01%
+  vacuum               1.3602/1.1979 -11.93%   1.3603/1.1977 -11.95%
+  analyze              0.4297/0.4076 -5.16%   0.4298/0.4074 -5.21%
+  count_after          0.2155/0.2156 +0.05%   0.2155/0.2155 -0.01%
+  seq_count            0.1281/0.1281 -0.00%   0.1281/0.1281 -0.03%
+  seq_sum              0.2086/0.2086 +0.00%   0.2086/0.2086 +0.01%
+  count_star           0.1279/0.1279 -0.00%   0.1280/0.1280 +0.01%
+  sum_a                0.2084/0.2084 +0.01%   0.2084/0.2084 +0.01%
+  truncate             0.0034/0.0039 +16.15%   0.0039/0.0038 -2.87%
+  drop_table           0.0060/0.0024 -59.52%   0.0060/0.0060 +0.25%
+```
+
+**On the way** (the same base, `9448fc735c`; bulk script with format 5, G):
+- First form (r37): VACUUM -13.4%, ANALYZE -3.9%, but q17 with format 5 +0.77% and format 4's
+  VACUUM +1.10%. `ColDir::col_lens`' closures had left `rows_into` (+337 samples out of line against
+  -365 in it) and `row_one` had gone out of line (+70).
+- r38, with those back in line: q17 -0.24% (exact counts, three alternating), ANALYZE -5.4%, but
+  format 4's VACUUM still +1.03% (1.3068 -> 1.3203 G, every run). With the no-padding pair
+  (`NOJCC=1`, h18n / r38n) it was the same, +1.02% (1.2769 -> 1.2900 G): real work, not placement.
+- r39, with the measure loop compiled once for each value of `fast`: format 4's VACUUM -0.06%
+  (1.3067 -> 1.3060 G), and a sampled row's `Block::row_vec` out of line for format 4's ANALYZE
+  (+0.19% before it, +0.16% without the jump padding too).
+
+**ANALYZE ten times in one step** (`an10`; all threads on the server's CPUs, `instructions:upp`, r35,
+samples of the statement's thread): format 4 19,690, format 5 21,080. `Cursor::run_into_cols` +2,797
+against format 4's `run_rows_to` -3,640; `ColDir::value` +392, `rows_into` +175; the allocations about
++900 (`_mi_heap_realloc_zero` +245, `mi_free` +148, `RawVec` growth +232, `mi_heap_umalloc` +95).
+
 ## Storage format 5, cand/a356-13: the encoder's strings and numerics without a copy call (2026-12-05, agent 356)
 
 HANDOFF "Storage format 5: the column encoder reads a string's one-byte length ...". Plain dist on
