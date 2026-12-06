@@ -272,7 +272,7 @@ describe("agents api", () => {
 
 describe("machineState", () => {
   const m = (online: boolean, sandbox: Machine["sandbox"]): Machine => ({ id: "mch_1", name: "box", online, info: null, sandbox, appearance: {}, created_at: 0, last_seen: null });
-  const sb = (status: SandboxStatus, stopped_reason?: "idle" | "owner") => ({ backend: "agent37", size: "standard", status, ...(stopped_reason ? { stopped_reason } : {}) });
+  const sb = (status: SandboxStatus, stopped_reason?: "idle" | "owner") => ({ backend: "agent37", size: "standard", tier: "shared" as const, status, ...(stopped_reason ? { stopped_reason } : {}) });
 
   it("never calls a sandbox that wakes on its own offline", () => {
     expect(machineState(m(true, sb("running")))).toBe("online");

@@ -425,7 +425,7 @@ impl StepKind for AgentSession {
             }
         }
         if !st.linked {
-            let url = format!("{}/dashboard/agents?owner={}&focus={}", code.config.web_url.trim_end_matches('/'), owner.name, thread);
+            let url = format!("{}/app/agents?owner={}&focus={}", code.config.web_url.trim_end_matches('/'), owner.name, thread);
             let link = code
                 .linear_graphql(&owner.id, "mutation RollSessionUrl($id: String!, $input: AgentSessionUpdateInput!) { agentSessionUpdate(id: $id, input: $input) { success } }", json!({ "id": session, "input": { "addedExternalUrls": [{ "label": "roll thread", "url": url }] } }))
                 .await;

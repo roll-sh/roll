@@ -303,7 +303,7 @@ export class AgentsClient {
 
 export { CommandError };
 
-/** The demo's owner name (`/dashboard/agents?demo`). */
+/** The demo's owner name (`/app/agents?demo`). */
 export const DEMO_OWNER = "demo";
 
 /** Ask the canvas on this page to show a node (`t:thr_…`, `r:req_…`). */

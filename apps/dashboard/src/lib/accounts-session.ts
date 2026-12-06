@@ -8,7 +8,8 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 import type { SessionState, SignInAnswer } from "./accounts-api";
-import { forgetOperatorToken, notifyTokenChanged, operatorHeaders, setCsrf, setSignedInCheck, withSession } from "./code-token";
+import { forgetOperatorToken, getToken, notifyTokenChanged, operatorHeaders, setCsrf, setSignedInCheck, withSession } from "./code-token";
+import { writeHint } from "./signed-in-hint";
 import { withReauth } from "./reauth";
 import { ROLL_API } from "./roll-api";
 
@@ -29,7 +30,7 @@ export function accountsCall<T>(method: string, path: string, body?: unknown): P
 }
 
 // With the operator's token kept (no person signed in), it's the caller here as on every product:
-// it invites the first person (`/dashboard/people`).
+// it invites the first person (`/app/people`).
 async function callOnce<T>(method: string, path: string, body?: unknown): Promise<T> {
   const headers = { ...operatorHeaders(), ...(body === undefined ? {} : { "content-type": "application/json" }) };
   const res = await fetch(
@@ -68,6 +69,8 @@ const listeners = new Set<() => void>();
 function set(next: Loaded) {
   state = next;
   setCsrf("csrf" in next ? next.csrf : null);
+  // The server's hint (lib/signed-in-hint.ts): only once the API has answered either way.
+  if (next.status !== "loading" && next.status !== "offline") writeHint(next.status === "signed_in" || Boolean(getToken()));
   for (const l of listeners) l();
 }
 

@@ -95,7 +95,7 @@ function BranchList({ db, all }: { db: NosqlDb; all: NosqlDb[] }) {
         <ul>
           {rows.map(({ db: b, depth }) => (
             <li key={b.id} className="rise border-b border-line last:border-0">
-              <Link href={`/dashboard/nosql/${b.id}`} className="flex items-center gap-3 px-5 py-3 transition hover:bg-panel-2/60">
+              <Link href={`/app/nosql/${b.id}`} className="flex items-center gap-3 px-5 py-3 transition hover:bg-panel-2/60">
                 <NosqlStateDot state={b.state} />
                 <div className="flex min-w-0 flex-1 items-center gap-2" style={{ paddingLeft: `${Math.min(depth - 1, 6) * 20}px` }}>
                   {depth > 1 && <GitBranch className="size-3.5 shrink-0 text-subtle" />}
@@ -148,7 +148,7 @@ function NewBranch({ db, busy, run }: { db: NosqlDb; busy: string | null; run: R
               ...(expires != null ? { expires_at: expires } : {}),
             }),
           );
-          if (b) navigate({ href: `/dashboard/nosql/${b.id}` });
+          if (b) navigate({ href: `/app/nosql/${b.id}` });
         }}
       >
         <Field label="Name" hint={name && !validName(name) ? "1–40 lowercase letters, digits or -" : undefined}>

@@ -15,8 +15,8 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
 - Contract: [http-api.md](http-api.md), with `apps/dashboard/src/lib/apps-api.ts`. Change both
   together.
 - CLI: `roll up`, `roll deploy`, `roll logs`, `roll domains`, `roll apps …` (`crates/roll-cli/src/apps.rs`).
-- Dashboard: services on the project canvas (`/dashboard/projects/$id`) and a service page at
-  `/dashboard/apps/$id` (deployments, logs, metrics, variables, jobs, shell, domains, usage,
+- Dashboard: services on the project canvas (`/app/projects/$id`) and a service page at
+  `/app/apps/$id` (deployments, logs, metrics, variables, jobs, shell, domains, usage,
   settings).
 
 ```
@@ -2574,7 +2574,7 @@ for its kind; it's looked at again each minute, and goes once the silence is ove
 open. Deleting a target clears escalations to it.
 
 Slack, Discord, Teams, Google Chat and email messages of an open alert carry an "Acknowledge"
-link to the dashboard (`https://<dashboard>/dashboard/apps/alerts?project=…&alert=…`), and a
+link to the dashboard (`https://<dashboard>/app/apps/alerts?project=…&alert=…`), and a
 webhook's body its `alert` and `ack_url`: the page asks the person to sign in and acknowledges as
 them, so a link holds no token and a forwarded one acknowledges nothing by itself. An open alert
 is kept however long it's open (its ack link keeps working), unless its environment or service is
@@ -3089,7 +3089,7 @@ export writes them back without values. Import, export, the dashboard's "From a 
 (`project.rs::a_file_links_buckets_streams_and_other_apps`).
 
 **A "deploy to roll" link** (Heroku's button and `app.json`, Render's `generateValue`,
-Railway's templates): `/dashboard/deploy?repo=owner/name` reads that repo's root `roll.toml`
+Railway's templates): `/app/deploy?repo=owner/name` reads that repo's root `roll.toml`
 from roll code (`POST /v1/apps/import {repo, revision?}`, its default branch's head), makes a
 new project of yours and applies the file with New service's import: its databases, services and
 links, a `generate = "secret"` variable made in the browser once, an `ask` one asked on the page
@@ -3120,8 +3120,8 @@ Elixir driver takes no `options` parameter from a URL, which a local endpoint ne
 the gallery too (`mysql.toml`, a template service: "MySQL"), which is what Ghost and WordPress
 run on (that section has WordPress's file). Their variables point
 at what roll gives them (`${{ DATABASE_URL }}`, `${{ ROLL_PUBLIC_URL }}`). They're offered on an
-empty project's canvas and in New service's "A template or a file", and listed at `/dashboard/deploy`.
-`/dashboard/deploy?template=umami` makes a new project from one, and `&project=<id>` applies it to
+empty project's canvas and in New service's "A template or a file", and listed at `/app/deploy`.
+`/app/deploy?template=umami` makes a new project from one, and `&project=<id>` applies it to
 a project you have. The page shows the file before anything is made, and applies it with the same
 import as a repo's (`ImportPane`), so the generated secrets and asked values work the same way.
 `a_compose_file_is_read_as_a_project_without_making_anything` reads each template through `/v1/apps/import` and checks its run
@@ -5467,7 +5467,7 @@ Authentication, Cloud Run's IAM invoker and Netlify's team access do, instead of
 shares (`visit.rs`):
 
 - **Sent to sign in.** A page load with no session of the environment's own goes to
-  `/dashboard/apps/visit` on roll's dashboard, before anything wakes; anything else is a 401. The
+  `/app/apps/visit` on roll's dashboard, before anything wakes; anything else is a 401. The
   app's host never sees roll's session cookie (another site), so the dashboard asks
   `POST …/visit` as the person for a one-use ticket (a minute) to the page they wanted. It's
   only for a URL at one of the environment's names (its hostname, an active custom domain), and
@@ -6783,7 +6783,7 @@ older Rails apps run on it. Make one:
 - `roll apps create db -p shop --template mysql`
 - in roll.toml, `[apps.db]` with `template = "mysql"` (`roll up --all`, the dashboard's import)
 - in the dashboard, "MySQL" in the template gallery (an empty project's canvas, New service's "A
-  template or a file", `/dashboard/deploy?template=mysql`)
+  template or a file", `/app/deploy?template=mysql`)
 
 `POST …/services {template: "mysql"}` is what all three send (`apps_control::template`). The
 service gets:

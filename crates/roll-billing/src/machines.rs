@@ -1,0 +1,480 @@
+//! roll's machines (the private fleet control plane, `ROLL_MACHINES_URL`): their list prices, the
+//! usage feed priced into line items, and the account calls billing makes (quotas, suspend,
+//! resume). Machines bills nothing itself: every machine has an `account`, which roll sets to the
+//! org's billing account (docs/billing.md, "Accounts"), and its usage comes back per account.
+//!
+//! Every call has timeouts, follows no redirects and reads a bounded body. The API key is sent as
+//! a bearer token and never logged, returned or put in an error (`Debug` leaves it out).
+
+use crate::money::{NANOS_PER_USD, Nanos, Rate, div_round};
+use crate::plans::Quotas;
+use crate::{Feed, FeedPage, Floor, Usage, period_of, period_start_ms};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// A 730-hour month, in milliseconds: list prices are per month, billed per millisecond of it.
+pub const MONTH_MS: i64 = 730 * 3_600 * 1_000;
+/// A VM this large (memory) pays at least [`MINIMUM_MS`] per start, unless it's reserved.
+pub const MINIMUM_FROM_MB: u64 = 64 * 1024;
+pub const MINIMUM_MS: i64 = 10 * 60 * 1_000;
+
+/// A tier's list prices per 730-hour month.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TierRates {
+    pub vcpu: Nanos,
+    pub memory_gb: Nanos,
+    pub disk_gb: Nanos,
+}
+
+/// Machines' list prices (docs/billing.md, "Machines"). No discounts: reserved machines pay list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Prices {
+    pub shared: TierRates,
+    pub vm: TierRates,
+}
+
+impl Default for Prices {
+    fn default() -> Prices {
+        let n = |cents: i64| cents * NANOS_PER_USD / 100;
+        Prices {
+            shared: TierRates {
+                vcpu: n(64),
+                memory_gb: n(85),
+                disk_gb: n(4),
+            },
+            vm: TierRates {
+                vcpu: n(144),
+                memory_gb: n(220),
+                disk_gb: n(4),
+            },
+        }
+    }
+}
+
+/// The size premium on vCPU and memory, in percent, by memory: ×1.00 up to 32 GB, ×1.05 up to
+/// 64 GB, ×1.10 above.
+pub fn premium_pct(memory_mb: u64) -> i64 {
+    match memory_mb {
+        m if m <= 32 * 1024 => 100,
+        m if m <= 64 * 1024 => 105,
+        _ => 110,
+    }
+}
+
+/// One size of machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size {
+    pub vm: bool,
+    pub vcpus: u32,
+    pub memory_mb: u64,
+    pub disk_gb: u32,
+}
+
+impl Prices {
+    /// The exact monthly price of `size` as a fraction of nano-dollars: compute and disk, or the
+    /// disk alone (asleep or stopped).
+    pub fn monthly(&self, size: Size, compute: bool) -> Rate {
+        let r = if size.vm { self.vm } else { self.shared };
+        // Scaled by 1024 (memory is in MB) and 100 (the premium is in percent).
+        let disk = r.disk_gb * size.disk_gb as i64 * 1024 * 100;
+        let num = if compute {
+            (r.vcpu * size.vcpus as i64 * 1024 + r.memory_gb * size.memory_mb as i64)
+                * premium_pct(size.memory_mb)
+                + disk
+        } else {
+            disk
+        };
+        Rate {
+            num,
+            den: 1024 * 100,
+        }
+    }
+
+    /// `monthly`, per millisecond of a 730-hour month.
+    pub fn per_ms(&self, size: Size, compute: bool) -> Rate {
+        let m = self.monthly(size, compute);
+        Rate {
+            num: m.num,
+            den: m.den * MONTH_MS,
+        }
+    }
+
+    /// A month's list price, rounded once.
+    pub fn month(&self, size: Size, compute: bool) -> Nanos {
+        let m = self.monthly(size, compute);
+        div_round(m.num as i128, m.den as i128)
+    }
+
+    /// An hour of a 730-hour month's list price, rounded once (what roll code's sandboxes show an
+    /// hour of a size as; billing itself charges per millisecond).
+    pub fn hour(&self, size: Size, compute: bool) -> Nanos {
+        let m = self.monthly(size, compute);
+        div_round(m.num as i128, m.den as i128 * 730)
+    }
+}
+
+/// One closed interval of machines' usage feed (`GET /v1/usage`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Interval {
+    pub cursor: u64,
+    pub account: String,
+    pub machine: String,
+    /// `shared` or `vm`.
+    pub tier: String,
+    pub vcpus: u32,
+    pub memory_mb: u64,
+    pub disk_gb: u32,
+    /// `running`, `asleep` or `stopped`.
+    pub state: String,
+    pub reserved: bool,
+    pub dedicated: bool,
+    /// Raised by a create, a start or a wake only: never by a move or a restore.
+    pub run: u64,
+    pub started_at: String,
+    pub ended_at: String,
+    pub ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsagePage {
+    pub intervals: Vec<Interval>,
+    pub next: u64,
+}
+
+/// A refusal or failure from machines: its code and message, never anything of ours.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{message}")]
+pub struct MachinesError {
+    pub status: u16,
+    pub code: String,
+    pub message: String,
+}
+
+/// What billing asks of machines. [`Http`] is the service; tests use a fake server.
+#[async_trait]
+pub trait MachinesApi: Send + Sync {
+    async fn set_quotas(&self, account: &str, quotas: &Quotas) -> Result<(), MachinesError>;
+    async fn suspend(&self, account: &str, reason: &str) -> Result<(), MachinesError>;
+    async fn resume(&self, account: &str) -> Result<(), MachinesError>;
+    async fn usage(&self, after: u64, limit: u32) -> Result<UsagePage, MachinesError>;
+}
+
+/// `ROLL_MACHINES_URL` and `ROLL_MACHINES_API_KEY` (the sandbox backend's too).
+#[derive(Clone)]
+pub struct MachinesConfig {
+    pub url: String,
+    pub api_key: String,
+    pub timeout: Duration,
+}
+
+impl std::fmt::Debug for MachinesConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MachinesConfig")
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MachinesConfig {
+    /// From the environment: `None` without a key.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Option<MachinesConfig> {
+        let api_key = get("ROLL_MACHINES_API_KEY").filter(|k| !k.trim().is_empty())?;
+        let url = get("ROLL_MACHINES_URL")
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| "https://machines.roll.sh".into());
+        Some(MachinesConfig {
+            url: url.trim_end_matches('/').to_string(),
+            api_key: api_key.trim().to_string(),
+            timeout: Duration::from_secs(30),
+        })
+    }
+}
+
+/// Bodies read from machines at most: an account, or a page of 1,000 intervals.
+const MAX_BODY: usize = 4 << 20;
+
+pub struct Http {
+    config: MachinesConfig,
+    http: reqwest::Client,
+}
+
+impl Http {
+    pub fn new(config: MachinesConfig) -> Result<Http, String> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Http { config, http })
+    }
+
+    async fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, MachinesError> {
+        let url = format!("{}{path}", self.config.url);
+        let mut req = self
+            .http
+            .request(method, &url)
+            .bearer_auth(&self.config.api_key)
+            .timeout(self.config.timeout)
+            .header("accept", "application/json");
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let unreachable = |e: reqwest::Error| MachinesError {
+            status: 0,
+            code: "unreachable".into(),
+            message: format!("machines is unreachable: {}", e.without_url()),
+        };
+        let mut resp = req.send().await.map_err(unreachable)?;
+        let status = resp.status();
+        let mut bytes = Vec::new();
+        while let Some(c) = resp.chunk().await.map_err(unreachable)? {
+            if bytes.len() + c.len() > MAX_BODY {
+                return Err(MachinesError {
+                    status: status.as_u16(),
+                    code: "too_large".into(),
+                    message: format!("machines answered more than {MAX_BODY} bytes"),
+                });
+            }
+            bytes.extend_from_slice(&c);
+        }
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        if status.is_success() {
+            return Ok(body);
+        }
+        let code = body["error"]["code"].as_str().unwrap_or("").to_string();
+        let message: String = body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(300)
+            .collect();
+        Err(MachinesError {
+            status: status.as_u16(),
+            message: format!("machines answered {status}: {code} {message}")
+                .trim()
+                .to_string(),
+            code,
+        })
+    }
+}
+
+/// Account names are 1–128 of `A–Z a–z 0–9 . _ : @ -` (machines' rule); anything else isn't put
+/// in a path.
+pub fn check_account(account: &str) -> Result<&str, MachinesError> {
+    let ok = !account.is_empty()
+        && account.len() <= 128
+        && account
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:@-".contains(&b));
+    if ok {
+        Ok(account)
+    } else {
+        Err(MachinesError {
+            status: 400,
+            code: "bad_account".into(),
+            message: format!("{account:?} isn't a machines account"),
+        })
+    }
+}
+
+#[async_trait]
+impl MachinesApi for Http {
+    async fn set_quotas(&self, account: &str, quotas: &Quotas) -> Result<(), MachinesError> {
+        let body = serde_json::to_value(quotas).unwrap_or_default();
+        self.call(
+            reqwest::Method::PUT,
+            &format!("/v1/accounts/{}/quotas", check_account(account)?),
+            Some(&body),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn suspend(&self, account: &str, reason: &str) -> Result<(), MachinesError> {
+        self.call(
+            reqwest::Method::POST,
+            &format!("/v1/accounts/{}/suspend", check_account(account)?),
+            Some(&json!({ "reason": reason })),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn resume(&self, account: &str) -> Result<(), MachinesError> {
+        self.call(
+            reqwest::Method::POST,
+            &format!("/v1/accounts/{}/resume", check_account(account)?),
+            Some(&json!({})),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn usage(&self, after: u64, limit: u32) -> Result<UsagePage, MachinesError> {
+        let v = self
+            .call(
+                reqwest::Method::GET,
+                &format!("/v1/usage?after={after}&limit={limit}"),
+                None,
+            )
+            .await?;
+        serde_json::from_value(v).map_err(|e| MachinesError {
+            status: 200,
+            code: "bad_answer".into(),
+            message: format!("machines' usage page: {e}"),
+        })
+    }
+}
+
+fn ms_of(rfc3339: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(rfc3339)
+        .ok()
+        .map(|t| t.timestamp_millis())
+}
+
+/// An interval as line items, one per calendar month it falls in (UTC): priced at list, per
+/// millisecond. Running, or reserved in any state, pays compute and disk; asleep or stopped pays
+/// the disk alone. A running VM of 64 GB or more that isn't reserved adds to its run's 10-minute
+/// minimum (a [`Floor`] keyed by machine and run, so the intervals a move splits a run into count
+/// as one start).
+pub fn price(prices: &Prices, i: &Interval) -> Result<Vec<Usage>, String> {
+    let (Some(start), Some(end)) = (ms_of(&i.started_at), ms_of(&i.ended_at)) else {
+        return Err(format!(
+            "interval {} has a time that isn't RFC 3339",
+            i.cursor
+        ));
+    };
+    if end < start {
+        return Err(format!("interval {} ends before it starts", i.cursor));
+    }
+    let vm = match i.tier.as_str() {
+        "vm" => true,
+        "shared" => false,
+        t => return Err(format!("interval {} has an unknown tier {t:?}", i.cursor)),
+    };
+    let running = i.state == "running";
+    let compute = running || i.reserved;
+    let size = Size {
+        vm,
+        vcpus: i.vcpus,
+        memory_mb: i.memory_mb,
+        disk_gb: i.disk_gb,
+    };
+    let rate = prices.per_ms(size, compute);
+    let gb = i.memory_mb as f64 / 1024.0;
+    let what = format!(
+        "{} {} vCPU / {gb} GB / {} GB disk",
+        i.tier, i.vcpus, i.disk_gb
+    );
+    let description = match (i.reserved, running) {
+        (true, _) => format!("{what}, reserved"),
+        (false, true) => format!("{what}, running"),
+        (false, false) => format!("{what}, {} (disk only)", i.state),
+    };
+    let floor_due = vm && running && !i.reserved && i.memory_mb >= MINIMUM_FROM_MB;
+    let mut out = Vec::new();
+    let mut at = start;
+    // A month boundary splits it: each part is its own month's.
+    loop {
+        let period = period_of(at);
+        let next = period_start_ms(&crate::next_period(&period)).unwrap_or(i64::MAX);
+        let until = end.min(next);
+        let ms = until - at;
+        out.push(Usage {
+            key: format!("machines:{}:{period}", i.cursor),
+            account: i.account.clone(),
+            product: "machines".into(),
+            resource: i.machine.clone(),
+            description: description.clone(),
+            quantity: ms as f64 / 3_600_000.0,
+            unit: "hours".into(),
+            amount_nanos: rate.amount(ms),
+            at_ms: at,
+            floor: floor_due.then(|| Floor {
+                key: format!("machines:run:{}:{}", i.machine, i.run),
+                description: format!("{what}: 10-minute minimum per start"),
+                quantity: ms,
+                minimum: MINIMUM_MS,
+                rate,
+            }),
+        });
+        if until >= end {
+            break;
+        }
+        at = until;
+    }
+    Ok(out)
+}
+
+/// Machines' usage feed as a billing [`Feed`]: pages after a cursor, priced.
+pub struct MachinesFeed {
+    pub api: Arc<dyn MachinesApi>,
+    pub prices: Prices,
+    pub page_size: u32,
+}
+
+#[async_trait]
+impl Feed for MachinesFeed {
+    fn product(&self) -> &'static str {
+        "machines"
+    }
+
+    async fn page(&self, after: &str) -> Result<FeedPage, String> {
+        let after: u64 = if after.is_empty() {
+            0
+        } else {
+            after
+                .parse()
+                .map_err(|_| format!("machines' cursor {after:?} isn't a number"))?
+        };
+        let page = self
+            .api
+            .usage(after, self.page_size)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut items = Vec::new();
+        for i in &page.intervals {
+            items.extend(price(&self.prices, i)?);
+        }
+        let more = page.intervals.len() as u32 >= self.page_size;
+        Ok(FeedPage {
+            items,
+            next: page.next.to_string(),
+            more,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::money::usd;
+
+    #[test]
+    fn list_prices_with_the_size_premium() {
+        let p = Prices::default();
+        let s = |vm, vcpus, gb: u64, disk| Size {
+            vm,
+            vcpus,
+            memory_mb: gb * 1024,
+            disk_gb: disk,
+        };
+        assert_eq!(usd(p.month(s(false, 2, 4, 8), true)), "5.000000000");
+        assert_eq!(usd(p.month(s(true, 2, 4, 8), true)), "12.000000000");
+        assert_eq!(usd(p.month(s(true, 16, 64, 128), true)), "177.152000000");
+        assert_eq!(usd(p.month(s(true, 32, 128, 256), true)), "370.688000000");
+        assert_eq!(
+            usd(p.month(s(false, 2, 4, 8), false)),
+            "0.320000000",
+            "asleep: the disk"
+        );
+    }
+}

@@ -7,7 +7,7 @@ import { Connecting, input, Panel, primary } from "../ui";
 import { ImportPane } from "./import";
 
 /**
- * A "deploy to roll" link (`/dashboard/deploy?repo=owner/name`, Heroku's button, Railway's
+ * A "deploy to roll" link (`/app/deploy?repo=owner/name`, Heroku's button, Railway's
  * templates): the repo's roll.toml made into a new project. Its services, databases and links as
  * the file says; a `generate = "secret"` variable made once, an `ask` one asked here. The same
  * import as New service's "From a file", read from the repo. `?template=umami` is a starter's
@@ -71,7 +71,7 @@ export function DeployRepo({ repo, git, template: templateId, project: into }: {
               project={project}
               spot={{ x: 48, y: 48 }}
               {...(tpl ? { template: tpl } : repoOk ? { repo } : { git })}
-              onDone={() => void navigate({ to: "/dashboard/projects/$id", params: { id: project.id } })}
+              onDone={() => void navigate({ to: "/app/projects/$id", params: { id: project.id } })}
             />
           </div>
         </Panel>
@@ -88,7 +88,7 @@ function Gallery() {
       <p className="mt-2 text-[13px] text-muted">Start from a template, each a project with what it needs, made for you.</p>
       <TemplateList className="mt-5 grid grid-cols-1 gap-2 sm:grid-cols-2" />
       <p className="mt-6 text-[12.5px] text-subtle">
-        A deploy link can also name a repo in roll code, <code className="font-mono text-muted">/dashboard/deploy?repo=owner/name</code>, or any public Git repository, <code className="font-mono text-muted">/dashboard/deploy?git=https://github.com/owner/name</code>. Its roll.toml says what to make.
+        A deploy link can also name a repo in roll code, <code className="font-mono text-muted">/app/deploy?repo=owner/name</code>, or any public Git repository, <code className="font-mono text-muted">/app/deploy?git=https://github.com/owner/name</code>. Its roll.toml says what to make.
       </p>
     </div>
   );
@@ -101,7 +101,7 @@ export function TemplateList({ project, className }: { project?: string; classNa
       {TEMPLATES.map((t: Template) => (
         <Link
           key={t.id}
-          to="/dashboard/deploy"
+          to="/app/deploy"
           search={{ template: t.id, ...(project ? { project } : {}) }}
           className="rounded-[10px] border border-line-2 bg-sheet px-3 py-2.5 text-left shadow-card inset-shadow-highlight transition-[border-color,box-shadow] duration-150 hover:border-line-3 hover:shadow-card-hover"
         >

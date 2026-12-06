@@ -105,7 +105,7 @@ impl Env {
                 break c.trim().to_string();
             }
         };
-        assert!(printed.iter().any(|l| l.contains("/dashboard/agents/connect?code=")), "{printed:?}");
+        assert!(printed.iter().any(|l| l.contains("/app/agents/connect?code=")), "{printed:?}");
         // It said which machine it is, for the dashboard to show before approving.
         let (s, p) = self.req("GET", &format!("/v1/code/agents/acme/login/{code}"), None).await;
         assert_eq!(s, 200, "{p}");

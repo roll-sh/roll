@@ -225,7 +225,7 @@ function Form({ env, path, taken, onWrite, onClose }: { env: Environment; path: 
     return (
       <div className="py-6 text-center text-[12.5px] text-muted">
         <p>{project.name} has no linkable resources yet. Add a database, a bucket, a stream or a queue to its canvas, then link its credentials here.</p>
-        <Link href={`/dashboard/projects/${project.id}`} className="mt-3 inline-flex items-center gap-1.5 text-accent hover:underline">
+        <Link href={`/app/projects/${project.id}`} className="mt-3 inline-flex items-center gap-1.5 text-accent hover:underline">
           <LayoutGrid className="size-3.5" /> Open {project.name}&apos;s canvas
         </Link>
       </div>

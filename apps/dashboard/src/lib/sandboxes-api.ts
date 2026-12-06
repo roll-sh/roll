@@ -7,14 +7,17 @@
  * starts, stops and deletes sandboxes and reads what they were charged. A sandbox costs what its
  * provider charges roll plus roll's markup (docs/code/agents.md, "Metering"), and every price
  * comes with that breakdown. The env given at create (provider keys) is sent once and never comes
- * back.
+ * back. On roll's machines a sandbox is billed to its namespace's account and held to that
+ * account's plan: a refusal by the plan is a `PlanLimit`, named with a link to the account's billing.
  */
 
 import { ApiError } from "./code-call";
+import { billingPage } from "./billing-api";
 import { getToken, requestSignIn, withSession } from "./code-token";
 import { array, decode, int, literal, nullable, num, obj, str, withDefault, type Decoder } from "./decode";
-import { machineD, sandboxPriceD, type Machine, type Millis, type SandboxPrice, type SandboxStatus, type StopReason } from "./agents-api";
+import { machineD, sandboxPriceD, sandboxTierD, type Machine, type Millis, type SandboxPrice, type SandboxStatus, type SandboxTier, type StopReason } from "./agents-api";
 import { ROLL_API } from "./roll-api";
+import type { WorkspaceProject } from "./workspace-api";
 
 /** A size on offer. */
 export interface SandboxSize {
@@ -22,6 +25,8 @@ export interface SandboxSize {
   cpu: number;
   memory_gb: number;
   disk_gb: number;
+  /** What it runs as: `vm` only on roll's machines. */
+  tier: SandboxTier;
 }
 
 /** A size on offer and what an hour of it is charged now. */
@@ -53,6 +58,27 @@ export interface Sandbox {
   updated_at: Millis;
   /** When its machine last did something; it sleeps an idle window after. */
   last_active_at: Millis | null;
+  /** The workspace project it was made for (its namespace pays, on roll's machines). */
+  project: string | null;
+  /** roll's machines: the billing account its machine is in (`org_…`, `usr_…`, `roll`). */
+  account: string | null;
+  /** The plan limit behind `error`, when it was one. */
+  plan_limit: PlanLimit | null;
+}
+
+/**
+ * A plan limit that refused a sandbox on roll's machines (docs/code/http-api.md, "PlanLimit"):
+ * machines' quota on its account, or roll billing's spend cap.
+ */
+export interface PlanLimit {
+  /** `limit_reached`, `rate_limited` (429s: tried again), `size_not_allowed`, `account_suspended` (403s) or `spend_cap_reached` (402). */
+  code: string;
+  /** Which: `awake`, `machines`, `vm_memory_gb`, `creates_per_minute`, `creates_per_day`, `tiers`, `max_shared`, `max_vm`, `max_disk_gb` or `spend_cap`. */
+  limit: string | null;
+  /** Whose plan: `org_…` or `usr_…`. */
+  account: string | null;
+  /** A 429's Retry-After, in seconds. */
+  retry_after: number | null;
 }
 
 export interface SandboxList {
@@ -73,6 +99,20 @@ export interface NewSandbox {
   size?: string;
   /** Passed to the sandbox only (e.g. `ANTHROPIC_API_KEY`); never returned. */
   env?: Record<string, string>;
+  /** A workspace project of the owner's own namespace (`prj_…`): its namespace pays. */
+  project?: string;
+}
+
+/**
+ * The workspace project a sandbox for `repo` is made for: the one project that holds the repo,
+ * when the repo is the sandbox owner's own (the server takes only a project of the owner's
+ * namespace). None when no project holds it, or more than one does.
+ */
+export function sandboxProjectFor(projects: readonly Pick<WorkspaceProject, "id" | "resources">[], owner: string, repo: { owner: string; repo: string }): string | undefined {
+  if (repo.owner !== owner) return undefined;
+  const ref = `${repo.owner}/${repo.repo}`;
+  const holding = projects.filter((p) => p.resources.some((r) => r.kind === "repo" && r.ref === ref));
+  return holding.length === 1 ? holding[0].id : undefined;
 }
 
 export interface CreatedSandbox {
@@ -110,8 +150,15 @@ export interface SandboxUsage {
   totals: SandboxCharges;
 }
 
-const sizeD = obj<SandboxSize>({ name: str, cpu: int, memory_gb: int, disk_gb: int });
-const offerD = obj<SandboxOffer>({ name: str, cpu: int, memory_gb: int, disk_gb: int, hourly: sandboxPriceD });
+export const planLimitD = obj<PlanLimit>({
+  code: str,
+  limit: withDefault(nullable(str), () => null),
+  account: withDefault(nullable(str), () => null),
+  retry_after: withDefault(nullable(int), () => null),
+});
+
+const sizeD = obj<SandboxSize>({ name: str, cpu: int, memory_gb: int, disk_gb: int, tier: sandboxTierD });
+const offerD = obj<SandboxOffer>({ name: str, cpu: int, memory_gb: int, disk_gb: int, tier: sandboxTierD, hourly: sandboxPriceD });
 
 export const sandboxD = obj<Sandbox>({
   id: str,
@@ -127,6 +174,9 @@ export const sandboxD = obj<Sandbox>({
   created_at: int,
   updated_at: int,
   last_active_at: withDefault(nullable(int), () => null),
+  project: withDefault(nullable(str), () => null),
+  account: withDefault(nullable(str), () => null),
+  plan_limit: withDefault(nullable(planLimitD), () => null),
 });
 
 export const sandboxListD = obj<SandboxList>({
@@ -180,27 +230,95 @@ export function formatHourly(price: SandboxPrice | null | undefined): string {
 
 /** Who charges roll for a backend's sandboxes, possessive, as a breakdown names them: `agent37's`. */
 export function providerOf(backend: string | null | undefined): string {
+  if (backend === "machines") return "roll's own machines'";
   if (backend === "fargate") return "AWS's";
   if (backend === "docker") return "this server's";
   return backend ? `${backend}'s` : "the provider's";
 }
 
+/** What a size's tier means, in a few words. */
+export function tierNote(tier: SandboxTier): string {
+  return tier === "vm" ? "VM: its own kernel, Docker runs natively" : "container on a shared kernel";
+}
+
 /**
  * What a running hour is made of: the provider's cost and roll's markup, in the cents the price
- * shows, so they add up to it (`0.7¢` + `0.14¢` = `0.84¢`). `null` for a free one.
+ * shows, so they add up to it (`0.7¢` + `0.14¢` = `0.84¢`). `null` for a free one, and for one
+ * with no markup (the price is the list price: nothing to break down).
  */
 export function breakdown(price: SandboxPrice | null | undefined): { cost: string; markup: string } | null {
-  if (!price || price.running.price_usd <= 0) return null;
+  if (!price || price.running.price_usd <= 0 || price.markup_percent === 0) return null;
   const { cost_usd, price_usd } = price.running;
   if (price_usd >= 1) return { cost: formatRate(cost_usd), markup: formatRate(price_usd - cost_usd) };
   const markup = Math.round((cents(price_usd) - cents(cost_usd)) * 100) / 100;
   return { cost: formatRate(cost_usd), markup: markup > 0 ? `${markup}¢` : "0¢" };
 }
 
-/** A running hour's breakdown in one line, for a tooltip: "agent37's 0.7¢ + roll's 20% (0.14¢)". */
+/**
+ * A running hour's breakdown in one line, for a tooltip: "agent37's 0.7¢ + roll's 20% (0.14¢)";
+ * with no markup, whose price it is: "roll's own machines' list price".
+ */
 export function formatBreakdown(price: SandboxPrice | null | undefined, backend: string | null | undefined): string {
+  if (price && price.markup_percent === 0 && price.running.price_usd > 0) return `${providerOf(backend)} list price`;
   const b = breakdown(price);
   return b && price ? `${providerOf(backend)} ${b.cost} + roll's ${price.markup_percent}% (${b.markup})` : "";
+}
+
+/** A 429: roll tries again by itself. A 403 or 402 holds until the plan (or the cap) changes. */
+export const planLimitTransient = (l: PlanLimit) => l.code === "limit_reached" || l.code === "rate_limited";
+
+/** Each limit as the person reads it: what was reached. */
+const LIMITS: Record<string, string> = {
+  awake: "The plan's limit on sandboxes awake at once is reached",
+  machines: "The plan's limit on sandboxes is reached",
+  vm_memory_gb: "The plan's limit on VM memory awake at once is reached",
+  creates_per_minute: "The plan's limit on sandboxes made a minute is reached",
+  creates_per_day: "The plan's limit on sandboxes made a day is reached",
+  tiers: "The plan doesn't include VM sandboxes",
+  max_shared: "This size is larger than the plan allows",
+  max_vm: "This VM size is larger than the plan allows",
+  max_disk_gb: "This disk is larger than the plan allows",
+  spend_cap: "This month's spend cap is reached",
+};
+
+/** `45 s`, `2 min`. */
+const wait = (s: number) => (s < 90 ? `${s} s` : `${Math.round(s / 60)} min`);
+
+/**
+ * A plan limit in words: which limit, and what happens or what to do. "The plan's limit on
+ * sandboxes awake at once is reached. roll tries again in 30 s."
+ */
+export function planLimitText(l: PlanLimit): string {
+  const what =
+    (l.limit && LIMITS[l.limit]) ||
+    (l.code === "account_suspended" ? "The account is suspended (its spend cap, or a payment that failed)" : l.code === "spend_cap_reached" ? LIMITS.spend_cap : "The plan refused it");
+  const then = planLimitTransient(l)
+    ? `roll tries again ${l.retry_after ? `in ${wait(l.retry_after)}` : "shortly"}.`
+    : l.limit === "spend_cap" || l.code === "spend_cap_reached"
+      ? "Raise the cap, or wait for next month."
+      : l.code === "account_suspended"
+        ? "Resolve it in billing, then start it again."
+        : "Change the plan, then make it again.";
+  return `${what}. ${then}`;
+}
+
+/** The billing page of the account whose plan it is: an org's, or the person's own; `null` for roll's own. */
+export function planLimitBilling(l: PlanLimit): string | null {
+  if (l.account?.startsWith("org_")) return billingPage({ org: l.account });
+  if (l.account?.startsWith("usr_")) return billingPage("me");
+  return null;
+}
+
+/** The plan limit an API error carries (a create's 402 `spend_cap_reached`), if it's one. */
+export function planLimitOf(e: unknown): PlanLimit | null {
+  if (!(e instanceof ApiError) || ![402, 403, 429].includes(e.status)) return null;
+  const raw = (e.body as { plan_limit?: unknown } | null)?.plan_limit;
+  if (!raw) return null;
+  try {
+    return decode(planLimitD, raw);
+  } catch {
+    return null;
+  }
 }
 
 /** A sandbox the owner can start (stopped or asleep, and not on its way out). */
@@ -247,7 +365,10 @@ export function createSandboxesApi(
 
   return {
     list: async (owner: string) => (await call(sandboxListD, "GET", base(owner)))!,
-    /** 422 at the owner's limit or without a server secret; 503 when sandboxes are off. */
+    /**
+     * 402 when the account that pays has reached its spend cap (`planLimitOf` reads it); 422 at
+     * the owner's limit or without a server secret; 503 when sandboxes are off.
+     */
     create: async (owner: string, req: NewSandbox = {}) => (await call(createdD, "POST", base(owner), req))!,
     start: async (owner: string, id: string) => (await call(sandboxD, "POST", `${base(owner)}/${enc(id)}/start`))!,
     stop: async (owner: string, id: string) => (await call(sandboxD, "POST", `${base(owner)}/${enc(id)}/stop`))!,

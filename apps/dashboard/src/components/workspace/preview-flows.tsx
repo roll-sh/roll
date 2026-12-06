@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { type FlowStep, type PreviewFlow, previewsApi } from "@/lib/previews-api";
+import { confirmAction } from "../confirm-dialog";
 import { enterSubmits } from "../ui";
 import { errorText, since } from "./previews-common";
 
@@ -43,7 +44,7 @@ export function MakeFlow({ projectId, from }: { projectId: string; from: { previ
     const steps = made.flow.steps.filter((s) => s !== "shot").length;
     return (
       <p role="status" className="mt-2 text-[11.5px] text-soft">
-        Made the flow <span className="font-mono">{made.flow.name}</span>: {steps} {steps === 1 ? "step" : "steps"}
+        Made the flow <span className="font-mono">{made.flow.name}</span>: {plural(steps, "step")}
         {made.flow.to_give ? `; ${made.flow.to_give} typed ${made.flow.to_give === 1 ? "value" : "values"} to give in the previews settings` : ""}. Every later push replays it.
         {made.said.length > 0 && <span className="block text-subtle">{made.said.join("; ")}.</span>}
       </p>
@@ -91,12 +92,12 @@ export function Flows({ projectId }: { projectId: string }) {
         <ul className="divide-y divide-line rounded-md border border-line-2">
           {flows.map((f) => (
             <li key={f.id} className="px-2.5 py-1.5 text-[12px]">
-              <button type="button" aria-expanded={open === f.id} onClick={() => setOpen(open === f.id ? null : f.id)} className="flex w-full items-baseline gap-2 text-left">
+              <button type="button" aria-expanded={open === f.id} onClick={() => setOpen(open === f.id ? null : f.id)} className="flex w-full flex-wrap items-baseline gap-x-2 gap-y-0.5 text-left">
                 <span className="font-mono font-medium">{f.name}</span>
                 <span className="min-w-0 truncate font-mono text-[11px] text-muted">{f.page}</span>
-                <span className="text-[11px] text-subtle">{f.steps.filter((s) => s !== "shot").length} steps</span>
+                <span className="text-[11px] text-subtle">{plural(f.steps.filter((s) => s !== "shot").length, "step")}</span>
                 {f.to_give > 0 && <span className="text-[11px] text-danger">{f.to_give} to give</span>}
-                <span className="ml-auto shrink-0 text-[11px] text-subtle">{lastRun(f)}</span>
+                <span className="ml-auto text-[11px] text-subtle">{lastRun(f)}</span>
               </button>
               {open === f.id && <FlowEditor projectId={projectId} flow={f} onSaved={put} onDeleted={() => setFlows((all) => (all ?? []).filter((x) => x.id !== f.id))} />}
             </li>
@@ -112,6 +113,8 @@ export function Flows({ projectId }: { projectId: string }) {
     </div>
   );
 }
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 function lastRun(f: PreviewFlow): string {
   const r = f.last_run;
@@ -146,15 +149,15 @@ function FlowEditor({ projectId, flow, onSaved, onDeleted }: { projectId: string
       <ol className="space-y-1">
         {steps.map((s, i) =>
           s === "shot" ? null : (
-            <li key={i} className="flex items-center gap-2">
-              <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{"type" in s ? `type ${s.type[0]}` : stepWords(s)}</span>
+            <li key={i} className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span title={"type" in s ? `type ${s.type[0]}` : stepWords(s)} className="min-w-0 flex-1 truncate font-mono text-[11.5px] max-sm:basis-full">{"type" in s ? `type ${s.type[0]}` : stepWords(s)}</span>
               {"type" in s && (
                 <input
                   value={s.type[1] ?? ""}
                   onChange={(e) => setSteps((all) => all.map((x, k) => (k === i ? { type: [s.type[0], e.target.value === "" ? null : e.target.value] } : x)))}
                   placeholder="a value that isn't a secret"
                   aria-label={`Value typed into ${s.type[0]}`}
-                  className={`${field} h-7 w-48 text-[12px]`}
+                  className={`${field} h-7 w-48 text-[12px] max-sm:w-auto max-sm:min-w-0 max-sm:flex-1`}
                 />
               )}
               <label className="flex items-center gap-1 text-[11px] text-subtle">
@@ -168,8 +171,8 @@ function FlowEditor({ projectId, flow, onSaved, onDeleted }: { projectId: string
           ),
         )}
       </ol>
-      <span className="flex items-center gap-2">
-        <input value={name} onChange={(e) => setName(e.target.value)} aria-label="Flow name" className={`${field} h-7 w-40 font-mono text-[12px]`} spellCheck={false} />
+      <span className="flex flex-wrap items-center gap-2">
+        <input value={name} onChange={(e) => setName(e.target.value)} aria-label="Flow name" className={`${field} h-7 w-72 min-w-0 font-mono text-[12px] max-sm:w-auto max-sm:flex-1`} spellCheck={false} />
         <button
           type="button"
           disabled={busy || !changed || !NAME.test(name) || shots < 1}
@@ -187,12 +190,13 @@ function FlowEditor({ projectId, flow, onSaved, onDeleted }: { projectId: string
           type="button"
           disabled={busy}
           className={btn}
-          onClick={() =>
-            act(async () => {
+          onClick={async () => {
+            if (!(await confirmAction(`Delete the flow ${flow.name}? Later pushes stop replaying it.`))) return;
+            await act(async () => {
               await previewsApi.deleteFlow(projectId, flow.id);
               onDeleted();
-            })
-          }
+            });
+          }}
         >
           Delete
         </button>

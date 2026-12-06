@@ -156,7 +156,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/dashboard/databases",
+    dashboard: "/app/databases",
     facts: [
       { value: "0.66 s", label: "cold start to first query" },
       { value: "205 ms", label: "branch from a suspended parent" },
@@ -197,7 +197,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/dashboard/redis",
+    dashboard: "/app/redis",
     visual: "branch",
   },
   {
@@ -231,7 +231,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/dashboard/nosql",
+    dashboard: "/app/nosql",
     facts: [
       { value: "84k", label: "lightweight transactions a second", against: { name: "ScyllaDB", value: "10k", ours: 84.5, theirs: 10.1 } },
       { value: "119k", label: "point reads a second", against: { name: "ScyllaDB", value: "122k", ours: 119.7, theirs: 121.9 } },
@@ -271,7 +271,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/dashboard/search",
+    dashboard: "/app/search",
     facts: [
       { value: "19.8 ms", label: "cold start", against: { name: "Elasticsearch", value: "35.7 s", ours: 19.8, theirs: 35700 } },
       { value: "23 MiB", label: "memory when idle", against: { name: "Elasticsearch", value: "2,395 MiB", ours: 23, theirs: 2395 } },
@@ -312,7 +312,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/dashboard/storage",
+    dashboard: "/app/storage",
     visual: "branch",
   },
   {
@@ -347,7 +347,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/dashboard/streams",
+    dashboard: "/app/streams",
     facts: [
       { value: "1.1M", label: "records/s produced at 200 B" },
       { value: "1–4 ms", label: "broker start" },
@@ -386,7 +386,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/dashboard/queues",
+    dashboard: "/app/queues",
     facts: [
       { value: "180k", label: "messages a second on a quorum queue", against: { name: "RabbitMQ 4", value: "71k", ours: 180.2, theirs: 71.3 } },
       { value: "510k", label: "messages a second, fanned out to ten queues", against: { name: "RabbitMQ 4", value: "91k", ours: 509.8, theirs: 90.9 } },
@@ -423,7 +423,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/dashboard/tasks",
+    dashboard: "/app/tasks",
     status: "Delivery is at least once.",
   },
   {
@@ -458,7 +458,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/dashboard",
+    dashboard: "/app",
     facts: [
       { value: "13 ms", label: "resume from suspended" },
       { value: "360 ms", label: "cold start, Node" },
@@ -500,7 +500,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/dashboard",
+    dashboard: "/app",
     facts: [
       { value: "4.6 s", label: "change opened to preview ready, with Postgres" },
       { value: "1.2 s", label: "without a database" },
@@ -541,7 +541,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/dashboard/code",
+    dashboard: "/app/code",
     facts: [
       { value: "1,700", label: "merges per second, at best" },
       { value: "40,000", label: "merges in one run" },
@@ -580,7 +580,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/dashboard/agents",
+    dashboard: "/app/agents",
     visual: "agents",
   },
   {
@@ -613,7 +613,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/dashboard",
+    dashboard: "/app",
   },
   {
     slug: "access",
@@ -644,7 +644,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/dashboard/access",
+    dashboard: "/app/access",
     facts: [
       { value: "~500", label: "MCP tools, one per route" },
       { value: "6.5 ms", label: "to build the tool list, p50" },
@@ -681,7 +681,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/dashboard/agents",
+    dashboard: "/app/agents",
   },
 ];
 

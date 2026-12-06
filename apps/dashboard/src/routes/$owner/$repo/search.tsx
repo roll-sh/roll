@@ -3,7 +3,7 @@ import { SearchForm } from "@/components/code/search";
 import { SearchResults } from "@/components/repo/search-results";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { repoHead } from "@/lib/code-meta";
-import type { Query } from "@/lib/repo-server";
+import type { Query } from "@/lib/repo-read";
 
 const flag = (v: string | undefined) => ["1", "true", "on"].includes(v ?? "");
 
@@ -18,10 +18,10 @@ export const Route = createFileRoute("/$owner/$repo/search")({
   }),
   loader: async ({ context: { repo }, deps: query }) => {
     if (!query.q) return null;
-    const { search } = await import("@/lib/repo-server");
-    return search({ data: { repo: repo.full_name, query } });
+    const data = await import("@/lib/repo-data");
+    return data.search(repo, query);
   },
-  head: ({ match }) => repoHead(match.context.repo, "Search"),
+  head: ({ match }) => repoHead(match, "Search"),
   component: SearchPage,
   pendingComponent: () => <TableSkeleton />,
 });

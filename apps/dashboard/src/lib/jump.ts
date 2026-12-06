@@ -41,22 +41,23 @@ const PROJECT_PAGES: { label: string; path: string }[] = [
 ];
 
 const PAGES: { label: string; href: string; kind?: ResourceKind }[] = [
-  { label: "Home", href: "/dashboard" },
-  { label: "Repositories", href: "/dashboard/code", kind: "repo" },
-  { label: "MCP and access", href: "/dashboard/access" },
-  { label: "New token", href: "/dashboard/access/new" },
-  { label: "Approvals", href: "/dashboard/access/approvals" },
-  { label: "Audit log", href: "/dashboard/access/audit" },
-  { label: "Agents", href: "/dashboard/agents" },
-  { label: "Account", href: "/dashboard/account" },
-  { label: "Databases", href: "/dashboard/databases", kind: "postgres" },
-  { label: "Redis", href: "/dashboard/redis", kind: "redis" },
-  { label: "NoSQL", href: "/dashboard/nosql", kind: "nosql" },
-  { label: "Search", href: "/dashboard/search", kind: "search" },
-  { label: "Streams", href: "/dashboard/streams", kind: "stream" },
-  { label: "Storage", href: "/dashboard/storage", kind: "bucket" },
-  { label: "Queues", href: "/dashboard/queues", kind: "queue" },
-  { label: "Tasks", href: "/dashboard/tasks", kind: "tasks" },
+  { label: "Home", href: "/app" },
+  { label: "Repositories", href: "/app/code", kind: "repo" },
+  { label: "MCP and access", href: "/app/access" },
+  { label: "New token", href: "/app/access/new" },
+  { label: "Approvals", href: "/app/access/approvals" },
+  { label: "Audit log", href: "/app/access/audit" },
+  { label: "Agents", href: "/app/agents" },
+  { label: "Account", href: "/app/account" },
+  { label: "Services", href: "/app/apps", kind: "service" },
+  { label: "Databases", href: "/app/databases", kind: "postgres" },
+  { label: "Redis", href: "/app/redis", kind: "redis" },
+  { label: "NoSQL", href: "/app/nosql", kind: "nosql" },
+  { label: "Search", href: "/app/search", kind: "search" },
+  { label: "Streams", href: "/app/streams", kind: "stream" },
+  { label: "Storage", href: "/app/storage", kind: "bucket" },
+  { label: "Queues", href: "/app/queues", kind: "queue" },
+  { label: "Tasks", href: "/app/tasks", kind: "tasks" },
 ];
 
 /**
@@ -76,12 +77,12 @@ export function jumpTargets(
   const home = new Map<string, string>();
   const views: Jump[] = [];
   for (const p of projects) {
-    out.push({ id: `project:${p.id}`, label: p.name, hint: "Project", href: `/dashboard/projects/${p.id}` });
-    out.push({ id: `secrets:${p.id}`, label: `${p.name} secrets`, hint: "Project · Secrets", href: `/dashboard/projects/${p.id}/secrets` });
+    out.push({ id: `project:${p.id}`, label: p.name, hint: "Project", href: `/app/projects/${p.id}` });
+    out.push({ id: `secrets:${p.id}`, label: `${p.name} secrets`, hint: "Project · Secrets", href: `/app/projects/${p.id}/secrets` });
     for (const e of envs[p.id] ?? [])
-      views.push({ id: `env:${p.id}:${e.slug}`, label: `${p.name} ${e.name}`, hint: "Project · Secrets", href: `/dashboard/projects/${p.id}/secrets?env=${encodeURIComponent(e.slug)}` });
+      views.push({ id: `env:${p.id}:${e.slug}`, label: `${p.name} ${e.name}`, hint: "Project · Secrets", href: `/app/projects/${p.id}/secrets?env=${encodeURIComponent(e.slug)}` });
     for (const v of PROJECT_PAGES)
-      views.push({ id: `project${v.path}:${p.id}`, label: `${p.name} ${v.label.toLowerCase()}`, hint: `Project · ${v.label}`, href: `/dashboard/projects/${p.id}${v.path}` });
+      views.push({ id: `project${v.path}:${p.id}`, label: `${p.name} ${v.label.toLowerCase()}`, hint: `Project · ${v.label}`, href: `/app/projects/${p.id}${v.path}` });
     for (const r of p.resources) home.set(`${r.kind}:${r.ref}`, p.name);
   }
   for (const [key, v] of inventory) {

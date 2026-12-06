@@ -1310,7 +1310,7 @@ export function SettingsTab({
         <Anchor id="project">
           <section className={`${panel} flex flex-wrap items-center justify-between gap-3 px-5 py-4`}>
             <p className="text-[13px] text-muted">Notifications, log drains, spend limits and the image signing rule are {projectName}'s, shared by its services.</p>
-            <Link href={`/dashboard/projects/${service.project}?settings=services`} className={btn}>
+            <Link href={`/app/projects/${service.project}?settings=services`} className={btn}>
               {projectName}'s settings
             </Link>
           </section>

@@ -109,6 +109,11 @@ pub const HOME_KINDS: [Kind; 7] = [Kind::Postgres, Kind::Redis, Kind::Stream, Ki
 /// account, or it's disabled.
 pub trait People: Send + Sync {
     fn person(&self, user: &str) -> Option<Person>;
+    /// The person whose handle is `handle` (`usr_…`), for an org invite by handle. Default: none.
+    fn user_by_handle(&self, handle: &str) -> Option<String> {
+        let _ = handle;
+        None
+    }
     /// Tell `email` about an invite (`text` holds the link). Best effort.
     fn mail(&self, email: &str, subject: &str, text: &str) {
         let _ = (email, subject, text);
@@ -192,10 +197,16 @@ impl Actor {
     /// Whether this actor manages `project`'s members: `admin` on the project itself. rolld's gate
     /// decided it already; checked again here, where nothing else stands in front.
     pub fn manages(&self, project: &str) -> bool {
-        use roll_auth::scope::{Action, Outcome, Resource, Target};
+        self.allowed(project, roll_auth::scope::Action::Admin)
+    }
+
+    /// Whether this actor may `action` the workspace's `project` itself (an org too: its id is a
+    /// project to the rules, docs/orgs.md).
+    pub fn allowed(&self, project: &str, action: roll_auth::scope::Action) -> bool {
+        use roll_auth::scope::{Outcome, Resource, Target};
         let r = Target::One(Resource { project: Some(project.into()), ..Resource::new("workspace", project) });
-        let ok = |s: &Option<Rules>| s.as_ref().is_none_or(|s| s.outcome(&r, Action::Admin) == Outcome::Allow);
-        // A person with no grant at all (no gate in front) manages nothing.
+        let ok = |s: &Option<Rules>| s.as_ref().is_none_or(|s| s.outcome(&r, action) == Outcome::Allow);
+        // A person with no grant at all (no gate in front) may do nothing.
         (self.user.is_none() || self.grant.is_some()) && ok(&self.grant) && ok(&self.session)
     }
 
@@ -257,7 +268,10 @@ pub struct MemberEvent {
     /// `group.delete`, `group.member_add`, `group.member_remove`, `group.role` and
     /// `group.role_remove` (a server-wide one has no project); and `group.lost`, one per person
     /// and project a group change may have narrowed or cut off (`subject`), made from the group's
-    /// event after its write.
+    /// event after its write. An org's (docs/orgs.md) are `org.create`, `org.update`, `org.rename`,
+    /// `org.delete`, `org.invite`, `org.invite_revoke`, `org.accept`, `org.decline`, `org.role`,
+    /// `org.remove`, `org.leave`, and `org.lost` (as `group.lost`: the org and its projects, for a
+    /// person removed, gone or demoted), with the org's id as `project`; and `project.transfer`.
     pub action: String,
     pub project: String,
     pub actor: String,
@@ -268,7 +282,8 @@ pub struct MemberEvent {
 }
 
 impl MemberEvent {
-    /// The projects a `group.lost` names (where its person no longer holds what the group gave).
+    /// The projects a `group.lost` or `org.lost` names (where its person no longer holds what the
+    /// group or org gave).
     pub fn lost_projects(&self) -> Vec<String> {
         self.detail.get("projects").and_then(|p| serde_json::from_value(p.clone()).ok()).unwrap_or_default()
     }
@@ -283,7 +298,7 @@ impl MemberEvent {
 /// leaves the event to be tried again.
 pub type OnEvent = Box<dyn Fn(&MemberEvent) -> std::result::Result<(), String> + Send + Sync>;
 
-fn hash_token(token: &str) -> String {
+pub(crate) fn hash_token(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
@@ -318,7 +333,7 @@ pub(crate) fn envs_of(s: Option<String>) -> Option<Vec<String>> {
     s.and_then(|s| serde_json::from_str(&s).ok())
 }
 
-fn normal_email(e: &str) -> Result<String> {
+pub(crate) fn normal_email(e: &str) -> Result<String> {
     let e = e.trim().to_ascii_lowercase();
     let ok = e.len() <= 254 && e.split_once('@').is_some_and(|(l, d)| !l.is_empty() && d.contains('.') && !d.starts_with('.') && !d.ends_with('.')) && !e.chars().any(|c| c.is_whitespace() || c.is_control());
     if ok { Ok(e) } else { Err(Error::BadRequest("email isn't an email address".into())) }
@@ -354,9 +369,10 @@ fn role_of(c: &Conn<'_>, project: &str, user: &str) -> Result<Option<(Role, Opti
 /// `signing`: the owners who could sign in, looked up before the write (a person's account is
 /// another database's: a write closure only touches its own).
 fn keeps_an_owner(c: &Conn<'_>, project: &str, leaving: &str, signing: &HashSet<String>) -> Result<()> {
-    // An operator's project has the operator: it never runs out of owners.
+    // An operator's project has the operator, and an org's its org's owners: it never runs out of
+    // owners.
     let namespace: Option<String> = c.query_row("SELECT owner FROM projects WHERE id = ?", [project], |r| r.get(0)).optional()?;
-    if namespace.as_deref() == Some("") {
+    if namespace.as_deref().is_some_and(|n| n.is_empty() || n.starts_with(roles::ORG_PREFIX)) {
         return Ok(());
     }
     let owners: Vec<String> = c.query("SELECT user_id FROM members WHERE project_id = ? AND role = 'owner'", [project], |r| r.get(0))?;
@@ -380,7 +396,7 @@ impl Workspace {
     /// Who made an invite (`created_by`), as they are now: the operator; a person by their account
     /// and memberships (an admin account is the operator, D9); a token by its grant now, and a
     /// person's token within their session too. `None`: gone, disabled or revoked.
-    fn inviter(&self, by: &str) -> Option<Actor> {
+    pub(crate) fn inviter(&self, by: &str) -> Option<Actor> {
         let as_person = |user: &str, grant: Option<Rules>| -> Option<Actor> {
             let p = self.person(user)?;
             if p.admin && roles::decisions::ADMIN_IS_OPERATOR {
@@ -434,23 +450,39 @@ impl Workspace {
     }
 
     /// `user`'s memberships, for their session's grant: their own and their groups' roles
-    /// (docs/members-v1-1.md, "Roles add up"), in one indexed read, never cached. Their own come
-    /// first, then group roles by project, up to [`PROJECTS_MAX`] distinct projects (only SCIM
-    /// can put someone past it; roll's own writes refuse to).
+    /// (docs/members-v1-1.md, "Roles add up"), and their orgs' (docs/orgs.md: the org itself, and
+    /// each project in its namespace), in one indexed read, never cached. Their own come first,
+    /// then group roles by project, then orgs', up to [`PROJECTS_MAX`] distinct projects (only
+    /// SCIM can put someone past it; roll's own writes refuse to).
     pub fn memberships_of(&self, user: &str) -> Result<Vec<roles::Membership>> {
-        let rows: Vec<(String, String, Option<String>, bool)> = self.db.read(|c| {
+        let rows: Vec<(String, String, Option<String>, i64)> = self.db.read(|c| {
             c.query(
-                "SELECT project_id, role, environments, 0 AS via FROM members WHERE user_id = ?1 \
-                 UNION ALL SELECT gr.project_id, gr.role, gr.environments, 1 AS via FROM group_members gm JOIN group_roles gr ON gr.group_id = gm.group_id WHERE gm.user_id = ?1 \
-                 ORDER BY via, project_id",
+                &format!(
+                    "SELECT project_id, role, environments, 0 AS via FROM members WHERE user_id = ?1 \
+                     UNION ALL SELECT gr.project_id, gr.role, gr.environments, 1 AS via FROM group_members gm JOIN group_roles gr ON gr.group_id = gm.group_id WHERE gm.user_id = ?1 \
+                     UNION ALL SELECT om.org_id, om.role, NULL, 2 AS via FROM org_members om WHERE om.user_id = ?1 \
+                     UNION ALL SELECT x.*, NULL, 3 AS via FROM ({}) x \
+                     ORDER BY via, project_id",
+                    crate::orgs::PROJECT_ROLES
+                ),
                 [user],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? == 1)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?)),
             )
         })?;
         let mut projects: HashSet<String> = HashSet::new();
         let mut capped = false;
         let mut out = Vec::with_capacity(rows.len());
-        for (project, role, environments, via_group) in rows {
+        for (project, role, environments, via) in rows {
+            let role = match via {
+                1 => crate::groups::group_role(&role),
+                2 => crate::orgs::OrgRole::parse(&role).unwrap_or(crate::orgs::OrgRole::Member).rules_role(),
+                // An org's base project role of `none` never gets here (`orgs::PROJECT_ROLES`).
+                3 => match Role::parse(&role) {
+                    Some(r) => r,
+                    None => continue,
+                },
+                _ => Role::parse(&role).unwrap_or(Role::Viewer),
+            };
             if !projects.contains(&project) {
                 if projects.len() as i64 >= PROJECTS_MAX {
                     capped = true;
@@ -458,7 +490,6 @@ impl Workspace {
                 }
                 projects.insert(project.clone());
             }
-            let role = if via_group { crate::groups::group_role(&role) } else { Role::parse(&role).unwrap_or(Role::Viewer) };
             out.push(roles::Membership { project, role, environments: envs_of(environments) });
         }
         if capped {
@@ -651,7 +682,7 @@ impl Workspace {
             Ok(c.query_row("SELECT name FROM projects WHERE id = ?", [project], |r| r.get::<_, String>(0))?)
         })?;
         self.run_events();
-        let url = format!("{}/dashboard/invites?token={token}", self.web_url.get().map_or("", String::as_str));
+        let url = format!("{}/app/invites?token={token}", self.web_url.get().map_or("", String::as_str));
         if let Some(p) = self.people.get() {
             let text = format!("You're invited to the project {name} on roll as a {}. Sign in and accept it within 7 days:\n\n{url}\n", role.as_str());
             p.mail(&email, &format!("You're invited to {name} on roll"), &text);
@@ -1048,6 +1079,10 @@ impl Workspace {
             return true;
         }
         let Some(owners) = owners else { return false };
+        // An org's project stands for the org's own resources (its repos, docs/orgs.md).
+        if namespace.starts_with(roles::ORG_PREFIX) && owners.trusts(namespace, kind, r#ref) {
+            return true;
+        }
         // The person who made the project as before members (an admin's project is the operator's,
         // D9); another owner adds only what's their own, never all of an admin account's reach.
         project_owners.iter().any(|o| if o == namespace { owners.trusts(o, kind, r#ref) } else { owners.owns(o, kind, r#ref) })
@@ -1091,6 +1126,15 @@ impl Workspace {
                 record(c, now, "member.remove", project, &actor, Some(user), json!({ "role": role, "why": "account deleted" }))?;
                 let data = json!({ "user": user, "handle": user, "role": role, "environments": envs_of(envs.clone()), "reason": "offboarded" });
                 events::emit(c, project, now, Event::MemberRemoved, user, &actor.id, data)?;
+            }
+            // Their orgs too (docs/orgs.md), each an `org.remove` and what they lost.
+            let orgs: Vec<(String, String)> = c.query("SELECT org_id, role FROM org_members WHERE user_id = ?", [user], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for (org, role) in &orgs {
+                c.execute("DELETE FROM org_members WHERE org_id = ? AND user_id = ?", [org.as_str(), user])?;
+                record(c, now, "org.remove", org, &actor, Some(user), json!({ "role": role, "why": "account deleted" }))?;
+                let mut lost = vec![org.clone()];
+                lost.extend(c.query::<String>("SELECT id FROM projects WHERE owner = ? ORDER BY id", [org.as_str()], |r| r.get(0))?);
+                record(c, now, "org.lost", org, &actor, Some(user), json!({ "projects": lost }))?;
             }
             // Their groups too, each a `group.member_remove`.
             let groups: Vec<String> = c.query("SELECT group_id FROM group_members WHERE user_id = ?", [user], |r| r.get(0))?;
@@ -1161,6 +1205,7 @@ impl Workspace {
             })
             .ok()
             .flatten()
+            .or_else(|| self.revoke_leaked_org_invite(token))
     }
 }
 

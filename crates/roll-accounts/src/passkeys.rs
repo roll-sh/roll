@@ -679,8 +679,8 @@ mod tests {
 
     #[test]
     fn rp_id_and_origin_come_from_the_dashboard() {
-        assert_eq!(rp_id("https://roll.sh/dashboard").as_deref(), Some("roll.sh"));
-        assert_eq!(origin("https://roll.sh/dashboard").as_deref(), Some("https://roll.sh"));
+        assert_eq!(rp_id("https://roll.sh/app").as_deref(), Some("roll.sh"));
+        assert_eq!(origin("https://roll.sh/app").as_deref(), Some("https://roll.sh"));
         assert_eq!(origin("http://localhost:3000/").as_deref(), Some("http://localhost:3000"));
     }
 }

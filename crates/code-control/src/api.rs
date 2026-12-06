@@ -109,6 +109,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/search", get(search_documents))
         .route("/v1/code/documents/{id}", get(get_document))
         .route(&repo(""), get(get_repo).patch(update_repo).delete(delete_repo))
+        .route(&repo("/transfer"), post(transfer_repo))
         .route(&repo("/refs"), get(refs))
         .route(&repo("/landings"), get(landings))
         .route(&repo("/tree/{rev}"), get(tree_root))
@@ -246,7 +247,22 @@ async fn info(
     let reviewer = resolved.as_ref().ok().and_then(|c| code.reviewer(c, &headers).ok()).map(|r| json!({ "kind": r.kind, "name": r.name }));
     let mut caller = match resolved {
         Ok(Caller::Admin) => json!({ "kind": "admin", "owner": null }),
-        Ok(Caller::Owner { name, .. }) => json!({ "kind": "owner", "owner": name }),
+        Ok(Caller::Owner { name, orgs, .. }) => {
+            // What a signed-in person reaches of their orgs' owners (docs/orgs.md), by the owner's
+            // name, so pages show the actions the API will take from them.
+            let mut reach = serde_json::Map::new();
+            for (id, a) in orgs.0.iter() {
+                if let Some(o) = code.db.owner_by_id(id)? {
+                    let repos = a.repos.map(|p| match p {
+                        crate::RepoPermission::Read => "read",
+                        crate::RepoPermission::Write => "write",
+                        crate::RepoPermission::Admin => "admin",
+                    });
+                    reach.insert(o.name, json!({ "repos": repos, "manages": a.manages }));
+                }
+            }
+            json!({ "kind": "owner", "owner": name, "orgs": reach })
+        }
         Ok(Caller::App { name, .. }) => json!({ "kind": "app", "owner": null, "app": name }),
         Ok(Caller::Anonymous) => json!({ "kind": "anonymous", "owner": null }),
         Err(_) => json!({ "kind": "invalid", "owner": null }),
@@ -388,6 +404,14 @@ async fn create_repo(State(code): S, caller: Caller, Body(b): Body) -> Result<(S
 
 async fn get_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Repo>> {
     let r = code.readable(&caller, &owner, &repo)?;
+    Ok(Json(code.repo_view(&r).await?))
+}
+
+/// `{owner}`: move the repo to another owner the caller manages (an org, docs/orgs.md).
+async fn transfer_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Body(b): Body) -> Result<Json<Repo>> {
+    // The caller is checked before the body, so a denial says nothing about the body.
+    let to = b.get("owner").and_then(Value::as_str).unwrap_or_default();
+    let r = code.transfer_repo(&caller, &owner, &repo, to)?;
     Ok(Json(code.repo_view(&r).await?))
 }
 
@@ -1155,6 +1179,6 @@ async fn github_webhook(State(code): S, headers: axum::http::HeaderMap, body: ax
 
 /// The App's setup URL: back to the dashboard after installing it on GitHub.
 async fn github_setup(State(code): S) -> Response {
-    let to = format!("{}/dashboard/code?github=installed", code.config.web_url.trim_end_matches('/'));
+    let to = format!("{}/app/code?github=installed", code.config.web_url.trim_end_matches('/'));
     (StatusCode::FOUND, [(header::LOCATION, to)]).into_response()
 }

@@ -16,7 +16,7 @@ sidebar app.
 ## Shape
 
 ```
- browser (dashboard /dashboard/agents)          roll agent (daemon, on each machine or sandbox)
+ browser (dashboard /app/agents)          roll agent (daemon, on each machine or sandbox)
    │  REST commands, SSE state stream             │  providers: codex app-server (JSON-RPC),
    │                                              │  claude (stream-json control protocol),
    ▼                                              │  ACP agents (JSON-RPC); worktrees, git
@@ -36,7 +36,7 @@ sidebar app.
 - **`crates/code-control/src/agents/`**: the relay and the `/v1/code/agents` API, machines and
   machine tokens, device login, sandboxes and shares.
 - **`apps/dashboard`**: the agents as a row in the sidebar's nav on every page (how many are live,
-  "New agent"), opening as a popup over the page; the same surface fills the window at `/dashboard/agents`;
+  "New agent"), opening as a popup over the page; the same surface fills the window at `/app/agents`;
   public shares at `/agents/s/<id>` (listed, to copy or revoke, in the agents settings' "Shared links") (`src/routes/agents/s/$id`, replayed by `lib/agents-replay.ts`).
 - **`apps/desktop`**: the desktop app (Electron): roll in a main window and the canvas in its own
   Agents window, plus this machine's daemon, a tray and notifications (see "Desktop app").
@@ -803,7 +803,7 @@ server (`docs/orchestration-v2/orchestrator-mcp-server.md` there), ported in
 
 - `roll agent login` starts a device login: `POST /v1/code/agents/login` (with the machine's
   hostname and OS) returns a `device_code` and a short `user_code`; the user opens
-  `/dashboard/agents/connect?code=…` (signed in), which looks the login up and asks "Approve
+  `/app/agents/connect?code=…` (signed in), which looks the login up and asks "Approve
   ada-mbp (macOS)?"; the CLI's poll then receives a machine token `rlm_…` and stores it in
   `~/.config/roll/agent.json` (0600). Anyone may start a login, so at most 20 wait per client
   address (an IPv6 /64; 429 past that), and when 10,000 wait in all the oldest pending one of the
@@ -1431,16 +1431,53 @@ rows stay in their sections, a provider's card opens on a match inside it, and `
 
 A sandbox is a machine roll hosts: a container running `roll agent up` with a machine token, so it
 appears on the canvas like any other machine (`Machine.sandbox`: backend, size, status, price). It's
-the product for people who don't want to connect their own machine. It costs what its provider
-charges roll for it, plus roll's 20% ("Metering" below): a `standard` 2 vCPU / 4 GB on agent37 is
-$0.0084 a running hour ($0.0070 agent37's, $0.0014 roll's). It runs only while its agents work: it
+the product for people who don't want to connect their own machine. Hosted, it runs on roll's own
+machine fleet (the `machines` backend): a `standard` 2 vCPU / 4 GB is $5.00 a 730-hour month running
+($0.0068 an hour), a `vm` of the same shape $12.00, at roll billing's list price with no markup,
+billed to the account of the namespace it's for (an org's, or the person's own) and held to that
+account's plan ("Billing on roll's machines" below).
+On a provider's hardware it costs what the provider charges roll, plus roll's 20% ("Metering"
+below): a `standard` on agent37 is $0.0084 a running hour ($0.0070 agent37's, $0.0014 roll's). It runs only while its agents work: it
 sleeps when idle and wakes when an agent needs it ("Sleep and wake" below). It's charged from the
 first time its daemon connects: a sandbox that never reaches roll is never billed. Code:
 `code-control/src/agents/sandbox/`; routes: docs/code/http-api.md, "Sandboxes".
 
-- **Backends** implement `SandboxBackend` (create, find by roll's id, status, start, stop, delete;
-  all idempotent):
-  - **agent37** (the hosted product): agent37 instances (gVisor) on their Sandbox API, created from a
+- **Backends** implement `SandboxBackend` (create, find by roll's id, status, start, stop, sleep,
+  delete; all idempotent; `sleep` is a stop unless the backend has something that wakes faster):
+  - **machines** (the hosted product, `sandbox/machines.rs`): machines on roll's own fleet through
+    the machines service's API (`ROLL_MACHINES_URL`, default `https://machines.roll.sh`), the default
+    whenever `ROLL_MACHINES_API_KEY` (a tenant key, `mk_…`) is set, ahead of agent37. A machine boots
+    `ROLL_MACHINES_IMAGE`, the image built from `deploy/agent/Dockerfile` and pinned by digest (a tag
+    is refused), with its disk on `/home/roll`, public egress (the service always blocks private,
+    metadata and other machines' addresses), `metadata.roll_sandbox` = roll's id, the size
+    (`memory_mb` = GB × 1024) and its tier, in the billing `account` that pays for it. The env goes
+    in the machine's write-only `env`. A create whose answer was lost is found again by
+    `GET /v1/machines?metadata.roll_sandbox=<id>`; the sweep lists every machine and leaves out
+    those being deleted or asked to be. Sleeping is the service's (`POST …/sleep`: a memory
+    checkpoint that wakes in about 200 ms), and a start wakes it. A start with copied secrets read
+    again sends only that change (`env_change`: `set` and `unset`, merged into what the machine was
+    made with; roll never keeps a sandbox's full env), and stops a sleeping machine first, so the
+    change reaches a fresh boot rather than a checkpoint that still holds the old values. While a
+    machine's `desired` and `state` disagree (asked to run but still asleep, or the other way) it's
+    on its way, and the reconciler waits. Errors: unreachable, 5xx (`no_capacity` too), 409
+    `invalid_state` and the tenant's own 429 are retried; 400 `invalid_spec` and 401 aren't. A
+    refusal by the account's plan (429 `limit_reached` / `rate_limited`, 403 `size_not_allowed` /
+    `account_suspended`, 402) is a plan limit ("Billing on roll's machines"). The key goes only to
+    the service, never into `Debug`, a log or an error; every call has timeouts, follows no
+    redirects and reads a bounded body. Tests use a mock service.
+    - The image: nothing in this repository publishes it yet. Build `deploy/agent/Dockerfile` for
+      the fleet's architecture (linux/amd64), push it where the fleet pulls from (e.g.
+      `ghcr.io/roll-sh/agent`), and set `ROLL_MACHINES_IMAGE=ghcr.io/roll-sh/agent@sha256:<digest>`
+      with the digest the push printed (`docker buildx build --platform linux/amd64 -f
+      deploy/agent/Dockerfile -t ghcr.io/roll-sh/agent:<tag> --push .`, then `docker buildx
+      imagetools inspect ghcr.io/roll-sh/agent:<tag>`). A new image is a new digest and a config
+      change; machines already made keep theirs.
+    - **Tiers**: a size is `shared` (gVisor, a shared kernel; every backend) or `vm` (a microVM with
+      its own kernel, so Docker runs natively; this backend only). With it the default sizes are
+      `standard` (2 vCPU, 4 GB, 8 GB disk), `large` (4, 8, 16) and `xlarge` (4, 16, 32), shared, and
+      `vm` (2, 4, 8) and `vm-large` (4, 8, 16). `ROLL_SANDBOX_SIZES` names a tier after the numbers
+      (`box=2:4:8@vm`; none is `shared`), and a `vm` size with any other backend is a config error.
+  - **agent37** (the hosted product before roll's machines): agent37 instances (gVisor) on their Sandbox API, created from a
     workspace template made from our image (`ROLL_AGENT37_TEMPLATE`), `auto_sleep` off, the env in
     the instance's write-only `env`, `metadata.roll_sandbox` = roll's id. The key
     (`ROLL_AGENT37_API_KEY`) is sent only to agent37 and never logged or returned. Every call has
@@ -1490,7 +1527,8 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
   backend and nowhere else. Values copied from roll secrets (`secrets`) aren't sealed: the
   reconciler reads them as their copier may at the create and again at each start, and hands them
   to the backend the same way (`SandboxBackend::start_with`: docker a new container on the home
-  volume, fargate its kept env, agent37 an edit of the instance's env before its start), so a
+  volume, fargate its kept env, agent37 an edit of the instance's env before its start, machines an
+  `env_change` on its start), so a
   rotated value reaches the sandbox and a revoked one leaves it (docs/code/http-api.md,
   "Sandboxes").
 - **The reconciler** (one per owner, on the node holding `agents:<owner id>`; kicked by the
@@ -1511,10 +1549,20 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
   logged and left alone: another deployment may share the account (roll never removes sandbox
   rows, so its own are always known).
 - **Metering**: a sandbox costs what its provider charges roll for it, plus roll's markup
-  (`ROLL_SANDBOX_MARKUP_PERCENT`, 20). The rule is `code-control/src/pricing.rs`, for any compute
-  roll passes on (roll CI's runner time next): integer nano-dollars, the price the exact cost ×
-  (1 + markup) rounded once. Each backend says what an hour of a size costs
-  (`SandboxBackend::hourly_cost`), running and stopped:
+  (`ROLL_SANDBOX_MARKUP_PERCENT`, 20; none on the machines backend, where it's a config error). The rule is
+  `code-control/src/pricing.rs`, for any compute roll passes on (roll CI's runner time next):
+  integer nano-dollars, the price the exact cost × (1 + markup) rounded once. Each backend says what
+  an hour of a size costs (`SandboxBackend::hourly_cost`), running and stopped:
+  - **machines**: roll billing's list prices (`roll_billing::machines::Prices`, docs/billing.md),
+    per 730-hour month: `shared` $0.64 a vCPU, $0.85 a GB of memory, `vm` $1.44 and $2.20, and
+    $0.04 a GB of disk in every state, so asleep or stopped it's the disk alone. No price is kept
+    in the machines backend: `machines::list_price` asks roll billing's `Prices::hour` (a size's
+    month added up, then made an hour once, to the nano-dollar): a `standard` is $5.00 a month
+    ($0.006849 an hour; 730 of them come to $4.99999995), a `vm` $12.00 ($0.016438), the disk of
+    either $0.32 ($0.000438). What's charged is roll billing's, from machines' own usage feed (per
+    millisecond, to the account); these figures are what the canvas shows. The list price holds
+    roll's margin, so there's no markup: `ROLL_SANDBOX_MARKUP_PERCENT`, `ROLL_SANDBOX_RATES` or a
+    size's cost with this backend is a config error.
   - **agent37**: their published rates for `default` instances, $0.80 a vCPU, $0.70 a GB of memory
     and $0.09 a GB of disk per 730-hour month, metered by the minute (agent37.com/pricing and their
     billing docs, read 2026-12-04). Stopped or asleep they charge for the disk alone. Their API
@@ -1534,11 +1582,13 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
   dollars an hour) replaces a backend's built-in rates, and a size's stated cost wins over both for
   its running hour. The default sizes cost, an hour:
 
-  | Size | agent37 running | agent37 asleep | Fargate us-east-1 | Fargate eu-west-1 |
-  |---|---|---|---|---|
-  | `standard` (2 vCPU, 4 GB, 8 GB) | $0.007014 → **$0.008416** | $0.000986 → $0.001184 | $0.079 → **$0.0948** | $0.079 → **$0.0948** |
-  | `large` (4, 8, 16) | $0.014027 → **$0.016833** | $0.001973 → $0.002367 | $0.158 → **$0.1896** | $0.158 → **$0.1896** |
-  | `xlarge` (4, 16, 32) | $0.023671 → **$0.028405** | $0.003945 → $0.004734 | $0.187812 → **$0.225374** | $0.187944 → **$0.225533** |
+  | Size | machines running (a month) | machines asleep | agent37 running | agent37 asleep | Fargate us-east-1 | Fargate eu-west-1 |
+  |---|---|---|---|---|---|---|
+  | `standard` (2 vCPU, 4 GB, 8 GB) | **$0.006849** ($5.00) | $0.000438 | $0.007014 → **$0.008416** | $0.000986 → $0.001184 | $0.079 → **$0.0948** | $0.079 → **$0.0948** |
+  | `large` (4, 8, 16) | **$0.013699** ($10.00) | $0.000877 | $0.014027 → **$0.016833** | $0.001973 → $0.002367 | $0.158 → **$0.1896** | $0.158 → **$0.1896** |
+  | `xlarge` (4, 16, 32) | **$0.023890** ($17.44) | $0.001753 | $0.023671 → **$0.028405** | $0.003945 → $0.004734 | $0.187812 → **$0.225374** | $0.187944 → **$0.225533** |
+  | `vm` (2, 4, 8; machines only) | **$0.016438** ($12.00) | $0.000438 | | | | |
+  | `vm-large` (4, 8, 16; machines only) | **$0.032877** ($24.00) | $0.000877 | | | | |
 
   Each look charges the time since the look before (split at UTC month boundaries) at the rates
   that look took, as what it found the sandbox doing: running, or stopped (asleep too) at the
@@ -1548,10 +1598,38 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
   it first. `agent_sandbox_usage` keeps each month's running and stopped time, what the provider
   charged roll (`cost_nanos`) and what it's charged (`price_nanos`). `GET …/sandboxes/usage` shows
   them, and every price the API, the canvas and MCP show comes with the provider's cost and the
-  markup. There's no payment processor. A month from before prices followed the provider keeps
-  what it was charged at roll's own price list, its cost unknown (`cost_usd: null`).
+  markup. On the other backends there's no payment processor. A month from before prices followed
+  the provider keeps what it was charged at roll's own price list, its cost unknown
+  (`cost_usd: null`).
+- **Billing on roll's machines** (`sandbox/billing.rs`; docs/billing.md): a machine is in a
+  billing account, and roll billing charges it from machines' usage feed and holds it to the
+  account's plan through machines' quotas.
+  - **The account** is a namespace's (`roll_workspace::Namespace::of`): the namespace of the
+    workspace project the sandbox was made for (`project` on create, one of the owner's own
+    namespace; the canvas's "New sandbox for this project" sends the one workspace project that
+    holds the project's repo, when the repo is the owner's), else its owner's: an org's roll code owner bills the org (`org_…`), a person's own
+    owner bills them (`usr_…`). The operator's namespace is roll's own account (`roll`), which
+    roll billing doesn't bill. rolld says whose namespace an owner or project is
+    (`Namespaces`, read at every create and look, never cached); without it every sandbox is
+    roll's.
+  - **Before each create** roll billing is asked: a reached spend cap answers the create 402
+    `spend_cap_reached` (`plan_limit` in the body), and fails a create the reconciler still had to
+    make; `ensure_account` makes the account (on `free`) and sets its quotas at machines before its
+    first machine is made there, so machines never holds an account to nothing.
+  - **Moves**: each look resolves the account again. When it's another than the one the machine is
+    in (the project moved into an org, or a machine from before accounts), the new account is
+    ensured and the machine moved (`PUT /v1/machines/{id}/account`). rolld kicks the looks of a
+    project at its `project.transfer`, so it moves at once.
+  - **Limits come from the plan**, as machines' quotas: a refusal is kept on the sandbox as
+    `plan_limit` (`code`, `limit`, `account`, `retry_after`) with an error naming the limit. A 429
+    (`limit_reached`: `awake`, `machines`, `vm_memory_gb`; `rate_limited`: `creates_per_minute`,
+    `creates_per_day`) is transient: the sandbox stays `creating` (or stopped) and isn't tried
+    again before its `Retry-After`. A 403 (`size_not_allowed`: `tiers`, `max_shared`, `max_vm`,
+    `max_disk_gb`; `account_suspended`) and a 402 fail it until the plan changes. The canvas names
+    the limit and links to the account's billing page (`/app/settings/billing`, or
+    `/app/orgs/<org>/billing`).
 - **Limits** (config): sandboxes per owner (`ROLL_SANDBOX_MAX_PER_OWNER`, 5), sizes
-  (`ROLL_SANDBOX_SIZES`, `name=cpu:memory_gb:disk_gb[:cost]`), the URL sandboxes connect to
+  (`ROLL_SANDBOX_SIZES`, `name=cpu:memory_gb:disk_gb[:cost][@shared|@vm]`), the URL sandboxes connect to
   (`ROLL_SANDBOX_API_URL`, default the API URL).
 
 **Sleep and wake** (`sandbox/wake.rs`). Compute is billed per running hour, so a sandbox runs only
@@ -1570,7 +1648,9 @@ on the server meanwhile.
 - **Sleeping**: the owner's reconciler stops a running sandbox once nothing happened for
   `ROLL_SANDBOX_IDLE_STOP` (5 min; `0` turns sleeping off). Its desired state becomes `asleep`
   (`Sandbox.status` `stopped`, `stopped_reason: idle`), apart from the owner's stop (`stopped`,
-  `stopped_reason: owner`); both are in the API and in `SandboxInfo` on the machine. agent37's own
+  `stopped_reason: owner`); both are in the API and in `SandboxInfo` on the machine. On roll's
+  machines it's the service's sleep (a memory checkpoint; disk-only billing, like a stop) and an
+  owner's stop is a stop; elsewhere both stop it. agent37's own
   auto-sleep isn't used (it counts only inbound HTTP, so it would put a working daemon to sleep);
   roll drives stop and start itself. A reconciler that just started on a node (a restart, or the
   owner's lease moving) never puts a sandbox to sleep sooner than one window after it started:
@@ -1630,7 +1710,7 @@ While the popup is open the Agents row is the nav's current one, not the page's 
 the projects the sidebar lists the live threads (waiting on you, working, failed; at most four,
 then "n more"), each opening its conversation over the page; with nothing live that list isn't
 there. In the desktop app's main window the same control opens the Agents window instead,
-which shows `/dashboard/agents`: the same surface, filling the window. `lib/agents-surface.ts`
+which shows `/app/agents`: the same surface, filling the window. `lib/agents-surface.ts`
 holds what's open, so the header, the popup, the window and deep links agree.
 
 The surface has three views:
@@ -2012,7 +2092,7 @@ The surface has three views:
   and honour reduced motion; highlights are a neutral fill and only an "on" state is accent.
 - **The command palette** (T3's CommandPalette; `components/agents/command-palette.tsx`, its
   logic in `command-palette.logic.ts`, T3's ranking in `lib/palette-search.ts`). ⌘K (Ctrl+K)
-  while the agents are showing, in the popup, at `/dashboard/agents` and in the desktop app's
+  while the agents are showing, in the popup, at `/app/agents` and in the desktop app's
   Agents window, or the search button in their bar. It comes before the dashboard's own ⌘K ("Ask
   roll"), which stays on every page while the agents are closed (⌘J opens them, then ⌘K); a
   terminal keeps Ctrl+K. Before typing: actions ("Orchestrate…", new agent, new agent in a
@@ -2035,7 +2115,7 @@ The surface has three views:
   row (the footer says so). One word alone is never a goal on Enter. A conflicting change's
   conversation has "Ask to rebase #N" (the header's message to its agent), and the open
   conversation has its publish ("Publish as a change", "Publish again (#N)"). The same goal can be typed in the prompt bar at the bottom of the canvas ("What should
-  the agents get done?", Orchestrate or One agent). Home (`/dashboard`) has the same
+  the agents get done?", Orchestrate or One agent). Home (`/app`) has the same
   question at its top (`workspace/home-prompt.tsx`): sending it there puts the goal in the prompt
   bar as its draft and opens the agents (`composeGoal` in `lib/agents-compose.ts`; the bar takes
   it at once when it's on screen, reads it from the saved draft when it isn't, and from the
@@ -2117,9 +2197,9 @@ The surface has three views:
 `apps/desktop` (`@roll/desktop`) is a thin Electron shell, like T3 Code's desktop app around its
 web app: the backend stays the Rust daemon, and the UI stays the dashboard. It does three things:
 
-- **Two windows.** The main window shows roll: it loads `https://roll.sh/dashboard` (the `url`
+- **Two windows.** The main window shows roll: it loads `https://roll.sh/app` (the `url`
   in `settings.json` in the app's data directory, or `ROLL_DESKTOP_URL` for development against
-  a local dashboard). The Agents window shows the canvas at `<origin>/dashboard/agents`. There
+  a local dashboard). The Agents window shows the canvas at `<origin>/app/agents`. There
   is one of it, opened from the dashboard header's agents control (`openAgents`), `roll://`
   links, notifications, the tray and the menu ("Open agents", "Open roll"). The dock icon shows
   the main window. Closing the Agents window only closes it; the agents keep running. Closing
@@ -2141,7 +2221,7 @@ web app: the backend stays the Rust daemon, and the UI stays the dashboard. It d
   started from a launcher.
   **First run:** with no `agent.json` (where the CLI keeps it: `ROLL_AGENT_CONFIG`, else
   `~/.config/roll/agent.json`), the app runs `roll agent login --json --api <api>`. It reads the
-  `verification_uri` (`/dashboard/agents/connect?code=…`) from the output and opens it in the
+  `verification_uri` (`/app/agents/connect?code=…`) from the output and opens it in the
   main window, where the user is already signed in, so approving is one click. When the CLI exits
   with the token saved, the daemon starts. The API is `api` in settings (`ROLL_DESKTOP_API`).
   Unset, it is api.roll.sh for roll.sh and the web origin anywhere else. If `agent.json`
@@ -2182,7 +2262,7 @@ its in-page popup instead. In a browser every helper does nothing.
 `roll://agents/connect?code=<user code>` are registered at install (macOS `Info.plist`, Linux
 `x-scheme-handler/roll`, Windows NSIS) and at runtime. They reach the running instance (one
 instance at a time). Agents, thread and new links (and `openAgents`) go to the Agents window. If
-it is closed, it opens on `/dashboard/agents`, `?focus=t:<id>` or `?new`. If it is open, it comes
+it is closed, it opens on `/app/agents`, `?focus=t:<id>` or `?new`. If it is open, it comes
 to the front and its page gets the link through `onDeepLink` without a reload. While the page is
 still loading, the link waits until the page listens. A page that never listens (one that isn't
 the canvas) gets the link's URL loaded 3 s after it finishes loading. Connect links load the
