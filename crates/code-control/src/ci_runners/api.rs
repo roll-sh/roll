@@ -220,7 +220,7 @@ async fn connect(State(code): S, headers: HeaderMap, ws: std::result::Result<Web
     let runner = runner_of(&code, &headers)?;
     let Ok(ws) = ws else {
         if let Err(r) = budget(&code, &runner.id, 1.0, 0.0) {
-            return Ok(r);
+            return Ok(*r);
         }
         let owner = crate::agents::store::owner_name(code.db.sql(), &runner.owner_id)?.unwrap_or_default();
         return Ok(Json(RunnerLogin { runner: runner.id, name: runner.name, owner }).into_response());
@@ -242,8 +242,8 @@ fn slow_down(wait: std::time::Duration, why: &str) -> Response {
 
 /// `calls` job calls and `bytes` of output from `runner`'s budget on this node, or the 429 to
 /// answer: one runner can't make a node do more than its budget allows, whatever it sends.
-fn budget(code: &Code, runner: &str, calls: f64, bytes: f64) -> std::result::Result<(), Response> {
-    code.ci_runners.spend(&code.config.ci_runners, runner, calls, bytes).map_err(|wait| slow_down(wait, "this runner calls roll too often: wait"))
+fn budget(code: &Code, runner: &str, calls: f64, bytes: f64) -> std::result::Result<(), Box<Response>> {
+    code.ci_runners.spend(&code.config.ci_runners, runner, calls, bytes).map_err(|wait| Box::new(slow_down(wait, "this runner calls roll too often: wait")))
 }
 
 /// The runner's job: its row, only when it's one of the runner's own owner's jobs that may go to
@@ -265,7 +265,7 @@ async fn small_body<T: serde::de::DeserializeOwned>(req: Request) -> Result<T> {
 async fn claim(State(code): S, Path((job, attempt)): Path<(String, String)>, headers: HeaderMap, req: Request) -> Result<Response> {
     let runner = runner_of(&code, &headers)?;
     if let Err(r) = budget(&code, &runner.id, 1.0, 0.0) {
-        return Ok(r);
+        return Ok(*r);
     }
     let (j, attempt) = job_of(&code, &runner, &job, &attempt)?;
     let _: Value = small_body(req).await?;
@@ -303,7 +303,7 @@ fn renewed(code: &Code, cancel: bool) -> Response {
 async fn renew(State(code): S, Path((job, attempt)): Path<(String, String)>, headers: HeaderMap) -> Result<Response> {
     let runner = runner_of(&code, &headers)?;
     if let Err(r) = budget(&code, &runner.id, 1.0, 0.0) {
-        return Ok(r);
+        return Ok(*r);
     }
     let (j, attempt) = job_of(&code, &runner, &job, &attempt)?;
     let until = code_sql::now_ms() + code.config.ci_runners.lease.as_millis() as i64;
@@ -330,7 +330,7 @@ struct Seq {
 async fn output(State(code): S, Path((job, attempt)): Path<(String, String)>, crate::api::Q(q): crate::api::Q<Seq>, headers: HeaderMap, req: Request) -> Result<Response> {
     let runner = runner_of(&code, &headers)?;
     if let Err(r) = budget(&code, &runner.id, 1.0, 0.0) {
-        return Ok(r);
+        return Ok(*r);
     }
     let (j, attempt) = job_of(&code, &runner, &job, &attempt)?;
     if j.attempt != attempt || j.runner_id.as_deref() != Some(runner.id.as_str()) {
@@ -345,7 +345,7 @@ async fn output(State(code): S, Path((job, attempt)): Path<(String, String)>, cr
     let data = axum::body::to_bytes(req.into_body(), MAX_OUTPUT_CALL).await.map_err(|_| Error::Invalid(format!("one output call carries at most {} KiB", MAX_OUTPUT_CALL >> 10)))?;
     // Bytes, as well as calls: the runner sends the same piece again after a 429.
     if let Err(r) = budget(&code, &runner.id, 0.0, data.len() as f64) {
-        return Ok(r);
+        return Ok(*r);
     }
     let waiter = code.ci_runners.waiter(&j.id).ok_or_else(|| Error::Conflict("this job isn't waiting any more".into()))?;
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -361,7 +361,7 @@ async fn output(State(code): S, Path((job, attempt)): Path<(String, String)>, cr
 async fn ended(State(code): S, Path((job, attempt)): Path<(String, String)>, headers: HeaderMap, req: Request) -> Result<Response> {
     let runner = runner_of(&code, &headers)?;
     if let Err(r) = budget(&code, &runner.id, 1.0, 0.0) {
-        return Ok(r);
+        return Ok(*r);
     }
     let (j, attempt) = job_of(&code, &runner, &job, &attempt)?;
     let end: Ended = small_body(req).await?;
@@ -398,7 +398,7 @@ async fn tree(State(code): S, Path((job, attempt)): Path<(String, String)>, head
     if let Some(r) = store::job(code.db.sql(), &job)?.and_then(|j| j.runner_id)
         && let Err(resp) = budget(&code, &r, 1.0, 0.0)
     {
-        return Ok(resp);
+        return Ok(*resp);
     }
     let j = store::take_tree(code.db.sql(), &job, attempt, &hash_token(grant))?.ok_or(Error::Unauthorized)?;
     let cs = code.store.resolve_or_404(&j.repo_id, &j.changeset)?;
