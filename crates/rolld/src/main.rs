@@ -733,6 +733,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // SCIM's groups are the workspace's (docs/members-v1-1.md): a person's grant reads their
     // group roles in the same query as their memberships.
     accounts.set_directory(std::sync::Arc::new(workspace::Directory(workspace.clone())));
+    // roll apps binds a reference kept before makers were as the person who set it.
+    apps_secrets.set_people(accounts.clone(), access.clone());
     let people = secrets::People { accounts, code: code.as_ref().map(|c| c.code.clone()), search: search.as_ref().map(|s| s.control.clone()) };
     workspace.set_owners(std::sync::Arc::new(people.clone()));
     // The homes and links passes run on one node of a fleet at a time (a singleton lease).
@@ -810,7 +812,6 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let _secrets_metrics = logs::SecretsMetrics::start(cluster.node_id().to_string(), secrets.clone());
     code_secrets.set(secrets.clone(), workspace.clone());
     apps_secrets.set(secrets.clone(), workspace.clone());
-    apps_secrets.set_people(accounts.clone(), access.clone());
     storage_secrets.set(secrets.clone());
     // roll search's snapshot repositories resolve their roll:// credentials for their cluster.
     if let Some(s) = &search {

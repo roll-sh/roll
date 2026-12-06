@@ -2234,11 +2234,11 @@ fn changed_source(path: &str) -> Option<(&'static str, String)> {
 /// roll secrets for roll apps' deploys (`apps_control::integrations::SecretSource`), set once the
 /// store is open (it opens after roll apps starts).
 #[derive(Clone, Default)]
-pub struct ForApps(Arc<OnceLock<(Arc<Secrets>, Arc<roll_workspace::Workspace>)>>, Arc<std::sync::Mutex<std::collections::HashMap<String, roll_secrets::intercept::InterceptCa>>>, Arc<OnceLock<People>>);
+pub struct ForApps(Arc<OnceLock<(Arc<Secrets>, Arc<roll_workspace::Workspace>)>>, Arc<std::sync::Mutex<std::collections::HashMap<String, roll_secrets::intercept::InterceptCa>>>, Arc<OnceLock<AppsPeople>>);
 
 /// Who people are now, for binding a reference to a person outside their request
 /// ([`ForApps::bind_ref_person`]): their account, and their session's grant.
-type People = (Arc<roll_accounts::Accounts>, Arc<roll_access::Access>);
+type AppsPeople = (Arc<roll_accounts::Accounts>, Arc<roll_access::Access>);
 
 /// A closed environment's placeholders' consumer: one a project environment (its services share
 /// the network and the project's secrets there), so one interception CA covers them.
