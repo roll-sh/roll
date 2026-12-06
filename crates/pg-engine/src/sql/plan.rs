@@ -1061,7 +1061,7 @@ pub struct BoundTrigger {
     pub ri: Option<(u32, u32)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct BoundIndex {
     pub index: Arc<Index>,
     /// Key expressions over the table row (plain columns become Col(i)).
@@ -1077,6 +1077,20 @@ pub struct BoundIndex {
     /// row, without walking the expressions again. (Empty when made: a copy with other keys
     /// or predicate, `search::unpredicated`, starts empty too.)
     pub col_list: std::sync::OnceLock<Vec<usize>>,
+}
+
+/// (Without `col_list`: whether the cache is filled yet says nothing of the plan, and plans
+/// are compared by their `Debug` text, `litplan::same_plan`.)
+impl std::fmt::Debug for BoundIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundIndex")
+            .field("index", &self.index)
+            .field("keys", &self.keys)
+            .field("predicate", &self.predicate)
+            .field("constraint", &self.constraint)
+            .field("colls", &self.colls)
+            .finish()
+    }
 }
 
 impl BoundIndex {
